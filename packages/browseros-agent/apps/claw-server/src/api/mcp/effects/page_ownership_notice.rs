@@ -63,10 +63,15 @@ pub fn apply(context: ToolEffectContext<'_>) -> BoxFuture<'_, anyhow::Result<Opt
         };
         let page_id = PageId(page_id);
 
-        let owner = if context.call.flags.close_page {
-            context.call.owner_before_close.clone()
-        } else {
-            context.call.state.sessions.owner_of_page(&page_id).await
+        // Close cleanup releases the claim before this runs, so a close reads the
+        // owner dispatch recorded up front. A call that skipped that step falls
+        // back to the live claim.
+        let owner = match (
+            &context.call.owner_before_close,
+            context.call.flags.close_page,
+        ) {
+            (Some(owner), true) => Some(owner.clone()),
+            _ => context.call.state.sessions.owner_of_page(&page_id).await,
         };
         let notice = match owner {
             // Claimed by this conversation: the ordinary case, say nothing.
