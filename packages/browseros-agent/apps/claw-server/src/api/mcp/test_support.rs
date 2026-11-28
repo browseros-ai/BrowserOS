@@ -278,6 +278,17 @@ impl ProfileConnection {
                         .ok_or_else(|| error("Tab not found"))?;
                     Ok(json!({"tab":tab}))
                 }
+                "Browser.closeTab" => {
+                    let mut tabs = self.tabs.lock().unwrap_or_else(|p| p.into_inner());
+                    let index = tabs
+                        .iter()
+                        .position(|tab| {
+                            tab["tabId"] == params["tabId"] || tab["targetId"] == params["targetId"]
+                        })
+                        .ok_or_else(|| error("Tab not found"))?;
+                    tabs.remove(index);
+                    Ok(json!({}))
+                }
                 "Browser.createTab" => {
                     let window_id = params.get("windowId").and_then(Value::as_i64).unwrap_or(2);
                     let windows = self.windows.lock().unwrap_or_else(|p| p.into_inner());

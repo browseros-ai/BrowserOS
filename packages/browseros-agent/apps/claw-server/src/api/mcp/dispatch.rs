@@ -66,6 +66,8 @@ pub struct ToolCall {
     /// Pre-execution page incarnation retained for activity, close cleanup, and
     /// audit fallback even if execution changes or removes the live page.
     pub page_snapshot: Option<PageInfo>,
+    /// Closing a page removes its ownership claim before the notice effect runs.
+    pub(super) owner_before_close: Option<ConvoId>,
     pub started_at_ms: i64,
     /// Linked token passed into browser execution; session cancellation becomes a
     /// protocol error that skips effects.
@@ -166,6 +168,7 @@ impl ToolCall {
             view,
             target_store,
             page_snapshot: None,
+            owner_before_close: None,
             started_at_ms: crate::clock::now_epoch_ms(),
             cancel,
             client_cancel,
@@ -369,8 +372,14 @@ async fn dispatch_tool_call_with(
             None,
         ));
     }
-    if let (Some(browser), Some(page_id)) = (&call.browser_session, extract_page_id(&call)) {
-        call.page_snapshot = browser.pages.get_info(PageId(page_id)).await;
+    if let Some(page_id) = extract_page_id(&call) {
+        let page_id = PageId(page_id);
+        if call.flags.close_page {
+            call.owner_before_close = call.state.sessions.owner_of_page(&page_id).await;
+        }
+        if let Some(browser) = &call.browser_session {
+            call.page_snapshot = browser.pages.get_info(page_id).await;
+        }
     }
 
     let result = if let Some(rejection) = run_guards(&call, guards).await {
@@ -2046,6 +2055,52 @@ mod tests {
             record_effect("last");
             Ok(Some(ToolResult::text("last replacement", None)))
         })
+    }
+
+    #[tokio::test]
+    async fn closing_an_owned_tab_does_not_report_it_as_foreign() -> anyhow::Result<()> {
+        use crate::api::mcp::test_support::{ProfileConnection, current_session, tool_call};
+        let browser = current_session(ProfileConnection::new().with_default_profile());
+        let page = browser
+            .pages
+            .list()
+            .await?
+            .into_iter()
+            .find(|p| p.tab_id.0 == 104)
+            .ok_or_else(|| anyhow::anyhow!("missing default profile tab"))?
+            .page_id;
+        let mut call = tool_call(
+            "tabs",
+            serde_json::json!({"action": "close", "page": page.0}),
+        )
+        .await?;
+        call.view = Some(BrowserView::capture(browser.clone(), None, None).await);
+        call.browser_session = Some(browser);
+        let sessions = call.state.sessions.clone();
+        let owner = call
+            .identity
+            .as_ref()
+            .unwrap_or_else(|| unreachable!())
+            .ownership_key
+            .clone();
+        sessions.ownership().claim_page(owner, page.clone()).await;
+
+        let result = dispatch_tool_call(call).await?;
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        let text: Vec<_> = result
+            .content
+            .iter()
+            .filter_map(ContentBlock::as_text)
+            .map(|t| t.text.as_str())
+            .collect();
+        assert!(
+            text.iter()
+                .any(|t| t.contains(&format!("closed page {}", page.0))),
+            "{text:?}"
+        );
+        assert!(!text.iter().any(|t| t.contains("Note: page")), "{text:?}");
+        assert!(sessions.owner_of_page(&page).await.is_none());
+        Ok(())
     }
 
     #[tokio::test]

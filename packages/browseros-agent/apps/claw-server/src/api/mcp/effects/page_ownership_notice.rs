@@ -63,7 +63,11 @@ pub fn apply(context: ToolEffectContext<'_>) -> BoxFuture<'_, anyhow::Result<Opt
         };
         let page_id = PageId(page_id);
 
-        let owner = context.call.state.sessions.owner_of_page(&page_id).await;
+        let owner = if context.call.flags.close_page {
+            context.call.owner_before_close.clone()
+        } else {
+            context.call.state.sessions.owner_of_page(&page_id).await
+        };
         let notice = match owner {
             // Claimed by this conversation: the ordinary case, say nothing.
             Some(owner) if owner == identity.ownership_key => return Ok(None),
