@@ -78,15 +78,33 @@ export function stripReasoningParts(messages: UIMessage[]): UIMessage[] {
  * matching tool result — the AI SDK rejects that prompt with
  * MissingToolResultsError, so every later message in the conversation fails
  * before it reaches the model. Marking the part `output-error` keeps the tool
- * card visible and pairs the call with a result the wire format accepts. A
- * denied approval already produces an `execution-denied` result, so it is left
- * alone.
+ * card visible and pairs the call with a result the wire format accepts.
+ *
+ * An approved response is different while it is still the last content-bearing
+ * message: the AI SDK uses that response as continuation input and executes the
+ * tool before the next model call. Once newer content supersedes it, execution
+ * is no longer possible and it closes like the other incomplete states. Empty
+ * user messages do not count as newer content because prompt preparation
+ * filters them out. A denied approval already produces an `execution-denied`
+ * result, so it is left alone.
  */
 export function closeDanglingToolCalls(messages: UIMessage[]): UIMessage[] {
-  return messages.map((message) => {
+  let lastContentMessageIndex = -1
+  messages.forEach((message, index) => {
+    if (hasMessageContent(message)) lastContentMessageIndex = index
+  })
+
+  return messages.map((message, messageIndex) => {
     let touched = false
     const parts = message.parts.map((part) => {
       if (!isToolUIPart(part)) return part
+      if (
+        part.state === 'approval-responded' &&
+        part.approval?.approved === true &&
+        messageIndex === lastContentMessageIndex
+      ) {
+        return part
+      }
       if (
         part.state !== 'input-streaming' &&
         part.state !== 'input-available' &&

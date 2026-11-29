@@ -12,7 +12,7 @@
  * it finds tool parts in the message history that have no matching schema.
  */
 
-import { describe, expect, it } from 'bun:test'
+import { describe, expect, it, mock } from 'bun:test'
 import {
   convertToModelMessages,
   createAgentUIStream,
@@ -308,12 +308,37 @@ describe('closeDanglingToolCalls', () => {
     },
   )
 
-  it('closes an approved call that never produced a result', () => {
+  it('preserves an approved call while it can still execute', () => {
+    const approved = danglingToolPart('approval-responded', {
+      approval: { id: 'approval-1', approved: true },
+    })
+    const assistant = makeAssistantMessage([approved])
+
+    const [message] = closeDanglingToolCalls([assistant])
+
+    expect(message).toBe(assistant)
+  })
+
+  it('ignores an empty user message when deciding whether approval can continue', () => {
+    const approved = danglingToolPart('approval-responded', {
+      approval: { id: 'approval-1', approved: true },
+    })
+    const assistant = makeAssistantMessage([approved])
+
+    const [message] = closeDanglingToolCalls([assistant, makeUserMessage('')])
+
+    expect(message).toBe(assistant)
+  })
+
+  it('closes an approved call after a newer user message supersedes it', () => {
     const approved = danglingToolPart('approval-responded', {
       approval: { id: 'approval-1', approved: true },
     })
 
-    const [message] = closeDanglingToolCalls([makeAssistantMessage([approved])])
+    const [message] = closeDanglingToolCalls([
+      makeAssistantMessage([approved]),
+      makeUserMessage('do something else'),
+    ])
 
     const part = message.parts[0] as {
       state: string
@@ -358,6 +383,65 @@ describe('closeDanglingToolCalls', () => {
 
     expect(result[0]).toBe(messages[0])
     expect(result[1]).toBe(messages[1])
+  })
+
+  it('lets the AI SDK execute a preserved approved call', async () => {
+    const execute = mock(async (_input: { url: string }) => 'page contents')
+    const browse = tool({
+      description: 'browse a page',
+      inputSchema: z.object({ url: z.string() }),
+      execute,
+    })
+    const approved = danglingToolPart('approval-responded', {
+      approval: { id: 'approval-1', approved: true },
+    })
+    const history = filterValidMessages(
+      closeDanglingToolCalls([
+        makeUserMessage('go'),
+        makeAssistantMessage([approved]),
+        makeUserMessage(''),
+      ]),
+    )
+
+    const model = new MockLanguageModelV3({
+      doStream: async () => ({
+        stream: new ReadableStream({
+          start(ctrl) {
+            ctrl.enqueue({ type: 'text-start', id: 't1' })
+            ctrl.enqueue({ type: 'text-delta', id: 't1', delta: 'done' })
+            ctrl.enqueue({ type: 'text-end', id: 't1' })
+            ctrl.enqueue({
+              type: 'finish',
+              finishReason: { unified: 'stop', raw: 'stop' },
+              usage: {
+                inputTokens: { total: 10, noCache: 10 },
+                outputTokens: { total: 5, text: 5 },
+              },
+            })
+            ctrl.close()
+          },
+        }),
+      }),
+    })
+
+    let finished: UIMessage[] = []
+    const stream = await createAgentUIStream({
+      agent: new ToolLoopAgent({ model, tools: { browse } }),
+      uiMessages: history,
+      onError: () => 'err',
+      onFinish: ({ messages }: { messages: UIMessage[] }) => {
+        finished = messages
+      },
+    })
+    for await (const _ of stream) {
+      // drain so the tool continuation finishes
+    }
+
+    expect(execute).toHaveBeenCalledTimes(1)
+    const finishedPart = finished
+      .flatMap((message) => message.parts)
+      .find((part) => isToolUIPart(part) && part.toolCallId === 'call-1')
+    expect(finishedPart?.state).toBe('output-available')
   })
 
   // Regression: a provider stream that errors after emitting a complete tool
