@@ -1130,6 +1130,30 @@ async fn mcp_stateless_structured_results_carry_the_session_handle() -> anyhow::
             .contains("Pass this exact value"),
         "{second}"
     );
+
+    // A tool without an outputSchema carries the handle in `_meta` and content only, so a
+    // client that prefers structuredContent still shows its model the real result text.
+    let tabs = stateless_mcp_request(
+        &app.router,
+        "tools/call",
+        json!({
+            "name": "tabs",
+            "arguments": { "action": "list", "session": structured["session"] }
+        }),
+        Some("claude-code"),
+    )
+    .await?;
+    assert!(tabs["result"].get("structuredContent").is_none(), "{tabs}");
+    assert_eq!(
+        tabs["result"]["_meta"]["com.browseros.neo/session"], handle,
+        "{tabs}"
+    );
+    assert!(
+        tabs["result"]["content"]
+            .as_array()
+            .is_some_and(|blocks| blocks.iter().any(|block| block["text"] == compact)),
+        "{tabs}"
+    );
     Ok(())
 }
 
@@ -1506,7 +1530,16 @@ async fn mcp_tabs_new_roundtrips_through_mock_cdp() -> anyhow::Result<()> {
     .await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["result"]["isError"], false, "tabs_new body: {body:?}");
-    assert_eq!(body["result"]["structuredContent"]["page"], 1);
+    assert!(
+        body["result"].get("structuredContent").is_none(),
+        "a tool without an outputSchema must keep its result in content: {body}"
+    );
+    assert!(
+        body["result"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("opened page 1")),
+        "{body}"
+    );
     assert!(body["result"].get("_meta").is_none());
 
     let tabs_list = json!({
@@ -1519,15 +1552,27 @@ async fn mcp_tabs_new_roundtrips_through_mock_cdp() -> anyhow::Result<()> {
         &app.router,
         "POST",
         "/mcp",
-        Some(tabs_list),
+        Some(tabs_list.clone()),
         &[("mcp-session-id", &session_id)],
     )
     .await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(list_body["result"]["isError"], false);
+    assert!(list_body["result"].get("structuredContent").is_none());
+
+    // Machine clients opt in per request and get the structured envelope back.
+    let (status, _headers, opted_in) = request_json_with_headers(
+        &app.router,
+        "POST",
+        "/mcp?structured=1",
+        Some(tabs_list),
+        &[("mcp-session-id", &session_id)],
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
     assert_eq!(
-        list_body["result"]["structuredContent"]["pages"][0]["page"],
-        1
+        opted_in["result"]["structuredContent"]["pages"][0]["page"], 1,
+        "{opted_in}"
     );
     assert!(
         list_body["result"]["content"][0]["text"]
@@ -2014,7 +2059,12 @@ async fn canonical_cancel_endpoint_aborts_in_flight_dispatch() -> anyhow::Result
     )
     .await?;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["result"]["structuredContent"]["page"], 1);
+    assert!(
+        body["result"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("opened page 1")),
+        "{body}"
+    );
 
     let wait_call = json!({
         "jsonrpc": "2.0",

@@ -395,10 +395,11 @@ async fn browser_target_http_roundtrip_preserves_window_revision_and_native_stat
     let tabs = peer
         .call("tabs", json!({"action":"list"}), Some(handle))
         .await?;
-    // Public metadata survives even without outputSchema; saved-output producers
-    // rely on this same envelope to expose their output references.
-    assert_eq!(structured(&tabs)?, json!({"pages":[]}));
-    assert!(tabs["content"].is_array());
+    // Without an outputSchema the result stays in content: clients that prefer
+    // structuredContent would otherwise show the model metadata instead of the text.
+    assert!(tabs.get("structuredContent").is_none(), "{tabs}");
+    assert_eq!(tabs["content"][0]["text"], "(no open pages)", "{tabs}");
+    assert_eq!(task_handle(&tabs)?, handle);
 
     // get remains a recovery operation after pin closure. Its wire status exposes
     // native failure without erasing the retained window selection or revision.

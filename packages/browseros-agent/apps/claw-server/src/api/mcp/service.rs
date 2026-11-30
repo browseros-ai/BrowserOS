@@ -274,6 +274,16 @@ impl ClawMcpService {
         self.catalog.iter().position(|tool| tool.name == name)
     }
 
+    /// Whether the tool's definition promises structured results through an outputSchema.
+    fn declares_output_schema(&self, name: &str) -> bool {
+        // pursue stays routed after the plan lapses so a cached caller is handed back to run;
+        // that reply is still an instance of the schema the caller was given.
+        name == PURSUE_TOOL_NAME
+            || self
+                .get_tool(name)
+                .is_some_and(|tool| tool.output_schema.is_some())
+    }
+
     /// `declare_agent_name` gates the optional `agentName` fallback to clients on
     /// 2026-07-28 or later. Older peers negotiated `initialize`, still carry their
     /// identity in the handshake, and must keep receiving the schema unchanged.
@@ -1536,6 +1546,8 @@ impl ServerHandler for ClawMcpService {
             }
         };
         let presented_handle = provided_handle.clone();
+        let wire_structured = structured_opt_in_from_extensions(&context.extensions)
+            || self.declares_output_schema(&request.name);
         let modern = protocol_version_from_extensions(&context.extensions)
             .is_some_and(|version| version >= ProtocolVersion::V_2026_07_28)
             && session_id_from_extensions(&context.extensions).is_none();
@@ -1727,6 +1739,15 @@ impl ServerHandler for ClawMcpService {
             )
             .await;
         }
+        // Clients such as Claude Code show the model structuredContent instead of content when
+        // both are present. Without an outputSchema that envelope is only metadata, so the page
+        // text would never reach the model. Machine clients opt back in with `?structured=1`.
+        let finished = finished.map(|mut result| {
+            if !wire_structured {
+                result.structured_content = None;
+            }
+            result
+        });
         let mut result = session_handle::attach(finished, modern_handle, presented_handle)?;
         // The tip asks the agent to close the group the server made for it, so it has no place
         // where the server makes none.
@@ -2209,6 +2230,27 @@ fn session_id_from_extensions(extensions: &rmcp::model::Extensions) -> Option<Se
         .map(SessionId::new)
 }
 
+/// `?structured=1` on the MCP endpoint: a machine client asking for structuredContent from
+/// tools that declare no outputSchema.
+fn structured_opt_in_from_extensions(extensions: &rmcp::model::Extensions) -> bool {
+    structured_opt_in(
+        extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|parts| parts.uri.query()),
+    )
+}
+
+fn structured_opt_in(query: Option<&str>) -> bool {
+    query.is_some_and(|query| {
+        query.split('&').any(|pair| {
+            matches!(
+                pair.split_once('=').unwrap_or((pair, "")),
+                ("structured", "1" | "true")
+            )
+        })
+    })
+}
+
 fn protocol_version_from_extensions(
     extensions: &rmcp::model::Extensions,
 ) -> Option<ProtocolVersion> {
@@ -2669,6 +2711,17 @@ mod tests {
         assert_eq!(call.state.targets.get(new_task.session.id()).await, None);
         assert!(call.state.targets.is_stopped(first.session.id()).await);
         Ok(())
+    }
+
+    #[test]
+    fn structured_opt_in_reads_only_the_structured_query_flag() {
+        assert!(structured_opt_in(Some("structured=1")));
+        assert!(structured_opt_in(Some("a=b&structured=true")));
+        assert!(!structured_opt_in(None));
+        assert!(!structured_opt_in(Some("")));
+        assert!(!structured_opt_in(Some("structured=0")));
+        assert!(!structured_opt_in(Some("structured")));
+        assert!(!structured_opt_in(Some("unstructured=1")));
     }
 
     #[test]

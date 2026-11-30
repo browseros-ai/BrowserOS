@@ -667,9 +667,10 @@ pub(super) fn operator_cancellation_result() -> ToolResult {
 }
 
 fn wire_result(result: ToolResult, include_structured: bool) -> CallToolResult {
-    // Public structured data and output references belong on the wire even when a tool
-    // has no output schema. Only dispatch-layer cancellation suppresses its envelope
-    // because it is not an instance of the interrupted tool's promised output type.
+    // Internal callers read the structured envelope even when a tool has no output schema;
+    // whether it reaches an MCP client is decided at the service boundary. Only
+    // dispatch-layer cancellation suppresses it here because it is not an instance of the
+    // interrupted tool's promised output type.
     let structured = if include_structured {
         result.structured_content
     } else {
