@@ -123,10 +123,13 @@ We would love your help. The [Contributing guide](CONTRIBUTING.md) routes you: t
 
 Credits: [Chromium](https://www.chromium.org/) and [ungoogled-chromium](https://github.com/ungoogled-software/ungoogled-chromium) · [AGPL-3.0](LICENSE) · © 2026 Felafax, Inc.
 
-## Stargazers
+## Creators
 
-Thank you to all our supporters.
+<p align="center">
+Built with ❤️ in San Francisco by
+</p>
 
+<div align="center">
 <table>
 <tr>
 <td align="center">Nikhil</td>
@@ -141,7 +144,4 @@ Thank you to all our supporters.
 <td align="center"><a href="https://x.com/intent/user?screen_name=GretherMurray"><img src="https://img.shields.io/twitter/follow/GretherMurray?style=social" alt="Follow Theo on X" /></a></td>
 </tr>
 </table>
-
-<p align="center">
-Built with ❤️ from San Francisco
-</p>
+</div>
