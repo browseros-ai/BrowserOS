@@ -304,33 +304,167 @@ fn unquoted(line: &str) -> String {
 const LAYOUT_TABLE_ROLES: &[&str] = &["LayoutTable", "LayoutTableRow", "LayoutTableCell"];
 
 /// The lines an interactive snapshot keeps: refs, headings and their ancestors. Layout table
-/// wrappers without a ref are left out and their children lifted, since a layout cell's name is
-/// only its subtree's text run together. Links to the page's own origin show their path.
+/// wrappers without a ref are left out and their children lifted. A layout cell's name is its
+/// subtree's text run together, so the parts of it no kept line shows stay as `text` lines
+/// where they sat. Links to the page's own origin show their path.
 fn filter_interactive_lines(text: &str, page_url: &str) -> String {
     let page = url::Url::parse(page_url).ok();
-    let mut lifted = Vec::<usize>::new();
-    kept_interactive_lines(text)
-        .into_iter()
-        .filter_map(|line| {
-            let depth = rendered_depth(line);
-            lifted.retain(|wrapper_depth| *wrapper_depth < depth);
-            if !has_ref(line)
+    let lines = kept_interactive_lines(text);
+    let depths = lines
+        .iter()
+        .map(|line| rendered_depth(line))
+        .collect::<Vec<_>>();
+    let wrappers = lines
+        .iter()
+        .map(|line| {
+            !has_ref(line)
                 && rendered_role(line).is_some_and(|role| LAYOUT_TABLE_ROLES.contains(&role))
-            {
-                lifted.push(depth);
-                return None;
-            }
-            let body = &line[depth * 2..];
-            let body = match &page {
-                Some(page) if rendered_role(line) == Some("link") => {
-                    with_same_origin_path(body, page)
-                }
-                _ => body.into(),
-            };
-            Some(format!("{}{body}", "  ".repeat(depth - lifted.len())))
         })
-        .collect::<Vec<_>>()
-        .join("\n")
+        .collect::<Vec<_>>();
+    let mut lifted = Vec::<usize>::new();
+    let out_depths = depths
+        .iter()
+        .zip(&wrappers)
+        .map(|(&depth, &wrapper)| {
+            lifted.retain(|wrapper_depth| *wrapper_depth < depth);
+            let out = depth - lifted.len();
+            if wrapper {
+                lifted.push(depth);
+            }
+            out
+        })
+        .collect::<Vec<_>>();
+
+    let mut texts = wrapper_texts(&lines, &depths, &wrappers, &out_depths).into_iter();
+    let mut pending = texts.next();
+    let mut out = Vec::with_capacity(lines.len());
+    for (index, line) in lines.iter().enumerate() {
+        while let Some(text) = pending.take_if(|text| text.before == index) {
+            out.push(text.line());
+            pending = texts.next();
+        }
+        if wrappers[index] {
+            continue;
+        }
+        let body = &line[depths[index] * 2..];
+        let body = match &page {
+            Some(page) if rendered_role(line) == Some("link") => with_same_origin_path(body, page),
+            _ => body.into(),
+        };
+        out.push(format!("{}{body}", "  ".repeat(out_depths[index])));
+    }
+    out.extend(pending.into_iter().chain(texts).map(|text| text.line()));
+    out.join("\n")
+}
+
+/// Text a lifted layout wrapper's name carries that no kept line shows, written before line
+/// `before` at `depth`. `order` sorts texts landing at one line in reading order.
+struct WrapperText {
+    before: usize,
+    order: (u8, usize),
+    depth: usize,
+    text: String,
+}
+
+impl WrapperText {
+    fn line(&self) -> String {
+        format!(
+            "{}- text {}",
+            "  ".repeat(self.depth),
+            json_quote(&self.text)
+        )
+    }
+}
+
+/// For each lifted wrapper, its name split around the names of the nearest named lines below
+/// it, in order. The pieces between them are text only the wrapper carried. A piece written
+/// before a named line takes that line's depth; the piece after the last one closes the
+/// wrapper. Pieces with no letter or digit are separators and dropped, and a wrapper whose
+/// name a kept line above it already shows adds nothing.
+fn wrapper_texts(
+    lines: &[&str],
+    depths: &[usize],
+    wrappers: &[bool],
+    out_depths: &[usize],
+) -> Vec<WrapperText> {
+    let subtree_end = |index: usize| {
+        (index + 1..lines.len())
+            .find(|&next| depths[next] <= depths[index])
+            .unwrap_or(lines.len())
+    };
+    let mut texts = Vec::new();
+    let mut push = |before: usize, order: (u8, usize), depth: usize, piece: &str| {
+        let piece = piece.trim_matches(|ch: char| ch.is_whitespace() || ch == '|');
+        if piece.chars().any(char::is_alphanumeric) {
+            texts.push(WrapperText {
+                before,
+                order,
+                depth,
+                text: piece.to_string(),
+            });
+        }
+    };
+    let mut shown_above = Vec::<(usize, String)>::new();
+    for wrapper in 0..lines.len() {
+        shown_above.retain(|(depth, _)| *depth < depths[wrapper]);
+        if !wrappers[wrapper] {
+            shown_above.extend(rendered_name(lines[wrapper]).map(|name| (depths[wrapper], name)));
+            continue;
+        }
+        let Some(name) = rendered_name(lines[wrapper]).filter(|name| {
+            !name.is_empty() && !shown_above.iter().any(|(_, above)| above.contains(name))
+        }) else {
+            continue;
+        };
+        let end = subtree_end(wrapper);
+        let (mut cursor, mut matched) = (0, false);
+        let mut next = wrapper + 1;
+        while next < end {
+            let Some(shown) = rendered_name(lines[next]).filter(|shown| !shown.is_empty()) else {
+                next += 1;
+                continue;
+            };
+            if let Some(at) = name[cursor..].find(shown.as_str()) {
+                push(next, (1, 0), out_depths[next], &name[cursor..cursor + at]);
+                cursor += at + shown.len();
+                matched = true;
+            } else if cut_inside(&name[cursor..], &shown) {
+                // Chromium cuts a long name short; the rest is this line's text, shown below.
+                cursor = name.len();
+                matched = true;
+                break;
+            }
+            next = subtree_end(next);
+        }
+        let (before, order) = if matched {
+            (end, (0, usize::MAX - depths[wrapper]))
+        } else {
+            (wrapper + 1, (1, 0))
+        };
+        push(before, order, out_depths[wrapper], &name[cursor..]);
+    }
+    texts.sort_by_key(|text| (text.before, text.order));
+    texts
+}
+
+/// Whether a name's `rest` ends partway into `shown`: what is left starts that text.
+fn cut_inside(rest: &str, shown: &str) -> bool {
+    let rest = rest.trim();
+    !rest.is_empty() && shown.starts_with(rest)
+}
+
+/// The quoted name a rendered line shows after its role, if it has one.
+fn rendered_name(line: &str) -> Option<String> {
+    let role = rendered_role(line)?;
+    let body = line.trim_start().strip_prefix("- ")?;
+    let quoted = body[role.len()..].strip_prefix(' ')?;
+    if !quoted.starts_with('"') {
+        return None;
+    }
+    serde_json::Deserializer::from_str(quoted)
+        .into_iter::<String>()
+        .next()?
+        .ok()
 }
 
 /// A link line whose url is on `page`'s origin, with that url written as its path, query and
@@ -1363,8 +1497,8 @@ mod tests {
             link_to("10", "new", "https://news.example/newest", 100),
             link_to("11", "docs", "https://docs.example/start", 101),
         ];
-        nodes[3].name = Some(name("Newsnew | docs login"));
-        nodes[6].name = Some(name("Newsnew | docs"));
+        nodes[3].name = Some(name("new | docs"));
+        nodes[6].name = Some(name("new | docs"));
         nodes[8].name = Some(name("Top stories"));
         nodes
     }
@@ -1434,6 +1568,108 @@ mod tests {
             [
                 "- LayoutTableCell \"Row actions\" [ref=e1] [cursor=pointer]",
                 "  - button \"Save\" [ref=e2]",
+            ]
+            .join("\n")
+        );
+    }
+
+    /// A discussion page on layout tables: the points line and the comment body are text that
+    /// only a layout cell's name carries, around the links in that cell.
+    fn layout_table_discussion() -> Vec<AxNode> {
+        let mut nodes = vec![
+            ax("1", "RootWebArea", &["2"]),
+            ax("2", "LayoutTable", &["3"]),
+            ax("3", "LayoutTableRow", &["4", "7"]),
+            ax("4", "LayoutTableCell", &["5", "6"]),
+            link_to("5", "pg", "https://news.example/user?id=pg", 100),
+            link_to("6", "3 comments", "https://news.example/item?id=1", 101),
+            ax("7", "LayoutTableCell", &["8"]),
+            ax("8", "LayoutTable", &["9"]),
+            ax("9", "LayoutTableRow", &["10"]),
+            ax("10", "LayoutTableCell", &["11", "12"]),
+            link_to("11", "sama", "https://news.example/user?id=sama", 102),
+            link_to("12", "[–]", "javascript:void(0)", 103),
+        ];
+        nodes[3].name = Some(name("57 points by pg | 3 comments"));
+        let comment = "sama on Oct 9 [–] the rising star of venture capital";
+        nodes[6].name = Some(name(comment));
+        nodes[9].name = Some(name(comment));
+        nodes
+    }
+
+    #[test]
+    fn interactive_mode_keeps_text_that_only_a_layout_cell_carries() {
+        assert_eq!(
+            interactive(&layout_table_discussion(), "https://news.example/item?id=1"),
+            [
+                "- text \"57 points by\"",
+                "- link \"pg\" [ref=e1] [url=\"/user?id=pg\"]",
+                "- link \"3 comments\" [ref=e2] [url=\"/item?id=1\"]",
+                "- link \"sama\" [ref=e3] [url=\"/user?id=sama\"]",
+                "- text \"on Oct 9\"",
+                "- link \"[–]\" [ref=e4] [url=\"javascript:void(0)\"]",
+                "- text \"the rising star of venture capital\"",
+            ]
+            .join("\n")
+        );
+    }
+
+    #[test]
+    fn a_layout_cell_whose_text_a_kept_line_above_shows_adds_no_text() {
+        let comment = "diydsp | [–] Having worked briefly on GPU drivers";
+        let mut nodes = vec![
+            ax("1", "RootWebArea", &["2"]),
+            ax("2", "table", &["3"]),
+            ax("3", "row", &["4"]),
+            ax("4", "cell", &["5"]),
+            ax("5", "LayoutTable", &["6"]),
+            ax("6", "LayoutTableRow", &["7"]),
+            ax("7", "LayoutTableCell", &["8", "9"]),
+            link_to("8", "diydsp", "https://news.example/user?id=diydsp", 100),
+            link_to("9", "[–]", "javascript:void(0)", 101),
+        ];
+        nodes[3].name = Some(name(comment));
+        nodes[6].name = Some(name(comment));
+
+        assert_eq!(
+            interactive(&nodes, "https://news.example/item?id=1"),
+            [
+                "- table",
+                "  - row",
+                &format!("    - cell \"{comment}\""),
+                "      - link \"diydsp\" [ref=e1] [url=\"/user?id=diydsp\"]",
+                "      - link \"[–]\" [ref=e2] [url=\"javascript:void(0)\"]",
+            ]
+            .join("\n")
+        );
+    }
+
+    #[test]
+    fn a_layout_cell_name_cut_short_repeats_no_text_its_cells_show() {
+        let mut nodes = vec![
+            ax("1", "RootWebArea", &["2"]),
+            ax("2", "LayoutTable", &["3"]),
+            ax("3", "LayoutTableRow", &["4"]),
+            ax("4", "LayoutTableCell", &["5"]),
+            ax("5", "LayoutTable", &["6", "9"]),
+            ax("6", "LayoutTableRow", &["7"]),
+            ax("7", "LayoutTableCell", &["8"]),
+            link_to("8", "sama", "https://news.example/user?id=sama", 100),
+            ax("9", "LayoutTableRow", &["10"]),
+            ax("10", "LayoutTableCell", &["11"]),
+            link_to("11", "pg", "https://news.example/user?id=pg", 101),
+        ];
+        nodes[3].name = Some(name("sama first comment pg on Oct"));
+        nodes[6].name = Some(name("sama first comment"));
+        nodes[9].name = Some(name("pg on Oct 9 second comment"));
+
+        assert_eq!(
+            interactive(&nodes, "https://news.example/item?id=1"),
+            [
+                "- link \"sama\" [ref=e1] [url=\"/user?id=sama\"]",
+                "- text \"first comment\"",
+                "- link \"pg\" [ref=e2] [url=\"/user?id=pg\"]",
+                "- text \"on Oct 9 second comment\"",
             ]
             .join("\n")
         );
