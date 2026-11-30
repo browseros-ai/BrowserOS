@@ -180,6 +180,21 @@ impl PageOwnership {
         inner.remove_empty_convos();
     }
 
+    /// Claims `page_id` for `convo_id` unless a conversation already owns it.
+    pub async fn claim_page_if_unowned(&self, convo_id: ConvoId, page_id: PageId) {
+        let mut inner = self.inner.write().await;
+        if inner.page_owners.contains_key(&page_id) {
+            return;
+        }
+        inner.page_owners.insert(page_id.clone(), convo_id.clone());
+        inner
+            .convos
+            .entry(convo_id)
+            .or_default()
+            .pages
+            .insert(page_id);
+    }
+
     pub async fn remove_page(&self, page_id: &PageId) -> Option<ConvoId> {
         let mut inner = self.inner.write().await;
         let owner = inner.page_owners.remove(page_id)?;
@@ -701,6 +716,24 @@ mod tests {
             Some(TabGroupColor::Purple)
         );
         assert!(!ownership.tab_group_collapsed(&codex).await);
+    }
+
+    #[tokio::test]
+    async fn claim_if_unowned_keeps_an_existing_owner() {
+        let ownership = PageOwnership::new();
+        let codex = ConvoId::new("codex");
+        let cowork = ConvoId::new("cowork");
+        ownership.claim_page(codex.clone(), PageId(1)).await;
+
+        ownership
+            .claim_page_if_unowned(cowork.clone(), PageId(1))
+            .await;
+        ownership
+            .claim_page_if_unowned(cowork.clone(), PageId(2))
+            .await;
+
+        assert_eq!(ownership.owner_of_page(&PageId(1)).await, Some(codex));
+        assert_eq!(ownership.owner_of_page(&PageId(2)).await, Some(cowork));
     }
 
     #[tokio::test]

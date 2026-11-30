@@ -451,7 +451,7 @@ mod tests {
             BrowserService::new(
                 0,
                 sessions.ownership(),
-                TabRegistry::new(session_tabs),
+                TabRegistry::new(session_tabs, sessions.ownership()),
                 NativeCapabilities::default(),
             ),
             root,

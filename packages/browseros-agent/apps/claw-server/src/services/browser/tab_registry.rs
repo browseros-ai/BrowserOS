@@ -1,6 +1,8 @@
-use crate::{clock::now_epoch_ms, db::SessionTabLedger, error::AppResult};
+use crate::{
+    clock::now_epoch_ms, db::SessionTabLedger, error::AppResult, services::sessions::PageOwnership,
+};
 use browseros_cdp::{CdpEvent, browser};
-use browseros_core::BrowserSession;
+use browseros_core::{BrowserSession, TabId};
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 use std::{
@@ -21,8 +23,16 @@ const NO_EPOCH: u64 = u64::MAX;
 const GRACE_MS: u64 = 5 * 60 * 1_000;
 
 type TargetClaimReleaser = Arc<dyn Fn(String) -> BoxFuture<'static, AppResult<()>> + Send + Sync>;
-type TabOwnerInheritor =
-    Arc<dyn Fn(i64, i64, String) -> BoxFuture<'static, AppResult<()>> + Send + Sync>;
+/// Gets the opened tab's openers, nearest first, then its tab id and target id.
+type TabOwnerInheritor = Arc<
+    dyn Fn(Option<Arc<BrowserSession>>, Vec<i64>, i64, String) -> BoxFuture<'static, AppResult<()>>
+        + Send
+        + Sync,
+>;
+/// Browser.getTabs can list a tab a moment after its target is created.
+const OPENED_TAB_LIST_ATTEMPTS: usize = 5;
+const OPENED_TAB_LIST_RETRY: Duration = Duration::from_millis(100);
+const MAX_OPENER_CHAIN: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TabIdentity {
@@ -46,6 +56,9 @@ struct TargetMaps {
     /// Chrome never reuses tab ids within a browser session, so live entries
     /// cannot alias these destroyed entries; lookups still prefer live.
     recently_destroyed: HashMap<i64, RecentlyDestroyed>,
+    /// A popup's own popup can open before the first popup is claimed, so an opened tab
+    /// looks past an unclaimed opener to the opener's opener.
+    opener_by_tab: HashMap<i64, i64>,
 }
 
 struct RecentlyDestroyed {
@@ -65,21 +78,27 @@ pub struct TabRegistry {
 
 impl TabRegistry {
     #[must_use]
-    pub fn new(session_tabs: Arc<SessionTabLedger>) -> Arc<Self> {
+    pub fn new(session_tabs: Arc<SessionTabLedger>, ownership: Arc<PageOwnership>) -> Arc<Self> {
         let release_session_tabs = session_tabs.clone();
         Self::new_with_callbacks(
             Arc::new(move |target_id| {
                 release_session_tabs.enqueue_release_claims_for_target(target_id);
                 Box::pin(async { Ok(()) })
             }),
-            Arc::new(move |opener_tab_id, tab_id, target_id| {
+            Arc::new(move |session, openers: Vec<i64>, tab_id, target_id| {
                 session_tabs.enqueue_inherit_tab_ownership(
-                    opener_tab_id,
+                    openers[0],
                     tab_id,
                     target_id,
                     now_epoch_ms() - 1_000,
                 );
-                Box::pin(async { Ok(()) })
+                let ownership = ownership.clone();
+                Box::pin(async move {
+                    if let Some(session) = session {
+                        inherit_page_owner(&session, &ownership, &openers, tab_id).await;
+                    }
+                    Ok(())
+                })
             }),
         )
     }
@@ -88,7 +107,7 @@ impl TabRegistry {
     fn new_with_releaser(release_target_claims: TargetClaimReleaser) -> Arc<Self> {
         Self::new_with_callbacks(
             release_target_claims,
-            Arc::new(|_, _, _| Box::pin(async { Ok(()) })),
+            Arc::new(|_, _, _, _| Box::pin(async { Ok(()) })),
         )
     }
 
@@ -122,7 +141,10 @@ impl TabRegistry {
                     return;
                 }
                 match events.recv().await {
-                    Ok(event) => map.handle_event(epoch, &event).await,
+                    Ok(event) => {
+                        map.handle_session_event(Some(&session), epoch, &event)
+                            .await
+                    }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                         warn!(
                             epoch,
@@ -275,6 +297,12 @@ impl TabRegistry {
             }
             maps.target_by_tab.clear();
             maps.tab_by_target.clear();
+            let live_tabs = tabs
+                .iter()
+                .map(|tab| tab.tab_id)
+                .collect::<std::collections::HashSet<_>>();
+            maps.opener_by_tab
+                .retain(|tab_id, _| live_tabs.contains(tab_id));
             stale
                 .into_iter()
                 .map(|(_, target_id)| target_id)
@@ -307,7 +335,17 @@ impl TabRegistry {
         }
     }
 
+    #[cfg(test)]
     async fn handle_event(&self, epoch: u64, event: &CdpEvent) {
+        self.handle_session_event(None, epoch, event).await;
+    }
+
+    async fn handle_session_event(
+        &self,
+        session: Option<&Arc<BrowserSession>>,
+        epoch: u64,
+        event: &CdpEvent,
+    ) {
         if self.current_epoch.load(Ordering::SeqCst) != epoch {
             return;
         }
@@ -338,7 +376,8 @@ impl TabRegistry {
                 if let Some(opener_tab_id) = opener_tab_id
                     && opener_tab_id != tab_id
                 {
-                    self.inherit_owner(opener_tab_id, tab_id, target_id.to_string());
+                    let openers = self.record_opener(tab_id, opener_tab_id).await;
+                    self.inherit_owner(session.cloned(), openers, tab_id, target_id.to_string());
                 }
             }
             "Target.targetDestroyed" => {
@@ -354,6 +393,7 @@ impl TabRegistry {
         let mut maps = self.maps.write().await;
         if let Some(tab_id) = maps.tab_by_target.remove(target_id) {
             maps.target_by_tab.remove(&tab_id);
+            maps.opener_by_tab.remove(&tab_id);
             let now = Instant::now();
             prune_recently_destroyed(&mut maps, now);
             maps.recently_destroyed.insert(
@@ -377,10 +417,35 @@ impl TabRegistry {
         });
     }
 
-    fn inherit_owner(&self, opener_tab_id: i64, tab_id: i64, target_id: String) {
+    /// Records `opener_tab_id` as the opener of `tab_id` and returns the opener chain,
+    /// nearest first.
+    async fn record_opener(&self, tab_id: i64, opener_tab_id: i64) -> Vec<i64> {
+        let mut maps = self.maps.write().await;
+        maps.opener_by_tab.insert(tab_id, opener_tab_id);
+        let mut openers = vec![opener_tab_id];
+        while openers.len() < MAX_OPENER_CHAIN {
+            let Some(&next) = openers.last().and_then(|tab| maps.opener_by_tab.get(tab)) else {
+                break;
+            };
+            if next == tab_id || openers.contains(&next) {
+                break;
+            }
+            openers.push(next);
+        }
+        openers
+    }
+
+    fn inherit_owner(
+        &self,
+        session: Option<Arc<BrowserSession>>,
+        openers: Vec<i64>,
+        tab_id: i64,
+        target_id: String,
+    ) {
         let inherit = self.inherit_tab_owner.clone();
         tokio::spawn(async move {
-            if let Err(error) = inherit(opener_tab_id, tab_id, target_id.clone()).await {
+            let opener_tab_id = openers[0];
+            if let Err(error) = inherit(session, openers, tab_id, target_id.clone()).await {
                 warn!(
                     opener_tab_id,
                     tab_id,
@@ -393,6 +458,49 @@ impl TabRegistry {
     }
 }
 
+/// A tab a page opens (a target=_blank link, window.open) joins the owner of the nearest
+/// owned tab in its opener chain, so `tabs` and the close notice read it as that agent's
+/// rather than the user's. A tab opened from a user's tab stays the user's, and an existing
+/// claim is kept.
+async fn inherit_page_owner(
+    session: &BrowserSession,
+    ownership: &PageOwnership,
+    openers: &[i64],
+    tab_id: i64,
+) {
+    let opened = TabId(tab_id);
+    let mut tabs = openers.iter().copied().map(TabId).collect::<Vec<_>>();
+    tabs.push(opened);
+    for _ in 0..OPENED_TAB_LIST_ATTEMPTS {
+        let pages = match session.pages.resolve_tab_ids(&tabs).await {
+            Ok(pages) => pages,
+            Err(error) => {
+                warn!(tab_id, error = %error, "failed to list tabs for an opened tab's owner");
+                return;
+            }
+        };
+        let mut owner = None;
+        for opener in &tabs[..openers.len()] {
+            if let Some(page) = pages.get(opener)
+                && let Some(found) = ownership.owner_of_page(page).await
+            {
+                owner = Some(found);
+                break;
+            }
+        }
+        let Some(owner) = owner else {
+            return;
+        };
+        if let Some(opened_page) = pages.get(&opened) {
+            ownership
+                .claim_page_if_unowned(owner, opened_page.clone())
+                .await;
+            return;
+        }
+        tokio::time::sleep(OPENED_TAB_LIST_RETRY).await;
+    }
+}
+
 fn prune_recently_destroyed(maps: &mut TargetMaps, now: Instant) {
     maps.recently_destroyed.retain(|_, entry| {
         now.duration_since(entry.destroyed_at) < Duration::from_millis(GRACE_MS)
@@ -402,8 +510,9 @@ fn prune_recently_destroyed(maps: &mut TargetMaps, now: Instant) {
 #[cfg(test)]
 mod tests {
     use super::{TabIdentity, TabRegistry};
+    use crate::{ids::ConvoId, services::sessions::PageOwnership};
     use browseros_cdp::{CdpError, CdpEvent, SessionId, TargetedEvents};
-    use browseros_core::{BrowserSession, BrowserSessionHooks, CdpConnection};
+    use browseros_core::{BrowserSession, BrowserSessionHooks, CdpConnection, PageId, TabId};
     use futures_util::future::BoxFuture;
     use serde_json::{Value, json};
     use std::{
@@ -420,6 +529,7 @@ mod tests {
         targeted: TargetedEvents,
         list_calls: AtomicUsize,
         list_params: StdMutex<Vec<Value>>,
+        extra_tabs: StdMutex<Vec<Value>>,
     }
 
     impl TabListConnection {
@@ -430,7 +540,28 @@ mod tests {
                 targeted: TargetedEvents::default(),
                 list_calls: AtomicUsize::new(0),
                 list_params: StdMutex::new(Vec::new()),
+                extra_tabs: StdMutex::new(Vec::new()),
             })
+        }
+
+        /// Lists another tab after the fixture's first one, as a tab a page just opened.
+        fn add_tab(&self, tab_id: i64, target_id: &str) {
+            self.extra_tabs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(json!({
+                    "tabId": tab_id,
+                    "targetId": target_id,
+                    "url": "https://example.com/opened",
+                    "title": "Opened",
+                    "isActive": false,
+                    "isLoading": false,
+                    "loadProgress": 1.0,
+                    "isPinned": false,
+                    "isHidden": false,
+                    "windowId": 1,
+                    "index": 1
+                }));
         }
 
         /// Offers `event` to its method's targeted subscribers and broadcasts it only when none
@@ -483,21 +614,27 @@ mod tests {
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .push(params);
-                        Ok(json!({
-                            "tabs": [{
-                                "tabId": 11,
-                                "targetId": "target-a",
-                                "url": "https://example.com",
-                                "title": "Example",
-                                "isActive": true,
-                                "isLoading": false,
-                                "loadProgress": 1.0,
-                                "isPinned": false,
-                                "isHidden": false,
-                                "windowId": 1,
-                                "index": 0
-                            }]
-                        }))
+                        let mut tabs = vec![json!({
+                            "tabId": 11,
+                            "targetId": "target-a",
+                            "url": "https://example.com",
+                            "title": "Example",
+                            "isActive": true,
+                            "isLoading": false,
+                            "loadProgress": 1.0,
+                            "isPinned": false,
+                            "isHidden": false,
+                            "windowId": 1,
+                            "index": 0
+                        })];
+                        tabs.extend(
+                            self.extra_tabs
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .iter()
+                                .cloned(),
+                        );
+                        Ok(json!({ "tabs": tabs }))
                     }
                     _ => Ok(json!({})),
                 }
@@ -711,13 +848,10 @@ mod tests {
         let captured = inherited.clone();
         let map = TabRegistry::new_with_callbacks(
             Arc::new(|_| Box::pin(async { Ok(()) })),
-            Arc::new(move |opener_tab_id, tab_id, target_id| {
+            Arc::new(move |_, openers: Vec<i64>, tab_id, target_id| {
                 let captured = captured.clone();
                 Box::pin(async move {
-                    captured
-                        .lock()
-                        .await
-                        .push((opener_tab_id, tab_id, target_id));
+                    captured.lock().await.push((openers[0], tab_id, target_id));
                     Ok(())
                 })
             }),
@@ -750,6 +884,175 @@ mod tests {
             *inherited.lock().await,
             vec![(11, 22, "target-popup".to_string())]
         );
+    }
+
+    async fn observed_registry() -> anyhow::Result<(
+        Arc<TabListConnection>,
+        Arc<BrowserSession>,
+        Arc<PageOwnership>,
+        tempfile::TempDir,
+    )> {
+        let root = tempfile::tempdir()?;
+        let database =
+            crate::db::Database::open(root.path().join(crate::db::DATABASE_FILENAME)).await?;
+        let ledger = Arc::new(crate::db::SessionTabLedger::new(database));
+        let ownership = Arc::new(PageOwnership::new());
+        let connection = TabListConnection::new();
+        let session = BrowserSession::new(connection.clone(), BrowserSessionHooks::default());
+        TabRegistry::new(ledger, ownership.clone())
+            .observe_session(session.clone(), 1)
+            .await?;
+        Ok((connection, session, ownership, root))
+    }
+
+    async fn page_for_tab(session: &BrowserSession, tab_id: i64) -> anyhow::Result<PageId> {
+        session
+            .pages
+            .resolve_tab_ids(&[TabId(tab_id)])
+            .await?
+            .remove(&TabId(tab_id))
+            .ok_or_else(|| anyhow::anyhow!("tab {tab_id} is not listed"))
+    }
+
+    fn opened_from(connection: &TabListConnection, opener_target: &str) -> anyhow::Result<()> {
+        connection.add_tab(22, "target-opened");
+        connection
+            .emit(CdpEvent {
+                method: "Target.targetCreated".to_string(),
+                params: json!({
+                    "targetInfo": {
+                        "targetId": "target-opened",
+                        "type": "page",
+                        "tabId": 22,
+                        "openerId": opener_target
+                    }
+                }),
+                session_id: None,
+            })
+            .map_err(|error| anyhow::anyhow!("no listener for target events: {error}"))
+    }
+
+    /// A link with target=_blank or a window.open() in an agent's tab opens a tab the
+    /// agent caused, so `tabs` must list it as that agent's and not as the user's.
+    #[tokio::test]
+    async fn a_tab_opened_by_an_agent_page_belongs_to_that_agent() -> anyhow::Result<()> {
+        let (connection, session, ownership, _root) = observed_registry().await?;
+        let agent = ConvoId::new("agent");
+        ownership
+            .claim_page(agent.clone(), page_for_tab(&session, 11).await?)
+            .await;
+
+        opened_from(&connection, "target-a")?;
+
+        let opened = page_for_tab(&session, 22).await?;
+        let owner = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(owner) = ownership.owner_of_page(&opened).await {
+                    break owner;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("the opened tab never joined its opener's owner"))?;
+        assert_eq!(owner, agent);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_tab_opened_by_a_user_page_stays_the_users() -> anyhow::Result<()> {
+        let (connection, session, ownership, _root) = observed_registry().await?;
+
+        opened_from(&connection, "target-a")?;
+
+        let opened = page_for_tab(&session, 22).await?;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(ownership.owner_of_page(&opened).await, None);
+        Ok(())
+    }
+
+    fn emit_opened(
+        connection: &TabListConnection,
+        tab_id: i64,
+        target: &str,
+        opener_target: &str,
+    ) -> anyhow::Result<()> {
+        connection
+            .emit(CdpEvent {
+                method: "Target.targetCreated".to_string(),
+                params: json!({
+                    "targetInfo": {
+                        "targetId": target,
+                        "type": "page",
+                        "tabId": tab_id,
+                        "openerId": opener_target
+                    }
+                }),
+                session_id: None,
+            })
+            .map_err(|error| anyhow::anyhow!("no listener for target events: {error}"))
+    }
+
+    async fn owner_within(
+        ownership: &PageOwnership,
+        page: &PageId,
+        wait: Duration,
+    ) -> Option<ConvoId> {
+        tokio::time::timeout(wait, async {
+            loop {
+                if let Some(owner) = ownership.owner_of_page(page).await {
+                    break owner;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .ok()
+    }
+
+    /// Agent tab A opens B, and B opens C before B is listed or claimed. C still belongs to
+    /// the agent, because its opener chain leads back to the agent's tab.
+    #[tokio::test]
+    async fn a_tab_opened_by_a_popup_not_yet_claimed_belongs_to_the_agent() -> anyhow::Result<()> {
+        let (connection, session, ownership, _root) = observed_registry().await?;
+        let agent = ConvoId::new("agent");
+        ownership
+            .claim_page(agent.clone(), page_for_tab(&session, 11).await?)
+            .await;
+
+        emit_opened(&connection, 22, "target-b", "target-a")?;
+        connection.add_tab(33, "target-c");
+        emit_opened(&connection, 33, "target-c", "target-b")?;
+
+        let popup_of_popup = page_for_tab(&session, 33).await?;
+        assert_eq!(
+            owner_within(&ownership, &popup_of_popup, Duration::from_secs(2)).await,
+            Some(agent.clone())
+        );
+        connection.add_tab(22, "target-b");
+        let popup = page_for_tab(&session, 22).await?;
+        assert_eq!(
+            owner_within(&ownership, &popup, Duration::from_secs(2)).await,
+            Some(agent)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tabs_a_user_page_opens_in_a_chain_stay_the_users() -> anyhow::Result<()> {
+        let (connection, session, ownership, _root) = observed_registry().await?;
+
+        connection.add_tab(22, "target-b");
+        emit_opened(&connection, 22, "target-b", "target-a")?;
+        connection.add_tab(33, "target-c");
+        emit_opened(&connection, 33, "target-c", "target-b")?;
+
+        let popup = page_for_tab(&session, 22).await?;
+        let popup_of_popup = page_for_tab(&session, 33).await?;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(ownership.owner_of_page(&popup).await, None);
+        assert_eq!(ownership.owner_of_page(&popup_of_popup).await, None);
+        Ok(())
     }
 
     #[tokio::test]

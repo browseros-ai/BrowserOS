@@ -251,7 +251,7 @@ impl AppState {
             analytics_sink,
         );
         sessions.set_target_bindings(targets.clone());
-        let tab_registry = TabRegistry::new(session_tabs.clone());
+        let tab_registry = TabRegistry::new(session_tabs.clone(), sessions.ownership());
         let browser = BrowserService::new(
             config.cdp_port,
             sessions.ownership(),
