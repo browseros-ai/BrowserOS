@@ -1,6 +1,7 @@
 use crate::{
-    CoreError, PageId, ProtocolSession, SessionId, connection::CdpConnection,
-    runtime_lease::RuntimeLeases,
+    CoreError, PageId, ProtocolSession, SessionId,
+    connection::CdpConnection,
+    runtime_lease::{RuntimeLeases, UnleasedTurn},
 };
 use browseros_cdp::CdpEvent;
 use serde_json::{Value, json};
@@ -152,6 +153,47 @@ impl ConsoleEntry {
             Some(line) => format!("{source}:{line}"),
             None => source.to_string(),
         })
+    }
+}
+
+/// The span between a replay's `Runtime.enable` and its `Runtime.disable`, holding the
+/// session's unleased turn. Dropped before [`ReplayWindow::closed`] (the caller was cancelled, or
+/// a send failed), it sends the disable from a spawned task that keeps the turn until the disable
+/// is on the wire, so no lease's enable can slip in between and be switched off by it.
+struct ReplayWindow {
+    turn: Option<UnleasedTurn>,
+    /// Without page admission, as a lease's release: the disable must reach the session even
+    /// after the tab left the caller's scope.
+    session: ProtocolSession,
+}
+
+impl ReplayWindow {
+    fn open(turn: UnleasedTurn, session: &ProtocolSession) -> Self {
+        Self {
+            turn: Some(turn),
+            session: session.cancellation_endpoint(),
+        }
+    }
+
+    /// The disable was sent: dropping now only releases the turn.
+    fn closed(mut self) {
+        drop(self.turn.take());
+    }
+}
+
+impl Drop for ReplayWindow {
+    fn drop(&mut self) {
+        let Some(turn) = self.turn.take() else {
+            return;
+        };
+        let session = self.session.clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            drop(runtime.spawn(async move {
+                // Best effort: a session that is gone has no reporting left to switch off.
+                let _ = session.send_value("Runtime.disable", json!({})).await;
+                drop(turn);
+            }));
+        }
     }
 }
 
@@ -365,10 +407,13 @@ impl PageSignals {
         };
         // A held lease keeps reporting on, so the listener below already records the page's
         // console live; the pair would switch it off under the lease's holder.
-        let Some(_turn) = self.runtime.unleased_turn(&session_id).await else {
+        let Some(turn) = self.runtime.unleased_turn(&session_id).await else {
             return Ok(None);
         };
         let mut events = self.cdp.events();
+        // Armed before the enable goes out: a caller dropped anywhere inside the window (a
+        // stopped run) still switches reporting off, with the session's turn held until then.
+        let window = ReplayWindow::open(turn, session);
         // Enable, then disable, as an ordered pair on the same session. send_value re-runs
         // page admission before each call, so issuing the two concurrently let their
         // admissions finish out of order and could put Runtime.disable on the wire before
@@ -378,6 +423,7 @@ impl PageSignals {
         // the enable, so every replayed event is already queued on `events` below.
         session.send_value("Runtime.enable", json!({})).await?;
         session.send_value("Runtime.disable", json!({})).await?;
+        window.closed();
         let mut replayed = Vec::new();
         loop {
             let event = match events.try_recv() {
@@ -937,6 +983,8 @@ mod tests {
         sent: Mutex<Vec<SentCall>>,
         /// What the browser replays from its console storage when `Runtime.enable` arrives.
         stored_console: Mutex<Vec<(String, Value)>>,
+        /// Holds every `Runtime.enable` unanswered, as a browser that never replies.
+        stall_enable: std::sync::atomic::AtomicBool,
     }
 
     impl TestConnection {
@@ -947,6 +995,7 @@ mod tests {
                 targeted: TargetedEvents::default(),
                 sent: Mutex::new(Vec::new()),
                 stored_console: Mutex::new(Vec::new()),
+                stall_enable: std::sync::atomic::AtomicBool::new(false),
             })
         }
 
@@ -992,6 +1041,11 @@ mod tests {
                         params,
                         session: session.cloned(),
                     });
+                if method == "Runtime.enable"
+                    && self.stall_enable.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    std::future::pending::<()>().await;
+                }
                 if method == "Runtime.enable" {
                     let stored = self
                         .stored_console
@@ -1004,6 +1058,16 @@ mod tests {
                 }
                 Ok(json!({}))
             })
+        }
+
+        fn send_at_epoch<'a>(
+            &'a self,
+            _expected_epoch: u64,
+            method: &'a str,
+            params: Value,
+            session: Option<&'a SessionId>,
+        ) -> BoxFuture<'a, Result<Value, CdpError>> {
+            self.send(method, params, session)
         }
 
         fn send_raw_json<'a>(
@@ -1467,6 +1531,52 @@ mod tests {
             .map(|call| call.method)
             .collect();
         assert_eq!(runtime, vec!["Runtime.enable", "Runtime.disable"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_replay_dropped_after_its_enable_still_switches_reporting_off()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (signals, connection, _page_id) = harness();
+        connection
+            .stall_enable
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let session =
+            ProtocolSession::for_session(connection.clone(), SessionId::from("session-7"));
+        let replay = {
+            let signals = Arc::clone(&signals);
+            let session = session.clone();
+            tokio::spawn(async move { signals.replay_console_history(&session).await })
+        };
+        let sent = |method: &str| {
+            connection
+                .sent_calls()
+                .iter()
+                .filter(|call| call.method == method)
+                .count()
+        };
+        eventually(|| sent("Runtime.enable") == 1).await;
+        // The run stops mid-window: the read is dropped while the enable is on the wire.
+        replay.abort();
+        let _ = replay.await;
+        eventually(|| sent("Runtime.disable") == 1).await;
+        assert_eq!(sent("Runtime.disable"), 1, "reporting is switched off");
+        let order: Vec<_> = connection
+            .sent_calls()
+            .into_iter()
+            .filter(|call| call.method.starts_with("Runtime."))
+            .map(|call| call.method)
+            .collect();
+        assert_eq!(
+            order.first().map(String::as_str),
+            Some("Runtime.enable"),
+            "{order:?}"
+        );
+        assert_eq!(
+            order.get(1).map(String::as_str),
+            Some("Runtime.disable"),
+            "{order:?}"
+        );
         Ok(())
     }
 
