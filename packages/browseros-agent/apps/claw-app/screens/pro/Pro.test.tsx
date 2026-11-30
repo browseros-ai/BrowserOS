@@ -280,6 +280,8 @@ mock.module('@/modules/api/client', () => ({
 const captured: { event: string; properties?: Record<string, unknown> }[] = []
 mock.module('@/modules/analytics/posthog', () => ({
   ...posthog,
+  // PostHog is ready: a payment seen on the page is sent at once.
+  isCapturing: () => true,
   capture: (event: string, properties?: Record<string, unknown>) => {
     captured.push({ event, properties })
   },
@@ -479,6 +481,8 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await act(async () => root.unmount())
+  // The page reports its visit a tick after unmounting; let it land in this test.
+  await new Promise((resolve) => setTimeout(resolve, 0))
   disconnectToasts()
   client.clear()
   for (const [name, descriptor] of globalDescriptors) {
@@ -922,6 +926,135 @@ describe('what ultrafast has saved', () => {
   })
 })
 
+describe('what the reader does on the page', () => {
+  it('tests that Show me how and a question each send what was opened', async () => {
+    await mount()
+    await click('Show me how, ultrafast skills')
+    await click('Skip', dialog())
+    await click('What if I cancel?')
+
+    expect(events('pro_tour_opened').map((entry) => entry.properties)).toEqual([
+      { step: 1, source: 'feature_tile' },
+    ])
+    expect(
+      events('pro_question_opened').map((entry) => entry.properties),
+    ).toEqual([{ question: 'cancel' }])
+  })
+
+  it('tests that the savings Show me how opens the tour from the savings', async () => {
+    server.plan = async () => PRO
+    await mount()
+    await click('Show me how')
+
+    expect(events('pro_tour_opened')[0]?.properties).toEqual({
+      step: 0,
+      source: 'savings_hero',
+    })
+  })
+
+  it('tests that leaving the page sends one visit with what was tried', async () => {
+    await mount()
+    await act(async () => {
+      tab('Yearly2 months free').dispatchEvent(
+        new window.Event('click', { bubbles: true }),
+      )
+    })
+    await settle()
+    await click('Who sees my card?')
+    expect(events('pro_page_left')).toHaveLength(0)
+
+    await act(async () => root.unmount())
+    await settle()
+
+    expect(events('pro_page_left')).toHaveLength(1)
+    expect(events('pro_page_left')[0]?.properties).toMatchObject({
+      max_scroll_pct: 0,
+      toggled_period: true,
+      opened_tour: false,
+      opened_question: true,
+      clicked_buy: false,
+    })
+    expect(typeof events('pro_page_left')[0]?.properties?.seconds_on_page).toBe(
+      'number',
+    )
+    const { createRoot } = await import('react-dom/client')
+    root = createRoot(container)
+  })
+
+  it('tests that a page still loading is not counted as read, and the first screenful counts once it shows', async () => {
+    // A window as tall as the page: whatever is showing is read to the end.
+    Object.defineProperty(window, 'innerHeight', {
+      configurable: true,
+      value: 800,
+    })
+    Object.defineProperty(window, 'scrollY', { configurable: true, value: 0 })
+    Object.defineProperty(document.documentElement, 'scrollHeight', {
+      configurable: true,
+      value: 800,
+    })
+    let resolvePlan: (plan: Plan) => void = () => {}
+    server.plan = () =>
+      new Promise<Plan>((resolve) => {
+        resolvePlan = resolve
+      })
+    await mount()
+    await new Promise((resolve) => setTimeout(resolve, 2_100))
+    expect(text()).not.toContain('Get ultrafast')
+
+    await act(async () => resolvePlan(planOf()))
+    await settle()
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 2_100))
+    })
+    await act(async () => root.unmount())
+    await settle()
+
+    expect(events('pro_page_left')[0]?.properties).toMatchObject({
+      max_scroll_pct: 100,
+    })
+    const { createRoot } = await import('react-dom/client')
+    root = createRoot(container)
+  }, 10_000)
+
+  it('tests that leaving while the page still loads reads nothing', async () => {
+    Object.defineProperty(window, 'innerHeight', {
+      configurable: true,
+      value: 800,
+    })
+    Object.defineProperty(window, 'scrollY', { configurable: true, value: 0 })
+    Object.defineProperty(document.documentElement, 'scrollHeight', {
+      configurable: true,
+      value: 800,
+    })
+    server.plan = () => new Promise<Plan>(() => {})
+    await mount()
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 2_100))
+    })
+    await act(async () => root.unmount())
+    await settle()
+
+    expect(events('pro_page_left')[0]?.properties).toMatchObject({
+      max_scroll_pct: 0,
+    })
+    const { createRoot } = await import('react-dom/client')
+    root = createRoot(container)
+  }, 10_000)
+
+  it('tests that a visit that started checkout says so', async () => {
+    await mount()
+    await click('Get ultrafast')
+    await act(async () => root.unmount())
+    await settle()
+
+    expect(events('pro_page_left')[0]?.properties).toMatchObject({
+      clicked_buy: true,
+    })
+    const { createRoot } = await import('react-dom/client')
+    root = createRoot(container)
+  })
+})
+
 describe('buying ultrafast', () => {
   it('tests that Get ultrafast opens Stripe and waits, and Cancel says nothing was paid', async () => {
     await mount()
@@ -1146,6 +1279,7 @@ describe('the free trial', () => {
 
     expect(events('pro_checkout_completed')[0]?.properties).toEqual({
       trial: true,
+      on_pro_page: true,
     })
     expect(events('ultrafast_trial_started')[0]?.properties).toEqual({
       days_left: 7,
@@ -1162,6 +1296,7 @@ describe('the free trial', () => {
 
     expect(events('pro_checkout_completed')[0]?.properties).toEqual({
       trial: false,
+      on_pro_page: true,
     })
     expect(events('ultrafast_trial_started')).toHaveLength(0)
   })

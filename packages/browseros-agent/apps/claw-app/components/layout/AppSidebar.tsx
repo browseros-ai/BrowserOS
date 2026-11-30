@@ -159,16 +159,13 @@ export function AppSidebar() {
         <nav aria-label="Settings">
           <NavMenu
             items={secondaryNavItemsFor(plan.data)}
-            onSelects={
-              trialDays > 0
-                ? {
-                    '/pro': () =>
-                      track(AnalyticsEvent.TrialStartClicked, {
-                        source: 'sidebar_tag',
-                      }),
-                  }
-                : undefined
-            }
+            onSelects={{
+              '/pro': () =>
+                track(AnalyticsEvent.ProNavClicked, {
+                  source: 'sidebar',
+                  trial_badge: trialDays > 0,
+                }),
+            }}
             badges={
               tag
                 ? {

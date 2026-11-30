@@ -53,6 +53,7 @@ import {
   ULTRAFAST_STEPS,
   type UltrafastStep,
 } from './pro.helpers'
+import { useProVisit } from './pro.hooks'
 import { SavingsHero } from './SavingsHero'
 
 const DAY_MS = 86_400_000
@@ -79,10 +80,17 @@ export function Pro() {
   const [cancelOpen, setCancelOpen] = useState(false)
   const [tourAt, setTourAt] = useState<number | null>(null)
   const [tourOpens, setTourOpens] = useState(0)
+  const noteVisit = useProVisit(plan.isSuccess)
   // Show me how, on a feature box or the savings hero, opens the tour at that feature.
-  const showMe = (step: number) => {
+  const showMe = (step: number, source: 'feature_tile' | 'savings_hero') => {
     setTourOpens((count) => count + 1)
     setTourAt(step)
+    noteVisit('tour')
+    track(AnalyticsEvent.ProTourOpened, { step, source })
+  }
+  const openQuestion = (question: string) => {
+    noteVisit('question')
+    track(AnalyticsEvent.ProQuestionOpened, { question })
   }
 
   if (plan.isPending) {
@@ -117,6 +125,7 @@ export function Pro() {
   const buy = () => {
     const price = prices?.[period]
     if (!prices || !price) return
+    noteVisit('buy')
     if (trial) {
       track(AnalyticsEvent.TrialStartClicked, { source: 'plan_picker' })
     }
@@ -128,6 +137,7 @@ export function Pro() {
   }
   const pickPeriodAndTrack = (next: BillingPeriod) => {
     setWantedPeriod(next)
+    noteVisit('period')
     track(AnalyticsEvent.ProPeriodSelected, {
       interval: next,
       trial_offered: next === 'month' && trialDays > 0,
@@ -146,7 +156,10 @@ export function Pro() {
       {pro ? (
         <>
           <PageHeader title={TITLE} />
-          <SavingsHero savings={savings} onShowMe={() => showMe(0)} />
+          <SavingsHero
+            savings={savings}
+            onShowMe={() => showMe(0, 'savings_hero')}
+          />
           <PlanPanel
             plan={current}
             portal={portal}
@@ -155,7 +168,7 @@ export function Pro() {
             trialLength={monthlyTrialDays(pricing.data) || DEFAULT_TRIAL_DAYS}
           />
           {current.onKey ? <KeySection planKey={planKey} /> : null}
-          <FeatureTiles onShowMe={showMe} />
+          <FeatureTiles onShowMe={(step) => showMe(step, 'feature_tile')} />
         </>
       ) : (
         <>
@@ -195,7 +208,7 @@ export function Pro() {
               <StepRacePicture large />
             </div>
           </section>
-          <FeatureTiles onShowMe={showMe} />
+          <FeatureTiles onShowMe={(step) => showMe(step, 'feature_tile')} />
           {idle && prices ? (
             <section
               aria-label="Get ultrafast again"
@@ -227,6 +240,7 @@ export function Pro() {
           isCardTrial(current) ? (current.trialEndsAt ?? null) : null
         }
         trialCancelled={current.status === 'ending'}
+        onOpen={openQuestion}
       />
 
       <UseKeyDialog
@@ -365,6 +379,7 @@ function ProQuestions({
   offeredTrialDays,
   trialEndsAt,
   trialCancelled,
+  onOpen,
 }: {
   prices: ProPrices | null
   on: boolean
@@ -374,6 +389,8 @@ function ProQuestions({
   /** When this computer's card trial ends, while one is on. */
   trialEndsAt: number | null
   trialCancelled: boolean
+  /** Called with the question's short id when it is opened. */
+  onOpen: (question: string) => void
 }) {
   const yearly = prices?.year ? ', or each year if you pay yearly' : ''
   const offeredEnd =
@@ -392,16 +409,20 @@ function ProQuestions({
             ? `On ${formatDate(offeredEnd)}, after your ${offeredTrialDays} free days, then on the same date each month. Cancel before then and you won’t be charged.`
             : `Today, then on the same date each month${yearly}.`
   const questions = [
-    ...(charged ? [{ q: 'When am I charged?', a: charged }] : []),
+    ...(charged
+      ? [{ id: 'when_charged', q: 'When am I charged?', a: charged }]
+      : []),
     ...(offeredEnd !== null
       ? [
           {
+            id: 'why_card',
             q: 'Why do you need my card for a free trial?',
             a: `So ultrafast keeps going after the trial without a gap. Stripe holds the card, and we email you on ${formatDate(offeredEnd - TRIAL_ENDING_DAYS * DAY_MS)}, ${TRIAL_ENDING_DAYS} days before the first charge.`,
           },
         ]
       : []),
     {
+      id: 'cancel',
       q: 'What if I cancel?',
       a:
         trialEnd !== null
@@ -409,22 +430,26 @@ function ProQuestions({
           : 'ultrafast stays on until your paid time ends. Your skills keep working, with your agent at normal speed.',
     },
     {
+      id: 'what_it_pays_for',
       q: 'What does my plan pay for?',
       a: 'ultrafast on up to 5 computers, and long-term development of BrowserOS core features.',
     },
     {
+      id: 'changes_sites',
       q: 'Does neo change sites without asking?',
       a: 'No. For skills that change a site, like adding to a cart, you choose how they run. Your agent asks you first.',
     },
     ...(on
       ? [
           {
+            id: 'new_computer',
             q: 'New computer, or reinstalled neo?',
             a: 'Choose Use a licence key and paste your key.',
           },
         ]
       : []),
     {
+      id: 'more_computers',
       q: 'More than one computer?',
       a: on
         ? 'Yes, up to 5 with one key. They’re listed above.'
@@ -434,6 +459,7 @@ function ProQuestions({
       ? []
       : [
           {
+            id: 'who_sees_card',
             q: 'Who sees my card?',
             a: 'Only Stripe. neo never sees or stores it.',
           },
@@ -451,8 +477,13 @@ function ProQuestions({
         Questions
       </h2>
       <div className="flex flex-col divide-y divide-border-2 border-border-2 border-y">
-        {questions.map(({ q, a }) => (
-          <Collapsible key={q}>
+        {questions.map(({ id, q, a }) => (
+          <Collapsible
+            key={id}
+            onOpenChange={(open) => {
+              if (open) onOpen(id)
+            }}
+          >
             <CollapsibleTrigger className="flex w-full items-center justify-between gap-3 py-[18px] text-left font-semibold text-[15px] text-cyanotype-ink outline-none focus-visible:ring-2 focus-visible:ring-ring">
               {q}
               <CollapsibleIndicator>
