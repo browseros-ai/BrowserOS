@@ -52,6 +52,7 @@ fn cdp_ax_tree_mints_refs_retained_by_interactive_mode() -> Result<(), serde_jso
 
     let interactive = apply_snapshot_options(
         &full,
+        "https://shop.example/checkout",
         SnapshotOptions {
             mode: SnapshotMode::Interactive,
             depth: None,

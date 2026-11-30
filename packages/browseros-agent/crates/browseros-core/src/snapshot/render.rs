@@ -69,11 +69,13 @@ pub fn render_snapshot<'a>(nodes: &'a [AxNode], opts: &mut RenderOptions<'a>) ->
     }
 }
 
+/// `page_url` is the url of the page the snapshot was taken of. An interactive snapshot writes
+/// links to that page's origin as paths, so it is the base those paths resolve against.
 #[must_use]
-pub fn apply_snapshot_options(text: &str, options: SnapshotOptions) -> String {
+pub fn apply_snapshot_options(text: &str, page_url: &str, options: SnapshotOptions) -> String {
     let text = match options.mode {
         SnapshotMode::Full => text.to_string(),
-        SnapshotMode::Interactive => filter_interactive_lines(text),
+        SnapshotMode::Interactive => filter_interactive_lines(text, page_url),
     };
     if let Some(max_depth) = options.depth {
         filter_depth_lines(&text, max_depth)
@@ -298,12 +300,218 @@ fn unquoted(line: &str) -> String {
     out
 }
 
-fn filter_interactive_lines(text: &str) -> String {
-    let lines = split_rendered_lines(text);
-    if lines.is_empty() {
-        return String::new();
-    }
+/// Chromium's roles for a `<table>` it judged to be page layout rather than data.
+const LAYOUT_TABLE_ROLES: &[&str] = &["LayoutTable", "LayoutTableRow", "LayoutTableCell"];
 
+/// The lines an interactive snapshot keeps: refs, headings and their ancestors. Layout table
+/// wrappers without a ref are left out and their children lifted. A layout cell's name is its
+/// subtree's text run together, so the parts of it no kept line shows stay as `text` lines
+/// where they sat. Links to the page's own origin show their path.
+fn filter_interactive_lines(text: &str, page_url: &str) -> String {
+    let page = url::Url::parse(page_url).ok();
+    let lines = kept_interactive_lines(text);
+    let depths = lines
+        .iter()
+        .map(|line| rendered_depth(line))
+        .collect::<Vec<_>>();
+    let wrappers = lines
+        .iter()
+        .map(|line| {
+            !has_ref(line)
+                && rendered_role(line).is_some_and(|role| LAYOUT_TABLE_ROLES.contains(&role))
+        })
+        .collect::<Vec<_>>();
+    let mut lifted = Vec::<usize>::new();
+    let out_depths = depths
+        .iter()
+        .zip(&wrappers)
+        .map(|(&depth, &wrapper)| {
+            lifted.retain(|wrapper_depth| *wrapper_depth < depth);
+            let out = depth - lifted.len();
+            if wrapper {
+                lifted.push(depth);
+            }
+            out
+        })
+        .collect::<Vec<_>>();
+
+    let mut texts = wrapper_texts(&lines, &depths, &wrappers, &out_depths).into_iter();
+    let mut pending = texts.next();
+    let mut out = Vec::with_capacity(lines.len());
+    for (index, line) in lines.iter().enumerate() {
+        while let Some(text) = pending.take_if(|text| text.before == index) {
+            out.push(text.line());
+            pending = texts.next();
+        }
+        if wrappers[index] {
+            continue;
+        }
+        let body = &line[depths[index] * 2..];
+        let body = match &page {
+            Some(page) if rendered_role(line) == Some("link") => with_same_origin_path(body, page),
+            _ => body.into(),
+        };
+        out.push(format!("{}{body}", "  ".repeat(out_depths[index])));
+    }
+    out.extend(pending.into_iter().chain(texts).map(|text| text.line()));
+    out.join("\n")
+}
+
+/// Text a lifted layout wrapper's name carries that no kept line shows, written before line
+/// `before` at `depth`. `order` sorts texts landing at one line in reading order.
+struct WrapperText {
+    before: usize,
+    order: (u8, usize),
+    depth: usize,
+    text: String,
+}
+
+impl WrapperText {
+    fn line(&self) -> String {
+        format!(
+            "{}- text {}",
+            "  ".repeat(self.depth),
+            json_quote(&self.text)
+        )
+    }
+}
+
+/// For each lifted wrapper, its name split around the names of the nearest named lines below
+/// it, in order. The pieces between them are text only the wrapper carried. A piece written
+/// before a named line takes that line's depth; the piece after the last one closes the
+/// wrapper. Pieces with no letter or digit are separators and dropped, and a wrapper whose
+/// name a kept line above it already shows adds nothing.
+fn wrapper_texts(
+    lines: &[&str],
+    depths: &[usize],
+    wrappers: &[bool],
+    out_depths: &[usize],
+) -> Vec<WrapperText> {
+    let subtree_end = |index: usize| {
+        (index + 1..lines.len())
+            .find(|&next| depths[next] <= depths[index])
+            .unwrap_or(lines.len())
+    };
+    let mut texts = Vec::new();
+    let mut push = |before: usize, order: (u8, usize), depth: usize, piece: &str| {
+        let piece = piece.trim_matches(|ch: char| ch.is_whitespace() || ch == '|');
+        if piece.chars().any(char::is_alphanumeric) {
+            texts.push(WrapperText {
+                before,
+                order,
+                depth,
+                text: piece.to_string(),
+            });
+        }
+    };
+    let mut shown_above = Vec::<(usize, String)>::new();
+    for wrapper in 0..lines.len() {
+        shown_above.retain(|(depth, _)| *depth < depths[wrapper]);
+        if !wrappers[wrapper] {
+            shown_above.extend(rendered_name(lines[wrapper]).map(|name| (depths[wrapper], name)));
+            continue;
+        }
+        let Some(name) = rendered_name(lines[wrapper]).filter(|name| {
+            !name.is_empty() && !shown_above.iter().any(|(_, above)| above.contains(name))
+        }) else {
+            continue;
+        };
+        let end = subtree_end(wrapper);
+        let (mut cursor, mut matched) = (0, false);
+        let mut next = wrapper + 1;
+        while next < end {
+            let Some(shown) = rendered_name(lines[next]).filter(|shown| !shown.is_empty()) else {
+                next += 1;
+                continue;
+            };
+            if let Some(at) = name[cursor..].find(shown.as_str()) {
+                push(next, (1, 0), out_depths[next], &name[cursor..cursor + at]);
+                cursor += at + shown.len();
+                matched = true;
+            } else if cut_inside(&name[cursor..], &shown) {
+                // Chromium cuts a long name short; the rest is this line's text, shown below.
+                cursor = name.len();
+                matched = true;
+                break;
+            }
+            next = subtree_end(next);
+        }
+        let (before, order) = if matched {
+            (end, (0, usize::MAX - depths[wrapper]))
+        } else {
+            (wrapper + 1, (1, 0))
+        };
+        push(before, order, out_depths[wrapper], &name[cursor..]);
+    }
+    texts.sort_by_key(|text| (text.before, text.order));
+    texts
+}
+
+/// Whether a name's `rest` ends partway into `shown`: what is left starts that text.
+fn cut_inside(rest: &str, shown: &str) -> bool {
+    let rest = rest.trim();
+    !rest.is_empty() && shown.starts_with(rest)
+}
+
+/// The quoted name a rendered line shows after its role, if it has one.
+fn rendered_name(line: &str) -> Option<String> {
+    let role = rendered_role(line)?;
+    let body = line.trim_start().strip_prefix("- ")?;
+    let quoted = body[role.len()..].strip_prefix(' ')?;
+    if !quoted.starts_with('"') {
+        return None;
+    }
+    serde_json::Deserializer::from_str(quoted)
+        .into_iter::<String>()
+        .next()?
+        .ok()
+}
+
+/// A link line whose url is on `page`'s origin, with that url written as its path, query and
+/// fragment. The url is the line's last bracket, so a name quoting one is never taken for it.
+fn with_same_origin_path<'l>(line: &'l str, page: &url::Url) -> std::borrow::Cow<'l, str> {
+    const TAG: &str = " [url=";
+    let Some(start) = line.rfind(" [url=\"") else {
+        return line.into();
+    };
+    let quoted = &line[start + TAG.len()..];
+    let Some(quoted) = quoted.strip_suffix(']') else {
+        return line.into();
+    };
+    let Ok(href) = serde_json::from_str::<String>(quoted) else {
+        return line.into();
+    };
+    let same_origin = url::Url::parse(&href).is_ok_and(|link| {
+        let origin = link.origin();
+        origin.is_tuple() && origin == page.origin()
+    });
+    match (same_origin, path_of(&href)) {
+        (true, Some(path)) => format!("{}{TAG}{}]", &line[..start], json_quote(&path)).into(),
+        _ => line.into(),
+    }
+}
+
+/// `href` from its path on, as written: re-serializing through a parser would re-encode it.
+/// None for a path starting `//` (or `/\`, read the same way), which would resolve as a url on
+/// another host.
+fn path_of(href: &str) -> Option<String> {
+    let after_scheme = &href[href.find("://")? + 3..];
+    let path_start = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let path = &after_scheme[path_start..];
+    if path.starts_with("//") || path.starts_with("/\\") {
+        return None;
+    }
+    Some(if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    })
+}
+
+fn kept_interactive_lines(text: &str) -> Vec<&str> {
+    let lines = split_rendered_lines(text);
     let mut keep = vec![false; lines.len()];
     let mut ancestors = Vec::<usize>::new();
     for (index, line) in lines.iter().enumerate() {
@@ -333,8 +541,7 @@ fn filter_interactive_lines(text: &str) -> String {
         .into_iter()
         .enumerate()
         .filter_map(|(index, line)| keep[index].then_some(line))
-        .collect::<Vec<_>>()
-        .join("\n")
+        .collect()
 }
 
 fn filter_depth_lines(text: &str, max_depth: usize) -> String {
@@ -702,7 +909,7 @@ mod tests {
         refs: &mut RefMap,
         options: SnapshotOptions,
     ) -> String {
-        apply_snapshot_options(&render(nodes, refs), options)
+        apply_snapshot_options(&render(nodes, refs), "https://app.example/home", options)
     }
 
     #[test]
@@ -1251,6 +1458,319 @@ mod tests {
         assert_eq!(text, ["- main", "  - section"].join("\n"));
     }
 
+    fn interactive(nodes: &[AxNode], page_url: &str) -> String {
+        apply_snapshot_options(
+            &render(nodes, &mut RefMap::new()),
+            page_url,
+            SnapshotOptions {
+                mode: SnapshotMode::Interactive,
+                depth: None,
+            },
+        )
+    }
+
+    fn link_to(node_id: &str, label: &str, url: &str, backend: i64) -> AxNode {
+        AxNode {
+            name: Some(name(label)),
+            backend_dom_node_id: Some(backend),
+            properties: Some(vec![AxProperty {
+                name: "url".to_string(),
+                value: AxValue::string(url),
+            }]),
+            ..ax(node_id, "link", &[])
+        }
+    }
+
+    /// The table-layout front page of a link aggregator: nested layout tables whose cells
+    /// carry their whole subtree's text as a name.
+    fn layout_table_page() -> Vec<AxNode> {
+        let mut nodes = vec![
+            ax("1", "RootWebArea", &["2"]),
+            ax("2", "LayoutTable", &["3"]),
+            ax("3", "LayoutTableRow", &["4", "8"]),
+            ax("4", "LayoutTableCell", &["5"]),
+            ax("5", "LayoutTable", &["6"]),
+            ax("6", "LayoutTableRow", &["7"]),
+            ax("7", "LayoutTableCell", &["10", "11"]),
+            ax("8", "LayoutTableCell", &["9"]),
+            ax("9", "heading", &[]),
+            link_to("10", "new", "https://news.example/newest", 100),
+            link_to("11", "docs", "https://docs.example/start", 101),
+        ];
+        nodes[3].name = Some(name("new | docs"));
+        nodes[6].name = Some(name("new | docs"));
+        nodes[8].name = Some(name("Top stories"));
+        nodes
+    }
+
+    #[test]
+    fn interactive_mode_collapses_layout_table_wrappers_without_refs() {
+        assert_eq!(
+            interactive(&layout_table_page(), "https://elsewhere.example/"),
+            [
+                "- link \"new\" [ref=e1] [url=\"https://news.example/newest\"]",
+                "- link \"docs\" [ref=e2] [url=\"https://docs.example/start\"]",
+                "- heading \"Top stories\"",
+            ]
+            .join("\n")
+        );
+    }
+
+    #[test]
+    fn a_depth_cap_counts_the_levels_left_after_layout_wrappers_are_lifted() {
+        let text = apply_snapshot_options(
+            &render(&layout_table_page(), &mut RefMap::new()),
+            "https://elsewhere.example/",
+            SnapshotOptions {
+                mode: SnapshotMode::Interactive,
+                depth: Some(0),
+            },
+        );
+        assert_eq!(text.lines().count(), 3, "{text}");
+    }
+
+    #[test]
+    fn full_mode_keeps_layout_table_wrappers() {
+        let full = render(&layout_table_page(), &mut RefMap::new());
+        assert!(
+            full.starts_with("- LayoutTable\n  - LayoutTableRow\n"),
+            "{full}"
+        );
+        assert!(
+            full.contains("[url=\"https://news.example/newest\"]"),
+            "{full}"
+        );
+    }
+
+    #[test]
+    fn interactive_mode_keeps_a_layout_cell_that_is_itself_a_target() {
+        let mut nodes = vec![
+            ax("1", "RootWebArea", &["2"]),
+            ax("2", "LayoutTable", &["3"]),
+            ax("3", "LayoutTableRow", &["4"]),
+            ax("4", "LayoutTableCell", &["5"]),
+            ax("5", "button", &[]),
+        ];
+        nodes[3].name = Some(name("Row actions"));
+        nodes[3].backend_dom_node_id = Some(40);
+        nodes[4].name = Some(name("Save"));
+        nodes[4].backend_dom_node_id = Some(50);
+
+        assert_eq!(
+            apply_snapshot_options(
+                &render_with_hits(&nodes, &[40]),
+                "https://app.example/",
+                SnapshotOptions {
+                    mode: SnapshotMode::Interactive,
+                    depth: None,
+                },
+            ),
+            [
+                "- LayoutTableCell \"Row actions\" [ref=e1] [cursor=pointer]",
+                "  - button \"Save\" [ref=e2]",
+            ]
+            .join("\n")
+        );
+    }
+
+    /// A discussion page on layout tables: the points line and the comment body are text that
+    /// only a layout cell's name carries, around the links in that cell.
+    fn layout_table_discussion() -> Vec<AxNode> {
+        let mut nodes = vec![
+            ax("1", "RootWebArea", &["2"]),
+            ax("2", "LayoutTable", &["3"]),
+            ax("3", "LayoutTableRow", &["4", "7"]),
+            ax("4", "LayoutTableCell", &["5", "6"]),
+            link_to("5", "pg", "https://news.example/user?id=pg", 100),
+            link_to("6", "3 comments", "https://news.example/item?id=1", 101),
+            ax("7", "LayoutTableCell", &["8"]),
+            ax("8", "LayoutTable", &["9"]),
+            ax("9", "LayoutTableRow", &["10"]),
+            ax("10", "LayoutTableCell", &["11", "12"]),
+            link_to("11", "sama", "https://news.example/user?id=sama", 102),
+            link_to("12", "[–]", "javascript:void(0)", 103),
+        ];
+        nodes[3].name = Some(name("57 points by pg | 3 comments"));
+        let comment = "sama on Oct 9 [–] the rising star of venture capital";
+        nodes[6].name = Some(name(comment));
+        nodes[9].name = Some(name(comment));
+        nodes
+    }
+
+    #[test]
+    fn interactive_mode_keeps_text_that_only_a_layout_cell_carries() {
+        assert_eq!(
+            interactive(&layout_table_discussion(), "https://news.example/item?id=1"),
+            [
+                "- text \"57 points by\"",
+                "- link \"pg\" [ref=e1] [url=\"/user?id=pg\"]",
+                "- link \"3 comments\" [ref=e2] [url=\"/item?id=1\"]",
+                "- link \"sama\" [ref=e3] [url=\"/user?id=sama\"]",
+                "- text \"on Oct 9\"",
+                "- link \"[–]\" [ref=e4] [url=\"javascript:void(0)\"]",
+                "- text \"the rising star of venture capital\"",
+            ]
+            .join("\n")
+        );
+    }
+
+    #[test]
+    fn a_layout_cell_whose_text_a_kept_line_above_shows_adds_no_text() {
+        let comment = "diydsp | [–] Having worked briefly on GPU drivers";
+        let mut nodes = vec![
+            ax("1", "RootWebArea", &["2"]),
+            ax("2", "table", &["3"]),
+            ax("3", "row", &["4"]),
+            ax("4", "cell", &["5"]),
+            ax("5", "LayoutTable", &["6"]),
+            ax("6", "LayoutTableRow", &["7"]),
+            ax("7", "LayoutTableCell", &["8", "9"]),
+            link_to("8", "diydsp", "https://news.example/user?id=diydsp", 100),
+            link_to("9", "[–]", "javascript:void(0)", 101),
+        ];
+        nodes[3].name = Some(name(comment));
+        nodes[6].name = Some(name(comment));
+
+        assert_eq!(
+            interactive(&nodes, "https://news.example/item?id=1"),
+            [
+                "- table",
+                "  - row",
+                &format!("    - cell \"{comment}\""),
+                "      - link \"diydsp\" [ref=e1] [url=\"/user?id=diydsp\"]",
+                "      - link \"[–]\" [ref=e2] [url=\"javascript:void(0)\"]",
+            ]
+            .join("\n")
+        );
+    }
+
+    #[test]
+    fn a_layout_cell_name_cut_short_repeats_no_text_its_cells_show() {
+        let mut nodes = vec![
+            ax("1", "RootWebArea", &["2"]),
+            ax("2", "LayoutTable", &["3"]),
+            ax("3", "LayoutTableRow", &["4"]),
+            ax("4", "LayoutTableCell", &["5"]),
+            ax("5", "LayoutTable", &["6", "9"]),
+            ax("6", "LayoutTableRow", &["7"]),
+            ax("7", "LayoutTableCell", &["8"]),
+            link_to("8", "sama", "https://news.example/user?id=sama", 100),
+            ax("9", "LayoutTableRow", &["10"]),
+            ax("10", "LayoutTableCell", &["11"]),
+            link_to("11", "pg", "https://news.example/user?id=pg", 101),
+        ];
+        nodes[3].name = Some(name("sama first comment pg on Oct"));
+        nodes[6].name = Some(name("sama first comment"));
+        nodes[9].name = Some(name("pg on Oct 9 second comment"));
+
+        assert_eq!(
+            interactive(&nodes, "https://news.example/item?id=1"),
+            [
+                "- link \"sama\" [ref=e1] [url=\"/user?id=sama\"]",
+                "- text \"first comment\"",
+                "- link \"pg\" [ref=e2] [url=\"/user?id=pg\"]",
+                "- text \"on Oct 9 second comment\"",
+            ]
+            .join("\n")
+        );
+    }
+
+    #[test]
+    fn interactive_mode_writes_same_origin_link_urls_as_paths() {
+        assert_eq!(
+            interactive(&layout_table_page(), "https://news.example/front?p=2"),
+            [
+                "- link \"new\" [ref=e1] [url=\"/newest\"]",
+                "- link \"docs\" [ref=e2] [url=\"https://docs.example/start\"]",
+                "- heading \"Top stories\"",
+            ]
+            .join("\n")
+        );
+    }
+
+    #[test]
+    fn a_same_origin_path_keeps_its_query_and_fragment() {
+        let nodes = vec![
+            ax("1", "RootWebArea", &["2", "3"]),
+            link_to("2", "item", "https://news.example/item?id=42#c7", 100),
+            link_to("3", "quoted", "https://news.example/s?q=\"a b\"", 101),
+        ];
+        assert_eq!(
+            interactive(&nodes, "https://news.example/"),
+            [
+                "- link \"item\" [ref=e1] [url=\"/item?id=42#c7\"]",
+                "- link \"quoted\" [ref=e2] [url=\"/s?q=\\\"a b\\\"\"]",
+            ]
+            .join("\n")
+        );
+    }
+
+    #[test]
+    fn link_urls_stay_whole_when_the_origin_differs_or_is_unknown() {
+        let nodes = vec![
+            ax("1", "RootWebArea", &["2", "3", "4"]),
+            link_to("2", "insecure", "http://news.example/newest", 100),
+            link_to("3", "port", "https://news.example:8443/newest", 101),
+            link_to("4", "mail", "mailto:team@news.example", 102),
+        ];
+        let expected = [
+            "- link \"insecure\" [ref=e1] [url=\"http://news.example/newest\"]",
+            "- link \"port\" [ref=e2] [url=\"https://news.example:8443/newest\"]",
+            "- link \"mail\" [ref=e3] [url=\"mailto:team@news.example\"]",
+        ]
+        .join("\n");
+        assert_eq!(interactive(&nodes, "https://news.example/"), expected);
+        assert_eq!(interactive(&nodes, "about:blank"), expected);
+        assert_eq!(interactive(&nodes, ""), expected);
+    }
+
+    #[test]
+    fn a_path_that_would_read_as_another_host_keeps_the_whole_url() {
+        let nodes = vec![
+            ax("1", "RootWebArea", &["2", "3"]),
+            link_to("2", "odd", "https://news.example//other.example/x", 100),
+            link_to("3", "slash", "https://news.example/\\other.example/x", 101),
+        ];
+        assert_eq!(
+            interactive(&nodes, "https://news.example/"),
+            [
+                "- link \"odd\" [ref=e1] [url=\"https://news.example//other.example/x\"]",
+                "- link \"slash\" [ref=e2] [url=\"https://news.example/\\\\other.example/x\"]",
+            ]
+            .join("\n")
+        );
+    }
+
+    #[test]
+    fn a_link_named_like_a_url_tag_keeps_its_name() {
+        let nodes = vec![
+            ax("1", "RootWebArea", &["2"]),
+            link_to(
+                "2",
+                "see [url=\"https://news.example/x\"]",
+                "https://news.example/y",
+                100,
+            ),
+        ];
+        assert_eq!(
+            interactive(&nodes, "https://news.example/"),
+            "- link \"see [url=\\\"https://news.example/x\\\"]\" [ref=e1] [url=\"/y\"]"
+        );
+    }
+
+    #[test]
+    fn full_mode_keeps_same_origin_urls_whole() {
+        let text = apply_snapshot_options(
+            &render(&layout_table_page(), &mut RefMap::new()),
+            "https://news.example/",
+            SnapshotOptions::default(),
+        );
+        assert!(
+            text.contains("[url=\"https://news.example/newest\"]"),
+            "{text}"
+        );
+    }
+
     #[test]
     fn interactive_filter_runs_before_depth_cap() {
         let mut nodes = vec![
@@ -1342,7 +1862,11 @@ mod tests {
 
         let mut refs = RefMap::new();
         let full = render(&nodes, &mut refs);
-        let with_defaults = apply_snapshot_options(&full, SnapshotOptions::default());
+        let with_defaults = apply_snapshot_options(
+            &full,
+            "https://app.example/home",
+            SnapshotOptions::default(),
+        );
 
         assert_eq!(with_defaults, full);
     }
