@@ -69,11 +69,13 @@ pub fn render_snapshot<'a>(nodes: &'a [AxNode], opts: &mut RenderOptions<'a>) ->
     }
 }
 
+/// `page_url` is the url of the page the snapshot was taken of. An interactive snapshot writes
+/// links to that page's origin as paths, so it is the base those paths resolve against.
 #[must_use]
-pub fn apply_snapshot_options(text: &str, options: SnapshotOptions) -> String {
+pub fn apply_snapshot_options(text: &str, page_url: &str, options: SnapshotOptions) -> String {
     let text = match options.mode {
         SnapshotMode::Full => text.to_string(),
-        SnapshotMode::Interactive => filter_interactive_lines(text),
+        SnapshotMode::Interactive => filter_interactive_lines(text, page_url),
     };
     if let Some(max_depth) = options.depth {
         filter_depth_lines(&text, max_depth)
@@ -298,12 +300,79 @@ fn unquoted(line: &str) -> String {
     out
 }
 
-fn filter_interactive_lines(text: &str) -> String {
-    let lines = split_rendered_lines(text);
-    if lines.is_empty() {
-        return String::new();
-    }
+/// Chromium's roles for a `<table>` it judged to be page layout rather than data.
+const LAYOUT_TABLE_ROLES: &[&str] = &["LayoutTable", "LayoutTableRow", "LayoutTableCell"];
 
+/// The lines an interactive snapshot keeps: refs, headings and their ancestors. Layout table
+/// wrappers without a ref are left out and their children lifted, since a layout cell's name is
+/// only its subtree's text run together. Links to the page's own origin show their path.
+fn filter_interactive_lines(text: &str, page_url: &str) -> String {
+    let page = url::Url::parse(page_url).ok();
+    let mut lifted = Vec::<usize>::new();
+    kept_interactive_lines(text)
+        .into_iter()
+        .filter_map(|line| {
+            let depth = rendered_depth(line);
+            lifted.retain(|wrapper_depth| *wrapper_depth < depth);
+            if !has_ref(line)
+                && rendered_role(line).is_some_and(|role| LAYOUT_TABLE_ROLES.contains(&role))
+            {
+                lifted.push(depth);
+                return None;
+            }
+            let body = &line[depth * 2..];
+            let body = match &page {
+                Some(page) if rendered_role(line) == Some("link") => {
+                    with_same_origin_path(body, page)
+                }
+                _ => body.into(),
+            };
+            Some(format!("{}{body}", "  ".repeat(depth - lifted.len())))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A link line whose url is on `page`'s origin, with that url written as its path, query and
+/// fragment. The url is the line's last bracket, so a name quoting one is never taken for it.
+fn with_same_origin_path<'l>(line: &'l str, page: &url::Url) -> std::borrow::Cow<'l, str> {
+    const TAG: &str = " [url=";
+    let Some(start) = line.rfind(" [url=\"") else {
+        return line.into();
+    };
+    let quoted = &line[start + TAG.len()..];
+    let Some(quoted) = quoted.strip_suffix(']') else {
+        return line.into();
+    };
+    let Ok(href) = serde_json::from_str::<String>(quoted) else {
+        return line.into();
+    };
+    let same_origin = url::Url::parse(&href).is_ok_and(|link| {
+        let origin = link.origin();
+        origin.is_tuple() && origin == page.origin()
+    });
+    match (same_origin, path_of(&href)) {
+        (true, Some(path)) => format!("{}{TAG}{}]", &line[..start], json_quote(&path)).into(),
+        _ => line.into(),
+    }
+}
+
+/// `href` from its path on, as written: re-serializing through a parser would re-encode it.
+fn path_of(href: &str) -> Option<String> {
+    let after_scheme = &href[href.find("://")? + 3..];
+    let path_start = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let path = &after_scheme[path_start..];
+    Some(if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    })
+}
+
+fn kept_interactive_lines(text: &str) -> Vec<&str> {
+    let lines = split_rendered_lines(text);
     let mut keep = vec![false; lines.len()];
     let mut ancestors = Vec::<usize>::new();
     for (index, line) in lines.iter().enumerate() {
@@ -333,8 +402,7 @@ fn filter_interactive_lines(text: &str) -> String {
         .into_iter()
         .enumerate()
         .filter_map(|(index, line)| keep[index].then_some(line))
-        .collect::<Vec<_>>()
-        .join("\n")
+        .collect()
 }
 
 fn filter_depth_lines(text: &str, max_depth: usize) -> String {
@@ -702,7 +770,7 @@ mod tests {
         refs: &mut RefMap,
         options: SnapshotOptions,
     ) -> String {
-        apply_snapshot_options(&render(nodes, refs), options)
+        apply_snapshot_options(&render(nodes, refs), "https://app.example/home", options)
     }
 
     #[test]
@@ -1251,6 +1319,200 @@ mod tests {
         assert_eq!(text, ["- main", "  - section"].join("\n"));
     }
 
+    fn interactive(nodes: &[AxNode], page_url: &str) -> String {
+        apply_snapshot_options(
+            &render(nodes, &mut RefMap::new()),
+            page_url,
+            SnapshotOptions {
+                mode: SnapshotMode::Interactive,
+                depth: None,
+            },
+        )
+    }
+
+    fn link_to(node_id: &str, label: &str, url: &str, backend: i64) -> AxNode {
+        AxNode {
+            name: Some(name(label)),
+            backend_dom_node_id: Some(backend),
+            properties: Some(vec![AxProperty {
+                name: "url".to_string(),
+                value: AxValue::string(url),
+            }]),
+            ..ax(node_id, "link", &[])
+        }
+    }
+
+    /// The table-layout front page of a link aggregator: nested layout tables whose cells
+    /// carry their whole subtree's text as a name.
+    fn layout_table_page() -> Vec<AxNode> {
+        let mut nodes = vec![
+            ax("1", "RootWebArea", &["2"]),
+            ax("2", "LayoutTable", &["3"]),
+            ax("3", "LayoutTableRow", &["4", "8"]),
+            ax("4", "LayoutTableCell", &["5"]),
+            ax("5", "LayoutTable", &["6"]),
+            ax("6", "LayoutTableRow", &["7"]),
+            ax("7", "LayoutTableCell", &["10", "11"]),
+            ax("8", "LayoutTableCell", &["9"]),
+            ax("9", "heading", &[]),
+            link_to("10", "new", "https://news.example/newest", 100),
+            link_to("11", "docs", "https://docs.example/start", 101),
+        ];
+        nodes[3].name = Some(name("Newsnew | docs login"));
+        nodes[6].name = Some(name("Newsnew | docs"));
+        nodes[8].name = Some(name("Top stories"));
+        nodes
+    }
+
+    #[test]
+    fn interactive_mode_collapses_layout_table_wrappers_without_refs() {
+        assert_eq!(
+            interactive(&layout_table_page(), "https://elsewhere.example/"),
+            [
+                "- link \"new\" [ref=e1] [url=\"https://news.example/newest\"]",
+                "- link \"docs\" [ref=e2] [url=\"https://docs.example/start\"]",
+                "- heading \"Top stories\"",
+            ]
+            .join("\n")
+        );
+    }
+
+    #[test]
+    fn a_depth_cap_counts_the_levels_left_after_layout_wrappers_are_lifted() {
+        let text = apply_snapshot_options(
+            &render(&layout_table_page(), &mut RefMap::new()),
+            "https://elsewhere.example/",
+            SnapshotOptions {
+                mode: SnapshotMode::Interactive,
+                depth: Some(0),
+            },
+        );
+        assert_eq!(text.lines().count(), 3, "{text}");
+    }
+
+    #[test]
+    fn full_mode_keeps_layout_table_wrappers() {
+        let full = render(&layout_table_page(), &mut RefMap::new());
+        assert!(
+            full.starts_with("- LayoutTable\n  - LayoutTableRow\n"),
+            "{full}"
+        );
+        assert!(
+            full.contains("[url=\"https://news.example/newest\"]"),
+            "{full}"
+        );
+    }
+
+    #[test]
+    fn interactive_mode_keeps_a_layout_cell_that_is_itself_a_target() {
+        let mut nodes = vec![
+            ax("1", "RootWebArea", &["2"]),
+            ax("2", "LayoutTable", &["3"]),
+            ax("3", "LayoutTableRow", &["4"]),
+            ax("4", "LayoutTableCell", &["5"]),
+            ax("5", "button", &[]),
+        ];
+        nodes[3].name = Some(name("Row actions"));
+        nodes[3].backend_dom_node_id = Some(40);
+        nodes[4].name = Some(name("Save"));
+        nodes[4].backend_dom_node_id = Some(50);
+
+        assert_eq!(
+            apply_snapshot_options(
+                &render_with_hits(&nodes, &[40]),
+                "https://app.example/",
+                SnapshotOptions {
+                    mode: SnapshotMode::Interactive,
+                    depth: None,
+                },
+            ),
+            [
+                "- LayoutTableCell \"Row actions\" [ref=e1] [cursor=pointer]",
+                "  - button \"Save\" [ref=e2]",
+            ]
+            .join("\n")
+        );
+    }
+
+    #[test]
+    fn interactive_mode_writes_same_origin_link_urls_as_paths() {
+        assert_eq!(
+            interactive(&layout_table_page(), "https://news.example/front?p=2"),
+            [
+                "- link \"new\" [ref=e1] [url=\"/newest\"]",
+                "- link \"docs\" [ref=e2] [url=\"https://docs.example/start\"]",
+                "- heading \"Top stories\"",
+            ]
+            .join("\n")
+        );
+    }
+
+    #[test]
+    fn a_same_origin_path_keeps_its_query_and_fragment() {
+        let nodes = vec![
+            ax("1", "RootWebArea", &["2", "3"]),
+            link_to("2", "item", "https://news.example/item?id=42#c7", 100),
+            link_to("3", "quoted", "https://news.example/s?q=\"a b\"", 101),
+        ];
+        assert_eq!(
+            interactive(&nodes, "https://news.example/"),
+            [
+                "- link \"item\" [ref=e1] [url=\"/item?id=42#c7\"]",
+                "- link \"quoted\" [ref=e2] [url=\"/s?q=\\\"a b\\\"\"]",
+            ]
+            .join("\n")
+        );
+    }
+
+    #[test]
+    fn link_urls_stay_whole_when_the_origin_differs_or_is_unknown() {
+        let nodes = vec![
+            ax("1", "RootWebArea", &["2", "3", "4"]),
+            link_to("2", "insecure", "http://news.example/newest", 100),
+            link_to("3", "port", "https://news.example:8443/newest", 101),
+            link_to("4", "mail", "mailto:team@news.example", 102),
+        ];
+        let expected = [
+            "- link \"insecure\" [ref=e1] [url=\"http://news.example/newest\"]",
+            "- link \"port\" [ref=e2] [url=\"https://news.example:8443/newest\"]",
+            "- link \"mail\" [ref=e3] [url=\"mailto:team@news.example\"]",
+        ]
+        .join("\n");
+        assert_eq!(interactive(&nodes, "https://news.example/"), expected);
+        assert_eq!(interactive(&nodes, "about:blank"), expected);
+        assert_eq!(interactive(&nodes, ""), expected);
+    }
+
+    #[test]
+    fn a_link_named_like_a_url_tag_keeps_its_name() {
+        let nodes = vec![
+            ax("1", "RootWebArea", &["2"]),
+            link_to(
+                "2",
+                "see [url=\"https://news.example/x\"]",
+                "https://news.example/y",
+                100,
+            ),
+        ];
+        assert_eq!(
+            interactive(&nodes, "https://news.example/"),
+            "- link \"see [url=\\\"https://news.example/x\\\"]\" [ref=e1] [url=\"/y\"]"
+        );
+    }
+
+    #[test]
+    fn full_mode_keeps_same_origin_urls_whole() {
+        let text = apply_snapshot_options(
+            &render(&layout_table_page(), &mut RefMap::new()),
+            "https://news.example/",
+            SnapshotOptions::default(),
+        );
+        assert!(
+            text.contains("[url=\"https://news.example/newest\"]"),
+            "{text}"
+        );
+    }
+
     #[test]
     fn interactive_filter_runs_before_depth_cap() {
         let mut nodes = vec![
@@ -1342,7 +1604,11 @@ mod tests {
 
         let mut refs = RefMap::new();
         let full = render(&nodes, &mut refs);
-        let with_defaults = apply_snapshot_options(&full, SnapshotOptions::default());
+        let with_defaults = apply_snapshot_options(
+            &full,
+            "https://app.example/home",
+            SnapshotOptions::default(),
+        );
 
         assert_eq!(with_defaults, full);
     }

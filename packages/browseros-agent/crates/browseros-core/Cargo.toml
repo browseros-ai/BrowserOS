@@ -17,6 +17,7 @@ thiserror.workspace = true
 tracing.workspace = true
 base64.workspace = true
 uuid.workspace = true
+url.workspace = true
 # Only behind the `ts-rs` feature below.
 ts-rs = { workspace = true, optional = true }
 
