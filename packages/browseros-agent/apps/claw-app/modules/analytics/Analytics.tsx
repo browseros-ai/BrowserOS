@@ -5,14 +5,15 @@
  *
  * Headless analytics driver. Rendered once inside the router: it
  * reconciles posthog-js with the shared telemetry state, fires
- * `app_opened` once, and emits a view event on each cockpit route
- * change. Renders nothing.
+ * `app_opened` once, emits a view event on each cockpit route
+ * change, and follows a started checkout to its end. Renders nothing.
  */
 
 import { useEffect, useRef } from 'react'
 import { useLocation } from 'react-router'
 import { usePlan } from '@/modules/api/plan.hooks'
 import { planContextFor } from '@/modules/plan/plan.helpers'
+import { useCheckoutWatch } from './checkout-outcome.hooks'
 import { AnalyticsEvent, screenEventForPath, track } from './events'
 import { applyTelemetry, isCapturing, setPlanContext } from './posthog'
 import { useTelemetryState } from './telemetry.hooks'
@@ -24,6 +25,7 @@ export function Analytics() {
   const location = useLocation()
   const appOpened = useRef(false)
   const lastViewedPath = useRef<string | null>(null)
+  useCheckoutWatch()
 
   // External-system integration. Reconcile posthog with the server's
   // effective telemetry state, then emit events. The guards

@@ -11,6 +11,10 @@ import type {
 } from '@browseros/claw-api'
 import { skipToken, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useRef, useState } from 'react'
+import {
+  rememberCheckout,
+  reportCheckoutPaid,
+} from '@/modules/analytics/checkout-outcome'
 import { AnalyticsEvent, track } from '@/modules/analytics/events'
 import {
   useOpenPortal,
@@ -20,13 +24,21 @@ import {
   useRefreshPlan,
   useStartCheckout,
 } from '@/modules/api/plan.hooks'
-import { isCardTrial, trialDaysLeft } from '@/modules/plan/trial.helpers'
 import { toast, toastApiError } from '@/modules/toast/toast'
-import { apiErrorCode, type CheckoutPhase, checkoutPhase } from './pro.helpers'
+import {
+  apiErrorCode,
+  type CheckoutPhase,
+  checkoutPhase,
+  newProVisit,
+  type ProVisitAction,
+  proVisitProperties,
+  scrollPercent,
+} from './pro.helpers'
 
 const CHECKOUT_POLL_MS = 2000
 const PORTAL_REFRESH_MS = 30_000
 const REFUSALS = new Set(['already_subscribed', 'unknown_plan'])
+const FIRST_LOOK_MS = 2000
 
 function openInNewTab(url: string): void {
   void chrome.tabs.create({ url })
@@ -80,6 +92,7 @@ export function useProCheckout(): ProCheckout {
 
   const start = useStartCheckout({
     onSuccess: (checkout, { interval }) => {
+      rememberCheckout(checkout.checkoutId)
       openInNewTab(checkout.url)
       track(AnalyticsEvent.ProCheckoutStarted, {
         interval,
@@ -146,12 +159,8 @@ export function useProCheckout(): ProCheckout {
     if (paidPlan) {
       settled.current = checkoutId
       queryClient.setQueryData(usePlan.getKey(), paidPlan)
-      const trial = isCardTrial(paidPlan)
-      track(AnalyticsEvent.ProCheckoutCompleted, { trial })
-      const daysLeft = trialDaysLeft(paidPlan, Date.now())
-      if (trial && daysLeft !== null) {
-        track(AnalyticsEvent.TrialStarted, { days_left: daysLeft })
-      }
+      // Reported once: the app-wide watch may have seen the payment first.
+      void reportCheckoutPaid(checkoutId, paidPlan, true)
     } else if (phase === 'abandoned' && !cancelled) {
       settled.current = checkoutId
       track(AnalyticsEvent.ProCheckoutAbandoned, trialDaysProperty(trialDays))
@@ -207,5 +216,63 @@ export function useProPortal(): ProPortal {
   return {
     open: (flow) => portal.mutate({ flow }),
     isOpening: portal.isPending,
+  }
+}
+
+function pageScrollPercent(): number {
+  const page = document.documentElement
+  return scrollPercent(window.scrollY, window.innerHeight, page.scrollHeight)
+}
+
+/**
+ * One `pro_page_left` per visit to the ultrafast page: how long it stayed open,
+ * how far down it was read, and what was tried. Returns the call that notes
+ * an action as it happens.
+ */
+export function useProVisit(): (action: ProVisitAction) => void {
+  const visit = useRef(newProVisit(Date.now()))
+  const leaving = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  // Window scroll and the tab closing are outside React; the visit is
+  // reported when the page unmounts or the tab goes away, whichever is first.
+  useEffect(() => {
+    // StrictMode remounts at once in development: the same visit goes on.
+    if (leaving.current) clearTimeout(leaving.current)
+    else visit.current = newProVisit(Date.now())
+    leaving.current = null
+    let reported = false
+    const measure = () => {
+      const percent = pageScrollPercent()
+      if (percent > visit.current.maxScrollPercent) {
+        visit.current.maxScrollPercent = percent
+      }
+    }
+    const report = () => {
+      if (reported) return
+      reported = true
+      track(
+        AnalyticsEvent.ProPageLeft,
+        proVisitProperties(visit.current, Date.now()),
+      )
+    }
+    const closeTab = () => {
+      measure()
+      report()
+    }
+    // The first screenful counts once the page has loaded, not its placeholder.
+    const firstLook = setTimeout(measure, FIRST_LOOK_MS)
+    window.addEventListener('scroll', measure, { passive: true })
+    window.addEventListener('pagehide', closeTab)
+    return () => {
+      clearTimeout(firstLook)
+      window.removeEventListener('scroll', measure)
+      window.removeEventListener('pagehide', closeTab)
+      // By now the page has left the DOM, so the depth reached so far stands.
+      leaving.current = setTimeout(report, 0)
+    }
+  }, [])
+
+  return (action) => {
+    visit.current[action] = true
   }
 }

@@ -13,7 +13,11 @@ import {
   it,
   mock,
 } from 'bun:test'
-import type { Plan, TelemetryState } from '@browseros/claw-api'
+import type {
+  Plan,
+  PlanCheckoutStatus,
+  TelemetryState,
+} from '@browseros/claw-api'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { parseHTML } from 'linkedom'
 import { act } from 'react'
@@ -51,10 +55,14 @@ mock.module('@/modules/api/client', () => ({
       new Promise<Plan>((resolve) => {
         resolvePlan = resolve
       }),
+    getPlanCheckout: async (): Promise<PlanCheckoutStatus> => checkoutStatus,
   }),
 }))
 
+let checkoutStatus: PlanCheckoutStatus = { status: 'open', plan: null }
+
 const { Analytics } = await import('./Analytics')
+const { pendingCheckout, rememberCheckout } = await import('./checkout-outcome')
 
 afterAll(() => mock.restore())
 
@@ -149,5 +157,60 @@ describe('the first events of an app load', () => {
       { event: 'app_opened', properties: { plan: 'ultrafast' } },
       { event: 'pro_page_viewed', properties: { plan: 'ultrafast' } },
     ])
+  })
+})
+
+describe('a checkout paid away from the ultrafast page', () => {
+  it('tests that it is reported once from wherever the reader is', async () => {
+    checkoutStatus = { status: 'complete', plan: ULTRAFAST }
+    rememberCheckout('checkout-1')
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={['/skills']}>
+            <Analytics />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      )
+    })
+    await settle()
+    await act(async () => resolvePlan(ULTRAFAST))
+    await settle()
+
+    const completed = captured.filter(
+      (entry) => entry.event === 'pro_checkout_completed',
+    )
+    expect(completed).toHaveLength(1)
+    expect(completed[0]?.properties).toMatchObject({
+      trial: false,
+      on_pro_page: false,
+    })
+    expect(pendingCheckout()).toBeNull()
+  })
+
+  it('tests that an expired checkout is dropped without a report', async () => {
+    checkoutStatus = { status: 'expired', plan: null }
+    rememberCheckout('checkout-2')
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={['/']}>
+            <Analytics />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      )
+    })
+    await settle()
+
+    expect(
+      captured.filter((entry) => entry.event === 'pro_checkout_completed'),
+    ).toHaveLength(0)
+    expect(pendingCheckout()).toBeNull()
   })
 })

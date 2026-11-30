@@ -304,3 +304,57 @@ export function savingsTime(durationMs: number): string {
   const rest = minutes % 60
   return rest === 0 ? `${hours} hr` : `${hours} hr ${rest} min`
 }
+
+/** What the reader did on the ultrafast page before leaving it. */
+export interface ProVisit {
+  startedAt: number
+  maxScrollPercent: number
+  period: boolean
+  tour: boolean
+  question: boolean
+  buy: boolean
+}
+
+export type ProVisitAction = 'period' | 'tour' | 'question' | 'buy'
+
+export function newProVisit(now: number): ProVisit {
+  return {
+    startedAt: now,
+    maxScrollPercent: 0,
+    period: false,
+    tour: false,
+    question: false,
+    buy: false,
+  }
+}
+
+/** How far down the page the reader's view reaches, 0 to 100 in steps of 10. */
+export function scrollPercent(
+  scrollTop: number,
+  viewportHeight: number,
+  pageHeight: number,
+): number {
+  if (!(pageHeight > 0) || !Number.isFinite(scrollTop + viewportHeight)) {
+    return 0
+  }
+  const seen = Math.min(
+    1,
+    Math.max(0, (scrollTop + viewportHeight) / pageHeight),
+  )
+  return Math.round(seen * 10) * 10
+}
+
+/** The `pro_page_left` properties for a visit that ends at `now`. */
+export function proVisitProperties(
+  visit: ProVisit,
+  now: number,
+): Record<string, boolean | number> {
+  return {
+    seconds_on_page: Math.max(0, Math.round((now - visit.startedAt) / 1000)),
+    max_scroll_pct: visit.maxScrollPercent,
+    toggled_period: visit.period,
+    opened_tour: visit.tour,
+    opened_question: visit.question,
+    clicked_buy: visit.buy,
+  }
+}
