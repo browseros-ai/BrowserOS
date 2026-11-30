@@ -24,7 +24,11 @@ use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use serde_json::json;
-use std::{collections::HashMap, sync::Arc, time::Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Instant,
+};
 use tokio::sync::Semaphore;
 
 const MAX_IN_FLIGHT_REQUESTS: usize = 8;
@@ -150,6 +154,8 @@ pub(super) struct AcquiredFrame {
     pub(super) target: FrameTarget,
     pub(super) nodes: Vec<AxNode>,
     pub(super) cursor_hits: HashMap<i64, Vec<String>>,
+    /// Text nodes an `overflow` box cuts off; empty when the clickable scan failed.
+    pub(super) clipped_text: HashSet<i64>,
     /// Why the clickable scan failed, when it did. The contents were still read.
     pub(super) cursor_error: Option<FrameReadReason>,
     pub(super) document_id: Option<DocumentId>,
@@ -371,9 +377,9 @@ async fn acquire_frame_data(
     // to capture-local refs.
     let (nodes, cursor_hits, document_id) = tokio::join!(ax_tree, cursor_hits, document_id);
     let nodes = nodes?.nodes;
-    let (cursor_hits, cursor_error) = match cursor_hits {
-        Ok(hits) => (hits, None),
-        Err(reason) => (HashMap::new(), Some(reason)),
+    let (cursor_hits, clipped_text, cursor_error) = match cursor_hits {
+        Ok(scan) => (scan.hits, scan.clipped_text, None),
+        Err(reason) => (HashMap::new(), HashSet::new(), Some(reason)),
     };
     let (document_id, document_outcome) =
         revalidate_document_after_acquisition(root_session, frame_id.as_ref(), document_id, budget)
@@ -391,6 +397,7 @@ async fn acquire_frame_data(
         target,
         nodes,
         cursor_hits,
+        clipped_text,
         cursor_error,
         document_id,
     })

@@ -425,3 +425,81 @@ fn a_malformed_capture_yields_fewer_seeds_not_a_panic() {
 
     assert!(page.seeds().is_empty());
 }
+
+impl Page {
+    /// A rendered node at `x, y` with the given size, its `overflow` on both axes.
+    fn boxed(&mut self, node: usize, overflow: &str, bounds: [f64; 4]) -> usize {
+        self.layout.node_index.push(node as i64);
+        let cursor = self.string("auto");
+        let overflow = self.string(overflow);
+        self.layout.styles.push(vec![cursor, overflow, overflow]);
+        self.layout.bounds.push(bounds.to_vec());
+        node
+    }
+
+    fn text(&mut self, parent: usize, bounds: [f64; 4]) -> usize {
+        let text = self.node(Some(parent), TEXT_NODE, "#text", &[]);
+        self.boxed(text, "visible", bounds)
+    }
+
+    fn clipped(self) -> Vec<i64> {
+        let document = Document {
+            nodes: self.nodes,
+            layout: self.layout,
+        };
+        let mut clipped: Vec<i64> = clipped_text(&document, &self.strings).into_iter().collect();
+        clipped.sort_unstable();
+        clipped
+    }
+}
+
+#[test]
+fn text_an_overflow_box_cuts_off_is_clipped() {
+    // A rolling price: a 16px window shows one digit of a column that holds all ten.
+    let mut page = Page::new();
+    let body = page.body;
+    let window = page.node(Some(body), ELEMENT_NODE, "DIV", &[]);
+    page.boxed(window, "hidden", [0.0, 100.0, 60.0, 16.0]);
+    let column = page.node(Some(window), ELEMENT_NODE, "DIV", &[]);
+    page.boxed(column, "visible", [0.0, 84.0, 9.0, 160.0]);
+    let above = page.text(column, [0.0, 84.0, 9.0, 18.0]);
+    let shown = page.text(column, [0.0, 100.0, 9.0, 18.0]);
+    let below = page.text(column, [0.0, 116.0, 9.0, 18.0]);
+    // Text beside the window, in a box that does not clip, stays readable.
+    let label = page.text(body, [0.0, 80.0, 40.0, 18.0]);
+    let _ = (shown, label);
+
+    assert_eq!(page.clipped(), [backend(above), backend(below)]);
+}
+
+#[test]
+fn text_inside_a_box_that_clips_only_across_is_kept_where_it_fits() {
+    let mut page = Page::new();
+    let body = page.body;
+    let row = page.node(Some(body), ELEMENT_NODE, "DIV", &[]);
+    page.layout.node_index.push(row as i64);
+    let cursor = page.string("auto");
+    let visible = page.string("visible");
+    let hidden = page.string("hidden");
+    page.layout.styles.push(vec![cursor, hidden, visible]);
+    page.layout.bounds.push(vec![0.0, 0.0, 100.0, 20.0]);
+    let below = page.text(row, [0.0, 40.0, 50.0, 18.0]);
+    let past_the_edge = page.text(row, [120.0, 0.0, 50.0, 18.0]);
+    let _ = below;
+
+    assert_eq!(page.clipped(), [backend(past_the_edge)]);
+}
+
+#[test]
+fn a_capture_without_overflow_styles_clips_nothing() {
+    let mut page = Page::new();
+    let body = page.body;
+    let window = page.element(body, "DIV", &[], "auto");
+    let text = page.node(Some(window), TEXT_NODE, "#text", &[]);
+    page.layout.node_index.push(text as i64);
+    let cursor = page.string("auto");
+    page.layout.styles.push(vec![cursor]);
+    page.layout.bounds.push(vec![0.0, 500.0, 40.0, 20.0]);
+
+    assert!(page.clipped().is_empty());
+}
