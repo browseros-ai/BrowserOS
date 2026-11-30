@@ -152,7 +152,7 @@ async fn desktop_run_strips_host_fields_before_the_sdk_wire() -> anyhow::Result<
                 let _ = sent.send(body["params"]["arguments"].clone());
                 axum::Json(json!({
                     "jsonrpc":"2.0", "id":body["id"], "result": {
-                        "content":[], "structuredContent":{"value":42}, "isError":false,
+                        "content":[{"type":"text","text":"42"}], "structuredContent":{"value":42}, "isError":false,
                         "_meta":{"com.browseros.neo/run":{
                             "id":"fake-run", "status":"ok", "effects":"none", "tasks":[]
                         }}
@@ -169,7 +169,9 @@ async fn desktop_run_strips_host_fields_before_the_sdk_wire() -> anyhow::Result<
             "code":"return 42", "timeout":1000, "session":"old-handle", "agentName":"test-agent", "taskName":"test task"
         })).await?.map_err(|error| anyhow::anyhow!("{error:?}"))?;
     server.abort();
-    assert_eq!(result["structuredContent"]["value"], 42);
+    // The SDK's run declares no outputSchema; its value already leads the text content.
+    assert!(result.get("structuredContent").is_none(), "{result}");
+    assert_eq!(result["content"][0]["text"], "42", "{result}");
     let forwarded = received
         .recv()
         .await
