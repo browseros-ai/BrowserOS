@@ -1249,6 +1249,50 @@ async fn tests_that_console_history_reads_what_the_page_logged_before_anyone_ask
     .await
 }
 
+/// While a lease holds `Runtime` on for something that records no console messages (here a
+/// `pageerror` listener; `exposeBinding` takes the same lease), the browser replays nothing and
+/// the event log holds no messages: `page.consoleMessages()` refuses rather than answer an empty
+/// list, and `page.pageErrors()` returns what its listener recorded.
+#[tokio::test]
+#[ignore = "needs BrowserOS with CDP on BROWSEROS_CDP_PORT"]
+async fn tests_that_a_history_read_nothing_recorded_refuses_instead_of_answering_empty()
+-> TestResult {
+    if console_skipped_in_hosted_mode() {
+        return Ok(());
+    }
+    with_page(|run, server, page| async move {
+        let result = async {
+            open(&run, &page, &server.url("/popups.html")).await?;
+            run.invoke(
+                "events.listen",
+                json!({ "page": brand(&page), "event": "pageerror", "enabled": true, "since": now_ms()? }),
+            )
+            .await?;
+            run.click(&page, "#log").await?;
+            time::sleep(Duration::from_millis(200)).await;
+            let refused = run
+                .invoke("page.consoleMessages", json!({ "page": brand(&page) }))
+                .await
+                .err()
+                .ok_or("a read nothing recorded is refused, not answered empty")?;
+            assert_eq!(refused.error_code(), Some(ErrorCode::Unsupported), "{refused:?}");
+            let errors = run
+                .invoke("page.pageErrors", json!({ "page": brand(&page) }))
+                .await?;
+            assert!(
+                errors["errors"]
+                    .as_array()
+                    .is_some_and(|errors| errors.iter().any(|error| error["message"] == json!("boom"))),
+                "the listener's record: {errors}"
+            );
+            Ok(())
+        }
+        .await;
+        (run, result)
+    })
+    .await
+}
+
 /// Upstream emits `popup` for a popup its page closed in the same task, with a page already
 /// closed. The tab is gone before any listing names it, so Neo hands it out by the native tab id
 /// its target carried, and the context no longer lists it.

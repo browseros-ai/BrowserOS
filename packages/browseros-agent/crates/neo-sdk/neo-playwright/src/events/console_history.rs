@@ -10,7 +10,8 @@
 //! ```text
 //!  no lease held ── Runtime.enable (replay arrives first) ── Runtime.disable ── the replay
 //!  a lease held  ── nothing sent: reporting is live for a listener ── what the event log
-//!                   recorded for this page's listeners
+//!                   recorded for this page's listeners of that kind, or a refusal when no run
+//!                   listens for it (the lease is a binding's, or the other kind's listener's)
 //! ```
 //!
 //! The target watcher drops these replays (it reads an unleased page session's reports as core's
@@ -22,6 +23,7 @@ use browseros_core::TargetId;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::events::PageEventKind;
 use crate::events::event_reader::{self, ConsoleMessage, PageError};
 use crate::events::page_event::{self, ConsoleParams, ExceptionParams, PageEvent};
 use crate::op_scope::OpScope;
@@ -88,7 +90,7 @@ pub(crate) async fn messages(
     scope: &OpScope<'_>,
     input: HistoryInput,
 ) -> Result<Messages, PlaywrightError> {
-    let history = history(pw, scope, &input, "consoleMessages").await?;
+    let history = history(pw, scope, &input, PageEventKind::Console).await?;
     let messages = history
         .iter()
         .filter_map(|report| match report {
@@ -107,7 +109,7 @@ pub(crate) async fn errors(
     scope: &OpScope<'_>,
     input: HistoryInput,
 ) -> Result<Errors, PlaywrightError> {
-    let history = history(pw, scope, &input, "pageErrors").await?;
+    let history = history(pw, scope, &input, PageEventKind::PageError).await?;
     let errors = history
         .iter()
         .filter_map(|report| match report {
@@ -121,13 +123,17 @@ pub(crate) async fn errors(
 }
 
 /// The page's console messages and page errors, oldest first: the browser's replay, or while a
-/// lease keeps `Runtime` on, what the event log recorded for the page's listeners.
+/// lease keeps `Runtime` on, what the event log recorded for the page's listeners of `kind`.
 async fn history(
     pw: &Playwright,
     scope: &OpScope<'_>,
     input: &HistoryInput,
-    method: &str,
+    kind: PageEventKind,
 ) -> Result<Vec<PageEvent>, PlaywrightError> {
+    let method = match kind {
+        PageEventKind::PageError => "pageErrors",
+        _ => "consoleMessages",
+    };
     if scope.hosted_mode() {
         return Err(scope.fail(
             ErrorCode::Unsupported,
@@ -148,6 +154,21 @@ async fn history(
         .await
         .map_err(|error| scope.protocol_error(&crash, &error))?;
     let Some(events) = replayed else {
+        // A lease holds reporting on, so the browser replays nothing. Only a run listening for
+        // `kind` on this tab makes the watcher record it; a lease taken for anything else (an
+        // exposed binding, a listener for the other kind) leaves the log without it, and an
+        // empty list would read as a page that logged nothing.
+        if !pw.events().wants(&target, kind) {
+            return Err(scope.fail(
+                ErrorCode::Unsupported,
+                &format!(
+                    "page.{method}() cannot read this page's history while an exposed binding or \
+                     another listener keeps console reporting on; listen with page.on('{}') \
+                     before the page logs instead",
+                    kind.name()
+                ),
+            ));
+        }
         scope.log(format!(
             "page.{method}(): a listener keeps console reporting on for this page, so this \
              returns what was recorded while it listened"
