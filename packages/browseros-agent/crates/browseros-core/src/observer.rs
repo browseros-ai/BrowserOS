@@ -472,6 +472,7 @@ impl Observer {
                 target,
                 nodes,
                 cursor_hits,
+                clipped_text,
                 cursor_error,
                 document_id,
             } = acquired;
@@ -495,6 +496,7 @@ impl Observer {
                 frame_id: frame_id.clone(),
                 document_id,
                 cursor_hits: Some(cursor_hits),
+                clipped_text: Some(clipped_text),
                 base_depth,
             };
             let rendered = render_snapshot(&nodes, &mut render_opts);

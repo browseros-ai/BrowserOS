@@ -19,7 +19,7 @@ use crate::{ProtocolSession, snapshot::FrameReadReason};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
 };
 use tokio::sync::OnceCell;
@@ -48,6 +48,9 @@ const INTERACTIVE_ROLES: &[&str] = &[
     "treeitem",
 ];
 const ELEMENT_NODE: i64 = 1;
+const TEXT_NODE: i64 = 3;
+/// A text box at least this much outside the boxes that clip it is not shown.
+const CLIPPED_SHARE: f64 = 0.5;
 /// The tags DOM lets host a shadow root besides custom elements ("valid shadow host name").
 const SHADOW_HOST_TAGS: &[&str] = &[
     "article",
@@ -115,7 +118,7 @@ impl DomSnapshots {
             budget
                 .run(session.send_decoded::<_, Capture>(
                     "DOMSnapshot.captureSnapshot",
-                    json!({ "computedStyles": ["cursor"] }),
+                    json!({ "computedStyles": ["cursor", "overflow-x", "overflow-y"] }),
                 ))
                 .await
                 .map(Arc::new)
@@ -129,20 +132,34 @@ impl DomSnapshots {
     }
 }
 
-/// Clickable non-semantic elements of one frame's document, keyed by backend node id, each with
-/// the signals that made it one (`cursor:pointer`, `clickable`, `tabindex`).
+/// What one frame's capture says about clicking and reading its elements.
+#[derive(Debug, Default)]
+pub struct ClickScan {
+    /// Clickable non-semantic elements, keyed by backend node id, each with the signals that
+    /// made it one (`cursor:pointer`, `clickable`, `tabindex`).
+    pub hits: HashMap<i64, Vec<String>>,
+    /// Text nodes a box inside their target cuts off, by backend node id. See [`clipped_text`].
+    pub clipped_text: HashSet<i64>,
+}
+
+/// Scans one frame's document for [`ClickScan`].
 pub async fn find_clickables(
     snapshots: &DomSnapshots,
     session: &ProtocolSession,
     document: ClickableDocument,
     budget: &SnapshotBudget,
-) -> Result<HashMap<i64, Vec<String>>, FrameReadReason> {
+) -> Result<ClickScan, FrameReadReason> {
     if let ClickableDocument::Unavailable = document {
         return Err(FrameReadReason::NotFound);
     }
     let capture = snapshots.capture(session, budget).await?;
     let selected = select_document(&capture, document).ok_or(FrameReadReason::NotFound)?;
-    Ok(clickables(selected, &capture.strings))
+    let hits = clickables(selected, &capture.strings);
+    let targets = hits.keys().copied().collect();
+    Ok(ClickScan {
+        clipped_text: clipped_text(selected, &capture.strings, &targets),
+        hits,
+    })
 }
 
 /// Elements of one frame's document that sit inside a closed shadow root, by backend node id: at
@@ -282,6 +299,101 @@ fn clickables(document: &Document, strings: &[String]) -> HashMap<i64, Vec<Strin
         .collect()
 }
 
+/// Text nodes inside a click target (`targets`, by backend node id) that are rendered but mostly
+/// outside a box of that target whose `overflow` cuts them off, such as the unseen digits of a
+/// rolling price counter. The accessibility tree reads them like any other text. Boxes around
+/// the target do not count: a carousel card past its window's edge still reads as itself. A
+/// scrolling box neither clips what it holds nor lets the boxes around it clip that: scrolling
+/// shows it. Clipping follows DOM ancestors, so text positioned out of an ancestor's containing
+/// block may count as clipped when it is not.
+fn clipped_text(document: &Document, strings: &[String], targets: &HashSet<i64>) -> HashSet<i64> {
+    let view = View::new(document, strings);
+    let count = view.len();
+    // DOMSnapshot lists nodes in pre-order, so a parent's clip is known before its children's.
+    let mut clip: Vec<Option<Rect>> = vec![None; count];
+    let mut in_target = vec![false; count];
+    let mut clipped = HashSet::new();
+    for i in 0..count {
+        let Some(parent) = view.parent(i).filter(|&parent| parent < i) else {
+            continue;
+        };
+        let parent_is_target = view
+            .backend_id(parent)
+            .is_some_and(|id| targets.contains(&id));
+        in_target[i] = parent_is_target || in_target[parent];
+        let mut inherited = if parent_is_target { None } else { clip[parent] };
+        if let Some(layout) = view.layout(parent)
+            && let Some(bounds) = view.bounds(layout)
+        {
+            let (cuts_x, cuts_y) = view.overflow_is(layout, &["hidden", "clip"]);
+            // What a scrolling box holds can be scrolled into view, whatever clips the box.
+            let (scrolls_x, scrolls_y) = view.overflow_is(layout, &["auto", "scroll"]);
+            if let Some(outer) = inherited.as_mut() {
+                if scrolls_x {
+                    outer.x = Rect::UNBOUNDED;
+                }
+                if scrolls_y {
+                    outer.y = Rect::UNBOUNDED;
+                }
+            }
+            if cuts_x || cuts_y {
+                let own = Rect {
+                    x: if cuts_x {
+                        (bounds.x.0, bounds.x.1)
+                    } else {
+                        Rect::UNBOUNDED
+                    },
+                    y: if cuts_y {
+                        (bounds.y.0, bounds.y.1)
+                    } else {
+                        Rect::UNBOUNDED
+                    },
+                };
+                inherited = Some(inherited.map_or(own, |outer| outer.intersect(own)));
+            }
+        }
+        clip[i] = inherited;
+        if !in_target[i] || view.node_type(i) != Some(TEXT_NODE) {
+            continue;
+        }
+        let (Some(window), Some(text)) = (inherited, view.layout(i).and_then(|l| view.bounds(l)))
+        else {
+            continue;
+        };
+        let area = text.area();
+        if area > 0.0
+            && window.intersect(text).area() < area * (1.0 - CLIPPED_SHARE)
+            && let Some(id) = view.backend_id(i)
+        {
+            clipped.insert(id);
+        }
+    }
+    clipped
+}
+
+/// An axis-aligned box as `(start, end)` on each axis.
+#[derive(Clone, Copy, Debug)]
+struct Rect {
+    x: (f64, f64),
+    y: (f64, f64),
+}
+
+impl Rect {
+    const UNBOUNDED: (f64, f64) = (f64::NEG_INFINITY, f64::INFINITY);
+
+    fn intersect(self, other: Self) -> Self {
+        let span = |a: (f64, f64), b: (f64, f64)| (a.0.max(b.0), a.1.min(b.1));
+        Self {
+            x: span(self.x, other.x),
+            y: span(self.y, other.y),
+        }
+    }
+
+    fn area(self) -> f64 {
+        (self.x.1 - self.x.0).max(0.0) * (self.y.1 - self.y.0).max(0.0)
+    }
+}
+
 /// The rule over one captured document. Chromium walks the flat tree, lists no node for a shadow
 /// root and marks every node inside one with that root's type, so a host's flat children are its
 /// root's top level, and a closed root directly inside a closed root reads as a parent and child
@@ -419,7 +531,11 @@ impl<'a> View<'a> {
     }
 
     fn is_element(&self, i: usize) -> bool {
-        self.document.nodes.node_type.get(i) == Some(&ELEMENT_NODE)
+        self.node_type(i) == Some(ELEMENT_NODE)
+    }
+
+    fn node_type(&self, i: usize) -> Option<i64> {
+        self.document.nodes.node_type.get(i).copied()
     }
 
     fn name(&self, i: usize) -> String {
@@ -475,6 +591,28 @@ impl<'a> View<'a> {
     fn cursor(&self, layout: usize) -> Option<&'a str> {
         let styles = self.document.layout.styles.get(layout)?;
         self.string(*styles.first()?)
+    }
+
+    /// Whether the box's `overflow` is one of `values`, across and down.
+    fn overflow_is(&self, layout: usize, values: &[&str]) -> (bool, bool) {
+        let styles = self.document.layout.styles.get(layout);
+        let is = |axis: usize| {
+            styles
+                .and_then(|styles| styles.get(axis))
+                .and_then(|&value| self.string(value))
+                .is_some_and(|value| values.contains(&value))
+        };
+        (is(1), is(2))
+    }
+
+    fn bounds(&self, layout: usize) -> Option<Rect> {
+        match self.document.layout.bounds.get(layout)?.as_slice() {
+            &[x, y, width, height, ..] => Some(Rect {
+                x: (x, x + width),
+                y: (y, y + height),
+            }),
+            _ => None,
+        }
     }
 
     fn has_area(&self, layout: usize) -> bool {

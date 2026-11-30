@@ -35,6 +35,7 @@ fn cdp_ax_tree_mints_refs_retained_by_interactive_mode() -> Result<(), serde_jso
         frame_id: None,
         document_id: None,
         cursor_hits: None,
+        clipped_text: None,
         base_depth: 0,
     };
 
