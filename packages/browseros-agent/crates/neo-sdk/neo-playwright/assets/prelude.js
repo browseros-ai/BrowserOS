@@ -476,6 +476,16 @@
       target: "page",
       lifetime: "operation"
     },
+    "page.consoleMessages": {
+      effect: "read",
+      target: "page",
+      lifetime: "operation"
+    },
+    "page.pageErrors": {
+      effect: "read",
+      target: "page",
+      lifetime: "operation"
+    },
     "context.pages": {
       effect: "read",
       target: null,
@@ -2161,7 +2171,9 @@ ${lines}${message.slice(end)}`;
   // crates/neo-sdk/neo-playwright-js/src/prelude/generated/page.ts
   var PAGE_OPTION_KEYS = {
     "page.screenshot": ["type", "quality", "omitBackground", "fullPage", "clip", "animations", "caret", "style", "scale", "maskColor", "mask"],
-    "page.pdf": ["scale", "displayHeaderFooter", "headerTemplate", "footerTemplate", "printBackground", "landscape", "pageRanges", "format", "width", "height", "preferCSSPageSize", "margin", "tagged", "outline"]
+    "page.pdf": ["scale", "displayHeaderFooter", "headerTemplate", "footerTemplate", "printBackground", "landscape", "pageRanges", "format", "width", "height", "preferCSSPageSize", "margin", "tagged", "outline"],
+    "page.consoleMessages": ["filter"],
+    "page.pageErrors": ["filter"]
   };
   var PAGE_SEND = {
     "page.goto": (site, call, input, signal) => invoke("page.goto", site, call, input, signal),
@@ -2200,7 +2212,9 @@ ${lines}${message.slice(end)}`;
     "webStorage.getItem": (site, call, input, signal) => invoke("webStorage.getItem", site, call, input, signal),
     "webStorage.setItem": (site, call, input, signal) => invoke("webStorage.setItem", site, call, input, signal),
     "webStorage.removeItem": (site, call, input, signal) => invoke("webStorage.removeItem", site, call, input, signal),
-    "webStorage.clear": (site, call, input, signal) => invoke("webStorage.clear", site, call, input, signal)
+    "webStorage.clear": (site, call, input, signal) => invoke("webStorage.clear", site, call, input, signal),
+    "page.consoleMessages": (site, call, input, signal) => invoke("page.consoleMessages", site, call, input, signal),
+    "page.pageErrors": (site, call, input, signal) => invoke("page.pageErrors", site, call, input, signal)
   };
 
   // crates/neo-sdk/neo-playwright-js/src/prelude/generated/context.ts
@@ -11779,6 +11793,18 @@ ${changes}`;
     content(options = {}) {
       return this._mainFrame._content("page.content", options);
     }
+    async consoleMessages(options = {}) {
+      const site = captureSite();
+      const api = "page.consoleMessages";
+      const { messages } = await send["page.consoleMessages"](site, { api, timeoutMs: 0 }, { page: await this._brand(api), filter: options.filter });
+      return messages.map((info) => new ConsoleMessage(this, info));
+    }
+    async pageErrors(options = {}) {
+      const site = captureSite();
+      const api = "page.pageErrors";
+      const { errors } = await send["page.pageErrors"](site, { api, timeoutMs: 0 }, { page: await this._brand(api), filter: options.filter });
+      return errors.map(pageError);
+    }
     async emulateMedia(options = {}) {
       const site = captureSite();
       const api = "page.emulateMedia";
@@ -20048,12 +20074,10 @@ Timeout: ${timeout}ms`);
     Page: {
       bringToFront: "Neo keeps agent tabs in the background; act on the page directly",
       cancelPickLocator: NO_INSPECTOR,
-      clearConsoleMessages: "Neo keeps no console history; hosted BrowserOS emits no console events",
-      clearPageErrors: "Neo keeps no error history; hosted BrowserOS emits no pageerror events",
-      consoleMessages: "Neo keeps no console history; hosted BrowserOS emits no console events",
+      clearConsoleMessages: "Neo reads the browser's own console history and cannot clear it; keep the messages after a message's timestamp() instead",
+      clearPageErrors: "Neo reads the browser's own error history and cannot clear it; compare with an earlier page.pageErrors() instead",
       evaluateHandle: NO_HANDLES,
       hideHighlight: NO_INSPECTOR,
-      pageErrors: "Neo keeps no error history; hosted BrowserOS emits no pageerror events",
       pause: NO_INSPECTOR,
       pickLocator: NO_INSPECTOR,
       requests: "Neo does not record network requests",

@@ -38,6 +38,7 @@
 //! the browser's own log entries need `Log`, which Neo leaves off until a run asks: a listener or
 //! wait takes leases for exactly as long as it listens (`event_op::lease_runtime`, `log_lease.rs`).
 
+pub(crate) mod console_history;
 mod dialog_table;
 mod download_table;
 pub(crate) mod event_hub;
