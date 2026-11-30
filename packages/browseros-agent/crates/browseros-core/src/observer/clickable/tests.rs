@@ -503,3 +503,21 @@ fn a_capture_without_overflow_styles_clips_nothing() {
 
     assert!(page.clipped().is_empty());
 }
+
+#[test]
+fn text_a_scrolling_box_holds_is_not_clipped_by_the_boxes_around_it() {
+    // An app shell: a viewport-sized box that hides overflow around the box that scrolls.
+    let mut page = Page::new();
+    let body = page.body;
+    let shell = page.node(Some(body), ELEMENT_NODE, "DIV", &[]);
+    page.boxed(shell, "hidden", [0.0, 0.0, 800.0, 600.0]);
+    let scroller = page.node(Some(shell), ELEMENT_NODE, "DIV", &[]);
+    page.boxed(scroller, "auto", [0.0, 0.0, 800.0, 600.0]);
+    let below_the_fold = page.text(scroller, [0.0, 2291.0, 60.0, 18.0]);
+    let _ = below_the_fold;
+    let window = page.node(Some(scroller), ELEMENT_NODE, "DIV", &[]);
+    page.boxed(window, "hidden", [0.0, 2300.0, 60.0, 16.0]);
+    let unseen_digit = page.text(window, [0.0, 2316.0, 9.0, 18.0]);
+
+    assert_eq!(page.clipped(), [backend(unseen_digit)]);
+}

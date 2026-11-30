@@ -299,9 +299,9 @@ fn clickables(document: &Document, strings: &[String]) -> HashMap<i64, Vec<Strin
 
 /// Text nodes that are rendered but mostly outside a box whose `overflow` cuts them off, such as
 /// the unseen digits of a rolling price counter. The accessibility tree reads them like any
-/// other text. Clipping follows DOM ancestors, so text positioned out of an ancestor's
-/// containing block may count as clipped when it is not; only scrolling boxes keep their text,
-/// since scrolling shows it.
+/// other text. A scrolling box neither clips what it holds nor lets the boxes around it clip
+/// that: scrolling shows it. Clipping follows DOM ancestors, so text positioned out of an
+/// ancestor's containing block may count as clipped when it is not.
 fn clipped_text(document: &Document, strings: &[String]) -> HashSet<i64> {
     let view = View::new(document, strings);
     let count = view.len();
@@ -316,7 +316,17 @@ fn clipped_text(document: &Document, strings: &[String]) -> HashSet<i64> {
         if let Some(layout) = view.layout(parent)
             && let Some(bounds) = view.bounds(layout)
         {
-            let (cuts_x, cuts_y) = view.cuts(layout);
+            let (cuts_x, cuts_y) = view.overflow_is(layout, &["hidden", "clip"]);
+            // What a scrolling box holds can be scrolled into view, whatever clips the box.
+            let (scrolls_x, scrolls_y) = view.overflow_is(layout, &["auto", "scroll"]);
+            if let Some(outer) = inherited.as_mut() {
+                if scrolls_x {
+                    outer.x = Rect::UNBOUNDED;
+                }
+                if scrolls_y {
+                    outer.y = Rect::UNBOUNDED;
+                }
+            }
             if cuts_x || cuts_y {
                 let own = Rect {
                     x: if cuts_x {
@@ -574,17 +584,16 @@ impl<'a> View<'a> {
         self.string(*styles.first()?)
     }
 
-    /// Whether the box's `overflow` cuts off what extends past it, across and down. A scrolling
-    /// box does not: scrolling shows what is past its edge.
-    fn cuts(&self, layout: usize) -> (bool, bool) {
+    /// Whether the box's `overflow` is one of `values`, across and down.
+    fn overflow_is(&self, layout: usize, values: &[&str]) -> (bool, bool) {
         let styles = self.document.layout.styles.get(layout);
-        let cuts = |axis: usize| {
+        let is = |axis: usize| {
             styles
                 .and_then(|styles| styles.get(axis))
                 .and_then(|&value| self.string(value))
-                .is_some_and(|value| value == "hidden" || value == "clip")
+                .is_some_and(|value| values.contains(&value))
         };
-        (cuts(1), cuts(2))
+        (is(1), is(2))
     }
 
     fn bounds(&self, layout: usize) -> Option<Rect> {
