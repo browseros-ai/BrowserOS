@@ -114,11 +114,16 @@ impl RenderContext<'_, '_> {
                     .as_ref()
                     .is_some_and(|hits| hits.contains_key(&id))
         });
-        // Chromium leaves a label's own name empty and puts its words in text children, which
-        // an interactive snapshot drops. A label that is its own target needs them to be read.
-        // Only the line shows them: the ref keeps the tree's name, which ref recovery matches.
-        let label_text = (is_cursor_hit && name.is_empty() && role.as_deref() == Some("LabelText"))
-            .then(|| self.text_of(node));
+        // Chromium leaves a label's or a clickable `<div>`'s own name empty and puts its words in
+        // text children, which a snapshot drops. A nameless target needs them to be read. Only
+        // the line shows them: the ref keeps the tree's name, which ref recovery matches.
+        let label_text = (is_cursor_hit && name.is_empty())
+            .then(|| match role.as_deref() {
+                Some("LabelText") => Some(self.text_of(node, false)),
+                Some(role) if !is_interactive_role(role) => Some(self.text_of(node, true)),
+                _ => None,
+            })
+            .flatten();
 
         if is_dropped(role.as_deref(), &name, is_cursor_hit) {
             for child_id in node.child_ids.as_deref().unwrap_or(&[]) {
@@ -185,8 +190,9 @@ impl RenderContext<'_, '_> {
         Some(visible_value(name, &value, in_card_form).into_owned())
     }
 
-    /// The words under `node`, as one line short enough to serve as a name.
-    fn text_of(&self, node: &AxNode) -> String {
+    /// The words under `node`, as one line short enough to serve as a name. With
+    /// `skip_targets`, a descendant that renders as a target of its own keeps its words.
+    fn text_of(&self, node: &AxNode, skip_targets: bool) -> String {
         const MAX_CHARS: usize = 100;
         let mut words = Vec::new();
         let mut pending = node.child_ids.clone().unwrap_or_default();
@@ -195,6 +201,9 @@ impl RenderContext<'_, '_> {
             let Some(child) = self.by_id.get(&id) else {
                 continue;
             };
+            if skip_targets && self.is_target(child) {
+                continue;
+            }
             if str_val(child.role.as_ref()).as_deref() == Some("StaticText") {
                 let text = str_val(child.name.as_ref()).unwrap_or_default();
                 words.extend(text.split_whitespace().map(str::to_string));
@@ -207,6 +216,27 @@ impl RenderContext<'_, '_> {
             Some((end, _)) => format!("{}…", &text[..end]),
             None => text,
         }
+    }
+
+    /// Whether `node` renders with a ref of its own, as [`format_line`] decides it.
+    fn is_target(&self, node: &AxNode) -> bool {
+        let Some(id) = node.backend_dom_node_id else {
+            return false;
+        };
+        if node.ignored.unwrap_or(false) {
+            return false;
+        }
+        let role = str_val(node.role.as_ref()).unwrap_or_default();
+        if role.is_empty() || is_skip_role(&role) || is_root_role(&role) {
+            return false;
+        }
+        is_interactive_role(&role)
+            || (!self.control_labels.contains(&id)
+                && self
+                    .opts
+                    .cursor_hits
+                    .as_ref()
+                    .is_some_and(|hits| hits.contains_key(&id)))
     }
 }
 
@@ -1167,6 +1197,91 @@ mod tests {
             refs.get(&crate::Ref("e1".to_string()))
                 .map(|entry| entry.name.as_str()),
             Some("")
+        );
+    }
+
+    #[test]
+    fn a_nameless_clickable_generic_is_read_by_its_text() {
+        // <div onclick=...><span>Add to cart</span></div>: a generic takes no name from its
+        // contents, and text children are not rendered, so the target showed no words at all.
+        let mut nodes = vec![
+            ax("1", "RootWebArea", &["2"]),
+            ax("2", "generic", &["3", "4"]),
+            ax("3", "image", &[]),
+            ax("4", "generic", &["5"]),
+            ax("5", "StaticText", &[]),
+        ];
+        nodes[1].backend_dom_node_id = Some(9);
+        nodes[4].name = Some(name("Add to  cart"));
+        let mut refs = RefMap::new();
+        let mut opts = RenderOptions {
+            refs: &mut refs,
+            frame_id: None,
+            document_id: None,
+            cursor_hits: Some(HashMap::from([(9, vec!["cursor:pointer".to_string()])])),
+            base_depth: 0,
+        };
+        assert_eq!(
+            render_snapshot(&nodes, &mut opts).text,
+            "- generic \"Add to cart\" [ref=e1] [cursor=pointer]\n  - image"
+        );
+        // Only the line shows the text; the ref keeps the tree's empty name for recovery.
+        assert_eq!(
+            refs.get(&crate::Ref("e1".to_string()))
+                .map(|entry| entry.name.as_str()),
+            Some("")
+        );
+    }
+
+    #[test]
+    fn a_clickable_generic_leaves_text_of_nested_targets_to_them() {
+        // A clickable row holding a clickable chip and a link: each target shows only its own
+        // words, so no text is repeated on the parent's line.
+        let mut nodes = vec![
+            ax("1", "RootWebArea", &["2"]),
+            ax("2", "generic", &["3", "5", "7", "9"]),
+            ax("3", "generic", &["4"]),
+            ax("4", "StaticText", &[]),
+            ax("5", "generic", &["6"]),
+            ax("6", "StaticText", &[]),
+            ax("7", "link", &["8"]),
+            ax("8", "StaticText", &[]),
+            ax("9", "generic", &["10"]),
+            ax("10", "generic", &[]),
+        ];
+        nodes[1].backend_dom_node_id = Some(1);
+        nodes[3].name = Some(name("Sort by"));
+        nodes[4].backend_dom_node_id = Some(2);
+        nodes[5].name = Some(name("Price: Low to High"));
+        nodes[6].backend_dom_node_id = Some(3);
+        nodes[6].name = Some(name("Help"));
+        nodes[7].name = Some(name("Help"));
+        nodes[8].backend_dom_node_id = Some(4);
+        assert_eq!(
+            render_with_hits(&nodes, &[1, 2, 4]),
+            [
+                "- generic \"Sort by\" [ref=e1] [cursor=pointer]",
+                "  - generic \"Price: Low to High\" [ref=e2] [cursor=pointer]",
+                "  - link \"Help\" [ref=e3]",
+                "  - generic [ref=e4] [cursor=pointer]",
+            ]
+            .join("\n")
+        );
+    }
+
+    #[test]
+    fn a_named_clickable_generic_keeps_its_name() {
+        let mut nodes = vec![
+            ax("1", "RootWebArea", &["2"]),
+            ax("2", "generic", &["3"]),
+            ax("3", "StaticText", &[]),
+        ];
+        nodes[1].backend_dom_node_id = Some(5);
+        nodes[1].name = Some(name("Wishlist"));
+        nodes[2].name = Some(name("Add to wishlist"));
+        assert_eq!(
+            render_with_hits(&nodes, &[5]),
+            "- generic \"Wishlist\" [ref=e1] [cursor=pointer]"
         );
     }
 
