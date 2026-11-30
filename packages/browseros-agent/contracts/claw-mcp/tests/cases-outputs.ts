@@ -17,7 +17,7 @@ async function statelessCall(
   name: string,
   args: Record<string, unknown>,
 ) {
-  const response = await fetch(`${ctx.server.baseUrl}/mcp`, {
+  const response = await fetch(`${ctx.server.baseUrl}/mcp?structured=1`, {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
