@@ -278,6 +278,36 @@ impl ProfileConnection {
                         .ok_or_else(|| error("Tab not found"))?;
                     Ok(json!({"tab":tab}))
                 }
+                "Browser.closeTab" => {
+                    let mut tabs = self.tabs.lock().unwrap_or_else(|p| p.into_inner());
+                    // Match on whichever id the caller sent, so a missing id never
+                    // matches a tab that also lacks it.
+                    let index = tabs
+                        .iter()
+                        .position(|tab| {
+                            if params["tabId"].is_null() {
+                                !params["targetId"].is_null()
+                                    && tab["targetId"] == params["targetId"]
+                            } else {
+                                tab["tabId"] == params["tabId"]
+                            }
+                        })
+                        .ok_or_else(|| error("Tab not found"))?;
+                    let closed = tabs.remove(index);
+                    // A closed tab leaves its group, and an emptied group goes away.
+                    let mut groups = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+                    for group in groups.iter_mut() {
+                        if let Some(members) = group["tabIds"].as_array_mut() {
+                            members.retain(|member| *member != closed["tabId"]);
+                        }
+                    }
+                    groups.retain(|group| {
+                        group["tabIds"]
+                            .as_array()
+                            .is_some_and(|members| !members.is_empty())
+                    });
+                    Ok(json!({}))
+                }
                 "Browser.createTab" => {
                     let window_id = params.get("windowId").and_then(Value::as_i64).unwrap_or(2);
                     let windows = self.windows.lock().unwrap_or_else(|p| p.into_inner());
