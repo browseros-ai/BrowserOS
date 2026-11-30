@@ -132,11 +132,13 @@ Thank you to all our supporters.
 <td align="center">Nikhil</td>
 <td align="center">Nithin</td>
 <td align="center">Dani</td>
+<td align="center">Theo</td>
 </tr>
 <tr>
 <td align="center"><a href="https://x.com/intent/user?screen_name=nv_sonti"><img src="https://img.shields.io/twitter/follow/nv_sonti?style=social" alt="Follow Nikhil on X" /></a></td>
 <td align="center"><a href="https://x.com/intent/user?screen_name=ThatNithin"><img src="https://img.shields.io/twitter/follow/ThatNithin?style=social" alt="Follow Nithin on X" /></a></td>
 <td align="center"><a href="https://x.com/intent/user?screen_name=dani_akash_"><img src="https://img.shields.io/twitter/follow/dani_akash_?style=social" alt="Follow Dani on X" /></a></td>
+<td align="center"><a href="https://x.com/intent/user?screen_name=GretherMurray"><img src="https://img.shields.io/twitter/follow/GretherMurray?style=social" alt="Follow Theo on X" /></a></td>
 </tr>
 </table>
 
