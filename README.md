@@ -121,27 +121,21 @@ We would love your help. The [Contributing guide](CONTRIBUTING.md) routes you: t
 >
 > [![Star BrowserOS on GitHub](https://img.shields.io/github/stars/browseros-ai/BrowserOS?style=social)](https://github.com/browseros-ai/BrowserOS)
 
-Credits: [Chromium](https://www.chromium.org/) and [ungoogled-chromium](https://github.com/ungoogled-software/ungoogled-chromium) · [AGPL-3.0](LICENSE) · © 2026 Felafax, Inc.
-
-## Creators
+---
 
 <p align="center">
-Built with ❤️ in San Francisco by
+<strong>Built with ❤️ in San Francisco</strong><br>
+Thank you to everyone who uses neo, files bugs, sends PRs, and stars the repo.
 </p>
 
-<div align="center">
-<table>
-<tr>
-<td align="center">Nikhil</td>
-<td align="center">Nithin</td>
-<td align="center">Dani</td>
-<td align="center">Theo</td>
-</tr>
-<tr>
-<td align="center"><a href="https://x.com/intent/user?screen_name=nv_sonti"><img src="https://img.shields.io/twitter/follow/nv_sonti?style=social" alt="Follow Nikhil on X" /></a></td>
-<td align="center"><a href="https://x.com/intent/user?screen_name=ThatNithin"><img src="https://img.shields.io/twitter/follow/ThatNithin?style=social" alt="Follow Nithin on X" /></a></td>
-<td align="center"><a href="https://x.com/intent/user?screen_name=dani_akash_"><img src="https://img.shields.io/twitter/follow/dani_akash_?style=social" alt="Follow Dani on X" /></a></td>
-<td align="center"><a href="https://x.com/intent/user?screen_name=GretherMurray"><img src="https://img.shields.io/twitter/follow/GretherMurray?style=social" alt="Follow Theo on X" /></a></td>
-</tr>
-</table>
-</div>
+<p align="center">
+<sub>Created by — come say hi</sub><br>
+<a href="https://x.com/nv_sonti"><img src="https://img.shields.io/badge/Nikhil-%40nv__sonti-555?style=flat&logo=x&logoColor=white&labelColor=24292f" alt="Nikhil on X (@nv_sonti)"></a>
+<a href="https://x.com/ThatNithin"><img src="https://img.shields.io/badge/Nithin-%40ThatNithin-555?style=flat&logo=x&logoColor=white&labelColor=24292f" alt="Nithin on X (@ThatNithin)"></a>
+<a href="https://x.com/dani_akash_"><img src="https://img.shields.io/badge/Dani-%40dani__akash__-555?style=flat&logo=x&logoColor=white&labelColor=24292f" alt="Dani on X (@dani_akash_)"></a>
+<a href="https://x.com/GretherMurray"><img src="https://img.shields.io/badge/Theo-%40GretherMurray-555?style=flat&logo=x&logoColor=white&labelColor=24292f" alt="Theo on X (@GretherMurray)"></a>
+</p>
+
+<p align="center">
+<sub>Credits: <a href="https://www.chromium.org/">Chromium</a> and <a href="https://github.com/ungoogled-software/ungoogled-chromium">ungoogled-chromium</a> · <a href="LICENSE">AGPL-3.0</a> · © 2026 Felafax, Inc.</sub>
+</p>
