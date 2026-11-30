@@ -437,46 +437,67 @@ impl Page {
         node
     }
 
+    fn boxed_element(&mut self, parent: usize, overflow: &str, bounds: [f64; 4]) -> usize {
+        let element = self.node(Some(parent), ELEMENT_NODE, "DIV", &[]);
+        self.boxed(element, overflow, bounds)
+    }
+
     fn text(&mut self, parent: usize, bounds: [f64; 4]) -> usize {
         let text = self.node(Some(parent), TEXT_NODE, "#text", &[]);
         self.boxed(text, "visible", bounds)
     }
 
-    fn clipped(self) -> Vec<i64> {
+    /// The clipped text of the click targets `targets`.
+    fn clipped(self, targets: &[usize]) -> Vec<i64> {
         let document = Document {
             nodes: self.nodes,
             layout: self.layout,
         };
-        let mut clipped: Vec<i64> = clipped_text(&document, &self.strings).into_iter().collect();
+        let targets = targets.iter().map(|&target| backend(target)).collect();
+        let mut clipped: Vec<i64> = clipped_text(&document, &self.strings, &targets)
+            .into_iter()
+            .collect();
         clipped.sort_unstable();
         clipped
     }
 }
 
 #[test]
-fn text_an_overflow_box_cuts_off_is_clipped() {
-    // A rolling price: a 16px window shows one digit of a column that holds all ten.
+fn text_a_box_inside_its_target_cuts_off_is_clipped() {
+    // A buy button with a rolling price: a 16px window shows one digit of a column of ten.
     let mut page = Page::new();
     let body = page.body;
-    let window = page.node(Some(body), ELEMENT_NODE, "DIV", &[]);
-    page.boxed(window, "hidden", [0.0, 100.0, 60.0, 16.0]);
-    let column = page.node(Some(window), ELEMENT_NODE, "DIV", &[]);
-    page.boxed(column, "visible", [0.0, 84.0, 9.0, 160.0]);
+    let button = page.boxed_element(body, "visible", [0.0, 80.0, 120.0, 40.0]);
+    let label = page.text(button, [0.0, 80.0, 60.0, 18.0]);
+    let window = page.boxed_element(button, "hidden", [0.0, 100.0, 60.0, 16.0]);
+    let column = page.boxed_element(window, "visible", [0.0, 84.0, 9.0, 160.0]);
     let above = page.text(column, [0.0, 84.0, 9.0, 18.0]);
     let shown = page.text(column, [0.0, 100.0, 9.0, 18.0]);
     let below = page.text(column, [0.0, 116.0, 9.0, 18.0]);
-    // Text beside the window, in a box that does not clip, stays readable.
-    let label = page.text(body, [0.0, 80.0, 40.0, 18.0]);
-    let _ = (shown, label);
+    let _ = (label, shown);
 
-    assert_eq!(page.clipped(), [backend(above), backend(below)]);
+    assert_eq!(page.clipped(&[button]), [backend(above), backend(below)]);
+}
+
+#[test]
+fn a_target_past_the_edge_of_a_box_around_it_keeps_its_text() {
+    // A carousel card half past its window still reads as itself; so does text of no target.
+    let mut page = Page::new();
+    let body = page.body;
+    let carousel = page.boxed_element(body, "hidden", [0.0, 0.0, 200.0, 120.0]);
+    let card = page.boxed_element(carousel, "visible", [170.0, 0.0, 160.0, 120.0]);
+    page.text(card, [180.0, 10.0, 60.0, 18.0]);
+    page.text(carousel, [400.0, 10.0, 60.0, 18.0]);
+
+    assert!(page.clipped(&[card]).is_empty());
 }
 
 #[test]
 fn text_inside_a_box_that_clips_only_across_is_kept_where_it_fits() {
     let mut page = Page::new();
     let body = page.body;
-    let row = page.node(Some(body), ELEMENT_NODE, "DIV", &[]);
+    let target = page.boxed_element(body, "visible", [0.0, 0.0, 400.0, 200.0]);
+    let row = page.node(Some(target), ELEMENT_NODE, "DIV", &[]);
     page.layout.node_index.push(row as i64);
     let cursor = page.string("auto");
     let visible = page.string("visible");
@@ -487,37 +508,35 @@ fn text_inside_a_box_that_clips_only_across_is_kept_where_it_fits() {
     let past_the_edge = page.text(row, [120.0, 0.0, 50.0, 18.0]);
     let _ = below;
 
-    assert_eq!(page.clipped(), [backend(past_the_edge)]);
+    assert_eq!(page.clipped(&[target]), [backend(past_the_edge)]);
+}
+
+#[test]
+fn text_a_scrolling_box_holds_is_not_clipped_by_the_boxes_around_it() {
+    // A panel that hides overflow around the box that scrolls its long contents.
+    let mut page = Page::new();
+    let body = page.body;
+    let target = page.boxed_element(body, "visible", [0.0, 0.0, 800.0, 600.0]);
+    let panel = page.boxed_element(target, "hidden", [0.0, 0.0, 800.0, 600.0]);
+    let scroller = page.boxed_element(panel, "auto", [0.0, 0.0, 800.0, 600.0]);
+    let further_down = page.text(scroller, [0.0, 2291.0, 60.0, 18.0]);
+    let window = page.boxed_element(scroller, "hidden", [0.0, 2300.0, 60.0, 16.0]);
+    let unseen_digit = page.text(window, [0.0, 2316.0, 9.0, 18.0]);
+    let _ = further_down;
+
+    assert_eq!(page.clipped(&[target]), [backend(unseen_digit)]);
 }
 
 #[test]
 fn a_capture_without_overflow_styles_clips_nothing() {
     let mut page = Page::new();
     let body = page.body;
-    let window = page.element(body, "DIV", &[], "auto");
+    let window = page.element(body, "DIV", &[], "pointer");
     let text = page.node(Some(window), TEXT_NODE, "#text", &[]);
     page.layout.node_index.push(text as i64);
     let cursor = page.string("auto");
     page.layout.styles.push(vec![cursor]);
     page.layout.bounds.push(vec![0.0, 500.0, 40.0, 20.0]);
 
-    assert!(page.clipped().is_empty());
-}
-
-#[test]
-fn text_a_scrolling_box_holds_is_not_clipped_by_the_boxes_around_it() {
-    // An app shell: a viewport-sized box that hides overflow around the box that scrolls.
-    let mut page = Page::new();
-    let body = page.body;
-    let shell = page.node(Some(body), ELEMENT_NODE, "DIV", &[]);
-    page.boxed(shell, "hidden", [0.0, 0.0, 800.0, 600.0]);
-    let scroller = page.node(Some(shell), ELEMENT_NODE, "DIV", &[]);
-    page.boxed(scroller, "auto", [0.0, 0.0, 800.0, 600.0]);
-    let below_the_fold = page.text(scroller, [0.0, 2291.0, 60.0, 18.0]);
-    let _ = below_the_fold;
-    let window = page.node(Some(scroller), ELEMENT_NODE, "DIV", &[]);
-    page.boxed(window, "hidden", [0.0, 2300.0, 60.0, 16.0]);
-    let unseen_digit = page.text(window, [0.0, 2316.0, 9.0, 18.0]);
-
-    assert_eq!(page.clipped(), [backend(unseen_digit)]);
+    assert!(page.clipped(&[window]).is_empty());
 }

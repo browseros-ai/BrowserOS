@@ -138,7 +138,7 @@ pub struct ClickScan {
     /// Clickable non-semantic elements, keyed by backend node id, each with the signals that
     /// made it one (`cursor:pointer`, `clickable`, `tabindex`).
     pub hits: HashMap<i64, Vec<String>>,
-    /// Text nodes an `overflow` box cuts off, by backend node id. See [`clipped_text`].
+    /// Text nodes a box inside their target cuts off, by backend node id. See [`clipped_text`].
     pub clipped_text: HashSet<i64>,
 }
 
@@ -154,9 +154,11 @@ pub async fn find_clickables(
     }
     let capture = snapshots.capture(session, budget).await?;
     let selected = select_document(&capture, document).ok_or(FrameReadReason::NotFound)?;
+    let hits = clickables(selected, &capture.strings);
+    let targets = hits.keys().copied().collect();
     Ok(ClickScan {
-        hits: clickables(selected, &capture.strings),
-        clipped_text: clipped_text(selected, &capture.strings),
+        clipped_text: clipped_text(selected, &capture.strings, &targets),
+        hits,
     })
 }
 
@@ -297,22 +299,29 @@ fn clickables(document: &Document, strings: &[String]) -> HashMap<i64, Vec<Strin
         .collect()
 }
 
-/// Text nodes that are rendered but mostly outside a box whose `overflow` cuts them off, such as
-/// the unseen digits of a rolling price counter. The accessibility tree reads them like any
-/// other text. A scrolling box neither clips what it holds nor lets the boxes around it clip
-/// that: scrolling shows it. Clipping follows DOM ancestors, so text positioned out of an
-/// ancestor's containing block may count as clipped when it is not.
-fn clipped_text(document: &Document, strings: &[String]) -> HashSet<i64> {
+/// Text nodes inside a click target (`targets`, by backend node id) that are rendered but mostly
+/// outside a box of that target whose `overflow` cuts them off, such as the unseen digits of a
+/// rolling price counter. The accessibility tree reads them like any other text. Boxes around
+/// the target do not count: a carousel card past its window's edge still reads as itself. A
+/// scrolling box neither clips what it holds nor lets the boxes around it clip that: scrolling
+/// shows it. Clipping follows DOM ancestors, so text positioned out of an ancestor's containing
+/// block may count as clipped when it is not.
+fn clipped_text(document: &Document, strings: &[String], targets: &HashSet<i64>) -> HashSet<i64> {
     let view = View::new(document, strings);
     let count = view.len();
     // DOMSnapshot lists nodes in pre-order, so a parent's clip is known before its children's.
     let mut clip: Vec<Option<Rect>> = vec![None; count];
+    let mut in_target = vec![false; count];
     let mut clipped = HashSet::new();
     for i in 0..count {
         let Some(parent) = view.parent(i).filter(|&parent| parent < i) else {
             continue;
         };
-        let mut inherited = clip[parent];
+        let parent_is_target = view
+            .backend_id(parent)
+            .is_some_and(|id| targets.contains(&id));
+        in_target[i] = parent_is_target || in_target[parent];
+        let mut inherited = if parent_is_target { None } else { clip[parent] };
         if let Some(layout) = view.layout(parent)
             && let Some(bounds) = view.bounds(layout)
         {
@@ -344,7 +353,7 @@ fn clipped_text(document: &Document, strings: &[String]) -> HashSet<i64> {
             }
         }
         clip[i] = inherited;
-        if view.node_type(i) != Some(TEXT_NODE) {
+        if !in_target[i] || view.node_type(i) != Some(TEXT_NODE) {
             continue;
         }
         let (Some(window), Some(text)) = (inherited, view.layout(i).and_then(|l| view.bounds(l)))
