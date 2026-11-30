@@ -218,7 +218,7 @@ impl OutputStore {
     ) -> io::Result<PathBuf> {
         if !self.root.is_absolute() {
             return Err(io::Error::other(
-                "Tool output root must be an absolute, non-root directory",
+                "Tool output root must be an absolute, non-root directory; set HOME, USERPROFILE or BROWSEROS_OUTPUT_DIR",
             ));
         }
         if bytes.len() > MAX_PART_BYTES {
