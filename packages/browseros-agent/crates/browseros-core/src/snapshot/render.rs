@@ -358,12 +358,17 @@ fn with_same_origin_path<'l>(line: &'l str, page: &url::Url) -> std::borrow::Cow
 }
 
 /// `href` from its path on, as written: re-serializing through a parser would re-encode it.
+/// None for a path starting `//` (or `/\`, read the same way), which would resolve as a url on
+/// another host.
 fn path_of(href: &str) -> Option<String> {
     let after_scheme = &href[href.find("://")? + 3..];
     let path_start = after_scheme
         .find(['/', '?', '#'])
         .unwrap_or(after_scheme.len());
     let path = &after_scheme[path_start..];
+    if path.starts_with("//") || path.starts_with("/\\") {
+        return None;
+    }
     Some(if path.starts_with('/') {
         path.to_string()
     } else {
@@ -1481,6 +1486,23 @@ mod tests {
         assert_eq!(interactive(&nodes, "https://news.example/"), expected);
         assert_eq!(interactive(&nodes, "about:blank"), expected);
         assert_eq!(interactive(&nodes, ""), expected);
+    }
+
+    #[test]
+    fn a_path_that_would_read_as_another_host_keeps_the_whole_url() {
+        let nodes = vec![
+            ax("1", "RootWebArea", &["2", "3"]),
+            link_to("2", "odd", "https://news.example//other.example/x", 100),
+            link_to("3", "slash", "https://news.example/\\other.example/x", 101),
+        ];
+        assert_eq!(
+            interactive(&nodes, "https://news.example/"),
+            [
+                "- link \"odd\" [ref=e1] [url=\"https://news.example//other.example/x\"]",
+                "- link \"slash\" [ref=e2] [url=\"https://news.example/\\\\other.example/x\"]",
+            ]
+            .join("\n")
+        );
     }
 
     #[test]
