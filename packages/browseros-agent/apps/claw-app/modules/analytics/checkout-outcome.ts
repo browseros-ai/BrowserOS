@@ -7,12 +7,14 @@
  * or gets too old, so its result is reported once even when the reader leaves
  * the ultrafast page or reloads before paying. Whichever tab or screen sees the
  * payment first claims the checkout and reports it; the rest find nothing to
- * claim. Stripe's webhooks on the gateway stay the source of truth for revenue.
+ * claim. A payment seen before PostHog can send is kept, marked paid, until it
+ * can. Stripe's webhooks on the gateway stay the source of truth for revenue.
  */
 
 import type { Plan } from '@browseros/claw-api'
 import { isCardTrial, trialDaysLeft } from '@/modules/plan/trial.helpers'
 import { AnalyticsEvent, track } from './events'
+import { isCapturing } from './posthog'
 
 export const PENDING_CHECKOUT_KEY = 'proPendingCheckout:v1'
 // Every new tab page shares the stored checkout, so claiming it is one
@@ -21,18 +23,31 @@ const LOCK_NAME = 'pro-pending-checkout'
 /** Stripe's payment page closes after about 31 minutes, so a checkout older than this can't be paid. */
 export const PENDING_CHECKOUT_TTL_MS = 2 * 60 * 60 * 1000
 
+/** What a paid checkout reports, kept while PostHog can't send it yet. */
+export interface PaidCheckout {
+  trial: boolean
+  daysLeft: number | null
+  onProPage: boolean
+}
+
 export interface PendingCheckout {
   checkoutId: string
   startedAt: number
+  /** Set once the payment was seen, so it is never polled or applied again. */
+  paid?: PaidCheckout
 }
 
-// Where storage is refused, this tab still remembers its own checkout.
+// Where storage is refused or full, this tab still remembers its own checkout.
 let inMemory: string | null = null
+// A full storage can refuse writes and still serve reads, which would hand
+// back the value from before the failed write.
+let lastWriteFailed = false
 let cachedRaw: string | null = null
 let cachedPending: PendingCheckout | null = null
 const listeners = new Set<() => void>()
 
 function readRaw(): string | null {
+  if (lastWriteFailed) return inMemory
   try {
     return localStorage.getItem(PENDING_CHECKOUT_KEY)
   } catch {
@@ -45,10 +60,28 @@ function writeRaw(raw: string | null): void {
   try {
     if (raw === null) localStorage.removeItem(PENDING_CHECKOUT_KEY)
     else localStorage.setItem(PENDING_CHECKOUT_KEY, raw)
+    lastWriteFailed = false
   } catch {
-    // The in-memory copy above is all this tab has.
+    lastWriteFailed = true
   }
   for (const listener of listeners) listener()
+}
+
+function parsePaid(value: unknown): PaidCheckout | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const paid = value as Partial<PaidCheckout>
+  if (
+    typeof paid.trial !== 'boolean' ||
+    typeof paid.onProPage !== 'boolean' ||
+    (paid.daysLeft !== null && typeof paid.daysLeft !== 'number')
+  ) {
+    return undefined
+  }
+  return {
+    trial: paid.trial,
+    daysLeft: paid.daysLeft,
+    onProPage: paid.onProPage,
+  }
 }
 
 function parse(raw: string | null): PendingCheckout | null {
@@ -61,7 +94,12 @@ function parse(raw: string | null): PendingCheckout | null {
     ) {
       return null
     }
-    return { checkoutId: value.checkoutId, startedAt: value.startedAt }
+    const paid = parsePaid(value.paid)
+    return {
+      checkoutId: value.checkoutId,
+      startedAt: value.startedAt,
+      ...(paid ? { paid } : {}),
+    }
   } catch {
     return null
   }
@@ -106,38 +144,64 @@ export function forgetCheckout(checkoutId: string): void {
   if (parse(readRaw())?.checkoutId === checkoutId) writeRaw(null)
 }
 
+function send(paid: PaidCheckout): void {
+  track(AnalyticsEvent.ProCheckoutCompleted, {
+    trial: paid.trial,
+    on_pro_page: paid.onProPage,
+  })
+  if (paid.trial && paid.daysLeft !== null) {
+    track(AnalyticsEvent.TrialStarted, { days_left: paid.daysLeft })
+  }
+}
+
+/**
+ * Reports `checkoutId`'s payment once if it is still waiting. Before PostHog
+ * can send, the payment is only marked paid, and a later call sends it.
+ */
+async function claim(checkoutId: string, seen: PaidCheckout): Promise<void> {
+  const run = () => {
+    const pending = parse(readRaw())
+    if (pending?.checkoutId !== checkoutId) return
+    const paid = pending.paid ?? seen
+    if (!isCapturing()) {
+      if (!pending.paid) writeRaw(JSON.stringify({ ...pending, paid }))
+      return
+    }
+    writeRaw(null)
+    send(paid)
+  }
+  const locks = globalThis.navigator?.locks
+  if (!locks) {
+    run()
+    return
+  }
+  try {
+    await locks.request(LOCK_NAME, { mode: 'exclusive' }, run)
+  } catch {
+    // A browser that refuses the lock still gets this tab's answer.
+    run()
+  }
+}
+
 /**
  * Reports a paid checkout once: `pro_checkout_completed`, and
  * `ultrafast_trial_started` for a card trial. Only the caller that finds
  * `checkoutId` still waiting reports it, so a second screen or tab sends nothing.
  */
-export async function reportCheckoutPaid(
+export function reportCheckoutPaid(
   checkoutId: string,
   plan: Plan,
   onProPage: boolean,
 ): Promise<void> {
-  const claim = () => {
-    if (parse(readRaw())?.checkoutId !== checkoutId) return
-    writeRaw(null)
-    const trial = isCardTrial(plan)
-    track(AnalyticsEvent.ProCheckoutCompleted, {
-      trial,
-      on_pro_page: onProPage,
-    })
-    const daysLeft = trialDaysLeft(plan, Date.now())
-    if (trial && daysLeft !== null) {
-      track(AnalyticsEvent.TrialStarted, { days_left: daysLeft })
-    }
-  }
-  const locks = globalThis.navigator?.locks
-  if (!locks) {
-    claim()
-    return
-  }
-  try {
-    await locks.request(LOCK_NAME, { mode: 'exclusive' }, claim)
-  } catch {
-    // A browser that refuses the lock still gets this tab's answer.
-    claim()
-  }
+  return claim(checkoutId, {
+    trial: isCardTrial(plan),
+    daysLeft: trialDaysLeft(plan, Date.now()),
+    onProPage,
+  })
+}
+
+/** Sends a payment that was marked paid before PostHog could send it. */
+export function reportMarkedPayment(pending: PendingCheckout): Promise<void> {
+  if (!pending.paid) return Promise.resolve()
+  return claim(pending.checkoutId, pending.paid)
 }

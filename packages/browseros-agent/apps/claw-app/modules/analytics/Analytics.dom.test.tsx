@@ -28,12 +28,14 @@ const api = await import('@/modules/api/client')
 const posthog = await import('./posthog')
 
 const captured: { event: string; properties: Record<string, unknown> }[] = []
+let capturing = true
 mock.module('./posthog', () => ({
   ...posthog,
   applyTelemetry: () => {},
-  isCapturing: () => true,
+  isCapturing: () => capturing,
   // The real sanitizer adds the plan the way a sent event carries it.
   capture: (event: string, properties?: Record<string, unknown>) => {
+    if (!capturing) return
     captured.push({
       event,
       properties: posthog.sanitizeProperties(properties ?? {}),
@@ -55,14 +57,21 @@ mock.module('@/modules/api/client', () => ({
       new Promise<Plan>((resolve) => {
         resolvePlan = resolve
       }),
-    getPlanCheckout: async (): Promise<PlanCheckoutStatus> => checkoutStatus,
+    getPlanCheckout: async (): Promise<PlanCheckoutStatus> => {
+      checkoutAsks += 1
+      return checkoutStatus
+    },
   }),
 }))
 
 let checkoutStatus: PlanCheckoutStatus = { status: 'open', plan: null }
+let checkoutAsks = 0
 
 const { Analytics } = await import('./Analytics')
-const { pendingCheckout, rememberCheckout } = await import('./checkout-outcome')
+const { pendingCheckout, rememberCheckout, reportCheckoutPaid } = await import(
+  './checkout-outcome'
+)
+const { usePlan } = await import('@/modules/api/plan.hooks')
 
 afterAll(() => mock.restore())
 
@@ -108,6 +117,8 @@ async function settle() {
 
 beforeEach(async () => {
   captured.length = 0
+  capturing = true
+  checkoutAsks = 0
   posthog.setPlanContext(null)
   const dom = parseHTML(
     '<!doctype html><html><body><div id="root"></div></body></html>',
@@ -211,6 +222,42 @@ describe('a checkout paid away from the ultrafast page', () => {
     expect(
       captured.filter((entry) => entry.event === 'pro_checkout_completed'),
     ).toHaveLength(0)
+    expect(pendingCheckout()).toBeNull()
+  })
+
+  it('tests that after a reload a payment already seen is sent without asking again or touching the plan', async () => {
+    // Paid on the ultrafast page before PostHog could send, then reloaded.
+    capturing = false
+    rememberCheckout('checkout-3')
+    await reportCheckoutPaid('checkout-3', ULTRAFAST, true)
+    capturing = true
+    // The checkout's old answer no longer matches this computer's plan.
+    checkoutStatus = { status: 'complete', plan: ULTRAFAST }
+    const now: Plan = { ...ULTRAFAST, status: 'ending', endsAt: 1 }
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={['/skills']}>
+            <Analytics />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      )
+    })
+    await settle()
+    await act(async () => resolvePlan(now))
+    await settle()
+
+    expect(checkoutAsks).toBe(0)
+    const cached: unknown = client.getQueryData(usePlan.getKey())
+    expect(cached).toEqual(now)
+    const completed = captured.filter(
+      (entry) => entry.event === 'pro_checkout_completed',
+    )
+    expect(completed).toHaveLength(1)
+    expect(completed[0]?.properties).toMatchObject({ on_pro_page: true })
     expect(pendingCheckout()).toBeNull()
   })
 })

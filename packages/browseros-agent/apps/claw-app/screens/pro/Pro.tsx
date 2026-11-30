@@ -80,7 +80,7 @@ export function Pro() {
   const [cancelOpen, setCancelOpen] = useState(false)
   const [tourAt, setTourAt] = useState<number | null>(null)
   const [tourOpens, setTourOpens] = useState(0)
-  const noteVisit = useProVisit()
+  const noteVisit = useProVisit(plan.isSuccess)
   // Show me how, on a feature box or the savings hero, opens the tour at that feature.
   const showMe = (step: number, source: 'feature_tile' | 'savings_hero') => {
     setTourOpens((count) => count + 1)

@@ -280,6 +280,8 @@ mock.module('@/modules/api/client', () => ({
 const captured: { event: string; properties?: Record<string, unknown> }[] = []
 mock.module('@/modules/analytics/posthog', () => ({
   ...posthog,
+  // PostHog is ready: a payment seen on the page is sent at once.
+  isCapturing: () => true,
   capture: (event: string, properties?: Record<string, unknown>) => {
     captured.push({ event, properties })
   },
@@ -978,6 +980,66 @@ describe('what the reader does on the page', () => {
     const { createRoot } = await import('react-dom/client')
     root = createRoot(container)
   })
+
+  it('tests that a page still loading is not counted as read, and the first screenful counts once it shows', async () => {
+    // A window as tall as the page: whatever is showing is read to the end.
+    Object.defineProperty(window, 'innerHeight', {
+      configurable: true,
+      value: 800,
+    })
+    Object.defineProperty(window, 'scrollY', { configurable: true, value: 0 })
+    Object.defineProperty(document.documentElement, 'scrollHeight', {
+      configurable: true,
+      value: 800,
+    })
+    let resolvePlan: (plan: Plan) => void = () => {}
+    server.plan = () =>
+      new Promise<Plan>((resolve) => {
+        resolvePlan = resolve
+      })
+    await mount()
+    await new Promise((resolve) => setTimeout(resolve, 2_100))
+    expect(text()).not.toContain('Get ultrafast')
+
+    await act(async () => resolvePlan(planOf()))
+    await settle()
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 2_100))
+    })
+    await act(async () => root.unmount())
+    await settle()
+
+    expect(events('pro_page_left')[0]?.properties).toMatchObject({
+      max_scroll_pct: 100,
+    })
+    const { createRoot } = await import('react-dom/client')
+    root = createRoot(container)
+  }, 10_000)
+
+  it('tests that leaving while the page still loads reads nothing', async () => {
+    Object.defineProperty(window, 'innerHeight', {
+      configurable: true,
+      value: 800,
+    })
+    Object.defineProperty(window, 'scrollY', { configurable: true, value: 0 })
+    Object.defineProperty(document.documentElement, 'scrollHeight', {
+      configurable: true,
+      value: 800,
+    })
+    server.plan = () => new Promise<Plan>(() => {})
+    await mount()
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 2_100))
+    })
+    await act(async () => root.unmount())
+    await settle()
+
+    expect(events('pro_page_left')[0]?.properties).toMatchObject({
+      max_scroll_pct: 0,
+    })
+    const { createRoot } = await import('react-dom/client')
+    root = createRoot(container)
+  }, 10_000)
 
   it('tests that a visit that started checkout says so', async () => {
     await mount()

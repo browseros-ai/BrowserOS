@@ -224,12 +224,18 @@ function pageScrollPercent(): number {
   return scrollPercent(window.scrollY, window.innerHeight, page.scrollHeight)
 }
 
+function noteScroll(visit: { maxScrollPercent: number }): void {
+  const percent = pageScrollPercent()
+  if (percent > visit.maxScrollPercent) visit.maxScrollPercent = percent
+}
+
 /**
  * One `pro_page_left` per visit to the ultrafast page: how long it stayed open,
- * how far down it was read, and what was tried. Returns the call that notes
- * an action as it happens.
+ * how far down it was read, and what was tried. `loaded` says the page shows
+ * its content rather than a placeholder. Returns the call that notes an action
+ * as it happens.
  */
-export function useProVisit(): (action: ProVisitAction) => void {
+export function useProVisit(loaded: boolean): (action: ProVisitAction) => void {
   const visit = useRef(newProVisit(Date.now()))
   const leaving = useRef<ReturnType<typeof setTimeout> | null>(null)
 
@@ -241,12 +247,7 @@ export function useProVisit(): (action: ProVisitAction) => void {
     else visit.current = newProVisit(Date.now())
     leaving.current = null
     let reported = false
-    const measure = () => {
-      const percent = pageScrollPercent()
-      if (percent > visit.current.maxScrollPercent) {
-        visit.current.maxScrollPercent = percent
-      }
-    }
+    const measure = () => noteScroll(visit.current)
     const report = () => {
       if (reported) return
       reported = true
@@ -259,18 +260,23 @@ export function useProVisit(): (action: ProVisitAction) => void {
       measure()
       report()
     }
-    // The first screenful counts once the page has loaded, not its placeholder.
-    const firstLook = setTimeout(measure, FIRST_LOOK_MS)
     window.addEventListener('scroll', measure, { passive: true })
     window.addEventListener('pagehide', closeTab)
     return () => {
-      clearTimeout(firstLook)
       window.removeEventListener('scroll', measure)
       window.removeEventListener('pagehide', closeTab)
       // By now the page has left the DOM, so the depth reached so far stands.
       leaving.current = setTimeout(report, 0)
     }
   }, [])
+
+  // The first screenful counts once the content shows: a short placeholder
+  // fits the window and would read as the whole page seen.
+  useEffect(() => {
+    if (!loaded) return
+    const firstLook = setTimeout(() => noteScroll(visit.current), FIRST_LOOK_MS)
+    return () => clearTimeout(firstLook)
+  }, [loaded])
 
   return (action) => {
     visit.current[action] = true

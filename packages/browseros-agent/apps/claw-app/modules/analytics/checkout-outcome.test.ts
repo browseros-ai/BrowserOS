@@ -9,16 +9,20 @@ import type { Plan } from '@browseros/claw-api'
 import * as posthog from './posthog'
 
 const captured: { event: string; properties?: Record<string, unknown> }[] = []
+let capturing = true
 mock.module('./posthog', () => ({
   ...posthog,
-  isCapturing: () => true,
+  isCapturing: () => capturing,
   capture: (event: string, properties?: Record<string, unknown>) => {
+    if (!capturing) return
     captured.push({ event, properties })
   },
 }))
 
 const storage: Record<string, string> = {}
 let storageRefused = false
+// A full storage still reads, but refuses to save.
+let storageFull = false
 Object.defineProperty(globalThis, 'localStorage', {
   configurable: true,
   value: {
@@ -27,7 +31,7 @@ Object.defineProperty(globalThis, 'localStorage', {
       return storage[key] ?? null
     },
     setItem: (key: string, value: string) => {
-      if (storageRefused) throw new Error('refused')
+      if (storageRefused || storageFull) throw new Error('refused')
       storage[key] = value
     },
     removeItem: (key: string) => {
@@ -44,6 +48,7 @@ const {
   pendingCheckout,
   rememberCheckout,
   reportCheckoutPaid,
+  reportMarkedPayment,
 } = await import('./checkout-outcome')
 const { checkoutWatchInterval } = await import('./checkout-outcome.hooks')
 
@@ -71,6 +76,8 @@ const CARD_TRIAL: Plan = {
 
 beforeEach(() => {
   storageRefused = false
+  storageFull = false
+  capturing = true
   captured.length = 0
   for (const key of Object.keys(storage)) delete storage[key]
 })
@@ -151,6 +158,45 @@ describe('a started checkout', () => {
     await reportCheckoutPaid('checkout-1', PAID, true)
     expect(names()).toEqual(['pro_checkout_completed'])
   })
+
+  it('tests that a tab whose storage is full still reports its new checkout', async () => {
+    rememberCheckout('checkout-1')
+    storageFull = true
+    rememberCheckout('checkout-2')
+    expect(pendingCheckout()?.checkoutId).toBe('checkout-2')
+
+    await reportCheckoutPaid('checkout-2', PAID, true)
+    expect(names()).toEqual(['pro_checkout_completed'])
+    expect(pendingCheckout()).toBeNull()
+  })
+})
+
+describe('a payment seen before PostHog can send', () => {
+  it('tests that it is kept, marked paid, and sent once PostHog is ready', async () => {
+    capturing = false
+    rememberCheckout('checkout-1')
+    await reportCheckoutPaid('checkout-1', CARD_TRIAL, true)
+
+    expect(captured).toEqual([])
+    const kept = pendingCheckout()
+    expect(kept?.checkoutId).toBe('checkout-1')
+    expect(kept?.paid).toEqual({ trial: true, daysLeft: 7, onProPage: true })
+
+    // Another screen seeing the same payment later doesn't change what is sent.
+    await reportCheckoutPaid('checkout-1', CARD_TRIAL, false)
+    capturing = true
+    if (kept) await reportMarkedPayment(kept)
+    if (kept) await reportMarkedPayment(kept)
+
+    expect(captured).toEqual([
+      {
+        event: 'pro_checkout_completed',
+        properties: { trial: true, on_pro_page: true },
+      },
+      { event: 'ultrafast_trial_started', properties: { days_left: 7 } },
+    ])
+    expect(pendingCheckout()).toBeNull()
+  })
 })
 
 describe('two tabs seeing the payment at once', () => {
@@ -203,5 +249,23 @@ describe('how often the app asks about a waiting checkout', () => {
     expect(
       checkoutWatchInterval(pending, { status: 'complete', plan: null }, 0),
     ).toBe(10_000)
+  })
+
+  it('tests that it stops once the checkout is too old to pay', () => {
+    expect(
+      checkoutWatchInterval(
+        pending,
+        { status: 'open', plan: null },
+        PENDING_CHECKOUT_TTL_MS + 1,
+      ),
+    ).toBe(false)
+  })
+
+  it('tests that it never asks again about a payment already seen', () => {
+    const paid = {
+      ...pending,
+      paid: { trial: false, daysLeft: null, onProPage: false },
+    }
+    expect(checkoutWatchInterval(paid, undefined, 60_000)).toBe(false)
   })
 })

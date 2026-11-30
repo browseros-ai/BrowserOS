@@ -12,9 +12,11 @@ import { usePlan, usePlanCheckout } from '@/modules/api/plan.hooks'
 import { useCaptureReady } from './capture.hooks'
 import {
   forgetCheckout,
+  PENDING_CHECKOUT_TTL_MS,
   type PendingCheckout,
   pendingCheckout,
   reportCheckoutPaid,
+  reportMarkedPayment,
   subscribeToPendingCheckout,
 } from './checkout-outcome'
 
@@ -29,7 +31,8 @@ export function checkoutWatchInterval(
   status: PlanCheckoutStatus | undefined,
   now: number,
 ): number | false {
-  if (!pending) return false
+  if (!pending || pending.paid) return false
+  if (now - pending.startedAt > PENDING_CHECKOUT_TTL_MS) return false
   if (status?.status === 'expired') return false
   if (status?.status === 'complete' && status.plan) return false
   return now - pending.startedAt < OPEN_WINDOW_MS ? OPEN_POLL_MS : LATE_POLL_MS
@@ -49,18 +52,20 @@ export function useCheckoutWatch(): void {
     pendingCheckout,
     () => null,
   )
+  // A payment already seen is never asked about again: after a reload, its
+  // old answer would overwrite the plan this computer has now.
+  const waiting = pending && !pending.paid ? pending : null
   const poll = usePlanCheckout({
-    variables: pending ? { checkoutId: pending.checkoutId } : skipToken,
+    variables: waiting ? { checkoutId: waiting.checkoutId } : skipToken,
     refetchInterval: (query) =>
-      checkoutWatchInterval(pending, query.state.data, Date.now()),
+      checkoutWatchInterval(waiting, query.state.data, Date.now()),
   })
-  const status = pending ? poll.data : undefined
-  const checkoutId = pending?.checkoutId
+  const status = waiting ? poll.data : undefined
+  const checkoutId = waiting?.checkoutId
   const onProPage = pathname === '/pro'
   const applied = useRef<string | null>(null)
 
   // A query has no success callback, so the poll's outcome is acted on here.
-  // A payment waits for PostHog to be ready, so its report isn't lost.
   useEffect(() => {
     if (!checkoutId || !status) return
     if (status.status === 'expired') {
@@ -73,6 +78,11 @@ export function useCheckoutWatch(): void {
       applied.current = checkoutId
       queryClient.setQueryData(usePlan.getKey(), status.plan)
     }
-    if (capturing) void reportCheckoutPaid(checkoutId, status.plan, onProPage)
-  }, [checkoutId, status, capturing, onProPage, queryClient])
+    void reportCheckoutPaid(checkoutId, status.plan, onProPage)
+  }, [checkoutId, status, onProPage, queryClient])
+
+  // A payment seen before PostHog was ready is sent once it is.
+  useEffect(() => {
+    if (capturing && pending?.paid) void reportMarkedPayment(pending)
+  }, [capturing, pending])
 }
