@@ -319,44 +319,20 @@ impl PageSignals {
     /// serialize their arguments for the inspector, which pages time to detect DevTools and
     /// then blank or close themselves. Enabling it makes the browser replay the stored
     /// history before it answers; the disable follows the enable immediately on the same
-    /// session, in order, so reporting is on only for the brief span between the pair.
+    /// session, in order, so reporting is on only for the brief span between the pair
+    /// ([`Self::replay_console_history`]).
     pub async fn harvest_console(
         &self,
         page_id: &PageId,
         session: &ProtocolSession,
     ) -> Result<(), CoreError> {
-        let Some(session_id) = session.session_id().cloned() else {
-            return Ok(());
-        };
         if !self.allowed(page_id) {
             return Ok(());
         }
-        // A held lease keeps reporting on, so the listener below already records the page's
-        // console live; the pair would switch it off under the lease's holder.
-        let Some(_turn) = self.runtime.unleased_turn(&session_id).await else {
+        let Some(replayed) = self.replay_console_history(session).await? else {
             return Ok(());
         };
-        let mut events = self.cdp.events();
-        // Enable, then disable, as an ordered pair on the same session. send_value re-runs
-        // page admission before each call, so issuing the two concurrently let their
-        // admissions finish out of order and could put Runtime.disable on the wire before
-        // Runtime.enable, leaving reporting on (the live test uses an unguarded session and
-        // misses this). CDP keeps a session's messages in order, so an ordered pair always
-        // applies enable before disable.
-        session.send_value("Runtime.enable", json!({})).await?;
-        session.send_value("Runtime.disable", json!({})).await?;
-        loop {
-            let event = match events.try_recv() {
-                Ok(event) => event,
-                Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
-                    warn!("console harvest lagged by {skipped} CDP event(s)");
-                    continue;
-                }
-                Err(_) => break,
-            };
-            if event.session_id.as_ref() != Some(&session_id) {
-                continue;
-            }
+        for event in replayed {
             match event.method.as_str() {
                 "Runtime.consoleAPICalled" => {
                     if let Some(entry) = console_entry_from_params(&event.params) {
@@ -370,6 +346,59 @@ impl PageSignals {
             }
         }
         Ok(())
+    }
+
+    /// Every console message and uncaught exception the browser still stores for `session`'s
+    /// page, of any level, oldest first, as the raw `Runtime.consoleAPICalled` and
+    /// `Runtime.exceptionThrown` events it replays when `Runtime` is enabled.
+    ///
+    /// `None` while a [`crate::RuntimeLease`] holds `Runtime` on: the browser replays only when
+    /// reporting switches on, and switching it off here would cut the lease holder's live
+    /// reports. Otherwise reporting is on only between an enable and the disable that follows
+    /// it on the same session, the window [`Self::harvest_console`] already opens for an action.
+    pub async fn replay_console_history(
+        &self,
+        session: &ProtocolSession,
+    ) -> Result<Option<Vec<CdpEvent>>, CoreError> {
+        let Some(session_id) = session.session_id().cloned() else {
+            return Ok(Some(Vec::new()));
+        };
+        // A held lease keeps reporting on, so the listener below already records the page's
+        // console live; the pair would switch it off under the lease's holder.
+        let Some(_turn) = self.runtime.unleased_turn(&session_id).await else {
+            return Ok(None);
+        };
+        let mut events = self.cdp.events();
+        // Enable, then disable, as an ordered pair on the same session. send_value re-runs
+        // page admission before each call, so issuing the two concurrently let their
+        // admissions finish out of order and could put Runtime.disable on the wire before
+        // Runtime.enable, leaving reporting on (the live test uses an unguarded session and
+        // misses this). CDP keeps a session's messages in order, so an ordered pair always
+        // applies enable before disable, and the browser sends its replay before it answers
+        // the enable, so every replayed event is already queued on `events` below.
+        session.send_value("Runtime.enable", json!({})).await?;
+        session.send_value("Runtime.disable", json!({})).await?;
+        let mut replayed = Vec::new();
+        loop {
+            let event = match events.try_recv() {
+                Ok(event) => event,
+                Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                    warn!("console harvest lagged by {skipped} CDP event(s)");
+                    continue;
+                }
+                Err(_) => break,
+            };
+            if event.session_id.as_ref() != Some(&session_id) {
+                continue;
+            }
+            if matches!(
+                event.method.as_str(),
+                "Runtime.consoleAPICalled" | "Runtime.exceptionThrown"
+            ) {
+                replayed.push(CdpEvent::clone(&event));
+            }
+        }
+        Ok(Some(replayed))
     }
 
     #[must_use]
@@ -1387,6 +1416,79 @@ mod tests {
             texts(&signals.console_entries(&page_id)),
             vec!["save failed", "TypeError: x"]
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_replay_returns_every_stored_report_and_leaves_reporting_off()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (signals, connection, _page_id) = harness();
+        connection.store_console(
+            "Runtime.consoleAPICalled",
+            json!({
+                "type": "log",
+                "args": [{ "type": "string", "value": "booted" }],
+                "timestamp": 1.0
+            }),
+        );
+        connection.store_console(
+            "Runtime.consoleAPICalled",
+            console_error("save failed", 2.0),
+        );
+        connection.store_console("Runtime.exceptionThrown", uncaught("TypeError: x", 3.0));
+        // Another session's history is not this page's.
+        connection.emit(
+            "Runtime.consoleAPICalled",
+            console_error("elsewhere", 1.5),
+            Some("session-9"),
+        );
+        let session =
+            ProtocolSession::for_session(connection.clone(), SessionId::from("session-7"));
+
+        let replayed = signals
+            .replay_console_history(&session)
+            .await?
+            .ok_or("no lease is held, so the browser replays")?;
+
+        let methods: Vec<_> = replayed.iter().map(|event| event.method.as_str()).collect();
+        assert_eq!(
+            methods,
+            vec![
+                "Runtime.consoleAPICalled",
+                "Runtime.consoleAPICalled",
+                "Runtime.exceptionThrown"
+            ]
+        );
+        assert_eq!(replayed[0].params["args"][0]["value"], "booted");
+        let runtime: Vec<_> = connection
+            .sent_calls()
+            .into_iter()
+            .filter(|call| call.method.starts_with("Runtime."))
+            .map(|call| call.method)
+            .collect();
+        assert_eq!(runtime, vec!["Runtime.enable", "Runtime.disable"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_replay_under_a_held_lease_sends_nothing() -> Result<(), Box<dyn std::error::Error>> {
+        let (signals, connection, _page_id) = harness();
+        connection.store_console(
+            "Runtime.consoleAPICalled",
+            console_error("save failed", 2.0),
+        );
+        let session =
+            ProtocolSession::for_session(connection.clone(), SessionId::from("session-7"));
+        let _lease = signals.runtime_leases().acquire(&session, 0.0).await?;
+        let before = connection.sent_calls().len();
+
+        let replayed = signals.replay_console_history(&session).await?;
+
+        assert!(
+            replayed.is_none(),
+            "a held lease keeps Runtime on: no replay"
+        );
+        assert_eq!(connection.sent_calls().len(), before);
         Ok(())
     }
 
