@@ -192,10 +192,21 @@ impl RenderContext<'_, '_> {
         Some(visible_value(name, &value, in_card_form).into_owned())
     }
 
-    /// The words under `node`, as one line short enough to serve as a name. Text that is not
-    /// shown, ignored by the tree (`aria-hidden`) or cut off by an `overflow` box, is not read.
-    /// With `skip_targets`, a descendant that renders as a target of its own keeps its words.
+    /// The words under `node`, as one line short enough to serve as a name. Text the tree
+    /// ignores (`aria-hidden`) is not read, nor text an `overflow` box cuts off unless that is
+    /// all there is: a target whose only words are scrolled or slid out of view still has a
+    /// name. With `skip_targets`, a descendant that renders as a target of its own keeps its
+    /// words.
     fn text_of(&self, node: &AxNode, skip_targets: bool) -> String {
+        let shown = self.words_of(node, skip_targets, true);
+        if shown.is_empty() {
+            self.words_of(node, skip_targets, false)
+        } else {
+            shown
+        }
+    }
+
+    fn words_of(&self, node: &AxNode, skip_targets: bool, skip_clipped: bool) -> String {
         const MAX_CHARS: usize = 100;
         let mut text = String::new();
         let mut chars = 0;
@@ -212,7 +223,7 @@ impl RenderContext<'_, '_> {
                 continue;
             }
             if str_val(child.role.as_ref()).as_deref() == Some("StaticText") {
-                if child.ignored.unwrap_or(false) || self.is_clipped(child) {
+                if child.ignored.unwrap_or(false) || (skip_clipped && self.is_clipped(child)) {
                     continue;
                 }
                 for word in str_val(child.name.as_ref())
@@ -1363,6 +1374,32 @@ mod tests {
         assert_eq!(
             render_snapshot(&nodes, &mut opts).text,
             "- generic \"Buy now at ₹ 6\" [ref=e1] [cursor=pointer]"
+        );
+    }
+
+    #[test]
+    fn a_clickable_generic_whose_words_are_all_cut_off_is_still_read_by_them() {
+        // A slide of a carousel that is out of view: its words are all it has to go by.
+        let mut nodes = vec![
+            ax("1", "RootWebArea", &["2"]),
+            ax("2", "generic", &["3"]),
+            ax("3", "StaticText", &[]),
+        ];
+        nodes[1].backend_dom_node_id = Some(1);
+        nodes[2].name = Some(name("Key Highlights"));
+        nodes[2].backend_dom_node_id = Some(2);
+        let mut refs = RefMap::new();
+        let mut opts = RenderOptions {
+            refs: &mut refs,
+            frame_id: None,
+            document_id: None,
+            cursor_hits: Some(HashMap::from([(1, vec!["cursor:pointer".to_string()])])),
+            clipped_text: Some([2].into_iter().collect()),
+            base_depth: 0,
+        };
+        assert_eq!(
+            render_snapshot(&nodes, &mut opts).text,
+            "- generic \"Key Highlights\" [ref=e1] [cursor=pointer]"
         );
     }
 
