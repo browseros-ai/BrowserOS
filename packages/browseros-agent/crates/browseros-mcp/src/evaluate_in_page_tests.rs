@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use std::{
     error::Error,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -26,6 +27,11 @@ const SCRIPT: &str = "40 + 2";
 const LONG_RESULT: &str = "'x'.repeat(20000)";
 const MEDIUM_RESULT: &str = "'x'.repeat(12000)";
 const OVERRIDE_RESULT: &str = "'x'.repeat(200000)";
+/// A script whose promise never settles, which the fake browser never answers.
+const NEVER_SETTLES: &str = "new Promise(() => {})";
+/// A script whose promise settles after `SLOW_AWAIT`, longer than the `timeout` passed with it.
+const SLOW: &str = "new Promise(r => setTimeout(r, 8000))";
+const SLOW_AWAIT: Duration = Duration::from_secs(8);
 
 struct Native {
     evaluations: Mutex<Vec<Value>>,
@@ -112,7 +118,10 @@ impl CdpConnection for Native {
         params: Value,
         _session: Option<&'a SessionId>,
     ) -> BoxFuture<'a, Result<Value, CdpError>> {
-        Box::pin(async move { self.reply(method, &params) })
+        Box::pin(async move {
+            await_like_the_page(&params).await;
+            self.reply(method, &params)
+        })
     }
 
     fn send_raw_json<'a>(
@@ -122,7 +131,9 @@ impl CdpConnection for Native {
         _session: Option<&'a SessionId>,
     ) -> BoxFuture<'a, Result<String, CdpError>> {
         Box::pin(async move {
-            let value = self.reply(method, &serde_json::from_str(params_json)?)?;
+            let params = serde_json::from_str(params_json)?;
+            await_like_the_page(&params).await;
+            let value = self.reply(method, &params)?;
             serde_json::to_string(&value).map_err(CdpError::from)
         })
     }
@@ -141,6 +152,18 @@ impl CdpConnection for Native {
 
     fn connection_epoch(&self) -> u64 {
         1
+    }
+}
+
+/// Holds a reply the way the page holds an awaited promise: forever for one that never settles,
+/// `SLOW_AWAIT` for the slow one, which Chromium's `timeout` does not cut short.
+async fn await_like_the_page(params: &Value) {
+    let expression = params["expression"].as_str().unwrap_or_default();
+    if expression.contains(NEVER_SETTLES) {
+        std::future::pending::<()>().await;
+    }
+    if expression.contains(SLOW) {
+        tokio::time::sleep(SLOW_AWAIT).await;
     }
 }
 
@@ -243,6 +266,48 @@ async fn tests_that_an_old_page_evaluate_call_is_pointed_at_evaluate_in_page() -
         text(&result)
     );
     assert!(native.scripts().is_empty(), "{:?}", native.scripts());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn tests_that_a_promise_that_never_settles_ends_at_the_ceiling() -> TestResult {
+    let native = Native::new();
+    let ctx = ctx(&native);
+    let started = tokio::time::Instant::now();
+    let result = call(
+        &ctx,
+        tools::evaluate_in_page::definition(),
+        json!({"page": 1, "code": format!("return await {NEVER_SETTLES};"), "timeout": 1500}),
+    )
+    .await;
+
+    assert!(result.is_error, "{}", text(&result));
+    assert!(
+        text(&result).contains("30000 ms ceiling"),
+        "{}",
+        text(&result)
+    );
+    assert!(text(&result).contains("poll"), "{}", text(&result));
+    assert!(started.elapsed() >= Duration::from_secs(30));
+    assert!(started.elapsed() < Duration::from_secs(31));
+
+    let follow_up = call(&ctx, tools::evaluate_in_page::definition(), script_args()).await;
+    assert!(!follow_up.is_error, "{}", text(&follow_up));
+    assert!(text(&follow_up).contains("42"), "{}", text(&follow_up));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn tests_that_awaited_time_within_the_ceiling_still_ignores_the_timeout() -> TestResult {
+    let native = Native::new();
+    let result = call(
+        &ctx(&native),
+        tools::evaluate_in_page::definition(),
+        json!({"page": 1, "code": format!("await {SLOW}; return 7;"), "timeout": 1500}),
+    )
+    .await;
+
+    assert!(!result.is_error, "{}", text(&result));
     Ok(())
 }
 

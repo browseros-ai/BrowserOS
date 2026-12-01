@@ -34,7 +34,7 @@ A script that mutated the page is settled before the result comes back, and the 
 says so, so never pause afterwards to let the page catch up. For an effect \
 that is entirely asynchronous, such as a click whose result arrives over the network, pass \
 `settle: true` to wait for the page to go quiet regardless. \
-`timeout` (capped at 30000 ms) limits how long the script runs; time spent awaiting a promise does not count against it. For page work that waits, start it on the page and poll with short follow-up calls rather than one long evaluate. \
+`timeout` (capped at 30000 ms) limits how long the script runs; time spent awaiting a promise does not count against it. The whole call, awaits included, still ends with an error after 30000 ms. For page work that waits, start it on the page and poll with short follow-up calls rather than one long evaluate. \
 A result larger than the inline limit returns a preview and output.id; use read_output in the same session to retrieve the full result, or raise `maxChars` to keep more inline.";
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -108,17 +108,20 @@ async fn evaluate_in_page(raw: Value, ctx: &ToolCtx) -> ToolExecResult<Option<To
     // afterwards and guessing how long. Two cheap CDP reads on a script that
     // changes nothing.
     let before = settle::read_readiness(&page.session).await.ok();
-    let result = match PageJs::page_world(&page.session)
+    let evaluation = PageJs::page_world(&page.session)
         .user_gesture()
         .timeout(Duration::from_millis(timeout))
-        .eval_value(&expression)
-        .await
+        .eval_value(&expression);
+    // Chromium's `timeout` stops running script but not a pending await, so a promise that never
+    // settles would otherwise hold the call until the CDP client's own request timeout.
+    let result = match tokio::time::timeout(Duration::from_millis(MAX_TIMEOUT_MS), evaluation).await
     {
-        Ok(result) => result,
-        Err(CoreError::PageScript(message)) => {
+        Ok(Ok(result)) => result,
+        Ok(Err(CoreError::PageScript(message))) => {
             return Ok(Some(error_result(format!("{tool}: {message}"))));
         }
-        Err(error) => return Err(error.into()),
+        Ok(Err(error)) => return Err(error.into()),
+        Err(_elapsed) => return Ok(Some(error_result(ceiling_message(tool)))),
     };
     let moved = page_moved(
         before.as_ref(),
@@ -320,6 +323,13 @@ pub(crate) fn safe_prefix(text: &str, max_chars: usize) -> String {
         end = end.saturating_sub(1);
     }
     text[..end].to_string()
+}
+
+fn ceiling_message(tool: &str) -> String {
+    format!(
+        "{tool}: the evaluation did not finish within the {MAX_TIMEOUT_MS} ms ceiling, awaited time included. \
+Start long page work on the page without awaiting it, then poll for the result with short follow-up calls."
+    )
 }
 
 /// Resolves the inline size budget for a result: the caller's `maxChars` capped
