@@ -11,6 +11,8 @@ use browseros_core::NativeCapabilities;
 use neo_captcha::CaptchaSolver;
 use neo_captcha::config::{CAPSOLVER_KEY_FILE_ENV, TWOCAPTCHA_KEY_FILE_ENV};
 use neo_http::Settings;
+use neo_jev::Jev;
+use neo_jev::config::KEY_FILE_ENV as JEV_KEY_FILE_ENV;
 use neo_telemetry::{Telemetry, TelemetryError, Vocabulary};
 use neo_trace::{
     EpochMillis, RedactionLimits, Redactor, RetentionPolicy, RunOutputs, ShotJobs, TraceError,
@@ -27,7 +29,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::browser::{BrowserLink, NeoTab, OpenFor, OpenIntent, TabEvent, TabRegistry};
 use crate::builtins::{self, BuiltinDeps, CaptchaClaims, PlaywrightFacade, TabJanitor};
-use crate::config::{AppConfig, Defaults, HostedMode};
+use crate::config::{AppConfig, Defaults, HostedMode, JEV_ENABLED_ENV};
 use crate::dispatch::{Dispatcher, ErrorCode, Observer, RegistryBuilder};
 use crate::host::{
     AgentFront, FillLedger, FillService, FillServiceParts, FilledTabs, HolderFeed, HostApi,
@@ -115,7 +117,8 @@ async fn forget_closed_filled_tabs(browser: Arc<BrowserLink>, filled: Arc<Filled
 ///        ─ TabRegistry + BrowserLink (connects in the background) ─ TabHolders (the task
 ///          book's writer: on the link's first connect it gives every task back the saved tabs
 ///          the browser still has, then saves each change) ─ PlaywrightFacade (built on the
-///          link's first connect) ─ CaptchaSolver (with a provider key) ─ Registry (built-ins,
+///          link's first connect) ─ CaptchaSolver (with a provider key) ─ Jev (with
+///          NEO_JEV_ENABLED=1 and a usable NEO_JEV_KEY_FILE) ─ Registry (built-ins,
 ///          neo-playwright's ops)
 ///        ─ Dispatcher (rules: builtins::door_rules) ─ RunService ─ McpServer ─ FillService
 ///          (the host's private typing, with its request record beside the trace)
@@ -311,10 +314,12 @@ impl App {
 
         let claims = Arc::new(CaptchaClaims::default());
         let mut methods = RegistryBuilder::default();
-        // One solver for the process: its paid-task budget and page reservations are its own.
+        // One solver and one Jev client for the process: CAPTCHA's paid-task budget and Jev's
+        // bearer rotation state are per instance.
         let deps = BuiltinDeps {
             script_cdp: config.launch.script_cdp,
             solver: CaptchaSolver::new(config.captcha.clone()).map(Arc::new),
+            jev: config.jev.clone().map(Jev::new),
             claims: Arc::clone(&claims),
             settings: settings.clone(),
             playwright: Arc::clone(&playwright),
@@ -650,7 +655,8 @@ fn after(token: &CancellationToken, budget: time::Duration) -> impl Future<Outpu
 }
 
 /// The start's facts and its warnings, one line each. The hosted-mode and CAPTCHA lines are
-/// never failures: `run` works without either. `HostApi::bind` logs the host socket's own line.
+/// never failures: `run` works without either. `HostApi::bind` logs the host socket's own line,
+/// and `JevSettings::activate` logs Jev's.
 fn log_startup(config: &AppConfig, address: SocketAddr) {
     let launch = &config.launch;
     let env = &config.env;
@@ -696,6 +702,25 @@ fn log_startup(config: &AppConfig, address: SocketAddr) {
     } else {
         warn!(
             "neo.solveCaptcha is off: no readable CAPTCHA provider key ({CAPSOLVER_KEY_FILE_ENV}, {TWOCAPTCHA_KEY_FILE_ENV}); a call fails host / captcha_unavailable"
+        );
+    }
+    // The key itself is never logged, and `redacted_url` strips any URL credentials or query.
+    if let Some(jev) = &config.jev {
+        info!(
+            url = %jev.redacted_url(),
+            model = jev.model(),
+            "Jev helpers (neo.find, neo.findAll, neo.check, neo.choose, neo.stop) are on"
+        );
+    } else if env.jev_enabled {
+        warn!(
+            "Jev helpers (neo.find, neo.findAll, neo.check, neo.choose, neo.stop) are off: \
+             {JEV_ENABLED_ENV}=1 is set without a readable non-empty {JEV_KEY_FILE_ENV}; a call \
+             fails host / jev_unavailable"
+        );
+    } else {
+        info!(
+            "Jev helpers (neo.find, neo.findAll, neo.check, neo.choose, neo.stop) are off \
+             ({JEV_ENABLED_ENV} is not \"1\")"
         );
     }
 }

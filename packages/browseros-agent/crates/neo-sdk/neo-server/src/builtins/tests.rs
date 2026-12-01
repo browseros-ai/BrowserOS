@@ -14,6 +14,7 @@ use futures_util::future::{self, Either};
 use neo_captcha::CaptchaSolver;
 use neo_captcha::config::{CAPSOLVER_KEY_FILE_ENV, CAPSOLVER_URL_ENV, CaptchaConfig};
 use neo_http::{Settings, SettingsDefaults};
+use neo_jev::Jev;
 use neo_playwright::{
     ErrorCode as PlaywrightCode, FileAccess, Op, OpEnv, PlaywrightError, Refusal, RunState,
 };
@@ -51,6 +52,7 @@ use crate::telemetry_rig::Scrape;
 use crate::test_rig::{TestError, on_neo_runtime};
 use crate::test_support::FakeCdp;
 
+mod jev_verbs;
 mod read_only;
 
 /// The built-ins' door on the fake browser, with the app's own rules in the app's order
@@ -120,6 +122,28 @@ impl Harness {
         tabs: Arc<TabRegistry>,
         native: NativeCapabilities,
     ) -> Result<Self, Box<dyn Error>> {
+        Self::with_parts::<SCRIPT_CDP>(solver, None, hosted, tabs, native).await
+    }
+
+    /// A Neo with the chosen Jev client (`None`: no Jev key).
+    async fn with_jev(jev: Option<Jev>) -> Result<Self, Box<dyn Error>> {
+        Self::with_parts::<false>(
+            None,
+            jev,
+            DESKTOP_MODE,
+            Arc::new(TabRegistry::new()),
+            NativeCapabilities::default(),
+        )
+        .await
+    }
+
+    async fn with_parts<const SCRIPT_CDP: bool>(
+        solver: Option<Arc<CaptchaSolver>>,
+        jev: Option<Jev>,
+        hosted: bool,
+        tabs: Arc<TabRegistry>,
+        native: NativeCapabilities,
+    ) -> Result<Self, Box<dyn Error>> {
         let fake = FakeCdp::new();
         let connect = Arc::clone(&fake);
         let link = BrowserLink::start_with(native, Arc::clone(&tabs), move || {
@@ -169,6 +193,7 @@ impl Harness {
         let deps = BuiltinDeps {
             script_cdp: SCRIPT_CDP,
             solver,
+            jev,
             claims: Arc::clone(&claims),
             settings: settings.clone(),
             playwright: Arc::clone(&playwright),

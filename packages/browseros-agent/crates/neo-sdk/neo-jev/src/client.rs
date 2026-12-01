@@ -11,6 +11,7 @@
 //! included, and the key never appears anywhere.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
@@ -173,7 +174,6 @@ impl Reply {
 }
 
 /// The HTTP client for one endpoint and key; its connection pool is shared by every call.
-#[derive(Debug)]
 pub(crate) struct Client {
     url: String,
     model: String,
@@ -183,6 +183,17 @@ pub(crate) struct Client {
     /// do not queue behind each other.
     bearer: Mutex<Key>,
     http: reqwest::Client,
+}
+
+impl fmt::Debug for Client {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Client")
+            .field("url", &config::redact_url(&self.url))
+            .field("model", &self.model)
+            .field("key_file", &self.key_file)
+            .field("bearer", &self.bearer)
+            .finish_non_exhaustive()
+    }
 }
 
 enum Sent {

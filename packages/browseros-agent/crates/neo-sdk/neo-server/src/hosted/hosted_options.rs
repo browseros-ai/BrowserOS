@@ -1,10 +1,8 @@
 use std::env;
 use std::path::PathBuf;
 
-use neo_captcha::config::CaptchaConfig;
-
 use super::HostedError;
-use crate::config::{AppConfig, EnvConfig, LaunchConfig, NeoHome};
+use crate::config::{AppConfig, LaunchConfig, NeoHome};
 
 /// The host's launch facts. No process environment is changed.
 #[derive(Clone, Debug, Default)]
@@ -33,7 +31,7 @@ impl HostedOptions {
 
     /// [`HostedOptions::config`] over `process_env`, Node's environment in production and a
     /// test's map otherwise.
-    fn config_over(
+    pub(super) fn config_over(
         self,
         process_env: &dyn Fn(&str) -> Option<String>,
     ) -> Result<AppConfig, HostedError> {
@@ -53,12 +51,6 @@ impl HostedOptions {
             name if name.starts_with("OTEL_") || name.starts_with("CLAW_TELEMETRY_") => None,
             _ => process_env(name),
         };
-        let mut env =
-            EnvConfig::from_lookup(&lookup, &env::home_dir).map_err(HostedError::from_error)?;
-        env.state_dir = self.state_dir;
-        // The host launched the browser under its own home, which may hold the files it hands
-        // a script (the spec suite writes its results there); it is not Neo's to protect.
-        env.neo_home = NeoHome::NotNeos;
         let launch = LaunchConfig {
             script_cdp: false,
             server_port: 0,
@@ -67,11 +59,13 @@ impl HostedOptions {
             execution_dir: self.execution_dir,
             browseros_version: self.browseros_version,
         };
-        Ok(AppConfig {
-            captcha: CaptchaConfig::from_lookup(lookup),
-            env,
-            launch,
-        })
+        let mut config = AppConfig::from_lookup(launch, &lookup, &env::home_dir)
+            .map_err(HostedError::from_error)?;
+        config.env.state_dir = self.state_dir;
+        // The host launched the browser under its own home, which may hold the files it hands
+        // a script (the spec suite writes its results there); it is not Neo's to protect.
+        config.env.neo_home = NeoHome::NotNeos;
+        Ok(config)
     }
 }
 
