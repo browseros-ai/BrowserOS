@@ -71,6 +71,7 @@ neo-server.workspace = true
 billing-staging = []
 
 [dev-dependencies]
+neo-server = { workspace = true, features = ["test-support"] }
 syn = { version = "2", features = ["full", "visit"] }
 rquickjs.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

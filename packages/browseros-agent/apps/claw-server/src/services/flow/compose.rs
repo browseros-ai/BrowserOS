@@ -2,12 +2,13 @@
 //! step sources and inputs as JSON data. Sources are compiled inside the engine, one step at a
 //! time, so nothing here has to parse JavaScript.
 
-use super::store::FlowDoc;
+use super::store::{Engine, FlowDoc};
 use serde_json::{Map, Value, json};
 
 /// Every flow script starts with this, so the run journal can tell flow runs from the agent's.
 pub const FLOW_SCRIPT_MARKER: &str = "/*__ultrafast__*/";
 const PRELUDE: &str = include_str!("prelude.js");
+const PRELUDE_PLAYWRIGHT: &str = include_str!("prelude.playwright.js");
 const VIEW_BYTES: usize = 8 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,13 +62,22 @@ pub fn compose(
         "deadlineMs": policy.handback_timeout().as_millis() as u64,
         "viewBytes": VIEW_BYTES,
     });
-    format!("{FLOW_SCRIPT_MARKER}\n{PRELUDE}\nreturn await __ultrafast.run(browser, {options});\n")
+    // A Playwright flow gets the SDK's globals so the prelude can hand each step guarded ones.
+    let (prelude, globals) = match doc.meta.engine {
+        Engine::Catalog => (PRELUDE, "browser"),
+        Engine::Playwright => (PRELUDE_PLAYWRIGHT, "{ page, context, browser, neo }"),
+    };
+    format!(
+        "{FLOW_SCRIPT_MARKER}\n{prelude}\nreturn await __ultrafast.run({globals}, {options});\n"
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::services::flow::store::{Effects, FlowMeta, FlowStep};
+
+    mod playwright;
 
     #[test]
     fn sources_and_inputs_travel_as_data() -> anyhow::Result<()> {
