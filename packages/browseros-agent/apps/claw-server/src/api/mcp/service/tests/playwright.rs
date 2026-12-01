@@ -336,6 +336,7 @@ async fn desktop_lists_only_run_and_gated_exceptions() -> anyhow::Result<()> {
                     list_exceptions: exceptions,
                     human_help: help,
                     pursue_offered: pursue,
+                    ultrafast: false,
                 };
                 let tools = service
                     .playwright
@@ -355,6 +356,7 @@ async fn desktop_lists_only_run_and_gated_exceptions() -> anyhow::Result<()> {
                         expected.push(PURSUE_TOOL_NAME);
                     }
                 }
+                expected.extend([SAVE_SKILL_TOOL_NAME, MARK_SKILL_RUN_TOOL_NAME]);
                 assert_eq!(names, expected);
             }
         }
@@ -426,8 +428,9 @@ async fn desktop_host_descriptions_do_not_teach_removed_tools() -> anyhow::Resul
         list_exceptions: false,
         human_help: HumanHelp::Off,
         pursue_offered: false,
+        ultrafast: false,
     };
-    for name in ["snapshot", REQUEST_HELP_TOOL_NAME] {
+    for name in ["snapshot", REQUEST_HELP_TOOL_NAME, RUN_SKILL_TOOL_NAME] {
         if let surface::Admission::Refuse(text) = off.admission(name) {
             assert_eq!(surface::removed_tool_reference(text), None, "{text}");
         }
@@ -645,7 +648,11 @@ async fn tests_that_turning_human_help_off_hides_both_help_tools() -> anyhow::Re
         .set_human_help(HumanHelp::Off)
         .await?;
 
-    let expected = vec!["run".to_string()];
+    let expected = vec![
+        "run".to_string(),
+        SAVE_SKILL_TOOL_NAME.to_string(),
+        MARK_SKILL_RUN_TOOL_NAME.to_string(),
+    ];
     for declare_agent_name in [false, true] {
         assert_eq!(tool_names(&service, declare_agent_name), expected);
     }
@@ -696,10 +703,10 @@ async fn internal_name_session_schema_and_annotations_remain_available() -> anyh
 }
 
 #[tokio::test]
-async fn internal_save_skill_keeps_its_annotations() -> anyhow::Result<()> {
+async fn save_skill_is_offered_and_keeps_its_annotations() -> anyhow::Result<()> {
     let call = desktop_playwright_call("tabs", json!({})).await?;
     let service = ClawMcpService::new(call.state);
-    assert!(service.get_tool(SAVE_SKILL_TOOL_NAME).is_none());
+    assert!(service.get_tool(SAVE_SKILL_TOOL_NAME).is_some());
     let listed = service.save_skill_offer();
     // Ultrafast extends the description and schema; the base tool is the same either way.
     assert!(
@@ -723,10 +730,10 @@ async fn internal_save_skill_keeps_its_annotations() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn internal_mark_skill_run_keeps_its_annotations() -> anyhow::Result<()> {
+async fn mark_skill_run_is_offered_and_keeps_its_annotations() -> anyhow::Result<()> {
     let call = desktop_playwright_call("tabs", json!({})).await?;
     let service = ClawMcpService::new(call.state);
-    assert!(service.get_tool(MARK_SKILL_RUN_TOOL_NAME).is_none());
+    assert!(service.get_tool(MARK_SKILL_RUN_TOOL_NAME).is_some());
     let listed = service.mark_skill_run_tool.clone();
     assert_eq!(
         listed.description.as_deref(),
@@ -760,9 +767,9 @@ async fn run_skill_and_flow_fields_follow_the_ultrafast_switch() -> anyhow::Resu
         )
     };
 
-    assert_eq!(offered(&service), (false, false, None));
+    assert_eq!(offered(&service), (false, false, Some(false)));
     call.state.ultrafast.set(true);
-    assert_eq!(offered(&service), (false, false, None));
+    assert_eq!(offered(&service), (true, true, Some(true)));
     Ok(())
 }
 

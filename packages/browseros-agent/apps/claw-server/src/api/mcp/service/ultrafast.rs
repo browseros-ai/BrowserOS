@@ -41,6 +41,15 @@ use tracing::warn;
 pub(in crate::api::mcp) const RUN_SKILL_TOOL_NAME: &str = "run_skill";
 const RUN_SKILL_DESCRIPTION: &str = "Run a saved BrowserOS neo skill's verified ultrafast flow with new inputs. Use it first whenever a skill's SKILL.md says \"Run it fast\". Returns one of three statuses. done: the task is finished; report the output. needs_agent: the flow stopped at a step; you now own the page it left open, and the reply has a compact view of it, whether the write already happened (effects.committed: never redo a write that is true, check the page when it is \"unknown\"), and the steps still to do. Continue from there with your normal tools, and follow its repair note if it has one. refused: nothing ran; follow its next note. With reason needs_consent, ask the user the question it gives you before anything else.";
 
+const RUN_SKILL_DESCRIPTION_PLAYWRIGHT: &str = "Run a saved BrowserOS neo skill's verified ultrafast flow with new inputs. Use it first whenever a skill's SKILL.md says \"Run it fast\". Returns one of three statuses. done: the task is finished; report the output. needs_agent: the flow stopped at a step; you now own the tab it left open (page.tabId), and the reply has a compact view of it, whether the write already happened (effects.committed: never redo a write that is true, check the page when it is \"unknown\"), and the steps still to do. Continue from there with run, and follow its repair note if it has one. refused: nothing ran; follow its next note. With reason needs_consent, ask the user the question it gives you before anything else.";
+
+/// `run_skill` as listed beside the Playwright run, which a handed-back agent continues with.
+pub(super) fn playwright_run_skill_tool() -> Tool {
+    let mut tool = run_skill_tool();
+    tool.description = Some(RUN_SKILL_DESCRIPTION_PLAYWRIGHT.into());
+    tool
+}
+
 pub(super) fn run_skill_tool() -> Tool {
     let Value::Object(input_schema) = json!({
         "type": "object",
@@ -255,6 +264,23 @@ impl FlowExec for MismatchedFlowExec {
 impl ClawMcpService {
     pub(super) fn ultrafast(&self) -> bool {
         self.state.ultrafast_enabled()
+    }
+
+    /// Names a legacy flow's hand-back page by its native tab id, the id this surface speaks.
+    async fn named_by_tab(&self, page: &Value) -> Value {
+        let page_id = page
+            .get("pageId")
+            .and_then(Value::as_u64)
+            .and_then(|id| u32::try_from(id).ok());
+        let tab = match (page_id, self.state.browser.session().await) {
+            (Some(page_id), Some(browser)) => browser
+                .pages
+                .get_info(browseros_core::PageId(page_id))
+                .await
+                .map(|info| info.tab_id.0),
+            _ => None,
+        };
+        tab_named(page, tab)
     }
 
     /// The engine of the `run` this connection offers, which a flow saved on it is written for.
@@ -585,8 +611,12 @@ impl ClawMcpService {
                     Some(structured),
                 )
             }
-            Outcome::NeedsAgent(handover) => {
+            Outcome::NeedsAgent(mut handover) => {
                 let cause = triage::cause(exec.as_ref(), &doc, &handover).await;
+                let legacy = doc.meta.engine != self.surface_engine();
+                if legacy {
+                    handover.page = self.named_by_tab(&handover.page).await;
+                }
                 let step = handover.step.unwrap_or(1);
                 self.record_mark(
                     &session_id,
@@ -602,6 +632,11 @@ impl ClawMcpService {
                     .and_then(|n| doc.step(n))
                     .map(|step| step.src.as_str());
                 let repair = (cause == Cause::SiteChanged).then(|| {
+                    if legacy {
+                        return format!(
+                            "The site changed at step {step}. Tell the user the result first, then rewrite this skill for the Playwright run: call save_skill with name {name} and a whole flow (flow, inputs, output, effects and at least 3 examples), one step function per numbered step written against context and locators. laterSources has the old source of this step and every later one as a reference."
+                        );
+                    }
                     let after_write = doc.commit_step().is_some_and(|commit| step > commit);
                     let mut note = format!(
                         "The site changed at step {step}. Tell the user the result first, then call save_skill with name {name} and patch [{{ step: {step}, fn }}] holding a fixed version of that step. laterSources has the current source of this step and every later one; if the change reaches them too, put each fixed step in the same patch list."
@@ -641,6 +676,18 @@ impl ClawMcpService {
         if let Err(error) = self.state.skill_runs.mark_as(session_id, name, mode).await {
             warn!(error = %error, "recording the ultrafast run failed");
         }
+    }
+}
+
+/// A hand-back page renamed by its tab, or left as it was when its tab is unknown.
+fn tab_named(page: &Value, tab: Option<i64>) -> Value {
+    match tab {
+        Some(tab) => json!({
+            "tabId": tab,
+            "url": page.get("url").cloned().unwrap_or(Value::Null),
+            "title": page.get("title").cloned().unwrap_or(Value::Null),
+        }),
+        None => page.clone(),
     }
 }
 
@@ -1197,6 +1244,11 @@ impl ClawMcpService {
                     return ToolResult::error(format!("the flow file is unreadable: {error}"));
                 }
             };
+            if doc.meta.engine != self.surface_engine() {
+                return ToolResult::error(format!(
+                    "this flow is written for the old run, so it cannot be patched here: send the whole flow written for the Playwright run instead (save_skill with name {name}, flow, inputs, output, effects and examples)"
+                ));
+            }
             for (step, src) in &patches {
                 if let Err(message) = doc.patch_step(*step, src) {
                     return ToolResult::error(message);
@@ -1204,7 +1256,7 @@ impl ClawMcpService {
             }
             doc
         } else {
-            match candidate_flow(raw_args, &name, &session_id, Engine::Catalog) {
+            match candidate_flow(raw_args, &name, &session_id, self.surface_engine()) {
                 Ok(doc) => doc,
                 Err(message) => return ToolResult::error(message),
             }
@@ -1610,6 +1662,17 @@ impl ClawMcpService {
             .ok()
             .flatten();
         Some(match (status, existing) {
+            (FlowStatus::Broken, Some(doc)) if doc.meta.engine != self.surface_engine() => {
+                let sources: Map<String, Value> = doc
+                    .steps
+                    .iter()
+                    .map(|step| (step.n.to_string(), json!(step.src)))
+                    .collect();
+                format!(
+                    "Its ultrafast flow is paused because the site changed, and it was written for the old run. Repairing it is part of running this skill: do the task by hand with run first, tell the user the result, then call save_skill with name {name} and a whole flow written for the Playwright run (flow, inputs, output, effects and at least 3 examples). The old step sources, as a reference: {}",
+                    Value::Object(sources)
+                )
+            }
             (FlowStatus::Broken, Some(doc)) => {
                 let sources: Map<String, Value> = doc
                     .steps
@@ -2056,6 +2119,34 @@ mod tests {
     use super::*;
 
     mod sdk;
+
+    #[test]
+    fn a_legacy_hand_back_is_named_by_its_tab_on_the_playwright_surface() {
+        let page = json!({ "pageId": 7, "url": "https://shop.test/s", "title": "Shop" });
+        let named = tab_named(&page, Some(1_157_427_185));
+        assert_eq!(
+            named,
+            json!({ "tabId": 1_157_427_185i64, "url": "https://shop.test/s", "title": "Shop" })
+        );
+        let handover = outcome::Handover {
+            kind: "not_found".to_string(),
+            step: Some(2),
+            data: json!({}),
+            done: json!([]),
+            committed: outcome::Committed::No,
+            page: named,
+            view: None,
+            duration_ms: None,
+        };
+        let packet = outcome::packet(&handover, &[], None, "input_only", None, None);
+        assert_eq!(packet["page"]["tabId"], 1_157_427_185i64);
+        assert!(
+            packet["next"]
+                .as_str()
+                .is_some_and(|next| next.contains("with run"))
+        );
+        assert_eq!(tab_named(&page, None), page);
+    }
 
     fn flow(effects: Effects, commit: Option<u32>) -> FlowDoc {
         FlowDoc {

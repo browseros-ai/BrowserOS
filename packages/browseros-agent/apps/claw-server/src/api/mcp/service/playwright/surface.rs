@@ -2,8 +2,8 @@
 //! Pursue still dispatches catalog tools inside the host.
 
 use super::super::{
-    AWAIT_HELP_TOOL_NAME, ClawMcpService, PURSUE_TOOL_NAME, PageNaming, REQUEST_HELP_TOOL_NAME,
-    pursue,
+    AWAIT_HELP_TOOL_NAME, ClawMcpService, MARK_SKILL_RUN_TOOL_NAME, PURSUE_TOOL_NAME, PageNaming,
+    REQUEST_HELP_TOOL_NAME, RUN_SKILL_TOOL_NAME, SAVE_SKILL_TOOL_NAME, pursue,
 };
 use crate::services::agent_settings::HumanHelp;
 use browseros_mcp::ToolResult;
@@ -17,10 +17,17 @@ const EXCEPTIONS: [&str; 3] = [
     REQUEST_HELP_TOOL_NAME,
     AWAIT_HELP_TOOL_NAME,
 ];
+/// Saved skills: save_skill and mark_skill_run always, run_skill while ultrafast skills are on.
+const SKILL_TOOLS: [&str; 3] = [
+    SAVE_SKILL_TOOL_NAME,
+    MARK_SKILL_RUN_TOOL_NAME,
+    RUN_SKILL_TOOL_NAME,
+];
 #[derive(Clone, Copy)]
 enum Exposure {
     Run,
     Exception,
+    Skill,
     Retired,
     Internal,
 }
@@ -49,9 +56,6 @@ const REMOVED_TOOLS: &[(&str, Exposure)] = &[
     ("payment_cards", Exposure::Internal),
     ("setViewport", Exposure::Internal),
     ("name_session", Exposure::Retired),
-    ("save_skill", Exposure::Retired),
-    ("mark_skill_run", Exposure::Retired),
-    ("run_skill", Exposure::Retired),
     ("solve_captcha", Exposure::Retired),
 ];
 
@@ -60,6 +64,8 @@ fn exposure(name: &str) -> Exposure {
         Exposure::Run
     } else if EXCEPTIONS.contains(&name) {
         Exposure::Exception
+    } else if SKILL_TOOLS.contains(&name) {
+        Exposure::Skill
     } else {
         REMOVED_TOOLS
             .iter()
@@ -107,6 +113,7 @@ pub(in crate::api::mcp::service) fn removed_tool_reference(text: &str) -> Option
 const REMOVED_MESSAGE: &str =
     "This tool is no longer available over desktop MCP. Use run with Playwright instead.";
 const HELP_OFF_MESSAGE: &str = "Human help is turned off in BrowserOS neo settings. Use run to continue only if no human is needed; otherwise stop and tell the user in your chat what you need.";
+const ULTRAFAST_OFF_MESSAGE: &str = "Ultrafast skills are not on for this computer. Call mark_skill_run with the skill's name and follow its steps with run.";
 
 /// One policy snapshot per request. Listing gates can change while cached callers
 /// still need a terminal response from an exception they already started.
@@ -114,6 +121,7 @@ pub(in crate::api::mcp::service) struct Surface {
     pub(in crate::api::mcp::service) list_exceptions: bool,
     pub(in crate::api::mcp::service) human_help: HumanHelp,
     pub(in crate::api::mcp::service) pursue_offered: bool,
+    pub(in crate::api::mcp::service) ultrafast: bool,
 }
 
 impl Surface {
@@ -122,6 +130,7 @@ impl Surface {
             list_exceptions: LIST_EXCEPTIONS,
             human_help: host.human_help(),
             pursue_offered: host.pursue_offered(),
+            ultrafast: host.ultrafast(),
         }
     }
 
@@ -133,6 +142,7 @@ impl Surface {
                 REQUEST_HELP_TOOL_NAME | AWAIT_HELP_TOOL_NAME => self.human_help == HumanHelp::On,
                 _ => unreachable!("exception names come from EXCEPTIONS"),
             },
+            Exposure::Skill => name != RUN_SKILL_TOOL_NAME || self.ultrafast,
             Exposure::Exception | Exposure::Retired | Exposure::Internal => false,
         }
     }
@@ -151,6 +161,10 @@ impl Surface {
                 // rechecks its own plan and worker before starting any decisions.
                 _ => Admission::Call,
             },
+            Exposure::Skill if name == RUN_SKILL_TOOL_NAME && !self.ultrafast => {
+                Admission::Refuse(ULTRAFAST_OFF_MESSAGE)
+            }
+            Exposure::Skill => Admission::Call,
             Exposure::Internal | Exposure::Retired => Admission::Refuse(REMOVED_MESSAGE),
         }
     }
@@ -238,6 +252,7 @@ mod tests {
                     list_exceptions: exceptions,
                     human_help: HumanHelp::On,
                     pursue_offered: pursue,
+                    ultrafast: false,
                 };
                 let listed = names
                     .into_iter()
@@ -273,5 +288,44 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn skill_tools_are_listed_and_run_skill_follows_ultrafast() {
+        for ultrafast in [false, true] {
+            let surface = Surface {
+                list_exceptions: true,
+                human_help: HumanHelp::Off,
+                pursue_offered: false,
+                ultrafast,
+            };
+            assert!(surface.listed(SAVE_SKILL_TOOL_NAME));
+            assert!(surface.listed(MARK_SKILL_RUN_TOOL_NAME));
+            assert_eq!(surface.listed(RUN_SKILL_TOOL_NAME), ultrafast);
+            assert_eq!(surface.admission(SAVE_SKILL_TOOL_NAME), Admission::Call);
+            assert_eq!(surface.admission(MARK_SKILL_RUN_TOOL_NAME), Admission::Call);
+            assert_eq!(
+                surface.admission(RUN_SKILL_TOOL_NAME),
+                if ultrafast {
+                    Admission::Call
+                } else {
+                    Admission::Refuse(ULTRAFAST_OFF_MESSAGE)
+                }
+            );
+            assert_eq!(removed_tool_reference(ULTRAFAST_OFF_MESSAGE), None);
+            for name in SKILL_TOOLS {
+                assert_eq!(removed_tool_reference(&format!("Use `{name}` here")), None);
+            }
+        }
+        assert!(matches!(
+            Surface {
+                list_exceptions: true,
+                human_help: HumanHelp::On,
+                pursue_offered: true,
+                ultrafast: true,
+            }
+            .admission("name_session"),
+            Admission::Refuse(REMOVED_MESSAGE)
+        ));
     }
 }

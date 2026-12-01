@@ -100,7 +100,16 @@ async fn older_native_lists_and_teaches_no_profile_surface() -> anyhow::Result<(
             .collect::<Vec<_>>();
         assert!(!names.contains(&"browser_profiles"), "{native}: {names:?}");
         assert!(!names.contains(&"browser_target"), "{native}: {names:?}");
-        assert_eq!(names, ["run", "request_human_help", "await_human_help"]);
+        assert_eq!(
+            names,
+            [
+                "run",
+                "request_human_help",
+                "await_human_help",
+                "save_skill",
+                "mark_skill_run"
+            ]
+        );
         for tool in tools {
             let description = tool["description"].as_str().unwrap_or_default();
             assert!(
@@ -140,7 +149,13 @@ async fn mcp_initialize_list_guard_audit_and_delete() -> anyhow::Result<()> {
         .iter()
         .filter_map(|tool| tool["name"].as_str())
         .collect();
-    let expected = vec!["run", "request_human_help", "await_human_help"];
+    let expected = vec![
+        "run",
+        "request_human_help",
+        "await_human_help",
+        "save_skill",
+        "mark_skill_run",
+    ];
     assert_eq!(listed, expected);
 
     let blocked = json!({
@@ -297,7 +312,8 @@ async fn tests_that_turning_human_help_off_over_http_reaches_mcp_agents() -> any
 }
 
 #[tokio::test]
-async fn run_skill_is_refused_even_for_a_skill_with_a_verified_flow() -> anyhow::Result<()> {
+async fn run_skill_runs_a_verified_playwright_flow_once_ultrafast_is_on() -> anyhow::Result<()> {
+    use claw_server::services::flow::store;
     let app = playwright_app().await?;
     app.state
         .skills
@@ -305,46 +321,90 @@ async fn run_skill_is_refused_even_for_a_skill_with_a_verified_flow() -> anyhow:
             name: "neo-shop-add".to_string(),
             description: "Add a product to the cart".to_string(),
             site: None,
-            steps: vec!["Open the search".to_string(), "Add it".to_string()],
+            steps: vec!["Open the search".to_string(), "Read the price".to_string()],
             learned_notes: vec![],
             origin: claw_server::services::skills::SkillOrigin::Agent,
             source_session_id: None,
         })
         .await?;
-    app.state
-        .skills
-        .put_flow_row(claw_server::services::flow::new_row(
-            "neo-shop-add",
-            claw_server::services::flow::FlowStatus::Verified,
-        ))
-        .await?;
+    let doc = store::FlowDoc {
+        meta: store::FlowMeta {
+            name: "neo-shop-add".to_string(),
+            flow_version: 1,
+            engine: store::Engine::Playwright,
+            effects: store::Effects::Read,
+            hosts: vec![],
+            inputs: Default::default(),
+            output: Default::default(),
+            examples: vec![],
+            source_session: None,
+            prose_hash: None,
+        },
+        steps: vec![
+            store::FlowStep {
+                n: 1,
+                commit: false,
+                src: "async ({ context, state }) => { state.page = await context.newPage() }"
+                    .to_string(),
+            },
+            store::FlowStep {
+                n: 2,
+                commit: false,
+                src: "async ({ state }) => state.page.title()".to_string(),
+            },
+        ],
+    };
+    store::write(&app.state.skills.skill_dir("neo-shop-add"), &doc)?;
+    let mut row = claw_server::services::flow::new_row(
+        "neo-shop-add",
+        claw_server::services::flow::FlowStatus::Verified,
+    );
+    row.effects = Some("read".to_string());
+    app.state.skills.put_flow_row(row).await?;
     let session_id = initialize_playwright_mcp(&app).await?;
+    let call = |id: u64| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": "run_skill", "arguments": { "name": "neo-shop-add" } }
+        })
+    };
 
-    let call = json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "tools/call",
-        "params": { "name": "run_skill", "arguments": { "name": "neo-shop-add" } }
-    });
-    let (status, _headers, body) = request_json_with_headers(
+    let (status, _headers, off) = request_json_with_headers(
         &app.router,
         "POST",
         "/mcp",
-        Some(call),
+        Some(call(2)),
         &[("mcp-session-id", &session_id)],
     )
     .await?;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["result"]["isError"], true, "{body}");
+    assert_eq!(off["result"]["isError"], true, "{off}");
     assert!(
-        body["result"]["content"][0]["text"]
+        off["result"]["content"][0]["text"]
             .as_str()
-            .is_some_and(|text| text.contains("run")),
-        "{body}"
+            .is_some_and(|text| text.contains("Ultrafast skills are not on")),
+        "{off}"
     );
 
-    let runs = app.state.skills.get("neo-shop-add").await?.runs;
-    assert!(runs.is_empty());
+    app.state.ultrafast.set(true);
+    let (status, _headers, on) = request_json_with_headers(
+        &app.router,
+        "POST",
+        "/mcp",
+        Some(call(3)),
+        &[("mcp-session-id", &session_id)],
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    // The test server has no Playwright engine, so the flow reaches the SDK run and fails
+    // there, past every surface gate.
+    let text = on["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(text.contains("the flow could not run"), "{on}");
+    assert!(!text.contains("no longer available"), "{on}");
     Ok(())
 }
 
@@ -684,15 +744,7 @@ async fn mcp_stateless_metadata_names_session_without_agent_argument() -> anyhow
 async fn desktop_cached_tools_are_refused_before_a_stateless_session_starts() -> anyhow::Result<()>
 {
     let app = playwright_app().await?;
-    for name in [
-        "name_session",
-        "tabs",
-        "snapshot",
-        "save_skill",
-        "mark_skill_run",
-        "run_skill",
-        "solve_captcha",
-    ] {
+    for name in ["name_session", "tabs", "snapshot", "solve_captcha"] {
         let body = stateless_mcp_request(
             &app.router,
             "tools/call",

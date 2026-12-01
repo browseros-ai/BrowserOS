@@ -9,8 +9,9 @@ pub(super) mod surface;
 
 use super::{
     AGENT_NAME_ARG, AGENT_NAME_ARG_DESCRIPTION, AGENT_NAME_TASK_SENTENCE, AWAIT_HELP_TOOL_NAME,
-    ClawMcpService, PURSUE_TOOL_NAME, REQUEST_HELP_TOOL_NAME, TOOL_LIST_WATCH_LIVENESS,
-    await_help_tool, pursue, request_help_tool, session_handle, tab_grouping,
+    ClawMcpService, MARK_SKILL_RUN_TOOL_NAME, PURSUE_TOOL_NAME, REQUEST_HELP_TOOL_NAME,
+    RUN_SKILL_TOOL_NAME, SAVE_SKILL_TOOL_NAME, TOOL_LIST_WATCH_LIVENESS, await_help_tool, pursue,
+    request_help_tool, session_handle, tab_grouping, ultrafast,
 };
 use crate::{
     AppState,
@@ -30,11 +31,14 @@ pub(in crate::api::mcp::service) const REQUEST_HELP_DESCRIPTION: &str = "Ask a h
 const AGENT_NAME_TASK_SENTENCE_PLAYWRIGHT: &str =
     "Name your task with neo.createTask(name) in run.";
 
-const TOOLS: [&str; 4] = [
+const TOOLS: [&str; 7] = [
     "run",
     REQUEST_HELP_TOOL_NAME,
     AWAIT_HELP_TOOL_NAME,
     PURSUE_TOOL_NAME,
+    SAVE_SKILL_TOOL_NAME,
+    MARK_SKILL_RUN_TOOL_NAME,
+    RUN_SKILL_TOOL_NAME,
 ];
 
 /// Offers the SDK run and the host tools that understand native tab ids.
@@ -124,6 +128,9 @@ impl Playwright {
             REQUEST_HELP_TOOL_NAME => self.request_help_tool.clone(),
             AWAIT_HELP_TOOL_NAME => self.await_help_tool.clone(),
             PURSUE_TOOL_NAME => playwright_pursue_tool(),
+            SAVE_SKILL_TOOL_NAME => host.save_skill_offer(),
+            MARK_SKILL_RUN_TOOL_NAME => host.mark_skill_run_tool.clone(),
+            RUN_SKILL_TOOL_NAME => ultrafast::playwright_run_skill_tool(),
             _ => return None,
         };
         Some(session_handle::offer_described(tool, SESSION_DESCRIPTION))

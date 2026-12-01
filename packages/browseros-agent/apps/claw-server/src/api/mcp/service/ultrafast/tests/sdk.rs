@@ -115,6 +115,14 @@ fn playwright_flow() -> FlowDoc {
 
 async fn setup(playwright: bool, fail: bool) -> anyhow::Result<Setup> {
     let (port, forwarded) = fake_sdk(fail).await?;
+    setup_on(port, forwarded, playwright).await
+}
+
+async fn setup_on(
+    port: u16,
+    forwarded: mpsc::UnboundedReceiver<Forwarded>,
+    playwright: bool,
+) -> anyhow::Result<Setup> {
     let mut call = test_support::tool_call_with_behavior(
         "tabs",
         json!({}),
@@ -344,4 +352,113 @@ async fn a_playwright_sessions_first_save_returns_a_brief_of_its_scripts() -> an
     );
     assert_eq!(brief["template"], brief::TEMPLATE_PLAYWRIGHT);
     Ok(())
+}
+
+#[tokio::test]
+async fn a_flow_saved_beside_the_playwright_run_is_written_for_it() -> anyhow::Result<()> {
+    let setup = setup(true, false).await?;
+    let doc = playwright_flow();
+    let flow: Vec<Value> = doc
+        .steps
+        .iter()
+        .map(|step| json!({ "step": step.n, "fn": step.src }))
+        .collect();
+    let examples: Vec<Value> = doc
+        .meta
+        .examples
+        .iter()
+        .map(|example| Value::Object(example.input.clone()))
+        .collect();
+    let saved = setup
+        .service
+        .call_save_skill(
+            &setup.started,
+            &json!({
+                "name": SKILL, "flow": flow, "effects": "read",
+                "inputs": { "query": "string" }, "output": { "price": "string" },
+                "examples": examples,
+            }),
+            CancellationToken::new(),
+        )
+        .await;
+    let structured = saved.structured_content.clone().unwrap_or_default();
+    assert_eq!(structured["ultrafast"], "verified", "{structured}");
+    let stored = store::read(&setup.service.state.skills.skill_dir(SKILL))?
+        .ok_or_else(|| anyhow::anyhow!("no flow on disk"))?;
+    assert_eq!(stored.meta.engine, Engine::Playwright);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_legacy_flow_is_repaired_whole_not_patched_on_the_playwright_surface()
+-> anyhow::Result<()> {
+    let setup = setup(true, false).await?;
+    let mut legacy = playwright_flow();
+    legacy.meta.engine = Engine::Catalog;
+    store::write(&setup.service.state.skills.skill_dir(SKILL), &legacy)?;
+    let patched = setup
+        .service
+        .call_save_skill(
+            &setup.started,
+            &json!({ "name": SKILL, "patch": [{ "step": 2, "fn": "async () => ({ price: '1' })" }] }),
+            CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(patched.is_error, Some(true));
+    let text = patched
+        .content
+        .first()
+        .and_then(|block| block.as_text())
+        .map(|text| text.text.clone())
+        .unwrap_or_default();
+    assert!(
+        text.contains("send the whole flow written for the Playwright run"),
+        "{text}"
+    );
+    let stored = store::read(&setup.service.state.skills.skill_dir(SKILL))?
+        .ok_or_else(|| anyhow::anyhow!("no flow on disk"))?;
+    assert_eq!(stored, legacy, "a refused patch leaves the flow as it was");
+    Ok(())
+}
+
+/// run_skill end to end on a real Neo SDK server over its fake browser: the composed flow runs in
+/// the SDK realm, in the caller's task, and its result comes back through the host.
+#[test]
+fn run_skill_runs_a_read_flow_on_a_real_sdk_server() -> anyhow::Result<()> {
+    neo_server::App::runtime()?.block_on(async {
+        let dir = tempfile::tempdir()?;
+        let app = neo_server::App::start_with_fake_browser(
+            neo_server::test_support::test_config(dir.path()),
+            neo_server::test_support::FakeCdp::new(),
+        )
+        .await?;
+        let port = app.local_addr()?.port();
+        tokio::spawn(app.serve());
+        let (_sent, unused) = mpsc::unbounded_channel();
+        let setup = setup_on(port, unused, true).await?;
+        let mut doc = playwright_flow();
+        doc.meta.inputs = Default::default();
+        doc.meta.output = Default::default();
+        doc.steps[0].src =
+            "async ({ context, state }) => { state.page = await context.newPage() }".to_string();
+        doc.steps[1].src =
+            "async ({ state }) => ({ tab: typeof state.page.tabId, task: state.page.taskId !== null })"
+                .to_string();
+        store::write(&setup.service.state.skills.skill_dir(SKILL), &doc)?;
+        let mut last = Value::Null;
+        for _ in 0..100 {
+            let result = setup
+                .service
+                .call_run_skill(&setup.started, &json!({ "name": SKILL }), CancellationToken::new())
+                .await;
+            last = result.structured_content.clone().unwrap_or_default();
+            if last["status"] == "done" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(last["status"], "done", "{last}");
+        assert_eq!(last["output"], json!({ "tab": "number", "task": true }), "{last}");
+        Ok(())
+    })
 }

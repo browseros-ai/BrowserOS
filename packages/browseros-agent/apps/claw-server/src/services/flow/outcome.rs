@@ -65,6 +65,12 @@ impl Handover {
     pub fn page_id(&self) -> Option<i64> {
         self.page.get("pageId").and_then(Value::as_i64)
     }
+
+    /// The native tab a Playwright flow handed back, or a legacy flow's page named by its tab.
+    #[must_use]
+    pub fn tab_id(&self) -> Option<i64> {
+        self.page.get("tabId").and_then(Value::as_i64)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -134,6 +140,22 @@ pub fn next_instruction(handover: &Handover, commit_step: Option<u32>) -> String
     let at = handover
         .step
         .map_or_else(|| "the start".to_string(), |step| format!("step {step}"));
+    if let Some(tab) = handover.tab_id() {
+        let on = format!(" on tab {tab}");
+        return match handover.committed {
+            Committed::No => format!(
+                "Continue from {at}{on} with run, starting from context.pages().find(p => p.tabId === {tab}). Nothing was written yet."
+            ),
+            Committed::Yes => format!(
+                "The write in step {} already happened. Check the result{on}; never redo that step.",
+                commit_step.unwrap_or(0)
+            ),
+            Committed::Unknown => format!(
+                "The write in step {} may or may not have happened. Check the page{on} (for example the cart or the list) before doing anything else.",
+                commit_step.unwrap_or(0)
+            ),
+        };
+    }
     let on = handover
         .page_id()
         .map_or_else(String::new, |id| format!(" on page {id}"));
@@ -203,6 +225,14 @@ fn owned_page(page: &Value) -> Value {
     if page.is_null() {
         return Value::Null;
     }
+    if let Some(tab) = page.get("tabId") {
+        return json!({
+            "tabId": tab,
+            "url": page.get("url").cloned().unwrap_or(Value::Null),
+            "title": page.get("title").cloned().unwrap_or(Value::Null),
+            "owned": true,
+        });
+    }
     json!({
         "id": page.get("pageId").cloned().unwrap_or(Value::Null),
         "url": page.get("url").cloned().unwrap_or(Value::Null),
@@ -266,6 +296,24 @@ mod tests {
         assert!(
             next_instruction(&handover(json!("unknown"), 3), Some(3)).contains("may or may not")
         );
+    }
+
+    #[test]
+    fn a_tab_handover_names_its_tab_and_continues_with_run() {
+        let mut tab = handover(json!(false), 2);
+        tab.page = json!({ "tabId": 1157427185i64, "url": "https://shop.test/s", "title": "Shop" });
+        assert_eq!(tab.tab_id(), Some(1_157_427_185));
+        assert_eq!(
+            next_instruction(&tab, Some(3)),
+            "Continue from step 2 on tab 1157427185 with run, starting from context.pages().find(p => p.tabId === 1157427185). Nothing was written yet."
+        );
+        let packet = packet(&tab, &[], Some(3), "input_only", None, None);
+        assert_eq!(
+            packet["page"],
+            json!({ "tabId": 1157427185i64, "url": "https://shop.test/s", "title": "Shop", "owned": true })
+        );
+        tab.committed = Committed::Unknown;
+        assert!(next_instruction(&tab, Some(3)).contains("Check the page on tab 1157427185"));
     }
 
     #[test]
