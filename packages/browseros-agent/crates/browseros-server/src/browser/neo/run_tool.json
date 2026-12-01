@@ -13,7 +13,6 @@
       "timeout": {
         "default": null,
         "description": "The run's budget in milliseconds, from 1 to 900000. Leave it out for 300000.",
-        "format": "uint64",
         "maximum": 900000,
         "minimum": 1,
         "type": "integer"
