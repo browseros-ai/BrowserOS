@@ -4038,23 +4038,50 @@ class HeldServerTargetsWorkflowTest(unittest.TestCase):
                 self.assertEqual(jobs[lane]["with"]["server_version"], expected)
         self.assertEqual(jobs["windows"]["with"]["server_version"], held["windows-x64"])
 
+    def run_step_python(self, step: dict, env: dict) -> subprocess.CompletedProcess:
+        # Runs the step's `python - <<'PY'` heredoc against this checkout's bos_build.
+        _, opening, rest = step["run"].partition("<<'PY'\n")
+        script, closing, _ = rest.partition("\nPY")
+        self.assertTrue(opening and closing)
+        return subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=REPO_ROOT / "packages/browseros",
+            env={**os.environ, **env},
+            capture_output=True,
+            text=True,
+        )
+
+    def test_server_release_refuses_a_source_that_releases_other_targets(self):
+        # A standalone dispatch takes this file from its branch and the source
+        # from its ref input, and OTA signs what the source's bos_build releases.
+        # prepare refuses a mismatch before it reserves the draft.
+        workflow = self.load_workflow("release-server.yml")
+        steps = workflow["jobs"]["prepare"]["steps"]
+        names = [step.get("name") for step in steps]
+        check = names.index("Refuse a source that releases other targets")
+        self.assertLess(names.index("Resolve release"), check)
+        self.assertLess(check, names.index("Reserve private draft"))
+        self.assertEqual(steps[check]["if"], "github.event_name != 'push'")
+
+        five = " ".join(payload["target"] for payload in self.ALL_PAYLOADS)
+        for built, refused in ((workflow["env"]["SERVER_TARGETS"], False), (five, True)):
+            with self.subTest(built=built):
+                result = self.run_step_python(
+                    steps[check], {"SERVER_TARGETS": built, "RELEASE_SHA": "a" * 40}
+                )
+                self.assertEqual(result.returncode, int(refused), result.stderr)
+                if refused:
+                    self.assertIn("::error::", result.stdout)
+                    self.assertIn("builds " + five, result.stdout)
+
     def run_validate(self, product: str) -> list[dict]:
         step = next(
             step
             for step in self.load_workflow("publish-server-ota.yml")["jobs"]["validate"]["steps"]
             if step.get("name") == "Resolve released platforms"
         )
-        _, opening, rest = step["run"].partition("<<'PY'\n")
-        script, closing, _ = rest.partition("\nPY")
-        self.assertTrue(opening and closing)
-        result = subprocess.run(
-            [sys.executable, "-c", script],
-            cwd=REPO_ROOT / "packages/browseros",
-            env={**os.environ, "PRODUCT": product},
-            capture_output=True,
-            text=True,
-            check=True,
-        )
+        result = self.run_step_python(step, {"PRODUCT": product})
+        self.assertEqual(result.returncode, 0, result.stderr)
         name, _, value = result.stdout.strip().partition("=")
         self.assertEqual(name, "payloads")
         return json.loads(value)

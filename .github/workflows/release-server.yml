@@ -90,7 +90,8 @@ env:
   RUST_TOOLCHAIN: "1.98.0"
   # The targets a release builds, packages, verifies and moves to latest. It
   # must equal the build matrix below and BrowserOS's released server
-  # platforms (ServerBundle.held_targets); ci_workflow_test.py checks both.
+  # platforms (ServerBundle.held_targets); ci_workflow_test.py checks both,
+  # and prepare refuses a source commit that releases other targets.
   SERVER_TARGETS: "darwin-arm64 darwin-x64 linux-arm64 linux-x64"
 
 concurrency:
@@ -175,6 +176,50 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --github-output "$GITHUB_OUTPUT" \
             --github-summary "$GITHUB_STEP_SUMMARY"
+
+      # A standalone dispatch runs this file from its branch but releases the
+      # source its ref names, and publish-server-ota.yml signs the platforms
+      # that source's bos_build releases. If the two disagree on held_targets,
+      # the release would go public and move latest before OTA failed on a
+      # missing archive, or move a held target's latest alias off its held
+      # version. Nothing is written before this step. A tag push runs this file
+      # from the tagged commit itself, where ci_workflow_test.py holds the two
+      # equal, and never publishes OTA.
+      - name: Refuse a source that releases other targets
+        if: github.event_name != 'push'
+        env:
+          RELEASE_SHA: ${{ steps.release.outputs.release_sha }}
+        run: |
+          set -euo pipefail
+          # bos_build is read from this checkout, so it must be the commit OTA checks out.
+          if [ "$(git rev-parse HEAD)" != "$RELEASE_SHA" ]; then
+            echo "::error::prepare checked out $(git rev-parse HEAD), not release source $RELEASE_SHA"
+            exit 1
+          fi
+          uv run --directory packages/browseros python - <<'PY'
+          import os
+          import sys
+          from bos_build.products.server_binaries import server_ota_bundles_for_product
+          try:
+              from bos_build.release.ota.common import released_server_platforms
+          except ImportError:
+              # As in publish-server-ota.yml: a commit from before held_targets
+              # existed releases every platform.
+              from bos_build.release.ota.common import SERVER_PLATFORMS
+
+              def released_server_platforms(bundle):
+                  return list(SERVER_PLATFORMS)
+          bundle = server_ota_bundles_for_product("browseros")[0]
+          released = sorted(p["target"] for p in released_server_platforms(bundle))
+          built = sorted(os.environ["SERVER_TARGETS"].split())
+          if released != built:
+              print(
+                  f"::error::{os.environ['RELEASE_SHA']} releases {' '.join(released)} "
+                  f"but this workflow builds {' '.join(built)}. Dispatch from a branch "
+                  "whose SERVER_TARGETS matches that commit's held_targets."
+              )
+              sys.exit(1)
+          PY
 
       - name: Resolve effective lifecycle mode
         id: lifecycle

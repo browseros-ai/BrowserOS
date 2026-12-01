@@ -63,7 +63,9 @@ Windows enclosure (Windows installs keep their server), and
 0.0.168. To ship Windows again, delete the entry, add `windows-x64` back to the
 server build matrix and `SERVER_TARGETS`, and give the Windows lane
 `needs.server.outputs.version`. `ci_workflow_test.py` fails until all of these
-agree.
+agree. A standalone `release-server.yml` dispatch whose `ref` releases other
+targets than its branch's `SERVER_TARGETS` (a commit from before the hold, or a
+held commit once the hold is lifted) is refused in `prepare`, before the draft.
 
 ## Dispatch
 
