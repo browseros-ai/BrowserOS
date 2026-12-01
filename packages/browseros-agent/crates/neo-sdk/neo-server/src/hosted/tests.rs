@@ -1,8 +1,9 @@
 //! Hosted lifecycle through the production stack and the existing fake CDP seam.
 
 use std::error::Error;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
 use std::{fs, future, io};
@@ -388,5 +389,257 @@ async fn hosted_file_reads_use_default_explicit_and_empty_lists_and_protect_stat
         invalid.is_err(),
         "hosted options use the host settings validation"
     );
+    Ok(())
+}
+
+/// Starts a minimal local Jev HTTP stub that answers `neo.check` with 0.94 when authorized with
+/// `accepts`, else 401. Returns its endpoint URL and the list of seen `Authorization` headers.
+async fn start_jev_stub(
+    accepts: &'static str,
+) -> Result<(String, Arc<Mutex<Vec<String>>>), Box<dyn Error>> {
+    use axum::Router;
+    use axum::extract::State;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::post;
+    use tokio::net::TcpListener;
+
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let app = Router::new()
+        .route(
+            "/v1/systemone",
+            post(
+                move |State(seen): State<Arc<Mutex<Vec<String>>>>, headers: HeaderMap| async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default()
+                        .to_owned();
+                    seen.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(auth.clone());
+                    if auth != format!("Bearer {accepts}") {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            json!({ "detail": { "error_type": "authentication_error" } })
+                                .to_string(),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        json!({
+                            "answers": {
+                                "claim": { "noul": 0.94 },
+                                "obstacle": { "probabilities": { "none": 1.0 } },
+                            },
+                            "usage": { "input_tokens": 50 },
+                        })
+                        .to_string(),
+                    )
+                },
+            ),
+        )
+        .with_state(Arc::clone(&seen));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/v1/systemone", listener.local_addr()?);
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    Ok((url, seen))
+}
+
+async fn connect_stack_with_env(
+    dir: &TempDir,
+    name: &str,
+    read_dirs: Option<Vec<PathBuf>>,
+    vars: &[(&str, &str)],
+    fake: Arc<FakeCdp>,
+) -> Result<Arc<HostedStack>, Box<dyn Error>> {
+    let lookup = |key: &str| {
+        vars.iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, value)| (*value).to_owned())
+    };
+    Ok(HostedStack::start_with_env(
+        HostedOptions {
+            state_dir: dir.path().join(name),
+            read_dirs,
+            execution_dir: Some(dir.path().join("profile/.browseros")),
+            browseros_version: Some("0.52.1.1".to_owned()),
+            hosted_mode: false,
+        },
+        &lookup,
+        move |native, tabs| {
+            BrowserLink::start_with(native, tabs, move || future::ready(fake.connect()))
+        },
+    )
+    .await?)
+}
+
+async fn assert_hosted_jev_off(
+    stack: &HostedStack,
+    name: &str,
+    check_input: &str,
+    seen: &Arc<Mutex<Vec<String>>>,
+    protected_key_file: Option<&Path>,
+) -> Result<(), Box<dyn Error>> {
+    let run = stack.open_run(Duration::from_secs(10)).await?;
+    let answer: Value = serde_json::from_str(
+        &run.invoke("neo.check".to_owned(), check_input, "run:1:1")
+            .await,
+    )?;
+    assert_eq!(answer["err"]["owner"], "host", "{name}: {answer}");
+    assert_eq!(answer["err"]["code"], "jev_unavailable", "{name}: {answer}");
+    assert_eq!(answer["err"]["delivery"], "not_sent");
+    assert!(
+        seen.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty(),
+        "{name}: inactive Jev must send zero HTTP requests"
+    );
+    if let Some(key_file) = protected_key_file {
+        let read_refused: Value = serde_json::from_str(
+            &run.invoke(
+                "context.addInitScript".to_owned(),
+                &json!({ "path": key_file }).to_string(),
+                "",
+            )
+            .await,
+        )?;
+        assert_eq!(
+            read_refused["err"]["code"], "invalid_input",
+            "{name}: script cannot read key file while disabled: {read_refused}"
+        );
+        let write_refused: Value = serde_json::from_str(
+            &run.invoke(
+                "page.saveScreenshot".to_owned(),
+                &json!({ "path": key_file, "base64": "cGljdHVyZQ==" }).to_string(),
+                "",
+            )
+            .await,
+        )?;
+        assert_eq!(
+            write_refused["err"]["code"], "invalid_input",
+            "{name}: script cannot overwrite key file while disabled: {write_refused}"
+        );
+    }
+    let opened: Value = serde_json::from_str(
+        &run.invoke("context.newPage".to_owned(), "{}", "run:2:1")
+            .await,
+    )?;
+    assert!(opened.get("ok").is_some(), "{name}: normal SDK works");
+    run.finish().await?;
+    Ok(())
+}
+
+/// Hosted startup shares the single Jev config path:
+/// - disabled with a valid key present: no Jev requests, `jev_unavailable`, key file still
+///   protected from scripts even with `read_dirs: ["/"]`, normal SDK usable;
+/// - enabled without usable credentials: `jev_unavailable`, normal SDK usable;
+/// - enabled with a stub key/endpoint: `neo.check` succeeds, 401 rotates the key file, neither
+///   key leaks, and the key file stays protected from scripts.
+#[tokio::test]
+async fn hosted_jev_follows_flag_protects_key_file_and_rotates_on_401() -> Result<(), Box<dyn Error>>
+{
+    const OLD_KEY: &str = "jev-hosted-old-secret";
+    const NEW_KEY: &str = "jev-hosted-new-secret";
+
+    let dir = tempfile::tempdir()?;
+    let key_file = dir.path().join("jev-key");
+    fs::write(&key_file, format!("{OLD_KEY}\n"))?;
+    let key_path = key_file.display().to_string();
+    let missing_path = dir.path().join("missing-jev-key").display().to_string();
+    let (stub_url, seen) = start_jev_stub(NEW_KEY).await?;
+    let check_input = json!({
+        "url": "https://shop.example/",
+        "title": "Shop",
+        "snapshot": "- button \"Go\" [ref=e1]",
+        "claim": "the page has a Go button",
+    })
+    .to_string();
+
+    for (name, flag) in [("disabled-unset", None), ("disabled-zero", Some("0"))] {
+        let mut vars = vec![
+            ("NEO_JEV_KEY_FILE", key_path.as_str()),
+            ("NEO_JEV_URL", stub_url.as_str()),
+        ];
+        if let Some(flag) = flag {
+            vars.push(("NEO_JEV_ENABLED", flag));
+        }
+        let stack =
+            connect_stack_with_env(&dir, name, Some(vec!["/".into()]), &vars, FakeCdp::new())
+                .await?;
+        assert_hosted_jev_off(&stack, name, &check_input, &seen, Some(&key_file)).await?;
+        stack.close().await?;
+    }
+
+    let missing_stack = connect_stack_with_env(
+        &dir,
+        "enabled-missing-key",
+        Some(vec!["/".into()]),
+        &[
+            ("NEO_JEV_ENABLED", "1"),
+            ("NEO_JEV_KEY_FILE", missing_path.as_str()),
+            ("NEO_JEV_URL", stub_url.as_str()),
+        ],
+        FakeCdp::new(),
+    )
+    .await?;
+    assert_hosted_jev_off(
+        &missing_stack,
+        "enabled-missing-key",
+        &check_input,
+        &seen,
+        None,
+    )
+    .await?;
+    missing_stack.close().await?;
+
+    let active_stack = connect_stack_with_env(
+        &dir,
+        "enabled-stub",
+        Some(vec!["/".into()]),
+        &[
+            ("NEO_JEV_ENABLED", "1"),
+            ("NEO_JEV_KEY_FILE", key_path.as_str()),
+            ("NEO_JEV_URL", stub_url.as_str()),
+        ],
+        FakeCdp::new(),
+    )
+    .await?;
+    fs::write(&key_file, format!("{NEW_KEY}\n"))?;
+    let run = active_stack.open_run(Duration::from_secs(10)).await?;
+    let raw = run
+        .invoke("neo.check".to_owned(), &check_input, "run:1:1")
+        .await;
+    let first: Value = serde_json::from_str(&raw)?;
+    assert_eq!(first["ok"]["yes"], true, "{first}");
+    assert_eq!(first["ok"]["cost"]["calls"], 2, "401 retried once");
+    assert!(!raw.contains(OLD_KEY) && !raw.contains(NEW_KEY));
+
+    let second: Value = serde_json::from_str(
+        &run.invoke("neo.check".to_owned(), &check_input, "run:2:1")
+            .await,
+    )?;
+    assert_eq!(second["ok"]["cost"]["calls"], 1, "rotated key retained");
+    assert_eq!(
+        *seen.lock().unwrap_or_else(PoisonError::into_inner),
+        vec![
+            format!("Bearer {OLD_KEY}"),
+            format!("Bearer {NEW_KEY}"),
+            format!("Bearer {NEW_KEY}"),
+        ]
+    );
+    let read_refused: Value = serde_json::from_str(
+        &run.invoke(
+            "context.addInitScript".to_owned(),
+            &json!({ "path": &key_file }).to_string(),
+            "",
+        )
+        .await,
+    )?;
+    assert_eq!(
+        read_refused["err"]["code"], "invalid_input",
+        "key file stays protected while enabled"
+    );
+    run.finish().await?;
+    active_stack.close().await?;
     Ok(())
 }

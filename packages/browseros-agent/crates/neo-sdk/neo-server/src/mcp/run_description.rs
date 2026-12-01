@@ -64,7 +64,8 @@ const SNAPSHOT_ON_TOP: &str = r"A line `# on top: …` at the snapshot's top nam
 /// failure (flights: 6 versions), so the text says how far to write and to carry on from a stop's
 /// tab by hand. A fresh agent reads only this tool, so this paragraph alone must teach both.
 ///
-/// Shown only when `neo.find` is listed (this Neo has a Jev key), with `HELPERS`, BEFORE the
+/// Shown only when `neo.find` is listed (Jev is enabled with `NEO_JEV_ENABLED=1` and a usable
+/// `NEO_JEV_KEY_FILE`), with `HELPERS`, BEFORE the
 /// loop: in the `RealBench` round 5 runs, Claude Code showed its runners only the first ~4,090
 /// characters of this description, where the five listing lines never reached, and runners that
 /// read the loop's "end the script" rule first made no helper call at all. So `AHEAD` and
@@ -168,7 +169,8 @@ const GLOBALS: &str = r"The function's parameters are Playwright's `page`, `cont
 The engine is QuickJS, which has no `Intl`.";
 
 const SNAPSHOT_METHOD: &str = "page.ariaSnapshot";
-/// Listed only when this Neo has a Jev key, and then with the other helpers.
+/// Listed only when Jev is active (`NEO_JEV_ENABLED=1` and a usable `NEO_JEV_KEY_FILE`), and then
+/// with the other helpers.
 const FIND_METHOD: &str = "neo.find";
 
 /// The description, in the order a model needs it: what a script is, the look-act loop with its
@@ -186,7 +188,7 @@ pub(crate) fn run_description(registry: &Registry) -> String {
         if listed.iter().any(|spec| spec.name == FIND_METHOD) {
             lines.push(AHEAD.to_owned());
             lines.push(HELPERS.to_owned());
-            lines.push(keyed_loop());
+            lines.push(ahead_loop());
         } else {
             lines.push(LOOP.to_owned());
         }
@@ -218,7 +220,7 @@ pub(crate) fn run_description(registry: &Registry) -> String {
 
 /// `LOOP` as a Neo with the Jev helpers serves it: it opens as the fallback for a step the writer
 /// cannot name, and its rule for ending a script names the helpers' exception.
-fn keyed_loop() -> String {
+fn ahead_loop() -> String {
     LOOP.replacen(LOOP_HEAD, LOOP_HEAD_AHEAD, 1)
         .replacen(LOOK_AGAIN, LOOK_AGAIN_AHEAD, 1)
 }
@@ -230,21 +232,24 @@ mod tests {
     use std::future::{self, Future};
     use std::time::Duration;
 
-    use neo_jev::{Jev, JevConfig};
+    use neo_jev::Jev;
+    use neo_jev::config::KEY_FILE_ENV as JEV_KEY_FILE_ENV;
     use neo_trace::Effect;
     use serde_json::{Map, Value};
 
     use super::{
         AHEAD, COVERED_CLICK, ERRORS, GLOBALS, HELPERS, LOOK_AGAIN, LOOK_AGAIN_AHEAD, LOOP,
-        LOOP_HEAD, LOOP_HEAD_AHEAD, READ_ONLY, SNAPSHOT_ON_TOP, TASKS, USAGE, WAITS, keyed_loop,
+        LOOP_HEAD, LOOP_HEAD_AHEAD, READ_ONLY, SNAPSHOT_ON_TOP, TASKS, USAGE, WAITS, ahead_loop,
         run_description,
     };
+    use crate::config::JEV_ENABLED_ENV;
     use crate::dispatch::{
         ErrorCode, LeafError, Listing, Method, MethodSpec, OpCtx, PageTarget, RegistryBuilder,
         RegistryError,
     };
     use crate::runtime::{Script, ScriptOutcome, run_script};
     use crate::test_rig::{TestError, TestRig, on_neo_runtime};
+    use crate::test_support::test_config_with_env;
 
     /// The Jev helpers' five lines as the design words them, pinned whole: a model learns from
     /// them when a helper stops its script.
@@ -256,25 +261,30 @@ mod tests {
         "neo.stop(page, why): ends the script here with the same hand-back, for when your own check says the page is not what you expected.",
     ];
 
-    /// The description a real server serves: every built-in over a rig's browser, with no
-    /// CAPTCHA key, and a Jev key only when `jev` says so (read from a key file, as
-    /// `NEO_JEV_KEY_FILE` is at startup).
-    async fn served(jev: bool) -> Result<String, TestError> {
+    /// The description a real server serves for the given Jev environment variables, through the
+    /// production `AppConfig::from_lookup` -> `builtin_set` path.
+    async fn served_with_jev_env(vars: &[(&str, &str)]) -> Result<String, TestError> {
+        let dir = tempfile::tempdir()?;
+        let config = test_config_with_env(dir.path(), vars)?;
         let rig = TestRig::new().await?;
-        let jev = if jev {
-            let key = rig.dir.path().join("jev-key");
-            fs::write(&key, "jev-description-test-key")?;
-            let config = JevConfig::from_lookup(|name| {
-                (name == "NEO_JEV_KEY_FILE").then(|| key.display().to_string())
-            })
-            .ok_or("a readable key file gives a config")?;
-            Some(Jev::new(config))
-        } else {
-            None
-        };
+        let jev = config.jev.map(Jev::new);
         Ok(run_description(
             rig.builtin_dispatcher_with_jev(jev)?.registry(),
         ))
+    }
+
+    /// The description a real server serves: every built-in over a rig's browser, with no
+    /// CAPTCHA key, and Jev active only when `jev` says so (`NEO_JEV_ENABLED=1` with a readable
+    /// `NEO_JEV_KEY_FILE`).
+    async fn served(jev: bool) -> Result<String, TestError> {
+        if !jev {
+            return served_with_jev_env(&[]).await;
+        }
+        let dir = tempfile::tempdir()?;
+        let key = dir.path().join("jev-key");
+        fs::write(&key, "jev-description-test-key\n")?;
+        let key_path = key.display().to_string();
+        served_with_jev_env(&[(JEV_ENABLED_ENV, "1"), (JEV_KEY_FILE_ENV, &key_path)]).await
     }
 
     /// A method that is only its spec.
@@ -631,12 +641,41 @@ mod tests {
         })
     }
 
-    /// Without a Jev key nothing of the helpers reaches the model: the verbs are hidden and
-    /// `AHEAD` stays out, so the text is the one a Neo without them serves.
+    /// Without Jev active (default off, disabled with a key present, or enabled without usable
+    /// credentials) nothing of the helpers reaches the model: the verbs are hidden and `AHEAD`
+    /// stays out, so the text is byte-identical to a Neo without Jev.
     #[test]
-    fn without_a_jev_key_the_description_names_no_helper() -> Result<(), TestError> {
+    fn without_jev_active_the_description_names_no_helper() -> Result<(), TestError> {
         on_neo_runtime(async {
-            let description = served(false).await?;
+            let dir = tempfile::tempdir()?;
+            let key = dir.path().join("jev-key");
+            fs::write(&key, "jev-disabled-key\n")?;
+            let key_path = key.display().to_string();
+            let missing_path = dir.path().join("missing-key").display().to_string();
+
+            let baseline = served(false).await?;
+            let disabled_with_key = served_with_jev_env(&[(JEV_KEY_FILE_ENV, &key_path)]).await?;
+            let explicitly_off_with_key =
+                served_with_jev_env(&[(JEV_ENABLED_ENV, "0"), (JEV_KEY_FILE_ENV, &key_path)])
+                    .await?;
+            let enabled_without_key = served_with_jev_env(&[(JEV_ENABLED_ENV, "1")]).await?;
+            let enabled_with_missing_key =
+                served_with_jev_env(&[(JEV_ENABLED_ENV, "1"), (JEV_KEY_FILE_ENV, &missing_path)])
+                    .await?;
+
+            for (label, description) in [
+                ("disabled with key", &disabled_with_key),
+                ("explicitly off with key", &explicitly_off_with_key),
+                ("enabled without key", &enabled_without_key),
+                ("enabled with missing key", &enabled_with_missing_key),
+            ] {
+                assert_eq!(
+                    description, &baseline,
+                    "{label}: inactive Jev leaves the run description byte-identical"
+                );
+            }
+
+            let description = baseline;
             assert!(
                 description.contains(SNAPSHOT_ON_TOP),
                 "the real built-ins list the snapshot: {description}"
@@ -668,15 +707,15 @@ mod tests {
         })
     }
 
-    /// With a key a model learns decisions 1 and 4 from this text alone: `AHEAD` and `HELPERS`
-    /// first, before the loop they amend, once, then the loop with its exception, and the five
-    /// helper lines, each whole, in the listing.
+    /// With Jev active (`NEO_JEV_ENABLED=1` and a usable key) a model learns decisions 1 and 4
+    /// from this text alone: `AHEAD` and `HELPERS` first, before the loop they amend, once, then
+    /// the loop with its exception, and the five helper lines, each whole, in the listing.
     #[test]
-    fn with_a_jev_key_the_description_teaches_writing_ahead_and_the_stop() -> Result<(), TestError>
+    fn with_jev_active_the_description_teaches_writing_ahead_and_the_stop() -> Result<(), TestError>
     {
         on_neo_runtime(async {
             let description = served(true).await?;
-            let served_loop = keyed_loop();
+            let served_loop = ahead_loop();
             assert!(
                 description.starts_with(&format!(
                     "{USAGE}\n\n{AHEAD}\n\n{HELPERS}\n\n{served_loop}\n\n{SNAPSHOT_ON_TOP}\n\n{WAITS}"

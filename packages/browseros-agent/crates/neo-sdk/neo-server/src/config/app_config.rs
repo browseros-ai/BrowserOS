@@ -2,15 +2,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::{env, io};
 
-use neo_http::{Settings, SettingsDefaults};
-use neo_playwright::{FileAccess, ProtectedPath};
-
 use neo_captcha::config::CaptchaConfig;
+use neo_http::{Settings, SettingsDefaults};
 use neo_jev::JevConfig;
+use neo_playwright::{FileAccess, ProtectedPath};
 
 use super::{EnvConfig, LaunchConfig, NeoHome};
 
-/// Everything a process starts with, parsed once at the boundary (`main`) and trusted after.
+/// Everything a process starts with, parsed once at the boundary (`main` or `HostedOptions`) and
+/// trusted after.
 #[derive(Clone, Debug)]
 pub struct AppConfig {
     pub(crate) launch: LaunchConfig,
@@ -20,9 +20,9 @@ pub struct AppConfig {
     /// neighbors). The key files are read here, once, so the solver never touches the
     /// environment or the disk on a run. Its `Debug` redacts the keys.
     pub(crate) captcha: CaptchaConfig,
-    /// The Jev verbs' endpoint and key (`NEO_JEV_KEY_FILE`, `NEO_JEV_URL`, `NEO_JEV_MODEL`),
-    /// read here once like the CAPTCHA keys; `None` without a readable key file, and then the
-    /// verbs are off. Its `Debug` redacts the key.
+    /// Jev's endpoint, model and key (`NEO_JEV_KEY_FILE`, `NEO_JEV_URL`, `NEO_JEV_MODEL`), read
+    /// here once only when `NEO_JEV_ENABLED=1` is set; `None` when disabled or without a readable
+    /// non-empty key file. Its `Debug` redacts both the bearer key and sensitive URL components.
     pub(crate) jev: Option<JevConfig>,
 }
 
@@ -59,16 +59,31 @@ pub enum ConfigError {
 impl AppConfig {
     /// Reads Chromium's launch file at `path` and the process environment.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        let lookup = |name: &str| env::var(name).ok();
         let launch = LaunchConfig::read(path)?;
-        let env = EnvConfig::from_lookup(&lookup, &env::home_dir)?;
+        Self::from_lookup(launch, &|name| env::var(name).ok(), &env::home_dir)
+    }
+
+    /// Assembles `AppConfig` from a launch config and environment lookup: the single config path
+    /// shared by both the standalone sidecar (`load`) and the embedded host (`HostedOptions`).
+    pub(crate) fn from_lookup(
+        launch: LaunchConfig,
+        lookup: &dyn Fn(&str) -> Option<String>,
+        users_home: &dyn Fn() -> Option<PathBuf>,
+    ) -> Result<Self, ConfigError> {
+        let env = EnvConfig::from_lookup(lookup, users_home)?;
+        // Only read `NEO_JEV_KEY_FILE` when explicitly opted in via `NEO_JEV_ENABLED=1`; when
+        // off, the key file stays unread while still protected by `file_access`.
+        let jev = env
+            .jev_enabled
+            .then(|| JevConfig::from_lookup(lookup))
+            .flatten();
         Ok(Self {
             launch,
             env,
             // A key file that cannot be read leaves its provider off, as the crate decides;
             // app.rs logs the outcome once logging is up.
             captcha: CaptchaConfig::from_lookup(lookup),
-            jev: JevConfig::from_lookup(lookup),
+            jev,
         })
     }
 
@@ -114,22 +129,7 @@ impl AppConfig {
                 "browser profile is not protected: set CLAW_PROFILE_DIR when the launch execution directory does not identify .browseros"
             );
         }
-        own.extend(
-            self.env
-                .host_api
-                .token_file
-                .iter()
-                .cloned()
-                .map(ProtectedPath::File),
-        );
-        own.extend(
-            self.env
-                .captcha_key_files
-                .iter()
-                .chain(&self.env.jev_key_file)
-                .cloned()
-                .map(ProtectedPath::File),
-        );
+        own.extend(self.env.secret_files().cloned().map(ProtectedPath::File));
         // The home is protected as a whole, except where the host lets a script work: the
         // downloads folder and the read roots, when they lie in it (`ProtectedPath::Home`).
         match &self.env.neo_home {
@@ -184,6 +184,7 @@ mod tests {
                 profile_dir: None,
                 neo_home: NeoHome::NotNeos,
                 captcha_key_files: Vec::new(),
+                jev_enabled: false,
                 jev_key_file: None,
                 log_filter: "info".to_owned(),
                 hosted_mode: HostedMode::On,
@@ -300,6 +301,94 @@ mod tests {
                 .await
                 .is_ok(),
             "outside hosted mode the home is not Neo's"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn jev_config_requires_flag_protects_key_file_and_redacts_debug()
+    -> Result<(), Box<dyn Error>> {
+        use std::collections::HashMap;
+        use std::fs;
+
+        use neo_http::{Settings, SettingsDefaults};
+        use neo_jev::config::{KEY_FILE_ENV, MODEL_ENV, URL_ENV};
+        use neo_playwright::FileAccessError;
+
+        use crate::config::JEV_ENABLED_ENV;
+
+        const KEY_SECRET: &str = "jev-app-config-bearer-canary";
+        const URL_SECRET: &str = "jev-app-config-url-canary";
+
+        let dir = tempfile::tempdir()?;
+        let key_file = dir.path().join("jev-key");
+        fs::write(&key_file, format!("{KEY_SECRET}\n"))?;
+        let empty_file = dir.path().join("empty-key");
+        fs::write(&empty_file, "  \n\t ")?;
+        let missing_file = dir.path().join("missing-key");
+        let state = dir.path().join("state").display().to_string();
+        let key_path = key_file.display().to_string();
+        let empty_path = empty_file.display().to_string();
+        let missing_path = missing_file.display().to_string();
+        let stub_url =
+            format!("https://user:{URL_SECRET}@jev.example/v1/systemone?token={URL_SECRET}");
+
+        let load = |extra: &[(&str, &str)]| -> Result<AppConfig, Box<dyn Error>> {
+            let mut map: HashMap<String, String> =
+                HashMap::from([("BROWSERCLAW_DIR".to_owned(), state.clone())]);
+            for (k, v) in extra {
+                map.insert((*k).to_owned(), (*v).to_owned());
+            }
+            let launch = config(None, None).launch;
+            Ok(AppConfig::from_lookup(
+                launch,
+                &|name| map.get(name).cloned(),
+                &|| None,
+            )?)
+        };
+
+        // 1. Disabled with a readable key file: Jev stays off, key file is still protected.
+        let settings = Settings::defaults(SettingsDefaults::new(vec!["/".into()])?);
+        for flag in [None, Some("0"), Some("true")] {
+            let mut vars = vec![(KEY_FILE_ENV, key_path.as_str())];
+            if let Some(value) = flag {
+                vars.push((JEV_ENABLED_ENV, value));
+            }
+            let cfg = load(&vars)?;
+            assert!(
+                cfg.jev.is_none(),
+                "{JEV_ENABLED_ENV}={flag:?} must keep Jev off even with a readable key file"
+            );
+            let policy = cfg.file_access(settings.clone());
+            assert_eq!(
+                policy.read(&key_file).await.err(),
+                Some(FileAccessError::OwnFiles),
+                "key file stays protected when Jev is disabled"
+            );
+        }
+
+        // 2. Enabled without usable credentials: Jev stays off.
+        assert!(load(&[(JEV_ENABLED_ENV, "1")])?.jev.is_none());
+        for bad in [missing_path.as_str(), empty_path.as_str()] {
+            let cfg = load(&[(JEV_ENABLED_ENV, "1"), (KEY_FILE_ENV, bad)])?;
+            assert!(
+                cfg.jev.is_none(),
+                "unusable key file {bad} must keep Jev off"
+            );
+        }
+
+        // 3. Enabled with readable key file and override URL: active, and Debug redacts secrets.
+        let active = load(&[
+            (JEV_ENABLED_ENV, "1"),
+            (KEY_FILE_ENV, &key_path),
+            (URL_ENV, &stub_url),
+            (MODEL_ENV, "jev-stub"),
+        ])?;
+        assert!(active.jev.is_some());
+        let printed = format!("{active:?}");
+        assert!(
+            !printed.contains(KEY_SECRET) && !printed.contains(URL_SECRET),
+            "AppConfig Debug must never leak bearer or URL secrets: {printed}"
         );
         Ok(())
     }

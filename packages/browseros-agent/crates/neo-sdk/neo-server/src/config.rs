@@ -3,10 +3,11 @@
 //! choices about one takeover arrive in its request body.
 //!
 //! ```text
-//!  --config <file> ─▶ LaunchConfig::read ────────┐
-//!  process env     ─▶ EnvConfig::from_lookup ────┤
-//!                  ─▶ CaptchaConfig::from_lookup ┼▶ AppConfig: parsed once in main, trusted after
-//!  CaptchaConfig: neo-captcha's provider key files, read once
+//!  --config <file> ─▶ LaunchConfig::read ──────────┐
+//!  process env     ─▶ EnvConfig::from_lookup ──────┼▶ AppConfig::from_lookup (sidecar & hosted)
+//!                  ─▶ CaptchaConfig::from_lookup ──┤
+//!                  ─▶ JevConfig::from_lookup ──────┘  (only when NEO_JEV_ENABLED=1)
+//!  EnvConfig::secret_files(): host token, CAPTCHA keys and NEO_JEV_KEY_FILE (protected even off)
 //!  Defaults: fixed values; changing one is a code change, reviewed like one
 //! ```
 //!
@@ -20,5 +21,5 @@ mod launch_config;
 
 pub use app_config::{AppConfig, ConfigError};
 pub(crate) use defaults::Defaults;
-pub(crate) use env_config::{EnvConfig, HostApiConfig, HostedMode, NeoHome};
+pub(crate) use env_config::{EnvConfig, HostApiConfig, HostedMode, JEV_ENABLED_ENV, NeoHome};
 pub(crate) use launch_config::LaunchConfig;

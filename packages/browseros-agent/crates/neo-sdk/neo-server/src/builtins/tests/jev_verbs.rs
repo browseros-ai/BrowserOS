@@ -3,12 +3,13 @@
 //! and no key anywhere.
 
 use std::error::Error;
+use std::fs;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::Router;
 use axum::extract::State;
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
 use neo_jev::{Jev, JevConfig};
 use neo_trace::{Delivery, ErrorOwner, Outcome};
@@ -45,12 +46,18 @@ struct Fake {
     claim: f32,
     /// The option id `choose` picks, e.g. `o1`.
     choose: &'static str,
+    /// When set, only `Bearer <this>` succeeds; any other bearer returns 401.
+    accepts: Option<&'static str>,
     /// Each request's `Authorization` header and body, in order.
     seen: Mutex<Vec<(String, Value)>>,
 }
 
 /// One answer per question, as Jev shapes them: a Choice's probabilities or a Noul's value.
-async fn answer(State(fake): State<Arc<Fake>>, headers: HeaderMap, body: String) -> String {
+async fn answer(
+    State(fake): State<Arc<Fake>>,
+    headers: HeaderMap,
+    body: String,
+) -> (StatusCode, String) {
     let request: Value = serde_json::from_str(&body).unwrap_or_default();
     let auth = headers
         .get("authorization")
@@ -60,7 +67,15 @@ async fn answer(State(fake): State<Arc<Fake>>, headers: HeaderMap, body: String)
     fake.seen
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .push((auth, request.clone()));
+        .push((auth.clone(), request.clone()));
+    if let Some(expected) = fake.accepts
+        && auth != format!("Bearer {expected}")
+    {
+        return (
+            StatusCode::UNAUTHORIZED,
+            json!({ "detail": { "error_type": "authentication_error" } }).to_string(),
+        );
+    }
     let mut answers = Map::new();
     let questions = request["questions"]
         .as_object()
@@ -88,11 +103,14 @@ async fn answer(State(fake): State<Arc<Fake>>, headers: HeaderMap, body: String)
         };
         answers.insert(id, reply);
     }
-    json!({ "answers": answers, "usage": { "input_tokens": 321 } }).to_string()
+    (
+        StatusCode::OK,
+        json!({ "answers": answers, "usage": { "input_tokens": 321 } }).to_string(),
+    )
 }
 
-/// The fake on a free local port, and a client pointed at it.
-async fn jev_verbs(fake: Fake) -> Result<(Jev, Arc<Fake>), Box<dyn Error>> {
+/// Starts the fake on a free local port and returns its endpoint URL and handle.
+async fn serve_fake(fake: Fake) -> Result<(String, Arc<Fake>), Box<dyn Error>> {
     let fake = Arc::new(fake);
     let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
     let address = listener.local_addr()?;
@@ -100,11 +118,13 @@ async fn jev_verbs(fake: Fake) -> Result<(Jev, Arc<Fake>), Box<dyn Error>> {
         .route("/v1/systemone", post(answer))
         .with_state(Arc::clone(&fake));
     tokio::spawn(async move { axum::serve(listener, app).await });
-    let config = JevConfig::new(
-        format!("http://{address}/v1/systemone"),
-        "jev-latest".to_owned(),
-        KEY.to_owned(),
-    );
+    Ok((format!("http://{address}/v1/systemone"), fake))
+}
+
+/// The fake on a free local port, and a client pointed at it.
+async fn jev_verbs(fake: Fake) -> Result<(Jev, Arc<Fake>), Box<dyn Error>> {
+    let (url, fake) = serve_fake(fake).await?;
+    let config = JevConfig::new(url, "jev-latest".to_owned(), KEY.to_owned());
     Ok((Jev::new(config), fake))
 }
 
@@ -369,5 +389,83 @@ async fn a_raw_neo_stop_call_is_the_scripts_mistake() -> Result<(), Box<dyn Erro
         );
         assert_eq!(harness.row(op).await?.delivery, Some(Delivery::NotSent));
     }
+    Ok(())
+}
+
+/// Key rotation through the real door: when Jev answers 401 and the key file holds a new bearer,
+/// the verb retries once with the replacement key, retains it, and leaks neither key into replies
+/// or trace rows.
+#[tokio::test]
+async fn a_401_rotates_the_key_file_through_the_door_without_leaking_secrets()
+-> Result<(), Box<dyn Error>> {
+    const OLD: &str = "jev-door-old-secret";
+    const NEW: &str = "jev-door-new-secret";
+    let dir = tempfile::tempdir()?;
+    let key_file = dir.path().join("jev-key");
+    fs::write(&key_file, format!("{OLD}\n"))?;
+    let (url, fake) = serve_fake(Fake {
+        claim: 0.94,
+        accepts: Some(NEW),
+        ..Fake::default()
+    })
+    .await?;
+    let key_path = key_file.display().to_string();
+    let config = JevConfig::from_lookup(|name| match name {
+        "NEO_JEV_KEY_FILE" => Some(key_path.clone()),
+        "NEO_JEV_URL" => Some(url.clone()),
+        _ => None,
+    })
+    .ok_or("readable key file builds JevConfig")?;
+    let harness = Harness::with_jev(Some(Jev::new(config))).await?;
+    fs::write(&key_file, format!("{NEW}\n"))?;
+
+    let (run, _guard) = harness.run()?;
+    let (first_op, first_reply) = harness
+        .submit_op(
+            &run,
+            "neo.check",
+            page(&json!({ "claim": "the shop loaded" })),
+        )
+        .await;
+    let first = value(first_reply)?;
+    assert_eq!(first["yes"], true, "{first}");
+    assert_eq!(
+        first["cost"]["calls"], 2,
+        "401 triggered one retry with the replacement key"
+    );
+
+    let (second_op, second_reply) = harness
+        .submit_op(
+            &run,
+            "neo.check",
+            page(&json!({ "claim": "the shop loaded" })),
+        )
+        .await;
+    let second = value(second_reply)?;
+    assert_eq!(second["cost"]["calls"], 1, "replacement key is retained");
+
+    let auths: Vec<String> = fake
+        .seen
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .map(|(auth, _)| auth.clone())
+        .collect();
+    assert_eq!(
+        auths,
+        [
+            format!("Bearer {OLD}"),
+            format!("Bearer {NEW}"),
+            format!("Bearer {NEW}"),
+        ]
+    );
+    for op in [first_op, second_op] {
+        let row = format!("{:?}", harness.row(op).await?);
+        assert!(
+            !row.contains(OLD) && !row.contains(NEW),
+            "trace row must never carry either key: {row}"
+        );
+    }
+    assert!(!first.to_string().contains(OLD) && !first.to_string().contains(NEW));
     Ok(())
 }

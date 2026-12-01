@@ -169,9 +169,9 @@ declare global {
       provider: 'capsolver' | '2captcha' | null
     }>
     /**
-     * The Jev helpers: `find`, `findAll`, `check`, `choose`, `stop`. Only when this Neo has a Jev key;
-     * the `run` description lists them then. Without one `find`, `findAll`, `check` and `choose`
-     * throw `jev_unavailable`.
+     * The Jev helpers: `find`, `findAll`, `check`, `choose`, `stop`. Only when this Neo has Jev
+     * enabled (`NEO_JEV_ENABLED=1` with a usable key); the `run` description lists them then.
+     * Otherwise `find`, `findAll`, `check` and `choose` throw `jev_unavailable`.
      *
      * Jev, a fast decision model, reads the page at the moment of the call, so a script can act on
      * pages you have not looked at: describe the usual control ("the search box", "the Sign in

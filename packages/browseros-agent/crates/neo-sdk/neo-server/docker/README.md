@@ -105,7 +105,8 @@ viewer and a trace UI over the host API, and `dev.sh run` to send scripts. `smok
 | `NEO_MCP_REMOTE` | `false` | `false`: the browser's MCP ports refuse every peer but loopback. `true` is needed to publish 9010, and admits every peer that can route to the container. |
 | `NEO_SLIMVIEWER` | `true` | Starts the phone viewer when installed. Set to `0` to disable it. |
 | `BROWSEROS_CAPSOLVER_API_KEY_FILE`, `BROWSEROS_2CAPTCHA_API_KEY_FILE` | `/home/neo/.config/browseros/captcha/capsolver-api-key`, `…/2captcha-api-key` | CAPTCHA provider keys, read if the files exist. The published image carries both; a local or pull request build none ([CAPTCHA keys](#captcha-keys)). |
-| `NEO_JEV_KEY_FILE` | unset | A Jev key file for the Jev helpers, `neo.find`, `neo.findAll`, `neo.check`, `neo.choose` and `neo.stop`; no image carries one ([Jev key](#jev-key)). `NEO_JEV_URL` and `NEO_JEV_MODEL` override the endpoint and model. |
+| `NEO_JEV_ENABLED` | unset | Default-off runtime flag for the Jev helpers (`neo.find`, `neo.findAll`, `neo.check`, `neo.choose`, `neo.stop`). Set to `1` alongside `NEO_JEV_KEY_FILE` to activate Jev ([Jev key](#jev-key)). |
+| `NEO_JEV_KEY_FILE` | unset | A Jev key file for the Jev helpers; no image carries one ([Jev key](#jev-key)). Always protected from scripts, even when `NEO_JEV_ENABLED` is off. `NEO_JEV_URL` and `NEO_JEV_MODEL` override the endpoint and model. |
 | `NEO_SCREEN`, `NEO_SANDBOX`, `NEO_SOFTWARE_GRAPHICS`, `NEO_DISABLE_BROWSEROS_EXTENSIONS`, `NEO_ARGS`, `NEO_DOWNLOAD_DIR`, `TZ` | as the Neo image | The same meaning as in [the Neo image's README](../../../../../browseros/docker/neo/README.md). The browser always runs with `--disable-back-forward-cache`, as Playwright launches Chromium; `NEO_ARGS` adds to it. |
 | `NEO_CLEAR_SESSIONS` | `false` | `true`: before every start of the browser, the entrypoint removes the profile's saved sessions, `/data/profile/Default/Sessions`, where values typed into pages rest ([Saved sessions](#saved-sessions)). |
 | `BROWSERCLAW_HOSTED_MODE` | `1` | Must stay `1`. It also starts the browser with `--disable-browseros-metrics` ([Product analytics](#product-analytics)). |
@@ -131,7 +132,8 @@ component containment is checked. Changes apply to the next file use in an exist
 survive a server restart. `PUT {}` restores the downloads default.
 
 Even `["/"]` cannot allow Neo's state directory, browser profile, host token, CAPTCHA key
-files or Jev key file. Scripts cannot overwrite those locations with a download or screenshot either.
+files or a configured Jev key file (including when `NEO_JEV_ENABLED` is off). Scripts cannot
+overwrite those locations with a download or screenshot either.
 
 The same goes for Neo's home, `/home/neo`, the `HOME` of the server, the browser, its crash
 reporter, Xvnc and the window manager. They read files there without being asked: the
@@ -333,22 +335,29 @@ cached layer, and a keyless build never mounts a key at all.
 ## Jev key
 
 `neo.find`, `neo.findAll`, `neo.check` and `neo.choose` ask Jev, a fast decision model, which
-element, value or yes/no the page answers a script's plain-words ask with. No image carries a Jev
-key; a host mounts its own, read-only and outside `/home/neo` (the entrypoint re-owns that tree):
+element, value or yes/no the page answers a script's plain-words ask with. Jev is off by default;
+activating it requires both `NEO_JEV_ENABLED=1` and a usable `NEO_JEV_KEY_FILE`. No image carries
+a Jev key; a host mounts its own, read-only and outside `/home/neo` (the entrypoint re-owns that
+tree):
 
 ```sh
--v ./jev.key:/run/neo-keys/jev-api-key:ro -e NEO_JEV_KEY_FILE=/run/neo-keys/jev-api-key
+-v ./jev.key:/run/neo-keys/jev-api-key:ro \
+  -e NEO_JEV_ENABLED=1 \
+  -e NEO_JEV_KEY_FILE=/run/neo-keys/jev-api-key
 ```
 
-The file must be readable by Neo's uid (`PUID`) when Neo starts. Without a readable key the five
-helpers are unlisted, the server logs that they are off, and a call to `neo.find`, `neo.findAll`,
+The file must be readable by Neo's uid (`PUID`) when Neo starts. When `NEO_JEV_ENABLED` is not `1`
+(even if `NEO_JEV_KEY_FILE` is mounted), or when `NEO_JEV_ENABLED=1` is set without a readable
+non-empty key file, the five helpers are unlisted, the server logs that they are off, no Jev
+requests are sent, the rest of the SDK stays usable, and a call to `neo.find`, `neo.findAll`,
 `neo.check` or `neo.choose` fails `host / jev_unavailable`. After a 401 Neo reads the file again
 and, when the key there changed, sends the request once more with it, so a host rotates the key by
 rewriting the file, with no restart. A single-file mount keeps the file it was given: rewrite it in
 place, or mount its directory to replace it. The key goes only to Jev (`NEO_JEV_URL`, default
-`https://api.typesafe.ai/v1/systemone`): it is never logged, never in a reply or the trace, and no
-file door a script has reads the file, even with `/` listed. Point `NEO_JEV_URL` at another server
-only with that server's own key.
+`https://api.typesafe.ai/v1/systemone`): it is never logged (and any URL credentials/query
+parameters are redacted in logs), never in a reply or the trace, and no file door a script has
+reads or overwrites the file, even with `/` listed or when `NEO_JEV_ENABLED` is off. Point
+`NEO_JEV_URL` at another server only with that server's own key.
 
 ## Use it from a host
 

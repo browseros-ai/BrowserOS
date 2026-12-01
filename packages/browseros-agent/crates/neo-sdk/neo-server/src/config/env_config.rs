@@ -3,10 +3,16 @@ use std::net::SocketAddr;
 use std::path::{self, PathBuf};
 use std::str::FromStr;
 
+use neo_captcha::config::{CAPSOLVER_KEY_FILE_ENV, TWOCAPTCHA_KEY_FILE_ENV};
+use neo_jev::config::KEY_FILE_ENV as JEV_KEY_FILE_ENV;
 use neo_takeover::Xvnc;
 use neo_telemetry::{TelemetryConfig, TelemetryError};
 
 use super::{ConfigError, Defaults};
+
+/// Explicit default-off runtime flag for Jev helpers. Only `"1"` enables Jev (alongside a usable
+/// `NEO_JEV_KEY_FILE`); unset, blank, `"0"`, or any other value keeps Jev off.
+pub(crate) const JEV_ENABLED_ENV: &str = "NEO_JEV_ENABLED";
 
 /// The process environment, read once at start. A plain data bag: `from_lookup` validated every
 /// field, and nothing else in the crate reads an env var.
@@ -24,7 +30,11 @@ pub(crate) struct EnvConfig {
     /// Both configured CAPTCHA key files, including missing files, protected independently
     /// of whether a solver could read and enable them at startup.
     pub(crate) captcha_key_files: Vec<PathBuf>,
-    /// `NEO_JEV_KEY_FILE`, protected like the CAPTCHA key files whether or not it could be read.
+    /// `NEO_JEV_ENABLED`: default-off opt-in (`1` enables Jev when a usable `NEO_JEV_KEY_FILE` is
+    /// also configured).
+    pub(crate) jev_enabled: bool,
+    /// `NEO_JEV_KEY_FILE`, protected like the CAPTCHA key files whether Jev is enabled or not and
+    /// whether or not the file exists yet.
     pub(crate) jev_key_file: Option<PathBuf>,
     /// `CLAW_LOG`, else `Defaults::LOG_FILTER`.
     pub(crate) log_filter: String,
@@ -170,15 +180,24 @@ impl EnvConfig {
             downloads_dir,
             profile_dir: read("CLAW_PROFILE_DIR").map(PathBuf::from),
             neo_home,
-            captcha_key_files: [
-                "BROWSEROS_CAPSOLVER_API_KEY_FILE",
-                "BROWSEROS_2CAPTCHA_API_KEY_FILE",
-            ]
-            .into_iter()
-            .filter_map(|name| read(name).map(PathBuf::from))
-            .collect(),
-            jev_key_file: read("NEO_JEV_KEY_FILE").map(PathBuf::from),
+            captcha_key_files: [CAPSOLVER_KEY_FILE_ENV, TWOCAPTCHA_KEY_FILE_ENV]
+                .into_iter()
+                .filter_map(|name| read(name).map(PathBuf::from))
+                .collect(),
+            jev_enabled: read(JEV_ENABLED_ENV).as_deref() == Some("1"),
+            jev_key_file: read(JEV_KEY_FILE_ENV).map(PathBuf::from),
         })
+    }
+
+    /// Every configured secret-file path (`CLAW_HOST_TOKEN_FILE`, the CAPTCHA provider key files,
+    /// and `NEO_JEV_KEY_FILE`), protected from scripts regardless of whether each feature is
+    /// enabled or its file exists yet.
+    pub(crate) fn secret_files(&self) -> impl Iterator<Item = &PathBuf> {
+        self.host_api
+            .token_file
+            .iter()
+            .chain(&self.captcha_key_files)
+            .chain(&self.jev_key_file)
     }
 
     /// `$BROWSERCLAW_DIR/claw-sdk`, where `open_trace` keeps the store.
@@ -245,7 +264,7 @@ mod tests {
     use neo_takeover::{ScreenSize, Xvnc};
     use neo_telemetry::{SiteDetail, TelemetryConfig};
 
-    use super::{EnvConfig, HostApiConfig, HostedMode, NeoHome};
+    use super::{EnvConfig, HostApiConfig, HostedMode, JEV_ENABLED_ENV, NeoHome};
     use crate::config::{ConfigError, Defaults};
 
     fn env(vars: &[(&str, &str)]) -> Result<EnvConfig, ConfigError> {
@@ -267,6 +286,7 @@ mod tests {
                 profile_dir: None,
                 neo_home: NeoHome::NotNeos,
                 captcha_key_files: Vec::new(),
+                jev_enabled: false,
                 jev_key_file: None,
                 log_filter: Defaults::LOG_FILTER.to_owned(),
                 hosted_mode: HostedMode::Off { value: None },
@@ -669,7 +689,30 @@ mod tests {
             config.captcha_key_files,
             vec![PathBuf::from("/keys/one"), PathBuf::from("/keys/two")]
         );
+        assert!(!config.jev_enabled, "default off even with a key file");
         assert_eq!(config.jev_key_file, Some(PathBuf::from("/keys/jev")));
+        let secrets: Vec<&Path> = config.secret_files().map(PathBuf::as_path).collect();
+        assert_eq!(
+            secrets,
+            [
+                Path::new("/keys/one"),
+                Path::new("/keys/two"),
+                Path::new("/keys/jev")
+            ],
+            "all secret files are protected together, including Jev when disabled"
+        );
+        for off in ["", "  ", "0", " 0 ", "true", "TRUE", "yes", "on", "2"] {
+            assert!(
+                !env(&[("BROWSERCLAW_DIR", "/state"), (JEV_ENABLED_ENV, off)])?.jev_enabled,
+                "{JEV_ENABLED_ENV}={off:?} must keep Jev off"
+            );
+        }
+        for on in ["1", " 1 \n"] {
+            assert!(
+                env(&[("BROWSERCLAW_DIR", "/state"), (JEV_ENABLED_ENV, on)])?.jev_enabled,
+                "{JEV_ENABLED_ENV}={on:?} opts into Jev"
+            );
+        }
         let config = env(&[("BROWSERCLAW_DIR", "/state")])?;
         assert_eq!(
             config.downloads_dir, None,

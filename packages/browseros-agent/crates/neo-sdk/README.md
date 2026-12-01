@@ -44,7 +44,7 @@ host / MCP run
       |          +----> neo-sdk-api (spec + generated types)
       |          +----> neo-screencast <----- claw-server (desktop)
       +---------------> neo-captcha <----- claw-server (desktop)
-      +---------------> neo-jev ----> Jev (HTTP, with NEO_JEV_KEY_FILE)
+      +---------------> neo-jev ----> Jev (HTTP, with NEO_JEV_ENABLED=1 and NEO_JEV_KEY_FILE)
 
    SDK image supervisor ----> neo-slimviewer ----> Xvnc (display)
 ```

@@ -640,3 +640,60 @@ async fn a_reply_that_leaves_a_question_unanswered_is_unreadable_not_a_no() -> T
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn endpoint_overrides_work_with_query_params_and_debug_redacts_url_secrets() -> TestResult {
+    const SECRET: &str = "jev-url-secret-canary";
+    let (base_url, log) = serve(yes(), Some(KEY)).await?;
+    let query_url = format!("{base_url}?api_key={SECRET}");
+    let file = key_file("query-url", KEY)?;
+    let path = file.to_string_lossy().into_owned();
+    let config = JevConfig::from_lookup(|name| match name {
+        "NEO_JEV_KEY_FILE" => Some(path.clone()),
+        "NEO_JEV_URL" => Some(query_url.clone()),
+        "NEO_JEV_MODEL" => Some("jev-custom".to_owned()),
+        _ => None,
+    })
+    .ok_or("query-bearing endpoint override must remain usable")?;
+
+    assert_eq!(config.model(), "jev-custom");
+    let config_debug = format!("{config:?}");
+    let redacted = config.redacted_url();
+    assert!(
+        !config_debug.contains(SECRET) && !config_debug.contains(KEY) && !redacted.contains(SECRET),
+        "query secret and bearer must stay out of Debug/logs: {config_debug} / {redacted}"
+    );
+    assert!(
+        redacted.starts_with(&base_url) && redacted.ends_with("?redacted"),
+        "origin and path remain readable while query is redacted: {redacted}"
+    );
+
+    let jev = Jev::new(config);
+    let jev_debug = format!("{jev:?}");
+    assert!(
+        !jev_debug.contains(SECRET) && !jev_debug.contains(KEY),
+        "Jev Debug also redacts URL query and bearer: {jev_debug}"
+    );
+    let check = jev.check(&page(SHOP), "the page lists mugs").await?;
+    assert!(
+        check.yes,
+        "valid query-bearing endpoint override reaches stub"
+    );
+    assert_eq!(seen(&log).len(), 1);
+
+    for sensitive in [
+        format!("https://user:{SECRET}@proxy.example/v1/systemone?token={SECRET}#frag-{SECRET}"),
+        format!("not-a-url-{SECRET}"),
+    ] {
+        let cfg = JevConfig::new(sensitive, "jev-test".into(), KEY.into());
+        let printed = format!("{cfg:?} {}", cfg.redacted_url());
+        assert!(
+            !printed.contains(SECRET) && !printed.contains(KEY),
+            "userinfo/fragment/malformed URLs never echo secrets: {printed}"
+        );
+    }
+    if let Some(dir) = file.parent() {
+        std::fs::remove_dir_all(dir)?;
+    }
+    Ok(())
+}

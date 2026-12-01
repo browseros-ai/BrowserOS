@@ -33,8 +33,9 @@ impl fmt::Debug for Key {
     }
 }
 
-/// The endpoint, model and key one `Jev` client uses. `Debug` never prints the key.
-#[derive(Debug, Clone)]
+/// The endpoint, model and key one `Jev` client uses. `Debug` never prints the key or sensitive
+/// URL components (userinfo, query string, fragment).
+#[derive(Clone)]
 pub struct JevConfig {
     pub(crate) url: String,
     pub(crate) model: String,
@@ -43,6 +44,17 @@ pub struct JevConfig {
     pub(crate) key_file: Option<PathBuf>,
     /// The key as read at start; the client keeps the current one after that.
     pub(crate) key: Key,
+}
+
+impl fmt::Debug for JevConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JevConfig")
+            .field("url", &self.redacted_url())
+            .field("model", &self.model)
+            .field("key_file", &self.key_file)
+            .field("key", &self.key)
+            .finish()
+    }
 }
 
 impl JevConfig {
@@ -55,21 +67,27 @@ impl JevConfig {
     /// `from_env` over any lookup, so tests need not touch the process environment.
     #[must_use]
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Option<JevConfig> {
-        let path = lookup(KEY_FILE_ENV)?;
-        let path = path.trim();
-        if path.is_empty() {
-            return None;
-        }
-        let path = PathBuf::from(path);
-        let Ok(contents) = std::fs::read_to_string(&path) else {
-            tracing::warn!(target: "jev", variable = KEY_FILE_ENV, "Jev key file could not be read; Jev verbs disabled");
-            return None;
-        };
-        let key = key_in(&contents)?;
         let nonempty = |name: &str| {
             lookup(name)
                 .map(|v| v.trim().to_owned())
                 .filter(|v| !v.is_empty())
+        };
+        let path = PathBuf::from(nonempty(KEY_FILE_ENV)?);
+        let Ok(contents) = std::fs::read_to_string(&path) else {
+            tracing::warn!(
+                target: "jev",
+                variable = KEY_FILE_ENV,
+                "Jev key file could not be read; Jev verbs disabled"
+            );
+            return None;
+        };
+        let Some(key) = key_in(&contents) else {
+            tracing::warn!(
+                target: "jev",
+                variable = KEY_FILE_ENV,
+                "Jev key file is empty; Jev verbs disabled"
+            );
+            return None;
         };
         Some(JevConfig {
             url: nonempty(URL_ENV).unwrap_or_else(|| DEFAULT_URL.to_owned()),
@@ -90,6 +108,43 @@ impl JevConfig {
             key: Key(key),
         }
     }
+
+    /// Endpoint URL safe for logs and `Debug`: preserves plain `http`/`https` URLs verbatim and
+    /// redacts userinfo, query parameters, fragments, or unparseable values.
+    #[must_use]
+    pub fn redacted_url(&self) -> String {
+        redact_url(&self.url)
+    }
+
+    /// The configured model alias.
+    #[must_use]
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+}
+
+/// Redacts sensitive URL components for logging/`Debug` without rejecting valid endpoint overrides.
+pub(crate) fn redact_url(raw: &str) -> String {
+    let Ok(mut parsed) = reqwest::Url::parse(raw) else {
+        return "<redacted>".to_owned();
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return "<redacted>".to_owned();
+    }
+    let has_userinfo = !parsed.username().is_empty() || parsed.password().is_some();
+    let has_query = parsed.query().is_some();
+    let has_fragment = parsed.fragment().is_some();
+    if !has_userinfo && !has_query && !has_fragment {
+        return raw.to_owned();
+    }
+    if has_userinfo
+        && (parsed.set_username("redacted").is_err() || parsed.set_password(None).is_err())
+    {
+        return "<redacted>".to_owned();
+    }
+    parsed.set_query(has_query.then_some("redacted"));
+    parsed.set_fragment(None);
+    parsed.into()
 }
 
 /// The key a key file holds: its trimmed text, `None` when blank.
@@ -102,9 +157,23 @@ fn key_in(contents: &str) -> Option<Key> {
 /// the caller then keeps the 401 it has.
 pub(crate) async fn reread_key(path: &Path) -> Option<Key> {
     match tokio::fs::read_to_string(path).await {
-        Ok(contents) => key_in(&contents),
+        Ok(contents) => {
+            let key = key_in(&contents);
+            if key.is_none() {
+                tracing::warn!(
+                    target: "jev",
+                    variable = KEY_FILE_ENV,
+                    "Jev key file is empty when re-reading after a 401"
+                );
+            }
+            key
+        }
         Err(_) => {
-            tracing::warn!(target: "jev", variable = KEY_FILE_ENV, "Jev key file could not be read again after a 401");
+            tracing::warn!(
+                target: "jev",
+                variable = KEY_FILE_ENV,
+                "Jev key file could not be read again after a 401"
+            );
             None
         }
     }

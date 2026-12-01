@@ -14,7 +14,7 @@
 //! prelude's job in `neo-server`.
 
 mod client;
-mod config;
+pub mod config;
 mod fault;
 pub mod gate;
 mod jev;

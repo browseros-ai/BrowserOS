@@ -284,8 +284,9 @@ error_codes! {
     /// This Neo has no CAPTCHA provider key, so `neo.solveCaptcha` is off. The deployment adds
     /// one; the script cannot.
     CAPTCHA_UNAVAILABLE = "captcha_unavailable";
-    /// This Neo has no Jev key, so `neo.find`, `neo.findAll`, `neo.check` and `neo.choose` are
-    /// off. The deployment adds one (`NEO_JEV_KEY_FILE`); the script cannot.
+    /// Jev helpers are off (either `NEO_JEV_ENABLED` is not `1` or `NEO_JEV_KEY_FILE` is not
+    /// usable), so `neo.find`, `neo.findAll`, `neo.check` and `neo.choose` cannot run. The
+    /// deployment enables and configures them; the script cannot.
     JEV_UNAVAILABLE = "jev_unavailable";
     /// Jev did not answer, or refused this Neo's key: the deployment's service, not the page.
     /// The Jev built-in's op fails with it; the prelude then stops the script (`stopped`, why

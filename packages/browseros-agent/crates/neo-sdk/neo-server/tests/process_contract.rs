@@ -396,3 +396,82 @@ fn binary_embeds_the_packaging_version_marker() -> TestResult {
     );
     Ok(())
 }
+
+/// Jev env configuration never breaks `--check-config` or normal startup, logs clearly whether
+/// Jev is off or on, and never leaks the bearer key or credential-bearing URL into stderr or the
+/// daily log file (whether enabled or disabled).
+#[tokio::test]
+async fn jev_startup_logs_flag_state_and_never_leaks_secrets() -> TestResult {
+    const SECRET: &str = "jev-process-secret-canary";
+    const URL_SECRET: &str = "jev-url-secret-canary";
+
+    let credential_url =
+        format!("https://user:{URL_SECRET}@127.0.0.1:9/v1/systemone?token={URL_SECRET}");
+    let check_scratch = Scratch::new()?;
+    let check_output = fork_lock::spawn(
+        check_scratch
+            .neo()
+            .arg("--check-config")
+            .env("NEO_JEV_ENABLED", "1")
+            .env("NEO_JEV_KEY_FILE", "/nonexistent/jev-key")
+            .env("NEO_JEV_URL", &credential_url),
+    )?
+    .wait_with_output()
+    .await?;
+    assert_eq!(
+        check_output.status.code(),
+        Some(0),
+        "Jev settings keep the normal SDK usable and pass --check-config: {}",
+        String::from_utf8_lossy(&check_output.stderr)
+    );
+    let check_stderr = String::from_utf8(check_output.stderr)?;
+    assert!(!check_stderr.contains(URL_SECRET));
+
+    for (enabled, write_key, expected_log) in [
+        (None, true, "are off"),
+        (Some("1"), false, "are off"),
+        (Some("1"), true, "are on"),
+    ] {
+        let scratch = Scratch::new()?;
+        let port = fork_lock::free_port()?;
+        let launch = scratch.launch_file(port)?;
+        let key_file = scratch.dir.path().join("jev-key");
+        if write_key {
+            fs::write(&key_file, format!("{SECRET}\n"))?;
+        }
+        let mut command = scratch.neo();
+        command
+            .arg("--config")
+            .arg(&launch)
+            .env("NEO_JEV_KEY_FILE", &key_file)
+            .env("NEO_JEV_URL", &credential_url);
+        if let Some(flag) = enabled {
+            command.env("NEO_JEV_ENABLED", flag);
+        }
+        let child = fork_lock::spawn(&mut command)?;
+        let response = get_when_up(port, "/system/health").await?;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+
+        let pid = child.id().ok_or("binary exited before SIGTERM")?;
+        let kill = fork_lock::spawn(Command::new("kill").args(["-TERM", &pid.to_string()]))?
+            .wait()
+            .await?;
+        assert!(kill.success(), "kill -TERM {pid}");
+        let output = time::timeout(PATIENCE, child.wait_with_output()).await??;
+        let stderr = String::from_utf8(output.stderr)?;
+        assert_eq!(output.status.code(), Some(0), "{stderr}");
+        let log = fs::read_to_string(log_file(&scratch.state_dir().join("logs"))?)?;
+        assert!(
+            stderr.contains(expected_log) && log.contains(expected_log),
+            "enabled={enabled:?} write_key={write_key}: startup logs state ({expected_log}): {stderr}"
+        );
+        assert!(
+            !stderr.contains(SECRET)
+                && !log.contains(SECRET)
+                && !stderr.contains(URL_SECRET)
+                && !log.contains(URL_SECRET),
+            "enabled={enabled:?}: Jev bearer key and URL secrets must never appear in stderr or log"
+        );
+    }
+    Ok(())
+}

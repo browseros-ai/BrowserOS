@@ -156,7 +156,7 @@
   // How many refs a `findAll` console line names before it says how many more there are.
   const LISTED_REFS = 6
   // The built-in's transport faults that stop the script, as the stop's `why`. Any other failure
-  // (`jev_unavailable`: no key; a cancelled run) stays the op's error.
+  // (`jev_unavailable`: Jev disabled or unconfigured; a cancelled run) stays the op's error.
   const FAULT_STOPS = new Map([
     ['jev_too_big', 'too_big'],
     ['jev_down', 'jev_down'],
@@ -403,11 +403,11 @@
       api,
       page,
       text,
-      timeout,
+      timeout = 0,
       input,
       site,
       said,
-      done,
+      done = () => true,
     }) {
       const started = Date.now()
       let verdict = null
@@ -503,11 +503,9 @@
         api,
         page,
         text: false,
-        timeout: 0,
         input: findInput(askText, options?.role),
         site,
         said: askText,
-        done: () => true,
       })
       // Elements Jev cannot call either way: a list missing one, or holding one too many, would
       // be a silent wrong answer, so the script stops on them instead.
@@ -582,11 +580,9 @@
         api,
         page,
         text: true,
-        timeout: 0,
         input: () => ({ question, options }),
         site,
         said: question,
-        done: () => true,
       })
       if (!verdict.clear)
         throw stop(api, {
