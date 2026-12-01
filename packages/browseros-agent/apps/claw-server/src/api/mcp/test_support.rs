@@ -59,6 +59,7 @@ pub async fn tool_call_with_behavior(
         browserclaw_dir: root,
         session_idle: Duration::from_secs(300),
         session_complete_idle: Duration::from_secs(300),
+        mcp_transport_idle: Duration::from_secs(300),
         session_retention: Duration::from_secs(7_200),
         session_sweep_interval: Duration::from_secs(60),
         replay_retention_days: 7,
@@ -126,7 +127,7 @@ pub async fn tool_call_with_behavior(
 /// Synthetic CDP peer for host integration tests. It models native catalog,
 /// tab/window identity and group movement so routing errors have visible effects.
 pub(crate) struct ProfileConnection {
-    events: tokio::sync::broadcast::Sender<browseros_cdp::CdpEvent>,
+    events: tokio::sync::broadcast::Sender<std::sync::Arc<browseros_cdp::CdpEvent>>,
     targeted: browseros_cdp::TargetedEvents,
     pub profiles: std::sync::Mutex<Vec<Value>>,
     pub windows: std::sync::Mutex<Vec<Value>>,
@@ -276,6 +277,36 @@ impl ProfileConnection {
                         .cloned()
                         .ok_or_else(|| error("Tab not found"))?;
                     Ok(json!({"tab":tab}))
+                }
+                "Browser.closeTab" => {
+                    let mut tabs = self.tabs.lock().unwrap_or_else(|p| p.into_inner());
+                    // Match on whichever id the caller sent, so a missing id never
+                    // matches a tab that also lacks it.
+                    let index = tabs
+                        .iter()
+                        .position(|tab| {
+                            if params["tabId"].is_null() {
+                                !params["targetId"].is_null()
+                                    && tab["targetId"] == params["targetId"]
+                            } else {
+                                tab["tabId"] == params["tabId"]
+                            }
+                        })
+                        .ok_or_else(|| error("Tab not found"))?;
+                    let closed = tabs.remove(index);
+                    // A closed tab leaves its group, and an emptied group goes away.
+                    let mut groups = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+                    for group in groups.iter_mut() {
+                        if let Some(members) = group["tabIds"].as_array_mut() {
+                            members.retain(|member| *member != closed["tabId"]);
+                        }
+                    }
+                    groups.retain(|group| {
+                        group["tabIds"]
+                            .as_array()
+                            .is_some_and(|members| !members.is_empty())
+                    });
+                    Ok(json!({}))
                 }
                 "Browser.createTab" => {
                     let window_id = params.get("windowId").and_then(Value::as_i64).unwrap_or(2);
@@ -535,7 +566,7 @@ impl browseros_core::CdpConnection for ProfileConnection {
                 .to_string())
         })
     }
-    fn events(&self) -> tokio::sync::broadcast::Receiver<browseros_cdp::CdpEvent> {
+    fn events(&self) -> tokio::sync::broadcast::Receiver<std::sync::Arc<browseros_cdp::CdpEvent>> {
         self.events.subscribe()
     }
     fn events_targeted(

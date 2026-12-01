@@ -29,7 +29,7 @@ pub mod viewport;
 pub mod windows;
 
 pub use browser::Browser;
-pub use capabilities::{BrowserOsVersion, NativeCapabilities, NativeFeature};
+pub use capabilities::{BrowserOsVersion, NativeCapabilities, NativeFeature, WithheldFeatures};
 pub use connection::{CdpConnection, ProtocolSession};
 pub use error::{CoreError, CoveredElementTarget, TargetError};
 pub use page_js::PageJs;
@@ -41,7 +41,7 @@ pub use profiles::{
     ProfileMeta, ProfileSelector, default_profile, resolve_profile,
 };
 pub use runtime_lease::{RuntimeLease, RuntimeLeases};
-pub use session::{BrowserSession, BrowserSessionHooks};
+pub use session::{AccessibilityDomain, BrowserSession, BrowserSessionHooks};
 pub use target::{
     BrowserView, CapturedScope, OpenedPage, PageAdmission, PageListing, TargetBinding,
     TargetIntent, TargetSource, TargetStatus, WindowSelection,

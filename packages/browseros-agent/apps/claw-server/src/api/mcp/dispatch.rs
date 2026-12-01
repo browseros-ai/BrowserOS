@@ -66,6 +66,8 @@ pub struct ToolCall {
     /// Pre-execution page incarnation retained for activity, close cleanup, and
     /// audit fallback even if execution changes or removes the live page.
     pub page_snapshot: Option<PageInfo>,
+    /// Closing a page removes its ownership claim before the notice effect runs.
+    pub(super) owner_before_close: Option<ConvoId>,
     pub started_at_ms: i64,
     /// Linked token passed into browser execution; session cancellation becomes a
     /// protocol error that skips effects.
@@ -89,6 +91,9 @@ pub struct ToolCall {
     /// hooks, including calls that fail or are cancelled before they can return
     /// runtime audit hints.
     pub sensitive_input: Arc<std::sync::atomic::AtomicBool>,
+    /// Set when a primitive inside this script was refused because the plan withholds choosing
+    /// a browser profile, so the task page explains the task stayed in Default.
+    pub profile_refused: Arc<std::sync::atomic::AtomicBool>,
     /// Original snapshots and deep dispatch guards, captured before detached grouping.
     /// A reusable PageId must never let a later callback adopt its replacement tab.
     pub(crate) created_page_snapshots:
@@ -142,6 +147,7 @@ impl ToolCall {
         Self {
             // Conservatively classify secret-bearing source before target admission
             // or execution. The bridge also marks dynamic calls.
+            profile_refused: Arc::default(),
             sensitive_input: Arc::new(std::sync::atomic::AtomicBool::new(
                 browseros_mcp::tools::sensitive::is_sensitive_tool(tool_name)
                     || tool_name == "run"
@@ -162,6 +168,7 @@ impl ToolCall {
             view,
             target_store,
             page_snapshot: None,
+            owner_before_close: None,
             started_at_ms: crate::clock::now_epoch_ms(),
             cancel,
             client_cancel,
@@ -365,8 +372,14 @@ async fn dispatch_tool_call_with(
             None,
         ));
     }
-    if let (Some(browser), Some(page_id)) = (&call.browser_session, extract_page_id(&call)) {
-        call.page_snapshot = browser.pages.get_info(PageId(page_id)).await;
+    if let Some(page_id) = extract_page_id(&call) {
+        let page_id = PageId(page_id);
+        if call.flags.close_page {
+            call.owner_before_close = call.state.sessions.owner_of_page(&page_id).await;
+        }
+        if let Some(browser) = &call.browser_session {
+            call.page_snapshot = browser.pages.get_info(page_id).await;
+        }
     }
 
     let result = if let Some(rejection) = run_guards(&call, guards).await {
@@ -663,9 +676,10 @@ pub(super) fn operator_cancellation_result() -> ToolResult {
 }
 
 fn wire_result(result: ToolResult, include_structured: bool) -> CallToolResult {
-    // Public structured data and output references belong on the wire even when a tool
-    // has no output schema. Only dispatch-layer cancellation suppresses its envelope
-    // because it is not an instance of the interrupted tool's promised output type.
+    // Internal callers read the structured envelope even when a tool has no output schema;
+    // whether it reaches an MCP client is decided at the service boundary. Only
+    // dispatch-layer cancellation suppresses it here because it is not an instance of the
+    // interrupted tool's promised output type.
     let structured = if include_structured {
         result.structured_content
     } else {
@@ -1476,6 +1490,92 @@ mod tests {
         Ok(())
     }
 
+    /// Choosing a browser profile comes with ultrafast. When the plan no longer has it, a task
+    /// bound to another profile stops on its next call instead of running in Default, its
+    /// profile tools are refused, and the binding stays for when ultrafast comes back.
+    #[tokio::test]
+    async fn a_task_bound_to_a_profile_stops_when_the_plan_drops_profile_choice()
+    -> anyhow::Result<()> {
+        use crate::api::mcp::{
+            service::capture_view,
+            test_support::{ProfileConnection, tool_call},
+        };
+        let transport = ProfileConnection::new();
+        let browser = crate::api::mcp::test_support::current_session(transport.clone());
+        browser.pages.list().await?;
+        let mut call = tool_call("tabs", json!({"action":"list"})).await?;
+        call.state.ultrafast.set(true);
+        let binding = call
+            .state
+            .targets
+            .set(
+                &call.session_id,
+                ProfileConnection::binding("eng", 1, 1).intent,
+            )
+            .await?;
+        call.browser_session = Some(browser.clone());
+        call.view =
+            Some(capture_view(&call.state, browser.clone(), Some(binding.clone()), false).await);
+        let DispatchExecution::Completed(outcome) = execute_with_cancellation(&call).await else {
+            anyhow::bail!("unexpected cancellation")
+        };
+        assert!(
+            !outcome.result.is_error,
+            "{:?}",
+            dispatch_error_text(&outcome.result)
+        );
+
+        // The plan ends: the next call stops, says why, and sends no profile CDP.
+        call.state.ultrafast.set(false);
+        let profiles_sent = || {
+            transport
+                .calls
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .filter(|(method, _)| method == "Browser.getProfiles")
+                .count()
+        };
+        let before = profiles_sent();
+        call.view =
+            Some(capture_view(&call.state, browser.clone(), Some(binding.clone()), false).await);
+        let DispatchExecution::Completed(outcome) = execute_with_cancellation(&call).await else {
+            anyhow::bail!("unexpected cancellation")
+        };
+        assert!(outcome.result.is_error);
+        let text = dispatch_error_text(&outcome.result).unwrap_or_default();
+        assert!(
+            text.contains("plan_feature_unavailable: choosing a browser profile is part of ultrafast, which is off on this computer. This task was set to the eng profile, so it stopped instead of switching accounts"),
+            "{text}"
+        );
+        assert_eq!(profiles_sent(), before);
+
+        // Management is refused too, so the agent cannot pick another profile on Free.
+        call.tool_index = call
+            .catalog
+            .iter()
+            .position(|tool| tool.name == "browser_profiles")
+            .ok_or_else(|| anyhow::anyhow!("browser_profiles missing"))?;
+        call.raw_args = json!({"action":"list"});
+        call.view =
+            Some(capture_view(&call.state, browser.clone(), Some(binding.clone()), true).await);
+        let DispatchExecution::Completed(outcome) = execute_with_cancellation(&call).await else {
+            anyhow::bail!("unexpected cancellation")
+        };
+        assert!(outcome.result.is_error);
+        assert!(
+            dispatch_error_text(&outcome.result)
+                .is_some_and(|text| text.contains("plan_feature_unavailable")),
+            "{:?}",
+            dispatch_error_text(&outcome.result)
+        );
+        assert_eq!(
+            call.state.targets.get(&call.session_id).await,
+            Some(binding)
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn stale_binding_blocks_execution_while_management_recovers() -> anyhow::Result<()> {
         use crate::api::mcp::test_support::{ProfileConnection, tool_call};
@@ -1956,6 +2056,52 @@ mod tests {
             record_effect("last");
             Ok(Some(ToolResult::text("last replacement", None)))
         })
+    }
+
+    #[tokio::test]
+    async fn closing_an_owned_tab_does_not_report_it_as_foreign() -> anyhow::Result<()> {
+        use crate::api::mcp::test_support::{ProfileConnection, current_session, tool_call};
+        let browser = current_session(ProfileConnection::new().with_default_profile());
+        let page = browser
+            .pages
+            .list()
+            .await?
+            .into_iter()
+            .find(|p| p.tab_id.0 == 104)
+            .ok_or_else(|| anyhow::anyhow!("missing default profile tab"))?
+            .page_id;
+        let mut call = tool_call(
+            "tabs",
+            serde_json::json!({"action": "close", "page": page.0}),
+        )
+        .await?;
+        call.view = Some(BrowserView::capture(browser.clone(), None, None).await);
+        call.browser_session = Some(browser);
+        let sessions = call.state.sessions.clone();
+        let owner = call
+            .identity
+            .as_ref()
+            .unwrap_or_else(|| unreachable!())
+            .ownership_key
+            .clone();
+        sessions.ownership().claim_page(owner, page.clone()).await;
+
+        let result = dispatch_tool_call(call).await?;
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        let text: Vec<_> = result
+            .content
+            .iter()
+            .filter_map(ContentBlock::as_text)
+            .map(|t| t.text.as_str())
+            .collect();
+        assert!(
+            text.iter()
+                .any(|t| t.contains(&format!("closed page {}", page.0))),
+            "{text:?}"
+        );
+        assert!(!text.iter().any(|t| t.contains("Note: page")), "{text:?}");
+        assert!(sessions.owner_of_page(&page).await.is_none());
+        Ok(())
     }
 
     #[tokio::test]

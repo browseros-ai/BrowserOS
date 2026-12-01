@@ -12,37 +12,48 @@ import type {
   PlanPricing,
 } from '@browseros/claw-api'
 import { ApiResponseError } from '@browseros/claw-api-client'
-import { Gauge, type LucideIcon, ShieldCheck, Zap } from 'lucide-react'
+import { Gauge, type LucideIcon, UserRoundCheck, Zap } from 'lucide-react'
 
 export interface UltrafastStep {
   icon: LucideIcon
-  /** The feature's name, shown above the headline. */
+  /** The feature's name, shown above the picture in the tour and read after "Show me". */
   name: string
   title: string
   line: string
+  /** The words of `line` set in bold blue, on the feature card and in the tour. */
+  highlight?: string
 }
 
 /** What ultrafast adds, one picture each, in the order the welcome shows them. */
 export const ULTRAFAST_STEPS: readonly UltrafastStep[] = [
   {
     icon: Gauge,
-    name: 'ultrafast browsing',
-    title: 'Fewer steps. Smaller AI bills.',
-    line: 'On carts and forms, neo does the clicking.',
+    name: 'Fewer steps',
+    title: 'Save your tokens',
+    line: 'Whenever possible, a small model built into the browser takes steps for your agent. Fewer steps, fewer tokens.',
   },
   {
     icon: Zap,
     name: 'ultrafast skills',
     title: 'Skills run in seconds',
-    line: 'neo writes them from tasks you repeat.',
+    line: 'Turn a task in History into a skill in one click. On compatible websites, it becomes an ultrafast skill that uses NO tokens and runs the full task in seconds.',
+    highlight: 'ultrafast skill',
   },
   {
-    icon: ShieldCheck,
-    name: 'Robot checks',
-    title: 'Robot checks, solved for you',
-    line: 'Sign-ins and codes still come to you.',
+    icon: UserRoundCheck,
+    name: 'Browser profiles',
+    title: 'Multi-profile mode',
+    line: 'Keep separate profiles for personal and work, each with its own logins. Tell your agent “use my personal profile” and it does.',
   },
 ]
+
+/** What a plan pays for, as approved: one line on the plan picker, before buying. */
+export const BACKING_LINE =
+  'Thank you for supporting the future development of BrowserOS neo! 💙'
+
+/** The same, as thanks, once someone pays or cancels. */
+export const BACKING_THANKS =
+  'Thanks for helping with long-term development of BrowserOS core features.'
 
 /** Shown when the plan or its prices can't be read right now. */
 export const PLAN_UNCHECKED =
@@ -120,14 +131,6 @@ export function formatPrice(price: Pick<PlanPrice, 'amount' | 'currency'>) {
   return priceFormat(currency, Number.isInteger(value) ? 0 : digits).format(
     value,
   )
-}
-
-/** What a year costs per month, for "Works out to $16.67 a month." */
-export function monthlyEquivalent(year: PlanPrice): string {
-  return formatPrice({
-    amount: Math.round(year.amount / 12),
-    currency: year.currency,
-  })
 }
 
 /** How many months a year saves against paying monthly, when it saves any. */
@@ -300,4 +303,58 @@ export function savingsTime(durationMs: number): string {
   const hours = Math.floor(minutes / 60)
   const rest = minutes % 60
   return rest === 0 ? `${hours} hr` : `${hours} hr ${rest} min`
+}
+
+/** What the reader did on the ultrafast page before leaving it. */
+export interface ProVisit {
+  startedAt: number
+  maxScrollPercent: number
+  period: boolean
+  tour: boolean
+  question: boolean
+  buy: boolean
+}
+
+export type ProVisitAction = 'period' | 'tour' | 'question' | 'buy'
+
+export function newProVisit(now: number): ProVisit {
+  return {
+    startedAt: now,
+    maxScrollPercent: 0,
+    period: false,
+    tour: false,
+    question: false,
+    buy: false,
+  }
+}
+
+/** How far down the page the reader's view reaches, 0 to 100 in steps of 10. */
+export function scrollPercent(
+  scrollTop: number,
+  viewportHeight: number,
+  pageHeight: number,
+): number {
+  if (!(pageHeight > 0) || !Number.isFinite(scrollTop + viewportHeight)) {
+    return 0
+  }
+  const seen = Math.min(
+    1,
+    Math.max(0, (scrollTop + viewportHeight) / pageHeight),
+  )
+  return Math.round(seen * 10) * 10
+}
+
+/** The `pro_page_left` properties for a visit that ends at `now`. */
+export function proVisitProperties(
+  visit: ProVisit,
+  now: number,
+): Record<string, boolean | number> {
+  return {
+    seconds_on_page: Math.max(0, Math.round((now - visit.startedAt) / 1000)),
+    max_scroll_pct: visit.maxScrollPercent,
+    toggled_period: visit.period,
+    opened_tour: visit.tour,
+    opened_question: visit.question,
+    clicked_buy: visit.buy,
+  }
 }

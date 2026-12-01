@@ -211,6 +211,16 @@
       target: "target",
       lifetime: "operation"
     },
+    "page.ariaSnapshotJSON": {
+      effect: "read",
+      target: "page",
+      lifetime: "operation"
+    },
+    "locator.ariaSnapshotJSON": {
+      effect: "read",
+      target: "target",
+      lifetime: "operation"
+    },
     "page.snapshotBaseline": {
       effect: "read",
       target: "page",
@@ -583,51 +593,17 @@
   }
 
   // crates/neo-sdk/neo-playwright-js/src/prelude/cover.ts
-  var SNAPSHOT_CHARS = 1500;
-  var renderSnapshot;
-  function setCoverRenderer(render) {
-    renderSnapshot = render;
-  }
   var ON_TOP = `
   On top: `;
   function shapeCovered(error) {
     const cover = Reflect.get(error, "cover");
     if (typeof cover !== "object" || cover === null)
       return;
-    const snapshot = Reflect.get(cover, "snapshot");
-    const lines = snapshotLines(snapshot);
-    if (lines !== "")
-      error.message = underOnTop(error.message, lines);
-    const { snapshot: _left, ...kept } = cover;
+    const block = Reflect.get(cover, "block");
+    if (typeof block === "string" && block !== "")
+      error.message = underOnTop(error.message, block);
+    const { block: _left, ...kept } = cover;
     Reflect.set(error, "cover", kept);
-  }
-  function snapshotLines(snapshot) {
-    if (typeof snapshot !== "object" || snapshot === null || !renderSnapshot)
-      return "";
-    let text;
-    try {
-      text = renderSnapshot(snapshot);
-    } catch {
-      return "";
-    }
-    const kept = [];
-    let used = 0;
-    for (const line of text.split(`
-`)) {
-      if (line.trim() === "")
-        continue;
-      if (used + line.length + 1 > SNAPSHOT_CHARS) {
-        const room = SNAPSHOT_CHARS - used - 1;
-        if (room > 0)
-          kept.push(`    ${line.slice(0, room)}…`);
-        kept.push("    … (the rest of its snapshot is cut)");
-        break;
-      }
-      used += line.length + 1;
-      kept.push(`    ${line}`);
-    }
-    return kept.join(`
-`);
   }
   function underOnTop(message, lines) {
     const at = message.indexOf(ON_TOP);
@@ -2147,6 +2123,8 @@ ${lines}${message.slice(end)}`;
   var SNAPSHOT_SEND = {
     "page.ariaSnapshot": (site, call, input, signal) => invoke("page.ariaSnapshot", site, call, input, signal),
     "locator.ariaSnapshot": (site, call, input, signal) => invoke("locator.ariaSnapshot", site, call, input, signal),
+    "page.ariaSnapshotJSON": (site, call, input, signal) => invoke("page.ariaSnapshotJSON", site, call, input, signal),
+    "locator.ariaSnapshotJSON": (site, call, input, signal) => invoke("locator.ariaSnapshotJSON", site, call, input, signal),
     "page.snapshotBaseline": (site, call, input, signal) => invoke("page.snapshotBaseline", site, call, input, signal),
     "page.snapshotPending": (site, call, input, signal) => invoke("page.snapshotPending", site, call, input, signal)
   };
@@ -7679,6 +7657,21 @@ ${value.stack}`;
     return roots;
   }
 
+  // crates/neo-sdk/neo-playwright-js/src/prelude/snapshot-hidden.ts
+  function beside(hidden, node) {
+    if (node.role === "iframe")
+      return "no";
+    return hidden === "carried" || node.ariaHidden ? "carried" : hidden;
+  }
+  function under(hidden, node) {
+    if (node.role === "iframe")
+      return "no";
+    return hidden !== "no" || node.ariaHidden ? "enclosed" : "no";
+  }
+  function movable(hidden) {
+    return hidden === "no" ? "no" : "carried";
+  }
+
   // crates/neo-sdk/neo-playwright-js/src/prelude/snapshot-on-top.ts
   function onTopHead(result) {
     return (result.onTop ?? []).flatMap((layer) => layer.line.split(`
@@ -7705,22 +7698,25 @@ ${value.stack}`;
     const front = new Map(layers.map((layer) => [layer.ref, []]));
     const nodes = [];
     const selected = new Set;
-    const pending = [...result.json].reverse();
+    const pending = [...result.json].reverse().map((node) => ({ node, hidden: "no" }));
     while (pending.length) {
-      const node = pending.pop();
-      if (!node)
+      const candidate = pending.pop();
+      if (!candidate)
         continue;
+      const { node, hidden } = candidate;
       nodes.push(node);
       if (node.inert)
         continue;
       const block = node.onTop ? front.get(node.onTop) : undefined;
       if (block) {
         selected.add(node);
-        block.push(node);
-      } else
+        block.push(candidate);
+      } else {
+        const below = beside(hidden, node);
         for (const child of [...node.children ?? []].reverse())
           if (typeof child !== "string")
-            pending.push(child);
+            pending.push({ node: child, hidden: below });
+      }
     }
     const remaining = new Map;
     for (const node of nodes.reverse()) {
@@ -7887,22 +7883,23 @@ ${value.stack}`;
     let segment;
     let boundary;
     let skipped = 0;
-    const printer = new Printer(urls, partials, inert, (node, text, level) => {
+    const printer = new Printer(urls, partials, inert, (node, text, level, hidden) => {
       skipped++;
       const line = printer.lines.at(-1);
       if (!segment || !boundary || boundary.line !== line || boundary.body !== line?.body || boundary.length !== printer.lines.length || boundary.level !== level) {
         segment = new Printer(urls, new Map, true);
         omitted.push(segment);
       }
-      segment.walk([node], level, text);
+      segment.walk([node], level, text, hidden);
       boundary = { line, body: line?.body, length: printer.lines.length, level };
     });
     const front = onTopContent(result);
     if (front.first.length) {
-      printer.walk(front.first, 0, true);
+      for (const held of front.first)
+        printer.walk([held.node], 0, true, held.hidden);
       printer.separateText();
     }
-    printer.walk(front.rest, 0, text);
+    printer.walk(front.rest, 0, text, "no");
     for (const unplaced of partials.values())
       for (const partial of unplaced)
         printer.comment(partialComment(partial), 0);
@@ -7935,15 +7932,15 @@ ${value.stack}`;
       this.inert = inert;
       this.onOmit = onOmit;
     }
-    walk(children, level, text) {
-      this.content({ children: [...children] }, level, text);
+    walk(children, level, text, hidden) {
+      this.content({ children: [...children] }, level, text, hidden);
       for (let step = this.steps.pop();step; step = this.steps.pop()) {
         if (step.kind === "node")
-          this.node(step.child, step.level, step.text);
+          this.node(step.child, step.level, step.text, step.hidden);
         else if (step.kind === "piece")
           this.piece(step.raw, step.level, step.text);
         else if (step.kind === "kept")
-          this.closeKept(step.node, step.header, step.level);
+          this.closeKept(step.node, step.header, step.level, step.hidden);
         else
           this.closeSection(step.node, step.header);
       }
@@ -7984,9 +7981,9 @@ ${value.stack}`;
             pending.push(child);
       }
     }
-    node(child, level, text) {
+    node(child, level, text, hidden) {
       if (typeof child !== "string" && child.inert && !this.inert) {
-        this.onOmit?.(child, text, level);
+        this.onOmit?.(child, text, level, hidden);
         this.omit(child);
         return;
       }
@@ -7995,29 +7992,35 @@ ${value.stack}`;
       else if (child.role === "text")
         this.piece(child.text ?? "", level, text);
       else if (KEPT.has(child.role))
-        this.kept(child, level);
+        this.kept(child, level, hidden);
       else if (SECTION.has(child.role))
-        this.section(child, level, text);
+        this.section(child, level, text, hidden);
       else if (child.role === "heading")
-        this.heading(child, level);
+        this.heading(child, level, hidden);
       else if (actionable(child) || fieldWithoutRef(child))
-        this.control(child, level, text);
+        this.control(child, level, text, hidden);
       else {
         if (child.role === "img") {
           if (child.name && text)
-            this.element(copy(child, { ref: false, urls: false }), level);
+            this.element(copy(child, { ref: false, urls: false, hidden }), level);
         } else {
           const named = nameAsContent(child);
           if (named !== undefined)
             this.piece(named, level, text);
         }
-        this.content(child, level, text);
+        this.content(child, level, text, beside(hidden, child));
       }
     }
-    content(node, level, text) {
+    content(node, level, text, hidden) {
       const children = node.children ?? [];
       for (let index = children.length - 1;index >= 0; index--)
-        this.steps.push({ kind: "node", child: children[index], level, text });
+        this.steps.push({
+          kind: "node",
+          child: children[index],
+          level,
+          text,
+          hidden
+        });
       const own = "role" in node ? shownText(node) : undefined;
       if (own !== undefined)
         this.steps.push({ kind: "piece", raw: own, level, text });
@@ -8037,29 +8040,35 @@ ${value.stack}`;
           ref: false
         });
     }
-    kept(node, level) {
-      const header = this.header(node, level, keptRef(node));
-      this.steps.push({ kind: "kept", node, header, level });
-      this.content(node, level + 1, true);
+    kept(node, level, inherited) {
+      const hidden = movable(inherited);
+      const header = this.header(node, level, keptRef(node), hidden);
+      this.steps.push({ kind: "kept", node, header, level, hidden });
+      this.content(node, level + 1, true, under(hidden, node));
     }
-    closeKept(node, header, level) {
+    closeKept(node, header, level, hidden) {
       const inside = this.lines.slice(header + 1);
       if (inside.length === 1 && inside[0].textLine && !separatorsOnly(inside[0])) {
         this.lines.length = header;
-        this.element(copy(node, { ref: keptRef(node), urls: false, text: inside[0].body }), level);
+        this.element(copy(node, {
+          ref: keptRef(node),
+          urls: false,
+          text: inside[0].body,
+          hidden
+        }), level);
       } else if (!this.close(header, Boolean(node.name)))
         return;
       this.lines[header].keptEnd = this.lines.length;
     }
-    section(node, level, text) {
-      const header = this.header(node, level, true);
+    section(node, level, text, hidden) {
+      const header = this.header(node, level, true, hidden);
       if (node.role === "iframe" && node.ref !== undefined) {
         for (const partial of this.partials.get(node.ref) ?? [])
           this.comment(partialComment(partial), level + 1);
         this.partials.delete(node.ref);
       }
       this.steps.push({ kind: "section", node, header });
-      this.content(node, level + 1, text);
+      this.content(node, level + 1, text, under(hidden, node));
     }
     closeSection(node, header) {
       if (this.close(header, node.role === "iframe") && this.lines[header].body.endsWith(":") && node.ref !== undefined)
@@ -8069,16 +8078,17 @@ ${value.stack}`;
           end: this.lines.length
         };
     }
-    heading(node, level) {
+    heading(node, level, hidden) {
       const own = node.name ? "" : ownText(node, this.inert);
       this.element(copy(node, {
         ref: actionable(node),
         urls: false,
-        text: own === "" ? undefined : own
+        text: own === "" ? undefined : own,
+        hidden
       }), level);
-      this.content(node, level, false);
+      this.content(node, level, false, beside(hidden, node));
     }
-    control(node, level, text) {
+    control(node, level, text, hidden) {
       let value;
       if (node.text !== undefined && node.text !== node.name)
         value = node.text;
@@ -8091,16 +8101,21 @@ ${value.stack}`;
         if (label !== "")
           value = text ? label : clip(label, OWN_TEXT_CLIP);
       }
-      const line = copy(node, { ref: true, urls: this.urls, text: value });
-      const choices = node.role === "combobox" || node.role === "listbox" ? nativeOptions(node) : [];
+      const line = copy(node, { ref: true, urls: this.urls, text: value, hidden });
+      const choices = node.role === "combobox" || node.role === "listbox" ? nativeOptions(node, under(hidden, node)) : [];
       if (choices.length === 0)
         this.element(line, level);
       else {
-        this.header(node, level, true, line);
+        this.header(node, level, true, hidden, line);
         this.lines[this.lines.length - 1].body += ":";
-        const shown = text || choices.length <= LONG_SELECT ? choices : choices.filter((option) => option.selected === true);
-        for (const option of shown)
-          this.element(copy(option, { ref: false, urls: false, text: option.text }), level + 1);
+        const shown = text || choices.length <= LONG_SELECT ? choices : choices.filter((choice) => choice.option.selected === true);
+        for (const choice of shown)
+          this.element(copy(choice.option, {
+            ref: false,
+            urls: false,
+            text: choice.option.text,
+            hidden: choice.hidden
+          }), level + 1);
         if (shown.length < choices.length)
           this.lines.push({
             level: level + 1,
@@ -8110,7 +8125,7 @@ ${value.stack}`;
             ref: false
           });
       }
-      this.content(node, level, false);
+      this.content(node, level, false, beside(hidden, node));
     }
     element(line, level) {
       const bodies = renderAriaSnapshotAsYaml([line]).split(`
@@ -8124,7 +8139,7 @@ ${value.stack}`;
           ref: index === 0 && line.ref !== undefined
         });
     }
-    header(node, level, ref, line = copy(node, { ref, urls: false })) {
+    header(node, level, ref, hidden, line = copy(node, { ref, urls: false, hidden })) {
       const { text: _text, url: _url, placeholder: _placeholder, ...key } = line;
       this.lines.push({
         level,
@@ -8165,21 +8180,23 @@ ${value.stack}`;
       copied.url = url;
     if (keep.text !== undefined)
       copied.text = keep.text;
+    if (keep.hidden === "carried")
+      copied.ariaHidden = true;
     return copied;
   }
-  function nativeOptions(select) {
+  function nativeOptions(select, hidden) {
     const options = [];
-    const visit = (children) => {
+    const visit = (children, hidden) => {
       for (const child of children ?? []) {
         if (typeof child === "string")
           continue;
         if (child.role === "option" && !child.ref)
-          options.push(child);
+          options.push({ option: child, hidden });
         else if (child.role === "group" && !actionable(child))
-          visit(child.children);
+          visit(child.children, beside(hidden, child));
       }
     };
-    visit(select.children);
+    visit(select.children, hidden);
     return options;
   }
   function separatorsOnly(line) {
@@ -8310,7 +8327,7 @@ ${value.stack}`;
     }
     return [...lines, ...unplaced];
   }
-  function renderSnapshot2(result) {
+  function renderSnapshot(result) {
     return yamlLines(result, true).map((line) => line.text).join(`
 `);
   }
@@ -8630,6 +8647,53 @@ ${changes}`;
     }
   }
 
+  // crates/neo-sdk/neo-playwright-js/src/prelude/snapshot-text.ts
+  var SNAPSHOT_TEXT = "rust";
+  var comparisons = (() => {
+    const counters = Reflect.get(globalThis, "__neo_compare_snapshots");
+    return typeof counters === "object" && counters !== null ? counters : null;
+  })();
+  var compareEngines = comparisons !== null;
+  function compareSnapshots(api, rust, prelude) {
+    if (comparisons === null)
+      return;
+    if (rust.snapshot.startsWith(NO_TIME) || prelude.text.startsWith(NO_TIME)) {
+      comparisons.noTime += 1;
+      return;
+    }
+    comparisons.compared += 1;
+    const difference = textDifference("text", rust.snapshot, prelude.text) ?? pendingDifference(rust.pending ?? null, prelude.pending);
+    if (difference === null)
+      return;
+    comparisons.differed += 1;
+    throw internalError(api, `the two snapshot engines differ: ${difference}`);
+  }
+  function textDifference(what, rust, prelude) {
+    if (rust === prelude)
+      return null;
+    const rustLines = rust.split(`
+`);
+    const preludeLines = prelude.split(`
+`);
+    let line = 0;
+    while (line < rustLines.length && line < preludeLines.length && rustLines[line] === preludeLines[line])
+      line += 1;
+    return `${what} at line ${line + 1} (Rust's is ${rust.length} UTF-16 units, the prelude's ${prelude.length})`;
+  }
+  function pendingDifference(rust, prelude) {
+    if (rust === null || prelude === null)
+      return rust === prelude ? null : `pending baseline recorded by ${rust === null ? "the prelude" : "Rust"} only`;
+    const text = textDifference("pending text", rust.text, prelude.text);
+    if (text !== null)
+      return text;
+    for (const field of ["text", "urls", "maxTokens"])
+      if (rust.form[field] !== prelude.form[field])
+        return `pending form's ${field}`;
+    if (rust.form.inert === true !== (prelude.form.inert === true))
+      return "pending form's inert";
+    return null;
+  }
+
   // crates/neo-sdk/neo-playwright-js/src/prelude/timeouts.ts
   var DEFAULT_TIMEOUT = 30000;
   var DEFAULT_EXPECT_TIMEOUT = 5000;
@@ -8726,6 +8790,34 @@ ${changes}`;
       maxTokens: maxTokensOption(api, maxTokens),
       delta: delta ?? false,
       inert
+    };
+  }
+  function locatorAsk(ask) {
+    if (!("format" in ask))
+      return ask;
+    const { format, compare } = ask;
+    if (format === "playwright" || "full" in format)
+      return { format, compare };
+    const { text, urls, maxTokens, inert } = format.neo;
+    return { format: { neo: { text, urls, maxTokens, inert } }, compare };
+  }
+  function textCall(api, selector, options) {
+    const mode = options.mode ?? (upstreamSnapshots ? "default" : "ai");
+    if (upstreamSnapshots)
+      return { mode, format: "playwright" };
+    if (mode === "default")
+      return { mode, format: "playwright" };
+    if (mode === "full")
+      return {
+        mode: "ai",
+        format: { full: { maxTokens: maxTokensOption(api, options.maxTokens) } }
+      };
+    if (mode !== "ai")
+      throw clientError(api, "mode: expected one of (ai|default|full)");
+    const { delta, ...passed } = snapshotV1Options(api, options);
+    return {
+      mode,
+      format: { neo: selector === null ? { ...passed, delta } : passed }
     };
   }
   function maxTokensOption(api, maxTokens) {
@@ -9231,44 +9323,68 @@ ${changes}`;
       });
       return fromPageValue(api, value);
     }
-    async _snapshot(api, selector, options, mode, clickable = false) {
-      const site = captureSite();
-      const { depth, boxes } = options;
-      const marking = clickable ? { clickable } : {};
-      const wait = this._wait(api, options);
-      if (selector !== null) {
-        const addressed = await this._targetArgs(api, selector, true);
-        return await send["locator.ariaSnapshot"](site, this._call(api, wait), { ...addressed, mode, depth, boxes, ...marking }, wait.signal);
-      }
+    async _snapshotAt(api, selector) {
+      if (selector !== null)
+        return { locator: await this._targetArgs(api, selector, true) };
       if (this._id !== null)
         throw unsupportedError(api, "snapshot a child frame through its iframe: page.locator('iframe').contentFrame().locator('body').ariaSnapshot()");
-      return await send["page.ariaSnapshot"](site, this._call(api, wait), {
-        page: await this._page._brand(api),
-        mode,
-        depth,
-        boxes,
-        ...marking
-      }, wait.signal);
+      return { page: await this._page._brand(api) };
+    }
+    async _snapshot(api, selector, options, mode, ask = {}) {
+      const site = captureSite();
+      const { depth, boxes } = options;
+      const wait = this._wait(api, options);
+      const at = await this._snapshotAt(api, selector);
+      if ("locator" in at)
+        return await send["locator.ariaSnapshot"](site, this._call(api, wait), { ...at.locator, mode, depth, boxes, ...locatorAsk(ask) }, wait.signal);
+      return await send["page.ariaSnapshot"](site, this._call(api, wait), { page: at.page, mode, depth, boxes, ...ask }, wait.signal);
+    }
+    _tree(api, answer) {
+      if ("json" in answer)
+        return answer;
+      throw internalError(api, "the snapshot op answered a text for a tree");
     }
     async _ariaSnapshot(api, selector, options = {}) {
       const site = captureSite();
-      const mode = options.mode ?? (upstreamSnapshots ? "default" : "ai");
-      if (upstreamSnapshots)
-        return renderSnapshot2(await this._snapshot(api, selector, options, mode));
-      if (mode === "default")
-        return renderSnapshot2(await this._snapshot(api, selector, options, mode));
-      if (mode === "full") {
-        const maxTokens = maxTokensOption(api, options.maxTokens) ?? DEFAULT_MAX_TOKENS;
-        return renderFullSnapshot(await this._snapshot(api, selector, options, "ai", true), maxTokens);
+      const { mode, format } = textCall(api, selector, options);
+      if (SNAPSHOT_TEXT === "rust") {
+        const answer = await this._snapshot(api, selector, options, mode, {
+          format
+        });
+        if ("snapshot" in answer)
+          return answer.snapshot;
+        throw internalError(api, "the snapshot op answered a tree for a text");
       }
-      if (mode !== "ai")
-        throw clientError(api, "mode: expected one of (ai|default|full)");
-      const { delta, ...passed } = snapshotV1Options(api, options);
+      const marked = (clickable) => compareEngines ? { format, compare: true } : clickable ? { clickable } : {};
+      const compared = (answer, prelude) => {
+        if ("rust" in answer)
+          compareSnapshots(api, answer.rust, prelude);
+        return prelude.text;
+      };
+      if (format === "playwright") {
+        const answer = await this._snapshot(api, selector, options, mode, marked(false));
+        return compared(answer, {
+          text: renderSnapshot(this._tree(api, answer)),
+          pending: null
+        });
+      }
+      if ("full" in format) {
+        const answer = await this._snapshot(api, selector, options, mode, marked(true));
+        return compared(answer, {
+          text: renderFullSnapshot(this._tree(api, answer), format.full.maxTokens ?? DEFAULT_MAX_TOKENS),
+          pending: null
+        });
+      }
+      const { delta = false, ...passed } = format.neo;
       const wait = this._wait(api, options);
       const deadline = new EventDeadline(api, null, Date.now(), wait.timeout);
-      const result = await this._snapshot(api, selector, options, mode, true);
+      const answer = await this._snapshot(api, selector, options, mode, marked(true));
+      const result = this._tree(api, answer);
       if (selector !== null)
-        return renderSnapshotV1(result, withDefaults(passed)).text;
+        return compared(answer, {
+          text: renderSnapshotV1(result, withDefaults(passed)).text,
+          pending: null
+        });
       const { document, snapshotCall } = result;
       const page = await this._page._brand(api);
       let returned;
@@ -9276,7 +9392,10 @@ ${changes}`;
       if (delta) {
         const stored = await baselineOp(LATE_SNAPSHOT, deadline, (timeoutMs) => send["page.snapshotBaseline"](site, this._call(api, timeoutMs), { page, document, snapshotCall }, wait.signal));
         if (stored === null)
-          return renderUncompared(result, passed);
+          return compared(answer, {
+            text: renderUncompared(result, passed),
+            pending: null
+          });
         ({ returned, baseline } = renderDelta(stored.value, result, passed));
       } else {
         baseline = renderSnapshotV1(result, withDefaults(passed));
@@ -9291,10 +9410,19 @@ ${changes}`;
         delta,
         returned: delta ? returned : undefined
       }, wait.signal));
-      return returned;
+      return compared(answer, {
+        text: returned,
+        pending: { text: baseline.text, form: baseline.form }
+      });
     }
     async _ariaSnapshotJSON(api, selector, options = {}) {
-      return (await this._snapshot(api, selector, options, options.mode ?? "default")).json;
+      const site = captureSite();
+      const { depth, boxes } = options;
+      const mode = options.mode ?? "default";
+      const wait = this._wait(api, options);
+      const at = await this._snapshotAt(api, selector);
+      const answer = "locator" in at ? await send["locator.ariaSnapshotJSON"](site, this._call(api, wait), { ...at.locator, mode, depth, boxes }, wait.signal) : await send["page.ariaSnapshotJSON"](site, this._call(api, wait), { page: at.page, mode, depth, boxes }, wait.signal);
+      return answer.snapshot;
     }
     async _screenshot(api, selector, options = {}) {
       const site = captureSite();
@@ -20228,7 +20356,6 @@ Call Log:
   }
 
   // crates/neo-sdk/neo-playwright-js/src/prelude/index.ts
-  setCoverRenderer((json) => renderSnapshotV1({ json, partial: [] }, withDefaults({})).text);
   installUnsupported({
     Selectors,
     Browser,

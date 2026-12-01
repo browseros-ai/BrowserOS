@@ -17,7 +17,8 @@ const MAX_DEPTH: usize = 100;
 const DESCRIPTION: &str = "\
 Capture the page as an indented accessibility tree. \
 Each actionable element carries a stable [ref=eN] you pass to `act`. \
-mode=\"interactive\" returns actionables plus headings and ancestor context; depth caps nesting. \
+mode=\"interactive\" returns actionables plus headings and ancestor context, leaves out layout-table wrappers, \
+and writes links on the page's own origin as paths; depth caps nesting. \
 Default mode=\"full\" is unchanged; iframe content is stitched inline. \
 Re-snapshot after navigation or large changes (refs are invalidated). \
 This is the start of the loop: snapshot -> act -> (reads back a diff).";

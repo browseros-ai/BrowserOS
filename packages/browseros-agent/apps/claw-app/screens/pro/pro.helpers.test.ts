@@ -17,12 +17,14 @@ import {
   keyHasEnded,
   keyLooksWhole,
   lastUsedLine,
-  monthlyEquivalent,
   monthsFree,
   monthsFreeLabel,
+  newProVisit,
   pickPeriod,
   proPrices,
+  proVisitProperties,
   savingsTime,
+  scrollPercent,
 } from './pro.helpers'
 
 const spaces = (text: string) => text.replace(/\s/g, ' ')
@@ -81,10 +83,9 @@ describe('prices', () => {
     expect(formatPrice({ amount: 3000, currency: 'jpy' })).toBe('¥3,000')
   })
 
-  it('tests that a year shows its monthly cost and the months it saves', () => {
+  it('tests that a year shows the months it saves', () => {
     const prices = proPrices(pricingOf([MONTH, YEAR]))
     if (!prices) throw new Error('no prices')
-    expect(monthlyEquivalent(YEAR)).toBe('$16.67')
     expect(monthsFree(prices)).toBe(2)
     expect(monthsFreeLabel(2)).toBe('2 months free')
     expect(monthsFreeLabel(1)).toBe('1 month free')
@@ -256,5 +257,27 @@ describe('savings numbers', () => {
     expect(savingsTime(468_000)).toBe('8 min')
     expect(savingsTime(3_600_000)).toBe('1 hr')
     expect(savingsTime(4_320_000)).toBe('1 hr 12 min')
+  })
+})
+
+describe('a visit to the ultrafast page', () => {
+  it('tests that the depth read is rounded to tens and never past the end', () => {
+    expect(scrollPercent(0, 800, 2000)).toBe(40)
+    expect(scrollPercent(470, 800, 2000)).toBe(60)
+    expect(scrollPercent(5000, 800, 2000)).toBe(100)
+    expect(scrollPercent(0, 800, 0)).toBe(0)
+    expect(scrollPercent(Number.NaN, 800, 2000)).toBe(0)
+  })
+
+  it('tests that the visit reports whole seconds and what was tried', () => {
+    const visit = { ...newProVisit(1_000), maxScrollPercent: 70, buy: true }
+    expect(proVisitProperties(visit, 13_600)).toEqual({
+      seconds_on_page: 13,
+      max_scroll_pct: 70,
+      toggled_period: false,
+      opened_tour: false,
+      opened_question: false,
+      clicked_buy: true,
+    })
   })
 })

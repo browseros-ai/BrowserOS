@@ -28,7 +28,7 @@ fn current_native() -> NativeCapabilities {
 struct NativeProfiles {
     profiles: Mutex<Vec<Value>>,
     windows: Mutex<Vec<Value>>,
-    events: broadcast::Sender<CdpEvent>,
+    events: broadcast::Sender<Arc<CdpEvent>>,
     targeted: TargetedEvents,
 }
 
@@ -156,7 +156,7 @@ impl CdpConnection for NativeProfiles {
         })
     }
 
-    fn events(&self) -> broadcast::Receiver<CdpEvent> {
+    fn events(&self) -> broadcast::Receiver<Arc<CdpEvent>> {
         self.events.subscribe()
     }
 
@@ -181,11 +181,19 @@ struct HttpPeer {
 }
 
 impl HttpPeer {
+    /// A desktop computer on ultrafast: choosing a browser profile comes with it.
     async fn start() -> anyhow::Result<Self> {
-        Self::start_configured(|_| {}).await
+        Self::start_with(|_| {}, true).await
     }
 
     async fn start_configured(configure: impl FnOnce(&mut Config)) -> anyhow::Result<Self> {
+        Self::start_with(configure, false).await
+    }
+
+    async fn start_with(
+        configure: impl FnOnce(&mut Config),
+        ultrafast: bool,
+    ) -> anyhow::Result<Self> {
         let dir = tempfile::tempdir()?;
         let config = Arc::new(Config {
             server_port: 9200,
@@ -195,6 +203,7 @@ impl HttpPeer {
             browserclaw_dir: dir.path().join("claw"),
             session_idle: Duration::from_secs(300),
             session_complete_idle: Duration::from_secs(300),
+            mcp_transport_idle: Duration::from_secs(300),
             session_retention: Duration::from_secs(7_200),
             session_sweep_interval: Duration::from_secs(60),
             replay_retention_days: 7,
@@ -210,6 +219,7 @@ impl HttpPeer {
         let mut config = config;
         configure(Arc::make_mut(&mut config));
         let state = AppState::new_with_home(config, dir.path().join("home")).await?;
+        state.ultrafast.set(ultrafast);
         let native = NativeProfiles::new();
         state
             .browser
@@ -385,10 +395,11 @@ async fn browser_target_http_roundtrip_preserves_window_revision_and_native_stat
     let tabs = peer
         .call("tabs", json!({"action":"list"}), Some(handle))
         .await?;
-    // Public metadata survives even without outputSchema; saved-output producers
-    // rely on this same envelope to expose their output references.
-    assert_eq!(structured(&tabs)?, json!({"pages":[]}));
-    assert!(tabs["content"].is_array());
+    // Without an outputSchema the result stays in content: clients that prefer
+    // structuredContent would otherwise show the model metadata instead of the text.
+    assert!(tabs.get("structuredContent").is_none(), "{tabs}");
+    assert_eq!(tabs["content"][0]["text"], "(no open pages)", "{tabs}");
+    assert_eq!(task_handle(&tabs)?, handle);
 
     // get remains a recovery operation after pin closure. Its wire status exposes
     // native failure without erasing the retained window selection or revision.

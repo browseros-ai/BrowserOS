@@ -2,7 +2,7 @@ use super::TabRegistry;
 use crate::services::sessions::PageOwnership;
 use browseros_cdp::{CdpClient, ConnectOptions, ReconnectPolicy};
 use browseros_core::{
-    BrowserSession, BrowserSessionHooks, NativeCapabilities,
+    AccessibilityDomain, BrowserSession, BrowserSessionHooks, NativeCapabilities,
     pages::{OnPageDetached, PageManagerHooks},
 };
 use serde::Serialize;
@@ -184,7 +184,7 @@ impl BrowserService {
                 ownership.remove_page(&page_id).await;
             });
         });
-        let session = BrowserSession::new_with_native(
+        let session = BrowserSession::new_with_accessibility(
             Arc::new(client),
             BrowserSessionHooks {
                 page_manager: PageManagerHooks {
@@ -193,6 +193,7 @@ impl BrowserService {
                 },
             },
             self.native,
+            AccessibilityDomain::Enabled,
         );
         if let Err(error) = self
             .tab_registry
@@ -340,7 +341,7 @@ mod tests {
 
     struct TestConnection {
         connected: AtomicBool,
-        events: broadcast::Sender<CdpEvent>,
+        events: broadcast::Sender<Arc<CdpEvent>>,
         targeted: TargetedEvents,
     }
 
@@ -415,7 +416,7 @@ mod tests {
             })
         }
 
-        fn events(&self) -> broadcast::Receiver<CdpEvent> {
+        fn events(&self) -> broadcast::Receiver<Arc<CdpEvent>> {
             self.events.subscribe()
         }
 
@@ -450,7 +451,7 @@ mod tests {
             BrowserService::new(
                 0,
                 sessions.ownership(),
-                TabRegistry::new(session_tabs),
+                TabRegistry::new(session_tabs, sessions.ownership()),
                 NativeCapabilities::default(),
             ),
             root,

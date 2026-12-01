@@ -62,7 +62,7 @@ Page handle (refs eN come from a snapshot's text/refs):
   page.goto(url)                     -> { status } (the HTTP status, null when unknown), or { download: true } when the url is a file the browser downloaded instead. A url the browser cannot load (unknown host, refused connection) throws.
   page.back() / forward()            -> { navigated }, false when there is no history entry that way (the page is unchanged)
   page.reload()
-  page.snapshot({ mode, depth }?)    -> { text, refs, url, partial, frameErrors? }. mode "interactive" plus depth keeps a big page small. partial: some frame was not fully read (frameErrors says which and why), so content it holds is unknown, not absent; every ref returned still works.
+  page.snapshot({ mode, depth }?)    -> { text, refs, url, partial, frameErrors? }. mode "interactive" plus depth keeps a big page small; it leaves out layout-table wrappers and writes links on the page's own origin as paths, which resolve against url. partial: some frame was not fully read (frameErrors says which and why), so content it holds is unknown, not absent; every ref returned still works.
   page.diff()                        -> { text, added, removed, changed, partial, frameErrors?, uncomparedFrames? }. uncomparedFrames: frames the previous capture read differently, left out of the diff rather than counted as added or removed.
   page.resolveRef(ref)               -> { backendNodeId, sessionId }
   page.read(selector?)               -> the whole page as a markdown STRING, so the script can search or slice all of it; return only what you need
@@ -911,6 +911,10 @@ async fn execute_quickjs(
     result
 }
 
+/// The code a host-withheld feature is refused with (`CoreError::FeatureWithheld`, and a bound
+/// task's `TargetError::ProfileWithheld`), whichever primitive met it.
+const PLAN_WITHHELD: &str = "plan_feature_unavailable:";
+
 fn install_globals<'js>(
     ctx: &Ctx<'js>,
     tool_ctx: ToolCtx,
@@ -1118,6 +1122,7 @@ impl BrowserBridge {
                 args: &recorded_args,
                 from_helper,
                 is_error: outcome.is_err(),
+                plan_withheld: matches!(&outcome, Err(error) if error.contains(PLAN_WITHHELD)),
                 file_chooser_open: matches!(&outcome, Ok(BrowserCallValue::Json(value)) if value["fileChooserOpen"] == true),
                 duration_ms: started.elapsed().as_millis() as i64,
                 output_token_estimate,
@@ -2046,7 +2051,7 @@ mod tests {
 
     /// Script fixture with an immutable transport epoch, including guarded creation readbacks.
     struct RunFakeConnection {
-        sender: broadcast::Sender<CdpEvent>,
+        sender: broadcast::Sender<Arc<CdpEvent>>,
         targeted: TargetedEvents,
         state: Arc<Mutex<RunFakeState>>,
     }
@@ -2112,7 +2117,7 @@ mod tests {
                 session_id: session_id.map(SessionId::from),
             };
             if let Some(event) = self.targeted.deliver(event) {
-                let _ = self.sender.send(event);
+                let _ = self.sender.send(Arc::new(event));
             }
         }
     }
@@ -2271,7 +2276,7 @@ mod tests {
             })
         }
 
-        fn events(&self) -> broadcast::Receiver<CdpEvent> {
+        fn events(&self) -> broadcast::Receiver<Arc<CdpEvent>> {
             self.sender.subscribe()
         }
 

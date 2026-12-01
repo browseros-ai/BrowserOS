@@ -7,6 +7,10 @@
  *
  * rmcp answers POSTs with SSE streams by default, so the response reader also
  * accepts a plain JSON body when the transport selects that representation.
+ *
+ * The suite asserts on structured envelopes, so every request opts in with
+ * `?structured=1`. Chat clients that omit it get structuredContent only for
+ * tools that declare an outputSchema.
  */
 
 export interface McpContent {
@@ -46,6 +50,7 @@ export class McpRequestError extends Error {
 }
 
 const PROTOCOL_VERSION = '2025-03-26'
+const STRUCTURED_OPT_IN = '?structured=1'
 const REQUEST_TIMEOUT_MS = 120_000
 
 async function readSseResponse(
@@ -127,7 +132,7 @@ export class McpSession {
   async #initialize(): Promise<void> {
     const id = this.#nextId
     this.#nextId += 1
-    const response = await fetch(`${this.baseUrl}/mcp`, {
+    const response = await fetch(`${this.baseUrl}/mcp${STRUCTURED_OPT_IN}`, {
       method: 'POST',
       headers: this.#headers(),
       body: JSON.stringify({
@@ -156,7 +161,7 @@ export class McpSession {
         message.error.data,
       )
     }
-    await fetch(`${this.baseUrl}/mcp`, {
+    await fetch(`${this.baseUrl}/mcp${STRUCTURED_OPT_IN}`, {
       method: 'POST',
       headers: this.#headers(),
       body: JSON.stringify({
@@ -174,7 +179,7 @@ export class McpSession {
   ): Promise<unknown> {
     const id = this.#nextId
     this.#nextId += 1
-    const response = await fetch(`${this.baseUrl}/mcp`, {
+    const response = await fetch(`${this.baseUrl}/mcp${STRUCTURED_OPT_IN}`, {
       method: 'POST',
       headers: this.#headers(),
       body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),

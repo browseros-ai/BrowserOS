@@ -104,7 +104,7 @@ async function statelessRun(
     taskName?: string
   },
 ) {
-  const response = await fetch(`${baseUrl}/mcp`, {
+  const response = await fetch(`${baseUrl}/mcp?structured=1`, {
     method: 'POST',
     headers: {
       'content-type': 'application/json',

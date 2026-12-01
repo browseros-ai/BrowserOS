@@ -148,6 +148,9 @@ pub struct ClawMcpService {
 struct ServiceLifecycle {
     client_info: Option<ClientInfo>,
     session_id: Option<SessionId>,
+    /// The legacy transport session this service serves, kept apart from `session_id`,
+    /// which moves to a successor task when the first one ends.
+    transport: Option<SessionId>,
     started: bool,
     /// Whether this connection has already been told its session went away.
     ///
@@ -190,6 +193,26 @@ impl SessionClient {
     }
 }
 
+/// Captures one call's browser view: the task's saved binding, under what the plan withholds.
+/// Every path that runs browser work for an agent admits through here, so a Free computer stays
+/// in the original Default profile and a task bound to another profile stops there, with
+/// `plan_feature_unavailable`, instead of acting in that account.
+pub(in crate::api::mcp) async fn capture_view(
+    state: &AppState,
+    browser: Arc<browseros_core::BrowserSession>,
+    binding: Option<browseros_core::target::TargetBinding>,
+    manages_target: bool,
+) -> BrowserView {
+    BrowserView::capture_withholding(
+        browser,
+        binding,
+        None,
+        manages_target,
+        state.withheld_features(),
+    )
+    .await
+}
+
 impl ClawMcpService {
     #[must_use]
     pub fn new(state: AppState) -> Self {
@@ -209,8 +232,15 @@ impl ClawMcpService {
         }
     }
 
+    /// The connected browser as agents see it: what it implements, less what the plan
+    /// withholds. Discovery, tool descriptions and the instructions all read this, so a Free
+    /// computer neither lists nor teaches profile choice.
     fn native(&self) -> browseros_core::NativeCapabilities {
-        self.state.config.native.capabilities
+        self.state
+            .config
+            .native
+            .capabilities
+            .withholding(self.state.withheld_features())
     }
 
     fn mode(&self) -> ServerMode {
@@ -242,6 +272,16 @@ impl ClawMcpService {
 
     fn find_tool_index(&self, name: &str) -> Option<usize> {
         self.catalog.iter().position(|tool| tool.name == name)
+    }
+
+    /// Whether the tool's definition promises structured results through an outputSchema.
+    fn declares_output_schema(&self, name: &str) -> bool {
+        // pursue stays routed after the plan lapses so a cached caller is handed back to run;
+        // that reply is still an instance of the schema the caller was given.
+        name == PURSUE_TOOL_NAME
+            || self
+                .get_tool(name)
+                .is_some_and(|tool| tool.output_schema.is_some())
     }
 
     /// `declare_agent_name` gates the optional `agentName` fallback to clients on
@@ -656,7 +696,7 @@ impl ClawMcpService {
             .map_err(|error| {
                 format!("request_human_help: could not resolve page {page_id}: {error}")
             })?;
-        let view = BrowserView::capture(browser, binding, None).await;
+        let view = capture_view(&self.state, browser, binding, false).await;
         match view.page(named.page.clone()).await {
             Ok(info) => Ok((info.tab_id.0, info.url, info.title)),
             Err(_) => Err(naming.help_page_not_yours(page_id)),
@@ -1012,7 +1052,7 @@ impl ClawMcpService {
         if let Some(existing) = self.state.sessions.replacement_of(retired).await
             && let Some(session) = self.state.sessions.lookup(&existing).await
         {
-            self.inherit_target(retired, &existing).await?;
+            self.continue_task(retired, &session).await?;
             let agent_label = session.agent().label().to_string();
             return Ok((
                 StartedSession {
@@ -1029,14 +1069,14 @@ impl ClawMcpService {
             .adopt_replacement(retired, mine_handle.clone())
             .await;
         if winner == mine_handle {
-            self.inherit_target(retired, &mine_handle).await?;
+            self.continue_task(retired, &mine.session).await?;
             return Ok((mine, mine_handle));
         }
         // The winner inserted its session before it adopted, and adoption is serialized, so
         // a winner that is still live is visible here. One that is not was torn down in the
         // gap; keep mine rather than chase a chain of tombstones.
         let Some(session) = self.state.sessions.lookup(&winner).await else {
-            self.inherit_target(retired, &mine_handle).await?;
+            self.continue_task(retired, &mine.session).await?;
             return Ok((mine, mine_handle));
         };
         if let Err(error) = self
@@ -1048,7 +1088,7 @@ impl ClawMcpService {
             warn!(error = %error, "discarding a superseded replacement session failed");
         }
         let agent_label = session.agent().label().to_string();
-        self.inherit_target(retired, &winner).await?;
+        self.continue_task(retired, &session).await?;
         Ok((
             StartedSession {
                 session,
@@ -1056,6 +1096,28 @@ impl ClawMcpService {
             },
             winner,
         ))
+    }
+
+    /// The successor carries on the retired task: its browser target, and through
+    /// `Sessions::hand_over` its tab group, open tabs and name.
+    async fn continue_task(
+        &self,
+        retired: &SessionId,
+        successor: &Session,
+    ) -> Result<(), McpError> {
+        // The handle presented can be any earlier one in this task's line: agents resend old
+        // handles. What a successor takes over sits with the latest task of the line, which
+        // the persisted task record names, not with the task the handle was minted for.
+        let latest = self
+            .state
+            .targets
+            .current_session(retired)
+            .await
+            .filter(|latest| latest != successor.id())
+            .unwrap_or_else(|| retired.clone());
+        self.inherit_target(retired, successor.id()).await?;
+        self.state.sessions.hand_over(&latest, successor).await;
+        Ok(())
     }
 
     async fn inherit_target(&self, from: &SessionId, to: &SessionId) -> Result<(), McpError> {
@@ -1132,9 +1194,20 @@ impl ClawMcpService {
         &self,
         context: &RequestContext<RoleServer>,
     ) -> Result<StartedSession, McpError> {
-        let session_id = session_id_from_extensions(&context.extensions)
-            .unwrap_or_else(|| self.fallback_session_id.clone());
+        let transport = session_id_from_extensions(&context.extensions);
+        self.remember_transport(transport.as_ref()).await;
+        let session_id = transport.unwrap_or_else(|| self.fallback_session_id.clone());
         self.ensure_session_started(session_id).await
+    }
+
+    async fn remember_transport(&self, transport: Option<&SessionId>) {
+        if let Some(transport) = transport {
+            self.lifecycle
+                .lock()
+                .await
+                .transport
+                .get_or_insert_with(|| transport.clone());
+        }
     }
 
     async fn learn_session_from_notification(&self, context: &NotificationContext<RoleServer>) {
@@ -1153,6 +1226,7 @@ impl ClawMcpService {
         let Some(session_id) = session_id_from_extensions(&context.extensions) else {
             return;
         };
+        self.remember_transport(Some(&session_id)).await;
         if let Err(error) = self.ensure_session_started(session_id).await {
             warn!(error = %error, "mcp session start failed");
         }
@@ -1170,13 +1244,19 @@ impl Drop for ClawMcpService {
             return;
         };
         handle.spawn(async move {
-            let session_id = {
+            let (transport, session_id) = {
                 let lifecycle = lifecycle.lock().await;
-                lifecycle
-                    .started
-                    .then(|| lifecycle.session_id.clone())
-                    .flatten()
+                (
+                    lifecycle.transport.clone(),
+                    lifecycle
+                        .started
+                        .then(|| lifecycle.session_id.clone())
+                        .flatten(),
+                )
             };
+            if let Some(transport) = transport {
+                state.sessions.transports().ended(transport.as_str()).await;
+            }
             let Some(session_id) = session_id else {
                 return;
             };
@@ -1466,6 +1546,8 @@ impl ServerHandler for ClawMcpService {
             }
         };
         let presented_handle = provided_handle.clone();
+        let wire_structured = structured_opt_in_from_extensions(&context.extensions)
+            || self.declares_output_schema(&request.name);
         let modern = protocol_version_from_extensions(&context.extensions)
             .is_some_and(|version| version >= ProtocolVersion::V_2026_07_28)
             && session_id_from_extensions(&context.extensions).is_none();
@@ -1579,12 +1661,9 @@ impl ServerHandler for ClawMcpService {
                     .map_err(|error| McpError::invalid_request(error.to_string(), None))?;
                 let manages_target = self.catalog[tool_index].metadata.manages_target;
                 match &browser_session {
-                    Some(browser) if manages_target => Some(
-                        BrowserView::capture_for_management(browser.clone(), binding, None).await,
+                    Some(browser) => Some(
+                        capture_view(&self.state, browser.clone(), binding, manages_target).await,
                     ),
-                    Some(browser) => {
-                        Some(BrowserView::capture(browser.clone(), binding, None).await)
-                    }
                     None => None,
                 }
                 .map(|view| hosted::with_viewports(view, self.state.viewports.as_ref()))
@@ -1660,6 +1739,15 @@ impl ServerHandler for ClawMcpService {
             )
             .await;
         }
+        // Clients such as Claude Code show the model structuredContent instead of content when
+        // both are present. Without an outputSchema that envelope is only metadata, so the page
+        // text would never reach the model. Machine clients opt back in with `?structured=1`.
+        let finished = finished.map(|mut result| {
+            if !wire_structured {
+                result.structured_content = None;
+            }
+            result
+        });
         let mut result = session_handle::attach(finished, modern_handle, presented_handle)?;
         // The tip asks the agent to close the group the server made for it, so it has no place
         // where the server makes none.
@@ -2142,6 +2230,27 @@ fn session_id_from_extensions(extensions: &rmcp::model::Extensions) -> Option<Se
         .map(SessionId::new)
 }
 
+/// `?structured=1` on the MCP endpoint: a machine client asking for structuredContent from
+/// tools that declare no outputSchema.
+fn structured_opt_in_from_extensions(extensions: &rmcp::model::Extensions) -> bool {
+    structured_opt_in(
+        extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|parts| parts.uri.query()),
+    )
+}
+
+fn structured_opt_in(query: Option<&str>) -> bool {
+    query.is_some_and(|query| {
+        query.split('&').any(|pair| {
+            matches!(
+                pair.split_once('=').unwrap_or((pair, "")),
+                ("structured", "1" | "true")
+            )
+        })
+    })
+}
+
 fn protocol_version_from_extensions(
     extensions: &rmcp::model::Extensions,
 ) -> Option<ProtocolVersion> {
@@ -2270,6 +2379,64 @@ mod tests {
             Ok(_) => anyhow::bail!("unexpected task response"),
             Err(error) => Err(error),
         })
+    }
+
+    fn profile_tools_listed(service: &ClawMcpService) -> Vec<String> {
+        service
+            .listed_tools(true)
+            .iter()
+            .map(|tool| tool.name.to_string())
+            .filter(|name| name == "browser_profiles" || name == "browser_target")
+            .collect()
+    }
+
+    /// Choosing a browser profile comes with ultrafast: a Free computer neither lists nor
+    /// teaches the profile tools, and turning ultrafast on offers them again.
+    #[tokio::test]
+    async fn profile_choice_is_listed_and_taught_only_with_ultrafast() -> anyhow::Result<()> {
+        let service = viewport_test_service(ServerMode::Desktop).await?;
+        assert!(profile_tools_listed(&service).is_empty());
+        let free = service.get_info().instructions.unwrap_or_default();
+        assert!(!free.contains("browser_target action=\"set\""), "{free}");
+
+        service.state.ultrafast.set(true);
+        assert_eq!(
+            profile_tools_listed(&service),
+            ["browser_profiles", "browser_target"]
+        );
+        let on = service.get_info().instructions.unwrap_or_default();
+        assert!(on.contains("browser_target action=\"set\""), "{on}");
+        Ok(())
+    }
+
+    /// Hosted servers keep profile choice whatever the plan.
+    #[tokio::test]
+    async fn hosted_keeps_profile_choice_without_ultrafast() -> anyhow::Result<()> {
+        let service = viewport_test_service(ServerMode::Hosted).await?;
+        assert!(!service.state.ultrafast.is_on());
+        assert_eq!(
+            profile_tools_listed(&service),
+            ["browser_profiles", "browser_target"]
+        );
+        Ok(())
+    }
+
+    /// An agent holding an older tool list still reaches the tool, which explains the plan.
+    #[tokio::test]
+    async fn a_cached_profile_call_on_free_is_refused_as_a_plan_matter() -> anyhow::Result<()> {
+        let service = viewport_test_service(ServerMode::Desktop).await?;
+        let result = call_tool_value(service, "browser_profiles", json!({"action": "list"}))
+            .await?
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        assert_eq!(result["isError"], true, "{result}");
+        let text = result["content"][0]["text"].as_str().unwrap_or_default();
+        assert!(
+            text.contains(
+                "plan_feature_unavailable: choosing a browser profile is part of ultrafast"
+            ),
+            "{text}"
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -2544,6 +2711,17 @@ mod tests {
         assert_eq!(call.state.targets.get(new_task.session.id()).await, None);
         assert!(call.state.targets.is_stopped(first.session.id()).await);
         Ok(())
+    }
+
+    #[test]
+    fn structured_opt_in_reads_only_the_structured_query_flag() {
+        assert!(structured_opt_in(Some("structured=1")));
+        assert!(structured_opt_in(Some("a=b&structured=true")));
+        assert!(!structured_opt_in(None));
+        assert!(!structured_opt_in(Some("")));
+        assert!(!structured_opt_in(Some("structured=0")));
+        assert!(!structured_opt_in(Some("structured")));
+        assert!(!structured_opt_in(Some("unstructured=1")));
     }
 
     #[test]
@@ -3174,7 +3352,12 @@ mod tests {
     #[tokio::test]
     async fn initialize_info_uses_browseros_neo_identity_and_prompt() -> anyhow::Result<()> {
         let call = crate::api::mcp::test_support::tool_call("tabs", json!({})).await?;
-        let native = call.state.config.native.capabilities;
+        let native = call
+            .state
+            .config
+            .native
+            .capabilities
+            .withholding(call.state.withheld_features());
         let service = ClawMcpService::new(call.state);
         let info = service.get_info();
         assert_eq!(info.server_info.name, SERVER_NAME);
@@ -3734,7 +3917,11 @@ mod tests {
                     ServerMode::Desktop,
                     HumanHelp::Off,
                     service.ultrafast(),
-                    call.state.config.native.capabilities,
+                    call.state
+                        .config
+                        .native
+                        .capabilities
+                        .withholding(call.state.withheld_features()),
                     service.tab_grouping()
                 )
                 .as_str(),

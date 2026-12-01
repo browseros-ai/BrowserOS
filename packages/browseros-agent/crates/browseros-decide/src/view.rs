@@ -1077,6 +1077,7 @@ mod tests {
                     frame_id: None,
                     document_id: None,
                     cursor_hits: None,
+                    clipped_text: None,
                     base_depth: 0,
                 },
             );

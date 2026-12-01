@@ -2,6 +2,9 @@
 //! it (`ariaSnapshotJSONForFrame`, server/page.ts at v1.64.1), then Neo's name rule. Pure: the
 //! snapshot leaf reads each frame through its probe and hands the results here.
 //!
+//! The nodes are `neo_snapshot::AriaNode`, typed once where each probe reply's text is read
+//! (`probe_reply.rs`). This module moves them between frames and never decodes.
+//!
 //! ```text
 //!  FrameSnapshot { json, children }                 one per frame the leaf read
 //!    ChildFrame::Read { iframe_ref, snapshot }      stitched under the iframe node `iframe_ref`
@@ -16,82 +19,13 @@
 
 use std::collections::{HashMap, HashSet};
 
+use neo_snapshot::{AriaChild, AriaNode};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use ts_rs::TS;
 
 use super::snapshot_rules;
-use crate::page::{self, MAX_VALUE_DEPTH};
+use crate::page::MAX_VALUE_DEPTH;
 use crate::probe;
-
-/// One node of `ariaSnapshotJSON`: upstream's `AriaNodeJSON` (isomorphic/ariaSnapshot.ts).
-///
-/// The strings a page controls are typed (`name`, `text`, `url`, `placeholder`, string
-/// children). The rest is vocabulary or numbers and passes through as upstream wrote it.
-/// Decoding rejects unknown fields, so a field a Playwright upgrade adds fails until the
-/// stitch and the name rule are checked against it.
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct AriaNode {
-    /// An ARIA role, or `iframe` or `text`: never free text, because roleUtils only returns
-    /// roles from its own list.
-    pub(crate) role: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) name: Option<String>,
-    /// `true` or `"mixed"`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) checked: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) disabled: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) expanded: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) active: Option<bool>,
-    /// Browser-declared inert subtree, only on Neo-format reads; live modal descendants are never enclosed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) inert: Option<bool>,
-    /// Topmost content of this whole-view layer; only the default renderer moves it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) on_top: Option<String>,
-    /// `true`, `"grammar"` or `"spelling"`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) invalid: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) level: Option<Value>,
-    /// `true` or `"mixed"`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) pressed: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) selected: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) aria_hidden: Option<bool>,
-    /// Minted by the engine (`e5`, `f3e5`), never page text, so the mask leaves it whole.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) r#ref: Option<String>,
-    /// `"pointer"`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) cursor: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) r#box: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) placeholder: Option<String>,
-    /// The node's only content, when it is one string.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) text: Option<String>,
-    /// Upstream writes no `children` rather than an empty list, and so does this.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) children: Vec<AriaChild>,
-}
-
-/// An item of a node's `children`: text, or a node.
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
-#[serde(untagged)]
-pub(crate) enum AriaChild {
-    Text(String),
-    Node(Box<AriaNode>),
-}
 
 /// One frame's own snapshot, as its probe returned it, and what became of each iframe it
 /// printed. The snapshot leaf builds this tree as it reads the frames; `stitch` folds it.
@@ -156,8 +90,9 @@ pub(crate) struct PartialFrame {
 /// and of `mode: 'full'`.
 #[derive(Debug, PartialEq, Serialize, TS)]
 pub(crate) struct SnapshotResult {
-    // The probe and the renderer already share upstream's recursive node format, pinned by
-    // snapshot-output.json. Name that type instead of deriving the nodes' opaque JSON fields.
+    // The nodes' Rust type lives in neo-snapshot, which knows nothing of ts-rs. The probe and the
+    // renderer already share upstream's recursive node format, pinned by snapshot-output.json, so
+    // the generated TypeScript names that type.
     #[ts(type = "import('../../vendored').AriaSnapshotJSON")]
     pub(crate) json: Vec<AriaNode>,
     pub(crate) partial: Vec<PartialFrame>,
@@ -290,8 +225,7 @@ fn attach(
         {
             // The child's top array becomes this iframe's children array. Test before
             // attachment: the parent stays readable even when this one branch cannot fit.
-            let encoded = serde_json::to_string(&child.nodes);
-            let deepest = encoded.as_deref().map_or(MAX_VALUE_DEPTH, page::json_depth);
+            let deepest = neo_snapshot::json_depth(&child.nodes);
             if depth + deepest > MAX_VALUE_DEPTH {
                 partial.retain(|frame| !child.unread_refs.contains(&frame.r#ref));
                 partial.push(PartialFrame {
@@ -319,13 +253,15 @@ fn attach(
 #[cfg(test)]
 pub(crate) mod tests {
     use std::error::Error;
-    use std::fs;
     use std::path::Path;
+    use std::{fs, slice};
 
     use serde::Deserialize;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::{AriaChild, AriaNode, ChildFrame, FrameSnapshot, PartialFrame, merge, stitch};
+    use crate::page::{self, MAX_VALUE_DEPTH};
+    use crate::probe;
 
     /// Recorded from playwright-core 1.64.1 by scripts/capture-snapshot-fixture.mjs.
     const RECORDED: &str = include_str!("../../tests/data/snapshot-frames.json");
@@ -457,18 +393,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn tests_that_a_field_upstream_does_not_write_fails_to_decode() {
-        let unknown = serde_json::from_value::<AriaNode>(json!({
-            "role": "button",
-            "description": "a field 1.64.1 does not have",
-        }));
-        assert!(
-            unknown.is_err(),
-            "a field the stitch has not been checked against fails"
-        );
-    }
-
-    #[test]
     fn inert_annotations_survive_frame_stitching_and_encoding() -> Result<(), Box<dyn Error>> {
         let frame = FrameSnapshot {
             json: serde_json::from_value(json!([{
@@ -540,6 +464,77 @@ pub(crate) mod tests {
         assert_eq!(result.partial[0].r#ref, "e2");
         assert!(result.partial[0].reason.contains("149 levels deep"));
         assert!(result.partial[0].reason.contains("{ depth: n }"));
+        Ok(())
+    }
+
+    /// `levels` of group nodes around `deepest`, the deepest node a level of its own.
+    fn chain(levels: usize, deepest: Value) -> Result<AriaNode, serde_json::Error> {
+        let mut node: AriaNode = serde_json::from_value(deepest)?;
+        for _ in 1..levels {
+            let mut group: AriaNode = serde_json::from_value(json!({"role":"group"}))?;
+            group.children.push(AriaChild::Node(Box::new(node)));
+            node = group;
+        }
+        Ok(node)
+    }
+
+    /// A top frame of one iframe `e2`, whose read frame holds `child`.
+    fn under_iframe(child: AriaNode) -> Result<FrameSnapshot, serde_json::Error> {
+        Ok(FrameSnapshot {
+            json: serde_json::from_value(json!([{"role":"iframe", "ref":"e2"}]))?,
+            children: vec![ChildFrame::Read {
+                iframe_ref: "e2".to_owned(),
+                src: "https://frame.example".to_owned(),
+                snapshot: FrameSnapshot {
+                    json: vec![child],
+                    children: Vec::new(),
+                },
+            }],
+        })
+    }
+
+    /// The result's object, its `json` array and the iframe's node come before the child's
+    /// array, so 147 bare levels below the iframe end exactly at the 297-level bound, and a text
+    /// child on the deepest is one level over. Each measure is checked against the encoded text's
+    /// own count, the measure the walk replaced.
+    #[test]
+    fn stitching_admits_a_child_at_the_bound_and_refuses_one_level_over()
+    -> Result<(), Box<dyn Error>> {
+        let at_bound = chain(147, json!({"role":"button", "name":"End"}))?;
+        let over = chain(147, json!({"role":"button", "children":["End"]}))?;
+        for (child, levels) in [
+            (&at_bound, MAX_VALUE_DEPTH - 3),
+            (&over, MAX_VALUE_DEPTH - 2),
+        ] {
+            let nodes = slice::from_ref(child);
+            let encoded = page::json_depth(&serde_json::to_string(nodes)?);
+            assert_eq!((neo_snapshot::json_depth(nodes), encoded), (levels, levels));
+        }
+
+        let admitted = stitch(under_iframe(at_bound)?);
+        assert!(
+            admitted.partial.is_empty(),
+            "nothing is dropped at the bound"
+        );
+        assert_eq!(
+            admitted.json[0].children.len(),
+            1,
+            "the child is stitched in"
+        );
+        let encoded = page::json_depth(&serde_json::to_string(&admitted)?);
+        assert_eq!(
+            (1 + neo_snapshot::json_depth(&admitted.json), encoded),
+            (MAX_VALUE_DEPTH, MAX_VALUE_DEPTH),
+            "the op's measure of the stitched result is its encoded text's"
+        );
+
+        let refused = stitch(under_iframe(over)?);
+        assert!(
+            refused.json[0].children.is_empty(),
+            "the iframe stays a leaf"
+        );
+        assert_eq!(refused.partial.len(), 1);
+        assert_eq!(refused.partial[0].reason, probe::depth_error(148));
         Ok(())
     }
 }

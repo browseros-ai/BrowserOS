@@ -93,6 +93,7 @@ fn config_for(dir: &Path) -> Arc<Config> {
         browserclaw_dir: dir.join("browserclaw"),
         session_idle: Duration::from_secs(300),
         session_complete_idle: Duration::from_secs(300),
+        mcp_transport_idle: Duration::from_secs(300),
         session_retention: Duration::from_secs(7_200),
         session_sweep_interval: Duration::from_secs(60),
         replay_retention_days: 7,
@@ -258,6 +259,123 @@ async fn pricing_is_cached_and_drops_periods_it_cannot_show() -> anyhow::Result<
             {"interval": "month", "intervalCount": 1, "amount": 1200, "currency": "usd"},
             {"interval": "year", "intervalCount": 1, "amount": 12000, "currency": "usd"}
         ])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn trial_days_pass_through_from_pricing_and_the_checkout() -> anyhow::Result<()> {
+    let gateway = FakeGateway::start().await?;
+    gateway.script(
+        "GET /v1/pricing",
+        200,
+        json!({"app": "claw", "plans": [{
+            "plan": "ultrafast",
+            "name": "ultrafast",
+            "description": null,
+            "features": ["claw.ultrafast"],
+            "trialDays": 7,
+            "prices": [
+                {"interval": "month", "intervalCount": 1, "amount": 2000, "currency": "usd", "trialDays": 7},
+                {"interval": "year", "intervalCount": 1, "amount": 20000, "currency": "usd", "trialDays": 0}
+            ]
+        }]}),
+        None,
+    );
+    let a = computer(Some(&gateway)).await?;
+    let pricing = a.call("GET", "/api/v1/plan/pricing", None).await?;
+    assert_eq!(pricing.status, StatusCode::OK, "{}", pricing.raw);
+    assert_eq!(pricing.body["plans"][0]["prices"][0]["trialDays"], 7);
+    assert_eq!(pricing.body["plans"][0]["prices"][1]["trialDays"], 0);
+
+    gateway.script(
+        "POST /v1/checkouts",
+        201,
+        json!({"checkoutId": "0b6f1c2e-4a5d-4e7f-9a1b-2c3d4e5f6a7b", "url": "https://checkout.example.com/c/pay/cs_test_trial", "trialDays": 0}),
+        None,
+    );
+    let refused = a
+        .call(
+            "POST",
+            "/api/v1/plan/checkout",
+            Some(json!({"plan": "ultrafast", "interval": "month"})),
+        )
+        .await?;
+    assert_eq!(refused.status, StatusCode::CREATED, "{}", refused.raw);
+    assert_eq!(
+        refused.body["trialDays"], 0,
+        "a trial the gateway refused reads as 0, not absent"
+    );
+
+    let plain = a
+        .call(
+            "POST",
+            "/api/v1/plan/checkout",
+            Some(json!({"plan": "ultrafast", "interval": "month"})),
+        )
+        .await?;
+    assert_eq!(plain.status, StatusCode::CREATED, "{}", plain.raw);
+    assert!(
+        plain.body.get("trialDays").is_none(),
+        "an older gateway that says nothing leaves it out"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refused_trial_drops_the_cached_pricing_that_offered_it() -> anyhow::Result<()> {
+    let gateway = FakeGateway::start().await?;
+    gateway.script(
+        "GET /v1/pricing",
+        200,
+        json!({"app": "claw", "plans": [{
+            "plan": "ultrafast",
+            "name": "ultrafast",
+            "description": null,
+            "features": ["claw.ultrafast"],
+            "trialDays": 7,
+            "prices": [
+                {"interval": "month", "intervalCount": 1, "amount": 2000, "currency": "usd", "trialDays": 7},
+                {"interval": "year", "intervalCount": 1, "amount": 20000, "currency": "usd", "trialDays": 0}
+            ]
+        }]}),
+        None,
+    );
+    let a = computer(Some(&gateway)).await?;
+    a.call("GET", "/api/v1/plan/pricing", None).await?;
+    assert_eq!(gateway.count("GET", "/v1/pricing"), 1);
+
+    let no_trial = json!({"checkoutId": "0b6f1c2e-4a5d-4e7f-9a1b-2c3d4e5f6a7b", "url": "https://checkout.example.com/c/pay/cs_test_trial", "trialDays": 0});
+    gateway.script("POST /v1/checkouts", 201, no_trial.clone(), None);
+    let yearly = a
+        .call(
+            "POST",
+            "/api/v1/plan/checkout",
+            Some(json!({"plan": "ultrafast", "interval": "year"})),
+        )
+        .await?;
+    assert_eq!(yearly.status, StatusCode::CREATED, "{}", yearly.raw);
+    a.call("GET", "/api/v1/plan/pricing", None).await?;
+    assert_eq!(
+        gateway.count("GET", "/v1/pricing"),
+        1,
+        "a price that never offered a trial keeps the copy"
+    );
+
+    gateway.script("POST /v1/checkouts", 201, no_trial, None);
+    let monthly = a
+        .call(
+            "POST",
+            "/api/v1/plan/checkout",
+            Some(json!({"plan": "ultrafast", "interval": "month"})),
+        )
+        .await?;
+    assert_eq!(monthly.status, StatusCode::CREATED, "{}", monthly.raw);
+    a.call("GET", "/api/v1/plan/pricing", None).await?;
+    assert_eq!(
+        gateway.count("GET", "/v1/pricing"),
+        2,
+        "the refused trial was no longer promised from the cache"
     );
     Ok(())
 }
@@ -1182,5 +1300,70 @@ async fn a_web_page_cannot_reach_the_plan_routes() -> anyhow::Result<()> {
         .body(Body::empty())?;
     let response = a.router.clone().oneshot(page).await?;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    Ok(())
+}
+
+/// A debug build can take this computer off its plan to test buying again: its seat on the key
+/// is freed, the plan reads Free, and the next action registers it as a new computer.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn a_debug_build_can_take_this_computer_off_its_plan() -> anyhow::Result<()> {
+    let gateway = FakeGateway::start().await?;
+    let a = computer(Some(&gateway)).await?;
+    buy(&a, &gateway).await?;
+    let before = a.install_id().await?;
+
+    let probe = a.call("GET", "/api/v1/plan/dev", None).await?;
+    assert_eq!(probe.status, StatusCode::NO_CONTENT, "{}", probe.raw);
+
+    let forgot = a
+        .call("POST", "/api/v1/plan/dev/forget-this-computer", None)
+        .await?;
+    assert_eq!(forgot.status, StatusCode::OK, "{}", forgot.raw);
+    assert_eq!(forgot.body["status"], "none");
+    assert_eq!(forgot.body["features"], json!([]));
+    assert_eq!(
+        gateway.count("POST", "/v1/keys/deactivate"),
+        1,
+        "the seat on the key is freed"
+    );
+    let freed: Value = serde_json::from_str(
+        &gateway
+            .requests()
+            .iter()
+            .rfind(|logged| logged.path == "/v1/keys/deactivate")
+            .map(|logged| logged.body.clone())
+            .unwrap_or_default(),
+    )?;
+    assert_eq!(freed["installId"], before.as_str());
+    assert!(!a.data_dir().join("billing/install.json").exists());
+    assert_eq!(a.plan().await?["status"], "none");
+
+    // The next action that needs the gateway registers this computer again, as a new one.
+    let started = a
+        .call(
+            "POST",
+            "/api/v1/plan/checkout",
+            Some(json!({"plan": "ultrafast", "interval": "month"})),
+        )
+        .await?;
+    assert_eq!(started.status, StatusCode::CREATED, "{}", started.raw);
+    assert_ne!(a.install_id().await?, before);
+    Ok(())
+}
+
+/// Release builds compile no developer tools, so both routes read 404 there.
+#[cfg(not(debug_assertions))]
+#[tokio::test]
+async fn release_builds_have_no_developer_routes() -> anyhow::Result<()> {
+    let gateway = FakeGateway::start().await?;
+    let a = computer(Some(&gateway)).await?;
+    for (method, uri) in [
+        ("GET", "/api/v1/plan/dev"),
+        ("POST", "/api/v1/plan/dev/forget-this-computer"),
+    ] {
+        let reply = a.call(method, uri, None).await?;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{uri}: {}", reply.raw);
+    }
     Ok(())
 }

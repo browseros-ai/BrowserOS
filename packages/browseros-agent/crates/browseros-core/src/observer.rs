@@ -206,7 +206,7 @@ impl Observer {
         let result = self.capture().await?;
         // Options filter only the returned presentation; commit keeps the full
         // capture as the next diff baseline.
-        let text = apply_snapshot_options(&result.text, options);
+        let text = apply_snapshot_options(&result.text, &result.url, options);
         self.commit(&result).await;
         Ok(SnapshotResult {
             text,
@@ -472,6 +472,7 @@ impl Observer {
                 target,
                 nodes,
                 cursor_hits,
+                clipped_text,
                 cursor_error,
                 document_id,
             } = acquired;
@@ -495,6 +496,7 @@ impl Observer {
                 frame_id: frame_id.clone(),
                 document_id,
                 cursor_hits: Some(cursor_hits),
+                clipped_text: Some(clipped_text),
                 base_depth,
             };
             let rendered = render_snapshot(&nodes, &mut render_opts);
@@ -1002,7 +1004,7 @@ mod tests {
             Box::pin(async { Ok("{}".to_string()) })
         }
 
-        fn events(&self) -> broadcast::Receiver<CdpEvent> {
+        fn events(&self) -> broadcast::Receiver<Arc<CdpEvent>> {
             let (_tx, rx) = broadcast::channel(1);
             rx
         }
@@ -1243,7 +1245,7 @@ mod tests {
             Box::pin(async { Ok("{}".to_string()) })
         }
 
-        fn events(&self) -> broadcast::Receiver<CdpEvent> {
+        fn events(&self) -> broadcast::Receiver<Arc<CdpEvent>> {
             let (_tx, rx) = broadcast::channel(1);
             rx
         }
@@ -1482,7 +1484,7 @@ mod tests {
             Box::pin(async { Ok("{}".to_string()) })
         }
 
-        fn events(&self) -> broadcast::Receiver<CdpEvent> {
+        fn events(&self) -> broadcast::Receiver<Arc<CdpEvent>> {
             let (_tx, rx) = broadcast::channel(1);
             rx
         }
@@ -1607,7 +1609,7 @@ mod tests {
             Box::pin(async { Ok("{}".to_string()) })
         }
 
-        fn events(&self) -> broadcast::Receiver<CdpEvent> {
+        fn events(&self) -> broadcast::Receiver<Arc<CdpEvent>> {
             let (_tx, rx) = broadcast::channel(1);
             rx
         }
