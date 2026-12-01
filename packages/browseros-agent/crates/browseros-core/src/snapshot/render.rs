@@ -553,7 +553,7 @@ fn format_states(node: &AxNode) -> Vec<String> {
                     states.push("indeterminate".to_string());
                 }
                 _ => {}
-            }
+            },
             "disabled" if value == Some(&Value::Bool(true)) => {
                 states.push("disabled".to_string());
             }
