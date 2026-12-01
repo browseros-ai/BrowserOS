@@ -17,7 +17,11 @@ use std::{
 const DEFAULT_SERVER_PORT: u16 = 9200;
 const DEFAULT_CDP_PORT: u16 = 49337;
 const DEFAULT_SESSION_IDLE_MS: u64 = 30 * 60 * 1000;
-const DEFAULT_SESSION_COMPLETE_IDLE_MS: u64 = 5 * 60 * 1000;
+/// How long a task's own dispatches may sit quiet before the sweep completes it.
+pub const SESSION_COMPLETE_IDLE: Duration = Duration::from_secs(5 * 60);
+/// How long rmcp keeps a legacy MCP transport session after its last request. It only bounds
+/// server memory, so it sits far above the session idle; `Config` never lets it fall below it.
+pub const MCP_TRANSPORT_IDLE: Duration = Duration::from_secs(24 * 60 * 60);
 const DEFAULT_SESSION_SWEEP_INTERVAL_MS: u64 = 60 * 1000;
 const DEFAULT_REPLAY_RETENTION_DAYS: u64 = 7;
 const BROWSERCLAW_DIR_NAME: &str = ".browserclaw";
@@ -26,6 +30,11 @@ const BROWSERCLAW_DIR_NAME: &str = ".browserclaw";
 pub const NATIVE_VERSION_ENV: &str = "CLAW_NATIVE_BROWSEROS_VERSION";
 /// Selects the [`ServerMode`]: `1` enables hosted; `0`, unset or empty means desktop.
 pub const HOSTED_MODE_ENV: &str = "BROWSERCLAW_HOSTED_MODE";
+/// Requests the desktop Playwright MCP run. The process value overrides the build default.
+pub const PLAYWRIGHT_RUN_ENV: &str = "CLAW_PLAYWRIGHT_RUN";
+const BAKED_PLAYWRIGHT_RUN: Option<&str> = option_env!("CLAW_PLAYWRIGHT_RUN");
+/// Mirrors the Cargo.toml target dependency on `neo-server`.
+const PLAYWRIGHT_ENGINE_BUILT: bool = cfg!(unix);
 /// Names the optional TOML file that tunes this server's [`Behavior`]. Unset or blank keeps the
 /// mode's defaults. Once set, the file must exist: a mistyped mount path would otherwise fall
 /// back to the defaults without a word.
@@ -80,6 +89,10 @@ pub struct Config {
     /// each other. Sits beneath `session_idle` (the 30-min abandonment ceiling). Set equal to
     /// `session_idle` to disable early completion.
     pub session_complete_idle: Duration,
+    /// How long rmcp keeps a legacy MCP transport session after its last request. Tasks and
+    /// tab groups have their own clocks, so this only bounds server memory; it never sits below
+    /// `session_idle`, because an expired transport costs the client a 404 and a re-initialize.
+    pub mcp_transport_idle: Duration,
     /// The resolved `behavior.tab_close_after`, shared by retained-session/group cleanup
     /// and durable individual-tab cleanup so neither can close tabs before the chosen grace.
     pub session_retention: Duration,
@@ -95,7 +108,7 @@ pub struct Config {
     pub native: NativeIdentity,
     /// Read once per process from [`HOSTED_MODE_ENV`]; the MCP surface follows it.
     pub mode: ServerMode,
-    /// Read once per process: `mode`'s defaults, overridden by [`BEHAVIOR_FILE_ENV`].
+    /// The mode's defaults, deployment TOML settings, and the Playwright rollout request.
     pub behavior: Behavior,
     /// What the behaviour file said that this build could not apply. Config is read before
     /// logging starts, so startup logs these once it can.
@@ -149,6 +162,9 @@ pub struct NativeIdentity {
 pub struct ConfigEnv {
     vars: BTreeMap<String, String>,
     home_dir: Option<PathBuf>,
+    /// Only the process constructor inherits the build default. Test fixtures can supply
+    /// their own value independently of the shell that built them.
+    baked_playwright_run: Option<&'static str>,
 }
 
 impl ConfigEnv {
@@ -157,6 +173,7 @@ impl ConfigEnv {
         Self {
             vars: env::vars().collect(),
             home_dir: env::var_os("HOME").map(PathBuf::from),
+            baked_playwright_run: BAKED_PLAYWRIGHT_RUN,
         }
     }
 
@@ -165,6 +182,7 @@ impl ConfigEnv {
         Self {
             vars,
             home_dir: Some(home_dir),
+            baked_playwright_run: None,
         }
     }
 
@@ -259,22 +277,22 @@ impl Config {
             ignored: behavior_ignored,
         } = resolve_behavior(env, mode)?;
 
+        let session_idle = Duration::from_millis(read_positive_ms(
+            env,
+            "CLAW_SESSION_IDLE_MS",
+            DEFAULT_SESSION_IDLE_MS,
+        ));
+        let mcp_transport_idle = MCP_TRANSPORT_IDLE.max(session_idle);
+
         Ok(Self {
             server_port,
             cdp_port,
             proxy_port,
             resources_dir,
             browserclaw_dir,
-            session_idle: Duration::from_millis(read_positive_ms(
-                env,
-                "CLAW_SESSION_IDLE_MS",
-                DEFAULT_SESSION_IDLE_MS,
-            )),
-            session_complete_idle: Duration::from_millis(read_positive_ms(
-                env,
-                "CLAW_SESSION_COMPLETE_IDLE_MS",
-                DEFAULT_SESSION_COMPLETE_IDLE_MS,
-            )),
+            session_idle,
+            session_complete_idle: SESSION_COMPLETE_IDLE,
+            mcp_transport_idle,
             session_retention: behavior.tab_close_after,
             session_sweep_interval: Duration::from_millis(read_positive_ms(
                 env,
@@ -291,6 +309,26 @@ impl Config {
             behavior,
             behavior_ignored,
         })
+    }
+
+    /// Whether this deployment can honor the Playwright rollout request.
+    #[must_use]
+    pub fn serves_playwright_run(&self) -> bool {
+        self.behavior.playwright_run && self.playwright_run_unavailable_reason().is_none()
+    }
+
+    /// Explains at startup why a requested rollout is unavailable.
+    #[must_use]
+    pub fn playwright_run_unavailable_reason(&self) -> Option<&'static str> {
+        match (
+            self.behavior.playwright_run,
+            self.mode,
+            PLAYWRIGHT_ENGINE_BUILT,
+        ) {
+            (true, ServerMode::Hosted, _) => Some("hosted mode"),
+            (true, ServerMode::Desktop, false) => Some("this platform has no Playwright engine"),
+            _ => None,
+        }
     }
 
     /// Base URL external tools should reach BrowserClaw at: the Chrome-assigned
@@ -351,11 +389,27 @@ fn resolve_mode(env: &ConfigEnv) -> anyhow::Result<ServerMode> {
     }
 }
 
+/// Blank values fall through so a copied environment example cannot override a baked opt-in.
+fn resolve_playwright_run(env: &ConfigEnv) -> anyhow::Result<bool> {
+    let value = env
+        .get(PLAYWRIGHT_RUN_ENV)
+        .filter(|value| !value.trim().is_empty())
+        .or(env.baked_playwright_run)
+        .unwrap_or_default();
+    match value {
+        "1" => Ok(true),
+        "0" => Ok(false),
+        raw if raw.trim().is_empty() => Ok(false),
+        raw => anyhow::bail!("{PLAYWRIGHT_RUN_ENV} must be \"0\" or \"1\", got {raw:?}"),
+    }
+}
+
 /// The mode's defaults with the behaviour file applied. A file that cannot be read or is not
 /// TOML fails startup, naming the file; toml's error carries the offending line. Anything else
 /// this build cannot apply comes back as ignored rather than failing (see [`behavior`]).
 fn resolve_behavior(env: &ConfigEnv, mode: ServerMode) -> anyhow::Result<behavior::Applied> {
     let mut defaults = Behavior::defaults(mode);
+    defaults.playwright_run = resolve_playwright_run(env)?;
     // Preserve the legacy millisecond override as a fallback. The file is applied last so
     // a deployment's tab policy has one effective value for both browser cleanup paths.
     defaults.tab_close_after = Duration::from_millis(read_positive_ms(
@@ -428,7 +482,7 @@ fn clean_string(value: &str) -> Option<String> {
 mod tests {
     use super::{
         BEHAVIOR_FILE_ENV, Behavior, Cli, CliAction, Config, ConfigEnv, HOSTED_MODE_ENV,
-        NATIVE_VERSION_ENV, ServerMode, TabGrouping,
+        NATIVE_VERSION_ENV, PLAYWRIGHT_RUN_ENV, ServerMode, TabGrouping,
     };
     use browseros_core::{BrowserOsVersion, NativeFeature};
     use clap::{Parser, error::ErrorKind};
@@ -582,14 +636,14 @@ mod tests {
                 "garbage",
                 "-500",
                 Duration::from_secs(30 * 60),
-                Duration::from_millis(3_600_000),
+                Duration::from_millis(1_800_000),
                 Duration::from_millis(60_000),
             ),
             (
                 "0",
                 "0x10",
                 Duration::from_secs(30 * 60),
-                Duration::from_millis(3_600_000),
+                Duration::from_millis(1_800_000),
                 Duration::from_millis(60_000),
             ),
             // Number.parseInt parity: integer prefix wins, trailing garbage
@@ -631,8 +685,44 @@ mod tests {
             &ConfigEnv::with_vars(BTreeMap::new(), home.clone()),
         )?;
         assert_eq!(cfg.session_idle, Duration::from_secs(30 * 60));
-        assert_eq!(cfg.session_retention, Duration::from_millis(3_600_000));
+        assert_eq!(cfg.session_retention, Duration::from_millis(1_800_000));
         assert_eq!(cfg.session_sweep_interval, Duration::from_millis(60_000));
+        Ok(())
+    }
+
+    #[test]
+    fn task_and_transport_idles_are_constants_and_the_transport_never_undercuts_session_idle()
+    -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let config_path = dir.path().join("sidecar.json");
+        fs::write(&config_path, r#"{"ports":{},"directories":{}}"#)?;
+        let home = dir.path().join("home");
+        let load = |vars: &[(&str, &str)]| {
+            let vars = vars
+                .iter()
+                .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                .collect();
+            Config::load_with_env(&config_path, &ConfigEnv::with_vars(vars, home.clone()))
+        };
+
+        let defaults = load(&[])?;
+        assert_eq!(
+            defaults.mcp_transport_idle,
+            Duration::from_secs(24 * 60 * 60)
+        );
+        assert_eq!(defaults.session_complete_idle, Duration::from_secs(5 * 60));
+        // Neither is read from the environment any more.
+        let ignored = load(&[
+            ("CLAW_MCP_TRANSPORT_IDLE_MS", "1000"),
+            ("CLAW_SESSION_COMPLETE_IDLE_MS", "1000"),
+        ])?;
+        assert_eq!(ignored.mcp_transport_idle, super::MCP_TRANSPORT_IDLE);
+        assert_eq!(ignored.session_complete_idle, super::SESSION_COMPLETE_IDLE);
+        let floored = load(&[("CLAW_SESSION_IDLE_MS", "90000000")])?;
+        assert_eq!(
+            floored.mcp_transport_idle,
+            Duration::from_millis(90_000_000)
+        );
         Ok(())
     }
 
@@ -777,6 +867,65 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn playwright_run_config_resolves_the_request_before_applying_deployment_rules()
+    -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("sidecar.json");
+        fs::write(&path, "{}")?;
+        for (runtime, baked, requested) in [
+            (None, None, Some(false)),
+            (None, Some("0"), Some(false)),
+            (None, Some("1"), Some(true)),
+            (None, Some(" "), Some(false)),
+            (Some(""), Some("1"), Some(true)),
+            (Some(" \t"), Some("1"), Some(true)),
+            (Some("0"), Some("1"), Some(false)),
+            (Some("1"), Some("0"), Some(true)),
+            (Some("1"), Some("2"), Some(true)),
+            (Some("2"), Some("1"), None),
+            (Some(" 1 "), None, None),
+            (Some(""), Some("2"), None),
+        ] {
+            for (mode, mode_env) in [(ServerMode::Desktop, "0"), (ServerMode::Hosted, "1")] {
+                let vars = [
+                    (HOSTED_MODE_ENV, Some(mode_env)),
+                    (PLAYWRIGHT_RUN_ENV, runtime),
+                ]
+                .into_iter()
+                .filter_map(|(key, value)| Some((key.to_owned(), value?.to_owned())))
+                .collect();
+                let mut env = ConfigEnv::with_vars(vars, dir.path().to_owned());
+                env.baked_playwright_run = baked;
+                let result = Config::load_with_env(&path, &env);
+                let case = format!("runtime={runtime:?} baked={baked:?} mode={mode:?}");
+                if let Some(requested) = requested {
+                    let config = result?;
+                    assert_eq!(config.behavior.playwright_run, requested, "{case}");
+                    assert_eq!(
+                        config.serves_playwright_run(),
+                        requested && mode == ServerMode::Desktop && cfg!(unix),
+                        "{case}"
+                    );
+                    let reason = match (requested, mode, cfg!(unix)) {
+                        (true, ServerMode::Hosted, _) => Some("hosted mode"),
+                        (true, ServerMode::Desktop, false) => {
+                            Some("this platform has no Playwright engine")
+                        }
+                        _ => None,
+                    };
+                    assert_eq!(config.playwright_run_unavailable_reason(), reason, "{case}");
+                } else {
+                    let Err(error) = result else {
+                        anyhow::bail!("invalid Playwright run flag accepted: {case}");
+                    };
+                    assert!(error.to_string().contains(PLAYWRIGHT_RUN_ENV), "{error}");
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Writes `contents` as the behaviour file and loads a config that points at it.
     fn load_with_behavior_file(mode: &str, contents: &str) -> anyhow::Result<Config> {
         let dir = tempdir()?;
@@ -790,9 +939,16 @@ mod tests {
     }
 
     #[test]
-    fn tab_close_grace_defaults_to_30_minutes_when_hosted_and_one_hour_on_desktop()
-    -> anyhow::Result<()> {
-        for (mode, expected_seconds) in [("1", 1_800), ("0", 3_600)] {
+    fn behavior_file_cannot_enable_playwright_run() -> anyhow::Result<()> {
+        let config = load_with_behavior_file("0", "[run]\nplaywright_run = true")?;
+        assert!(!config.behavior.playwright_run);
+        assert_eq!(config.behavior_ignored[0].key, "run.playwright_run");
+        Ok(())
+    }
+
+    #[test]
+    fn tab_close_grace_defaults_to_30_minutes_in_both_modes() -> anyhow::Result<()> {
+        for (mode, expected_seconds) in [("1", 1_800), ("0", 1_800)] {
             let config = load_native("{}", &[(HOSTED_MODE_ENV, mode)])?;
             assert_eq!(
                 config.session_retention,
@@ -897,6 +1053,22 @@ mod tests {
                 .tab_grouping,
             TabGrouping::Explicit
         );
+        Ok(())
+    }
+
+    #[test]
+    fn working_overlay_is_on_for_the_desktop_and_the_behavior_file_decides_otherwise()
+    -> anyhow::Result<()> {
+        assert!(load_native("{}", &[])?.behavior.working_overlay);
+        assert!(
+            !load_native("{}", &[(HOSTED_MODE_ENV, "1")])?
+                .behavior
+                .working_overlay
+        );
+        let on = "[pages]\nworking_overlay = true\n";
+        assert!(load_with_behavior_file("1", on)?.behavior.working_overlay);
+        let off = "[pages]\nworking_overlay = false\n";
+        assert!(!load_with_behavior_file("0", off)?.behavior.working_overlay);
         Ok(())
     }
 

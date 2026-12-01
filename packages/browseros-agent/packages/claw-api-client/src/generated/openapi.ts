@@ -252,6 +252,24 @@ export interface paths {
     patch?: never
     trace?: never
   }
+  '/api/v1/sessions/{sessionId}/skill-draft': {
+    parameters: {
+      query?: never
+      header?: never
+      path?: never
+      cookie?: never
+    }
+    /** @description Where making a skill from this finished task stands, shared by every view of the task. */
+    get: operations['getSkillDraft']
+    put?: never
+    /** @description Write a skill draft from this finished task through the decisions worker. Nothing is saved. A draft already written, or one being written, is returned instead of a new one. */
+    post: operations['draftSkillFromSession']
+    delete?: never
+    options?: never
+    head?: never
+    patch?: never
+    trace?: never
+  }
   '/api/v1/sessions/{sessionId}/recording': {
     parameters: {
       query?: never
@@ -880,6 +898,46 @@ export interface paths {
     patch?: never
     trace?: never
   }
+  '/api/v1/plan/dev': {
+    parameters: {
+      query?: never
+      header?: never
+      path?: never
+      cookie?: never
+    }
+    /**
+     * Whether this build offers developer tools for the plan.
+     * @description Debug builds only. Release builds, staging included, do not have this route and answer 404, so the app shows no developer tools there.
+     */
+    get: operations['getPlanDevTools']
+    put?: never
+    post?: never
+    delete?: never
+    options?: never
+    head?: never
+    patch?: never
+    trace?: never
+  }
+  '/api/v1/plan/dev/forget-this-computer': {
+    parameters: {
+      query?: never
+      header?: never
+      path?: never
+      cookie?: never
+    }
+    get?: never
+    put?: never
+    /**
+     * Take this computer off its plan, the way a new computer starts.
+     * @description Debug builds only, for testing buying and the free trial again. Frees this computer's seat on its key when it is on one, then forgets the install and licence, so the next billing call registers a fresh install. The key, its other computers and the subscription do not change. Release builds answer 404.
+     */
+    post: operations['forgetThisComputer']
+    delete?: never
+    options?: never
+    head?: never
+    patch?: never
+    trace?: never
+  }
   '/api/v1/plan/savings': {
     parameters: {
       query?: never
@@ -1051,15 +1109,28 @@ export interface components {
       humanHelpEnabled: boolean
       /** @description Whether successful MCP tool replies include a tip to close the task's tab group when finished. */
       taskCleanupTipEnabled: boolean
+      /** @description Whether a page neo acts on shows that neo is working on it and holds the person's clicks and typing until they take over. */
+      workingOverlayEnabled: boolean
     }
     UpdateAgentSettingsRequest: {
       /** @description Omit to preserve the saved human help preference. */
       humanHelpEnabled?: boolean
       /** @description Omit to preserve the saved cleanup tip preference. */
       taskCleanupTipEnabled?: boolean
+      /** @description Omit to preserve the saved working overlay preference. */
+      workingOverlayEnabled?: boolean
     }
     /** @enum {string} */
     SessionStatus: 'live' | 'done' | 'failed' | 'cancelled'
+    /**
+     * @description Why the task stopped on its own. profileNeedsUltrafast: the task was set to work in a browser profile, and choosing a profile comes with ultrafast, which is off on this computer.
+     * @enum {string}
+     */
+    SessionStopReason: 'profileNeedsUltrafast'
+    SessionBrowserProfile: {
+      /** @description The profile's display name, such as Work. */
+      name: string
+    }
     /** @enum {string} */
     LiveSessionActivityState: 'active' | 'idle'
     LiveSessionState: {
@@ -1188,6 +1259,13 @@ export interface components {
       pursue?: components['schemas']['SessionPursueRun']
       /** @description Present only on summaries returned by an explicit `status=live` list query. */
       live?: components['schemas']['LiveSessionState']
+      /** @description The skill saved from this task, when there is one. */
+      skillName?: string
+      /** @description The browser profile this task was set to work in, when it is not the original Default profile. Present on task detail only. */
+      browserProfile?: components['schemas']['SessionBrowserProfile']
+      /** @description True when an agent asked to choose a browser profile on a plan without ultrafast, so the task stayed in the Default profile. Present on task detail only. */
+      profileLocked?: boolean
+      stopReason?: components['schemas']['SessionStopReason']
     }
     SessionList: {
       items: components['schemas']['SessionSummary'][]
@@ -1431,10 +1509,10 @@ export interface components {
       items: components['schemas']['AuditAgent'][]
     }
     /**
-     * @description How the skill came to exist. `agent` authored via the MCP tool, `manual` created or edited by the user, `directory` installed from the catalog.
+     * @description How the skill came to exist. `agent` authored via the MCP tool, `manual` created or edited by the user, `directory` installed from the catalog, `history` made in the app from a finished task.
      * @enum {string}
      */
-    SkillOrigin: 'agent' | 'manual' | 'directory'
+    SkillOrigin: 'agent' | 'manual' | 'directory' | 'history'
     Skill: {
       /** @description Slug used as the on-disk folder name and the agent command. */
       name: string
@@ -1625,6 +1703,12 @@ export interface components {
       learnedNotes?: string[]
       /** @description Agents to link into. Defaults to every connected agent when omitted. */
       linkAgents?: components['schemas']['Harness'][]
+      /** @description The finished task this skill is made from. Saving twice for one task returns the skill already saved. */
+      sourceSessionId?: string
+      /** @description One sentence on what the skill does, written above its steps. */
+      summary?: string
+      /** @description The parts that change between runs, each with an example. */
+      inputs?: components['schemas']['SkillDraftInput'][]
     }
     SkillUpdate: {
       description?: string
@@ -1636,6 +1720,60 @@ export interface components {
       learnedNotes?: string[]
       /** @description Replacement SKILL.md contents for a raw manual edit or agent authoring. */
       body?: string
+    }
+    /** @enum {string} */
+    SkillDraftEffects: 'read' | 'write'
+    /** @enum {string} */
+    SkillDraftConfidence: 'high' | 'low'
+    /** @enum {string} */
+    SkillDraftInputKind: 'text' | 'number' | 'date'
+    SkillDraftInput: {
+      name: string
+      label: string
+      example: string
+      kind: components['schemas']['SkillDraftInputKind']
+    }
+    SkillDraft: {
+      /** @description The skill's slug, without the neo- prefix. */
+      name: string
+      title: string
+      description: string
+      site: string
+      steps: string[]
+      inputs: components['schemas']['SkillDraftInput'][]
+      notes: string[]
+      effects: components['schemas']['SkillDraftEffects']
+      confidence: components['schemas']['SkillDraftConfidence']
+    }
+    /** @enum {string} */
+    SkillDraftState: 'none' | 'writing' | 'ready' | 'failed' | 'saved'
+    /** @enum {string} */
+    SkillDraftFailureCode:
+      | 'limit_reached'
+      | 'drafts_paused'
+      | 'draft_unusable'
+      | 'upstream_error'
+      | 'in_progress'
+    /** @enum {string} */
+    SkillDraftLimitScope: 'day' | 'month'
+    SkillDraftFailure: {
+      code: components['schemas']['SkillDraftFailureCode']
+      scope?: components['schemas']['SkillDraftLimitScope']
+      /** @description When the limit resets, as an ISO 8601 UTC time. */
+      resetsAt?: string
+    }
+    SkillDraftStatus: {
+      status: components['schemas']['SkillDraftState']
+      draftId?: string
+      draft?: components['schemas']['SkillDraft']
+      /** @description The skill saved from this task, once it is saved. */
+      skillName?: string
+      /**
+       * Format: int64
+       * @description Epoch ms after which a draft that was not saved is written again.
+       */
+      expiresAt?: number
+      failure?: components['schemas']['SkillDraftFailure']
     }
     DirectorySkill: {
       name: string
@@ -1693,6 +1831,14 @@ export interface components {
        * @description When the grace period after a failed payment ends, in epoch milliseconds. Set only while status is paymentFailed.
        */
       graceUntil: number | null
+      /** @description Whether the plan is a free trial. Absent when the licence does not say. */
+      trial?: boolean
+      trialKind?: components['schemas']['PlanTrialKind']
+      /**
+       * Format: int64
+       * @description When the free trial ends and the first payment is due, in epoch milliseconds. Present only while trial is true and the licence says when.
+       */
+      trialEndsAt?: number
       /** @description Whether this computer is on a licence key. The key itself is never returned. */
       onKey: boolean
       /**
@@ -1703,6 +1849,11 @@ export interface components {
       /** @description True when the last refresh failed and the saved licence is still valid. */
       stale: boolean
     }
+    /**
+     * @description How a free trial started. card: the person added a card at checkout and is charged when it ends. grant: a free trial link from the BrowserOS team, which the app treats as a paid plan. Present only while trial is true and the licence says.
+     * @enum {string}
+     */
+    PlanTrialKind: 'card' | 'grant'
     /** @enum {string} */
     PriceInterval: 'day' | 'week' | 'month' | 'year'
     PlanPrice: {
@@ -1719,6 +1870,11 @@ export interface components {
       amount: number
       /** @description Lower-case ISO 4217 code, such as "usd". */
       currency: string
+      /**
+       * Format: int32
+       * @description The free trial days a new checkout on this price is offered, before the gateway checks whether this computer can have one. Absent or 0 when the price has no trial.
+       */
+      trialDays?: number
     }
     PricedPlan: {
       plan: string
@@ -1747,6 +1903,11 @@ export interface components {
        * @description The hosted payment page to open in a new tab.
        */
       url: string
+      /**
+       * Format: int32
+       * @description The free trial days this checkout actually starts with. 0 when the price offered a trial but this computer can't have one now, so the payment is taken today. Absent when the gateway does not say.
+       */
+      trialDays?: number
     }
     /** @enum {string} */
     PlanCheckoutPhase: 'open' | 'complete' | 'expired'
@@ -2506,6 +2667,72 @@ export interface operations {
         }
       }
       400: components['responses']['BadRequest']
+      500: components['responses']['InternalError']
+    }
+  }
+  getSkillDraft: {
+    parameters: {
+      query?: never
+      header?: never
+      path: {
+        sessionId: components['parameters']['SessionId']
+      }
+      cookie?: never
+    }
+    requestBody?: never
+    responses: {
+      /** @description The draft's state, with the draft once it is ready. */
+      200: {
+        headers: {
+          [name: string]: unknown
+        }
+        content: {
+          'application/json': components['schemas']['SkillDraftStatus']
+        }
+      }
+      404: components['responses']['NotFound']
+      500: components['responses']['InternalError']
+    }
+  }
+  draftSkillFromSession: {
+    parameters: {
+      query?: never
+      header?: never
+      path: {
+        sessionId: components['parameters']['SessionId']
+      }
+      cookie?: never
+    }
+    requestBody?: never
+    responses: {
+      /** @description The draft, or why it could not be written. */
+      200: {
+        headers: {
+          [name: string]: unknown
+        }
+        content: {
+          'application/json': components['schemas']['SkillDraftStatus']
+        }
+      }
+      /** @description not_entitled, when the plan does not include skill drafts. */
+      403: {
+        headers: {
+          [name: string]: unknown
+        }
+        content: {
+          'application/json': components['schemas']['ApiError']
+        }
+      }
+      404: components['responses']['NotFound']
+      /** @description not_finished, when the task did not finish. */
+      422: {
+        headers: {
+          [name: string]: unknown
+        }
+        content: {
+          'application/json': components['schemas']['ApiError']
+        }
+      }
       500: components['responses']['InternalError']
     }
   }
@@ -3651,6 +3878,49 @@ export interface operations {
       }
       403: components['responses']['PlanForbidden']
       404: components['responses']['PlanNotFound']
+      500: components['responses']['InternalError']
+    }
+  }
+  getPlanDevTools: {
+    parameters: {
+      query?: never
+      header?: never
+      path?: never
+      cookie?: never
+    }
+    requestBody?: never
+    responses: {
+      /** @description This is a debug build; the developer tools below are available. */
+      204: {
+        headers: {
+          [name: string]: unknown
+        }
+        content?: never
+      }
+      403: components['responses']['PlanForbidden']
+      404: components['responses']['NotFound']
+    }
+  }
+  forgetThisComputer: {
+    parameters: {
+      query?: never
+      header?: never
+      path?: never
+      cookie?: never
+    }
+    requestBody?: never
+    responses: {
+      /** @description The plan afterwards, which reads none. */
+      200: {
+        headers: {
+          [name: string]: unknown
+        }
+        content: {
+          'application/json': components['schemas']['Plan']
+        }
+      }
+      403: components['responses']['PlanForbidden']
+      404: components['responses']['NotFound']
       500: components['responses']['InternalError']
     }
   }

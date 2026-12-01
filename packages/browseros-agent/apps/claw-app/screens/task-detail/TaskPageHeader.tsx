@@ -1,10 +1,11 @@
 import type { SessionSummary } from '@browseros/claw-api'
-import { ExternalLink } from 'lucide-react'
+import { ExternalLink, UserRound } from 'lucide-react'
 import { useLocation } from 'react-router'
 import { SessionStatusBadge } from '@/components/audit/SessionStatusBadge'
 import { AgentMark } from '@/components/harness/AgentMark'
 import { PageHeader } from '@/components/layout/PageHeader'
 import { ButtonLink } from '@/components/motion/button/base'
+import { MakeSkillButton } from '@/components/skills/MakeSkillButton'
 import { taskDayAndTime, tookLabel } from '@/screens/audit/audit.helpers'
 import { UltrafastLine } from './UltrafastLine'
 
@@ -51,6 +52,15 @@ export function TaskPageHeader({ session, lastPageUrl }: TaskPageHeaderProps) {
               <span>{taskDayAndTime(session.startedAt, Date.now())}</span>
               <span aria-hidden>·</span>
               <span>{tookLabel(session.durationMs)}</span>
+              {session.browserProfile ? (
+                <>
+                  <span aria-hidden>·</span>
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-border-2 bg-card px-2.5 py-0.5 font-semibold text-[12.5px] text-ink-2">
+                    <UserRound aria-hidden className="size-3.5" />
+                    In your {session.browserProfile.name} profile
+                  </span>
+                </>
+              ) : null}
             </span>
           </>
         }
@@ -65,19 +75,22 @@ export function TaskPageHeader({ session, lastPageUrl }: TaskPageHeaderProps) {
           ) : undefined
         }
         actions={
-          lastPageUrl ? (
-            <ButtonLink
-              href={lastPageUrl}
-              target="_blank"
-              rel="noreferrer"
-              variant="secondary"
-              size="sm"
-              className="h-[34px] px-3.5 font-semibold text-[13.5px]"
-            >
-              Open the last page
-              <ExternalLink aria-hidden className="size-[15px]" />
-            </ButtonLink>
-          ) : undefined
+          <>
+            <MakeSkillButton task={session} surface="page" />
+            {lastPageUrl ? (
+              <ButtonLink
+                href={lastPageUrl}
+                target="_blank"
+                rel="noreferrer"
+                variant="secondary"
+                size="sm"
+                className="h-[34px] px-3.5 font-semibold text-[13.5px]"
+              >
+                Open the last page
+                <ExternalLink aria-hidden className="size-[15px]" />
+              </ButtonLink>
+            ) : null}
+          </>
         }
       />
       <UltrafastLine session={session} />

@@ -15,7 +15,9 @@ use crate::{
         capture::{CaptureHub, CdpPortTransport, LiveSessionTabs},
         cockpit::{CockpitQuery, SessionVisualService, TabActivityRecord, TabActivityService},
         harness::HarnessService,
-        harness_skills::{load_browserclaw_skill, with_ultrafast},
+        harness_skills::{ManagedSkills, managed_skills},
+        neo::NeoEngine,
+        page_hold::PageHoldService,
         profiles::ProfileService,
         recordings::{LiveRecordingBus, RecordingIngestService, RecordingStore},
         replay::ReplayService,
@@ -48,6 +50,8 @@ pub struct AppState {
     pub harness: Arc<HarnessService>,
     pub skills: Arc<SkillService>,
     pub skill_runs: Arc<SkillRunService>,
+    /// Skill drafts written from finished tasks, one per task, shared by every view of it.
+    pub skill_drafts: Arc<crate::services::skill_draft::SkillDraftService>,
     /// Read through `ultrafast_enabled`, which also keeps hosted servers out.
     pub ultrafast: Arc<crate::services::flow::switch::UltrafastSwitch>,
     /// Single-use answers to the "with your agent or without" question, minted per write flow.
@@ -65,6 +69,8 @@ pub struct AppState {
     pub targets: Arc<TargetBindings>,
     pub session_efficiency: Arc<SessionEfficiencyService>,
     pub browser: Arc<BrowserService>,
+    /// The production entrypoint owns startup. Tests construct a disabled engine.
+    pub neo: NeoEngine,
     pub captcha: Option<Arc<crate::services::captcha::CaptchaService>>,
     /// Per-tab viewport modes; hosted only, so desktop page geometry is never touched.
     pub viewports: Option<Arc<browseros_core::viewport::Viewports>>,
@@ -74,6 +80,8 @@ pub struct AppState {
     pub capture: Arc<CaptureHub>,
     pub cockpit: Arc<CockpitQuery>,
     pub help: Arc<crate::services::help::HelpRegistry>,
+    /// Which tabs show the working overlay, and what the person's take over does.
+    pub page_hold: Arc<PageHoldService>,
     pub claude_desktop: Arc<crate::services::claude_desktop::ClaudeDesktop>,
     pub extension_updates: Arc<crate::services::extension_updates::ExtensionUpdates>,
     /// ultrafast. Without a billing gateway in this build it reads as no plan and refuses the rest.
@@ -89,6 +97,21 @@ pub struct AppState {
 }
 
 pub use crate::services::billing::ULTRAFAST_FEATURE;
+
+/// Why the ultrafast switch moved, from where the plan stands now.
+fn ultrafast_change_reason(
+    on: bool,
+    hosted: bool,
+    status: crate::services::billing::licence::Status,
+) -> &'static str {
+    use crate::services::billing::licence::Status;
+    match (on, hosted, status) {
+        (true, ..) => "plan_added",
+        (false, true, _) => "hosted",
+        (false, false, Status::Unpaid) => "unpaid",
+        (false, false, _) => "plan_ended",
+    }
+}
 
 /// Overall cap on how long a human-help request stays open before it is reaped, so a crashed or
 /// non-looping agent never leaves a stale "needs you" request behind.
@@ -155,8 +178,11 @@ impl AppState {
             config.browserclaw_dir.join("screenshots"),
             audit_log.clone(),
         ));
-        let analytics =
-            Arc::new(AnalyticsService::new(&config.browserclaw_dir, config.mode).await?);
+        let analytics = Arc::new(
+            AnalyticsService::new(&config.browserclaw_dir, config.mode)
+                .await?
+                .with_playwright_run(config.serves_playwright_run()),
+        );
         let analytics_sink: Arc<dyn AnalyticsSink> = analytics.clone();
         // Shares the analytics install id, so a failure report and a product event are
         // the same anonymous install and neither adds a new identifier.
@@ -175,8 +201,10 @@ impl AppState {
         let ultrafast_ledger = Arc::new(crate::db::ultrafast_ledger::UltrafastLedger::new(
             database.clone(),
         ));
-        let skill = load_browserclaw_skill(&config.resources_dir, config.behavior.tab_grouping)?;
-        let ultrafast_skill = with_ultrafast(&skill)?;
+        let ManagedSkills {
+            plain: skill,
+            ultrafast: ultrafast_skill,
+        } = managed_skills(&config.resources_dir, &config)?;
         let claude_desktop = Arc::new(crate::services::claude_desktop::ClaudeDesktop::new(
             &home_dir,
             config.browserclaw_dir.join("claude-desktop"),
@@ -192,14 +220,21 @@ impl AppState {
             .with_ultrafast_skill(ultrafast_skill)
             .with_read_only(config.dev_mode),
         );
-        let skills = Arc::new(SkillService::new(
+        let skill_drafts = Arc::new(crate::services::skill_draft::SkillDraftService::new(
             SkillsRepository::new(database.clone()),
-            harness.clone(),
-            config.browserclaw_dir.join("skills"),
         ));
-        let skill_runs = Arc::new(SkillRunService::new(
+        let skills = Arc::new(
+            SkillService::new(
+                SkillsRepository::new(database.clone()),
+                harness.clone(),
+                config.browserclaw_dir.join("skills"),
+            )
+            .with_analytics(analytics_sink.clone()),
+        );
+        let skill_runs = Arc::new(SkillRunService::new_with_analytics(
             SkillsRepository::new(database.clone()),
             audit_log.clone(),
+            analytics_sink.clone(),
         ));
         let profiles = Arc::new(ProfileService::new(store.clone()));
         let session_efficiency = Arc::new(SessionEfficiencyService::new_with_analytics(
@@ -216,15 +251,7 @@ impl AppState {
             analytics_sink,
         );
         sessions.set_target_bindings(targets.clone());
-        sessions.set_completion_hook(Arc::new({
-            let session_efficiency = session_efficiency.clone();
-            let skill_runs = skill_runs.clone();
-            move |session_id| {
-                skill_runs.spawn_finalize(session_id.clone());
-                let _ = session_efficiency.queue_finalize(session_id);
-            }
-        }));
-        let tab_registry = TabRegistry::new(session_tabs.clone());
+        let tab_registry = TabRegistry::new(session_tabs.clone(), sessions.ownership());
         let browser = BrowserService::new(
             config.cdp_port,
             sessions.ownership(),
@@ -284,6 +311,29 @@ impl AppState {
             tab_activity.clone(),
         ));
         let captcha = crate::services::captcha::CaptchaService::from_env(config.mode);
+        let help = Arc::new(crate::services::help::HelpRegistry::new(HELP_MAX_WAIT));
+        // SDK input cannot yield the catalog's overlay shield. A pursue handback must
+        // leave the tab ready for the next Playwright run.
+        let page_hold = PageHoldService::new(
+            config.behavior.working_overlay && !config.serves_playwright_run(),
+            agent_settings.clone(),
+            sessions.clone(),
+            browser.clone(),
+            analytics.clone(),
+        );
+        page_hold.spawn(shutdown.child_token());
+        sessions.set_completion_hook(Arc::new({
+            let session_efficiency = session_efficiency.clone();
+            let skill_runs = skill_runs.clone();
+            let page_hold = page_hold.clone();
+            move |session_id| {
+                skill_runs.spawn_finalize(session_id.clone());
+                let page_hold = page_hold.clone();
+                let owner = crate::ids::SessionId::new(session_id.clone());
+                tokio::spawn(async move { page_hold.finish_session(&owner).await });
+                let _ = session_efficiency.queue_finalize(session_id);
+            }
+        }));
         let billing = Arc::new(
             crate::services::billing::Billing::open(
                 billing_config,
@@ -312,6 +362,7 @@ impl AppState {
             harness,
             skills,
             skill_runs,
+            skill_drafts,
             ultrafast: Arc::default(),
             consent_tokens: Arc::default(),
             analytics,
@@ -325,12 +376,14 @@ impl AppState {
             targets,
             session_efficiency,
             browser,
+            neo: NeoEngine::disabled("the Playwright engine has not been started"),
             captcha,
             viewports,
             visuals,
             capture,
             cockpit,
-            help: Arc::new(crate::services::help::HelpRegistry::new(HELP_MAX_WAIT)),
+            help,
+            page_hold,
             claude_desktop,
             extension_updates: Arc::default(),
             billing,
@@ -348,11 +401,32 @@ impl AppState {
         self.ultrafast.is_on() && !self.config.mode.is_hosted()
     }
 
+    /// Native features the plan keeps from agents on this computer. Choosing a browser profile
+    /// comes with ultrafast for regular users, so without it every task stays in the original
+    /// Default profile; hosted servers keep profile choice whatever the plan. Read per call, so
+    /// a plan change applies from the next call, and connected agents hear about it through the
+    /// same tool-list change that ultrafast sends.
+    #[must_use]
+    pub fn withheld_features(&self) -> browseros_core::WithheldFeatures {
+        if self.config.mode.is_hosted() || self.ultrafast.is_on() {
+            browseros_core::WithheldFeatures::none()
+        } else {
+            browseros_core::WithheldFeatures::none()
+                .with(browseros_core::NativeFeature::ProfileTargeting)
+        }
+    }
+
     /// Follows the plan: ultrafast is on while it includes it. When that changes, SKILL.md files
     /// and the guide installed in connected agents follow, and those agents hear about it through
     /// their tool list. Returns whether it changed.
     pub async fn sync_ultrafast_with_plan(&self) -> bool {
-        let on = !self.config.mode.is_hosted() && self.billing.has_feature(ULTRAFAST_FEATURE).await;
+        let hosted = self.config.mode.is_hosted();
+        let plan = self.billing.plan().await;
+        let on = !hosted
+            && plan
+                .features
+                .iter()
+                .any(|enabled| enabled == ULTRAFAST_FEATURE);
         let changed = self.ultrafast.set(on);
         // Outside the change check: a switch pinned on at startup never reports a change, and the
         // guide only re-installs when its own state moves.
@@ -370,6 +444,17 @@ impl AppState {
         if !changed {
             return false;
         }
+        let mut properties = serde_json::json!({
+            "on": on,
+            "reason": ultrafast_change_reason(on, hosted, plan.status),
+        });
+        if let Some(trial) = plan.trial {
+            properties["trial"] = serde_json::json!(trial);
+        }
+        self.analytics.capture(
+            crate::analytics::events::ULTRAFAST_STATE_CHANGED,
+            properties,
+        );
         if let Err(error) = self.skills.sync_skill_md(self.ultrafast_enabled()).await {
             tracing::warn!(error = %error, "skill file sync failed");
         }
@@ -458,10 +543,30 @@ pub fn build_router(state: AppState) -> Router {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppState, resolve_user_home_with};
-    use crate::{config::Config, db::DATABASE_FILENAME};
+    use super::{AppState, resolve_user_home_with, ultrafast_change_reason};
+    use crate::{config::Config, db::DATABASE_FILENAME, services::billing::licence::Status};
     use std::{collections::BTreeMap, ffi::OsString, sync::Arc, time::Duration};
     use tempfile::tempdir;
+
+    #[test]
+    fn ultrafast_changes_say_why_from_the_plan() {
+        assert_eq!(
+            ultrafast_change_reason(true, false, Status::Active),
+            "plan_added"
+        );
+        assert_eq!(
+            ultrafast_change_reason(false, false, Status::None),
+            "plan_ended"
+        );
+        assert_eq!(
+            ultrafast_change_reason(false, false, Status::Unpaid),
+            "unpaid"
+        );
+        assert_eq!(
+            ultrafast_change_reason(false, true, Status::Active),
+            "hosted"
+        );
+    }
 
     #[tokio::test]
     async fn new_with_home_uses_browserclaw_database_without_touching_old_file()
@@ -480,6 +585,7 @@ mod tests {
             browserclaw_dir: browserclaw_dir.clone(),
             session_idle: Duration::from_secs(300),
             session_complete_idle: Duration::from_secs(300),
+            mcp_transport_idle: Duration::from_secs(300),
             session_retention: Duration::from_secs(7_200),
             session_sweep_interval: Duration::from_secs(60),
             replay_retention_days: 7,
@@ -511,6 +617,7 @@ mod tests {
                 browserclaw_dir: dir.path().join("browserclaw"),
                 session_idle: Duration::from_secs(300),
                 session_complete_idle: Duration::from_secs(300),
+                mcp_transport_idle: Duration::from_secs(300),
                 session_retention: Duration::from_secs(7_200),
                 session_sweep_interval: Duration::from_secs(60),
                 replay_retention_days: 7,

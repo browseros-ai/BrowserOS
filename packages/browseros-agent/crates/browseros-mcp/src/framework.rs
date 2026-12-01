@@ -7,7 +7,7 @@ use browseros_core::{
 };
 use futures_util::future::BoxFuture;
 use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool, ToolAnnotations};
-use schemars::{JsonSchema, generate::SchemaSettings};
+use schemars::{JsonSchema, generate::SchemaSettings, transform::RestrictFormats};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -225,6 +225,25 @@ pub trait InnerCallHook: Send + Sync {
     /// script as a thrown error.
     fn authorize<'a>(&'a self, page: Option<u32>) -> BoxFuture<'a, Result<(), String>>;
 
+    /// Called just before a primitive that addresses `page` runs, after `authorize`. The host may
+    /// show that the page is being worked on, or refuse with `Err(reason)`, thrown to the script.
+    /// Every `Ok` is followed by [`InnerCallHook::end_page_work`].
+    fn begin_page_work<'a>(
+        &'a self,
+        method: &'a str,
+        page: u32,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        let _ = (method, page);
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Called once a primitive [`InnerCallHook::begin_page_work`] let through has finished,
+    /// whatever its outcome.
+    fn end_page_work<'a>(&'a self, page: u32) -> BoxFuture<'a, ()> {
+        let _ = page;
+        Box::pin(async {})
+    }
+
     /// Record a completed inner primitive as a child audit row.
     fn record<'a>(&'a self, record: InnerCallRecord<'a>) -> BoxFuture<'a, ()>;
 
@@ -303,6 +322,9 @@ pub struct InnerCallRecord<'a> {
     pub from_helper: bool,
     /// Whether the primitive failed.
     pub is_error: bool,
+    /// Whether it failed because the host withholds a feature the call needed (a plan limit,
+    /// `plan_feature_unavailable`), so the host can explain it rather than read a plain error.
+    pub plan_withheld: bool,
     /// Safe presentation state only; never pass native handles or file paths to the audit.
     pub file_chooser_open: bool,
     /// Wall-clock duration of the primitive in milliseconds.
@@ -840,10 +862,17 @@ where
     normalize_schema_object(object)
 }
 
+/// Pins draft 2020-12 with inlined subschemas, keeping only the formats that draft defines.
+///
+/// schemars names Rust number types as formats (`uint32`, `int64`, `double`) that no JSON Schema
+/// validator knows: ajv warns about each one at startup and refuses them in strict mode. The
+/// `minimum` and `maximum` bounds still carry the range.
 fn browseros_schema_settings() -> SchemaSettings {
-    SchemaSettings::draft2020_12().with(|settings| {
-        settings.inline_subschemas = true;
-    })
+    SchemaSettings::draft2020_12()
+        .with(|settings| {
+            settings.inline_subschemas = true;
+        })
+        .with_transform(RestrictFormats::default())
 }
 
 /// Rewrites generated JSON Schema into the object-only form expected by strict MCP clients.
@@ -1097,6 +1126,34 @@ mod tests {
             panic!("test schema should be an object");
         };
         Value::Object((*normalize_schema_object(object)).clone())
+    }
+
+    #[derive(JsonSchema)]
+    #[expect(dead_code, reason = "only its schema is read")]
+    struct FormatProbe {
+        count: u32,
+        offset: i64,
+        ratio: f64,
+        #[schemars(extend("format" = "uri"))]
+        link: String,
+    }
+
+    #[test]
+    fn generated_schemas_keep_standard_formats_and_drop_rust_number_formats() {
+        let schema = Value::Object((*input_schema::<FormatProbe>()).clone());
+
+        for field in ["count", "offset", "ratio"] {
+            assert_eq!(
+                schema.pointer(&format!("/properties/{field}/format")),
+                None,
+                "{field} should not carry a non-standard format"
+            );
+        }
+        assert_eq!(schema.pointer("/properties/count/minimum"), Some(&json!(0)));
+        assert_eq!(
+            schema.pointer("/properties/link/format"),
+            Some(&json!("uri"))
+        );
     }
 
     #[test]

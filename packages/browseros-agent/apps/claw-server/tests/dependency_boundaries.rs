@@ -283,7 +283,18 @@ fn analytics_catalog_and_sdk_have_single_source_boundaries()
         "agent_session_efficiency_computed",
         "harness_connected",
         "harness_disconnected",
+        "page_hold_started",
+        "page_reach_in",
+        "page_taken_over",
         "tool_calls_daily",
+        "skill_first_run",
+        "skill_flow_verified",
+        "skill_run",
+        "skill_saved",
+        "run_skill_refused",
+        "skill_flow_repaired",
+        "skill_flow_paused",
+        "ultrafast_state_changed",
     ];
     let mut wire_locations = wire_names
         .iter()
@@ -568,10 +579,17 @@ fn allowed_service_edge(source: &str, target: &str) -> bool {
             | ("replay", "recordings")
             | ("tab_cleanup", "browser")
             | ("skills", "harness")
+            // A take over interrupts the session's calls on the page; the person's own switch
+            // gates the overlay.
+            | ("page_hold", "agent_settings" | "browser" | "sessions")
             // SKILL.md is rendered from the prose a skill's ultrafast flow is numbered against.
             | ("skills", "flow")
             // The decisions worker is reached with the licence billing holds.
             | ("decisions", "billing")
+            // The decisions worker writes skill drafts from the task digest skill_draft builds.
+            | ("decisions", "skill_draft")
+            // A draft's name follows the same neo- naming rule as every saved skill.
+            | ("skill_draft", "skills")
     )
 }
 

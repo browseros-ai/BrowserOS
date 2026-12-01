@@ -28,7 +28,7 @@ fn current_native() -> NativeCapabilities {
 struct NativeProfiles {
     profiles: Mutex<Vec<Value>>,
     windows: Mutex<Vec<Value>>,
-    events: broadcast::Sender<CdpEvent>,
+    events: broadcast::Sender<Arc<CdpEvent>>,
     targeted: TargetedEvents,
 }
 
@@ -156,7 +156,7 @@ impl CdpConnection for NativeProfiles {
         })
     }
 
-    fn events(&self) -> broadcast::Receiver<CdpEvent> {
+    fn events(&self) -> broadcast::Receiver<Arc<CdpEvent>> {
         self.events.subscribe()
     }
 
@@ -181,7 +181,19 @@ struct HttpPeer {
 }
 
 impl HttpPeer {
+    /// A desktop computer on ultrafast: choosing a browser profile comes with it.
     async fn start() -> anyhow::Result<Self> {
+        Self::start_with(|_| {}, true).await
+    }
+
+    async fn start_configured(configure: impl FnOnce(&mut Config)) -> anyhow::Result<Self> {
+        Self::start_with(configure, false).await
+    }
+
+    async fn start_with(
+        configure: impl FnOnce(&mut Config),
+        ultrafast: bool,
+    ) -> anyhow::Result<Self> {
         let dir = tempfile::tempdir()?;
         let config = Arc::new(Config {
             server_port: 9200,
@@ -191,6 +203,7 @@ impl HttpPeer {
             browserclaw_dir: dir.path().join("claw"),
             session_idle: Duration::from_secs(300),
             session_complete_idle: Duration::from_secs(300),
+            mcp_transport_idle: Duration::from_secs(300),
             session_retention: Duration::from_secs(7_200),
             session_sweep_interval: Duration::from_secs(60),
             replay_retention_days: 7,
@@ -203,7 +216,10 @@ impl HttpPeer {
             behavior: Default::default(),
             behavior_ignored: Vec::new(),
         });
+        let mut config = config;
+        configure(Arc::make_mut(&mut config));
         let state = AppState::new_with_home(config, dir.path().join("home")).await?;
+        state.ultrafast.set(ultrafast);
         let native = NativeProfiles::new();
         state
             .browser
@@ -229,6 +245,16 @@ impl HttpPeer {
     }
 
     async fn request(&self, method: &str, mut params: Value) -> anyhow::Result<Value> {
+        self.request_with_tool_errors(method, &mut params, false)
+            .await
+    }
+
+    async fn request_with_tool_errors(
+        &self,
+        method: &str,
+        params: &mut Value,
+        allow_tool_errors: bool,
+    ) -> anyhow::Result<Value> {
         // Each modern stateless request supplies protocol metadata, while the
         // returned application handle carries task binding across HTTP requests.
         params["_meta"] = json!({
@@ -259,6 +285,10 @@ impl HttpPeer {
             .unwrap_or(&body);
         let value: Value = serde_json::from_str(encoded.trim())?;
         assert!(value["error"].is_null(), "{value}");
+        // An MCP tool refusal travels inside a successful JSON-RPC response.
+        if allow_tool_errors {
+            return Ok(value["result"].clone());
+        }
         assert_ne!(value["result"]["isError"], true, "{value}");
         Ok(value["result"].clone())
     }
@@ -365,10 +395,11 @@ async fn browser_target_http_roundtrip_preserves_window_revision_and_native_stat
     let tabs = peer
         .call("tabs", json!({"action":"list"}), Some(handle))
         .await?;
-    // Public metadata survives even without outputSchema; saved-output producers
-    // rely on this same envelope to expose their output references.
-    assert_eq!(structured(&tabs)?, json!({"pages":[]}));
-    assert!(tabs["content"].is_array());
+    // Without an outputSchema the result stays in content: clients that prefer
+    // structuredContent would otherwise show the model metadata instead of the text.
+    assert!(tabs.get("structuredContent").is_none(), "{tabs}");
+    assert_eq!(tabs["content"][0]["text"], "(no open pages)", "{tabs}");
+    assert_eq!(task_handle(&tabs)?, handle);
 
     // get remains a recovery operation after pin closure. Its wire status exposes
     // native failure without erasing the retained window selection or revision.
@@ -461,3 +492,7 @@ async fn browser_profiles_http_roundtrip_preserves_descriptors_and_load_outcome(
     );
     Ok(())
 }
+
+#[cfg(unix)]
+#[path = "playwright/browser_target_wire.rs"]
+mod playwright;

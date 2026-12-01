@@ -22,8 +22,10 @@ import {
 } from '@/modules/api/agent-settings.hooks'
 import { toastApiError } from '@/modules/toast/toast'
 import { PagesVisited } from './PagesVisited'
+import { ProfileNote } from './ProfileNote'
 import { ReplayTheater } from './ReplayTheater'
 import { SnapshotGallery } from './SnapshotGallery'
+import { TaskHelpRequest } from './TaskHelpRequest'
 import { TaskPageHeader } from './TaskPageHeader'
 import { TaskPlayer } from './TaskPlayer'
 import { TaskSteps } from './TaskSteps'
@@ -161,6 +163,8 @@ export function TaskDetailPage({ focus }: { focus?: 'player' } = {}) {
   return (
     <Page>
       <TaskPageHeader session={session} lastPageUrl={data.lastPageUrl} />
+      <TaskHelpRequest session={session} />
+      <ProfileNote session={session} />
       {session.status === 'failed' && !data.humanHelpEnabled ? (
         <AskForHelpTip />
       ) : null}

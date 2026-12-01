@@ -21,6 +21,7 @@ import {
 import { useNotificationPermission } from '@/modules/attention/attention.hooks'
 import { showTestNotification } from '@/modules/attention/attention-alerts'
 import { toastApiError } from '@/modules/toast/toast'
+import { DeveloperSettings } from './DeveloperSettings'
 import { HelpSettings } from './HelpSettings'
 import { PlanLinkRow } from './PlanLinkRow'
 import { PrivacySettings } from './PrivacySettings'
@@ -29,6 +30,7 @@ import { SettingRow, SettingsSection } from './settings.components'
 
 const HUMAN_HELP_ID = 'human-help'
 const CLEANUP_TIP_ID = 'task-cleanup-tip'
+const WORKING_OVERLAY_ID = 'working-overlay'
 const THEME_ID = 'theme'
 
 /** Every setting in one place, each in plain words. */
@@ -42,6 +44,7 @@ export function Settings() {
       <StorageSettings />
       <PrivacySettings />
       <HelpSettings />
+      <DeveloperSettings />
     </Page>
   )
 }
@@ -71,6 +74,17 @@ function AgentSwitches() {
   const handleCleanupTipChange = (taskCleanupTipEnabled: boolean) => {
     updateSettings.mutate(
       { taskCleanupTipEnabled },
+      {
+        onSuccess: (saved) => {
+          queryClient.setQueryData(useAgentSettings.getKey(), saved)
+        },
+      },
+    )
+  }
+
+  const handleWorkingOverlayChange = (workingOverlayEnabled: boolean) => {
+    updateSettings.mutate(
+      { workingOverlayEnabled },
       {
         onSuccess: (saved) => {
           queryClient.setQueryData(useAgentSettings.getKey(), saved)
@@ -124,6 +138,20 @@ function AgentSwitches() {
             ariaDescribedBy={`${CLEANUP_TIP_ID}-description`}
             checked={settings.data?.taskCleanupTipEnabled ?? true}
             onCheckedChange={handleCleanupTipChange}
+            disabled={busy}
+          />
+        }
+      />
+      <SettingRow
+        id={WORKING_OVERLAY_ID}
+        title="Show when neo is working on a page"
+        description="The page neo is using lights up and holds your clicks and typing, so you don’t bump into each other. Take over on the page whenever you need it."
+        control={
+          <Switch
+            ariaLabel="Show when neo is working on a page"
+            ariaDescribedBy={`${WORKING_OVERLAY_ID}-description`}
+            checked={settings.data?.workingOverlayEnabled ?? true}
+            onCheckedChange={handleWorkingOverlayChange}
             disabled={busy}
           />
         }

@@ -1,15 +1,16 @@
 diff --git a/chrome/browser/browseros/core/browseros_prefs.cc b/chrome/browser/browseros/core/browseros_prefs.cc
 new file mode 100644
-index 0000000000000000000000000000000000000000..f09b13c6c45676dc7ed83f51ff28aaa8bd202b50
+index 0000000000000000000000000000000000000000..124b82ba59d3d59e45be075d75f8c4dde7676c1d
 --- /dev/null
 +++ b/chrome/browser/browseros/core/browseros_prefs.cc
-@@ -0,0 +1,134 @@
+@@ -0,0 +1,160 @@
 +// Copyright 2025 The Chromium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
 +
 +#include "chrome/browser/browseros/core/browseros_prefs.h"
 +
++#include "build/build_config.h"
 +#include "chrome/browser/browseros/core/browseros_constants.h"
 +#include "chrome/browser/browseros/core/browseros_product.h"
 +#include "chrome/browser/ui/actions/chrome_action_id.h"
@@ -18,6 +19,10 @@ index 0000000000000000000000000000000000000000..f09b13c6c45676dc7ed83f51ff28aaa8
 +#include "components/pref_registry/pref_registry_syncable.h"
 +#include "third_party/skia/include/core/SkColor.h"
 +#include "ui/base/mojom/themes.mojom.h"
++
++#if BUILDFLAG(IS_LINUX)
++#include "ui/color/system_theme.h"
++#endif
 +
 +namespace browseros {
 +
@@ -92,7 +97,28 @@ index 0000000000000000000000000000000000000000..f09b13c6c45676dc7ed83f51ff28aaa8
 +  }
 +}
 +
++namespace {
++
++// Picking GTK or Qt clears the user color, so a cleared color alone does not
++// mean the profile is still on the default theme.
++bool UsesSystemTheme(PrefService* pref_service) {
++#if BUILDFLAG(IS_LINUX)
++  const PrefService::Preference* system_theme_pref =
++      pref_service->FindPreference(::prefs::kSystemTheme);
++  return system_theme_pref && !system_theme_pref->IsDefaultValue() &&
++         system_theme_pref->GetValue()->GetInt() !=
++             static_cast<int>(ui::SystemTheme::kDefault);
++#else
++  return false;
++#endif
++}
++
++}  // namespace
++
 +void SyncDefaultTheme(PrefService* pref_service) {
++  if (UsesSystemTheme(pref_service)) {
++    return;
++  }
 +  const PrefService::Preference* user_color_pref =
 +      pref_service->FindPreference(::prefs::kUserColor);
 +  if (user_color_pref && user_color_pref->IsDefaultValue()) {

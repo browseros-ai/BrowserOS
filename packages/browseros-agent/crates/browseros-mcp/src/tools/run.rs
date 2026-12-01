@@ -11,6 +11,7 @@ use crate::{
 use browseros_core::{
     NativeFeature, PageId, Ref, SessionId, WindowId,
     input::{ClickOptions, ScrollDirection},
+    overlay,
     pages::NewPageOptions,
     snapshot::{SnapshotMode, SnapshotOptions},
 };
@@ -61,7 +62,7 @@ Page handle (refs eN come from a snapshot's text/refs):
   page.goto(url)                     -> { status } (the HTTP status, null when unknown), or { download: true } when the url is a file the browser downloaded instead. A url the browser cannot load (unknown host, refused connection) throws.
   page.back() / forward()            -> { navigated }, false when there is no history entry that way (the page is unchanged)
   page.reload()
-  page.snapshot({ mode, depth }?)    -> { text, refs, url, partial, frameErrors? }. mode "interactive" plus depth keeps a big page small. partial: some frame was not fully read (frameErrors says which and why), so content it holds is unknown, not absent; every ref returned still works.
+  page.snapshot({ mode, depth }?)    -> { text, refs, url, partial, frameErrors? }. mode "interactive" plus depth keeps a big page small; it leaves out layout-table wrappers and writes links on the page's own origin as paths, which resolve against url. partial: some frame was not fully read (frameErrors says which and why), so content it holds is unknown, not absent; every ref returned still works.
   page.diff()                        -> { text, added, removed, changed, partial, frameErrors?, uncomparedFrames? }. uncomparedFrames: frames the previous capture read differently, left out of the diff rather than counted as added or removed.
   page.resolveRef(ref)               -> { backendNodeId, sessionId }
   page.read(selector?)               -> the whole page as a markdown STRING, so the script can search or slice all of it; return only what you need
@@ -910,6 +911,10 @@ async fn execute_quickjs(
     result
 }
 
+/// The code a host-withheld feature is refused with (`CoreError::FeatureWithheld`, and a bound
+/// task's `TargetError::ProfileWithheld`), whichever primitive met it.
+const PLAN_WITHHELD: &str = "plan_feature_unavailable:";
+
 fn install_globals<'js>(
     ctx: &Ctx<'js>,
     tool_ctx: ToolCtx,
@@ -986,6 +991,52 @@ fn install_globals<'js>(
 }
 
 impl BrowserBridge {
+    /// The page a primitive works on and the method a host classifies it by. Raw CDP is named by
+    /// the CDP method it sends (`cdp:Page.navigate`), and a raw call to a page session is
+    /// resolved to that page, so the host sees what it actually does to which page.
+    async fn page_work(
+        &self,
+        method: &str,
+        args: &[Value],
+        page: Option<u32>,
+    ) -> (Option<u32>, String) {
+        match method {
+            "cdp" => {
+                let cdp_method = args.first().and_then(Value::as_str).unwrap_or_default();
+                let page = match args.get(2).and_then(Value::as_str) {
+                    Some(session) => self
+                        .ctx
+                        .browser
+                        .page_for_session(&SessionId::from(session))
+                        .await
+                        .map(|page| page.0),
+                    None => None,
+                };
+                (page, format!("cdp:{cdp_method}"))
+            }
+            "cdpJsonForPage" => {
+                let cdp_method = args.get(1).and_then(Value::as_str).unwrap_or_default();
+                (page, format!("cdp:{cdp_method}"))
+            }
+            _ => (page, method.to_string()),
+        }
+    }
+
+    /// Raw `Input.*` from a script lowers the working overlay's shield like neo's own input.
+    async fn held<T>(
+        &self,
+        page: Option<PageId>,
+        send: impl Future<Output = Result<T, browseros_core::CoreError>>,
+    ) -> Result<T, browseros_core::CoreError> {
+        let Some(page) = page.filter(|_| overlay::enabled()) else {
+            return send.await;
+        };
+        match self.ctx.browser.page_session(page).await {
+            Ok(page) => overlay::with_yield(&page.session, Box::pin(send)).await,
+            Err(_) => send.await,
+        }
+    }
+
     /// The page a primitive fills a card into, including raw
     /// `browser.cdp(method, params, sessionId)` sent to a page's session.
     async fn card_fill_page(&self, method: &str, args: &[Value]) -> Option<u32> {
@@ -1036,11 +1087,22 @@ impl BrowserBridge {
             ),
             _ => None,
         };
+        let (work_page, work_method) = self.page_work(method, &args, page).await;
+        let working_page = match (work_page, &self.ctx.inner_call_hook) {
+            (Some(page), Some(hook)) => {
+                hook.begin_page_work(&work_method, page).await?;
+                Some(page)
+            }
+            _ => None,
+        };
         let started = Instant::now();
         // Boxed: dispatch is one state machine sized by its largest SDK arm, and an unboxed
         // copy of it on the worker's stack overflows a debug build's 2 MiB worker thread.
         let outcome = Box::pin(self.dispatch(method, args)).await;
         drop(viewport);
+        if let (Some(page), Some(hook)) = (working_page, &self.ctx.inner_call_hook) {
+            hook.end_page_work(page).await;
+        }
         if let Some(hook) = &self.ctx.inner_call_hook {
             if method == "pages.newPage"
                 && let Ok(BrowserCallValue::Json(Value::Number(number))) = &outcome
@@ -1060,6 +1122,7 @@ impl BrowserBridge {
                 args: &recorded_args,
                 from_helper,
                 is_error: outcome.is_err(),
+                plan_withheld: matches!(&outcome, Err(error) if error.contains(PLAN_WITHHELD)),
                 file_chooser_open: matches!(&outcome, Ok(BrowserCallValue::Json(value)) if value["fileChooserOpen"] == true),
                 duration_ms: started.elapsed().as_millis() as i64,
                 output_token_estimate,
@@ -1423,24 +1486,26 @@ impl BrowserBridge {
                 let method = string_arg(&args, 0, "method")?;
                 let params = optional_json_arg(&args, 1).unwrap_or_else(|| json!({}));
                 let session_id = optional_string_arg(&args, 2)?.map(SessionId::from);
-                let value = self
-                    .control
-                    .race(self.ctx.browser.cdp(&method, params, session_id.as_ref()))
-                    .await?;
+                let page_id = match &session_id {
+                    Some(session) if is_input_method(&method) => {
+                        self.ctx.browser.page_for_session(session).await
+                    }
+                    _ => None,
+                };
+                let send = self.ctx.browser.cdp(&method, params, session_id.as_ref());
+                let value = self.control.race(self.held(page_id, send)).await?;
                 Ok(BrowserCallValue::Json(value))
             }
             "cdpJsonForPage" => {
                 let page_id = page_arg(&args, 0)?;
                 let method = string_arg(&args, 1, "method")?;
                 let params_json = string_arg(&args, 2, "paramsJson")?;
-                let raw = self
-                    .control
-                    .race(
-                        self.ctx
-                            .browser
-                            .cdp_json_for_page(page_id, &method, &params_json),
-                    )
-                    .await?;
+                let held_page = is_input_method(&method).then(|| page_id.clone());
+                let send = self
+                    .ctx
+                    .browser
+                    .cdp_json_for_page(page_id, &method, &params_json);
+                let raw = self.control.race(self.held(held_page, send)).await?;
                 let value = serde_json::from_str(&raw).map_err(|err| err.to_string())?;
                 Ok(BrowserCallValue::Json(value))
             }
@@ -1962,6 +2027,10 @@ fn engine_error(error: rquickjs::Error) -> RunError {
     RunError::Engine(error.to_string())
 }
 
+fn is_input_method(method: &str) -> bool {
+    method.starts_with("Input.")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1982,7 +2051,7 @@ mod tests {
 
     /// Script fixture with an immutable transport epoch, including guarded creation readbacks.
     struct RunFakeConnection {
-        sender: broadcast::Sender<CdpEvent>,
+        sender: broadcast::Sender<Arc<CdpEvent>>,
         targeted: TargetedEvents,
         state: Arc<Mutex<RunFakeState>>,
     }
@@ -2048,7 +2117,7 @@ mod tests {
                 session_id: session_id.map(SessionId::from),
             };
             if let Some(event) = self.targeted.deliver(event) {
-                let _ = self.sender.send(event);
+                let _ = self.sender.send(Arc::new(event));
             }
         }
     }
@@ -2207,7 +2276,7 @@ mod tests {
             })
         }
 
-        fn events(&self) -> broadcast::Receiver<CdpEvent> {
+        fn events(&self) -> broadcast::Receiver<Arc<CdpEvent>> {
             self.sender.subscribe()
         }
 

@@ -106,6 +106,7 @@ async fn test_app_with_behavior(
         browserclaw_dir: root,
         session_idle: Duration::from_secs(300),
         session_complete_idle: Duration::from_secs(300),
+        mcp_transport_idle: Duration::from_secs(300),
         session_retention: Duration::from_secs(7_200),
         session_sweep_interval: Duration::from_secs(60),
         replay_retention_days: 7,
@@ -522,9 +523,8 @@ async fn mcp_initialize_list_guard_audit_and_delete() -> anyhow::Result<()> {
         .iter()
         .filter_map(|tool| tool["name"].as_str())
         .collect();
+    // Free: choosing a browser profile comes with ultrafast, so the profile tools are not listed.
     let expected = vec![
-        "browser_profiles",
-        "browser_target",
         "tabs",
         "tab_groups",
         "history",
@@ -1130,6 +1130,30 @@ async fn mcp_stateless_structured_results_carry_the_session_handle() -> anyhow::
             .contains("Pass this exact value"),
         "{second}"
     );
+
+    // A tool without an outputSchema carries the handle in `_meta` and content only, so a
+    // client that prefers structuredContent still shows its model the real result text.
+    let tabs = stateless_mcp_request(
+        &app.router,
+        "tools/call",
+        json!({
+            "name": "tabs",
+            "arguments": { "action": "list", "session": structured["session"] }
+        }),
+        Some("claude-code"),
+    )
+    .await?;
+    assert!(tabs["result"].get("structuredContent").is_none(), "{tabs}");
+    assert_eq!(
+        tabs["result"]["_meta"]["com.browseros.neo/session"], handle,
+        "{tabs}"
+    );
+    assert!(
+        tabs["result"]["content"]
+            .as_array()
+            .is_some_and(|blocks| blocks.iter().any(|block| block["text"] == compact)),
+        "{tabs}"
+    );
     Ok(())
 }
 
@@ -1506,7 +1530,16 @@ async fn mcp_tabs_new_roundtrips_through_mock_cdp() -> anyhow::Result<()> {
     .await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["result"]["isError"], false, "tabs_new body: {body:?}");
-    assert_eq!(body["result"]["structuredContent"]["page"], 1);
+    assert!(
+        body["result"].get("structuredContent").is_none(),
+        "a tool without an outputSchema must keep its result in content: {body}"
+    );
+    assert!(
+        body["result"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("opened page 1")),
+        "{body}"
+    );
     assert!(body["result"].get("_meta").is_none());
 
     let tabs_list = json!({
@@ -1519,15 +1552,27 @@ async fn mcp_tabs_new_roundtrips_through_mock_cdp() -> anyhow::Result<()> {
         &app.router,
         "POST",
         "/mcp",
-        Some(tabs_list),
+        Some(tabs_list.clone()),
         &[("mcp-session-id", &session_id)],
     )
     .await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(list_body["result"]["isError"], false);
+    assert!(list_body["result"].get("structuredContent").is_none());
+
+    // Machine clients opt in per request and get the structured envelope back.
+    let (status, _headers, opted_in) = request_json_with_headers(
+        &app.router,
+        "POST",
+        "/mcp?structured=1",
+        Some(tabs_list),
+        &[("mcp-session-id", &session_id)],
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
     assert_eq!(
-        list_body["result"]["structuredContent"]["pages"][0]["page"],
-        1
+        opted_in["result"]["structuredContent"]["pages"][0]["page"], 1,
+        "{opted_in}"
     );
     assert!(
         list_body["result"]["content"][0]["text"]
@@ -1704,6 +1749,300 @@ async fn same_name_mcp_sessions_have_distinct_groups_and_label_cross_page_access
     Ok(())
 }
 
+/// What the idle sweep does to a task that has been quiet for `session_complete_idle`.
+async fn complete_task(app: &TestApp, session: &Session) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        app.state
+            .sessions
+            .remove(session.id(), "closed", Some("completed"))
+            .await?,
+        "the task was not live"
+    );
+    Ok(())
+}
+
+async fn wait_for_group(ownership: &Arc<PageOwnership>, key: &ConvoId) -> anyhow::Result<String> {
+    for _ in 0..100 {
+        if let Some(group) = ownership.tab_group_ref(key).await {
+            return Ok(group);
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    anyhow::bail!("no tab group was recorded for {key}")
+}
+
+async fn live_session(app: &TestApp, id: &SessionId) -> anyhow::Result<Arc<Session>> {
+    app.state
+        .sessions
+        .lookup(id)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("session {id} is not live"))
+}
+
+/// The live case: a conversation paused past task completion, came back on the same
+/// transport and opened a second group while its own tab moved to "Other agents' tabs".
+#[tokio::test]
+async fn a_task_continued_on_the_same_transport_keeps_the_conversations_group() -> anyhow::Result<()>
+{
+    let mock = MockCdp::start().await?;
+    let app = mock_native_app(&mock).await?;
+    app.state.browser.connect_once_for_testing().await?;
+    wait_for_cdp_connected(&app).await?;
+    let transport = initialize_mcp(&app).await?;
+    let headers = [("mcp-session-id", transport.as_str())];
+    for request in [
+        name_session_request(9, "bbc headlines"),
+        tabs_new_request(10),
+    ] {
+        let (status, _headers, body) =
+            request_json_with_headers(&app.router, "POST", "/mcp", Some(request), &headers).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["result"]["isError"], false, "{body:?}");
+    }
+    let first = live_session(&app, &SessionId::new(transport.clone())).await?;
+    let name = first.label().await;
+    let ownership = app.state.sessions.ownership();
+    let group = wait_for_group(&ownership, first.convo_id()).await?;
+
+    complete_task(&app, &first).await?;
+    let tabs_list = json!({
+        "jsonrpc": "2.0",
+        "id": 11,
+        "method": "tools/call",
+        "params": { "name": "tabs", "arguments": { "action": "list" } }
+    });
+    let (status, _headers, body) =
+        request_json_with_headers(&app.router, "POST", "/mcp", Some(tabs_list), &headers).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body["result"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("Your tabs:\n[1] https://example.com")),
+        "the continuing task does not own its tab: {body:?}"
+    );
+
+    let successor_id = app
+        .state
+        .sessions
+        .replacement_of(first.id())
+        .await
+        .ok_or_else(|| anyhow::anyhow!("no successor was minted"))?;
+    let successor = live_session(&app, &successor_id).await?;
+    assert_ne!(successor.convo_id(), first.convo_id());
+    assert_eq!(
+        ownership.tab_group_ref(successor.convo_id()).await,
+        Some(group.clone())
+    );
+    assert_eq!(ownership.group(first.convo_id()).await, None);
+    assert_eq!(successor.label().await, name);
+
+    let (status, _headers, body) = request_json_with_headers(
+        &app.router,
+        "POST",
+        "/mcp",
+        Some(tabs_new_request(12)),
+        &headers,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["result"]["isError"], false, "{body:?}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        ownership.tab_group_ref(successor.convo_id()).await,
+        Some(group),
+        "the new tab opened another group"
+    );
+    drop(mock);
+    Ok(())
+}
+
+/// Agents resend old handles. After two pauses, the first handle must still find the
+/// group, which by then belongs to the second task of the line.
+#[tokio::test]
+async fn an_older_handle_after_two_pauses_still_continues_with_the_group() -> anyhow::Result<()> {
+    let mock = MockCdp::start().await?;
+    let app = mock_native_app(&mock).await?;
+    app.state.browser.connect_once_for_testing().await?;
+    wait_for_cdp_connected(&app).await?;
+    let tabs = |action: &str, session: Option<&str>| {
+        let mut arguments = json!({ "action": action });
+        if action == "new" {
+            arguments["url"] = json!("https://example.com");
+        }
+        if let Some(session) = session {
+            arguments["session"] = json!(session);
+        }
+        json!({ "name": "tabs", "arguments": arguments })
+    };
+    let handle_of = |reply: &Value| -> anyhow::Result<String> {
+        Ok(reply["result"]["_meta"]["com.browseros.neo/session"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("no handle: {reply}"))?
+            .to_string())
+    };
+    let opened = stateless_mcp_request(
+        &app.router,
+        "tools/call",
+        tabs("new", None),
+        Some("claude-code"),
+    )
+    .await?;
+    let first = handle_of(&opened)?;
+    let first_task = live_session(&app, &SessionId::new(first.clone())).await?;
+    let ownership = app.state.sessions.ownership();
+    let group = wait_for_group(&ownership, first_task.convo_id()).await?;
+
+    complete_task(&app, &first_task).await?;
+    let resumed = stateless_mcp_request(
+        &app.router,
+        "tools/call",
+        tabs("list", Some(&first)),
+        Some("claude-code"),
+    )
+    .await?;
+    let second_task = live_session(&app, &SessionId::new(handle_of(&resumed)?)).await?;
+    assert_eq!(
+        ownership.tab_group_ref(second_task.convo_id()).await,
+        Some(group.clone())
+    );
+
+    complete_task(&app, &second_task).await?;
+    let again = stateless_mcp_request(
+        &app.router,
+        "tools/call",
+        tabs("list", Some(&first)),
+        Some("claude-code"),
+    )
+    .await?;
+    let third_task = live_session(&app, &SessionId::new(handle_of(&again)?)).await?;
+    assert_ne!(third_task.id(), second_task.id());
+    assert_eq!(
+        ownership.tab_group_ref(third_task.convo_id()).await,
+        Some(group),
+        "the oldest handle lost the group after the second pause"
+    );
+    drop(mock);
+    Ok(())
+}
+
+#[tokio::test]
+async fn delete_collapses_the_tasks_group_at_once() -> anyhow::Result<()> {
+    let mock = MockCdp::start().await?;
+    let app = mock_native_app(&mock).await?;
+    app.state.browser.connect_once_for_testing().await?;
+    wait_for_cdp_connected(&app).await?;
+    let transport = initialize_mcp(&app).await?;
+    let (status, _headers, body) = request_json_with_headers(
+        &app.router,
+        "POST",
+        "/mcp",
+        Some(tabs_new_request(10)),
+        &[("mcp-session-id", &transport)],
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["result"]["isError"], false, "{body:?}");
+    let session = live_session(&app, &SessionId::new(transport.clone())).await?;
+    let ownership = app.state.sessions.ownership();
+    wait_for_group(&ownership, session.convo_id()).await?;
+
+    let (status, _headers, _body) = request_json_with_headers(
+        &app.router,
+        "DELETE",
+        "/mcp",
+        None,
+        &[("mcp-session-id", &transport)],
+    )
+    .await?;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    for _ in 0..100 {
+        if ownership.tab_group_collapsed(session.convo_id()).await {
+            drop(mock);
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    anyhow::bail!("the task's group was not collapsed after DELETE")
+}
+
+/// The stateless path continues only through the handle the agent passes back. A call
+/// without one is a new task and inherits nothing, whatever connection it arrives on.
+#[tokio::test]
+async fn only_the_returned_handle_continues_a_stateless_task() -> anyhow::Result<()> {
+    let mock = MockCdp::start().await?;
+    let app = mock_native_app(&mock).await?;
+    app.state.browser.connect_once_for_testing().await?;
+    wait_for_cdp_connected(&app).await?;
+    let tabs_new = |session: Option<&str>| {
+        let mut arguments = json!({ "action": "new", "url": "https://example.com" });
+        if let Some(session) = session {
+            arguments["session"] = json!(session);
+        }
+        json!({ "name": "tabs", "arguments": arguments })
+    };
+    let opened = stateless_mcp_request(
+        &app.router,
+        "tools/call",
+        tabs_new(None),
+        Some("claude-code"),
+    )
+    .await?;
+    let handle = opened["result"]["_meta"]["com.browseros.neo/session"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("no handle: {opened}"))?
+        .to_string();
+    let first = live_session(&app, &SessionId::new(handle.clone())).await?;
+    let ownership = app.state.sessions.ownership();
+    let group = wait_for_group(&ownership, first.convo_id()).await?;
+    complete_task(&app, &first).await?;
+
+    let unrelated = stateless_mcp_request(
+        &app.router,
+        "tools/call",
+        tabs_new(None),
+        Some("claude-code"),
+    )
+    .await?;
+    let unrelated_handle = unrelated["result"]["_meta"]["com.browseros.neo/session"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("no handle: {unrelated}"))?
+        .to_string();
+    let unrelated = live_session(&app, &SessionId::new(unrelated_handle)).await?;
+    let unrelated_group = wait_for_group(&ownership, unrelated.convo_id()).await?;
+    assert_ne!(
+        unrelated_group, group,
+        "a call without a handle took over a finished task's group"
+    );
+    assert_eq!(
+        app.state.sessions.replacement_of(first.id()).await,
+        None,
+        "a call without a handle continued a finished task"
+    );
+
+    let continued = stateless_mcp_request(
+        &app.router,
+        "tools/call",
+        tabs_new(Some(&handle)),
+        Some("claude-code"),
+    )
+    .await?;
+    assert_eq!(continued["result"]["isError"], false, "{continued}");
+    let successor_id = app
+        .state
+        .sessions
+        .replacement_of(first.id())
+        .await
+        .ok_or_else(|| anyhow::anyhow!("the returned handle minted no successor"))?;
+    let successor = live_session(&app, &successor_id).await?;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        ownership.tab_group_ref(successor.convo_id()).await,
+        Some(group)
+    );
+    drop(mock);
+    Ok(())
+}
+
 #[tokio::test]
 async fn canonical_cancel_endpoint_aborts_in_flight_dispatch() -> anyhow::Result<()> {
     let mock = MockCdp::start().await?;
@@ -1720,7 +2059,12 @@ async fn canonical_cancel_endpoint_aborts_in_flight_dispatch() -> anyhow::Result
     )
     .await?;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["result"]["structuredContent"]["page"], 1);
+    assert!(
+        body["result"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("opened page 1")),
+        "{body}"
+    );
 
     let wait_call = json!({
         "jsonrpc": "2.0",
@@ -1894,6 +2238,103 @@ async fn canonical_cancel_endpoint_aborts_in_flight_dispatch() -> anyhow::Result
     );
     drop(mock);
     Ok(())
+}
+
+/// The generated label only identifies a conversation. A handle-less `name_session` runs in a
+/// hidden session of its own, so the task doing the work stays unnamed and its live row must
+/// show the stored task title, the name the row keeps once it ends.
+#[tokio::test]
+async fn an_unnamed_live_session_lists_its_task_title() -> anyhow::Result<()> {
+    let mock = MockCdp::start().await?;
+    let app = mock_native_app(&mock).await?;
+    app.state.browser.connect_once_for_testing().await?;
+    wait_for_cdp_connected(&app).await?;
+    stateless_mcp_request(
+        &app.router,
+        "tools/call",
+        json!({ "name": "name_session", "arguments": { "name": "bbc headlines" } }),
+        Some("claude-code"),
+    )
+    .await?;
+    let work = stateless_mcp_request(
+        &app.router,
+        "tools/call",
+        json!({ "name": "run", "arguments": { "code": "return 1" } }),
+        Some("claude-code"),
+    )
+    .await?;
+    let session_id = work["result"]["_meta"]["com.browseros.neo/session"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing session handle: {work}"))?;
+    let session = app
+        .state
+        .sessions
+        .lookup(&SessionId::new(session_id))
+        .await
+        .ok_or_else(|| anyhow::anyhow!("missing session"))?;
+    app.state.audit_worker.flush_session(session_id).await?;
+    let title = app
+        .state
+        .audit_log
+        .get_task_summary(session_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("missing task"))?
+        .title;
+
+    let (listed, live) = listed_session_names(&app, session_id).await?;
+    assert_ne!(listed, session.generated_label());
+    assert_eq!(listed, title);
+    assert_eq!(live, title);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_named_live_session_lists_the_agents_name() -> anyhow::Result<()> {
+    let mock = MockCdp::start().await?;
+    let app = mock_native_app(&mock).await?;
+    app.state.browser.connect_once_for_testing().await?;
+    wait_for_cdp_connected(&app).await?;
+    let named = stateless_mcp_request(
+        &app.router,
+        "tools/call",
+        json!({ "name": "name_session", "arguments": { "name": "bbc headlines" } }),
+        Some("claude-code"),
+    )
+    .await?;
+    let session_id = named["result"]["_meta"]["com.browseros.neo/session"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing session handle: {named}"))?;
+    stateless_mcp_request(
+        &app.router,
+        "tools/call",
+        json!({ "name": "run", "arguments": { "code": "return 1", "session": session_id } }),
+        Some("claude-code"),
+    )
+    .await?;
+    app.state.audit_worker.flush_session(session_id).await?;
+
+    let (listed, live) = listed_session_names(&app, session_id).await?;
+    assert_eq!(listed, "bbc-headlines");
+    assert_eq!(live, "bbc-headlines");
+    Ok(())
+}
+
+/// The session's name in the history list and in the live list.
+async fn listed_session_names(app: &TestApp, session_id: &str) -> anyhow::Result<(String, String)> {
+    let mut names = Vec::with_capacity(2);
+    for uri in ["/api/v1/sessions", "/api/v1/sessions?status=live"] {
+        let (status, body) = request_json(&app.router, "GET", uri, None).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let name = body["items"]
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["sessionId"] == session_id))
+            .and_then(|item| item["name"].as_str())
+            .ok_or_else(|| anyhow::anyhow!("{uri} does not list {session_id}: {body}"))?;
+        names.push(name.to_string());
+    }
+    let live = names.pop().unwrap_or_default();
+    let listed = names.pop().unwrap_or_default();
+    Ok((listed, live))
 }
 
 #[tokio::test]
@@ -2430,6 +2871,13 @@ async fn record_session_with_dispatch(app: &TestApp, session: &Session) -> anyho
 }
 
 async fn initialize_mcp(app: &TestApp) -> anyhow::Result<String> {
+    initialize_mcp_with(app, assert_catalog_instructions).await
+}
+
+async fn initialize_mcp_with(
+    app: &TestApp,
+    check_instructions: impl FnOnce(&Value),
+) -> anyhow::Result<String> {
     let initialize = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -2445,11 +2893,19 @@ async fn initialize_mcp(app: &TestApp) -> anyhow::Result<String> {
     assert_eq!(status, StatusCode::OK, "initialize body: {body:?}");
     assert_eq!(body["result"]["serverInfo"]["name"], "browseros-neo");
     assert_eq!(body["result"]["serverInfo"]["title"], "BrowserOS neo");
+    check_instructions(&body);
+    register_mcp_session(app, &headers).await
+}
+
+fn assert_catalog_instructions(body: &Value) {
     assert!(
         body["result"]["instructions"].as_str().is_some_and(
             |instructions| instructions.starts_with("BrowserOS neo — the browser for agents")
         )
     );
+}
+
+async fn register_mcp_session(app: &TestApp, headers: &HeaderMap) -> anyhow::Result<String> {
     let session_id = headers
         .get("mcp-session-id")
         .and_then(|value| value.to_str().ok())
@@ -3073,5 +3529,94 @@ async fn claude_desktop_extension_reports_what_claude_has_installed() -> anyhow:
     assert!(!extension.installed);
     assert!(!extension.update_available);
     assert_eq!(extension.available_version, "0.5.0");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[path = "playwright/routes.rs"]
+mod playwright;
+
+/// Records one failed dispatch whose audit meta carries `mark`, the way the audit observer marks
+/// a call the plan turned away.
+async fn record_marked_dispatch(
+    app: &TestApp,
+    session: &Session,
+    tool: &str,
+    mark: &str,
+) -> anyhow::Result<()> {
+    record_session_with_dispatch(app, session).await?;
+    let mut meta: Value = serde_json::from_str(&result_meta(true, false, &json!({}), 1))?;
+    meta["planWithheld"] = json!(mark);
+    app.state
+        .audit_log
+        .record_tool_dispatch(RecordToolDispatchInput {
+            agent_id: session.convo_id().as_str().to_string(),
+            slug: session.agent().slug().to_string(),
+            agent_label: session.agent().label().to_string(),
+            session_id: session.id().as_str().to_string(),
+            tool_name: tool.to_string(),
+            page_id: None,
+            tab_id: None,
+            target_id: None,
+            url: None,
+            title: None,
+            args_json: bounded_args_json(&json!({})),
+            result_meta: meta.to_string(),
+            duration_ms: 1,
+            dispatch_id: DispatchId::new(),
+            created_at: None,
+            parent_dispatch_id: None,
+            tool_input_token_estimate: 1,
+            tool_output_token_estimate: 0,
+            token_estimator_version: 1,
+        })
+        .await?;
+    Ok(())
+}
+
+/// Task detail names the profile a task was set to, says when it stopped because ultrafast is
+/// off, and says when a Free agent's profile choice was refused.
+#[tokio::test]
+async fn session_detail_explains_profile_choice_and_plan_stops() -> anyhow::Result<()> {
+    let app = test_app().await?;
+    let stopped = test_session(SessionId::new("session-profile-stop"), "codex-a", "codex");
+    record_marked_dispatch(&app, &stopped, "navigate", "profileStop").await?;
+    app.state
+        .targets
+        .set(
+            stopped.id(),
+            browseros_core::target::TargetIntent {
+                browser_profile_id: browseros_core::BrowserProfileId("native-work".into()),
+                directory: "Profile 1".into(),
+                name: "Work".into(),
+                window: None,
+            },
+        )
+        .await?;
+    let (status, detail) = request_json(
+        &app.router,
+        "GET",
+        "/api/v1/sessions/session-profile-stop",
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["session"]["browserProfile"]["name"], "Work");
+    assert_eq!(detail["session"]["stopReason"], "profileNeedsUltrafast");
+    assert!(detail["session"]["profileLocked"].is_null(), "{detail}");
+
+    let refused = test_session(SessionId::new("session-profile-locked"), "codex-b", "codex");
+    record_marked_dispatch(&app, &refused, "browser_target", "profileLocked").await?;
+    let (status, detail) = request_json(
+        &app.router,
+        "GET",
+        "/api/v1/sessions/session-profile-locked",
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["session"]["profileLocked"], true);
+    assert!(detail["session"]["stopReason"].is_null(), "{detail}");
+    assert!(detail["session"]["browserProfile"].is_null(), "{detail}");
     Ok(())
 }

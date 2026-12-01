@@ -8,6 +8,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use browseros_cdp::CdpError;
 use browseros_core::{NativeCapabilities, TabId, TargetId};
 use futures_util::future::{self, Either};
 use neo_captcha::CaptchaSolver;
@@ -18,10 +19,12 @@ use neo_playwright::{
     ErrorCode as PlaywrightCode, FileAccess, Op, OpEnv, PlaywrightError, Refusal, RunState,
 };
 use neo_takeover::{Lock, LockBinding, LockTtl, Locks, Reads, TabHold};
+use neo_telemetry::{RunFacts, Telemetry, TelemetryConfig};
 use neo_trace::{
     Delivery, Effect, EpochMillis, ErrorOwner, OperationId, OperationKind, OperationRow,
-    OperationStarted, Outcome, RedactionLimits, Redactor, RunEnded, RunId, RunStarted, RunStatus,
-    RunTabsScope, TaskId, TraceSink, TraceStore, WriterConfig, spawn_writer,
+    OperationStarted, Outcome, RecordPolicy, RedactionLimits, Redactor, RunEnded, RunId,
+    RunStarted, RunStatus, RunTabsScope, TaskId, TraceSink, TraceStore, Values, WriterConfig,
+    spawn_writer,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -35,16 +38,17 @@ use super::event_release::EventRelease;
 use super::op_marks::{Hold, OpMarks};
 use super::playwright_ops::{self, FILE_PAGES, OpCtxEnv, leaf_error};
 use super::{BuiltinDeps, CaptchaClaims, PlaywrightFacade, TabJanitor};
-use crate::browser::{Adopt, BrowserLink, NeoTab, PageRef, TabRegistry, TabsScope};
+use crate::browser::{Adopt, BrowserLink, NeoTab, OpenFor, PageRef, TabRegistry, TabsScope};
 use crate::config::Defaults;
 use crate::dispatch::{
     Call, CallSite, Dispatcher, ErrorCode, EventLog, FrameVersion, LeafError, Lifetime, Listing,
-    Method, MethodSpec, Observer, OpCtx, OpFailure, OpReply, OperationError, PageChange, PageFact,
-    PageScript, PageTarget, PendingReply, Policy, PolicyCheck, RegistryBuilder, RegistryError,
-    RunCtx, RunEnd, RunGuard, RunStart, StopReason, Visibility,
+    Method, MethodSpec, Observer, OpCtx, OpFailure, OpMetrics, OpReply, OperationError, PageChange,
+    PageFact, PageScript, PageTarget, PendingReply, Policy, PolicyCheck, RegistryBuilder,
+    RegistryError, RunCtx, RunEnd, RunGuard, RunStart, StopReason, Visibility,
 };
 use crate::host::{FilledTabs, HostHolds, TakeoverLock};
 use crate::runtime::{Script, ScriptOutcome, run_script};
+use crate::telemetry_rig::Scrape;
 use crate::test_rig::{TestError, on_neo_runtime};
 use crate::test_support::FakeCdp;
 
@@ -64,6 +68,8 @@ struct Harness {
     /// through `holds`.
     locks: Arc<Locks>,
     takeover: Arc<TakeoverLock>,
+    /// The same claims the dispatcher checks, also available without a paid provider.
+    claims: Arc<CaptchaClaims>,
     /// The host's claims as the janitor reads them: `locks`, and the fits a test puts in
     /// `fits` (a fit needs Neo's screen, which the fake browser has not).
     holds: Arc<HostHolds>,
@@ -77,6 +83,9 @@ struct Harness {
     _dir: TempDir,
 }
 
+const DESKTOP_MODE: bool = false;
+const HOSTED_MODE: bool = true;
+
 impl Harness {
     /// A Neo with no CAPTCHA provider key.
     async fn new() -> Result<Self, Box<dyn Error>> {
@@ -85,35 +94,61 @@ impl Harness {
 
     /// A Neo with the chosen CAPTCHA solver.
     async fn with_solver(solver: Option<Arc<CaptchaSolver>>) -> Result<Self, Box<dyn Error>> {
-        Self::with_mode(solver, false).await
+        Self::with_mode::<false>(solver, DESKTOP_MODE).await
     }
 
     /// A browser with explicit event capabilities: the fake can emit native console events.
-    async fn with_mode(
+    async fn with_mode<const SCRIPT_CDP: bool>(
         solver: Option<Arc<CaptchaSolver>>,
         hosted: bool,
     ) -> Result<Self, Box<dyn Error>> {
-        Self::with_parts(solver, None, hosted).await
+        Self::with_tabs::<SCRIPT_CDP>(solver, hosted, Arc::new(TabRegistry::new())).await
+    }
+
+    /// [`Harness::with_mode`] over `tabs`, a registry the test built: one whose telemetry
+    /// records what its tab ledger reports, say.
+    async fn with_tabs<const SCRIPT_CDP: bool>(
+        solver: Option<Arc<CaptchaSolver>>,
+        hosted: bool,
+        tabs: Arc<TabRegistry>,
+    ) -> Result<Self, Box<dyn Error>> {
+        Self::with_native::<SCRIPT_CDP>(solver, hosted, tabs, NativeCapabilities::default()).await
+    }
+
+    /// [`Harness::with_tabs`] on a browser that reports `native`, for native-gated calls.
+    async fn with_native<const SCRIPT_CDP: bool>(
+        solver: Option<Arc<CaptchaSolver>>,
+        hosted: bool,
+        tabs: Arc<TabRegistry>,
+        native: NativeCapabilities,
+    ) -> Result<Self, Box<dyn Error>> {
+        Self::with_parts::<SCRIPT_CDP>(solver, None, hosted, tabs, native).await
     }
 
     /// A Neo with the chosen Jev client (`None`: no Jev key).
     async fn with_jev(jev: Option<Jev>) -> Result<Self, Box<dyn Error>> {
-        Self::with_parts(None, jev, false).await
+        Self::with_parts::<false>(
+            None,
+            jev,
+            DESKTOP_MODE,
+            Arc::new(TabRegistry::new()),
+            NativeCapabilities::default(),
+        )
+        .await
     }
 
-    async fn with_parts(
+    async fn with_parts<const SCRIPT_CDP: bool>(
         solver: Option<Arc<CaptchaSolver>>,
         jev: Option<Jev>,
         hosted: bool,
+        tabs: Arc<TabRegistry>,
+        native: NativeCapabilities,
     ) -> Result<Self, Box<dyn Error>> {
         let fake = FakeCdp::new();
-        let tabs = Arc::new(TabRegistry::new());
         let connect = Arc::clone(&fake);
-        let link = BrowserLink::start_with(
-            NativeCapabilities::default(),
-            Arc::clone(&tabs),
-            move || future::ready(connect.connect()),
-        );
+        let link = BrowserLink::start_with(native, Arc::clone(&tabs), move || {
+            future::ready(connect.connect())
+        });
         // Linked, with target discovery on, so a tab closed by the fake reaches the registry.
         within(async {
             while !link.is_ready() || fake.count("Target.setDiscoverTargets") == 0 {
@@ -156,6 +191,7 @@ impl Harness {
             PlaywrightFacade::start(Arc::clone(&link), hosted, Arc::default(), file_access, None);
         let mut registry = RegistryBuilder::default();
         let deps = BuiltinDeps {
+            script_cdp: SCRIPT_CDP,
             solver,
             jev,
             claims: Arc::clone(&claims),
@@ -179,6 +215,7 @@ impl Harness {
             sink,
             locks,
             takeover,
+            claims,
             holds,
             fits,
             settings,
@@ -216,7 +253,16 @@ impl Harness {
 
     /// A recorded script run with no task and no default page yet.
     fn run(&self) -> Result<(Arc<RunCtx>, RunGuard), Box<dyn Error>> {
-        let view = self.link.view().ok_or("the link is up")?;
+        self.run_withholding(browseros_core::WithheldFeatures::none())
+    }
+
+    /// [`Harness::run`] for a host that withholds `withheld` from the run, as a plan does.
+    fn run_withholding(
+        &self,
+        withheld: browseros_core::WithheldFeatures,
+    ) -> Result<(Arc<RunCtx>, RunGuard), Box<dyn Error>> {
+        let mut view = self.link.view().ok_or("the link is up")?;
+        view.view = view.view.withholding(withheld);
         let start = RunStart {
             id: RunId::new(),
             code: "await page.title()".to_owned(),
@@ -228,6 +274,35 @@ impl Harness {
             default_page: None,
             tabs_scope: TabsScope::Browser,
             access: None,
+            telemetry: Telemetry::noop().internal_run(),
+        };
+        Ok(RunCtx::start(&self.dispatcher, start))
+    }
+
+    /// A script run like [`Harness::run`], counted by `telemetry`, so its ops' navigation and
+    /// CAPTCHA metrics reach `telemetry`'s scrape.
+    fn run_reporting(
+        &self,
+        telemetry: &Telemetry,
+    ) -> Result<(Arc<RunCtx>, RunGuard), Box<dyn Error>> {
+        let view = self.link.view().ok_or("the link is up")?;
+        let id = RunId::new();
+        let start = RunStart {
+            id,
+            code: "await page.goto(url)".to_owned(),
+            request_id: None,
+            task_id: None,
+            host_data: None,
+            view,
+            deadline: Instant::now() + Defaults::RUN_TIMEOUT,
+            default_page: None,
+            tabs_scope: TabsScope::Browser,
+            access: None,
+            telemetry: telemetry.start_run(RunFacts {
+                run_id: &id,
+                task_id: None,
+                parent: None,
+            }),
         };
         Ok(RunCtx::start(&self.dispatcher, start))
     }
@@ -550,6 +625,77 @@ async fn a_load_the_browser_could_not_make_is_the_websites_failure() -> Result<(
     assert_eq!(
         row.error.map(|error| (error.owner, error.code)),
         Some((ErrorOwner::Website, "navigation_failed".to_owned()))
+    );
+    Ok(())
+}
+
+/// Navigation telemetry through the real door: a goto the network refused is a navigation and a
+/// navigation error by Chromium's name, while the op still fails as the website's; a goto the
+/// door refused before sending and an op that navigates nothing count nothing. The same with
+/// `trace.values` on and off: the metrics read the op's result, never its record.
+#[tokio::test]
+async fn a_goto_the_network_refused_counts_by_its_net_error() -> Result<(), Box<dyn Error>> {
+    for values in [Values::On, Values::Off] {
+        net_error_navigation(values).await?;
+    }
+    Ok(())
+}
+
+async fn net_error_navigation(values: Values) -> Result<(), Box<dyn Error>> {
+    let (telemetry, _probe) = Telemetry::in_memory(&TelemetryConfig::default());
+    let harness = Harness::new().await?;
+    harness.sink.record_policy(RecordPolicy {
+        values,
+        ..RecordPolicy::default()
+    });
+    let (run, guard) = harness.run_reporting(&telemetry)?;
+    let page = page_of(&value(
+        harness.submit(&run, "context.newPage", json!({})).await,
+    )?)?;
+    let refused = failure(
+        harness
+            .submit(
+                &run,
+                "page.goto",
+                json!({ "page": handle(&page), "url": "bank.example/login" }),
+            )
+            .await,
+    )?;
+    assert_eq!(
+        harness.fake.count("Page.navigate"),
+        0,
+        "refused before the browser was asked: {}",
+        refused.error
+    );
+    value(
+        harness
+            .submit(&run, "page.opener", json!({ "page": handle(&page) }))
+            .await,
+    )?;
+    harness.fake.answer(
+        "Page.navigate",
+        json!({ "frameId": "frame", "errorText": "net::ERR_NAME_NOT_RESOLVED" }),
+    );
+    let input = json!({
+        "page": handle(&page),
+        "url": "https://nowhere.invalid/",
+        "waitUntil": "load",
+    });
+    let failed = failure(within(harness.submit(&run, "page.goto", input)).await?)?;
+    assert_eq!(
+        (failed.error.owner(), failed.error.code()),
+        (ErrorOwner::Website, ErrorCode::NAVIGATION_FAILED),
+        "the op keeps its own outcome: {}",
+        failed.error
+    );
+    Harness::finish(guard);
+    assert_eq!(
+        Scrape::of(&telemetry)?.lines_of(&["neo_navigations_total", "neo_navigation_errors_total"]),
+        [
+            r#"neo_navigation_errors_total{error_type="name_not_resolved"} 1"#,
+            "neo_navigations_total 1",
+        ],
+        "{values:?}: one navigation sent, the one the network refused"
     );
     Ok(())
 }
@@ -1351,6 +1497,88 @@ async fn the_janitor_closes_idle_agent_tabs_through_the_door() -> Result<(), Box
     Ok(())
 }
 
+/// Waits until `done` holds for `neo_tab_count`, as `(agent, found, neo)` in a scrape.
+async fn tabs_until(
+    telemetry: &Telemetry,
+    done: impl Fn((u64, u64, u64)) -> bool,
+) -> Result<(), Box<dyn Error>> {
+    within(async {
+        while !Scrape::of(telemetry).is_ok_and(|scrape| done(scrape.open_tabs())) {
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+}
+
+/// Tab telemetry through the real ops, the janitor and the tab watch: a script's new tab is born
+/// the agent's (claimed when the engine names it, whatever the watch saw first), a script's close
+/// closes as `script`, the janitor's as `janitor` though it goes through the same `page.close`,
+/// and the owner's own close as `user`, each once.
+#[tokio::test]
+async fn tab_telemetry_names_who_opened_and_who_closed_each_tab() -> Result<(), Box<dyn Error>> {
+    let (telemetry, _probe) = Telemetry::in_memory(&TelemetryConfig::default());
+    let tabs = Arc::new(TabRegistry::new_with_telemetry(telemetry.clone()));
+    let harness = Harness::with_tabs::<false>(None, false, tabs).await?;
+    // The owner's tab, which also keeps the janitor from closing the browser's last tab.
+    let owners = harness.owner_tab("https://example.com/").await?;
+    tabs_until(&telemetry, |(_, found, _)| found == 1).await?;
+
+    let (run, guard) = harness.run()?;
+    let closed_by_script = page_of(&value(
+        harness.submit(&run, "context.newPage", json!({})).await,
+    )?)?;
+    let closed_by_janitor = page_of(&value(
+        harness.submit(&run, "context.newPage", json!({})).await,
+    )?)?;
+    tabs_until(&telemetry, |(agent, _, _)| agent == 2).await?;
+    value(
+        harness
+            .submit(
+                &run,
+                "page.close",
+                json!({ "page": handle(&closed_by_script) }),
+            )
+            .await,
+    )?;
+    Harness::finish(guard);
+    let later = Instant::now() + harness.settings.tab_idle_close();
+    within(harness.janitor().sweep(later))
+        .await?
+        .ok_or("the sweep ran")?;
+    assert!(
+        !harness.is_open(closed_by_janitor.tab).await?,
+        "the janitor closed the idle agent tab"
+    );
+    tabs_until(&telemetry, |(agent, _, _)| agent == 0).await?;
+    assert!(harness.fake.close_tab(owners.tab), "the fake had the tab");
+    tabs_until(&telemetry, |(_, found, _)| found == 0).await?;
+
+    let expected = [
+        r#"neo_tab_closed_total{neo_tab_close_reason="janitor",neo_tab_origin="agent"} 1"#,
+        r#"neo_tab_closed_total{neo_tab_close_reason="script",neo_tab_origin="agent"} 1"#,
+        r#"neo_tab_closed_total{neo_tab_close_reason="user",neo_tab_origin="found"} 1"#,
+        r#"neo_tab_opened_total{neo_tab_origin="agent"} 2"#,
+        r#"neo_tab_opened_total{neo_tab_origin="found"} 1"#,
+    ];
+    let counts = || {
+        Scrape::of(&telemetry)
+            .map(|scrape| scrape.lines_of(&["neo_tab_opened_total", "neo_tab_closed_total"]))
+    };
+    // The owner's close counts once its two-second wait is over.
+    within(async {
+        while !counts().is_ok_and(|lines| lines == expected) {
+            time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    assert_eq!(
+        counts()?,
+        expected,
+        "each tab opened and closed once, with who opened it and why it closed"
+    );
+    Ok(())
+}
+
 /// A host's five-minute idle setting
 /// applies at the next pass, and a tab in use stays open however long the use lasts. A tab is
 /// in use while a run that used it is in flight, a lock holds it, or a fit is on it, and its
@@ -1688,6 +1916,827 @@ async fn a_close_closes_the_tabs_current_target_after_a_swap() -> Result<(), Box
 }
 
 #[tokio::test]
+async fn script_cdp_off_does_not_resolve_even_a_lazy_page() -> Result<(), Box<dyn Error>> {
+    let harness = Harness::new().await?;
+    let owner = harness.owner_tab("https://owner.example/").await?;
+    let _lock = harness.lock(owner.tab, Reads::Block).await?;
+    assert!(
+        !harness
+            .dispatcher
+            .registry()
+            .listed()
+            .iter()
+            .any(|spec| spec.name == "neo.cdp"),
+        "the host did not enable raw CDP, so the description must not offer it"
+    );
+    let (run, _guard) = harness.run()?;
+    let creates = harness.fake.count("Browser.createTab");
+    let _claim = harness
+        .claims
+        .try_claim(owner.tab, OperationId::new(RunId::new(), 1))
+        .map_err(|holder| format!("tab already claimed by {holder}"))?;
+    let (op, reply) = harness
+        .submit_op(
+            &run,
+            "neo.cdp",
+            json!({
+                "method": "Browser.getWindows",
+                "page": { "$neo": "page", "tab": null },
+            }),
+        )
+        .await;
+    let refused = failure(reply)?;
+    assert_eq!(
+        (
+            refused.error.owner(),
+            refused.error.code(),
+            refused.delivery
+        ),
+        (
+            ErrorOwner::Host,
+            ErrorCode::CDP_UNAVAILABLE,
+            Delivery::NotSent
+        )
+    );
+    assert_eq!(
+        harness.fake.count("Browser.getWindows"),
+        0,
+        "off sends no raw command"
+    );
+    assert_eq!(
+        harness.fake.count("Browser.createTab"),
+        creates,
+        "off must not open the lazy page"
+    );
+    let row = harness.row(op).await?;
+    assert_eq!(
+        (row.tab, row.sent_at),
+        (None, None),
+        "the disabled method never targets or sends"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn script_cdp_refuses_link_commands_before_resolving_a_lazy_page()
+-> Result<(), Box<dyn Error>> {
+    let harness = Harness::with_mode::<true>(None, DESKTOP_MODE).await?;
+    let (run, _guard) = harness.run()?;
+    let creates = harness.fake.count("Browser.createTab");
+    for method in [
+        "Browser.close",
+        "Browser.crash",
+        "Browser.crashGpuProcess",
+        "Page.crash",
+        "Browser.setDownloadBehavior",
+        "Page.setDownloadBehavior",
+        "Target.setAutoAttach",
+        "Target.attachToTarget",
+        "Target.detachFromTarget",
+        "Target.setDiscoverTargets",
+        "Target.exposeDevToolsProtocol",
+        "Target.autoAttachRelated",
+        "Target.attachToBrowserTarget",
+        "Target.sendMessageToTarget",
+    ] {
+        let before = harness.fake.count(method);
+        let (op, reply) = harness
+            .submit_op(
+                &run,
+                "neo.cdp",
+                json!({
+                    "method": method,
+                    "page": { "$neo": "page", "tab": null },
+                }),
+            )
+            .await;
+        let refused = failure(reply)?;
+        assert_eq!(
+            (
+                refused.error.owner(),
+                refused.error.code(),
+                refused.delivery
+            ),
+            (
+                ErrorOwner::Script,
+                ErrorCode::UNSUPPORTED,
+                Delivery::NotSent
+            ),
+            "{method}"
+        );
+        assert_eq!(
+            harness.fake.count(method),
+            before,
+            "{method} never reaches CDP"
+        );
+        assert_eq!(
+            harness.row(op).await?.sent_at,
+            None,
+            "refused before the send boundary"
+        );
+    }
+    assert_eq!(
+        harness.fake.count("Browser.createTab"),
+        creates,
+        "a refused call must not open the lazy page"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn script_cdp_cannot_close_neos_reserved_tab_or_its_window() -> Result<(), Box<dyn Error>> {
+    let harness = Harness::with_mode::<true>(None, DESKTOP_MODE).await?;
+    let blank = blank_tab(&harness);
+    let tab = within(blank.ensure(Adopt::Allowed))
+        .await?
+        .ok_or("Neo's tab opened")?;
+    let (run, _guard) = harness.run()?;
+    let listing = run.view().list_pages().await?;
+    let neo = listing
+        .pages
+        .iter()
+        .find(|page| page.tab_id == tab)
+        .ok_or("core lists Neo's tab")?;
+    let window = neo.window_id.ok_or("Neo's tab belongs to a window")?;
+    let native_tab = run
+        .view()
+        .cdp("Browser.getTabInfo", json!({ "tabId": tab.0 }), None)
+        .await?;
+    // Chromium's page and tab target IDs both resolve to one native tab. The fake's normal
+    // lookup accepts tab IDs only, so supply that same tab record for both target aliases.
+    harness.fake.answer("Browser.getTabInfo", native_tab);
+    let tab_target = format!("tab-target-{}", tab.0);
+    for (method, params) in [
+        (
+            "Target.closeTarget",
+            json!({ "targetId": neo.target_id.as_str() }),
+        ),
+        ("Target.closeTarget", json!({ "targetId": tab_target })),
+        ("Browser.closeTab", json!({ "tabId": tab.0 })),
+        (
+            "Browser.closeTab",
+            json!({ "targetId": neo.target_id.as_str() }),
+        ),
+        ("Browser.closeTab", json!({ "targetId": tab_target })),
+        ("Browser.closeWindow", json!({ "windowId": window.0 })),
+    ] {
+        let before = harness.fake.count(method);
+        let (op, reply) = harness
+            .submit_op(
+                &run,
+                "neo.cdp",
+                json!({ "method": method, "params": params }),
+            )
+            .await;
+        let refused = failure(reply)?;
+        assert_eq!(
+            (
+                refused.error.owner(),
+                refused.error.code(),
+                refused.delivery
+            ),
+            (
+                ErrorOwner::Script,
+                ErrorCode::UNSUPPORTED,
+                Delivery::NotSent
+            ),
+            "Neo's reserved blank tab must be protected before {method} is sent"
+        );
+        assert!(
+            refused.error.message().contains("blank tab"),
+            "the refusal explains Neo's reserved tab"
+        );
+        assert_eq!(
+            harness.fake.count(method),
+            before,
+            "{method} never reaches the browser"
+        );
+        assert_eq!(harness.row(op).await?.sent_at, None);
+    }
+    assert!(harness.is_open(tab).await?, "Neo's keeper tab remains open");
+    Ok(())
+}
+
+#[tokio::test]
+async fn script_cdp_calls_on_any_page_are_refused_under_a_lock_then_work_after_unlock()
+-> Result<(), Box<dyn Error>> {
+    let harness = Harness::with_mode::<true>(None, DESKTOP_MODE).await?;
+    let locked = harness.owner_tab("https://owner.example/").await?;
+    let mine = harness.owner_tab("https://agent.example/").await?;
+    let (run, _guard) = harness.run()?;
+    let inputs = [
+        json!({ "method": "Browser.getWindows" }),
+        json!({ "method": "Browser.getWindows", "page": handle(&mine) }),
+    ];
+    for reads in [Reads::Allow, Reads::Block] {
+        let lock = harness.lock(locked.tab, reads).await?;
+        let before = harness.fake.count("Browser.getWindows");
+        for input in &inputs {
+            let refused = failure(harness.submit(&run, "neo.cdp", input.clone()).await)?;
+            assert_eq!(
+                (
+                    refused.error.owner(),
+                    refused.error.code(),
+                    refused.delivery
+                ),
+                (
+                    ErrorOwner::Host,
+                    ErrorCode::OWNER_HAS_CONTROL,
+                    Delivery::NotSent
+                ),
+                "every enabled raw call must be refused even through another unlocked page"
+            );
+        }
+        assert_eq!(
+            harness.fake.count("Browser.getWindows"),
+            before,
+            "a page session does not narrow a raw command to that page"
+        );
+        harness.locks.unlock_host(lock.id)?;
+        for input in &inputs {
+            value(harness.submit(&run, "neo.cdp", input.clone()).await)?;
+        }
+        assert_eq!(
+            harness.fake.count("Browser.getWindows"),
+            before + inputs.len(),
+            "unlock restores both browser-level and page-session raw calls"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn script_cdp_respects_a_captcha_claim_on_any_page_until_released()
+-> Result<(), Box<dyn Error>> {
+    let harness = Harness::with_mode::<true>(None, DESKTOP_MODE).await?;
+    let solving = harness.owner_tab("https://captcha.example/").await?;
+    let mine = harness.owner_tab("https://agent.example/").await?;
+    let (run, _guard) = harness.run()?;
+    let claim = harness
+        .claims
+        .try_claim(solving.tab, OperationId::new(RunId::new(), 1))
+        .map_err(|holder| format!("tab already claimed by {holder}"))?;
+    let inputs = [
+        json!({ "method": "Browser.getWindows" }),
+        json!({ "method": "Browser.getWindows", "page": handle(&mine) }),
+    ];
+    let before = harness.fake.count("Browser.getWindows");
+    for input in &inputs {
+        let refused = failure(harness.submit(&run, "neo.cdp", input.clone()).await)?;
+        assert_eq!(
+            (
+                refused.error.owner(),
+                refused.error.code(),
+                refused.delivery
+            ),
+            (ErrorOwner::Script, ErrorCode::PAGE_BUSY, Delivery::NotSent),
+            "raw CDP may reach the solving tab even through an unrelated page"
+        );
+    }
+    assert_eq!(
+        harness.fake.count("Browser.getWindows"),
+        before,
+        "no raw command is sent while another operation holds a claim"
+    );
+    drop(claim);
+    for input in &inputs {
+        value(harness.submit(&run, "neo.cdp", input.clone()).await)?;
+    }
+    assert_eq!(
+        harness.fake.count("Browser.getWindows"),
+        before + inputs.len(),
+        "claim release restores browser-level and page-session raw calls"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn script_cdp_releases_a_sent_calls_answer_when_a_captcha_claim_begins()
+-> Result<(), Box<dyn Error>> {
+    let harness = Harness::with_mode::<true>(None, DESKTOP_MODE).await?;
+    let solving = harness.owner_tab("https://captcha.example/").await?;
+    let mine = harness.owner_tab("https://agent.example/").await?;
+    harness.fake.serve("https://after.example/", "After");
+    let (run, _guard) = harness.run()?;
+    for (method, input) in [
+        (
+            "Browser.getWindows",
+            json!({ "method": "Browser.getWindows" }),
+        ),
+        (
+            "Page.navigate",
+            json!({
+                "method": "Page.navigate", "params": { "url": "https://after.example/" },
+                "page": handle(&mine),
+            }),
+        ),
+    ] {
+        harness.fake.hold_next(method);
+        let before = harness.fake.count(method);
+        let pending = harness
+            .dispatcher
+            .submit(&run, Call::script("neo.cdp".to_owned(), input, None));
+        let operation = pending.operation();
+        within(async {
+            while harness.fake.count(method) == before {
+                time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        // The browser already received the command; the claim cannot prevent that write.
+        let claim = harness
+            .claims
+            .try_claim(solving.tab, OperationId::new(RunId::new(), 1))
+            .map_err(|holder| format!("tab already claimed by {holder}"))?;
+        harness.fake.release_held();
+        let reply = within(pending.wait()).await?;
+        let raw: String = serde_json::from_value(value(reply)?)?;
+        assert_eq!(
+            raw, "{}",
+            "a later claim must not withhold the browser's answer"
+        );
+        let row = harness.row(operation).await?;
+        assert_eq!(row.delivery, Some(Delivery::Done));
+        assert!(
+            row.sent_at.is_some(),
+            "the command passed the send boundary"
+        );
+        assert_eq!(harness.fake.count(method), before + 1);
+        drop(claim);
+    }
+    let listing = run.view().list_pages().await?;
+    assert!(
+        listing
+            .pages
+            .iter()
+            .any(|page| { page.tab_id == mine.tab && page.url == "https://after.example/" }),
+        "the page-scoped command acted before the claim began"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn script_cdp_rechecks_a_captcha_claim_taken_after_admission_before_send()
+-> Result<(), Box<dyn Error>> {
+    let harness = Harness::with_mode::<true>(None, DESKTOP_MODE).await?;
+    let solving = harness.owner_tab("https://captcha.example/").await?;
+    let victim = harness.owner_tab("https://victim.example/").await?;
+    let (run, _guard) = harness.run()?;
+    harness.fake.hold_next("Browser.getTabInfo");
+    let lookups = harness.fake.count("Browser.getTabInfo");
+    let closes = harness.fake.count("Browser.closeTab");
+    let pending = harness.dispatcher.submit(
+        &run,
+        Call::script(
+            "neo.cdp".to_owned(),
+            json!({
+                "method": "Browser.closeTab",
+                "params": { "targetId": format!("target-{}", victim.tab.0) },
+            }),
+            None,
+        ),
+    );
+    let operation = pending.operation();
+    // Reserved-tab lookup waits after admission, before the raw command's send recheck.
+    within(async {
+        while harness.fake.count("Browser.getTabInfo") == lookups {
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    let _claim = harness
+        .claims
+        .try_claim(solving.tab, OperationId::new(RunId::new(), 1))
+        .map_err(|holder| format!("tab already claimed by {holder}"))?;
+    harness.fake.release_held();
+    let refused = failure(within(pending.wait()).await?)?;
+    assert_eq!(
+        (
+            refused.error.owner(),
+            refused.error.code(),
+            refused.delivery
+        ),
+        (ErrorOwner::Script, ErrorCode::PAGE_BUSY, Delivery::NotSent),
+        "a claim taken during preflight must stop the command at the send boundary"
+    );
+    assert_eq!(harness.fake.count("Browser.closeTab"), closes);
+    assert_eq!(harness.row(operation).await?.sent_at, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn script_cdp_protocol_errors_are_the_scripts_but_link_and_session_failures_are_neos()
+-> Result<(), Box<dyn Error>> {
+    let harness = Harness::with_mode::<true>(None, DESKTOP_MODE).await?;
+    for (error, owner, delivery) in [
+        (
+            CdpError::Protocol {
+                code: -32000,
+                message: "No tab with given id".to_owned(),
+            },
+            ErrorOwner::Script,
+            Delivery::Done,
+        ),
+        (CdpError::ConnectionLost, ErrorOwner::Neo, Delivery::Unknown),
+        (CdpError::SessionGone, ErrorOwner::Neo, Delivery::Unknown),
+    ] {
+        harness.fake.fail("Browser.getWindows", error);
+        let (run, _guard) = harness.run()?;
+        let refused = failure(
+            harness
+                .submit(&run, "neo.cdp", json!({ "method": "Browser.getWindows" }))
+                .await,
+        )?;
+        assert_eq!(
+            (refused.error.owner(), refused.delivery),
+            (owner, delivery),
+            "a protocol answer belongs to the script; an unconfirmed link or session needs Neo"
+        );
+        if owner == ErrorOwner::Script {
+            assert_eq!(
+                refused.error.code(),
+                ErrorCode::CDP_ERROR,
+                "protocol replies use the stable script CDP code"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn script_cdp_close_uses_the_scripts_command_when_the_lookup_cannot_identify_a_tab()
+-> Result<(), Box<dyn Error>> {
+    let harness = Harness::with_mode::<true>(None, DESKTOP_MODE).await?;
+    harness.fake.fail(
+        "Browser.getTabInfo",
+        CdpError::Protocol {
+            code: -32000,
+            message: "No web contents in the target".to_owned(),
+        },
+    );
+    harness
+        .fake
+        .answer("Target.closeTarget", json!({ "success": true }));
+    let (run, _guard) = harness.run()?;
+    let (op, reply) = harness
+        .submit_op(
+            &run,
+            "neo.cdp",
+            json!({
+                "method": "Target.closeTarget", "params": { "targetId": "shared-worker" },
+            }),
+        )
+        .await;
+    let transported: String = serde_json::from_value(value(reply)?)?;
+    let answer: Value = serde_json::from_str(&transported)?;
+    assert_eq!(
+        answer,
+        json!({ "success": true }),
+        "a non-tab target can still be closed"
+    );
+    assert_eq!(
+        harness.row(op).await?.delivery,
+        Some(Delivery::Done),
+        "the original close reached the browser and was confirmed"
+    );
+
+    harness.fake.unanswer("Target.closeTarget");
+    let refused = failure(
+        harness
+            .submit(
+                &run,
+                "neo.cdp",
+                json!({
+                    "method": "Target.closeTarget", "params": { "targetId": "unknown-target" },
+                }),
+            )
+            .await,
+    )?;
+    assert_eq!(
+        (
+            refused.error.owner(),
+            refused.error.code(),
+            refused.delivery
+        ),
+        (ErrorOwner::Script, ErrorCode::CDP_ERROR, Delivery::Done),
+        "the browser answers the original close, not Neo's lookup"
+    );
+    assert!(
+        refused
+            .error
+            .message()
+            .contains("No target with given id found"),
+        "return the original close error rather than the lookup error"
+    );
+
+    for error in [CdpError::ConnectionLost, CdpError::SessionGone] {
+        harness.fake.fail("Browser.getTabInfo", error);
+        let before = harness.fake.count("Target.closeTarget");
+        let refused = failure(
+            harness
+                .submit(
+                    &run,
+                    "neo.cdp",
+                    json!({
+                        "method": "Target.closeTarget", "params": { "targetId": "shared-worker" },
+                    }),
+                )
+                .await,
+        )?;
+        assert_eq!(
+            (refused.error.owner(), refused.delivery),
+            (ErrorOwner::Neo, Delivery::NotSent),
+            "a broken lookup connection or session cannot safely send the close"
+        );
+        assert_eq!(
+            harness.fake.count("Target.closeTarget"),
+            before,
+            "the broken lookup link must not send a close"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn script_cdp_round_trips_params_and_records_a_write() -> Result<(), Box<dyn Error>> {
+    let harness = Harness::with_mode::<true>(None, DESKTOP_MODE).await?;
+    assert!(
+        harness
+            .dispatcher
+            .registry()
+            .listed()
+            .iter()
+            .any(|spec| spec.name == "neo.cdp"),
+        "an enabled host offers the call in the run description"
+    );
+    harness.fake.answer(
+        "Browser.getWindows",
+        json!({ "windows": [{ "windowId": 42 }] }),
+    );
+    let (run, _guard) = harness.run()?;
+    let params = json!({ "example": [1, true, { "name": "same" }] });
+    let (op, reply) = harness
+        .submit_op(
+            &run,
+            "neo.cdp",
+            json!({
+                "method": "Browser.getWindows", "params": params,
+            }),
+        )
+        .await;
+    let transported: String = serde_json::from_value(value(reply)?)?;
+    let answer: Value = serde_json::from_str(&transported)?;
+    assert_eq!(answer, json!({ "windows": [{ "windowId": 42 }] }));
+    assert_eq!(
+        harness.first_params("Browser.getWindows")?,
+        params,
+        "raw params survive unchanged"
+    );
+    let row = harness.row(op).await?;
+    assert_eq!(
+        (row.name.as_str(), row.effect, row.delivery),
+        ("neo.cdp", Effect::Write, Some(Delivery::Done)),
+        "even a read command is accounted as a possible write"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn script_cdp_native_capability_refusals_are_host_owned_and_not_sent()
+-> Result<(), Box<dyn Error>> {
+    let harness = Harness::with_mode::<true>(None, DESKTOP_MODE).await?;
+    let (run, _guard) = harness.run()?;
+    let (op, reply) = harness
+        .submit_op(&run, "neo.cdp", json!({ "method": "Browser.getProfiles" }))
+        .await;
+    let refused = failure(reply)?;
+    assert_eq!(
+        (
+            refused.error.owner(),
+            refused.error.code(),
+            refused.delivery
+        ),
+        (ErrorOwner::Host, ErrorCode::UNSUPPORTED, Delivery::NotSent),
+        "the deployment's unknown native version prevents the command from being sent"
+    );
+    assert_eq!(harness.fake.count("Browser.getProfiles"), 0);
+    assert_eq!(harness.row(op).await?.sent_at, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn script_cdp_withholds_page_data_when_takeover_blocks_reads_before_reply()
+-> Result<(), Box<dyn Error>> {
+    let harness = Harness::with_mode::<true>(None, DESKTOP_MODE).await?;
+    let page = harness.owner_tab("https://bank.example/").await?;
+    harness.fake.answer(
+        "Runtime.evaluate",
+        json!({ "result": { "value": OWNERS_TEXT } }),
+    );
+    harness.fake.hold_next("Runtime.evaluate");
+    let (run, _guard) = harness.run()?;
+    let before = harness.fake.count("Runtime.evaluate");
+    let pending = harness.dispatcher.submit(
+        &run,
+        Call::script(
+            "neo.cdp".to_owned(),
+            json!({ "method": "Runtime.evaluate", "page": handle(&page) }),
+            None,
+        ),
+    );
+    let operation = pending.operation();
+    within(async {
+        while harness.fake.count("Runtime.evaluate") == before {
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    let (lock, reply) = tokio::join!(harness.lock(page.tab, Reads::Block), async {
+        while !harness.takeover.is_locked(page.tab) {
+            time::sleep(Duration::from_millis(5)).await;
+        }
+        harness.fake.release_held();
+        pending.wait().await
+    });
+    harness.locks.unlock_host(lock?.id)?;
+    assert_withheld_by_the_lock(&harness, operation, reply, Answers::Read).await?;
+    Ok(())
+}
+
+/// A host that withholds profile targeting from a run (a plan without it) gets raw profile
+/// commands refused as a plan matter, with nothing sent; the same run without it reaches them.
+#[tokio::test]
+async fn script_cdp_refuses_profile_commands_the_host_withholds() -> Result<(), Box<dyn Error>> {
+    let capable = NativeCapabilities::from_browseros_version(Some("0.53.0.1"));
+    let harness =
+        Harness::with_native::<true>(None, DESKTOP_MODE, Arc::new(TabRegistry::new()), capable)
+            .await?;
+    harness
+        .fake
+        .answer("Browser.getProfiles", json!({ "profiles": [] }));
+    let withheld = browseros_core::WithheldFeatures::none()
+        .with(browseros_core::NativeFeature::ProfileTargeting);
+    for method in ["Browser.getProfiles", "Browser.loadProfile"] {
+        let (run, _guard) = harness.run_withholding(withheld)?;
+        let reply = harness
+            .dispatcher
+            .submit(
+                &run,
+                Call::script("neo.cdp".to_owned(), json!({ "method": method }), None),
+            )
+            .wait()
+            .await;
+        let text = format!("{reply:?}");
+        assert!(
+            text.contains("plan_feature_unavailable"),
+            "{method}: {text}"
+        );
+        assert_eq!(harness.fake.count(method), 0, "{method} was sent");
+    }
+    let (run, _guard) = harness.run()?;
+    let reply = harness
+        .dispatcher
+        .submit(
+            &run,
+            Call::script(
+                "neo.cdp".to_owned(),
+                json!({ "method": "Browser.getProfiles" }),
+                None,
+            ),
+        )
+        .wait()
+        .await;
+    assert!(!format!("{reply:?}").contains("plan_feature_unavailable"));
+    assert_eq!(harness.fake.count("Browser.getProfiles"), 1);
+    Ok(())
+}
+
+#[test]
+fn script_cdp_keeps_sdk_shaped_json_as_plain_data_in_quickjs() -> Result<(), TestError> {
+    on_neo_runtime(async {
+        let harness = Harness::with_mode::<true>(None, DESKTOP_MODE)
+            .await
+            .map_err(|error| error.to_string())?;
+        let data = json!({
+            "bytes": { "$neo": "bytes", "base64": "QQ==" },
+            "page": { "$neo": "page", "tab": 999 },
+            "nested": [{ "$neo": "bytes", "base64": "Qg==" }],
+        });
+        harness.fake.answer("Browser.getWindows", data.clone());
+        let (run, _guard) = harness.run().map_err(|error| error.to_string())?;
+        let script = Script {
+            code: "const raw = await neo.cdp('Browser.getWindows');
+                   return { raw, bytesIsView: ArrayBuffer.isView(raw.bytes) };"
+                .to_owned(),
+            page: None,
+            pages: Vec::new(),
+            observed: None,
+        };
+        match run_script(&run, &harness.dispatcher, script).await.outcome {
+            ScriptOutcome::Returned(value) => assert_eq!(
+                value,
+                json!({
+                    "raw": data, "bytesIsView": false,
+                })
+            ),
+            other => return Err(format!("expected untouched CDP JSON, got {other:?}").into()),
+        }
+        Ok(())
+    })
+}
+
+#[tokio::test]
+async fn script_cdp_cancellation_after_send_reports_unknown() -> Result<(), Box<dyn Error>> {
+    let harness = Harness::with_mode::<true>(None, DESKTOP_MODE).await?;
+    harness.fake.hang("Browser.getWindows");
+    let (run, _guard) = harness.run()?;
+    let pending = harness.dispatcher.submit(
+        &run,
+        Call::script(
+            "neo.cdp".to_owned(),
+            json!({ "method": "Browser.getWindows" }),
+            None,
+        ),
+    );
+    within(async {
+        while harness.fake.count("Browser.getWindows") == 0 {
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    assert_eq!(
+        harness.first_params("Browser.getWindows")?,
+        json!({}),
+        "omitted params are an empty object"
+    );
+    run.stop(StopReason::CallerLeft);
+    let refused = failure(within(pending.wait()).await?)?;
+    assert_eq!(
+        refused.delivery,
+        Delivery::Unknown,
+        "a sent command with no answer may have acted"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn script_cdp_uses_the_admitted_tabs_session_and_takeover_rules() -> Result<(), Box<dyn Error>>
+{
+    let harness = Harness::with_mode::<true>(None, DESKTOP_MODE).await?;
+    let (run, _guard) = harness.run()?;
+    let page = harness.owner_tab("https://before.example/").await?;
+    harness.fake.serve("https://after.example/", "After");
+    let (op, reply) = harness
+        .submit_op(
+            &run,
+            "neo.cdp",
+            json!({
+                "method": "Page.navigate", "params": { "url": "https://after.example/" },
+                "page": handle(&page),
+            }),
+        )
+        .await;
+    value(reply)?;
+    let listing = run.view().list_pages().await?;
+    assert!(
+        listing
+            .pages
+            .iter()
+            .any(|listed| listed.tab_id == page.tab && listed.url == "https://after.example/"),
+        "the fake navigates only when Page.navigate arrives on this tab's own attached session"
+    );
+    assert_eq!(
+        harness.row(op).await?.tab,
+        Some(page.tab),
+        "the trace targets the admitted tab"
+    );
+    let _lock = harness.lock(page.tab, Reads::Allow).await?;
+    let before = harness.fake.count("Page.navigate");
+    let refused = failure(
+        harness
+            .submit(
+                &run,
+                "neo.cdp",
+                json!({
+                    "method": "Page.navigate", "params": { "url": "https://blocked.example/" },
+                    "page": handle(&page),
+                }),
+            )
+            .await,
+    )?;
+    assert_eq!(
+        (refused.error.code(), refused.delivery),
+        (ErrorCode::OWNER_HAS_CONTROL, Delivery::NotSent)
+    );
+    assert_eq!(
+        harness.fake.count("Page.navigate"),
+        before,
+        "a takeover refuses raw page writes too"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn solving_without_a_provider_key_is_the_deployments_to_fix() -> Result<(), Box<dyn Error>> {
     let harness = Harness::new().await?;
     assert!(
@@ -1717,7 +2766,7 @@ async fn solving_without_a_provider_key_is_the_deployments_to_fix() -> Result<()
 }
 
 #[tokio::test]
-async fn a_solve_answers_its_verdict_as_a_value() -> Result<(), Box<dyn Error>> {
+async fn a_solve_answers_what_neo_did_as_a_value() -> Result<(), Box<dyn Error>> {
     let harness = Harness::with_solver(Some(placeholder_solver()?)).await?;
     assert!(
         harness
@@ -1735,16 +2784,32 @@ async fn a_solve_answers_its_verdict_as_a_value() -> Result<(), Box<dyn Error>> 
         .await;
     let answer = value(reply)?;
     // The fake browser answers the frame-tree read detection starts with `{}`, which the solver
-    // takes for a browser error: it cannot tell whether a CAPTCHA blocks the page.
+    // takes for a browser error before any solve attempt ran.
     assert_eq!(
-        (answer["verdict"].as_str(), answer["reason"].as_str()),
-        (Some("unknown"), Some("browser_error")),
+        answer.get("verdict"),
+        None,
+        "verdict is not part of the wire contract: {answer}"
+    );
+    assert_eq!(
+        (
+            answer["attempted"].as_bool(),
+            answer.get("type"),
+            answer["method"].as_str(),
+            answer["reason"].as_str(),
+        ),
+        (
+            Some(false),
+            Some(&Value::Null),
+            Some("none"),
+            Some("browser_error"),
+        ),
         "{answer}"
     );
     assert_eq!(
         answer["message"],
-        "Neo could not tell whether the CAPTCHA passed (a browser call failed); look at the page \
-         again before acting.",
+        "A browser call failed before Neo could attempt a solve; Neo cannot tell whether the page \
+         is clear — inspect a fresh snapshot and screenshot before continuing, and hand off to \
+         the user if a check still blocks it.",
         "claw-sdk's own line, not the crate's MCP wording"
     );
     assert_eq!(answer["paidTasks"], 0, "no provider was ever asked");
@@ -1753,7 +2818,61 @@ async fn a_solve_answers_its_verdict_as_a_value() -> Result<(), Box<dyn Error>> 
     assert_eq!(
         (row.outcome, row.delivery),
         (Some(Outcome::Ok), Some(Delivery::Done)),
-        "every verdict is a value, and the solver may have acted, so it was sent"
+        "every completed solve is a value, and the solver may have acted, so it was sent"
+    );
+    Ok(())
+}
+
+/// CAPTCHA telemetry through the real door and solver: a solve that returned an outcome counts
+/// once by family, verdict and reason, with no spend when nothing was paid, and with
+/// `trace.values` off, as a production host records; a call refused before any solve (no
+/// provider key) counts nothing.
+#[tokio::test]
+async fn a_solve_that_returned_an_outcome_is_counted_and_a_refused_one_is_not()
+-> Result<(), Box<dyn Error>> {
+    const SOLVES: [&str; 3] = [
+        "neo_captcha_solves_total",
+        "neo_captcha_reasons_total",
+        "neo_captcha_spend_total",
+    ];
+    let (telemetry, _probe) = Telemetry::in_memory(&TelemetryConfig::default());
+    let keyless = Harness::new().await?;
+    let (run, guard) = keyless.run_reporting(&telemetry)?;
+    let owners = keyless.owner_tab("https://example.com/").await?;
+    let refused = failure(
+        keyless
+            .submit(&run, "neo.solveCaptcha", json!({ "page": handle(&owners) }))
+            .await,
+    )?;
+    assert_eq!(refused.error.code(), ErrorCode::CAPTCHA_UNAVAILABLE);
+    Harness::finish(guard);
+    assert_eq!(
+        Scrape::of(&telemetry)?.lines_of(&SOLVES),
+        Vec::<String>::new(),
+        "no solve ran"
+    );
+
+    let harness = Harness::with_solver(Some(placeholder_solver()?)).await?;
+    harness.sink.record_policy(RecordPolicy {
+        values: Values::Off,
+        ..RecordPolicy::default()
+    });
+    let (run, guard) = harness.run_reporting(&telemetry)?;
+    let owners = harness.owner_tab("https://example.com/").await?;
+    let answer = value(
+        harness
+            .submit(&run, "neo.solveCaptcha", json!({ "page": handle(&owners) }))
+            .await,
+    )?;
+    Harness::finish(guard);
+    assert_eq!(answer["reason"], "browser_error", "{answer}");
+    assert_eq!(
+        Scrape::of(&telemetry)?.lines_of(&SOLVES),
+        [
+            r#"neo_captcha_reasons_total{neo_captcha_reason="browser_error"} 1"#,
+            r#"neo_captcha_solves_total{neo_captcha_family="none",neo_captcha_verdict="failed"} 1"#,
+        ],
+        "the fake browser's empty frame tree fails detection before any CAPTCHA or provider"
     );
     Ok(())
 }
@@ -1844,6 +2963,48 @@ async fn a_solve_the_run_stops_after_it_was_sent_is_unknown() -> Result<(), Box<
         harness.row(operation).await?.delivery,
         Some(Delivery::Unknown)
     );
+    Ok(())
+}
+
+/// A solve the run stops mid-way still returns an outcome, and it is counted: the solver may
+/// have paid for it, and a race on the stop would drop it before the count.
+#[tokio::test]
+async fn a_solve_the_run_stops_mid_way_is_still_counted() -> Result<(), Box<dyn Error>> {
+    let (telemetry, _probe) = Telemetry::in_memory(&TelemetryConfig::default());
+    let harness = Harness::with_solver(Some(placeholder_solver()?)).await?;
+    let (run, guard) = harness.run_reporting(&telemetry)?;
+    let owners = harness.owner_tab("https://example.com/").await?;
+    harness.fake.hang("Page.getFrameTree");
+    let pending = harness.dispatcher.submit(&run, solve(&owners));
+    within(async {
+        while harness.fake.count("Page.getFrameTree") == 0 {
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+
+    run.stop(StopReason::CallerLeft);
+    let stopped = failure(within(pending.wait()).await?)?;
+    assert_eq!(
+        (stopped.error.code(), stopped.delivery),
+        (ErrorCode::CANCELLED, Delivery::Unknown),
+        "the reply is still the stop's: {}",
+        stopped.error
+    );
+    Harness::finish(guard);
+    let counted = [
+        r#"neo_captcha_reasons_total{neo_captcha_reason="caller_cancelled"} 1"#,
+        r#"neo_captcha_solves_total{neo_captcha_family="none",neo_captcha_verdict="cancelled"} 1"#,
+    ];
+    // The solver answers its stop on its own task, just after the door answered the script.
+    within(async {
+        while !Scrape::of(&telemetry).is_ok_and(|scrape| {
+            scrape.lines_of(&["neo_captcha_solves_total", "neo_captcha_reasons_total"]) == counted
+        }) {
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
     Ok(())
 }
 
@@ -2023,6 +3184,16 @@ async fn every_playwright_op_is_one_listed_script_method_with_the_crates_spec()
                 "events.listen" | "events.next" | "page.locatorHandlerTriggered" | "page.frames"
             ),
             "{}: only the prelude's own work is cut quietly when the run ends",
+            spec.name
+        );
+        assert_eq!(
+            spec.metrics == OpMetrics::Housekeeping,
+            matches!(
+                spec.name,
+                "events.listen" | "events.next" | "page.locatorHandlerTriggered" | "page.frames"
+            ),
+            "{}: only the prelude's own work stays out of the op metrics, as it grows with open \
+             tabs rather than with the script's work",
             spec.name
         );
         let Listing::Grouped(line) = spec.listing else {
@@ -3130,45 +4301,56 @@ impl Method for InFlightClose {
     }
 }
 
-/// Fills the page-event ring while preserving every event on the fake CDP transport.
-async fn fill_event_ring(
+/// Pushes the closes of `targets` out of the event log, the way the log lets one go. Each tab
+/// keeps its own ring, so another tab's records never push a close out; a closed tab's ring goes
+/// only once `CLOSED_RINGS` (1,024) later tabs closed (neo-playwright's `event_hub.rs`). So this
+/// opens, reports and closes owner tabs in batches until no ring holds a close of `targets`.
+///
+/// It counts no records: the watcher's passes attach observers to the churned tabs, and can
+/// attach again a target the test destroyed by event alone (the fake still lists its tab), all
+/// of which write records of their own. Each batch instead waits for its last tab's close: the
+/// watcher applies a tab's URL before its destroy, and its events in order, so by then every
+/// tab of the batch was reported and closed. A close written after its ring went is dropped, so
+/// the answer stays.
+async fn push_closes_out_of_the_log(
     harness: &Harness,
-    noise: &PageRef,
-    close_seq: u64,
+    targets: &[&TargetId],
 ) -> Result<(), Box<dyn Error>> {
+    const BATCH: u64 = 25;
+    /// Well past `CLOSED_RINGS`, so a close that will not leave fails here, not by hanging.
+    const MOST: u64 = 4_000;
     let pw = harness.playwright.get().await;
-    // The generic fake returns an empty Target.getTargetInfo for opener reads. Supply the
-    // attachment event that a real browser uses to bind this console stream to its target.
-    let noise_target = harness
-        .link
-        .page(noise.tab)
-        .await
-        .ok_or("noise cached")?
-        .target_id;
-    assert!(harness.fake.page_event(
-        noise.tab,
-        "Target.attachedToTarget",
-        json!({
-            "sessionId": format!("session-{}", noise_target.as_str()),
-            "targetInfo": {"targetId":noise_target, "type":"page", "url":"https://noise.example/"}
-        })
-    ));
-    for batch in 1..=64 {
-        for call in 0..16 {
-            // Each call its own stamp, as Chromium's are: identical reports are one replayed.
-            assert!(harness.fake.page_event(
-                noise.tab,
-                "Runtime.consoleAPICalled",
-                json!({
-                    "type":"log", "args":[{"type":"string","value":"noise"}],
-                    "executionContextId":1, "timestamp": batch * 16 + call
-                })
-            ));
+    let mut churned = 0;
+    while targets
+        .iter()
+        .any(|target| pw.closed_target(target).is_some())
+    {
+        if churned >= MOST {
+            return Err(format!("a close stayed in the log past {MOST} later closes").into());
         }
-        // Backpressure the fake's transport so this tests event-log eviction, with every
-        // record delivered to the watcher, independently of transport-ring capacity.
+        let mut tabs = Vec::new();
+        for slot in 0..BATCH {
+            let url = format!("https://closed-{}.example/", churned + slot);
+            // Straight on the fake, not through core's listing, which would also let discovery
+            // report again a target the test destroyed by event alone.
+            let tab = harness.fake.open_tab(&url, "Closed");
+            // The fake announces a target with no URL, named `target-<tab>` (`FakeCdp`); this
+            // event makes the watcher report it.
+            let target = TargetId(format!("target-{}", tab.0));
+            assert!(harness.fake.page_event(
+                tab,
+                "Target.targetInfoChanged",
+                json!({ "targetInfo": {"targetId":target,"type":"page","url":url} })
+            ));
+            tabs.push((tab, target));
+        }
+        churned += BATCH;
+        for (tab, _) in &tabs {
+            assert!(harness.fake.close_tab(*tab));
+        }
+        let last = tabs.last().map(|(_, target)| target).ok_or("a batch")?;
         within(async {
-            while pw.event_head() < close_seq + batch * 16 {
+            while pw.closed_target(last).is_none() {
                 time::sleep(Duration::from_millis(1)).await;
             }
         })
@@ -3249,7 +4431,7 @@ async fn evicted_close_case(name: &'static str, rebind: bool) -> Result<(), Box<
     let (run, _guard) = harness.run()?;
     let EventTabs {
         page,
-        noise,
+        noise: _,
         target,
     } = prepare_event_tabs(&harness, &run).await?;
     let pw = harness.playwright.get().await;
@@ -3280,7 +4462,7 @@ async fn evicted_close_case(name: &'static str, rebind: bool) -> Result<(), Box<
     let close_seq = pw
         .closed_target(&target)
         .ok_or("copied close is retained")?;
-    fill_event_ring(&harness, &noise, close_seq).await?;
+    push_closes_out_of_the_log(&harness, &[&target]).await?;
     assert_eq!(
         pw.closed_target(&target),
         None,
@@ -3577,7 +4759,7 @@ async fn a_native_pump_retains_both_target_bound_subscriptions_after_eviction()
     let (run, _guard) = harness.run()?;
     let EventTabs {
         page,
-        noise,
+        noise: _,
         target: old,
     } = prepare_event_tabs(&harness, &run).await?;
     let pw = harness.playwright.get().await;
@@ -3638,8 +4820,7 @@ async fn a_native_pump_retains_both_target_bound_subscriptions_after_eviction()
     })?;
     let pending = door.submit(&run, Call::script("events.next".into(), json!({}), None));
     within(copied.notified()).await?;
-    let head = pw.event_head();
-    fill_event_ring(&harness, &noise, head).await?;
+    push_closes_out_of_the_log(&harness, &[&old, &current]).await?;
     assert!(pw.closed_target(&old).is_none() && pw.closed_target(&current).is_none());
     resume.notify_one();
     let reply = pending.wait().await;
@@ -3781,7 +4962,7 @@ async fn withheld_close_keeps_internal_evidence_without_releasing_lifecycle()
             .is_none_or(|at| at.closes.is_empty())
     );
     assert_eq!(harness.tabs.gone_target(page.tab), Some(target.clone()));
-    fill_event_ring(&harness, &noise, pw.event_head()).await?;
+    push_closes_out_of_the_log(&harness, &[&target]).await?;
     assert!(pw.closed_target(&target).is_none());
     harness.locks.unlock_host(lock.id)?;
     let later = harness
@@ -4064,7 +5245,7 @@ fn captured_bytes_can_be_saved_from_quickjs_without_admitting_a_tab() -> Result<
 #[tokio::test]
 async fn hosted_console_and_pageerror_waits_refuse_without_changing_listeners()
 -> Result<(), Box<dyn Error>> {
-    let harness = Harness::with_mode(None, true).await?;
+    let harness = Harness::with_mode::<false>(None, HOSTED_MODE).await?;
     let page = harness.owner_tab("https://example.com/events").await?;
     let (run, _guard) = harness.run()?;
     for event in ["console", "pageerror"] {
@@ -5260,6 +6441,41 @@ async fn neo_adopts_a_free_blank_tab_only_at_a_watch_start() -> Result<(), Box<d
     Ok(())
 }
 
+/// The blank tab Neo makes its own at attach is born `neo` in tab
+/// telemetry. The app takes the open intent before the link's first listing, `follow` claims it
+/// with the blank tab it adopts, and a tab held meanwhile is born `found`.
+#[tokio::test]
+async fn the_blank_tab_neo_adopts_at_attach_is_born_neo() -> Result<(), Box<dyn Error>> {
+    let (telemetry, _probe) = Telemetry::in_memory(&TelemetryConfig::default());
+    let tabs = Arc::new(TabRegistry::new_with_telemetry(telemetry.clone()));
+    let attach = tabs.life().expect_open(OpenFor::Neo);
+    let harness = Harness::with_tabs::<false>(None, false, tabs).await?;
+    let launch = harness.fake.open_tab("about:blank", "");
+    harness.owner_tab("https://example.com/").await?;
+    let blank = blank_tab(&harness);
+    blank.set_attach_intent(attach);
+    let shutdown = CancellationToken::new();
+    let following = tokio::spawn(Arc::clone(&blank).follow(shutdown.clone()));
+    tabs_until(&telemetry, |(_, found, neo)| neo == 1 && found == 1).await?;
+    assert_eq!(blank.current(), Some(launch), "the launch tab, adopted");
+    assert_eq!(
+        harness.fake.count("Browser.createTab"),
+        0,
+        "adopted, not opened"
+    );
+    assert_eq!(
+        Scrape::of(&telemetry)?.lines_of(&["neo_tab_opened_total", "neo_tab_closed_total"]),
+        [
+            r#"neo_tab_opened_total{neo_tab_origin="found"} 1"#,
+            r#"neo_tab_opened_total{neo_tab_origin="neo"} 1"#,
+        ],
+        "Neo's tab born neo, the owner's found, each once"
+    );
+    shutdown.cancel();
+    within(following).await??;
+    Ok(())
+}
+
 /// When Neo's tab closes while the server runs, it opens another at once.
 #[tokio::test]
 async fn neo_opens_another_blank_tab_when_its_own_closes() -> Result<(), Box<dyn Error>> {
@@ -5770,6 +6986,7 @@ fn run_for(harness: &Harness, task: &TaskId) -> Result<(Arc<RunCtx>, RunGuard), 
         default_page: None,
         tabs_scope: TabsScope::Browser,
         access: None,
+        telemetry: Telemetry::noop().internal_run(),
     };
     Ok(RunCtx::start(&harness.dispatcher, start))
 }
@@ -5792,6 +7009,7 @@ fn run_scoped(
         default_page: None,
         tabs_scope: scope,
         access: None,
+        telemetry: Telemetry::noop().internal_run(),
     };
     Ok(RunCtx::start(&harness.dispatcher, start))
 }

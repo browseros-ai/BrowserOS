@@ -45,7 +45,7 @@ struct NativeFixture {
 
 struct FixtureConnection {
     state: Mutex<NativeFixture>,
-    events: broadcast::Sender<CdpEvent>,
+    events: broadcast::Sender<Arc<CdpEvent>>,
     targeted: TargetedEvents,
     hold_interception_ack: AtomicBool,
 }
@@ -153,9 +153,9 @@ impl FixtureConnection {
 
     /// Offers `event` to its method's targeted subscribers and broadcasts it only when none
     /// took it, as `CdpClient` does. Fails when the broadcast is needed and no one reads it.
-    fn emit(&self, event: CdpEvent) -> Result<(), broadcast::error::SendError<CdpEvent>> {
+    fn emit(&self, event: CdpEvent) -> Result<(), broadcast::error::SendError<Arc<CdpEvent>>> {
         if let Some(event) = self.targeted.deliver(event) {
-            self.events.send(event)?;
+            self.events.send(Arc::new(event))?;
         }
         Ok(())
     }
@@ -479,7 +479,7 @@ impl CdpConnection for FixtureConnection {
                 .to_string())
         })
     }
-    fn events(&self) -> broadcast::Receiver<CdpEvent> {
+    fn events(&self) -> broadcast::Receiver<Arc<CdpEvent>> {
         self.events.subscribe()
     }
     fn events_targeted(&self, method: &str) -> mpsc::UnboundedReceiver<CdpEvent> {
@@ -674,6 +674,73 @@ async fn target_output_schema_preserves_full_readback_through_content_gate() -> 
     assert_eq!(
         cleared.structured_content,
         Some(json!({ "action": "clear", "bound": false }))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn browser_target_text_states_binding_for_content_first_clients() -> anyhow::Result<()> {
+    let connection = FixtureConnection::new();
+    let session = BrowserSession::new_with_native(
+        connection.clone(),
+        BrowserSessionHooks::default(),
+        crate::tests::current_native(),
+    );
+    let store = Arc::new(StaticTargetStore::new());
+    let target = |args: Value| {
+        let (session, store) = (session.clone(), store.clone());
+        async move {
+            let ctx = ctx(session, store).await?;
+            let result = call(&ctx, "browser_target", args).await?;
+            Ok::<_, anyhow::Error>((result.is_error, text(&result)))
+        }
+    };
+
+    assert_eq!(
+        target(json!({ "action": "set_window", "windowId": 20, "strict": true })).await?,
+        (
+            false,
+            r#"set_window: selected profile eng (name "eng"), pinned window 20 (strict=true)"#
+                .to_string()
+        )
+    );
+    assert_eq!(
+        target(json!({})).await?,
+        (
+            false,
+            r#"bound: selected profile eng (name "eng"), pinned window 20 (strict=true); status: ok"#
+                .to_string()
+        )
+    );
+    connection.change(|state| state.windows.retain(|window| window["windowId"] != 20));
+    let (is_error, closed) = target(json!({})).await?;
+    assert!(!is_error);
+    assert!(
+        closed.starts_with(
+            r#"bound: selected profile eng (name "eng"), pinned window 20 (strict=true); status: error: "#
+        ) && closed.contains("pinned_window_closed"),
+        "{closed}"
+    );
+    assert_eq!(
+        target(json!({ "action": "clear_window" })).await?,
+        (
+            false,
+            r#"clear_window: selected profile eng (name "eng"), no window selected"#.to_string()
+        )
+    );
+    assert_eq!(
+        target(json!({ "action": "set_window", "windowId": 10 })).await?,
+        (
+            false,
+            r#"set_window: selected profile eng (name "eng"), working window 10 (strict=false)"#
+                .to_string()
+        )
+    );
+    target(json!({ "action": "clear" })).await?;
+    let (_, unbound) = target(json!({})).await?;
+    assert!(
+        unbound.starts_with("unbound: no browser target is set"),
+        "{unbound}"
     );
     Ok(())
 }

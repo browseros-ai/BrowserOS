@@ -113,7 +113,7 @@ viewer and a trace UI over the host API, and `dev.sh run` to send scripts. `smok
 | Output | Where |
 |---|---|
 | Agent MCP (`run`), `/system/health`, `/system/ready` | `http://127.0.0.1:9010/mcp`, and the same over TLS (self-signed) on `https://127.0.0.1:9011/mcp`. No auth on either. |
-| Host API `/v1`: runs, operations and their screenshots, each run's downloads (`/v1/runs/{runId}/downloads/{index}`) and the bytes too large for its reply (`/v1/runs/{runId}/blobs/{blobId}`), the trace, events, the live view (`/v1/tabs/{tabId}/screencast`, `/video`), the VNC display, locks, fits, takeovers and the settings (`/v1/settings`) ([openapi.yaml](../../neo-sdk-api/openapi.yaml)) | `/run/neo/host.sock`, mode 0660, group `NEO_HOST_GID`, plus `Authorization: Bearer <token>` |
+| Host API `/v1`: runs, operations and their screenshots, each run's downloads (`/v1/runs/{runId}/downloads/{index}`) and the bytes too large for its reply (`/v1/runs/{runId}/blobs/{blobId}`), the trace, events, the live view (`/v1/tabs/{tabId}/screencast`, `/video`), the VNC display, locks, fits, takeovers, the settings (`/v1/settings`) and Neo's metrics as Prometheus text (`/v1/metrics`) ([openapi.yaml](../../neo-sdk-api/openapi.yaml)) | `/run/neo/host.sock`, mode 0660, group `NEO_HOST_GID`, plus `Authorization: Bearer <token>` |
 | Health | the image's `HEALTHCHECK`: the entrypoint finished and `/system/ready` answers through 9010 |
 | Provenance | `/usr/share/neo-sdk/provenance.json` (commit, the digest of the server's build sources, browser, the server's path, sha256, version and the source digest compiled into it, toolchain), `/usr/share/neo-sdk/browser.lock`, and the OCI `revision` and `version` labels |
 
@@ -256,6 +256,8 @@ that exits is restarted by the entrypoint, and a server that exits is relaunched
 flight at shutdown is cut. A relaunched server gives each task back the tabs it held while the browser
 kept them (saved in `tab-holders` beside the trace); after a browser restart, no tab holds a task.
 
+Before it starts the display and the browser, the entrypoint runs `browseros-claw-sdk --check-config` as the neo user with the environment claw-sdk will get. A variable claw-sdk cannot use (a malformed `CLAW_*` value, or `OTEL_EXPORTER_OTLP_PROTOCOL=grpc`) stops the container with exit 1 and that variable's error in its log, instead of a server the browser relaunches until the container gives up as not ready.
+
 ### Saved sessions
 
 For session restore and "reopen closed tab", Chromium saves each tab's page state in
@@ -354,7 +356,7 @@ only with that server's own key.
 # in a BrowserOS checkout, packages/browseros-agent
 crates/neo-sdk/neo-server/docker/build.sh --platform linux/amd64
 # in the host's Dockerfile
-FROM neo-sdk:0.53.0-<commit>-amd64
+FROM neo-sdk:0.53.0.1-<commit>-amd64
 COPY settings.json /etc/neo/settings.json
 ```
 
@@ -529,7 +531,7 @@ curl -H "Authorization: Bearer $(cat neo-token)" http://127.0.0.1:9300/v1/settin
 values from the release's `release.json`:
 
 ```sh
-v=0.53.0
+v=0.53.0.1
 curl -fsSL "https://cdn.browseros.com/releases/browserclaw/$v/linux/release.json" \
   | jq '.artifacts | {amd64: .x64_deb, arm64: .arm64_deb} | map_values({url, sha256})'
 ```

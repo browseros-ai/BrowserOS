@@ -188,6 +188,16 @@ impl Session {
         self.identity.label().await
     }
 
+    /// The name an operator sees for this session. The generated label only identifies the
+    /// conversation, so until the agent names the session the stored task title stands in.
+    pub async fn display_name(&self, stored_title: &str) -> String {
+        let label = self.label().await;
+        if label == self.generated_label() && !stored_title.is_empty() {
+            return stored_title.to_owned();
+        }
+        label
+    }
+
     /// A new name is a new task, so pursue may take it even if it handed the last one back.
     pub async fn rename(&self, new_label: String) -> String {
         let old_label = self.identity.rename(new_label.clone()).await;
@@ -252,6 +262,12 @@ impl Session {
         self.pursue_handed_back.load(Ordering::Acquire)
     }
 
+    /// A newly created SDK task is fresh work even when its display label repeats.
+    /// Ordinary touches of an existing task must keep an outstanding handback intact.
+    pub fn reset_pursue_handoff(&self) {
+        self.pursue_handed_back.store(false, Ordering::Release);
+    }
+
     pub fn mark_pursue_handed_back(&self) {
         self.pursue_handed_back.store(true, Ordering::Release);
     }
@@ -293,6 +309,22 @@ impl Session {
             self.finish_interrupted_dispatch(dispatch_id).await;
         }
         completed_before_stop
+    }
+
+    /// Cancels one in-flight call without closing admission, so the session keeps working: the
+    /// person took over the page the call was acting on.
+    pub async fn interrupt_dispatch(&self, dispatch_id: &DispatchId) -> bool {
+        let token = self
+            .dispatches
+            .lock()
+            .await
+            .active
+            .get(dispatch_id)
+            .cloned();
+        token.is_some_and(|token| {
+            token.cancel();
+            true
+        })
     }
 
     pub async fn active_dispatch_count(&self) -> usize {
@@ -389,6 +421,21 @@ mod tests {
         );
         session.rename("flight search".to_string()).await;
         assert!(!session.pursue_handed_back(), "a new task starts fresh");
+    }
+
+    #[tokio::test]
+    async fn only_an_agent_given_name_outranks_the_stored_title() {
+        let session = test_session("session-display");
+        assert_eq!(
+            session.display_name("Browsed www.bbc.com").await,
+            "Browsed www.bbc.com"
+        );
+        assert_eq!(session.display_name("").await, "steady-otter");
+        session.rename("bbc-headlines".to_string()).await;
+        assert_eq!(
+            session.display_name("Browsed www.bbc.com").await,
+            "bbc-headlines"
+        );
     }
 
     #[tokio::test]

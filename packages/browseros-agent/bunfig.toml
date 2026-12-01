@@ -14,6 +14,12 @@ timeout = 30000
 [install]
 linker = "isolated"
 
+# Keep dependencies materialized inside this project rather than symlinked into
+# bun's shared global store. The store layout does not work for this package, and
+# it can be switched on in a user-level bunfig, so pin it off here to make a local
+# install independent of each developer's machine configuration.
+globalStore = false
+
 # Do not install dependency versions published less than 3 days ago: a brand
 # new release has not had time to be flagged if it is malicious or broken.
 # Applies to fresh resolutions (bun add / non-frozen bun install). CI runs

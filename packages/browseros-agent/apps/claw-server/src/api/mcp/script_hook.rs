@@ -117,6 +117,46 @@ impl InnerCallHook for ScriptInnerCallHook {
         })
     }
 
+    fn begin_page_work<'a>(
+        &'a self,
+        method: &'a str,
+        page: u32,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            if !changes_page(method) {
+                return Ok(());
+            }
+            let (Some(identity), Some(browser)) = (self.identity(), &self.call.browser_session)
+            else {
+                return Ok(());
+            };
+            self.call
+                .state
+                .page_hold
+                .begin_action(
+                    browser,
+                    PageId(page),
+                    identity.session.id(),
+                    &self.call.dispatch_id,
+                    crate::services::page_hold::labels::for_script(method),
+                    None,
+                )
+                .await
+        })
+    }
+
+    fn end_page_work<'a>(&'a self, page: u32) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if let Some(browser) = &self.call.browser_session {
+                self.call
+                    .state
+                    .page_hold
+                    .end_action(browser, PageId(page), &self.call.dispatch_id)
+                    .await;
+            }
+        })
+    }
+
     fn record<'a>(&'a self, record: InnerCallRecord<'a>) -> BoxFuture<'a, ()> {
         // Strip the internal `tool:` routing prefix so the audit shows the plain
         // capability (read, wait, screenshot) rather than a routing detail.
@@ -127,6 +167,12 @@ impl InnerCallHook for ScriptInnerCallHook {
             .to_owned();
         let page = record.page;
         let is_error = record.is_error;
+        let plan_withheld = record.plan_withheld;
+        if plan_withheld {
+            self.call
+                .profile_refused
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         let duration_ms = record.duration_ms;
         let from_helper = record.from_helper;
         let file_chooser_open = record.file_chooser_open;
@@ -181,7 +227,10 @@ impl InnerCallHook for ScriptInnerCallHook {
                 url: live.as_ref().map(|page| page.url.clone()),
                 title: live.as_ref().map(|page| page.title.clone()),
                 args_json,
-                result_meta: child_result_meta(is_error, from_helper, file_chooser_open),
+                result_meta: crate::api::mcp::observers::audit::with_profile_mark(
+                    child_result_meta(is_error, from_helper, file_chooser_open),
+                    plan_withheld.then_some(crate::db::profile_marks::ProfileMark::Refused),
+                ),
                 duration_ms,
                 // None: child rows keep their completion time so they sort after
                 // the parent script dispatch, which is stamped with its start.
@@ -349,6 +398,66 @@ fn child_result_meta(is_error: bool, from_helper: bool, file_chooser_open: bool)
     value.to_string()
 }
 
+/// Script primitives that change a page and so hold it under the working overlay. Reads
+/// (`observe.*`, `tool:snapshot`, raw CDP that only reads, ...) never do.
+fn changes_page(method: &str) -> bool {
+    if let Some(cdp) = method.strip_prefix("cdp:") {
+        return !reads_only(cdp);
+    }
+    method.starts_with("input.")
+        || method.starts_with("nav.")
+        || matches!(
+            method,
+            "tool:act"
+                | "tool:navigate"
+                | "tool:upload"
+                | "tool:download"
+                | "tool:evaluate_in_page"
+        )
+}
+
+/// Raw CDP methods that only read the page. Anything else (navigation, input, script,
+/// DOM writes) is treated as changing it.
+fn reads_only(cdp_method: &str) -> bool {
+    let (domain, command) = cdp_method.split_once('.').unwrap_or((cdp_method, ""));
+    matches!(domain, "Accessibility" | "DOMSnapshot")
+        || matches!(domain, "DOM" | "CSS" | "Page" | "Network" | "Target")
+            && ["get", "describe", "query", "capture", "search", "resolve"]
+                .iter()
+                .any(|verb| command.starts_with(verb))
+}
+
+#[cfg(test)]
+mod page_work_tests {
+    use super::changes_page;
+
+    #[test]
+    fn raw_cdp_holds_a_page_unless_it_only_reads() {
+        for method in [
+            "cdp:Page.navigate",
+            "cdp:Input.dispatchMouseEvent",
+            "cdp:Runtime.evaluate",
+            "cdp:DOM.setAttributeValue",
+            "cdp:CSS.setStyleTexts",
+            "input.click",
+            "nav.goto",
+            "tool:act",
+        ] {
+            assert!(changes_page(method), "{method}");
+        }
+        for method in [
+            "cdp:DOM.getDocument",
+            "cdp:Page.captureScreenshot",
+            "cdp:Accessibility.getFullAXTree",
+            "cdp:CSS.getComputedStyleForNode",
+            "observe.snapshot",
+            "tool:snapshot",
+        ] {
+            assert!(!changes_page(method), "{method}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -512,7 +621,7 @@ mod tests {
     /// Minimal browser connection exposing one page (tab 11), enough for
     /// `pages.get_info` so the hook can open a session-tab window.
     struct OnePageConnection {
-        events: broadcast::Sender<CdpEvent>,
+        events: broadcast::Sender<Arc<CdpEvent>>,
         targeted: TargetedEvents,
     }
 
@@ -594,7 +703,7 @@ mod tests {
             })
         }
 
-        fn events(&self) -> broadcast::Receiver<CdpEvent> {
+        fn events(&self) -> broadcast::Receiver<Arc<CdpEvent>> {
             self.events.subscribe()
         }
 
@@ -811,6 +920,7 @@ mod tests {
             args: &json!([1, "e5"]),
             from_helper: false,
             is_error: false,
+            plan_withheld: false,
             file_chooser_open: false,
             duration_ms: 3,
             output_token_estimate: 0,
@@ -827,6 +937,60 @@ mod tests {
         Ok(())
     }
 
+    /// A profile call the plan refused inside a script marks its own row, and the script's
+    /// row too even when the script caught the error, so the task page says it stayed in Default.
+    #[tokio::test]
+    async fn a_plan_refusal_inside_run_marks_the_child_and_the_script() -> anyhow::Result<()> {
+        use crate::api::mcp::{
+            dispatch::{ToolObserver, ToolObserverContext},
+            observers::audit,
+        };
+        let call = tool_call("run", json!({ "code": "return 1" })).await?;
+        let hook = hook_for(&call);
+        hook.record(InnerCallRecord {
+            method: "tool:browser_profiles",
+            page: None,
+            args: &json!([{ "action": "list" }]),
+            from_helper: false,
+            is_error: true,
+            plan_withheld: true,
+            file_chooser_open: false,
+            duration_ms: 1,
+            output_token_estimate: 0,
+        })
+        .await;
+        let observe: ToolObserver = audit::apply;
+        observe(ToolObserverContext {
+            call: &call,
+            result: &browseros_mcp::ToolResult::text("caught", None),
+            cancelled: false,
+            duration_ms: 2,
+        })
+        .await?;
+        call.state
+            .audit_worker
+            .flush_session(call.session_id.as_str())
+            .await?;
+        let rows = call
+            .state
+            .audit_log
+            .list_dispatches(ListDispatchesQuery {
+                session_id: Some(call.session_id.as_str().to_string()),
+                ..Default::default()
+            })
+            .await?
+            .rows;
+        for name in ["browser_profiles", "run"] {
+            let row = rows
+                .iter()
+                .find(|row| row.tool_name == name)
+                .ok_or_else(|| anyhow::anyhow!("{name} row recorded"))?;
+            let meta: Value = serde_json::from_str(row.result_meta.as_deref().unwrap_or("{}"))?;
+            assert_eq!(meta["planWithheld"], "profileLocked", "{name}: {meta}");
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn record_writes_child_row_linked_to_parent() -> anyhow::Result<()> {
         let call = tool_call("run", json!({ "code": "return 1" })).await?;
@@ -838,6 +1002,7 @@ mod tests {
             args: &json!([4, "e5"]),
             from_helper: false,
             is_error: false,
+            plan_withheld: false,
             file_chooser_open: true,
             duration_ms: 12,
             output_token_estimate: 42,

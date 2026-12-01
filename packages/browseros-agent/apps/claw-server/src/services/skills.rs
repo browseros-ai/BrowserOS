@@ -1,4 +1,5 @@
 use crate::{
+    analytics::{AnalyticsSink, NoopAnalyticsSink, events},
     db::{
         SkillsRepository,
         entities::{skill_flows, skill_runs, skills},
@@ -61,6 +62,8 @@ pub enum SkillOrigin {
     Agent,
     Manual,
     Directory,
+    /// Made in the app from a finished task, from a draft the person reviewed.
+    History,
 }
 
 impl SkillOrigin {
@@ -69,8 +72,31 @@ impl SkillOrigin {
             Self::Agent => "agent",
             Self::Manual => "manual",
             Self::Directory => "directory",
+            Self::History => "history",
         }
     }
+}
+
+/// One part of a skill that changes between runs, with an example taken from the task.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SkillInput {
+    pub name: String,
+    pub label: String,
+    pub example: String,
+    pub kind: String,
+}
+
+/// What a skill made from a finished task carries beyond a regular one.
+pub struct FromTask {
+    /// One sentence on what the skill does, written above the steps.
+    pub summary: Option<String>,
+    pub inputs: Vec<SkillInput>,
+}
+
+/// Whether saving a skill from a task made a new one or found the one already saved.
+pub enum Saved {
+    Created(SkillView),
+    Existing(SkillView),
 }
 
 /// Aggregated run stats for the list and detail views.
@@ -108,6 +134,7 @@ pub struct SkillService {
     /// Serializes flow.md writes, so an example kept after a handover lands on the newest flow
     /// instead of overwriting a repair saved while that run was going.
     flow_writes: Mutex<()>,
+    analytics: Arc<dyn AnalyticsSink>,
 }
 
 impl SkillService {
@@ -119,7 +146,15 @@ impl SkillService {
             skills_dir,
             mutate: Mutex::new(()),
             flow_writes: Mutex::new(()),
+            analytics: Arc::new(NoopAnalyticsSink),
         }
+    }
+
+    /// Reports every newly saved skill to `analytics`.
+    #[must_use]
+    pub fn with_analytics(mut self, analytics: Arc<dyn AnalyticsSink>) -> Self {
+        self.analytics = analytics;
+        self
     }
 
     pub async fn list(&self) -> AppResult<Vec<SkillView>> {
@@ -407,9 +442,107 @@ impl SkillService {
         } = input;
         let content = render_skill_markdown(&name, &description, &steps, &learned_notes);
         let model = self.new_skill_model(&name, description, site, origin, source_session_id);
-        self.try_install_new(&name, &content, model)
+        self.try_install_new(&name, &content, model, steps.len())
             .await?
             .ok_or_else(|| AppError::conflict("a skill with this name already exists"))
+    }
+
+    /// Saves a reviewed draft as a regular skill linked to its task. A task has at most one such
+    /// skill, so saving again (a double click, a retried request, another window) returns the
+    /// skill already saved instead of a copy. The skill starts with no flow, which is what makes
+    /// `mark_skill_run` ask the agent for one on its first run.
+    pub async fn create_from_task(&self, input: CreateSkill, from: FromTask) -> AppResult<Saved> {
+        let _guard = self.mutate.lock().await;
+        let Some(session_id) = input.source_session_id.clone() else {
+            return Err(AppError::bad_request(
+                "a skill from a task needs its session",
+            ));
+        };
+        if let Some(existing) = self.repo.history_skill_for_session(&session_id).await? {
+            return self.view_of(existing).await.map(Saved::Existing);
+        }
+        let base = normalized_skill_name(&input.name)?;
+        let CreateSkill {
+            name: _,
+            description,
+            site,
+            steps,
+            learned_notes,
+            origin: _,
+            source_session_id,
+        } = input;
+        let inputs_json = (!from.inputs.is_empty())
+            .then(|| serde_json::to_string(&from.inputs).ok())
+            .flatten();
+        // Two drafts can propose the same name, and the review sheet does not let the person
+        // rename one, so a taken name moves on to the next free `-2`, `-3` form.
+        for name in name_candidates(&base) {
+            let content = with_task_sections(
+                &render_skill_markdown(&name, &description, &steps, &learned_notes),
+                from.summary.as_deref(),
+                &from.inputs,
+            );
+            let mut model = self.new_skill_model(
+                &name,
+                description.clone(),
+                site.clone(),
+                SkillOrigin::History,
+                source_session_id.clone(),
+            );
+            model.inputs_json.clone_from(&inputs_json);
+            match self
+                .try_install_new(&name, &content, model, steps.len())
+                .await
+            {
+                Ok(Some(view)) => return Ok(Saved::Created(view)),
+                Ok(None) => {}
+                // The unique index on the task lost a race with another save of the same draft.
+                Err(error) => {
+                    return match self.repo.history_skill_for_session(&session_id).await? {
+                        Some(existing) => self.view_of(existing).await.map(Saved::Existing),
+                        None => Err(error),
+                    };
+                }
+            }
+        }
+        Err(AppError::conflict("a skill with this name already exists"))
+    }
+
+    /// For each of these sessions that has a skill saved from it, the newest such skill's name.
+    pub async fn names_by_session(
+        &self,
+        session_ids: &[String],
+    ) -> AppResult<HashMap<String, String>> {
+        self.repo.skill_names_by_session(session_ids).await
+    }
+
+    /// How the skill came to exist, as stored (`agent`, `manual`, `directory` or `history`).
+    pub async fn origin(&self, name: &str) -> AppResult<Option<String>> {
+        Ok(self.repo.get(name).await?.map(|model| model.origin))
+    }
+
+    /// How many runs of the skill have been recorded.
+    pub async fn run_count(&self, name: &str) -> AppResult<usize> {
+        Ok(self.repo.runs_for(name).await?.len())
+    }
+
+    /// How many runs of the skill were recorded at or after `since`, or in all when it is unset.
+    pub async fn runs_since(&self, name: &str, since: Option<i64>) -> AppResult<usize> {
+        let runs = self.repo.runs_for(name).await?;
+        Ok(match since {
+            Some(since) => runs.iter().filter(|run| run.created_at >= since).count(),
+            None => runs.len(),
+        })
+    }
+
+    async fn view_of(&self, model: skills::Model) -> AppResult<SkillView> {
+        let runs = self.repo.runs_for(&model.name).await?;
+        let linked_agents = parse_linked_agents(&model.linked_agents_json);
+        Ok(SkillView {
+            stats: stats_from_runs(&runs),
+            linked_agents,
+            model,
+        })
     }
 
     /// Reserve the name with an atomic insert, then write the canonical file and
@@ -422,6 +555,7 @@ impl SkillService {
         name: &str,
         content: &str,
         mut model: skills::Model,
+        steps: usize,
     ) -> AppResult<Option<SkillView>> {
         if !self.repo.try_insert(model.clone()).await? {
             return Ok(None);
@@ -436,6 +570,13 @@ impl SkillService {
         };
         model.linked_agents_json = linked_agents_json(&linked);
         self.repo.update(model.clone()).await?;
+        self.analytics.capture(
+            events::SKILL_SAVED,
+            serde_json::json!({
+                "origin": model.origin,
+                "step_count_bucket": events::step_count_bucket(steps),
+            }),
+        );
         Ok(Some(SkillView {
             model,
             linked_agents: linked.into_iter().collect(),
@@ -468,6 +609,7 @@ impl SkillService {
             version: 1,
             body_path: self.canonical_body_path(name),
             linked_agents_json: "[]".to_string(),
+            inputs_json: None,
             created_at: now,
             updated_at: now,
         }
@@ -524,17 +666,20 @@ impl SkillService {
 
         // Decide what, if anything, to write to disk. A structured edit renders
         // the whole SKILL.md so its frontmatter description can never drift from
-        // the stored column. A raw `body` is written verbatim (agent authoring
-        // or a manual override). A metadata-only description change patches just
-        // the frontmatter line so the file matches the new column without
-        // disturbing the rest of the body.
+        // the stored column, keeping the sections and summary rendering does not
+        // own (a task skill's `## Inputs`, anything added by hand). A raw `body`
+        // is written verbatim (agent authoring or a manual override). A
+        // metadata-only description change patches just the frontmatter line so
+        // the file matches the new column without disturbing the rest of the body.
         let rewrite: Option<String> = if steps.is_some() || learned_notes.is_some() {
-            Some(render_skill_markdown(
+            let generated = render_skill_markdown(
                 name,
                 &effective_description,
                 &steps.unwrap_or_default(),
                 &learned_notes.unwrap_or_default(),
-            ))
+            );
+            let current = self.read_body(&body_path).await;
+            Some(keep_hand_written(&generated, &current))
         } else if let Some(raw) = body {
             Some(raw)
         } else if description.is_some() {
@@ -607,7 +752,10 @@ impl SkillService {
         );
         // Reserve atomically; if the name is already taken (this run lost the
         // insert or the skill pre-existed), fall through to an in-place update.
-        match self.try_install_new(&name, &content, model).await? {
+        match self
+            .try_install_new(&name, &content, model, steps.len())
+            .await?
+        {
             Some(view) => Ok(view),
             None => {
                 let detail = self
@@ -729,6 +877,15 @@ pub(crate) fn neo_prefixed(name: &str) -> String {
     }
 }
 
+/// `base`, then `base-2` up to `base-99`, then one random suffix that cannot be taken.
+fn name_candidates(base: &str) -> impl Iterator<Item = String> + '_ {
+    std::iter::once(base.to_string())
+        .chain((2..100).map(move |suffix| format!("{base}-{suffix}")))
+        .chain(std::iter::once_with(move || {
+            format!("{base}-{}", uuid::Uuid::new_v4().simple())
+        }))
+}
+
 /// Validate a raw skill name and return its canonical `neo-`-prefixed form.
 fn normalized_skill_name(raw: &str) -> AppResult<String> {
     if !is_valid_skill_name(raw) {
@@ -746,6 +903,37 @@ fn normalized_skill_name(raw: &str) -> AppResult<String> {
         return Err(AppError::conflict("skill name is reserved"));
     }
     Ok(name)
+}
+
+/// Adds what a skill made from a task says beyond its steps: the summary above the first section
+/// and an "## Inputs" section at the end. Rendering does not own either, so both survive every
+/// later re-render as hand-written text, and the agent's first run sees the examples it needs.
+fn with_task_sections(generated: &str, summary: Option<&str>, inputs: &[SkillInput]) -> String {
+    let (front, rest) = split_frontmatter(generated);
+    let mut out = String::from("---\n");
+    for line in front {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.push_str("---\n\n");
+    if let Some(summary) = summary.map(str::trim).filter(|summary| !summary.is_empty()) {
+        out.push_str(summary);
+        out.push_str("\n\n");
+    }
+    out.push_str(rest.join("\n").trim());
+    out.push('\n');
+    if !inputs.is_empty() {
+        out.push_str(
+            "\n## Inputs\nThese change between runs. Ask the user for any they did not give.\n",
+        );
+        for input in inputs {
+            out.push_str(&format!(
+                "- {{{}}}: {} ({}), for example {}\n",
+                input.name, input.label, input.kind, input.example
+            ));
+        }
+    }
+    out
 }
 
 /// The sections and frontmatter keys SKILL.md rendering writes. Anything else in the file was
@@ -1100,5 +1288,92 @@ mod tests {
         assert!(normalized_skill_name("").is_err());
         // A bare prefix has no slug after neo-.
         assert!(normalized_skill_name("neo-").is_err());
+    }
+
+    #[derive(Default)]
+    struct RecordingAnalytics {
+        events: std::sync::Mutex<Vec<(&'static str, serde_json::Value)>>,
+    }
+
+    impl crate::analytics::AnalyticsSink for RecordingAnalytics {
+        fn capture(
+            &self,
+            event: crate::analytics::events::EventDefinition,
+            properties: serde_json::Value,
+        ) {
+            self.events
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((event.name(), properties));
+        }
+    }
+
+    fn create(name: &str, steps: usize, origin: super::SkillOrigin) -> super::CreateSkill {
+        super::CreateSkill {
+            name: name.to_string(),
+            description: "Find phones under a budget".to_string(),
+            site: None,
+            steps: (1..=steps).map(|step| format!("Step {step}.")).collect(),
+            learned_notes: Vec::new(),
+            origin,
+            source_session_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn each_new_skill_is_reported_once_and_updates_are_not() -> anyhow::Result<()> {
+        use crate::db::{DATABASE_FILENAME, Database, SkillsRepository};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir()?;
+        let db = Database::open(dir.path().join(DATABASE_FILENAME)).await?;
+        let harness = Arc::new(crate::services::harness::HarnessService::new(
+            dir.path().join("workspace"),
+            dir.path().join("home"),
+        ));
+        let analytics = Arc::new(RecordingAnalytics::default());
+        let service = super::SkillService::new(
+            SkillsRepository::new(db),
+            harness,
+            dir.path().join("skills"),
+        )
+        .with_analytics(analytics.clone());
+
+        service
+            .create(create("neo-by-hand", 2, super::SkillOrigin::Manual))
+            .await?;
+        service
+            .upsert(create("neo-from-agent", 5, super::SkillOrigin::Agent))
+            .await?;
+        // The agent saving the same name again rewrites it in place: no new skill.
+        service
+            .upsert(create("neo-from-agent", 6, super::SkillOrigin::Agent))
+            .await?;
+        assert!(
+            service
+                .create(create("neo-by-hand", 1, super::SkillOrigin::Manual))
+                .await
+                .is_err()
+        );
+
+        let events = analytics
+            .events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        assert_eq!(
+            events,
+            vec![
+                (
+                    crate::analytics::events::SKILL_SAVED.name(),
+                    serde_json::json!({ "origin": "manual", "step_count_bucket": "1_to_3" }),
+                ),
+                (
+                    crate::analytics::events::SKILL_SAVED.name(),
+                    serde_json::json!({ "origin": "agent", "step_count_bucket": "4_to_7" }),
+                ),
+            ]
+        );
+        Ok(())
     }
 }

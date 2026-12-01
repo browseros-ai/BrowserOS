@@ -2,6 +2,7 @@ use crate::connection::CdpConnection;
 use crate::{CoreError, FrameId, PageId, ProtocolSession, SessionId};
 use browseros_cdp::{CdpEvent, target};
 use futures_util::future::BoxFuture;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError, Weak};
@@ -75,6 +76,7 @@ pub struct FrameTarget {
 /// `BrowserSession::forget_session`).
 pub struct FrameRegistry {
     cdp: Arc<dyn CdpConnection>,
+    accessibility: crate::AccessibilityDomain,
     initializers: StdMutex<Vec<Weak<dyn FrameInitializer>>>,
     connection_epoch: Mutex<u64>,
     oopif_sessions: Mutex<HashMap<FrameId, SessionId>>,
@@ -97,9 +99,18 @@ pub(crate) struct FrameLink {
 impl FrameRegistry {
     #[must_use]
     pub fn new(cdp: Arc<dyn CdpConnection>) -> Arc<Self> {
+        Self::with_accessibility(cdp, crate::AccessibilityDomain::Off)
+    }
+
+    #[must_use]
+    pub(crate) fn with_accessibility(
+        cdp: Arc<dyn CdpConnection>,
+        accessibility: crate::AccessibilityDomain,
+    ) -> Arc<Self> {
         let connection_epoch = cdp.connection_epoch();
         let registry = Arc::new(Self {
             cdp,
+            accessibility,
             initializers: StdMutex::default(),
             connection_epoch: Mutex::new(connection_epoch),
             oopif_sessions: Mutex::new(HashMap::new()),
@@ -393,7 +404,7 @@ impl FrameRegistry {
         tokio::spawn(async move {
             loop {
                 match events.recv().await {
-                    Ok(event) => registry.handle_event(event).await,
+                    Ok(event) => registry.handle_event(&event).await,
                     // A frame-heavy page can attach many targets at once and overflow the CDP
                     // event buffer. Keep listening instead of dying for the rest of the session: a
                     // missed attach is recovered on demand when a frame is resolved, and a missed
@@ -409,17 +420,16 @@ impl FrameRegistry {
         });
     }
 
-    async fn handle_event(&self, event: CdpEvent) {
+    async fn handle_event(&self, event: &CdpEvent) {
         match event.method.as_str() {
             "Target.attachedToTarget" => {
-                let parsed = serde_json::from_value::<target::AttachedToTargetEvent>(event.params);
+                let parsed = target::AttachedToTargetEvent::deserialize(&event.params);
                 if let Ok(params) = parsed {
-                    self.on_attached(params, event.session_id).await;
+                    self.on_attached(params, event.session_id.clone()).await;
                 }
             }
             "Target.detachedFromTarget" => {
-                let parsed =
-                    serde_json::from_value::<target::DetachedFromTargetEvent>(event.params);
+                let parsed = target::DetachedFromTargetEvent::deserialize(&event.params);
                 if let Ok(params) = parsed {
                     self.on_detached(&SessionId::from(params.session_id)).await;
                 }
@@ -512,9 +522,11 @@ impl FrameRegistry {
                 .await;
         }
         let _ = session.send::<_, Value>("DOM.enable", json!({})).await;
-        let _ = session
-            .send::<_, Value>("Accessibility.enable", json!({}))
-            .await;
+        if self.accessibility == crate::AccessibilityDomain::Enabled {
+            let _ = session
+                .send::<_, Value>("Accessibility.enable", json!({}))
+                .await;
+        }
         // A frame that started paused belongs to a page with configuration, and so do its
         // children; one that did not asks the initializers about the parent it inherits from.
         let pause =
@@ -783,7 +795,7 @@ mod tests {
             Box::pin(async { Ok("{}".to_string()) })
         }
 
-        fn events(&self) -> broadcast::Receiver<CdpEvent> {
+        fn events(&self) -> broadcast::Receiver<Arc<CdpEvent>> {
             let (_tx, rx) = broadcast::channel(1);
             rx
         }
@@ -844,7 +856,7 @@ mod tests {
             Box::pin(async { Ok("{}".to_string()) })
         }
 
-        fn events(&self) -> broadcast::Receiver<CdpEvent> {
+        fn events(&self) -> broadcast::Receiver<Arc<CdpEvent>> {
             let (_tx, rx) = broadcast::channel(1);
             rx
         }
@@ -1067,7 +1079,7 @@ mod tests {
             Box::pin(async { Ok("{}".to_string()) })
         }
 
-        fn events(&self) -> broadcast::Receiver<CdpEvent> {
+        fn events(&self) -> broadcast::Receiver<Arc<CdpEvent>> {
             let (_tx, rx) = broadcast::channel(1);
             rx
         }
@@ -1203,7 +1215,7 @@ mod tests {
         let event = attached_child();
         let _: browseros_cdp::target::AttachedToTargetEvent =
             serde_json::from_value(event.params.clone())?;
-        registry.handle_event(event).await;
+        registry.handle_event(&event).await;
         let sent = cdp.sent.lock().unwrap_or_else(PoisonError::into_inner);
         let position = |method| sent.iter().position(|sent| sent == method);
         assert!(
@@ -1276,7 +1288,7 @@ mod tests {
             ("plain", "paused-child", true),
         ] {
             registry
-                .handle_event(CdpEvent {
+                .handle_event(&CdpEvent {
                     method: "Target.attachedToTarget".to_owned(),
                     session_id: Some(SessionId::from(parent)),
                     params: json!({"sessionId": child, "waitingForDebugger": waiting, "targetInfo": {
@@ -1334,7 +1346,7 @@ mod tests {
         let event = attached_child();
         let _: browseros_cdp::target::AttachedToTargetEvent =
             serde_json::from_value(event.params.clone())?;
-        registry.handle_event(event).await;
+        registry.handle_event(&event).await;
         assert_eq!(
             cdp.connection_epoch(),
             2,

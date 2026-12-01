@@ -232,7 +232,8 @@ impl Marking {
         let session = world.session();
         let hits = observer::find_clickables(&self.snapshots, session, document, &self.budget)
             .await
-            .map_err(Skipped::Read)?;
+            .map_err(Skipped::Read)?
+            .hits;
         // The capture is cached for the attempt, so this reads the same one again.
         let mut seeds =
             observer::find_closed_shadow_seeds(&self.snapshots, session, document, &self.budget)

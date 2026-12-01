@@ -19,7 +19,7 @@ pub use client::{
     BillingError, CheckoutStarted, Computer, Key, Price, PricedPlan, Pricing, Refusal, RefusalCode,
 };
 pub use config::BillingConfig;
-pub use licence::Status;
+pub use licence::{Status, TrialKind};
 pub use secret::Secret;
 
 /// The plan feature that turns ultrafast on.
@@ -65,6 +65,12 @@ pub struct PlanSnapshot {
     pub period_end: Option<i64>,
     pub ends_at: Option<i64>,
     pub grace_until: Option<i64>,
+    /// Whether the plan is a free trial; `None` when the licence does not say.
+    pub trial: Option<bool>,
+    /// How the trial started, while `trial` is true.
+    pub trial_kind: Option<TrialKind>,
+    /// When the trial ends, in epoch milliseconds, while `trial` is true.
+    pub trial_ends_at: Option<i64>,
     pub on_key: bool,
     pub checked_at: Option<i64>,
     pub stale: bool,
@@ -306,6 +312,16 @@ impl Billing {
         {
             inner.pricing.lock().await.drop_copy();
         }
+        // The gateway refused a trial the cached copy still offers, likely because trials are
+        // paused, so the next pricing read asks again instead of promising it.
+        if let Ok(started) = &result
+            && started.trial_days == Some(0)
+        {
+            let mut pricing = inner.pricing.lock().await;
+            if pricing.offers_trial(plan, interval, interval_count.unwrap_or(1)) {
+                pricing.drop_copy();
+            }
+        }
         result
     }
 
@@ -413,6 +429,28 @@ impl Billing {
             .accept(change.licence, Some(change.key.is_some()))
             .await?;
         Ok((self.plan().await, change.key))
+    }
+
+    /// Debug builds only: takes this computer off its plan, the way a new computer starts. Frees
+    /// its seat on the key first (best effort: a gateway that cannot be reached still leaves the
+    /// computer on Free locally), then forgets the install and licence, so the next billing call
+    /// registers a fresh install that the gateway treats as new, free trial included.
+    #[cfg(debug_assertions)]
+    pub async fn forget_this_computer(&self) -> Result<PlanSnapshot, BillingError> {
+        let inner = self.inner()?;
+        let (install, on_key) = {
+            let state = inner.state.read().await;
+            (state.install.clone(), state.on_key)
+        };
+        if let Some(install) = install {
+            if on_key
+                && let Err(error) = inner.client.deactivate(&install.secret, &install.id).await
+            {
+                tracing::warn!(error = ?error, "could not free this computer's seat on its key");
+            }
+            inner.forget_install(&install.id).await;
+        }
+        Ok(self.plan().await)
     }
 
     pub async fn rename(&self, install_id: &str, name: &str) -> Result<Key, BillingError> {
@@ -736,6 +774,9 @@ impl State {
             period_end: licence.period_end,
             ends_at: licence.ends_at,
             grace_until: licence.grace_until,
+            trial: licence.trial,
+            trial_kind: licence.trial_kind,
+            trial_ends_at: licence.trial_ends_at,
             on_key: self.on_key,
             checked_at: self.checked_at,
             stale: self.stale,
@@ -766,6 +807,9 @@ impl PlanSnapshot {
             period_end: None,
             ends_at: None,
             grace_until: None,
+            trial: None,
+            trial_kind: None,
+            trial_ends_at: None,
             on_key: false,
             checked_at: None,
             stale: false,
@@ -804,6 +848,9 @@ mod tests {
                 period_end: Some(NOW + 24 * HOUR),
                 ends_at,
                 grace_until,
+                trial: None,
+                trial_kind: None,
+                trial_ends_at: None,
                 issued_at: NOW - HOUR,
                 expires_at: NOW + 71 * HOUR,
             }),

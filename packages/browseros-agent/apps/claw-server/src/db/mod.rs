@@ -2,6 +2,7 @@ pub mod audit_log;
 pub mod entities;
 pub mod feedback_invite;
 mod migration;
+pub(crate) mod profile_marks;
 pub mod pursue_runs;
 pub mod recording_index;
 pub mod run_error_budget;
@@ -453,7 +454,7 @@ mod tests {
                 "SELECT version FROM seaql_migrations".to_string(),
             ))
             .await?;
-        assert_eq!(migrations.len(), 28);
+        assert_eq!(migrations.len(), 31);
         assert_eq!(
             migrations[0].try_get::<String>("", "version")?,
             "m0001_baseline"
@@ -684,7 +685,7 @@ mod tests {
         let migration_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM seaql_migrations")
             .fetch_one(&mut conn)
             .await?;
-        assert_eq!(migration_count, 28);
+        assert_eq!(migration_count, 31);
         conn.close().await?;
         Ok(())
     }
@@ -793,7 +794,7 @@ mod tests {
                 "SELECT version FROM seaql_migrations ORDER BY version".to_string(),
             ))
             .await?;
-        assert_eq!(migrations.len(), 28);
+        assert_eq!(migrations.len(), 31);
         assert_eq!(
             migrations
                 .iter()
@@ -816,7 +817,7 @@ mod tests {
             .await?
             .ok_or_else(|| anyhow::anyhow!("migration count missing"))?
             .try_get::<i64>("", "count")?;
-        assert_eq!(migration_count, 28);
+        assert_eq!(migration_count, 31);
         Ok(())
     }
 
@@ -952,7 +953,7 @@ mod tests {
                 "SELECT version FROM seaql_migrations".to_string(),
             ))
             .await?;
-        assert_eq!(migrations.len(), 28);
+        assert_eq!(migrations.len(), 31);
         Ok(())
     }
 
@@ -1010,7 +1011,7 @@ mod tests {
                 .await?;
             assert_eq!(
                 migrations.len(),
-                28,
+                31,
                 "doctor pass {attempt} was not repaired"
             );
 
