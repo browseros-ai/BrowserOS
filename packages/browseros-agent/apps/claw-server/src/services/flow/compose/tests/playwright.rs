@@ -323,6 +323,7 @@ fn a_composed_flow_runs_in_the_sdk_realm() -> anyhow::Result<()> {
                     task: None,
                     host_data: json!({ "session": "spike" }),
                     withheld: browseros_core::WithheldFeatures::none(),
+                    access: None,
                 };
                 let mut last = None;
                 for _ in 0..100 {
@@ -402,5 +403,6 @@ fn call_clone(call: &crate::services::neo::RunCall) -> crate::services::neo::Run
         task: call.task.clone(),
         host_data: call.host_data.clone(),
         withheld: call.withheld,
+        access: call.access,
     }
 }

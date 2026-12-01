@@ -253,6 +253,9 @@ fn run_meta(call: &RunCall) -> Value {
     if let Some(task) = &call.task {
         host["taskId"] = json!(task.as_str());
     }
+    if let Some(access) = call.access {
+        host["access"] = json!(access.as_str());
+    }
     if !call.withheld.is_empty() {
         host["withheld"] = call
             .withheld
@@ -280,6 +283,7 @@ mod tests {
             task: None,
             host_data: json!({"session": "s"}),
             withheld,
+            access: None,
         };
         let free = run_meta(&call(
             WithheldFeatures::none().with(NativeFeature::ProfileTargeting),
@@ -288,6 +292,10 @@ mod tests {
         assert_eq!(free["hostData"], json!({"session": "s"}));
         let ultrafast = run_meta(&call(WithheldFeatures::none()));
         assert!(ultrafast.get("withheld").is_none(), "{ultrafast}");
+        assert!(ultrafast.get("access").is_none(), "{ultrafast}");
+        let mut read = call(WithheldFeatures::none());
+        read.access = Some(crate::services::neo::RunAccess::Read);
+        assert_eq!(run_meta(&read)["access"], "read");
         Ok(())
     }
 

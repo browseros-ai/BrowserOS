@@ -10,7 +10,7 @@ use crate::{
     ids::DispatchId,
     services::{
         audit::AuditEvent,
-        neo::{RunCall, RunStatus},
+        neo::{RunAccess, RunCall, RunStatus},
     },
 };
 use browseros_mcp::token_estimate::{
@@ -21,14 +21,44 @@ use serde_json::{Value, json};
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-/// Prepare the window, forward, reconcile tabs/naming and prepare reply notes.
-/// Persist the parent before publishing children so every visible child has its run.
-/// Dropping the engine future closes its HTTP connection so the SDK cancels the run.
+/// Who asked for an SDK run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::api::mcp::service) enum Origin {
+    /// The agent's own `run` call.
+    Agent,
+    /// A saved flow run by `run_skill` or verified by `save_skill`, with the access the host
+    /// grants it. Its audit row is marked so the cockpit and the savings meter can tell it apart.
+    Flow { access: Option<RunAccess> },
+}
+
+impl Origin {
+    fn access(self) -> Option<RunAccess> {
+        match self {
+            Self::Agent => None,
+            Self::Flow { access } => access,
+        }
+    }
+}
+
+/// The agent's own `run` call.
 pub(in crate::api::mcp::service) async fn call(
     state: &AppState,
     started: &StartedSession,
     args: JsonObject,
     ct: CancellationToken,
+) -> CallToolResult {
+    execute(state, started, args, ct, Origin::Agent).await
+}
+
+/// Prepare the window, forward, reconcile tabs/naming and prepare reply notes.
+/// Persist the parent before publishing children so every visible child has its run.
+/// Dropping the engine future closes its HTTP connection so the SDK cancels the run.
+pub(in crate::api::mcp::service) async fn execute(
+    state: &AppState,
+    started: &StartedSession,
+    args: JsonObject,
+    ct: CancellationToken,
+    origin: Origin,
 ) -> CallToolResult {
     let dispatch_id = DispatchId::new();
     let dispatch_cancel = CancellationToken::new();
@@ -54,6 +84,7 @@ pub(in crate::api::mcp::service) async fn call(
             "client": started.session.client_name(),
         }),
         withheld: state.withheld_features(),
+        access: origin.access(),
     };
     let mut window_note = None;
     let outcome = tokio::select! {
@@ -126,14 +157,19 @@ pub(in crate::api::mcp::service) async fn call(
         url: None,
         title: None,
         args_json: json!({"code": "[redacted]"}).to_string(),
-        result_meta: json!({
-            "isError": result.is_error.unwrap_or(false),
-            "cancelled": cancelled,
-            (SDK_RUN_ID_KEY): sdk_run_id,
-            "taskName": task_name,
-            "contentSummary": format!("{} block(s)", result.content.len()),
-        })
-        .to_string(),
+        result_meta: {
+            let mut meta = json!({
+                "isError": result.is_error.unwrap_or(false),
+                "cancelled": cancelled,
+                (SDK_RUN_ID_KEY): sdk_run_id,
+                "taskName": task_name,
+                "contentSummary": format!("{} block(s)", result.content.len()),
+            });
+            if matches!(origin, Origin::Flow { .. }) {
+                meta["flow"] = json!(true);
+            }
+            meta.to_string()
+        },
         duration_ms,
         created_at: Some(created_at),
         dispatch_id: dispatch_id.clone(),

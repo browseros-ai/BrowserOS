@@ -152,6 +152,24 @@ pub struct RunCall {
     pub host_data: Value,
     /// Browser features this computer's plan keeps from the script; the engine refuses them.
     pub withheld: browseros_core::WithheldFeatures,
+    /// The host's restriction on what the script may change; `None` is the agent's usual access.
+    pub access: Option<RunAccess>,
+}
+
+/// A host restriction on one run's page operations, which the engine enforces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunAccess {
+    /// Reads, new pages and navigation on the run's own tabs only.
+    Read,
+}
+
+impl RunAccess {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+        }
+    }
 }
 
 /// The agent-visible reply, separated from the engine's run metadata.
@@ -505,6 +523,7 @@ mod tests {
                 task: None,
                 host_data: serde_json::Value::Null,
                 withheld: browseros_core::WithheldFeatures::none(),
+                access: None,
             })
             .await;
         let Err(error) = result else {

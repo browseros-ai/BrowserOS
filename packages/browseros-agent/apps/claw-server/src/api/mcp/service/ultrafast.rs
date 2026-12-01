@@ -24,6 +24,7 @@ use crate::{
             store::{self, Effects, Engine, FlowDoc},
             triage, verify,
         },
+        neo::RunAccess,
         sessions::ClawTargetStore,
         skills::{Publish, RunItFast, SkillMd, neo_prefixed},
     },
@@ -166,6 +167,91 @@ impl FlowExec for CatalogFlowExec<'_> {
     }
 }
 
+/// The browser half of a Playwright flow run: one SDK run in the caller's own task, so the tabs
+/// a flow opens belong to the agent that asked for it.
+pub(super) struct SdkFlowExec<'s> {
+    pub service: &'s ClawMcpService,
+    pub started: &'s StartedSession,
+    pub cancel: CancellationToken,
+}
+
+impl FlowExec for SdkFlowExec<'_> {
+    fn run_policy(&self) -> browseros_mcp::RunPolicy {
+        self.service.state.config.behavior.run_policy
+    }
+
+    fn exec<'a>(
+        &'a self,
+        doc: &'a FlowDoc,
+        inputs: &'a Map<String, Value>,
+        mode: Mode,
+        stop_after: Option<u32>,
+    ) -> BoxFuture<'a, Outcome> {
+        Box::pin(async move {
+            let policy = self.run_policy();
+            let code = compose::compose(doc, inputs, mode, stop_after, policy);
+            // The SDK's own budget is the policy's hard cap, so its default never outlives the
+            // prelude's earlier hand-back.
+            let timeout = u64::try_from(policy.wall_timeout().as_millis()).unwrap_or(u64::MAX);
+            let mut args = Map::new();
+            args.insert("code".to_string(), json!(code));
+            args.insert("timeout".to_string(), json!(timeout));
+            // Parsing needs no page, so the engine refuses any change it might attempt.
+            let access = (mode == Mode::Parse).then_some(RunAccess::Read);
+            let result = super::playwright::run::execute(
+                &self.service.state,
+                self.started,
+                args,
+                self.cancel.clone(),
+                super::playwright::run::Origin::Flow { access },
+            )
+            .await;
+            match sdk_value(&result) {
+                Ok(value) => outcome::parse(&value),
+                Err(message) => Outcome::RunFailed(message),
+            }
+        })
+    }
+}
+
+/// The value a flow script returned through the SDK, or why its run failed.
+fn sdk_value(result: &CallToolResult) -> Result<Value, String> {
+    let structured = result.structured_content.clone().unwrap_or(Value::Null);
+    if result.is_error.unwrap_or(false) {
+        return Err(structured
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| {
+                result
+                    .content
+                    .first()
+                    .and_then(|block| block.as_text())
+                    .map(|text| text.text.clone())
+            })
+            .unwrap_or_else(|| "the flow's run call failed".to_string()));
+    }
+    Ok(structured.get("value").cloned().unwrap_or(Value::Null))
+}
+
+/// Why a Playwright flow cannot run where the server does not serve the Playwright run.
+pub(super) const ENGINE_MISMATCH: &str = "engine_mismatch: this flow is written for the Playwright run, which this browser does not serve";
+
+/// Stands in for a flow whose engine this server cannot run: nothing reaches the browser.
+struct MismatchedFlowExec;
+
+impl FlowExec for MismatchedFlowExec {
+    fn exec<'a>(
+        &'a self,
+        _doc: &'a FlowDoc,
+        _inputs: &'a Map<String, Value>,
+        _mode: Mode,
+        _stop_after: Option<u32>,
+    ) -> BoxFuture<'a, Outcome> {
+        Box::pin(async { Outcome::RunFailed(ENGINE_MISMATCH.to_string()) })
+    }
+}
+
 impl ClawMcpService {
     pub(super) fn ultrafast(&self) -> bool {
         self.state.ultrafast_enabled()
@@ -179,11 +265,17 @@ impl ClawMcpService {
         cancel: CancellationToken,
     ) -> Box<dyn FlowExec + 's> {
         match engine {
-            Engine::Catalog | Engine::Playwright => Box::new(CatalogFlowExec {
+            Engine::Catalog => Box::new(CatalogFlowExec {
                 service: self,
                 started,
                 cancel,
             }),
+            Engine::Playwright if self.playwright.is_some() => Box::new(SdkFlowExec {
+                service: self,
+                started,
+                cancel,
+            }),
+            Engine::Playwright => Box::new(MismatchedFlowExec),
         }
     }
 
@@ -1953,6 +2045,8 @@ mod consent_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod sdk;
 
     fn flow(effects: Effects, commit: Option<u32>) -> FlowDoc {
         FlowDoc {
