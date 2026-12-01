@@ -447,6 +447,7 @@ features:
       - components/content_settings/core/browser/cookie_settings_unittest.cc
       - components/payments/core/payment_prefs.cc
       - components/search/ntp_features.cc
+      - extensions/common/extension_features.cc
 
   cdp-fixes:
     description: "fix: chrome devtools protocol fixes"
