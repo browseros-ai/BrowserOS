@@ -257,6 +257,15 @@ impl ClawMcpService {
         self.state.ultrafast_enabled()
     }
 
+    /// The engine of the `run` this connection offers, which a flow saved on it is written for.
+    pub(super) fn surface_engine(&self) -> Engine {
+        if self.playwright.is_some() {
+            Engine::Playwright
+        } else {
+            Engine::Catalog
+        }
+    }
+
     /// The runner for a flow's engine, bound to the session that asked for it.
     fn flow_exec<'s>(
         &'s self,
@@ -1113,7 +1122,7 @@ impl ClawMcpService {
             .ok()
             .flatten()
             .map(|task| task.title);
-        brief::build(goal.as_deref(), steps, &runs)
+        brief::build(self.surface_engine(), goal.as_deref(), steps, &runs)
     }
 
     async fn skip_ultrafast(&self, raw_args: &Value) -> ToolResult {

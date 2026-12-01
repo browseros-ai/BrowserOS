@@ -258,3 +258,90 @@ async fn sdk_errors_and_a_missing_engine_become_run_failures() -> anyhow::Result
     assert_eq!(outcome, Outcome::RunFailed(ENGINE_MISMATCH.to_string()));
     Ok(())
 }
+
+/// One agent `run` through the Playwright path, as the agent's own call goes.
+async fn agent_run(setup: &Setup, code: &str) -> CallToolResult {
+    super::super::super::playwright::run::call(
+        &setup.service.state,
+        &setup.started,
+        json!({ "code": code })
+            .as_object()
+            .cloned()
+            .unwrap_or_default(),
+        CancellationToken::new(),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn sdk_runs_are_journaled_only_while_ultrafast_is_on_and_never_flows_or_secrets()
+-> anyhow::Result<()> {
+    let setup = setup(true, false).await?;
+    let state = &setup.service.state;
+    let dir = state.config.browserclaw_dir.clone();
+    let session = setup.started.session.id().as_str().to_string();
+    state.ultrafast.set(false);
+    agent_run(&setup, "return await page.title()").await;
+    assert!(run_journal::read(&dir, &session).is_empty());
+
+    state.ultrafast.set(true);
+    agent_run(&setup, "return await page.title()").await;
+    agent_run(&setup, "/*__ultrafast__*/\nreturn 1").await;
+    agent_run(
+        &setup,
+        "await page.getByLabel('Password').fill('hunter2-secret'); return 1",
+    )
+    .await;
+    let kept = run_journal::read(&dir, &session);
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(kept[0].code, "return await page.title()");
+    assert!(kept[0].ok);
+    assert!(
+        kept[0]
+            .value
+            .as_deref()
+            .is_some_and(|value| value.contains("price"))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_playwright_sessions_first_save_returns_a_brief_of_its_scripts() -> anyhow::Result<()> {
+    let setup = setup(true, false).await?;
+    agent_run(
+        &setup,
+        "const page = await context.newPage(); await page.goto('https://shop.test/s?q=soap'); await page.getByRole('button', { name: 'Search' }).click()",
+    )
+    .await;
+    let saved = setup
+        .service
+        .call_save_skill(
+            &setup.started,
+            &json!({
+                "name": "shop-price",
+                "description": "Look up a price",
+                "steps": ["Search the shop.", "Read the price."]
+            }),
+            CancellationToken::new(),
+        )
+        .await;
+    let structured = saved.structured_content.clone().unwrap_or_default();
+    assert_eq!(structured["ultrafast"], "pending", "{structured}");
+    let brief = &structured["brief"];
+    assert_eq!(brief["journal"], "ok", "{brief}");
+    assert!(
+        brief["runs"][0]["code"]
+            .as_str()
+            .is_some_and(|code| code.contains("context.newPage()")),
+        "{brief}"
+    );
+    assert_eq!(brief["runs"][0]["tag"], "golden", "{brief}");
+    assert!(
+        brief["hints"]
+            .to_string()
+            .contains("reached https://shop.test/s?q=soap by URL"),
+        "{brief}"
+    );
+    assert_eq!(brief["template"], brief::TEMPLATE_PLAYWRIGHT);
+    Ok(())
+}

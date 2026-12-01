@@ -2,7 +2,7 @@
 //! which runs led to the result, where time was lost, and how to write the flow. It does the
 //! mechanical analysis so the agent only makes the judgement calls.
 
-use crate::services::flow::journal::JournalEntry;
+use crate::services::flow::{journal::JournalEntry, store::Engine};
 use regex::Regex;
 use serde_json::{Value, json};
 use std::sync::LazyLock;
@@ -68,10 +68,23 @@ Rules: refs come from a snapshot taken inside the flow, never a literal like \"e
 inputs and output map names to \"string\", \"number\" or \"boolean\". effects is \"read\" or \"write\".\n\
 examples: at least 3 input objects. The first is this session's own input; add 2 more realistic ones that change every input (another product and its own search text, another name) so the flow is checked on other pages, not just the one it was written from. Writes are never performed while verifying.";
 
+pub const TEMPLATE_PLAYWRIGHT: &str = "Answer with save_skill { name, flow, inputs, output, effects, examples }.\n\
+flow: one entry per numbered step above, { step: N, fn: \"<function source>\" }, plus commit: true on the single irreversible step of a write flow (the click that adds, submits, sends or buys).\n\
+Each fn is async ({ context, inputs, state, handBack, firstOf }) => { ... } and uses the Playwright API of run:\n\
+- state is shared across steps. Open the page in step 1 with state.page = await context.newPage() and keep it there; the commit step must act only through locators on state.page, such as state.page.getByRole('button', { name: 'Add to cart' }).click().\n\
+- Waits throw on timeout and the flow hands back for you; handBack(kind, data) stops it cleanly on purpose: use not_found or parse_failed.\n\
+- firstOf(a, b, ...) tries strategies in order and returns the first non-empty result.\n\
+- The last step's return value is the output.\n\
+Rules: find elements by role, label or text inside the flow, never a literal ref; no sleep or waitForTimeout above 1000 ms; no generated CSS class names; no evaluate, keyboard, mouse or neo.cdp in the commit step; reach pages by URL when the site has one.\n\
+inputs and output map names to \"string\", \"number\" or \"boolean\". effects is \"read\" or \"write\".\n\
+examples: at least 3 input objects. The first is this session's own input; add 2 more realistic ones that change every input (another product and its own search text, another name) so the flow is checked on other pages, not just the one it was written from. Writes are never performed while verifying: the commit step's click is rehearsed with Playwright's trial option.";
+
 static LITERAL_REF: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r#"['"`](e\d+)['"`]"#).ok());
 static VALUE_TOKEN: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r#"\be\d+\b|https?://[^\s"'`)]+"#).ok());
+static PLAYWRIGHT_LITERAL_REF: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r#"getByRef\(\s*['"`]([^'"`]+)['"`]|aria-ref=([\w-]+)"#).ok());
 static OPEN_URL: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r#"(?:browser\.open|\.goto)\(\s*['"`]([^'"`]+)['"`]"#).ok());
 
@@ -117,11 +130,21 @@ fn golden_runs(runs: &[RunTrace]) -> Vec<bool> {
         .collect()
 }
 
-fn hints(runs: &[RunTrace], golden: &[bool]) -> Vec<String> {
+fn hints(engine: Engine, runs: &[RunTrace], golden: &[bool]) -> Vec<String> {
     let mut hints = Vec::new();
     for run in runs {
         for call in &run.calls {
             if !call.method.contains("wait") {
+                continue;
+            }
+            // SDK child rows keep no arguments, so a wait that failed is all there is to read.
+            if engine == Engine::Playwright {
+                if call.error {
+                    hints.push(format!(
+                        "a {} call failed after {} ms, so it most likely never matched: wait on something that does appear instead",
+                        call.method, call.ms
+                    ));
+                }
                 continue;
             }
             let timeout = call.wait_timeout_ms.unwrap_or(DEFAULT_WAIT_TIMEOUT_MS);
@@ -149,6 +172,18 @@ fn hints(runs: &[RunTrace], golden: &[bool]) -> Vec<String> {
                 "ref {} is written as a literal: find the element again from a snapshot inside the flow",
                 &literal[1]
             ));
+        }
+        if engine == Engine::Playwright {
+            let literals = PLAYWRIGHT_LITERAL_REF
+                .as_ref()
+                .map(|re| re.captures_iter(&run.entry.code));
+            for literal in literals.into_iter().flatten() {
+                let reference = literal.get(1).or_else(|| literal.get(2));
+                hints.push(format!(
+                    "ref {} is written as a literal: find the element again by role and name inside the flow",
+                    reference.map_or("", |m| m.as_str())
+                ));
+            }
         }
         let urls = OPEN_URL
             .as_ref()
@@ -185,9 +220,10 @@ fn cut(text: &str, max: usize) -> String {
     format!("{}\n/* ... cut ... */", &text[..end])
 }
 
-/// Builds the brief. `goal` is the session's name when it has one.
+/// Builds the brief for the engine the flow will run on. `goal` is the session's name when it
+/// has one.
 #[must_use]
-pub fn build(goal: Option<&str>, steps: &[String], runs: &[RunTrace]) -> Value {
+pub fn build(engine: Engine, goal: Option<&str>, steps: &[String], runs: &[RunTrace]) -> Value {
     let golden = golden_runs(runs);
     let mut run_values: Vec<Value> = runs
         .iter()
@@ -227,8 +263,11 @@ pub fn build(goal: Option<&str>, steps: &[String], runs: &[RunTrace]) -> Value {
         "steps": numbered,
         "journal": if runs.is_empty() { "missing" } else { "ok" },
         "runs": run_values,
-        "hints": hints(runs, &golden),
-        "template": TEMPLATE,
+        "hints": hints(engine, runs, &golden),
+        "template": match engine {
+            Engine::Catalog => TEMPLATE,
+            Engine::Playwright => TEMPLATE_PLAYWRIGHT,
+        },
     });
     // Keep under the cap by dropping explore runs first, oldest first.
     while brief.to_string().len() > MAX_BRIEF_BYTES {
@@ -290,7 +329,12 @@ mod tests {
                 )],
             ),
         ];
-        let brief = build(Some("shop add"), &["Open".into(), "Add".into()], &runs);
+        let brief = build(
+            Engine::Catalog,
+            Some("shop add"),
+            &["Open".into(), "Add".into()],
+            &runs,
+        );
         let tags: Vec<&str> = brief["runs"]
             .as_array()
             .map(|runs| runs.iter().filter_map(|run| run["tag"].as_str()).collect())
@@ -306,7 +350,7 @@ mod tests {
 
     #[test]
     fn an_empty_journal_still_explains_the_format() {
-        let brief = build(None, &["Open".into()], &[]);
+        let brief = build(Engine::Catalog, None, &["Open".into()], &[]);
         assert_eq!(brief["journal"], "missing");
         assert!(
             brief["template"]
@@ -320,6 +364,59 @@ mod tests {
         let runs: Vec<RunTrace> = (0..40)
             .map(|_| run(&"x".repeat(2_000), None, vec![]))
             .collect();
-        assert!(build(None, &[], &runs).to_string().len() <= MAX_BRIEF_BYTES);
+        assert!(build(Engine::Catalog, None, &[], &runs).to_string().len() <= MAX_BRIEF_BYTES);
+    }
+
+    #[test]
+    fn a_playwright_brief_reads_sdk_child_rows_and_marks_golden_runs() {
+        let runs = vec![
+            run(
+                "const page = await context.newPage(); await page.goto('https://shop.test/s?k=soap'); return page.url()",
+                Some("\"https://shop.test/s?k=soap\""),
+                vec![CallTrace::from_row(
+                    "navigate".into(),
+                    800,
+                    false,
+                    Some(r#"["[redacted]"]"#),
+                )],
+            ),
+            run(
+                "const page = context.pages().find((p) => p.url() === 'https://shop.test/s?k=soap'); await page.getByRef('e44').click(); await page.getByText('Added').waitFor({ timeout: 3000 })",
+                None,
+                vec![
+                    CallTrace::from_row(
+                        "input.click".into(),
+                        120,
+                        false,
+                        Some(r#"["[redacted]"]"#),
+                    ),
+                    CallTrace::from_row("wait.for".into(), 3_001, true, Some(r#"["[redacted]"]"#)),
+                ],
+            ),
+        ];
+        let brief = build(
+            Engine::Playwright,
+            None,
+            &["Open".into(), "Add".into()],
+            &runs,
+        );
+        let tags: Vec<&str> = brief["runs"]
+            .as_array()
+            .map(|runs| runs.iter().filter_map(|run| run["tag"].as_str()).collect())
+            .unwrap_or_default();
+        assert_eq!(tags, ["golden", "golden"]);
+        assert_eq!(brief["runs"][1]["calls"][0]["method"], "input.click");
+        let hints = brief["hints"].to_string();
+        assert!(
+            hints.contains("a wait.for call failed after 3001 ms"),
+            "{hints}"
+        );
+        assert!(hints.contains("ref e44 is written as a literal"), "{hints}");
+        assert!(
+            hints.contains("reached https://shop.test/s?k=soap by URL"),
+            "{hints}"
+        );
+        assert!(hints.contains("last write was click"), "{hints}");
+        assert_eq!(brief["template"], TEMPLATE_PLAYWRIGHT);
     }
 }

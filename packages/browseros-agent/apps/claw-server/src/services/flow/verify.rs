@@ -6,7 +6,7 @@ use super::{
     FlowExec, check_inputs,
     compose::Mode,
     outcome::Outcome,
-    store::{Effects, FlowDoc, MAX_STEP_BYTES},
+    store::{Effects, Engine, FlowDoc, MAX_STEP_BYTES},
 };
 use regex::Regex;
 use serde_json::{Map, Value};
@@ -39,6 +39,23 @@ static WRITE_CALL: LazyLock<Option<Regex>> =
 /// test a commit step that makes them.
 static UNTESTABLE_CALL: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"\.\s*(evaluateInPage|cdp|cdpJsonForPage)\s*\(").ok());
+
+/// A Playwright flow's literal ref: refs are minted per page load, so a saved one goes stale.
+static PLAYWRIGHT_LITERAL_REF: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r#"getByRef\(\s*['"`][^'"`]+['"`]|aria-ref=[\w-]+"#).ok());
+static PLAYWRIGHT_PAUSE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"(?:\bsleep|\.waitForTimeout)\(\s*(\d+)|setTimeout\([^,()]*,\s*(\d+)").ok()
+});
+const PLAYWRIGHT_WRITES: &str = "click|dblclick|fill|selectOption|check|uncheck|setChecked|press|pressSequentially|type|tap|dragTo|setInputFiles|clear";
+static PLAYWRIGHT_WRITE_CALL: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(&format!(r"\.\s*(?:{PLAYWRIGHT_WRITES})\s*\(")).ok());
+/// Playwright calls that act with no rehearsal, so a commit step being verified must not make them.
+static PLAYWRIGHT_UNTESTABLE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(
+        r"\.\s*(evaluate|evaluateAll|evaluateHandle|dispatchEvent|\$eval|\$\$eval)\s*\(|\.\s*(keyboard|mouse|touchscreen)\b|\b(neo\s*\.\s*cdp|globalThis)\b",
+    )
+    .ok()
+});
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Gate {
@@ -186,16 +203,170 @@ pub fn static_check(doc: &FlowDoc, labels: &[String]) -> Result<(), Failure> {
         .iter()
         .any(|step| step.src.contains("state.page =") || step.src.contains("state.page="))
     {
+        let example = match doc.meta.engine {
+            Engine::Catalog => "state.page = await browser.open(...)",
+            Engine::Playwright => "state.page = await context.newPage()",
+        };
         return fail(
             None,
-            "keep the working page in state.page (state.page = await browser.open(...))"
-                .to_string(),
+            format!("keep the working page in state.page ({example})"),
         );
     }
     for step in &doc.steps {
-        check_step(step.n, &step.src, step.commit)?;
+        match doc.meta.engine {
+            Engine::Catalog => check_step(step.n, &step.src, step.commit)?,
+            Engine::Playwright => check_playwright_step(step.n, &step.src, step.commit)?,
+        }
     }
     Ok(())
+}
+
+/// The longest fixed pause a step makes, from the matches of a pause pattern.
+fn longest_pause(pattern: &LazyLock<Option<Regex>>, src: &str) -> u64 {
+    pattern
+        .as_ref()
+        .into_iter()
+        .flat_map(|re| re.captures_iter(src))
+        .filter_map(|captures| {
+            captures
+                .get(1)
+                .or_else(|| captures.get(2))
+                .and_then(|m| m.as_str().parse::<u64>().ok())
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// G1 for a Playwright step. Its waits throw a TimeoutError, which the prelude hands back as
+/// wait_timeout, so the catalog's rule against ignored waits does not apply.
+fn check_playwright_step(n: u32, src: &str, commit: bool) -> Result<(), Failure> {
+    let fail = |message: String| Err(Failure::new(Gate::Static, Some(n), message));
+    if src.len() > MAX_STEP_BYTES {
+        return fail(format!("the step is over {MAX_STEP_BYTES} bytes"));
+    }
+    if let Some(found) = LITERAL_REF
+        .as_ref()
+        .and_then(|re| re.find(src))
+        .or_else(|| PLAYWRIGHT_LITERAL_REF.as_ref().and_then(|re| re.find(src)))
+    {
+        return fail(format!(
+            "{} is a literal ref; refs change between page loads, so find the element by role and name, or take its ref from page.ariaSnapshot() inside the flow",
+            found.as_str()
+        ));
+    }
+    let ms = longest_pause(&PLAYWRIGHT_PAUSE, src);
+    if ms > MAX_PAUSE_MS {
+        return fail(format!(
+            "a fixed pause of {ms} ms; wait on the thing itself with a locator's waitFor or page.waitForURL instead"
+        ));
+    }
+    if let Some(found) = generated_class(src) {
+        return fail(format!(
+            "{found} looks like a generated CSS class, which changes between deploys; find the element by role and name"
+        ));
+    }
+    if commit {
+        if let Some(found) = PLAYWRIGHT_UNTESTABLE.as_ref().and_then(|re| re.find(src)) {
+            return fail(format!(
+                "the commit step calls {}, which would act even while the flow is verified; act only through locators on state.page (click, fill, press, check and similar)",
+                found.as_str().trim_start_matches('.').trim()
+            ));
+        }
+        for write in PLAYWRIGHT_WRITE_CALL
+            .as_ref()
+            .into_iter()
+            .flat_map(|re| re.find_iter(src))
+        {
+            let root = &src[chain_start(src, write.start())..write.start()];
+            if !rooted_at_state_page(root) {
+                return fail(format!(
+                    "the commit step acts through {}; it must act only through a chain that starts at state.page so verification can stop before the write",
+                    root.trim()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Where the call chain ending at `dot` starts: back over `.name`, `?.name` and balanced
+/// `(...)` and `[...]` groups, as far as the expression goes.
+fn chain_start(src: &str, dot: usize) -> usize {
+    let bytes = src.as_bytes();
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$';
+    let mut i = if dot > 0 && bytes[dot - 1] == b'?' {
+        dot - 1
+    } else {
+        dot
+    };
+    loop {
+        while i > 0 && bytes[i - 1].is_ascii_whitespace() {
+            i -= 1;
+        }
+        if i == 0 {
+            return 0;
+        }
+        match bytes[i - 1] {
+            close @ (b')' | b']') => {
+                let open = if close == b')' { b'(' } else { b'[' };
+                let mut depth = 0;
+                while i > 0 {
+                    i -= 1;
+                    if bytes[i] == close {
+                        depth += 1;
+                    } else if bytes[i] == open {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+            c if ident(c) => {
+                while i > 0 && ident(bytes[i - 1]) {
+                    i -= 1;
+                }
+                let mut j = i;
+                while j > 0 && bytes[j - 1].is_ascii_whitespace() {
+                    j -= 1;
+                }
+                if j > 0 && bytes[j - 1] == b'.' {
+                    i = j - 1;
+                    if i > 0 && bytes[i - 1] == b'?' {
+                        i -= 1;
+                    }
+                } else {
+                    return i;
+                }
+            }
+            _ => return i,
+        }
+    }
+}
+
+fn rooted_at_state_page(chain: &str) -> bool {
+    chain.strip_prefix("state.page").is_some_and(|rest| {
+        rest.chars()
+            .next()
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+    })
+}
+
+/// A generated CSS class in a selector, if the step uses one.
+fn generated_class(src: &str) -> Option<String> {
+    GENERATED_CLASS
+        .as_ref()
+        .into_iter()
+        .flat_map(|re| re.captures_iter(src))
+        .find(|captures| match captures.get(1) {
+            None => true,
+            Some(suffix) => {
+                let suffix = suffix.as_str();
+                suffix.chars().any(|c| c.is_ascii_digit())
+                    && suffix.chars().any(|c| c.is_ascii_alphabetic())
+            }
+        })
+        .and_then(|captures| captures.get(0).map(|m| m.as_str().to_string()))
 }
 
 /// Whether every input of `example` differs from the same input of `original`.
@@ -725,5 +896,146 @@ mod tests {
             failure.as_ref().map(|f| (f.gate, f.step)),
             Some((Gate::Parse, Some(2)))
         );
+    }
+
+    fn playwright(effects: Effects, steps: Vec<(&str, bool)>) -> FlowDoc {
+        let mut doc = doc(effects, steps);
+        doc.meta.engine = Engine::Playwright;
+        doc
+    }
+
+    const PW_OPEN: &str = "async ({ context, inputs, state }) => { state.page = await context.newPage(); await state.page.goto('https://shop.test/s?k=' + inputs.query) }";
+    const PW_ADD: &str = "async ({ state }) => { await state.page.getByRole('button', { name: 'Add to cart' }).first().click() }";
+
+    #[test]
+    fn playwright_steps_pass_the_rules_their_engine_needs() {
+        let read = playwright(
+            Effects::Read,
+            vec![
+                (PW_OPEN, false),
+                (
+                    "async ({ state }) => { await state.page.getByTestId('price').waitFor(); return { price: await state.page.getByTestId('price').innerText() } }",
+                    false,
+                ),
+            ],
+        );
+        assert_eq!(
+            static_check(&read, &labels(2)).err().map(|f| f.message),
+            None
+        );
+        let write = playwright(Effects::Write, vec![(PW_OPEN, false), (PW_ADD, true)]);
+        assert_eq!(
+            static_check(&write, &labels(2)).err().map(|f| f.message),
+            None
+        );
+        let on_page = playwright(
+            Effects::Write,
+            vec![
+                (PW_OPEN, false),
+                (
+                    "async ({ state }) => { await state.page.click('#buy') }",
+                    true,
+                ),
+            ],
+        );
+        assert!(static_check(&on_page, &labels(2)).is_ok());
+    }
+
+    #[test]
+    fn each_playwright_rule_names_what_it_refuses() {
+        let fails = |second: &str, commit: bool, needle: &str| {
+            let effects = if commit {
+                Effects::Write
+            } else {
+                Effects::Read
+            };
+            let message = static_message(
+                &playwright(effects, vec![(PW_OPEN, false), (second, commit)]),
+                2,
+            );
+            assert!(message.contains(needle), "{second}: {message}");
+        };
+        fails(
+            "async ({ state }) => { await state.page.getByRef('e12').click() }",
+            false,
+            "literal ref",
+        );
+        fails(
+            "async ({ state }) => { await state.page.locator('aria-ref=e7').click() }",
+            false,
+            "literal ref",
+        );
+        fails(
+            "async ({ state }) => { await state.page.waitForTimeout(3000) }",
+            false,
+            "fixed pause of 3000 ms",
+        );
+        fails(
+            "async ({ state }) => { await state.page.locator('.css-1x2y3z').click() }",
+            false,
+            "generated CSS class",
+        );
+        fails(
+            "async ({ state }) => { await state.page.keyboard.press('Enter') }",
+            true,
+            "keyboard",
+        );
+        fails(
+            "async ({ state }) => { await state.page.locator('#buy').evaluate((b) => b.click()) }",
+            true,
+            "evaluate",
+        );
+        fails(
+            "async ({ state }) => { await neo.cdp('Input.dispatchMouseEvent', {}) }",
+            true,
+            "neo.cdp",
+        );
+        fails(
+            "async ({ state }) => { await page.getByRole('button').click() }",
+            true,
+            "acts through page.getByRole",
+        );
+        fails(
+            "async ({ state, context }) => { await context.pages()[0].locator('#buy').click() }",
+            true,
+            "acts through context.pages()",
+        );
+        let pageless = static_message(
+            &playwright(
+                Effects::Read,
+                vec![("async () => 1", false), ("async () => 2", false)],
+            ),
+            2,
+        );
+        assert!(
+            pageless.contains("state.page = await context.newPage()"),
+            "{pageless}"
+        );
+        let waits = static_message(
+            &playwright(
+                Effects::Read,
+                vec![
+                    (PW_OPEN, false),
+                    (
+                        "async ({ state }) => {\n  await state.page.waitForSelector('#r')\n  return { price: '1' }\n}",
+                        false,
+                    ),
+                ],
+            ),
+            2,
+        );
+        assert_eq!(
+            waits, "",
+            "a Playwright wait throws on timeout, so it may stand alone"
+        );
+    }
+
+    #[test]
+    fn a_chain_is_traced_back_to_its_root() {
+        let src = "await state.page.getByRole('button', { name: 'a (b)' }).nth(1)?.click()";
+        let dot = src.rfind(".click").unwrap_or(0);
+        assert!(src[chain_start(src, dot)..].starts_with("state.page.getByRole"));
+        assert!(rooted_at_state_page("state.page"));
+        assert!(!rooted_at_state_page("state.pages[0]"));
     }
 }

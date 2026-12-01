@@ -3,7 +3,8 @@
 
 use super::super::StartedSession;
 use super::{after_run, before_run};
-use crate::api::mcp::dispatch::linked_cancel_token;
+use crate::api::mcp::{dispatch::linked_cancel_token, observers::journal};
+use crate::services::flow::journal::JournalEntry;
 use crate::{
     AppState,
     db::audit_log::{RecordToolDispatchInput, SDK_RUN_ID_KEY},
@@ -76,6 +77,11 @@ pub(in crate::api::mcp::service) async fn execute(
     let began = Instant::now();
     let created_at = crate::clock::now_epoch_ms();
     let input_tokens = estimate_tool_input_tokens("run", &Value::Object(args.clone()));
+    let code = args
+        .get("code")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_default();
     let call = RunCall {
         args,
         task: Some(state.neo.current_task(started.session.convo_id())),
@@ -178,6 +184,28 @@ pub(in crate::api::mcp::service) async fn execute(
         tool_output_token_estimate: estimate_tool_output_tokens(&result.content),
         token_estimator_version: TOKEN_ESTIMATOR_VERSION,
     });
+    if origin == Origin::Agent && !cancelled && journal::keeps(state, &code) {
+        // The script and what it returned stay only in the local, short-lived journal, so
+        // saving this session as a skill can compile the scripts that worked.
+        let entry = JournalEntry::from_sdk_reply(
+            dispatch_id.to_string(),
+            created_at,
+            duration_ms,
+            &code,
+            result.structured_content.as_ref().unwrap_or(&Value::Null),
+            result
+                .content
+                .first()
+                .and_then(|block| block.as_text())
+                .map(|text| text.text.as_str()),
+            result.is_error.unwrap_or(false),
+        );
+        let dir = state.config.browserclaw_dir.clone();
+        let session = started.session.id().as_str().to_string();
+        if let Err(error) = journal::keep(dir, session, entry).await {
+            tracing::warn!(%error, "keeping the run in the session journal failed");
+        }
+    }
     match state.audit_worker.submit(event).await {
         Ok(()) => {
             if let Some(steps) = pending_steps {

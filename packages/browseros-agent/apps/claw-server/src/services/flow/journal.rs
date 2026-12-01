@@ -81,6 +81,55 @@ impl JournalEntry {
     }
 }
 
+impl JournalEntry {
+    /// Builds an entry from an SDK `run` reply: its value, or its error's message, and the
+    /// console lines the SDK prints after the value.
+    #[must_use]
+    pub fn from_sdk_reply(
+        dispatch_id: String,
+        at: i64,
+        duration_ms: i64,
+        code: &str,
+        structured: &Value,
+        text: Option<&str>,
+        is_error: bool,
+    ) -> Self {
+        let value = structured
+            .get("value")
+            .filter(|value| !value.is_null())
+            .map(|value| trim(&value.to_string(), MAX_VALUE_BYTES));
+        let error = structured.get("error").and_then(|error| {
+            error
+                .get("message")
+                .and_then(Value::as_str)
+                .or_else(|| error.as_str())
+                .map(|message| trim(message, MAX_LOG_BYTES))
+        });
+        let logs = text
+            .and_then(|text| text.split_once("\nconsole:\n"))
+            .map(|(_, rest)| {
+                rest.lines()
+                    .take_while(|line| {
+                        !line.starts_with("[unknown outcome]") && !line.starts_with("[not awaited]")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .filter(|logs| !logs.is_empty())
+            .map(|logs| trim(&logs, MAX_LOG_BYTES));
+        Self {
+            dispatch_id,
+            at,
+            duration_ms,
+            ok: !is_error,
+            code: trim(code, MAX_CODE_BYTES),
+            value,
+            error,
+            logs,
+        }
+    }
+}
+
 fn trim(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_string();
@@ -166,6 +215,35 @@ pub fn sweep(browserclaw_dir: &Path, max_age: Duration) -> usize {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn an_sdk_reply_keeps_its_value_error_and_console_lines() {
+        let ok = JournalEntry::from_sdk_reply(
+            "d1".to_string(),
+            1,
+            40,
+            "return await page.title()",
+            &json!({ "value": "Shop" }),
+            Some(
+                "\"Shop\"\nconsole:\n[log] found 3\n[log] done\n[not awaited] click was still running",
+            ),
+            false,
+        );
+        assert_eq!(ok.value.as_deref(), Some("\"Shop\""));
+        assert_eq!(ok.logs.as_deref(), Some("[log] found 3\n[log] done"));
+        assert!(ok.ok && ok.error.is_none());
+        let failed = JournalEntry::from_sdk_reply(
+            "d2".to_string(),
+            2,
+            10,
+            "await page.click('#x')",
+            &json!({ "error": { "message": "Timeout 5000ms exceeded.", "code": "timeout" } }),
+            Some("Error: timeout"),
+            true,
+        );
+        assert_eq!(failed.error.as_deref(), Some("Timeout 5000ms exceeded."));
+        assert!(!failed.ok && failed.value.is_none() && failed.logs.is_none());
+    }
 
     #[test]
     fn entries_round_trip_and_are_trimmed() -> anyhow::Result<()> {
