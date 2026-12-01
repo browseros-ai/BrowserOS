@@ -3,7 +3,7 @@
 // provider's shared Page objects.
 
 ;(() => {
-  const { provide, refuse } = __neo
+  const { provide, refuse, onReply } = __neo
   const nativeInvoke = __neo.invoke
   const nativeCallSite = __neo.callSite
   const nativeSleep = globalThis.__neo_sleep
@@ -16,7 +16,7 @@
   const MAX_LOOKALIKES = 3
   const MAX_CHOOSE_OPTIONS = 255
 
-  provide('neo', (init, { context, NeoError }, internal) => {
+  provide('neo', (init, { context, page: runPage, NeoError }, internal) => {
     const tasks = new Map()
     const jevEnabled = init?.jev === true
     // Tabs already open before this run started: popup following only follows descendants opened
@@ -306,8 +306,64 @@
       return rootPage
     }
 
+    // Which tab opened which, as this run's `popup` events tell it, so the synchronous `neo.stop`
+    // names the popup a click just opened: it cannot await `resolveTargetPage`'s `page.opener`
+    // reads. Rust delivers a page's events only to a listener attached before they happened, and
+    // holds the click's reply until the pump has handed them over, so the run's page is watched
+    // from the run's start (or from the reply that opens its tab), and every page Jev resolves
+    // from then on. A popup no helper resolved stays unwatched: a listener marks its page as one
+    // the script works on, whose frame reads then hold every statement, even while its renderer
+    // is busy.
+    const watchedPages = new WeakSet()
+
+    function watchPopups(page) {
+      if (
+        !jevEnabled ||
+        !isPageObject(page) ||
+        typeof page.tabId !== 'number' ||
+        page.isClosed() ||
+        watchedPages.has(page)
+      ) {
+        return
+      }
+      watchedPages.add(page)
+      const openerTab = page.tabId
+      page.on('popup', (popup) => {
+        // Only a tab the context knows from Rust's facts and that was not open before the run.
+        // The first opener recorded, by this event or by `page.opener`, stays.
+        if (
+          isPageObject(popup) &&
+          typeof popup.tabId === 'number' &&
+          popup.tabId !== openerTab &&
+          !initialTabIds.has(popup.tabId) &&
+          !openerCache.has(popup.tabId) &&
+          context._knownPages().includes(popup)
+        ) {
+          openerCache.set(popup.tabId, openerTab)
+        }
+      })
+    }
+
+    if (jevEnabled && isPageObject(runPage)) {
+      if (typeof runPage.tabId === 'number') {
+        watchPopups(runPage)
+      } else {
+        // Listening on the run's page before it has a tab would open one. The reply that gives
+        // it a tab (`defaultPage`, or a task pick's `pickedPage`) binds it in the Playwright
+        // prelude's reply listener, which runs before this one, registered later.
+        onReply(() => {
+          try {
+            watchPopups(runPage)
+          } catch {
+            // This runs inside another op's reply, which a failed watch must not fail.
+          }
+        })
+      }
+    }
+
     async function resolveTargetPage(rootPage) {
       if (!rootPage || typeof rootPage.tabId !== 'number') return rootPage
+      watchPopups(rootPage)
       let openPages = null
       try {
         // Empty site: prelude discovery must not move the task's acted_on tab.
@@ -359,7 +415,10 @@
           }),
         )
       }
-      return pickNewestDescendant(rootPage, openPages)
+      const targetPage = pickNewestDescendant(rootPage, openPages)
+      // Jev acts in this popup now, so a popup it opens is followed as this one was.
+      watchPopups(targetPage)
+      return targetPage
     }
 
     function resolveTargetPageSync(rootPage) {
