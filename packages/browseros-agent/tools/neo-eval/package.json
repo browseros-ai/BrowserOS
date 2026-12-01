@@ -1,0 +1,14 @@
+{
+  "name": "@browseros/neo-eval",
+  "type": "module",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Local eval harness: a model drives an isolated Neo SDK container through the run tool on a benchmark task, and the benchmark's own grader scores it. Not shipped.",
+  "scripts": {
+    "start": "bun src/cli.ts",
+    "test": "bun test src",
+    "typecheck": "tsc --noEmit",
+    "lint": "bunx biome check",
+    "lint:fix": "bunx biome check --write --unsafe"
+  }
+}

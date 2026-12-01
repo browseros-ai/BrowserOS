@@ -63,6 +63,21 @@ describe('computeAffectedSuites', () => {
     ])
   })
 
+  it('maps a neo-eval change to only the neo-eval suite', () => {
+    expect(
+      computeAffectedSuites([pkg('@browseros/neo-eval', 'tools/neo-eval')], []),
+    ).toEqual([
+      {
+        suite: 'neo-eval',
+        command:
+          'bun run ./scripts/run-bun-test.ts --cwd=./tools/neo-eval ./tools/neo-eval/src',
+        junit_path: 'test-results/neo-eval.xml',
+        needs_browser: false,
+        needs_rust: false,
+      },
+    ])
+  })
+
   it('maps the app package to the agent suite', () => {
     expect(suiteNames([pkg('@browseros/app', 'apps/app')])).toEqual(['agent'])
   })
@@ -332,6 +347,7 @@ describe('computeAffectedSuites', () => {
       pkg('@browseros/agent-cursor', 'packages/agent-cursor'),
       pkg('@browseros/neo-playwright-js', 'crates/neo-sdk/neo-playwright-js'),
       pkg('@browseros/neo-viewer', 'tools/neo-viewer'),
+      pkg('@browseros/neo-eval', 'tools/neo-eval'),
     ]
     expect(new Set(suiteNames(allPackages))).toEqual(
       new Set(

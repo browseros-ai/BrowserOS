@@ -473,6 +473,10 @@
         "zod": "^4.5.2",
       },
     },
+    "tools/neo-eval": {
+      "name": "@browseros/neo-eval",
+      "version": "0.1.0",
+    },
     "tools/neo-viewer": {
       "name": "@browseros/neo-viewer",
       "version": "0.1.0",
@@ -731,6 +735,8 @@
     "@browseros/harness-integrations-rust": ["@browseros/harness-integrations-rust@workspace:crates/harness-integrations"],
 
     "@browseros/hosted-api-rust": ["@browseros/hosted-api-rust@workspace:crates/hosted-api"],
+
+    "@browseros/neo-eval": ["@browseros/neo-eval@workspace:tools/neo-eval"],
 
     "@browseros/neo-http-rust": ["@browseros/neo-http-rust@workspace:crates/neo-sdk/neo-http"],
 
