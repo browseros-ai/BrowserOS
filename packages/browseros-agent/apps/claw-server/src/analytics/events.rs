@@ -58,6 +58,10 @@ const STEP_COUNT_BUCKET: &str = "step_count_bucket";
 const REASON: &str = "reason";
 const STATUS: &str = "status";
 const ENGINE: &str = "engine";
+const FROM_ENGINE: &str = "from_engine";
+const PORT: &str = "port";
+const ATTEMPT: &str = "attempt";
+const ROLLED_BACK: &str = "rolled_back";
 const RUNS_SINCE_VERIFIED: &str = "runs_since_verified";
 const ON: &str = "on";
 const TRIAL: &str = "trial";
@@ -128,6 +132,9 @@ pub(crate) const RUN_REFUSAL_VALUES: [&str; 8] = [
 
 /// Which `run` a skill's flow is written for: the host's catalog run or the SDK's Playwright run.
 pub(crate) const FLOW_ENGINE_VALUES: [&str; 2] = ["catalog", "playwright"];
+
+/// What a skill run's reply did about moving its flow to the Playwright run.
+pub(crate) const PORT_VALUES: [&str; 1] = ["offered"];
 
 /// Why ultrafast turned on or off on this computer.
 pub(crate) const ULTRAFAST_CHANGE_REASON_VALUES: [&str; 4] =
@@ -204,6 +211,7 @@ enum PropertyKind {
     Boolean,
     RunRefusal,
     FlowEngine,
+    Port,
     PausedFlowStatus,
     UltrafastChangeReason,
     HoldPhase,
@@ -274,6 +282,7 @@ impl PropertyDefinition {
             PropertyKind::Boolean => value.as_bool().map(Value::Bool),
             PropertyKind::RunRefusal => normalize_token(value, &RUN_REFUSAL_VALUES),
             PropertyKind::FlowEngine => normalize_token(value, &FLOW_ENGINE_VALUES),
+            PropertyKind::Port => normalize_token(value, &PORT_VALUES),
             PropertyKind::PausedFlowStatus => normalize_token(value, &PAUSED_FLOW_STATUS_VALUES),
             PropertyKind::UltrafastChangeReason => {
                 normalize_token(value, &ULTRAFAST_CHANGE_REASON_VALUES)
@@ -592,6 +601,7 @@ pub const SKILL_RUN: EventDefinition = EventDefinition::new(
         PropertyDefinition::optional(HANDOVER_STEP, PropertyKind::UnsignedInteger),
         PropertyDefinition::optional(HANDOVER_CAUSE, PropertyKind::HandoverCause),
         PropertyDefinition::optional(ENGINE, PropertyKind::FlowEngine),
+        PropertyDefinition::optional(PORT, PropertyKind::Port),
     ],
 );
 
@@ -621,6 +631,18 @@ pub const SKILL_FLOW_REPAIRED: EventDefinition = EventDefinition::new(
         PropertyDefinition::new(ORIGIN, PropertyKind::SkillOrigin),
         PropertyDefinition::new(RUNS_SINCE_VERIFIED, PropertyKind::UnsignedInteger),
         PropertyDefinition::optional(ENGINE, PropertyKind::FlowEngine),
+        PropertyDefinition::optional(FROM_ENGINE, PropertyKind::FlowEngine),
+    ],
+);
+
+/// A move of a skill's catalog flow to the Playwright run failed, or a ported flow broke early
+/// and the old flow was put back. The working flow is never paused by this.
+pub const SKILL_FLOW_PORT_FAILED: EventDefinition = EventDefinition::new(
+    "skill_flow_port_failed",
+    &[
+        PropertyDefinition::new(ORIGIN, PropertyKind::SkillOrigin),
+        PropertyDefinition::new(ATTEMPT, PropertyKind::UnsignedInteger),
+        PropertyDefinition::new(ROLLED_BACK, PropertyKind::Boolean),
     ],
 );
 
@@ -645,7 +667,7 @@ pub const ULTRAFAST_STATE_CHANGED: EventDefinition = EventDefinition::new(
     ],
 );
 
-pub const ALL: [EventDefinition; 20] = [
+pub const ALL: [EventDefinition; 21] = [
     SERVER_STARTED,
     AGENT_SESSION_STARTED,
     AGENT_SESSION_TASK_DECLARED,
@@ -665,6 +687,7 @@ pub const ALL: [EventDefinition; 20] = [
     RUN_SKILL_REFUSED,
     SKILL_FLOW_REPAIRED,
     SKILL_FLOW_PAUSED,
+    SKILL_FLOW_PORT_FAILED,
     ULTRAFAST_STATE_CHANGED,
 ];
 
@@ -727,7 +750,7 @@ mod tests {
 
     #[test]
     fn catalog_pins_wire_names_and_required_properties() {
-        assert_eq!(ALL.len(), 20);
+        assert_eq!(ALL.len(), 21);
         assert_eq!(
             ALL.map(EventDefinition::name),
             [
@@ -750,6 +773,7 @@ mod tests {
                 RUN_SKILL_REFUSED.name(),
                 SKILL_FLOW_REPAIRED.name(),
                 SKILL_FLOW_PAUSED.name(),
+                SKILL_FLOW_PORT_FAILED.name(),
                 ULTRAFAST_STATE_CHANGED.name(),
             ]
         );
@@ -777,6 +801,7 @@ mod tests {
                 "handover_step",
                 "handover_cause",
                 "engine",
+                "port",
             ]
         );
         assert_eq!(
@@ -980,6 +1005,26 @@ mod tests {
             unknown["engine"] = json!("/private/path");
             assert_eq!(event.sanitize(&unknown), Some(base), "{}", event.name());
         }
+    }
+
+    #[test]
+    fn port_telemetry_is_additive() {
+        assert_eq!(
+            SKILL_FLOW_PORT_FAILED
+                .sanitize(&json!({ "origin": "agent", "attempt": 2, "rolled_back": true })),
+            Some(json!({ "origin": "agent", "attempt": 2, "rolled_back": true }))
+        );
+        let repaired = json!({ "origin": "agent", "runs_since_verified": 3, "engine": "playwright", "from_engine": "catalog" });
+        assert_eq!(SKILL_FLOW_REPAIRED.sanitize(&repaired), Some(repaired));
+        assert_eq!(
+            SKILL_FLOW_REPAIRED.property_names(),
+            vec!["origin", "runs_since_verified", "engine", "from_engine"]
+        );
+        let run = json!({
+            "mode": "ultrafast", "origin": "agent", "run_number_bucket": "1",
+            "duration_bucket": "under_2s", "tool_count": 1, "clean": true, "port": "offered",
+        });
+        assert_eq!(SKILL_RUN.sanitize(&run), Some(run));
     }
 
     #[test]

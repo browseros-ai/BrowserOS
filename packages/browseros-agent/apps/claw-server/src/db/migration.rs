@@ -39,6 +39,7 @@ impl MigratorTrait for Migrator {
             Box::new(m0030_add_inputs_json_to_skills::Migration),
             Box::new(m0031_index_source_session_id_on_skills::Migration),
             Box::new(m0032_add_engine_to_skill_runs::Migration),
+            Box::new(m0033_add_port_columns_to_skill_flows::Migration),
         ]
     }
 }
@@ -3200,6 +3201,123 @@ mod m0030_add_inputs_json_to_skills {
     enum Skills {
         Table,
         InputsJson,
+    }
+}
+
+mod m0033_add_port_columns_to_skill_flows {
+    use super::*;
+
+    pub struct Migration;
+
+    impl MigrationName for Migration {
+        fn name(&self) -> &str {
+            "m0033_add_port_columns_to_skill_flows"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl MigrationTrait for Migration {
+        async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+            // Moving a catalog flow to the Playwright run on use: when it was last offered, how
+            // many ports failed, and when one replaced the old flow (which is kept as a backup).
+            let columns = [
+                (
+                    "port_offered_at",
+                    ColumnDef::new(SkillFlows::PortOfferedAt)
+                        .big_integer()
+                        .null()
+                        .to_owned(),
+                ),
+                (
+                    "port_attempts",
+                    ColumnDef::new(SkillFlows::PortAttempts)
+                        .big_integer()
+                        .not_null()
+                        .default(0)
+                        .to_owned(),
+                ),
+                (
+                    "ported_at",
+                    ColumnDef::new(SkillFlows::PortedAt)
+                        .big_integer()
+                        .null()
+                        .to_owned(),
+                ),
+            ];
+            for (name, mut column) in columns {
+                if !manager.has_column("skill_flows", name).await? {
+                    manager
+                        .alter_table(
+                            Table::alter()
+                                .table(SkillFlows::Table)
+                                .add_column(&mut column)
+                                .to_owned(),
+                        )
+                        .await?;
+                }
+            }
+            // A run that was offered a port, so skill_run can say so.
+            for table in [RunTables::SkillRunMarks, RunTables::SkillRuns] {
+                if !manager.has_column(&table.to_string(), "port").await? {
+                    manager
+                        .alter_table(
+                            Table::alter()
+                                .table(table)
+                                .add_column(ColumnDef::new(RunColumns::Port).text().null())
+                                .to_owned(),
+                        )
+                        .await?;
+                }
+            }
+            Ok(())
+        }
+
+        async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+            for column in [
+                SkillFlows::PortOfferedAt,
+                SkillFlows::PortAttempts,
+                SkillFlows::PortedAt,
+            ] {
+                manager
+                    .alter_table(
+                        Table::alter()
+                            .table(SkillFlows::Table)
+                            .drop_column(column)
+                            .to_owned(),
+                    )
+                    .await?;
+            }
+            for table in [RunTables::SkillRunMarks, RunTables::SkillRuns] {
+                manager
+                    .alter_table(
+                        Table::alter()
+                            .table(table)
+                            .drop_column(RunColumns::Port)
+                            .to_owned(),
+                    )
+                    .await?;
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(DeriveIden, Clone, Copy)]
+    enum SkillFlows {
+        Table,
+        PortOfferedAt,
+        PortAttempts,
+        PortedAt,
+    }
+
+    #[derive(DeriveIden, Clone, Copy)]
+    enum RunTables {
+        SkillRunMarks,
+        SkillRuns,
+    }
+
+    #[derive(DeriveIden)]
+    enum RunColumns {
+        Port,
     }
 }
 

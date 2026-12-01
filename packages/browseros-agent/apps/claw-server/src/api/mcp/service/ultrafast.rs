@@ -20,7 +20,7 @@ use crate::{
             journal as run_journal,
             lifecycle::{self, Cause, Event},
             outcome::{self, Outcome},
-            prose,
+            port, prose,
             store::{self, Effects, Engine, FlowDoc},
             triage, verify,
         },
@@ -603,27 +603,32 @@ impl ClawMcpService {
                 done,
                 duration_ms,
             } => {
-                self.record_mark(
-                    &session_id,
-                    &name,
-                    &RunMode::ultrafast().on(doc.meta.engine.as_str()),
-                )
-                .await;
+                let port = self.offer_port(&name, &doc).await;
+                let mut mode = RunMode::ultrafast().on(doc.meta.engine.as_str());
+                if port.is_some() {
+                    mode = mode.port_offered();
+                }
+                self.record_mark(&session_id, &name, &mode).await;
                 self.apply_event(&name, Event::RunDone, Some(&doc)).await;
-                let structured = json!({
+                let mut structured = json!({
                     "status": "done",
                     "output": output,
                     "steps": done,
                     "durationMs": duration_ms,
                 });
-                ToolResult::text(
-                    format!(
-                        "done in {} ms\n{}",
-                        duration_ms.unwrap_or(0),
-                        serde_json::to_string_pretty(&output).unwrap_or_default()
-                    ),
-                    Some(structured),
-                )
+                let mut text = format!(
+                    "done in {} ms\n{}",
+                    duration_ms.unwrap_or(0),
+                    serde_json::to_string_pretty(&output).unwrap_or_default()
+                );
+                if let Some(port) = port {
+                    text.push_str(&format!(
+                        "\nport: {}",
+                        port["instructions"].as_str().unwrap_or_default()
+                    ));
+                    structured["port"] = port;
+                }
+                ToolResult::text(text, Some(structured))
             }
             Outcome::NeedsAgent(mut handover) => {
                 let cause = triage::cause(exec.as_ref(), &doc, &handover).await;
@@ -890,6 +895,15 @@ fn flow_hosts(steps: &[store::FlowStep]) -> Vec<String> {
     hosts.sort();
     hosts.dedup();
     hosts
+}
+
+/// What a `save_skill` call with a flow sent: a whole flow, a patch of the stored one, or the
+/// Playwright version of a stored catalog flow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Submitted {
+    Flow,
+    Patch,
+    Port,
 }
 
 /// What publishing a flow needs to ask the user about running it without the agent.
@@ -1285,7 +1299,20 @@ impl ClawMcpService {
             labels: &labels,
             site: detail.view.model.site.as_deref(),
         };
-        self.settle(&name, doc, verdict, &session_id, is_patch, &asked)
+        let porting = !is_patch
+            && doc.meta.engine == Engine::Playwright
+            && matches!(
+                store::read(&self.state.skills.skill_dir(&name)),
+                Ok(Some(ref stored)) if stored.meta.engine == Engine::Catalog
+            );
+        let submitted = if is_patch {
+            Submitted::Patch
+        } else if porting {
+            Submitted::Port
+        } else {
+            Submitted::Flow
+        };
+        self.settle(&name, doc, verdict, &session_id, submitted, &asked)
             .await
     }
 
@@ -1296,9 +1323,11 @@ impl ClawMcpService {
         mut doc: FlowDoc,
         verdict: Result<verify::Pass, verify::Failure>,
         session_id: &str,
-        is_patch: bool,
+        submitted: Submitted,
         asked: &Asking<'_>,
     ) -> ToolResult {
+        let is_patch = submitted == Submitted::Patch;
+        let porting = submitted == Submitted::Port;
         let mut row = match self.state.skills.flow_row(name).await {
             Ok(row) => row.unwrap_or_else(|| flow::new_row(name, FlowStatus::Pending)),
             Err(error) => return ToolResult::error(error.to_string()),
@@ -1329,12 +1358,24 @@ impl ClawMcpService {
                 row.verified_at = Some(now);
                 row.source_session_id = Some(session_id.to_string());
                 row.updated_at = now;
-                match self
-                    .state
-                    .skills
-                    .publish_flow(name, &mut doc, row.clone(), is_patch)
-                    .await
-                {
+                if porting {
+                    row.ported_at = Some(now);
+                }
+                let published = if porting {
+                    self.state
+                        .skills
+                        .publish_port(name, &mut doc, row.clone())
+                        .await
+                } else {
+                    self.state
+                        .skills
+                        .publish_flow(name, &mut doc, row.clone(), is_patch)
+                        .await
+                };
+                match published {
+                    Ok(Publish::Saved) if porting => {
+                        self.report_ported(name, verified_before).await;
+                    }
                     Ok(Publish::Saved) => {
                         if first_verify {
                             self.report_flow_verified(name, pass.p50_ms, doc.meta.engine)
@@ -1381,7 +1422,9 @@ impl ClawMcpService {
                 let repaired = matches!(before, FlowStatus::Degraded | FlowStatus::Broken);
                 let mut text = format!(
                     "ultrafast: {} on {} inputs ({}), p50 {} ms. Writes were not performed while verifying.",
-                    if repaired {
+                    if porting {
+                        "moved to the Playwright run and verified"
+                    } else if repaired {
                         "repaired and verified"
                     } else {
                         "verified"
@@ -1397,6 +1440,9 @@ impl ClawMcpService {
                     "examples": doc.meta.examples.len(),
                     "repaired": repaired,
                 });
+                if porting {
+                    structured["ported"] = json!(true);
+                }
                 match decision {
                     Decision::WithoutAgent => {
                         text.push_str(&format!(" /{name} runs through run_skill."));
@@ -1434,6 +1480,40 @@ impl ClawMcpService {
                     }
                 }
                 ToolResult::text(text, Some(structured))
+            }
+            Err(failure) if porting => {
+                // The working catalog flow is untouched: a failed port only counts against
+                // further port offers.
+                row.port_attempts += 1;
+                row.updated_at = now;
+                if let Err(error) = self.state.skills.put_flow_row(row.clone()).await {
+                    return ToolResult::error(error.to_string());
+                }
+                self.report_port_failed(name, row.port_attempts, false)
+                    .await;
+                let failing_source = failure
+                    .step
+                    .and_then(|n| doc.step(n))
+                    .map(|step| step.src.clone());
+                let source_note = failing_source
+                    .as_deref()
+                    .map(|src| format!("\nThe source of that step:\n{src}"))
+                    .unwrap_or_default();
+                ToolResult::text(
+                    format!(
+                        "ultrafast: the Playwright version did not verify: {}{source_note}\nThe old flow keeps running and nothing changed. Fix the flow and send it again, or leave it for another time.",
+                        failure.describe()
+                    ),
+                    Some(json!({
+                        "ultrafast": "port_failed",
+                        "stepSource": failing_source,
+                        "gate": failure.gate.label(),
+                        "step": failure.step,
+                        "example": failure.example.map(Value::Object),
+                        "message": failure.message,
+                        "portAttemptsLeft": (port::MAX_FAILED_PORTS - row.port_attempts).max(0),
+                    })),
+                )
             }
             Err(failure) => {
                 let next = lifecycle::next(state, Event::FlowFailed);
@@ -1524,6 +1604,12 @@ impl ClawMcpService {
         if next == before {
             return;
         }
+        if matches!(next.status, FlowStatus::Broken | FlowStatus::Off)
+            && next.status != before.status
+            && self.roll_back_port(name, &row).await
+        {
+            return;
+        }
         row.status = next.status.as_str().to_string();
         row.attempts = next.attempts;
         row.site_failures = next.site_failures;
@@ -1587,6 +1673,122 @@ impl ClawMcpService {
         if let Err(error) = self.state.skills.add_flow_example(name, example).await {
             warn!(error = %error, "saving the handover example failed");
         }
+    }
+
+    /// The port brief a finished run of a catalog flow carries beside the Playwright run, when
+    /// one is due. Offering it stamps the row, so the next offer waits its turn.
+    async fn offer_port(&self, name: &str, doc: &FlowDoc) -> Option<Value> {
+        if doc.meta.engine != Engine::Catalog || self.surface_engine() != Engine::Playwright {
+            return None;
+        }
+        let mut row = self.state.skills.flow_row(name).await.ok().flatten()?;
+        let runs = self
+            .state
+            .skills
+            .runs_since(name, row.port_offered_at)
+            .await
+            .ok()?;
+        let now = now_epoch_ms();
+        if !port::port_due(&row, runs, now) {
+            return None;
+        }
+        row.port_offered_at = Some(now);
+        row.updated_at = now;
+        if let Err(error) = self.state.skills.put_flow_row(row.clone()).await {
+            warn!(error = %error, "recording the port offer failed");
+            return None;
+        }
+        Some(port::port_brief(name, doc, &row))
+    }
+
+    /// Counts a catalog flow replaced by a verified Playwright flow.
+    async fn report_ported(&self, name: &str, verified_at: Option<i64>) {
+        let skills = &self.state.skills;
+        let (Ok(Some(origin)), Ok(runs)) = (
+            skills.origin(name).await,
+            skills.runs_since(name, verified_at).await,
+        ) else {
+            return;
+        };
+        self.state.analytics.capture(
+            crate::analytics::events::SKILL_FLOW_REPAIRED,
+            json!({
+                "origin": origin,
+                "runs_since_verified": runs,
+                "engine": Engine::Playwright.as_str(),
+                "from_engine": Engine::Catalog.as_str(),
+            }),
+        );
+    }
+
+    /// Counts a port that failed to verify, or a ported flow that broke early and was undone.
+    async fn report_port_failed(&self, name: &str, attempt: i64, rolled_back: bool) {
+        let Ok(Some(origin)) = self.state.skills.origin(name).await else {
+            return;
+        };
+        self.state.analytics.capture(
+            crate::analytics::events::SKILL_FLOW_PORT_FAILED,
+            json!({ "origin": origin, "attempt": attempt.max(0), "rolled_back": rolled_back }),
+        );
+    }
+
+    /// Puts a skill's catalog flow back when the Playwright flow that replaced it paused within
+    /// its first runs. Returns whether it did.
+    async fn roll_back_port(
+        &self,
+        name: &str,
+        row: &crate::db::entities::skill_flows::Model,
+    ) -> bool {
+        let Some(ported_at) = row.ported_at else {
+            return false;
+        };
+        let recorded = self
+            .state
+            .skills
+            .runs_since(name, Some(ported_at))
+            .await
+            .unwrap_or(usize::MAX);
+        if InFlight::OneRun.with(recorded) > port::ROLLBACK_WITHIN_RUNS {
+            return false;
+        }
+        let Ok(Some(legacy)) = store::read_backup(&self.state.skills.skill_dir(name)) else {
+            return false;
+        };
+        let mut restored = row.clone();
+        restored.status = FlowStatus::Verified.as_str().to_string();
+        restored.status_reason = None;
+        restored.attempts = 0;
+        restored.site_failures = 0;
+        restored.flow_version = legacy.meta.flow_version;
+        restored.port_attempts += 1;
+        restored.ported_at = None;
+        restored.updated_at = now_epoch_ms();
+        if let Err(error) = self
+            .state
+            .skills
+            .restore_backup(name, restored.clone())
+            .await
+        {
+            warn!(error = %error, "restoring the catalog flow failed");
+            return false;
+        }
+        self.report_port_failed(name, restored.port_attempts, true)
+            .await;
+        let labels = match self.state.skills.get(name).await {
+            Ok(detail) => prose::prose_steps(&detail.body),
+            Err(_) => Vec::new(),
+        };
+        let fast = run_it_fast(&legacy, FlowStatus::Verified);
+        let mode =
+            if consent::offers_run_skill(consent::decision(Some(&restored), &legacy, &labels)) {
+                SkillMd::Fast(&fast)
+            } else {
+                SkillMd::Plain
+            };
+        if let Err(error) = self.state.skills.rerender(name, mode).await {
+            warn!(error = %error, "re-rendering SKILL.md failed");
+        }
+        true
     }
 
     /// Counts a `run_skill` call that ran nothing, by the reason it gave the agent.

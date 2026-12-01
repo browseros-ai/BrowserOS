@@ -480,3 +480,188 @@ async fn a_playwright_flow_is_refused_where_the_playwright_run_is_not_served() -
     assert_eq!(structured["reason"], "engine_mismatch", "{structured}");
     Ok(())
 }
+
+/// The skill's flow written for the old run, as a legacy skill on disk has it.
+fn catalog_flow() -> FlowDoc {
+    let mut doc = playwright_flow();
+    doc.meta.engine = Engine::Catalog;
+    doc.steps[0].src = "async ({ browser, inputs, state }) => { state.page = await browser.open(`https://shop.test/s?q=${inputs.query}`) }".to_string();
+    doc.steps[1].src =
+        "async ({ state }) => ({ price: await state.page.read('[data-price]') })".to_string();
+    doc
+}
+
+/// Sends the Playwright version of the skill's flow, as an agent answering a port brief does.
+async fn send_port(setup: &Setup) -> CallToolResult {
+    let doc = playwright_flow();
+    let flow: Vec<Value> = doc
+        .steps
+        .iter()
+        .map(|step| json!({ "step": step.n, "fn": step.src }))
+        .collect();
+    let examples: Vec<Value> = doc
+        .meta
+        .examples
+        .iter()
+        .map(|example| Value::Object(example.input.clone()))
+        .collect();
+    setup
+        .service
+        .call_save_skill(
+            &setup.started,
+            &json!({
+                "name": SKILL, "flow": flow, "effects": "read",
+                "inputs": { "query": "string" }, "output": { "price": "string" },
+                "examples": examples,
+            }),
+            CancellationToken::new(),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn a_finished_catalog_run_offers_a_port_once_until_it_is_due_again() -> anyhow::Result<()> {
+    let setup = setup(true, false).await?;
+    let legacy = catalog_flow();
+    store::write(&setup.service.state.skills.skill_dir(SKILL), &legacy)?;
+    let brief = setup
+        .service
+        .offer_port(SKILL, &legacy)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("no port offered"))?;
+    assert_eq!(brief["oldSteps"]["1"], legacy.steps[0].src);
+    let row = setup.service.state.skills.flow_row(SKILL).await?;
+    assert!(row.as_ref().and_then(|row| row.port_offered_at).is_some());
+    assert!(
+        setup.service.offer_port(SKILL, &legacy).await.is_none(),
+        "just offered"
+    );
+    assert!(
+        setup
+            .service
+            .offer_port(SKILL, &playwright_flow())
+            .await
+            .is_none(),
+        "a Playwright flow has nothing to port"
+    );
+    let catalog_surface = self::setup(false, false).await?;
+    assert!(
+        catalog_surface
+            .service
+            .offer_port(SKILL, &legacy)
+            .await
+            .is_none()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_verified_port_replaces_the_flow_and_keeps_the_old_one() -> anyhow::Result<()> {
+    let setup = setup(true, false).await?;
+    let dir = setup.service.state.skills.skill_dir(SKILL);
+    let legacy = catalog_flow();
+    store::write(&dir, &legacy)?;
+    let saved = send_port(&setup).await;
+    let structured = saved.structured_content.clone().unwrap_or_default();
+    assert_eq!(structured["ported"], true, "{structured}");
+    assert_eq!(
+        store::read(&dir)?.map(|doc| doc.meta.engine),
+        Some(Engine::Playwright)
+    );
+    assert_eq!(store::read_backup(&dir)?, Some(legacy));
+    let row = setup
+        .service
+        .state
+        .skills
+        .flow_row(SKILL)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("no row"))?;
+    assert!(row.ported_at.is_some());
+    assert_eq!(row.status, "verified");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_port_leaves_the_old_flow_exactly_as_it_was() -> anyhow::Result<()> {
+    let setup = setup(true, true).await?;
+    let dir = setup.service.state.skills.skill_dir(SKILL);
+    store::write(&dir, &catalog_flow())?;
+    let before = std::fs::read(store::flow_path(&dir))?;
+    let row_before = setup.service.state.skills.flow_row(SKILL).await?;
+    let saved = send_port(&setup).await;
+    let structured = saved.structured_content.clone().unwrap_or_default();
+    assert_eq!(structured["ultrafast"], "port_failed", "{structured}");
+    assert_eq!(std::fs::read(store::flow_path(&dir))?, before);
+    assert!(store::read_backup(&dir)?.is_none());
+    let row = setup
+        .service
+        .state
+        .skills
+        .flow_row(SKILL)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("no row"))?;
+    let row_before = row_before.ok_or_else(|| anyhow::anyhow!("no row before"))?;
+    assert_eq!(row.status, "verified");
+    assert_eq!(row.attempts, row_before.attempts);
+    assert_eq!(row.port_attempts, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_port_that_breaks_in_its_first_runs_gives_the_old_flow_back() -> anyhow::Result<()> {
+    let setup = setup(true, false).await?;
+    let dir = setup.service.state.skills.skill_dir(SKILL);
+    store::write(&dir, &catalog_flow())?;
+    let original = std::fs::read(store::flow_path(&dir))?;
+    send_port(&setup).await;
+    let ported = store::read(&dir)?.ok_or_else(|| anyhow::anyhow!("no flow"))?;
+    for _ in 0..lifecycle::BREAK_AFTER {
+        setup
+            .service
+            .apply_event(SKILL, Event::Handover(Cause::SiteChanged), Some(&ported))
+            .await;
+    }
+    assert_eq!(std::fs::read(store::flow_path(&dir))?, original);
+    assert!(store::read_backup(&dir)?.is_none());
+    let row = setup
+        .service
+        .state
+        .skills
+        .flow_row(SKILL)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("no row"))?;
+    assert_eq!(row.status, "verified");
+    assert_eq!(row.port_attempts, 1);
+    assert!(row.ported_at.is_none());
+    Ok(())
+}
+
+#[test]
+fn a_ported_write_flow_asks_the_user_once_more() {
+    let labels = vec![
+        "Search the shop.".to_string(),
+        "Add it to the cart.".to_string(),
+    ];
+    let mut legacy = catalog_flow();
+    legacy.meta.effects = Effects::Write;
+    legacy.steps[1].commit = true;
+    legacy.steps[1].src = "async ({ state }) => { await state.page.click(state.ref) }".to_string();
+    let mut ported = playwright_flow();
+    ported.meta.effects = Effects::Write;
+    ported.steps[1].commit = true;
+    ported.steps[1].src =
+        "async ({ state }) => { await state.page.getByRole('button', { name: 'Add to cart' }).click() }"
+            .to_string();
+    let mut row = new_row(SKILL, FlowStatus::Verified);
+    row.write_approved = true;
+    row.approved_commit = consent::commit_fingerprint(&legacy, &labels);
+    assert_eq!(
+        consent::decision(Some(&row), &legacy, &labels),
+        consent::Decision::WithoutAgent
+    );
+    assert_eq!(
+        consent::decision(Some(&row), &ported, &labels),
+        consent::Decision::Undecided
+    );
+    assert!(consent::is_reask(Some(&row), &ported, &labels));
+}

@@ -28,6 +28,12 @@ pub struct Model {
     pub verified_at: Option<i64>,
     pub repaired_at: Option<i64>,
     pub updated_at: i64,
+    /// When a catalog flow was last offered a move to the Playwright run.
+    pub port_offered_at: Option<i64>,
+    /// Ports that failed; past a few, the flow is no longer offered one.
+    pub port_attempts: i64,
+    /// When a Playwright flow replaced this skill's catalog flow, kept as a backup until then.
+    pub ported_at: Option<i64>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

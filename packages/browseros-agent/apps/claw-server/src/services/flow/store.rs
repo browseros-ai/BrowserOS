@@ -11,6 +11,8 @@ use std::{
 };
 
 pub const FLOW_FILE: &str = "flow.md";
+/// A catalog flow kept beside the Playwright flow that replaced it, until the port proves out.
+pub const BACKUP_FILE: &str = "flow.catalog.md";
 /// Upper bound on one step's source, so a submitted flow cannot fill the disk.
 pub const MAX_STEP_BYTES: usize = 16 * 1024;
 /// Examples kept per flow: the original run plus the newest others. Bounds verification time.
@@ -302,6 +304,34 @@ pub fn write(skill_dir: &Path, doc: &FlowDoc) -> io::Result<()> {
     std::fs::rename(tmp, path)
 }
 
+/// Copies the current flow to the backup, through a temp file and rename.
+pub fn back_up(skill_dir: &Path) -> io::Result<()> {
+    let content = std::fs::read(flow_path(skill_dir))?;
+    let tmp = skill_dir.join(format!(".{BACKUP_FILE}.tmp"));
+    std::fs::write(&tmp, content)?;
+    std::fs::rename(tmp, skill_dir.join(BACKUP_FILE))
+}
+
+/// The backed-up flow, when there is one.
+pub fn read_backup(skill_dir: &Path) -> io::Result<Option<FlowDoc>> {
+    match std::fs::read_to_string(skill_dir.join(BACKUP_FILE)) {
+        Ok(content) => parse(&content)
+            .map(Some)
+            .map_err(|message| io::Error::new(io::ErrorKind::InvalidData, message)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Puts the backed-up flow back in place, byte for byte, and drops the backup.
+pub fn restore_backup(skill_dir: &Path) -> io::Result<()> {
+    let content = std::fs::read(skill_dir.join(BACKUP_FILE))?;
+    let tmp = skill_dir.join(format!(".{FLOW_FILE}.tmp"));
+    std::fs::write(&tmp, content)?;
+    std::fs::rename(tmp, flow_path(skill_dir))?;
+    std::fs::remove_file(skill_dir.join(BACKUP_FILE))
+}
+
 pub fn remove(skill_dir: &Path) -> io::Result<()> {
     match std::fs::remove_file(flow_path(skill_dir)) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
@@ -459,6 +489,22 @@ mod tests {
         let rendered = render(&doc);
         assert!(rendered.contains("flowVersion: 3\nengine: playwright\neffects: write\n"));
         assert_eq!(parse(&rendered).map_err(anyhow::Error::msg)?, doc);
+        Ok(())
+    }
+
+    #[test]
+    fn a_backup_restores_the_old_flow_byte_for_byte() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        write(dir.path(), &sample())?;
+        let before = std::fs::read(flow_path(dir.path()))?;
+        back_up(dir.path())?;
+        let mut ported = sample();
+        ported.meta.engine = Engine::Playwright;
+        write(dir.path(), &ported)?;
+        assert_eq!(read_backup(dir.path())?, Some(sample()));
+        restore_backup(dir.path())?;
+        assert_eq!(std::fs::read(flow_path(dir.path()))?, before);
+        assert!(read_backup(dir.path())?.is_none());
         Ok(())
     }
 

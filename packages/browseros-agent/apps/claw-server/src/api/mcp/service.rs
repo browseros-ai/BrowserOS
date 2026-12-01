@@ -4578,6 +4578,9 @@ mod tests {
             verified_at: None,
             repaired_at: None,
             updated_at: 0,
+            port_offered_at: None,
+            port_attempts: 0,
+            ported_at: None,
         };
 
         // Saved with no flow: the first run asks for one, like any skill without a flow.

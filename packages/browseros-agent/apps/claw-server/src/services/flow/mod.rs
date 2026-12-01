@@ -6,6 +6,7 @@ pub mod consent;
 pub mod journal;
 pub mod lifecycle;
 pub mod outcome;
+pub mod port;
 pub mod prose;
 pub mod store;
 pub mod switch;
@@ -129,6 +130,9 @@ pub fn new_row(skill_name: &str, status: FlowStatus) -> skill_flows::Model {
         verified_at: None,
         repaired_at: None,
         updated_at: now_epoch_ms(),
+        port_offered_at: None,
+        port_attempts: 0,
+        ported_at: None,
     }
 }
 

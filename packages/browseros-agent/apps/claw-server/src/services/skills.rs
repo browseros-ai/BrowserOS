@@ -230,6 +230,49 @@ impl SkillService {
         Ok(Publish::Saved)
     }
 
+    /// Replaces a catalog flow with the Playwright flow that just passed verification, keeping
+    /// the old one as a backup, unless the skill's steps were edited meanwhile. Handover inputs
+    /// carry over as they do for a repair.
+    pub async fn publish_port(
+        &self,
+        name: &str,
+        doc: &mut FlowDoc,
+        row: skill_flows::Model,
+    ) -> AppResult<Publish> {
+        let _guard = self.flow_writes.lock().await;
+        let model = self.require(name).await?;
+        let steps = flow::prose::prose_steps(&self.read_body(&model.body_path).await);
+        if doc
+            .meta
+            .prose_hash
+            .as_deref()
+            .is_some_and(|hash| hash != flow::prose::fingerprint(&steps))
+        {
+            return Ok(Publish::StepsChanged);
+        }
+        let dir = self.skill_dir(name);
+        if let Ok(Some(current)) = flow::store::read(&dir) {
+            for example in current.meta.examples {
+                let input = serde_json::Value::Object(example.input.clone());
+                if example.source == "handover" && flow::check_inputs(doc, &input).is_ok() {
+                    doc.push_example(example);
+                }
+            }
+        }
+        flow::store::back_up(&dir).with_path(dir.join(flow::store::BACKUP_FILE))?;
+        flow::store::write(&dir, doc).with_path(flow::store::flow_path(&dir))?;
+        self.repo.put_flow(row).await?;
+        Ok(Publish::Saved)
+    }
+
+    /// Puts a skill's backed-up catalog flow back, with its status row.
+    pub async fn restore_backup(&self, name: &str, row: skill_flows::Model) -> AppResult<()> {
+        let _guard = self.flow_writes.lock().await;
+        let dir = self.skill_dir(name);
+        flow::store::restore_backup(&dir).with_path(flow::store::flow_path(&dir))?;
+        self.repo.put_flow(row).await
+    }
+
     /// Adds an example to the flow as it is on disk now, not to the copy a run started from.
     /// An input the current flow would reject is dropped, so it cannot fail every later repair.
     pub async fn add_flow_example(&self, name: &str, example: Example) -> std::io::Result<()> {

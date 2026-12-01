@@ -172,6 +172,7 @@ impl SkillRunService {
             handover_step: mark.handover_step,
             handover_cause: mark.handover_cause.clone(),
             engine: mark.engine.clone(),
+            port: mark.port.clone(),
         };
         let recorded = self.repo.insert_run_if_absent(row.clone()).await?;
         if recorded {
@@ -210,6 +211,9 @@ impl SkillRunService {
         }
         if let Some(engine) = run.engine.as_deref() {
             properties["engine"] = json!(engine);
+        }
+        if let Some(port) = run.port.as_deref() {
+            properties["port"] = json!(port);
         }
         self.analytics.capture(events::SKILL_RUN, properties);
         Ok(())

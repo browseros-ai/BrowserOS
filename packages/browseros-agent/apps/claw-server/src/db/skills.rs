@@ -212,6 +212,7 @@ impl SkillsRepository {
             handover_step: Set(model.handover_step),
             handover_cause: Set(model.handover_cause),
             engine: Set(model.engine),
+            port: Set(model.port),
         })
         .on_conflict(
             OnConflict::column(skill_runs::Column::SessionId)
@@ -268,6 +269,7 @@ impl SkillsRepository {
             handover_step: Set(mode.handover_step),
             handover_cause: Set(mode.handover_cause.clone()),
             engine: Set(mode.engine.clone()),
+            port: Set(mode.port.clone()),
         })
         .on_conflict(
             OnConflict::column(skill_run_marks::Column::SessionId)
@@ -277,6 +279,7 @@ impl SkillsRepository {
                     skill_run_marks::Column::HandoverStep,
                     skill_run_marks::Column::HandoverCause,
                     skill_run_marks::Column::Engine,
+                    skill_run_marks::Column::Port,
                 ])
                 .to_owned(),
         )
@@ -334,6 +337,9 @@ impl SkillsRepository {
             verified_at: Set(model.verified_at),
             repaired_at: Set(model.repaired_at),
             updated_at: Set(model.updated_at),
+            port_offered_at: Set(model.port_offered_at),
+            port_attempts: Set(model.port_attempts),
+            ported_at: Set(model.ported_at),
         };
         SkillFlows::insert(active)
             .on_conflict(
@@ -357,6 +363,9 @@ impl SkillsRepository {
                         skill_flows::Column::VerifiedAt,
                         skill_flows::Column::RepairedAt,
                         skill_flows::Column::UpdatedAt,
+                        skill_flows::Column::PortOfferedAt,
+                        skill_flows::Column::PortAttempts,
+                        skill_flows::Column::PortedAt,
                     ])
                     .to_owned(),
             )
@@ -374,6 +383,8 @@ pub struct RunMode {
     pub handover_cause: Option<String>,
     /// The engine a flow ran on; `None` when the agent ran the skill itself.
     pub engine: Option<String>,
+    /// `offered` when this run's reply asked the agent to move the flow to the Playwright run.
+    pub port: Option<String>,
 }
 
 impl RunMode {
@@ -394,6 +405,7 @@ impl RunMode {
             handover_step: Some(step),
             handover_cause: Some(cause.to_owned()),
             engine: None,
+            port: None,
         }
     }
 
@@ -403,6 +415,7 @@ impl RunMode {
             handover_step: None,
             handover_cause: None,
             engine: None,
+            port: None,
         }
     }
 
@@ -410,6 +423,13 @@ impl RunMode {
     #[must_use]
     pub fn on(mut self, engine: &str) -> Self {
         self.engine = Some(engine.to_owned());
+        self
+    }
+
+    /// The same mode, for a run whose reply offered to move its flow to the Playwright run.
+    #[must_use]
+    pub fn port_offered(mut self) -> Self {
+        self.port = Some("offered".to_owned());
         self
     }
 }
