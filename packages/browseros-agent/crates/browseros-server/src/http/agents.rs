@@ -80,12 +80,32 @@ async fn update_agent(
     Body(body): Body<dto::AgentPatchBody>,
 ) -> Result<Json<dto::AgentResponse>, ApiError> {
     let patch = crate::store::AgentPatch::try_from(body).map_err(ApiError::bad_request)?;
-    let agent = app
-        .store
-        .agents()
-        .update(&path.agent_id, patch)
-        .await?
-        .ok_or_else(|| ApiError::not_found("Unknown agent"))?;
+    // Keep the write and its runtime cleanup in one task. A disconnected client can drop
+    // the response after SQLite commits, so the request future cannot own this work.
+    let agent = tokio::spawn(async move {
+        let _change = app.conversations.lock_agent_changes().await;
+        let agents = app.store.agents();
+        let before = agents
+            .get(&path.agent_id)
+            .await?
+            .ok_or_else(|| ApiError::not_found("Unknown agent"))?;
+        let agent = agents
+            .update(&path.agent_id, patch)
+            .await?
+            .ok_or_else(|| ApiError::not_found("Unknown agent"))?;
+        // The display name and write timestamp do not affect how the coding agent runs.
+        let before = crate::store::AgentRow {
+            name: agent.name.clone(),
+            updated_at: agent.updated_at,
+            ..before
+        };
+        if before != agent {
+            retire_agent(&app, &path.agent_id).await;
+        }
+        Ok::<_, ApiError>(agent)
+    })
+    .await
+    .map_err(|error| ApiError::internal(&error))??;
     Ok(Json(dto::AgentResponse {
         agent: agent.into(),
     }))
@@ -107,8 +127,20 @@ async fn delete_agent(
     State(app): State<App>,
     PathParams(path): PathParams<dto::AgentPath>,
 ) -> Result<Json<dto::Success>, ApiError> {
-    if !app.store.agents().delete(&path.agent_id).await? {
-        return Err(ApiError::not_found("Unknown agent"));
-    }
+    tokio::spawn(async move {
+        let _change = app.conversations.lock_agent_changes().await;
+        if !app.store.agents().delete(&path.agent_id).await? {
+            return Err(ApiError::not_found("Unknown agent"));
+        }
+        retire_agent(&app, &path.agent_id).await;
+        Ok(())
+    })
+    .await
+    .map_err(|error| ApiError::internal(&error))??;
     Ok(Json(dto::Success { success: true }))
+}
+
+async fn retire_agent(app: &App, agent_id: &str) {
+    app.conversations.stop_agent_runs(agent_id).await;
+    app.agent.discard_sessions(agent_id).await;
 }

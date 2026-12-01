@@ -39,6 +39,8 @@ use crate::turn::{
 pub(super) struct Run {
     pub(super) id: RunId,
     pub(super) conversation: ConversationId,
+    /// The coding agent that owns the run, even when incognito skips the conversation row.
+    pub(super) agent_id: Option<String>,
     /// The stored transcript plus this turn's user message: the prefix of every write, and
     /// what `/state` serves while the run is live.
     pub(super) history: Arc<[UiMessage]>,
@@ -86,11 +88,16 @@ impl RunLog {
 }
 
 impl Run {
-    pub(super) fn new(conversation: ConversationId, history: Arc<[UiMessage]>) -> Self {
+    pub(super) fn new(
+        conversation: ConversationId,
+        history: Arc<[UiMessage]>,
+        agent_id: Option<String>,
+    ) -> Self {
         let assistant = crate::turn::MessageId(uuid::Uuid::new_v4().to_string());
         Self {
             id: uuid::Uuid::new_v4(),
             conversation,
+            agent_id,
             history: history.clone(),
             log: Mutex::new(RunLog {
                 transcript: Some(Transcript::new(assistant)),
@@ -278,6 +285,7 @@ pub(super) async fn run_task(inner: Arc<Inner>, run: Arc<Run>, job: TurnJob) {
         persist,
     };
     let end = match refused {
+        _ if run.cancel.is_cancelled() => TurnEnd::Stopped,
         Some(error) => TurnEnd::Failed(error),
         None => {
             // A backend that panics ends its turn with an error card instead of leaving the
