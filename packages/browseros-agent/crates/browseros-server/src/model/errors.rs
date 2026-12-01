@@ -180,6 +180,11 @@ pub(super) fn upstream(
     let body_json = serde_json::from_str::<Value>(body).ok();
     // A Responses stream wraps its failure in the response: `{"response": {"error": ...}}`.
     let outer = body_json.as_ref().and_then(|value| {
+        // Gemini's HTTP error body can be an array of error envelopes.
+        let value = value
+            .as_array()
+            .and_then(|items| items.first())
+            .unwrap_or(value);
         value
             .get("error")
             .or_else(|| value.pointer("/response/error"))
@@ -282,6 +287,7 @@ pub(super) fn upstream(
             "authentication_error",
             "permission_error",
             "invalid_api_key",
+            "please pass a valid api key",
         ]
         .iter()
         .any(|text| clue.contains(text)) =>

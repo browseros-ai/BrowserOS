@@ -196,31 +196,13 @@ impl Route {
     pub(super) fn new(provider: &ProviderConfig, clients: &Clients) -> Result<Self, ChatError> {
         use ProviderKind::*;
         match provider.kind {
-            Google | Openrouter | Fireworks | Azure | OpenaiCompatible | Ollama | Lmstudio
-            | Moonshot => chat(provider, clients),
-            Openai => {
-                let key = api_key(provider)?;
-                let url = endpoint(base(provider, "https://api.openai.com/v1/"), "responses")?;
-                let config = OpenAIConfig::new(key).with_auth(Auth::Bearer);
-                let (headers, secrets) = headers(provider, &[(AUTHORIZATION, key)], Vec::new())?;
-                let mut model = config
-                    .connect(clients.pinned(url.clone(), headers))
-                    .responses(&provider.model)
-                    .with_idle_timeout(None);
-                if let Some(facts) = image_facts(provider, "openai") {
-                    model.wire = model.wire.with_facts(facts);
-                }
-                Ok(Self::http(
-                    model.erase(),
-                    Wire::Responses,
-                    url,
-                    secrets,
-                    clients,
-                ))
+            Google | Openrouter | Fireworks | OpenaiCompatible | Ollama | Lmstudio | Moonshot => {
+                chat(provider, clients)
             }
+            Openai | Azure => responses(provider, clients),
             Anthropic => {
                 let key = api_key(provider)?;
-                let url = endpoint(base(provider, "https://api.anthropic.com/v1/"), "messages")?;
+                let url = anthropic_endpoint(base(provider, "https://api.anthropic.com/v1"))?;
                 let (headers, secrets) = headers(
                     provider,
                     &[(HeaderName::from_static("x-api-key"), key)],
@@ -325,7 +307,50 @@ impl Route {
     }
 }
 
-/// The eight row types on Chat Completions. OpenRouter and Moonshot use Rig's dialects for them
+fn responses(provider: &ProviderConfig, clients: &Clients) -> Result<Route, ChatError> {
+    let (url, key, auth, owned) = if provider.kind == ProviderKind::Azure {
+        let key = api_key(provider).map_err(|_| {
+            errors::config("Azure requires an API key and either a resource name or a base URL.")
+        })?;
+        // Azure authenticates with `api-key`. Both names are reserved so a row cannot also send
+        // a custom Authorization header alongside the Azure credential.
+        (
+            azure_endpoint(base(provider, ""), provider.resource_name.as_deref())?,
+            key,
+            Auth::ApiKeyHeader,
+            vec![
+                (HeaderName::from_static("api-key"), key),
+                (AUTHORIZATION, ""),
+            ],
+        )
+    } else {
+        let key = api_key(provider)?;
+        (
+            endpoint(base(provider, "https://api.openai.com/v1/"), "responses")?,
+            key,
+            Auth::Bearer,
+            vec![(AUTHORIZATION, key)],
+        )
+    };
+    let config = OpenAIConfig::new(key).with_auth(auth);
+    let (headers, secrets) = headers(provider, &owned, Vec::new())?;
+    let mut model = config
+        .connect(clients.pinned(url.clone(), headers))
+        .responses(&provider.model)
+        .with_idle_timeout(None);
+    if let Some(facts) = image_facts(provider, "openai") {
+        model.wire = model.wire.with_facts(facts);
+    }
+    Ok(Route::http(
+        model.erase(),
+        Wire::Responses,
+        url,
+        secrets,
+        clients,
+    ))
+}
+
+/// The row types on Chat Completions. OpenRouter and Moonshot use Rig's dialects for them
 /// (their reasoning and replay rules); the rest are the generic OpenAI dialect at the saved URL.
 fn chat(provider: &ProviderConfig, clients: &Clients) -> Result<Route, ChatError> {
     use ProviderKind::*;
@@ -337,57 +362,33 @@ fn chat(provider: &ProviderConfig, clients: &Clients) -> Result<Route, ChatError
         Lmstudio => "http://localhost:1234/v1/",
         _ => "",
     };
-    let saved = provider
-        .base_url
-        .as_deref()
-        .filter(|url| !url.trim().is_empty());
-    if provider.kind == Azure && api_key(provider).is_err() {
-        return Err(errors::config(
-            "Azure requires an API key and either a resource name or a base URL.",
-        ));
-    }
-    if provider.kind == Moonshot && (saved.is_none() || api_key(provider).is_err()) {
+    let base = base(provider, default);
+    if provider.kind == Moonshot && (base.is_empty() || api_key(provider).is_err()) {
         return Err(errors::config(
             "Moonshot requires an API key and a base URL.",
         ));
     }
-    let url = match (provider.kind, saved) {
-        (Azure, None) => {
-            let resource = provider
-                .resource_name
-                .as_deref()
-                .filter(|name| {
-                    !name.is_empty()
-                        && name
-                            .bytes()
-                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-                })
-                .ok_or_else(|| errors::config("Azure requires a resource name or a base URL."))?;
-            endpoint(
-                &format!("https://{resource}.openai.azure.com/openai/v1"),
-                "chat/completions",
-            )?
-        }
-        (OpenaiCompatible, None) => {
-            return Err(errors::config(
-                "An OpenAI-compatible provider requires a base URL.",
-            ));
-        }
-        (_, saved) => endpoint(saved.unwrap_or(default), "chat/completions")?,
+    if provider.kind == OpenaiCompatible && base.is_empty() {
+        return Err(errors::config(
+            "An OpenAI-compatible provider requires a base URL.",
+        ));
+    }
+    let url = parse_base(base)?;
+    // The extension stores Gemini's native API base for the bundled TypeScript server. Rust
+    // speaks Gemini's OpenAI-compatible API, including when that native base is on a custom host.
+    let path = url.path().strip_suffix('/').unwrap_or(url.path());
+    let operation = if provider.kind == Google && path.ends_with("/v1beta") {
+        "openai/chat/completions"
+    } else {
+        "chat/completions"
     };
+    let url = append_operation(url, operation)?;
     let dialect = match provider.kind {
         Openrouter => &openai::OPENROUTER,
         Moonshot => &openai::MOONSHOT,
         _ => &openai::OPENAI,
     };
     let (config, owned) = match provider.kind {
-        Azure => {
-            let key = api_key(provider)?;
-            let owned = vec![(HeaderName::from_static("api-key"), key)];
-            let config = OpenAIConfig::with_key(dialect, key).with_auth(Auth::ApiKeyHeader);
-            // Azure authenticates with `api-key`; a custom Authorization must not ride along.
-            (config, [owned, vec![(AUTHORIZATION, "")]].concat())
-        }
         // A local server or reverse proxy with no credential configured gets no placeholder key,
         // and a custom Authorization header still reaches it.
         OpenaiCompatible | Ollama | Lmstudio
@@ -463,14 +464,14 @@ impl Wire {
         let mut params = Map::new();
         let mut max_tokens = None;
         match self {
-            Wire::Chat(kind @ (Google | Azure)) => {
+            Wire::Chat(Google) => {
                 let gemini_xhigh = ["gemini-4-neon", "gemini-4-hydrogen"]
                     .iter()
                     .any(|family| model.trim_start_matches("models/").starts_with(family));
-                let levels: &[_] = if kind == Google && !gemini_xhigh {
-                    &["minimal", "low", "medium", "high"]
-                } else {
+                let levels: &[_] = if gemini_xhigh {
                     &["minimal", "low", "medium", "high", "xhigh"]
+                } else {
+                    &["minimal", "low", "medium", "high"]
                 };
                 if let Some(level) = reasoning.effort(effort, levels) {
                     params.insert("reasoning_effort".into(), json!(level));
@@ -605,11 +606,60 @@ fn base<'a>(provider: &'a ProviderConfig, default: &'a str) -> &'a str {
         .unwrap_or(default)
 }
 
-/// The saved base with the wire's operation path appended. The base's own path and query are
-/// kept, and nothing is assumed about a `/v1` segment.
-fn endpoint(base: &str, operation: &str) -> Result<Url, ChatError> {
-    let mut url =
-        Url::parse(base).map_err(|_| errors::config("Enter a valid provider base URL."))?;
+fn anthropic_endpoint(base: &str) -> Result<Url, ChatError> {
+    // The old SDK accepted the bare official origin as shorthand for its versioned API.
+    let operation = match base {
+        "https://api.anthropic.com" | "https://api.anthropic.com/" => "v1/messages",
+        _ => "messages",
+    };
+    endpoint(base, operation)
+}
+
+/// Match @ai-sdk/azure 4.0.79, which used Responses even for custom gateways. A saved URL takes
+/// precedence over the resource name. Unversioned Azure hosts need `/v1`, while custom gateways
+/// own their path and version.
+fn azure_endpoint(saved: &str, resource_name: Option<&str>) -> Result<Url, ChatError> {
+    let base = if saved.is_empty() {
+        let resource = resource_name
+            .filter(|name| {
+                !name.is_empty()
+                    && name
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            })
+            .ok_or_else(|| errors::config("Azure requires a resource name or a base URL."))?;
+        parse_base(&format!("https://{resource}.openai.azure.com/openai"))?
+    } else {
+        parse_base(saved)?
+    };
+    let host = base.host_str().unwrap_or_default();
+    let foundry_host = host.ends_with(".services.ai.azure.com");
+    let azure_host = foundry_host
+        || host.ends_with(".openai.azure.com")
+        || host.ends_with(".cognitiveservices.azure.com");
+    let path = base.path().trim_end_matches('/');
+    if !azure_host || path.to_ascii_lowercase().ends_with("/openai/v1") {
+        return append_operation(base, "responses");
+    }
+    let foundry_project = foundry_host && path.starts_with("/api/projects/");
+    let mut url = append_operation(base, "v1/responses")?;
+    // Foundry project routes select the version in the path alone.
+    if !foundry_project {
+        let params: Vec<_> = url
+            .query_pairs()
+            .into_owned()
+            .filter(|(name, _)| name != "api-version")
+            .collect();
+        url.query_pairs_mut()
+            .clear()
+            .extend_pairs(params)
+            .append_pair("api-version", "v1");
+    }
+    Ok(url)
+}
+
+fn parse_base(base: &str) -> Result<Url, ChatError> {
+    let url = Url::parse(base).map_err(|_| errors::config("Enter a valid provider base URL."))?;
     if !matches!(url.scheme(), "http" | "https")
         || url.host().is_none()
         || !url.username().is_empty()
@@ -620,12 +670,19 @@ fn endpoint(base: &str, operation: &str) -> Result<Url, ChatError> {
             "Enter an HTTP or HTTPS base URL without credentials or a fragment.",
         ));
     }
-    {
-        let mut path = url
-            .path_segments_mut()
-            .map_err(|_| errors::config("Enter a valid provider base URL."))?;
-        path.pop_if_empty().extend(operation.split('/'));
-    }
+    Ok(url)
+}
+
+fn endpoint(base: &str, operation: &str) -> Result<Url, ChatError> {
+    append_operation(parse_base(base)?, operation)
+}
+
+/// Append the wire operation and keep the base URL's existing path and query.
+fn append_operation(mut url: Url, operation: &str) -> Result<Url, ChatError> {
+    url.path_segments_mut()
+        .map_err(|_| errors::config("Enter a valid provider base URL."))?
+        .pop_if_empty()
+        .extend(operation.split('/'));
     Ok(url)
 }
 
@@ -658,5 +715,64 @@ pub(super) fn api_key(provider: &ProviderConfig) -> Result<&str, ChatError> {
             "{} requires an API key.",
             provider.kind.as_str()
         ))),
+    }
+}
+
+#[cfg(test)]
+mod endpoint_tests {
+    use super::{anthropic_endpoint, azure_endpoint};
+
+    #[test]
+    fn azure_responses_uses_the_saved_base_or_resource_and_versions_azure_hosts()
+    -> anyhow::Result<()> {
+        let cases = [
+            (
+                "",
+                "https://fixture.openai.azure.com/openai/v1/responses?api-version=v1",
+            ),
+            (
+                "https://named.openai.azure.com/openai/",
+                "https://named.openai.azure.com/openai/v1/responses?api-version=v1",
+            ),
+            (
+                "https://named.openai.azure.com/OpenAI/V1/?tenant=demo",
+                "https://named.openai.azure.com/OpenAI/V1/responses?tenant=demo",
+            ),
+            (
+                "https://named.cognitiveservices.azure.com/openai?tenant=demo&api-version=old",
+                "https://named.cognitiveservices.azure.com/openai/v1/responses?tenant=demo&api-version=v1",
+            ),
+            (
+                "https://named.services.ai.azure.com/api/projects/demo",
+                "https://named.services.ai.azure.com/api/projects/demo/v1/responses",
+            ),
+            (
+                "https://gateway.example/azure",
+                "https://gateway.example/azure/responses",
+            ),
+        ];
+        for (saved, expected) in cases {
+            assert_eq!(azure_endpoint(saved, Some("fixture"))?.as_str(), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn anthropic_adds_v1_to_the_bare_official_origin() -> anyhow::Result<()> {
+        for base in [
+            "https://api.anthropic.com",
+            "https://api.anthropic.com/",
+            "https://api.anthropic.com/v1",
+        ] {
+            assert_eq!(
+                anthropic_endpoint(base)?.as_str(),
+                "https://api.anthropic.com/v1/messages"
+            );
+        }
+        assert_eq!(
+            anthropic_endpoint("https://gateway.example/")?.as_str(),
+            "https://gateway.example/messages"
+        );
+        Ok(())
     }
 }
