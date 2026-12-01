@@ -13,7 +13,7 @@ use tokio::sync::broadcast::error::TryRecvError;
 
 use crate::probe::{self, BootOptions, PROBE_PROTOCOL, ProbeFailure, ProbeReply, Ran};
 use crate::world::engine_source::install_function;
-use crate::world::{ContextId, Epoch, FrameSeq, Stamp};
+use crate::world::{ContextId, Epoch, FrameSeq};
 
 /// The name of the isolated world the engine runs in, one per frame document. Distinct from
 /// core's `PageJs` world, so the engine's globals never meet core's helpers. Not `browseros-sdk`:
@@ -28,9 +28,6 @@ pub(crate) const ENGINE_WORLD: &str = "browseros-engine";
 /// they die with their context, and an op's own group (`OpScope`) holds only the objects that
 /// op asked for.
 const WORLD_GROUP: &str = "browseros-sdk-world";
-
-/// [`IsolatedWorld::document_has_body`]'s question, asked of the world's own document.
-const DOCUMENT_HAS_BODY: &str = "function() { return document.body !== null; }";
 
 /// How `Runtime.evaluate` refuses a `uniqueContextId` that names no live context (measured on
 /// BrowserOS: an unknown id, and a world whose document moved to another renderer).
@@ -55,9 +52,6 @@ pub(crate) struct IsolatedWorld {
     /// only ever passed as an argument to a call on [`IsolatedWorld::global`], which V8 refuses
     /// across worlds, so an id another context has since taken carries nothing anywhere.
     context: ContextId,
-    /// Logical timestamp recorded when this world finished installing, used by section 6.2 to
-    /// prove the world already existed before an APC capture was requested.
-    installed_at: Stamp,
 }
 
 /// What an install leaves: the world, and the seq its boot took over from, if it did.
@@ -290,7 +284,6 @@ impl IsolatedWorld {
                 seq,
                 global,
                 context,
-                installed_at: Stamp::next(),
             },
             retired,
             url,
@@ -320,17 +313,6 @@ impl IsolatedWorld {
     /// The handle every probe call names.
     pub(crate) fn global(&self) -> &str {
         &self.global
-    }
-
-    /// Whether this world's document has its body yet: `document.body`, the `<body>` or the
-    /// outermost `<frameset>` of a frameset document, which upstream's snapshot polls the main
-    /// frame for (`body,frameset`) before it reads it. A fixed internal script, so it takes the
-    /// internal gateway below.
-    pub(crate) async fn document_has_body(&self) -> Result<bool, CoreError> {
-        let has = self
-            .call_for_screenshot(DOCUMENT_HAS_BODY, &json!([]))
-            .await?;
-        Ok(has == Value::Bool(true))
     }
 
     /// Runs an internal screenshot rendering or geometry script in this held isolated world.
@@ -375,11 +357,6 @@ impl IsolatedWorld {
         self.context
     }
 
-    /// Logical timestamp recorded when this world finished installing.
-    pub(crate) const fn installed_at(&self) -> Stamp {
-        self.installed_at
-    }
-
     /// Whether `other` is this very install, not just the same frame.
     pub(crate) fn same_install(&self, other: &Self) -> bool {
         self.global == other.global && self.session.same_session(&other.session)
@@ -394,7 +371,6 @@ impl IsolatedWorld {
             seq: FrameSeq(seq),
             global: global.to_owned(),
             context: ContextId(0),
-            installed_at: Stamp::next(),
         }
     }
 }

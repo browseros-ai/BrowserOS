@@ -21,7 +21,9 @@ pub(super) enum MaskLocator {
 }
 use crate::op_scope::OpScope;
 use crate::page::OpPage;
-use crate::probe::{self, Control, ProbeFailure, ProbePolicy, ProbeReply, ProbeRequest};
+use crate::probe::{
+    self, Control, ParsedSelector, ProbeFailure, ProbePolicy, ProbeReply, ProbeRequest, ProbeTarget,
+};
 use crate::resolve::Resolver;
 use crate::target::{LocatorTarget, Strictness};
 use crate::world::IsolatedWorld;
@@ -66,7 +68,7 @@ impl ScreenshotMasks {
                 policy: ProbePolicy::for_cleanup(scope),
             });
             let request = ProbeRequest::ScreenshotMask {
-                target: resolved.target().clone(),
+                target: ProbeTarget::Chunk(ParsedSelector::of(locator.chunks.last())),
                 color: color.to_owned(),
             };
             match resolved.call(scope, page, &request).await {

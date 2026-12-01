@@ -9,6 +9,12 @@ import {
 } from './model'
 import { assertExpectedFailure, matchesExpectedFailure } from './strict-xfail'
 
+const labelSnapshot = [
+  '- textbox "Email address" [ref=first]',
+  '- textbox "Wrapped name" [ref=second]',
+  '- textbox "Pointer label" [ref=third]',
+  '- text: Remember me',
+].join('\n')
 const cardSnapshot = [
   '- heading "Script isolation fixture" [level=1]',
   '- group "Assigned onclick control" [ref=first] [cursor=pointer]',
@@ -17,6 +23,8 @@ const cardSnapshot = [
   '- group "Pointer card" [ref=fourth] [cursor=pointer]',
   '- status: untouched',
 ].join('\n')
+const labelPrefix =
+  'Error: exactly one label ref remains, for the hidden Remember me control; actual='
 const isolatedPrefix =
   'Error: snapshot must give Card delete control its own ref; actual='
 const cardPrefix = 'Error: No ref for Card delete control; actual='
@@ -50,6 +58,12 @@ const knownMessages: readonly {
   signature: FailureSignature
   message: string
 }[] = [
+  {
+    signature: 'hidden-label-ref',
+    message:
+      labelPrefix +
+      JSON.stringify({ labelTargets: [], snapshot: labelSnapshot }),
+  },
   {
     signature: 'isolated-child-ref',
     message: isolatedPrefix + JSON.stringify({ snapshot: cardSnapshot }),
@@ -153,6 +167,43 @@ describe('strict desktop expected failures', () => {
         ).toBe(false)
       }
     }
+  })
+
+  test('hidden labels require all three textbox refs, Remember me text, and no label targets', () => {
+    const expected = expectation('hidden-label-ref')
+    const payloads = [
+      {
+        labelTargets: [{ ref: 'new', text: 'Remember me' }],
+        snapshot: labelSnapshot,
+      },
+      {
+        labelTargets: [],
+        snapshot: labelSnapshot.replace(
+          'textbox "Wrapped name" [ref=second]',
+          'textbox "Wrapped name"',
+        ),
+      },
+      {
+        labelTargets: [],
+        snapshot: labelSnapshot.replace('Remember me', 'Other label'),
+      },
+      { labelTargets: [], snapshot: labelSnapshot, unrelated: true },
+      { snapshot: labelSnapshot },
+    ]
+    for (const value of payloads) {
+      expect(
+        matchesExpectedFailure({
+          expectation: expected,
+          reply: failure(labelPrefix + JSON.stringify(value)),
+        }),
+      ).toBe(false)
+    }
+    expect(
+      matchesExpectedFailure({
+        expectation: expected,
+        reply: failure(`${labelPrefix}{broken json`),
+      }),
+    ).toBe(false)
   })
 
   test('isolation signatures require the pointer card, three other refs, and no child ref', () => {

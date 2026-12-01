@@ -1,4 +1,4 @@
-/** Only the selected desktop gaps (`strictFailures`) may turn their exact script assertion into an xfail. */
+/** Only the five selected desktop gaps may turn their exact script assertion into an xfail. */
 import { jsonObject, jsonValue, stringField } from './json'
 import type {
   Expectation,
@@ -7,6 +7,8 @@ import type {
   RunReply,
 } from './model'
 
+const labelPrefix =
+  'Error: exactly one label ref remains, for the hidden Remember me control; actual='
 const isolatedPrefix =
   'Error: snapshot must give Card delete control its own ref; actual='
 const cardPrefix = 'Error: No ref for Card delete control; actual='
@@ -73,6 +75,32 @@ function missingCardChild(snapshot: string) {
 
 function matchSignature(signature: FailureSignature, message: string) {
   switch (signature) {
+    case 'hidden-label-ref': {
+      const value = jsonObject(
+        payload(message, labelPrefix),
+        'Hidden-label expected failure',
+      )
+      requireSignature(
+        Object.keys(value).sort().join(',') === 'labelTargets,snapshot',
+        'Hidden-label expected-failure payload fields changed',
+      )
+      requireSignature(
+        Array.isArray(value.labelTargets) && value.labelTargets.length === 0,
+        'Expected failure must have no label targets',
+      )
+      const snapshot = stringField(value, 'snapshot')
+      for (const name of ['Email address', 'Wrapped name', 'Pointer label']) {
+        requireSignature(
+          refLine(snapshot, name, 'textbox') !== undefined,
+          `Expected-failure snapshot lost ${name} textbox ref`,
+        )
+      }
+      requireSignature(
+        snapshot.includes('Remember me'),
+        'Expected-failure snapshot lost Remember me text',
+      )
+      return
+    }
     case 'isolated-child-ref': {
       const value = jsonObject(
         payload(message, isolatedPrefix),

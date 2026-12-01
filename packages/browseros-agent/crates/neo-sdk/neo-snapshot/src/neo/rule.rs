@@ -1,5 +1,5 @@
-use crate::aria_sink::EmittedNode;
-use crate::cap::format_section_label;
+use crate::aria_node::{AriaChild, AriaNode};
+use crate::js;
 
 /// Roles an agent acts on: the list desktop Neo's clickable observer uses.
 const INTERACTIVE: &[&str] = &[
@@ -62,63 +62,84 @@ pub const KEPT_ROLES: &[&str] = &["dialog", "alertdialog", "alert", "status"];
 /// The kept blocks whose line always prints its ref: an agent scopes to a dialog.
 const KEPT_WITH_REF: &[&str] = &["dialog", "alertdialog"];
 
+/// One child as the walk meets it: a run of text, or a node. A top-level node and a node in a
+/// `children` array are both met as a node.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Child<'a> {
+    Text(&'a str),
+    Node(&'a AriaNode),
+}
+
+impl<'a> From<&'a AriaChild> for Child<'a> {
+    fn from(child: &'a AriaChild) -> Self {
+        match child {
+            AriaChild::Text(text) => Self::Text(text),
+            AriaChild::Node(node) => Self::Node(node),
+        }
+    }
+}
+
 /// Which of the format's rules prints a child: the first that matches, in the TypeScript's order
 /// (`Printer.node` in `snapshot-v1.ts`). An inert subtree the call did not ask for is decided
 /// before any rule, by the printer that meets it.
 #[derive(Clone, Copy, Debug)]
-pub(super) enum Rule<'a, Id> {
+pub(super) enum Rule<'a> {
     /// A string child, or a `text` node's text: joins the text line at its level.
     Piece(&'a str),
     /// A dialog, an alert or a status: its line, then all of its text.
-    Kept(Id, EmittedNode<'a>),
+    Kept(&'a AriaNode),
     /// A region an agent can scope to: its line with its ref, its content indented.
-    Section(Id, EmittedNode<'a>),
+    Section(&'a AriaNode),
     /// Its line, with its own text when it has no name.
-    Heading(Id, EmittedNode<'a>),
+    Heading(&'a AriaNode),
     /// Something to act on, or a field: one line with its ref and its value.
-    Control(Id, EmittedNode<'a>),
+    Control(&'a AriaNode),
     /// No line, unless it has a name and the page's text is printed; its content moves up.
-    Image(Id, EmittedNode<'a>),
+    Image(&'a AriaNode),
     /// No line; its name prints as text when nothing under it does, and its content moves up.
-    Content(Id, EmittedNode<'a>),
+    Content(&'a AriaNode),
 }
 
-impl<'a, Id: Copy> Rule<'a, Id> {
-    pub(super) fn of_node(id: Id, node: EmittedNode<'a>) -> Self {
-        let role = node.role;
+impl<'a> Rule<'a> {
+    pub(super) fn of(child: Child<'a>) -> Self {
+        let node = match child {
+            Child::Text(text) => return Self::Piece(text),
+            Child::Node(node) => node,
+        };
+        let role = node.role.as_str();
         if role == "text" {
-            Self::Piece(node.text.unwrap_or_default())
+            Self::Piece(node.text.as_deref().unwrap_or_default())
         } else if KEPT_ROLES.contains(&role) {
-            Self::Kept(id, node)
+            Self::Kept(node)
         } else if SECTION.contains(&role) {
-            Self::Section(id, node)
+            Self::Section(node)
         } else if role == "heading" {
-            Self::Heading(id, node)
-        } else if actionable(&node) || field_without_ref(&node) {
-            Self::Control(id, node)
+            Self::Heading(node)
+        } else if actionable(node) || field_without_ref(node) {
+            Self::Control(node)
         } else if role == "img" {
-            Self::Image(id, node)
+            Self::Image(node)
         } else {
-            Self::Content(id, node)
+            Self::Content(node)
         }
     }
 }
 
 /// `actionable`: a ref, and an interactive role or a pointer cursor. An empty ref counts, as the
 /// TypeScript asks `ref !== undefined`.
-pub(super) fn actionable(node: &EmittedNode<'_>) -> bool {
-    node.r#ref.is_some() && (interactive(node.role) || node.cursor == Some("pointer"))
+pub(super) fn actionable(node: &AriaNode) -> bool {
+    node.r#ref.is_some() && (interactive(&node.role) || node.cursor.as_deref() == Some("pointer"))
 }
 
 /// `fieldWithoutRef`: a field the engine gave no ref.
-pub(super) fn field_without_ref(node: &EmittedNode<'_>) -> bool {
-    node.r#ref.is_none() && FIELD.contains(&node.role)
+pub(super) fn field_without_ref(node: &AriaNode) -> bool {
+    node.r#ref.is_none() && FIELD.contains(&node.role.as_str())
 }
 
 /// `keptRef`: a kept block's line prints its ref always for a dialog, and for an alert or a
 /// status only when it is actionable (a toast the user can click).
-pub(super) fn kept_ref(node: &EmittedNode<'_>) -> bool {
-    KEPT_WITH_REF.contains(&node.role) || actionable(node)
+pub(super) fn kept_ref(node: &AriaNode) -> bool {
+    KEPT_WITH_REF.contains(&node.role.as_str()) || actionable(node)
 }
 
 pub(super) fn interactive(role: &str) -> bool {
@@ -130,18 +151,23 @@ pub(super) fn interactive(role: &str) -> bool {
 /// browser shows; printing it would hide the frame's content, which is stitched under the same
 /// node as children, since upstream's printer prints a node with text as one line and never
 /// visits its children.
-pub(crate) fn shown_text<'a>(node: &EmittedNode<'a>) -> Option<&'a str> {
+pub(crate) fn shown_text(node: &AriaNode) -> Option<&str> {
     if node.role == "iframe" {
         None
     } else {
-        node.text
+        node.text.as_deref()
     }
 }
 
 /// `sectionLabel`: how the cut line names a section, its role and its quoted name when it has
 /// one.
-pub(crate) fn section_label(node: &EmittedNode<'_>) -> String {
-    format_section_label(node.role, node.name)
+pub(crate) fn section_label(node: &AriaNode) -> String {
+    let mut label = node.role.clone();
+    if let Some(name) = named(node.name.as_deref()) {
+        label.push(' ');
+        js::json_quote(name, &mut label);
+    }
+    label
 }
 
 /// The string when JavaScript holds it true: there and not empty.

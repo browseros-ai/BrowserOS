@@ -72,11 +72,9 @@ it('tests that the protocol examples type-check against protocol.ts', () => {
   expect(result.status).toBe(0)
 })
 
-/** A by-handle reply is null, `pinned`'s element, or `pinnedAt`'s place, its element first. */
+/** A by-handle `pinned` reply is its element or null. */
 const handedOver = (reply: unknown): boolean =>
-  reply === null ||
-  reply instanceof Element ||
-  (Array.isArray(reply) && reply[0] instanceof Element)
+  reply === null || reply instanceof Element
 
 it('tests that every example request gets a reply its op allows from the built probe', async () => {
   page = openProbePage(PAGE)
@@ -91,7 +89,7 @@ it('tests that every example request gets a reply its op allows from the built p
           wrong.push({
             op,
             reply,
-            why: 'by-handle replies are null, an element or a place',
+            why: 'by-handle replies are an element or null',
           })
         continue
       }
@@ -118,8 +116,7 @@ it('tests that every example request gets a reply its op allows from the built p
         NEEDS_A_BROWSER.has(op) ||
         (request.op === 'document' && request.includeShadow === true) ||
         // A survey needs real viewport points and pointer hits; linkedom has no layout.
-        (request.op === 'snapshot' && request.surveyCovers === true) ||
-        request.op === 'coverSurvey'
+        (request.op === 'snapshot' && request.surveyCovers === true)
       if (
         !unbuilt &&
         !needsBrowser &&

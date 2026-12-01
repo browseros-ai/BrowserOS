@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 use ts_rs::TS;
 
 use crate::private_entry::{BoxAsk, PrivateStep};
-use crate::probe::probe_reply::{ErrorClass, Point, Rect};
+use crate::probe::probe_reply::{Point, Rect};
 use crate::target::{Chunk, Strictness};
 use crate::world::{FrameSeq, Pin};
 
@@ -42,14 +42,6 @@ impl ParsedSelector {
     pub(crate) fn frame_key(key: &str) -> Result<Self, serde_json::Error> {
         let parsed = json!({ "parts": [{ "name": "aria-ref", "body": key, "source": key }] });
         value::to_raw_value(&parsed).map(Self)
-    }
-}
-
-impl ParsedSelector {
-    /// A selector with no parts. A `stage` that starts from a set runs it as that set alone, which
-    /// is how Rust pins the elements a tree stage matched (`ChunkRun::pinned`).
-    pub(crate) fn no_parts() -> Result<Self, serde_json::Error> {
-        value::to_raw_value(&json!({ "parts": [] })).map(Self)
     }
 }
 
@@ -85,23 +77,6 @@ pub(crate) enum ProbeTarget {
     /// The call's root element itself, an element handle's node ([`super::call_on`]); detached
     /// once it has left its document.
     Root,
-    /// A chunk Rust resolved over the APC tree (`resolve::tree_chunk`). The page answers it as
-    /// it would have answered the chunk: the first match, every match for a read of all, `none`
-    /// for no match (with `staleRef` when the chunk's `aria-ref` named no live node, which a read
-    /// of all leaves out, as the page's ref engine does), and `detached` once a member has left
-    /// its document. Strict mode is Rust's, decided before the request.
-    Set(ResolvedSet),
-}
-
-/// [`ProbeTarget::Set`]'s chunk, resolved: its matches in order, each pinned in this world (or
-/// the Document, which `nth` or `internal:or` can keep), and the first stale ref it reported.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct ResolvedSet {
-    pub(crate) members: Vec<SetMember>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub(crate) stale_ref: Option<String>,
 }
 
 /// The install's boot argument. The same shape is generated for the page's parser; epochs
@@ -275,12 +250,6 @@ pub(crate) enum ProbeRequest {
     MatchUrl { pattern: UrlPattern, url: String },
     /// The pinned element itself, by handle (`returnByValue: false`).
     Pinned { pin: Pin },
-    /// Where the pinned element sits, by deep serialization (`probe::pinned_place_in_document`):
-    /// null unless it is connected in this world's document, else `[element]`, or `[element,
-    /// select, index, count]` for an `<option>` its select lists (probe/option-slot.ts). A
-    /// collapsed select's option has no node in the capture, so this is how the tree finds its
-    /// slot (`SnapshotTree::node_at`).
-    PinnedAt { pin: Pin },
     /// The document's title, or its doctype and root markup.
     Document {
         part: DocumentPart,
@@ -309,97 +278,6 @@ pub(crate) enum ProbeRequest {
         #[ts(optional)]
         value: Option<String>,
     },
-    /// One page stage of a chunk that mixes tree and page parts (apc-engine-design 5.4, Rust's
-    /// `ChunkRun`). `selector` runs as upstream's `querySelectorAll` from the call's root (the
-    /// document, or an element handle's node), starting from `from`'s elements when an earlier
-    /// stage handed a set over. While it runs, a part `internal:neo-below=<i>` stands for the
-    /// members of `sets[i]` strictly inside its root, and `internal:neo-inside=<i>` for the same
-    /// with the root itself: the role and `aria-ref` parts Rust evaluated over the whole document,
-    /// so the page's own loop applies `nth`, `has`, `and`, `or`, `chain` and layout to them with
-    /// upstream's roots. Answers `staged`; `strict` when `strict` is set and more than one element
-    /// matched; `detached` when a member of `from` is gone.
-    Stage {
-        selector: ParsedSelector,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        from: Option<Vec<SetMember>>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        #[ts(optional, as = "Option<Vec<StageSet>>")]
-        sets: Vec<StageSet>,
-        /// The whole chunk as the prelude sent it, when this stage ends a strict locator: the
-        /// violation's message is upstream's `strictModeViolationError` for it.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        strict: Option<ParsedSelector>,
-    },
-    /// The page's words for elements Rust selected (design 5.5): each member's `previewNode` and
-    /// the locator upstream's `generateSelectorSimple` writes for it, and `chunk`'s own locator
-    /// text, which are the lines of a strict-mode violation. Answers `pinsDescribed`, or
-    /// `detached` when a member is gone.
-    DescribePins {
-        members: Vec<SetMember>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        chunk: Option<ParsedSelector>,
-    },
-    /// The main frame's cover survey (design 8.2) with no aria snapshot under it: the survey
-    /// tests the page's own controls, and every element its answer names comes back pinned, for
-    /// Rust to name from the tree. Answers `surveyed`.
-    CoverSurvey,
-    /// Every element of this document that carries the private entry's mark (design 8.1),
-    /// pinned: how Rust's private-node mirror learns the marks of a document that an earlier
-    /// `Playwright` filled. Answers `marks`.
-    PrivateMarks,
-    /// Opens to this world's engines the closed shadow root each of the call's nodes sits in
-    /// ([`super::call_with_nodes`]): the seeds an APC capture marks (contract field 31), which
-    /// Rust hands over after a marked snapshot so CSS and text locators see what it printed
-    /// inside those roots (probe/shadow-roots.ts). Answers `value` null.
-    OpenClosedRoots,
-}
-
-/// An element, or the document, that a request names and this world already holds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) enum SetMember {
-    /// An element this world pinned: an earlier stage's match, or a hydrated key.
-    Pin(Pin),
-    /// The call's `n`-th node after its root ([`super::call_with_nodes`]): an element Rust has
-    /// just hydrated in this world (`DOM.resolveNode`, design 6.2). The probe takes it only while
-    /// it is connected and its `ownerDocument` is this world's document.
-    Node(u32),
-    /// `select.options[index]` of the call's node `select`, held as `Node` is: an `<option>` of a
-    /// collapsed select, which the capture holds as data on its select with no node of its own
-    /// (`SnapshotTree::option_slot`). `count` is how many options the select listed in the
-    /// capture, the witness the page checks: a list of another length may have moved another
-    /// option to `index`, so the member counts as changed, never as that option
-    /// (probe/option-slot.ts).
-    Option { select: u32, index: u32, count: u32 },
-    /// The frame's Document, which a set holds only when `nth` or `internal:or` kept the chunk's
-    /// query root.
-    Document,
-}
-
-/// One candidate set of a `stage`: what one tree part matched over the frame's whole document,
-/// in tree order, the error that part raised, or the stale ref it named. The last two are facts
-/// Rust knows before any root reaches the part; the page acts on them only once one does, as
-/// upstream's engines do, so the reply is upstream's answer in one call.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
-)]
-pub(crate) enum StageSet {
-    /// The matches. A member that is gone, or no longer in this document, matches nothing: the
-    /// stage filters a candidate set by containment and never starts from one.
-    Members(Vec<SetMember>),
-    /// The part's error, such as an invalid role body, thrown with the class Rust gave it (a
-    /// role syntax error is `selector`, as upstream's `InvalidSelectorError`), so the page's
-    /// `error` reply is the one upstream's engine would have produced.
-    Error { message: String, class: ErrorClass },
-    /// An `aria-ref` body that names no live node. The part matches nothing, and the reply's
-    /// `staleRef` names the first such body a root reached, as Neo's `RefMap.query` records it.
-    StaleRef(String),
 }
 
 /// Which Storage a `webStorage` request uses.
@@ -688,10 +566,6 @@ pub(crate) enum Read {
     /// What `check` and `uncheck` read around their click: `{ checked, radio }` of the element,
     /// or of the control its label names.
     Checkable,
-    /// Whether the element fails its own constraint validation (`validity.valid === false`):
-    /// what upstream's error message reads beside `aria-invalid` (`getValidityInvalid`), and a
-    /// fact the tree does not carry.
-    ValidityInvalid,
     /// The `<input>` that `setInputFiles` sets, the element or the control its label names,
     /// after upstream's checks for `multiple` files or a `directory`: `{ pin, target,
     /// takesPaths }`, the input and the element named pinned, and whether the input is
@@ -898,15 +772,10 @@ mod tests {
             "expect",
             "matchUrl",
             "pinned",
-            "pinnedAt",
             "document",
             "setContent",
             "armInput",
             "inputArrived",
-            "stage",
-            "describePins",
-            "coverSurvey",
-            "privateMarks",
         ] {
             assert!(
                 ops.iter().any(|seen| seen == op),

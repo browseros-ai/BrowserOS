@@ -75,20 +75,32 @@
               "ref": "e14",
               "role": "heading"
             },
-            "Sensodyne Repair 3.4oz $7.49",
             {
-              "name": "Add to cart",
+              "children": [
+                "Sensodyne Repair 3.4oz $7.49",
+                {
+                  "name": "Add to cart",
+                  "ref": "e16",
+                  "role": "button"
+                }
+              ],
               "ref": "e15",
-              "role": "button"
-            },
-            "Sensodyne Repair 6-pack $41.00",
-            {
-              "name": "Add to cart",
-              "ref": "e16",
-              "role": "button"
+              "role": "generic"
             },
             {
+              "children": [
+                "Sensodyne Repair 6-pack $41.00",
+                {
+                  "name": "Add to cart",
+                  "ref": "e18",
+                  "role": "button"
+                }
+              ],
               "ref": "e17",
+              "role": "generic"
+            },
+            {
+              "ref": "e19",
               "role": "status",
               "text": "Saved 2 minutes ago"
             }
@@ -101,26 +113,26 @@
             {
               "level": 2,
               "name": "Delete project?",
-              "ref": "e19",
+              "ref": "e21",
               "role": "heading"
             },
             {
-              "ref": "e20",
+              "ref": "e22",
               "role": "paragraph",
               "text": "This permanently deletes \"Acme\" and its 14 files. This cannot be undone."
             },
             {
               "name": "Cancel",
-              "ref": "e21",
+              "ref": "e23",
               "role": "button"
             },
             {
               "name": "Delete",
-              "ref": "e22",
+              "ref": "e24",
               "role": "button"
             }
           ],
-          "ref": "e18",
+          "ref": "e20",
           "role": "dialog"
         }
       ],
