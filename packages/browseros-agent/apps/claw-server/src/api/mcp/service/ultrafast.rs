@@ -2359,6 +2359,7 @@ mod tests {
     use super::*;
 
     mod sdk;
+    mod sdk_realm;
 
     #[test]
     fn a_legacy_hand_back_is_named_by_its_tab_on_the_playwright_surface() {
