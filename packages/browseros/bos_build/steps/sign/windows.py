@@ -104,6 +104,16 @@ class WindowsSignModule(Step):
         binaries_to_sign.extend(
             get_existing_browseros_server_binary_paths(build_output_dir, ctx.product.id)
         )
+        release_manifest = join_paths(ctx.chromium_src, *INSTALLER_RELEASE_MANIFEST)
+        for binary in get_packaged_browser_binary_paths(
+            build_output_dir, release_manifest
+        ):
+            if binary in binaries_to_sign:
+                continue
+            if has_valid_signature(binary):
+                log_info(f"Keeping existing signature on {binary.name}")
+                continue
+            binaries_to_sign.append(binary)
         for binary in binaries_to_sign:
             log_info(f"Found binary to sign: {binary.name}")
 
@@ -127,6 +137,70 @@ class WindowsSignModule(Step):
             raise RuntimeError("Failed to sign mini_installer.exe")
 
         return mini_installer_path
+
+
+INSTALLER_RELEASE_MANIFEST = ("chrome", "installer", "mini_installer", "chrome.release")
+
+# Sections create_installer_archive.py can stage for a Chromium-distribution
+# build. GOOGLE_CHROME is skipped: it carries vendor-signed files such as the
+# Widevine CDM, whose .sig breaks if the DLL is re-signed.
+PACKAGED_SECTIONS = ("GENERAL", "FFMPEG", "DXC")
+
+PE_SUFFIXES = (".exe", ".dll")
+
+
+def get_packaged_browser_binary_paths(
+    build_output_dir: Path,
+    release_manifest: Path,
+) -> List[Path]:
+    """Return the PE files the installer stages from chrome.release, plus setup.exe."""
+    if not release_manifest.exists():
+        raise RuntimeError(f"Installer release manifest not found: {release_manifest}")
+
+    found: List[Path] = []
+    section = None
+    for raw_line in release_manifest.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1]
+            continue
+        if section not in PACKAGED_SECTIONS or ":" not in line:
+            continue
+        pattern = line.split(":", 1)[0].strip().replace("\\", "/")
+        for path in sorted(build_output_dir.glob(pattern)):
+            if (
+                path.is_file()
+                and path.suffix.lower() in PE_SUFFIXES
+                and path not in found
+            ):
+                found.append(path)
+
+    # setup.exe is packed beside the archive rather than listed in chrome.release,
+    # and is installed as the uninstaller.
+    setup_exe = build_output_dir / "setup.exe"
+    if setup_exe.exists() and setup_exe not in found:
+        found.append(setup_exe)
+    return found
+
+
+def has_valid_signature(binary: Path) -> bool:
+    """Return True when a binary already carries a valid Authenticode signature."""
+    escaped_binary_path = str(binary).replace("'", "''")
+    try:
+        result = subprocess.run(
+            [
+                "powershell",
+                "-Command",
+                f"(Get-AuthenticodeSignature -LiteralPath '{escaped_binary_path}').Status",
+            ],
+            capture_output=True,
+            text=True,
+        )
+    except Exception:
+        return False
+    return result.stdout.strip() == "Valid"
 
 
 def get_browseros_server_binary_paths(
