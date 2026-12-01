@@ -1,15 +1,12 @@
 /**
- * The survey behind a snapshot's `# on top:` lines: which layers cover the page's controls.
- * The click module owns hits, faces and control eligibility. This module owns grouping, reach and
- * weak per-document memory; child frames and pressing are outside its scope.
- *
- * `coverSurvey` answers for a page whose snapshot comes from APC (apc-engine-design 8.2): the
- * page's own controls are tested, every decision reads the live page (roles through the
- * stand-in's `computeAriaRole`, words through its own text), and every element the answer names
- * comes back pinned, for Rust to word from its tree and to mark the tree's nodes under.
+ * A whole page surveys covers in the same isolated-world request as its snapshot tree.
+ * The click module owns hits, faces, control eligibility and names. This module owns grouping,
+ * reach and weak per-document memory; child frames and pressing are outside its scope.
  */
-import { composedElements } from './composed-tree'
+import type { AriaSnapshotJSON } from '../prelude/vendored'
 import {
+  controlRole,
+  controlsOf,
   coverControl,
   coverFace,
   coverPath,
@@ -20,10 +17,9 @@ import {
   inTopLayer,
   isBlank,
   kindOf,
-  listedControls,
+  nameOf,
   pageElement,
   parentOrHost,
-  roleOf,
   saysLoading,
   shownAs,
   takesPointer,
@@ -31,13 +27,8 @@ import {
 } from './cover'
 import type { FailureOutput } from './failure-output'
 import { renderedText } from './private-look'
-import type {
-  CoverSurveyRequest,
-  PinnedLayer,
-  Point,
-  ReplyTo,
-} from './protocol'
-import type { World } from './world'
+import type { Point } from './protocol'
+import { lastSnapshotNodes, lastSnapshotRefs, type World } from './world'
 
 const MAX_CONTROLS = 300
 const BUDGET_MS = 20
@@ -79,17 +70,15 @@ type Remembered = {
 }
 const memory = new WeakMap<Document, Remembered[]>()
 
-/**
- * A layer's facts: the element it is named by and its listed controls, which Rust names from its
- * tree, beside what the page decides. Page facts are masked here; the shared Rust formatter owns
- * their public words.
- */
-type Note = {
-  named: Element
+/** Page facts are masked here; the shared Rust formatter owns their public words. */
+export type SurveyLayer = {
+  role: string
+  name: string
+  ref: string
   blank: boolean
   loading: boolean
   wholeView: boolean
-  controls: Element[]
+  controls: ReturnType<typeof controlsOf>
   firstWords?: string
 }
 
@@ -101,137 +90,23 @@ type Phases = {
   marks: number
   stopped: boolean
 }
-type Layer = { order: number; held: Element[]; note: Note }
+type Layer = { order: number; held: Element[]; note: SurveyLayer }
 type Group = { faces: Face[]; held: Element[]; controlsFrom: Element[] }
 
-/**
- * `coverSurvey`: the survey of a page whose snapshot comes from APC. It tests the page's own
- * controls, and names each layer by pins: the element it is named by, its listed controls and,
- * for a whole-view layer with words, the elements that hold it, under which Rust marks the
- * tree's top-most nodes. The page decides; names and refs are left to Rust.
- */
-export function coverSurvey(
-  world: World,
-  _request: CoverSurveyRequest,
-  _root: Node | undefined,
-  _nodes: readonly unknown[],
-  output: FailureOutput,
-): ReplyTo<'coverSurvey'> {
-  // One budget for the whole survey: finding the population spends from it first, and the list
-  // is built once, since the page guard reads the population again.
-  const started = performance.now()
-  const population = pageControls(world, started + BUDGET_MS)
-  const { layers, tested, phases } = surveyLayers(
-    world,
-    output,
-    population.controls,
-    started,
-  )
-  phases.stopped ||= population.stopped
-  const holdersOf = ({ held, note }: (typeof layers)[number]) =>
-    note.wholeView && !note.blank ? held : []
-  // One entry for everything the answer names, each element once, so none is evicted before
-  // Rust has described them all.
-  const named = [
-    ...new Set(
-      layers.flatMap((layer) => [
-        layer.note.named,
-        ...layer.note.controls,
-        ...holdersOf(layer),
-      ]),
-    ),
-  ]
-  const pins = world.pins.addAll(named)
-  const pinOf = new Map(
-    named.map((element, index) => [element, pins[index] ?? 0]),
-  )
-  const pin = (element: Element) => pinOf.get(element) ?? 0
-  return {
-    kind: 'surveyed',
-    layers: layers.map(
-      (layer): PinnedLayer => ({
-        pin: pin(layer.note.named),
-        blank: layer.note.blank,
-        loading: layer.note.loading,
-        wholeView: layer.note.wholeView,
-        controls: layer.note.controls.map(pin),
-        ...(layer.note.firstWords === undefined
-          ? {}
-          : { firstWords: layer.note.firstWords }),
-        holders: holdersOf(layer).map(pin),
-      }),
-    ),
-    tested,
-    // What the snapshot's answer reports as its survey time: hits and the tested prefix.
-    surveyMs: phases.hits,
-    phases,
-  }
-}
-
-/**
- * The page's own controls in composed-tree order, filtered as a snapshot's ref is (apc-engine-
- * design 3.6, upstream's `computeAriaRef`): box-visible and taking the pointer, a test an iframe
- * always passes there. The refs the engine's snapshot would have held, without its aria walk.
- *
- * The walk and its style reads are the survey's own work now, so they count against its budget:
- * past `deadline` the list ends where the walk stopped, and the survey reports it stopped, as it
- * does for a budget spent testing. The deadline is read before each control's style reads, and
- * every 64 elements in between, which keeps a page of a hundred thousand plain elements cheap.
- */
-function pageControls(
-  world: World,
-  deadline: number,
-): { controls: Element[]; stopped: boolean } {
-  const { injected } = world
-  const controls: Element[] = []
-  const root = injected.document.documentElement
-  if (!root) return { controls, stopped: false }
-  let walked = 0
-  for (const element of composedElements(root)) {
-    walked++
-    const candidate = coverControl(element)
-    if ((candidate || walked % 64 === 0) && performance.now() >= deadline)
-      return { controls, stopped: true }
-    if (
-      candidate &&
-      (isFrame(element) || takesPointer(element)) &&
-      injected.utils.isElementVisible(element)
-    )
-      controls.push(element)
-  }
-  return { controls, stopped: false }
-}
-
-function isFrame(element: Element): boolean {
-  return element.nodeName === 'IFRAME' || element.nodeName === 'FRAME'
-}
-
-/**
- * Layer membership follows the rendered flat tree, so a panel owns its slotted controls and
- * content as well; the engine's scope walk crosses hosts but not slots.
- */
-function inside(root: Element, element: Element): boolean {
-  for (
-    let at: Element | undefined = element;
-    at;
-    at = at.assignedSlot ?? parentOrHost(at)
-  )
-    if (at === root) return true
-  return false
-}
-
-/**
- * The survey over `elements` in tree order. It finds, groups and describes the layers, and keeps
- * the document's memory of them.
- */
-function surveyLayers(
+export function surveyCovers(
   world: World,
   output: FailureOutput,
-  elements: Iterable<Element>,
-  started: number,
-): { layers: Layer[]; tested: number; phases: Phases } {
+  json: AriaSnapshotJSON,
+): {
+  layers: SurveyLayer[]
+  tested: number
+  elapsed: number
+  marksSkipped: boolean
+  phases: Phases
+} {
   const { injected } = world
   const document = injected.document
+  const refs = lastSnapshotRefs(injected)
   const phases: Phases = {
     hits: 0,
     count: 0,
@@ -242,21 +117,33 @@ function surveyLayers(
   }
   // Five document-only hits always precede the budgeted prefix of controls. A shadow host
   // remains a host here: only the click's own root list can take a hit into that root.
+  const started = performance.now()
   const samples: Sample[] = viewPoints().map((point) => ({
     point,
     hit: hitAtRoots([document], point),
   }))
   const { hits, tested, main } = findFaces(
     world,
-    elements,
+    refs,
     samples,
     started,
     phases,
   )
   phases.hits = performance.now() - started
-  const page = pageGuard(elements, phases, main)
+  // The engine's scope walk crosses hosts but not slots. Layer membership follows the
+  // rendered flat tree so a panel owns its slotted controls and content as well.
+  const inside: Inside = (root, element) => {
+    for (
+      let at: Element | undefined = element;
+      at;
+      at = at.assignedSlot ?? parentOrHost(at)
+    )
+      if (at === root) return true
+    return false
+  }
+  const page = pageGuard(world, refs, phases, main)
   const resolving = performance.now()
-  const found = facesFromHits(hits, page)
+  const found = facesFromHits(world, hits, page)
   // This is the first use of the guard, so its entire count time belongs to this resolution.
   // Charge that work to counting rather than to naming.
   if (hits.length)
@@ -269,7 +156,13 @@ function surveyLayers(
   }
   if (!found.size) {
     memory.delete(document)
-    return { layers: [], tested: tested.length, phases }
+    return {
+      layers: [],
+      tested: tested.length,
+      elapsed: performance.now() - started,
+      marksSkipped: false,
+      phases,
+    }
   }
   const naming = performance.now()
   // Isolate guard time spent while naming: a carrier's guard belongs to count, not both phases.
@@ -307,13 +200,20 @@ function surveyLayers(
   memory.set(document, next)
   phases.naming += Math.max(0, performance.now() - naming - phases.count)
   phases.count += countedBeforeNaming
-  return { layers, tested: tested.length, phases }
+  const marksSkipped = markBlocks(world, json, layers, inside, phases)
+  return {
+    layers: layers.map(({ note }) => note),
+    tested: tested.length,
+    elapsed: performance.now() - started,
+    marksSkipped,
+    phases,
+  }
 }
 
 /** Samples seed candidates; only a foreign hit on an outside control makes one a layer. */
 function findFaces(
   world: World,
-  elements: Iterable<Element>,
+  refs: ReturnType<typeof lastSnapshotRefs>,
   samples: Sample[],
   started: number,
   phases: Phases,
@@ -329,9 +229,9 @@ function findFaces(
     const top = chain.at(-1)
     if (top) sample.deepest = rememberHit(hits, chain, top, point, false, main)
   }
-  // The population comes in tree order. Filtering and testing in one pass means a
-  // budget stop leaves a tested prefix, never a selected list whose tail was silently untested.
-  for (const element of elements) {
+  // The engine's ref map has tree order. Filtering and testing in one pass means a budget
+  // stop leaves a tested prefix, never a selected list whose tail was silently untested.
+  for (const { element } of refs.values()) {
     if (
       tested.length >= MAX_CONTROLS ||
       performance.now() - started >= BUDGET_MS
@@ -349,7 +249,9 @@ function findFaces(
     if (!point) continue
     const subject = world.injected.retarget(element, 'button-link') ?? element
     const chain = hitChain(subject, point)
-    const kind = chain ? kindOf(subject, chain, point, false).is : 'nothing'
+    const kind = chain
+      ? kindOf(world, subject, chain, point, false).is
+      : 'nothing'
     const covered = kind === 'page' || kind === 'frame'
     tested.push({ element, clear: !covered })
     if (chain && covered)
@@ -386,6 +288,7 @@ function rememberHit(
 
 /** A page shell can carry another fixed layer. Peeling it preserves that layer's own root. */
 function facesFromHits(
+  world: World,
   hits: Hit[],
   page: (element: Element) => boolean,
 ): Map<Element, Face> {
@@ -414,7 +317,7 @@ function facesFromHits(
       if (!page(root)) known.roots.add(root)
       continue
     }
-    const named = whichDialog(hit.chain, root, hit.point)
+    const named = whichDialog(world, hit.chain, root, hit.point)
     found.set(element, {
       element,
       named: page(named) ? element : named,
@@ -427,7 +330,8 @@ function facesFromHits(
 
 /** The expensive majority clause is lazy: ordinary pages never count the whole document. */
 function pageGuard(
-  elements: Iterable<Element>,
+  world: World,
+  refs: ReturnType<typeof lastSnapshotRefs>,
   phases: Phases,
   main: Element | null,
 ): (element: Element) => boolean {
@@ -439,7 +343,7 @@ function pageGuard(
   const meaning = (element: Element) => {
     let known = meanings.get(element)
     if (!known) {
-      const role = roleOf(element)
+      const role = world.injected.utils.getAriaRole(element) ?? ''
       const top = inTopLayer(element)
       known = {
         dialog: role === 'dialog' || role === 'alertdialog' || top,
@@ -480,8 +384,8 @@ function pageGuard(
         page = true
         return true
       }
-      controls ??= Array.from(elements).filter((element) =>
-        coverControl(element),
+      controls ??= Array.from(refs.values(), ({ element }) => element).filter(
+        (element) => coverControl(element),
       )
       // A dialog's controls cannot turn its carrier into the page. The denominator remains
       // the whole document, so a fixed app shell is still judged by its own controls.
@@ -625,10 +529,13 @@ function describeLayer(
     samples.every(({ deepest }) => deepest && belongs(deepest)) &&
     tested.every(({ element, clear }) => !clear || ownOfAny(element)) &&
     tested.some(({ element, clear }) => !clear && !belongs(element))
-  // Each control once, in the order its first root lists it.
-  const controls = [
-    ...new Set(controlsFrom.flatMap((root) => listedControls(world, root))),
-  ]
+  const controls = Array.from(
+    new Map(
+      controlsFrom
+        .flatMap((root) => controlsOf(world, output, root))
+        .map((control) => [control.ref, control]),
+    ).values(),
+  )
   const words = output.tree(named, () =>
     renderedText(named).trim().replace(/\s+/g, ' '),
   )
@@ -648,7 +555,9 @@ function describeLayer(
     order,
     held,
     note: {
-      named,
+      role: controlRole(world, named),
+      name: nameOf(world, output, named),
+      ref: world.refs.forElement(named, world.seq),
       blank,
       loading: controlsFrom.some(saysLoading),
       wholeView,
@@ -656,6 +565,48 @@ function describeLayer(
       ...(words ? { firstWords: Array.from(words).slice(0, 61).join('') } : {}),
     },
   }
+}
+
+/** Link and mark only an actual whole-view layer, after its reach is known. */
+function markBlocks(
+  world: World,
+  json: AriaSnapshotJSON,
+  layers: Layer[],
+  inside: Inside,
+  phases: Phases,
+): boolean {
+  if (!layers.some(({ note }) => note.wholeView && !note.blank)) return false
+  const started = performance.now()
+  let linked: ReturnType<typeof lastSnapshotNodes>
+  try {
+    linked = lastSnapshotNodes(world.injected, json)
+  } catch {
+    phases.linking = performance.now() - started
+    return true
+  }
+  phases.linking = performance.now() - started
+  const marking = performance.now()
+  const pending = [...json]
+  while (pending.length) {
+    const node = pending.pop()
+    if (!node) continue
+    const element = linked.nodes.get(node)
+    const layer =
+      element &&
+      layers.find(
+        ({ held, note }) =>
+          note.wholeView &&
+          !note.blank &&
+          held.some((root) => inside(root, element)),
+      )
+    if (layer) {
+      node.onTop = layer.note.ref
+    } else
+      for (const child of node.children ?? [])
+        if (typeof child !== 'string') pending.push(child)
+  }
+  phases.marks = performance.now() - marking
+  return false
 }
 
 function middle(element: Element): Point | undefined {

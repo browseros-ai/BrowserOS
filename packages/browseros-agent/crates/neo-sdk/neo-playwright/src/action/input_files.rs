@@ -555,7 +555,7 @@ async fn file_input(
     files: &InputFiles,
 ) -> Result<Option<FileInput>, PlaywrightError> {
     let request = ProbeRequest::Read {
-        target: Subject::first_target(located),
+        target: subject.first_target(),
         strictness,
         frame_visible: true,
         read: files.read(),

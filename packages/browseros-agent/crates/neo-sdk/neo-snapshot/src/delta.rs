@@ -32,5 +32,5 @@ mod list_changes;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use delta_text::{DeltaText, delta_text_source};
+pub(crate) use delta_text::{DeltaText, delta_text};
 pub use earlier::{Baseline, Earlier};

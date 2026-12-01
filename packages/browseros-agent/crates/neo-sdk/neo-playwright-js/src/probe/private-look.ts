@@ -22,7 +22,6 @@
  * Neo does not wait here: a box that is hidden, covered or read-only now is refused now. The
  * host approved a box in one state, so a different state is a refusal, never a wait.
  */
-import { getAriaLabelledByElements } from '../stubs/roleUtils'
 import type {
   BoxAsk,
   BoxExpect,
@@ -119,7 +118,7 @@ function firstRefusal(
     !world.injected.elementState(element, 'visible', ask.frameVisible).matches
   )
     return { code: 'boxHidden' }
-  else if (blocked(element, ask.keys, ask.name)) return { code: 'boxCovered' }
+  else if (blocked(world, element, ask.keys)) return { code: 'boxCovered' }
   if (
     ask.length !== undefined &&
     !ask.cut &&
@@ -288,11 +287,11 @@ export function coverWrapper(box: Element): Element | undefined {
  * not cover it ([`drawingOf`], rulings R55 and R56). tests/private_look_live.rs holds the look
  * against main's own script on every page, and lists the pages where the two differ.
  */
-function blocked(box: Element, keys: boolean, name?: string): boolean {
+function blocked(world: World, box: Element, keys: boolean): boolean {
   const blocker = blockerOf(box)
   if (blocker === null) return false
   if (blocker === 'unread') return true
-  const wrapper = drawingOf(box, blocker, keys, name)
+  const wrapper = drawingOf(world, box, blocker, keys)
   if (!wrapper) return true
   coverWrappers.set(box, wrapper)
   return false
@@ -313,18 +312,17 @@ export const CONTROLS =
  *    holds no control and is none; a `<label>` for another control counts as one (`labelsAnother`).
  * 4. The cover lies within the box's rectangle grown by half its width on each side and half its
  *    height above and below.
- * 5. The cover draws the box's own name: its rendered text and the box's name are the same once
- *    folded (`sameName`); the box is typed either way. The name is `name`, the box's accessible
- *    name as Rust read it from the tab's tree (the look's `BoxAsk.name`), else the box's own
- *    label (`labelOf`), since this world computes no accessible name. Or it draws nothing (its
- *    rendered text is empty once folded), as a code field's drawn digits do before any is typed;
- *    then only key by key (`keys`), as a host types a code. Other words cover the box.
+ * 5. The cover draws the box's own name: its rendered text and the box's accessible name, as the
+ *    snapshot engine computes it, are the same once folded (`sameName`); the box is typed either
+ *    way. Or it draws nothing (its rendered text is empty once folded), as a code field's drawn
+ *    digits do before any is typed; then only key by key (`keys`), as a host types a code.
+ *    Other words cover the box.
  */
 export function drawingOf(
+  world: World,
   box: Element,
   blocker: Element,
   keys: boolean,
-  name?: string,
 ): Element | null {
   if (blocker.ownerDocument !== box.ownerDocument) return null
   const parent = box.parentElement
@@ -362,37 +360,8 @@ export function drawingOf(
     return null
   const text = renderedText(cover)
   if (fold(text) === '') return keys ? wrapper : null
-  return sameName(text, name ?? labelOf(box)) ? wrapper : null
-}
-
-/**
- * The element's name by its own labelling, the first that is not blank: the text of the elements
- * `aria-labelledby` names, `aria-label`, its `<label>`s' text, `title`, `placeholder`. The order
- * the accessible-name computation tries them in, for what this world must name without the tree:
- * a box with no name hint, and a plain container, which takes no name from its content. A name
- * that comes from content, a button's text, is the tree's alone.
- */
-export function labelOf(element: Element): string {
-  const reads = [
-    () =>
-      (getAriaLabelledByElements(element) ?? []).map(renderedText).join(' '),
-    () => element.getAttribute('aria-label') ?? '',
-    () => {
-      const labels: unknown = Reflect.get(element, 'labels')
-      return labels instanceof NodeList
-        ? Array.from(labels, (label) =>
-            label instanceof Element ? renderedText(label) : '',
-          ).join(' ')
-        : ''
-    },
-    () => element.getAttribute('title') ?? '',
-    () => element.getAttribute('placeholder') ?? '',
-  ]
-  for (const read of reads) {
-    const text = read().replace(/\s+/g, ' ').trim()
-    if (text) return text
-  }
-  return ''
+  const name = world.injected.utils.getElementAccessibleNameText(box, false)
+  return sameName(text, name) ? wrapper : null
 }
 
 /**

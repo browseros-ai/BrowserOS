@@ -7,30 +7,24 @@
  *               `expectHitTarget` finds it (injectedScript.ts), its number in this world, its
  *               box, how opaque it shows, and whether it says it is loading.
  *   cover       once, when an action ends covered: hit-tests the point again and, while the same
- *               cover is on top, answers its facts. Which dialog it is, its markup and what it
- *               draws, the controls it shows, and how it stands to the control (the kind that
- *               picks the answer's line, in Rust).
- *
- * The page finds; Rust names (apc-engine-design 8.2). This world has no ARIA engine: every
- * decision here reads the live page, roles through the stand-in's pure-DOM `computeAriaRole`
- * (stubs/roleUtils.ts, held against the vendored engine by its differential test) and words
- * through the page's own text and labelling attributes. What an answer prints (the cover's ref,
- * role, name and block, each control's, the control a label is for) comes back as pins, which
- * Rust names from a capture of the tab's tree, so every ref it prints is one a snapshot prints.
+ *               cover is on top, answers its facts. Which dialog it is, its ref, role, name and
+ *               markup, its own ai snapshot, the controls it shows, and how it stands to the
+ *               control (the kind that picks the answer's line, in Rust).
  *
  * Every text read runs under the request's `FailureOutput.tree`, so a privately typed box in the
- * cover prints as the mask prints it (R47). Nothing here sends an event or changes the page.
+ * cover prints as the mask prints it (R47). Nothing here sends an event or changes the page; the
+ * one write is the engine's own ref expando that an ai snapshot leaves, as every snapshot does.
  *
  * The helpers below (`hitChain`, `coverRoot`, `whichDialog`, `dialogBehind`, `kindOf`,
- * `takingControls`, `listedControls`) are exported for sibling files of this folder only, such as
- * a survey of the covers over a page's controls: one rule for "what covers it" and "what is its
+ * `takingControls`, `controlsOf`) are exported for sibling files of this folder only, such as a
+ * survey of the covers over a page's controls: one rule for "what covers it" and "what is its
  * own", and no second hit test anywhere. They are never part of the probe's protocol.
  */
-import { computeAriaRole } from '../stubs/roleUtils'
 import type { FailureOutput } from './failure-output'
 import { SECTION_ROLES } from './pointer-targets'
-import { CONTROLS, drawingOf, labelOf, renderedText } from './private-look'
+import { CONTROLS, drawingOf, renderedText } from './private-look'
 import type {
+  CoverControl,
   CoverFacts,
   CoverKind,
   CoverMark,
@@ -43,15 +37,6 @@ import type {
 import { resolveTarget } from './resolve'
 import { mayCarryRoot } from './shadow-roots'
 import type { World } from './world'
-
-/**
- * How the cover stands to the control, as the page decides it: `CoverKind` with the control on
- * top as an element where a `labels` cover names it. Only the `cover` request's answer pins it;
- * an arm or a survey reads the kind and names nothing.
- */
-export type PageKind =
-  | Exclude<CoverKind, { is: 'labels' }>
-  | { is: 'labels'; control: Element }
 
 /** The roles that answer "which dialog", before the section roles. */
 const DIALOG_ROLES: ReadonlySet<string> = new Set([
@@ -250,8 +235,8 @@ function factsOf(
   top: Element,
   request: CoverRequest,
 ): CoverFacts {
-  const kind = kindOf(subject, chain, request.point, request.above)
-  const layer = whichDialog(chain, top, request.point)
+  const kind = kindOf(world, subject, chain, request.point, request.above)
+  const layer = whichDialog(world, chain, top, request.point)
   const { shown, behind, closed } = shownLayer(
     world,
     output,
@@ -260,43 +245,45 @@ function factsOf(
     subject,
   )
   // A cover that holds the control (its wrapper, its label, the page's root) is the control's
-  // own surroundings: its block would be the page, so Rust prints none.
+  // own surroundings: its snapshot would be the page, so it is left out.
   const surrounds = shown.contains(subject) || shown === document.body
+  let snapshot: unknown = null
+  let words = true
+  if (!surrounds) {
+    snapshot = output.tree(shown, () => quietSnapshot(world, shown))
+    words = holdsWords(snapshot)
+  }
   // Every control the cover takes the pointer with, read in full: the list the answer prints is
   // cut to eight, and what the cover is (frames only or not) is decided before that cut.
   const taking = surrounds ? [] : takingControls(world, shown)
-  const controls = listedControls(world, shown, taking)
-  const words = surrounds || output.tree(shown, () => holdsWords(world, shown))
-  // What it draws, which Rust says beside a block that holds no words: the tree prints a
-  // `role=textbox` div without its own text.
-  const drawn = surrounds
-    ? []
+  const controls = controlsOf(world, output, shown, taking)
+  // The engine drops a textbox's own text, so a wordless snapshot is not a wordless cover.
+  const drawn = words
+    ? undefined
     : output.tree(shown, () => Array.from(renderedText(shown).trim()))
-  const finalKind = frameKind(shown, kind, taking)
-  const labelled = finalKind.is === 'labels' ? [finalKind.control] : []
-  // One entry for every element the answer names, each once, so none is evicted before Rust has
-  // keyed them all in its capture.
-  const named = [...new Set([shown, ...controls, ...labelled])]
-  const pinned = world.pins.addAll(named)
-  const pinOf = new Map(named.map((element, at) => [element, pinned[at] ?? 0]))
-  const pin = (element: Element) => pinOf.get(element) ?? 0
   return {
     layer: coverNumber(layer),
-    pin: pin(shown),
+    ref: world.refs.forElement(shown, world.seq),
+    role: controlRole(world, shown),
+    name: nameOf(world, output, shown),
     // A blank layer prints as itself, the dialog open over it after; a dialog shown for its
     // nameless layer prints as the dialog.
     markup: output.previewNode(behind ? layer : shown),
-    ...(drawn.length > 0 ? { text: drawn.slice(0, MAX_TEXT).join('') } : {}),
-    controls: controls.map(pin),
-    surrounds,
-    blank: !isFrame(shown) && !closed && controls.length === 0 && !words,
+    snapshot,
+    ...(drawn && drawn.length > 0
+      ? { text: drawn.slice(0, MAX_TEXT).join('') }
+      : {}),
+    controls,
+    blank:
+      !isFrame(shown) &&
+      !closed &&
+      controls.length === 0 &&
+      !words &&
+      !drawn?.length,
     behind,
     closed,
-    notice: !surrounds && inLiveRegion(shown),
-    kind:
-      finalKind.is === 'labels'
-        ? { is: 'labels', pin: pin(finalKind.control) }
-        : finalKind,
+    notice: !surrounds && inLiveRegion(world, shown),
+    kind: frameKind(shown, kind, taking),
   }
 }
 
@@ -312,13 +299,13 @@ export function shownAs(
 }
 
 /** Keep the blank reading beside the chosen element: the click needs both, without a
- * second control walk or words test just to decide which markup to print. */
+ * second control walk or quiet snapshot just to decide which markup to print. */
 function shownLayer(
   world: World,
   output: FailureOutput,
   layer: Element,
   point: Point,
-  subject: Element | undefined,
+  subject?: Element,
 ): { shown: Element; behind: boolean; closed: boolean } {
   const holds = subject
     ? layer.contains(subject) || layer === world.injected.document.body
@@ -353,9 +340,9 @@ function isFrame(element: Element): boolean {
  */
 function frameKind(
   shown: Element,
-  kind: PageKind,
+  kind: CoverKind,
   taking: readonly Element[],
-): PageKind {
+): CoverKind {
   if (isFrame(shown)) return kind
   if (kind.is !== 'page' && kind.is !== 'frame') return kind
   const frames = taking.filter(isFrame)
@@ -364,6 +351,23 @@ function frameKind(
   return kind.is === 'frame' && frames.length < taking.length
     ? { is: 'page' }
     : kind
+}
+
+/**
+ * The cover's own snapshot, moving nothing the agent's own reads depend on: `default` mode mints
+ * no engine ref (the engine's ref counter and `_ariaRef` stay as they were, so the agent's next
+ * snapshot numbers its refs as it would have without this answer), and the engine's last
+ * snapshot, which its aria-ref engine reads, is put back. Not a marked snapshot: it opens no
+ * closed root. The refs an answer prints come from the ref map (`forElement`), never from here.
+ */
+function quietSnapshot(world: World, element: Element): unknown {
+  const { injected } = world
+  const last: unknown = Reflect.get(injected, '_lastAriaSnapshotForQuery')
+  try {
+    return injected.ariaSnapshotJSON(element, { mode: 'default' }).json
+  } finally {
+    Reflect.set(injected, '_lastAriaSnapshotForQuery', last)
+  }
 }
 
 /**
@@ -379,6 +383,7 @@ function frameKind(
  * document's hit test names only the host.
  */
 export function whichDialog(
+  world: World,
   chain: readonly Element[],
   top: Element,
   point: Point,
@@ -386,24 +391,17 @@ export function whichDialog(
   const path = coverPath(chain, top, point)
   const main = top.ownerDocument.querySelector('main, [role="main"]')
   const named = path.filter((at) => !pageElement(at, main))
+  const roleOf = (element: Element) => world.injected.utils.getAriaRole(element)
   const face = coverFace(named)
   return (
     named.find((at) => {
-      const role = roleOf(at)
+      const role = roleOf(at) ?? ''
       return DIALOG_ROLES.has(role) || NOTICE_ROLES.has(role)
     }) ??
     face ??
-    named.find((at) => SECTION_ROLES.has(roleOf(at))) ??
+    named.find((at) => SECTION_ROLES.has(roleOf(at) ?? '')) ??
     (pageElement(top, main) ? (path[0] ?? top) : top)
   )
-}
-
-/**
- * The element's role for the page's decisions, `''` for none: the stand-in's pure-DOM role,
- * which needs no layout or name computation and answers what the vendored engine answers.
- */
-export function roleOf(element: Element): string {
-  return computeAriaRole(element) ?? ''
 }
 
 /** The click's shadow-aware hit path, shared before naming and face selection. */
@@ -458,9 +456,9 @@ export function coverFace(named: readonly Element[]): Element | undefined {
 }
 
 /**
- * No control of its own takes the pointer, and it draws no words (`holdsWords`): a backdrop, a
- * blank layer. Both read the composed tree, the roots this world can read, so a dialog drawn in a
- * shadow root is not blank.
+ * No control of its own takes the pointer, and its snapshot holds no words: a backdrop, a blank
+ * layer. Both read the composed tree (the engine's snapshot walks the roots it can read), so a
+ * dialog drawn in a shadow root is not blank.
  */
 export function isBlank(
   world: World,
@@ -470,29 +468,7 @@ export function isBlank(
   return (
     !isFrame(element) &&
     takingControls(world, element).length === 0 &&
-    !output.tree(element, () => holdsWords(world, element))
-  )
-}
-
-/** The attributes whose words a snapshot prints as a name: a labelled icon, an image's text. */
-const WORD_ATTRIBUTES = ['aria-label', 'title', 'alt'] as const
-
-/**
- * Whether the element draws words, as a snapshot of it would print some: rendered text in it or
- * in a shadow root it holds, or an `aria-label`, `title` or `alt` on a shown element of its
- * composed tree. The page's own test, where the engine's was "its snapshot holds a name or a
- * text"; read under the walk's one bound (MAX_WALKED).
- */
-function holdsWords(world: World, element: Element): boolean {
-  const { utils } = world.injected
-  const blank = (text: string | null) => (text ?? '').trim() === ''
-  return [element, ...composedDescendants(element)].some(
-    (at) =>
-      // A shadow root's top elements draw what the host's own text leaves out.
-      ((at === element || at.parentNode?.nodeType === 11) &&
-        !blank(renderedText(at))) ||
-      (WORD_ATTRIBUTES.some((name) => !blank(at.getAttribute(name))) &&
-        utils.isElementVisible(at)),
+    !holdsWords(output.tree(element, () => quietSnapshot(world, element)))
   )
 }
 
@@ -522,7 +498,8 @@ export function dialogBehind(
   for (const candidate of candidates) {
     if (backdrop.contains(candidate) || candidate.contains(backdrop)) continue
     if (!injected.utils.isElementVisible(candidate)) continue
-    if (!DIALOG_ROLES.has(roleOf(candidate)) && !inTopLayer(candidate)) continue
+    const role = injected.utils.getAriaRole(candidate) ?? ''
+    if (!DIALOG_ROLES.has(role) && !inTopLayer(candidate)) continue
     if (!standsOn(candidate, backdrop)) continue
     if (takingControls(world, candidate).length === 0) continue
     const box = candidate.getBoundingClientRect()
@@ -544,13 +521,14 @@ export function takesPointer(element: Element): boolean {
  * A notice that may go by itself: a live region on the cover or around it, by a notice's role or
  * by `aria-live`. Its answer says so, beside its controls.
  */
-function inLiveRegion(cover: Element): boolean {
+function inLiveRegion(world: World, cover: Element): boolean {
   for (
     let at: Element | undefined = cover;
     at;
     at = at.assignedSlot ?? parentOrHost(at)
   ) {
-    if (NOTICE_ROLES.has(roleOf(at))) return true
+    if (NOTICE_ROLES.has(world.injected.utils.getAriaRole(at) ?? ''))
+      return true
     const live = at.getAttribute('aria-live')
     if (live !== null && live !== 'off') return true
   }
@@ -679,6 +657,27 @@ export function inTopLayer(element: Element): boolean {
   }
 }
 
+/** Whether a snapshot tree has a name or a text anywhere in it. */
+function holdsWords(node: unknown): boolean {
+  if (typeof node === 'string') return node.trim() !== ''
+  if (Array.isArray(node)) return node.some(holdsWords)
+  if (typeof node !== 'object' || node === null) return false
+  for (const key of ['name', 'text', 'children'] as const)
+    if (holdsWords(Reflect.get(node, key))) return true
+  return false
+}
+
+/** The accessible name, read under the mask. */
+export function nameOf(
+  world: World,
+  output: FailureOutput,
+  element: Element,
+): string {
+  return output.tree(element, () =>
+    world.injected.utils.getElementAccessibleNameText(element, false),
+  )
+}
+
 /** The roles that make an element a control, written in its `role` attribute. */
 const CONTROL_ROLES: ReadonlySet<string> = new Set([
   'button',
@@ -704,21 +703,21 @@ function explicitControl(element: Element): boolean {
 
 /**
  * The one dialog a nameless cover holds: the cover has no dialog-like and no notice role and no
- * name of its own (`labelOf`, the page's labelling attributes, which is what names a plain
- * container), and its composed tree holds exactly one shown element whose role is `dialog` or
- * `alertdialog` (an open `<dialog>` counts; `aria-modal` alone does not). None, or two or more, a
- * dialog nested in a dialog included: `undefined`, and the cover is shown as itself. The count
- * runs inside the walk's bound (MAX_WALKED), a named limit: a second dialog past it is not seen.
- * Giving up at the bound would take the name from every cover that holds one large dialog, which
- * is commoner, and counting past it costs a second walk.
+ * accessible name, and its composed tree holds exactly one shown element whose role is `dialog`
+ * or `alertdialog` (an open `<dialog>` counts; `aria-modal` alone does not). None, or two or
+ * more, a dialog nested in a dialog included: `undefined`, and the cover is shown as itself.
+ * The count runs inside the walk's bound (MAX_WALKED), a named limit: a second dialog past it is
+ * not seen. Giving up at the bound would take the name from every cover that holds one large
+ * dialog, which is commoner, and counting past it costs a second walk.
  */
 function soleDialog(world: World, cover: Element): Element | undefined {
   const { utils } = world.injected
-  const role = roleOf(cover)
+  const role = utils.getAriaRole(cover) ?? ''
   if (DIALOG_ROLES.has(role) || NOTICE_ROLES.has(role)) return undefined
-  if (labelOf(cover) !== '') return undefined
+  if (utils.getElementAccessibleNameText(cover, false).trim() !== '')
+    return undefined
   const dialogs = composedDescendants(cover).filter((element) => {
-    const its = roleOf(element)
+    const its = utils.getAriaRole(element)
     return (
       (its === 'dialog' || its === 'alertdialog') &&
       utils.isElementVisible(element)
@@ -739,6 +738,13 @@ const NATIVE_CONTROLS =
  */
 export function coverControl(element: Element): boolean {
   return element.matches(NATIVE_CONTROLS) || explicitControl(element)
+}
+
+/** A control's role as an answer prints it: a frame is an `iframe`, as a snapshot prints one. */
+export function controlRole(world: World, control: Element): string {
+  if (isFrame(control)) return 'iframe'
+  const role = world.injected.utils.getAriaRole(control)
+  return !role || role === 'presentation' || role === 'none' ? 'generic' : role
 }
 
 /**
@@ -765,15 +771,16 @@ export function takingControls(world: World, shown: Element): Element[] {
 }
 
 /**
- * Up to eight of the cover's controls that take the pointer, in their order. A dialog puts its
- * buttons last, so when there are more than eight the buttons are kept first. The `cover` answer
- * and `coverSurvey` pin them for Rust to word from its tree.
+ * Up to eight of the cover's controls that take the pointer, with their roles, names and refs. A
+ * dialog puts its buttons last, so when there are more than eight the buttons are kept first.
  */
-export function listedControls(
+export function controlsOf(
   world: World,
+  output: FailureOutput,
   shown: Element,
   taking: readonly Element[] = takingControls(world, shown),
-): Element[] {
+): CoverControl[] {
+  const roleOf = (control: Element) => controlRole(world, control)
   const kept = new Set<Element>(
     taking
       .filter((control) => roleOf(control) === 'button')
@@ -783,7 +790,13 @@ export function listedControls(
     if (kept.size >= MAX_CONTROLS) break
     kept.add(control)
   }
-  return taking.filter((control) => kept.has(control))
+  return taking
+    .filter((control) => kept.has(control))
+    .map((control) => ({
+      role: roleOf(control),
+      name: nameOf(world, output, control),
+      ref: world.refs.forElement(control, world.seq),
+    }))
 }
 
 /**
@@ -791,11 +804,12 @@ export function listedControls(
  * when `subject` is a page's iframe and the cover is in that page, above the control's frame.
  */
 export function kindOf(
+  world: World,
   subject: Element,
   chain: readonly Element[],
   point: Point,
   above: boolean,
-): PageKind {
+): CoverKind {
   const onTop = chain[0]
   if (!onTop) return { is: 'nothing' }
   if (folded(subject, point)) return { is: 'folded' }
@@ -805,14 +819,13 @@ export function kindOf(
   const label = ownLabel(subject, onTop)
   if (label) return labelKind(label)
   const labelled = labelledControl(subject, onTop)
-  if (labelled) return { is: 'labels', control: labelled }
+  if (labelled)
+    return { is: 'labels', ref: world.refs.forElement(labelled, world.seq) }
   const parent = parentOrHost(subject)
-  // No name hint reaches a click: its target was resolved in the page, so the drawing test reads
-  // the control's own label.
   if (
     onTop === parent ||
     (parent && onTop === parentOrHost(parent)) ||
-    drawingOf(subject, onTop, false) !== null
+    drawingOf(world, subject, onTop, false) !== null
   )
     return { is: 'wrapper' }
   if (onTop.contains(subject) || onTop === document.documentElement)
@@ -899,7 +912,7 @@ export function ownPress(
   const chain = hitChain(target, point)
   const onTop = chain?.[0]
   if (!chain || !onTop) return undefined
-  const kind = kindOf(target, chain, point, false)
+  const kind = kindOf(world, target, chain, point, false)
   if (kind.is === 'label') {
     const label = ownLabel(target, onTop)
     if (!label) return undefined
@@ -934,7 +947,8 @@ export function ownPress(
     }
   }
   if (kind.is === 'partial') {
-    if (!POINT_ROLES.has(roleOf(target)) && target.localName !== 'summary')
+    const role = world.injected.utils.getAriaRole(target) ?? ''
+    if (!POINT_ROLES.has(role) && target.localName !== 'summary')
       return undefined
     return {
       element: target,
@@ -1026,7 +1040,7 @@ export function labelPlainPoint(label: Element): Point | undefined {
 
 /** A checkbox's, radio's or switch's state; `undefined` for any other control. */
 function checkedState(world: World, control: Element): boolean | undefined {
-  const role = roleOf(control)
+  const role = world.injected.utils.getAriaRole(control) ?? ''
   if (role !== 'checkbox' && role !== 'radio' && role !== 'switch')
     return undefined
   try {
@@ -1037,7 +1051,7 @@ function checkedState(world: World, control: Element): boolean | undefined {
 }
 
 /** The label's links, and a point of it on none of them when it has some. */
-function labelKind(label: Element): PageKind {
+function labelKind(label: Element): CoverKind {
   const links = label.querySelectorAll('a[href]').length
   if (links === 0) return { is: 'label', links: 0 }
   const position = pointOffLinks(label)

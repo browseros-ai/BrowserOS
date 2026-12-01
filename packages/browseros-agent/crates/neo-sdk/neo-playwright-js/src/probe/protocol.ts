@@ -21,35 +21,23 @@ export type NeoProbe = NonNullable<typeof globalThis.__neoProbe>
  * answering the old way. `boot` reports it, and an install whose number differs from Rust's
  * PROBE_PROTOCOL fails as `neo / internal` (the engine asset is stale).
  */
-export const PROTOCOL = 57
+export const PROTOCOL = 53
 
 /**
  * The function declaration Rust sends with every request. Rust calls it on the world's global
  * object, with the request, an element handle's node as the call's root (or null), and any
  * further nodes a request reads (`snapshot`'s closed-root seeds and clickable targets), so the probe treats a root that is not a Node as
  * "no root". A world whose probe is gone (or never booted) answers `uninstalled`, which Rust
- * treats like a stale context: install again, once. A by-handle request (BY_HANDLE_OPS) gets
- * that marker as an object, since its reply is never JSON text.
+ * treats like a stale context: install again, once.
  */
-export const CALL_FUNCTION = `function (call, root, ...nodes) { const probe = globalThis.__neoProbe; const op = call?.request?.op; return probe ? probe.call(call, root ?? this, nodes) : op === "pinned" || op === "pinnedAt" ? { kind: "uninstalled" } : '{"kind":"uninstalled"}'; }`
-
-/**
- * The requests whose reply holds live elements, so Rust reads it by handle (`pinned`) or by deep
- * serialization (`pinnedAt`), never as JSON text: the probe answers them as they are, and every
- * other request through `replyText`.
- */
-export const BY_HANDLE_OPS = [
-  'pinned',
-  'pinnedAt',
-] as const satisfies readonly Op[]
+export const CALL_FUNCTION = `function (call, root, ...nodes) { const probe = globalThis.__neoProbe; return probe ? probe.call(call, root ?? this, nodes) : call?.request?.op === "pinned" ? { kind: "uninstalled" } : '{"kind":"uninstalled"}'; }`
 
 /** Per-op and per-kind views add names without repeating any generated fields. */
 export type Op = ProbeRequest['op']
 export type RequestMap = { [R in ProbeRequest as R['op']]: R }
 export type RequestOf<O extends Op> = RequestMap[O]
 export type ReplyKind = ProbeReply['kind']
-export type ByHandleOp = (typeof BY_HANDLE_OPS)[number]
-export type ValueOp = Exclude<Op, ByHandleOp>
+export type ValueOp = Exclude<Op, 'pinned'>
 
 export type DescribeRequest = RequestOf<'describe'>
 export type ResolveRequest = RequestOf<'resolve'>
@@ -69,7 +57,6 @@ export type SnapshotRequest = RequestOf<'snapshot'>
 export type ExpectRequest = RequestOf<'expect'>
 export type MatchUrlRequest = RequestOf<'matchUrl'>
 export type PinnedRequest = RequestOf<'pinned'>
-export type PinnedAtRequest = RequestOf<'pinnedAt'>
 export type DocumentRequest = RequestOf<'document'>
 export type SetContentRequest = RequestOf<'setContent'>
 export type ArmInputRequest = RequestOf<'armInput'>
@@ -77,11 +64,6 @@ export type InputArrivedRequest = RequestOf<'inputArrived'>
 export type ScreenshotMaskRequest = RequestOf<'screenshotMask'>
 export type ScreenshotMaskCleanupRequest = RequestOf<'screenshotMaskCleanup'>
 export type WebStorageRequest = RequestOf<'webStorage'>
-export type StageRequest = RequestOf<'stage'>
-export type DescribePinsRequest = RequestOf<'describePins'>
-export type CoverSurveyRequest = RequestOf<'coverSurvey'>
-export type PrivateMarksRequest = RequestOf<'privateMarks'>
-export type OpenClosedRootsRequest = RequestOf<'openClosedRoots'>
 
 export type Described = Extract<ProbeReply, { kind: 'described' }>
 export type NoMatch = Extract<ProbeReply, { kind: 'none' }>
@@ -107,10 +89,6 @@ export type ExpectPoll = Extract<ProbeReply, { kind: 'expect' }>
 export type UrlMatch = Extract<ProbeReply, { kind: 'urlMatch' }>
 export type DocumentText = Extract<ProbeReply, { kind: 'documentText' }>
 export type Replaced = Extract<ProbeReply, { kind: 'replaced' }>
-export type Staged = Extract<ProbeReply, { kind: 'staged' }>
-export type PinsDescribed = Extract<ProbeReply, { kind: 'pinsDescribed' }>
-export type Surveyed = Extract<ProbeReply, { kind: 'surveyed' }>
-export type Marks = Extract<ProbeReply, { kind: 'marks' }>
 export type ErrorReply = Extract<ProbeReply, { kind: 'error' }>
 export type Uninstalled = Extract<ProbeReply, { kind: 'uninstalled' }>
 
@@ -140,11 +118,6 @@ export const REPLY_KINDS = {
   screenshotMask: ['value'],
   screenshotMaskCleanup: ['value'],
   webStorage: ['value'],
-  stage: ['staged', 'strict', 'detached'],
-  describePins: ['pinsDescribed', 'detached'],
-  coverSurvey: ['surveyed'],
-  privateMarks: ['marks'],
-  openClosedRoots: ['value'],
 } as const satisfies Record<ValueOp, readonly ReplyKind[]>
 
 /** Everything a by-value request may answer, including universal failure replies. */

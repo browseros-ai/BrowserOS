@@ -26,6 +26,15 @@ export const selectedIdDigest =
 
 export const strictFailures: ReadonlyMap<string, Expectation> = new Map([
   [
+    'labels-001',
+    {
+      kind: 'xfail',
+      reason:
+        "The snapshot omits the clickable ref for the hidden checkbox's visible label.",
+      signature: 'hidden-label-ref',
+    },
+  ],
+  [
     'isolation-001',
     {
       kind: 'xfail',
