@@ -86,6 +86,14 @@ impl Agent {
             .shutdown(&self.inner.runtime, within)
             .await;
     }
+
+    /// Discard an agent's acpx sessions after Conversations has stopped its turns.
+    pub(crate) async fn discard_sessions(&self, agent_id: &str) {
+        self.inner
+            .acpx_sessions
+            .discard_agent(&self.inner.runtime, agent_id)
+            .await;
+    }
 }
 
 /// Resolves the target (a provider row with credentials, or an agent row), then runs the

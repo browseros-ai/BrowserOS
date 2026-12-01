@@ -1,7 +1,7 @@
 //! `conversations`: owns every conversation. It is the single writer of the `conversations`
 //! table and of run state; `http` (and one day the cron job) only call it. A run belongs to
-//! the server, not to a request: subscribers come and go, and only `stop`, `release`,
-//! `delete` and `shutdown` cancel.
+//! the server, not to a request: subscribers come and go while lifecycle operations cancel
+//! through the run's Stop token.
 //!
 //! ```text
 //!   send ──▶ Run { log: Transcript + status } ◀── one task writes the row
@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
-use tokio::sync::broadcast;
+use tokio::sync::{RwLock, RwLockWriteGuard, broadcast};
 use tokio_util::sync::CancellationToken;
 
 use crate::browser::Browser;
@@ -50,6 +50,9 @@ struct Inner {
     /// state is published, so a tab's `autoOpenId` reaches the panel table while the run is
     /// still `running` (the extension opens a panel only then).
     browser: Browser,
+    /// A coding send registers its run before releasing the read guard. An agent mutation
+    /// holds the write guard between saving its row and retiring old runs and sessions.
+    agent_changes: RwLock<()>,
     slots: Mutex<HashMap<ConversationId, Slot>>,
     /// Numbers `Slot::Starting` and `Slot::Closing`, so a holder knows the slot is still its own.
     tickets: AtomicU64,
@@ -184,6 +187,7 @@ impl Conversations {
             store,
             runner,
             browser,
+            agent_changes: RwLock::new(()),
             slots: Mutex::new(HashMap::new()),
             tickets: AtomicU64::new(0),
             panels: Mutex::new(BTreeMap::new()),
@@ -203,6 +207,13 @@ impl Conversations {
     /// and returns a subscription at frame 0. The spawned task owns every write for the run.
     pub async fn send(&self, turn: NewTurn) -> Result<Subscription, Busy> {
         let inner = &self.inner;
+        let (agent_id, _admission) = match &turn.target {
+            Target::Coding { agent_id, .. } => (
+                Some(agent_id.clone()),
+                Some(inner.agent_changes.read().await),
+            ),
+            Target::Provider(_) => (None, None),
+        };
         let reservation = Reservation::take(inner, turn.conversation)?;
 
         let ephemeral = matches!(turn.history, History::Ephemeral(_));
@@ -235,7 +246,7 @@ impl Conversations {
             }
         };
         let history = place_user_message(prefix, &turn);
-        let run = Arc::new(Run::new(turn.conversation, history));
+        let run = Arc::new(Run::new(turn.conversation, history, agent_id));
         reservation.install(run.clone())?;
 
         inner.attach_panels(&run, turn.panel_tab);
@@ -293,6 +304,38 @@ impl Conversations {
                 true
             }
             _ => false,
+        }
+    }
+
+    pub(crate) async fn lock_agent_changes(&self) -> RwLockWriteGuard<'_, ()> {
+        self.inner.agent_changes.write().await
+    }
+
+    /// The caller holds the agent mutation guard, so no coding run can be admitted between
+    /// this snapshot and session retirement. Keep the finished logs and panels as Stop does.
+    pub(crate) async fn stop_agent_runs(&self, agent_id: &str) {
+        let runs: Vec<_> = lock(&self.inner.slots)
+            .values()
+            .filter_map(|slot| match slot {
+                Slot::Run(run) | Slot::Closing { run: Some(run), .. }
+                    if run.agent_id.as_deref() == Some(agent_id) && run.is_running() =>
+                {
+                    Some(run.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        for run in &runs {
+            run.cancel.cancel();
+        }
+        let ended = futures_util::future::join_all(runs.iter().map(|run| run.ended.cancelled()));
+        // The backend has the normal Stop grace period. Leave time after it for the run's
+        // final SQLite write before proceeding with best-effort session cleanup.
+        if tokio::time::timeout(GRACE + Duration::from_secs(10), ended)
+            .await
+            .is_err()
+        {
+            tracing::warn!(%agent_id, "timed out waiting for stopped coding agent turns to seal");
         }
     }
 
@@ -953,7 +996,7 @@ mod tests {
         let (conversations, id, _state) = finished(None).await?;
         let reservation = Reservation::take(&conversations.inner, id).map_err(|_| "busy")?;
         conversations.shutdown(Duration::from_millis(100)).await;
-        let run = Arc::new(Run::new(id, Arc::from(Vec::new())));
+        let run = Arc::new(Run::new(id, Arc::from(Vec::new()), None));
         assert_eq!(reservation.install(run), Err(Busy));
         assert!(!conversations.busy());
         Ok(())
@@ -968,7 +1011,7 @@ mod tests {
         let reservation = Reservation::take(&conversations.inner, id).map_err(|_| "busy")?;
         assert!(conversations.delete(id).await?, "the row existed");
         assert_eq!(conversations.current_panels().assignments, []);
-        let run = Arc::new(Run::new(id, Arc::from(Vec::new())));
+        let run = Arc::new(Run::new(id, Arc::from(Vec::new()), None));
         assert_eq!(reservation.install(run), Err(Busy), "the send is refused");
         assert!(conversations.state(id).is_none());
         Ok(())
