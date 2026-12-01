@@ -34,7 +34,7 @@ A script that mutated the page is settled before the result comes back, and the 
 says so, so never pause afterwards to let the page catch up. For an effect \
 that is entirely asynchronous, such as a click whose result arrives over the network, pass \
 `settle: true` to wait for the page to go quiet regardless. \
-`timeout` (capped at 30000 ms) limits how long the script runs; time spent awaiting a promise does not count against it. The whole call, awaits included, still ends with an error after 30000 ms. For page work that waits, start it on the page and poll with short follow-up calls rather than one long evaluate. \
+`timeout` (capped at 30000 ms) limits how long the script runs; time spent awaiting a promise does not count against it. The evaluation itself, including time spent awaiting a promise, still ends with an error after 30000 ms. For page work that waits, start it on the page and poll with short follow-up calls rather than one long evaluate. \
 A result larger than the inline limit returns a preview and output.id; use read_output in the same session to retrieve the full result, or raise `maxChars` to keep more inline.";
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
