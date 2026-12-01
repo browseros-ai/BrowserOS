@@ -77,6 +77,7 @@ class WindowsSignModule(Step):
 
         build_output_dir = join_paths(ctx.chromium_src, ctx.out_dir)
 
+        self._build_setup(ctx)
         self._sign_executables(build_output_dir, ctx)
         self._build_mini_installer(ctx)
         mini_installer_path = self._sign_installer(build_output_dir, ctx.env)
@@ -84,8 +85,13 @@ class WindowsSignModule(Step):
         ctx.artifact_registry.add("signed_installer", mini_installer_path)
         log_success("✅ All binaries signed successfully!")
 
+    def _build_setup(self, ctx: Context) -> None:
+        log_info("\nStep 1/4: Building setup.exe so it is signed before packaging...")
+        if not build_setup(ctx):
+            raise RuntimeError("Failed to build setup.exe")
+
     def _sign_executables(self, build_output_dir: Path, ctx: Context) -> None:
-        log_info("\nStep 1/3: Signing executables before packaging...")
+        log_info("\nStep 2/4: Signing executables before packaging...")
         env = ctx.env
         chrome_path = build_output_dir / "chrome.exe"
         if not chrome_path.exists():
@@ -99,6 +105,10 @@ class WindowsSignModule(Step):
                 "Missing bundled server binaries: "
                 + ", ".join(str(path) for path in missing)
             )
+
+        setup_path = build_output_dir / "setup.exe"
+        if not setup_path.exists():
+            raise RuntimeError(f"Missing installer setup executable: {setup_path}")
 
         binaries_to_sign = [chrome_path]
         binaries_to_sign.extend(
@@ -121,12 +131,12 @@ class WindowsSignModule(Step):
             raise RuntimeError("Failed to sign executables")
 
     def _build_mini_installer(self, ctx: Context) -> None:
-        log_info("\nStep 2/3: Building mini_installer with signed binaries...")
+        log_info("\nStep 3/4: Building mini_installer with signed binaries...")
         if not build_mini_installer(ctx):
             raise RuntimeError("Failed to build mini_installer")
 
     def _sign_installer(self, build_output_dir: Path, env: EnvConfig) -> Path:
-        log_info("\nStep 3/3: Signing mini_installer.exe...")
+        log_info("\nStep 4/4: Signing mini_installer.exe...")
         mini_installer_path = build_output_dir / "mini_installer.exe"
         if not mini_installer_path.exists():
             raise RuntimeError(
@@ -246,6 +256,20 @@ def get_missing_required_browseros_server_binary_paths(
             if not path.exists():
                 missing.append(path)
     return missing
+
+
+# The compile step builds only chrome and chromedriver, so setup.exe (the
+# installed uninstaller) must be built here, before signing, or mini_installer
+# would build and pack it unsigned.
+SETUP_TARGET = "chrome/installer/setup"
+
+
+def build_setup(ctx: Context) -> bool:
+    """Build setup.exe, which mini_installer packs beside the archive."""
+    from ..compile import build_target
+
+    log_info("Building setup target...")
+    return build_target(ctx, SETUP_TARGET)
 
 
 def build_mini_installer(ctx: Context) -> bool:

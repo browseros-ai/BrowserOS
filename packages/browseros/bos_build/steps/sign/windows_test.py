@@ -217,6 +217,7 @@ class WindowsSignPathsTest(unittest.TestCase):
                 "chrome.dll",
                 "chrome_elf.dll",
                 "WinSparkle.dll",
+                "setup.exe",
             ):
                 self._write_binary(build_output_dir / name)
             for binary in get_browseros_server_binary_paths(
@@ -243,8 +244,82 @@ class WindowsSignPathsTest(unittest.TestCase):
             self.assertEqual(signed[0], "chrome.exe")
             self.assertIn("chrome.dll", signed)
             self.assertIn("chrome_elf.dll", signed)
+            self.assertIn("setup.exe", signed)
             self.assertNotIn("WinSparkle.dll", signed)
             self.assertEqual(len(signed), len(set(signed)))
+
+    def test_missing_setup_exe_is_fatal(self):
+        with TemporaryDirectory() as tmp:
+            chromium_src = Path(tmp) / "src"
+            build_output_dir = chromium_src / "out" / "Default"
+            self._write_manifest(chromium_src)
+            self._write_binary(build_output_dir / "chrome.exe")
+            for binary in get_browseros_server_binary_paths(
+                build_output_dir, "browseros"
+            ):
+                self._write_binary(binary)
+
+            with mock.patch.object(windows_module, "sign_with_codesigntool") as sign:
+                with self.assertRaisesRegex(
+                    RuntimeError, "Missing installer setup executable:.*setup.exe"
+                ):
+                    WindowsSignModule()._sign_executables(
+                        build_output_dir, self._ctx("browseros", chromium_src)
+                    )
+
+            sign.assert_not_called()
+
+    def test_execute_builds_setup_before_signing_and_packs_it_after(self):
+        with TemporaryDirectory() as tmp:
+            chromium_src = Path(tmp) / "src"
+            build_output_dir = chromium_src / "out" / "Default"
+            self._write_manifest(chromium_src)
+            self._write_binary(build_output_dir / "chrome.exe")
+            for binary in get_browseros_server_binary_paths(
+                build_output_dir, "browseros"
+            ):
+                self._write_binary(binary)
+            self.assertFalse((build_output_dir / "setup.exe").exists())
+
+            events: list[tuple[str, str | list[str]]] = []
+
+            def build_target(_ctx, target: str) -> bool:
+                events.append(("build", target))
+                if target == windows_module.SETUP_TARGET:
+                    self._write_binary(build_output_dir / "setup.exe")
+                elif target == "mini_installer":
+                    self._write_binary(build_output_dir / "mini_installer.exe")
+                return True
+
+            def sign(binaries, _env=None) -> bool:
+                events.append(("sign", [path.name for path in binaries]))
+                return True
+
+            ctx = self._ctx("browseros", chromium_src)
+            ctx.out_dir = "out/Default"
+            ctx.artifact_registry = mock.Mock()
+
+            with (
+                mock.patch(
+                    "bos_build.steps.compile.build_target", side_effect=build_target
+                ),
+                mock.patch.object(
+                    windows_module, "has_valid_signature", return_value=False
+                ),
+                mock.patch.object(
+                    windows_module, "sign_with_codesigntool", side_effect=sign
+                ),
+            ):
+                WindowsSignModule().execute(ctx)
+
+            self.assertEqual(events[0], ("build", windows_module.SETUP_TARGET))
+            self.assertEqual(events[1][0], "sign")
+            self.assertIn("setup.exe", events[1][1])
+            self.assertEqual(events[2], ("build", "mini_installer"))
+            self.assertEqual(events[3], ("sign", ["mini_installer.exe"]))
+            ctx.artifact_registry.add.assert_called_once_with(
+                "signed_installer", build_output_dir / "mini_installer.exe"
+            )
 
     def _write_manifest(self, chromium_src: Path) -> Path:
         manifest = chromium_src / "chrome/installer/mini_installer/chrome.release"
