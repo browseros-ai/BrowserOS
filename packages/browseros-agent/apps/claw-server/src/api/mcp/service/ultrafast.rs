@@ -21,7 +21,7 @@ use crate::{
             lifecycle::{self, Cause, Event},
             outcome::{self, Outcome},
             prose,
-            store::{self, Effects, FlowDoc},
+            store::{self, Effects, Engine, FlowDoc},
             triage, verify,
         },
         sessions::ClawTargetStore,
@@ -133,14 +133,14 @@ fn refusal_reason(result: &ToolResult) -> Option<&str> {
         .flatten()
 }
 
-/// The browser half of a flow run, bound to the session that asked for it.
-pub(super) struct SessionFlowExec<'s> {
+/// The browser half of a catalog flow run, bound to the session that asked for it.
+pub(super) struct CatalogFlowExec<'s> {
     pub service: &'s ClawMcpService,
     pub started: &'s StartedSession,
     pub cancel: CancellationToken,
 }
 
-impl FlowExec for SessionFlowExec<'_> {
+impl FlowExec for CatalogFlowExec<'_> {
     fn run_policy(&self) -> browseros_mcp::RunPolicy {
         self.service.state.config.behavior.run_policy
     }
@@ -169,6 +169,22 @@ impl FlowExec for SessionFlowExec<'_> {
 impl ClawMcpService {
     pub(super) fn ultrafast(&self) -> bool {
         self.state.ultrafast_enabled()
+    }
+
+    /// The runner for a flow's engine, bound to the session that asked for it.
+    fn flow_exec<'s>(
+        &'s self,
+        started: &'s StartedSession,
+        engine: Engine,
+        cancel: CancellationToken,
+    ) -> Box<dyn FlowExec + 's> {
+        match engine {
+            Engine::Catalog | Engine::Playwright => Box::new(CatalogFlowExec {
+                service: self,
+                started,
+                cancel,
+            }),
+        }
     }
 
     pub(super) fn run_skill_offer(&self) -> Option<Tool> {
@@ -442,11 +458,7 @@ impl ClawMcpService {
                 );
             }
         }
-        let exec = SessionFlowExec {
-            service: self,
-            started,
-            cancel: client_cancel,
-        };
+        let exec = self.flow_exec(started, doc.meta.engine, client_cancel);
         let session_id = started.session.id().as_str().to_string();
         match exec.exec(&doc, &inputs, Mode::Live, None).await {
             Outcome::Done {
@@ -473,7 +485,7 @@ impl ClawMcpService {
                 )
             }
             Outcome::NeedsAgent(handover) => {
-                let cause = triage::cause(&exec, &doc, &handover).await;
+                let cause = triage::cause(exec.as_ref(), &doc, &handover).await;
                 let step = handover.step.unwrap_or(1);
                 self.record_mark(
                     &session_id,
@@ -593,8 +605,13 @@ fn parse_patches(patch: &Value) -> Result<Vec<(u32, String)>, String> {
         .collect()
 }
 
-/// Reads `save_skill`'s second-call arguments into a candidate flow.
-fn candidate_flow(raw_args: &Value, name: &str, session: &str) -> Result<FlowDoc, String> {
+/// Reads `save_skill`'s second-call arguments into a candidate flow for the surface's engine.
+fn candidate_flow(
+    raw_args: &Value,
+    name: &str,
+    session: &str,
+    engine: Engine,
+) -> Result<FlowDoc, String> {
     let steps = raw_args
         .get("flow")
         .and_then(Value::as_array)
@@ -682,6 +699,7 @@ fn candidate_flow(raw_args: &Value, name: &str, session: &str) -> Result<FlowDoc
         meta: store::FlowMeta {
             name: name.to_string(),
             flow_version: 0,
+            engine,
             effects,
             hosts,
             inputs: types("inputs")?,
@@ -1085,19 +1103,15 @@ impl ClawMcpService {
             }
             doc
         } else {
-            match candidate_flow(raw_args, &name, &session_id) {
+            match candidate_flow(raw_args, &name, &session_id, Engine::Catalog) {
                 Ok(doc) => doc,
                 Err(message) => return ToolResult::error(message),
             }
         };
         let labels = prose::prose_steps(&detail.body);
         doc.meta.prose_hash = Some(prose::fingerprint(&labels));
-        let exec = SessionFlowExec {
-            service: self,
-            started,
-            cancel: client_cancel,
-        };
-        let verdict = verify::verify(&exec, &doc, &labels).await;
+        let exec = self.flow_exec(started, doc.meta.engine, client_cancel);
+        let verdict = verify::verify(exec.as_ref(), &doc, &labels).await;
         let asked = Asking {
             started,
             labels: &labels,
@@ -1646,6 +1660,7 @@ mod consent_tests {
             meta: store::FlowMeta {
                 name: SKILL.to_string(),
                 flow_version: 1,
+                engine: Default::default(),
                 effects: Effects::Write,
                 hosts: vec!["www.amazon.in".to_string()],
                 inputs: Default::default(),
@@ -1944,6 +1959,7 @@ mod tests {
             meta: store::FlowMeta {
                 name: "neo-shop-add".to_string(),
                 flow_version: 1,
+                engine: Default::default(),
                 effects,
                 hosts: vec![],
                 inputs: Default::default(),

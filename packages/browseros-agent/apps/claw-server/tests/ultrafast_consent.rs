@@ -120,6 +120,7 @@ fn write_flow(commit_src: &str) -> FlowDoc {
         meta: FlowMeta {
             name: SKILL.to_string(),
             flow_version: 1,
+            engine: Default::default(),
             effects: Effects::Write,
             hosts: vec!["www.amazon.in".to_string()],
             inputs: Default::default(),

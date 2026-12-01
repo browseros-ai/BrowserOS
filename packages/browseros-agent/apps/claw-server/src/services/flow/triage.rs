@@ -129,6 +129,7 @@ mod tests {
             meta: FlowMeta {
                 name: "neo-x".into(),
                 flow_version: 1,
+                engine: Default::default(),
                 effects: Effects::Write,
                 hosts: vec![],
                 inputs: Default::default(),

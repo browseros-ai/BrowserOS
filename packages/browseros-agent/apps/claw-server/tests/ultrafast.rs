@@ -225,6 +225,7 @@ fn two_step_flow() -> flow::store::FlowDoc {
         meta: FlowMeta {
             name: "neo-shop-add".to_string(),
             flow_version: 1,
+            engine: Default::default(),
             effects: Effects::Read,
             hosts: vec![],
             inputs: [("query".to_string(), "string".to_string())].into(),

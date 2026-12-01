@@ -453,6 +453,7 @@ mod tests {
             meta: FlowMeta {
                 name: "neo-x".to_string(),
                 flow_version: 0,
+                engine: Default::default(),
                 effects,
                 hosts: vec![],
                 inputs: BTreeMap::from([("query".to_string(), "string".to_string())]),

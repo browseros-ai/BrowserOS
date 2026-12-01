@@ -33,6 +33,28 @@ impl Effects {
     }
 }
 
+/// Which `run` a flow is written for. A file without the field is a catalog flow, and render
+/// writes it only for Playwright, so every catalog flow.md keeps its exact bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Engine {
+    /// The host's `browser.*` run, dispatched through the tool catalog.
+    #[default]
+    Catalog,
+    /// The Neo SDK's Playwright run.
+    Playwright,
+}
+
+impl Engine {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Catalog => "catalog",
+            Self::Playwright => "playwright",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Example {
     pub input: Map<String, Value>,
@@ -48,6 +70,8 @@ pub struct Example {
 pub struct FlowMeta {
     pub name: String,
     pub flow_version: i64,
+    #[serde(default)]
+    pub engine: Engine,
     pub effects: Effects,
     #[serde(default)]
     pub hosts: Vec<String>,
@@ -153,6 +177,9 @@ pub fn render(doc: &FlowDoc) -> String {
     let mut out = String::from("---\n");
     out.push_str(&format!("name: {}\n", json_scalar(&meta.name)));
     out.push_str(&format!("flowVersion: {}\n", meta.flow_version));
+    if meta.engine != Engine::Catalog {
+        out.push_str(&format!("engine: {}\n", meta.engine.as_str()));
+    }
     out.push_str(&format!("effects: {}\n", meta.effects.as_str()));
     out.push_str(&format!("hosts: {}\n", json_scalar(&meta.hosts)));
     out.push_str(&format!("inputs: {}\n", json_scalar(&meta.inputs)));
@@ -298,6 +325,7 @@ mod tests {
             meta: FlowMeta {
                 name: "neo-shop-add".to_string(),
                 flow_version: 3,
+                engine: Engine::Catalog,
                 effects: Effects::Write,
                 hosts: vec!["127.0.0.1:4455".to_string()],
                 inputs: BTreeMap::from([("query".to_string(), "string".to_string())]),
@@ -404,6 +432,33 @@ mod tests {
         assert_eq!(doc.steps[0], sample().steps[0]);
         assert!(doc.patch_step(9, "x").is_err());
         assert!(doc.patch_step(1, "  ").is_err());
+        Ok(())
+    }
+
+    /// The exact bytes a catalog flow had before the engine marker existed.
+    const CATALOG_BYTES: &str = "---\nname: \"neo-shop-add\"\nflowVersion: 3\neffects: write\nhosts: [\"127.0.0.1:4455\"]\ninputs: {\"query\":\"string\"}\noutput: {\"added\":\"string\"}\nexamples:\n  - {\"input\":{\"query\":\"sensodyne: \\\"450g\\\"\"},\"source\":\"original\",\"expect\":\"done\"}\nsourceSession: \"01J0\"\nproseHash: \"5f1d0c3a9b7e2468\"\n---\n";
+
+    #[test]
+    fn a_catalog_flow_renders_the_bytes_it_had_before_the_engine_marker() {
+        let rendered = render(&sample());
+        assert!(rendered.starts_with(CATALOG_BYTES), "{rendered}");
+        assert!(!rendered.contains("engine:"));
+    }
+
+    #[test]
+    fn a_file_without_an_engine_reads_as_catalog() -> anyhow::Result<()> {
+        let parsed = parse(&render(&sample())).map_err(anyhow::Error::msg)?;
+        assert_eq!(parsed.meta.engine, Engine::Catalog);
+        Ok(())
+    }
+
+    #[test]
+    fn a_playwright_flow_round_trips_with_its_marker() -> anyhow::Result<()> {
+        let mut doc = sample();
+        doc.meta.engine = Engine::Playwright;
+        let rendered = render(&doc);
+        assert!(rendered.contains("flowVersion: 3\nengine: playwright\neffects: write\n"));
+        assert_eq!(parse(&rendered).map_err(anyhow::Error::msg)?, doc);
         Ok(())
     }
 

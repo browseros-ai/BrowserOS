@@ -348,6 +348,7 @@ mod tests {
             meta: store::FlowMeta {
                 name: "neo-shop-add".to_string(),
                 flow_version: 1,
+                engine: Default::default(),
                 effects: Effects::Write,
                 hosts: vec![],
                 inputs: Default::default(),
