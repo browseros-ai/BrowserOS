@@ -314,7 +314,15 @@ async fn tool_deltas_and_provider_extensions_survive_follow_up() -> anyhow::Resu
 
 #[tokio::test]
 async fn azure_v1_and_local_keyless_routes() -> anyhow::Result<()> {
-    let fake = FakeProvider::new(vec![finished(), finished(), finished()]).await?;
+    let fake = FakeProvider::new(vec![
+        Reply::events(&[
+            json!({"type":"response.output_text.delta","delta":"ok"}),
+            json!({"type":"response.completed","response":{"status":"completed"}}),
+        ]),
+        finished(),
+        finished(),
+    ])
+    .await?;
     let (_dir, models) = models().await?;
     for (kind, path, credentials) in [
         (
@@ -334,10 +342,10 @@ async fn azure_v1_and_local_keyless_routes() -> anyhow::Result<()> {
         .calls
         .lock()
         .map_err(|_| anyhow::anyhow!("capture lock"))?;
-    assert_eq!(calls[0].uri.path(), "/openai/v1/chat/completions");
+    assert_eq!(calls[0].uri.path(), "/openai/v1/responses");
     assert!(calls[0].uri.query().is_none());
     assert_eq!(calls[0].headers["api-key"], "azure-key");
-    assert_eq!(calls[0].body["reasoning_effort"], "xhigh");
+    assert_eq!(calls[0].body["reasoning"]["effort"], "xhigh");
     assert!(
         calls
             .iter()
