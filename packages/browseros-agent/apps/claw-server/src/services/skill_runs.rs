@@ -171,6 +171,7 @@ impl SkillRunService {
             mode: mark.mode.clone(),
             handover_step: mark.handover_step,
             handover_cause: mark.handover_cause.clone(),
+            engine: mark.engine.clone(),
         };
         let recorded = self.repo.insert_run_if_absent(row.clone()).await?;
         if recorded {
@@ -206,6 +207,9 @@ impl SkillRunService {
                 "site_changed" | "input_only" | "transient" => cause,
                 _ => "unknown",
             });
+        }
+        if let Some(engine) = run.engine.as_deref() {
+            properties["engine"] = json!(engine);
         }
         self.analytics.capture(events::SKILL_RUN, properties);
         Ok(())

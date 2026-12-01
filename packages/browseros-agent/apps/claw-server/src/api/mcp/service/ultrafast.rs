@@ -80,6 +80,8 @@ enum Refusal {
     WithAgent,
     /// The click pays, orders, sends or deletes, so it never runs without the agent.
     AlwaysWithAgent,
+    /// The flow is written for the Playwright run, which this server does not serve.
+    EngineMismatch,
 }
 
 impl Refusal {
@@ -90,6 +92,7 @@ impl Refusal {
             Self::InputsInvalid => "inputs_invalid",
             Self::WithAgent => "with_agent",
             Self::AlwaysWithAgent => "always_with_agent",
+            Self::EngineMismatch => "engine_mismatch",
         }
     }
 }
@@ -102,7 +105,7 @@ fn refused(reason: Refusal, name: &str, detail: &str) -> ToolResult {
         Refusal::InputsInvalid => format!(
             "Fix the inputs ({detail}) and call run_skill again, or call mark_skill_run with name {name} and follow the skill's steps."
         ),
-        Refusal::NoFlow | Refusal::FlowBroken => {
+        Refusal::NoFlow | Refusal::FlowBroken | Refusal::EngineMismatch => {
             format!("Call mark_skill_run with name {name} and follow the skill's steps.")
         }
     };
@@ -542,6 +545,13 @@ impl ClawMcpService {
                 );
             }
         };
+        if doc.meta.engine == Engine::Playwright && self.playwright.is_none() {
+            return refused(
+                Refusal::EngineMismatch,
+                &name,
+                "the flow is written for the Playwright run, which this browser does not serve",
+            );
+        }
         let inputs = match flow::check_inputs(&doc, raw_args.get("inputs").unwrap_or(&Value::Null))
         {
             Ok(inputs) => inputs,
@@ -593,8 +603,12 @@ impl ClawMcpService {
                 done,
                 duration_ms,
             } => {
-                self.record_mark(&session_id, &name, &RunMode::ultrafast())
-                    .await;
+                self.record_mark(
+                    &session_id,
+                    &name,
+                    &RunMode::ultrafast().on(doc.meta.engine.as_str()),
+                )
+                .await;
                 self.apply_event(&name, Event::RunDone, Some(&doc)).await;
                 let structured = json!({
                     "status": "done",
@@ -621,7 +635,8 @@ impl ClawMcpService {
                 self.record_mark(
                     &session_id,
                     &name,
-                    &RunMode::handed_back(i64::from(step), cause.as_str()),
+                    &RunMode::handed_back(i64::from(step), cause.as_str())
+                        .on(doc.meta.engine.as_str()),
                 )
                 .await;
                 self.remember_input(&name, &inputs, cause).await;
@@ -1322,7 +1337,8 @@ impl ClawMcpService {
                 {
                     Ok(Publish::Saved) => {
                         if first_verify {
-                            self.report_flow_verified(name, pass.p50_ms).await;
+                            self.report_flow_verified(name, pass.p50_ms, doc.meta.engine)
+                                .await;
                         }
                         if matches!(before, FlowStatus::Degraded | FlowStatus::Broken) {
                             self.report_flow_change(
@@ -1331,6 +1347,7 @@ impl ClawMcpService {
                                 None,
                                 verified_before,
                                 InFlight::None,
+                                Some(doc.meta.engine),
                             )
                             .await;
                         }
@@ -1439,6 +1456,7 @@ impl ClawMcpService {
                         Some(next.status),
                         verified_before,
                         InFlight::None,
+                        Some(doc.meta.engine),
                     )
                     .await;
                 }
@@ -1528,6 +1546,7 @@ impl ClawMcpService {
                 Some(next.status),
                 row.verified_at,
                 InFlight::OneRun,
+                doc.map(|doc| doc.meta.engine),
             )
             .await;
         }
@@ -1574,7 +1593,11 @@ impl ClawMcpService {
     fn report_refused(&self, started: &StartedSession, reason: &str) {
         self.state.analytics.capture(
             crate::analytics::events::RUN_SKILL_REFUSED,
-            json!({ "reason": reason, "client_name": started.session.client_name() }),
+            json!({
+                "reason": reason,
+                "client_name": started.session.client_name(),
+                "engine": self.surface_engine().as_str(),
+            }),
         );
     }
 
@@ -1587,6 +1610,7 @@ impl ClawMcpService {
         status: Option<FlowStatus>,
         verified_at: Option<i64>,
         in_flight: InFlight,
+        engine: Option<Engine>,
     ) {
         let skills = &self.state.skills;
         let (Ok(Some(origin)), Ok(recorded)) = (
@@ -1600,11 +1624,14 @@ impl ClawMcpService {
         if let Some(status) = status {
             properties["status"] = json!(status.as_str());
         }
+        if let Some(engine) = engine {
+            properties["engine"] = json!(engine.as_str());
+        }
         self.state.analytics.capture(event, properties);
     }
 
     /// Counts a skill's first verified flow, with how many runs it took to get there.
-    async fn report_flow_verified(&self, name: &str, p50_ms: i64) {
+    async fn report_flow_verified(&self, name: &str, p50_ms: i64, engine: Engine) {
         let skills = &self.state.skills;
         let (Ok(Some(origin)), Ok(runs)) =
             (skills.origin(name).await, skills.run_count(name).await)
@@ -1617,6 +1644,7 @@ impl ClawMcpService {
                 "origin": origin,
                 "runs_before_verify": runs,
                 "p50_bucket": crate::analytics::events::p50_bucket(p50_ms),
+                "engine": engine.as_str(),
             }),
         );
     }
@@ -1694,11 +1722,13 @@ impl ClawMcpService {
 /// Keeps a pasted essay from filling the stored answer.
 const MAX_ANSWER_CHARS: usize = 500;
 
+const SAVE_SKILL_ULTRAFAST_NOTE_PLAYWRIGHT: &str = " With ultrafast skills on, saving takes two calls. The first (name, description, steps) saves the skill exactly as before and returns a trace brief of this session's run scripts. Answer it with a second call carrying the same name and a flow: one step function per numbered step written against context and locators (open the page with context.newPage() into state.page), inputs, output, effects, and at least 3 example inputs, the first being this run's. The server verifies the flow on every example without performing writes (the last click is rehearsed with Playwright's trial option), and the skill then runs in about a second through run_skill. Send the same call again to repair a flow. Send ultrafast: \"skip\" with a reason when the task needs judgement on every run. When a skill changes something, a reply may ask you to put a question to the user; send their answer back with consent, exactly as that reply says.";
+
 const SAVE_SKILL_ULTRAFAST_NOTE: &str = " With ultrafast skills on, saving takes two calls. The first (name, description, steps) saves the skill exactly as before and returns a trace brief of this session's run scripts. Answer it with a second call carrying the same name and a flow: one step function per numbered step, inputs, output, effects, and at least 3 example inputs, the first being this run's. The server verifies the flow on every example without performing writes, and the skill then runs in about a second through run_skill. Send the same call again to repair a flow. Send ultrafast: \"skip\" with a reason when the task needs judgement on every run. When a skill changes something, a reply may ask you to put a question to the user; send their answer back with consent, exactly as that reply says.";
 
 /// `save_skill` as listed while ultrafast skills are on: the same tool, with the second call's
 /// fields, and `description` required only by the first call (checked by the server).
-pub(super) fn ultrafast_save_skill_tool(base: &Tool) -> Tool {
+pub(super) fn ultrafast_save_skill_tool(base: &Tool, engine: Engine) -> Tool {
     let mut tool = base.clone();
     let mut schema = tool.input_schema.as_ref().clone();
     if let Some(Value::Object(properties)) = schema.get_mut("properties") {
@@ -1768,17 +1798,25 @@ pub(super) fn ultrafast_save_skill_tool(base: &Tool) -> Tool {
     schema.insert("required".to_string(), json!(["name"]));
     tool.input_schema = Arc::new(schema);
     if let Some(description) = tool.description.as_deref() {
-        tool.description = Some(format!("{description}{SAVE_SKILL_ULTRAFAST_NOTE}").into());
+        let note = match engine {
+            Engine::Catalog => SAVE_SKILL_ULTRAFAST_NOTE,
+            Engine::Playwright => SAVE_SKILL_ULTRAFAST_NOTE_PLAYWRIGHT,
+        };
+        tool.description = Some(format!("{description}{note}").into());
     }
     tool
 }
 
 impl ClawMcpService {
     pub(super) fn save_skill_offer(&self) -> Tool {
+        let base = match self.surface_engine() {
+            Engine::Catalog => self.save_skill_tool.clone(),
+            Engine::Playwright => super::playwright_save_skill_tool(&self.save_skill_tool),
+        };
         if self.ultrafast() {
-            ultrafast_save_skill_tool(&self.save_skill_tool)
+            ultrafast_save_skill_tool(&base, self.surface_engine())
         } else {
-            self.save_skill_tool.clone()
+            base
         }
     }
 }
@@ -2202,6 +2240,7 @@ mod tests {
             Refusal::InputsInvalid,
             Refusal::WithAgent,
             Refusal::AlwaysWithAgent,
+            Refusal::EngineMismatch,
         ] {
             let result = refused(
                 reason,

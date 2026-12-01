@@ -38,6 +38,7 @@ impl MigratorTrait for Migrator {
             Box::new(m0029_add_skill_drafts::Migration),
             Box::new(m0030_add_inputs_json_to_skills::Migration),
             Box::new(m0031_index_source_session_id_on_skills::Migration),
+            Box::new(m0032_add_engine_to_skill_runs::Migration),
         ]
     }
 }
@@ -3199,6 +3200,65 @@ mod m0030_add_inputs_json_to_skills {
     enum Skills {
         Table,
         InputsJson,
+    }
+}
+
+mod m0032_add_engine_to_skill_runs {
+    use super::*;
+
+    pub struct Migration;
+
+    impl MigrationName for Migration {
+        fn name(&self) -> &str {
+            "m0032_add_engine_to_skill_runs"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl MigrationTrait for Migration {
+        async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+            // Which run a skill's flow ran on (catalog or playwright), so runs can be split by
+            // engine. Null for a run the agent did itself, and for every run before this column.
+            for table in [RunTables::SkillRunMarks, RunTables::SkillRuns] {
+                let name = table.to_string();
+                if !manager.has_column(&name, "engine").await? {
+                    manager
+                        .alter_table(
+                            Table::alter()
+                                .table(table)
+                                .add_column(ColumnDef::new(Column::Engine).text().null())
+                                .to_owned(),
+                        )
+                        .await?;
+                }
+            }
+            Ok(())
+        }
+
+        async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+            for table in [RunTables::SkillRunMarks, RunTables::SkillRuns] {
+                manager
+                    .alter_table(
+                        Table::alter()
+                            .table(table)
+                            .drop_column(Column::Engine)
+                            .to_owned(),
+                    )
+                    .await?;
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(DeriveIden, Clone, Copy)]
+    enum RunTables {
+        SkillRunMarks,
+        SkillRuns,
+    }
+
+    #[derive(DeriveIden)]
+    enum Column {
+        Engine,
     }
 }
 

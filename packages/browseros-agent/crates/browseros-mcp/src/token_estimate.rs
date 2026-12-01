@@ -15,7 +15,13 @@ pub const TOKEN_ESTIMATOR_VERSION: i64 = 1;
 
 #[must_use]
 pub fn estimate_text_tokens(text: &str) -> usize {
-    text.len().div_ceil(APPROX_CHARS_PER_TOKEN)
+    estimate_text_len_tokens(text.len())
+}
+
+/// The same estimate for text known only by its length.
+#[must_use]
+pub fn estimate_text_len_tokens(len: usize) -> usize {
+    len.div_ceil(APPROX_CHARS_PER_TOKEN)
 }
 
 #[must_use]

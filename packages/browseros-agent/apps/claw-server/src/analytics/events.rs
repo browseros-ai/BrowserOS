@@ -57,6 +57,7 @@ const HANDOVER_CAUSE: &str = "handover_cause";
 const STEP_COUNT_BUCKET: &str = "step_count_bucket";
 const REASON: &str = "reason";
 const STATUS: &str = "status";
+const ENGINE: &str = "engine";
 const RUNS_SINCE_VERIFIED: &str = "runs_since_verified";
 const ON: &str = "on";
 const TRIAL: &str = "trial";
@@ -114,7 +115,7 @@ pub(crate) const HANDOVER_CAUSE_VALUES: [&str; 4] =
     ["site_changed", "input_only", "transient", "unknown"];
 
 /// Why `run_skill` ran nothing, as the tool reports it to the agent.
-pub(crate) const RUN_REFUSAL_VALUES: [&str; 7] = [
+pub(crate) const RUN_REFUSAL_VALUES: [&str; 8] = [
     "no_flow",
     "flow_broken",
     "inputs_invalid",
@@ -122,7 +123,11 @@ pub(crate) const RUN_REFUSAL_VALUES: [&str; 7] = [
     "always_with_agent",
     "needs_consent",
     "ultrafast_off",
+    "engine_mismatch",
 ];
+
+/// Which `run` a skill's flow is written for: the host's catalog run or the SDK's Playwright run.
+pub(crate) const FLOW_ENGINE_VALUES: [&str; 2] = ["catalog", "playwright"];
 
 /// Why ultrafast turned on or off on this computer.
 pub(crate) const ULTRAFAST_CHANGE_REASON_VALUES: [&str; 4] =
@@ -198,6 +203,7 @@ enum PropertyKind {
     StepCountBucket,
     Boolean,
     RunRefusal,
+    FlowEngine,
     PausedFlowStatus,
     UltrafastChangeReason,
     HoldPhase,
@@ -267,6 +273,7 @@ impl PropertyDefinition {
             PropertyKind::StepCountBucket => normalize_token(value, &STEP_COUNT_BUCKET_VALUES),
             PropertyKind::Boolean => value.as_bool().map(Value::Bool),
             PropertyKind::RunRefusal => normalize_token(value, &RUN_REFUSAL_VALUES),
+            PropertyKind::FlowEngine => normalize_token(value, &FLOW_ENGINE_VALUES),
             PropertyKind::PausedFlowStatus => normalize_token(value, &PAUSED_FLOW_STATUS_VALUES),
             PropertyKind::UltrafastChangeReason => {
                 normalize_token(value, &ULTRAFAST_CHANGE_REASON_VALUES)
@@ -568,6 +575,7 @@ pub const SKILL_FLOW_VERIFIED: EventDefinition = EventDefinition::new(
         PropertyDefinition::new(ORIGIN, PropertyKind::SkillOrigin),
         PropertyDefinition::new(RUNS_BEFORE_VERIFY, PropertyKind::UnsignedInteger),
         PropertyDefinition::new(P50_BUCKET, PropertyKind::P50Bucket),
+        PropertyDefinition::optional(ENGINE, PropertyKind::FlowEngine),
     ],
 );
 
@@ -583,6 +591,7 @@ pub const SKILL_RUN: EventDefinition = EventDefinition::new(
         PropertyDefinition::new(CLEAN, PropertyKind::Boolean),
         PropertyDefinition::optional(HANDOVER_STEP, PropertyKind::UnsignedInteger),
         PropertyDefinition::optional(HANDOVER_CAUSE, PropertyKind::HandoverCause),
+        PropertyDefinition::optional(ENGINE, PropertyKind::FlowEngine),
     ],
 );
 
@@ -601,6 +610,7 @@ pub const RUN_SKILL_REFUSED: EventDefinition = EventDefinition::new(
     &[
         PropertyDefinition::new(REASON, PropertyKind::RunRefusal),
         PropertyDefinition::new(CLIENT_NAME, PropertyKind::ClientName),
+        PropertyDefinition::optional(ENGINE, PropertyKind::FlowEngine),
     ],
 );
 
@@ -610,6 +620,7 @@ pub const SKILL_FLOW_REPAIRED: EventDefinition = EventDefinition::new(
     &[
         PropertyDefinition::new(ORIGIN, PropertyKind::SkillOrigin),
         PropertyDefinition::new(RUNS_SINCE_VERIFIED, PropertyKind::UnsignedInteger),
+        PropertyDefinition::optional(ENGINE, PropertyKind::FlowEngine),
     ],
 );
 
@@ -620,6 +631,7 @@ pub const SKILL_FLOW_PAUSED: EventDefinition = EventDefinition::new(
         PropertyDefinition::new(ORIGIN, PropertyKind::SkillOrigin),
         PropertyDefinition::new(STATUS, PropertyKind::PausedFlowStatus),
         PropertyDefinition::new(RUNS_SINCE_VERIFIED, PropertyKind::UnsignedInteger),
+        PropertyDefinition::optional(ENGINE, PropertyKind::FlowEngine),
     ],
 );
 
@@ -747,11 +759,11 @@ mod tests {
         );
         assert_eq!(
             RUN_SKILL_REFUSED.property_names(),
-            vec!["reason", "client_name"]
+            vec!["reason", "client_name", "engine"]
         );
         assert_eq!(
             SKILL_FLOW_PAUSED.property_names(),
-            vec!["origin", "status", "runs_since_verified"]
+            vec!["origin", "status", "runs_since_verified", "engine"]
         );
         assert_eq!(
             SKILL_RUN.property_names(),
@@ -764,6 +776,7 @@ mod tests {
                 "clean",
                 "handover_step",
                 "handover_cause",
+                "engine",
             ]
         );
         assert_eq!(
@@ -776,7 +789,7 @@ mod tests {
         );
         assert_eq!(
             SKILL_FLOW_VERIFIED.property_names(),
-            vec!["origin", "runs_before_verify", "p50_bucket"]
+            vec!["origin", "runs_before_verify", "p50_bucket", "engine"]
         );
         assert_eq!(
             TOOL_CALLS_DAILY.property_names(),
@@ -921,6 +934,52 @@ mod tests {
         assert_eq!(step_count_bucket(0), "0");
         assert_eq!(step_count_bucket(3), "1_to_3");
         assert_eq!(step_count_bucket(8), "over_7");
+    }
+
+    #[test]
+    fn the_five_skill_events_carry_an_optional_engine() {
+        let cases = [
+            (
+                SKILL_FLOW_VERIFIED,
+                json!({ "origin": "agent", "runs_before_verify": 1, "p50_bucket": "under_2s" }),
+            ),
+            (
+                SKILL_RUN,
+                json!({
+                    "mode": "ultrafast", "origin": "agent", "run_number_bucket": "1",
+                    "duration_bucket": "under_2s", "tool_count": 1, "clean": true,
+                }),
+            ),
+            (
+                RUN_SKILL_REFUSED,
+                json!({ "reason": "engine_mismatch", "client_name": "codex" }),
+            ),
+            (
+                SKILL_FLOW_REPAIRED,
+                json!({ "origin": "agent", "runs_since_verified": 2 }),
+            ),
+            (
+                SKILL_FLOW_PAUSED,
+                json!({ "origin": "agent", "status": "broken", "runs_since_verified": 2 }),
+            ),
+        ];
+        for (event, base) in cases {
+            let without = event.sanitize(&base);
+            assert_eq!(without.as_ref(), Some(&base), "{}", event.name());
+            for engine in FLOW_ENGINE_VALUES {
+                let mut with = base.clone();
+                with["engine"] = json!(engine);
+                assert_eq!(
+                    event.sanitize(&with),
+                    Some(with.clone()),
+                    "{}",
+                    event.name()
+                );
+            }
+            let mut unknown = base.clone();
+            unknown["engine"] = json!("/private/path");
+            assert_eq!(event.sanitize(&unknown), Some(base), "{}", event.name());
+        }
     }
 
     #[test]

@@ -15,7 +15,8 @@ use crate::{
     },
 };
 use browseros_mcp::token_estimate::{
-    TOKEN_ESTIMATOR_VERSION, estimate_tool_input_tokens, estimate_tool_output_tokens,
+    TOKEN_ESTIMATOR_VERSION, estimate_text_len_tokens, estimate_tool_input_tokens,
+    estimate_tool_output_tokens,
 };
 use rmcp::model::{CallToolResult, ContentBlock, JsonObject};
 use serde_json::{Value, json};
@@ -173,6 +174,16 @@ pub(in crate::api::mcp::service) async fn execute(
             });
             if matches!(origin, Origin::Flow { .. }) {
                 meta["flow"] = json!(true);
+                // The flow's reads never reach the agent; what they would have cost is the savings.
+                if let Some(chars) = result
+                    .structured_content
+                    .as_ref()
+                    .and_then(|content| content.pointer("/value/readChars"))
+                    .and_then(Value::as_u64)
+                {
+                    let chars = usize::try_from(chars).unwrap_or(usize::MAX);
+                    meta["readTokens"] = json!(estimate_text_len_tokens(chars));
+                }
             }
             meta.to_string()
         },

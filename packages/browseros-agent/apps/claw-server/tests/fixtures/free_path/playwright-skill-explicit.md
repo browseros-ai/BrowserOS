@@ -40,6 +40,11 @@ If `request_human_help` is listed, use it for a sign-in, one-time code, captcha,
 While the status is `waiting`, call `await_human_help` and leave the page alone. Resume only on `resolved`; stop on `cancelled` or `timed_out`.
 If human help is unavailable, ask in chat and stop work on that page.
 
+## Saved skills
+
+When you finish a browser task the user is likely to run again, call `save_skill` with a short name, a one-line description and the ordered steps, naming the Playwright calls you used. A saved skill shows up on the user's /skills and re-runs as /neo-<name>.
+When you run a saved skill, call `mark_skill_run` with its name first, then follow its steps in `run`.
+
 ## Recipes and connection failures
 
 If `run` lists `neo.cdp`, use the recipes below for tab groups, windows, profiles, history, and tab focus.

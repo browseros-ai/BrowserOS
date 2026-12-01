@@ -75,6 +75,7 @@ pub(super) use pursue::PURSUE_TOOL_NAME;
 pub(super) use ultrafast::RUN_SKILL_TOOL_NAME;
 pub(super) const SAVE_SKILL_TOOL_NAME: &str = "save_skill";
 const SAVE_SKILL_DESCRIPTION: &str = "When you finish a repeatable browser task the user is likely to run again, save it as a BrowserOS neo skill so it can be re-run by name later; save genuinely repeatable, user-valuable tasks, not one-offs. Give a lowercase-hyphen name, a one-line description, the ordered steps, and any shortcuts learned this run. In the steps, name the exact browser SDK calls you actually used this session (e.g. browser.wait, browser.read, browser.pages.newPage) so a later run reuses them verbatim; never invent, rename, or guess a method that is not in the run tool's SDK (there is no browser.waitFor, for example). The skill is saved and linked into your agents under a neo- prefix (neo-<name>) so it never clobbers your own skills and you can list them all by typing /neo; a name given without the prefix is namespaced automatically. Call again with the same name to update it in place.";
+const SAVE_SKILL_DESCRIPTION_PLAYWRIGHT: &str = "When you finish a repeatable browser task the user is likely to run again, save it as a BrowserOS neo skill so it can be re-run by name later; save genuinely repeatable, user-valuable tasks, not one-offs. Give a lowercase-hyphen name, a one-line description, the ordered steps, and any shortcuts learned this run. In the steps, name the exact Playwright calls you actually used in run this session (e.g. page.getByRole('button', { name: 'Search' }).click(), locator.waitFor(), context.newPage()) so a later run reuses them verbatim; never invent a method run's API does not have. The skill is saved and linked into your agents under a neo- prefix (neo-<name>) so it never clobbers your own skills and you can list them all by typing /neo; a name given without the prefix is namespaced automatically. Call again with the same name to update it in place.";
 pub(super) const MARK_SKILL_RUN_TOOL_NAME: &str = "mark_skill_run";
 const MARK_SKILL_RUN_DESCRIPTION: &str = "Mark this browser session as a run of a saved skill so BrowserOS neo records the run and its cost once the session ends. Call this once, at the start, when you are running a skill, with the skill's name.";
 pub(super) const REQUEST_HELP_TOOL_NAME: &str = "request_human_help";
@@ -1916,6 +1917,13 @@ fn save_skill_tool() -> Tool {
             .destructive(false)
             .idempotent(true),
     )
+}
+
+/// `save_skill` as listed beside the Playwright run, whose steps name Playwright calls.
+fn playwright_save_skill_tool(base: &Tool) -> Tool {
+    let mut tool = base.clone();
+    tool.description = Some(SAVE_SKILL_DESCRIPTION_PLAYWRIGHT.into());
+    tool
 }
 
 fn mark_skill_run_tool() -> Tool {

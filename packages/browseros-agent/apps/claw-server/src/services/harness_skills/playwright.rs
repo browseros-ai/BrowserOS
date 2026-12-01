@@ -30,6 +30,11 @@ const SKILL_RUN_FIRST: (&str, &str) = (
     "Use `run` for browser work.",
     "With ultrafast, start with `pursue` whenever getting to what you need means clicking through a site (see the section above); reach for `run` to read what pursue lands on, for a page you already have, and for what pursue hands back.",
 );
+/// The guide's line on running a saved skill, and what it says while ultrafast skills are on.
+const SKILL_SAVED_RUN: (&str, &str) = (
+    "When you run a saved skill, call `mark_skill_run` with its name first, then follow its steps in `run`.",
+    "When you run a saved skill, call `mark_skill_run` with its name first, then follow its steps in `run`. When a skill says \"Run it fast\", call `run_skill` first. With ultrafast, `save_skill` returns a trace brief: answer it with a second `save_skill` call carrying a flow written against `context` and locators, so the skill runs through `run_skill`, and tell the user whether it was verified.",
+);
 /// Where the pursue section goes in the guide while ultrafast is on: first, so it is the
 /// first thing an agent reads before the step-by-step loop.
 const SKILL_PURSUE_ANCHOR: &str = "## Tasks and shared tabs";
@@ -81,7 +86,11 @@ fn with_tab_grouping(content: String, tab_grouping: TabGrouping) -> String {
 /// hands back. Built from the guide the server already loaded, so it keeps every adaptation.
 fn with_ultrafast(spec: &SkillSpec) -> AppResult<SkillSpec> {
     let (run_first, pursue_first) = SKILL_RUN_FIRST;
-    let mut content = spec.content().replacen(run_first, pursue_first, 1);
+    let (saved_run, saved_run_fast) = SKILL_SAVED_RUN;
+    let mut content = spec
+        .content()
+        .replacen(run_first, pursue_first, 1)
+        .replacen(saved_run, saved_run_fast, 1);
     content = with_pursue_description(&content);
     content = match content.find(SKILL_PURSUE_ANCHOR) {
         Some(at) => format!("{}{SKILL_PURSUE_SECTION}{}", &content[..at], &content[at..]),
@@ -154,6 +163,7 @@ mod tests {
     fn the_guide_still_holds_what_ultrafast_rewrites() {
         let content = EMBEDDED_SKILL;
         assert_eq!(content.matches(SKILL_RUN_FIRST.0).count(), 1);
+        assert_eq!(content.matches(SKILL_SAVED_RUN.0).count(), 1);
         assert_eq!(content.matches(SKILL_PURSUE_ANCHOR).count(), 1);
         assert_eq!(content.matches("\ndescription: ").count(), 1);
     }
@@ -233,6 +243,18 @@ mod tests {
             );
             assert_eq!(ultrafast.name(), plain.name());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn the_guide_teaches_saved_skills_and_ultrafast_adds_run_skill()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let ManagedSkills { plain, ultrafast } = skills(TabGrouping::Automatic)?;
+        assert!(plain.content().contains("## Saved skills"));
+        assert!(plain.content().contains("call `save_skill`"));
+        assert!(plain.content().contains("call `mark_skill_run`"));
+        assert!(!plain.content().contains("run_skill"));
+        assert!(ultrafast.content().contains(SKILL_SAVED_RUN.1));
         Ok(())
     }
 

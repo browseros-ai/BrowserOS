@@ -36,7 +36,7 @@ pub fn ultrafast_run_stats(dispatches: &[ToolDispatchRow]) -> Option<UltrafastRu
     {
         let duration = skill.duration_ms.unwrap_or(0).max(0);
         let span_end = skill.created_at.saturating_add(duration);
-        let scripts = dispatches
+        let script_rows = dispatches
             .iter()
             .filter(|row| {
                 row.tool_name == "run"
@@ -44,8 +44,16 @@ pub fn ultrafast_run_stats(dispatches: &[ToolDispatchRow]) -> Option<UltrafastRu
                     && row.created_at >= skill.created_at
                     && row.created_at <= span_end
             })
+            .collect::<Vec<_>>();
+        let scripts = script_rows
+            .iter()
             .filter_map(|row| row.dispatch_id.as_deref())
             .collect::<Vec<_>>();
+        // A Playwright flow's own reads carry no estimate; its run row holds their total.
+        let flow_tokens: i64 = script_rows
+            .iter()
+            .filter_map(|row| flow_read_tokens(row))
+            .sum();
         let reads = dispatches.iter().filter(|row| {
             row.tool_name == "read"
                 && row
@@ -55,6 +63,7 @@ pub fn ultrafast_run_stats(dispatches: &[ToolDispatchRow]) -> Option<UltrafastRu
         });
         let entry = stats.get_or_insert_with(UltrafastRunStats::default);
         entry.duration_ms = entry.duration_ms.saturating_add(duration);
+        entry.tokens_saved = entry.tokens_saved.saturating_add(flow_tokens);
         for read in reads {
             entry.pages_read += 1;
             entry.tokens_saved = entry
@@ -63,6 +72,15 @@ pub fn ultrafast_run_stats(dispatches: &[ToolDispatchRow]) -> Option<UltrafastRu
         }
     }
     stats
+}
+
+/// What a Playwright flow's reads would have cost the agent, from its run row.
+fn flow_read_tokens(row: &ToolDispatchRow) -> Option<i64> {
+    let meta = serde_json::from_str::<serde_json::Value>(row.result_meta.as_deref()?).ok()?;
+    (meta.get("flow").and_then(serde_json::Value::as_bool) == Some(true))
+        .then(|| meta.get("readTokens").and_then(serde_json::Value::as_i64))
+        .flatten()
+        .map(|tokens| tokens.max(0))
 }
 
 /// One ultrafast run in a session: when it started and how long it took.
@@ -401,5 +419,57 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(durations, vec![(1_000, 15_354), (90_000, 6_000)]);
         assert!(ultrafast_runs(&phone_deals_run(HANDED_BACK)).is_empty());
+    }
+
+    #[test]
+    fn a_playwright_flow_counts_the_reads_its_run_row_totals() {
+        let flow_meta = r#"{"cancelled":false,"contentSummary":"1 block(s)","flow":true,"isError":false,"readTokens":5000}"#;
+        let rows = vec![
+            row(&Spec {
+                id: 1,
+                at: 1_000,
+                tool: "run_skill",
+                key: "skill",
+                parent: None,
+                duration_ms: 1_200,
+                output_tokens: 50,
+                meta: DONE,
+            }),
+            row(&Spec {
+                id: 2,
+                at: 1_001,
+                tool: "run",
+                key: "flow",
+                parent: None,
+                duration_ms: 1_100,
+                output_tokens: 40,
+                meta: flow_meta,
+            }),
+            row(&Spec {
+                id: 3,
+                at: 1_002,
+                tool: "read",
+                key: "read",
+                parent: Some("flow"),
+                duration_ms: 300,
+                output_tokens: 0,
+                meta: PRIMITIVE,
+            }),
+        ];
+        assert_eq!(
+            ultrafast_run_stats(&rows),
+            Some(UltrafastRunStats {
+                duration_ms: 1_200,
+                pages_read: 1,
+                tokens_saved: 5_000,
+            })
+        );
+        let mut agent = rows.clone();
+        agent[1].result_meta = Some(r#"{"isError":false,"readTokens":5000}"#.into());
+        assert_eq!(
+            ultrafast_run_stats(&agent).map(|stats| stats.tokens_saved),
+            Some(0),
+            "an agent's own run carries no flow total"
+        );
     }
 }

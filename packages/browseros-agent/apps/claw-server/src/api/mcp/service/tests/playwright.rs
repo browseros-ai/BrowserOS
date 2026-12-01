@@ -713,7 +713,7 @@ async fn save_skill_is_offered_and_keeps_its_annotations() -> anyhow::Result<()>
         listed
             .description
             .as_deref()
-            .is_some_and(|description| description.starts_with(SAVE_SKILL_DESCRIPTION))
+            .is_some_and(|description| description.starts_with(SAVE_SKILL_DESCRIPTION_PLAYWRIGHT))
     );
     let properties = &listed.input_schema["properties"];
     assert_eq!(properties.get("flow").is_some(), service.ultrafast());

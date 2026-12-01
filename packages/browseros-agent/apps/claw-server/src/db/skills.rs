@@ -211,6 +211,7 @@ impl SkillsRepository {
             mode: Set(model.mode),
             handover_step: Set(model.handover_step),
             handover_cause: Set(model.handover_cause),
+            engine: Set(model.engine),
         })
         .on_conflict(
             OnConflict::column(skill_runs::Column::SessionId)
@@ -266,6 +267,7 @@ impl SkillsRepository {
             mode: Set(mode.mode.clone()),
             handover_step: Set(mode.handover_step),
             handover_cause: Set(mode.handover_cause.clone()),
+            engine: Set(mode.engine.clone()),
         })
         .on_conflict(
             OnConflict::column(skill_run_marks::Column::SessionId)
@@ -274,6 +276,7 @@ impl SkillsRepository {
                     skill_run_marks::Column::Mode,
                     skill_run_marks::Column::HandoverStep,
                     skill_run_marks::Column::HandoverCause,
+                    skill_run_marks::Column::Engine,
                 ])
                 .to_owned(),
         )
@@ -369,6 +372,8 @@ pub struct RunMode {
     pub mode: String,
     pub handover_step: Option<i64>,
     pub handover_cause: Option<String>,
+    /// The engine a flow ran on; `None` when the agent ran the skill itself.
+    pub engine: Option<String>,
 }
 
 impl RunMode {
@@ -388,6 +393,7 @@ impl RunMode {
             mode: "handed_back".to_owned(),
             handover_step: Some(step),
             handover_cause: Some(cause.to_owned()),
+            engine: None,
         }
     }
 
@@ -396,7 +402,15 @@ impl RunMode {
             mode: mode.to_owned(),
             handover_step: None,
             handover_cause: None,
+            engine: None,
         }
+    }
+
+    /// The same mode, for a flow that ran on `engine`.
+    #[must_use]
+    pub fn on(mut self, engine: &str) -> Self {
+        self.engine = Some(engine.to_owned());
+        self
     }
 }
 

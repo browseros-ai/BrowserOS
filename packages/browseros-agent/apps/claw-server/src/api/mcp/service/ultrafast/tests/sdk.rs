@@ -462,3 +462,21 @@ fn run_skill_runs_a_read_flow_on_a_real_sdk_server() -> anyhow::Result<()> {
         Ok(())
     })
 }
+
+#[tokio::test]
+async fn a_playwright_flow_is_refused_where_the_playwright_run_is_not_served() -> anyhow::Result<()>
+{
+    let setup = setup(false, false).await?;
+    let result = setup
+        .service
+        .call_run_skill(
+            &setup.started,
+            &json!({ "name": SKILL, "inputs": { "query": "soap" } }),
+            CancellationToken::new(),
+        )
+        .await;
+    let structured = result.structured_content.clone().unwrap_or_default();
+    assert_eq!(structured["status"], "refused", "{structured}");
+    assert_eq!(structured["reason"], "engine_mismatch", "{structured}");
+    Ok(())
+}
