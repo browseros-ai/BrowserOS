@@ -45,4 +45,4 @@ jobs:
           "${isolated[@]}" "$bun_bin" test apps/server/tests/e2e-lifecycle.test.ts apps/server/tests/e2e-readiness-deadline.test.ts apps/server/tests/run-test-group.test.ts ci/affected-suites.test.ts
           "${isolated[@]}" ./node_modules/.bin/tsc --ignoreConfig --noEmit --target es2023 --module esnext --moduleResolution bundler --strict --esModuleInterop --skipLibCheck --types node,bun --lib ES2023,DOM,ESNext.Disposable,ESNext.Iterator,ESNext.Collection apps/server/tests/__helpers__/e2e.ts apps/server/tests/e2e-lifecycle.test.ts apps/server/tests/e2e-readiness-deadline.test.ts apps/server/tests/run-test-group.test.ts apps/server/tests/index.test.ts
           cd apps/server
-          "${isolated[@]}" BROWSEROS_BINARY="$browser" "$bun_bin" test ./tests/index.test.ts
+          "${isolated[@]}" BROWSEROS_BINARY="$browser" BROWSEROS_TEST_EXTRA_ARGS=--disable-dev-shm-usage "$bun_bin" test ./tests/index.test.ts

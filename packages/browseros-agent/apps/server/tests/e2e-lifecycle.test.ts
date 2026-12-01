@@ -13,6 +13,7 @@ import { join, resolve } from 'node:path'
 import {
   isolatedEnvironment,
   OwnedProcess,
+  ownedBrowserExtraArgs,
   requireBrowserBinary,
   reservePort,
   waitUntil,
@@ -34,6 +35,19 @@ describe('owned E2E lifecycle (no browser required)', () => {
     await expect(
       requireBrowserBinary('/does-not-exist/browseros'),
     ).rejects.toThrow('not executable')
+  })
+
+  it('accepts runner compatibility flags but not profile or sandbox overrides', () => {
+    expect(ownedBrowserExtraArgs(undefined)).toEqual([])
+    expect(ownedBrowserExtraArgs(' \t ')).toEqual([])
+    expect(ownedBrowserExtraArgs('\t--disable-dev-shm-usage  ')).toEqual([
+      '--disable-dev-shm-usage',
+    ])
+    for (const extra of ['--user-data-dir=elsewhere', '--no-sandbox']) {
+      expect(() =>
+        ownedBrowserExtraArgs(`--disable-dev-shm-usage ${extra}`),
+      ).toThrow('BROWSEROS_TEST_EXTRA_ARGS')
+    }
   })
 
   it('does not inherit secrets or application config overrides', async () => {
@@ -377,18 +391,21 @@ process.exit(17);`,
     })
   })
 
-  it('cleans a partial browser startup without calling the test body', async () => {
+  it('passes the CI flag to the browser and cleans a partial startup', async () => {
     await withTemp(async (root) => {
       const executable = join(root, 'exits-before-cdp')
       const record = join(root, 'profile-path')
+      const argv = join(root, 'browser-argv')
       await writeFile(
         executable,
-        `#!/bin/sh\nfor arg in "$@"; do\ncase "$arg" in --user-data-dir=*) printf '%s' "\${arg#--user-data-dir=}" > '${record}';; esac\ndone\necho partial-start-marker >&2\nexit 9\n`,
+        `#!/bin/sh\nprintf '%s\\n' "$@" > '${argv}'\nfor arg in "$@"; do\ncase "$arg" in --user-data-dir=*) printf '%s' "\${arg#--user-data-dir=}" > '${record}';; esac\ndone\necho partial-start-marker >&2\nexit 9\n`,
       )
       await chmod(executable, 0o700)
       let called = false
       const previousTmp = process.env.TMPDIR
+      const previousArgs = process.env.BROWSEROS_TEST_EXTRA_ARGS
       process.env.TMPDIR = join(root, 'nested-ci-temp-'.repeat(12))
+      process.env.BROWSEROS_TEST_EXTRA_ARGS = ' --disable-dev-shm-usage\t'
       try {
         await expect(
           withE2e(async () => {
@@ -398,8 +415,15 @@ process.exit(17);`,
       } finally {
         if (previousTmp === undefined) delete process.env.TMPDIR
         else process.env.TMPDIR = previousTmp
+        if (previousArgs === undefined)
+          delete process.env.BROWSEROS_TEST_EXTRA_ARGS
+        else process.env.BROWSEROS_TEST_EXTRA_ARGS = previousArgs
       }
       expect(called).toBe(false)
+      const args = (await readFile(argv, 'utf8')).trimEnd().split('\n')
+      expect(args).toContain('--disable-dev-shm-usage')
+      expect(args).toContain('--remote-debugging-address=127.0.0.1')
+      expect(args).not.toContain('--no-sandbox')
       const profile = await readFile(record, 'utf8')
       expect(profile).toStartWith('/tmp/bos-e2e-')
       const socket = profile.replace(

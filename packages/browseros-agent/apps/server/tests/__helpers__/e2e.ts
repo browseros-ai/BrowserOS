@@ -243,6 +243,18 @@ export async function requireBrowserBinary(
   return binary
 }
 
+/** Only runner compatibility switches belong here; the harness owns the sandbox,
+ * profile and endpoints. Never pass the parent environment to the browser. */
+export function ownedBrowserExtraArgs(value: string | undefined): string[] {
+  const args = value?.match(/\S+/g) ?? []
+  if (args.some((arg) => arg !== '--disable-dev-shm-usage')) {
+    throw new Error(
+      'Owned E2E only supports --disable-dev-shm-usage in BROWSEROS_TEST_EXTRA_ARGS',
+    )
+  }
+  return args
+}
+
 async function healthy(url: string): Promise<boolean> {
   try {
     return (await fetch(url, { signal: AbortSignal.timeout(500) })).ok
@@ -257,6 +269,7 @@ export async function withE2e<T>(
   binaryPath = process.env.BROWSEROS_BINARY,
 ): Promise<T> {
   const binary = await requireBrowserBinary(binaryPath)
+  const extraArgs = ownedBrowserExtraArgs(process.env.BROWSEROS_TEST_EXTRA_ARGS)
   // Chromium appends its own Unix socket path; nested CI TMPDIRs exceed sun_path.
   // A private mkdtemp directory under /tmp keeps it short without sharing state.
   const root = await mkdtemp('/tmp/bos-e2e-')
@@ -276,6 +289,7 @@ export async function withE2e<T>(
         '--no-default-browser-check',
         '--disable-browseros-server',
         '--disable-browseros-extensions',
+        ...extraArgs,
         '--remote-debugging-address=127.0.0.1',
         '--remote-debugging-port=0',
         `--user-data-dir=${profile}`,
