@@ -18,8 +18,32 @@ from .windows import (
     get_browseros_server_binary_paths,
     get_existing_browseros_server_binary_paths,
     get_missing_required_browseros_server_binary_paths,
+    get_packaged_browser_binary_paths,
     sign_with_codesigntool,
 )
+
+RELEASE_MANIFEST = """\
+[GENERAL]
+#
+# Chrome Application dir entries, sorted alphabetically.
+#
+chrome.exe: %(ChromeDir)s\\
+chrome_proxy.exe: %(ChromeDir)s\\
+*.*.*.*.manifest: %(VersionDir)s\\
+chrome.dll: %(VersionDir)s\\
+chrome_elf.dll: %(VersionDir)s\\
+chrome_child.dll: %(VersionDir)s\\
+resources.pak: %(VersionDir)s\\
+WinSparkle.dll: %(VersionDir)s\\
+BrowserOSServer\\default\\resources\\bin\\*.*: %(VersionDir)s\\BrowserOSServer\\default\\resources\\bin\\
+
+[FFMPEG]
+ffmpeg.dll: %(VersionDir)s\\
+
+[GOOGLE_CHROME]
+elevation_service.exe: %(VersionDir)s\\
+WidevineCdm\\_platform_specific\\win_x64\\widevinecdm.dll: %(VersionDir)s\\WidevineCdm\\_platform_specific\\win_x64\\
+"""
 
 
 class WindowsSignPathsTest(unittest.TestCase):
@@ -140,14 +164,181 @@ class WindowsSignPathsTest(unittest.TestCase):
                     build_output_dir, self._ctx("browserclaw")
                 )
 
+    def test_packaged_browser_binaries_follow_the_release_manifest(self):
+        with TemporaryDirectory() as tmp:
+            build_output_dir = Path(tmp) / "out"
+            manifest = self._write_manifest(Path(tmp))
+            for name in (
+                "chrome.exe",
+                "chrome_proxy.exe",
+                "chrome.dll",
+                "chrome_elf.dll",
+                "WinSparkle.dll",
+                "ffmpeg.dll",
+                "setup.exe",
+                "resources.pak",
+                "1.2.3.4.manifest",
+                "elevation_service.exe",
+                "unit_tests.exe",
+                "BrowserOSServer/default/resources/bin/browseros_server.exe",
+                "BrowserOSServer/default/resources/bin/config.json",
+                "WidevineCdm/_platform_specific/win_x64/widevinecdm.dll",
+            ):
+                self._write_binary(build_output_dir / name)
+
+            paths = get_packaged_browser_binary_paths(build_output_dir, manifest)
+
+            self.assertEqual(
+                [path.relative_to(build_output_dir).as_posix() for path in paths],
+                [
+                    "chrome.exe",
+                    "chrome_proxy.exe",
+                    "chrome.dll",
+                    "chrome_elf.dll",
+                    "WinSparkle.dll",
+                    "BrowserOSServer/default/resources/bin/browseros_server.exe",
+                    "ffmpeg.dll",
+                    "setup.exe",
+                ],
+            )
+
+    def test_missing_release_manifest_is_fatal(self):
+        with TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(RuntimeError, "release manifest not found"):
+                get_packaged_browser_binary_paths(Path(tmp), Path(tmp) / "missing")
+
+    def test_sign_executables_signs_packaged_dlls_and_keeps_vendor_signatures(self):
+        with TemporaryDirectory() as tmp:
+            chromium_src = Path(tmp) / "src"
+            build_output_dir = chromium_src / "out" / "Default"
+            self._write_manifest(chromium_src)
+            for name in (
+                "chrome.exe",
+                "chrome.dll",
+                "chrome_elf.dll",
+                "WinSparkle.dll",
+                "setup.exe",
+            ):
+                self._write_binary(build_output_dir / name)
+            for binary in get_browseros_server_binary_paths(
+                build_output_dir, "browseros"
+            ):
+                self._write_binary(binary)
+
+            def already_signed(binary: Path) -> bool:
+                return binary.name == "WinSparkle.dll"
+
+            with (
+                mock.patch.object(
+                    windows_module, "has_valid_signature", side_effect=already_signed
+                ),
+                mock.patch.object(
+                    windows_module, "sign_with_codesigntool", return_value=True
+                ) as sign,
+            ):
+                WindowsSignModule()._sign_executables(
+                    build_output_dir, self._ctx("browseros", chromium_src)
+                )
+
+            signed = [path.name for path in sign.call_args.args[0]]
+            self.assertEqual(signed[0], "chrome.exe")
+            self.assertIn("chrome.dll", signed)
+            self.assertIn("chrome_elf.dll", signed)
+            self.assertIn("setup.exe", signed)
+            self.assertNotIn("WinSparkle.dll", signed)
+            self.assertEqual(len(signed), len(set(signed)))
+
+    def test_missing_setup_exe_is_fatal(self):
+        with TemporaryDirectory() as tmp:
+            chromium_src = Path(tmp) / "src"
+            build_output_dir = chromium_src / "out" / "Default"
+            self._write_manifest(chromium_src)
+            self._write_binary(build_output_dir / "chrome.exe")
+            for binary in get_browseros_server_binary_paths(
+                build_output_dir, "browseros"
+            ):
+                self._write_binary(binary)
+
+            with mock.patch.object(windows_module, "sign_with_codesigntool") as sign:
+                with self.assertRaisesRegex(
+                    RuntimeError, "Missing installer setup executable:.*setup.exe"
+                ):
+                    WindowsSignModule()._sign_executables(
+                        build_output_dir, self._ctx("browseros", chromium_src)
+                    )
+
+            sign.assert_not_called()
+
+    def test_execute_builds_setup_before_signing_and_packs_it_after(self):
+        with TemporaryDirectory() as tmp:
+            chromium_src = Path(tmp) / "src"
+            build_output_dir = chromium_src / "out" / "Default"
+            self._write_manifest(chromium_src)
+            self._write_binary(build_output_dir / "chrome.exe")
+            for binary in get_browseros_server_binary_paths(
+                build_output_dir, "browseros"
+            ):
+                self._write_binary(binary)
+            self.assertFalse((build_output_dir / "setup.exe").exists())
+
+            events: list[tuple[str, str | list[str]]] = []
+
+            def build_target(_ctx, target: str) -> bool:
+                events.append(("build", target))
+                if target == windows_module.SETUP_TARGET:
+                    self._write_binary(build_output_dir / "setup.exe")
+                elif target == "mini_installer":
+                    self._write_binary(build_output_dir / "mini_installer.exe")
+                return True
+
+            def sign(binaries, _env=None) -> bool:
+                events.append(("sign", [path.name for path in binaries]))
+                return True
+
+            ctx = self._ctx("browseros", chromium_src)
+            ctx.out_dir = "out/Default"
+            ctx.artifact_registry = mock.Mock()
+
+            with (
+                mock.patch(
+                    "bos_build.steps.compile.build_target", side_effect=build_target
+                ),
+                mock.patch.object(
+                    windows_module, "has_valid_signature", return_value=False
+                ),
+                mock.patch.object(
+                    windows_module, "sign_with_codesigntool", side_effect=sign
+                ),
+            ):
+                WindowsSignModule().execute(ctx)
+
+            self.assertEqual(events[0], ("build", windows_module.SETUP_TARGET))
+            self.assertEqual(events[1][0], "sign")
+            self.assertIn("setup.exe", events[1][1])
+            self.assertEqual(events[2], ("build", "mini_installer"))
+            self.assertEqual(events[3], ("sign", ["mini_installer.exe"]))
+            ctx.artifact_registry.add.assert_called_once_with(
+                "signed_installer", build_output_dir / "mini_installer.exe"
+            )
+
+    def _write_manifest(self, chromium_src: Path) -> Path:
+        manifest = chromium_src / "chrome/installer/mini_installer/chrome.release"
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        manifest.write_text(RELEASE_MANIFEST, encoding="utf-8")
+        return manifest
+
     def _write_binary(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"binary")
 
-    def _ctx(self, product: str):
+    def _ctx(self, product: str, chromium_src: Path = Path()):
         return cast(
             Context,
-            SimpleNamespace(product=get_product_descriptor(product), env=mock.Mock()),
+            SimpleNamespace(
+                product=get_product_descriptor(product),
+                env=mock.Mock(),
+                chromium_src=chromium_src,
+            ),
         )
 
 
