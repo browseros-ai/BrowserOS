@@ -17,6 +17,24 @@ const USAGE: &str = r"Runs JavaScript in the user's browser and returns what the
 `code` is the body of an async function: `await` every SDK call and `return` a JSON value.
 Each run starts with fresh JavaScript; tabs stay open between runs.";
 
+/// Concise instructions for the Jev helpers, placed immediately after `USAGE` when Jev is enabled
+/// (`neo.find` is listed in the registry). Kept compact so hosts that truncate tool descriptions
+/// around 4,090 characters still show the helpers, the whole-flow example, the stopped hand-back,
+/// and the fallback look-act loop's exception.
+const JEV_AHEAD: &str = r#"When you can name the next control or page state in plain words, use the Jev helpers (`neo.find`, `neo.findAll`, `neo.check`, `neo.choose`, `neo.stop`) to chain steps in one script instead of stopping to snapshot.
+Even on a page you have not seen yet, describe the usual control ('the search box', 'the Sign in button'): if it is missing or unclear, the helper stops safely at no more cost than taking a snapshot.
+A whole flow fits in one script: `await (await neo.find(page, 'the search box')).fill('usb-c hub'); await (await neo.find(page, 'the Search button')).click(); await (await neo.find(page, 'the first result')).click(); if (!(await neo.check(page, 'a USB-C hub product page', { timeout: 5000 }))) neo.stop(page, 'not a hub page'); await (await neo.find(page, 'the Add to cart button')).click(); return 'added'`.
+Confirm actions with `neo.check` and halt with `neo.stop(page, why)` when a condition fails; return a snapshot only when you must read the page to decide what to do next.
+If a helper is unsure, it stops instead of guessing and returns a normal result (not an error): `{ "stopped": { ask, at, call, log, lookalikes, next, tab, url, why } }`.
+Nothing is undone; `stopped.log` shows what ran and what you logged (`console.log` incremental findings as you go, since a stop returns `stopped.log` instead of your return value). Continue by hand from `stopped.tab` with `page.getByRef(ref)` on a lookalike or `page.ariaSnapshot()` rather than re-running from the top.
+
+Jev helpers (also listed under SDK methods):
+- `neo.find(page, ask, { role?, timeout? = 5000, optional? })` → Locator on the tab it looked at (follows popups opened in this run); stops on `not_found`/`ambiguous` (`optional: true` returns `null`).
+- `neo.findAll(page, ask, { role? })` → `Locator[]` in page order; stops on `unsure`.
+- `neo.check(page, claim, { timeout? = 0 })` → boolean; with `timeout`, polls until true; stops on `unsure`.
+- `neo.choose(page, question, options)` → one string from `options`; stops on `unsure`.
+- `neo.stop(page, why)` → synchronous (no `await`); returns the same `{ stopped }` hand-back."#;
+
 /// The habit a host's evaluation (13 Nov) showed models lacked: look, act on a ref, look
 /// again. Shown once `page.ariaSnapshot` is registered. Every sentence answers a counted
 /// mistake: locators guessed where the snapshot printed a ref (308 actions, 20% failed), actions
@@ -113,18 +131,43 @@ const GLOBALS: &str = r"The function's parameters are Playwright's `page`, `cont
 The engine is QuickJS, which has no `Intl`.";
 
 const SNAPSHOT_METHOD: &str = "page.ariaSnapshot";
+const JEV_METHOD: &str = "neo.find";
 
-/// The description, in the order a model needs it: what a script is, the look-act loop with its
-/// waits and covers (once the snapshot method exists), the error model, tasks, the realm and its
-/// size limit, then the registry's listed methods: each `Own` line, and each `Grouped` line once
-/// (the Playwright API is one line, not 120). Built once at startup; the registry is frozen, so
-/// it never changes while Neo runs.
+/// The look-act loop phrased as the fallback when Jev helpers are enabled, adding the one
+/// exception for chaining with `neo.find` or `neo.check` while keeping every snapshot rule in
+/// sync with [`LOOP`].
+fn loop_with_jev() -> String {
+    LOOP.replacen(
+        "Work in a loop: look, act, look again.",
+        "When you cannot name the next element, work in a loop: look, act, look again.",
+        1,
+    )
+    .replacen(
+        "end the script by returning a new snapshot, and choose the next action from it.",
+        "end the script by returning a new snapshot unless you can name the next element or expected state and call `neo.find` or `neo.check` in the same script.",
+        1,
+    )
+}
+
+/// The description, in the order a model needs it: what a script is, Jev guidance when enabled,
+/// the look-act loop with its waits and covers (once the snapshot method exists), the error model,
+/// tasks, the realm and its size limit, then the registry's listed methods: each `Own` line, and
+/// each `Grouped` line once (the Playwright API is one line, not 120). Built once at startup; the
+/// registry is frozen, so it never changes while Neo runs.
 #[must_use]
 pub(crate) fn run_description(registry: &Registry) -> String {
     let listed = registry.listed();
+    let has_jev = listed.iter().any(|spec| spec.name == JEV_METHOD);
     let mut lines = vec![USAGE.to_owned()];
+    if has_jev {
+        lines.push(JEV_AHEAD.to_owned());
+    }
     if listed.iter().any(|spec| spec.name == SNAPSHOT_METHOD) {
-        lines.push(LOOP.to_owned());
+        lines.push(if has_jev {
+            loop_with_jev()
+        } else {
+            LOOP.to_owned()
+        });
         lines.push(SNAPSHOT_ON_TOP.to_owned());
         lines.push(WAITS.to_owned());
         lines.push(COVERED_CLICK.to_owned());
@@ -164,6 +207,7 @@ mod tests {
         COVERED_CLICK, ERRORS, GLOBALS, LOOP, READ_ONLY, SNAPSHOT_ON_TOP, TASKS, WAITS,
         run_description,
     };
+    use crate::builtins;
     use crate::dispatch::{
         ErrorCode, LeafError, Listing, Method, MethodSpec, OpCtx, PageTarget, RegistryBuilder,
         RegistryError,
@@ -523,5 +567,123 @@ mod tests {
             assert!(description.contains(GLOBALS));
             Ok(())
         })
+    }
+
+    #[test]
+    fn disabled_jev_leaves_the_run_description_byte_identical_to_main() -> Result<(), Box<dyn Error>>
+    {
+        let base = with_snapshot()?;
+        let mut builder = RegistryBuilder::default();
+        builder.define(named(
+            "page.ariaSnapshot",
+            Listing::Grouped("Playwright's Page API"),
+        ))?;
+        builtins::register_jev(&mut builder, None)?;
+        let with_hidden_jev = run_description(&builder.build());
+        assert_eq!(
+            with_hidden_jev, base,
+            "disabled Jev helpers are hidden and must not change a single byte of the description"
+        );
+        for needle in [
+            "neo.find",
+            "neo.findAll",
+            "neo.check",
+            "neo.choose",
+            "neo.stop",
+            "\"stopped\"",
+        ] {
+            assert!(
+                !with_hidden_jev.contains(needle),
+                "disabled description must not mention {needle}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn enabled_jev_places_guidance_and_loop_exception_within_host_char_budgets()
+    -> Result<(), Box<dyn Error>> {
+        use std::sync::Arc;
+
+        use neo_jev::{Jev, JevConfig};
+
+        let mut builder = RegistryBuilder::default();
+        builder.define(named(
+            "page.ariaSnapshot",
+            Listing::Grouped("Playwright's Page API"),
+        ))?;
+        let jev = Arc::new(Jev::new(JevConfig::new(
+            "http://127.0.0.1:1/systemone".to_owned(),
+            "jev-test".to_owned(),
+            "test-key".to_owned(),
+        )));
+        builtins::register_jev(&mut builder, Some(&jev))?;
+        let description = run_description(&builder.build());
+
+        let ahead_start = description
+            .find(super::JEV_AHEAD)
+            .ok_or("missing JEV_AHEAD")?;
+        let ahead_end = ahead_start + super::JEV_AHEAD.len();
+        let fallback_start = description
+            .find("When you cannot name the next element, work in a loop: look, act, look again.")
+            .ok_or("missing fallback loop opener")?;
+        assert!(
+            ahead_start < fallback_start && ahead_end < fallback_start,
+            "JEV_AHEAD must precede the fallback look-act loop"
+        );
+        let ahead_chars = description
+            .get(..ahead_end)
+            .ok_or("ahead boundary")?
+            .chars()
+            .count();
+        assert!(
+            ahead_chars < 3_800,
+            "USAGE + JEV_AHEAD must finish within 3,800 characters (got {ahead_chars})"
+        );
+        let prefix_3800: String = description.chars().take(3_800).collect();
+        for needle in [
+            "neo.find",
+            "neo.findAll",
+            "neo.check",
+            "neo.choose",
+            "neo.stop",
+            "\"stopped\"",
+            "usb-c hub",
+        ] {
+            assert!(
+                prefix_3800.contains(needle),
+                "first 3,800 characters must contain {needle}"
+            );
+        }
+        let exception = "call `neo.find` or `neo.check` in the same script.";
+        let exception_start = description
+            .find(exception)
+            .ok_or("missing fallback loop exception")?;
+        let exception_end_chars = description
+            .get(..exception_start + exception.len())
+            .ok_or("exception boundary")?
+            .chars()
+            .count();
+        assert!(
+            exception_end_chars < 4_000,
+            "fallback loop exception must finish before character 4,000 (got {exception_end_chars})"
+        );
+        let sdk_methods = description
+            .split_once("SDK methods:")
+            .map(|(_, rest)| rest)
+            .ok_or("missing SDK methods section")?;
+        for method in [
+            "- neo.find(page, ask",
+            "- neo.findAll(page, ask",
+            "- neo.check(page, claim",
+            "- neo.choose(page, question, options)",
+            "- neo.stop(page, why)",
+        ] {
+            assert!(
+                sdk_methods.contains(method),
+                "SDK methods must list full helper line for {method}: {sdk_methods}"
+            );
+        }
+        Ok(())
     }
 }

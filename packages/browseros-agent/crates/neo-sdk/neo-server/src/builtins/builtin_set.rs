@@ -4,9 +4,11 @@ use std::sync::Arc;
 
 use neo_captcha::CaptchaSolver;
 use neo_http::Settings;
+use neo_jev::Jev;
 
 use super::{
-    CaptchaClaims, PlaywrightFacade, host_fill, neo_cdp, neo_tasks, playwright_ops, solve_captcha,
+    CaptchaClaims, PlaywrightFacade, host_fill, jev_helpers, neo_cdp, neo_tasks, playwright_ops,
+    solve_captcha,
 };
 use crate::dispatch::{Policy, RegistryBuilder, RegistryError};
 use crate::host::TakeoverLock;
@@ -16,6 +18,10 @@ pub(crate) struct BuiltinDeps {
     /// The process's one CAPTCHA solver; `None` without a provider key, and then
     /// `neo.solveCaptcha` is registered but unlisted and fails `host / captcha_unavailable`.
     pub(crate) solver: Option<Arc<CaptchaSolver>>,
+    /// The process's one Jev client; `None` unless `NEO_JEV_ENABLED=1` and a usable
+    /// `NEO_JEV_KEY_FILE` were configured, in which case the Jev helpers stay unlisted and fail
+    /// `host / jev_unavailable`.
+    pub(crate) jev: Option<Arc<Jev>>,
     /// The tabs solves hold, which the door's CAPTCHA busy rule reads too.
     pub(crate) claims: Arc<CaptchaClaims>,
     /// Live host settings read by Playwright operations.
@@ -33,6 +39,7 @@ pub(crate) fn builtin_set(
 ) -> Result<(), RegistryError> {
     let BuiltinDeps {
         solver,
+        jev,
         claims,
         playwright,
         settings,
@@ -40,6 +47,7 @@ pub(crate) fn builtin_set(
     } = deps;
     neo_cdp::neo_cdp(builder, script_cdp)?;
     neo_tasks::neo_tasks(builder)?;
+    jev_helpers::jev_helpers(builder, jev.as_ref())?;
     playwright_ops::playwright_ops(builder, &playwright, &settings)?;
     host_fill::host_fill(builder, &playwright)?;
     solve_captcha::solve_captcha(builder, solver, claims)

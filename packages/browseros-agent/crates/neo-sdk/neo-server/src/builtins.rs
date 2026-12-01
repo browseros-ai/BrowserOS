@@ -32,6 +32,7 @@ mod captcha_claims;
 mod captcha_solve;
 mod event_release;
 mod host_fill;
+mod jev_helpers;
 mod keep_downloads;
 mod navigated;
 mod neo_cdp;
@@ -58,5 +59,7 @@ pub(crate) use playwright_facade::PlaywrightFacade;
 pub(crate) use playwright_ops::{PLAYWRIGHT_PRELUDE, remove_init_scripts};
 pub(crate) use tab_janitor::TabJanitor;
 
+#[cfg(test)]
+pub(crate) use jev_helpers::jev_helpers as register_jev;
 #[cfg(test)]
 pub(crate) use neo_tasks::neo_tasks as register_tasks;
