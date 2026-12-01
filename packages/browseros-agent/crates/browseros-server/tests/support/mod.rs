@@ -61,6 +61,14 @@ impl TestServer {
             path: std::env::temp_dir(),
             source,
         })?;
+        Self::in_dir(options, state).await
+    }
+
+    /// Use a private directory whose launch resources the test has already installed.
+    pub async fn in_dir(
+        options: TestOptions,
+        state: tempfile::TempDir,
+    ) -> Result<Self, StoreError> {
         let store = Store::open(state.path()).await?;
         let (browser, handle) = match options.browser_replies {
             Some(replies) => {

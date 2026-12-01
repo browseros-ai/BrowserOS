@@ -3,6 +3,7 @@
 
 #![cfg(unix)]
 
+mod chat_support;
 mod support;
 
 use std::os::unix::fs::PermissionsExt;
@@ -11,7 +12,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use axum::http::{Method, StatusCode};
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode, header};
 use browseros_server::agent::{Agent, AgentRuntime};
 use browseros_server::browser::Browser;
 use browseros_server::store::{AgentPatch, Edit, NewAgent};
@@ -19,8 +21,9 @@ use browseros_server::turn::{
     AgentKind, Attachment, ChatErrorCode, EventSink, FinishReason, Mode, Target, TurnContext,
     TurnEnd, TurnEvent, TurnInput, TurnRunner, UiMessage,
 };
+use chat_support::{Events, PATIENCE, chunk, chunk_types};
 use serde_json::{Value, json};
-use support::{EXTENSION_ORIGIN, TestServer, body_json};
+use support::{EXTENSION_ORIGIN, TestOptions, TestServer, body_json, body_text};
 use tokio_util::sync::CancellationToken;
 
 /// Nothing listens on the discard port, so a call sent to this proxy fails to connect.
@@ -41,8 +44,8 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Result<Self> {
-        let server = TestServer::start().await?;
-        let root = server.state_dir().join("fake adapter");
+        let state = tempfile::tempdir()?;
+        let root = state.path().join("fake adapter");
         std::fs::create_dir(&root)?;
         let launcher = root.join("launcher.py");
         for name in [
@@ -62,6 +65,19 @@ impl Fixture {
             )?;
         }
         std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700))?;
+        // Both the in-process router and the built binary resolve Bun from the launch
+        // resources. Give them the same stand-in so neither can start a real adapter.
+        let bin = state.path().join("resources/bin/third_party");
+        std::fs::create_dir_all(&bin)?;
+        std::os::unix::fs::symlink(&launcher, bin.join("bun"))?;
+        let server = TestServer::in_dir(
+            TestOptions {
+                browser_replies: Some(Vec::new()),
+                ..TestOptions::default()
+            },
+            state,
+        )
+        .await?;
         let runtime = AgentRuntime {
             bun: Some(launcher),
             state_dir: server.state_dir().join("agents"),
@@ -123,9 +139,6 @@ impl Fixture {
     ) -> Result<(tokio::process::Child, String, PathBuf)> {
         let root = self.server.state_dir();
         let resources = root.join("resources");
-        let bun = resources.join("bin/third_party/bun");
-        std::fs::create_dir_all(resources.join("bin/third_party"))?;
-        std::os::unix::fs::symlink(root.join("fake adapter/launcher.py"), bun)?;
         let port = std::net::TcpListener::bind("127.0.0.1:0")?
             .local_addr()?
             .port();
@@ -166,6 +179,257 @@ impl Fixture {
         .await?;
         Ok((child, base, state))
     }
+
+    async fn chat(&self, agent_id: &str, conversation: uuid::Uuid, message: &str) -> Events {
+        let request = self.server.json(
+            Method::POST,
+            "/chat",
+            &json!({
+                "conversationId": conversation,
+                "target": {"type": "codex", "agentId": agent_id},
+                "message": message,
+            }),
+        );
+        let response = self.server.send(request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        Events::of(response)
+    }
+
+    async fn codex(&self) -> Result<String> {
+        let request = self.server.json(
+            Method::POST,
+            "/agents",
+            &json!({"name": "Fixture", "type": "codex", "modelId": "first-model"}),
+        );
+        let response = self.server.send(request).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        body_json(response).await["agent"]["id"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow::anyhow!("missing fixture agent id"))
+    }
+
+    async fn patch(&self, agent_id: &str, patch: &Value) -> Result<Value> {
+        let request = self
+            .server
+            .json(Method::PUT, &format!("/agents/{agent_id}"), patch);
+        let response = tokio::time::timeout(PATIENCE, self.server.send(request)).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        Ok(body_json(response).await)
+    }
+
+    async fn assert_stopped(&self, conversation: uuid::Uuid, stream: &mut Events) -> Result<()> {
+        let state = self.server.get(&format!("/chat/{conversation}/state"));
+        let state = body_json(self.server.send(state).await).await;
+        assert_eq!(
+            state["status"], "aborted",
+            "agent settings request returned before Stop finished"
+        );
+        let tail = stream.rest().await;
+        assert_eq!(chunk_types(&tail), ["tool-output-error", "abort", "[DONE]"]);
+        assert_eq!(chunk(&tail[0])["errorText"], "Stopped");
+
+        let history = self.server.get(&format!("/conversations/{conversation}"));
+        let history = body_json(self.server.send(history).await).await;
+        let parts = history["conversation"]["messages"][1]["parts"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("missing persisted answer"))?;
+        assert!(parts.iter().any(|part| part["errorText"] == "Stopped"));
+
+        assert!(
+            self.calls()?
+                .iter()
+                .any(|call| { call["args"] == json!(["sessions", "close", conversation]) })
+        );
+        assert!(!self.session_dir().join(conversation.to_string()).exists());
+        Ok(())
+    }
+}
+
+fn private_mcp_request(mcp_url: &str) -> Result<Request<Body>> {
+    let url = reqwest::Url::parse(mcp_url)?;
+    Ok(Request::builder()
+        .method(Method::POST)
+        .uri(url.path())
+        .header(
+            header::HOST,
+            &url[url::Position::BeforeHost..url::Position::AfterPort],
+        )
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", "2025-11-25")
+        .body(Body::from(
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": {"name": "acpx-test", "version": "1"},
+                },
+            })
+            .to_string(),
+        ))?)
+}
+
+#[tokio::test]
+async fn deleting_an_agent_stops_its_turn_and_retires_its_session() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let agent = fixture.codex().await?;
+    let conversation = uuid::Uuid::new_v4();
+    let mut stream = fixture.chat(&agent, conversation, "cancel this turn").await;
+    stream.until("tool-input-available").await;
+
+    // Use the address written for this turn's subprocess. A valid native request must
+    // work before deletion so the 404 below proves that the turn's lease was revoked.
+    let config: Value = serde_json::from_slice(&std::fs::read(
+        fixture
+            .session_dir()
+            .join(conversation.to_string())
+            .join("mcp.json"),
+    )?)?;
+    let mcp_url = config["mcpServers"][0]["url"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing turn MCP URL"))?;
+    let active = fixture.server.send(private_mcp_request(mcp_url)?).await;
+    assert_eq!(
+        active.status(),
+        StatusCode::OK,
+        "{}",
+        body_text(active).await
+    );
+
+    let delete = fixture
+        .server
+        .request(Method::DELETE, &format!("/agents/{agent}"))
+        .body(Body::empty())?;
+    let response = tokio::time::timeout(PATIENCE, fixture.server.send(delete)).await?;
+    let status = response.status();
+    let payload = body_json(response).await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    assert_eq!(payload, json!({"success": true}));
+    fixture.assert_stopped(conversation, &mut stream).await?;
+    let refused = fixture.server.send(private_mcp_request(mcp_url)?).await;
+    assert_eq!(refused.status(), StatusCode::NOT_FOUND);
+
+    let mut retry = fixture.chat(&agent, conversation, "follow-up").await;
+    let events = retry.until("error").await;
+    let error = chunk(events.last().map(String::as_str).unwrap_or_default());
+    let envelope: Value = serde_json::from_str(error["errorText"].as_str().unwrap_or_default())?;
+    assert_eq!(envelope["error"]["code"], "provider_config");
+    assert_eq!(
+        envelope["error"]["message"],
+        "Select a registered coding agent and retry."
+    );
+    assert_eq!(retry.next().await.as_deref(), Some("[DONE]"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_next_turn_uses_the_edited_model_and_reseeds_conversation_history() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let agent = fixture.codex().await?;
+    let conversation = uuid::Uuid::new_v4();
+    let mut first = fixture
+        .chat(&agent, conversation, "remember the first question")
+        .await;
+    assert_eq!(
+        first.rest().await.last().map(String::as_str),
+        Some("[DONE]")
+    );
+
+    let response = fixture
+        .patch(&agent, &json!({"modelId": "edited-model"}))
+        .await?;
+    assert_eq!(response["agent"]["modelId"], "edited-model");
+    let mut second = fixture.chat(&agent, conversation, "follow-up").await;
+    assert_eq!(
+        second.rest().await.last().map(String::as_str),
+        Some("[DONE]")
+    );
+
+    let calls = fixture.calls()?;
+    let models: Vec<&Value> = calls
+        .iter()
+        .filter(|call| call["operation"] == "set")
+        .map(|call| &call["args"])
+        .collect();
+    assert_eq!(
+        models,
+        [
+            &json!(["set", "-s", conversation, "--", "model", "first-model"]),
+            &json!(["set", "-s", conversation, "--", "model", "edited-model"]),
+        ],
+    );
+    let prompt = calls
+        .iter()
+        .rev()
+        .find_map(|call| call["prompt"].as_str())
+        .ok_or_else(|| anyhow::anyhow!("acpx did not receive a prompt"))?;
+    assert!(
+        prompt.contains("User: remember the first question"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("Assistant:"), "{prompt}");
+    assert!(prompt.contains("follow-up"), "{prompt}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn editing_an_agents_model_stops_its_active_turn() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let agent = fixture.codex().await?;
+    let conversation = uuid::Uuid::new_v4();
+    let mut stream = fixture.chat(&agent, conversation, "cancel this turn").await;
+    stream.until("tool-input-available").await;
+
+    let response = fixture
+        .patch(&agent, &json!({"modelId": "edited-model"}))
+        .await?;
+    assert_eq!(response["agent"]["modelId"], "edited-model");
+    fixture.assert_stopped(conversation, &mut stream).await
+}
+
+#[tokio::test]
+async fn renaming_an_agent_keeps_its_turn_and_session() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let agent = fixture.codex().await?;
+    let conversation = uuid::Uuid::new_v4();
+    let mut stream = fixture.chat(&agent, conversation, "cancel this turn").await;
+    stream.until("tool-input-available").await;
+
+    let response = fixture.patch(&agent, &json!({"name": "Renamed"})).await?;
+    assert_eq!(response["agent"]["name"], "Renamed");
+    let state = fixture.server.get(&format!("/chat/{conversation}/state"));
+    assert_eq!(
+        body_json(fixture.server.send(state).await).await["status"],
+        "running"
+    );
+    assert!(
+        fixture
+            .session_dir()
+            .join(conversation.to_string())
+            .exists()
+    );
+    assert!(
+        !fixture
+            .calls()?
+            .iter()
+            .any(|call| call["args"][1] == "close")
+    );
+
+    let stop = fixture
+        .server
+        .request(Method::POST, &format!("/chat/{conversation}/stop"))
+        .body(Body::empty())?;
+    assert_eq!(
+        body_json(fixture.server.send(stop).await).await,
+        json!({"stopped": true})
+    );
+    assert_eq!(
+        chunk_types(&stream.rest().await),
+        ["tool-output-error", "abort", "[DONE]"]
+    );
+    Ok(())
 }
 
 /// Cleans up only the sleeper created by this fixture, including after a failed assertion.

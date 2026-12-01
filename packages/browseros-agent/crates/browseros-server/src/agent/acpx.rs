@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdout, Command};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 
@@ -32,6 +33,7 @@ use crate::turn::{
 const ACPX_PACKAGE: &str = "acpx@0.19.3";
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(120);
 const STOP_GRACE: Duration = Duration::from_secs(2);
+const AGENT_CLOSE_BUDGET: Duration = Duration::from_secs(4);
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 const PROMPT_PENDING: &str = "prompt.pending";
 const HISTORY_SEEDED: &str = "history.seeded";
@@ -213,6 +215,9 @@ impl Locator {
 #[derive(Default)]
 pub(super) struct Sessions {
     routes: Mutex<HashMap<String, TrackedSession>>,
+    // A persisted session name is a conversation ID. A different agent may already be
+    // preparing that conversation while an agent edit tries to retire its old locator.
+    preparation: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
 }
 
 #[derive(Clone)]
@@ -238,6 +243,132 @@ impl Sessions {
         let route = self.routes().remove(name);
         // The last incognito route deletes its temporary directory outside the lock.
         drop(route);
+    }
+
+    async fn lock_session(&self, name: &str) -> OwnedMutexGuard<()> {
+        let gate = {
+            let mut preparation = self
+                .preparation
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            preparation.retain(|_, gate| gate.strong_count() > 0);
+            match preparation.get(name).and_then(Weak::upgrade) {
+                Some(gate) => gate,
+                None => {
+                    let gate = Arc::new(AsyncMutex::new(()));
+                    preparation.insert(name.to_owned(), Arc::downgrade(&gate));
+                    gate
+                }
+            }
+        };
+        gate.lock_owned().await
+    }
+
+    pub(super) async fn discard_agent(&self, runtime: &AgentRuntime, agent_id: &str) {
+        let deadline = Instant::now() + AGENT_CLOSE_BUDGET;
+        let Ok(runtime) = absolute_runtime(runtime) else {
+            tracing::warn!(%agent_id, "could not locate acpx for agent cleanup");
+            return;
+        };
+        let incognito: Vec<_> = self
+            .routes()
+            .iter()
+            .filter(|(_, route)| route.scratch.is_some() && route.locator.agent_id == agent_id)
+            .map(|(name, _)| name.clone())
+            .collect();
+        // Locators include sessions left by a previous server, even if their chat rows are
+        // gone or the conversations have since switched targets.
+        let persisted = match timeout_at(deadline, persisted_sessions(&runtime, agent_id)).await {
+            Ok(Ok(names)) => names,
+            Ok(Err(error)) => {
+                tracing::warn!(%agent_id, ?error, "could not list acpx sessions for agent cleanup");
+                Vec::new()
+            }
+            Err(_) => {
+                tracing::warn!(%agent_id, "timed out listing acpx sessions for agent cleanup");
+                Vec::new()
+            }
+        };
+        let waves = (incognito.len() + persisted.len()).div_ceil(PARALLEL_CLOSES);
+        let waves = u32::try_from(waves.max(1)).unwrap_or(u32::MAX);
+        // Bound the acpx calls and give later groups a chance even when earlier owners hang.
+        let within = deadline.saturating_duration_since(Instant::now()) / waves;
+        let incognito = incognito.into_iter().map(|name| (name, true));
+        let persisted = persisted.into_iter().map(|name| (name, false));
+        let runtime = &runtime;
+        futures_util::stream::iter(persisted.chain(incognito))
+            .for_each_concurrent(PARALLEL_CLOSES, |(name, incognito)| async move {
+                if incognito {
+                    self.discard_incognito(runtime, &name, within).await;
+                } else if let Err(error) = self
+                    .discard_persisted(runtime, &name, Some(agent_id), within)
+                    .await
+                {
+                    tracing::warn!(%agent_id, session = %name, ?error, "could not close the coding agent session");
+                }
+            })
+            .await;
+    }
+
+    async fn discard_persisted(
+        &self,
+        runtime: &AgentRuntime,
+        name: &str,
+        agent_id: Option<&str>,
+        within: Duration,
+    ) -> Result<(), Failure> {
+        let deadline = Instant::now() + within;
+        let _session = timeout_at(deadline, self.lock_session(name))
+            .await
+            .map_err(Failure::io)?;
+        let base = sessions_dir(runtime);
+        let path = base.join(format!("{name}.json"));
+        let Some(locator) = read_locator(&path).await? else {
+            return Ok(());
+        };
+        if agent_id.is_some_and(|id| id != locator.agent_id) {
+            return Ok(());
+        }
+        let dir = base.join(name);
+        if dir.join("mcp.json").is_file() {
+            // If close fails, retain the route for retry. The pending marker forces the
+            // next turn to close the old owner before arming the same private MCP address.
+            std::fs::write(dir.join(PROMPT_PENDING), []).map_err(Failure::io)?;
+            Session {
+                runtime,
+                sessions: self,
+                name: name.to_owned(),
+                dir,
+                locator,
+                scratch: None,
+            }
+            .close_until(deadline)
+            .await?;
+        }
+        tokio::fs::remove_file(&path)
+            .await
+            .or_else(ignore_missing)
+            .map_err(Failure::io)
+    }
+
+    async fn discard_incognito(&self, runtime: &AgentRuntime, name: &str, within: Duration) {
+        let deadline = Instant::now() + within;
+        let Ok(_session) = timeout_at(deadline, self.lock_session(name)).await else {
+            tracing::warn!(session = %name, "acpx session close timed out");
+            return;
+        };
+        // The turn's retry and agent cleanup can both find the same incognito owner.
+        let route = self.routes().get(name).cloned();
+        if let Some(route) = route {
+            self.close_route(
+                runtime,
+                name.to_owned(),
+                route,
+                deadline.saturating_duration_since(Instant::now()),
+            )
+            .await;
+            self.forget(name);
+        }
     }
 
     pub(super) async fn shutdown(&self, runtime: &AgentRuntime, within: Duration) {
@@ -296,9 +427,9 @@ struct IncognitoCleanup<'a> {
 
 impl Drop for IncognitoCleanup<'_> {
     fn drop(&mut self) {
-        let Some(route) = self.inner.acpx_sessions.routes().get(self.name).cloned() else {
+        if !self.inner.acpx_sessions.routes().contains_key(self.name) {
             return;
-        };
+        }
         let Ok(runtime_handle) = tokio::runtime::Handle::try_current() else {
             self.inner.acpx_sessions.forget(self.name);
             return;
@@ -308,13 +439,12 @@ impl Drop for IncognitoCleanup<'_> {
         runtime_handle.spawn(async move {
             let sessions = &inner.acpx_sessions;
             if let Ok(runtime) = absolute_runtime(&inner.runtime) {
-                // The route stays visible to shutdown during the retry. acpx can
-                // safely repeat closure of the same named record.
                 sessions
-                    .close_route(&runtime, name.clone(), route, STOP_GRACE)
+                    .discard_incognito(&runtime, &name, STOP_GRACE)
                     .await;
+            } else {
+                sessions.forget(&name);
             }
-            sessions.forget(&name);
         });
     }
 }
@@ -441,7 +571,15 @@ impl Session<'_> {
     }
 
     async fn close(&self) -> Result<(), Failure> {
-        self.stop_owner().await?;
+        self.close_until(Instant::now() + CONTROL_TIMEOUT).await
+    }
+
+    async fn close_until(&self, deadline: Instant) -> Result<(), Failure> {
+        timeout_at(deadline, self.stop_owner())
+            .await
+            .map_err(Failure::io)??;
+        // Keep the session guard while deleting its files. Dropping a tokio filesystem
+        // future would not stop the deletion from racing the next turn's setup.
         tokio::fs::remove_dir_all(&self.dir)
             .await
             .or_else(ignore_missing)
@@ -625,6 +763,34 @@ async fn read_locator(path: &Path) -> Result<Option<Locator>, Failure> {
     }
 }
 
+async fn persisted_sessions(runtime: &AgentRuntime, agent_id: &str) -> io::Result<Vec<String>> {
+    let mut entries = match tokio::fs::read_dir(sessions_dir(runtime)).await {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut names = Vec::new();
+    while let Some(entry) = entries.next_entry().await? {
+        let path = entry.path();
+        let Some(name) = path.file_stem().and_then(OsStr::to_str) else {
+            continue;
+        };
+        if path.extension() != Some(OsStr::new("json")) || name.parse::<ConversationId>().is_err() {
+            continue;
+        }
+        match read_locator(&path).await {
+            Ok(Some(locator)) if locator.agent_id == agent_id => names.push(name.to_owned()),
+            Err(error) => tracing::warn!(
+                session = name,
+                ?error,
+                "could not read the acpx session locator"
+            ),
+            _ => {}
+        }
+    }
+    Ok(names)
+}
+
 /// Writes the `mcp.json` acpx passes to the agent into the session folder. The file holds the
 /// armed `/mcp/{task}` URL, whose task id is the key to this turn's browser scope, so on Unix
 /// the folder is made 0700 (an older install's folder too) and the file replaced whole by a
@@ -671,31 +837,12 @@ fn save_locator(path: &Path, locator: &Locator) -> Result<(), Failure> {
 }
 
 pub(super) async fn end_session(inner: &super::Inner, conversation: ConversationId) {
-    let name = conversation.to_string();
     let result = async {
         let runtime = &absolute_runtime(&inner.runtime).map_err(Failure::io)?;
-        let base = sessions_dir(runtime);
-        let path = base.join(format!("{name}.json"));
-        if let Some(locator) = read_locator(&path).await? {
-            let dir = base.join(&name);
-            if dir.join("mcp.json").is_file() {
-                Session {
-                    runtime,
-                    sessions: &inner.acpx_sessions,
-                    name,
-                    dir,
-                    locator,
-                    scratch: None,
-                }
-                .close()
-                .await?;
-            }
-            tokio::fs::remove_file(&path)
-                .await
-                .or_else(ignore_missing)
-                .map_err(Failure::io)?;
-        }
-        Ok::<_, Failure>(())
+        inner
+            .acpx_sessions
+            .discard_persisted(runtime, &conversation.to_string(), None, CONTROL_TIMEOUT)
+            .await
     }
     .await;
     if let Err(error) = result {
@@ -712,7 +859,13 @@ pub(super) async fn run(
     cancel: &CancellationToken,
 ) -> TurnEnd {
     let adapter = Adapter::from(kind);
-    let row = match inner.store.agents().get(agent_id).await {
+    let agents = inner.store.agents();
+    let row = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return TurnEnd::Stopped,
+        row = agents.get(agent_id) => row,
+    };
+    let row = match row {
         Ok(Some(row)) if row.kind == kind => row,
         Ok(_) => {
             return TurnEnd::Failed(ChatError::new(
@@ -778,6 +931,11 @@ async fn run_session(
     let base = sessions_dir(runtime);
     let conversation = input.conversation;
     let persisted_name = conversation.to_string();
+    let preparation = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Ok(TurnEnd::Stopped),
+        guard = sessions.lock_session(&persisted_name) => guard,
+    };
     let persisted_path = base.join(format!("{persisted_name}.json"));
     let persisted_dir = base.join(&persisted_name);
     let unconfirmed = persisted_dir
@@ -897,6 +1055,7 @@ async fn run_session(
         () = cancel.cancelled() => Ok(None),
         result = prepare => result.map(Some),
     };
+    drop(preparation);
     let result = async {
         let Some(created) = prepared? else {
             return Ok(TurnEnd::Stopped);
