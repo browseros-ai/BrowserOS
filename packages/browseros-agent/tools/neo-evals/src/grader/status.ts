@@ -25,6 +25,10 @@ export interface StatusFacts {
 }
 
 /** The attempt's status, or null when only the judge can settle it. */
+export function decideStatus(
+  facts: StatusFacts & { readonly judge: JudgeOutcome },
+): Status
+export function decideStatus(facts: StatusFacts): Status | null
 export function decideStatus(facts: StatusFacts): Status | null {
   const { reason } = facts.attempt
   switch (reason) {

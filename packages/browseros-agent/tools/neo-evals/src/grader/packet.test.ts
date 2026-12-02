@@ -193,6 +193,17 @@ describe('the bound', () => {
     expect(texts(packet).join('\n')).toContain(ANSWER)
   })
 
+  test('the first 3 and last 10 steps are never left out: below them there is no packet', () => {
+    const steps = longRun(100, 'r'.repeat(30_000))
+    const budgets = Array.from({ length: 200 }, (_, index) => index * 100)
+    const smallest = budgets
+      .map((maxTokens) => buildPacket(evidence({ steps }), maxTokens))
+      .find((packet) => packet !== null)
+    expect(smallest && stepNumbers(smallest)).toEqual([
+      1, 2, 3, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100,
+    ])
+  })
+
   test('many downloads are clipped with the steps', () => {
     const files = Array.from({ length: 60 }, (_, index) => ({
       name: `file-${index}.txt`,

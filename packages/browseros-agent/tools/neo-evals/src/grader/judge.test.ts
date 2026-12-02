@@ -203,6 +203,12 @@ describe('the answer', () => {
   })
 })
 
+test('an answer cut off at the output cap says so, since the cap can be raised', async () => {
+  const cut = fauxAssistantMessage('{', { stopReason: 'length' })
+  const { report } = await ask([cut])
+  expect(report.note).toBe('the judge ran out of output tokens')
+})
+
 describe('several passes', () => {
   test('are separate calls, all kept', async () => {
     const second = judgment({ R1: 'violated' })
