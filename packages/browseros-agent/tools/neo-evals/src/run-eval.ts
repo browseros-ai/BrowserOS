@@ -18,7 +18,7 @@ import { join } from 'node:path'
 import type { Models } from '@earendil-works/pi-ai/models'
 import type { Clock } from './attempt'
 import { type Budget, budgetedModels } from './budget'
-import { gradeAttempt } from './grader/grade'
+import { type GradeInput, gradeAttempt } from './grader/grade'
 import { runsRoot } from './paths'
 import { writeScores } from './report'
 import type {
@@ -61,6 +61,9 @@ export const processInterrupts: InterruptSource = (onInterrupt) => {
   }
 }
 
+/** Grades one attempt whose Neo is gone: `gradeAttempt` (the pinned benchmark) unless a test passes a fixture. */
+export type Grader = (input: GradeInput) => Promise<Verdict>
+
 export interface RunEvalDeps {
   /** Unbudgeted; runEval wraps it once in the invocation's spend cap. */
   readonly models: Models
@@ -68,6 +71,8 @@ export interface RunEvalDeps {
   readonly clock: Clock
   /** Default: `processInterrupts`. */
   readonly interrupts?: InterruptSource
+  /** Default: `gradeAttempt`. */
+  readonly grade?: Grader
   readonly log?: (line: string) => void
 }
 
@@ -142,6 +147,7 @@ const NOT_REMOVED_NOTE =
  * becomes `incomplete:judge_error` with the error noted, and the run goes on.
  */
 async function grade(
+  grader: Grader,
   task: PublicTask,
   runDir: string,
   attempt: AttemptRecord,
@@ -150,7 +156,7 @@ async function grade(
 ): Promise<Verdict> {
   const attemptDir = join(runDir, task.id)
   try {
-    return await gradeAttempt({
+    return await grader({
       taskId: task.id,
       attemptDir,
       sealedDir: join(runDir, '.sealed', task.id),
@@ -261,7 +267,14 @@ export async function runEval(
         log(`${task.id}: ${NOT_REMOVED_NOTE}`)
         continue
       }
-      const verdict = await grade(task, runDir, attempt, budget, settings.judge)
+      const verdict = await grade(
+        deps.grade ?? gradeAttempt,
+        task,
+        runDir,
+        attempt,
+        budget,
+        settings.judge,
+      )
       verdicts.push(verdict)
       log(`${task.id}: ${scoreText(verdict)}`)
     }
@@ -312,7 +325,7 @@ export interface GradeRunOptions {
  */
 export async function gradeRun(
   options: GradeRunOptions,
-  deps: { readonly models: Models; readonly log?: (line: string) => void },
+  deps: Pick<RunEvalDeps, 'models' | 'grade' | 'log'>,
 ): Promise<RunSummary> {
   const log = deps.log ?? printLine
   const manifest = await readRunManifest(options.runDir)
@@ -355,6 +368,7 @@ export async function gradeRun(
       )
     } else {
       verdict = await grade(
+        deps.grade ?? gradeAttempt,
         task,
         options.runDir,
         attempt,
