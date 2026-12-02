@@ -89,4 +89,9 @@ the mean), `incomplete:<reason>` (our side failed: no score, left out of the mea
 | 3 | Canary: one real task, real model and judge | paid |
 | 4 | The ten | paid, under the cap |
 
+Step 2 needs a built Neo image: this checkout's own, or another named with
+`NEO_EVALS_IMAGE=<tag> bun run test:real-neo`. It serves its pages on this Mac's loopback, which the
+container reaches as `host.docker.internal`, and grades two real task ids against the pinned
+benchmark (a free git fetch the first time).
+
 Steps 3 and 4 spend real money. Run them only with an explicit spend OK.

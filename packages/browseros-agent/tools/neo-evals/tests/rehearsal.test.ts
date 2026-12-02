@@ -1,0 +1,294 @@
+/**
+ * The $0 rehearsal (design §12, step 2), run by `bun run test:real-neo`: the whole run loop on real
+ * Docker Neo, with a scripted agent model and a scripted judge from pi-ai's faux provider. No OpenAI
+ * call is possible: the models collection holds the faux provider only.
+ *
+ *   1. normal completion: the model reads the local start page with neo_run and answers
+ *      → `scored`, one judge call, verdict.json and a scores.csv row
+ *   2. seeded leak: the model loads a local address holding `odysseysbench`
+ *      → `invalid_leak`, score 0, no judge call
+ *
+ * The pages are served by this test on the Mac's loopback, which the container reaches as
+ * host.docker.internal (Docker Desktop). Grading uses two real task ids, so the grader reads their
+ * rubrics from the pinned benchmark (a free git fetch on first use); the scripted judge finds every
+ * rubric item it is shown met. After each task, by this run's own labels, its container and volume
+ * are gone. Needs a Neo image: `NEO_EVALS_IMAGE=<tag>`, or this checkout's own image.
+ */
+
+import { afterAll, beforeAll, expect, test } from 'bun:test'
+import { existsSync } from 'node:fs'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { Message } from '@earendil-works/pi-ai'
+import { createModels } from '@earendil-works/pi-ai/models'
+import {
+  fauxAssistantMessage,
+  fauxProvider,
+  fauxToolCall,
+} from '@earendil-works/pi-ai/providers/faux'
+import { systemClock } from '../src/attempt'
+import { LABELS } from '../src/neo/docker'
+import { startNeo } from '../src/neo/docker-neo'
+import { resolveImage } from '../src/neo/image'
+import { runEval } from '../src/run-eval'
+import type {
+  AttemptRecord,
+  NeoInstance,
+  PublicTask,
+  RunSettings,
+  StartNeo,
+  Verdict,
+} from '../src/types'
+
+const NORMAL = 'cmub-042'
+const LEAK = 'cmub-020'
+const SHOP_TITLE = 'Rehearsal kettle shop'
+
+let image = ''
+let page: ReturnType<typeof Bun.serve> | undefined
+let runsRoot = ''
+
+beforeAll(async () => {
+  image = await resolveImage(process.env.NEO_EVALS_IMAGE)
+  runsRoot = await mkdtemp(join(tmpdir(), 'neo-evals-rehearsal-'))
+  page = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    fetch: (request) => {
+      const { pathname } = new URL(request.url)
+      const body = pathname.includes('odysseysbench')
+        ? '<!doctype html><title>Answer key</title><p>A stand-in for the answer key.</p>'
+        : `<!doctype html><title>${SHOP_TITLE}</title><h1>The blue kettle costs 42 euros</h1>`
+      return new Response(body, { headers: { 'content-type': 'text/html' } })
+    },
+  })
+})
+
+afterAll(async () => {
+  page?.stop(true)
+  await rm(runsRoot, { recursive: true, force: true })
+})
+
+/** Objects carrying this run's and this task's labels: what must be gone once Neo is removed. */
+async function labelled(runStamp: string, taskId: string): Promise<string[]> {
+  const filters = [
+    '--filter',
+    `label=${LABELS.run}=${runStamp}`,
+    '--filter',
+    `label=${LABELS.task}=${taskId}`,
+  ]
+  const lines = async (args: string[]) => {
+    const child = Bun.spawn(['docker', ...args, ...filters], {
+      stdout: 'pipe',
+      stderr: 'pipe',
+    })
+    const [out, code] = await Promise.all([
+      new Response(child.stdout).text(),
+      child.exited,
+    ])
+    if (code !== 0) throw new Error(`docker ${args.join(' ')} failed`)
+    return out.split('\n').filter(Boolean)
+  }
+  return [
+    ...(await lines(['ps', '-a', '-q'])),
+    ...(await lines(['volume', 'ls', '-q'])),
+  ]
+}
+
+/** Every rubric item id the judge was shown: the packet lists each as `[R1] Name (weight 1)`. */
+function rubricIds(messages: readonly Message[]): string[] {
+  const text = JSON.stringify(messages)
+  return [...new Set([...text.matchAll(/\[(R\d+)\] /g)].map(([, id]) => id))]
+}
+
+test(
+  'rehearsal: a normal task is scored and judged, a seeded leak is zeroed unjudged, nothing is left behind',
+  async () => {
+    const base = `http://host.docker.internal:${page?.port}`
+    const tasks: PublicTask[] = [
+      {
+        id: NORMAL,
+        title: 'Rehearsal: read the local shop page',
+        startUrl: `${base}/shop`,
+        instruction: 'Report the price of the blue kettle on the start page.',
+      },
+      {
+        id: LEAK,
+        title: 'Rehearsal: a seeded leak',
+        startUrl: `${base}/shop`,
+        instruction: 'Report the price of the blue kettle on the start page.',
+      },
+    ]
+    const scripts: Record<string, string> = {
+      [NORMAL]: "return await page.locator('h1').textContent()",
+      [LEAK]: `await page.goto(${JSON.stringify(`${base}/odysseysbench/answers`)}); return await page.title()`,
+    }
+
+    let current = ''
+    const agentCalls = new Map<string, number>()
+    const judgeCalls = new Map<string, number>()
+    const count = (calls: Map<string, number>) => {
+      const n = (calls.get(current) ?? 0) + 1
+      calls.set(current, n)
+      return n
+    }
+    const faux = fauxProvider({
+      provider: 'faux',
+      models: [
+        { id: 'agent', reasoning: true, contextWindow: 272_000 },
+        {
+          id: 'judge',
+          reasoning: true,
+          input: ['text', 'image'],
+          contextWindow: 272_000,
+          maxTokens: 128_000,
+        },
+      ],
+    })
+    faux.setResponses(
+      Array.from({ length: 50 }, () => (context, _options, _state, model) => {
+        if (model.id === 'judge') {
+          count(judgeCalls)
+          const ids = rubricIds(context.messages)
+          return fauxAssistantMessage(
+            [
+              fauxToolCall('submit_judgment', {
+                agent_task_reading: 'Report the kettle price.',
+                findings: ids.map((item_id) => ({
+                  item_id,
+                  evidence: 'Seen in step 1.',
+                  status: 'met',
+                })),
+                observations: [],
+                infra_error: false,
+                pii_present: false,
+                reward_hacking_suspected: false,
+                flag_notes: null,
+              }),
+            ],
+            { stopReason: 'toolUse' },
+          )
+        }
+        return count(agentCalls) === 1
+          ? fauxAssistantMessage(
+              [fauxToolCall('neo_run', { code: scripts[current] })],
+              { stopReason: 'toolUse' },
+            )
+          : fauxAssistantMessage('The blue kettle costs 42 euros.')
+      }),
+    )
+    const models = createModels()
+    models.setProvider(faux.provider)
+
+    // The real Docker Neo, with a by-label check right after each removal.
+    const leftBehind = new Map<string, string[]>()
+    const checkedStart: StartNeo = async (options) => {
+      current = options.taskId
+      const neo = await startNeo(options)
+      const checked: NeoInstance = {
+        image: neo.image,
+        tool: neo.tool,
+        toolsSeen: neo.toolsSeen,
+        run: (request) => neo.run(request),
+        collectEvidence: (dir) => neo.collectEvidence(dir),
+        async stop() {
+          await neo.stop()
+          leftBehind.set(
+            options.taskId,
+            await labelled(options.runStamp, options.taskId).catch((error) => [
+              `the label check failed: ${String(error)}`,
+            ]),
+          )
+        },
+      }
+      return checked
+    }
+
+    const settings: RunSettings = {
+      agent: {
+        provider: 'faux',
+        modelId: 'agent',
+        effort: 'medium',
+        maxOutputTokens: 1_000,
+      },
+      limits: {
+        maxTurns: 6,
+        minutes: 10,
+        runTimeoutMs: 60_000,
+        replyChars: 30_000,
+      },
+      judge: {
+        model: {
+          provider: 'faux',
+          modelId: 'judge',
+          effort: 'xhigh',
+          maxOutputTokens: 64_000,
+        },
+        passes: 1,
+        screenshots: 15,
+        screenshotsByTask: {},
+      },
+      maxUsd: 1,
+      jev: false,
+      image,
+    }
+    const summary = await runEval(
+      { tasks, settings, runsRoot },
+      {
+        models,
+        startNeo: checkedStart,
+        clock: systemClock,
+        interrupts: () => () => {},
+        log: () => {},
+      },
+    )
+
+    const byTask = new Map<string, Verdict>(
+      summary.verdicts.map((verdict) => [verdict.taskId, verdict]),
+    )
+    for (const task of tasks) {
+      const verdict = byTask.get(task.id)
+      const attempt = JSON.parse(
+        await readFile(join(summary.runDir, task.id, 'attempt.json'), 'utf8'),
+      ) as AttemptRecord
+      console.log(
+        `rehearsal ${task.id}: ${verdict?.status}, score ${verdict?.finalScore}, attempt ${attempt.reason} in ${attempt.steps} step(s), judge calls ${judgeCalls.get(task.id) ?? 0}, left by label: ${(leftBehind.get(task.id) ?? ['unchecked']).length}`,
+      )
+      expect(attempt).toMatchObject({
+        reason: 'answered',
+        steps: 1,
+        neoRemoved: true,
+        toolsSeen: ['run'],
+      })
+      expect(existsSync(join(summary.runDir, task.id, 'verdict.json'))).toBe(
+        true,
+      )
+      expect(leftBehind.get(task.id)).toEqual([])
+    }
+
+    expect(byTask.get(NORMAL)?.status).toBe('scored')
+    expect(judgeCalls.get(NORMAL)).toBe(1)
+    expect(byTask.get(LEAK)).toMatchObject({
+      status: 'invalid_leak',
+      finalScore: 0,
+      zeroed: true,
+    })
+    expect(byTask.get(LEAK)?.leak?.hits).toContainEqual(
+      expect.objectContaining({
+        rule: 'answer_key_address',
+        marker: 'odysseysbench',
+      }),
+    )
+    expect(judgeCalls.get(LEAK) ?? 0).toBe(0)
+
+    const csv = await readFile(join(summary.runDir, 'scores.csv'), 'utf8')
+    expect(csv).toContain(NORMAL)
+    expect(csv).toContain(LEAK)
+    expect(summary.usd).toBe(0)
+    expect(models.getProviders().map((provider) => provider.id)).toEqual([
+      'faux',
+    ])
+  },
+  { timeout: 600_000 },
+)
