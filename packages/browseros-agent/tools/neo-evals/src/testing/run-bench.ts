@@ -1,10 +1,10 @@
 /**
- * Test bench for `runEval` and `gradeRun`: two made-up tasks graded against C's fixture release, one
- * faux provider for the agent and the judge, and a fake Neo per task. No network, no Docker, $0.
+ * Test bench for `runEval` and `gradeRun`: two made-up tasks, one faux provider for the agent and the
+ * judge, and a fake Neo per task. No network, no Docker, $0. The release the tasks are graded against
+ * is loaded in the test file itself: outside grader/, only tests may load a release (odysseys.test.ts).
  */
 
-import { mkdtemp, readFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { createModels } from '@earendil-works/pi-ai/models'
 import {
@@ -14,17 +14,9 @@ import {
   fauxToolCall,
 } from '@earendil-works/pi-ai/providers/faux'
 import { ALL_MET, submits } from '../grader/fixtures/judge'
-import {
-  FIXTURE_INSTRUCTION,
-  FIXTURE_PINS,
-  FIXTURE_RUBRIC,
-  placeRelease,
-  releaseFiles,
-} from '../grader/fixtures/release'
-import { gradeAgainst } from '../grader/grade'
+import { FIXTURE_INSTRUCTION } from '../grader/fixtures/release'
 import { type FakeNeoOptions, fakeNeo } from '../neo/fake-neo'
-import { loadRelease, type Release } from '../odysseys'
-import type { Grader, InterruptSource } from '../run-eval'
+import type { InterruptSource } from '../run-eval'
 import type {
   NeoInstance,
   PublicTask,
@@ -42,27 +34,6 @@ export const TASKS: readonly PublicTask[] = ['fix-001', 'fix-002'].map(
     instruction: FIXTURE_INSTRUCTION,
   }),
 )
-
-async function twoTaskRelease(root: string): Promise<Release> {
-  await placeRelease(
-    root,
-    releaseFiles({
-      'odysseys2-tasks.json': JSON.stringify({
-        name: 'Fixture',
-        version: 'test',
-        tasks: TASKS.map((task) => ({
-          id: task.id,
-          title: task.title,
-          category: 'shopping',
-          start_url: task.startUrl,
-          instruction: task.instruction,
-          rubric: FIXTURE_RUBRIC,
-        })),
-      }),
-    }),
-  )
-  return loadRelease(FIXTURE_PINS, root)
-}
 
 const FREE = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
 
@@ -179,13 +150,6 @@ export function bench(
 
 /** Ctrl-C never comes. */
 export const quiet: InterruptSource = () => () => {}
-
-/** A new temporary folder holding the fixture release, and a grader that grades against it. */
-export async function freshRun(): Promise<{ root: string; grade: Grader }> {
-  const root = await mkdtemp(join(tmpdir(), 'neo-evals-run-'))
-  const release = await twoTaskRelease(join(root, 'benchmarks'))
-  return { root, grade: (input) => gradeAgainst(release, input) }
-}
 
 export async function json<T>(...path: string[]): Promise<T> {
   return JSON.parse(await readFile(join(...path), 'utf8')) as T

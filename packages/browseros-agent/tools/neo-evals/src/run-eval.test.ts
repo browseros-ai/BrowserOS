@@ -1,9 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { readFile, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { type Clock, systemClock } from './attempt'
+import {
+  FIXTURE_PINS,
+  FIXTURE_RUBRIC,
+  placeRelease,
+  releaseFiles,
+} from './grader/fixtures/release'
+import { gradeAgainst } from './grader/grade'
+import { loadRelease } from './odysseys'
 import {
   type Grader,
   gradeRun,
@@ -13,7 +22,6 @@ import {
 } from './run-eval'
 import {
   bench,
-  freshRun,
   json,
   quiet,
   settings,
@@ -24,10 +32,34 @@ import type { AttemptRecord, Verdict } from './types'
 
 const PACKAGE = join(import.meta.dir, '..')
 
+/** C's fixture release, with its one task's rubric (R1–R4) under both of the bench's task ids. */
+async function twoTaskRelease(root: string) {
+  await placeRelease(
+    root,
+    releaseFiles({
+      'odysseys2-tasks.json': JSON.stringify({
+        name: 'Fixture',
+        version: 'test',
+        tasks: TASKS.map((task) => ({
+          id: task.id,
+          title: task.title,
+          category: 'shopping',
+          start_url: task.startUrl,
+          instruction: task.instruction,
+          rubric: FIXTURE_RUBRIC,
+        })),
+      }),
+    }),
+  )
+  return loadRelease(FIXTURE_PINS, root)
+}
+
 let root = ''
 let grade: Grader
 beforeEach(async () => {
-  ;({ root, grade } = await freshRun())
+  root = await mkdtemp(join(tmpdir(), 'neo-evals-run-'))
+  const release = await twoTaskRelease(join(root, 'benchmarks'))
+  grade = (input) => gradeAgainst(release, input)
 })
 afterEach(async () => {
   await rm(root, { recursive: true, force: true })
