@@ -2,12 +2,8 @@ import { describe, expect, it } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import {
-  bunVersionProblem,
-  type CliDefaults,
-  parseCommand,
-  UsageError,
-} from './cli'
+import { bunVersionProblem } from './cli'
+import { type CliDefaults, parseCommand, UsageError } from './cli-args'
 import { BACKUP_TASKS, TEN_TASKS } from './odysseys'
 import { DEFAULTS } from './types'
 
@@ -56,11 +52,14 @@ describe('the Bun version gate', () => {
     const imports = new Bun.Transpiler({ loader: 'ts' }).scanImports(
       await Bun.file(CLI).text(),
     )
-    const staticPaths = imports
-      .filter((entry) => entry.kind === 'import-statement')
-      .map((entry) => entry.path)
-    expect(staticPaths.length).toBeGreaterThan(0)
-    for (const path of staticPaths) expect(path).toStartWith('node:')
+    const paths = (kind: string) =>
+      imports.filter((entry) => entry.kind === kind).map(({ path }) => path)
+    // The scanner does see this file's imports: the lazy ones, after the gate.
+    expect(paths('dynamic-import')).toContain('./cli-args')
+    expect(paths('dynamic-import')).toContain('./run-eval')
+    for (const path of paths('import-statement')) {
+      expect(path).toStartWith('node:')
+    }
   })
 
   const oldBun = [Bun.which('bun'), join(homedir(), '.bun', 'bin', 'bun')]
