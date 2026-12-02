@@ -1,5 +1,5 @@
 /**
- * How a graded attempt ends (design §5). Incomplete means our side failed and nothing else: it has
+ * How a graded attempt ends. Incomplete means our side failed and nothing else: it has
  * no score, is left out of the mean and is named. Everything the agent did, or ran out of time to
  * do, is judged on the evidence it left.
  */

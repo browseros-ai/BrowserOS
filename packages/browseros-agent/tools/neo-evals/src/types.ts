@@ -73,7 +73,10 @@ export interface RunSettings {
   readonly image: string
 }
 
-/** Design §7 with the owner's 2026-12-02 changes. The CLI may override each; the canary tunes the limits. */
+/**
+ * What a run uses unless the CLI overrides it. Every model here is priced from its record in pi-ai's
+ * catalog; preflight refuses a model the catalog does not list or price.
+ */
 export const DEFAULTS = {
   agent: {
     provider: 'openai',
@@ -81,7 +84,7 @@ export const DEFAULTS = {
     effort: 'medium',
     maxOutputTokens: 16_000,
   },
-  // Owner, 2026-12-02: generous limits for now, overridable on the CLI.
+  // Generous on purpose until a paid canary shows what the tasks need: --max-turns, --max-minutes.
   limits: {
     maxTurns: 100,
     minutes: 90,
@@ -89,8 +92,8 @@ export const DEFAULTS = {
     replyChars: 30_000,
   },
   judge: {
-    // Owner, 2026-12-02: the agent's model, at its own effort. Priced from pi-ai's catalog record
-    // like every model here; a model the catalog does not list is refused at preflight.
+    // The agent's own model at a higher effort, by the owner's choice; the README's Judge section
+    // says what that means for comparing scores.
     model: {
       provider: 'openai',
       modelId: 'gpt-6.2-sol',

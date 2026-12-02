@@ -1,5 +1,5 @@
 /**
- * The answer-key leak check (design §4): did this attempt reach the benchmark's published answers?
+ * The answer-key leak check: did this attempt reach the benchmark's published answers?
  *
  *   rule 1  an answer-key marker in an address the browser loaded, or in a script the model wrote
  *   rule 2  a rubric requirement's opening words in anything the model saw or wrote, unless the

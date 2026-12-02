@@ -1,7 +1,7 @@
 /**
- * The $0 rehearsal (design §12, step 2), run by `bun run test:real-neo`: the whole run loop on real
- * Docker Neo, with a scripted agent model and a scripted judge from pi-ai's faux provider. No OpenAI
- * call is possible: the models collection holds the faux provider only.
+ * The $0 rehearsal, step 2 of the README's proof ladder, run by `bun run test:real-neo`: the whole
+ * run loop on real Docker Neo, with a scripted agent model and a scripted judge from pi-ai's faux
+ * provider. No OpenAI call is possible: the models collection holds the faux provider only.
  *
  *   1. normal completion: the model reads the local start page with neo_run and answers
  *      → `scored`, one judge call, verdict.json and a scores.csv row

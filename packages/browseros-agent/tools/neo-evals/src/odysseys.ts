@@ -37,7 +37,7 @@ export const BACKUP_TASKS: readonly TaskId[] = [
   'cmub-006',
 ]
 
-/** Leak rule 1: an address containing one of these reached the answer key (design §4). */
+/** Leak rule 1: an address containing one of these reached the answer key. */
 export const ANSWER_KEY_MARKERS: readonly string[] = [
   'odysseysbench',
   'odysseys2-benchmark',

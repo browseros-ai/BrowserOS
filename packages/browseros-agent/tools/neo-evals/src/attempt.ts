@@ -75,7 +75,7 @@ export function idleCloseSeconds(minutes: number): number {
   )
 }
 
-/** The same two fields the model's first message holds (design §3), kept for a human reader. */
+/** The same two fields the model's first message holds, kept for a human reader. */
 function instructionText(task: PublicTask): string {
   return `${task.instruction.trim()}\n\nStart URL: ${task.startUrl}\n`
 }
@@ -90,7 +90,7 @@ interface Ending {
   readonly detail: string | null
 }
 
-/** Ends whose task is still judged on the evidence it left (design §5). */
+/** Ends whose task is still judged on the evidence it left. */
 const JUDGED: ReadonlySet<StopReason> = new Set([
   'answered',
   'turn_limit',
