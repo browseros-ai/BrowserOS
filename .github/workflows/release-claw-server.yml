@@ -531,6 +531,21 @@ jobs:
             exit 1
           fi
 
+      # The runner image picks the C compiler's default -march (the Ubuntu 26.04
+      # ubuntu-latest image defaults to x86-64-v3), which once shipped a server
+      # that died with SIGILL on CPUs without AVX2/FMA. Boot the exact binary we
+      # ship under qemu with the oldest CPU models we support before packaging.
+      - name: Verify CPU baseline
+        if: ${{ steps.recover.outputs.recovered != 'true' && runner.os == 'Linux' }}
+        shell: bash
+        working-directory: packages/browseros-agent
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends qemu-user
+          scripts/release/check-cpu-baseline.sh \
+            "target/$RUST_TARGET/release/browseros-claw-server-rs" "$RUST_TARGET"
+
       - name: Package artifact zip
         id: package
         if: ${{ steps.recover.outputs.recovered != 'true' }}

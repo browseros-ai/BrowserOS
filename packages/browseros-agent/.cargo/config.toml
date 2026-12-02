@@ -1,0 +1,22 @@
+# Portable CPU baseline for shipped Linux binaries.
+#
+# The C and C++ dependencies (bundled SQLite, QuickJS, aws-lc, ring, ...) are
+# compiled by the `cc`/`cmake` crates with the host C compiler's *default*
+# -march. That default is not stable: the Ubuntu 26.04 `ubuntu-latest` GitHub
+# runner installs the amd64v3 archive variant, whose GCC is configured
+# --with-arch-64=x86-64-v3, so SQLite came out with AVX2/FMA code and the
+# released server died with SIGILL in sqlite3_initialize() on CPUs without FMA
+# (Sandy/Ivy Bridge and older). Rust code already targets each triple's
+# baseline; pin C/C++ to the same baseline so the toolchain image cannot change
+# it. Rust is left at rustc's per-triple default (x86-64 / armv8-a), which is
+# already the baseline; the release workflow's CPU-baseline check covers both.
+# Hand-written assembly with runtime CPU dispatch (aws-lc, ring) is
+# unaffected. cc appends CFLAGS_<target> after CFLAGS/TARGET_CFLAGS, so this
+# -march wins over a stray global one; an explicitly exported
+# CFLAGS_<target> in the environment still takes precedence over this file.
+[env]
+CFLAGS_x86_64_unknown_linux_gnu = "-march=x86-64 -mtune=generic"
+CXXFLAGS_x86_64_unknown_linux_gnu = "-march=x86-64 -mtune=generic"
+CFLAGS_aarch64_unknown_linux_gnu = "-march=armv8-a"
+CXXFLAGS_aarch64_unknown_linux_gnu = "-march=armv8-a"
+
