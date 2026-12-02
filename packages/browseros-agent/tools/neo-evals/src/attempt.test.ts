@@ -1,21 +1,22 @@
-import { afterEach, describe, expect, it } from 'bun:test'
+import { describe, expect, it } from 'bun:test'
 import { existsSync } from 'node:fs'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { createModels } from '@earendil-works/pi-ai/models'
 import { idleCloseSeconds, runAttempt, systemClock } from './attempt'
 import type { Budget } from './budget'
-import { type FakeNeoOptions, fakeNeo, fakeStartNeo } from './neo/fake-neo'
+import { fakeStartNeo } from './neo/fake-neo'
 import {
-  type AttemptRecord,
+  attemptJson,
+  recordingStart,
+  useTaskDirs,
+} from './testing/attempt-bench'
+import {
   DEFAULTS,
   NeoDownError,
-  type NeoInstance,
   type PublicTask,
   type RunSettings,
   type StartNeo,
-  type StartNeoOptions,
 } from './types'
 
 const settings: RunSettings = { ...DEFAULTS, image: 'neo-sdk:fake' }
@@ -34,68 +35,7 @@ const idleBudget: Budget = {
   onRefuse: () => () => {},
 }
 
-const folders: string[] = []
-afterEach(async () => {
-  await Promise.all(
-    folders.splice(0).map((dir) => rm(dir, { recursive: true, force: true })),
-  )
-})
-
-async function taskDir(): Promise<string> {
-  const root = await mkdtemp(join(tmpdir(), 'neo-evals-attempt-'))
-  folders.push(root)
-  return join(root, task.id)
-}
-
-/**
- * A fake Neo whose lifecycle calls land in `events` in order, so a test can assert that evidence
- * is read before Neo is removed, and that nothing touches Neo after it.
- */
-function recordingStart(
-  options: FakeNeoOptions & {
-    stopFailures?: number
-    onStep0?: () => void
-  } = {},
-) {
-  const events: string[] = []
-  const starts: StartNeoOptions[] = []
-  const instances: NeoInstance[] = []
-  let stopFailures = options.stopFailures ?? 0
-  const start: StartNeo = async (startOptions) => {
-    starts.push(startOptions)
-    events.push('start')
-    const inner = fakeNeo(options)
-    const neo: NeoInstance = {
-      image: inner.image,
-      tool: inner.tool,
-      toolsSeen: inner.toolsSeen,
-      async run(request) {
-        events.push(`run:${request.by}:${request.step}`)
-        if (request.step === 0) options.onStep0?.()
-        return inner.run(request)
-      },
-      async collectEvidence(dir) {
-        events.push('evidence')
-        return inner.collectEvidence(dir)
-      },
-      async stop() {
-        events.push('stop')
-        if (stopFailures > 0) {
-          stopFailures--
-          throw new Error('docker stop was interrupted')
-        }
-        return inner.stop()
-      },
-    }
-    instances.push(neo)
-    return neo
-  }
-  return { start, events, starts, instances }
-}
-
-async function attemptJson(dir: string): Promise<AttemptRecord> {
-  return JSON.parse(await readFile(join(dir, 'attempt.json'), 'utf8'))
-}
+const taskDir = useTaskDirs(task.id)
 
 describe('runAttempt before the agent', () => {
   it('records neo_down when Neo cannot start, and still writes attempt.json and instruction.md', async () => {
@@ -189,8 +129,9 @@ describe('runAttempt before the agent', () => {
   it('on a thrown error, still reads the evidence, then removes Neo, then writes attempt.json', async () => {
     const dir = await taskDir()
     const neo = recordingStart({
-      onStep0: () => {
-        throw new TypeError('cannot read properties of undefined')
+      onRun: ({ step }) => {
+        if (step === 0)
+          throw new TypeError('cannot read properties of undefined')
       },
     })
     const record = await runAttempt(task, dir, {
