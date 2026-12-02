@@ -38,8 +38,9 @@ import { SpendCapError } from './types'
 export interface Budget {
   /**
    * The same providers, metered. One hold pays for one request, so `maxRetries` is forced to 0: a
-   * caller that wants a retry makes another call. Credentials come from the environment; a custom
-   * credential store of the wrapped collection is not carried over.
+   * caller that wants a retry makes another call. A model may think in silence for as long as the
+   * caller's `signal` lets it, up to `SILENCE_LIMIT_MS`. Credentials come from the environment; a
+   * custom credential store of the wrapped collection is not carried over.
    */
   readonly models: Models
   /** USD settled so far: real cost of finished calls, full reserve for a call that reported no usage. */
@@ -150,10 +151,27 @@ function metered(inner: Provider, send: Send): Provider {
   }
 }
 
-/** One hold pays for one request, so the provider may not retry inside a call. */
+/** One hold pays for one request: the provider may not retry inside a call, nor Bun give it up early. */
 function oneRequest<T extends StreamOptions | undefined>(options: T): T {
-  return { ...options, maxRetries: 0 } as T
+  return {
+    ...options,
+    maxRetries: 0,
+    fetch: options?.fetch ?? patientFetch,
+  } as T
 }
+
+/** A response silent for this long is a dead connection, not a model that thinks. */
+const SILENCE_LIMIT_MS = 30 * 60_000
+
+/**
+ * Bun's `fetch` ends a response that stays silent for five minutes. A model may think for longer before
+ * its first word, and that call would be billed and lost.
+ */
+const patientFetch: typeof fetch = Object.assign(
+  (input: Parameters<typeof fetch>[0], init?: BunFetchRequestInit) =>
+    fetch(input, { ...init, timeout: SILENCE_LIMIT_MS }),
+  { preconnect: fetch.preconnect },
+)
 
 /**
  * The most one call can cost: a full context window at the dearest input-side price, plus `maxTokens`

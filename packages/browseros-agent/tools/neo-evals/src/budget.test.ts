@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test'
+import { describe, expect, it, spyOn } from 'bun:test'
 import type { AssistantMessage, Context } from '@earendil-works/pi-ai'
 import { createModels } from '@earendil-works/pi-ai/models'
 import {
@@ -123,6 +123,47 @@ describe('before a call', () => {
     })
 
     expect(seen).toEqual([0])
+  })
+
+  it('lets a model think past Bun’s five silent minutes, until the caller’s signal ends it', async () => {
+    const { faux, model, budget } = budgetOver(1)
+    const { signal } = new AbortController()
+    faux.setResponses([
+      async (_context, options) => {
+        // As a provider's SDK sends its request.
+        await options?.fetch?.('https://model.example/', { signal })
+        return fauxAssistantMessage('ok')
+      },
+    ])
+    const sent = spyOn(globalThis, 'fetch').mockResolvedValue(new Response())
+
+    try {
+      await budget.models.completeSimple(model, HELLO, TEN_K_OUT)
+
+      expect<unknown[]>(sent.mock.calls).toEqual([
+        ['https://model.example/', { signal, timeout: 30 * 60_000 }],
+      ])
+    } finally {
+      sent.mockRestore()
+    }
+  })
+
+  it('keeps the fetch a caller brings', async () => {
+    const { faux, model, budget } = budgetOver(1)
+    const own = Object.assign(async () => new Response(), {
+      preconnect: fetch.preconnect,
+    })
+    let used: unknown
+    faux.setResponses([
+      (_context, options) => {
+        used = options?.fetch
+        return fauxAssistantMessage('ok')
+      },
+    ])
+
+    await budget.models.completeSimple(model, HELLO, { fetch: own })
+
+    expect(used).toBe(own)
   })
 
   it('refuses everything when the cap is not a number', async () => {
