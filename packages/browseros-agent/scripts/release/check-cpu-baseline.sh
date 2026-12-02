@@ -1,17 +1,7 @@
 #!/usr/bin/env bash
-# Boot a built BrowserClaw server on the oldest CPU the release supports.
-#
 # Usage: check-cpu-baseline.sh <binary> <rust-target>
-#
-# Runs the binary under qemu user-mode emulation with old CPU models and
-# requires /system/health to answer. An instruction the model lacks (AVX2, FMA,
-# BMI2, SSE4, ...) on the startup path kills the process with SIGILL, so this
-# fails exactly where an old machine would. qemu also reports the model's CPUID,
-# so runtime-dispatched code (aws-lc, ring, memchr) takes its baseline path.
-#
-# x86_64: qemu64 is x86-64-v1 (+SSE3); SandyBridge is the oldest CPU users run
-# (SSE4.2 + AVX, no AVX2/FMA). aarch64: cortex-a53 is plain ARMv8.0-A.
-# Override the models with CPU_BASELINE_MODELS="model1 model2".
+# Boot the binary under qemu-user on old CPU models and require /system/health.
+# Override models with CPU_BASELINE_MODELS.
 set -euo pipefail
 
 binary="$(realpath "$1")"
@@ -37,13 +27,9 @@ if ! command -v "$qemu" >/dev/null; then
   exit 1
 fi
 
-# The runner image decides the C compiler's default -march (Ubuntu 26.04
-# runners default to x86-64-v3). Log it so an ISA problem is easy to trace;
-# .cargo/config.toml pins the C/C++ dependencies to the baseline regardless.
 if command -v cc >/dev/null; then
   echo "Host C compiler default: $(cc -Q --help=target 2>/dev/null | awk '$1 == "-march=" { print $2 }')"
 fi
-apt-config dump 2>/dev/null | grep -i 'Architecture-Variants' || true
 
 free_port() {
   python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'
@@ -58,8 +44,7 @@ for model in $models; do
   printf '{"ports":{"server":%s,"cdp":%s}}\n' "$port" "$cdp_port" > "$work/.browseros/config.json"
   log="$work/server.log"
 
-  # CLAW_ANALYTICS_ENABLED=0: the release binary embeds the PostHog key, and a
-  # CI boot must not report server_started for a fresh random identity.
+  # The release binary embeds a PostHog key; don't report CI boots.
   HOME="$work" CLAW_ANALYTICS_ENABLED=0 "$qemu" -cpu "$model" "$binary" --config="$work/.browseros/config.json" > "$log" 2>&1 &
   pid=$!
 
@@ -74,8 +59,6 @@ for model in $models; do
     fi
     sleep 1
   done
-  # Stay up past the first health answer: SQLite and the browser connection
-  # loop initialize on background threads.
   if [ "$healthy" = true ]; then
     sleep 5
     kill -0 "$pid" 2>/dev/null || healthy=false

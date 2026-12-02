@@ -531,10 +531,7 @@ jobs:
             exit 1
           fi
 
-      # The runner image picks the C compiler's default -march (the Ubuntu 26.04
-      # ubuntu-latest image defaults to x86-64-v3), which once shipped a server
-      # that died with SIGILL on CPUs without AVX2/FMA. Boot the exact binary we
-      # ship under qemu with the oldest CPU models we support before packaging.
+      # Boot the shipped Linux binary under qemu on old CPUs.
       - name: Verify CPU baseline
         if: ${{ steps.recover.outputs.recovered != 'true' && runner.os == 'Linux' }}
         shell: bash
