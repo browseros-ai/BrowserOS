@@ -180,6 +180,16 @@ export const SUITES: Record<string, SuiteConfig> = {
     needs_browser: false,
     needs_rust: false,
   },
+  // The eval harness's unit tests, as its own `bun run test` picks them: no Docker, model or
+  // network. Its live probe and runs need Docker and a built Neo image, so they stay manual.
+  'neo-eval': {
+    suite: 'neo-eval',
+    command:
+      'bun run ./scripts/run-bun-test.ts --cwd=./tools/neo-eval ./tools/neo-eval/src',
+    junit_path: 'test-results/neo-eval.xml',
+    needs_browser: false,
+    needs_rust: false,
+  },
   captcha: {
     suite: 'captcha',
     command:
@@ -212,6 +222,7 @@ const PACKAGE_SUITES: Record<string, string[]> = {
   '@browseros/build-server-tools': ['build'],
   '@browseros/neo-server': ['claw-sdk-quality'],
   '@browseros/neo-viewer': ['neo-viewer'],
+  '@browseros/neo-eval': ['neo-eval'],
 }
 
 /**

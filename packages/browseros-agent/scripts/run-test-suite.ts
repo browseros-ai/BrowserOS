@@ -33,6 +33,11 @@ const testSuites = {
       argv: [bun, 'run', 'test'],
     },
     {
+      label: 'neo-eval harness tests',
+      cwd: resolve(projectRoot, 'tools/neo-eval'),
+      argv: [bun, 'run', 'test'],
+    },
+    {
       label: 'server tests',
       cwd: resolve(projectRoot, 'apps/server'),
       argv: [bun, 'run', 'test'],

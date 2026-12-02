@@ -1,0 +1,28 @@
+# The $0 probe: a fixed script instead of a model, on a page the harness writes itself. Proves
+# launch, the arm and block checks, one run, the trace fetch and a clean teardown, for each arm.
+name: probe
+benchmark: probe
+tasks:
+  - probe-heading
+jev: ['on', 'off']
+reps: 1
+systemPrompt: ../prompts/system.md
+
+model:
+  provider: scripted
+  model: probe-script
+
+budgets:
+  maxTurns: 4
+  attemptMinutes: 6
+  gradeReserveMinutes: 1
+  runTimeoutMs: 30000
+  replyChars: 30000
+  usd: 0
+  maxRuns: 0
+
+neo:
+  source: origin/feat/neo-jev-helpers
+
+egress:
+  gatewayImage: oven/bun@sha256:b0885548002187f088af5c7e04008f852c0a30cbe4192b5d75c3266a7f0b01f5

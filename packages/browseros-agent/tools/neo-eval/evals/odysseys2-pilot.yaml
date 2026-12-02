@@ -1,0 +1,106 @@
+# Odysseys v2 pilot: a model drives an isolated neo-docker through Neo's `run` tool, and the
+# release's own findings judge grades the result. `tasks` is a list: the owner's next step is three
+# or four tasks, each with Jev on and off. This slice runs one task.
+name: odysseys2-pilot
+benchmark: odysseys2
+tasks:
+  - cmub-052
+jev: ['on', 'off']
+reps: 1
+systemPrompt: ../prompts/system.md
+
+# The model that drives Neo: a name from `models`; `--model <name>` picks another for one run.
+# GPT-5.6 Luna is the cheap start (the Odysseys v2 leaderboard ran it at high effort); GPT-6.2 Astra
+# is the frontier option. Prices: https://developers.openai.com/api/docs/pricing (standard tier,
+# checked 2026-12-01); cache writes are the 30-minute retention rate, the one the API reports.
+model: gpt-5.6-luna
+models:
+  gpt-5.6-luna:
+    provider: openai
+    model: gpt-5.6-luna
+    reasoningEffort: high
+    maxOutputTokens: 16000
+    attemptUsdEstimate: 1
+    price:
+      inputPerM: 0.20
+      cachedInputPerM: 0.02
+      cacheWritePerM: 0.25
+      outputPerM: 1.20
+      longContextAbove: 272000
+      longContextInputFactor: 2
+      longContextOutputFactor: 1.5
+      asOf: '2026-12-01'
+      source: https://developers.openai.com/api/docs/pricing (standard tier; https://developers.openai.com/api/docs/models/gpt-5.6-luna)
+  gpt-6.2-astra:
+    provider: openai
+    model: gpt-6.2-astra
+    reasoningEffort: medium
+    maxOutputTokens: 16000
+    # One Jev-on attempt on cmub-052 cost $1.61 (95% cached input); this keeps 3x headroom.
+    attemptUsdEstimate: 5
+    price:
+      inputPerM: 8.00
+      cachedInputPerM: 0.40
+      cacheWritePerM: 10.00
+      outputPerM: 40.00
+      longContextAbove: 272000
+      longContextInputFactor: 2
+      longContextOutputFactor: 1.5
+      asOf: '2026-12-01'
+      source: https://developers.openai.com/api/docs/pricing (standard tier; cache write = 30-minute retention, per https://developers.openai.com/api/docs/models/gpt-6.2-astra)
+  # Not run yet: the owner named "gpt6-luna"; it is on the key and half GPT-5.6 Luna's price.
+  gpt-6-luna:
+    provider: openai
+    model: gpt-6-luna
+    reasoningEffort: high
+    maxOutputTokens: 16000
+    attemptUsdEstimate: 1
+    price:
+      inputPerM: 0.10
+      cachedInputPerM: 0.01
+      cacheWritePerM: 0.125
+      outputPerM: 0.50
+      longContextAbove: 272000
+      longContextInputFactor: 2
+      longContextOutputFactor: 1.5
+      asOf: '2026-12-01'
+      source: https://developers.openai.com/api/docs/pricing (standard tier; https://developers.openai.com/api/docs/models/gpt-6-luna)
+
+budgets:
+  maxTurns: 40
+  attemptMinutes: 30
+  gradeReserveMinutes: 6
+  runTimeoutMs: 120000
+  replyChars: 30000
+  usd: 25
+  maxRuns: 5
+
+# The image is built from this ref (bun run eval:neo:build), never from this checkout: the Jev
+# helpers live on that branch.
+neo:
+  source: origin/feat/neo-jev-helpers
+
+egress:
+  # oven/bun 1.3.8-alpine; runs egress/gateway.ts, the only way in to and out of the eval's Neo.
+  gatewayImage: oven/bun@sha256:b0885548002187f088af5c7e04008f852c0a30cbe4192b5d75c3266a7f0b01f5
+
+odysseys2:
+  repo: https://github.com/ljang0/odysseys2-benchmark.git
+  commit: 02d42e1437b0154bd1313026957d4262f627102a
+  judgePromptSha256: fc10c11068d0189a45b565a456260981ca7d6d757369b997bf20a5b543eec0d3
+  judge:
+    model: gpt-5.6-luna
+    reasoningEffort: xhigh
+    maxOutputTokens: 64000
+    maxScreenshots: 15
+    toolResultChars: 6000
+    price:
+      inputPerM: 0.20
+      cachedInputPerM: 0.02
+      cacheWritePerM: 0.25
+      outputPerM: 1.20
+      longContextAbove: 272000
+      longContextInputFactor: 2
+      longContextOutputFactor: 1.5
+      asOf: '2026-12-01'
+      source: https://developers.openai.com/api/docs/pricing (standard tier; https://developers.openai.com/api/docs/models/gpt-5.6-luna)
