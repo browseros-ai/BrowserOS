@@ -52,7 +52,7 @@ export interface RunEvalOptions {
 export type InterruptSource = (onInterrupt: () => void) => () => void
 
 /** SIGINT (Ctrl-C) and SIGTERM. While subscribed, neither kills the process: the run stops itself. */
-export const processInterrupts: InterruptSource = (onInterrupt) => {
+const processInterrupts: InterruptSource = (onInterrupt) => {
   process.on('SIGINT', onInterrupt)
   process.on('SIGTERM', onInterrupt)
   return () => {
