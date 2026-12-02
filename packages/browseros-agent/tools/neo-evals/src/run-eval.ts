@@ -8,14 +8,15 @@
  * The order is the safety property: a task is graded only after runAttempt has returned with its Neo
  * removed. A spend-cap refusal or Ctrl-C lets the current task finish its teardown (and its grading,
  * which never needs Neo), then stops the run; every task not started gets a `not_run` row.
- * `gradeRun` re-grades a finished run from its files alone, with a fresh budget.
+ * `gradeRun` re-grades a finished run from its files alone, with a fresh budget: no Docker, and no
+ * pi-durable (this module loads the attempt side only inside `runEval`).
  */
 
 import { existsSync } from 'node:fs'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Models } from '@earendil-works/pi-ai/models'
-import { type Clock, runAttempt } from './attempt'
+import type { Clock } from './attempt'
 import { type Budget, budgetedModels } from './budget'
 import { gradeAttempt } from './grader/grade'
 import { runsRoot } from './paths'
@@ -179,6 +180,8 @@ export async function runEval(
 ): Promise<RunSummary> {
   const { settings, tasks } = options
   const log = deps.log ?? printLine
+  // Loaded here, not at the top: `gradeRun` must work without pi-durable, which the agent imports.
+  const { runAttempt } = await import('./attempt')
   const budget = budgetedModels(deps.models, settings.maxUsd)
   const startedAt = deps.clock.now()
   const stamp = newStamp(startedAt)
