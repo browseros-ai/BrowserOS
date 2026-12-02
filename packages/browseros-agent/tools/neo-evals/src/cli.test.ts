@@ -172,6 +172,7 @@ describe('parseCommand', () => {
       [['run', '--max-usd', '0'], '--max-usd needs a number above 0'],
       [['run', '--max-usd', 'lots'], '--max-usd needs a number above 0'],
       [['run', '--max-turns', '1.5'], '--max-turns needs a whole number'],
+      [['run', '--max-minutes', '1441'], '--max-minutes can be at most 1440'],
       [['run', '--judge-passes', '0'], '--judge-passes needs a number above 0'],
       [['run', '--tasks', 'a,b,a'], '--tasks names a twice'],
       [['run', '--tasks', ' , '], '--tasks needs at least one id'],

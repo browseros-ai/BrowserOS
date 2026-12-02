@@ -134,6 +134,16 @@ function positiveInteger(flag: string, raw: string): number {
   return value
 }
 
+/** A day: past it a timer overflows, and Neo's tab idle timeout (at most 86,400 s) cannot cover it. */
+const MAX_MINUTES = 24 * 60
+
+function minutes(raw: string): number {
+  const value = positiveNumber('max-minutes', raw)
+  if (value > MAX_MINUTES)
+    throw new UsageError(`--max-minutes can be at most ${MAX_MINUTES}`)
+  return value
+}
+
 function effort(flag: string, raw: string): Effort {
   const found = EFFORTS.find((candidate) => candidate === raw)
   if (found === undefined)
@@ -200,7 +210,7 @@ function runCommand(values: Values, defaults: CliDefaults): Command {
           : { maxTurns: positiveInteger('max-turns', values['max-turns']) }),
         ...(values['max-minutes'] === undefined
           ? {}
-          : { minutes: positiveNumber('max-minutes', values['max-minutes']) }),
+          : { minutes: minutes(values['max-minutes']) }),
       },
       judge: applyJudgeFlags(base.judge, judgeFlags(values)),
       maxUsd:
