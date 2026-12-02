@@ -48,12 +48,14 @@ for model in $models; do
   HOME="$work" CLAW_ANALYTICS_ENABLED=0 "$qemu" -cpu "$model" "$binary" --config="$work/.browseros/config.json" > "$log" 2>&1 &
   pid=$!
 
+  deadline=$((SECONDS + 120))
   healthy=false
-  for _ in $(seq 1 120); do
+  while [ "$SECONDS" -lt "$deadline" ]; do
     if ! kill -0 "$pid" 2>/dev/null; then
       break
     fi
-    if curl -fsS --max-time 2 "http://127.0.0.1:$port/system/health" >/dev/null 2>&1; then
+    if curl -fsS --connect-timeout 1 --max-time 1 \
+        "http://127.0.0.1:$port/system/health" >/dev/null 2>&1; then
       healthy=true
       break
     fi
