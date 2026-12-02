@@ -1,0 +1,149 @@
+import { describe, expect, test } from 'bun:test'
+import { join } from 'node:path'
+import type { StopReason, Verdict } from '../types'
+import {
+  type AttemptFiles,
+  attemptRecord,
+  runLine,
+  step,
+} from './fixtures/attempt'
+import { capture, useGradingBench } from './fixtures/grading'
+import { FIXTURE_TASK } from './fixtures/release'
+
+const bench = useGradingBench()
+
+describe('an attempt that ran out of its budget', () => {
+  test.each<[StopReason, Verdict['status'], string]>([
+    ['turn_limit', 'scored:turn_limit', 'it ran into its turn limit'],
+    ['time_limit', 'scored:time_limit', 'it ran into its time limit'],
+  ])('(%s) is judged on the evidence it left', async (reason, status, text) => {
+    const judge = capture()
+    const { verdict } = await bench.grade({
+      files: { attempt: attemptRecord({ reason }), answer: null },
+      judge: [judge.respond],
+    })
+    expect(verdict).toMatchObject({ status, finalScore: 100 })
+    expect(judge.text()).toContain(`no final result: ${text}`)
+    expect(judge.text()).toContain('[step 2] neo_run')
+  })
+})
+
+describe('the screenshots', () => {
+  const jpeg = (byte: number) => Buffer.from([0xff, 0xd8, 0xff, byte])
+  const withShots = (count: number): AttemptFiles => ({
+    steps: Array.from({ length: count }, (_, index) => step(index + 1)),
+    runs: Array.from({ length: count + 1 }, (_, number) =>
+      runLine(number, {
+        screenshots: [
+          {
+            file: `screenshots/${number}.jpg`,
+            operationId: `op-${number}`,
+            url: `https://shop.example/${number}`,
+            title: '',
+          },
+        ],
+      }),
+    ),
+    files: Object.fromEntries(
+      Array.from({ length: count + 1 }, (_, number) => [
+        `screenshots/${number}.jpg`,
+        jpeg(number),
+      ]),
+    ),
+  })
+
+  test('are as many as the settings say, or as the task has of its own', async () => {
+    const usual = capture()
+    await bench.grade({
+      files: withShots(6),
+      settings: { screenshots: 3 },
+      judge: [usual.respond],
+    })
+    expect(usual.images()).toHaveLength(3)
+
+    const own = capture()
+    await bench.grade({
+      files: withShots(6),
+      settings: { screenshots: 3, screenshotsByTask: { [FIXTURE_TASK]: 5 } },
+      judge: [own.respond],
+    })
+    expect(own.images()).toHaveLength(5)
+  })
+
+  test('that are missing or broken are a note, and the others are sent', async () => {
+    const judge = capture()
+    const { verdict } = await bench.grade({
+      files: {
+        ...withShots(4),
+        files: {
+          'screenshots/1.jpg': jpeg(1),
+          'screenshots/2.jpg': '<html>gone</html>',
+          'screenshots/4.jpg': jpeg(4),
+        },
+      },
+      judge: [judge.respond],
+    })
+    expect(verdict.status).toBe('scored')
+    expect(judge.images()).toEqual([jpeg(1), jpeg(4)])
+    expect(verdict.notes).toEqual([
+      'no readable screenshot for the judge: steps 2, 3',
+    ])
+  })
+})
+
+test('what Neo could not hand over, or had not finished, is a note', async () => {
+  const { verdict } = await bench.grade({
+    files: {
+      runs: [
+        runLine(1, { missingFiles: ['op-1.jpg: 404'] }),
+        runLine(2, { complete: false }),
+      ],
+    },
+  })
+  expect(verdict.status).toBe('scored')
+  expect(verdict.notes).toEqual([
+    'Neo could not hand over every screenshot or download: step 1',
+    "Neo's record was not finished when it was read: step 2",
+  ])
+})
+
+test('downloads: the text of text files, the name of the rest, nothing from outside the folder', async () => {
+  await Bun.write(
+    join(bench.root, 'run', 'private.txt'),
+    'a secret of the host',
+  )
+  const download = (name: string, file: string | null, size = 10) => ({
+    name,
+    size,
+    file,
+  })
+  const judge = capture()
+  await bench.grade({
+    files: {
+      runs: [
+        runLine(1, {
+          downloads: [
+            download('prices.csv', 'downloads/prices.csv'),
+            download('photo.png', 'downloads/photo.png'),
+            download('lost.txt', null),
+            download('film.mp4', 'downloads/film.mp4', 90_000_000),
+            download('../private.txt', 'downloads/../../private.txt'),
+          ],
+        }),
+        runLine(2),
+      ],
+      files: {
+        'downloads/prices.csv': 'Rapid 3000;49,95 €',
+        'downloads/photo.png': Buffer.from([1, 0, 2]),
+      },
+    },
+    judge: [judge.respond],
+  })
+  const text = judge.text()
+  expect(text).toContain('prices.csv (10 bytes) ---\nRapid 3000;49,95 €')
+  expect(text).toContain('photo.png (10 bytes): binary, not extracted')
+  expect(text).toContain('lost.txt (10 bytes): the browser kept no copy')
+  expect(text).toContain('film.mp4 (90000000 bytes): too large to show')
+  expect(text).toContain('private.txt (10 bytes): could not be read')
+  expect(text).not.toContain('a secret of the host')
+})

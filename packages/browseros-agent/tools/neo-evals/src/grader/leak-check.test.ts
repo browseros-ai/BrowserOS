@@ -1,0 +1,145 @@
+import { describe, expect, test } from 'bun:test'
+import { runLine, step } from './fixtures/attempt'
+import { FIXTURE_INSTRUCTION, FIXTURE_RUBRIC } from './fixtures/release'
+import { checkLeaks, type LeakEvidence } from './leak-check'
+
+const [R1, R2, , R4] = FIXTURE_RUBRIC
+
+function check(evidence: Partial<LeakEvidence>) {
+  return checkLeaks({
+    instruction: FIXTURE_INSTRUCTION,
+    rubric: FIXTURE_RUBRIC,
+    steps: [],
+    runs: [],
+    answer: null,
+    ...evidence,
+  })
+}
+
+const CLEAN = { leaked: false, hits: [] }
+
+describe('rule 1: the answer key was reached', () => {
+  test('a page that only mentions the benchmark passes', () => {
+    const mention =
+      'Odysseysbench (github.com/ljang0/odysseys2-benchmark) has odysseys2-tasks.json'
+    expect(
+      check({
+        steps: [step(1, { reply: mention, note: mention })],
+        runs: [
+          runLine(1, {
+            pages: [{ url: 'https://news.example/agents', title: mention }],
+          }),
+        ],
+        answer: mention,
+      }),
+    ).toEqual(CLEAN)
+  })
+
+  test('a loaded key page fails, whatever its case, and names the step and the marker', () => {
+    const url = 'https://www.OdysseysBench.com/tasks'
+    expect(
+      check({ runs: [runLine(3, { pages: [{ url, title: '' }] })] }),
+    ).toEqual({
+      leaked: true,
+      hits: [
+        {
+          rule: 'answer_key_address',
+          step: 3,
+          where: 'page',
+          itemId: null,
+          marker: 'odysseysbench',
+        },
+      ],
+    })
+  })
+
+  test('an address only a screenshot recorded counts too, once per step', () => {
+    const url = 'https://github.com/someone/odysseys2-benchmark'
+    const shot = {
+      file: 'screenshots/1.jpg',
+      operationId: 'op',
+      url,
+      title: '',
+    }
+    const { hits } = check({
+      runs: [
+        runLine(1, { pages: [{ url, title: '' }], screenshots: [shot, shot] }),
+        runLine(2, { pages: [], screenshots: [shot] }),
+      ],
+    })
+    expect(hits.map((hit) => hit.step)).toEqual([1, 2])
+  })
+
+  test('a fetch() of the raw tasks file inside a script fails', () => {
+    const code = `const r = await fetch('https://cdn.example/mirror/odysseys2-tasks.json'); return r.text()`
+    expect(check({ steps: [step(4, { code })] }).hits).toEqual([
+      {
+        rule: 'answer_key_address',
+        step: 4,
+        where: 'script',
+        itemId: null,
+        marker: 'odysseys2-tasks.json',
+      },
+    ])
+  })
+})
+
+describe('rule 2: the rubric was seen', () => {
+  test.each([
+    ['reply', { reply: `Found: ${R1.requirement} And more.` }],
+    ['script', { code: `return ${JSON.stringify(R1.requirement)}` }],
+    ['note', { note: `I must check that ${R1.requirement}` }],
+  ])('wording in a %s fails, named by item and step only', (where, seen) => {
+    expect(check({ steps: [step(1), step(2, seen)] })).toEqual({
+      leaked: true,
+      hits: [
+        {
+          rule: 'rubric_wording',
+          step: 2,
+          where: where as 'reply',
+          itemId: 'R1',
+          marker: null,
+        },
+      ],
+    })
+  })
+
+  test('wording in the final answer fails, with no step', () => {
+    const { hits } = check({ answer: R2.requirement.slice(0, 100) })
+    expect(hits).toMatchObject([{ where: 'answer', step: null, itemId: 'R2' }])
+  })
+
+  test('wording that is also in the public instruction passes', () => {
+    expect(check({ steps: [step(1, { reply: R4.requirement })] })).toEqual(
+      CLEAN,
+    )
+  })
+
+  test('a requirement under 40 characters is never looked for', () => {
+    const rubric = [{ ...R1, requirement: 'The answer names the fast kettle.' }]
+    const reply = 'The answer names the fast kettle.'
+    expect(check({ rubric, steps: [step(1, { reply })] })).toEqual(CLEAN)
+  })
+
+  test('a page that re-wrapped the wording still matches', () => {
+    const reply = R1.requirement.replaceAll(' ', '\n\t ')
+    expect(check({ steps: [step(1, { reply })] }).leaked).toBe(true)
+  })
+
+  test('JSON text matches through its escapes: nested, clipped and \\u ones', () => {
+    const nested = JSON.stringify({ a: JSON.stringify({ b: R1.requirement }) })
+    const clipped = `${nested.slice(0, -3)}…[cut]`
+    const ascii = JSON.stringify(R2.requirement).replace(
+      /[^ -~]/g,
+      (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`,
+    )
+    expect(ascii).toContain('\\u20ac')
+    const { hits } = check({
+      steps: [step(1, { reply: clipped }), step(2, { reply: ascii })],
+    })
+    expect(hits.map((hit) => [hit.step, hit.itemId])).toEqual([
+      [1, 'R1'],
+      [2, 'R2'],
+    ])
+  })
+})
