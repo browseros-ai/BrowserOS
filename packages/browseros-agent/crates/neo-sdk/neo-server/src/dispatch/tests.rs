@@ -739,7 +739,7 @@ async fn a_refusal_brand_is_refused_under_its_name_and_never_runs() -> Result<()
 /// script, never Neo, the host or the website. Its other fields are recorded and otherwise ignored.
 #[tokio::test]
 async fn a_refusal_brand_cannot_claim_another_owner_or_code() -> Result<(), Box<dyn Error>> {
-    const MALFORMED: &str = "`page.route`: a refusal may name only method_unavailable, invalid_input, task_not_found or task_page_missing";
+    const MALFORMED: &str = "`page.route`: a refusal may name only method_unavailable, invalid_input, task_not_found, task_page_missing or stopped";
     let harness = Harness::new().await?;
     let (run, _guard) = harness.run()?;
 
@@ -1325,6 +1325,69 @@ async fn a_bound_run_hears_its_own_family_tab_close() -> Result<(), Box<dyn Erro
         .code(),
         ErrorCode::PAGE_CLOSED,
         "naming it afterwards is refused as closed"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stopped_refusal_brand_sends_nothing_and_keeps_the_stop_record()
+-> Result<(), Box<dyn Error>> {
+    let harness = Harness::new().await?;
+    let (run, _guard) = harness.run()?;
+    let stop_record = json!({
+        "ask": "the Checkout button",
+        "at": "run:3:10",
+        "call": "neo.find",
+        "log": ["[info] neo.find \"the Checkout button\" -> stopped: not_found"],
+        "lookalikes": [],
+        "next": "Not an error; nothing was undone.",
+        "tab": 42,
+        "url": "https://shop.example/cart",
+        "why": "not_found",
+    });
+    let brand = json!({
+        "$neo": "refused",
+        "code": "stopped",
+        "reason": "not_found",
+        "stop": stop_record,
+    });
+    let (operation, reply) = harness.submit(&run, "neo.find", brand.clone()).await;
+    let refusal = failure(reply)?;
+    assert_eq!(
+        (
+            owner_and_code(&refusal),
+            refusal.error.message(),
+            refusal.delivery,
+            refusal.retryable
+        ),
+        (
+            (ErrorOwner::Script, ErrorCode::STOPPED),
+            "not_found",
+            Delivery::NotSent,
+            true
+        ),
+        "a stopped brand is the script's own refusal with nothing sent"
+    );
+    assert!(
+        harness
+            .seen
+            .all()
+            .iter()
+            .all(|check| check.operation != operation),
+        "no door rule ran for the stopped brand"
+    );
+    let row = harness.row(operation).await?;
+    assert_eq!(row.name, "neo.find");
+    assert_eq!(row.outcome, Some(Outcome::Error));
+    assert_eq!(row.delivery, Some(Delivery::NotSent));
+    assert_eq!(
+        row.error.map(|error| (error.owner, error.code)),
+        Some((ErrorOwner::Script, "stopped".to_owned()))
+    );
+    assert_eq!(
+        row.args,
+        Some(brand),
+        "the trace preserves the full stop record on the refused op's args"
     );
     Ok(())
 }

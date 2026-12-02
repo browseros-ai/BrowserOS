@@ -8,6 +8,14 @@ use neo_telemetry::{TelemetryConfig, TelemetryError};
 
 use super::{ConfigError, Defaults};
 
+/// Opt-in flag for the Jev helpers (`neo.find`, `neo.findAll`, `neo.check`, `neo.choose`,
+/// `neo.stop`). Exact `"1"` turns Jev on when a usable key file is also configured; unset or any
+/// other value leaves Jev off even when a key file is present.
+pub(crate) const JEV_ENABLED_ENV: &str = "NEO_JEV_ENABLED";
+/// Path to the Jev bearer key file. Protected from script file access even when Jev is off or the
+/// file is missing at startup.
+pub(crate) const JEV_KEY_FILE_ENV: &str = "NEO_JEV_KEY_FILE";
+
 /// The process environment, read once at start. A plain data bag: `from_lookup` validated every
 /// field, and nothing else in the crate reads an env var.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,6 +32,12 @@ pub(crate) struct EnvConfig {
     /// Both configured CAPTCHA key files, including missing files, protected independently
     /// of whether a solver could read and enable them at startup.
     pub(crate) captcha_key_files: Vec<PathBuf>,
+    /// Whether `NEO_JEV_ENABLED` is `"1"`. Startup-only; unset or any other value leaves Jev off
+    /// even when a key file is present.
+    pub(crate) jev_enabled: bool,
+    /// Configured `NEO_JEV_KEY_FILE`, including missing files, protected from script file access
+    /// independently of whether Jev is enabled or readable at startup.
+    pub(crate) jev_key_file: Option<PathBuf>,
     /// `CLAW_LOG`, else `Defaults::LOG_FILTER`.
     pub(crate) log_filter: String,
     /// `BROWSERCLAW_HOSTED_MODE`.
@@ -175,6 +189,8 @@ impl EnvConfig {
             .into_iter()
             .filter_map(|name| read(name).map(PathBuf::from))
             .collect(),
+            jev_enabled: lookup(JEV_ENABLED_ENV).as_deref() == Some("1"),
+            jev_key_file: read(JEV_KEY_FILE_ENV).map(PathBuf::from),
         })
     }
 
@@ -264,6 +280,8 @@ mod tests {
                 profile_dir: None,
                 neo_home: NeoHome::NotNeos,
                 captcha_key_files: Vec::new(),
+                jev_enabled: false,
+                jev_key_file: None,
                 log_filter: Defaults::LOG_FILTER.to_owned(),
                 hosted_mode: HostedMode::Off { value: None },
                 native_version: None,
@@ -668,6 +686,40 @@ mod tests {
         assert_eq!(
             config.downloads_dir, None,
             "no home must not invent a browser downloads directory"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_exact_one_enables_jev_and_key_path_is_trimmed_and_kept() -> Result<(), Box<dyn Error>> {
+        assert!(
+            env(&[
+                ("HOME", "/h"),
+                ("NEO_JEV_ENABLED", "1"),
+                ("NEO_JEV_KEY_FILE", "  /keys/jev.key \n"),
+            ])?
+            .jev_enabled
+        );
+        let with_path = env(&[("HOME", "/h"), ("NEO_JEV_KEY_FILE", "  /keys/jev.key \n")])?;
+        assert!(
+            !with_path.jev_enabled,
+            "unset NEO_JEV_ENABLED leaves Jev off even when a key file is set"
+        );
+        assert_eq!(
+            with_path.jev_key_file,
+            Some(PathBuf::from("/keys/jev.key")),
+            "the configured key file path is trimmed and kept for file protection even when off"
+        );
+        for value in ["", "0", "true", " 1", "1 ", "yes"] {
+            assert!(
+                !env(&[("HOME", "/h"), ("NEO_JEV_ENABLED", value)])?.jev_enabled,
+                "{value:?} must not enable Jev"
+            );
+        }
+        assert_eq!(
+            env(&[("HOME", "/h"), ("NEO_JEV_KEY_FILE", "   \n")])?.jev_key_file,
+            None,
+            "a blank key file path counts as unset"
         );
         Ok(())
     }

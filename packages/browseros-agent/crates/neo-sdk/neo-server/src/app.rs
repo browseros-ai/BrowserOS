@@ -27,7 +27,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::browser::{BrowserLink, NeoTab, OpenFor, OpenIntent, TabEvent, TabRegistry};
 use crate::builtins::{self, BuiltinDeps, CaptchaClaims, PlaywrightFacade, TabJanitor};
-use crate::config::{AppConfig, Defaults, HostedMode};
+use crate::config::{AppConfig, Defaults, HostedMode, JEV_ENABLED_ENV, JEV_KEY_FILE_ENV};
 use crate::dispatch::{Dispatcher, ErrorCode, Observer, RegistryBuilder};
 use crate::host::{
     AgentFront, FillLedger, FillService, FillServiceParts, FilledTabs, HolderFeed, HostApi,
@@ -315,6 +315,7 @@ impl App {
         let deps = BuiltinDeps {
             script_cdp: config.launch.script_cdp,
             solver: CaptchaSolver::new(config.captcha.clone()).map(Arc::new),
+            jev: config.jev_client(),
             claims: Arc::clone(&claims),
             settings: settings.clone(),
             playwright: Arc::clone(&playwright),
@@ -696,6 +697,13 @@ fn log_startup(config: &AppConfig, address: SocketAddr) {
     } else {
         warn!(
             "neo.solveCaptcha is off: no readable CAPTCHA provider key ({CAPSOLVER_KEY_FILE_ENV}, {TWOCAPTCHA_KEY_FILE_ENV}); a call fails host / captcha_unavailable"
+        );
+    }
+    if config.jev.is_some() {
+        info!("Jev helpers are on");
+    } else if env.jev_enabled {
+        warn!(
+            "Jev helpers are off: {JEV_ENABLED_ENV}=1 is set, but {JEV_KEY_FILE_ENV} is missing, unreadable, or blank; a call fails host / jev_unavailable"
         );
     }
 }

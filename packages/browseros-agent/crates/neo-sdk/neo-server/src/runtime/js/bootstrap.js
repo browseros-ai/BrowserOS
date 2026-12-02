@@ -151,6 +151,12 @@
   // looks the op up and reports the failure the door decided.
   const genuine = new WeakMap()
 
+  // Every Jev / neo.stop error this file branded, mapped to its immutable JSON snapshot taken
+  // when the stop was raised. A script that forges a NeoError with `code: 'stopped'` is absent
+  // from this map (settles as a normal script error), and a script that edits `error.stop` before
+  // rethrowing still settles with the pristine snapshot recorded here.
+  const genuineStops = new WeakMap()
+
   /**
    * Every SDK failure. The fields are the trace's, so the agent and the record agree. A script
    * may construct one with a plain message, as Playwright's own `new TimeoutError('...')`.
@@ -579,6 +585,93 @@
     while (refusing.size > 0) await Promise.allSettled([...refusing])
   }
 
+  // Brands a Jev helper or `neo.stop` hand-back so leaving it uncaught settles the run as a
+  // normal `{ stopped: Stop }` result, while recording a `stopped` refusal op in the trace.
+  // Only handed to preludes registered before the agent script starts, never exposed on `__neo`.
+  function stopError(record) {
+    const saved = JSON.stringify(record)
+    const snapshot = JSON.parse(saved)
+    const call = typeof snapshot.call === 'string' ? snapshot.call : 'neo.stop'
+    const why = typeof snapshot.why === 'string' ? snapshot.why : 'script'
+    const at = typeof snapshot.at === 'string' ? snapshot.at : ''
+    const ask = typeof snapshot.ask === 'string' ? snapshot.ask : ''
+    const message = ask
+      ? `${call}: stopped (${why}): ${ask}`
+      : `${call}: stopped (${why})`
+    const error = new NeoError({
+      code: 'stopped',
+      owner: 'script',
+      delivery: 'not_sent',
+      retryable: true,
+      operationId: undefined,
+      message,
+    })
+    error.stop = JSON.parse(saved)
+    const brand = JSON.stringify({
+      $neo: 'refused',
+      code: 'stopped',
+      reason: why,
+      stop: snapshot,
+    })
+    const recorded = nativeInvoke(call, brand, at).then(
+      (text) => {
+        try {
+          const envelope = wire.read(text)
+          for (const listener of replyListeners) listener(envelope)
+          const decided = envelope.err
+          if (decided === undefined) return undefined
+          error.operationId = decided.operationId
+          return decided.operationId
+        } catch {
+          return undefined
+        }
+      },
+      () => undefined,
+    )
+    genuineStops.set(error, saved)
+    refusing.add(recorded)
+    recorded.then(() => refusing.delete(recorded))
+    return error
+  }
+
+  // Synchronous failure backed by a real door call (used by synchronous `neo.stop` when Jev is
+  // disabled): the error is thrown at once while the door's own decision supplies the op id and
+  // authoritative fields before the run settles.
+  function failSync(api, input, site, fallback) {
+    const error = new NeoError({
+      code: fallback.code,
+      owner: fallback.owner,
+      delivery: 'not_sent',
+      retryable: true,
+      operationId: undefined,
+      message: fallback.message,
+    })
+    const recorded = nativeInvoke(String(api), encode(input), site).then(
+      (text) => {
+        try {
+          const envelope = wire.read(text)
+          for (const listener of replyListeners) listener(envelope)
+          const decided = envelope.err
+          if (decided === undefined) return undefined
+          error.code = decided.code
+          error.owner = decided.owner
+          error.delivery = decided.delivery
+          error.retryable = decided.retryable
+          error.operationId = decided.operationId
+          error.message = decided.message
+          return decided.operationId
+        } catch {
+          return undefined
+        }
+      },
+      () => undefined,
+    )
+    genuine.set(error, recorded)
+    refusing.add(recorded)
+    recorded.then(() => refusing.delete(recorded))
+    return error
+  }
+
   function textOf(read) {
     try {
       const text = read()
@@ -624,12 +717,66 @@
       .join(' ')
   }
 
+  // Recent formatted console lines for `stopped.log` (newest 40 lines / 4,000 characters),
+  // matching `mcp/run_tool.rs::log_line` so hosts that read only `structuredContent` see the same
+  // trail as the reply's console section.
+  const STOP_LOG_MAX_LINES = 40
+  const STOP_LOG_MAX_CHARS = 4000
+  const recentConsole = []
+
+  function formatConsoleLine(level, text) {
+    const body = String(text)
+    switch (level) {
+      case 'info':
+        return `[info] ${body}`
+      case 'warn':
+        return `[warn] ${body}`
+      case 'error':
+        return `[error] ${body}`
+      case 'debug':
+        return `[debug] ${body}`
+      default:
+        return body
+    }
+  }
+
+  function recordLog(level, text) {
+    nativeLog(level, text)
+    const line = formatConsoleLine(level, text)
+    recentConsole.push(
+      line.length > STOP_LOG_MAX_CHARS
+        ? line.slice(0, STOP_LOG_MAX_CHARS)
+        : line,
+    )
+    if (recentConsole.length > STOP_LOG_MAX_LINES) recentConsole.shift()
+  }
+
+  function recentLogs() {
+    const kept = []
+    let chars = 0
+    for (
+      let i = recentConsole.length - 1;
+      i >= 0 && kept.length < STOP_LOG_MAX_LINES;
+      i--
+    ) {
+      const line = recentConsole[i]
+      if (chars + line.length > STOP_LOG_MAX_CHARS) {
+        if (kept.length === 0) kept.push(line.slice(0, STOP_LOG_MAX_CHARS))
+        break
+      }
+      kept.push(line)
+      chars += line.length
+    }
+    kept.reverse()
+    return kept
+  }
+
   const console = Object.freeze({
-    log: (...args) => nativeLog('log', format(args)),
-    info: (...args) => nativeLog('info', format(args)),
-    warn: (...args) => nativeLog('warn', format(args)),
-    error: (...args) => nativeLog('error', format(args)),
-    debug: (...args) => nativeLog('debug', format(args)),
+    log: (...args) => recordLog('log', format(args)),
+    info: (...args) => recordLog('info', format(args)),
+    warn: (...args) => recordLog('warn', format(args)),
+    error: (...args) => recordLog('error', format(args)),
+    debug: (...args) => recordLog('debug', format(args)),
   })
 
   // Timers ride on __neo_sleep, which the run's deadline caps and its stop cuts short, so a
@@ -660,6 +807,16 @@
     ['NeoError', () => NeoError],
     ['TimeoutError', () => TimeoutError],
   ])
+  // Only prelude builders registered before `run` starts receive the private `internal` object
+  // (stop branding and log capture), so script code cannot forge a stop by calling `__neo.provide`.
+  let runStarted = false
+  const trustedProviders = new WeakSet()
+  const internal = Object.freeze({
+    log: recordLog,
+    recentLogs,
+    stop: stopError,
+    failSync,
+  })
 
   function clip(text) {
     return text.length > STACK_CHARS ? text.slice(0, STACK_CHARS) : text
@@ -667,6 +824,14 @@
 
   // Async because a refusal's op id is a promise until its door call answers.
   async function settleThrown(error) {
+    const stopped =
+      error !== null && typeof error === 'object'
+        ? genuineStops.get(error)
+        : undefined
+    if (stopped !== undefined) {
+      await allAnswered()
+      return `{"ok":{"stopped":${stopped}}}`
+    }
     const operationId =
       error !== null && typeof error === 'object'
         ? await genuine.get(error)
@@ -692,6 +857,8 @@
   // JSON string, {"ok": value} or {"thrown": …}: every throw is caught here, in JS, so only
   // QuickJS stopping the script (its interrupt, its heap) makes the promise reject.
   async function run(main, initJson) {
+    runStarted = true
+    recentConsole.length = 0
     let settledJson
     try {
       const init = wire.read(initJson)
@@ -701,7 +868,9 @@
       // Later preludes can use earlier providers without another context or page cache.
       const built = Object.create(null)
       for (const [name, build] of provided) {
-        const value = await build(init, built)
+        const value = trustedProviders.has(build)
+          ? await build(init, built, internal)
+          : await build(init, built)
         built[name] = value
         args.push(value)
       }
@@ -738,6 +907,8 @@
       replyListeners.push(listener)
     },
     provide(name, build) {
+      if (!runStarted && typeof build === 'function')
+        trustedProviders.add(build)
       provided.set(String(name), build)
     },
     // The agent function's parameter list, in the order `run` passes them.

@@ -324,6 +324,12 @@ impl Bridge {
         self.dispatcher.listed_frame_versions(&self.run, pages)
     }
 
+    /// Whether the frozen registry lists Jev helpers for this process.
+    #[must_use]
+    pub(crate) fn jev_enabled(&self) -> bool {
+        self.dispatcher.registry().is_listed("neo.find")
+    }
+
     /// The bootstrap's abort of the op it keyed `key`: `{"key", "reason"}`. An op that already
     /// answered has left the table, and an input the bootstrap never sends aborts nothing.
     fn abort(&self, input: &Value) {

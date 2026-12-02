@@ -1,16 +1,23 @@
 //! Hosted lifecycle through the production stack and the existing fake CDP seam.
 
 use std::error::Error;
+use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
 use std::{fs, future, io};
 
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::post;
+use axum::{Json, Router};
 use neo_telemetry::Telemetry;
 use neo_trace::{RunId, RunStatus, TraceStore};
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
 use tokio::time;
 
 use super::hosted_stack::HostedStack;
@@ -388,5 +395,210 @@ async fn hosted_file_reads_use_default_explicit_and_empty_lists_and_protect_stat
         invalid.is_err(),
         "hosted options use the host settings validation"
     );
+    Ok(())
+}
+
+struct HostedJevStub {
+    url: String,
+    hits: Arc<AtomicUsize>,
+    seen_auth: Arc<Mutex<Vec<String>>>,
+    task: JoinHandle<()>,
+}
+
+async fn start_hosted_jev_stub(
+    key_file: PathBuf,
+    stale_key: &'static str,
+    fresh_key: &'static str,
+) -> Result<HostedJevStub, Box<dyn Error>> {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen_auth = Arc::new(Mutex::new(Vec::<String>::new()));
+    let hits_for_stub = Arc::clone(&hits);
+    let auth_for_stub = Arc::clone(&seen_auth);
+
+    let router = Router::new().route(
+        "/v1/systemone",
+        post(move |headers: HeaderMap, Json(_body): Json<Value>| {
+            let key_path = key_file.clone();
+            let hits = Arc::clone(&hits_for_stub);
+            let seen_auth = Arc::clone(&auth_for_stub);
+            async move {
+                let n = hits.fetch_add(1, Ordering::SeqCst);
+                let auth = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_owned();
+                if let Ok(mut guard) = seen_auth.lock() {
+                    guard.push(auth.clone());
+                }
+                if n == 0 && auth == format!("Bearer {stale_key}") {
+                    let _ = fs::write(&key_path, format!("{fresh_key}\n"));
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({ "detail": { "error_type": "invalid_key" } })),
+                    );
+                }
+                if auth != format!("Bearer {fresh_key}") {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({ "detail": { "error_type": "invalid_key" } })),
+                    );
+                }
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "answers": {
+                            "pick_0": { "probabilities": { "e1": 0.96, "none": 0.04 } },
+                            "obstacle": { "probabilities": { "none": 0.99 } }
+                        },
+                        "usage": { "input_tokens": 64 }
+                    })),
+                )
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/v1/systemone", listener.local_addr()?);
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    Ok(HostedJevStub {
+        url,
+        hits,
+        seen_auth,
+        task,
+    })
+}
+
+#[tokio::test]
+async fn hosted_composition_gates_jev_and_protects_key_file_when_off() -> Result<(), Box<dyn Error>>
+{
+    let dir = tempfile::tempdir()?;
+    let key_file = dir.path().join("jev.key");
+    fs::write(&key_file, "hosted-off-key\n")?;
+    let key_str = key_file.to_string_lossy().into_owned();
+    let stub = start_hosted_jev_stub(key_file.clone(), "hosted-off-key", "unused").await?;
+
+    let fake_off = FakeCdp::new();
+    let off_stack = HostedStack::start_with_env(
+        HostedOptions {
+            state_dir: dir.path().join("state-off"),
+            read_dirs: Some(vec![dir.path().to_owned()]),
+            ..HostedOptions::default()
+        },
+        &|name| match name {
+            "NEO_JEV_KEY_FILE" => Some(key_str.clone()),
+            "NEO_JEV_URL" => Some(stub.url.clone()),
+            _ => None,
+        },
+        move |native, tabs| {
+            BrowserLink::start_with(native, tabs, move || future::ready(fake_off.connect()))
+        },
+    )
+    .await?;
+    let off_run = off_stack.open_run(Duration::from_secs(10)).await?;
+    let off_init: Value = serde_json::from_str(off_run.init())?;
+    assert!(
+        off_init.get("jev").is_none(),
+        "disabled hosted init must omit jev: {off_init}"
+    );
+    let off_reply: Value = serde_json::from_str(
+        &off_run
+            .invoke(
+                "neo.find".to_owned(),
+                &json!({
+                    "page": { "url": "https://example.com/", "title": "", "snapshot": "- button \"Go\" [ref=e1]" },
+                    "ask": "the Go button"
+                })
+                .to_string(),
+                "run:1:1",
+            )
+            .await,
+    )?;
+    assert_eq!(off_reply["err"]["owner"], "host");
+    assert_eq!(off_reply["err"]["code"], "jev_unavailable");
+    assert_eq!(
+        stub.hits.load(Ordering::SeqCst),
+        0,
+        "disabled Jev makes no HTTP calls"
+    );
+    let leak_attempt: Value = serde_json::from_str(
+        &off_run
+            .invoke(
+                "context.addInitScript".to_owned(),
+                &json!({ "path": key_file }).to_string(),
+                "run:2:1",
+            )
+            .await,
+    )?;
+    assert_eq!(
+        leak_attempt["err"]["code"], "invalid_input",
+        "key file must be blocked from script file reads even when Jev is disabled: {leak_attempt}"
+    );
+    off_run.finish().await?;
+    off_stack.close().await?;
+    stub.task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn hosted_composition_enables_jev_and_rotates_key_on_401() -> Result<(), Box<dyn Error>> {
+    const STALE_KEY: &str = "hosted-stale-key-111";
+    const FRESH_KEY: &str = "hosted-fresh-key-222";
+
+    let dir = tempfile::tempdir()?;
+    let key_file = dir.path().join("jev.key");
+    fs::write(&key_file, format!("{STALE_KEY}\n"))?;
+    let key_str = key_file.to_string_lossy().into_owned();
+    let stub = start_hosted_jev_stub(key_file.clone(), STALE_KEY, FRESH_KEY).await?;
+
+    let fake_on = FakeCdp::new();
+    let on_stack = HostedStack::start_with_env(
+        HostedOptions {
+            state_dir: dir.path().join("state-on"),
+            read_dirs: Some(vec![dir.path().to_owned()]),
+            ..HostedOptions::default()
+        },
+        &|name| match name {
+            "NEO_JEV_ENABLED" => Some("1".to_owned()),
+            "NEO_JEV_KEY_FILE" => Some(key_str.clone()),
+            "NEO_JEV_URL" => Some(stub.url.clone()),
+            _ => None,
+        },
+        move |native, tabs| {
+            BrowserLink::start_with(native, tabs, move || future::ready(fake_on.connect()))
+        },
+    )
+    .await?;
+    let on_run = on_stack.open_run(Duration::from_secs(10)).await?;
+    let on_init: Value = serde_json::from_str(on_run.init())?;
+    assert_eq!(on_init["jev"], json!(true));
+    let raw_reply = on_run
+        .invoke(
+            "neo.find".to_owned(),
+            &json!({
+                "page": { "url": "https://example.com/", "title": "Shop", "snapshot": "- button \"Go\" [ref=e1]" },
+                "ask": "the Go button"
+            })
+            .to_string(),
+            "run:1:1",
+        )
+        .await;
+    assert!(!raw_reply.contains(STALE_KEY) && !raw_reply.contains(FRESH_KEY));
+    let on_reply: Value = serde_json::from_str(&raw_reply)?;
+    assert_eq!(on_reply["ok"]["outcome"], "found");
+    assert_eq!(on_reply["ok"]["pick"]["ref"], "e1");
+    assert_eq!(
+        stub.hits.load(Ordering::SeqCst),
+        2,
+        "stale key 401 -> rotate -> retry once"
+    );
+    assert_eq!(
+        stub.seen_auth.lock().map(|g| g.clone()).unwrap_or_default(),
+        vec![format!("Bearer {STALE_KEY}"), format!("Bearer {FRESH_KEY}")]
+    );
+    on_run.finish().await?;
+    on_stack.close().await?;
+    stub.task.abort();
     Ok(())
 }

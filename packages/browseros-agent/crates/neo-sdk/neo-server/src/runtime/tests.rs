@@ -2,6 +2,8 @@
 //! browser, with the trace store read back. Each test drives one script through `run_script`
 //! and asserts what the run service reads from it.
 
+mod jev_prelude;
+
 use std::collections::BTreeSet;
 use std::future::{self, Future};
 use std::sync::Arc;

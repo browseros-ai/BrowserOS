@@ -6,12 +6,17 @@ use std::error::Error;
 use std::fs;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::post;
+use axum::{Json, Router};
 use futures_util::future;
 use neo_server::App;
-use neo_server::test_support::{FakeCdp, test_config};
+use neo_server::test_support::{FakeCdp, test_config, test_config_with_env};
 use neo_trace::{
     Delivery, Effect, ErrorOwner, Outcome, RunQuery, RunStatus, RunSummary, TaskId, TraceStore,
 };
@@ -26,7 +31,8 @@ use rmcp::{ClientLifecycleMode, ClientServiceExt, ServiceExt};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
 use tokio::time::{self, Instant};
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -66,6 +72,25 @@ impl Neo {
     /// Started on a state directory the test prepared.
     async fn start_in(dir: TempDir, fake: Arc<FakeCdp>) -> Result<Self, Box<dyn Error>> {
         let app = App::start_with_fake_browser(test_config(dir.path()), Arc::clone(&fake)).await?;
+        let address = app.local_addr()?;
+        let store = app.trace_store();
+        tokio::spawn(app.serve());
+        Ok(Self {
+            address,
+            store,
+            fake,
+            _dir: dir,
+        })
+    }
+
+    /// Started through the production [`AppConfig::from_lookup`] boundary over `vars`.
+    async fn start_with_env(
+        dir: TempDir,
+        fake: Arc<FakeCdp>,
+        vars: &[(&str, &str)],
+    ) -> Result<Self, Box<dyn Error>> {
+        let config = test_config_with_env(dir.path(), vars)?;
+        let app = App::start_with_fake_browser(config, Arc::clone(&fake)).await?;
         let address = app.local_addr()?;
         let store = app.trace_store();
         tokio::spawn(app.serve());
@@ -884,6 +909,385 @@ fn the_read_only_sentence_matches_the_runs_actual_admission_rule() -> TestResult
             "replay keeps the first access"
         );
         client.cancel().await?;
+        Ok(())
+    })
+}
+
+struct JevStub {
+    url: String,
+    hits: Arc<AtomicUsize>,
+    seen_auth: Arc<Mutex<Vec<String>>>,
+    task: JoinHandle<()>,
+}
+
+async fn start_jev_stub(
+    key_file: PathBuf,
+    stale_key: &'static str,
+    fresh_key: &'static str,
+) -> Result<JevStub, Box<dyn Error>> {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen_auth = Arc::new(Mutex::new(Vec::<String>::new()));
+    let hits_for_route = Arc::clone(&hits);
+    let auth_for_route = Arc::clone(&seen_auth);
+
+    let router = Router::new().route(
+        "/v1/systemone",
+        post(move |headers: HeaderMap, Json(_body): Json<Value>| {
+            let key_path = key_file.clone();
+            let hits = Arc::clone(&hits_for_route);
+            let seen_auth = Arc::clone(&auth_for_route);
+            async move {
+                let n = hits.fetch_add(1, Ordering::SeqCst);
+                let auth = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_owned();
+                if let Ok(mut guard) = seen_auth.lock() {
+                    guard.push(auth.clone());
+                }
+                if n == 0 && auth == format!("Bearer {stale_key}") {
+                    let _ = fs::write(&key_path, format!("{fresh_key}\n"));
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({ "detail": { "error_type": "invalid_key" } })),
+                    );
+                }
+                if auth != format!("Bearer {fresh_key}") {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({ "detail": { "error_type": "invalid_key" } })),
+                    );
+                }
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "answers": {
+                            "pick_0": { "probabilities": { "e1": 0.97, "none": 0.03 } },
+                            "obstacle": { "probabilities": { "none": 0.99 } }
+                        },
+                        "usage": { "input_tokens": 42 }
+                    })),
+                )
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/v1/systemone", listener.local_addr()?);
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    Ok(JevStub {
+        url,
+        hits,
+        seen_auth,
+        task,
+    })
+}
+
+#[test]
+fn jev_flag_off_with_key_keeps_helpers_unlisted_refused_and_key_protected() -> TestResult {
+    on_neo_runtime(async {
+        let base_neo = Neo::start().await?;
+        let base_client = base_neo.legacy_client().await?;
+        let base_desc = base_client
+            .list_tools(None)
+            .await?
+            .tools
+            .first()
+            .and_then(|t| t.description.clone())
+            .ok_or("base description")?
+            .to_string();
+        base_client.cancel().await?;
+
+        for flag in [None, Some("0")] {
+            let dir = tempfile::tempdir()?;
+            let downloads = dir.path().join("downloads");
+            fs::create_dir_all(&downloads)?;
+            let key_file = downloads.join("jev.key");
+            fs::write(&key_file, "mcp-disabled-secret-key\n")?;
+            let stub =
+                start_jev_stub(key_file.clone(), "mcp-disabled-secret-key", "unused").await?;
+            let key_str = key_file.to_string_lossy().into_owned();
+            let mut vars = vec![
+                ("NEO_JEV_KEY_FILE", key_str.as_str()),
+                ("NEO_JEV_URL", stub.url.as_str()),
+            ];
+            if let Some(value) = flag {
+                vars.push(("NEO_JEV_ENABLED", value));
+            }
+            let neo = Neo::start_with_env(dir, FakeCdp::new(), &vars).await?;
+            neo.until_ready().await?;
+            let client = neo.legacy_client().await?;
+            let desc = client
+                .list_tools(None)
+                .await?
+                .tools
+                .first()
+                .and_then(|t| t.description.clone())
+                .ok_or("description")?
+                .to_string();
+            assert_eq!(
+                desc, base_desc,
+                "flag {flag:?} with a valid key file must leave the run description byte-identical"
+            );
+
+            let key_json = serde_json::to_string(&key_file)?;
+            let code = format!(
+                r"
+                const out = [];
+                for (const fn of [
+                    () => neo.find(page, 'the button'),
+                    () => neo.findAll(page, 'buttons'),
+                    () => neo.check(page, 'ok'),
+                    () => neo.choose(page, 'pick', ['a']),
+                    () => {{ neo.stop(page, 'halt'); }},
+                ]) {{
+                    try {{ await fn(); out.push('ok'); }}
+                    catch (e) {{ out.push([e.owner, e.code]); }}
+                }}
+                let readErr = null;
+                try {{ await context.addInitScript({{ path: {key_json} }}); }}
+                catch (e) {{ readErr = [e.owner, e.code, e.delivery]; }}
+                return {{ out, readErr }};
+                "
+            );
+            let result = run(&client, json!({ "code": code }), None).await?;
+            let val = result
+                .structured_content
+                .as_ref()
+                .and_then(|c| c.get("value"))
+                .ok_or("value")?;
+            assert_eq!(
+                val["out"],
+                json!(vec![json!(["host", "jev_unavailable"]); 5])
+            );
+            assert_eq!(
+                val["readErr"],
+                json!(["script", "invalid_input", "not_sent"]),
+                "key file inside downloads must still be blocked from script reads"
+            );
+            assert_eq!(
+                stub.hits.load(Ordering::SeqCst),
+                0,
+                "no HTTP requests when disabled"
+            );
+            client.cancel().await?;
+            stub.task.abort();
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn jev_flag_on_without_usable_credentials_stays_disabled() -> TestResult {
+    on_neo_runtime(async {
+        for blank in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let key_file = dir.path().join("jev.key");
+            if blank {
+                fs::write(&key_file, "   \n\t ")?;
+            }
+            let key_str = key_file.to_string_lossy().into_owned();
+            let vars = [
+                ("NEO_JEV_ENABLED", "1"),
+                ("NEO_JEV_KEY_FILE", key_str.as_str()),
+            ];
+            let neo = Neo::start_with_env(dir, FakeCdp::new(), &vars).await?;
+            neo.until_ready().await?;
+            let client = neo.legacy_client().await?;
+            let desc = client
+                .list_tools(None)
+                .await?
+                .tools
+                .first()
+                .and_then(|t| t.description.clone())
+                .ok_or("description")?
+                .to_string();
+            assert!(
+                !desc.contains("neo.find"),
+                "unusable key must not list Jev helpers"
+            );
+            let result = run(
+                &client,
+                json!({ "code": "await neo.find(page, 'the button');" }),
+                None,
+            )
+            .await?;
+            assert_eq!(result.is_error, Some(true));
+            assert_eq!(outcome(&result)?["error"]["owner"], "host");
+            assert_eq!(outcome(&result)?["error"]["code"], "jev_unavailable");
+            client.cancel().await?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn jev_enabled_serves_structured_stop_log_and_records_stopped_trace() -> TestResult {
+    on_neo_runtime(async {
+        let dir = tempfile::tempdir()?;
+        let key_file = dir.path().join("jev.key");
+        fs::write(&key_file, "mcp-stop-secret-key\n")?;
+        let key_str = key_file.to_string_lossy().into_owned();
+        let vars = [
+            ("NEO_JEV_ENABLED", "1"),
+            ("NEO_JEV_KEY_FILE", key_str.as_str()),
+        ];
+        let neo = Neo::start_with_env(dir, FakeCdp::new(), &vars).await?;
+        neo.until_ready().await?;
+        let client = neo.legacy_client().await?;
+
+        let desc = client
+            .list_tools(None)
+            .await?
+            .tools
+            .first()
+            .and_then(|t| t.description.clone())
+            .ok_or("description")?
+            .to_string();
+        for needle in [
+            "neo.find",
+            "neo.findAll",
+            "neo.check",
+            "neo.choose",
+            "neo.stop",
+            "\"stopped\"",
+        ] {
+            assert!(
+                desc.contains(needle),
+                "enabled MCP description must mention {needle}"
+            );
+        }
+
+        let stop_res = run(
+            &client,
+            json!({
+                "code": "const cart = await context.newPage();\n\
+                         console.log('step 1: verified cart total');\n\
+                         neo.stop(cart, 'checkout unavailable');"
+            }),
+            Some(json!({ "taskId": "jev-stop-task" })),
+        )
+        .await?;
+        assert_ne!(
+            stop_res.is_error,
+            Some(true),
+            "a stop is a normal ok result, not an MCP error: {stop_res:?}"
+        );
+        assert_eq!(outcome(&stop_res)?["status"], "ok");
+        let stopped = stop_res
+            .structured_content
+            .as_ref()
+            .and_then(|c| c.get("value"))
+            .and_then(|v| v.get("stopped"))
+            .ok_or("structuredContent.value.stopped")?;
+        assert_eq!(stopped["call"], "neo.stop");
+        assert_eq!(stopped["why"], "script");
+        assert_eq!(stopped["ask"], "checkout unavailable");
+        assert!(stopped["tab"].as_i64().is_some(), "tab id set: {stopped}");
+        assert_eq!(stopped["url"], "about:blank");
+        let log_lines: Vec<String> = serde_json::from_value(stopped["log"].clone())?;
+        assert_eq!(
+            log_lines,
+            vec![
+                "step 1: verified cart total".to_owned(),
+                "[info] neo.stop \"checkout unavailable\" -> stopped: script".to_owned(),
+            ],
+            "structuredContent alone carries the full console trail"
+        );
+
+        let summary = neo.until_status("jev-stop-task", RunStatus::Ok).await?;
+        let detail = neo
+            .store
+            .run(summary.id)
+            .await?
+            .ok_or("missing trace run")?;
+        let stopped_op = detail
+            .operations
+            .iter()
+            .find(|op| op.error.as_ref().is_some_and(|e| e.code == "stopped"))
+            .ok_or("trace must record the stopped refusal op")?;
+        assert_eq!(stopped_op.outcome, Some(Outcome::Error));
+        assert_eq!(stopped_op.delivery, Some(Delivery::NotSent));
+        assert_eq!(
+            stopped_op
+                .error
+                .as_ref()
+                .map(|e| (e.owner, e.code.as_str())),
+            Some((ErrorOwner::Script, "stopped"))
+        );
+        client.cancel().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn jev_enabled_rotates_key_on_401_without_leaking_secrets() -> TestResult {
+    const STALE_KEY: &str = "mcp-stale-secret-key-111";
+    const FRESH_KEY: &str = "mcp-fresh-secret-key-222";
+
+    on_neo_runtime(async {
+        let dir = tempfile::tempdir()?;
+        let key_file = dir.path().join("jev.key");
+        fs::write(&key_file, format!("{STALE_KEY}\n"))?;
+        let stub = start_jev_stub(key_file.clone(), STALE_KEY, FRESH_KEY).await?;
+        let key_str = key_file.to_string_lossy().into_owned();
+        let vars = [
+            ("NEO_JEV_ENABLED", "1"),
+            ("NEO_JEV_KEY_FILE", key_str.as_str()),
+            ("NEO_JEV_URL", stub.url.as_str()),
+        ];
+        let neo = Neo::start_with_env(dir, FakeCdp::new(), &vars).await?;
+        neo.until_ready().await?;
+        let client = neo.legacy_client().await?;
+
+        let find_res = run(
+            &client,
+            json!({
+                "code": r#"
+                    const input = {
+                        page: { url: 'https://shop.example/cart', title: 'Cart', snapshot: '- button "Pay" [ref=e1]' },
+                        ask: 'the Pay button'
+                    };
+                    const a = await __neo.invoke('neo.find', input);
+                    const b = await __neo.invoke('neo.find', input);
+                    return { a: a.pick.ref, b: b.pick.ref };
+                "#
+            }),
+            Some(json!({ "taskId": "jev-rotate-task" })),
+        )
+        .await?;
+        let wire_text = serde_json::to_string(&find_res)?;
+        assert!(!wire_text.contains(STALE_KEY) && !wire_text.contains(FRESH_KEY));
+        assert_eq!(outcome(&find_res)?["status"], "ok");
+        assert_eq!(
+            find_res
+                .structured_content
+                .as_ref()
+                .and_then(|c| c.get("value")),
+            Some(&json!({ "a": "e1", "b": "e1" }))
+        );
+        assert_eq!(stub.hits.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            stub.seen_auth.lock().map(|g| g.clone()).unwrap_or_default(),
+            vec![
+                format!("Bearer {STALE_KEY}"),
+                format!("Bearer {FRESH_KEY}"),
+                format!("Bearer {FRESH_KEY}"),
+            ]
+        );
+        let rot_summary = neo.until_status("jev-rotate-task", RunStatus::Ok).await?;
+        let rot_detail = neo
+            .store
+            .run(rot_summary.id)
+            .await?
+            .ok_or("missing rot trace")?;
+        let trace_text = format!("{rot_detail:?}");
+        assert!(!trace_text.contains(STALE_KEY) && !trace_text.contains(FRESH_KEY));
+
+        client.cancel().await?;
+        stub.task.abort();
         Ok(())
     })
 }

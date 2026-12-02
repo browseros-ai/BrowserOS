@@ -23,4 +23,4 @@ mod test_config;
 pub use envelope_examples::{EnvelopeExample, envelope_examples};
 pub use envelope_types::{EnvelopeType, envelope_types};
 pub use fake_cdp::{FakeCall, FakeCdp};
-pub use test_config::{CLOSED_XVNC, test_config};
+pub use test_config::{CLOSED_XVNC, test_config, test_config_with_env};

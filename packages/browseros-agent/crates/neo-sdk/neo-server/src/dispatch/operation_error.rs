@@ -286,6 +286,14 @@ error_codes! {
     CAPTCHA_UNAVAILABLE = "captcha_unavailable";
     /// The host did not enable raw CDP in its launch file.
     CDP_UNAVAILABLE = "cdp_unavailable";
+    /// Jev helpers are off: `NEO_JEV_ENABLED` is not `"1"` or `NEO_JEV_KEY_FILE` is not usable.
+    JEV_UNAVAILABLE = "jev_unavailable";
+    /// The Jev service did not answer or refused the request.
+    JEV_DOWN = "jev_down";
+    /// The page snapshot exceeds Jev's input token limit.
+    TOO_BIG = "too_big";
+    /// A Jev helper or `neo.stop` stopped the script early rather than guessing.
+    STOPPED = "stopped";
 
     // neo-playwright's codes. The crate's own error table picks each one's owner, whether
     // it is a timeout and whether Neo can vouch for what happened; builtins/playwright_ops.rs

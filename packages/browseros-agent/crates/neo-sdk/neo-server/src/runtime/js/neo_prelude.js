@@ -1,11 +1,40 @@
-// Neo's task API, launch-gated CDP, and CAPTCHA solver, supplied as the agent's `neo` parameter. Task handles
-// live for one run; their pages are the Playwright provider's shared Page objects.
+// Neo's task API, launch-gated CDP, CAPTCHA solver, and Jev helpers, supplied as the agent's
+// `neo` parameter. Task handles and per-tab Jev state live for one run; pages are the Playwright
+// provider's shared Page objects.
 
 ;(() => {
-  const { provide, refuse } = __neo
+  const { provide, refuse, onReply } = __neo
+  const nativeInvoke = __neo.invoke
+  const nativeCallSite = __neo.callSite
+  const nativeSleep = globalThis.__neo_sleep
+  const dateNow = Date.now
+  const isArray = Array.isArray
+  const FIND_DEFAULT_TIMEOUT_MS = 5000
+  const CHECK_DEFAULT_TIMEOUT_MS = 0
+  const POLL_INTERVAL_MS = 250
+  const JEV_MAX_TOKENS = 250000
+  const MAX_LOOKALIKES = 3
+  const MAX_CHOOSE_OPTIONS = 255
 
-  provide('neo', (_init, { context }) => {
+  provide('neo', (init, { context, page: runPage, NeoError }, internal) => {
     const tasks = new Map()
+    const jevEnabled = init?.jev === true
+    // Tabs already open before this run started: popup following only follows descendants opened
+    // during this run, so a leftover popup from an earlier run never hijacks an explicit tab.
+    const initialTabIds = new Set(
+      isArray(init?.pages)
+        ? init.pages
+            .map((fact) => fact?.tab)
+            .filter((tab) => typeof tab === 'number')
+        : [],
+    )
+    if (typeof init?.page?.tab === 'number') initialTabIds.add(init.page.tab)
+    // Cached tabId -> openerTabId | null for open tabs seen this run, so nested popups (even if
+    // an intermediate popup closes) and synchronous `neo.stop` resolve to the active popup tab.
+    const openerCache = new Map()
+    // Per-tab earlier `neo.find` picks for reuse detection: tabId -> { url, picks: [{ ref, ask }] }.
+    // Cleared for a tab when its URL changes so fresh documents never collide on ref numbers.
+    const picksByTab = new Map()
 
     // Every task operation settles as the Playwright provider's own operations do: before its
     // promise settles, answered or rejected, the context reads every tree that went stale
@@ -14,7 +43,7 @@
     // resolves. A failed read is the settle step's own business and never fails the call.
     const invoke = async (name, input) => {
       try {
-        return await __neo.invoke(name, input)
+        return await nativeInvoke(name, input)
       } finally {
         await context._settleFrames().catch(() => {})
       }
@@ -99,6 +128,715 @@
       }
     }
 
+    function logInfo(line) {
+      if (internal?.log) internal.log('info', line)
+      else globalThis.__neo_log('info', line)
+    }
+
+    function round2(p) {
+      return Math.round(Number(p) * 100) / 100
+    }
+
+    function fmtP(p) {
+      return Number(p).toFixed(2)
+    }
+
+    function toLookalikes(items) {
+      if (!isArray(items)) return []
+      return items.slice(0, MAX_LOOKALIKES).map((item) => ({
+        is: String(item?.label ?? ''),
+        p: round2(item?.p ?? 0),
+        ref: String(item?.ref ?? ''),
+      }))
+    }
+
+    function nextLine(tab, lookalikes, reused) {
+      let line
+      if (typeof tab === 'number') {
+        const findTab = `const page = context.pages().find(p => p.tabId === ${tab})`
+        line =
+          lookalikes.length > 0
+            ? `Not an error; nothing was undone. Carry on by hand on this tab: ${findTab}. Act on a lookalike with page.getByRef(ref), or look with page.ariaSnapshot().`
+            : `Not an error; nothing was undone. Carry on by hand on this tab: ${findTab}. Look with page.ariaSnapshot().`
+      } else {
+        line =
+          'Not an error; nothing was undone. Carry on by hand with page.ariaSnapshot().'
+      }
+      if (typeof reused === 'string' && reused.length > 0) {
+        line += ` Already picked for ${JSON.stringify(reused)}; reuse that locator if you meant the same element.`
+      }
+      return line
+    }
+
+    function raiseStop({
+      call,
+      ask,
+      at,
+      why,
+      tab,
+      url,
+      lookalikes,
+      reused,
+      logSummary,
+    }) {
+      logInfo(logSummary)
+      const log = internal?.recentLogs ? internal.recentLogs() : []
+      const record = {
+        ask,
+        at,
+        call,
+        log,
+        lookalikes,
+        next: nextLine(tab, lookalikes, reused),
+        tab,
+        url,
+        why,
+      }
+      if (internal?.stop) throw internal.stop(record)
+      throw refuse(call, 'stopped', why)
+    }
+
+    function isPageObject(page) {
+      return (
+        page !== null &&
+        typeof page === 'object' &&
+        typeof page.ariaSnapshot === 'function' &&
+        typeof page.getByRef === 'function'
+      )
+    }
+
+    function requirePage(call, page) {
+      if (!isPageObject(page)) {
+        throw refuse(call, 'invalid_input', `${call}: page must be a Page`)
+      }
+    }
+
+    function requireText(call, field, value) {
+      if (typeof value !== 'string' || value.trim().length === 0) {
+        throw refuse(
+          call,
+          'invalid_input',
+          `${call}: ${field} must be a non-empty string`,
+        )
+      }
+    }
+
+    function parseRole(call, options) {
+      if (options.role === undefined) return undefined
+      if (
+        typeof options.role !== 'string' ||
+        options.role.trim().length === 0
+      ) {
+        throw refuse(
+          call,
+          'invalid_input',
+          `${call}: options.role must be a non-empty string`,
+        )
+      }
+      return options.role
+    }
+
+    function parseTimeout(call, options, fallback) {
+      if (options.timeout === undefined) return fallback
+      if (
+        typeof options.timeout !== 'number' ||
+        !Number.isFinite(options.timeout) ||
+        options.timeout < 0
+      ) {
+        throw refuse(
+          call,
+          'invalid_input',
+          `${call}: options.timeout must be a non-negative finite number`,
+        )
+      }
+      return options.timeout
+    }
+
+    function parseOptional(call, options) {
+      if (options.optional === undefined) return false
+      if (typeof options.optional !== 'boolean') {
+        throw refuse(
+          call,
+          'invalid_input',
+          `${call}: options.optional must be a boolean`,
+        )
+      }
+      return options.optional
+    }
+
+    function parseOptionsObject(call, options) {
+      if (options === undefined || options === null) return {}
+      if (typeof options !== 'object' || isArray(options)) {
+        throw refuse(
+          call,
+          'invalid_input',
+          `${call}: options must be an object`,
+        )
+      }
+      return options
+    }
+
+    function isRunDescendantOf(tabId, rootTabId) {
+      if (initialTabIds.has(tabId)) return false
+      let current = openerCache.get(tabId)
+      const seen = new Set([tabId])
+      while (typeof current === 'number' && !seen.has(current)) {
+        if (current === rootTabId) return true
+        if (initialTabIds.has(current)) return false
+        seen.add(current)
+        current = openerCache.get(current)
+      }
+      return false
+    }
+
+    function pickNewestDescendant(rootPage, openPages) {
+      if (!rootPage || typeof rootPage.tabId !== 'number') return rootPage
+      for (let i = openPages.length - 1; i >= 0; i--) {
+        const candidate = openPages[i]
+        if (
+          candidate &&
+          typeof candidate.tabId === 'number' &&
+          candidate.tabId !== rootPage.tabId &&
+          !candidate.isClosed() &&
+          isRunDescendantOf(candidate.tabId, rootPage.tabId)
+        ) {
+          return candidate
+        }
+      }
+      return rootPage
+    }
+
+    // Which tab opened which, as this run's `popup` events tell it, so the synchronous `neo.stop`
+    // names the popup a click just opened: it cannot await `resolveTargetPage`'s `page.opener`
+    // reads. Rust delivers a page's events only to a listener attached before they happened, and
+    // holds the click's reply until the pump has handed them over, so the run's page is watched
+    // from the run's start (or from the reply that opens its tab), and every page Jev resolves
+    // from then on. A popup no helper resolved stays unwatched: a listener marks its page as one
+    // the script works on, whose frame reads then hold every statement, even while its renderer
+    // is busy.
+    const watchedPages = new WeakSet()
+
+    function watchPopups(page) {
+      if (
+        !jevEnabled ||
+        !isPageObject(page) ||
+        typeof page.tabId !== 'number' ||
+        page.isClosed() ||
+        watchedPages.has(page)
+      ) {
+        return
+      }
+      watchedPages.add(page)
+      const openerTab = page.tabId
+      page.on('popup', (popup) => {
+        // Only a tab the context knows from Rust's facts and that was not open before the run.
+        // The first opener recorded, by this event or by `page.opener`, stays.
+        if (
+          isPageObject(popup) &&
+          typeof popup.tabId === 'number' &&
+          popup.tabId !== openerTab &&
+          !initialTabIds.has(popup.tabId) &&
+          !openerCache.has(popup.tabId) &&
+          context._knownPages().includes(popup)
+        ) {
+          openerCache.set(popup.tabId, openerTab)
+        }
+      })
+    }
+
+    if (jevEnabled && isPageObject(runPage)) {
+      if (typeof runPage.tabId === 'number') {
+        watchPopups(runPage)
+      } else {
+        // Listening on the run's page before it has a tab would open one. The reply that gives
+        // it a tab (`defaultPage`, or a task pick's `pickedPage`) binds it in the Playwright
+        // prelude's reply listener, which runs before this one, registered later.
+        onReply(() => {
+          try {
+            watchPopups(runPage)
+          } catch {
+            // This runs inside another op's reply, which a failed watch must not fail.
+          }
+        })
+      }
+    }
+
+    async function resolveTargetPage(rootPage) {
+      if (!rootPage || typeof rootPage.tabId !== 'number') return rootPage
+      watchPopups(rootPage)
+      let openPages = null
+      try {
+        // Empty site: prelude discovery must not move the task's acted_on tab.
+        const listed = await nativeInvoke('context.pages', {}, { site: '' })
+        if (isArray(listed?.pages)) {
+          openPages = []
+          for (const entry of listed.pages) {
+            const p =
+              (typeof context._pageFromResult === 'function'
+                ? context._pageFromResult(entry?.page, entry?.url)
+                : null) ?? entry?.page
+            if (!p || typeof p.tabId !== 'number') continue
+            if (!p.isClosed()) openPages.push(p)
+          }
+        }
+      } catch {
+        // Synthetic test harnesses may not register `context.pages`.
+      }
+      if (openPages === null) {
+        openPages = context
+          ._knownPages()
+          .filter((p) => typeof p.tabId === 'number' && !p.isClosed())
+      }
+      const unknown = openPages.filter(
+        (p) =>
+          p.tabId !== rootPage.tabId &&
+          !initialTabIds.has(p.tabId) &&
+          !openerCache.has(p.tabId),
+      )
+      if (unknown.length > 0) {
+        await Promise.all(
+          unknown.map(async (candidate) => {
+            try {
+              const reply = await nativeInvoke(
+                'page.opener',
+                { page: candidate },
+                { site: '' },
+              )
+              const opener = reply?.opener
+              openerCache.set(
+                candidate.tabId,
+                opener && typeof opener.tabId === 'number'
+                  ? opener.tabId
+                  : null,
+              )
+            } catch {
+              // Ignore an unreadable or closed sibling tab rather than failing the target page.
+            }
+          }),
+        )
+      }
+      const targetPage = pickNewestDescendant(rootPage, openPages)
+      // Jev acts in this popup now, so a popup it opens is followed as this one was.
+      watchPopups(targetPage)
+      return targetPage
+    }
+
+    function resolveTargetPageSync(rootPage) {
+      if (!rootPage || typeof rootPage.tabId !== 'number') return rootPage
+      return pickNewestDescendant(rootPage, context._knownPages())
+    }
+
+    async function capturePage(targetPage, includeText) {
+      const options = includeText
+        ? { text: true, maxTokens: JEV_MAX_TOKENS }
+        : { maxTokens: JEV_MAX_TOKENS }
+      const snapshot = await targetPage.ariaSnapshot(options)
+      const url =
+        typeof targetPage.url === 'function' ? String(targetPage.url()) : ''
+      const title =
+        typeof targetPage._title === 'string' ? targetPage._title : ''
+      return { url, title, snapshot: String(snapshot) }
+    }
+
+    function tabPicks(tabId, url) {
+      if (typeof tabId !== 'number') return []
+      const entry = picksByTab.get(tabId)
+      if (!entry || entry.url !== url) return []
+      return entry.picks
+    }
+
+    function recordPick(tabId, url, ref, ask) {
+      if (typeof tabId !== 'number') return
+      let entry = picksByTab.get(tabId)
+      if (!entry || entry.url !== url) {
+        entry = { url, picks: [] }
+        picksByTab.set(tabId, entry)
+      }
+      entry.picks.push({ ref, ask })
+    }
+
+    async function invokeJev(call, input, site, ask, targetPage, url) {
+      try {
+        return await nativeInvoke(call, input, { site })
+      } catch (error) {
+        if (
+          error instanceof NeoError &&
+          (error.code === 'jev_down' || error.code === 'too_big')
+        ) {
+          const why = error.code
+          const tab =
+            typeof targetPage?.tabId === 'number' ? targetPage.tabId : null
+          raiseStop({
+            call,
+            ask,
+            at: site,
+            why,
+            tab,
+            url,
+            lookalikes: [],
+            reused: null,
+            logSummary: `${call} ${JSON.stringify(ask)} -> stopped: ${why}`,
+          })
+        }
+        throw error
+      }
+    }
+
+    function formatLookalikeTrail(lookalikes) {
+      if (lookalikes.length === 0) return ''
+      return ` · ${lookalikes.map((item) => `${item.ref} ${fmtP(item.p)}`).join(' · ')}`
+    }
+
+    function samePage(prev, tab, pageText) {
+      return (
+        prev !== null &&
+        prev.tab === tab &&
+        prev.url === pageText.url &&
+        prev.title === pageText.title &&
+        prev.snapshot === pageText.snapshot
+      )
+    }
+
+    async function find(page, ask, options) {
+      const site = nativeCallSite()
+      if (!jevEnabled) {
+        return await nativeInvoke(
+          'neo.find',
+          {
+            page: { url: '', title: '', snapshot: '' },
+            ask: typeof ask === 'string' ? ask : '',
+          },
+          { site },
+        )
+      }
+      requirePage('neo.find', page)
+      requireText('neo.find', 'ask', ask)
+      const opts = parseOptionsObject('neo.find', options)
+      const role = parseRole('neo.find', opts)
+      const timeout = parseTimeout('neo.find', opts, FIND_DEFAULT_TIMEOUT_MS)
+      const optional = parseOptional('neo.find', opts)
+      const deadline = dateNow() + timeout
+      let lastLook = null
+
+      for (;;) {
+        const targetPage = await resolveTargetPage(page)
+        const pageText = await capturePage(targetPage, false)
+        const tab =
+          typeof targetPage.tabId === 'number' ? targetPage.tabId : null
+        let verdict
+        if (samePage(lastLook, tab, pageText)) {
+          verdict = lastLook.verdict
+        } else {
+          const picked = tabPicks(tab, pageText.url)
+          const payload = {
+            page: pageText,
+            ask,
+            ...(role === undefined ? {} : { role }),
+            ...(picked.length === 0 ? {} : { picked }),
+          }
+          verdict = await invokeJev(
+            'neo.find',
+            payload,
+            site,
+            ask,
+            targetPage,
+            pageText.url,
+          )
+          lastLook = {
+            tab,
+            url: pageText.url,
+            title: pageText.title,
+            snapshot: pageText.snapshot,
+            verdict,
+          }
+        }
+        if (verdict.outcome === 'found' && verdict.pick) {
+          const pick = verdict.pick
+          recordPick(tab, pageText.url, pick.ref, ask)
+          logInfo(
+            `neo.find ${JSON.stringify(ask)} -> ${pick.ref} ${pick.label} p${fmtP(pick.p)}`,
+          )
+          return targetPage.getByRef(pick.ref)
+        }
+        if (verdict.outcome === 'ambiguous') {
+          const lookalikes = toLookalikes(verdict.lookalikes)
+          if (optional) {
+            logInfo(
+              `neo.find ${JSON.stringify(ask)} -> null (ambiguous${formatLookalikeTrail(lookalikes)})`,
+            )
+            return null
+          }
+          const reused = verdict.flags?.reused ?? null
+          raiseStop({
+            call: 'neo.find',
+            ask,
+            at: site,
+            why: 'ambiguous',
+            tab,
+            url: pageText.url,
+            lookalikes,
+            reused,
+            logSummary: `neo.find ${JSON.stringify(ask)} -> stopped: ambiguous${formatLookalikeTrail(lookalikes)}`,
+          })
+        }
+        const remaining = deadline - dateNow()
+        if (remaining > 0) {
+          await nativeSleep(Math.min(POLL_INTERVAL_MS, remaining))
+          continue
+        }
+        if (optional) {
+          logInfo(`neo.find ${JSON.stringify(ask)} -> null (not_found)`)
+          return null
+        }
+        const lookalikes = toLookalikes(verdict.lookalikes)
+        raiseStop({
+          call: 'neo.find',
+          ask,
+          at: site,
+          why: 'not_found',
+          tab,
+          url: pageText.url,
+          lookalikes,
+          reused: null,
+          logSummary: `neo.find ${JSON.stringify(ask)} -> stopped: not_found${formatLookalikeTrail(lookalikes)}`,
+        })
+      }
+    }
+
+    async function findAll(page, ask, options) {
+      const site = nativeCallSite()
+      if (!jevEnabled) {
+        return await nativeInvoke(
+          'neo.findAll',
+          {
+            page: { url: '', title: '', snapshot: '' },
+            ask: typeof ask === 'string' ? ask : '',
+          },
+          { site },
+        )
+      }
+      requirePage('neo.findAll', page)
+      requireText('neo.findAll', 'ask', ask)
+      const opts = parseOptionsObject('neo.findAll', options)
+      const role = parseRole('neo.findAll', opts)
+      const targetPage = await resolveTargetPage(page)
+      const pageText = await capturePage(targetPage, false)
+      const tab = typeof targetPage.tabId === 'number' ? targetPage.tabId : null
+      const payload = {
+        page: pageText,
+        ask,
+        ...(role === undefined ? {} : { role }),
+      }
+      const verdict = await invokeJev(
+        'neo.findAll',
+        payload,
+        site,
+        ask,
+        targetPage,
+        pageText.url,
+      )
+      if (isArray(verdict.unsure) && verdict.unsure.length > 0) {
+        const lookalikes = toLookalikes(verdict.unsure)
+        raiseStop({
+          call: 'neo.findAll',
+          ask,
+          at: site,
+          why: 'unsure',
+          tab,
+          url: pageText.url,
+          lookalikes,
+          reused: null,
+          logSummary: `neo.findAll ${JSON.stringify(ask)} -> stopped: unsure${formatLookalikeTrail(lookalikes)}`,
+        })
+      }
+      const picks = isArray(verdict.picks) ? verdict.picks : []
+      const refs =
+        picks.length === 0
+          ? ''
+          : `: ${picks
+              .slice(0, 5)
+              .map((pick) => pick.ref)
+              .join(', ')}${picks.length > 5 ? ', …' : ''}`
+      logInfo(
+        `neo.findAll ${JSON.stringify(ask)} -> ${picks.length} match${picks.length === 1 ? '' : 'es'}${refs}`,
+      )
+      return picks.map((pick) => targetPage.getByRef(pick.ref))
+    }
+
+    async function check(page, claim, options) {
+      const site = nativeCallSite()
+      if (!jevEnabled) {
+        return await nativeInvoke(
+          'neo.check',
+          {
+            page: { url: '', title: '', snapshot: '' },
+            claim: typeof claim === 'string' ? claim : '',
+          },
+          { site },
+        )
+      }
+      requirePage('neo.check', page)
+      requireText('neo.check', 'claim', claim)
+      const opts = parseOptionsObject('neo.check', options)
+      const timeout = parseTimeout('neo.check', opts, CHECK_DEFAULT_TIMEOUT_MS)
+      const deadline = dateNow() + timeout
+      let lastLook = null
+
+      for (;;) {
+        const targetPage = await resolveTargetPage(page)
+        const pageText = await capturePage(targetPage, true)
+        const tab =
+          typeof targetPage.tabId === 'number' ? targetPage.tabId : null
+        let verdict
+        if (samePage(lastLook, tab, pageText)) {
+          verdict = lastLook.verdict
+        } else {
+          verdict = await invokeJev(
+            'neo.check',
+            { page: pageText, claim },
+            site,
+            claim,
+            targetPage,
+            pageText.url,
+          )
+          lastLook = {
+            tab,
+            url: pageText.url,
+            title: pageText.title,
+            snapshot: pageText.snapshot,
+            verdict,
+          }
+        }
+        if (!verdict.unsure && verdict.yes === true) {
+          logInfo(
+            `neo.check ${JSON.stringify(claim)} -> true p${fmtP(verdict.p)}`,
+          )
+          return true
+        }
+        const remaining = deadline - dateNow()
+        if (remaining > 0) {
+          await nativeSleep(Math.min(POLL_INTERVAL_MS, remaining))
+          continue
+        }
+        if (verdict.unsure) {
+          raiseStop({
+            call: 'neo.check',
+            ask: claim,
+            at: site,
+            why: 'unsure',
+            tab,
+            url: pageText.url,
+            lookalikes: [],
+            reused: null,
+            logSummary: `neo.check ${JSON.stringify(claim)} -> stopped: unsure p${fmtP(verdict.p)}`,
+          })
+        }
+        logInfo(
+          `neo.check ${JSON.stringify(claim)} -> false p${fmtP(verdict.p)}`,
+        )
+        return false
+      }
+    }
+
+    async function choose(page, question, options) {
+      const site = nativeCallSite()
+      if (!jevEnabled) {
+        return await nativeInvoke(
+          'neo.choose',
+          {
+            page: { url: '', title: '', snapshot: '' },
+            question: typeof question === 'string' ? question : '',
+            options: isArray(options) ? options.map(String) : [],
+          },
+          { site },
+        )
+      }
+      requirePage('neo.choose', page)
+      requireText('neo.choose', 'question', question)
+      if (
+        !isArray(options) ||
+        options.length === 0 ||
+        options.length > MAX_CHOOSE_OPTIONS ||
+        !options.every((item) => typeof item === 'string')
+      ) {
+        throw refuse(
+          'neo.choose',
+          'invalid_input',
+          `neo.choose: options must be an array of 1 to ${MAX_CHOOSE_OPTIONS} strings`,
+        )
+      }
+      const targetPage = await resolveTargetPage(page)
+      const pageText = await capturePage(targetPage, true)
+      const tab = typeof targetPage.tabId === 'number' ? targetPage.tabId : null
+      const verdict = await invokeJev(
+        'neo.choose',
+        { page: pageText, question, options },
+        site,
+        question,
+        targetPage,
+        pageText.url,
+      )
+      if (verdict.clear === true) {
+        logInfo(
+          `neo.choose ${JSON.stringify(question)} -> ${JSON.stringify(verdict.choice)} p${fmtP(verdict.p)}`,
+        )
+        return verdict.choice
+      }
+      const ranked = isArray(verdict.ranked)
+        ? verdict.ranked
+            .slice(0, MAX_LOOKALIKES)
+            .map(([option, p]) => `${JSON.stringify(option)} ${fmtP(p)}`)
+            .join(' · ')
+        : ''
+      raiseStop({
+        call: 'neo.choose',
+        ask: question,
+        at: site,
+        why: 'unsure',
+        tab,
+        url: pageText.url,
+        lookalikes: [],
+        reused: null,
+        logSummary: `neo.choose ${JSON.stringify(question)} -> stopped: unsure${ranked ? ` · ${ranked}` : ''}`,
+      })
+    }
+
+    function stop(page, why) {
+      const site = nativeCallSite()
+      if (!jevEnabled) {
+        if (internal?.failSync) {
+          throw internal.failSync('neo.stop', {}, site, {
+            code: 'jev_unavailable',
+            owner: 'host',
+            message:
+              'Jev helpers are off: set NEO_JEV_ENABLED=1 and a readable NEO_JEV_KEY_FILE',
+          })
+        }
+        throw refuse(
+          'neo.stop',
+          'method_unavailable',
+          'Jev helpers are off: set NEO_JEV_ENABLED=1 and a readable NEO_JEV_KEY_FILE',
+        )
+      }
+      const targetPage = isPageObject(page) ? resolveTargetPageSync(page) : page
+      const ask = why === undefined || why === null ? '' : String(why)
+      const tab =
+        typeof targetPage?.tabId === 'number' ? targetPage.tabId : null
+      const url =
+        typeof targetPage?.url === 'function' ? String(targetPage.url()) : ''
+      raiseStop({
+        call: 'neo.stop',
+        ask,
+        at: site,
+        why: 'script',
+        tab,
+        url,
+        lookalikes: [],
+        reused: null,
+        logSummary: `neo.stop ${JSON.stringify(ask)} -> stopped: script`,
+      })
+    }
+
     return Object.freeze({
       createTask: async (name) =>
         Task._from(
@@ -110,7 +848,7 @@
       cdp: async (method, params = {}, { page } = {}) =>
         // CDP results are JSON data, even when a site returns keys that look like SDK handles.
         JSON.parse(
-          await __neo.invoke('neo.cdp', {
+          await nativeInvoke('neo.cdp', {
             method,
             params,
             ...(page === undefined ? {} : { page }),
@@ -118,6 +856,11 @@
         ),
       // Every completed CAPTCHA solve returns a factual result object describing what Neo did.
       solveCaptcha: (page) => invoke('neo.solveCaptcha', { page }),
+      find,
+      findAll,
+      check,
+      choose,
+      stop,
     })
   })
 })()

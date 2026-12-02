@@ -102,6 +102,8 @@ axum.workspace = true
 base64.workspace = true
 # neo.solveCaptcha: detection and the paid providers, one solver per process.
 neo-captcha.workspace = true
+# neo.find, findAll, check, choose: Jev decisions over page snapshots, one client per process.
+neo-jev.workspace = true
 browseros-cdp.workspace = true
 # `ts-rs`: the tab id and viewport size in the run envelope print as TypeScript.
 browseros-core = { workspace = true, features = ["ts-rs"] }

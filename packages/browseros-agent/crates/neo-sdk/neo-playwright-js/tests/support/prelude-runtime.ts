@@ -146,6 +146,8 @@ export function loadPrelude(
       observed?: Observation | null
       /** Every tab's frame-tree version when the run started (`RunInit.frames`). */
       frames?: { tab: number; version: number }[]
+      /** Whether the run may use Jev's helpers (`RunInit.jev`); read by `withNeo`'s `neo`. */
+      jev?: boolean
     }
     /** The prelude's source; the committed asset when absent (build.ts passes a fresh build). */
     prelude?: string
