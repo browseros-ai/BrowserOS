@@ -179,6 +179,12 @@ export interface StartNeoOptions {
   readonly runStamp: string
   readonly image: string
   readonly jev: boolean
+  /**
+   * Neo's `tabs.idleCloseSeconds` for this container. Neo closes a tab nobody used for that long
+   * (30 minutes by default), so it must exceed the task's time limit or the task's tab can vanish
+   * mid-run. Neo accepts 60 to 86,400.
+   */
+  readonly idleCloseSeconds: number
   readonly signal?: AbortSignal
 }
 
