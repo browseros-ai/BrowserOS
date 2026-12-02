@@ -30,7 +30,8 @@ export function step(
   }
 }
 
-type RunLine = Extract<NeoRunLine, { kind: 'run' }>
+/** The line of a step whose record Neo kept, as opposed to a `missing` one. */
+export type RunLine = Extract<NeoRunLine, { kind: 'run' }>
 
 /** The record Neo kept of one step: by default one page, and no screenshot or download. */
 export function runLine(
