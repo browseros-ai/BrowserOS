@@ -429,7 +429,17 @@ describe('runEval', () => {
       ['fix-002', 'not_run'],
     ])
     expect(summary.stoppedBy).toBe('neo_not_removed')
-    expect(summary.verdicts[0]?.notes[0]).toContain('run `cleanup`')
+    expect(summary.verdicts[0]?.notes[0]).toBe(
+      'Neo was not removed, so the task was not graded: run `cleanup`, then run it again with --tasks fix-001',
+    )
+    expect(events.filter((event) => event.startsWith('judge:'))).toEqual([])
+
+    // A re-grade cannot grade it either: attempt.json still says Neo was not removed.
+    const regraded = await gradeRun(
+      { runDir: summary.runDir, judge: settings.judge, maxUsd: 1 },
+      { models, grade, log: () => {} },
+    )
+    expect(statuses(regraded.verdicts)).toEqual(statuses(summary.verdicts))
     expect(events.filter((event) => event.startsWith('judge:'))).toEqual([])
   })
 })

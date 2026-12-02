@@ -139,8 +139,13 @@ async function writeVerdict(dir: string, verdict: Verdict): Promise<Verdict> {
   return verdict
 }
 
-const NOT_REMOVED_NOTE =
-  'Neo was not removed, so the task was not graded: run `cleanup`, then `grade <run-dir>`'
+/**
+ * The grader takes only an attempt whose Neo is gone, and its attempt.json stays `neoRemoved: false`
+ * even after `cleanup` removes the container. So `grade <run-dir>` cannot help; the task runs again.
+ */
+function notRemovedNote(taskId: string): string {
+  return `Neo was not removed, so the task was not graded: run \`cleanup\`, then run it again with --tasks ${taskId}`
+}
 
 /**
  * Grades one attempt whose Neo is gone. A grader that throws is our side failing, so the task
@@ -216,7 +221,7 @@ export async function runEval(
       log(
         inAttempt
           ? 'Ctrl-C: stopping the run; removing this task’s Neo first.'
-          : 'Ctrl-C: stopping the run after the current step.',
+          : 'Ctrl-C: stopping the run once the current grading is done.',
       )
       interrupt.abort('interrupted')
     } else if (inAttempt) {
@@ -260,11 +265,13 @@ export async function runEval(
         verdicts.push(
           await writeVerdict(
             join(runDir, task.id),
-            ungraded(task, 'incomplete:neo_down', attempt, [NOT_REMOVED_NOTE]),
+            ungraded(task, 'incomplete:neo_down', attempt, [
+              notRemovedNote(task.id),
+            ]),
           ),
         )
         stoppedBy = 'neo_not_removed'
-        log(`${task.id}: ${NOT_REMOVED_NOTE}`)
+        log(`${task.id}: ${notRemovedNote(task.id)}`)
         continue
       }
       const verdict = await grade(
@@ -356,7 +363,9 @@ export async function gradeRun(
     } else if (!attempt.neoRemoved) {
       verdict = await writeVerdict(
         dir,
-        ungraded(task, 'incomplete:neo_down', attempt, [NOT_REMOVED_NOTE]),
+        ungraded(task, 'incomplete:neo_down', attempt, [
+          notRemovedNote(task.id),
+        ]),
       )
     } else if (budget.refused()) {
       stoppedBy = 'spend_cap'
