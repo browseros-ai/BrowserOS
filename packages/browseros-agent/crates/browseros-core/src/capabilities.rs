@@ -82,6 +82,7 @@ impl NativeFeature {
             Self::ProfileTargeting => 1,
             Self::Credentials => 1 << 1,
             Self::PaymentCards => 1 << 2,
+            Self::ClosedTabGroups => 1 << 3,
         }
     }
 
@@ -94,6 +95,7 @@ impl NativeFeature {
             }
             Self::Credentials => "saved passwords are not part of this computer's plan",
             Self::PaymentCards => "saved payment cards are not part of this computer's plan",
+            Self::ClosedTabGroups => "closed saved tab groups are not part of this computer's plan",
         }
     }
 
