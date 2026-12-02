@@ -1,0 +1,233 @@
+import { describe, expect, it } from 'bun:test'
+import { spawnSync } from 'node:child_process'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { bunVersionProblem } from './cli'
+import { type CliDefaults, parseCommand, UsageError } from './cli-args'
+import { BACKUP_TASKS, TEN_TASKS } from './odysseys'
+import { DEFAULTS } from './types'
+
+const PACKAGE = join(import.meta.dir, '..')
+const CLI = join(import.meta.dir, 'cli.ts')
+const defaults: CliDefaults = {
+  settings: DEFAULTS,
+  tasks: TEN_TASKS,
+  backups: BACKUP_TASKS,
+}
+
+function cli(args: string[], env: Record<string, string | undefined> = {}) {
+  const merged: Record<string, string> = {}
+  for (const [key, value] of Object.entries({ ...process.env, ...env }))
+    if (value !== undefined) merged[key] = value
+  const child = spawnSync(process.execPath, [CLI, ...args], {
+    cwd: PACKAGE,
+    env: merged,
+    encoding: 'utf8',
+    timeout: 30_000,
+  })
+  return { code: child.status, stdout: child.stdout, stderr: child.stderr }
+}
+
+describe('the Bun version gate', () => {
+  it('passes 1.4.2 and anything newer, compared as numbers', () => {
+    for (const version of [
+      '1.4.2',
+      '1.4.10',
+      '1.10.0',
+      '2.0.0',
+      '1.5.0-canary.3',
+    ])
+      expect(bunVersionProblem(version)).toBeNull()
+  })
+
+  it('refuses older Bun, and not-Bun, naming the pinned fix', () => {
+    for (const version of ['1.3.8', '1.4.1', '0.9.9', undefined]) {
+      const problem = bunVersionProblem(version)
+      expect(problem).toContain('needs Bun 1.4.2 or newer')
+      expect(problem).toContain('bunx bun@1.4.2 src/cli.ts')
+    }
+  })
+
+  it('imports none of our modules statically, so the gate runs before node:sqlite is needed', async () => {
+    const imports = new Bun.Transpiler({ loader: 'ts' }).scanImports(
+      await Bun.file(CLI).text(),
+    )
+    const paths = (kind: string) =>
+      imports.filter((entry) => entry.kind === kind).map(({ path }) => path)
+    // The scanner does see this file's imports: the lazy ones, after the gate.
+    expect(paths('dynamic-import')).toContain('./cli-args')
+    expect(paths('dynamic-import')).toContain('./run-eval')
+    for (const path of paths('import-statement')) {
+      expect(path).toStartWith('node:')
+    }
+  })
+
+  const oldBun = [Bun.which('bun'), join(homedir(), '.bun', 'bin', 'bun')]
+    .filter((path): path is string => path !== null)
+    .find((path) => {
+      const version = spawnSync(path, ['--version'], { encoding: 'utf8' })
+      return (
+        version.status === 0 &&
+        bunVersionProblem(version.stdout.trim()) !== null
+      )
+    })
+
+  it.skipIf(oldBun === undefined)(
+    'stops a real older Bun with the fix and a non-zero exit',
+    () => {
+      const child = spawnSync(oldBun as string, [CLI, 'run'], {
+        cwd: PACKAGE,
+        encoding: 'utf8',
+      })
+      expect(child.status).toBe(2)
+      expect(child.stderr).toContain('needs Bun 1.4.2 or newer')
+    },
+  )
+})
+
+describe('parseCommand', () => {
+  it('runs the ten tasks with the design defaults when given no flags', () => {
+    const command = parseCommand(['run'], defaults)
+    expect(command).toEqual({
+      kind: 'run',
+      tasks: TEN_TASKS,
+      settings: DEFAULTS,
+    })
+  })
+
+  it('applies every run flag to its own setting only', () => {
+    const command = parseCommand(
+      [
+        'run',
+        '--tasks',
+        'cmub-020, cmub-042',
+        '--max-usd',
+        '12.5',
+        '--model',
+        'gpt-other',
+        '--effort',
+        'high',
+        '--judge-model',
+        'gpt-judge',
+        '--judge-effort',
+        'medium',
+        '--judge-passes',
+        '3',
+        '--max-turns',
+        '40',
+        '--max-minutes',
+        '30',
+        '--jev',
+        'on',
+        '--image',
+        'neo-sdk:test',
+      ],
+      defaults,
+    )
+    expect(command).toEqual({
+      kind: 'run',
+      tasks: ['cmub-020', 'cmub-042'],
+      image: 'neo-sdk:test',
+      settings: {
+        ...DEFAULTS,
+        agent: { ...DEFAULTS.agent, modelId: 'gpt-other', effort: 'high' },
+        limits: { ...DEFAULTS.limits, maxTurns: 40, minutes: 30 },
+        judge: {
+          ...DEFAULTS.judge,
+          model: {
+            ...DEFAULTS.judge.model,
+            modelId: 'gpt-judge',
+            effort: 'medium',
+          },
+          passes: 3,
+        },
+        maxUsd: 12.5,
+        jev: true,
+      },
+    })
+  })
+
+  it('re-grades with only the judge flags given, and resolves the folder', () => {
+    expect(
+      parseCommand(['grade', 'runs/x', '--judge-passes', '3'], defaults),
+    ).toEqual({
+      kind: 'grade',
+      runDir: join(process.cwd(), 'runs/x'),
+      judge: { passes: 3 },
+      maxUsd: DEFAULTS.maxUsd,
+    })
+  })
+
+  it('treats no command and --help as help, and parses cleanup', () => {
+    expect(parseCommand([], defaults)).toEqual({ kind: 'help' })
+    expect(parseCommand(['run', '--help'], defaults)).toEqual({ kind: 'help' })
+    expect(parseCommand(['cleanup'], defaults)).toEqual({ kind: 'cleanup' })
+  })
+
+  it('refuses bad input with a plain sentence', () => {
+    const cases: Array<[string[], string]> = [
+      [['run', '--minutes', '5'], "Unknown option '--minutes'"],
+      [['run', '--fake-model'], "Unknown option '--fake-model'"],
+      [['run', '--effort', 'max'], '--effort must be one of'],
+      [['run', '--judge-effort', 'huge'], '--judge-effort must be one of'],
+      [['run', '--jev', 'maybe'], '--jev must be on or off'],
+      [['run', '--max-usd=-1'], '--max-usd needs a number above 0'],
+      [['run', '--max-usd', '0'], '--max-usd needs a number above 0'],
+      [['run', '--max-usd', 'lots'], '--max-usd needs a number above 0'],
+      [['run', '--max-turns', '1.5'], '--max-turns needs a whole number'],
+      [['run', '--max-minutes', '1441'], '--max-minutes can be at most 1440'],
+      [['run', '--judge-passes', '0'], '--judge-passes needs a number above 0'],
+      [['run', '--tasks', 'a,b,a'], '--tasks names a twice'],
+      [['run', '--tasks', ' , '], '--tasks needs at least one id'],
+      [['run', 'extra'], 'run takes no arguments'],
+      [['grade'], 'grade needs a run folder'],
+      [['grade', 'runs/x', '--max-turns', '5'], '--max-turns is a run flag'],
+      [['cleanup', '--image', 'x'], 'cleanup takes no arguments or flags'],
+      [['launch'], 'unknown command "launch"'],
+    ]
+    for (const [argv, wanted] of cases) {
+      expect(() => parseCommand(argv, defaults)).toThrow(UsageError)
+      expect(() => parseCommand(argv, defaults)).toThrow(wanted)
+    }
+  })
+})
+
+describe('the cli process', () => {
+  it('refuses a judge the catalog cannot price before any Neo or paid call', () => {
+    // No API key at all, so nothing here could reach OpenAI even if the order were wrong.
+    const result = cli(['run', '--judge-model', 'made-up-model'], {
+      OPENAI_API_KEY: undefined,
+    })
+    expect(result.code).toBe(2)
+    expect(result.stderr).toContain('preflight refused')
+    expect(result.stderr).toContain(
+      "judge model openai/made-up-model is not in pi-ai's catalog, so the spend cap cannot price it",
+    )
+    expect(result.stderr).toContain('--judge-model <id>')
+    expect(result.stderr).toContain('OPENAI_API_KEY is not set')
+    expect(result.stderr).not.toContain('Docker')
+  })
+
+  it('prints usage for --help and exits 0', () => {
+    const result = cli(['--help'])
+    expect(result.code).toBe(0)
+    expect(result.stdout).toContain(
+      '--max-minutes N      minutes per task (90)',
+    )
+    expect(result.stdout).toContain(
+      `backups, to name in --tasks for a task that cannot run: ${BACKUP_TASKS.join(' ')}`,
+    )
+  })
+
+  it('exits 2 on a usage error', () => {
+    const result = cli(['run', '--minutes', '5'])
+    expect(result.code).toBe(2)
+    expect(result.stderr).toContain("Unknown option '--minutes'")
+  })
+
+  it('exits 2 when grade is pointed at a folder that is not a run', () => {
+    const result = cli(['grade', PACKAGE])
+    expect(result.code).toBe(2)
+    expect(result.stderr).toContain('has no run.json')
+  })
+})

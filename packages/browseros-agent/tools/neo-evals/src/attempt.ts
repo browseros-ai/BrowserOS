@@ -1,0 +1,332 @@
+/**
+ * One attempt: one task on one fresh Neo, from start to `attempt.json`.
+ *
+ *   instruction.md → startNeo → step 0 (the harness opens the start URL) → runAgent (model ⇄ neo_run)
+ *     → collectEvidence (only while Neo is up) → stop() → attempt.json
+ *
+ * Teardown is the invariant this module exists for. `stop()` runs in `finally` on every path
+ * (answer, turn limit, time limit, Ctrl-C, Neo down, spend cap, a thrown error), and `attempt.json`
+ * is written after it, with `neoRemoved: true` only once `stop()` resolved. The grader refuses an
+ * attempt whose Neo is still up, so grading never overlaps a live browser.
+ *
+ * pi-durable cannot say why a run stopped: a time-limit stop and Ctrl-C both end as `aborted`, a
+ * spend-cap refusal as `model_error`. So every stop this module causes goes through one
+ * AbortController, and its reason (an `AbortReason`; the first abort wins) becomes the record's.
+ */
+
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { runAgent } from './agent'
+import type { Budget } from './budget'
+import {
+  type AbortReason,
+  type AgentOutcome,
+  type AttemptRecord,
+  type EvidenceSummary,
+  NeoDownError,
+  type NeoInstance,
+  type PublicTask,
+  type RunReply,
+  type RunRequest,
+  type RunSettings,
+  SpendCapError,
+  type StartNeo,
+  type StopReason,
+} from './types'
+
+/** Wall time, injectable so a test can end the time limit without waiting 90 minutes. */
+export interface Clock {
+  now(): number
+  /** Calls `fire` once after `ms`. Returns a function that cancels it. */
+  timer(ms: number, fire: () => void): () => void
+}
+
+export const systemClock: Clock = {
+  now: () => Date.now(),
+  timer(ms, fire) {
+    const handle = setTimeout(fire, ms)
+    return () => clearTimeout(handle)
+  },
+}
+
+export interface AttemptDeps {
+  readonly startNeo: StartNeo
+  /** The run's one budget. Agent calls go through its `models`; its spend delta is this task's cost. */
+  readonly budget: Budget
+  readonly settings: RunSettings
+  /** The run's stamp. Neo labels every Docker object with it, so cleanup can find them by label. */
+  readonly runStamp: string
+  readonly clock: Clock
+  /** Aborted on Ctrl-C. The attempt then ends `interrupted`, after its full teardown. */
+  readonly interrupt?: AbortSignal
+  readonly log?: (line: string) => void
+}
+
+/** Neo accepts `tabs.idleCloseSeconds` up to this. */
+const IDLE_CLOSE_MAX_SECONDS = 86_400
+/** Margin past the time limit, so the agent's tab outlives the task even when left idle. */
+const IDLE_CLOSE_MARGIN_SECONDS = 600
+
+/** Neo closes a tab idle this long. It must exceed the task's time limit, or the tab can vanish mid-task. */
+export function idleCloseSeconds(minutes: number): number {
+  return Math.min(
+    IDLE_CLOSE_MAX_SECONDS,
+    Math.ceil(minutes * 60) + IDLE_CLOSE_MARGIN_SECONDS,
+  )
+}
+
+/** The same two fields the model's first message holds (design §3), kept for a human reader. */
+function instructionText(task: PublicTask): string {
+  return `${task.instruction.trim()}\n\nStart URL: ${task.startUrl}\n`
+}
+
+/** Step 0: the harness, not the model, opens the start page, so the model's first turn starts there. */
+function startPageScript(startUrl: string): string {
+  return `await page.goto(${JSON.stringify(startUrl)}, { waitUntil: 'domcontentloaded' }); return { url: page.url(), title: await page.title() }`
+}
+
+interface Ending {
+  readonly reason: StopReason
+  readonly detail: string | null
+}
+
+/** Ends whose task is still judged on the evidence it left (design §5). */
+const JUDGED: ReadonlySet<StopReason> = new Set([
+  'answered',
+  'turn_limit',
+  'time_limit',
+])
+
+function describe(error: unknown): string {
+  return error instanceof Error
+    ? `${error.name}: ${error.message}`
+    : String(error)
+}
+
+/**
+ * Runs one task start to finish and returns what `attempt.json` holds. A failure inside the attempt
+ * never throws: it ends as the record's `reason`. It throws only when the task folder cannot be
+ * written at all.
+ */
+export async function runAttempt(
+  task: PublicTask,
+  dir: string,
+  deps: AttemptDeps,
+): Promise<AttemptRecord> {
+  const { budget, clock, settings } = deps
+  const log = deps.log ?? (() => {})
+  const startedAt = clock.now()
+  const spentBefore = budget.spent()
+  await mkdir(dir, { recursive: true })
+  await writeFile(join(dir, 'instruction.md'), instructionText(task))
+
+  const stopping = new AbortController()
+  const abort = (reason: AbortReason) => {
+    if (!stopping.signal.aborted) stopping.abort(reason)
+  }
+  // A Neo that stopped answering ends the attempt at once, from whichever call noticed. A
+  // NeoDownError after an abort we sent is only the echo of a cut request, not a dead Neo.
+  let neoDownDetail: string | null = null
+  const neoDown = (error: unknown) => {
+    if (stopping.signal.aborted) return
+    neoDownDetail = describe(error)
+    abort('neo_down')
+  }
+  const onInterrupt = () => abort('interrupted')
+  if (deps.interrupt?.aborted) onInterrupt()
+  deps.interrupt?.addEventListener('abort', onInterrupt)
+  // The budget refuses a call before it is sent; ending the attempt here keeps the agent from
+  // retrying into the same refusal.
+  const stopListeningToBudget = budget.onRefuse(() => abort('spend_cap'))
+  let cancelTimeLimit = () => {}
+
+  let neo: NeoInstance | null = null
+  let stage: 'start' | 'step 0' | 'agent' = 'start'
+  let outcome: AgentOutcome | null = null
+  let thrown: Ending | null = null
+  let evidence: EvidenceSummary | null = null
+  let evidenceFailure: Ending | null = null
+  let removeError: string | null = null
+
+  try {
+    try {
+      stopping.signal.throwIfAborted()
+      neo = await deps.startNeo({
+        taskId: task.id,
+        runStamp: deps.runStamp,
+        image: settings.image,
+        jev: settings.jev,
+        idleCloseSeconds: idleCloseSeconds(settings.limits.minutes),
+        signal: stopping.signal,
+      })
+      const live = neo
+      stage = 'step 0'
+      await live.run({
+        code: startPageScript(task.startUrl),
+        step: 0,
+        by: 'harness',
+        timeoutMs: settings.limits.runTimeoutMs,
+        signal: stopping.signal,
+      })
+      stage = 'agent'
+      // The model's clock starts on the start page: Neo's start-up is not its time.
+      cancelTimeLimit = clock.timer(settings.limits.minutes * 60_000, () =>
+        abort('time_limit'),
+      )
+      outcome = await runAgent({
+        task,
+        dir,
+        model: settings.agent,
+        models: budget.models,
+        neo: {
+          tool: live.tool,
+          async run(request: RunRequest): Promise<RunReply> {
+            try {
+              return await live.run(request)
+            } catch (error) {
+              if (error instanceof NeoDownError) neoDown(error)
+              throw error
+            }
+          },
+        },
+        limits: settings.limits,
+        signal: stopping.signal,
+      })
+    } catch (error) {
+      // A start that failed is Neo down whatever it threw; so is a NeoDownError at any later stage.
+      if (stage === 'start' || error instanceof NeoDownError) neoDown(error)
+      // An abort names the reason itself (see `decide`); what it made a library throw is its echo.
+      if (!stopping.signal.aborted)
+        thrown =
+          error instanceof SpendCapError
+            ? { reason: 'spend_cap', detail: null }
+            : { reason: 'model_error', detail: `${stage}: ${describe(error)}` }
+    } finally {
+      cancelTimeLimit()
+    }
+
+    // The evidence dies with the container: read it now, unless Neo is already gone.
+    if (neo !== null && stopping.signal.reason !== 'neo_down') {
+      try {
+        evidence = await neo.collectEvidence(dir)
+      } catch (error) {
+        evidenceFailure = {
+          reason: error instanceof NeoDownError ? 'neo_down' : 'model_error',
+          detail: `evidence: ${describe(error)}`,
+        }
+      }
+    }
+  } finally {
+    stopListeningToBudget()
+    deps.interrupt?.removeEventListener('abort', onInterrupt)
+    // No instance means nothing to remove: a start that fails or is aborted removes its own objects.
+    if (neo !== null) removeError = await removeNeo(neo, log)
+  }
+
+  const stopped = decide(outcome, thrown, stopping.signal, neoDownDetail)
+  // A judged end needs its evidence; without it the task cannot be graded, and our side failed.
+  const ended =
+    evidenceFailure && JUDGED.has(stopped.reason) ? evidenceFailure : stopped
+  const counted = outcome
+    ? { steps: outcome.steps, turns: outcome.turns }
+    : await countSteps(dir)
+  const endedAt = clock.now()
+  const record: AttemptRecord = {
+    taskId: task.id,
+    title: task.title,
+    reason: ended.reason,
+    detail:
+      [
+        ended.detail,
+        removeError === null ? null : `Neo was not removed: ${removeError}`,
+      ]
+        .filter(Boolean)
+        .join('; ') || null,
+    startedAt: new Date(startedAt).toISOString(),
+    endedAt: new Date(endedAt).toISOString(),
+    minutes: Math.round(((endedAt - startedAt) / 60_000) * 100) / 100,
+    turns: counted.turns,
+    steps: counted.steps,
+    agentUsd: budget.spent() - spentBefore,
+    evidence,
+    neoRemoved: removeError === null,
+    toolsSeen: neo?.toolsSeen ?? [],
+    settings,
+  }
+  await writeFile(
+    join(dir, 'attempt.json'),
+    `${JSON.stringify(record, null, 2)}\n`,
+  )
+  return record
+}
+
+/**
+ * Why the agent's part ended. A natural end the agent reached comes first: an answer or the turn
+ * cap really happened, even if an abort raced it. Then the abort this attempt sent, which names the
+ * real cause. Then whatever was thrown, then the agent's own report.
+ */
+function decide(
+  outcome: AgentOutcome | null,
+  thrown: Ending | null,
+  signal: AbortSignal,
+  neoDownDetail: string | null,
+): Ending {
+  if (outcome?.ended === 'answered') return { reason: 'answered', detail: null }
+  if (outcome?.ended === 'turn_limit')
+    return { reason: 'turn_limit', detail: null }
+  if (signal.aborted) {
+    const reason = signal.reason as AbortReason
+    return { reason, detail: reason === 'neo_down' ? neoDownDetail : null }
+  }
+  if (thrown) return thrown
+  if (outcome?.ended === 'model_error')
+    return { reason: 'model_error', detail: outcome.detail }
+  return {
+    reason: 'model_error',
+    detail: 'the agent ended aborted, but the attempt sent no abort',
+  }
+}
+
+/** Steps and turns from `trajectory.jsonl`, for when the agent threw instead of returning. */
+async function countSteps(
+  dir: string,
+): Promise<{ steps: number; turns: number }> {
+  const text = await readFile(join(dir, 'trajectory.jsonl'), 'utf8').catch(
+    () => '',
+  )
+  let steps = 0
+  let turns = 0
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue
+    try {
+      const step = JSON.parse(line) as { kind?: string; turn?: number }
+      if (step.kind !== 'step') continue
+      steps++
+      turns = Math.max(turns, step.turn ?? 0)
+    } catch {
+      // A last line cut short by a crash mid-write: the steps before it still count.
+    }
+  }
+  return { steps, turns }
+}
+
+/**
+ * Removes the container and its volume. `stop()` is idempotent, so one retry is safe; it covers a
+ * second Ctrl-C that also reached a docker child process mid-stop. Returns the error, or null.
+ */
+async function removeNeo(
+  neo: NeoInstance,
+  log: (line: string) => void,
+): Promise<string | null> {
+  let last: unknown = null
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      await neo.stop()
+      return null
+    } catch (error) {
+      last = error
+      log(`removing Neo failed (try ${attempt} of 2): ${describe(error)}`)
+    }
+  }
+  return describe(last)
+}

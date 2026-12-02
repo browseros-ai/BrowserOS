@@ -1,0 +1,97 @@
+# neo-evals
+
+A local eval runner, never shipped. It runs Odysseys v2 web tasks one at a time. Each task gets a
+fresh Docker Neo container and a pi-durable agent whose only tool is `neo_run`. The runner saves the
+evidence and removes Neo. Only then does a private grader score the task: a leak check, then an LLM
+judge.
+
+## Requirements
+
+- **Bun 1.4.2 or newer.** pi-durable's storage uses `node:sqlite`, which older Bun lacks. The CLI
+  checks the version before it loads anything else. If your default `bun` is older, run the repo's
+  pinned one: `bunx bun@1.4.2 src/cli.ts <command>`.
+- `OPENAI_API_KEY` for `run` and `grade`. Docker for `run` and `cleanup`.
+
+## Commands
+
+From `tools/neo-evals`: `bun src/cli.ts <command>` (or `bun run start <command>`).
+
+| Command | What it does |
+|---|---|
+| `run` | Runs the tasks, grades each one after its Neo is removed, writes `scores.csv` |
+| `grade <run-dir>` | Re-grades a run from its files and rewrites `scores.csv`. No Docker, no agent. A new invocation gets a new spend cap |
+| `cleanup` | Removes Docker objects a crashed run left behind, found by this tool's label only |
+
+`run` flags (defaults from `DEFAULTS` in `src/types.ts`):
+
+| Flag | Default |
+|---|---|
+| `--tasks a,b` | the ten approved tasks, in order |
+| `--max-usd N` | 50: hard cap for the whole invocation, agent and judge together |
+| `--model ID` | `gpt-6.2-sol` |
+| `--effort E` | `medium` |
+| `--judge-model ID` | `gpt-6.2-sol` |
+| `--judge-effort E` | `xhigh` |
+| `--judge-passes N` | 1 |
+| `--max-turns N` | 100 per task |
+| `--max-minutes N` | 90 per task |
+| `--jev on\|off` | off |
+| `--image TAG` | the Neo image built from this checkout |
+
+`grade` takes `--judge-model`, `--judge-effort`, `--judge-passes` (default: the judge the run
+recorded) and `--max-usd`.
+
+**Preflight.** Before any Neo starts and before any paid call, `run` checks the API key, both
+models, Docker, the image and every task; `grade` checks the key and the judge. Each model must be
+in pi-ai's catalog, have a price there, and support the chosen effort. Otherwise the CLI names the
+model and the reason and stops. It never swaps in another model or guesses a price.
+
+**Stopping.** A spend-cap refusal or Ctrl-C lets the current task remove its Neo (and finish its
+grading), then stops the run. Tasks not started get a `not_run` row. A second Ctrl-C does not skip
+the teardown. Exit codes: 0, every task scored or leaked; 1, some task incomplete or not run;
+2, a usage error or a preflight refusal; 130, stopped by Ctrl-C.
+
+## Judge
+
+The agent and the judge are the same model, `gpt-6.2-sol`, by the owner's choice: the agent at
+`medium`, the judge at `xhigh`, one pass. The benchmark's own recipe judges with `gpt-5.6-luna`, so
+these scores do not compare one-to-one with published ones. `verdict.json` records the judge model.
+
+## Output
+
+Runs live outside the repo: `$NEO_EVALS_HOME/runs/<stamp>/` (default `~/.cache/neo-evals`).
+
+```
+runs/<stamp>/
+  run.json              # the selected tasks and the run settings; grade rebuilds every row from it
+  scores.csv            # task_id,title,model,final_score,item_credit,zeroed,minutes,status
+  .sealed/<task>/       # 0700, grader only: rubric.json, judge-request.json, judge-verdict.json
+  <task>/
+    instruction.md      # the task's instruction and start URL
+    attempt.json        # how the attempt ended, written after Neo is removed, always
+    trajectory.sqlite   # pi-durable's own journal, kept for debugging; nothing reads it later
+    trajectory.jsonl    # one line per neo_run call
+    neo-runs.jsonl      # one line per Neo run: pages, screenshots, downloads, Neo's record
+    answer.md           # the model's final reply
+    screenshots/  downloads/
+    verdict.json        # status, score, item ids and statuses, leak check, cost, settings
+```
+
+`status` is `scored`, `scored:turn_limit`, `scored:time_limit`, `invalid_leak` (score 0, counts in
+the mean), `incomplete:<reason>` (our side failed: no score, left out of the mean) or `not_run`.
+
+## Proof ladder
+
+| Step | What | Cost |
+|---|---|---|
+| 1 | `bun run test`: unit tests, scripted model and judge, no Docker | $0 |
+| 2 | `bun run test:real-neo`: real Docker Neo, scripted model and judge. A normal task is scored; a seeded leak is `invalid_leak` with no judge call; container and volume are gone after each | $0 |
+| 3 | Canary: one real task, real model and judge | paid |
+| 4 | The ten | paid, under the cap |
+
+Step 2 needs a built Neo image: this checkout's own, or another named with
+`NEO_EVALS_IMAGE=<tag> bun run test:real-neo`. It serves its pages on this Mac's loopback, which the
+container reaches as `host.docker.internal`, and grades two real task ids against the pinned
+benchmark (a free git fetch the first time).
+
+Steps 3 and 4 spend real money. Run them only with an explicit spend OK.
