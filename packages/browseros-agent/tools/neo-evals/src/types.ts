@@ -89,11 +89,11 @@ export const DEFAULTS = {
     replyChars: 30_000,
   },
   judge: {
-    // Owner, 2026-12-02. Priced from pi-ai's own catalog record, like every model here: a model
-    // the catalog does not list is refused at preflight, before any paid call.
+    // Owner, 2026-12-02: the agent's model, at its own effort. Priced from pi-ai's catalog record
+    // like every model here; a model the catalog does not list is refused at preflight.
     model: {
       provider: 'openai',
-      modelId: 'gpt-6.1-terra',
+      modelId: 'gpt-6.2-sol',
       effort: 'xhigh',
       maxOutputTokens: 64_000,
     },
