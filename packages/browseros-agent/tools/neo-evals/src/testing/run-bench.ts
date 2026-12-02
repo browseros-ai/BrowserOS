@@ -61,7 +61,8 @@ export const settings: RunSettings = {
   image: 'neo-sdk:fake',
 }
 
-type AgentScript = 'answer' | 'loop'
+/** `answer`: one neo_run, then the answer. `loop`: neo_run on every turn, until something stops it. */
+export type AgentScript = 'answer' | 'loop'
 
 /**
  * One faux provider for the agent and the judge. Each lifecycle step lands in `events` in order:
