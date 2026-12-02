@@ -89,12 +89,11 @@ export const DEFAULTS = {
     replyChars: 30_000,
   },
   judge: {
-    // Owner, 2026-12-02. pi-ai 1.7.0's catalog does not list it, so a real run stops at preflight,
-    // before any paid call, until it is catalogued or `--judge-model` names a catalogued judge.
-    // Never priced by guess and never swapped silently.
+    // Owner, 2026-12-02. Priced from pi-ai's own catalog record, like every model here: a model
+    // the catalog does not list is refused at preflight, before any paid call.
     model: {
       provider: 'openai',
-      modelId: 'gpt-6.2-terra',
+      modelId: 'gpt-6.1-terra',
       effort: 'xhigh',
       maxOutputTokens: 64_000,
     },
