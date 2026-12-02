@@ -1,0 +1,261 @@
+/**
+ * `runAttempt` with the real agent: a scripted model (pi-ai's faux provider, billed per call) behind
+ * the real budget, over a fake Neo that logs its lifecycle. Every way an attempt can end must still
+ * read the evidence while Neo is up (unless Neo is down), remove Neo, and write attempt.json.
+ */
+
+import { describe, expect, it } from 'bun:test'
+import { readFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import {
+  type FauxResponseStep,
+  fauxAssistantMessage,
+  fauxToolCall,
+} from '@earendil-works/pi-ai/providers/faux'
+import { type Clock, runAttempt, systemClock } from './attempt'
+import { budgetedModels } from './budget'
+import {
+  attemptJson,
+  type RecordingOptions,
+  recordingStart,
+  useTaskDirs,
+} from './testing/attempt-bench'
+import { billedFaux } from './testing/billed-faux'
+import {
+  type AgentLimits,
+  DEFAULTS,
+  type PublicTask,
+  type RunSettings,
+} from './types'
+
+const task: PublicTask = {
+  id: 'cmub-042',
+  title: 'A public task',
+  startUrl: 'https://shop.example/',
+  instruction: 'Find the cheapest kettle.',
+}
+
+const settings: RunSettings = {
+  ...DEFAULTS,
+  agent: {
+    provider: 'faux',
+    modelId: 'agent',
+    effort: 'medium',
+    maxOutputTokens: 16_000,
+  },
+  image: 'neo-sdk:fake',
+}
+
+/** Each call bills $1. Its hold, the worst case at these prices, is well under that. */
+const USD_PER_CALL = 1
+const MODEL = {
+  id: 'agent',
+  reasoning: true,
+  cost: { input: 1, output: 10, cacheRead: 0.1, cacheWrite: 2 },
+  contextWindow: 100_000,
+  maxTokens: 50_000,
+}
+
+const callsNeo = (code: string) =>
+  fauxAssistantMessage([fauxToolCall('neo_run', { code })], {
+    stopReason: 'toolUse',
+  })
+const says = (text: string) => fauxAssistantMessage(text)
+const loops = (): FauxResponseStep[] =>
+  Array.from({ length: 8 }, (_, index) => callsNeo(`return ${index}`))
+
+interface BenchOptions {
+  readonly capUsd?: number
+  readonly limits?: Partial<AgentLimits>
+  readonly neo?: RecordingOptions
+  readonly clock?: Clock
+  readonly interrupt?: AbortSignal
+}
+
+/** A model that gives `replies` in order, one budget, and a fake Neo per attempt. */
+function bench(replies: FauxResponseStep[], options: BenchOptions = {}) {
+  const { faux, models } = billedFaux(USD_PER_CALL, {
+    provider: 'faux',
+    models: [MODEL],
+  })
+  faux.setResponses(replies)
+  const budget = budgetedModels(models, options.capUsd ?? 50)
+  const neo = recordingStart(options.neo)
+  const attempt = (dir: string) =>
+    runAttempt(task, dir, {
+      startNeo: neo.start,
+      budget,
+      settings: {
+        ...settings,
+        limits: { ...settings.limits, ...options.limits },
+      },
+      runStamp: 'stamp-agent',
+      clock: options.clock ?? systemClock,
+      interrupt: options.interrupt,
+    })
+  return { faux, budget, events: neo.events, attempt }
+}
+
+const taskDir = useTaskDirs(task.id)
+
+describe('runAttempt with the agent', () => {
+  it('answers: reads the evidence, removes Neo, and bills the attempt its own calls only', async () => {
+    const { budget, events, attempt } = bench([
+      callsNeo('return document.title'),
+      says('The cheapest kettle costs 42 euros.'),
+      callsNeo('return document.title'),
+      says('Again, 42 euros.'),
+    ])
+    const dir = await taskDir()
+    const record = await attempt(dir)
+    expect(events).toEqual([
+      'start',
+      'run:harness:0',
+      'run:model:1',
+      'evidence',
+      'stop',
+    ])
+    expect(record).toMatchObject({
+      reason: 'answered',
+      detail: null,
+      turns: 2,
+      steps: 1,
+      evidence: { runs: 2, missingRecords: 0, missingFiles: 0 },
+      neoRemoved: true,
+      toolsSeen: ['run'],
+    })
+    expect(record.agentUsd).toBeCloseTo(2 * USD_PER_CALL)
+    expect(await attemptJson(dir)).toEqual(record)
+    expect(await readFile(join(dir, 'answer.md'), 'utf8')).toContain(
+      'The cheapest kettle costs 42 euros.',
+    )
+
+    // The second attempt on the same budget is billed for its own two calls, not the first four.
+    const second = await attempt(await taskDir())
+    expect(second.agentUsd).toBeCloseTo(2 * USD_PER_CALL)
+    expect(budget.spent()).toBeCloseTo(4 * USD_PER_CALL)
+  })
+
+  it('ends turn_limit at the turn cap, reading the evidence before removing Neo', async () => {
+    const { events, attempt } = bench(loops(), { limits: { maxTurns: 2 } })
+    const record = await attempt(await taskDir())
+    expect(record).toMatchObject({
+      reason: 'turn_limit',
+      turns: 2,
+      neoRemoved: true,
+    })
+    expect(events.slice(-2)).toEqual(['evidence', 'stop'])
+  })
+
+  it('ends time_limit when the clock runs out mid-step, keeping the evidence for grading', async () => {
+    const armed: number[] = []
+    let timeUp = () => {}
+    const clock: Clock = {
+      now: () => Date.now(),
+      timer(ms, fire) {
+        armed.push(ms)
+        timeUp = fire
+        return () => {
+          timeUp = () => {}
+        }
+      },
+    }
+    const { events, attempt } = bench(loops(), {
+      clock,
+      neo: {
+        onRun: ({ step }) => {
+          if (step === 2) timeUp()
+        },
+      },
+    })
+    const record = await attempt(await taskDir())
+    expect(armed).toEqual([90 * 60_000])
+    expect(record).toMatchObject({
+      reason: 'time_limit',
+      detail: null,
+      neoRemoved: true,
+    })
+    expect(record.evidence).not.toBeNull()
+    expect(events.slice(-2)).toEqual(['evidence', 'stop'])
+  })
+
+  it('ends interrupted on Ctrl-C mid-step, after reading the evidence and removing Neo', async () => {
+    const interrupt = new AbortController()
+    const { events, attempt } = bench(loops(), {
+      interrupt: interrupt.signal,
+      neo: {
+        onRun: ({ step }) => {
+          if (step === 1) interrupt.abort('interrupted')
+        },
+      },
+    })
+    const record = await attempt(await taskDir())
+    expect(record).toMatchObject({
+      reason: 'interrupted',
+      detail: null,
+      neoRemoved: true,
+    })
+    expect(events).toEqual([
+      'start',
+      'run:harness:0',
+      'run:model:1',
+      'evidence',
+      'stop',
+    ])
+  })
+
+  it('ends neo_down when Neo dies mid-run: nothing left to read, Neo still removed', async () => {
+    const { events, attempt } = bench(loops(), { neo: { downFromStep: 2 } })
+    const dir = await taskDir()
+    const record = await attempt(dir)
+    expect(record).toMatchObject({
+      reason: 'neo_down',
+      detail: 'NeoDownError: fake Neo is down from step 2',
+      steps: 2,
+      evidence: null,
+      neoRemoved: true,
+    })
+    expect(events).toEqual([
+      'start',
+      'run:harness:0',
+      'run:model:1',
+      'run:model:2',
+      'stop',
+    ])
+    expect(await attemptJson(dir)).toEqual(record)
+  })
+
+  it('ends spend_cap when the budget refuses the next call, which the provider never sees', async () => {
+    // $1 a call against a $1.20 cap: the first call fits; the second's hold does not.
+    const { faux, budget, events, attempt } = bench(loops(), { capUsd: 1.2 })
+    const record = await attempt(await taskDir())
+    expect(faux.state.callCount).toBe(1)
+    expect(budget.refused()).toBe(true)
+    expect(record).toMatchObject({
+      reason: 'spend_cap',
+      detail: null,
+      steps: 1,
+      neoRemoved: true,
+    })
+    expect(record.agentUsd).toBeCloseTo(USD_PER_CALL)
+    expect(events.slice(-2)).toEqual(['evidence', 'stop'])
+  })
+
+  it('ends model_error with the provider’s words when a model call fails', async () => {
+    const { events, attempt } = bench([
+      fauxAssistantMessage('', {
+        stopReason: 'error',
+        errorMessage: 'invalid_request: no such parameter',
+      }),
+    ])
+    const record = await attempt(await taskDir())
+    expect(record).toMatchObject({
+      reason: 'model_error',
+      detail: 'invalid_request: no such parameter',
+      turns: 0,
+      steps: 0,
+      neoRemoved: true,
+    })
+    expect(events).toEqual(['start', 'run:harness:0', 'evidence', 'stop'])
+  })
+})
