@@ -29,12 +29,7 @@ export const AGENT_ROOT = join(import.meta.dir, '..', '..', '..', '..')
  * The paths whose changes reach the image, as neo-viewer lists them: the build context the image's
  * `.dockerignore` keeps. A change elsewhere (this tool, say) leaves the server as HEAD's.
  */
-export const BUILD_INPUTS = [
-  'Cargo.toml',
-  'Cargo.lock',
-  'crates',
-  'apps/claw-server',
-]
+const BUILD_INPUTS = ['Cargo.toml', 'Cargo.lock', 'crates', 'apps/claw-server']
 
 const BUILD_SCRIPT = 'crates/neo-sdk/neo-server/docker/build.sh'
 

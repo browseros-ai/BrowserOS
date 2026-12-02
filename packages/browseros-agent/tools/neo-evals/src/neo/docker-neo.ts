@@ -108,7 +108,7 @@ export const startNeo = ((options: StartNeoOptions): Promise<DockerNeo> =>
  * records kept for a week (far past any task), runs bound to their task's tabs, and the caller's
  * tab idle close, which must outlast the task's time limit or its tab can vanish mid-run.
  */
-export function neoSettings(idleCloseSeconds: number) {
+function neoSettings(idleCloseSeconds: number) {
   return {
     tabs: { scope: 'task', idleCloseSeconds },
     trace: {
@@ -120,7 +120,7 @@ export function neoSettings(idleCloseSeconds: number) {
 }
 
 /** The `docker run` arguments: everything the container gets, and nothing more. */
-export function containerArgs(input: {
+function containerArgs(input: {
   readonly owner: Owner
   readonly name: string
   readonly volume: string
@@ -514,7 +514,7 @@ async function firstSettings(
 }
 
 /** Neo must report the startup file applied and every setting written in force. */
-export function checkSettings(
+function checkSettings(
   state: Record<string, unknown>,
   written: ReturnType<typeof neoSettings>,
 ): void {

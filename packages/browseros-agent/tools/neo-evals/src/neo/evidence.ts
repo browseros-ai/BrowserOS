@@ -196,9 +196,7 @@ function pageOf(op: RawRecord): { url: string; title: string } | null {
 }
 
 /** Each page an operation recorded, address and title, in first-seen order. */
-export function recordPages(
-  record: RawRecord,
-): Array<{ url: string; title: string }> {
+function recordPages(record: RawRecord): Array<{ url: string; title: string }> {
   const seen = new Set<string>()
   const pages: Array<{ url: string; title: string }> = []
   for (const op of operations(record)) {
@@ -213,7 +211,7 @@ export function recordPages(
 }
 
 /** The operations Neo pictured, with the page each one left. */
-export function screenshotOperations(
+function screenshotOperations(
   record: RawRecord,
 ): Array<{ id: string; url: string; title: string }> {
   return operations(record)
@@ -229,7 +227,7 @@ export function screenshotOperations(
 }
 
 /** The files the run's script was handed, as the record lists them. */
-export function recordDownloads(
+function recordDownloads(
   record: RawRecord,
 ): Array<{ index: number; name: string; state: string; size: number }> {
   const list = Array.isArray(record.downloads) ? record.downloads : []

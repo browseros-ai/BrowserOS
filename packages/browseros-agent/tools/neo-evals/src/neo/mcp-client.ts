@@ -220,7 +220,7 @@ function jsonMessages(text: string): JsonRpcMessage[] {
  * `error`, `cancelled`, `timeout`). A script that threw is `isError` with status `error`; it is
  * a reply like any other.
  */
-export function toRunReply(result: unknown): RunReply {
+function toRunReply(result: unknown): RunReply {
   const value = (result ?? {}) as {
     content?: unknown
     isError?: unknown
