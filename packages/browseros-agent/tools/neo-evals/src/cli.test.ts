@@ -8,12 +8,16 @@ import {
   parseCommand,
   UsageError,
 } from './cli'
-import { TEN_TASKS } from './odysseys'
+import { BACKUP_TASKS, TEN_TASKS } from './odysseys'
 import { DEFAULTS } from './types'
 
 const PACKAGE = join(import.meta.dir, '..')
 const CLI = join(import.meta.dir, 'cli.ts')
-const defaults: CliDefaults = { settings: DEFAULTS, tasks: TEN_TASKS }
+const defaults: CliDefaults = {
+  settings: DEFAULTS,
+  tasks: TEN_TASKS,
+  backups: BACKUP_TASKS,
+}
 
 function cli(args: string[], env: Record<string, string | undefined> = {}) {
   const merged: Record<string, string> = {}
@@ -210,6 +214,9 @@ describe('the cli process', () => {
     expect(result.code).toBe(0)
     expect(result.stdout).toContain(
       '--max-minutes N      minutes per task (90)',
+    )
+    expect(result.stdout).toContain(
+      `backups, to name in --tasks for a task that cannot run: ${BACKUP_TASKS.join(' ')}`,
     )
   })
 

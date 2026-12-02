@@ -54,6 +54,8 @@ const EFFORTS: readonly Effort[] = ['minimal', 'low', 'medium', 'high', 'xhigh']
 export interface CliDefaults {
   readonly settings: Omit<RunSettings, 'image'>
   readonly tasks: readonly TaskId[]
+  /** Not run by default: what to name in `--tasks` in place of a task that cannot run. */
+  readonly backups: readonly TaskId[]
 }
 
 /** The judge flags `run` and `grade` share; each replaces one field of the base judge. */
@@ -309,6 +311,9 @@ run flags, with defaults:
 grade flags: --judge-model, --judge-effort, --judge-passes (default: the judge the run recorded),
   --max-usd N (a new invocation gets a new cap, $${s.maxUsd})
 
+tasks, in run order: ${defaults.tasks.join(' ')}
+backups, to name in --tasks for a task that cannot run: ${defaults.backups.join(' ')}
+
 Every model must be in pi-ai's catalog with a price; run and grade refuse any other before a paid call.`
 }
 
@@ -412,8 +417,12 @@ export async function main(argv: readonly string[]): Promise<number> {
     return 2
   }
   const { DEFAULTS } = await import('./types')
-  const { TEN_TASKS } = await import('./odysseys')
-  const defaults: CliDefaults = { settings: DEFAULTS, tasks: TEN_TASKS }
+  const { TEN_TASKS, BACKUP_TASKS } = await import('./odysseys')
+  const defaults: CliDefaults = {
+    settings: DEFAULTS,
+    tasks: TEN_TASKS,
+    backups: BACKUP_TASKS,
+  }
   let command: Command
   try {
     command = parseCommand(argv, defaults)
