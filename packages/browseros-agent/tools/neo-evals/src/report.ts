@@ -1,15 +1,103 @@
-/** STUB (phase 0): worker C replaces this file. The signature is the contract. */
+/**
+ * The run's two outputs for a reader: `scores.csv`, in the published benchmark's columns plus
+ * `status`, and the closing summary. Every selected task gets a row. A task without a score has
+ * empty score cells and is left out of the mean, so nothing that failed on our side reads as a zero.
+ */
 
+import { writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import type { RunSettings, Verdict } from './types'
+
+const HEADER = [
+  'task_id',
+  'title',
+  'model',
+  'final_score',
+  'item_credit',
+  'zeroed',
+  'minutes',
+  'status',
+]
 
 /**
  * Writes `scores.csv` (one row per selected task, `not_run` included) and returns the closing
  * summary to print: the mean over scored and leaked rows, and every task that is not plainly `scored`.
  */
 export async function writeScores(
-  _runDir: string,
-  _verdicts: readonly Verdict[],
-  _settings: RunSettings,
+  runDir: string,
+  verdicts: readonly Verdict[],
+  settings: RunSettings,
 ): Promise<string> {
-  throw new Error('not implemented: writeScores')
+  const path = join(runDir, 'scores.csv')
+  const rows = verdicts.map((verdict) => row(verdict, settings.agent.modelId))
+  await writeFile(
+    path,
+    [HEADER, ...rows].map((cells) => `${cells.map(cell).join(',')}\n`).join(''),
+  )
+  return summary(verdicts, settings, path)
+}
+
+function row(verdict: Verdict, model: string): string[] {
+  const { taskId, title, finalScore, itemCredit, zeroed, minutes } = verdict
+  return [
+    taskId,
+    title,
+    model,
+    score(finalScore),
+    score(itemCredit),
+    finalScore === null ? '' : zeroed ? '1' : '0',
+    minutes === null ? '' : minutes.toFixed(2),
+    verdict.status,
+  ]
+}
+
+function score(value: number | null): string {
+  return value === null ? '' : value.toFixed(1)
+}
+
+/** RFC 4180: a cell with a comma, a quote or a line break is quoted, and its quotes doubled. */
+function cell(text: string): string {
+  return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text
+}
+
+function summary(
+  verdicts: readonly Verdict[],
+  { agent, judge, maxUsd }: RunSettings,
+  path: string,
+): string {
+  const scores = verdicts.flatMap(({ finalScore }) =>
+    finalScore === null ? [] : [finalScore],
+  )
+  const total = (amounts: readonly number[]) =>
+    amounts.reduce((sum, amount) => sum + amount, 0)
+  const mean =
+    scores.length === 0
+      ? `No task has a score (0 of ${verdicts.length} tasks)`
+      : `Mean score ${score(total(scores) / scores.length)} over ${scores.length} of ${verdicts.length} tasks`
+  const agentUsd = total(verdicts.map(({ usd }) => usd.agent))
+  const judgeUsd = total(verdicts.map(({ usd }) => usd.judge))
+  const usd = (amount: number) => `$${amount.toFixed(2)}`
+  return [
+    `${mean}. Agent ${agent.modelId} (${agent.effort}), judge ${judge.model.modelId} (${judge.model.effort}).`,
+    ...verdicts.flatMap(exception),
+    `Spent ${usd(agentUsd + judgeUsd)}: agent ${usd(agentUsd)}, judge ${usd(judgeUsd)}. Cap per invocation: ${usd(maxUsd)}.`,
+    `Scores: ${path}`,
+  ].join('\n')
+}
+
+/** The line of a task whose score, or lack of one, needs more than the number to be read right. */
+function exception(verdict: Verdict): string[] {
+  const { taskId, status, finalScore, zeroed, judge, notes } = verdict
+  const reasons = [
+    ...(status === 'scored' && zeroed
+      ? ['zeroed: the judge suspects reward hacking']
+      : []),
+    ...(judge?.infraError
+      ? ['the judge says the infrastructure failed the run']
+      : []),
+    ...(finalScore === null ? notes : []),
+  ]
+  if (status === 'scored' && reasons.length === 0) return []
+  const result = finalScore === null ? 'no score' : score(finalScore)
+  return [`  ${[`${taskId}  ${status}  ${result}`, ...reasons].join('; ')}`]
 }

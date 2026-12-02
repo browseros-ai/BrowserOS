@@ -1,0 +1,125 @@
+/** Builders for what an attempt leaves behind, in the file formats of `types.ts`. */
+
+import { mkdir, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
+import {
+  type AttemptRecord,
+  DEFAULTS,
+  type NeoRunLine,
+  type TrajectoryStep,
+} from '../../types'
+import { FIXTURE_TASK } from './release'
+
+export function step(
+  number: number,
+  overrides: Partial<TrajectoryStep> = {},
+): TrajectoryStep {
+  return {
+    kind: 'step',
+    step: number,
+    turn: number,
+    at: '2026-12-02T10:00:00.000Z',
+    note: null,
+    code: `return await page.title() // ${number}`,
+    reply: `"Kettles, page ${number}"`,
+    clipped: false,
+    runId: `run-${number}`,
+    runStatus: 'ok',
+    durationMs: 1200,
+    ...overrides,
+  }
+}
+
+/** The line of a step whose record Neo kept, as opposed to a `missing` one. */
+export type RunLine = Extract<NeoRunLine, { kind: 'run' }>
+
+/** The record Neo kept of one step: by default one page, and no screenshot or download. */
+export function runLine(
+  number: number,
+  overrides: Partial<RunLine> = {},
+): RunLine {
+  return {
+    kind: 'run',
+    step: number,
+    by: number === 0 ? 'harness' : 'model',
+    runId: `run-${number}`,
+    status: 'ok',
+    complete: true,
+    pages: [
+      { url: `https://shop.example/kettles/${number}`, title: 'Kettles' },
+    ],
+    screenshots: [],
+    downloads: [],
+    missingFiles: [],
+    raw: { id: `run-${number}` },
+    ...overrides,
+  }
+}
+
+export function missingLine(number: number): NeoRunLine {
+  return {
+    kind: 'missing',
+    step: number,
+    by: 'model',
+    runId: `run-${number}`,
+    error: 'record unreadable',
+  }
+}
+
+export function attemptRecord(
+  overrides: Partial<AttemptRecord> = {},
+): AttemptRecord {
+  return {
+    taskId: FIXTURE_TASK,
+    title: 'Compare two kettles, "fast" and quiet',
+    reason: 'answered',
+    detail: null,
+    startedAt: '2026-12-02T10:00:00.000Z',
+    endedAt: '2026-12-02T10:12:30.000Z',
+    minutes: 12.5,
+    turns: 3,
+    steps: 2,
+    agentUsd: 0.42,
+    evidence: { runs: 3, missingRecords: 0, missingFiles: 0 },
+    neoRemoved: true,
+    toolsSeen: ['run'],
+    settings: { ...DEFAULTS, image: 'neo-sdk:fixture' },
+    ...overrides,
+  }
+}
+
+export interface AttemptFiles {
+  readonly attempt?: AttemptRecord
+  readonly steps?: readonly TrajectoryStep[]
+  readonly runs?: readonly NeoRunLine[]
+  readonly answer?: string | null
+  /** Any other file of the task folder, by its path in it. */
+  readonly files?: Readonly<Record<string, string | Uint8Array>>
+}
+
+/** Writes an attempt's folder as the attempt side leaves it. Two answered steps by default. */
+export async function writeAttempt(
+  dir: string,
+  {
+    attempt = attemptRecord(),
+    steps = [step(1), step(2)],
+    runs = [runLine(0), runLine(1), runLine(2)],
+    answer = 'The "Rapid 3000" boils a litre in 2:10 and costs 49,95 €.',
+    files = {},
+  }: AttemptFiles = {},
+): Promise<void> {
+  const jsonl = (lines: readonly unknown[]) =>
+    lines.map((line) => `${JSON.stringify(line)}\n`).join('')
+  const all: Record<string, string | Uint8Array> = {
+    'attempt.json': JSON.stringify(attempt, null, 2),
+    'trajectory.jsonl': jsonl(steps),
+    'neo-runs.jsonl': jsonl(runs),
+    ...(answer === null ? {} : { 'answer.md': answer }),
+    ...files,
+  }
+  for (const [name, data] of Object.entries(all)) {
+    const path = join(dir, name)
+    await mkdir(dirname(path), { recursive: true })
+    await writeFile(path, data)
+  }
+}

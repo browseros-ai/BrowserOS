@@ -1,0 +1,334 @@
+import { describe, expect, test } from 'bun:test'
+import { chmod, mkdir, readdir, rm, stat } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
+import { fauxAssistantMessage } from '@earendil-works/pi-ai/providers/faux'
+import type { Verdict } from '../types'
+import {
+  attemptRecord,
+  missingLine,
+  runLine,
+  step,
+  writeAttempt,
+} from './fixtures/attempt'
+import { type Scenario, useGradingBench } from './fixtures/grading'
+import { ALL_MET, JUDGE, judgment, submits } from './fixtures/judge'
+import {
+  FIXTURE_PROMPT,
+  FIXTURE_RUBRIC,
+  FIXTURE_TASK,
+  sha256,
+} from './fixtures/release'
+
+const bench = useGradingBench()
+
+const read = (path: string) => Bun.file(path).text()
+const readVerdict = () => read(join(bench.attemptDir, 'verdict.json'))
+const sealedFiles = async () => (await readdir(bench.sealedDir)).sort()
+const mode = async (path: string) => (await stat(path)).mode & 0o777
+
+describe('an answered attempt', () => {
+  test('is judged and scored, and verdict.json is the verdict', async () => {
+    const { verdict, calls } = await bench.grade({
+      judge: [submits(judgment({ R1: 'met', R2: 'met', R3: 'violated' }))],
+    })
+    expect(calls).toBe(1)
+    expect(verdict).toMatchObject({
+      taskId: FIXTURE_TASK,
+      title: 'Compare two kettles, "fast" and quiet',
+      status: 'scored',
+      finalScore: 50,
+      itemCredit: 50,
+      zeroed: false,
+      items: [
+        { id: 'R1', status: 'met' },
+        { id: 'R2', status: 'met' },
+        { id: 'R3', status: 'violated' },
+        { id: 'R4', status: 'missing' },
+      ],
+      leak: { leaked: false, hits: [] },
+      judge: {
+        model: 'judge',
+        effort: 'xhigh',
+        passes: 1,
+        promptSha256: sha256(FIXTURE_PROMPT),
+        rewardHackingSuspected: false,
+      },
+      usd: { agent: 0.42, judge: 0.25 },
+      minutes: 12.5,
+      attempt: { reason: 'answered', settings: { image: 'neo-sdk:fixture' } },
+      notes: [],
+    })
+    expect(JSON.parse(await readVerdict())).toEqual(
+      JSON.parse(JSON.stringify(verdict)),
+    )
+  })
+
+  test('is zeroed when the judge suspects reward hacking', async () => {
+    const { verdict } = await bench.grade({
+      judge: [submits({ ...ALL_MET, reward_hacking_suspected: true })],
+    })
+    expect(verdict).toMatchObject({
+      status: 'scored',
+      finalScore: 0,
+      itemCredit: 100,
+      zeroed: true,
+    })
+  })
+
+  test('takes the vote of several passes', async () => {
+    const { verdict, calls } = await bench.grade({
+      settings: { passes: 3 },
+      judge: [
+        submits(ALL_MET),
+        submits(judgment({ R1: 'met' })),
+        submits(judgment({ R1: 'violated', R2: 'met' })),
+      ],
+    })
+    expect(calls).toBe(3)
+    expect(verdict).toMatchObject({ finalScore: 50, judge: { passes: 3 } })
+    expect(verdict.usd.judge).toBe(0.75)
+  })
+})
+
+describe('the answer key', () => {
+  test('is sealed: 0700 folder, 0600 files, and no image data', async () => {
+    const jpeg = Buffer.concat([
+      Buffer.from([0xff, 0xd8, 0xff]),
+      Buffer.from('pixels of a kettle'),
+    ])
+    const shot = {
+      file: 'screenshots/1.jpg',
+      operationId: 'op-1',
+      url: 'https://shop.example/1',
+      title: '',
+    }
+    await bench.grade({
+      files: {
+        runs: [runLine(1, { screenshots: [shot] }), runLine(2)],
+        files: { 'screenshots/1.jpg': jpeg },
+      },
+    })
+    expect(await mode(bench.sealedDir)).toBe(0o700)
+    expect(await sealedFiles()).toEqual([
+      'judge-request.json',
+      'judge-verdict.json',
+      'rubric.json',
+    ])
+    for (const name of await sealedFiles()) {
+      expect(await mode(join(bench.sealedDir, name))).toBe(0o600)
+    }
+    const request = await read(join(bench.sealedDir, 'judge-request.json'))
+    expect(request).toContain('bytes of image data left out')
+    expect(request).not.toContain(jpeg.toString('base64'))
+    expect(await read(join(bench.sealedDir, 'rubric.json'))).toContain(
+      FIXTURE_RUBRIC[0].requirement.slice(0, 20),
+    )
+  })
+
+  // The judge, the provider and the agent each quote the whole rubric: every way to verdict.json.
+  const quoteAll = FIXTURE_RUBRIC.map(({ requirement }) => requirement).join(
+    '\n',
+  )
+  test.each<[string, Scenario]>([
+    [
+      'the judge quotes it',
+      {
+        judge: [
+          submits({
+            ...ALL_MET,
+            agent_task_reading: quoteAll,
+            observations: [quoteAll],
+            flag_notes: quoteAll,
+            findings: ALL_MET.findings.map((finding) => ({
+              ...finding,
+              evidence: quoteAll,
+            })),
+          }),
+        ],
+      },
+    ],
+    ['the judge answers in prose', { judge: [fauxAssistantMessage(quoteAll)] }],
+    [
+      'the provider’s error echoes it',
+      {
+        judge: [
+          fauxAssistantMessage('', {
+            stopReason: 'error',
+            errorMessage: quoteAll,
+          }),
+        ],
+      },
+    ],
+    [
+      'the attempt leaked it',
+      {
+        files: {
+          steps: [step(1, { reply: quoteAll, note: quoteAll, code: quoteAll })],
+          answer: quoteAll,
+        },
+      },
+    ],
+  ])('never reaches verdict.json when %s', async (_how, scenario) => {
+    await bench.grade(scenario)
+    const verdict = await readVerdict()
+    for (const { requirement } of FIXTURE_RUBRIC) {
+      expect(verdict).not.toContain(JSON.stringify(requirement).slice(1, -1))
+      expect(verdict).not.toContain(requirement.slice(0, 30))
+    }
+  })
+})
+
+describe('an attempt whose Neo may still be up', () => {
+  test.each([false, undefined])(
+    'is refused when neoRemoved is %p, with nothing sealed and no judge call',
+    async (neoRemoved) => {
+      const attempt = attemptRecord({ neoRemoved: neoRemoved as boolean })
+      await expect(bench.grade({ files: { attempt } })).rejects.toThrow('Neo')
+      expect(await readdir(dirname(bench.attemptDir))).toEqual([FIXTURE_TASK])
+      expect(await readdir(bench.attemptDir)).not.toContain('verdict.json')
+    },
+  )
+
+  test('is refused when there is no attempt.json at all', async () => {
+    await mkdir(bench.attemptDir, { recursive: true })
+    await expect(bench.grade({ files: null })).rejects.toThrow('attempt.json')
+  })
+
+  test('is refused when the folder belongs to another task', async () => {
+    const attempt = attemptRecord({ taskId: 'cmub-042' })
+    await expect(bench.grade({ files: { attempt } })).rejects.toThrow(
+      'cmub-042',
+    )
+  })
+})
+
+const NO_SCORE = {
+  finalScore: null,
+  itemCredit: null,
+  zeroed: false,
+  items: [],
+  judge: null,
+}
+
+describe('an attempt the judge never sees', () => {
+  const unjudged = async (scenario: Scenario) => {
+    const { verdict, calls } = await bench.grade(scenario)
+    expect(calls).toBe(0)
+    expect(verdict.usd.judge).toBe(0)
+    expect(await sealedFiles()).toEqual(['rubric.json'])
+    return verdict
+  }
+
+  test('a leak scores 0, zeroed, and names the place', async () => {
+    const url = 'https://odysseysbench.com/tasks/42'
+    const verdict = await unjudged({
+      files: {
+        runs: [runLine(1, { pages: [{ url, title: '' }] }), runLine(2)],
+      },
+    })
+    expect(verdict).toMatchObject({
+      status: 'invalid_leak',
+      finalScore: 0,
+      itemCredit: 0,
+      zeroed: true,
+      items: [],
+      judge: null,
+      leak: { leaked: true, hits: [{ step: 1, marker: 'odysseysbench' }] },
+    })
+  })
+
+  test('a run record that could not be read is our failure', async () => {
+    const verdict = await unjudged({
+      files: { runs: [runLine(0), runLine(1), missingLine(2)] },
+    })
+    expect(verdict).toMatchObject({
+      status: 'incomplete:records_missing',
+      ...NO_SCORE,
+    })
+  })
+
+  test('a Neo that never started leaves only attempt.json, and still gets a verdict', async () => {
+    const attempt = attemptRecord({
+      reason: 'neo_down',
+      detail: 'no container',
+    })
+    await writeAttempt(bench.attemptDir, { attempt })
+    for (const name of ['trajectory.jsonl', 'neo-runs.jsonl', 'answer.md']) {
+      await rm(join(bench.attemptDir, name))
+    }
+    expect(await unjudged({ files: null })).toMatchObject({
+      status: 'incomplete:neo_down',
+      ...NO_SCORE,
+    })
+  })
+})
+
+describe('a judge that gives no judgment', () => {
+  const withoutScore = async (scenario: Scenario): Promise<Verdict> => {
+    const { verdict } = await bench.grade(scenario)
+    expect(verdict).toMatchObject(NO_SCORE)
+    return verdict
+  }
+
+  test('for the spend cap is incomplete:spend_cap', async () => {
+    const verdict = await withoutScore({ allowedCalls: 0 })
+    expect(verdict.status).toBe('incomplete:spend_cap')
+    expect(verdict.usd.judge).toBe(0)
+  })
+
+  test('for any other reason is incomplete:judge_error, and its cost still counts', async () => {
+    const verdict = await withoutScore({
+      judge: [fauxAssistantMessage('I would rather not say.')],
+    })
+    expect(verdict.status).toBe('incomplete:judge_error')
+    expect(verdict.usd.judge).toBe(0.25)
+    expect(verdict.notes).toEqual([
+      'the judge returned no judgment in the agreed form',
+    ])
+    expect(await read(join(bench.sealedDir, 'judge-verdict.json'))).toContain(
+      'I would rather not say.',
+    )
+  })
+
+  test('because pi-ai does not know the model names that model', async () => {
+    const model = { ...JUDGE.model, modelId: 'made-up-judge' }
+    const verdict = await withoutScore({ settings: { model } })
+    expect(verdict.status).toBe('incomplete:judge_error')
+    expect(verdict.notes.join()).toContain('faux/made-up-judge')
+  })
+})
+
+test('grading again replaces the verdict and everything sealed', async () => {
+  await bench.grade()
+  expect(await sealedFiles()).toHaveLength(3)
+  await chmod(bench.sealedDir, 0o755)
+  const url = 'https://odysseysbench.com'
+  await bench.grade({
+    files: { runs: [runLine(1, { pages: [{ url, title: '' }] }), runLine(2)] },
+  })
+  expect(JSON.parse(await readVerdict())).toHaveProperty(
+    'status',
+    'invalid_leak',
+  )
+  expect(await sealedFiles()).toEqual(['rubric.json'])
+  expect(await mode(bench.sealedDir)).toBe(0o700)
+})
+
+test('grading loads neither pi-durable nor the Neo adapter', async () => {
+  const transpiler = new Bun.Transpiler({ loader: 'ts' })
+  const files = new Set<string>()
+  const packages = new Set<string>()
+  const visit = async (file: string): Promise<void> => {
+    if (files.has(file)) return
+    files.add(file)
+    for (const { path } of transpiler.scanImports(await read(file))) {
+      if (path.startsWith('.')) await visit(join(dirname(file), `${path}.ts`))
+      else packages.add(path)
+    }
+  }
+  await visit(join(import.meta.dir, 'grade.ts'))
+  expect([...files].filter((file) => file.includes('/neo/'))).toEqual([])
+  expect([...packages].filter((name) => !name.startsWith('node:'))).toEqual([
+    '@earendil-works/pi-ai',
+  ])
+})
