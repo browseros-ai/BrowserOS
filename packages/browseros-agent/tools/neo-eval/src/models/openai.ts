@@ -13,13 +13,13 @@
 import type { TokenUsage } from '../pricing'
 import { readKeyFile, type Scrubber } from '../scrub'
 import type { ModelSpec } from '../spec'
-import {
-  CHARS_PER_TOKEN_FLOOR,
-  type Conversation,
-  type ModelClient,
-  type ModelTurn,
-  type ToolCall,
-  type ToolSpec,
+import { requestTokenBound } from '../tokens'
+import type {
+  Conversation,
+  ModelClient,
+  ModelTurn,
+  ToolCall,
+  ToolSpec,
 } from './model-client'
 
 const API = 'https://api.openai.com/v1'
@@ -221,7 +221,6 @@ export function turnRequest(
 
 class OpenAIConversation implements Conversation {
   private readonly input: unknown[] = []
-  private readonly fixedChars: number
 
   constructor(
     private readonly api: OpenAIApi,
@@ -229,14 +228,11 @@ class OpenAIConversation implements Conversation {
     user: string,
   ) {
     this.addUserMessage(user)
-    this.fixedChars = config.system.length + JSON.stringify(config.tools).length
   }
 
+  /** A true upper bound (tokens.ts): the next request's whole body, at one token a byte. */
   estimateInputTokens(): number {
-    return Math.ceil(
-      (this.fixedChars + JSON.stringify(this.input).length) /
-        CHARS_PER_TOKEN_FLOOR,
-    )
+    return requestTokenBound(turnRequest(this.config, this.input))
   }
 
   async next(signal: AbortSignal): Promise<ModelTurn> {

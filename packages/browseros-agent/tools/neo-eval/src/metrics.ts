@@ -33,6 +33,12 @@ export interface AttemptMetrics {
   screenshots: number
   /** Runs whose record Neo had not finished writing when it was read. */
   incompleteRecords: number
+  /** Evidence Neo could not hand over; evidence.json lists each item with its error. */
+  missingEvidence: {
+    runRecords: number
+    screenshots: number
+    downloads: number
+  }
   hostsReached: number
   hostsRefused: number
   usage: UsageTotal[]
@@ -135,6 +141,7 @@ export function attemptMetrics(input: {
   modelStartedAt: number
   loopEndedAt: number
   screenshots: number
+  missing: ReadonlyArray<{ what: 'run record' | 'screenshot' | 'download' }>
   egress: ReturnType<typeof summarizeEgress>
   usage: UsageTotal[]
 }): AttemptMetrics {
@@ -184,6 +191,11 @@ export function attemptMetrics(input: {
     writes,
     screenshots: input.screenshots,
     incompleteRecords,
+    missingEvidence: {
+      runRecords: input.missing.filter((m) => m.what === 'run record').length,
+      screenshots: input.missing.filter((m) => m.what === 'screenshot').length,
+      downloads: input.missing.filter((m) => m.what === 'download').length,
+    },
     hostsReached: input.egress.reached.length,
     hostsRefused: input.egress.refused.length,
     usage: input.usage,

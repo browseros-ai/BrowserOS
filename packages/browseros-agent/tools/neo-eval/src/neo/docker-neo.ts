@@ -18,7 +18,8 @@
  * may take) are never touched. Start-up proves the instance before an attempt may use it: healthy,
  * settings applied as written, exactly one MCP tool (`run`), the Jev arm check, and the block check
  * (egress-check.ts). Stop saves Neo's log, the proxy's host log and the trace store, then removes
- * this instance's objects and nothing else.
+ * this instance's objects and nothing else. An instance is tracked from before its first object
+ * (lifecycle.ts), so Ctrl-C removes it whether it is launching, running or stopping.
  */
 
 import { createHash } from 'node:crypto'
@@ -38,6 +39,7 @@ import {
 } from './egress-check'
 import { HostApi } from './host-api'
 import { checkJevArm, jevContainerArgs } from './jev-arm'
+import { Interrupted, instances, sharedStop } from './lifecycle'
 import { type McpTool, NeoMcp } from './mcp-client'
 
 const LABEL = 'com.browseros.neo-eval'
@@ -118,8 +120,11 @@ export interface NeoInstance {
   readonly egressCheck: EgressCheckReport
   /** The proxy's JSON lines so far (scrubbed): every host the instance asked for. */
   egressLog(): Promise<string>
-  /** Saves logs and the trace store into `saveDir`, then removes everything this instance made. */
-  stop(saveDir?: string): Promise<{ leftovers: string[] }>
+  /**
+   * Saves logs and the trace store into `saveDir`, then removes everything this instance made, even
+   * when saving failed (`saveError`). Callers share a stop in flight (lifecycle.ts).
+   */
+  stop(saveDir?: string): Promise<{ leftovers: string[]; saveError?: string }>
 }
 
 export interface LaunchOptions {
@@ -148,26 +153,31 @@ export async function launchNeo(options: LaunchOptions): Promise<NeoInstance> {
   const log = options.log ?? (() => {})
   const labels = ['--label', `${LABEL}=1`, '--label', `${INSTANCE_LABEL}=${id}`]
   const dir = join(cacheRoot(), 'instances', id)
-  await mkdir(dir, { recursive: true, mode: 0o700 })
-  await chmod(dir, 0o700)
   const token = Buffer.from(
     crypto.getRandomValues(new Uint8Array(32)),
   ).toString('hex')
   options.scrubber.register(`host-token-${id}`, token)
   const tokenFile = join(dir, 'host-token')
-  await writeFile(tokenFile, `${token}\n`, { mode: 0o600 })
   const settingsFile = join(dir, 'settings.json')
-  await writeFile(settingsFile, `${JSON.stringify(EVAL_SETTINGS)}\n`, {
-    mode: 0o644,
-  })
 
   const cleanup = async (): Promise<string[]> => {
     await removeInstance(id, names, options.keepVolume === true)
     await rm(dir, { recursive: true, force: true })
     return leftoverObjects(id, options.keepVolume === true)
   }
+  // Tracked before anything exists, so an interrupt mid-launch still removes this instance; each
+  // object below is made only while the process is not being interrupted (lifecycle.ts).
+  instances.assertRunning()
+  const tracked = instances.track(id, cleanup)
 
   try {
+    await mkdir(dir, { recursive: true, mode: 0o700 })
+    await chmod(dir, 0o700)
+    await writeFile(tokenFile, `${token}\n`, { mode: 0o600 })
+    await writeFile(settingsFile, `${JSON.stringify(EVAL_SETTINGS)}\n`, {
+      mode: 0o644,
+    })
+    instances.assertRunning()
     must(
       await docker([
         'network',
@@ -178,10 +188,12 @@ export async function launchNeo(options: LaunchOptions): Promise<NeoInstance> {
       ]),
       'network create (internal)',
     )
+    instances.assertRunning()
     must(
       await docker(['network', 'create', ...labels, names.external]),
       'network create (external)',
     )
+    instances.assertRunning()
     must(
       await docker(['volume', 'create', ...labels, names.volume]),
       'volume create',
@@ -192,6 +204,7 @@ export async function launchNeo(options: LaunchOptions): Promise<NeoInstance> {
     ].filter(Boolean)
 
     log(`neo: starting the gateway ${names.gateway}`)
+    instances.assertRunning()
     must(
       await docker([
         'run',
@@ -252,6 +265,7 @@ export async function launchNeo(options: LaunchOptions): Promise<NeoInstance> {
       `neo: starting ${names.container} (${options.image}, Jev ${options.arm})`,
     )
     const proxy = `http://egress:${EGRESS_PORT}`
+    instances.assertRunning()
     must(
       await docker([
         'run',
@@ -337,6 +351,7 @@ export async function launchNeo(options: LaunchOptions): Promise<NeoInstance> {
     const armProblem = checkJevArm(options.arm, runTool.description)
     if (armProblem) throw new Error(armProblem)
 
+    instances.assertRunning()
     const egressCheck = await checkBlock({
       mcp,
       container: names.container,
@@ -357,7 +372,14 @@ export async function launchNeo(options: LaunchOptions): Promise<NeoInstance> {
     log(
       `neo: ready on 127.0.0.1:${ports.mcp} (MCP); arm check ok (neo.find ${options.arm === 'on' ? 'listed' : 'not listed'}); block check ok (${egressCheck.targets.length} browser targets, ${egressCheck.direct.length} curl checks, decoy untouched)`,
     )
-    let stopped = false
+    const stop = sharedStop(
+      (saveDir) => saveInstanceFiles(names, saveDir, options.scrubber),
+      async () => {
+        const leftovers = await cleanup()
+        if (leftovers.length === 0) instances.untrack(id)
+        return { leftovers }
+      },
+    )
     return {
       id,
       arm: options.arm,
@@ -374,26 +396,23 @@ export async function launchNeo(options: LaunchOptions): Promise<NeoInstance> {
       jevLog,
       egressCheck,
       egressLog: () => containerLog(names.gateway, options.scrubber),
-      async stop(saveDir?: string) {
-        if (stopped)
-          return {
-            leftovers: await leftoverObjects(id, options.keepVolume === true),
-          }
-        stopped = true
-        if (saveDir) await saveInstanceFiles(names, saveDir, options.scrubber)
-        return { leftovers: await cleanup() }
-      },
+      stop,
     }
   } catch (error) {
-    const tail = await containerLog(
-      names.container,
-      options.scrubber,
-      30,
-    ).catch(() => '')
-    await cleanup().catch(() => [])
+    const tail =
+      error instanceof Interrupted
+        ? ''
+        : await containerLog(names.container, options.scrubber, 30).catch(
+            () => '',
+          )
+    const leftovers = await cleanup().catch(() => null)
+    // Forgotten only once nothing is left; otherwise the interrupt sweep tries the removal again.
+    if (leftovers?.length === 0) instances.untrack(id)
     throw new Error(
       `neo-eval: Neo did not start: ${options.scrubber.scrub(String((error as Error).message ?? error))}${tail ? `\nlast log lines:\n${tail}` : ''}`,
     )
+  } finally {
+    tracked.settle()
   }
 }
 
@@ -429,6 +448,7 @@ async function resolveHostAddress(gateway: string): Promise<string> {
 async function waitGatewayReady(gateway: string): Promise<void> {
   const deadline = Date.now() + 30_000
   for (;;) {
+    instances.assertRunning()
     const logs = await docker(['logs', gateway])
     if (logs.stdout.includes('"kind":"ready"')) return
     const state = await docker([
@@ -543,6 +563,7 @@ async function waitHealthy(
 ): Promise<void> {
   const deadline = Date.now() + READY_TIMEOUT_MS
   for (;;) {
+    instances.assertRunning()
     const state = await docker([
       'inspect',
       '--format',

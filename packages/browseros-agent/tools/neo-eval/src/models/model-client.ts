@@ -62,6 +62,3 @@ export interface ModelClient {
     cacheKey: string,
   ): Conversation
 }
-
-/** Characters per token used for worst-case estimates: low on purpose, so estimates run high. */
-export const CHARS_PER_TOKEN_FLOOR = 3

@@ -21,6 +21,7 @@ import type {
   GradeVerdict,
 } from './benchmarks/benchmark'
 import { type GatheredEvidence, gatherEvidence } from './evidence'
+import { findLeaks } from './leak-check'
 import type { Ledger } from './ledger'
 import { firstLine, type LoopRecord, runLoop } from './loop'
 import {
@@ -98,18 +99,10 @@ export interface AttemptResult {
   }
   secretFindings: SecretFinding[]
   leftovers: string[]
+  /** Why Neo's logs and trace store could not be saved; its Docker objects were removed anyway. */
+  neoSaveError?: string
   startedAt: string
   endedAt: string
-}
-
-/** Instances still running, so an interrupted CLI can tear them down. */
-const live = new Set<NeoInstance>()
-
-export async function stopLiveInstances(): Promise<void> {
-  await Promise.all(
-    [...live].map((instance) => instance.stop().catch(() => undefined)),
-  )
-  live.clear()
 }
 
 export function fillTemplate(
@@ -138,6 +131,7 @@ const NO_EVIDENCE: GatheredEvidence = {
   screenshots: [],
   downloads: [],
   visitedUrls: [],
+  missing: [],
 }
 
 class Attempt {
@@ -159,6 +153,7 @@ class Attempt {
   private transcript = { system: '', user: '', items: [] as unknown[] }
   private evidence: GatheredEvidence = NO_EVIDENCE
   private leftovers: string[] = []
+  private neoSaveError: string | undefined
   private egress: ReturnType<typeof summarizeEgress> = {
     reached: [],
     refused: [],
@@ -238,7 +233,6 @@ class Attempt {
       decoy: this.decoy,
       log: input.log,
     })
-    live.add(this.neo)
     await this.store.json('run-tool.json', this.neo.runTool)
     await this.store.json('neo/egress-check.json', this.neo.egressCheck)
     await this.store.json('manifest.json', this.manifest(this.neo))
@@ -358,8 +352,9 @@ class Attempt {
     const neo = this.neo
     if (neo) {
       this.egress = summarizeEgress(await neo.egressLog().catch(() => ''))
-      this.leftovers = (await neo.stop(this.store.path('neo'))).leftovers
-      live.delete(neo)
+      const stopped = await neo.stop(this.store.path('neo'))
+      this.leftovers = stopped.leftovers
+      if (stopped.saveError) this.neoSaveError = stopped.saveError
       await this.store.json('neo/hosts.json', this.egress)
     }
     this.decoy?.stop()
@@ -385,7 +380,11 @@ class Attempt {
       visitedUrls: this.evidence.visitedUrls,
       dir: store.dir,
     }
-    await store.json('evidence.json', { ...evidence, dir: undefined })
+    await store.json('evidence.json', {
+      ...evidence,
+      dir: undefined,
+      missing: this.evidence.missing,
+    })
     const { verdict, gradeError } = await this.grade(evidence)
     const leak = await this.leakCheck()
     if (verdict && leak.found > 0)
@@ -410,6 +409,7 @@ class Attempt {
         modelStartedAt: this.record.startedAt,
         loopEndedAt: this.loopEndedAt,
         screenshots: this.evidence.screenshots.length,
+        missing: this.evidence.missing,
         egress: this.egress,
         usage: [...this.record.usage.values()],
       }),
@@ -422,6 +422,7 @@ class Attempt {
       },
       secretFindings: [],
       leftovers: this.leftovers,
+      ...(this.neoSaveError ? { neoSaveError: this.neoSaveError } : {}),
       startedAt: new Date(this.startedAt).toISOString(),
       endedAt: new Date().toISOString(),
     }
@@ -494,13 +495,13 @@ class Attempt {
     }
   }
 
-  /** The answer key must not appear in anything the model saw or wrote. */
+  /** The answer key must not appear in anything the model saw or wrote (leak-check.ts). */
   private async leakCheck(): Promise<{ probes: number; found: number }> {
     const probes = await this.input.benchmark.leakProbes(this.sealedDir)
-    const seen = `${this.transcript.system}\n${this.transcript.user}\n${JSON.stringify(this.transcript.items)}`
-    return {
-      probes: probes.length,
-      found: probes.filter((probe) => seen.includes(probe)).length,
-    }
+    return findLeaks(probes, [
+      this.transcript.system,
+      this.transcript.user,
+      this.transcript.items,
+    ])
   }
 }

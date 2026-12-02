@@ -46,9 +46,14 @@ Change the list to run more tasks. Change `model`, or pass `--model`, to switch 
 ## Money and limits
 
 - **Ledger.** `~/.cache/neo-eval/ledger.jsonl` records every OpenAI call made by every invocation.
+  Invocations sharing it take turns through `ledger.jsonl.lock`, so two cannot spend the same
+  balance.
 - **Budget.** Before a call, the harness reserves the call's worst case. It refuses any call that
   would push spending past `budgets.usd`. After the call, it charges the cost from the API's own
   usage fields.
+- **Worst case.** Every byte of the request counts as a token (OpenAI's tokenizers never use more),
+  each screenshot is priced from its pixel size, and the whole output allowance is assumed spent.
+  On the pilot runs this came to 3x the judge's billed input and 5-7x an agent turn's.
 - **Run cap.** `budgets.maxRuns` caps how many full task runs ever start.
 - **Wall time.** An attempt stops at `attemptMinutes`. The last `gradeReserveMinutes` of that time
   are kept for the judge.
@@ -76,6 +81,9 @@ owner's own BrowserOS Neo on ports 9010 and 9200.
   on this Mac, and each must come back as the proxy's refusal. curl inside the container, with
   the proxy bypassed, must fail. curl through the proxy must be refused for every inward name and
   address on port 80. The decoy must see no request. Anything else aborts the launch.
+- **Clean-up.** Each instance's containers, networks and volume carry its own label, and only
+  those are removed. Ctrl-C removes every instance this run made, one still starting included, and
+  removal runs even when saving Neo's files fails.
 
 ## Files
 

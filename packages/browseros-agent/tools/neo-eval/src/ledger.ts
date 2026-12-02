@@ -9,13 +9,29 @@
  * A call is reserved at its worst-case cost before it starts and refused when that would cross the
  * cap, so the cap holds even if every call spends its full output allowance. A reserve with no
  * matching charge or release (the process died mid-call) stays counted at its worst case: the ledger
- * errs towards having spent more, never less. The file is re-read before each reservation, so a
- * second invocation's spending is seen too.
+ * errs towards having spent more, never less.
+ *
+ * Invocations may share the file at the same time: every check-and-append holds `<ledger>.lock` and
+ * re-reads the file inside it, so a second invocation's spending is seen before anything is approved,
+ * and two cannot both spend the same remaining balance.
  */
 
-import { appendFile, mkdir, readFile } from 'node:fs/promises'
+import {
+  appendFile,
+  mkdir,
+  readFile,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises'
 import { dirname } from 'node:path'
 import type { TokenUsage } from './pricing'
+
+/** How long one check-and-append waits for another invocation's before giving up. */
+const LOCK_WAIT_MS = 30_000
+const LOCK_POLL_MS = 20
+/** A lock file that never got its holder's pid, this old, is debris from a crash, not a live lock. */
+const LOCK_BLANK_STALE_MS = 10_000
 
 interface Base {
   id: string
@@ -72,19 +88,26 @@ export class Ledger {
     readonly capUsd: number,
     readonly maxRuns: number,
     private readonly now: () => Date,
+    private readonly lockWaitMs: number,
   ) {}
 
   static async open(
     path: string,
     limits: { capUsd: number; maxRuns: number },
-    now: () => Date = () => new Date(),
+    options: { now?: () => Date; lockWaitMs?: number } = {},
   ): Promise<Ledger> {
     if (!(limits.capUsd >= 0))
       throw new Error('neo-eval: --budget-usd must be >= 0')
     if (!(limits.maxRuns >= 0))
       throw new Error('neo-eval: --max-runs must be >= 0')
     await mkdir(dirname(path), { recursive: true })
-    const ledger = new Ledger(path, limits.capUsd, limits.maxRuns, now)
+    const ledger = new Ledger(
+      path,
+      limits.capUsd,
+      limits.maxRuns,
+      options.now ?? (() => new Date()),
+      options.lockWaitMs ?? LOCK_WAIT_MS,
+    )
     await ledger.refresh()
     return ledger
   }
@@ -120,29 +143,31 @@ export class Ledger {
     usd: number,
     what: { model: string; purpose: string; runDir?: string },
   ): Promise<Reservation> {
-    await this.refresh()
-    const spent = this.spentUsd()
-    if (spent + usd > this.capUsd + 1e-9) {
-      throw new BudgetExceeded(
-        `budget cap $${this.capUsd.toFixed(2)} reached: spent $${spent.toFixed(4)}, this ${what.purpose} call could cost up to $${usd.toFixed(4)}`,
-      )
-    }
-    const reservation: Reservation = {
-      id: crypto.randomUUID(),
-      usd,
-      model: what.model,
-      purpose: what.purpose,
-    }
-    await this.append({
-      kind: 'reserve',
-      id: reservation.id,
-      at: this.now().toISOString(),
-      usd,
-      model: what.model,
-      purpose: what.purpose,
-      ...(what.runDir ? { runDir: what.runDir } : {}),
+    return this.locked(async () => {
+      await this.refresh()
+      const spent = this.spentUsd()
+      if (spent + usd > this.capUsd + 1e-9) {
+        throw new BudgetExceeded(
+          `budget cap $${this.capUsd.toFixed(2)} reached: spent $${spent.toFixed(4)}, this ${what.purpose} call could cost up to $${usd.toFixed(4)}`,
+        )
+      }
+      const reservation: Reservation = {
+        id: crypto.randomUUID(),
+        usd,
+        model: what.model,
+        purpose: what.purpose,
+      }
+      await this.append({
+        kind: 'reserve',
+        id: reservation.id,
+        at: this.now().toISOString(),
+        usd,
+        model: what.model,
+        purpose: what.purpose,
+        ...(what.runDir ? { runDir: what.runDir } : {}),
+      })
+      return reservation
     })
-    return reservation
   }
 
   /** Settles a reservation with the provider's own usage numbers. */
@@ -158,24 +183,28 @@ export class Ledger {
       runDir?: string
     },
   ): Promise<void> {
-    await this.append({
-      kind: 'charge',
-      id: reservation.id,
-      at: this.now().toISOString(),
-      model: reservation.model,
-      purpose: reservation.purpose,
-      ...call,
-    })
+    await this.locked(() =>
+      this.append({
+        kind: 'charge',
+        id: reservation.id,
+        at: this.now().toISOString(),
+        model: reservation.model,
+        purpose: reservation.purpose,
+        ...call,
+      }),
+    )
   }
 
   /** Settles a reservation whose call failed before the provider reported any usage. */
   async release(reservation: Reservation, reason: string): Promise<void> {
-    await this.append({
-      kind: 'release',
-      id: reservation.id,
-      at: this.now().toISOString(),
-      reason,
-    })
+    await this.locked(() =>
+      this.append({
+        kind: 'release',
+        id: reservation.id,
+        at: this.now().toISOString(),
+        reason,
+      }),
+    )
   }
 
   /** Records the start of one paid full task run, or throws when `maxRuns` are already used. */
@@ -186,19 +215,49 @@ export class Ledger {
     model: string
     runDir: string
   }): Promise<void> {
-    await this.refresh()
-    const started = this.attemptsStarted()
-    if (started >= this.maxRuns) {
-      throw new BudgetExceeded(
-        `run cap reached: ${started} of ${this.maxRuns} full task runs already started`,
-      )
-    }
-    await this.append({
-      kind: 'attempt',
-      id: attempt.execId,
-      at: this.now().toISOString(),
-      ...attempt,
+    await this.locked(async () => {
+      await this.refresh()
+      const started = this.attemptsStarted()
+      if (started >= this.maxRuns) {
+        throw new BudgetExceeded(
+          `run cap reached: ${started} of ${this.maxRuns} full task runs already started`,
+        )
+      }
+      await this.append({
+        kind: 'attempt',
+        id: attempt.execId,
+        at: this.now().toISOString(),
+        ...attempt,
+      })
     })
+  }
+
+  /**
+   * Runs `work` holding `<ledger>.lock`. The lock file is created exclusively (O_EXCL, atomic on a
+   * local disk) and names its holder's pid. A lock whose holder has died is taken over, so a crash
+   * inside a check-and-append never wedges the ledger; one a live invocation keeps past
+   * `lockWaitMs` is an error, never a reason to spend without it.
+   */
+  private async locked<T>(work: () => Promise<T>): Promise<T> {
+    const lock = `${this.path}.lock`
+    const deadline = Date.now() + this.lockWaitMs
+    while (!(await createLock(lock))) {
+      if (await lockAbandoned(lock)) {
+        await rm(lock, { force: true })
+        continue
+      }
+      if (Date.now() > deadline) {
+        throw new Error(
+          `neo-eval: ledger ${this.path} stayed locked by another invocation for ${this.lockWaitMs / 1000} s; if no neo-eval is running, remove ${lock}`,
+        )
+      }
+      await Bun.sleep(LOCK_POLL_MS)
+    }
+    try {
+      return await work()
+    } finally {
+      await rm(lock, { force: true })
+    }
   }
 
   private async refresh(): Promise<void> {
@@ -225,5 +284,38 @@ export class Ledger {
   private async append(entry: LedgerEntry): Promise<void> {
     await appendFile(this.path, `${JSON.stringify(entry)}\n`, { mode: 0o600 })
     this.entries.push(entry)
+  }
+}
+
+/** Creates the lock file holding this process's pid; false when another holder has it. */
+async function createLock(lock: string): Promise<boolean> {
+  try {
+    await writeFile(lock, `${process.pid}\n`, { flag: 'wx', mode: 0o600 })
+    return true
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false
+    throw error
+  }
+}
+
+/** True when the lock's holder is gone: its pid no longer runs, or it never wrote one, long ago. */
+async function lockAbandoned(lock: string): Promise<boolean> {
+  const text = await readFile(lock, 'utf8').catch(() => null)
+  // Released in the meantime: the next create attempt decides.
+  if (text === null) return false
+  const pid = Number.parseInt(text, 10)
+  if (pid > 0) return !processRuns(pid)
+  // Blank: created a moment ago and not yet written, unless it is old.
+  const info = await stat(lock).catch(() => null)
+  return info !== null && Date.now() - info.mtimeMs > LOCK_BLANK_STALE_MS
+}
+
+function processRuns(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    // EPERM: the process exists, under another user.
+    return (error as NodeJS.ErrnoException).code === 'EPERM'
   }
 }

@@ -153,6 +153,17 @@ export function attemptNotes(result: AttemptResult): string[] {
   if (result.leftovers.length > 0) {
     notes.push(`Docker objects left behind: ${result.leftovers.join(', ')}`)
   }
+  if (result.neoSaveError) {
+    notes.push(
+      `Neo's logs and trace store were not saved: ${result.neoSaveError.slice(0, 300)}`,
+    )
+  }
+  const missing = result.metrics?.missingEvidence
+  if (missing && missing.runRecords + missing.screenshots + missing.downloads) {
+    notes.push(
+      `evidence incomplete: Neo did not hand over ${missing.runRecords} run record(s), ${missing.screenshots} screenshot(s), ${missing.downloads} download(s); errors in evidence.json`,
+    )
+  }
   const flags = Object.entries(result.verdict?.flags ?? {})
     .filter(([, value]) => value === true)
     .map(([key]) => key)

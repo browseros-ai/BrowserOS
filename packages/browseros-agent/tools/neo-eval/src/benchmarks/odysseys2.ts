@@ -23,6 +23,7 @@ import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { cacheRoot } from '../paths'
 import type { Odysseys2Spec } from '../spec'
+import { requestTokenBound } from '../tokens'
 import type {
   AttemptBrowser,
   Benchmark,
@@ -327,17 +328,15 @@ export class Odysseys2 implements Benchmark {
       `${JSON.stringify(withoutImageData(body), null, 2)}\n`,
       { mode: 0o600 },
     )
-    const textChars = content.reduce(
-      (sum, part) => sum + (part.type === 'input_text' ? part.text.length : 0),
-      this.judgePrompt.length,
+    const images = content.flatMap((part) =>
+      part.type === 'input_image' ? [dataUrlBytes(part.image_url)] : [],
     )
-    const images = content.filter((part) => part.type === 'input_image').length
     const response = await ctx.callGrader({
       model: judge.model,
       price: judge.price,
       maxOutputTokens: judge.maxOutputTokens,
-      // Text at 3 characters a token, and a generous 2,000 tokens an image: an upper bound.
-      estimatedInputTokens: Math.ceil(textChars / 3) + images * 2_000,
+      // A true upper bound (tokens.ts): the request's bytes, and each screenshot from its pixel size.
+      estimatedInputTokens: requestTokenBound(withoutImageData(body), images),
       body,
     })
     const judgment = parseJudgment(response)
@@ -532,6 +531,11 @@ export function benchmarkSourceVisited(
       return false
     }
   })
+}
+
+/** The bytes behind a `data:image/jpeg;base64,…` URL. */
+function dataUrlBytes(url: string): Uint8Array {
+  return Buffer.from(url.slice(url.indexOf(',') + 1), 'base64')
 }
 
 function withoutImageData(

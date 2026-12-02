@@ -70,8 +70,14 @@ describe('attemptMetrics', () => {
       modelStartedAt: 0,
       loopEndedAt: 10_000,
       screenshots: 3,
+      missing: [{ what: 'run record' }, { what: 'screenshot' }],
       egress: { reached: [], refused: [] },
       usage: [],
+    })
+    expect(metrics.missingEvidence).toEqual({
+      runRecords: 1,
+      screenshots: 1,
+      downloads: 0,
     })
     expect(metrics.helperCalls).toMatchObject({
       'neo.find': 2,

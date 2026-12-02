@@ -21,12 +21,7 @@ import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import type { AttemptResult } from './attempt'
-import {
-  FINISH_TOOL,
-  fillTemplate,
-  stopLiveInstances,
-  userMessage,
-} from './attempt'
+import { FINISH_TOOL, fillTemplate, userMessage } from './attempt'
 import {
   type ContentPart,
   clipMiddle,
@@ -44,12 +39,14 @@ import {
 import { buildNeoImage, resolveNeoImage } from './neo/build-image'
 import { launchNeo } from './neo/docker-neo'
 import { startDecoy } from './neo/egress-check'
+import { instances } from './neo/lifecycle'
 import { packageRoot } from './paths'
 import { costUsd, worstCaseUsd } from './pricing'
 import { renderReport, usageFromLedger } from './report'
 import { defaultLedgerPath, ensureGatewayImage, runEval } from './run-eval'
 import { readKeyFile, Scrubber } from './scrub'
 import { loadSpec, type Overrides, parseJevList } from './spec'
+import { requestTokenBound } from './tokens'
 
 const PILOT_SPEC = join(packageRoot(), 'evals', 'odysseys2-pilot.yaml')
 const PROBE_SPEC = join(packageRoot(), 'evals', 'probe.yaml')
@@ -291,7 +288,7 @@ async function smoke(values: Flags): Promise<number> {
   const judge = spec.odysseys2.judge
   const body = benchmark.judgeBody(content, 16_000)
   const reservation = await ledger.reserve(
-    worstCaseUsd(judge.price, 4_000, 16_000),
+    worstCaseUsd(judge.price, requestTokenBound(body), 16_000),
     { model: judge.model, purpose: 'smoke judge' },
   )
   const { response, latencyMs } = await openai.responses(
@@ -469,12 +466,13 @@ if (import.meta.main) {
     if (stopping) process.exit(130)
     stopping = true
     log("interrupted: removing this run's containers, networks and volumes…")
-    stopLiveInstances().finally(() => process.exit(130))
+    // Launching, running and stopping instances alike: each was tracked before its first object.
+    instances.removeAll().finally(() => process.exit(130))
   })
   main(process.argv.slice(2))
     .then((code) => process.exit(code))
     .catch(async (error: unknown) => {
-      await stopLiveInstances()
+      await instances.removeAll()
       const message = error instanceof Error ? error.message : String(error)
       log(
         error instanceof BudgetExceeded

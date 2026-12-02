@@ -103,6 +103,63 @@ describe('Ledger', () => {
     )
   })
 
+  test('two invocations reserving at once cannot both pass the cap', async () => {
+    const a = await Ledger.open(path, { capUsd: 1, maxRuns: 5 })
+    const b = await Ledger.open(path, { capUsd: 1, maxRuns: 5 })
+    const results = await Promise.allSettled([
+      a.reserve(0.6, { model: 'm', purpose: 'turn' }),
+      b.reserve(0.6, { model: 'm', purpose: 'turn' }),
+    ])
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1)
+    const refused = results.find((r) => r.status === 'rejected')
+    expect((refused as PromiseRejectedResult).reason).toBeInstanceOf(
+      BudgetExceeded,
+    )
+    const reopened = await Ledger.open(path, { capUsd: 1, maxRuns: 5 })
+    expect(reopened.spentUsd()).toBeCloseTo(0.6)
+  })
+
+  test('two invocations starting runs at once cannot both pass the run cap', async () => {
+    const attempt = (n: number) => ({
+      execId: `e${n}`,
+      task: 't',
+      arm: 'on',
+      model: 'm',
+      runDir: dir,
+    })
+    const a = await Ledger.open(path, { capUsd: 10, maxRuns: 1 })
+    const b = await Ledger.open(path, { capUsd: 10, maxRuns: 1 })
+    const results = await Promise.allSettled([
+      a.startAttempt(attempt(1)),
+      b.startAttempt(attempt(2)),
+    ])
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1)
+    const reopened = await Ledger.open(path, { capUsd: 10, maxRuns: 1 })
+    expect(reopened.attemptsStarted()).toBe(1)
+  })
+
+  test('takes over a lock whose holder has died', async () => {
+    const gone = Bun.spawn(['true'])
+    await gone.exited
+    await writeFile(`${path}.lock`, `${gone.pid}\n`)
+    const ledger = await Ledger.open(path, { capUsd: 1, maxRuns: 1 })
+    await ledger.reserve(0.1, { model: 'm', purpose: 'turn' })
+    expect(await Bun.file(`${path}.lock`).exists()).toBe(false)
+  })
+
+  test('refuses to spend while a live invocation keeps the lock', async () => {
+    await writeFile(`${path}.lock`, `${process.pid}\n`)
+    const ledger = await Ledger.open(
+      path,
+      { capUsd: 1, maxRuns: 1 },
+      { lockWaitMs: 100 },
+    )
+    await expect(
+      ledger.reserve(0.1, { model: 'm', purpose: 'turn' }),
+    ).rejects.toThrow(/locked/)
+    expect(ledger.spentUsd()).toBe(0)
+  })
+
   test('a zero cap refuses every paid call', async () => {
     const ledger = await Ledger.open(path, { capUsd: 0, maxRuns: 0 })
     await expect(
