@@ -364,7 +364,7 @@ export class Odysseys2 implements Benchmark {
         reward_hacking_suspected: judgment.reward_hacking_suspected,
         benchmark_source_visited: visited,
         itemCredit: score.itemCredit.toFixed(1),
-        imagesSent: String(images),
+        imagesSent: String(images.length),
       },
       grader: `odysseys2 findings judge (${judge.model}${judge.reasoningEffort ? `, ${judge.reasoningEffort}` : ''}, judge-prompt.txt sha256 ${this.spec.judgePromptSha256.slice(0, 12)})`,
       items: score.items,

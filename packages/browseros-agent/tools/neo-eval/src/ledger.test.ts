@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
+import { rmSync, writeFileSync } from 'node:fs'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -145,6 +146,142 @@ describe('Ledger', () => {
     const ledger = await Ledger.open(path, { capUsd: 1, maxRuns: 1 })
     await ledger.reserve(0.1, { model: 'm', purpose: 'turn' })
     expect(await Bun.file(`${path}.lock`).exists()).toBe(false)
+  })
+
+  test('does not remove a live replacement lock created after observing a stale lock', async () => {
+    const gone = Bun.spawn(['true'])
+    await gone.exited
+    const lockPath = `${path}.lock`
+    await writeFile(lockPath, `${gone.pid}\n`)
+    const origKill = process.kill.bind(process)
+    let replaced = false
+    const killSpy = spyOn(process, 'kill').mockImplementation(((
+      pid: number,
+      signal?: string | number,
+    ) => {
+      if (pid === gone.pid && !replaced) {
+        replaced = true
+        // Simulate another invocation recovering the stale lock and taking live ownership right
+        // after this waiter observed the dead pid.
+        rmSync(lockPath, { force: true })
+        writeFileSync(lockPath, `${process.pid} live-holder\n`, { flag: 'wx' })
+      }
+      return origKill(pid, signal as never)
+    }) as typeof process.kill)
+    try {
+      const ledger = await Ledger.open(
+        path,
+        { capUsd: 1, maxRuns: 1 },
+        { lockWaitMs: 120 },
+      )
+      await expect(
+        ledger.reserve(0.6, { model: 'm', purpose: 'turn' }),
+      ).rejects.toThrow(/locked/)
+      expect(replaced).toBe(true)
+      expect(await readFile(lockPath, 'utf8')).toBe(
+        `${process.pid} live-holder\n`,
+      )
+      expect(ledger.spentUsd()).toBe(0)
+    } finally {
+      killSpy.mockRestore()
+    }
+  })
+
+  test('waits for a replacement holder that took over a stale lock, then enforces the cap', async () => {
+    const gone = Bun.spawn(['true'])
+    await gone.exited
+    const lockPath = `${path}.lock`
+    await writeFile(lockPath, `${gone.pid}\n`)
+    const origKill = process.kill.bind(process)
+    let replaced = false
+    let releaseTimer: ReturnType<typeof setTimeout> | undefined
+    const killSpy = spyOn(process, 'kill').mockImplementation(((
+      pid: number,
+      signal?: string | number,
+    ) => {
+      if (pid === gone.pid && !replaced) {
+        replaced = true
+        // Another invocation takes over the stale lock, spends $0.60, then releases after 40 ms.
+        rmSync(lockPath, { force: true })
+        writeFileSync(lockPath, `${process.pid} other-holder\n`, { flag: 'wx' })
+        releaseTimer = setTimeout(() => {
+          writeFileSync(
+            path,
+            `${JSON.stringify({ kind: 'reserve', id: 'other', at: new Date().toISOString(), usd: 0.6, model: 'm', purpose: 'turn' })}\n`,
+            { flag: 'a' },
+          )
+          rmSync(lockPath, { force: true })
+        }, 40)
+      }
+      return origKill(pid, signal as never)
+    }) as typeof process.kill)
+    try {
+      const ledger = await Ledger.open(
+        path,
+        { capUsd: 1, maxRuns: 1 },
+        { lockWaitMs: 1_000 },
+      )
+      await expect(
+        ledger.reserve(0.6, { model: 'm', purpose: 'turn' }),
+      ).rejects.toBeInstanceOf(BudgetExceeded)
+      const reopened = await Ledger.open(path, { capUsd: 1, maxRuns: 1 })
+      expect(reopened.spentUsd()).toBeCloseTo(0.6)
+    } finally {
+      clearTimeout(releaseTimer)
+      killSpy.mockRestore()
+    }
+  })
+
+  test('concurrent waiters recovering a stale lock cannot both pass the cap', async () => {
+    const gone = Bun.spawn(['true'])
+    await gone.exited
+    for (let round = 0; round < 10; round++) {
+      const roundPath = join(dir, `stale-race-${round}.jsonl`)
+      await writeFile(`${roundPath}.lock`, `${gone.pid}\n`)
+      const waiters = await Promise.all(
+        Array.from({ length: 6 }, () =>
+          Ledger.open(roundPath, { capUsd: 1, maxRuns: 1 }),
+        ),
+      )
+      const results = await Promise.allSettled(
+        waiters.map((ledger) =>
+          ledger.reserve(0.6, { model: 'm', purpose: 'turn' }),
+        ),
+      )
+      expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1)
+      const reopened = await Ledger.open(roundPath, { capUsd: 1, maxRuns: 1 })
+      expect(reopened.spentUsd()).toBeCloseTo(0.6)
+      expect(await Bun.file(`${roundPath}.lock`).exists()).toBe(false)
+      expect(await Bun.file(`${roundPath}.lock.reclaim`).exists()).toBe(false)
+    }
+  })
+
+  test('concurrent waiters recovering a stale lock cannot both pass the run cap', async () => {
+    const gone = Bun.spawn(['true'])
+    await gone.exited
+    for (let round = 0; round < 10; round++) {
+      const roundPath = join(dir, `stale-runs-${round}.jsonl`)
+      await writeFile(`${roundPath}.lock`, `${gone.pid}\n`)
+      const waiters = await Promise.all(
+        Array.from({ length: 6 }, () =>
+          Ledger.open(roundPath, { capUsd: 10, maxRuns: 1 }),
+        ),
+      )
+      const results = await Promise.allSettled(
+        waiters.map((ledger, idx) =>
+          ledger.startAttempt({
+            execId: `e-${round}-${idx}`,
+            task: 't',
+            arm: 'on',
+            model: 'm',
+            runDir: dir,
+          }),
+        ),
+      )
+      expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1)
+      const reopened = await Ledger.open(roundPath, { capUsd: 10, maxRuns: 1 })
+      expect(reopened.attemptsStarted()).toBe(1)
+    }
   })
 
   test('refuses to spend while a live invocation keeps the lock', async () => {

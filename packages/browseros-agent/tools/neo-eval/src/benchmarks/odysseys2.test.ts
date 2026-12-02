@@ -1,8 +1,13 @@
 import { describe, expect, test } from 'bun:test'
+import { createHash } from 'node:crypto'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import {
   benchmarkSourceVisited,
   clipMiddle,
   type Judgment,
+  Odysseys2,
   parseJudgment,
   scoreJudgment,
   selectScreenshots,
@@ -186,5 +191,133 @@ describe('benchmarkSourceVisited', () => {
         'about:blank',
       ]),
     ).toBe(false)
+  })
+})
+
+describe('Odysseys2.grade', () => {
+  test('reports the screenshot count in flags.imagesSent rather than raw JPEG bytes', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'neo-eval-odysseys2-'))
+    const prevCache = process.env.NEO_EVAL_CACHE
+    try {
+      const commit = '0123456789abcdef0123456789abcdef01234567'
+      const releaseDir = join(root, 'benchmarks', 'odysseys2', commit)
+      await mkdir(releaseDir, { recursive: true })
+      const judgePrompt = 'Grade the attempt carefully.'
+      const tasksJson = JSON.stringify({
+        version: 'test',
+        tasks: [
+          {
+            id: 't1',
+            title: 'Task 1',
+            category: 'web',
+            start_url: 'https://example.com/',
+            instruction: 'Do the thing',
+            rubric: [
+              { id: 'R1', name: 'Check', requirement: 'Met it', weight: 1 },
+            ],
+          },
+        ],
+      })
+      const sha = (text: string) =>
+        createHash('sha256').update(text).digest('hex')
+      await writeFile(join(releaseDir, 'judge-prompt.txt'), judgePrompt)
+      await writeFile(join(releaseDir, 'odysseys2-tasks.json'), tasksJson)
+      await writeFile(
+        join(releaseDir, 'SHA256SUMS'),
+        `${sha(judgePrompt)}  judge-prompt.txt\n${sha(tasksJson)}  odysseys2-tasks.json\n`,
+      )
+      process.env.NEO_EVAL_CACHE = root
+
+      const benchmark = await Odysseys2.load(
+        {
+          repo: 'https://example.com/repo.git',
+          commit,
+          judgePromptSha256: sha(judgePrompt),
+          judge: {
+            model: 'gpt-5.6-luna',
+            maxOutputTokens: 1_000,
+            maxScreenshots: 15,
+            toolResultChars: 6_000,
+            price: {
+              inputPerM: 0.2,
+              cachedInputPerM: 0.02,
+              outputPerM: 1.2,
+              asOf: '2026-12-01',
+              source: 'test',
+            },
+          },
+        },
+        () => {},
+      )
+
+      const attemptDir = join(root, 'attempt')
+      const sealedDir = join(attemptDir, 'sealed')
+      await mkdir(join(attemptDir, 'screenshots'), { recursive: true })
+      await benchmark.seal('t1', sealedDir)
+      // Minimal valid JPEG SOF header (1600x913)
+      const jpeg = Buffer.concat([
+        Buffer.from(
+          'ffd8ffe000104a46494600010100000100010000ffdb00040000',
+          'hex',
+        ),
+        Buffer.from([0xff, 0xc0, 0x00, 0x11, 0x08]),
+        Buffer.from([0x03, 0x91, 0x06, 0x40]),
+        Buffer.from('03012200021101031101', 'hex'),
+      ])
+      await writeFile(join(attemptDir, 'screenshots', 's1.jpg'), jpeg)
+
+      let seenTokens = 0
+      const verdict = await benchmark.grade(
+        {
+          goal: benchmark.goal('t1'),
+          steps: [],
+          finalAnswer: 'done',
+          end: { kind: 'finished', answer: 'done' },
+          screenshots: [
+            {
+              step: 1,
+              runId: 'r1',
+              operationId: 'op1',
+              file: 'screenshots/s1.jpg',
+              url: 'https://example.com/',
+              title: 'Example',
+            },
+          ],
+          downloads: [],
+          visitedUrls: ['https://example.com/'],
+          dir: attemptDir,
+        },
+        {
+          sealedDir,
+          callGrader: async (call) => {
+            seenTokens = call.estimatedInputTokens
+            return {
+              status: 'completed',
+              output: [
+                {
+                  type: 'message',
+                  content: [
+                    {
+                      type: 'output_text',
+                      text: JSON.stringify(
+                        judgment([
+                          { item_id: 'R1', evidence: 'ok', status: 'met' },
+                        ]),
+                      ),
+                    },
+                  ],
+                },
+              ],
+            }
+          },
+        },
+      )
+      expect(seenTokens).toBeGreaterThanOrEqual(50 * 29 * 3)
+      expect(verdict.flags.imagesSent).toBe('1')
+    } finally {
+      if (prevCache === undefined) delete process.env.NEO_EVAL_CACHE
+      else process.env.NEO_EVAL_CACHE = prevCache
+      await rm(root, { recursive: true, force: true })
+    }
   })
 })

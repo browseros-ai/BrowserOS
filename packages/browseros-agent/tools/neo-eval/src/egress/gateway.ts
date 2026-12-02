@@ -63,7 +63,8 @@ export function systemDeps(
   return {
     policy,
     resolve: (host) => lookup(host, { all: true, verbatim: true }),
-    dial: (address, port) => connect({ host: address, port }),
+    dial: (address, port) =>
+      connect({ host: address, port, allowHalfOpen: true }),
     log,
   }
 }
@@ -119,6 +120,8 @@ function reply(
     body,
   )
   socket.end(lines.join('\r\n'))
+  // handle() pauses client before deciding; resume so peer EOF closes the half-open socket.
+  socket.resume()
 }
 
 function refuse(socket: Socket, reason: string): void {
@@ -150,7 +153,45 @@ async function decide(
   return pickAddress(addresses, deps.policy)
 }
 
-/** Pipes two sockets until either side ends, then reports the bytes each way. */
+/**
+ * Half-closes `socket`'s writable side once queued writes drain. On Node, `socket.end()` already
+ * half-closes when `allowHalfOpen` is true; on Bun, `Socket.prototype.end()` closes the readable
+ * side too, so while the peer may still send we call `_handle.shutdown()` after draining and only
+ * finish `socket.end()` once reading has also ended.
+ */
+function halfClose(socket: Socket): void {
+  if (socket.destroyed || socket.writableEnded) return
+  const handle = (socket as Socket & { _handle?: { shutdown?: () => void } })
+    ._handle
+  if (typeof Bun !== 'undefined' && !socket.readableEnded && handle?.shutdown) {
+    const shutdown = () => {
+      if (socket.destroyed || socket.writableEnded) return
+      if (socket.readableEnded) {
+        socket.end()
+        return
+      }
+      handle.shutdown?.()
+      socket.once('end', () => {
+        if (!socket.destroyed && !socket.writableEnded) socket.end()
+      })
+    }
+    if (socket.writableLength > 0) {
+      // Queues behind every pending write whether or not writableNeedDrain is set.
+      socket.write(Buffer.alloc(0), (error) => {
+        if (!error) shutdown()
+      })
+    } else {
+      shutdown()
+    }
+    return
+  }
+  socket.end()
+}
+
+/**
+ * Pipes two sockets with backpressure and independent half-close so queued bytes drain before
+ * either side closes, then reports the bytes each way once both sides are done.
+ */
 function splice(
   client: Socket,
   upstream: Socket,
@@ -158,27 +199,59 @@ function splice(
 ): void {
   let up = 0
   let down = 0
-  let finished = false
-  const finish = () => {
-    if (finished) return
-    finished = true
-    client.destroy()
-    upstream.destroy()
+  let closed = 0
+  let reported = false
+  const ended = new WeakSet<Socket>()
+  const report = () => {
+    if (reported) return
+    reported = true
     done(up, down)
   }
-  client.on('data', (chunk: Buffer) => {
-    up += chunk.length
-    upstream.write(chunk)
+  const abort = () => {
+    client.destroy()
+    upstream.destroy()
+    report()
+  }
+  const closeWrite = (socket: Socket) => {
+    if (ended.has(socket)) return
+    ended.add(socket)
+    halfClose(socket)
+  }
+  const forward = (
+    from: Socket,
+    to: Socket,
+    count: (bytes: number) => void,
+  ) => {
+    from.on('data', (chunk: Buffer) => {
+      count(chunk.length)
+      if (to.destroyed || to.writableEnded || ended.has(to)) return
+      if (!to.write(chunk)) from.pause()
+    })
+    to.on('drain', () => {
+      if (!from.destroyed) from.resume()
+    })
+    from.on('end', () => closeWrite(to))
+    if (from.readableEnded) closeWrite(to)
+  }
+  client.allowHalfOpen = true
+  upstream.allowHalfOpen = true
+  client.removeAllListeners('timeout')
+  forward(client, upstream, (bytes) => {
+    up += bytes
   })
-  upstream.on('data', (chunk: Buffer) => {
-    down += chunk.length
-    client.write(chunk)
+  forward(upstream, client, (bytes) => {
+    down += bytes
   })
   for (const socket of [client, upstream]) {
-    socket.setTimeout(IDLE_TIMEOUT_MS, finish)
-    socket.on('end', finish)
-    socket.on('close', finish)
-    socket.on('error', finish)
+    socket.setTimeout(IDLE_TIMEOUT_MS, abort)
+    socket.on('error', abort)
+    socket.on('close', (hadError) => {
+      if (hadError) return abort()
+      const other = socket === client ? upstream : client
+      closeWrite(other)
+      closed += 1
+      if (closed >= 2) report()
+    })
   }
 }
 
@@ -368,13 +441,18 @@ export function startEgressProxy(
   deps: ProxyDeps,
   hostname = '0.0.0.0',
 ): Promise<Server> {
-  const server = createServer((client) => {
+  const server = createServer({ allowHalfOpen: true }, (client) => {
+    client.allowHalfOpen = true
     let buffer = Buffer.alloc(0)
+    const onPreHeadEnd = () => {
+      if (!client.writableEnded) client.end()
+    }
     const onData = (chunk: Buffer) => {
       buffer = Buffer.concat([buffer, chunk])
       const head = parseHead(buffer)
       if (head === 'incomplete') return
       client.off('data', onData)
+      client.off('end', onPreHeadEnd)
       if (head === 'bad') {
         deps.log({
           t: new Date().toISOString(),
@@ -389,6 +467,7 @@ export function startEgressProxy(
       handle(client, head, deps).catch(() => client.destroy())
     }
     client.on('data', onData)
+    client.on('end', onPreHeadEnd)
     client.on('error', () => client.destroy())
     client.setTimeout(IDLE_TIMEOUT_MS, () => client.destroy())
   })
@@ -408,8 +487,14 @@ export function startForwards(spec: string): Server[] {
       const [listen, target] = entry.split('=')
       const to = target ? splitAuthority(target) : null
       if (!listen || !to) throw new Error(`gateway: bad forward ${entry}`)
-      const server = createServer((client) => {
-        const upstream = connect({ host: to.host, port: to.port })
+      const server = createServer({ allowHalfOpen: true }, (client) => {
+        client.allowHalfOpen = true
+        const upstream = connect({
+          host: to.host,
+          port: to.port,
+          allowHalfOpen: true,
+        })
+        upstream.allowHalfOpen = true
         client.pipe(upstream)
         upstream.pipe(client)
         const close = () => {
@@ -418,8 +503,14 @@ export function startForwards(spec: string): Server[] {
         }
         client.on('error', close)
         upstream.on('error', close)
-        client.on('close', close)
-        upstream.on('close', close)
+        client.on('close', (hadError) => {
+          if (hadError) close()
+          else halfClose(upstream)
+        })
+        upstream.on('close', (hadError) => {
+          if (hadError) close()
+          else halfClose(client)
+        })
       })
       server.listen(Number(listen), '0.0.0.0')
       return server

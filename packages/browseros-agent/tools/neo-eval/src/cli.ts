@@ -204,16 +204,17 @@ async function smoke(values: Flags): Promise<number> {
   const systemTemplate = await readFile(spec.systemPromptPath, 'utf8')
 
   const decoy = startDecoy()
-  const neo = await launchNeo({
-    image: image.tag,
-    gatewayImage: spec.egress.gatewayImage,
-    arm: 'on',
-    jevKeyFile: jevFile,
-    scrubber,
-    decoy,
-    log,
-  })
+  let neo: Awaited<ReturnType<typeof launchNeo>> | undefined
   try {
+    neo = await launchNeo({
+      image: image.tag,
+      gatewayImage: spec.egress.gatewayImage,
+      arm: 'on',
+      jevKeyFile: jevFile,
+      scrubber,
+      decoy,
+      log,
+    })
     const model = new OpenAIModelClient(openai, {
       ...spec.model,
       maxOutputTokens: 4_000,
@@ -259,7 +260,7 @@ async function smoke(values: Flags): Promise<number> {
       `agent cost: $${costUsd(price, turn.usage).toFixed(4)} (run tool description ${neo.runTool.description.length} chars)`,
     )
   } finally {
-    await neo.stop()
+    await neo?.stop()
     decoy.stop()
   }
 
@@ -470,9 +471,12 @@ if (import.meta.main) {
     instances.removeAll().finally(() => process.exit(130))
   })
   main(process.argv.slice(2))
-    .then((code) => process.exit(code))
+    .then((code) => {
+      if (!stopping) process.exit(code)
+    })
     .catch(async (error: unknown) => {
       await instances.removeAll()
+      if (stopping) return
       const message = error instanceof Error ? error.message : String(error)
       log(
         error instanceof BudgetExceeded

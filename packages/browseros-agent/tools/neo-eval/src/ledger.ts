@@ -18,10 +18,12 @@
 
 import {
   appendFile,
+  type FileHandle,
+  link,
   mkdir,
+  open,
   readFile,
   rm,
-  stat,
   writeFile,
 } from 'node:fs/promises'
 import { dirname } from 'node:path'
@@ -183,28 +185,30 @@ export class Ledger {
       runDir?: string
     },
   ): Promise<void> {
-    await this.locked(() =>
-      this.append({
+    await this.locked(async () => {
+      await this.refresh()
+      await this.append({
         kind: 'charge',
         id: reservation.id,
         at: this.now().toISOString(),
         model: reservation.model,
         purpose: reservation.purpose,
         ...call,
-      }),
-    )
+      })
+    })
   }
 
   /** Settles a reservation whose call failed before the provider reported any usage. */
   async release(reservation: Reservation, reason: string): Promise<void> {
-    await this.locked(() =>
-      this.append({
+    await this.locked(async () => {
+      await this.refresh()
+      await this.append({
         kind: 'release',
         id: reservation.id,
         at: this.now().toISOString(),
         reason,
-      }),
-    )
+      })
+    })
   }
 
   /** Records the start of one paid full task run, or throws when `maxRuns` are already used. */
@@ -233,19 +237,19 @@ export class Ledger {
   }
 
   /**
-   * Runs `work` holding `<ledger>.lock`. The lock file is created exclusively (O_EXCL, atomic on a
-   * local disk) and names its holder's pid. A lock whose holder has died is taken over, so a crash
-   * inside a check-and-append never wedges the ledger; one a live invocation keeps past
-   * `lockWaitMs` is an error, never a reason to spend without it.
+   * Runs `work` holding `<ledger>.lock`. Each lock is populated before being hard-linked into
+   * place (`link`, atomic on a local disk) with the holder's pid and a unique token. Stale-lock
+   * recovery is serialized through `<ledger>.lock.reclaim` and re-verifies the lock's inode and
+   * holder before removing it, so two waiters racing a dead holder can never delete a live
+   * replacement lock; one a live invocation keeps past `lockWaitMs` is an error, never a reason to
+   * spend without it.
    */
   private async locked<T>(work: () => Promise<T>): Promise<T> {
     const lock = `${this.path}.lock`
+    const token = crypto.randomUUID()
     const deadline = Date.now() + this.lockWaitMs
-    while (!(await createLock(lock))) {
-      if (await lockAbandoned(lock)) {
-        await rm(lock, { force: true })
-        continue
-      }
+    while (!(await createLock(lock, token))) {
+      if (await tryRecoverLock(lock, token)) break
       if (Date.now() > deadline) {
         throw new Error(
           `neo-eval: ledger ${this.path} stayed locked by another invocation for ${this.lockWaitMs / 1000} s; if no neo-eval is running, remove ${lock}`,
@@ -256,7 +260,7 @@ export class Ledger {
     try {
       return await work()
     } finally {
-      await rm(lock, { force: true })
+      await removeIfOwned(lock, token)
     }
   }
 
@@ -287,27 +291,97 @@ export class Ledger {
   }
 }
 
-/** Creates the lock file holding this process's pid; false when another holder has it. */
-async function createLock(lock: string): Promise<boolean> {
+interface LockInfo {
+  ino: number
+  text: string
+  mtimeMs: number
+}
+
+/**
+ * Atomically creates `lock` already populated with this process's pid and `token` by writing a
+ * unique temp file first and hard-linking it into place; returns false when `lock` already exists.
+ */
+async function createLock(lock: string, token: string): Promise<boolean> {
+  const tmp = `${lock}.${process.pid}.${token}.tmp`
+  await writeFile(tmp, `${process.pid} ${token}\n`, { flag: 'wx', mode: 0o600 })
   try {
-    await writeFile(lock, `${process.pid}\n`, { flag: 'wx', mode: 0o600 })
+    await link(tmp, lock)
     return true
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false
     throw error
+  } finally {
+    await rm(tmp, { force: true })
+  }
+}
+
+/** Reads a lock's inode, mtime and content from one open descriptor, or null when absent. */
+async function inspectLock(lock: string): Promise<LockInfo | null> {
+  let handle: FileHandle | undefined
+  try {
+    handle = await open(lock, 'r')
+    const [info, text] = await Promise.all([
+      handle.stat(),
+      handle.readFile('utf8'),
+    ])
+    return { ino: info.ino, text, mtimeMs: info.mtimeMs }
+  } catch {
+    return null
+  } finally {
+    await handle?.close()
   }
 }
 
 /** True when the lock's holder is gone: its pid no longer runs, or it never wrote one, long ago. */
-async function lockAbandoned(lock: string): Promise<boolean> {
-  const text = await readFile(lock, 'utf8').catch(() => null)
-  // Released in the meantime: the next create attempt decides.
-  if (text === null) return false
-  const pid = Number.parseInt(text, 10)
+function isLockAbandoned(info: LockInfo): boolean {
+  const pid = Number.parseInt(info.text, 10)
   if (pid > 0) return !processRuns(pid)
   // Blank: created a moment ago and not yet written, unless it is old.
-  const info = await stat(lock).catch(() => null)
-  return info !== null && Date.now() - info.mtimeMs > LOCK_BLANK_STALE_MS
+  return Date.now() - info.mtimeMs > LOCK_BLANK_STALE_MS
+}
+
+function lockToken(text: string): string | null {
+  const parts = text.trim().split(/\s+/)
+  return parts[1] ?? null
+}
+
+/** Removes `lock` only if it still carries this caller's `token`. */
+async function removeIfOwned(lock: string, token: string): Promise<void> {
+  const info = await inspectLock(lock)
+  if (info !== null && lockToken(info.text) === token) {
+    await rm(lock, { force: true })
+  }
+}
+
+/**
+ * Takes over an abandoned `lock` without racing other waiters: acquires `<lock>.reclaim`,
+ * re-validates that `lock` is still the same abandoned inode, removes it, and immediately tries to
+ * acquire `lock` with `token`. Returns true only when this caller now owns `lock`.
+ */
+async function tryRecoverLock(lock: string, token: string): Promise<boolean> {
+  const observed = await inspectLock(lock)
+  if (!observed || !isLockAbandoned(observed)) return false
+
+  const reclaim = `${lock}.reclaim`
+  const reclaimToken = crypto.randomUUID()
+  if (!(await createLock(reclaim, reclaimToken))) {
+    const reclaimInfo = await inspectLock(reclaim)
+    if (reclaimInfo && isLockAbandoned(reclaimInfo)) {
+      await rm(reclaim, { force: true })
+    }
+    return false
+  }
+  try {
+    const current = await inspectLock(lock)
+    if (!current || !isLockAbandoned(current)) return false
+    if (current.ino !== observed.ino || current.text !== observed.text) {
+      return false
+    }
+    await rm(lock, { force: true })
+    return await createLock(lock, token)
+  } finally {
+    await removeIfOwned(reclaim, reclaimToken)
+  }
 }
 
 function processRuns(pid: number): boolean {

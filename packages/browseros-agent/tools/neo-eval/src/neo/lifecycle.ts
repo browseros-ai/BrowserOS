@@ -29,6 +29,7 @@ interface Tracked {
 export class InstanceRegistry {
   private readonly tracked = new Map<string, Tracked>()
   private interrupted = false
+  private activeRemoval?: Promise<void>
 
   /**
    * Tracks an instance before it creates anything. Call `settle()` once its launch has finished,
@@ -55,19 +56,31 @@ export class InstanceRegistry {
   /** Removes every tracked instance, after launches in flight unwind (at most `graceMs`). */
   async removeAll(graceMs = 60_000): Promise<void> {
     this.interrupted = true
-    let timer: ReturnType<typeof setTimeout> | undefined
-    await Promise.race([
-      Promise.allSettled(
-        [...this.tracked.values()].map((entry) => entry.launched),
-      ),
-      new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, graceMs)
-      }),
-    ])
-    clearTimeout(timer)
-    const left = [...this.tracked.values()]
-    this.tracked.clear()
-    await Promise.allSettled(left.map((entry) => entry.remove()))
+    if (this.activeRemoval) {
+      await this.activeRemoval
+      if (this.tracked.size === 0) return
+    }
+    const sweep = (async () => {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      await Promise.race([
+        Promise.allSettled(
+          [...this.tracked.values()].map((entry) => entry.launched),
+        ),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, graceMs)
+        }),
+      ])
+      clearTimeout(timer)
+      const left = [...this.tracked.values()]
+      this.tracked.clear()
+      await Promise.allSettled(left.map((entry) => entry.remove()))
+    })()
+    this.activeRemoval = sweep
+    try {
+      await sweep
+    } finally {
+      if (this.activeRemoval === sweep) this.activeRemoval = undefined
+    }
   }
 }
 
@@ -77,12 +90,13 @@ export const instances = new InstanceRegistry()
 /**
  * Wraps an instance's stop. Callers share a stop in flight (an interrupt during an attempt's own stop
  * waits for it rather than racing it); removal runs even when saving failed, and the save's error
- * comes back with the result; a stop whose removal failed may be called again, so a failed stop is
- * never taken for a finished one.
+ * comes back with the result; a stop whose removal failed or left objects behind (`isClean` false)
+ * may be called again, so an incomplete stop is never taken for a finished one.
  */
 export function sharedStop<T extends object>(
   save: (saveDir: string) => Promise<void>,
   remove: () => Promise<T>,
+  isClean: (result: T) => boolean = () => true,
 ): (saveDir?: string) => Promise<T & { saveError?: string }> {
   let inFlight: Promise<T & { saveError?: string }> | undefined
   const run = async (saveDir?: string) => {
@@ -101,9 +115,14 @@ export function sharedStop<T extends object>(
     if (!inFlight) {
       const current = run(saveDir)
       inFlight = current
-      current.catch(() => {
-        if (inFlight === current) inFlight = undefined
-      })
+      current.then(
+        (result) => {
+          if (!isClean(result) && inFlight === current) inFlight = undefined
+        },
+        () => {
+          if (inFlight === current) inFlight = undefined
+        },
+      )
     }
     return inFlight
   }

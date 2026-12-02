@@ -166,6 +166,143 @@ describe('egress proxy', () => {
     expect(answer).toContain('ping-through-tunnel')
   })
 
+  test('drains a large HTTP response completely when upstream closes immediately', async () => {
+    const payload = Buffer.alloc(512 * 1024, 'A')
+    const tail = Buffer.from('END-MARKER')
+    const fullBody = Buffer.concat([payload, tail])
+    const largeUpstream = createServer((socket) => {
+      socket.once('data', () => {
+        socket.end(
+          Buffer.concat([
+            Buffer.from(
+              `HTTP/1.1 200 OK\r\ncontent-length: ${fullBody.length}\r\nconnection: close\r\n\r\n`,
+            ),
+            fullBody,
+          ]),
+        )
+      })
+    })
+    const largePort = await listen(largeUpstream)
+    const logged: EgressEvent[] = []
+    const localProxy = await startEgressProxy(
+      0,
+      {
+        policy: DEFAULT_POLICY,
+        resolve: async () => [{ address: PUBLIC_IP, family: 4 }],
+        dial: () => connect({ host: '127.0.0.1', port: largePort }),
+        log: (event) => logged.push(event),
+      },
+      '127.0.0.1',
+    )
+    try {
+      const addr = localProxy.address()
+      const port = typeof addr === 'object' && addr ? addr.port : 0
+      const received = await new Promise<Buffer>((resolve, reject) => {
+        const socket = connect({ host: '127.0.0.1', port })
+        const chunks: Buffer[] = []
+        let paused = false
+        socket.on('data', (chunk) => {
+          chunks.push(chunk)
+          if (!paused) {
+            paused = true
+            socket.pause()
+            setTimeout(() => socket.resume(), 40)
+          }
+        })
+        socket.on('close', () => resolve(Buffer.concat(chunks)))
+        socket.on('error', reject)
+        socket.write(
+          'GET http://public.example/large HTTP/1.1\r\nhost: public.example\r\n\r\n',
+        )
+      })
+      const sep = received.indexOf('\r\n\r\n')
+      expect(sep).toBeGreaterThan(0)
+      const body = received.subarray(sep + 4)
+      expect(body.length).toBe(fullBody.length)
+      expect(body.subarray(-tail.length).toString('latin1')).toBe('END-MARKER')
+      // Give the proxy's close event a tick to emit the egress log entry.
+      await Bun.sleep(20)
+      expect(logged).toHaveLength(1)
+      expect(logged[0]?.decision).toBe('allowed')
+      expect(logged[0]?.down).toBeGreaterThanOrEqual(fullBody.length)
+    } finally {
+      localProxy.close()
+      largeUpstream.close()
+    }
+  })
+
+  test('lets the upstream reply finish after a CONNECT client half-closes', async () => {
+    const delayedUpstream = createServer({ allowHalfOpen: true }, (socket) => {
+      socket.allowHalfOpen = true
+      const chunks: Buffer[] = []
+      socket.on('data', (chunk) => chunks.push(chunk))
+      socket.on('end', () => {
+        setTimeout(() => {
+          socket.end(
+            Buffer.concat([Buffer.from('reply:'), Buffer.concat(chunks)]),
+          )
+        }, 30)
+      })
+    })
+    const delayedPort = await listen(delayedUpstream)
+    const localProxy = await startEgressProxy(
+      0,
+      {
+        policy: DEFAULT_POLICY,
+        resolve: async () => [{ address: PUBLIC_IP, family: 4 }],
+        dial: () =>
+          connect({
+            host: '127.0.0.1',
+            port: delayedPort,
+            allowHalfOpen: true,
+          }),
+        log: () => {},
+      },
+      '127.0.0.1',
+    )
+    try {
+      const addr = localProxy.address()
+      const port = typeof addr === 'object' && addr ? addr.port : 0
+      const answer = await new Promise<string>((resolve, reject) => {
+        let out = ''
+        let sent = false
+        Bun.connect({
+          hostname: '127.0.0.1',
+          port,
+          allowHalfOpen: true,
+          socket: {
+            open(socket) {
+              socket.write('CONNECT public.example:443 HTTP/1.1\r\n\r\n')
+            },
+            data(socket, chunk) {
+              out += Buffer.from(chunk).toString('latin1')
+              if (!sent && out.includes('\r\n\r\n')) {
+                sent = true
+                socket.write('half-closed-payload')
+                socket.shutdown()
+              }
+            },
+            end(socket) {
+              socket.end()
+              resolve(out)
+            },
+            close() {
+              resolve(out)
+            },
+            error(_socket, err) {
+              reject(err)
+            },
+          },
+        }).catch(reject)
+      })
+      expect(answer).toStartWith('HTTP/1.1 200 Connection Established')
+      expect(answer).toContain('reply:half-closed-payload')
+    } finally {
+      localProxy.close()
+      delayedUpstream.close()
+    }
+  })
+
   test('logs each decision with host, port and reason', async () => {
     await exchange('GET http://10.0.0.1/ HTTP/1.1\r\n\r\n')
     const refused = events.find((event) => event.host === '10.0.0.1')
