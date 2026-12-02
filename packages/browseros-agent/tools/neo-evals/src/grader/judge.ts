@@ -80,7 +80,10 @@ const HOW_TO_ANSWER =
 /** What the provider adds around the request: message framing and its own header. */
 const FRAMING_TOKENS = 1_000
 
-/** A dead connection ends here. The longest answer, 64,000 tokens, takes about ten minutes. */
+/**
+ * A dead connection ends here. The longest answer, 64,000 tokens, takes about ten minutes; the
+ * budget's fetch already lets a silent, thinking judge outlast Bun's five-minute default.
+ */
 const CALL_LIMIT_MS = 30 * 60_000
 
 /** Why there is no judgment, in words of ours: a verdict may carry the message. */
@@ -198,7 +201,6 @@ async function complete(
       reasoning: effort,
       maxTokens,
       signal: AbortSignal.timeout(CALL_LIMIT_MS),
-      fetch: patientFetch,
     })
     if (refused) throw new SpendCapError('the judge call was refused')
     return message
@@ -206,16 +208,6 @@ async function complete(
     stopListening()
   }
 }
-
-/**
- * Bun ends a response that stays silent for about five minutes, and a judge may think for longer
- * before its first word: the call would be billed and lost. `CALL_LIMIT_MS` bounds the wait instead.
- */
-const patientFetch: typeof fetch = Object.assign(
-  (input: Parameters<typeof fetch>[0], init?: BunFetchRequestInit) =>
-    fetch(input, { ...init, timeout: false }),
-  { preconnect: fetch.preconnect },
-)
 
 function readJudgment(
   message: AssistantMessage,
