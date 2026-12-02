@@ -1,0 +1,374 @@
+/**
+ * One CLI invocation's run: the selected tasks, one at a time, each on its own fresh Neo.
+ *
+ *   budgetedModels (one cap for the whole invocation) → runs/<stamp>/run.json
+ *     → for each task: runAttempt (returns with Neo removed) → gradeAttempt → verdict
+ *     → scores.csv and the closing summary
+ *
+ * The order is the safety property: a task is graded only after runAttempt has returned with its Neo
+ * removed. A spend-cap refusal or Ctrl-C lets the current task finish its teardown (and its grading,
+ * which never needs Neo), then stops the run; every task not started gets a `not_run` row.
+ * `gradeRun` re-grades a finished run from its files alone, with a fresh budget.
+ */
+
+import { existsSync } from 'node:fs'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import type { Models } from '@earendil-works/pi-ai/models'
+import { type Clock, runAttempt } from './attempt'
+import { type Budget, budgetedModels } from './budget'
+import { gradeAttempt } from './grader/grade'
+import { runsRoot } from './paths'
+import { writeScores } from './report'
+import type {
+  AttemptRecord,
+  JudgeSettings,
+  PublicTask,
+  RunSettings,
+  StartNeo,
+  Status,
+  Verdict,
+} from './types'
+
+/** `runs/<stamp>/run.json`: what was selected and how, so `grade` can rebuild every row later. */
+export interface RunManifest {
+  readonly stamp: string
+  readonly startedAt: string
+  /** Every selected task in run order, started or not. Public fields only. */
+  readonly tasks: readonly PublicTask[]
+  readonly settings: RunSettings
+}
+
+export interface RunEvalOptions {
+  /** In run order. The CLI builds them with `publicTask`; the rehearsal passes local pages. */
+  readonly tasks: readonly PublicTask[]
+  readonly settings: RunSettings
+  /** Parent of `<stamp>/`. Default: `runsRoot()`, outside the repo. */
+  readonly runsRoot?: string
+}
+
+/** Subscribes to Ctrl-C; returns the unsubscribe. */
+export type InterruptSource = (onInterrupt: () => void) => () => void
+
+/** SIGINT (Ctrl-C) and SIGTERM. While subscribed, neither kills the process: the run stops itself. */
+export const processInterrupts: InterruptSource = (onInterrupt) => {
+  process.on('SIGINT', onInterrupt)
+  process.on('SIGTERM', onInterrupt)
+  return () => {
+    process.off('SIGINT', onInterrupt)
+    process.off('SIGTERM', onInterrupt)
+  }
+}
+
+export interface RunEvalDeps {
+  /** Unbudgeted; runEval wraps it once in the invocation's spend cap. */
+  readonly models: Models
+  readonly startNeo: StartNeo
+  readonly clock: Clock
+  /** Default: `processInterrupts`. */
+  readonly interrupts?: InterruptSource
+  readonly log?: (line: string) => void
+}
+
+export type StopCause = 'spend_cap' | 'interrupted' | 'neo_not_removed'
+
+export interface RunSummary {
+  readonly runDir: string
+  readonly verdicts: readonly Verdict[]
+  /** writeScores' closing summary; already logged. */
+  readonly summary: string
+  /** Settled spend of this invocation, agent and judge. */
+  readonly usd: number
+  /** Why the run stopped before its last task, or null when every task ran. */
+  readonly stoppedBy: StopCause | null
+}
+
+const printLine = (line: string) => process.stdout.write(`${line}\n`)
+
+/** A sortable UTC stamp plus a short random tail, so two runs started in one second differ. */
+function newStamp(now: number): string {
+  const iso = new Date(now).toISOString()
+  const day = iso.slice(0, 10).replaceAll('-', '')
+  const time = iso.slice(11, 19).replaceAll(':', '')
+  return `${day}-${time}-${crypto.randomUUID().slice(0, 4)}`
+}
+
+function describe(error: unknown): string {
+  return error instanceof Error
+    ? `${error.name}: ${error.message}`
+    : String(error)
+}
+
+const usd = (value: number) => `$${value.toFixed(2)}`
+
+/** A row for a task that never reached the grader. */
+function ungraded(
+  task: Pick<PublicTask, 'id' | 'title'>,
+  status: Status,
+  attempt: AttemptRecord | null,
+  notes: readonly string[],
+): Verdict {
+  return {
+    taskId: task.id,
+    title: task.title,
+    status,
+    finalScore: null,
+    itemCredit: null,
+    zeroed: false,
+    items: [],
+    leak: null,
+    judge: null,
+    usd: { agent: attempt?.agentUsd ?? 0, judge: 0 },
+    minutes: attempt?.minutes ?? null,
+    attempt,
+    notes,
+  }
+}
+
+async function writeVerdict(dir: string, verdict: Verdict): Promise<Verdict> {
+  await writeFile(
+    join(dir, 'verdict.json'),
+    `${JSON.stringify(verdict, null, 2)}\n`,
+  )
+  return verdict
+}
+
+const NOT_REMOVED_NOTE =
+  'Neo was not removed, so the task was not graded: run `cleanup`, then `grade <run-dir>`'
+
+/**
+ * Grades one attempt whose Neo is gone. A grader that throws is our side failing, so the task
+ * becomes `incomplete:judge_error` with the error noted, and the run goes on.
+ */
+async function grade(
+  task: PublicTask,
+  runDir: string,
+  attempt: AttemptRecord,
+  budget: Budget,
+  judge: JudgeSettings,
+): Promise<Verdict> {
+  const attemptDir = join(runDir, task.id)
+  try {
+    return await gradeAttempt({
+      taskId: task.id,
+      attemptDir,
+      sealedDir: join(runDir, '.sealed', task.id),
+      budget,
+      judge,
+    })
+  } catch (error) {
+    return writeVerdict(
+      attemptDir,
+      ungraded(task, 'incomplete:judge_error', attempt, [
+        `the grader failed: ${describe(error)}`,
+      ]),
+    )
+  }
+}
+
+function scoreText(verdict: Verdict): string {
+  return verdict.finalScore === null
+    ? verdict.status
+    : `${verdict.status}, score ${verdict.finalScore}`
+}
+
+/** Runs the tasks in order and writes `scores.csv`. See the module comment for the stop rules. */
+export async function runEval(
+  options: RunEvalOptions,
+  deps: RunEvalDeps,
+): Promise<RunSummary> {
+  const { settings, tasks } = options
+  const log = deps.log ?? printLine
+  const budget = budgetedModels(deps.models, settings.maxUsd)
+  const startedAt = deps.clock.now()
+  const stamp = newStamp(startedAt)
+  const runDir = join(options.runsRoot ?? runsRoot(), stamp)
+  await mkdir(runDir, { recursive: true })
+  const manifest: RunManifest = {
+    stamp,
+    startedAt: new Date(startedAt).toISOString(),
+    tasks,
+    settings,
+  }
+  await writeFile(
+    join(runDir, 'run.json'),
+    `${JSON.stringify(manifest, null, 2)}\n`,
+  )
+  log(
+    `run ${runDir}: ${tasks.length} task(s); agent ${settings.agent.modelId} (${settings.agent.effort}), judge ${settings.judge.model.modelId} (${settings.judge.model.effort}, ${settings.judge.passes} pass); cap ${usd(settings.maxUsd)}; ${settings.limits.maxTurns} turns and ${settings.limits.minutes} min per task; Jev ${settings.jev ? 'on' : 'off'}; image ${settings.image}`,
+  )
+
+  // Ctrl-C aborts `interrupt`; the current attempt sees it and tears down. Further presses only
+  // say what is still running: nothing here ever leaves a Neo behind to exit sooner.
+  const interrupt = new AbortController()
+  let inAttempt = false
+  const stopListening = (deps.interrupts ?? processInterrupts)(() => {
+    if (!interrupt.signal.aborted) {
+      log(
+        inAttempt
+          ? 'Ctrl-C: stopping the run; removing this task’s Neo first.'
+          : 'Ctrl-C: stopping the run after the current step.',
+      )
+      interrupt.abort('interrupted')
+    } else if (inAttempt) {
+      log('Still removing Neo; the run stops as soon as it is gone.')
+    } else {
+      log('Still stopping: finishing the current grading, then scores.csv.')
+    }
+  })
+
+  const verdicts: Verdict[] = []
+  let stoppedBy: StopCause | null = null
+  try {
+    for (const [index, task] of tasks.entries()) {
+      stoppedBy ??= budget.refused()
+        ? 'spend_cap'
+        : interrupt.signal.aborted
+          ? 'interrupted'
+          : null
+      if (stoppedBy !== null) {
+        verdicts.push(ungraded(task, 'not_run', null, []))
+        continue
+      }
+      log(`${index + 1}/${tasks.length} ${task.id}: ${task.title}`)
+      inAttempt = true
+      const attempt = await runAttempt(task, join(runDir, task.id), {
+        startNeo: deps.startNeo,
+        budget,
+        settings,
+        runStamp: stamp,
+        clock: deps.clock,
+        interrupt: interrupt.signal,
+        log,
+      }).finally(() => {
+        inAttempt = false
+      })
+      log(
+        `${task.id}: ${attempt.reason}${attempt.detail ? ` (${attempt.detail})` : ''}; ${attempt.steps} step(s), ${attempt.minutes} min, agent ${usd(attempt.agentUsd)}`,
+      )
+      if (!attempt.neoRemoved) {
+        // Grading needs Neo gone, and the next task must not start beside a stray container.
+        verdicts.push(
+          await writeVerdict(
+            join(runDir, task.id),
+            ungraded(task, 'incomplete:neo_down', attempt, [NOT_REMOVED_NOTE]),
+          ),
+        )
+        stoppedBy = 'neo_not_removed'
+        log(`${task.id}: ${NOT_REMOVED_NOTE}`)
+        continue
+      }
+      const verdict = await grade(task, runDir, attempt, budget, settings.judge)
+      verdicts.push(verdict)
+      log(`${task.id}: ${scoreText(verdict)}`)
+    }
+  } finally {
+    stopListening()
+  }
+
+  const summary = await writeScores(runDir, verdicts, settings)
+  log(summary)
+  if (stoppedBy !== null)
+    log(
+      `stopped early (${stoppedBy}); spent ${usd(budget.spent())} of ${usd(settings.maxUsd)}`,
+    )
+  return { runDir, verdicts, summary, usd: budget.spent(), stoppedBy }
+}
+
+/** Reads `run.json`, the one file that makes a folder a run folder. */
+export async function readRunManifest(runDir: string): Promise<RunManifest> {
+  const file = join(runDir, 'run.json')
+  if (!existsSync(file))
+    throw new Error(
+      `${runDir} has no run.json, so it is not a run folder made by \`run\``,
+    )
+  const manifest = JSON.parse(await readFile(file, 'utf8')) as RunManifest
+  if (!Array.isArray(manifest.tasks) || typeof manifest.settings !== 'object')
+    throw new Error(`${file} is not a run manifest`)
+  return manifest
+}
+
+async function readAttempt(dir: string): Promise<AttemptRecord | null> {
+  const file = join(dir, 'attempt.json')
+  if (!existsSync(file)) return null
+  return JSON.parse(await readFile(file, 'utf8')) as AttemptRecord
+}
+
+export interface GradeRunOptions {
+  readonly runDir: string
+  /** The judge for this re-grade; the CLI defaults it to the one the run recorded. */
+  readonly judge: JudgeSettings
+  /** A re-grade is a new invocation with its own cap. */
+  readonly maxUsd: number
+}
+
+/**
+ * Re-grades every task of a finished run from its files and rewrites `scores.csv`. Needs neither
+ * Docker nor pi-durable. Tasks the run never started stay `not_run`; a task killed mid-attempt (no
+ * `attempt.json`) or whose Neo was not removed is reported, never graded.
+ */
+export async function gradeRun(
+  options: GradeRunOptions,
+  deps: { readonly models: Models; readonly log?: (line: string) => void },
+): Promise<RunSummary> {
+  const log = deps.log ?? printLine
+  const manifest = await readRunManifest(options.runDir)
+  const settings: RunSettings = {
+    ...manifest.settings,
+    judge: options.judge,
+    maxUsd: options.maxUsd,
+  }
+  const budget = budgetedModels(deps.models, options.maxUsd)
+  log(
+    `grade ${options.runDir}: ${manifest.tasks.length} task(s); judge ${options.judge.model.modelId} (${options.judge.model.effort}, ${options.judge.passes} pass); cap ${usd(options.maxUsd)}`,
+  )
+  const verdicts: Verdict[] = []
+  let stoppedBy: StopCause | null = null
+  for (const task of manifest.tasks) {
+    const dir = join(options.runDir, task.id)
+    const attempt = await readAttempt(dir)
+    let verdict: Verdict
+    if (attempt === null) {
+      verdict = existsSync(dir)
+        ? await writeVerdict(
+            dir,
+            ungraded(task, 'incomplete:interrupted', null, [
+              'no attempt.json: the run was killed mid-task; run `cleanup` if its Neo is still up',
+            ]),
+          )
+        : ungraded(task, 'not_run', null, [])
+    } else if (!attempt.neoRemoved) {
+      verdict = await writeVerdict(
+        dir,
+        ungraded(task, 'incomplete:neo_down', attempt, [NOT_REMOVED_NOTE]),
+      )
+    } else if (budget.refused()) {
+      stoppedBy = 'spend_cap'
+      verdict = await writeVerdict(
+        dir,
+        ungraded(task, 'incomplete:spend_cap', attempt, [
+          'not re-graded: this invocation reached its spend cap',
+        ]),
+      )
+    } else {
+      verdict = await grade(
+        task,
+        options.runDir,
+        attempt,
+        budget,
+        options.judge,
+      )
+    }
+    verdicts.push(verdict)
+    log(`${task.id}: ${scoreText(verdict)}`)
+  }
+  const summary = await writeScores(options.runDir, verdicts, settings)
+  log(summary)
+  return {
+    runDir: options.runDir,
+    verdicts,
+    summary,
+    usd: budget.spent(),
+    stoppedBy,
+  }
+}
