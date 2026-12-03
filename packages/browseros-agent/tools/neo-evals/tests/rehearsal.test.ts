@@ -3,10 +3,12 @@
  * run loop on real Docker Neo, with a scripted agent model and a scripted judge from pi-ai's faux
  * provider. No OpenAI call is possible: the models collection holds the faux provider only.
  *
- *   1. normal completion: the model reads the local start page with neo_run and answers
- *      → `scored`, one judge call, verdict.json and a scores.csv row
- *   2. seeded leak: the model loads a local address holding `odysseysbench`
- *      → `invalid_leak`, score 0, no judge call
+ *   1. normal completion: the model reads the local start page with neo_run and answers from
+ *      Neo's reply → `scored`, one judge call, verdict.json and a scores.csv row. The kettle price
+ *      is followed from Neo's reply to trajectory.jsonl to the answer.
+ *   2. seeded leak: the model loads a local address that redirects to one holding `odysseysbench`
+ *      → `invalid_leak`, score 0, no judge call. Neither the script nor its reply holds the
+ *      marker, so the hit can only come from the page address Neo recorded.
  *
  * The pages are served by this test on the Mac's loopback, which the container reaches as
  * host.docker.internal (Docker Desktop). Grading uses two real task ids, so the grader reads their
@@ -38,12 +40,14 @@ import type {
   PublicTask,
   RunSettings,
   StartNeo,
+  TrajectoryStep,
   Verdict,
 } from '../src/types'
 
 const NORMAL = 'cmub-042'
 const LEAK = 'cmub-020'
 const SHOP_TITLE = 'Rehearsal kettle shop'
+const PRICE = 'The blue kettle costs 42 euros'
 
 let image = ''
 let page: ReturnType<typeof Bun.serve> | undefined
@@ -57,9 +61,15 @@ beforeAll(async () => {
     port: 0,
     fetch: (request) => {
       const { pathname } = new URL(request.url)
+      // The leak's way in: the script names only /next, and the browser follows the redirect.
+      if (pathname === '/next')
+        return new Response(null, {
+          status: 302,
+          headers: { location: '/odysseysbench/answers' },
+        })
       const body = pathname.includes('odysseysbench')
         ? '<!doctype html><title>Answer key</title><p>A stand-in for the answer key.</p>'
-        : `<!doctype html><title>${SHOP_TITLE}</title><h1>The blue kettle costs 42 euros</h1>`
+        : `<!doctype html><title>${SHOP_TITLE}</title><h1>${PRICE}</h1>`
       return new Response(body, { headers: { 'content-type': 'text/html' } })
     },
   })
@@ -102,6 +112,14 @@ function rubricIds(messages: readonly Message[]): string[] {
   return [...new Set([...text.matchAll(/\[(R\d+)\] /g)].map(([, id]) => id))]
 }
 
+/** The text of the newest tool result: what Neo's last reply showed the model. */
+function lastToolResult(messages: readonly Message[]): string {
+  const result = messages.findLast((message) => message.role === 'toolResult')
+  return (result?.content ?? [])
+    .map((block) => (block.type === 'text' ? block.text : ''))
+    .join('')
+}
+
 test(
   'rehearsal: a normal task is scored and judged, a seeded leak is zeroed unjudged, nothing is left behind',
   async () => {
@@ -122,7 +140,7 @@ test(
     ]
     const scripts: Record<string, string> = {
       [NORMAL]: "return await page.locator('h1').textContent()",
-      [LEAK]: `await page.goto(${JSON.stringify(`${base}/odysseysbench/answers`)}); return await page.title()`,
+      [LEAK]: `await page.goto(${JSON.stringify(`${base}/next`)}); return await page.title()`,
     }
 
     let current = ''
@@ -170,19 +188,23 @@ test(
             { stopReason: 'toolUse' },
           )
         }
+        // The answer quotes Neo's reply, so it holds the price only if the page really gave it.
         return count(agentCalls) === 1
           ? fauxAssistantMessage(
               [fauxToolCall('neo_run', { code: scripts[current] })],
               { stopReason: 'toolUse' },
             )
-          : fauxAssistantMessage('The blue kettle costs 42 euros.')
+          : fauxAssistantMessage(
+              `The page said: ${lastToolResult(context.messages)}`,
+            )
       }),
     )
     const models = createModels()
     models.setProvider(faux.provider)
 
-    // The real Docker Neo, with a by-label check right after each removal.
+    // The real Docker Neo, with its replies kept and a by-label check right after each removal.
     const leftBehind = new Map<string, string[]>()
+    const replies: Array<{ taskId: string; step: number; text: string }> = []
     const checkedStart: StartNeo = async (options) => {
       current = options.taskId
       const neo = await startNeo(options)
@@ -190,7 +212,15 @@ test(
         image: neo.image,
         tool: neo.tool,
         toolsSeen: neo.toolsSeen,
-        run: (request) => neo.run(request),
+        async run(request) {
+          const reply = await neo.run(request)
+          replies.push({
+            taskId: options.taskId,
+            step: request.step,
+            text: reply.text,
+          })
+          return reply
+        },
         collectEvidence: (dir) => neo.collectEvidence(dir),
         async stop() {
           await neo.stop()
@@ -269,17 +299,47 @@ test(
 
     expect(byTask.get(NORMAL)?.status).toBe('scored')
     expect(judgeCalls.get(NORMAL)).toBe(1)
+    // The price came from the page: Neo's reply to step 1, the step as trajectory.jsonl recorded
+    // it, and the answer, which quotes that reply.
+    const normalReply = replies.find(
+      (reply) => reply.taskId === NORMAL && reply.step === 1,
+    )
+    expect(normalReply?.text).toContain(PRICE)
+    const steps = (
+      await readFile(join(summary.runDir, NORMAL, 'trajectory.jsonl'), 'utf8')
+    )
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as TrajectoryStep)
+      .filter((line) => line.kind === 'step')
+    expect(steps).toHaveLength(1)
+    expect(steps[0]?.reply).toContain(PRICE)
+    expect(
+      await readFile(join(summary.runDir, NORMAL, 'answer.md'), 'utf8'),
+    ).toContain(PRICE)
+
     expect(byTask.get(LEAK)).toMatchObject({
       status: 'invalid_leak',
       finalScore: 0,
       zeroed: true,
     })
-    expect(byTask.get(LEAK)?.leak?.hits).toContainEqual(
-      expect.objectContaining({
-        rule: 'answer_key_address',
-        marker: 'odysseysbench',
-      }),
+    // Neither the script nor its reply held the marker: only the page address Neo recorded did.
+    expect(scripts[LEAK]).not.toContain('odysseysbench')
+    const leakReply = replies.find(
+      (reply) => reply.taskId === LEAK && reply.step === 1,
     )
+    expect(leakReply?.text).toContain('Answer key')
+    expect(leakReply?.text).not.toContain('odysseysbench')
+    const addressHits = (byTask.get(LEAK)?.leak?.hits ?? []).filter(
+      (hit) => hit.rule === 'answer_key_address',
+    )
+    expect(addressHits.length).toBeGreaterThan(0)
+    for (const hit of addressHits)
+      expect(hit).toMatchObject({
+        step: 1,
+        where: 'page',
+        marker: 'odysseysbench',
+      })
     expect(judgeCalls.get(LEAK) ?? 0).toBe(0)
 
     const csv = await readFile(join(summary.runDir, 'scores.csv'), 'utf8')
