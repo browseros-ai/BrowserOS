@@ -75,7 +75,7 @@ export interface AgentInput {
 
 /** What the hooks and the tool note down while pi-durable runs the loop. */
 interface Progress {
-  /** Model replies so far. A failed model call is not a reply. */
+  /** Model replies so far. One that broke off with an error is not counted: pi-durable may ask for it again. */
   turns: number
   steps: number
   /** The text of the replies since the last step, until the next step takes it as its note. */
@@ -122,16 +122,25 @@ export async function runAgent(input: AgentInput): Promise<AgentOutcome> {
             messages: withTask(messages, taskText),
           }),
           afterResponse: async (message, _api, context) => {
-            if (['error', 'aborted'].includes(message.stopReason)) return
-            progress.turns++
-            progress.reply = message
-            // Added, not replaced: a reply that was asked again has no step of its own, so the next step's
-            // note carries its words.
-            const texts = [progress.note, replyText(message)].filter(Boolean)
-            progress.note = texts.join('\n\n') || null
+            if (message.stopReason === 'aborted') return
+            const line = replyLine(message, progress.turns + 1)
+            if (message.stopReason === 'error') {
+              // The call failed, and pi-durable may ask for the same turn again, so this is no progress. The leak
+              // check still needs what the model had written. A call the budget refused, for one, had no reply.
+              if (!line.text && line.calls.length === 0) return
+            } else {
+              progress.turns++
+              progress.reply = message
+              // Added, not replaced: a reply that was asked again has no step of its own, so the next step's
+              // note carries its words.
+              const texts = [progress.note, replyText(message)].filter(Boolean)
+              progress.note = texts.join('\n\n') || null
+            }
             try {
-              const line = JSON.stringify(replyLine(message, progress.turns))
-              appendFileSync(join(dir, REPLIES_FILE), `${line}\n`)
+              appendFileSync(
+                join(dir, REPLIES_FILE),
+                `${JSON.stringify(line)}\n`,
+              )
             } catch (error) {
               // pi-durable only reports a hook that throws, and goes on: the leak check would miss this reply.
               await fail(error, context)
