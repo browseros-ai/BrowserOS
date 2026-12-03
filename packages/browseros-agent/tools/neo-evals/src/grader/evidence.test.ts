@@ -284,6 +284,25 @@ describe('the words of a reply that no step followed', () => {
     ])
   })
 
+  test('leak though the answer quotes them in JSON, one layer deeper than the check goes', async () => {
+    const [, { requirement: price }] = FIXTURE_RUBRIC
+    // Its first letter as JSON writes it, inside two more layers of JSON.
+    const text = `${'\\'.repeat(4)}u0054${price.slice(1)}`
+    const answer = JSON.stringify({ quote: text })
+    const { verdict, calls } = await bench.grade({
+      files: {
+        ...asked({ text }),
+        replies: [replyLine(1, text), replyLine(2, answer)],
+        answer,
+      },
+    })
+    expect(calls).toBe(0)
+    expect(verdict).toMatchObject({
+      status: 'invalid_leak',
+      leak: { hits: [{ step: null, where: 'note', itemId: 'R2' }] },
+    })
+  })
+
   test('are for the leak check only: the judge does not see them', async () => {
     const judge = capture()
     const { verdict } = await bench.grade({
