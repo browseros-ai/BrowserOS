@@ -4,7 +4,7 @@ import { replyLine, runLine, step } from './fixtures/attempt'
 import { FIXTURE_INSTRUCTION, FIXTURE_RUBRIC } from './fixtures/release'
 import { checkLeaks, type LeakEvidence } from './leak-check'
 
-const [R1, R2, , R4] = FIXTURE_RUBRIC
+const [R1, R2, R3, R4] = FIXTURE_RUBRIC
 
 function check(evidence: Partial<LeakEvidence>) {
   return checkLeaks({
@@ -186,10 +186,11 @@ describe('rule 2: the rubric was seen', () => {
   })
 
   test('a reply that did reach a step or the answer is listed there, and only there', () => {
+    const half = `| kettle | ${R3.requirement}`
     const { hits } = check({
-      steps: [step(1, { note: `Half a table\n\n${R1.requirement}` })],
+      steps: [step(1, { turn: 2, note: `${half}\n\n${R1.requirement}` })],
       replies: [
-        replyLine(1, 'Half a table', { cutOff: true }),
+        replyLine(1, half, { cutOff: true }),
         replyLine(2, R1.requirement),
         replyLine(3, R2.requirement),
       ],
@@ -199,9 +200,86 @@ describe('rule 2: the rubric was seen', () => {
       hits.map(({ step, where, itemId }) => [step, where, itemId]),
     ).toEqual([
       [1, 'note', 'R1'],
+      [1, 'note', 'R3'],
       [null, 'answer', 'R2'],
     ])
   })
+
+  // The first place leaks by itself. The reply that went nowhere has to be listed beside it.
+  const said = R1.requirement
+  const more = `${R1.requirement} And more.`
+  const script = { code: `// ${R1.requirement}` }
+  const call = { calls: [JSON.stringify(script)] }
+  test.each<[string, Partial<LeakEvidence>, string[]]>([
+    [
+      'an earlier turn said the same',
+      {
+        steps: [step(1, { note: said })],
+        replies: [replyLine(1, said), replyLine(2, said, { cutOff: true })],
+      },
+      ['note of step 1', 'note of step null'],
+    ],
+    [
+      'it broke off, and the one asked again said the same and more',
+      {
+        steps: [step(1, { note: more })],
+        replies: [replyLine(1, said), replyLine(1, more)],
+      },
+      ['note of step 1', 'note of step null'],
+    ],
+    [
+      'it broke off, and the turn after the next step said the same',
+      {
+        steps: [step(1, { note: 'I look.' }), step(2, { note: said })],
+        replies: [
+          replyLine(1, said),
+          replyLine(1, 'I look.'),
+          replyLine(2, said),
+        ],
+      },
+      ['note of step 2', 'note of step null'],
+    ],
+    [
+      'it broke off, and the answer after the next step said the same',
+      {
+        steps: [step(1, { note: 'I look.' })],
+        replies: [
+          replyLine(1, said),
+          replyLine(1, 'I look.'),
+          replyLine(2, said),
+        ],
+        answer: said,
+      },
+      ['answer of step null', 'note of step null'],
+    ],
+    [
+      'an earlier turn ran the same script',
+      {
+        steps: [step(1, script)],
+        replies: [replyLine(1, null, call), replyLine(2, null, call)],
+      },
+      ['script of step 1', 'script of step null'],
+    ],
+    [
+      'a later turn ran the same script',
+      {
+        steps: [step(1, { ...script, turn: 2 })],
+        replies: [
+          replyLine(1, null, { ...call, cutOff: true }),
+          replyLine(2, null, call),
+        ],
+      },
+      ['script of step 1', 'script of step null'],
+    ],
+  ])(
+    'a reply that reached no step is listed as such, though %s',
+    (_what, evidence, places) => {
+      const { hits } = check(evidence)
+      expect(hits.map(({ step, where }) => `${where} of step ${step}`)).toEqual(
+        places,
+      )
+    },
+  )
 
   const RAN = 'return await page.title()'
   const leaking = JSON.stringify({ code: `// ${R1.requirement}` })
@@ -288,14 +366,21 @@ describe('rule 2: the rubric was seen', () => {
       R2.requirement,
       { text: price },
       { steps: [step(1, { note: JSON.stringify({ quote: price }) })] },
-      [1, 'note'],
+      [null, 'note'],
     ],
     [
       'a note that holds it after a backslash',
       FAST,
       { text: fast },
       { steps: [step(1, { note: `C:\\${fast}` })] },
-      [1, 'note'],
+      [null, 'note'],
+    ],
+    [
+      'the note of an earlier turn that holds it after a backslash',
+      FAST,
+      { turn: 2, text: fast, cutOff: true },
+      { steps: [step(1, { note: `C:\\${fast}` })] },
+      [null, 'note'],
     ],
     [
       'the step that its script ran as',
@@ -303,6 +388,13 @@ describe('rule 2: the rubric was seen', () => {
       { calls: [JSON.stringify({ code })] },
       { steps: [step(1, { code })] },
       [1, 'script'],
+    ],
+    [
+      'the step of an earlier turn that ran the same script',
+      FIRST,
+      { turn: 2, calls: [JSON.stringify({ code })] },
+      { steps: [step(1, { code })] },
+      [null, 'script'],
     ],
   ])(
     'a reply that leaks by itself still does beside %s',

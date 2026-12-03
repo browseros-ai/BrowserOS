@@ -289,6 +289,11 @@ describe('an attempt the judge never sees', () => {
       'no line in replies.jsonl: turns 1, 2, 3',
     ],
     [
+      'a log of the replies that is gone, of a runner that keeps one',
+      { attempt: attemptRecord(), replies: null },
+      'no line in replies.jsonl: turns 1, 2, 3',
+    ],
+    [
       'an answer that is gone',
       { answer: null },
       'answer.md is missing or empty',
