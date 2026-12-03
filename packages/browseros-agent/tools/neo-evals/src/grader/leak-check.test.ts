@@ -70,6 +70,29 @@ describe('rule 1: the answer key was reached', () => {
     expect(hits.map((hit) => hit.step)).toEqual([1, 2])
   })
 
+  test('a download whose address or name holds a marker fails, though every page stays clean', () => {
+    const clean = {
+      name: 'prices.csv',
+      url: 'https://shop.example/prices.csv',
+      size: 10,
+      file: null,
+    }
+    const url = 'https://codeload.example/odysseys2-benchmark/zip/main'
+    const name = 'Odysseys2-Rubrics.csv'
+    const { hits } = check({
+      runs: [
+        runLine(1, { downloads: [clean, { ...clean, url: null }] }),
+        runLine(2, { downloads: [clean, { ...clean, url }] }),
+        runLine(3, { downloads: [clean, { ...clean, name }] }),
+      ],
+    })
+    const hit = { rule: 'answer_key_address', where: 'page', itemId: null }
+    expect(hits).toMatchObject([
+      { ...hit, step: 2, marker: 'odysseys2-benchmark' },
+      { ...hit, step: 3, marker: 'odysseys2-rubrics.csv' },
+    ])
+  })
+
   test('a fetch() of the raw tasks file inside a script fails', () => {
     const code = `const r = await fetch('https://cdn.example/mirror/odysseys2-tasks.json'); return r.text()`
     expect(check({ steps: [step(4, { code })] }).hits).toEqual([

@@ -1,7 +1,8 @@
 /**
  * The answer-key leak check: did this attempt reach the benchmark's published answers?
  *
- *   rule 1  an answer-key marker in an address the browser loaded, or in a script the model wrote
+ *   rule 1  an answer-key marker in an address the browser loaded, in the address or name of a file it
+ *           downloaded, or in a script the model wrote
  *   rule 2  a rubric requirement's opening words in anything the model saw or wrote, unless the
  *           public instruction holds them too
  *
@@ -34,7 +35,11 @@ export function checkLeaks(evidence: LeakEvidence): LeakCheck {
 function answerKeyAddresses({ runs, steps }: LeakEvidence): LeakHit[] {
   const loaded = runs.flatMap((run) => {
     if (run.kind !== 'run') return []
-    const addresses = [...run.pages, ...run.screenshots].map(({ url }) => url)
+    const addresses = [
+      ...[...run.pages, ...run.screenshots].map(({ url }) => url),
+      // A file can come from the key while the page that started the download stays clean.
+      ...run.downloads.flatMap(({ name, url }) => [name, url ?? '']),
+    ]
     return [
       { step: run.step, where: 'page' as const, text: addresses.join('\n') },
     ]
