@@ -86,6 +86,54 @@ describe('replies.jsonl', () => {
     expect(JSON.parse(onDisk)).toMatchObject({ turn: 1, text: 'Looking.' })
   })
 
+  it('holds a reply that broke off, then the one asked again, which alone counts as the turn', async () => {
+    // pi-ai's real message for a stream that ends after some words.
+    const broken = await openAi([
+      streams(
+        CREATED,
+        {
+          type: 'response.output_item.added',
+          output_index: 0,
+          item: {
+            type: 'message',
+            id: 'msg_1',
+            role: 'assistant',
+            content: [],
+          },
+        },
+        {
+          type: 'response.output_text.delta',
+          output_index: 0,
+          item_id: 'msg_1',
+          delta: 'Words before the break',
+        },
+      ),
+    ]).ask(HELLO)
+    const agent = agentOver([
+      calls(['look'], 'Looking.'),
+      broken,
+      calls(['again'], 'Once more.'),
+      says('complete'),
+    ])
+
+    expect(await agent.run()).toMatchObject({ ended: 'answered', turns: 3 })
+    expect(await agent.replies()).toEqual([
+      { turn: 1, text: 'Looking.', calls: ['{"code":"look"}'], cutOff: false },
+      { turn: 2, text: 'Words before the break', calls: [], cutOff: false },
+      {
+        turn: 2,
+        text: 'Once more.',
+        calls: ['{"code":"again"}'],
+        cutOff: false,
+      },
+      { turn: 3, text: 'complete', calls: [], cutOff: false },
+    ])
+    expect((await agent.steps()).map(({ note }) => note)).toEqual([
+      'Looking.',
+      'Once more.',
+    ])
+  }, 15_000) // pi-durable waits two seconds before it asks again
+
   it('is empty, not missing, when no reply arrived', async () => {
     const aborted = agentOver([says('done')])
     aborted.abort('interrupted')
