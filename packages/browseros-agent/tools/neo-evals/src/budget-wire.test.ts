@@ -6,13 +6,14 @@
  */
 
 import { describe, expect, it } from 'bun:test'
-import type { Context, Message } from '@earendil-works/pi-ai'
+import type { AssistantMessage, Context, Message } from '@earendil-works/pi-ai'
 import { createModels } from '@earendil-works/pi-ai/models'
 import { openaiProvider } from '@earendil-works/pi-ai/providers/openai'
 import { budgetedModels } from './budget'
 
-/** gpt-6.2-sol's window, and its prices in USD per token. */
+/** gpt-6.2-sol, USD per token: its window, then the tier for an input above 272,000 tokens. */
 const WINDOW = { tokens: 272_000, input: 2.5e-6, output: 10e-6 }
+const LONG = { input: 5e-6, output: 15e-6 }
 const MAX_TOKENS = 16_000
 const FULL_WINDOW_USD =
   WINDOW.tokens * WINDOW.input + MAX_TOKENS * WINDOW.output
@@ -171,6 +172,145 @@ describe('the output limit', () => {
       })
 })
 
+/** The input tokens a hold at the long-input prices stands for. */
+const longTokens = (usd: number) =>
+  (usd - MAX_TOKENS * LONG.output) / LONG.input
+
+describe('a request that may be longer than the window', () => {
+  const BULK = 'x'.repeat(300_000)
+  const code = { type: 'object', properties: { code: { type: 'string' } } }
+  const reply = (...content: AssistantMessage['content']): Message => ({
+    role: 'assistant',
+    content,
+    api: 'openai-responses',
+    provider: 'openai',
+    model: 'gpt-6.2-sol',
+    usage: {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    stopReason: 'toolUse',
+    timestamp: 0,
+  })
+  const step = (script: string, result: string): Message[] => [
+    reply({
+      type: 'toolCall',
+      id: 'call_1|fc_1',
+      name: 'neo_run',
+      arguments: { code: script },
+    }),
+    {
+      role: 'toolResult',
+      toolCallId: 'call_1|fc_1',
+      toolName: 'neo_run',
+      content: [{ type: 'text', text: result }],
+      isError: false,
+      timestamp: 0,
+    },
+  ]
+  const thought = JSON.stringify({
+    type: 'reasoning',
+    id: 'rs_1',
+    summary: [],
+    encrypted_content: BULK,
+  })
+  const bulky: Record<string, Context> = {
+    'the system prompt': { systemPrompt: BULK, messages: [user('hello')] },
+    'a tool definition': {
+      messages: [user('hello')],
+      tools: [{ name: 'neo_run', description: BULK, parameters: code }],
+    },
+    'the user’s words': { messages: [user(BULK)] },
+    'words of three bytes a character': {
+      messages: [user('値'.repeat(100_000))],
+    },
+    'a script the model wrote': {
+      messages: [user('hello'), ...step(BULK, 'ok')],
+    },
+    'a tool result': { messages: [user('hello'), ...step('go()', BULK)] },
+    'encrypted reasoning': {
+      messages: [
+        user('hello'),
+        reply(
+          { type: 'thinking', thinking: '', thinkingSignature: thought },
+          { type: 'text', text: 'ok' },
+        ),
+        user('go on'),
+      ],
+    },
+    'a thousand small steps': {
+      messages: [
+        user('hello'),
+        ...Array(1_000)
+          .fill(step('return "a"\n+ "b"', `"${'word '.repeat(60)}"\n`))
+          .flat(),
+      ],
+    },
+  }
+  for (const [where, context] of Object.entries(bulky))
+    it(`is held for a token per byte sent, at the long-input prices: ${where}`, async () => {
+      const { ask, budget, sent } = openAi([refuses(500)])
+
+      await ask(context)
+
+      expect(textBytes(sent[0])).toBeGreaterThan(WINDOW.tokens)
+      expect(longTokens(budget.spent())).toBeGreaterThanOrEqual(
+        textBytes(sent[0]),
+      )
+    })
+
+  it('is refused when that passes the cap, though a full window would fit', async () => {
+    const { ask, budget, sent } = openAi([answers(1)], FULL_WINDOW_USD + 0.1)
+
+    const { errorMessage } = await ask({ messages: [user(BULK)] })
+
+    expect(errorMessage).toContain('out of budget')
+    expect(budget.refused()).toBe(true)
+    expect(sent).toEqual([])
+  })
+})
+
+describe('a request that repeats the last answered one', () => {
+  const LONG_TALK = [user('x'.repeat(900_000))]
+  const NEXT = user('y'.repeat(30_000))
+
+  it('is held for what that one was billed, plus the new part', async () => {
+    const { ask, budget } = openAi([answers(250_000), refuses(500)])
+    const reply = await ask({ messages: LONG_TALK })
+    const before = budget.spent()
+
+    await ask({ messages: [...LONG_TALK, reply, NEXT] })
+
+    const tokens = longTokens(budget.spent() - before)
+    expect(tokens).toBeGreaterThan(250_000 + 30_000)
+    expect(tokens).toBeLessThan(250_000 + 30_000 + 5_000)
+  })
+
+  it('is counted in bytes again once anything in it changed', async () => {
+    const { ask, budget } = openAi([answers(250_000), refuses(500)])
+    await ask({ systemPrompt: 'one', messages: LONG_TALK })
+    const before = budget.spent()
+
+    await ask({ systemPrompt: 'two', messages: [...LONG_TALK, NEXT] })
+
+    expect(longTokens(budget.spent() - before)).toBeGreaterThan(930_000)
+  })
+
+  it('learns nothing from a call that failed', async () => {
+    const { ask, budget } = openAi([refuses(500)])
+    await ask({ messages: LONG_TALK })
+    const first = budget.spent()
+
+    await ask({ messages: LONG_TALK })
+
+    expect(budget.spent()).toBeCloseTo(2 * first, 10)
+  })
+})
+
 describe('the answer’s status', () => {
   for (const status of [400, 401, 404, 429])
     it(`costs nothing at ${status}: OpenAI refused the request`, async () => {
@@ -222,3 +362,11 @@ describe('the answer’s status', () => {
     expect(budget.refused()).toBe(false)
   })
 })
+
+/** UTF-8 size of every word in the request: what a tokenizer could get to see. */
+function textBytes(value: unknown): number {
+  if (typeof value === 'string') return Buffer.byteLength(value)
+  if (typeof value !== 'object' || value === null) return 0
+  const fields = Array.isArray(value) ? value : Object.entries(value).flat()
+  return fields.reduce((sum: number, field) => sum + textBytes(field), 0)
+}
