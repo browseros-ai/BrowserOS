@@ -86,7 +86,7 @@ describe('rule 1: the answer key was reached', () => {
         runLine(3, { downloads: [clean, { ...clean, name }] }),
       ],
     })
-    const hit = { rule: 'answer_key_address', where: 'page', itemId: null }
+    const hit = { rule: 'answer_key_address', where: 'download', itemId: null }
     expect(hits).toMatchObject([
       { ...hit, step: 2, marker: 'odysseys2-benchmark' },
       { ...hit, step: 3, marker: 'odysseys2-rubrics.csv' },

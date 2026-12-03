@@ -355,7 +355,7 @@ export interface LeakHit {
   readonly rule: 'answer_key_address' | 'rubric_wording'
   /** The step it was seen in; null for `answer.md`. */
   readonly step: number | null
-  readonly where: 'page' | 'script' | 'reply' | 'note' | 'answer'
+  readonly where: 'page' | 'download' | 'script' | 'reply' | 'note' | 'answer'
   /** Rule 2: the rubric item whose wording matched. */
   readonly itemId: string | null
   /** Rule 1: the marker that matched, from `ANSWER_KEY_MARKERS`. */
