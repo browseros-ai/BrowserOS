@@ -34,8 +34,10 @@ const PROBE_CHARS = 80
 /** Anything shorter could be anybody's sentence. */
 const SHORTEST_REQUIREMENT = 40
 
+type Place = Pick<LeakHit, 'step' | 'where'>
+
 /** A text to look through, and the place its hits are listed under. */
-interface Passage extends Pick<LeakHit, 'step' | 'where'> {
+interface Passage extends Place {
   readonly text: string
 }
 
@@ -123,24 +125,43 @@ function rubricWording(evidence: LeakEvidence): LeakHit[] {
  * differently: a backslash before the reply takes its first letter, and JSON around it adds a layer of escapes
  * to those that `unescapedLayers` undoes.
  */
-function replied({ replies, steps, answer }: LeakEvidence): Passage[] {
-  const placeOf = (text: string): Omit<Passage, 'text'> => {
-    if (text === answer) return { step: null, where: 'answer' }
-    // Not only a whole note: the words of a reply that was cut off wait for the note of the next step.
-    const noted = steps.find(({ note }) => note?.includes(text))
-    return { step: noted?.step ?? null, where: 'note' }
-  }
-  const ran = new Map(
-    steps.map(({ step, code }) => [JSON.stringify({ code }), step]),
-  )
-  return replies.flatMap(({ text, calls }) => [
-    { ...placeOf(text), text },
-    ...calls.map((call) => ({
-      step: ran.get(call) ?? null,
-      where: 'script' as const,
+function replied(evidence: LeakEvidence): Passage[] {
+  return evidence.replies.flatMap((reply) => [
+    { ...placeOfWords(reply, evidence), text: reply.text },
+    ...reply.calls.map((call) => ({
+      ...placeOfCall(call, reply, evidence),
       text: call,
     })),
   ])
+}
+
+/**
+ * A reply's words go into the note of the next step, which can be a later turn's. After the last step they can
+ * be the answer. Only a whole part of the note counts, as `agent.ts` joins them: a reply that broke off reached
+ * no step, but the one asked again in its turn may begin with the same words.
+ */
+function placeOfWords(
+  { turn, text }: ReplyLine,
+  { steps, answer }: LeakEvidence,
+): Place {
+  const next = steps.find((step) => step.turn >= turn)
+  if (!next) return { step: null, where: text === answer ? 'answer' : 'note' }
+  const part = (words: string) => `\n\n${words}\n\n`
+  const noted = part(next.note ?? '').includes(part(text))
+  return { step: noted ? next.step : null, where: 'note' }
+}
+
+/** A call ran as a step of its own turn. The same script in another turn is another call. */
+function placeOfCall(
+  call: string,
+  { turn }: ReplyLine,
+  { steps }: LeakEvidence,
+): Place {
+  const ran = steps.find(
+    (step) =>
+      step.turn === turn && JSON.stringify({ code: step.code }) === call,
+  )
+  return { step: ran?.step ?? null, where: 'script' }
 }
 
 /** Whitespace runs count as one space, so wording a page re-wrapped still matches. */
