@@ -11,7 +11,7 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { writeWhole } from '../write-whole'
-import { openSealedDir } from './sealed'
+import { openSealedDir, sealGradeError } from './sealed'
 
 let root: string
 beforeEach(async () => {
@@ -44,6 +44,33 @@ test('nothing is sealed through a link: the rubric stays in the folder that was 
   await symlink(elsewhere, join(root, 'sealed'))
   await expect(openSealedDir(join(root, 'sealed'))).rejects.toThrow('is a link')
   expect((await stat(elsewhere)).mode & 0o777).toBe(0o755)
+})
+
+test('a grading error is sealed whole, beside what the grading sealed before it threw', async () => {
+  const dir = join(root, 'sealed')
+  const seal = await openSealedDir(dir)
+  await seal('rubric.json', { items: [] })
+  await sealGradeError(dir, new TypeError('the rubric says: SECRET'))
+  const file = join(dir, 'grade-error.txt')
+  expect(await Bun.file(file).text()).toStartWith(
+    'TypeError: the rubric says: SECRET\n',
+  )
+  expect((await stat(file)).mode & 0o777).toBe(0o600)
+  expect((await stat(dir)).mode & 0o777).toBe(0o700)
+  expect((await readdir(dir)).sort()).toEqual([
+    'grade-error.txt',
+    'rubric.json',
+  ])
+})
+
+test('nor is a grading error sealed through a link', async () => {
+  const elsewhere = join(root, 'elsewhere')
+  await mkdir(elsewhere, { mode: 0o755 })
+  await symlink(elsewhere, join(root, 'sealed'))
+  await expect(
+    sealGradeError(join(root, 'sealed'), new Error('boom')),
+  ).rejects.toThrow('is a link')
+  expect(await readdir(elsewhere)).toEqual([])
 })
 
 test('a write that fails leaves no half file behind', async () => {

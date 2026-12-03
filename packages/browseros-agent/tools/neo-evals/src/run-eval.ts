@@ -13,12 +13,13 @@
  */
 
 import { existsSync } from 'node:fs'
-import { chmod, mkdir, mkdtemp, readFile, rename, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rename, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Models } from '@earendil-works/pi-ai/models'
 import type { Clock } from './attempt'
 import { type Budget, budgetedModels } from './budget'
 import { type GradeInput, gradeAttempt } from './grader/grade'
+import { sealGradeError } from './grader/sealed'
 import { BACKUP_TASKS, TEN_TASKS } from './odysseys'
 import { runsRoot } from './paths'
 import { writeScores } from './report'
@@ -31,7 +32,7 @@ import type {
   Status,
   Verdict,
 } from './types'
-import { writeJsonWhole, writeWhole } from './write-whole'
+import { writeJsonWhole } from './write-whole'
 
 /** `runs/<stamp>/run.json`: what was selected and how, so `grade` can rebuild every row later. */
 export interface RunManifest {
@@ -222,7 +223,7 @@ async function grade(
     })
   } catch (error) {
     const kind = error instanceof Error ? error.name : typeof error
-    await sealError(dirs.sealedDir, error)
+    await sealGradeError(dirs.sealedDir, error)
     return writeVerdict(
       dirs.verdictDir,
       ungraded(task, 'incomplete:judge_error', attempt, [
@@ -230,16 +231,6 @@ async function grade(
       ]),
     )
   }
-}
-
-/** The same modes the grader gives its sealed folder: only this user may read what quotes the rubric. */
-async function sealError(sealedDir: string, error: unknown): Promise<void> {
-  await mkdir(sealedDir, { recursive: true, mode: 0o700 })
-  // `mkdir` leaves the mode of a folder that was already there.
-  await chmod(sealedDir, 0o700)
-  const text =
-    error instanceof Error ? (error.stack ?? describe(error)) : String(error)
-  await writeWhole(join(sealedDir, 'grade-error.txt'), `${text}\n`, 0o600)
 }
 
 function scoreText(verdict: Verdict): string {
