@@ -1,7 +1,8 @@
 /**
  * Test bench for `runEval` and `gradeRun`: two fixture tasks, one faux provider for the agent and the
- * judge, and a fake Neo per task. No network, no Docker, $0. The release the tasks are graded against
- * is loaded in the test file itself: outside grader/, only tests may load a release (odysseys.test.ts).
+ * judge, and a fake Neo per task. No network, no Docker, $0. The bench places the release the tasks
+ * are graded against, but each test file loads it itself: outside grader/, only tests may load a
+ * release (odysseys.test.ts).
  */
 
 import { readFile } from 'node:fs/promises'
@@ -15,9 +16,14 @@ import {
   type RegisterFauxProviderOptions,
 } from '@earendil-works/pi-ai/providers/faux'
 import { ALL_MET, submits } from '../grader/fixtures/judge'
-import { FIXTURE_INSTRUCTION } from '../grader/fixtures/release'
+import {
+  FIXTURE_INSTRUCTION,
+  FIXTURE_RUBRIC,
+  placeRelease,
+  releaseFiles,
+} from '../grader/fixtures/release'
+import type { InterruptSource } from '../invocation'
 import { type FakeNeoOptions, fakeNeo } from '../neo/fake-neo'
-import type { InterruptSource } from '../run-eval'
 import {
   type NeoInstance,
   NeoLeftBehindError,
@@ -40,6 +46,30 @@ export const TASKS: readonly PublicTask[] = ['cmub-042', 'cmub-020'].map(
     instruction: FIXTURE_INSTRUCTION,
   }),
 )
+
+/**
+ * Places the grader's fixture release, its one task's rubric (R1–R4) under both of the bench's task
+ * ids, where `loadRelease(FIXTURE_PINS, root)` finds it.
+ */
+export async function placeBenchRelease(root: string): Promise<void> {
+  await placeRelease(
+    root,
+    releaseFiles({
+      'odysseys2-tasks.json': JSON.stringify({
+        name: 'Fixture',
+        version: 'test',
+        tasks: TASKS.map((task) => ({
+          id: task.id,
+          title: task.title,
+          category: 'shopping',
+          start_url: task.startUrl,
+          instruction: task.instruction,
+          rubric: FIXTURE_RUBRIC,
+        })),
+      }),
+    }),
+  )
+}
 
 const FREE = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
 

@@ -13,7 +13,7 @@
  */
 
 import type { CliDefaults, Command } from './cli-args'
-import type { RunSummary } from './run-eval'
+import type { RunSummary } from './invocation'
 import type { Verdict } from './types'
 
 const MIN_BUN = [1, 4, 2] as const
@@ -107,7 +107,7 @@ async function run(command: Extract<Command, { kind: 'run' }>) {
 
 async function grade(command: Extract<Command, { kind: 'grade' }>) {
   const { applyJudgeFlags } = await import('./cli-args')
-  const { gradeRun, readRunManifest } = await import('./run-eval')
+  const { gradeRun, readRunManifest } = await import('./grade-run')
   const { preflightGrade } = await import('./preflight')
   let manifest: Awaited<ReturnType<typeof readRunManifest>>
   try {
