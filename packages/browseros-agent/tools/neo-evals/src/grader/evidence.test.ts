@@ -258,6 +258,32 @@ describe('the words of a reply that no step followed', () => {
     },
   )
 
+  test('leak when the reply broke off, though the one asked again in the same turn is clean', async () => {
+    const retry = step(1)
+    const { verdict, calls } = await bench.grade({
+      files: {
+        steps: [retry],
+        runs: [runLine(0), runLine(1)],
+        replies: [
+          replyLine(retry.turn, `| kettle | ${requirement}`, {
+            calls: [JSON.stringify({ code: `// ${requirement}` })],
+          }),
+          replyLine(retry.turn, retry.note, {
+            calls: [JSON.stringify({ code: retry.code })],
+          }),
+          replyLine(retry.turn + 1, ANSWER),
+        ],
+        answer: ANSWER,
+      },
+    })
+    expect(calls).toBe(0)
+    expect(verdict.status).toBe('invalid_leak')
+    expect(verdict.leak?.hits.map(({ step, where }) => [step, where])).toEqual([
+      [null, 'note'],
+      [null, 'script'],
+    ])
+  })
+
   test('are for the leak check only: the judge does not see them', async () => {
     const judge = capture()
     const { verdict } = await bench.grade({
