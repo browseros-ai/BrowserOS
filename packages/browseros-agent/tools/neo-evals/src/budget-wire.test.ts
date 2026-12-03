@@ -172,6 +172,9 @@ describe('the answer’s status', () => {
   const failures = {
     'it is a 500': refuses(500),
     'it is a 503': refuses(503),
+    'there is none, the connection broke': () => {
+      throw new TypeError('fetch failed')
+    },
     'the stream broke off': streams(CREATED),
     'the stream reported a rate limit': streams(CREATED, {
       type: 'response.failed',
