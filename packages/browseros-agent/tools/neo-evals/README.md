@@ -57,9 +57,19 @@ $3.5. So a canary's `--max-usd` must leave about $3.5 for judging. A call then s
 was billed. A request OpenAI refuses with a 4xx costs $0; a 5xx, a broken stream or a reply without
 usage is charged its whole hold.
 
-**Jev.** With `--jev on`, Neo's helpers call their own model on the mounted key. That spend never
-passes through the runner, so the cap cannot hold it, and preflight refuses `--jev on`. The plumbing
-stays: Jev waits for a way to cap its spend.
+**Jev is refused for now.** With `--jev on`, Neo's helpers call Jev
+(`https://api.typesafe.ai/v1/systemone`) on the mounted key. That spend never passes through the
+runner, so the cap cannot hold it, and preflight refuses `--jev on`. The pinned Neo has no limit on
+Jev's calls, tokens or dollars. It learns a request's cost only afterwards, from `usage.input_tokens`
+in the reply and the `jev calls= tokens= ms=` note on the operation. No dollar price for Jev exists
+in Neo or in pi-ai's catalog. An estimate made after the spend, such as max(calls × $0.0002, input
+tokens × $0.05 per million), cannot refuse a request before it is billed.
+
+The smallest way to cap Jev uses a seam Neo already has. Neo reads Jev's endpoint from
+`NEO_JEV_URL`. The runner can serve that endpoint on loopback and hold each request's worst case
+from the same budget before it forwards the request. It then settles at the reported input tokens,
+and answers a refused hold with an HTTP error. That needs Jev's price per input token. The plumbing
+for `--jev on` stays for that change.
 
 **Stopping.** A spend-cap refusal or Ctrl-C lets the current task remove its Neo (and finish its
 grading), then stops the run. Tasks not started get a `not_run` row. A second Ctrl-C does not skip
