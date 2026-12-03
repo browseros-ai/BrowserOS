@@ -48,10 +48,11 @@ a missing `attempt.json` or missing logs, is not a failure. A failed re-grade pu
 prints which task failed and why, exits 1, and leaves every `verdict.json`, `.sealed/` and
 `scores.csv` byte for byte as they were. When a grading threw or a judge call failed, the re-grade's
 `.regrade-*` folder holds the only copy of what went wrong (the sealed error, or what the judge was
-asked and sent back), so it is kept and named. Once every task is re-graded, the new verdicts,
-sealed folder and `scores.csv` move in together. If one move fails, the moves already made are
-undone, newest first. If even the undo fails, the log names the `.regrade-*` folder that holds every
-file not in place, the earlier ones under `backup/`.
+asked and sent back), so it is kept and named. So is one where the cap refused a judge pass after an
+earlier pass of that task came back: it holds the only copy of that paid reply. Once every task is
+re-graded, the new verdicts, sealed folder and `scores.csv` move in together. If one move fails, the
+moves already made are undone, newest first. If even the undo fails, the log names the `.regrade-*`
+folder that holds every file not in place, the earlier ones under `backup/`.
 
 **One process per run folder.** A `run` holds its folder's `.lock` until it ends, and `grade` takes
 it before it reads anything. A `grade` on a folder that another `run` or `grade` is using is refused
@@ -121,8 +122,8 @@ runs/<stamp>/
                         #   and grade-error.txt when grading threw (verdict.json names only its class)
   .lock                 # while a run or grade uses the folder: that process's PID
   .regrade-*/           # a re-grade in progress; removed once published, dropped or undone. Kept,
-                        #   and named in the log, when a grading threw, a judge call failed or an
-                        #   undo failed
+                        #   and named in the log, when a grading threw, a judge call failed, the
+                        #   cap refused a judge pass after one came back, or an undo failed
   <task>/
     instruction.md      # the task's instruction and start URL
     attempt.json        # how the attempt ended, written after Neo is removed, always

@@ -464,10 +464,16 @@ async function regradeOne(
   run: Regrade,
 ): Promise<{ readonly verdict: Verdict; readonly problem: Failure | null }> {
   const sealedDir = join(run.staging, '.sealed', task.id)
+  // The judge is a re-grade's only paid caller, so what this task adds to the budget is its judge's.
+  const spentBefore = run.budget.spent()
   try {
     const verdict = await regradeTask(task, run)
-    const threw = run.threw.get(task.id)
-    return { verdict, problem: failure(verdict, run.budget, threw, sealedDir) }
+    const grading: TaskGrading = {
+      refused: run.budget.refused(),
+      paid: run.budget.spent() > spentBefore,
+      threw: run.threw.get(task.id),
+    }
+    return { verdict, problem: failure(verdict, grading, sealedDir) }
   } catch (error) {
     if (error instanceof AttemptUnreadable)
       return {
@@ -485,25 +491,44 @@ async function regradeOne(
   }
 }
 
+/** What one task's grading went through, besides its verdict. */
+interface TaskGrading {
+  /** The cap refused a judge call. The re-grade stops at the first failure, so it was this task's. */
+  readonly refused: boolean
+  /** Some judge call of this task settled above $0: it was sent, and paid for. */
+  readonly paid: boolean
+  /** The class of the error the grader threw, when it threw. */
+  readonly threw: string | undefined
+}
+
 /**
  * Why a graded task failed to re-grade, or null when it did not: a judge call that the cap refused
- * or that failed, or a grader that threw (`threw`: the error's class). A status the attempt decided,
- * such as a leak, missing or torn logs or its own spend cap, is a result.
+ * or that failed, or a grader that threw. A status the attempt decided, such as a leak, missing or
+ * torn logs or its own spend cap, is a result.
  */
 function failure(
   verdict: Verdict,
-  budget: Budget,
-  threw: string | undefined,
+  grading: TaskGrading,
   sealedDir: string,
 ): Failure | null {
-  // The judge is a re-grade's only paid caller, and the re-grade stops at the first failure, so a
-  // refusal is this task's judge call. A refused call was never sent, so nothing came back to keep.
-  if (budget.refused()) return { why: 'the spend cap refused its judge call' }
-  if (threw !== undefined)
+  // First, whatever else went wrong: the sealed error is the one copy of what the throw was.
+  if (grading.threw !== undefined)
     return {
-      why: `the grader threw ${threw}`,
+      why: `the grader threw ${grading.threw}`,
       sealed: `Its full error is sealed in ${join(sealedDir, 'grade-error.txt')}`,
     }
+  if (grading.refused) {
+    const why = 'the spend cap refused its judge call'
+    // The refused call was never sent. With more than one pass, the passes before it came back and
+    // were paid for, and staging holds their only copy. Each settled above $0, as preflight takes
+    // only a priced judge; a judge refused at its first call settled nothing, and leaves nothing.
+    return grading.paid
+      ? {
+          why,
+          sealed: `What its judge was asked, and the replies it paid for before that refusal, are sealed in ${sealedDir}`,
+        }
+      : { why }
+  }
   if (verdict.status === 'incomplete:judge_error')
     return {
       why: ['its judge call failed', ...verdict.notes].join('; '),

@@ -373,6 +373,42 @@ describe('gradeRun', () => {
     expect(await stagings(run)).toEqual([])
   })
 
+  it('stops at a judge pass the cap refuses after an earlier pass came back, and keeps that paid reply', async () => {
+    const run = await scoredRun()
+    const before = await result(run.runDir)
+    // Two passes, each holding $1.18 and settling $1: a $2 cap sends the first task's first pass and
+    // refuses its second.
+    const again = bench({ judgeCost: PRICED_JUDGE, usdPerCall: 1 })
+    const regraded = await gradeRun(
+      {
+        runDir: run.runDir,
+        judge: { ...settings.judge, passes: 2 },
+        maxUsd: 2,
+      },
+      { models: again.models, interrupts: quiet, grade, log: () => {} },
+    )
+    expect(statuses(regraded.verdicts)).toEqual([
+      ['cmub-042', 'incomplete:spend_cap'],
+    ])
+    expect(again.events).toEqual(['judge:'])
+    expect(regraded.stoppedBy).toBe('spend_cap')
+    expect(await result(run.runDir)).toEqual(before)
+    // No published file holds the reply that came back, so the staging folder that seals it stays.
+    const kept = await stagings(run)
+    expect(kept).toHaveLength(1)
+    const staging = join(run.runDir, kept[0] ?? '')
+    const sealed = join(staging, '.sealed', 'cmub-042')
+    expect(regraded.summary).toBe(
+      `cmub-042 failed to re-grade (the spend cap refused its judge call), so the re-grade stopped there: nothing was published; the earlier verdicts and scores.csv stand. What its judge was asked, and the replies it paid for before that refusal, are sealed in ${sealed}; remove ${staging} once read`,
+    )
+    const report = JSON.parse(
+      await readFile(join(sealed, 'judge-verdict.json'), 'utf8'),
+    ) as { outcome: string; calls: unknown[] }
+    expect(report.outcome).toBe('refused')
+    expect(report.calls).toHaveLength(1)
+    expect(existsSync(join(sealed, 'judge-request.json'))).toBe(true)
+  })
+
   it('settles a leak for free, then stops at the next judge call the cap refuses', async () => {
     const first = bench({
       neo: (taskId) =>
