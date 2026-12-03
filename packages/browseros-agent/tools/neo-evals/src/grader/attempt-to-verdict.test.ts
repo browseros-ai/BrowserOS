@@ -4,6 +4,8 @@
  */
 
 import { expect, test } from 'bun:test'
+import { rm } from 'node:fs/promises'
+import { join } from 'node:path'
 import {
   type AssistantMessage,
   parseToolCallArguments,
@@ -17,7 +19,7 @@ import { budgetedModels } from '../budget'
 import { fakeStartNeo } from '../neo/fake-neo'
 import { billedFaux } from '../testing/billed-faux'
 import { calls, cutOff, says } from '../testing/scripted-agent'
-import { DEFAULTS } from '../types'
+import { DEFAULTS, REPLIES_FILE } from '../types'
 import { useGradingBench } from './fixtures/grading'
 import {
   FIXTURE_INSTRUCTION,
@@ -118,6 +120,23 @@ test('a clean attempt has no gap in its replies, cut off, empty or whole, and is
   expect(record).toMatchObject({ reason: 'answered', turns: 4, steps: 1 })
   expect(verdict).toMatchObject({ status: 'scored', notes: [] })
   expect(judgeCalls).toBe(1)
+})
+
+test('an attempt that was scored is incomplete once its replies.jsonl is gone, and no judge is asked', async () => {
+  const { verdict: whole } = await attemptAndGrade([
+    calls(['return await page.title()'], 'I look.'),
+    says('The "Rapid 3000" is the fastest.'),
+  ])
+  expect(whole.status).toBe('scored')
+
+  await rm(join(bench.attemptDir, REPLIES_FILE))
+  const { verdict, calls: judgeCalls } = await bench.grade({ files: null })
+  expect(verdict).toMatchObject({
+    status: 'incomplete:records_missing',
+    finalScore: null,
+    notes: ['no line in replies.jsonl: turns 1, 2'],
+  })
+  expect(judgeCalls).toBe(0)
 })
 
 test('what did reach a step or the answer is listed there, and only there', async () => {
