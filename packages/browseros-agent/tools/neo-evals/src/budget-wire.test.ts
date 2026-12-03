@@ -103,6 +103,22 @@ describe('a hook that changes the request', () => {
       })
 })
 
+describe('a call with samplingParams', () => {
+  for (const path of PATHS)
+    it(`is refused through ${path}: pi-ai writes them over the finished request`, async () => {
+      const { budget, model, options, sent } = openAi([answers(100)])
+
+      const reply = await budget.models[path](model, HELLO, {
+        ...options,
+        samplingParams: { max_output_tokens: 128_000 },
+      }).result()
+
+      expect(sent).toEqual([])
+      expect(budget.spent()).toBe(0)
+      expect(reply.errorMessage).toContain('out of budget')
+    })
+})
+
 describe('the price of a reply', () => {
   const STANDARD_USD = 100_000 * 2e-6 + 5 * WINDOW.output
 

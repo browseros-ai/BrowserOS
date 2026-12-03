@@ -48,9 +48,9 @@ export interface Budget {
   /**
    * The same providers, metered. One hold pays for one request, so `maxRetries` is forced to 0: a
    * caller that wants a retry makes another call. A call whose `onPayload` hook changes the body is
-   * refused; a hook may only look. A model may think in silence for as long as the caller's `signal`
-   * lets it, up to `SILENCE_LIMIT_MS`. Credentials come from the environment; a custom credential store
-   * of the wrapped collection is not carried over.
+   * refused; a hook may only look. So is one with `samplingParams`. A model may think in silence for as
+   * long as the caller's `signal` lets it, up to `SILENCE_LIMIT_MS`. Credentials come from the
+   * environment; a custom credential store of the wrapped collection is not carried over.
    */
   readonly models: Models
   /**
@@ -93,6 +93,9 @@ export function budgetedModels(models: Models, capUsd: number): Budget {
     const listed = provider.getModels().find(({ id }) => id === model.id)
     if (listed === undefined)
       refuse(`${name} is not in pi-ai's catalog, so no cap can hold its cost`)
+    // pi-ai writes these over the finished body: the limit, the input, even the model.
+    if (options?.samplingParams !== undefined)
+      refuse(`a ${name} call sets samplingParams, so no cap can hold its cost`)
     // The whole request: pi-ai has folded the system prompt and the tool list into the first message.
     const request = context.messages.map(measure)
     const inputTokens = maxInputTokens(request, answered.get(name))
