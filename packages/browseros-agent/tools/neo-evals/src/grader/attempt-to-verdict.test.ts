@@ -5,7 +5,7 @@
 
 import { expect, test } from 'bun:test'
 import { existsSync, statSync } from 'node:fs'
-import { rm } from 'node:fs/promises'
+import { appendFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import {
   type AssistantMessage,
@@ -15,7 +15,12 @@ import {
   fauxAssistantMessage,
   fauxToolCall,
 } from '@earendil-works/pi-ai/providers/faux'
-import { type Clock, runAttempt, systemClock } from '../attempt'
+import {
+  type AttemptDeps,
+  type Clock,
+  runAttempt,
+  systemClock,
+} from '../attempt'
 import { budgetedModels } from '../budget'
 import { fakeStartNeo } from '../neo/fake-neo'
 import { billedFaux } from '../testing/billed-faux'
@@ -48,7 +53,7 @@ const untilFirstReply: Clock = {
 /** Runs an attempt whose model gives `replies` in order, then grades what it left. */
 async function attemptAndGrade(
   replies: AssistantMessage[],
-  clock: Clock = systemClock,
+  deps: Partial<AttemptDeps> = {},
 ) {
   const { faux, models } = billedFaux(1, {
     provider: 'faux',
@@ -85,7 +90,8 @@ async function attemptAndGrade(
         image: 'neo-sdk:fake',
       },
       runStamp: 'stamp-1',
-      clock,
+      clock: systemClock,
+      ...deps,
     },
   )
   const { verdict, calls: judgeCalls } = await bench.grade({ files: null })
@@ -146,6 +152,26 @@ test('a clean attempt has no gap in its replies, cut off, empty or whole, and is
   expect(judgeCalls).toBe(1)
 })
 
+// The runner counts the lines and the grader reads them, each with its own code. If the two differ, a log that lost
+// nothing is called incomplete.
+test('a blank line in replies.jsonl is no gap: the runner does not count it, and the grader does not read it', async () => {
+  const startNeo = fakeStartNeo({
+    async reply() {
+      await appendFile(join(bench.attemptDir, REPLIES_FILE), ' \n')
+      return {}
+    },
+  })
+  const { record, verdict } = await attemptAndGrade(
+    [
+      calls(['return await page.title()'], 'I look.'),
+      says('The "Rapid 3000" is the fastest.'),
+    ],
+    { startNeo },
+  )
+  expect(record.replyLines).toBe(2)
+  expect(verdict).toMatchObject({ status: 'scored', notes: [] })
+})
+
 test('an attempt that was scored is incomplete once its replies.jsonl is gone, and no judge is asked', async () => {
   const { verdict: whole } = await attemptAndGrade([
     calls(['return await page.title()'], 'I look.'),
@@ -171,10 +197,9 @@ test('a leak in a reply that broke off before any turn counted is not hidden by 
     errorMessage:
       'OpenAI Responses stream ended before a terminal response event',
   })
-  const { record, verdict: whole } = await attemptAndGrade(
-    [brokeOff],
-    untilFirstReply,
-  )
+  const { record, verdict: whole } = await attemptAndGrade([brokeOff], {
+    clock: untilFirstReply,
+  })
   expect(record).toMatchObject({ reason: 'time_limit', turns: 0, steps: 0 })
   expect(whole.status).toBe('invalid_leak')
 
