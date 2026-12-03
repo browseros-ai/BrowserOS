@@ -1,7 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises'
+import {
+  mkdir,
+  mkdtemp,
+  open,
+  readFile,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { type Clock, systemClock } from './attempt'
@@ -113,6 +121,46 @@ describe('runEval', () => {
     expect(manifest.tasks).toEqual(TASKS)
     expect(manifest.settings).toEqual(settings)
     expect(lines).toContain(summary.summary)
+  })
+
+  it('keeps a grader error out of verdict.json, and seals the whole of it', async () => {
+    const { models, startNeo } = bench()
+    const summary = await runEval(
+      { tasks: TASKS.slice(0, 1), settings, runsRoot: join(root, 'runs') },
+      {
+        models,
+        startNeo,
+        clock: systemClock,
+        interrupts: quiet,
+        grade: async () => {
+          throw new TypeError('rubric R2 quoted: SECRET-RUBRIC-TEXT')
+        },
+        log: () => {},
+      },
+    )
+    const verdict = await json<Verdict>(
+      summary.runDir,
+      'cmub-042',
+      'verdict.json',
+    )
+    expect(verdict).toMatchObject({
+      status: 'incomplete:judge_error',
+      notes: [
+        'the grader failed (TypeError); the full error is in .sealed/cmub-042/grade-error.txt',
+      ],
+    })
+    expect(JSON.stringify(verdict)).not.toContain('SECRET-RUBRIC-TEXT')
+    expect(
+      await readFile(join(summary.runDir, 'scores.csv'), 'utf8'),
+    ).not.toContain('SECRET-RUBRIC-TEXT')
+    const sealed = join(summary.runDir, '.sealed')
+    const file = join(sealed, 'cmub-042', 'grade-error.txt')
+    expect(await readFile(file, 'utf8')).toStartWith(
+      'TypeError: rubric R2 quoted: SECRET-RUBRIC-TEXT\n',
+    )
+    expect((await stat(file)).mode & 0o777).toBe(0o600)
+    expect((await stat(join(sealed, 'cmub-042'))).mode & 0o777).toBe(0o700)
+    expect((await stat(sealed)).mode & 0o777).toBe(0o700)
   })
 
   it('claims a fresh run folder, taking a new stamp when its first one is taken', async () => {

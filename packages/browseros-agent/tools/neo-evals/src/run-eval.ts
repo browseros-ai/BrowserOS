@@ -13,10 +13,10 @@
  */
 
 import { existsSync } from 'node:fs'
-import { mkdir, readFile } from 'node:fs/promises'
+import { chmod, mkdir, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Models } from '@earendil-works/pi-ai/models'
-import { writeJsonAtomic } from './atomic-write'
+import { writeFileAtomic, writeJsonAtomic } from './atomic-write'
 import type { Clock } from './attempt'
 import { type Budget, budgetedModels } from './budget'
 import { type GradeInput, gradeAttempt } from './grader/grade'
@@ -177,7 +177,8 @@ function notRemovedNote(taskId: string): string {
 
 /**
  * Grades one attempt whose Neo is gone. A grader that throws is our side failing, so the task
- * becomes `incomplete:judge_error` with the error noted, and the run goes on.
+ * becomes `incomplete:judge_error` and the run goes on. The error itself may quote the rubric or the
+ * judge's reply, so verdict.json names only its class; the whole error goes to the sealed folder.
  */
 async function grade(
   grader: Grader,
@@ -188,22 +189,37 @@ async function grade(
   judge: JudgeSettings,
 ): Promise<Verdict> {
   const attemptDir = join(runDir, task.id)
+  const sealedDir = join(runDir, '.sealed', task.id)
   try {
     return await grader({
       taskId: task.id,
       attemptDir,
-      sealedDir: join(runDir, '.sealed', task.id),
+      sealedDir,
       budget,
       judge,
     })
   } catch (error) {
+    const kind = error instanceof Error ? error.name : typeof error
+    await sealError(sealedDir, error)
     return writeVerdict(
       attemptDir,
       ungraded(task, 'incomplete:judge_error', attempt, [
-        `the grader failed: ${describe(error)}`,
+        `the grader failed (${kind}); the full error is in .sealed/${task.id}/grade-error.txt`,
       ]),
     )
   }
+}
+
+/** The same modes the grader gives its sealed folder: only this user may read what quotes the rubric. */
+async function sealError(sealedDir: string, error: unknown): Promise<void> {
+  await mkdir(sealedDir, { recursive: true, mode: 0o700 })
+  // `mkdir` leaves the mode of a folder that was already there.
+  await chmod(sealedDir, 0o700)
+  const text =
+    error instanceof Error ? (error.stack ?? describe(error)) : String(error)
+  await writeFileAtomic(join(sealedDir, 'grade-error.txt'), `${text}\n`, {
+    mode: 0o600,
+  })
 }
 
 function scoreText(verdict: Verdict): string {
