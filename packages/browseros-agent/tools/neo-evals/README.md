@@ -47,6 +47,16 @@ in pi-ai's catalog, have a price there, support the chosen effort, and have an o
 (`maxOutputTokens`) from 1 to the catalog's `maxTokens`. Otherwise the CLI names the model and the
 reason and stops. It never swaps in another model or guesses a price.
 
+**Spend cap.** `--max-usd` caps the whole invocation: agent, judge and compaction calls together.
+Before each call, the budget holds the most that call can cost, measured from the request as it
+goes out: its input (a full context window when that is more), its output limit, and the dearest
+price it can reach. A call that could break the cap is never sent. Every call pins OpenAI's standard
+service tier. At the default models a short agent call holds about $0.84 and a short judge call
+about $1.32; an agent turn near compaction holds about $1.69, and a long task's judge call about
+$3.5. So a canary's `--max-usd` must leave about $3.5 for judging. A call then settles at what it
+was billed. A request OpenAI refuses with a 4xx costs $0; a 5xx, a broken stream or a reply without
+usage is charged its whole hold.
+
 **Jev.** With `--jev on`, Neo's helpers call their own model on the mounted key. That spend never
 passes through the runner, so the cap cannot hold it, and preflight refuses `--jev on`. The plumbing
 stays: Jev waits for a way to cap its spend.
@@ -95,7 +105,7 @@ the mean), `incomplete:<reason>` (our side failed: no score, left out of the mea
 |---|---|---|
 | 1 | `bun run test`: unit tests, scripted model and judge, no Docker | $0 |
 | 2 | `bun run test:real-neo`: real Docker Neo, scripted model and judge. A normal task is scored; a seeded leak is `invalid_leak` with no judge call; container and volume are gone after each | $0 |
-| 3 | Canary: one real task, real model and judge | paid |
+| 3 | Canary: one real task, real model and judge; `--max-usd` leaves about $3.5 for the judge | paid |
 | 4 | The ten | paid, under the cap |
 
 Step 2 needs a built Neo image: this checkout's own, or another named with
