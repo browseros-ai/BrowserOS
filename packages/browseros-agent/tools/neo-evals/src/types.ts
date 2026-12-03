@@ -280,7 +280,10 @@ export interface ReplyLine {
    * Each tool call in the reply, as far as the model wrote it: its arguments as JSON text, then, on a
    * new line, pi-ai's `argumentsError` when it has one. A script that the output cap cut off never runs,
    * so no step holds it. When the provider still closes such a call, pi-ai leaves the arguments empty
-   * and quotes the half-written script only in `argumentsError`.
+   * and quotes the half-written script only in `argumentsError`. One cut-off call keeps no text: arguments
+   * that are not a JSON object, such as a bare string, which pi-ai shows as `{}` until the call ends and
+   * keeps in its own stream state only. OpenAI writes arguments as the tool's object, so that takes a
+   * malformed call; reading it would need a tap on the stream.
    */
   readonly calls: readonly string[]
   /** True when the output cap cut the reply off, so it reached neither Neo nor the answer. */
