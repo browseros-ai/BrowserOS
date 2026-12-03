@@ -26,8 +26,9 @@ const KEY_VARIABLES: Readonly<Record<string, string>> = {
 }
 
 /**
- * Null when pi-ai's catalog lists `choice` with a price and supports its effort; otherwise why not.
- * pi-ai would quietly clamp an unsupported effort to another one, so that is refused here too.
+ * Null when pi-ai's catalog lists `choice` with a price and supports its effort and output cap;
+ * otherwise why not. pi-ai would quietly clamp an unsupported effort to another one, so that is
+ * refused here too.
  */
 export function modelProblem(
   models: Models,
@@ -44,6 +45,11 @@ export function modelProblem(
   const efforts = getSupportedThinkingLevels(model)
   if (!(efforts as readonly string[]).includes(choice.effort))
     return `${name} does not support effort ${choice.effort} (it supports ${efforts.join(', ')}). Pick another with ${flag.effort}.`
+  // The budget holds each call's output at this cap. A cap that is not a whole number of tokens, or
+  // that is past what the model can return, holds the wrong amount, so the spend cap would not bind.
+  const cap = choice.maxOutputTokens
+  if (!(Number.isInteger(cap) && cap > 0 && cap <= model.maxTokens))
+    return `${name} has an output cap of ${cap} tokens, but it must be a whole number from 1 to the ${model.maxTokens} the catalog allows, or the spend cap cannot hold each call. Pick another model with ${flag.model} <id>, or fix maxOutputTokens (DEFAULTS in src/types.ts; run.json for a re-grade).`
   return null
 }
 
