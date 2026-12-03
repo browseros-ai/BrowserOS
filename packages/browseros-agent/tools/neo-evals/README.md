@@ -51,8 +51,10 @@ reason and stops. It never swaps in another model or guesses a price.
 Before each call, the budget holds the most that call can cost, measured from the request as it
 goes out: its input, system prompt and tool list included (a full context window when that is more),
 its output limit, and the dearest price it can reach. A call that could break the cap is never sent.
-Neither is one whose body a pi-ai hook changed after its hold, or one that sets `samplingParams`:
-each is refused at $0 and stops the run like any other refusal. Every call pins OpenAI's standard
+Neither is one whose body a pi-ai hook changed after its hold, one that sets `samplingParams`, or an
+OpenAI one without the output limit that was held for: each is refused at $0 and stops the run like
+any other refusal. pi-ai drops that limit for a key that does not start with `sk-`, so
+`OPENAI_API_KEY` must be an API key, not a ChatGPT sign-in token. Every call pins OpenAI's standard
 service tier, and a reply that names no tier is priced at it. At the default models a short agent
 call holds about $0.84 and a short judge call about $1.32; an agent turn near compaction holds about
 $1.69, and a long task's judge call about $3.5. So a canary's `--max-usd` must leave about $3.5 for
