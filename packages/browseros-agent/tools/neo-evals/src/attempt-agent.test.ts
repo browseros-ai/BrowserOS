@@ -5,7 +5,7 @@
  */
 
 import { describe, expect, it } from 'bun:test'
-import { readFile } from 'node:fs/promises'
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import {
   type FauxResponseStep,
@@ -26,6 +26,7 @@ import {
   DEFAULTS,
   type PublicTask,
   type RunSettings,
+  type StartNeo,
 } from './types'
 
 const task: PublicTask = {
@@ -70,6 +71,22 @@ interface BenchOptions {
   readonly neo?: RecordingOptions
   readonly clock?: Clock
   readonly interrupt?: AbortSignal
+  /** Runs on the task folder once Neo is gone: the agent is done, and attempt.json not yet written. */
+  readonly afterStop?: (dir: string) => Promise<void>
+}
+
+/** `start`, except that each Neo's `stop()` runs `then` once it has removed Neo. */
+function stoppingThen(start: StartNeo, then: () => Promise<void>): StartNeo {
+  return async (startOptions) => {
+    const neo = await start(startOptions)
+    return {
+      ...neo,
+      async stop() {
+        await neo.stop()
+        await then()
+      },
+    }
+  }
 }
 
 /** A model that gives `replies` in order, one budget, and a fake Neo per attempt. */
@@ -81,9 +98,12 @@ function bench(replies: FauxResponseStep[], options: BenchOptions = {}) {
   faux.setResponses(replies)
   const budget = budgetedModels(models, options.capUsd ?? 50)
   const neo = recordingStart(options.neo)
+  const { afterStop } = options
   const attempt = (dir: string) =>
     runAttempt(task, dir, {
-      startNeo: neo.start,
+      startNeo: afterStop
+        ? stoppingThen(neo.start, () => afterStop(dir))
+        : neo.start,
       budget,
       settings: {
         ...settings,
@@ -285,6 +305,56 @@ describe('runAttempt with the agent', () => {
     expect(await replyRecords(dir)).toMatchObject([
       { turn: 1, text: 'The answer key says 42 euros, so' },
     ])
+    expect(await attemptJson(dir)).toEqual(record)
+  })
+
+  it('counts a whole last reply that lost its newline, as the grader still reads it', async () => {
+    const { attempt } = bench(
+      [callsNeo('return document.title'), says('The kettle costs 42 euros.')],
+      {
+        afterStop: async (dir) => {
+          const file = join(dir, 'replies.jsonl')
+          const text = await readFile(file, 'utf8')
+          await writeFile(file, text.replace(/\n$/, ''))
+        },
+      },
+    )
+    const dir = await taskDir()
+    const record = await attempt(dir)
+    const text = await readFile(join(dir, 'replies.jsonl'), 'utf8')
+    expect(text.endsWith('\n')).toBe(false)
+    // Two whole lines to the grader, so two in the count: one fewer would let the file be deleted
+    // without the grader missing the answer.
+    expect(await replyRecords(dir)).toHaveLength(2)
+    expect(record).toMatchObject({
+      reason: 'answered',
+      turns: 2,
+      replyLines: 2,
+    })
+    expect(await attemptJson(dir)).toEqual(record)
+  })
+
+  it('records the count as null when replies.jsonl cannot be read, and still writes attempt.json', async () => {
+    const { events, attempt } = bench(
+      [callsNeo('return document.title'), says('The kettle costs 42 euros.')],
+      {
+        // A folder where the file was: reading it fails with EISDIR, as root too.
+        afterStop: async (dir) => {
+          await rm(join(dir, 'replies.jsonl'))
+          await mkdir(join(dir, 'replies.jsonl'))
+        },
+      },
+    )
+    const dir = await taskDir()
+    const record = await attempt(dir)
+    expect(events.slice(-2)).toEqual(['evidence', 'stop'])
+    expect(record).toMatchObject({
+      reason: 'answered',
+      turns: 2,
+      neoRemoved: true,
+      repliesKept: true,
+      replyLines: null,
+    })
     expect(await attemptJson(dir)).toEqual(record)
   })
 })
