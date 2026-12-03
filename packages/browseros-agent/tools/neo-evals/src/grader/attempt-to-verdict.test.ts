@@ -1,0 +1,123 @@
+/**
+ * The real agent's task folder, graded by the real grader. The two meet only in those files, so these tests
+ * hold what one writes against what the other reads: a scripted model, a fake Neo, the made-up release.
+ */
+
+import { expect, test } from 'bun:test'
+import {
+  type AssistantMessage,
+  parseToolCallArguments,
+} from '@earendil-works/pi-ai'
+import {
+  fauxAssistantMessage,
+  fauxToolCall,
+} from '@earendil-works/pi-ai/providers/faux'
+import { runAttempt, systemClock } from '../attempt'
+import { budgetedModels } from '../budget'
+import { fakeStartNeo } from '../neo/fake-neo'
+import { billedFaux } from '../testing/billed-faux'
+import { calls, cutOff, says } from '../testing/scripted-agent'
+import { DEFAULTS } from '../types'
+import { useGradingBench } from './fixtures/grading'
+import {
+  FIXTURE_INSTRUCTION,
+  FIXTURE_RUBRIC,
+  FIXTURE_TASK,
+} from './fixtures/release'
+
+const bench = useGradingBench()
+const [R1, R2, R3] = FIXTURE_RUBRIC
+
+/** Runs an attempt whose model gives `replies` in order, then grades what it left. */
+async function attemptAndGrade(replies: AssistantMessage[]) {
+  const { faux, models } = billedFaux(1, {
+    provider: 'faux',
+    models: [
+      {
+        id: 'agent',
+        reasoning: true,
+        cost: { input: 1, output: 10, cacheRead: 0.1, cacheWrite: 2 },
+        contextWindow: 100_000,
+        maxTokens: 50_000,
+      },
+    ],
+  })
+  faux.setResponses(replies)
+  const record = await runAttempt(
+    {
+      id: FIXTURE_TASK,
+      title: 'Two kettles',
+      startUrl: 'https://shop.example/kettles',
+      instruction: FIXTURE_INSTRUCTION,
+    },
+    bench.attemptDir,
+    {
+      startNeo: fakeStartNeo(),
+      budget: budgetedModels(models, 50),
+      settings: {
+        ...DEFAULTS,
+        agent: {
+          provider: 'faux',
+          modelId: 'agent',
+          effort: 'medium',
+          maxOutputTokens: 16_000,
+        },
+        image: 'neo-sdk:fake',
+      },
+      runStamp: 'stamp-1',
+      clock: systemClock,
+    },
+  )
+  const { verdict, calls: judgeCalls } = await bench.grade({ files: null })
+  const hits = verdict.leak?.hits.map(({ step, where, itemId }) => [
+    step,
+    where,
+    itemId,
+  ])
+  return { record, verdict, hits, judgeCalls }
+}
+
+const script = { code: `// ${R2.requirement}` }
+// pi-ai hands over a half-written call in one of these two ways, as the provider left it open or closed it.
+test.each([
+  ['read as far as it got', { arguments: script }],
+  [
+    'refused as broken JSON',
+    parseToolCallArguments(JSON.stringify(script).slice(0, -4)),
+  ],
+])(
+  'a cut-off reply leaks by its text and by its half-written script (%s), though the next reply just answers',
+  async (_how, half) => {
+    const { record, verdict, hits, judgeCalls } = await attemptAndGrade([
+      fauxAssistantMessage(
+        [
+          { type: 'text', text: `| kettle | ${R1.requirement}` },
+          { ...fauxToolCall('neo_run', {}), ...half },
+        ],
+        { stopReason: 'length' },
+      ),
+      says('The "Rapid 3000" is the fastest.'),
+    ])
+    expect(record).toMatchObject({ reason: 'answered', turns: 2, steps: 0 })
+    expect(verdict).toMatchObject({ status: 'invalid_leak', finalScore: 0 })
+    expect(hits).toEqual([
+      [null, 'note', 'R1'],
+      [null, 'script', 'R2'],
+    ])
+    expect(judgeCalls).toBe(0)
+  },
+)
+
+test('what did reach a step or the answer is listed there, and only there', async () => {
+  const { hits } = await attemptAndGrade([
+    cutOff(`First half, ${R1.requirement}`),
+    calls([`// ${R3.requirement}`], 'Once more.'),
+    says(`The price: ${R2.requirement}`),
+  ])
+  expect(hits).toEqual([
+    [1, 'note', 'R1'],
+    [1, 'script', 'R3'],
+    [1, 'reply', 'R3'], // the fake Neo's reply repeats the script
+    [null, 'answer', 'R2'],
+  ])
+})
