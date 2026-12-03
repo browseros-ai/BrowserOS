@@ -455,9 +455,10 @@ test(
     )
     expect(sent).toBe(0)
     expect(await resultFiles(rehearsedRun, [NORMAL, LEAK])).toEqual(before)
+    // No staging left, and the run folder's lock released with the process.
     expect(
-      (await readdir(rehearsedRun)).filter((name) =>
-        name.startsWith('.regrade-'),
+      (await readdir(rehearsedRun)).filter(
+        (name) => name.startsWith('.regrade-') || name.startsWith('.lock'),
       ),
     ).toEqual([])
   },

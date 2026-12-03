@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'bun:test'
 import { spawnSync } from 'node:child_process'
-import { homedir } from 'node:os'
+import { existsSync } from 'node:fs'
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { bunVersionProblem, exitCode } from './cli'
 import { type CliDefaults, parseCommand, UsageError } from './cli-args'
@@ -250,6 +252,29 @@ describe('the cli process', () => {
     const result = cli(['grade', PACKAGE])
     expect(result.code).toBe(2)
     expect(result.stderr).toContain('has no run.json')
+    expect(existsSync(join(PACKAGE, '.lock'))).toBe(false)
+  })
+
+  it('exits 2 when a run or grade holds the run folder, before it reads the run or calls anything', async () => {
+    const runDir = await mkdtemp(join(tmpdir(), 'neo-evals-cli-locked-'))
+    try {
+      // Not a manifest at all: a grade that read it first would refuse for that instead.
+      await writeFile(join(runDir, 'run.json'), '{}')
+      const lock = `${JSON.stringify({ pid: process.pid, command: 'run', since: '2026-12-02T09:30:00.000Z' })}\n`
+      await writeFile(join(runDir, '.lock'), lock)
+      const result = cli(['grade', runDir], {
+        OPENAI_API_KEY: 'sk-cli-test-dummy-key',
+      })
+      expect(result.code).toBe(2)
+      expect(result.stderr).toStartWith(
+        `neo-evals: ${runDir} is in use by a \`run\` (PID ${process.pid}, since 2026-12-02T09:30:00.000Z), and one process at a time may write a run folder.`,
+      )
+      // Left as it was: still the run's lock, and nothing staged beside it.
+      expect(await readFile(join(runDir, '.lock'), 'utf8')).toBe(lock)
+      expect((await readdir(runDir)).sort()).toEqual(['.lock', 'run.json'])
+    } finally {
+      await rm(runDir, { recursive: true, force: true })
+    }
   })
 })
 

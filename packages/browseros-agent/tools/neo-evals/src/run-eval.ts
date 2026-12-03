@@ -1,14 +1,15 @@
 /**
  * One CLI invocation's run: the selected tasks, one at a time, each on its own fresh Neo.
  *
- *   budgetedModels (one cap for the whole invocation) → runs/<stamp>/run.json
+ *   budgetedModels (one cap for the whole invocation) → runs/<stamp>/, locked → run.json
  *     → for each task: runAttempt (returns with Neo removed) → gradeTask → verdict
- *     → scores.csv and the closing summary
+ *     → scores.csv and the closing summary → lock released
  *
  * The order is the safety property: a task is graded only after runAttempt has returned with its Neo
  * removed. A spend-cap refusal or Ctrl-C lets the current task finish its teardown (and its grading,
  * which never needs Neo), then stops the run; every task not started gets a `not_run` row. A
- * finished run is graded again from its files alone by grade-run.ts.
+ * finished run is graded again from its files alone by grade-run.ts, whose lock the run holds
+ * throughout.
  */
 
 import { mkdir } from 'node:fs/promises'
@@ -16,6 +17,7 @@ import { join } from 'node:path'
 import type { Models } from '@earendil-works/pi-ai/models'
 import { type Clock, runAttempt } from './attempt'
 import { budgetedModels } from './budget'
+import { lockRunDir } from './grade-run'
 import { gradeAttempt } from './grader/grade'
 import {
   type InterruptSource,
@@ -132,96 +134,108 @@ export async function runEval(
     options.runsRoot ?? runsRoot(),
     startedAt,
   )
-  const manifest: RunManifest = {
-    stamp,
-    startedAt: new Date(startedAt).toISOString(),
-    tasks,
-    settings,
-  }
-  await writeJsonWhole(join(runDir, 'run.json'), manifest)
-  log(
-    `run ${runDir}: ${tasks.length} task(s); agent ${settings.agent.modelId} (${settings.agent.effort}), judge ${settings.judge.model.modelId} (${settings.judge.model.effort}, ${settings.judge.passes} pass); cap ${usd(settings.maxUsd)}; ${settings.limits.maxTurns} turns and ${settings.limits.minutes} min per task; Jev ${settings.jev ? 'on' : 'off'}; image ${settings.image}`,
-  )
-
-  // The first cause wins. Ctrl-C is recorded the moment it comes, not at the next task: in the
-  // last task there is no next task, and the exit code must still say the user stopped the run.
-  let stoppedBy: StopCause | null = null
-  // Ctrl-C aborts `interrupt`; the current attempt sees it and tears down. Further presses only
-  // say what is still running: nothing here ever leaves a Neo behind to exit sooner.
-  const interrupt = new AbortController()
-  let inAttempt = false
-  const stopListening = (deps.interrupts ?? processInterrupts)(() => {
-    if (!interrupt.signal.aborted) {
-      stoppedBy ??= 'interrupted'
-      log(
-        inAttempt
-          ? 'Ctrl-C: stopping the run; removing this task’s Neo first.'
-          : 'Ctrl-C: stopping the run once the current grading is done.',
-      )
-      interrupt.abort('interrupted')
-    } else if (inAttempt) {
-      log('Still removing Neo; the run stops as soon as it is gone.')
-    } else {
-      log('Still stopping: finishing the current grading, then scores.csv.')
-    }
-  })
-
-  const verdicts: Verdict[] = []
+  // Held until the run has written scores.csv, so a `grade` pointed at a run still in progress
+  // refuses instead of re-grading and publishing beside it.
+  const lock = await lockRunDir(runDir, 'run', log)
   try {
-    for (const [index, task] of tasks.entries()) {
-      stoppedBy ??= budget.refused() ? 'spend_cap' : null
-      if (stoppedBy !== null) {
-        verdicts.push(ungraded(task, 'not_run', null, []))
-        continue
-      }
-      log(`${index + 1}/${tasks.length} ${task.id}: ${task.title}`)
-      inAttempt = true
-      const attempt = await runAttempt(task, join(runDir, task.id), {
-        startNeo: deps.startNeo,
-        budget,
-        settings,
-        runStamp: stamp,
-        clock: deps.clock,
-        interrupt: interrupt.signal,
-        log,
-      }).finally(() => {
-        inAttempt = false
-      })
-      log(
-        `${task.id}: ${attempt.reason}${attempt.detail ? ` (${attempt.detail})` : ''}; ${attempt.steps} step(s), ${attempt.minutes} min, agent ${usd(attempt.agentUsd)}`,
-      )
-      if (!attempt.neoRemoved) {
-        // Grading needs Neo gone, and the next task must not start beside a stray container.
-        verdicts.push(
-          await writeVerdict(
-            join(runDir, task.id),
-            ungraded(task, 'incomplete:neo_down', attempt, [
-              notRemovedNote(task.id),
-            ]),
-          ),
-        )
-        stoppedBy ??= 'neo_not_removed'
-        log(`${task.id}: ${notRemovedNote(task.id)}`)
-        continue
-      }
-      const verdict = await gradeTask(
-        deps.grade ?? gradeAttempt,
-        task,
-        inPlace(runDir, task.id),
-        attempt,
-        budget,
-        settings.judge,
-      )
-      verdicts.push(verdict)
-      log(`${task.id}: ${scoreText(verdict)}`)
+    const manifest: RunManifest = {
+      stamp,
+      startedAt: new Date(startedAt).toISOString(),
+      tasks,
+      settings,
     }
-  } finally {
-    stopListening()
-  }
+    await writeJsonWhole(join(runDir, 'run.json'), manifest)
+    log(
+      `run ${runDir}: ${tasks.length} task(s); agent ${settings.agent.modelId} (${settings.agent.effort}), judge ${settings.judge.model.modelId} (${settings.judge.model.effort}, ${settings.judge.passes} pass); cap ${usd(settings.maxUsd)}; ${settings.limits.maxTurns} turns and ${settings.limits.minutes} min per task; Jev ${settings.jev ? 'on' : 'off'}; image ${settings.image}`,
+    )
 
-  // The verdicts hold what each attempt cost; only the budget knows what this invocation spent.
-  const summary = await writeScores(runDir, verdicts, settings, budget.spent())
-  log(summary)
-  if (stoppedBy !== null) log(`stopped early (${stoppedBy})`)
-  return { runDir, verdicts, summary, usd: budget.spent(), stoppedBy }
+    // The first cause wins. Ctrl-C is recorded the moment it comes, not at the next task: in the
+    // last task there is no next task, and the exit code must still say the user stopped the run.
+    let stoppedBy: StopCause | null = null
+    // Ctrl-C aborts `interrupt`; the current attempt sees it and tears down. Further presses only
+    // say what is still running: nothing here ever leaves a Neo behind to exit sooner.
+    const interrupt = new AbortController()
+    let inAttempt = false
+    const stopListening = (deps.interrupts ?? processInterrupts)(() => {
+      if (!interrupt.signal.aborted) {
+        stoppedBy ??= 'interrupted'
+        log(
+          inAttempt
+            ? 'Ctrl-C: stopping the run; removing this task’s Neo first.'
+            : 'Ctrl-C: stopping the run once the current grading is done.',
+        )
+        interrupt.abort('interrupted')
+      } else if (inAttempt) {
+        log('Still removing Neo; the run stops as soon as it is gone.')
+      } else {
+        log('Still stopping: finishing the current grading, then scores.csv.')
+      }
+    })
+
+    const verdicts: Verdict[] = []
+    try {
+      for (const [index, task] of tasks.entries()) {
+        stoppedBy ??= budget.refused() ? 'spend_cap' : null
+        if (stoppedBy !== null) {
+          verdicts.push(ungraded(task, 'not_run', null, []))
+          continue
+        }
+        log(`${index + 1}/${tasks.length} ${task.id}: ${task.title}`)
+        inAttempt = true
+        const attempt = await runAttempt(task, join(runDir, task.id), {
+          startNeo: deps.startNeo,
+          budget,
+          settings,
+          runStamp: stamp,
+          clock: deps.clock,
+          interrupt: interrupt.signal,
+          log,
+        }).finally(() => {
+          inAttempt = false
+        })
+        log(
+          `${task.id}: ${attempt.reason}${attempt.detail ? ` (${attempt.detail})` : ''}; ${attempt.steps} step(s), ${attempt.minutes} min, agent ${usd(attempt.agentUsd)}`,
+        )
+        if (!attempt.neoRemoved) {
+          // Grading needs Neo gone, and the next task must not start beside a stray container.
+          verdicts.push(
+            await writeVerdict(
+              join(runDir, task.id),
+              ungraded(task, 'incomplete:neo_down', attempt, [
+                notRemovedNote(task.id),
+              ]),
+            ),
+          )
+          stoppedBy ??= 'neo_not_removed'
+          log(`${task.id}: ${notRemovedNote(task.id)}`)
+          continue
+        }
+        const verdict = await gradeTask(
+          deps.grade ?? gradeAttempt,
+          task,
+          inPlace(runDir, task.id),
+          attempt,
+          budget,
+          settings.judge,
+        )
+        verdicts.push(verdict)
+        log(`${task.id}: ${scoreText(verdict)}`)
+      }
+    } finally {
+      stopListening()
+    }
+
+    // The verdicts hold what each attempt cost; only the budget knows what this invocation spent.
+    const summary = await writeScores(
+      runDir,
+      verdicts,
+      settings,
+      budget.spent(),
+    )
+    log(summary)
+    if (stoppedBy !== null) log(`stopped early (${stoppedBy})`)
+    return { runDir, verdicts, summary, usd: budget.spent(), stoppedBy }
+  } finally {
+    await lock.release()
+  }
 }

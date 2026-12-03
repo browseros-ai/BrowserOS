@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { type Clock, systemClock } from './attempt'
 import { gradeRun, readRunManifest } from './grade-run'
 import { FIXTURE_PINS } from './grader/fixtures/release'
@@ -439,6 +439,46 @@ describe('runEval', () => {
     expect(lines).toContain(
       'cmub-042: Neo was not removed, so the task was not graded: run `cleanup`, then run it again with --tasks cmub-042',
     )
+  })
+
+  it('holds its run folder until it ends: a grade pointed at the run meanwhile refuses', async () => {
+    const { models, startNeo } = bench()
+    let meanwhile: unknown = 'never tried'
+    const summary = await runEval(
+      { tasks: TASKS.slice(0, 1), settings, runsRoot: join(root, 'runs') },
+      {
+        models,
+        startNeo,
+        clock: systemClock,
+        interrupts: quiet,
+        log: () => {},
+        grade: async (input) => {
+          meanwhile = await gradeRun(
+            {
+              runDir: dirname(input.attemptDir),
+              judge: settings.judge,
+              maxUsd: 1,
+            },
+            { models: bench().models, interrupts: quiet, grade, log: () => {} },
+          ).catch((error: unknown) => error)
+          return grade(input)
+        },
+      },
+    )
+    expect(meanwhile).toMatchObject({
+      name: 'RunLocked',
+      message: expect.stringContaining(
+        `${summary.runDir} is in use by a \`run\` (PID ${process.pid}, since `,
+      ),
+    })
+    expect(statuses(summary.verdicts)).toEqual([['cmub-042', 'scored']])
+    // Released with the run's end, so a grade now goes ahead.
+    expect(existsSync(join(summary.runDir, '.lock'))).toBe(false)
+    const regraded = await gradeRun(
+      { runDir: summary.runDir, judge: settings.judge, maxUsd: 1 },
+      { models: bench().models, interrupts: quiet, grade, log: () => {} },
+    )
+    expect(statuses(regraded.verdicts)).toEqual([['cmub-042', 'scored']])
   })
 
   it('refuses Jev with preflight’s message before it makes the run folder, starts a Neo or calls a model', async () => {
