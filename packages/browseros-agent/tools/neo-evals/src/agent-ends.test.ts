@@ -89,6 +89,36 @@ describe('a reply that is no answer', () => {
     ).toEqual(['user', 'assistant', 'toolResult', 'user'])
   })
 
+  it('leaves its words to the next step’s note, before that reply’s own', async () => {
+    const agent = agentOver([
+      cutOff('First half'),
+      says(' \n'),
+      calls(['look', 'again'], 'Once more.'),
+      calls(['last'], 'Now this.'),
+      says('complete'),
+    ])
+
+    await agent.run()
+
+    expect((await agent.steps()).map(({ note }) => note)).toEqual([
+      'First half\n\nOnce more.',
+      null,
+      'Now this.',
+    ])
+  })
+
+  it('leaves its words to the next step’s note when that reply has none', async () => {
+    const agent = agentOver([
+      cutOff('First half'),
+      calls(['look']),
+      says('complete'),
+    ])
+
+    await agent.run()
+
+    expect(await agent.steps()).toMatchObject([{ note: 'First half' }])
+  })
+
   it('spends the same turns: asking again starts no new count', async () => {
     const agent = agentOver([cutOff('half'), ...Array(5).fill(calls(['go']))], {
       limits: { maxTurns: 3 },

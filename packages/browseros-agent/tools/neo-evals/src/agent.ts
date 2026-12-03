@@ -69,7 +69,7 @@ interface Progress {
   /** Model replies so far. A failed model call is not a reply. */
   turns: number
   steps: number
-  /** The newest reply's text, until the turn's first step takes it as its note. */
+  /** The text of the replies since the last step, until the next step takes it as its note. */
   note: string | null
   reply: AssistantMessage | null
 }
@@ -112,7 +112,10 @@ export async function runAgent(input: AgentInput): Promise<AgentOutcome> {
             if (['error', 'aborted'].includes(message.stopReason)) return
             progress.turns++
             progress.reply = message
-            progress.note = replyText(message)
+            // Added, not replaced: a reply that was asked again has no step of its own, and the leak check
+            // must still read its words.
+            const texts = [progress.note, replyText(message)].filter(Boolean)
+            progress.note = texts.join('\n\n') || null
           },
         }),
       ],
