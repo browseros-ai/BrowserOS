@@ -4,6 +4,9 @@
  *   instruction.md → startNeo → step 0 (the harness opens the start URL) → runAgent (model ⇄ neo_run)
  *     → collectEvidence (only while Neo is up) → stop() → attempt.json
  *
+ * Step 0 is tried twice. If both tries fail, the agent still runs, and its first message says the
+ * page could not be opened and why, instead of claiming it is open.
+ *
  * Teardown is the invariant this module exists for. `stop()` runs in `finally` on every path
  * (answer, turn limit, time limit, Ctrl-C, Neo down, spend cap, a thrown error), and `attempt.json`
  * is written after it, with `neoRemoved: true` only once `stop()` resolved (a start that failed and
@@ -88,6 +91,48 @@ function startPageScript(startUrl: string): string {
   return `await page.goto(${JSON.stringify(startUrl)}, { waitUntil: 'domcontentloaded' }); return { url: page.url(), title: await page.title() }`
 }
 
+/** Step 0 gets one more try after an error or a timeout: a first load that stalls often works next time. */
+const START_PAGE_TRIES = 2
+/** The most of Neo's reply that the model's first message quotes when the start page did not open. */
+const START_NOTE_CHARS = 500
+
+/**
+ * Opens the start page as harness step 0. Null when it opened; otherwise why not, clipped, for the
+ * model's first message: a model told the page is open when it is not may report a page it never
+ * saw. A NeoDownError still throws, as at any step: then Neo itself is gone.
+ */
+async function openStartPage(
+  neo: NeoInstance,
+  task: PublicTask,
+  settings: RunSettings,
+  signal: AbortSignal,
+  log: (line: string) => void,
+): Promise<string | null> {
+  let note: string | null = null
+  for (let tryNumber = 1; tryNumber <= START_PAGE_TRIES; tryNumber++) {
+    const reply = await neo.run({
+      code: startPageScript(task.startUrl),
+      step: 0,
+      by: 'harness',
+      timeoutMs: settings.limits.runTimeoutMs,
+      signal,
+    })
+    const failed =
+      reply.isError || reply.status === 'error' || reply.status === 'timeout'
+    if (!failed) return null
+    note = `${reply.status}: ${clip(reply.text, START_NOTE_CHARS)}`
+    log(
+      `${task.id}: opening the start page failed (try ${tryNumber} of ${START_PAGE_TRIES}): ${note}`,
+    )
+  }
+  return note
+}
+
+function clip(text: string, chars: number): string {
+  const trimmed = text.trim()
+  return trimmed.length <= chars ? trimmed : `${trimmed.slice(0, chars - 1)}…`
+}
+
 interface Ending {
   readonly reason: StopReason
   readonly detail: string | null
@@ -167,13 +212,13 @@ export async function runAttempt(
       })
       const live = neo
       stage = 'step 0'
-      await live.run({
-        code: startPageScript(task.startUrl),
-        step: 0,
-        by: 'harness',
-        timeoutMs: settings.limits.runTimeoutMs,
-        signal: stopping.signal,
-      })
+      const startNote = await openStartPage(
+        live,
+        task,
+        settings,
+        stopping.signal,
+        log,
+      )
       stage = 'agent'
       // The model's clock starts on the start page: Neo's start-up is not its time.
       cancelTimeLimit = clock.timer(settings.limits.minutes * 60_000, () =>
@@ -181,6 +226,7 @@ export async function runAttempt(
       )
       outcome = await runAgent({
         task,
+        startNote,
         dir,
         model: settings.agent,
         models: budget.models,

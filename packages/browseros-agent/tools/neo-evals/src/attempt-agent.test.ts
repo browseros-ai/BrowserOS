@@ -259,3 +259,99 @@ describe('runAttempt with the agent', () => {
     expect(events).toEqual(['start', 'run:harness:0', 'evidence', 'stop'])
   })
 })
+
+/** Answers with `text`, and keeps the text of the first user message the model was sent. */
+function firstMessageSeen(text: string) {
+  let seen = ''
+  const reply: FauxResponseStep = (context) => {
+    // pi-durable puts its own system message first.
+    const first = context.messages.find((message) => message.role === 'user')
+    const content = first?.content ?? ''
+    seen =
+      typeof content === 'string'
+        ? content
+        : content
+            .map((block) => (block.type === 'text' ? block.text : ''))
+            .join('')
+    return says(text)
+  }
+  return { reply, seen: () => seen }
+}
+
+describe('step 0, the start page', () => {
+  it('opens the start URL, and tells the model the page is open', async () => {
+    const first = firstMessageSeen('Done.')
+    const codes: string[] = []
+    const { events, attempt } = bench([first.reply], {
+      neo: { onRun: (request) => codes.push(request.code) },
+    })
+    const record = await attempt(await taskDir())
+    expect(events).toEqual(['start', 'run:harness:0', 'evidence', 'stop'])
+    expect(codes[0]).toContain('await page.goto("https://shop.example/"')
+    expect(first.seen()).toBe(
+      'Find the cheapest kettle.\n\nStart URL: https://shop.example/ (already open in your tab)',
+    )
+    expect(record.reason).toBe('answered')
+  })
+
+  it('tries once more after an error, and says the page is open when that worked', async () => {
+    const first = firstMessageSeen('Done.')
+    let tries = 0
+    const { events, attempt } = bench([first.reply], {
+      neo: {
+        reply: (request) =>
+          request.step === 0 && ++tries === 1
+            ? {
+                isError: true,
+                status: 'error',
+                text: 'net::ERR_CONNECTION_RESET',
+              }
+            : {},
+      },
+    })
+    await attempt(await taskDir())
+    expect(events).toEqual([
+      'start',
+      'run:harness:0',
+      'run:harness:0',
+      'evidence',
+      'stop',
+    ])
+    expect(first.seen()).toEndWith(
+      'Start URL: https://shop.example/ (already open in your tab)',
+    )
+  })
+
+  it('tells the model the truth when both tries fail, quoting Neo, clipped', async () => {
+    const first = firstMessageSeen('I could not open the shop.')
+    const { events, attempt } = bench([first.reply], {
+      neo: {
+        reply: (request) =>
+          request.step === 0
+            ? {
+                status: 'timeout',
+                text: `the script ran past 120 s ${'x'.repeat(1_000)}`,
+              }
+            : {},
+      },
+    })
+    const record = await attempt(await taskDir())
+    expect(events).toEqual([
+      'start',
+      'run:harness:0',
+      'run:harness:0',
+      'evidence',
+      'stop',
+    ])
+    const message = first.seen()
+    expect(message).toStartWith(
+      'Find the cheapest kettle.\n\nStart URL: https://shop.example/\nThe harness could not open it in your tab before your first turn, so the tab may show another page. Neo said: timeout: the script ran past 120 s xxx',
+    )
+    expect(message).not.toContain('already open')
+    const quoted = message.slice(message.indexOf('Neo said: ') + 10)
+    expect(quoted).toHaveLength('timeout: '.length + 500)
+    expect(quoted).toEndWith('x…')
+    // The model still gets its turns: it may open the page itself, or report what stopped it.
+    expect(record.reason).toBe('answered')
+  })
+})

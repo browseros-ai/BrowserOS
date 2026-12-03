@@ -152,7 +152,8 @@ describe('runAttempt before the agent', () => {
     })
   })
 
-  it('opens the start URL as harness step 0, labels Neo with the run, and sets the idle timeout past the time limit', async () => {
+  // What step 0 opens, and what the model is told of it, is tested with the agent (attempt-agent.test.ts).
+  it('labels Neo with the run, and sets the idle timeout past the time limit', async () => {
     const dir = await taskDir()
     const neo = recordingStart({ downFromStep: 0 })
     await runAttempt(task, dir, {
@@ -170,7 +171,6 @@ describe('runAttempt before the agent', () => {
       jev: false,
       idleCloseSeconds: 90 * 60 + 600,
     })
-    expect(neo.events).toContain('run:harness:0')
   })
 
   it('ends neo_down when Neo dies at step 0: no evidence to read, Neo still removed', async () => {
