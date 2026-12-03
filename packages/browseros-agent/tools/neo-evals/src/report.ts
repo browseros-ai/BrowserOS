@@ -22,11 +22,15 @@ const HEADER = [
 /**
  * Writes `scores.csv` (one row per selected task, `not_run` included) and returns the closing
  * summary to print: the mean over scored and leaked rows, and every task that is not plainly `scored`.
+ *
+ * `invocationUsd` is what this invocation's budget settled. The verdicts cannot tell: after a re-grade
+ * they still hold the agent's cost, which an earlier invocation paid under a cap of its own.
  */
 export async function writeScores(
   runDir: string,
   verdicts: readonly Verdict[],
   settings: RunSettings,
+  invocationUsd?: number,
 ): Promise<string> {
   const path = join(runDir, 'scores.csv')
   const rows = verdicts.map((verdict) => row(verdict, settings.agent.modelId))
@@ -34,7 +38,7 @@ export async function writeScores(
     path,
     [HEADER, ...rows].map((cells) => `${cells.map(cell).join(',')}\n`).join(''),
   )
-  return summary(verdicts, settings, path)
+  return summary(verdicts, settings, path, invocationUsd)
 }
 
 function row(verdict: Verdict, model: string): string[] {
@@ -64,6 +68,7 @@ function summary(
   verdicts: readonly Verdict[],
   { agent, judge, maxUsd }: RunSettings,
   path: string,
+  invocationUsd?: number,
 ): string {
   const scores = verdicts.flatMap(({ finalScore }) =>
     finalScore === null ? [] : [finalScore],
@@ -80,7 +85,12 @@ function summary(
   return [
     `${mean}. Agent ${agent.modelId} (${agent.effort}), judge ${judge.model.modelId} (${judge.model.effort}).`,
     ...verdicts.flatMap(exception),
-    `Spent ${usd(agentUsd + judgeUsd)}: agent ${usd(agentUsd)}, judge ${usd(judgeUsd)}. Cap per invocation: ${usd(maxUsd)}.`,
+    ...(invocationUsd === undefined
+      ? []
+      : [
+          `Spent by this invocation: ${usd(invocationUsd)} of its ${usd(maxUsd)} cap.`,
+        ]),
+    `Recorded in the run: agent ${usd(agentUsd)}, judge ${usd(judgeUsd)}.`,
     `Scores: ${path}`,
   ].join('\n')
 }
@@ -95,7 +105,8 @@ function exception(verdict: Verdict): string[] {
     ...(judge?.infraError
       ? ['the judge says the infrastructure failed the run']
       : []),
-    ...(finalScore === null ? notes : []),
+    // Without a judgment the notes are all there is to say why, a leaked attempt's zero included.
+    ...(judge === null ? notes : []),
   ]
   if (status === 'scored' && reasons.length === 0) return []
   const result = finalScore === null ? 'no score' : score(finalScore)
