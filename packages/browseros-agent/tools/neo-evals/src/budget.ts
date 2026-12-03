@@ -47,14 +47,15 @@ import { SpendCapError } from './types'
 export interface Budget {
   /**
    * The same providers, metered. One hold pays for one request, so `maxRetries` is forced to 0: a
-   * caller that wants a retry makes another call. A model may think in silence for as long as the
-   * caller's `signal` lets it, up to `SILENCE_LIMIT_MS`. Credentials come from the environment; a
-   * custom credential store of the wrapped collection is not carried over.
+   * caller that wants a retry makes another call. A call whose `onPayload` hook changes the body is
+   * refused; a hook may only look. So is one with `samplingParams`. A model may think in silence for as
+   * long as the caller's `signal` lets it, up to `SILENCE_LIMIT_MS`. Credentials come from the
+   * environment; a custom credential store of the wrapped collection is not carried over.
    */
   readonly models: Models
   /**
    * USD settled so far: the real cost of a finished call, the whole hold of one whose bill is not known,
-   * nothing for a request the provider refused.
+   * nothing for one the budget stopped or the provider refused.
    */
   spent(): number
   /** True once any call was refused. */
@@ -92,6 +93,10 @@ export function budgetedModels(models: Models, capUsd: number): Budget {
     const listed = provider.getModels().find(({ id }) => id === model.id)
     if (listed === undefined)
       refuse(`${name} is not in pi-ai's catalog, so no cap can hold its cost`)
+    // pi-ai writes these over the finished body: the limit, the input, even the model.
+    if (options?.samplingParams !== undefined)
+      refuse(`a ${name} call sets samplingParams, so no cap can hold its cost`)
+    // The whole request: pi-ai has folded the system prompt and the tool list into the first message.
     const request = context.messages.map(measure)
     const inputTokens = maxInputTokens(request, answered.get(name))
     const maxTokens = outputLimit(options?.maxTokens, listed)
@@ -104,11 +109,12 @@ export function budgetedModels(models: Models, capUsd: number): Budget {
       )
 
     inFlight.add(hold)
+    let notSent = false
     let status = 0
     const settle = (message?: AssistantMessage) => {
       inFlight.delete(hold)
-      // Refused, not run: nothing is billed.
-      if (status >= 400 && status < 500) return
+      // Stopped here before it went out, or refused by the provider instead of run: nothing is billed.
+      if (notSent || (status >= 400 && status < 500)) return
       const usage = finalUsage(message)
       if (usage === null) {
         settled += Math.max(message?.usage.cost.total ?? 0, hold.usd)
@@ -123,8 +129,16 @@ export function budgetedModels(models: Models, capUsd: number): Budget {
     let stream: AssistantMessageEventStream
     try {
       stream = call(
-        withinHold(provider, options, maxTokens, (seen) => {
-          status = seen
+        withinHold(provider, options, maxTokens, {
+          onEdit() {
+            notSent = true
+            return refuse(
+              `a hook changed the ${name} request after its cost was held`,
+            )
+          },
+          onStatus(seen) {
+            status = seen
+          },
         }),
       )
     } catch (error) {
@@ -191,28 +205,42 @@ function metered(inner: Provider, send: Send): Provider {
   }
 }
 
+/** What `withinHold` sees of a call on its way out and back. */
+interface CallWatch {
+  /** A hook changed the body. Throws, so the call ends before it goes out. */
+  onEdit(): never
+  onStatus(status: number): void
+}
+
 /**
- * The caller's options, changed so that the call can cost no more than its hold: one request, the output
- * limit that was held for, and OpenAI's standard service tier. Without a tier in the request, the OpenAI
- * project's own default applies, and that can be twice the price.
+ * The caller's options, changed so that the call can cost no more than its hold: one request, with the body
+ * and the output limit that were held for, at OpenAI's standard service tier. Without a tier in the request,
+ * the OpenAI project's own default applies, and that can be twice the price.
  */
 function withinHold(
   provider: Provider,
   options: StreamOptions | undefined,
   maxTokens: number,
-  onStatus: (status: number) => void,
+  { onEdit, onStatus }: CallWatch,
 ): StreamOptions {
+  const openAi = provider.id === 'openai'
   return {
     ...options,
     maxTokens,
     maxRetries: 0,
     fetch: options?.fetch ?? patientFetch,
-    // Set in the body, because pi-ai's simple path drops the `serviceTier` option.
+    // pi-ai prices a reply by the tier it names, or else by this option, so a caller's own would misprice it.
+    ...(openAi ? { serviceTier: 'default' } : {}),
     async onPayload(payload, model) {
+      // The hold is for the messages this body was built from, so a hook may look at it but not change it.
+      // The JSON is compared, because a hook can also change the body in place. A changed one is refused, not
+      // measured again: the next request counts the part it repeats at the tokens this one is billed, and a
+      // hook's additions would be in that bill but not in the messages.
+      const held = JSON.stringify(payload)
       const body = (await options?.onPayload?.(payload, model)) ?? payload
-      return provider.id === 'openai'
-        ? { ...(body as object), service_tier: 'default' }
-        : body
+      if (JSON.stringify(body) !== held) onEdit()
+      // In the body too, because pi-ai's simple path drops the `serviceTier` option.
+      return openAi ? { ...(body as object), service_tier: 'default' } : body
     },
     async onResponse(response, model) {
       onStatus(response.status)
@@ -234,7 +262,10 @@ const patientFetch: typeof fetch = Object.assign(
   { preconnect: fetch.preconnect },
 )
 
-/** What the provider adds around a request's messages: its own system text, the frame of the tool list. */
+/**
+ * OpenAI's own wrapper around a request, and nothing else: the text it puts before the prompt and around the
+ * tool list. The prompt and the tools themselves are measured, as part of the first message.
+ */
 const FRAMING_TOKENS = 2_000
 
 /**

@@ -49,13 +49,15 @@ reason and stops. It never swaps in another model or guesses a price.
 
 **Spend cap.** `--max-usd` caps the whole invocation: agent, judge and compaction calls together.
 Before each call, the budget holds the most that call can cost, measured from the request as it
-goes out: its input (a full context window when that is more), its output limit, and the dearest
-price it can reach. A call that could break the cap is never sent. Every call pins OpenAI's standard
-service tier. At the default models a short agent call holds about $0.84 and a short judge call
-about $1.32; an agent turn near compaction holds about $1.69, and a long task's judge call about
-$3.5. So a canary's `--max-usd` must leave about $3.5 for judging. A call then settles at what it
-was billed. A request OpenAI refuses with a 4xx costs $0; a 5xx, a broken stream or a reply without
-usage is charged its whole hold.
+goes out: its input, system prompt and tool list included (a full context window when that is more),
+its output limit, and the dearest price it can reach. A call that could break the cap is never sent.
+Neither is one whose body a pi-ai hook changed after its hold, or one that sets `samplingParams`:
+each is refused at $0 and stops the run like any other refusal. Every call pins OpenAI's standard
+service tier, and a reply that names no tier is priced at it. At the default models a short agent
+call holds about $0.84 and a short judge call about $1.32; an agent turn near compaction holds about
+$1.69, and a long task's judge call about $3.5. So a canary's `--max-usd` must leave about $3.5 for
+judging. A call then settles at what it was billed. A request OpenAI refuses with a 4xx costs $0; a
+5xx, a broken connection or stream, or a reply without usage is charged its whole hold.
 
 **Jev is refused for now.** With `--jev on`, Neo's helpers call Jev
 (`https://api.typesafe.ai/v1/systemone`) on the mounted key. That spend never passes through the
