@@ -188,6 +188,20 @@ test('a log of replies that is there and cannot be read is a gap, unlike one tha
   })
 })
 
+// The runner counts the lines by the same rule, so a difference would call a whole attempt incomplete.
+test('the last reply counts without its newline too, and a blank line never does', async () => {
+  const lines = [1, 2, 3].map((turn) =>
+    JSON.stringify(replyLine(turn, 'I look.')),
+  )
+  const { verdict } = await bench.grade({
+    files: {
+      attempt: attemptRecord({ replyLines: 3 }),
+      files: { 'replies.jsonl': lines.join('\n \n') },
+    },
+  })
+  expect(verdict).toMatchObject({ status: 'scored', notes: [] })
+})
+
 /** Grades an attempt whose step 1 left this run line. */
 function gradeRun(line: Partial<RunLine>) {
   const runs = [runLine(0), runLine(1, line), runLine(2)]

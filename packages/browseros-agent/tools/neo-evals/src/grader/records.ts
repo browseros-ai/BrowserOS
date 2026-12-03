@@ -52,12 +52,19 @@ function missingReplies({ record, replies }: Attempt): string[] {
       )
     : []
   return [
-    ...(lines === replyLines
-      ? []
-      : [
-          `whole lines in replies.jsonl: ${lines}, but attempt.json counts ${replyLines}`,
-        ]),
+    ...miscounted(lines, replyLines),
     ...numbered('no line in replies.jsonl', 'turn', turns),
+  ]
+}
+
+/** Null is a count that failed. Without a number, nothing can tell whether a line is gone. */
+function miscounted(lines: number, counted: number | null): string[] {
+  if (counted === null) {
+    return ['the runner could not read replies.jsonl to count its lines']
+  }
+  if (lines === counted) return []
+  return [
+    `whole lines in replies.jsonl: ${lines}, but attempt.json counts ${counted}`,
   ]
 }
 
