@@ -3,11 +3,13 @@
  * storage tests, only this file imports pi-durable.
  *
  *   first message ─▶ model ─▶ neo_run(code) ─▶ Neo ─▶ clipped reply ─▶ model ─▶ … ─▶ final reply
- *                                  └─▶ a line in trajectory.jsonl                      └─▶ answer.md
+ *                      │           └─▶ a line in trajectory.jsonl                      └─▶ answer.md
+ *                      └─▶ a line in replies.jsonl, for each of the model's replies
  *
- * The grader reads those two files, never the journal (`trajectory.sqlite`), which is for debugging.
- * The leak check reads every script the model wrote from trajectory.jsonl, so each `neo_run` call gets
- * its line, whether or not a reply came back.
+ * The grader reads those three files, never the journal (`trajectory.sqlite`), which is for debugging.
+ * The leak check needs the model's words and scripts, used or not. So each `neo_run` call gets its line,
+ * whether or not Neo answered, and each reply of the model gets its line, whether or not a step or the
+ * answer came of it.
  */
 
 import { appendFileSync } from 'node:fs'
@@ -41,14 +43,16 @@ import {
   systemPrompt,
   unfinishedReplyMessage,
 } from './system-prompt'
-import type {
-  AgentLimits,
-  AgentOutcome,
-  ModelChoice,
-  NeoInstance,
-  PublicTask,
-  RunReply,
-  TrajectoryStep,
+import {
+  type AgentLimits,
+  type AgentOutcome,
+  type ModelChoice,
+  type NeoInstance,
+  type PublicTask,
+  REPLIES_FILE,
+  type ReplyLine,
+  type RunReply,
+  type TrajectoryStep,
 } from './types'
 
 export interface AgentInput {
@@ -58,7 +62,7 @@ export interface AgentInput {
    * message says which, so the model is never told the page is open when it is not.
    */
   readonly startNote: string | null
-  /** The task folder. The agent writes trajectory.sqlite, trajectory.jsonl and answer.md here. */
+  /** The task folder, for trajectory.sqlite, trajectory.jsonl, replies.jsonl and answer.md. */
   readonly dir: string
   readonly model: ModelChoice
   /** The budgeted collection: every call this agent and its compaction make goes through it. */
@@ -81,7 +85,8 @@ interface Progress {
 
 /**
  * Runs the task to its end. Rejects only for what no tool result may hide: an unreachable Neo
- * (`NeoDownError`, the same one), or a failure of our own, such as a step that could not be written down.
+ * (`NeoDownError`, the same one), or a failure of our own, such as a step or a reply that could not be
+ * written down.
  */
 export async function runAgent(input: AgentInput): Promise<AgentOutcome> {
   const { dir, limits, model, signal, task } = input
@@ -94,12 +99,15 @@ export async function runAgent(input: AgentInput): Promise<AgentOutcome> {
     return { ended, answer, turns, steps, detail }
   }
 
-  // Fires for either way a run is cut short: the caller's abort, or a failure inside a tool call.
+  // Fires for either way a run is cut short: the caller's abort, or a failure inside a tool call or a hook.
   const failed = new AbortController()
   const stopping = AbortSignal.any([signal, failed.signal])
-  const fail = (error: unknown) => {
+  // Ends the run, and holds the call that failed until pi-durable's abort reaches it. Returning or throwing
+  // would let the next script, or the next, paid, model call, start before the abort lands.
+  const fail = (error: unknown, context: Context): Promise<never> => {
     // An error that follows an abort is its echo, such as Neo's cut-off request.
     if (!stopping.aborted) failed.abort(error)
+    return awaitWithContext(new Promise<never>(() => {}), context)
   }
 
   const taskText = firstMessage(task, input.startNote)
@@ -113,22 +121,30 @@ export async function runAgent(input: AgentInput): Promise<AgentOutcome> {
           beforeRequest: ({ messages }) => ({
             messages: withTask(messages, taskText),
           }),
-          afterResponse: (message) => {
+          afterResponse: async (message, _api, context) => {
             if (['error', 'aborted'].includes(message.stopReason)) return
             progress.turns++
             progress.reply = message
-            // Added, not replaced: a reply that was asked again has no step of its own, and the leak check
-            // must still read its words.
+            // Added, not replaced: a reply that was asked again has no step of its own, so the next step's
+            // note carries its words.
             const texts = [progress.note, replyText(message)].filter(Boolean)
             progress.note = texts.join('\n\n') || null
+            try {
+              const line = JSON.stringify(replyLine(message, progress.turns))
+              appendFileSync(join(dir, REPLIES_FILE), `${line}\n`)
+            } catch (error) {
+              // pi-durable only reports a hook that throws, and goes on: the leak check would miss this reply.
+              await fail(error, context)
+            }
           },
         }),
       ],
     }),
   )
 
-  // A run that never calls the tool still leaves the file the grader reads.
+  // A run without a step, or without a reply, still leaves the files the grader reads.
   await writeFile(join(dir, 'trajectory.jsonl'), '')
+  await writeFile(join(dir, REPLIES_FILE), '')
   const journal = join(dir, 'trajectory.sqlite')
   const reports: string[] = []
   const harness = await Harness.open(
@@ -188,7 +204,7 @@ function neoRunTool(
   { dir, limits, neo }: AgentInput,
   progress: Progress,
   stopping: AbortSignal,
-  fail: (error: unknown) => void,
+  fail: (error: unknown, context: Context) => Promise<never>,
 ) {
   async function runStep(code: string, context: Context) {
     const step = ++progress.steps
@@ -246,10 +262,7 @@ function neoRunTool(
       try {
         return await runStep(code, withAbortSignal(stopping, context))
       } catch (error) {
-        fail(error)
-        // Hold the call until pi-durable's abort reaches it. Returning or throwing now would hand the
-        // model a tool result, and its next, paid, call could start before the abort lands.
-        return awaitWithContext(new Promise<never>(() => {}), context)
+        return fail(error, context)
       }
     },
   })
@@ -309,6 +322,23 @@ function withOutputCap(models: Models, maxTokens: number): Models {
 function replyText(reply: AssistantMessage): string | null {
   const text = contentText(reply.content, '\n\n')
   return text.trim() ? text : null
+}
+
+/** A reply's line in replies.jsonl. */
+function replyLine(reply: AssistantMessage, turn: number): ReplyLine {
+  return {
+    turn,
+    text: replyText(reply) ?? '',
+    // A script that the output cap cut off is in `arguments`, as far as it got. But when the provider still
+    // closes the call, pi-ai takes it for whole: half a JSON object leaves `arguments` empty, and only
+    // `argumentsError` quotes it.
+    calls: reply.content
+      .filter((block) => block.type === 'toolCall')
+      .map(({ arguments: parsed, argumentsError }) =>
+        [JSON.stringify(parsed), argumentsError].filter(Boolean).join('\n'),
+      ),
+    cutOff: reply.stopReason === 'length',
+  }
 }
 
 /** The deliverable in a reply without a tool call; null when the output cap cut the reply off. */

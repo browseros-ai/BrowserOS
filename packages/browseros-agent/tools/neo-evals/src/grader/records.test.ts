@@ -9,6 +9,7 @@ function gaps(overrides: Partial<Attempt> = {}): string[] {
     record: attemptRecord(),
     steps: [step(1), step(2)],
     runs: [runLine(0), runLine(1), runLine(2)],
+    replies: [],
     answer: 'The "Rapid 3000".',
     tornLines: [],
     ...overrides,

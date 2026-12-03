@@ -242,6 +242,22 @@ describe('a failure no tool result may hide', () => {
     expect(String(await rejection(agent.run()))).toContain('EISDIR')
     expect(agent.modelCalls()).toBe(1)
   })
+
+  it('rejects when a reply cannot be written down, and never runs its script', async () => {
+    const agent = agentOver([
+      () => {
+        const file = join(agent.dir, 'replies.jsonl')
+        rmSync(file)
+        mkdirSync(file)
+        return calls(['look'])
+      },
+      says('done'),
+    ])
+
+    expect(String(await rejection(agent.run()))).toContain('EISDIR')
+    expect(agent.neo.requests).toEqual([])
+    expect(agent.modelCalls()).toBe(1)
+  })
 })
 
 describe('a model call that fails', () => {

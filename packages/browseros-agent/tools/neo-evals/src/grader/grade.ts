@@ -52,7 +52,10 @@ import { decideStatus, type StatusFacts } from './status'
 
 export interface GradeInput {
   readonly taskId: TaskId
-  /** `runs/<stamp>/<task>/`: reads attempt.json, trajectory.jsonl, neo-runs.jsonl, answer.md, screenshots/. */
+  /**
+   * `runs/<stamp>/<task>/`: reads attempt.json, trajectory.jsonl, replies.jsonl, neo-runs.jsonl, answer.md,
+   * screenshots/ and downloads/.
+   */
   readonly attemptDir: string
   /** Where verdict.json goes: `attemptDir`, unless a re-grade stages its results first. Created if missing. */
   readonly verdictDir?: string
