@@ -156,8 +156,7 @@ function describe(error: unknown): string {
 /**
  * Runs one task start to finish and returns what `attempt.json` holds. A failure inside the attempt
  * never throws: it ends as the record's `reason`. It throws only when the task folder cannot be
- * written at all, when its replies.jsonl is there but cannot be read (by then Neo is removed), or for
- * `jev: true`.
+ * written at all, or for `jev: true`.
  */
 export async function runAttempt(
   task: PublicTask,
@@ -327,20 +326,21 @@ export async function runAttempt(
 }
 
 /**
- * The newline-terminated lines of `file`: one per reply, as agent.ts appends each whole with its
- * newline. 0 when the file is missing, as when Neo never started and the agent never ran. Any other
- * failure to read it throws: our own log is broken, and a guess would let the grader pass a file
- * that lost replies.
+ * The lines of `file` as the grader reads them: each line that is not blank, the last one too when
+ * its newline is missing. Counting newlines instead would miss a whole last line that lost its
+ * newline, which the grader still reads; deleting the file would then hide that reply. 0 when the
+ * file is missing, as when Neo never started and the agent never ran. Null when it is there but
+ * cannot be read: never a throw, so the attempt is still recorded and the run goes on, and the
+ * grader calls records with no count incomplete.
  */
-async function countLines(file: string): Promise<number> {
+async function countLines(file: string): Promise<number | null> {
   let text: string
   try {
     text = await readFile(file, 'utf8')
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0
-    throw error
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 0 : null
   }
-  return text.split('\n').length - 1
+  return text.split('\n').filter((line) => line.trim() !== '').length
 }
 
 /**

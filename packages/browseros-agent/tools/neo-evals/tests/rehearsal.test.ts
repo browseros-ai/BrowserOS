@@ -326,12 +326,14 @@ test(
         toolsSeen: ['run'],
         repliesKept: true,
       })
-      // The record holds the count of the replies.jsonl beside it.
+      // The record holds the count of the replies.jsonl beside it, as the grader reads the file.
       const replies = await readFile(
         join(summary.runDir, task.id, 'replies.jsonl'),
         'utf8',
       )
-      expect(attempt.replyLines).toBe(replies.split('\n').length - 1)
+      expect(attempt.replyLines).toBe(
+        replies.split('\n').filter((line) => line.trim() !== '').length,
+      )
       expect(attempt.replyLines).toBeGreaterThan(0)
       expect(existsSync(join(summary.runDir, task.id, 'verdict.json'))).toBe(
         true,

@@ -21,7 +21,7 @@ import {
   statuses,
   TASKS,
 } from './testing/run-bench'
-import type { AttemptRecord, Verdict } from './types'
+import type { AttemptRecord, StartNeo, Verdict } from './types'
 
 let root = ''
 let grade: Grader
@@ -77,12 +77,14 @@ describe('runEval', () => {
         neoRemoved: true,
         repliesKept: true,
       })
-      // The record holds the count of the replies.jsonl beside it.
+      // The record holds the count of the replies.jsonl beside it, as the grader reads the file.
       const replies = await readFile(
         join(summary.runDir, task.id, 'replies.jsonl'),
         'utf8',
       )
-      expect(attempt.replyLines).toBe(replies.split('\n').length - 1)
+      expect(attempt.replyLines).toBe(
+        replies.split('\n').filter((line) => line.trim() !== '').length,
+      )
       expect(attempt.replyLines).toBeGreaterThan(0)
       expect(
         (await json<Verdict>(summary.runDir, task.id, 'verdict.json')).status,
@@ -206,6 +208,58 @@ describe('runEval', () => {
     ])
     expect(summary.verdicts[0]?.finalScore).toBe(0)
     expect(events).not.toContain('judge:cmub-042')
+  })
+
+  it('goes on past a task whose replies.jsonl cannot be read: no count for it, the next task runs, and scores.csv is written', async () => {
+    const { models, startNeo, events } = bench()
+    // Once the first task's Neo is gone, a folder takes its replies.jsonl's place: reading it fails
+    // with EISDIR, as root too, just before attempt.json counts it.
+    const breaking: StartNeo = async (options) => {
+      const neo = await startNeo(options)
+      if (options.taskId !== 'cmub-042') return neo
+      let taskDir = ''
+      return {
+        ...neo,
+        async collectEvidence(dir) {
+          taskDir = dir
+          return neo.collectEvidence(dir)
+        },
+        async stop() {
+          await neo.stop()
+          if (taskDir === '')
+            throw new Error('Neo stopped before its evidence was read')
+          await rm(join(taskDir, 'replies.jsonl'))
+          await mkdir(join(taskDir, 'replies.jsonl'))
+        },
+      }
+    }
+    const summary = await runEval(
+      { tasks: TASKS, settings, runsRoot: join(root, 'runs') },
+      {
+        models,
+        startNeo: breaking,
+        clock: systemClock,
+        interrupts: quiet,
+        grade,
+        log: () => {},
+      },
+    )
+    expect(
+      await json<AttemptRecord>(summary.runDir, 'cmub-042', 'attempt.json'),
+    ).toMatchObject({
+      reason: 'answered',
+      neoRemoved: true,
+      repliesKept: true,
+      replyLines: null,
+    })
+    // Records with no count are incomplete, settled without a judge call; the next task is scored.
+    expect(statuses(summary.verdicts)).toEqual([
+      ['cmub-042', 'incomplete:records_missing'],
+      ['cmub-020', 'scored'],
+    ])
+    expect(events).not.toContain('judge:cmub-042')
+    expect(summary.stoppedBy).toBeNull()
+    expect(existsSync(join(summary.runDir, 'scores.csv'))).toBe(true)
   })
 
   it('stops at a spend-cap refusal: the refused call is never sent, the rest are not run', async () => {
