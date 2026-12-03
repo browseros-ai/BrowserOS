@@ -103,6 +103,7 @@ export function attemptRecord(
     neoRemoved: true,
     toolsSeen: ['run'],
     settings: { ...DEFAULTS, image: 'neo-sdk:fixture' },
+    repliesKept: true,
     ...overrides,
   }
 }
@@ -112,7 +113,7 @@ export interface AttemptFiles {
   readonly steps?: readonly TrajectoryStep[]
   readonly runs?: readonly NeoRunLine[]
   readonly answer?: string | null
-  /** Null leaves the file out, as in a run saved before it existed. */
+  /** Null leaves the file out. Without an `attempt` of its own, the run is then one saved before it existed. */
   readonly replies?: readonly ReplyLine[] | null
   /** Any other file of the task folder, by its path in it. */
   readonly files?: Readonly<Record<string, string | Uint8Array>>
@@ -145,6 +146,7 @@ export async function writeAttempt(
         missingRecords: runs.filter(({ kind }) => kind === 'missing').length,
         missingFiles: 0,
       },
+      repliesKept: replies ? true : undefined,
     }),
     files = {},
   }: AttemptFiles = {},

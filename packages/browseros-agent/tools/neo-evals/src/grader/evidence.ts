@@ -32,19 +32,22 @@ export interface Attempt {
 }
 
 export async function readAttempt(dir: string): Promise<Attempt> {
-  const record = await readText(dir, 'attempt.json')
-  if (record === null) {
+  const text = await readText(dir, 'attempt.json')
+  if (text === null) {
     throw new Error(
       `${dir} has no attempt.json to read: there is nothing to grade`,
     )
   }
+  const record = JSON.parse(text) as AttemptRecord
   const steps = await readLog<TrajectoryStep>(dir, 'trajectory.jsonl')
   const runs = await readLog<NeoRunLine>(dir, 'neo-runs.jsonl')
   const replies = await readLog<ReplyLine>(dir, REPLIES_FILE)
-  // By name: a file that is there but empty, or that cannot be read, has lost its lines.
-  const keptReplies = (await readdir(dir)).includes(REPLIES_FILE)
+  // A record that says its runner kept replies holds, whatever became of the file. An older one does not say,
+  // and then the file's name tells: one that is there but empty, or that cannot be read, has lost its lines.
+  const keptReplies =
+    record.repliesKept || (await readdir(dir)).includes(REPLIES_FILE)
   return {
-    record: JSON.parse(record) as AttemptRecord,
+    record,
     steps: steps.records,
     runs: runs.records.map(upToDate),
     replies: keptReplies ? replies.records : null,
