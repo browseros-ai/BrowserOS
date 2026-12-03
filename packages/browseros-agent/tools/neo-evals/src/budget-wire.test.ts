@@ -136,6 +136,71 @@ describe('a hook that changes the request', () => {
       })
 })
 
+describe('a hook that throws', () => {
+  for (const path of PATHS)
+    it(`costs nothing through ${path}, because nothing went out, and is no refusal`, async () => {
+      const { ask, budget, model, options, sent } = openAi(
+        [answers(100)],
+        FULL_WINDOW_USD,
+      )
+
+      const reply = await budget.models[path](model, HELLO, {
+        ...options,
+        onPayload() {
+          throw new Error('a broken observer')
+        },
+      }).result()
+
+      expect(reply.errorMessage).toContain('a broken observer')
+      expect(sent).toEqual([])
+      expect(budget.spent()).toBe(0)
+      expect(budget.refused()).toBe(false)
+      // The cap has room for exactly one call, and it is still there.
+      expect((await ask(HELLO)).stopReason).toBe('stop')
+    })
+})
+
+/** Runs `change` after that many microtasks. */
+function afterTicks(ticks: number, change: () => void): void {
+  if (ticks === 0) change()
+  else queueMicrotask(() => afterTicks(ticks - 1, change))
+}
+
+describe('an edit after the check', () => {
+  const LATE = 'words added after the check'
+  const edits: Record<string, (body: Body, schema: object) => void> = {
+    'a hook kept the body': ({ input }) => {
+      input.push({ role: 'user', content: LATE })
+    },
+    'the caller kept the schema of its tool': (_body, schema) => {
+      Object.assign(schema, { description: LATE })
+    },
+  }
+  for (const path of PATHS)
+    for (const [what, edit] of Object.entries(edits))
+      it(`does not reach the wire through ${path}: ${what}`, async () => {
+        const { budget, model, options, sent } = openAi([answers(100)])
+
+        // The SDK writes the body out a few microtasks after the check. An edit the check still sees is refused.
+        for (let ticks = 1; ticks <= 20; ticks++) {
+          const schema = { type: 'object', properties: {} }
+          const tool = { name: 'neo_run', description: '', parameters: schema }
+          await budget.models[path](
+            model,
+            { ...HELLO, tools: [tool] },
+            {
+              ...options,
+              onPayload: (body) =>
+                afterTicks(ticks, () => edit(body as Body, schema)),
+            },
+          ).result()
+        }
+
+        expect(sent.length).toBeGreaterThan(10)
+        expect(JSON.stringify(sent)).not.toContain(LATE)
+      })
+})
+
 describe('a request without the output limit that was held for', () => {
   const ways: Record<string, { model?: object; options?: object }> = {
     // pi-ai takes it for a ChatGPT sign-in token, and leaves the limit out.

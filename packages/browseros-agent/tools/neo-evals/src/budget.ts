@@ -59,7 +59,7 @@ export interface Budget {
   readonly models: Models
   /**
    * USD settled so far: the real cost of a finished call, the whole hold of one whose bill is not known,
-   * nothing for one the budget stopped or the provider refused.
+   * nothing for one that a refusal or a throwing hook ended before it was sent, or that the provider refused.
    */
   spent(): number
   /** True once any call was refused. */
@@ -117,7 +117,7 @@ export function budgetedModels(models: Models, capUsd: number): Budget {
     let status = 0
     const settle = (message?: AssistantMessage) => {
       inFlight.delete(hold)
-      // Stopped here before it went out, or refused by the provider instead of run: nothing is billed.
+      // Ended before it went out, or refused by the provider instead of run: nothing is billed.
       if (notSent || (status >= 400 && status < 500)) return
       const usage = finalUsage(message)
       if (usage === null) {
@@ -134,9 +134,9 @@ export function budgetedModels(models: Models, capUsd: number): Budget {
     try {
       stream = call(
         withinHold(provider, options, maxTokens, {
-          stop(problem) {
+          stop: (problem) => refuse(`the ${name} request ${problem}`),
+          onUnsent() {
             notSent = true
-            return refuse(`the ${name} request ${problem}`)
           },
           onStatus(seen) {
             status = seen
@@ -209,8 +209,10 @@ function metered(inner: Provider, send: Send): Provider {
 
 /** What `withinHold` sees of a call on its way out and back. */
 interface CallWatch {
-  /** The finished body is not what was held for. Throws, so the call ends before it goes out, at no cost. */
+  /** The finished body is not what was held for. Throws, so the call ends before it goes out. */
   stop(problem: string): never
+  /** The call ended before pi-ai had a body to send, so it costs nothing. */
+  onUnsent(): void
   onStatus(status: number): void
 }
 
@@ -223,7 +225,7 @@ function withinHold(
   provider: Provider,
   options: StreamOptions | undefined,
   maxTokens: number,
-  { stop, onStatus }: CallWatch,
+  { stop, onUnsent, onStatus }: CallWatch,
 ): StreamOptions {
   const openAi = provider.id === 'openai'
   return {
@@ -234,26 +236,37 @@ function withinHold(
     // pi-ai prices a reply by the tier it names, or else by this option, so a caller's own would misprice it.
     ...(openAi ? { serviceTier: 'default' } : {}),
     async onPayload(payload, model) {
-      // The hold is for the messages this body was built from, so a hook may look at it but not change it.
-      // The JSON is compared, because a hook can also change the body in place. A changed one is refused, not
-      // measured again: the next request counts the part it repeats at the tokens this one is billed, and a
-      // hook's additions would be in that bill but not in the messages.
-      const held = JSON.stringify(payload)
-      const body = (await options?.onPayload?.(payload, model)) ?? payload
-      if (JSON.stringify(body) !== held)
-        stop('was changed by a hook after its cost was held')
-      if (!openAi) return body
-      const request = body as Record<string, unknown>
-      // pi-ai leaves the limit out for a key that does not start with `sk-` (it takes it for a ChatGPT sign-in
-      // token) and for a model whose `compat` drops it. The model may then write up to its own maximum.
-      const limit = request.max_output_tokens
-      const covered = heldOutputTokens(maxTokens)
-      if (!(typeof limit === 'number' && limit <= covered))
-        stop(
-          `would go out with max_output_tokens ${limit}, but its cost was held for ${covered}`,
-        )
-      // In the body too, because pi-ai's simple path drops the `serviceTier` option.
-      return { ...request, service_tier: 'default' }
+      try {
+        // The hold is for the messages this body was built from, so a hook may look at it but not change it.
+        // The JSON is compared, because a hook can also change the body in place. A changed one is refused, not
+        // measured again: the next request counts the part it repeats at the tokens this one is billed, and a
+        // hook's additions would be in that bill but not in the messages.
+        const held = JSON.stringify(payload)
+        const body = (await options?.onPayload?.(payload, model)) ?? payload
+        if (JSON.stringify(body) !== held)
+          stop('was changed by a hook after its cost was held')
+        // Another provider's body can hold bytes or a signal, which a JSON copy would lose.
+        if (!openAi) return body
+        // What goes out is the checked text, read back. The body shares objects with the hook and with the
+        // caller's tools, and the SDK writes it out only some steps after this check: an edit in between would
+        // be sent.
+        const request: Record<string, unknown> = JSON.parse(held)
+        // pi-ai leaves the limit out for a key that does not start with `sk-` (it takes it for a ChatGPT
+        // sign-in token) and for a model whose `compat` drops it. The model may then write up to its own
+        // maximum.
+        const limit = request.max_output_tokens
+        const covered = heldOutputTokens(maxTokens)
+        if (!(typeof limit === 'number' && limit <= covered))
+          stop(
+            `would go out with max_output_tokens ${limit}, but its cost was held for ${covered}`,
+          )
+        // In the body too, because pi-ai's simple path drops the `serviceTier` option.
+        return { ...request, service_tier: 'default' }
+      } catch (error) {
+        // pi-ai sends only what this returns. So a throw, the hook's own or one of `stop`, means nothing went out.
+        onUnsent()
+        throw error
+      }
     },
     async onResponse(response, model) {
       onStatus(response.status)
