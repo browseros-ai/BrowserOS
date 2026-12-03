@@ -141,7 +141,11 @@ function judgeFlags(values: Values): JudgeFlags {
   }
 }
 
-function taskList(raw: string): TaskId[] {
+/**
+ * Only the approved tasks and their backups: the release holds more, and a task outside the list
+ * would pass every later check while measuring something the run was not meant to.
+ */
+function taskList(raw: string, defaults: CliDefaults): TaskId[] {
   const tasks = raw
     .split(',')
     .map((task) => task.trim())
@@ -150,6 +154,12 @@ function taskList(raw: string): TaskId[] {
   const repeated = tasks.find((task, index) => tasks.indexOf(task) !== index)
   if (repeated !== undefined)
     throw new UsageError(`--tasks names ${repeated} twice`)
+  const approved = new Set([...defaults.tasks, ...defaults.backups])
+  const unknown = tasks.filter((task) => !approved.has(task))
+  if (unknown.length > 0)
+    throw new UsageError(
+      `--tasks takes only the approved tasks (${defaults.tasks.join(' ')}) and their backups (${defaults.backups.join(' ')}); not ${unknown.join(', ')}`,
+    )
   return tasks
 }
 
@@ -170,7 +180,10 @@ function runCommand(values: Values, defaults: CliDefaults): Command {
     throw new UsageError('--image needs a tag')
   return {
     kind: 'run',
-    tasks: values.tasks === undefined ? defaults.tasks : taskList(values.tasks),
+    tasks:
+      values.tasks === undefined
+        ? defaults.tasks
+        : taskList(values.tasks, defaults),
     settings: {
       ...base,
       agent,

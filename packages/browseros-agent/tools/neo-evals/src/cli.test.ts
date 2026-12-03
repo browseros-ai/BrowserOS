@@ -190,6 +190,18 @@ describe('parseCommand', () => {
       expect(() => parseCommand(argv, defaults)).toThrow(wanted)
     }
   })
+
+  it('takes only the approved tasks and their backups, and lists both when refusing', () => {
+    expect(
+      parseCommand(['run', '--tasks', 'cmub-036,cmub-042'], defaults),
+    ).toMatchObject({ kind: 'run', tasks: ['cmub-036', 'cmub-042'] })
+    // cmub-001 is in the release, so only this list keeps it out.
+    expect(() =>
+      parseCommand(['run', '--tasks', 'cmub-042,cmub-001,cmub-999'], defaults),
+    ).toThrow(
+      `--tasks takes only the approved tasks (${TEN_TASKS.join(' ')}) and their backups (${BACKUP_TASKS.join(' ')}); not cmub-001, cmub-999`,
+    )
+  })
 })
 
 describe('the cli process', () => {
