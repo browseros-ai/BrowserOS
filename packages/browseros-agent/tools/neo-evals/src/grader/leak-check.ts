@@ -34,9 +34,16 @@ const PROBE_CHARS = 80
 /** Anything shorter could be anybody's sentence. */
 const SHORTEST_REQUIREMENT = 40
 
+/** A text to look through, and the place its hits are listed under. */
+interface Passage extends Pick<LeakHit, 'step' | 'where'> {
+  readonly text: string
+}
+
 export function checkLeaks(evidence: LeakEvidence): LeakCheck {
-  const hits = [...answerKeyAddresses(evidence), ...rubricWording(evidence)]
-  return { leaked: hits.length > 0, hits }
+  const found = [...answerKeyAddresses(evidence), ...rubricWording(evidence)]
+  // A reply that reached a step is read there and by itself, so a leak in it is found twice, at one place.
+  const byPlace = new Map(found.map((hit) => [JSON.stringify(hit), hit]))
+  return { leaked: found.length > 0, hits: [...byPlace.values()] }
 }
 
 function answerKeyAddresses(evidence: LeakEvidence): LeakHit[] {
@@ -56,7 +63,7 @@ function answerKeyAddresses(evidence: LeakEvidence): LeakHit[] {
       where: 'script' as const,
       text: code,
     })),
-    ...undelivered(evidence).filter(({ where }) => where === 'script'),
+    ...replied(evidence).filter(({ where }) => where === 'script'),
   ]
   return [...loaded, ...written].flatMap(({ step, where, text }) => {
     const lower = text.toLowerCase()
@@ -89,7 +96,7 @@ function rubricWording(evidence: LeakEvidence): LeakHit[] {
       { step, where: 'reply' as const, text: reply },
     ]),
     { step: null, where: 'answer' as const, text: answer ?? '' },
-    ...undelivered(evidence),
+    ...replied(evidence),
   ]
   return seen.flatMap(({ step, where, text }) => {
     const readings = unescapedLayers(text).map(squash)
@@ -108,24 +115,32 @@ function rubricWording(evidence: LeakEvidence): LeakHit[] {
 }
 
 /**
- * What the model wrote that reached neither a step nor the answer: the output cap cut a reply off, it broke
- * off and was asked again in the same turn, or the attempt ended before its script ran. Text counts as a
- * note, the arguments of a call as a script. What did reach one is read there, so that a leak is listed once.
+ * Every reply of the model, its text as a note and the arguments of its calls as scripts. Some are in no other
+ * file: the output cap cut one off, it broke off and was asked again in the same turn, or the attempt ended
+ * before its script ran. One that did reach a step or the answer goes under that place, to be listed once.
+ *
+ * That place is all that is decided here. No reply may be left out for being in another text, which can read
+ * differently: a backslash before the reply takes its first letter, and JSON around it adds a layer of escapes
+ * to those that `unescapedLayers` undoes.
  */
-function undelivered({ replies, steps, answer }: LeakEvidence) {
-  const delivered = [...steps.map(({ note }) => note ?? ''), answer ?? '']
-  const notes = replies
-    .map(({ text }) => text)
-    .filter((text) => !delivered.some((words) => words.includes(text)))
-  // A call that ran, and held nothing but its script, is in its step.
-  const ran = new Set(steps.map(({ code }) => JSON.stringify({ code })))
-  const scripts = replies
-    .flatMap(({ calls }) => calls)
-    .filter((call) => !ran.has(call))
-  return [
-    ...notes.map((text) => ({ step: null, where: 'note' as const, text })),
-    ...scripts.map((text) => ({ step: null, where: 'script' as const, text })),
-  ]
+function replied({ replies, steps, answer }: LeakEvidence): Passage[] {
+  const placeOf = (text: string): Omit<Passage, 'text'> => {
+    if (text === answer) return { step: null, where: 'answer' }
+    // Not only a whole note: the words of a reply that was cut off wait for the note of the next step.
+    const noted = steps.find(({ note }) => note?.includes(text))
+    return { step: noted?.step ?? null, where: 'note' }
+  }
+  const ran = new Map(
+    steps.map(({ step, code }) => [JSON.stringify({ code }), step]),
+  )
+  return replies.flatMap(({ text, calls }) => [
+    { ...placeOf(text), text },
+    ...calls.map((call) => ({
+      step: ran.get(call) ?? null,
+      where: 'script' as const,
+      text: call,
+    })),
+  ])
 }
 
 /** Whitespace runs count as one space, so wording a page re-wrapped still matches. */

@@ -99,6 +99,7 @@ export async function gradeAgainst(
 
   const leak = checkLeaks({
     ...attempt,
+    replies: attempt.replies ?? [],
     instruction: task.instruction,
     rubric: items,
   })

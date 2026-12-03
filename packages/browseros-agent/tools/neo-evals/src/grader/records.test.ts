@@ -1,15 +1,25 @@
 import { expect, test } from 'bun:test'
 import type { Attempt } from './evidence'
-import { attemptRecord, missingLine, runLine, step } from './fixtures/attempt'
+import {
+  attemptRecord,
+  missingLine,
+  replyLine,
+  runLine,
+  step,
+} from './fixtures/attempt'
 import { missingRecords } from './records'
 
-/** Whole unless a test takes something away: steps 1 and 2, Neo's records of steps 0 to 2, an answer. */
+/** The log of replies with a line for each of these turns. */
+const repliesIn = (...turns: number[]) =>
+  turns.map((turn) => replyLine(turn, 'I look.'))
+
+/** Whole unless a test takes something away: steps 1 and 2, Neo's records of steps 0 to 2, three turns, an answer. */
 function gaps(overrides: Partial<Attempt> = {}): string[] {
   return missingRecords({
     record: attemptRecord(),
     steps: [step(1), step(2)],
     runs: [runLine(0), runLine(1), runLine(2)],
-    replies: [],
+    replies: repliesIn(1, 2, 3),
     answer: 'The "Rapid 3000".',
     tornLines: [],
     ...overrides,
@@ -87,6 +97,21 @@ test.each<[string, Partial<Attempt>, string[]]>([
     ["Neo's run record is not whole: steps 0, 2"],
   ],
   [
+    'the replies of two turns, though the log has as many lines as it should',
+    { replies: repliesIn(2, 2, 2) },
+    ['no line in replies.jsonl: turns 1, 3'],
+  ],
+  [
+    'the reply of one turn',
+    { replies: repliesIn(1, 2) },
+    ['no line in replies.jsonl: turn 3'],
+  ],
+  [
+    'any reply, in a log that is there',
+    { replies: [] },
+    ['no line in replies.jsonl: turns 1, 2, 3'],
+  ],
+  [
     'the end of a line',
     { tornLines: ['trajectory.jsonl:3'] },
     ['cut off in the middle: trajectory.jsonl:3'],
@@ -126,6 +151,15 @@ test.each<[string, Partial<Attempt>]>([
   [
     'no answer, when the agent ran out of turns',
     { record: attemptRecord({ reason: 'turn_limit' }), answer: null },
+  ],
+  ['a log of replies that the run was too old to keep', { replies: null }],
+  [
+    'a reply that broke off, before the one asked again in its turn or at the very end',
+    { replies: repliesIn(1, 2, 2, 3, 4) },
+  ],
+  [
+    'an attempt that ended before its first reply',
+    { record: attemptRecord({ turns: 0 }), replies: [] },
   ],
   [
     'a screenshot Neo could not hand over',
