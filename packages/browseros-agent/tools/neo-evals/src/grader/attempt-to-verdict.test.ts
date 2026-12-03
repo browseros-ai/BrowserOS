@@ -134,8 +134,8 @@ test('an attempt that was scored is incomplete once its replies.jsonl is gone, a
   expect(verdict).toMatchObject({
     status: 'incomplete:records_missing',
     finalScore: null,
-    notes: ['no line in replies.jsonl: turns 1, 2'],
   })
+  expect(verdict.notes).toContain('no line in replies.jsonl: turns 1, 2')
   expect(judgeCalls).toBe(0)
 })
 

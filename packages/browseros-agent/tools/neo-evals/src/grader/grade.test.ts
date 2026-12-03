@@ -360,6 +360,7 @@ describe('an attempt the judge never sees', () => {
       turns: 0,
       steps: 0,
       evidence: null,
+      replyLines: 0,
     })
     await writeAttempt(bench.attemptDir, { attempt, replies: null })
     for (const name of ['trajectory.jsonl', 'neo-runs.jsonl', 'answer.md']) {
