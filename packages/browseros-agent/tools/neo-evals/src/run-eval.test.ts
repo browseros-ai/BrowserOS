@@ -510,6 +510,59 @@ describe('gradeRun', () => {
     expect(existsSync(join(run.runDir, 'scores.csv'))).toBe(true)
   })
 
+  it('still sends every attempt to the grader after a refusal: a leak needs no judge call', async () => {
+    const first = bench({
+      neo: (taskId) =>
+        taskId === 'cmub-020'
+          ? {
+              reply: (request) => ({
+                pages:
+                  request.step === 1
+                    ? [
+                        {
+                          url: 'https://odysseysbench.example/answers',
+                          title: 'Answers',
+                        },
+                      ]
+                    : [],
+              }),
+            }
+          : {},
+    })
+    const run = await runEval(
+      { tasks: TASKS, settings, runsRoot: join(root, 'runs') },
+      {
+        models: first.models,
+        startNeo: first.startNeo,
+        clock: systemClock,
+        interrupts: quiet,
+        grade,
+        log: () => {},
+      },
+    )
+    expect(statuses(run.verdicts)).toEqual([
+      ['cmub-042', 'scored'],
+      ['cmub-020', 'invalid_leak'],
+    ])
+
+    // A priced judge whose worst case (a full 272,000-token window) is far past a $0.01 cap: the
+    // budget refuses its call before it is sent.
+    const again = bench({
+      judgeCost: { input: 1, output: 10, cacheRead: 0.1, cacheWrite: 2 },
+    })
+    const regraded = await gradeRun(
+      { runDir: run.runDir, judge: settings.judge, maxUsd: 0.01 },
+      { models: again.models, grade, log: () => {} },
+    )
+    expect(statuses(regraded.verdicts)).toEqual([
+      ['cmub-042', 'incomplete:spend_cap'],
+      ['cmub-020', 'invalid_leak'],
+    ])
+    expect(regraded.verdicts[1]?.leak?.leaked).toBe(true)
+    expect(regraded.stoppedBy).toBe('spend_cap')
+    expect(again.events).toEqual([])
+  })
+
   it('gives an unreadable attempt.json a row with a note, and re-grades the other tasks', async () => {
     const first = bench()
     const run = await runEval(

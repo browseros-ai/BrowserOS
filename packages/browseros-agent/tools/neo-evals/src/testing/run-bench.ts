@@ -83,6 +83,7 @@ export interface BenchNeo extends FakeNeoOptions {
 export function bench(
   options: {
     agentCost?: FauxModelDefinition['cost']
+    judgeCost?: FauxModelDefinition['cost']
     scripts?: Record<string, AgentScript>
     neo?: (taskId: string) => BenchNeo
   } = {},
@@ -105,7 +106,7 @@ export function bench(
         input: ['text', 'image'],
         contextWindow: 272_000,
         maxTokens: 128_000,
-        cost: FREE,
+        cost: options.judgeCost ?? FREE,
       },
     ],
   })

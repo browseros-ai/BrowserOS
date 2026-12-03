@@ -382,7 +382,8 @@ export interface GradeRunOptions {
 /**
  * Re-grades every task of a finished run from its files and rewrites `scores.csv`. Needs neither
  * Docker nor pi-durable. Tasks the run never started stay `not_run`; a task killed mid-attempt (no
- * `attempt.json`) or whose Neo was not removed is reported, never graded.
+ * `attempt.json`) or whose Neo was not removed is reported, never graded. Every other task goes to
+ * the grader, even once the cap has refused a call: `stoppedBy` then says `spend_cap`.
  */
 export async function gradeRun(
   options: GradeRunOptions,
@@ -400,7 +401,6 @@ export async function gradeRun(
     `grade ${options.runDir}: ${manifest.tasks.length} task(s); judge ${options.judge.model.modelId} (${options.judge.model.effort}, ${options.judge.passes} pass); cap ${usd(options.maxUsd)}`,
   )
   const verdicts: Verdict[] = []
-  let stoppedBy: StopCause | null = null
   for (const task of manifest.tasks) {
     const dir = join(options.runDir, task.id)
     // One damaged file costs only its own task: the others are still re-graded.
@@ -435,15 +435,9 @@ export async function gradeRun(
           notRemovedNote(task.id),
         ]),
       )
-    } else if (budget.refused()) {
-      stoppedBy = 'spend_cap'
-      verdict = await writeVerdict(
-        dir,
-        ungraded(task, 'incomplete:spend_cap', attempt, [
-          'not re-graded: this invocation reached its spend cap',
-        ]),
-      )
     } else {
+      // Even after a refusal: a leak or a failed attempt is settled for free, and the budget
+      // refuses each judge call that does not fit, which the grader reports as incomplete:spend_cap.
       verdict = await grade(
         deps.grade ?? gradeAttempt,
         task,
@@ -463,6 +457,6 @@ export async function gradeRun(
     verdicts,
     summary,
     usd: budget.spent(),
-    stoppedBy,
+    stoppedBy: budget.refused() ? 'spend_cap' : null,
   }
 }
