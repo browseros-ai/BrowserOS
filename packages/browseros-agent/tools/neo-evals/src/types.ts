@@ -371,10 +371,13 @@ export interface AttemptRecord {
   readonly repliesKept?: boolean
   /**
    * How many lines `replies.jsonl` held when this record was written, in every record that has
-   * `repliesKept`. The grader calls the records incomplete when the file holds another number, so a
-   * deleted or cut file cannot hide a reply, not even one that broke off before any turn was counted.
+   * `repliesKept`. Counted as the grader reads the file: each line that is not blank, the last one
+   * too when its newline is missing. The grader calls the records incomplete when the file holds
+   * another number, so a deleted or cut file cannot hide a reply, not even one that broke off before
+   * any turn was counted. Null when the file could not be read to count it: the attempt is still
+   * recorded and the run goes on, and the grader calls the records incomplete.
    */
-  readonly replyLines?: number
+  readonly replyLines?: number | null
 }
 
 // ── Grading ──────────────────────────────────────────────────────────────────────────────────────
