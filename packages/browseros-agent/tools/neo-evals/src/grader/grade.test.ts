@@ -2,6 +2,8 @@ import { describe, expect, test } from 'bun:test'
 import { chmod, mkdir, open, readdir, rm, stat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { fauxAssistantMessage } from '@earendil-works/pi-ai/providers/faux'
+import { budgetedModels } from '../budget'
+import { billedFaux } from '../testing/billed-faux'
 import type { Verdict } from '../types'
 import {
   type AttemptFiles,
@@ -13,7 +15,13 @@ import {
 } from './fixtures/attempt'
 import { type Scenario, useGradingBench } from './fixtures/grading'
 import { jpeg } from './fixtures/jpeg'
-import { ALL_MET, JUDGE, judgment, submits } from './fixtures/judge'
+import {
+  ALL_MET,
+  JUDGE,
+  JUDGE_MODEL,
+  judgment,
+  submits,
+} from './fixtures/judge'
 import {
   FIXTURE_PROMPT,
   FIXTURE_RUBRIC,
@@ -368,6 +376,45 @@ describe('a judge that gives no judgment', () => {
     expect(verdict.status).toBe('incomplete:judge_error')
     expect(verdict.notes.join()).toContain('faux/made-up-judge')
   })
+})
+
+test('a judge call the real budget refuses costs that task its score, and no task after it', async () => {
+  const { faux, models } = billedFaux(0.005, {
+    provider: JUDGE.model.provider,
+    models: [
+      {
+        ...JUDGE_MODEL,
+        cost: { input: 0, output: 10, cacheRead: 0, cacheWrite: 0 },
+      },
+    ],
+  })
+  faux.setResponses([submits(ALL_MET)])
+  const budget = budgetedModels(models, 0.1)
+  const grade = async (maxOutputTokens: number, files?: AttemptFiles) => {
+    const model = { ...JUDGE.model, maxOutputTokens }
+    const scenario = { files, settings: { model }, input: { budget } }
+    return (await bench.grade(scenario)).verdict
+  }
+
+  // At $10 a million, an answer of 64,000 tokens could cost $0.64: more than the cap of $0.10.
+  expect((await grade(64_000)).status).toBe('incomplete:spend_cap')
+  expect(budget.refused()).toBe(true)
+
+  const url = 'https://odysseysbench.com'
+  const leaked = {
+    runs: [runLine(0), runLine(1, { pages: [{ url, title: '' }] }), runLine(2)],
+  }
+  expect((await grade(64_000, leaked)).status).toBe('invalid_leak')
+  const crashed = { attempt: attemptRecord({ reason: 'interrupted' }) }
+  expect((await grade(64_000, crashed)).status).toBe('incomplete:interrupted')
+  const lost = { runs: [runLine(0), runLine(1), missingLine(2)] }
+  expect((await grade(64_000, lost)).status).toBe('incomplete:records_missing')
+  expect(faux.state.callCount).toBe(0)
+
+  const { status, usd } = await grade(1_000)
+  expect(status).toBe('scored')
+  expect(usd.judge).toBe(0.005)
+  expect(faux.state.callCount).toBe(1)
 })
 
 test('grading again replaces the verdict and everything sealed', async () => {

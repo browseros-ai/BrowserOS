@@ -2,6 +2,7 @@
 
 import { createModels } from '@earendil-works/pi-ai/models'
 import {
+  type FauxModelDefinition,
   type FauxResponseStep,
   fauxAssistantMessage,
   fauxProvider,
@@ -21,6 +22,15 @@ export const JUDGE: JudgeSettings = {
   passes: 1,
   screenshots: 15,
   screenshotsByTask: {},
+}
+
+/** The same judge as the faux provider lists it. */
+export const JUDGE_MODEL: FauxModelDefinition = {
+  id: JUDGE.model.modelId,
+  reasoning: true,
+  input: ['text', 'image'],
+  contextWindow: 272_000,
+  maxTokens: 128_000,
 }
 
 /** A judgment of the fixture rubric: R1–R4 as given, every other field quiet. */
@@ -63,15 +73,7 @@ export function scriptedJudge(
 ) {
   const faux = fauxProvider({
     provider: JUDGE.model.provider,
-    models: [
-      {
-        id: JUDGE.model.modelId,
-        reasoning: true,
-        input: ['text', 'image'],
-        contextWindow: 272_000,
-        maxTokens: 128_000,
-      },
-    ],
+    models: [JUDGE_MODEL],
   })
   faux.setResponses(responses)
   const { provider } = faux
