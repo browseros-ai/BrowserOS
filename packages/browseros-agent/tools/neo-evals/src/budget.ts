@@ -66,13 +66,14 @@ export function budgetedModels(models: Models, capUsd: number): Budget {
   }
 
   /** Holds the call's worst case or refuses it, sends it, and settles it on its final message. */
-  const send: Send = (provider, model, maxTokens, call) => {
+  const send: Send = (provider, model, options, call) => {
     const name = `${provider.id}/${model.id}`
     // The catalog's record, not the caller's copy: a copy could carry a smaller window or price.
     const listed = provider.getModels().find(({ id }) => id === model.id)
     if (listed === undefined)
       refuse(`${name} is not in pi-ai's catalog, so no cap can hold its cost`)
-    const hold = { usd: worstCaseUsd(listed, maxTokens ?? listed.maxTokens) }
+    const maxTokens = outputLimit(options?.maxTokens, listed)
+    const hold = { usd: worstCaseUsd(listed, maxTokens) }
     const committed = [...inFlight].reduce((sum, { usd }) => sum + usd, settled)
     // `!(… <= cap)`, not `… > cap`: a price or a cap that is not a number must refuse, not pass.
     if (!(committed + hold.usd <= capUsd))
@@ -87,7 +88,7 @@ export function budgetedModels(models: Models, capUsd: number): Budget {
     }
     let stream: AssistantMessageEventStream
     try {
-      stream = call()
+      stream = call(withinHold(provider, options, maxTokens))
     } catch (error) {
       settle()
       throw error
@@ -117,9 +118,9 @@ export function budgetedModels(models: Models, capUsd: number): Budget {
 type Send = (
   provider: Provider,
   model: Model<Api>,
-  /** The call's own output cap; without one the model may write up to its catalog maximum. */
-  maxTokens: number | undefined,
-  call: () => AssistantMessageEventStream,
+  options: StreamOptions | undefined,
+  /** Makes the call, with the caller's options as `withinHold` changed them. */
+  call: (options: StreamOptions) => AssistantMessageEventStream,
 ) => AssistantMessageEventStream
 
 /**
@@ -141,27 +142,29 @@ function metered(inner: Provider, send: Send): Provider {
     filterModels: inner.filterModels?.bind(inner),
     filterAllModels: inner.filterAllModels?.bind(inner),
     stream: (model, context, options) =>
-      send(inner, model, options?.maxTokens, () =>
-        inner.stream(model, context, withinHold(inner, options)),
+      send(inner, model, options, (changed) =>
+        inner.stream(model, context, changed as typeof options),
       ),
     streamSimple: (model, context, options) =>
-      send(inner, model, options?.maxTokens, () =>
-        inner.streamSimple(model, context, withinHold(inner, options)),
+      send(inner, model, options, (changed) =>
+        inner.streamSimple(model, context, changed),
       ),
   }
 }
 
 /**
- * The caller's options, changed so that the call can cost no more than its hold: one request, at OpenAI's
- * standard service tier. Without a tier in the request, the OpenAI project's own default applies, and that
- * can be twice the price.
+ * The caller's options, changed so that the call can cost no more than its hold: one request, the output
+ * limit that was held for, and OpenAI's standard service tier. Without a tier in the request, the OpenAI
+ * project's own default applies, and that can be twice the price.
  */
-function withinHold<T extends StreamOptions | undefined>(
+function withinHold(
   provider: Provider,
-  options: T,
-): T {
+  options: StreamOptions | undefined,
+  maxTokens: number,
+): StreamOptions {
   return {
     ...options,
+    maxTokens,
     maxRetries: 0,
     fetch: options?.fetch ?? patientFetch,
     // Set in the body, because pi-ai's simple path drops the `serviceTier` option.
@@ -171,7 +174,7 @@ function withinHold<T extends StreamOptions | undefined>(
         ? { ...(body as object), service_tier: 'default' }
         : body
     },
-  } satisfies StreamOptions as T
+  }
 }
 
 /** A response silent for this long is a dead connection, not a model that thinks. */
@@ -188,6 +191,18 @@ const patientFetch: typeof fetch = Object.assign(
 )
 
 /**
+ * The limit to hold for and to send. pi-ai leaves an unusable one out of the request, and the model may then
+ * write up to its own maximum.
+ */
+function outputLimit(asked: number | undefined, model: Model<Api>): number {
+  const usable = asked !== undefined && asked > 0 && Number.isFinite(asked)
+  return usable ? asked : model.maxTokens
+}
+
+/** OpenAI takes no lower limit, so pi-ai raises a lower one to this. */
+const MIN_OUTPUT_TOKENS = 16
+
+/**
  * The most one call can cost: a full context window at the dearest input-side price, plus `maxTokens`
  * at the dearest output price. A price tier counts when its threshold lies inside the window.
  */
@@ -201,8 +216,9 @@ function worstCaseUsd(model: Model<Api>, maxTokens: number): number {
     ...rates.flatMap((rate) => [rate.input, rate.cacheWrite, rate.cacheRead]),
   )
   const output = Math.max(...rates.map((rate) => rate.output))
+  const outputTokens = Math.max(maxTokens, MIN_OUTPUT_TOKENS)
   // Catalog prices are USD per million tokens.
-  return (contextWindow * input + maxTokens * output) / 1_000_000
+  return (contextWindow * input + outputTokens * output) / 1_000_000
 }
 
 /** What a finished call is charged. Usage seen before an `error` or `aborted` end may be partial. */

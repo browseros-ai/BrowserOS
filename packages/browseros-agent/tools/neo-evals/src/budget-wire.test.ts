@@ -1,6 +1,8 @@
 /**
- * The budget against pi-ai's real OpenAI adapter: what goes out. A stub `fetch` stands in for OpenAI, so
- * nothing leaves this machine and it costs $0.
+ * The budget against pi-ai's real OpenAI adapter: what goes out, and what each request is held for. A stub
+ * `fetch` stands in for OpenAI, so nothing leaves this machine and it costs $0.
+ *
+ * A 500 is charged the whole hold, so `spent()` after one is the hold.
  */
 
 import { describe, expect, it } from 'bun:test'
@@ -9,6 +11,8 @@ import { createModels } from '@earendil-works/pi-ai/models'
 import { openaiProvider } from '@earendil-works/pi-ai/providers/openai'
 import { budgetedModels } from './budget'
 
+/** gpt-6.2-sol's window, and its prices in USD per token. */
+const WINDOW = { tokens: 272_000, input: 2.5e-6, output: 10e-6 }
 const MAX_TOKENS = 16_000
 
 const user = (content: string): Message => ({
@@ -19,6 +23,11 @@ const user = (content: string): Message => ({
 const HELLO: Context = { messages: [user('hello')] }
 
 type Answer = () => Response
+
+const refuses =
+  (status: number): Answer =>
+  () =>
+    new Response('{"error":{"message":"no"}}', { status })
 
 const streams =
   (...events: Array<{ type: string; [field: string]: unknown }>): Answer =>
@@ -124,4 +133,36 @@ describe('the request that goes out', () => {
     })
     expect(statuses).toEqual([200])
   })
+})
+
+describe('the output limit', () => {
+  const CATALOG_MAX = 128_000
+  const limits: Array<[asked: number | undefined, held: number]> = [
+    [undefined, CATALOG_MAX],
+    [0, CATALOG_MAX],
+    [-5, CATALOG_MAX],
+    [Number.NaN, CATALOG_MAX],
+    [Number.POSITIVE_INFINITY, CATALOG_MAX],
+    [5, 16], // OpenAI takes no less, so pi-ai sends 16
+    [16_000, 16_000],
+  ]
+  for (const path of PATHS)
+    for (const [asked, held] of limits)
+      it(`is held at ${held} tokens for a maxTokens of ${asked} through ${path}, and no more goes out`, async () => {
+        const { budget, model, options, sent } = openAi([refuses(500)])
+
+        await budget.models[path](model, HELLO, {
+          ...options,
+          maxTokens: asked,
+        }).result()
+
+        expect(budget.spent()).toBeCloseTo(
+          WINDOW.tokens * WINDOW.input + held * WINDOW.output,
+          10,
+        )
+        // Without a limit in the request, the model's own maximum is the limit.
+        const limit = sent[0]?.max_output_tokens ?? CATALOG_MAX
+        expect(limit).toBeLessThanOrEqual(held)
+        expect(limit).toBeGreaterThan(0)
+      })
 })
