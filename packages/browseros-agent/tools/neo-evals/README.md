@@ -116,6 +116,7 @@ runs/<stamp>/
     attempt.json        # how the attempt ended, written after Neo is removed, always
     trajectory.sqlite   # pi-durable's own journal, kept for debugging; nothing reads it later
     trajectory.jsonl    # one line per neo_run call
+    replies.jsonl       # one line per model reply, also one cut off or broken off; for the leak check
     neo-runs.jsonl      # one line per Neo run: pages, screenshots, downloads, Neo's record
     answer.md           # the model's final reply
     screenshots/  downloads/
