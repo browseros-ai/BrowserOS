@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import {
+  rename as fsRename,
   mkdir,
   mkdtemp,
   open,
@@ -13,8 +14,10 @@ import {
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fauxAssistantMessage } from '@earendil-works/pi-ai/providers/faux'
 import { systemClock } from './attempt'
-import { gradeRun } from './grade-run'
+import { type GradeRunDeps, gradeRun } from './grade-run'
+import { ALL_MET, submits } from './grader/fixtures/judge'
 import { FIXTURE_PINS } from './grader/fixtures/release'
 import { gradeAgainst } from './grader/grade'
 import type { InterruptSource } from './invocation'
@@ -33,6 +36,12 @@ import {
 import type { Verdict } from './types'
 
 const PACKAGE = join(import.meta.dir, '..')
+
+/**
+ * A judge priced per million tokens. Its hold is a full 272,000-token window at the dearest input
+ * price ($2) plus its 64,000 output tokens at $10: $1.18.
+ */
+const PRICED_JUDGE = { input: 1, output: 10, cacheRead: 0.1, cacheWrite: 2 }
 
 /** A run in which both tasks were scored, each with its sealed folder. */
 async function scoredRun() {
@@ -55,6 +64,48 @@ async function stagings(run: { runDir: string }): Promise<string[]> {
   return (await readdir(run.runDir)).filter((name) =>
     name.startsWith('.regrade-'),
   )
+}
+
+/**
+ * A run's result under `dir`, by path: each verdict.json, every sealed file and scores.csv, with its
+ * text and inode. A file put back by rename keeps its inode; a new file has another.
+ */
+async function result(dir: string) {
+  const sealed = await readdir(join(dir, '.sealed'), { recursive: true })
+  const files = [
+    ...TASKS.map((task) => join(task.id, 'verdict.json')),
+    ...sealed.map((file) => join('.sealed', file)),
+    'scores.csv',
+  ]
+  const entries = await Promise.all(
+    files.map(async (file) => {
+      const info = await stat(join(dir, file))
+      if (!info.isFile()) return []
+      const text = await readFile(join(dir, file), 'utf8')
+      return [[file, { text, ino: info.ino }] as const]
+    }),
+  )
+  return Object.fromEntries(entries.flat())
+}
+
+/** What a full disk or a lost mount raises. */
+function ioError(from: string, to: string): Error {
+  return Object.assign(
+    new Error(`EIO: i/o error, rename '${from}' -> '${to}'`),
+    { code: 'EIO' },
+  )
+}
+
+/** node's rename, except that the first move onto `target` throws. */
+function failingOnto(target: string): NonNullable<GradeRunDeps['rename']> {
+  let failed = false
+  return async (from, to) => {
+    if (!failed && to === target) {
+      failed = true
+      throw ioError(from, to)
+    }
+    await fsRename(from, to)
+  }
 }
 
 let root = ''
@@ -129,13 +180,15 @@ describe('gradeRun', () => {
     expect(regraded.verdicts[0]?.usd.agent).toBeCloseTo(0.5)
   })
 
-  it('publishes a re-grade only once every task is graded', async () => {
+  it('publishes a re-grade only once every task is graded, replacing every verdict, the sealed folder and scores.csv', async () => {
     const run = await scoredRun()
     const verdictFile = join(run.runDir, 'cmub-042', 'verdict.json')
     const sealedFile = join(run.runDir, '.sealed', 'cmub-042', 'rubric.json')
+    const scoresFile = join(run.runDir, 'scores.csv')
     const inodes = async () => ({
       verdict: (await stat(verdictFile)).ino,
       sealed: (await stat(sealedFile)).ino,
+      scores: (await stat(scoresFile)).ino,
     })
     const before = await inodes()
     let duringSecond: unknown = null
@@ -160,6 +213,7 @@ describe('gradeRun', () => {
     const after = await inodes()
     expect(after.verdict).not.toBe(before.verdict)
     expect(after.sealed).not.toBe(before.sealed)
+    expect(after.scores).not.toBe(before.scores)
     expect(await stagings(run)).toEqual([])
     expect(statuses(regraded.verdicts)).toEqual([
       ['cmub-042', 'scored'],
@@ -169,20 +223,7 @@ describe('gradeRun', () => {
 
   it('drops a re-grade stopped by Ctrl-C, keeping the earlier results whole', async () => {
     const run = await scoredRun()
-    const files = [
-      'cmub-042/verdict.json',
-      'cmub-020/verdict.json',
-      'scores.csv',
-      '.sealed/cmub-042/judge-verdict.json',
-    ].map((file) => join(run.runDir, file))
-    const snapshot = () =>
-      Promise.all(
-        files.map(async (file) => ({
-          text: await readFile(file, 'utf8'),
-          ino: (await stat(file)).ino,
-        })),
-      )
-    const before = await snapshot()
+    const before = await result(run.runDir)
     let press = () => {}
     const interrupts: InterruptSource = (onInterrupt) => {
       press = onInterrupt
@@ -209,11 +250,215 @@ describe('gradeRun', () => {
     expect(regraded.stoppedBy).toBe('interrupted')
     // The task being graded finished; the next one never started.
     expect(statuses(regraded.verdicts)).toEqual([['cmub-042', 'scored']])
-    expect(await snapshot()).toEqual(before)
+    expect(await result(run.runDir)).toEqual(before)
     expect(await stagings(run)).toEqual([])
     expect(lines).toContain(
       'stopped by Ctrl-C: nothing was published; the earlier verdicts and scores.csv stand',
     )
+  })
+
+  it('stops at a judge call the cap refuses mid-way, and publishes nothing', async () => {
+    const run = await scoredRun()
+    const before = await result(run.runDir)
+    // Each judge call holds $1.18 and settles $1, so a $2 cap takes the first and refuses the second.
+    const again = bench({ judgeCost: PRICED_JUDGE, usdPerCall: 1 })
+    const regraded = await gradeRun(
+      { runDir: run.runDir, judge: settings.judge, maxUsd: 2 },
+      { models: again.models, interrupts: quiet, grade, log: () => {} },
+    )
+    expect(statuses(regraded.verdicts)).toEqual([
+      ['cmub-042', 'scored'],
+      ['cmub-020', 'incomplete:spend_cap'],
+    ])
+    // The refused call was never sent.
+    expect(again.events).toEqual(['judge:'])
+    expect(regraded.stoppedBy).toBe('spend_cap')
+    expect(regraded.summary).toBe(
+      'cmub-020 failed to re-grade (the spend cap refused its judge call), so the re-grade stopped there: nothing was published; the earlier verdicts and scores.csv stand',
+    )
+    expect(await result(run.runDir)).toEqual(before)
+    expect(await stagings(run)).toEqual([])
+  })
+
+  it('settles a leak for free, then stops at the next judge call the cap refuses', async () => {
+    const first = bench({
+      neo: (taskId) =>
+        taskId === 'cmub-042'
+          ? {
+              reply: (request) => ({
+                pages:
+                  request.step === 1
+                    ? [
+                        {
+                          url: 'https://odysseysbench.example/answers',
+                          title: 'Answers',
+                        },
+                      ]
+                    : [],
+              }),
+            }
+          : {},
+    })
+    const run = await runEval(
+      { tasks: TASKS, settings, runsRoot: join(root, 'runs') },
+      {
+        models: first.models,
+        startNeo: first.startNeo,
+        clock: systemClock,
+        interrupts: quiet,
+        grade,
+        log: () => {},
+      },
+    )
+    expect(statuses(run.verdicts)).toEqual([
+      ['cmub-042', 'invalid_leak'],
+      ['cmub-020', 'scored'],
+    ])
+    const before = await result(run.runDir)
+
+    // The judge's output cap alone (64,000 tokens at $10/M, $0.64) is far past a $0.01 cap.
+    const again = bench({ judgeCost: PRICED_JUDGE })
+    const regraded = await gradeRun(
+      { runDir: run.runDir, judge: settings.judge, maxUsd: 0.01 },
+      { models: again.models, grade, log: () => {} },
+    )
+    // The leak is the attempt's own result and needs no judge call, so it is no failure.
+    expect(statuses(regraded.verdicts)).toEqual([
+      ['cmub-042', 'invalid_leak'],
+      ['cmub-020', 'incomplete:spend_cap'],
+    ])
+    expect(regraded.verdicts[0]?.leak?.leaked).toBe(true)
+    expect(regraded.stoppedBy).toBe('spend_cap')
+    expect(again.events).toEqual([])
+    expect(await result(run.runDir)).toEqual(before)
+  })
+
+  it('stops at a judge call that fails, and publishes nothing', async () => {
+    const run = await scoredRun()
+    const before = await result(run.runDir)
+    const again = bench()
+    // The first task's judge answers; the second's runs out of output tokens.
+    again.faux.setResponses([
+      () => submits(ALL_MET),
+      () => fauxAssistantMessage('{', { stopReason: 'length' }),
+    ])
+    const regraded = await gradeRun(
+      { runDir: run.runDir, judge: settings.judge, maxUsd: 1 },
+      { models: again.models, interrupts: quiet, grade, log: () => {} },
+    )
+    expect(statuses(regraded.verdicts)).toEqual([
+      ['cmub-042', 'scored'],
+      ['cmub-020', 'incomplete:judge_error'],
+    ])
+    expect(regraded.summary).toStartWith(
+      'cmub-020 failed to re-grade (its judge call failed; the judge ran out of output tokens), so the re-grade stopped there',
+    )
+    expect(await result(run.runDir)).toEqual(before)
+    expect(await stagings(run)).toEqual([])
+  })
+
+  it('stops at a grading that throws, and keeps the staging folder that holds its sealed error', async () => {
+    const run = await scoredRun()
+    const before = await result(run.runDir)
+    const regraded = await gradeRun(
+      { runDir: run.runDir, judge: settings.judge, maxUsd: 1 },
+      {
+        models: bench().models,
+        interrupts: quiet,
+        log: () => {},
+        grade: async (input) => {
+          if (input.taskId === 'cmub-020')
+            throw new TypeError('the rubric says: SECRET')
+          return grade(input)
+        },
+      },
+    )
+    expect(statuses(regraded.verdicts)).toEqual([
+      ['cmub-042', 'scored'],
+      ['cmub-020', 'incomplete:judge_error'],
+    ])
+    expect(await result(run.runDir)).toEqual(before)
+    const [staging = ''] = await stagings(run)
+    const sealedError = join(
+      run.runDir,
+      staging,
+      '.sealed',
+      'cmub-020',
+      'grade-error.txt',
+    )
+    expect(regraded.summary).toContain(
+      'cmub-020 failed to re-grade (the grader threw TypeError)',
+    )
+    expect(regraded.summary).toContain(sealedError)
+    expect(regraded.summary).not.toContain('SECRET')
+    expect(await readFile(sealedError, 'utf8')).toStartWith(
+      'TypeError: the rubric says: SECRET\n',
+    )
+  })
+
+  for (const [point, target] of [
+    ['a verdict rename', join('cmub-020', 'verdict.json')],
+    ['the sealed swap', '.sealed'],
+    ['the scores.csv rename', 'scores.csv'],
+  ] as const) {
+    it(`undoes a publish that fails at ${point}, leaving every earlier file as it was`, async () => {
+      const run = await scoredRun()
+      const before = await result(run.runDir)
+      const lines: string[] = []
+      await expect(
+        gradeRun(
+          // Three passes, so every new verdict differs from the run's own.
+          {
+            runDir: run.runDir,
+            judge: { ...settings.judge, passes: 3 },
+            maxUsd: 1,
+          },
+          {
+            models: bench().models,
+            interrupts: quiet,
+            grade,
+            log: (line) => lines.push(line),
+            rename: failingOnto(join(run.runDir, target)),
+          },
+        ),
+      ).rejects.toThrow('EIO: i/o error')
+      expect(await result(run.runDir)).toEqual(before)
+      expect(await stagings(run)).toEqual([])
+      expect(lines.at(-1)).toEndWith(
+        'every step was undone, so the earlier verdicts and scores.csv stand',
+      )
+    })
+  }
+
+  it('keeps the staging folder, and names it, when a failed publish cannot be undone', async () => {
+    const run = await scoredRun()
+    const before = await result(run.runDir)
+    const lines: string[] = []
+    // The new scores.csv cannot be moved in, and from then on no rename works, the undo's included.
+    let broken = false
+    const rename: GradeRunDeps['rename'] = async (from, to) => {
+      broken ||= to === join(run.runDir, 'scores.csv')
+      if (broken) throw ioError(from, to)
+      await fsRename(from, to)
+    }
+    await expect(
+      gradeRun(
+        { runDir: run.runDir, judge: settings.judge, maxUsd: 1 },
+        {
+          models: bench().models,
+          interrupts: quiet,
+          grade,
+          log: (line) => lines.push(line),
+          rename,
+        },
+      ),
+    ).rejects.toThrow('and so did undoing it')
+    const [staging = ''] = await stagings(run)
+    expect(lines.at(-1)).toContain(join(run.runDir, staging))
+    // Nothing is lost: the whole earlier result is in backup/, the very same files, and the new
+    // scores.csv is still staged.
+    expect(await result(join(run.runDir, staging, 'backup'))).toEqual(before)
+    expect(existsSync(join(run.runDir, staging, 'scores.csv'))).toBe(true)
   })
 
   it('swaps the sealed folder whole, so no file of an earlier grading stays', async () => {
@@ -246,59 +491,6 @@ describe('gradeRun', () => {
     expect(
       (await json<Verdict>(run.runDir, 'cmub-042', 'verdict.json')).status,
     ).toBe('scored')
-  })
-
-  it('still sends every attempt to the grader after a refusal: a leak needs no judge call', async () => {
-    const first = bench({
-      neo: (taskId) =>
-        taskId === 'cmub-020'
-          ? {
-              reply: (request) => ({
-                pages:
-                  request.step === 1
-                    ? [
-                        {
-                          url: 'https://odysseysbench.example/answers',
-                          title: 'Answers',
-                        },
-                      ]
-                    : [],
-              }),
-            }
-          : {},
-    })
-    const run = await runEval(
-      { tasks: TASKS, settings, runsRoot: join(root, 'runs') },
-      {
-        models: first.models,
-        startNeo: first.startNeo,
-        clock: systemClock,
-        interrupts: quiet,
-        grade,
-        log: () => {},
-      },
-    )
-    expect(statuses(run.verdicts)).toEqual([
-      ['cmub-042', 'scored'],
-      ['cmub-020', 'invalid_leak'],
-    ])
-
-    // A priced judge whose output cap alone (64,000 tokens at $10/M, $0.64) is far past a $0.01
-    // cap: the budget refuses its call before it is sent.
-    const again = bench({
-      judgeCost: { input: 1, output: 10, cacheRead: 0.1, cacheWrite: 2 },
-    })
-    const regraded = await gradeRun(
-      { runDir: run.runDir, judge: settings.judge, maxUsd: 0.01 },
-      { models: again.models, grade, log: () => {} },
-    )
-    expect(statuses(regraded.verdicts)).toEqual([
-      ['cmub-042', 'incomplete:spend_cap'],
-      ['cmub-020', 'invalid_leak'],
-    ])
-    expect(regraded.verdicts[1]?.leak?.leaked).toBe(true)
-    expect(regraded.stoppedBy).toBe('spend_cap')
-    expect(again.events).toEqual([])
   })
 
   it('gives an unreadable attempt.json a row with a note, and re-grades the other tasks', async () => {
