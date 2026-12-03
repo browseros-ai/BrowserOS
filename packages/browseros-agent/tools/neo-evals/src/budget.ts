@@ -9,12 +9,18 @@
  * A pi-durable hook cannot do this: a hook that throws is reported and skipped, the call still goes
  * out, and compaction calls run no hooks.
  *
+ * A hold is the most the provider can bill for the request as it goes out:
+ *
+ *   input    a full context window, or what the request itself can come to when that is more. The
+ *            catalog's window is no limit: OpenAI takes longer inputs for some models, at a dearer tier
+ *   output   the limit that goes out with the request, which `withinHold` sets
+ *   prices   the dearest ones of every tier such an input can reach, at OpenAI's standard service tier,
+ *            which `withinHold` pins
+ *
  * Prices are pi-ai's catalog prices; there is no table here. Where a call's bill is not known, the
  * budget assumes the worst: no usage, or a reply cut off part-way, is charged the whole hold, and a
- * model the catalog does not list is never called.
- *
- * The hold assumes the input fits the catalog's context window. OpenAI takes longer inputs for some
- * models, at a dearer tier; pi-durable's compaction and the judge's packet bound keep calls inside.
+ * model the catalog does not list is never called. A 4xx status counts as free: the provider
+ * refused the request instead of running it.
  */
 
 import type {
@@ -23,12 +29,15 @@ import type {
   AssistantMessageEventStream,
   Model,
   StreamOptions,
+  TranscriptContext,
+  Usage,
 } from '@earendil-works/pi-ai'
 import {
   createModels,
   type Models,
   type Provider,
 } from '@earendil-works/pi-ai/models'
+import { type MeasuredMessage, measure } from './message-size'
 import { SpendCapError } from './types'
 
 /**
@@ -43,7 +52,10 @@ export interface Budget {
    * custom credential store of the wrapped collection is not carried over.
    */
   readonly models: Models
-  /** USD settled so far: real cost of finished calls, full reserve for a call that reported no usage. */
+  /**
+   * USD settled so far: the real cost of a finished call, the whole hold of one whose bill is not known,
+   * nothing for a request the provider refused.
+   */
   spent(): number
   /** True once any call was refused. */
   refused(): boolean
@@ -51,9 +63,17 @@ export interface Budget {
   onRefuse(listener: () => void): () => void
 }
 
+/** A request the provider answered, and the input tokens it billed for it. */
+interface Answered {
+  readonly request: readonly MeasuredMessage[]
+  readonly inputTokens: number
+}
+
 export function budgetedModels(models: Models, capUsd: number): Budget {
   const listeners = new Set<() => void>()
   const inFlight = new Set<{ readonly usd: number }>()
+  /** The last one of each model. */
+  const answered = new Map<string, Answered>()
   let settled = 0
   let refused = false
 
@@ -66,13 +86,16 @@ export function budgetedModels(models: Models, capUsd: number): Budget {
   }
 
   /** Holds the call's worst case or refuses it, sends it, and settles it on its final message. */
-  const send: Send = (provider, model, maxTokens, call) => {
+  const send: Send = (provider, model, context, options, call) => {
     const name = `${provider.id}/${model.id}`
     // The catalog's record, not the caller's copy: a copy could carry a smaller window or price.
     const listed = provider.getModels().find(({ id }) => id === model.id)
     if (listed === undefined)
       refuse(`${name} is not in pi-ai's catalog, so no cap can hold its cost`)
-    const hold = { usd: worstCaseUsd(listed, maxTokens ?? listed.maxTokens) }
+    const request = context.messages.map(measure)
+    const inputTokens = maxInputTokens(request, answered.get(name))
+    const maxTokens = outputLimit(options?.maxTokens, listed)
+    const hold = { usd: worstCaseUsd(listed, inputTokens, maxTokens) }
     const committed = [...inFlight].reduce((sum, { usd }) => sum + usd, settled)
     // `!(… <= cap)`, not `… > cap`: a price or a cap that is not a number must refuse, not pass.
     if (!(committed + hold.usd <= capUsd))
@@ -81,13 +104,29 @@ export function budgetedModels(models: Models, capUsd: number): Budget {
       )
 
     inFlight.add(hold)
+    let status = 0
     const settle = (message?: AssistantMessage) => {
       inFlight.delete(hold)
-      settled += billedUsd(message, hold.usd)
+      // Refused, not run: nothing is billed.
+      if (status >= 400 && status < 500) return
+      const usage = finalUsage(message)
+      if (usage === null) {
+        settled += Math.max(message?.usage.cost.total ?? 0, hold.usd)
+        return
+      }
+      settled += usage.cost.total
+      answered.set(name, {
+        request,
+        inputTokens: usage.input + usage.cacheRead + usage.cacheWrite,
+      })
     }
     let stream: AssistantMessageEventStream
     try {
-      stream = call()
+      stream = call(
+        withinHold(provider, options, maxTokens, (seen) => {
+          status = seen
+        }),
+      )
     } catch (error) {
       settle()
       throw error
@@ -117,9 +156,10 @@ export function budgetedModels(models: Models, capUsd: number): Budget {
 type Send = (
   provider: Provider,
   model: Model<Api>,
-  /** The call's own output cap; without one the model may write up to its catalog maximum. */
-  maxTokens: number | undefined,
-  call: () => AssistantMessageEventStream,
+  context: TranscriptContext,
+  options: StreamOptions | undefined,
+  /** Makes the call, with the caller's options as `withinHold` changed them. */
+  call: (options: StreamOptions) => AssistantMessageEventStream,
 ) => AssistantMessageEventStream
 
 /**
@@ -141,23 +181,44 @@ function metered(inner: Provider, send: Send): Provider {
     filterModels: inner.filterModels?.bind(inner),
     filterAllModels: inner.filterAllModels?.bind(inner),
     stream: (model, context, options) =>
-      send(inner, model, options?.maxTokens, () =>
-        inner.stream(model, context, oneRequest(options)),
+      send(inner, model, context, options, (changed) =>
+        inner.stream(model, context, changed as typeof options),
       ),
     streamSimple: (model, context, options) =>
-      send(inner, model, options?.maxTokens, () =>
-        inner.streamSimple(model, context, oneRequest(options)),
+      send(inner, model, context, options, (changed) =>
+        inner.streamSimple(model, context, changed),
       ),
   }
 }
 
-/** One hold pays for one request: the provider may not retry inside a call, nor Bun give it up early. */
-function oneRequest<T extends StreamOptions | undefined>(options: T): T {
+/**
+ * The caller's options, changed so that the call can cost no more than its hold: one request, the output
+ * limit that was held for, and OpenAI's standard service tier. Without a tier in the request, the OpenAI
+ * project's own default applies, and that can be twice the price.
+ */
+function withinHold(
+  provider: Provider,
+  options: StreamOptions | undefined,
+  maxTokens: number,
+  onStatus: (status: number) => void,
+): StreamOptions {
   return {
     ...options,
+    maxTokens,
     maxRetries: 0,
     fetch: options?.fetch ?? patientFetch,
-  } as T
+    // Set in the body, because pi-ai's simple path drops the `serviceTier` option.
+    async onPayload(payload, model) {
+      const body = (await options?.onPayload?.(payload, model)) ?? payload
+      return provider.id === 'openai'
+        ? { ...(body as object), service_tier: 'default' }
+        : body
+    },
+    async onResponse(response, model) {
+      onStatus(response.status)
+      await options?.onResponse?.(response, model)
+    },
+  }
 }
 
 /** A response silent for this long is a dead connection, not a model that thinks. */
@@ -173,35 +234,72 @@ const patientFetch: typeof fetch = Object.assign(
   { preconnect: fetch.preconnect },
 )
 
+/** What the provider adds around a request's messages: its own system text, the frame of the tool list. */
+const FRAMING_TOKENS = 2_000
+
 /**
- * The most one call can cost: a full context window at the dearest input-side price, plus `maxTokens`
- * at the dearest output price. A price tier counts when its threshold lies inside the window.
+ * The most input tokens `request` can be billed as. An agent's turn repeats the request before it and adds
+ * to it. The repeated part comes to what the provider counted last time; only the rest is bounded by its
+ * size. By size alone a long conversation would be held at three to four times its tokens, and an aborted
+ * call is charged its hold.
  */
-function worstCaseUsd(model: Model<Api>, maxTokens: number): number {
-  const { cost, contextWindow } = model
+function maxInputTokens(
+  request: readonly MeasuredMessage[],
+  last: Answered = { request: [], inputTokens: 0 },
+): number {
+  const repeats = last.request.every(
+    ({ json }, index) => json === request[index]?.json,
+  )
+  const added = repeats ? request.slice(last.request.length) : request
+  return added.reduce(
+    (sum, { maxTokens }) => sum + maxTokens,
+    FRAMING_TOKENS + (repeats ? last.inputTokens : 0),
+  )
+}
+
+/**
+ * The limit to hold for and to send. pi-ai leaves an unusable one out of the request, and the model may then
+ * write up to its own maximum.
+ */
+function outputLimit(asked: number | undefined, model: Model<Api>): number {
+  const usable = asked !== undefined && asked > 0 && Number.isFinite(asked)
+  return usable ? asked : model.maxTokens
+}
+
+/** OpenAI takes no lower limit, so pi-ai raises a lower one to this. */
+const MIN_OUTPUT_TOKENS = 16
+
+/**
+ * The most a call can cost: its input at the dearest input-side price and its output at the dearest output
+ * price, over every tier the input can reach. The input is never put below a full window, so nothing
+ * depends on how well a short request was measured.
+ */
+function worstCaseUsd(
+  { cost, contextWindow }: Model<Api>,
+  requestTokens: number,
+  maxTokens: number,
+): number {
+  const inputTokens = Math.max(contextWindow, requestTokens)
   const reachable = (cost.tiers ?? []).filter(
-    (tier) => tier.inputTokensAbove < contextWindow,
+    (tier) => tier.inputTokensAbove < inputTokens,
   )
   const rates = [cost, ...reachable]
   const input = Math.max(
     ...rates.flatMap((rate) => [rate.input, rate.cacheWrite, rate.cacheRead]),
   )
   const output = Math.max(...rates.map((rate) => rate.output))
+  const outputTokens = Math.max(maxTokens, MIN_OUTPUT_TOKENS)
   // Catalog prices are USD per million tokens.
-  return (contextWindow * input + maxTokens * output) / 1_000_000
+  return (inputTokens * input + outputTokens * output) / 1_000_000
 }
 
-/** What a finished call is charged. Usage seen before an `error` or `aborted` end may be partial. */
-function billedUsd(
-  message: AssistantMessage | undefined,
-  holdUsd: number,
-): number {
-  if (message === undefined) return holdUsd
+/** The usage of a reply that came to its end, or null. Before an `error` or `aborted` end it may be partial. */
+function finalUsage(message: AssistantMessage | undefined): Usage | null {
+  if (message === undefined) return null
   const { usage, stopReason } = message
   const tokens = usage.input + usage.output + usage.cacheRead + usage.cacheWrite
-  const complete =
-    tokens > 0 && stopReason !== 'error' && stopReason !== 'aborted'
-  return complete ? usage.cost.total : Math.max(usage.cost.total, holdUsd)
+  const ended = stopReason !== 'error' && stopReason !== 'aborted'
+  return ended && tokens > 0 ? usage : null
 }
 
 function dollars(amount: number): string {
