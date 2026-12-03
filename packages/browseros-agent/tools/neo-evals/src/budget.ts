@@ -142,22 +142,36 @@ function metered(inner: Provider, send: Send): Provider {
     filterAllModels: inner.filterAllModels?.bind(inner),
     stream: (model, context, options) =>
       send(inner, model, options?.maxTokens, () =>
-        inner.stream(model, context, oneRequest(options)),
+        inner.stream(model, context, withinHold(inner, options)),
       ),
     streamSimple: (model, context, options) =>
       send(inner, model, options?.maxTokens, () =>
-        inner.streamSimple(model, context, oneRequest(options)),
+        inner.streamSimple(model, context, withinHold(inner, options)),
       ),
   }
 }
 
-/** One hold pays for one request: the provider may not retry inside a call, nor Bun give it up early. */
-function oneRequest<T extends StreamOptions | undefined>(options: T): T {
+/**
+ * The caller's options, changed so that the call can cost no more than its hold: one request, at OpenAI's
+ * standard service tier. Without a tier in the request, the OpenAI project's own default applies, and that
+ * can be twice the price.
+ */
+function withinHold<T extends StreamOptions | undefined>(
+  provider: Provider,
+  options: T,
+): T {
   return {
     ...options,
     maxRetries: 0,
     fetch: options?.fetch ?? patientFetch,
-  } as T
+    // Set in the body, because pi-ai's simple path drops the `serviceTier` option.
+    async onPayload(payload, model) {
+      const body = (await options?.onPayload?.(payload, model)) ?? payload
+      return provider.id === 'openai'
+        ? { ...(body as object), service_tier: 'default' }
+        : body
+    },
+  } satisfies StreamOptions as T
 }
 
 /** A response silent for this long is a dead connection, not a model that thinks. */
