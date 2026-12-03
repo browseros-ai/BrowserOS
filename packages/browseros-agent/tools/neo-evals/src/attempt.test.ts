@@ -84,6 +84,8 @@ describe('runAttempt before the agent', () => {
       neoRemoved: true,
       toolsSeen: [],
       settings,
+      // Even with no turn at all: the grader then reads the missing replies.jsonl as empty.
+      repliesKept: true,
     })
     expect(await attemptJson(dir)).toEqual(record)
     expect(await readFile(join(dir, 'instruction.md'), 'utf8')).toBe(
@@ -211,6 +213,7 @@ describe('runAttempt before the agent', () => {
       evidence: null,
       neoRemoved: true,
       toolsSeen: ['run'],
+      repliesKept: true,
     })
     expect(await attemptJson(dir)).toEqual(record)
   })

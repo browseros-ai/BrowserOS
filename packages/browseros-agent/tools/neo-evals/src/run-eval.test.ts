@@ -72,7 +72,11 @@ describe('runEval', () => {
         task.id,
         'attempt.json',
       )
-      expect(attempt).toMatchObject({ reason: 'answered', neoRemoved: true })
+      expect(attempt).toMatchObject({
+        reason: 'answered',
+        neoRemoved: true,
+        repliesKept: true,
+      })
       expect(
         (await json<Verdict>(summary.runDir, task.id, 'verdict.json')).status,
       ).toBe('scored')
