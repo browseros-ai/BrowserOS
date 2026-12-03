@@ -72,6 +72,7 @@ describe('an answered task', () => {
     ])
     expect((await readdir(agent.dir)).sort()).toEqual([
       'answer.md',
+      'replies.jsonl',
       'trajectory.jsonl',
       'trajectory.sqlite',
     ])
