@@ -255,23 +255,38 @@ describe('the cli process', () => {
     expect(existsSync(join(PACKAGE, '.lock'))).toBe(false)
   })
 
-  it('exits 2 when a run or grade holds the run folder, before it reads the run or calls anything', async () => {
+  it('exits 2 when a run or grade holds the run folder, or a dead one left its lock, before it reads the run or calls anything', async () => {
     const runDir = await mkdtemp(join(tmpdir(), 'neo-evals-cli-locked-'))
+    const lockFile = join(runDir, '.lock')
+    const since = '2026-12-02T09:30:00.000Z'
+    // The PID of a process that has just ended.
+    const gone = spawnSync(process.execPath, ['-e', '']).pid
     try {
       // Not a manifest at all: a grade that read it first would refuse for that instead.
       await writeFile(join(runDir, 'run.json'), '{}')
-      const lock = `${JSON.stringify({ pid: process.pid, command: 'run', since: '2026-12-02T09:30:00.000Z' })}\n`
-      await writeFile(join(runDir, '.lock'), lock)
-      const result = cli(['grade', runDir], {
-        OPENAI_API_KEY: 'sk-cli-test-dummy-key',
-      })
-      expect(result.code).toBe(2)
-      expect(result.stderr).toStartWith(
-        `neo-evals: ${runDir} is in use by a \`run\` (PID ${process.pid}, since 2026-12-02T09:30:00.000Z), and one process at a time may write a run folder.`,
-      )
-      // Left as it was: still the run's lock, and nothing staged beside it.
-      expect(await readFile(join(runDir, '.lock'), 'utf8')).toBe(lock)
-      expect((await readdir(runDir)).sort()).toEqual(['.lock', 'run.json'])
+      for (const [pid, command, says] of [
+        [
+          process.pid,
+          'run',
+          `${runDir} is in use by a \`run\` (PID ${process.pid}, since ${since}), and one process at a time may write a run folder.`,
+        ],
+        [
+          gone,
+          'grade',
+          `${lockFile} was left by a \`grade\` (PID ${gone}, since ${since}) that is no longer running. If no \`run\` or \`grade\` is using ${runDir}, remove ${lockFile} and try again.`,
+        ],
+      ] as const) {
+        const lock = `${JSON.stringify({ pid, command, since })}\n`
+        await writeFile(lockFile, lock)
+        const result = cli(['grade', runDir], {
+          OPENAI_API_KEY: 'sk-cli-test-dummy-key',
+        })
+        expect(result.code).toBe(2)
+        expect(result.stderr).toStartWith(`neo-evals: ${says}`)
+        // Left as it was: still that lock, and nothing staged beside it.
+        expect(await readFile(lockFile, 'utf8')).toBe(lock)
+        expect((await readdir(runDir)).sort()).toEqual(['.lock', 'run.json'])
+      }
     } finally {
       await rm(runDir, { recursive: true, force: true })
     }

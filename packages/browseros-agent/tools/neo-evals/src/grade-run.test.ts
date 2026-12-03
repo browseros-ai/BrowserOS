@@ -109,7 +109,7 @@ function failingOnto(target: string): NonNullable<GradeRunDeps['rename']> {
   }
 }
 
-/** The run folder's lock, and anything a takeover of it left behind. */
+/** The names in a run folder that start with `.lock`: the lock, and anything beside it. */
 async function lockFiles(run: { runDir: string }): Promise<string[]> {
   return (await readdir(run.runDir)).filter((name) => name.startsWith('.lock'))
 }
@@ -122,6 +122,71 @@ function lockText(pid: number, command: 'run' | 'grade'): string {
 /** The PID of a process that was alive a moment ago and has exited since. */
 function deadPid(): number {
   return spawnSync(process.execPath, ['-e', '']).pid
+}
+
+/** A folder that the lock takes for a run: it has run.json, and nothing else. */
+async function bareRun(): Promise<string> {
+  const runDir = join(root, 'runs', 'bare')
+  await mkdir(runDir, { recursive: true })
+  await writeFile(join(runDir, 'run.json'), '{}')
+  return runDir
+}
+
+/**
+ * One process of `race`: at `startAt` it takes the lock of `runDir` for a `grade`. An owner prints
+ * its PID and holds the lock until the file `letGo` appears; any other prints its refusal and ends.
+ */
+const RACER = `
+const [runDir, startAt, letGo] = process.argv.slice(-3)
+const { lockRunDir } = await import('./src/grade-run')
+await Bun.sleep(Math.max(0, Number(startAt) - Date.now()))
+let lock
+try {
+  lock = await lockRunDir(runDir, 'grade')
+} catch (error) {
+  console.log(error.name + ': ' + error.message)
+  process.exit(0)
+}
+console.log('owner ' + process.pid)
+while (!(await Bun.file(letGo).exists())) await Bun.sleep(10)
+await lock.release()
+`
+/** How long the racers get to start before they all go at once. */
+const RACE_START_MS = 1000
+/** How long to wait for the refused racers to end, should more than one own the lock. */
+const RACE_PATIENCE_MS = 5000
+const RACE_TIMEOUT_MS = RACE_START_MS + RACE_PATIENCE_MS + 10_000
+
+/**
+ * Starts `count` separate processes that try for the lock of `runDir` at the same moment, and
+ * returns what each printed, in start order. An owner holds the lock until every other racer has
+ * ended, so none of them can find it free after the owner let go.
+ */
+async function race(runDir: string, count: number): Promise<string[]> {
+  const letGo = join(root, `let-go-${crypto.randomUUID()}`)
+  const startAt = String(Date.now() + RACE_START_MS)
+  const racers = Array.from({ length: count }, () =>
+    Bun.spawn([process.execPath, '-e', RACER, runDir, startAt, letGo], {
+      cwd: PACKAGE,
+      stdout: 'pipe',
+      stderr: 'inherit',
+    }),
+  )
+  let ended = 0
+  const othersEnded = new Promise<void>((resolve) => {
+    for (const racer of racers)
+      void racer.exited.then(() => {
+        ended += 1
+        if (ended >= count - 1) resolve()
+      })
+  })
+  await Promise.race([othersEnded, Bun.sleep(RACE_START_MS + RACE_PATIENCE_MS)])
+  await writeFile(letGo, '')
+  return Promise.all(
+    racers.map(async (racer) =>
+      (await new Response(racer.stdout).text()).trim(),
+    ),
+  )
 }
 
 type Settled<T> =
@@ -774,56 +839,82 @@ describe('the run folder’s lock', () => {
     expect(await lockFiles(run)).toEqual([])
   })
 
-  it('takes over a lock whose process is gone, says so, and releases it at the end', async () => {
+  it('refuses a lock whose process is gone, naming the file and who left it, and leaves it until the user removes it', async () => {
     const run = await scoredRun()
+    const before = await result(run.runDir)
     const lockFile = join(run.runDir, '.lock')
     const gone = deadPid()
-    await writeFile(lockFile, lockText(gone, 'grade'))
-    const lines: string[] = []
-    const regraded = await gradeRun(
-      { runDir: run.runDir, judge: settings.judge, maxUsd: 1 },
-      {
-        models: bench().models,
-        interrupts: quiet,
-        grade,
-        log: (line) => lines.push(line),
-      },
-    )
-    expect(lines[0]).toBe(
-      `${lockFile} was left by a \`grade\` (PID ${gone}) that is no longer running; taken over`,
-    )
-    expect(regraded.stoppedBy).toBeNull()
-    expect(statuses(regraded.verdicts)).toEqual([
-      ['cmub-042', 'scored'],
-      ['cmub-020', 'scored'],
-    ])
+    const left = lockText(gone, 'run')
+    await writeFile(lockFile, left)
+    const graded: string[] = []
+    const regrade = () =>
+      gradeRun(
+        { runDir: run.runDir, judge: settings.judge, maxUsd: 1 },
+        {
+          models: bench().models,
+          interrupts: quiet,
+          log: () => {},
+          grade: async (input) => {
+            graded.push(input.taskId)
+            return grade(input)
+          },
+        },
+      )
+    await expect(regrade()).rejects.toMatchObject({
+      name: 'RunLocked',
+      message: `${lockFile} was left by a \`run\` (PID ${gone}, since 2026-12-02T09:30:00.000Z) that is no longer running. If no \`run\` or \`grade\` is using ${run.runDir}, remove ${lockFile} and try again.`,
+    })
+    // Refused before any paid call; the lock is just as it was, and nothing else changed.
+    expect(graded).toEqual([])
+    expect(await readFile(lockFile, 'utf8')).toBe(left)
+    expect(await lockFiles(run)).toEqual(['.lock'])
+    expect(await stagings(run)).toEqual([])
+    expect(await result(run.runDir)).toEqual(before)
+    // Removed by hand, as the message says: the next re-grade owns the run, and lets it go at the end.
+    await rm(lockFile)
+    expect((await regrade()).stoppedBy).toBeNull()
+    expect(graded).toEqual(['cmub-042', 'cmub-020'])
     expect(await lockFiles(run)).toEqual([])
   })
 
-  it('lets one of two re-grades started together take over a stale lock, and refuses the other', async () => {
-    const run = await scoredRun()
-    await writeFile(join(run.runDir, '.lock'), lockText(deadPid(), 'run'))
-    const outcomes = await Promise.all(
-      [0, 1].map(() =>
-        settle(
-          gradeRun(
-            { runDir: run.runDir, judge: settings.judge, maxUsd: 1 },
-            {
-              models: bench().models,
-              interrupts: quiet,
-              grade,
-              log: () => {},
-            },
-          ),
+  it(
+    'lets one of six processes racing for a free lock own the run folder, and refuses the other five',
+    async () => {
+      const runDir = await bareRun()
+      const lines = await race(runDir, 6)
+      const owners = lines.filter((line) => line.startsWith('owner '))
+      expect(owners).toHaveLength(1)
+      const pid = owners[0]?.slice('owner '.length)
+      const refused = lines.filter((line) => !line.startsWith('owner '))
+      expect(refused).toHaveLength(5)
+      for (const line of refused)
+        expect(line).toStartWith(
+          `RunLocked: ${runDir} is in use by a \`grade\` (PID ${pid}, since `,
+        )
+      expect(await lockFiles({ runDir })).toEqual([])
+    },
+    RACE_TIMEOUT_MS,
+  )
+
+  it(
+    'refuses all six processes racing for a lock whose process is gone, and leaves that lock as it was',
+    async () => {
+      const runDir = await bareRun()
+      const lockFile = join(runDir, '.lock')
+      const gone = deadPid()
+      const left = lockText(gone, 'grade')
+      await writeFile(lockFile, left)
+      const lines = await race(runDir, 6)
+      expect(lines).toEqual(
+        Array(6).fill(
+          `RunLocked: ${lockFile} was left by a \`grade\` (PID ${gone}, since 2026-12-02T09:30:00.000Z) that is no longer running. If no \`run\` or \`grade\` is using ${runDir}, remove ${lockFile} and try again.`,
         ),
-      ),
-    )
-    expect(outcomes.filter(({ error }) => error === undefined)).toHaveLength(1)
-    expect(outcomes.filter(({ error }) => error !== undefined)).toMatchObject([
-      { error: { name: 'RunLocked' } },
-    ])
-    expect(await lockFiles(run)).toEqual([])
-  })
+      )
+      expect(await readFile(lockFile, 'utf8')).toBe(left)
+      expect(await lockFiles({ runDir })).toEqual(['.lock'])
+    },
+    RACE_TIMEOUT_MS,
+  )
 
   it('refuses a lock a live process holds, another user’s included, or one naming no process, and leaves it as it was', async () => {
     const run = await scoredRun()

@@ -116,7 +116,7 @@ async function grade(command: Extract<Command, { kind: 'grade' }>) {
   // A `run` or `grade` already using it is refused here, long before any paid call.
   let lock: RunLock
   try {
-    lock = await lockRunDir(command.runDir, 'grade', out)
+    lock = await lockRunDir(command.runDir, 'grade')
   } catch (error) {
     err(`neo-evals: ${messageOf(error)}`)
     return 2

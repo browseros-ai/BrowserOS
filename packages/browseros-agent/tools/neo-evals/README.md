@@ -56,7 +56,9 @@ file not in place, the earlier ones under `backup/`.
 **One process per run folder.** A `run` holds its folder's `.lock` until it ends, and `grade` takes
 it before it reads anything. A `grade` on a folder that another `run` or `grade` is using is refused
 before any paid call: it names that process and exits 2. A lock whose process is gone, such as one a
-killed run left, is taken over, and the log says so.
+killed run left, is refused the same way, never taken over: two processes taking over one stale lock
+at once could both end up owning the folder. The message names the file and the command and PID that
+left it. If no `run` or `grade` is using the folder, remove the file and try again.
 
 **Preflight.** Before any Neo starts and before any paid call, `run` checks the API key, both
 models, Docker, the image and every task; `grade` checks the key and the judge. The key must be an
