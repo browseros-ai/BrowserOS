@@ -11,6 +11,7 @@
  *
  *   attempt.json      AttemptRecord        attempt.ts, always, even when Neo never started
  *   trajectory.jsonl  TrajectoryStep[]     agent.ts, one line per neo_run call, as it happens
+ *   replies.jsonl     ReplyLine[]          agent.ts, one line per model reply, as it arrives
  *   answer.md         the final reply      agent.ts, only when the model answered
  *   neo-runs.jsonl    NeoRunLine[]         neo/, before teardown
  *   screenshots/, downloads/               neo/, before teardown
@@ -253,6 +254,24 @@ export interface DownloadedFile {
 }
 
 // ── Agent ────────────────────────────────────────────────────────────────────────────────────────
+
+/** Where the agent keeps every reply's words for the leak check. See `ReplyLine`. */
+export const REPLIES_FILE = 'replies.jsonl'
+
+/**
+ * One line of `replies.jsonl`: the text of one model reply, appended by `agent.ts` as the reply
+ * arrives. A step's `note` and `answer.md` hold only words that reached a step or the answer. A reply
+ * that the output cap cut off, with no step after it, reaches neither, so the leak check reads its
+ * words here. A run saved before this file existed has none; its steps' notes still hold what they did.
+ */
+export interface ReplyLine {
+  /** The model turn, from 1, as in `TrajectoryStep.turn`. */
+  readonly turn: number
+  /** The reply's own text, as `TrajectoryStep.note` would hold it. Empty for a reply with none. */
+  readonly text: string
+  /** True when the output cap cut the reply off, so it reached neither Neo nor the answer. */
+  readonly cutOff: boolean
+}
 
 /** One line of `trajectory.jsonl`: one neo_run call, written by `agent.ts` as it happens. */
 export interface TrajectoryStep {
