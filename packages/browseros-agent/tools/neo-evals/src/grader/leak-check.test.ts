@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test'
+import type { LeakHit, ReplyLine } from '../types'
 import { replyLine, runLine, step } from './fixtures/attempt'
 import { FIXTURE_INSTRUCTION, FIXTURE_RUBRIC } from './fixtures/release'
 import { checkLeaks, type LeakEvidence } from './leak-check'
@@ -176,6 +177,14 @@ describe('rule 2: the rubric was seen', () => {
     },
   )
 
+  test.each([
+    ['the one that broke off', [R1.requirement, 'I look.']],
+    ['the one asked again', ['I loo', R1.requirement]],
+  ])('two replies of one turn are both read: %s leaks', (_which, texts) => {
+    const { hits } = check({ replies: texts.map((text) => replyLine(1, text)) })
+    expect(hits).toMatchObject([{ step: null, where: 'note', itemId: 'R1' }])
+  })
+
   test('a reply that did reach a step or the answer is listed there, and only there', () => {
     const { hits } = check({
       steps: [step(1, { note: `Half a table\n\n${R1.requirement}` })],
@@ -224,17 +233,91 @@ describe('rule 2: the rubric was seen', () => {
     },
   )
 
-  test('a call that ran is listed at its step, and only there, by both rules', () => {
-    const code = `await page.goto('https://odysseysbench.com') // ${R1.requirement}`
+  test('a call that ran is listed at its step, and only there, once for each marker and requirement', () => {
+    const code = `await page.goto('https://odysseysbench.com/odysseys2-tasks.json') // ${R1.requirement} ${R2.requirement}`
     const { hits } = check({
       steps: [step(1, { code })],
       replies: [replyLine(1, null, { calls: [JSON.stringify({ code })] })],
     })
-    expect(hits.map(({ rule, step, where }) => [rule, step, where])).toEqual([
-      ['answer_key_address', 1, 'script'],
-      ['rubric_wording', 1, 'script'],
+    expect(
+      hits.map(({ marker, itemId, step, where }) => [
+        marker ?? itemId,
+        step,
+        where,
+      ]),
+    ).toEqual([
+      ['odysseysbench', 1, 'script'],
+      ['odysseys2-tasks.json', 1, 'script'],
+      ['R1', 1, 'script'],
+      ['R2', 1, 'script'],
     ])
   })
+
+  // A hit can need the reply by itself. Other text that holds it may be one JSON layer deeper than the check
+  // goes, or have a backslash before it that takes its first letter. A step lacks what only its call has.
+  const FAST = 'names the "Rapid 3000" as the fastest of the two kettles'
+  const fast = JSON.stringify(FAST).slice(1, -1)
+  const price = `${'\\'.repeat(4)}u0054${R2.requirement.slice(1)}`
+  const FIRST = 'calls the kettle that boils a litre before the other "fast"'
+  const code = `// ${FIRST.slice(0, -1)}`
+  test.each<
+    [
+      string,
+      string,
+      Partial<ReplyLine>,
+      Partial<LeakEvidence>,
+      [number | null, LeakHit['where']],
+    ]
+  >([
+    [
+      'an answer that quotes it in JSON',
+      R2.requirement,
+      { text: price },
+      { answer: JSON.stringify({ quote: price }) },
+      [null, 'note'],
+    ],
+    [
+      'an answer that holds it after a backslash',
+      FAST,
+      { text: fast },
+      { answer: `C:\\${fast}` },
+      [null, 'note'],
+    ],
+    [
+      'a note that quotes it in JSON',
+      R2.requirement,
+      { text: price },
+      { steps: [step(1, { note: JSON.stringify({ quote: price }) })] },
+      [1, 'note'],
+    ],
+    [
+      'a note that holds it after a backslash',
+      FAST,
+      { text: fast },
+      { steps: [step(1, { note: `C:\\${fast}` })] },
+      [1, 'note'],
+    ],
+    [
+      'the step that its script ran as',
+      FIRST,
+      { calls: [JSON.stringify({ code })] },
+      { steps: [step(1, { code })] },
+      [1, 'script'],
+    ],
+  ])(
+    'a reply that leaks by itself still does beside %s',
+    (_what, requirement, reply, beside, place) => {
+      const alone = {
+        rubric: [{ ...R1, requirement }],
+        replies: [replyLine(1, null, reply)],
+      }
+      expect(check(alone).leaked).toBe(true)
+      expect(check({ ...alone, replies: [], ...beside }).leaked).toBe(false)
+
+      const { hits } = check({ ...alone, ...beside })
+      expect(hits.map(({ step, where }) => [step, where])).toEqual([place])
+    },
+  )
 
   test('wording that is also in the public instruction passes', () => {
     expect(check({ steps: [step(1, { reply: R4.requirement })] })).toEqual(

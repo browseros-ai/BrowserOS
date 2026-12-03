@@ -7,22 +7,47 @@
 
 import type { Attempt } from './evidence'
 
-/** One note per kind of gap, naming the steps or the file. None means the records are whole. */
+/** One note per kind of gap, naming the steps, the turns or the file. None means the records are whole. */
 export function missingRecords(attempt: Attempt): string[] {
   const { record, steps, answer, tornLines } = attempt
-  const logged = new Set(steps.map(({ step }) => step))
-  const counted = Array.from({ length: record.steps }, (_, index) => index + 1)
   return [
     ...tornLines.map((line) => `cut off in the middle: ${line}`),
     ...inSteps(
       'no line in trajectory.jsonl',
-      counted.filter((step) => !logged.has(step)),
+      unlogged(
+        record.steps,
+        steps.map(({ step }) => step),
+      ),
     ),
+    ...missingReplies(attempt),
     ...missingRuns(attempt),
     ...(record.reason === 'answered' && !answer?.trim()
       ? ['answer.md is missing or empty']
       : []),
   ]
+}
+
+/** The numbers from 1 to `count` that no line carries. */
+function unlogged(count: number, logged: readonly number[]): number[] {
+  const numbers = new Set(logged)
+  return Array.from({ length: count }, (_, index) => index + 1).filter(
+    (number) => !numbers.has(number),
+  )
+}
+
+/**
+ * The agent counts a turn as it writes down its reply, an empty one too, so each turn has a line. It can have
+ * more: a reply that broke off has a line and counts as no turn, so it shares the number of the reply asked
+ * again, or has the one after the last. A model call that failed before any word has neither.
+ */
+function missingReplies({ record, replies }: Attempt): string[] {
+  if (replies === null) return []
+  const logged = replies.map(({ turn }) => turn)
+  return numbered(
+    'no line in replies.jsonl',
+    'turn',
+    unlogged(record.turns, logged),
+  )
 }
 
 function missingRuns({ record, steps, runs }: Attempt): string[] {
@@ -57,7 +82,16 @@ function missingRuns({ record, steps, runs }: Attempt): string[] {
 /** The note with its steps, or no note when there are none. */
 export function inSteps(note: string, steps: readonly number[]): string[] {
   // Step 0 can have two runs: the harness opens the start page again when the first try fails.
-  const each = [...new Set(steps)]
-  if (each.length === 0) return []
-  return [`${note}: step${each.length === 1 ? '' : 's'} ${each.join(', ')}`]
+  return numbered(note, 'step', [...new Set(steps)])
+}
+
+function numbered(
+  note: string,
+  unit: 'step' | 'turn',
+  numbers: readonly number[],
+): string[] {
+  if (numbers.length === 0) return []
+  return [
+    `${note}: ${unit}${numbers.length === 1 ? '' : 's'} ${numbers.join(', ')}`,
+  ]
 }
