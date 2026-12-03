@@ -21,6 +21,7 @@ import type {
   AbortReason,
   AgentLimits,
   PublicTask,
+  ReplyLine,
   TrajectoryStep,
 } from '../types'
 import { billedFaux } from './billed-faux'
@@ -126,15 +127,18 @@ export function scriptedAgents() {
           limits: { ...LIMITS, ...limits },
           signal: controller.signal,
         }),
-      async steps(): Promise<TrajectoryStep[]> {
-        const text = await readFile(join(dir, 'trajectory.jsonl'), 'utf8')
-        return text
-          .split('\n')
-          .filter(Boolean)
-          .map((line) => JSON.parse(line))
-      },
+      steps: () => readLines<TrajectoryStep>(join(dir, 'trajectory.jsonl')),
+      replies: () => readLines<ReplyLine>(join(dir, 'replies.jsonl')),
     }
   }
+}
+
+async function readLines<T>(file: string): Promise<T[]> {
+  const text = await readFile(file, 'utf8')
+  return text
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line))
 }
 
 export const withoutSystem = (messages: Message[] = []) =>
