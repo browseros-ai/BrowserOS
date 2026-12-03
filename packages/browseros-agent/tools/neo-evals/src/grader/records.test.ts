@@ -138,6 +138,16 @@ test.each<[string, Partial<Attempt>, string[]]>([
     ['whole lines in replies.jsonl: 4, but attempt.json counts 3'],
   ],
   [
+    'a count of its replies, though each turn has a line',
+    { record: attemptRecord({ replyLines: null }) },
+    ['the runner could not read replies.jsonl to count its lines'],
+  ],
+  [
+    'a count of its replies, when no turn and no line can tell',
+    { record: attemptRecord({ turns: 0, replyLines: null }), replies: [] },
+    ['the runner could not read replies.jsonl to count its lines'],
+  ],
+  [
     'the end of a line',
     { tornLines: ['trajectory.jsonl:3'] },
     ['cut off in the middle: trajectory.jsonl:3'],
