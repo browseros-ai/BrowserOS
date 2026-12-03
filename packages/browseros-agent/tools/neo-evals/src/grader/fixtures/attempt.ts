@@ -33,6 +33,14 @@ export function step(
 /** The line of a step whose record Neo kept, as opposed to a `missing` one. */
 export type RunLine = Extract<NeoRunLine, { kind: 'run' }>
 
+/** Neo's own record of one step's run, as its host API answers it: whole, unless `fields` say otherwise. */
+export function neoRecord(
+  number: number,
+  fields: Record<string, unknown> = {},
+) {
+  return { id: `run-${number}`, status: 'ok', complete: true, ...fields }
+}
+
 /** The record Neo kept of one step: by default one page, and no screenshot or download. */
 export function runLine(
   number: number,
@@ -51,7 +59,7 @@ export function runLine(
     screenshots: [],
     downloads: [],
     missingFiles: [],
-    raw: { id: `run-${number}` },
+    raw: neoRecord(number),
     ...overrides,
   }
 }
