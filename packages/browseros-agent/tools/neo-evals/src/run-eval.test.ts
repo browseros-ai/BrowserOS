@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
+import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -8,6 +9,7 @@ import { FIXTURE_PINS } from './grader/fixtures/release'
 import { gradeAgainst } from './grader/grade'
 import type { InterruptSource } from './invocation'
 import { loadRelease } from './odysseys'
+import { JEV_REFUSED } from './preflight'
 import { runEval } from './run-eval'
 import type { Grader } from './task-verdict'
 import {
@@ -437,5 +439,26 @@ describe('runEval', () => {
     expect(lines).toContain(
       'cmub-042: Neo was not removed, so the task was not graded: run `cleanup`, then run it again with --tasks cmub-042',
     )
+  })
+
+  it('refuses Jev with preflight’s message before it makes the run folder, starts a Neo or calls a model', async () => {
+    const { faux, models, startNeo, events } = bench()
+    const runs = join(root, 'runs')
+    await expect(
+      runEval(
+        { tasks: TASKS, settings: { ...settings, jev: true }, runsRoot: runs },
+        {
+          models,
+          startNeo,
+          clock: systemClock,
+          interrupts: quiet,
+          grade,
+          log: () => {},
+        },
+      ),
+    ).rejects.toThrow(JEV_REFUSED)
+    expect(events).toEqual([])
+    expect(faux.state.callCount).toBe(0)
+    expect(existsSync(runs)).toBe(false)
   })
 })

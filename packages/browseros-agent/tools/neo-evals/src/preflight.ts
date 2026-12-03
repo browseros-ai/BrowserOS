@@ -93,10 +93,11 @@ export interface RunPreflightInput {
 
 /**
  * With Jev, Neo's helpers call their own model on the mounted key. Those calls never pass through the
- * budget, so the spend cap can neither see nor stop them. The plumbing (`RunSettings.jev`, the key
- * mount) stays for when that spend can be capped.
+ * budget, so the spend cap can neither see nor stop them. Preflight refuses Jev for the CLI, and
+ * `runEval` refuses it with this same message for every other caller. The plumbing
+ * (`RunSettings.jev`, the key mount) stays for when that spend can be capped.
  */
-const JEV_REFUSED =
+export const JEV_REFUSED =
   "--jev on is refused for now: with Jev, Neo's helpers call their own model on the mounted key, and the spend cap cannot hold that spend. Run with --jev off."
 
 export interface RunPreflightDeps extends GradePreflightDeps {
