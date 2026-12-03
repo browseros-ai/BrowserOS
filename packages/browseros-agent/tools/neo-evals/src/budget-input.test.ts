@@ -20,9 +20,15 @@ import {
 const longTokens = (usd: number) =>
   (usd - MAX_TOKENS * LONG.output) / LONG.input
 
+const code = { type: 'object', properties: { code: { type: 'string' } } }
+const neoRun = (description: string) => ({
+  name: 'neo_run',
+  description,
+  parameters: code,
+})
+
 describe('a request that may be longer than the window', () => {
   const BULK = 'x'.repeat(300_000)
-  const code = { type: 'object', properties: { code: { type: 'string' } } }
   const reply = (...content: AssistantMessage['content']): Message => ({
     role: 'assistant',
     content,
@@ -64,10 +70,7 @@ describe('a request that may be longer than the window', () => {
   })
   const bulky: Record<string, Context> = {
     'the system prompt': { systemPrompt: BULK, messages: [user('hello')] },
-    'a tool definition': {
-      messages: [user('hello')],
-      tools: [{ name: 'neo_run', description: BULK, parameters: code }],
-    },
+    'a tool definition': { messages: [user('hello')], tools: [neoRun(BULK)] },
     'the user’s words': { messages: [user(BULK)] },
     'words of three bytes a character': {
       messages: [user('値'.repeat(100_000))],
@@ -107,6 +110,26 @@ describe('a request that may be longer than the window', () => {
       )
     })
 
+  const small: Record<string, Partial<Context>> = {
+    'the system prompt': { systemPrompt: 'p'.repeat(3_000) },
+    'the tool list': { tools: [neoRun('d'.repeat(3_000))] },
+  }
+  for (const [what, part] of Object.entries(small))
+    it(`counts ${what} in full next to a talk just below the window`, async () => {
+      // With the allowance for OpenAI's own wrapper, the talk alone ends about 500 tokens short of the window.
+      const messages = [user('x'.repeat(WINDOW.tokens - 2_500))]
+      const { ask, budget } = openAi([refuses(500)])
+      await ask({ messages })
+      const alone = budget.spent()
+
+      await ask({ ...part, messages })
+
+      expect(alone).toBeCloseTo(FULL_WINDOW_USD, 10)
+      expect(longTokens(budget.spent() - alone)).toBeGreaterThan(
+        WINDOW.tokens + 2_500,
+      )
+    })
+
   it('is refused when that passes the cap, though a full window would fit', async () => {
     const { ask, budget, sent } = openAi([answers(1)], FULL_WINDOW_USD + 0.1)
 
@@ -122,12 +145,13 @@ describe('a request that repeats the last answered one', () => {
   const LONG_TALK = [user('x'.repeat(900_000))]
   const NEXT = user('y'.repeat(30_000))
 
-  it('is held for what that one was billed, plus the new part', async () => {
+  it('is held for what that one was billed, prompt and tools included, plus the new part', async () => {
     const { ask, budget } = openAi([answers(250_000), refuses(500)])
-    const reply = await ask({ messages: LONG_TALK })
+    const same = { systemPrompt: 'p'.repeat(20_000), tools: [neoRun('Runs.')] }
+    const reply = await ask({ ...same, messages: LONG_TALK })
     const before = budget.spent()
 
-    await ask({ messages: [...LONG_TALK, reply, NEXT] })
+    await ask({ ...same, messages: [...LONG_TALK, reply, NEXT] })
 
     const tokens = longTokens(budget.spent() - before)
     expect(tokens).toBeGreaterThan(250_000 + 30_000)

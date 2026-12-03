@@ -93,6 +93,7 @@ export function budgetedModels(models: Models, capUsd: number): Budget {
     const listed = provider.getModels().find(({ id }) => id === model.id)
     if (listed === undefined)
       refuse(`${name} is not in pi-ai's catalog, so no cap can hold its cost`)
+    // The whole request: pi-ai has folded the system prompt and the tool list into the first message.
     const request = context.messages.map(measure)
     const inputTokens = maxInputTokens(request, answered.get(name))
     const maxTokens = outputLimit(options?.maxTokens, listed)
@@ -258,7 +259,10 @@ const patientFetch: typeof fetch = Object.assign(
   { preconnect: fetch.preconnect },
 )
 
-/** What the provider adds around a request's messages: its own system text, the frame of the tool list. */
+/**
+ * OpenAI's own wrapper around a request, and nothing else: the text it puts before the prompt and around the
+ * tool list. The prompt and the tools themselves are measured, as part of the first message.
+ */
 const FRAMING_TOKENS = 2_000
 
 /**
