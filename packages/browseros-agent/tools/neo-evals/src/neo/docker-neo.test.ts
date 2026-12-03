@@ -16,7 +16,13 @@ import {
   type NeoRunLine,
   type StartNeoOptions,
 } from '../types'
-import { type Docker, LABELS, TOOL_LABEL } from './docker'
+import {
+  type Docker,
+  DockerTimeoutError,
+  LABELS,
+  TOOL_LABEL,
+  withDeadlines,
+} from './docker'
 import {
   cleanupStale,
   type DockerNeo,
@@ -101,6 +107,31 @@ async function nothingLeft(r: Rig): Promise<void> {
   expect(r.fake.containers.size).toBe(0)
   expect(r.fake.volumes.size).toBe(0)
   expect(await readdir(r.config.filesRoot as string)).toEqual([])
+}
+
+/**
+ * The rig's Docker behind deadlines, where the first command starting with `prefix` never answers,
+ * as a stalled Docker Desktop: only its deadline ends it. `ended` lists the commands so ended.
+ */
+function stallOnce(
+  r: Rig,
+  prefix: readonly string[],
+): { docker: Docker; ended: string[][] } {
+  const ended: string[][] = []
+  const matches = (args: readonly string[]) =>
+    prefix.every((part, index) => args[index] === part)
+  let stalled = false
+  const docker: Docker = (args, signal) => {
+    if (stalled || !matches(args)) return r.fake.docker(args, signal)
+    stalled = true
+    return new Promise(() => {
+      signal?.addEventListener('abort', () => ended.push([...args]))
+    })
+  }
+  return {
+    docker: withDeadlines(docker, (args) => (matches(args) ? 100 : 10_000)),
+    ended,
+  }
 }
 
 /** The rig's Docker, with every `rm` refused the way a stuck removal answers. */
@@ -271,6 +302,45 @@ describe('startNeo', () => {
       /^Neo did not start \(it was stopped: interrupted\), and removing what it had made was not confirmed \(could not remove container/,
     )
   })
+
+  test('a Docker that stalls in the readiness loop fails the start at its deadline, and the start removes what it made', async () => {
+    const r = await rig()
+    const { docker, ended } = stallOnce(r, ['inspect'])
+    const error = await dockerStartNeo({ ...r.config, docker })(OPTIONS).catch(
+      (caught) => caught,
+    )
+    expect(error).not.toBeInstanceOf(NeoLeftBehindError)
+    expect((error as Error).message).toBe(
+      'Neo did not start: docker inspect did not finish within 0.1 s and was killed',
+    )
+    expect(ended.map((args) => args[0])).toEqual(['inspect'])
+    await nothingLeft(r)
+  })
+
+  test('a create killed at its deadline is NeoLeftBehindError: Docker may still make the container', async () => {
+    const r = await rig()
+    const { docker } = stallOnce(r, ['run'])
+    const error = await dockerStartNeo({ ...r.config, docker })(OPTIONS).catch(
+      (caught) => caught,
+    )
+    expect(error).toBeInstanceOf(NeoLeftBehindError)
+    expect((error as Error).message).toMatch(
+      /^Neo did not start \(docker run did not finish within 0\.1 s and was killed\), and removing what it had made was not confirmed \(Docker may still make what that command asked for\)/,
+    )
+    expect(r.fake.volumes.size).toBe(0)
+  })
+
+  test('a removal that stalls after a failed start is NeoLeftBehindError', async () => {
+    const r = await rig({ fileState: 'partial' })
+    const { docker } = stallOnce(r, ['rm'])
+    const error = await dockerStartNeo({ ...r.config, docker })(OPTIONS).catch(
+      (caught) => caught,
+    )
+    expect(error).toBeInstanceOf(NeoLeftBehindError)
+    expect((error as Error).message).toMatch(
+      /was not confirmed \(docker rm did not finish within 0\.1 s and was killed\)/,
+    )
+  })
 })
 
 describe('Jev', () => {
@@ -413,6 +483,31 @@ describe('run', () => {
     )
     await neo.stop()
     await nothingLeft(r)
+  })
+
+  test('Neo gone while Docker cannot say why is still NeoDownError', async () => {
+    const r = await rig()
+    let stall = false
+    const docker: Docker = (args, signal) =>
+      stall && args[0] === 'inspect'
+        ? new Promise(() => {})
+        : r.fake.docker(args, signal)
+    const neo = await dockerStartNeo({
+      ...r.config,
+      docker: withDeadlines(docker, (args) =>
+        args[0] === 'inspect' ? 100 : 10_000,
+      ),
+    })(OPTIONS)
+    started.push(neo)
+    await r.fake.docker(['kill', neo.containerId])
+    stall = true
+    const error = await neo
+      .run({ code: 'again', step: 1, by: 'model', timeoutMs: 1_000 })
+      .catch((caught) => caught)
+    expect(error).toBeInstanceOf(NeoDownError)
+    expect((error as Error).message).toMatch(
+      /; Docker did not report the container's state \(docker inspect did not finish within 0\.1 s and was killed\)$/,
+    )
   })
 
   test('a run Neo never answers is NeoDownError once the reply grace has passed', async () => {
@@ -588,6 +683,24 @@ describe('collectEvidence and stop', () => {
     )
     await neo.stop()
     await nothingLeft(r)
+  })
+
+  test('a removal that stalls fails stop at its deadline, unconfirmed; the next stop removes everything', async () => {
+    for (const prefix of [['rm'], ['volume', 'rm']]) {
+      const r = await rig()
+      const { docker, ended } = stallOnce(r, prefix)
+      const neo = await dockerStartNeo({ ...r.config, docker })(OPTIONS)
+      started.push(neo)
+      const error = await neo.stop().catch((caught) => caught)
+      expect(error).toBeInstanceOf(DockerTimeoutError)
+      expect((error as Error).message).toBe(
+        `docker ${prefix.join(' ')} did not finish within 0.1 s and was killed`,
+      )
+      expect(ended).toEqual([expect.arrayContaining(prefix)])
+      expect(r.fake.volumes.size).toBe(1)
+      await neo.stop()
+      await nothingLeft(r)
+    }
   })
 })
 

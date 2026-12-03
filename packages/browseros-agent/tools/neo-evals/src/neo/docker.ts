@@ -4,6 +4,9 @@
  * that leads to a removal filters by those labels and by nothing else. Other jobs run the same
  * `neo-sdk` image on this machine right now (neo-grpo, neo-viewer, the owner's own Neo), so a
  * filter by image, name or ancestor could reach their objects; a label filter cannot.
+ *
+ * Every command has a deadline (`commandDeadlineMs`). A Docker Desktop that stalls would otherwise
+ * hold the readiness loop or a teardown forever, with the container and the score report pending.
  */
 
 export interface DockerResult {
@@ -12,22 +15,116 @@ export interface DockerResult {
   readonly stderr: string
 }
 
-/** Runs one `docker` command. The real one spawns the CLI; unit tests pass an in-memory fake. */
-export type Docker = (args: readonly string[]) => Promise<DockerResult>
+/**
+ * Runs one `docker` command. Aborting `signal` ends it: the real one kills the CLI process. Unit
+ * tests pass an in-memory fake.
+ */
+export type Docker = (
+  args: readonly string[],
+  signal?: AbortSignal,
+) => Promise<DockerResult>
 
-export const dockerCli: Docker = async (args) => {
-  const child = Bun.spawn(['docker', ...args], {
-    stdin: 'ignore',
-    stdout: 'pipe',
-    stderr: 'pipe',
-  })
-  const [stdout, stderr, code] = await Promise.all([
-    new Response(child.stdout).text(),
-    new Response(child.stderr).text(),
-    child.exited,
-  ])
-  return { code, stdout, stderr }
+/**
+ * A command killed at its deadline. The daemon may still finish what it was asked after its CLI
+ * is gone, so nothing such a command did is taken as done: a removal is unconfirmed, and an object
+ * it was making may still appear.
+ */
+export class DockerTimeoutError extends Error {
+  override readonly name = 'DockerTimeoutError'
+
+  constructor(
+    readonly args: readonly string[],
+    readonly ms: number,
+  ) {
+    super(
+      `docker ${commandName(args)} did not finish within ${ms / 1_000} s and was killed`,
+    )
+  }
+
+  /** It asked Docker to make a container or a volume. */
+  get creates(): boolean {
+    const [command, sub] = this.args
+    return command === 'run' || (command === 'volume' && sub === 'create')
+  }
 }
+
+/** Reads answer in moments; a change may wait on the disk of a busy Docker Desktop VM. */
+const READ_DEADLINE_MS = 30_000
+const CHANGE_DEADLINE_MS = 120_000
+
+/**
+ * How long one command may run before it is killed. `stop --time N` first waits up to N seconds
+ * for the container to quit, so it gets those seconds on top of a change's deadline.
+ */
+export function commandDeadlineMs(args: readonly string[]): number {
+  const [command = '', sub = ''] = args
+  if (command === 'stop') {
+    const grace = Number(args[args.indexOf('--time') + 1])
+    // Without --time, Docker waits the container's own stop timeout, unknown here.
+    return (Number.isFinite(grace) ? grace : 60) * 1_000 + CHANGE_DEADLINE_MS
+  }
+  const changes =
+    command === 'run' ||
+    command === 'rm' ||
+    (command === 'volume' && (sub === 'create' || sub === 'rm'))
+  return changes ? CHANGE_DEADLINE_MS : READ_DEADLINE_MS
+}
+
+/**
+ * `docker` with a deadline on each command: past it, the command's signal is aborted (the real CLI
+ * is killed) and the call rejects with `DockerTimeoutError` at once, whether or not the command
+ * ever ends.
+ */
+export function withDeadlines(
+  docker: Docker,
+  deadlineMs: (args: readonly string[]) => number = commandDeadlineMs,
+): Docker {
+  return (args, signal) =>
+    new Promise((resolve, reject) => {
+      const ms = deadlineMs(args)
+      const deadline = new AbortController()
+      const timer = setTimeout(() => {
+        const error = new DockerTimeoutError(args, ms)
+        deadline.abort(error)
+        reject(error)
+      }, ms)
+      docker(
+        args,
+        signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal,
+      ).then(
+        (result) => {
+          clearTimeout(timer)
+          resolve(result)
+        },
+        (error: unknown) => {
+          clearTimeout(timer)
+          reject(error)
+        },
+      )
+    })
+}
+
+/** The CLI at `binary`, one process per command; aborting a command's signal SIGKILLs it. */
+export function spawnDocker(binary: string): Docker {
+  return async (args, signal) => {
+    const child = Bun.spawn([binary, ...args], {
+      stdin: 'ignore',
+      stdout: 'pipe',
+      stderr: 'pipe',
+      signal,
+      killSignal: 'SIGKILL',
+    })
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ])
+    return { code, stdout, stderr }
+  }
+}
+
+/** The `docker` CLI, every command bounded by `commandDeadlineMs`. */
+export const dockerCli: Docker = withDeadlines(spawnDocker('docker'))
 
 /** The stdout of a command that must succeed; otherwise an error naming the step. */
 export async function must(
@@ -167,7 +264,9 @@ function parseOwned(kind: OwnedObject['kind'], stdout: string): OwnedObject[] {
 /**
  * Removes the given objects, which must come from `listOwned`: containers first (after a graceful
  * stop when `stopSeconds` is set, so the browser quits cleanly), then the volumes they held. An
- * object that vanished in between is not an error; the caller re-lists to see what is left.
+ * object that vanished in between is not an error; the caller re-lists to see what is left. A
+ * command killed at its deadline throws (`DockerTimeoutError`): Docker is not answering, so the
+ * rest would stall too, and what it removed is unconfirmed.
  */
 export async function removeOwned(
   docker: Docker,
@@ -234,4 +333,12 @@ export const OWNER_PORTS: ReadonlySet<number> = new Set([9010, 9200])
 
 export function firstLine(text: string): string {
   return text.trim().split('\n')[0] ?? ''
+}
+
+/** `rm`, `volume rm`: what a person would call the command. */
+function commandName(args: readonly string[]): string {
+  const [command = '', sub] = args
+  return command === 'volume' || command === 'image'
+    ? `${command} ${sub ?? ''}`.trim()
+    : command
 }

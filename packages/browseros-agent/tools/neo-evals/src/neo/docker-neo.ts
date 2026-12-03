@@ -35,6 +35,7 @@ import {
 } from '../types'
 import {
   type Docker,
+  DockerTimeoutError,
   describeOwned,
   dockerCli,
   labelArgs,
@@ -264,7 +265,8 @@ async function start(
 /**
  * What a start that failed or was aborted throws, once it has removed what it made. When that
  * removal is not confirmed, part of this Neo may still be up, and the caller holds no instance to
- * stop: `NeoLeftBehindError`, so the attempt never claims its Neo removed.
+ * stop: `NeoLeftBehindError`, so the attempt never claims its Neo removed. That includes a create
+ * killed at its deadline, whose object Docker may still make after the removal has looked.
  */
 async function failedStart(
   error: unknown,
@@ -274,7 +276,10 @@ async function failedStart(
   signal: AbortSignal | undefined,
 ): Promise<unknown> {
   const unremoved = await removeInstance(config.docker, instance, files).then(
-    () => null,
+    () =>
+      error instanceof DockerTimeoutError && error.creates
+        ? 'Docker may still make what that command asked for'
+        : null,
     (failure: unknown) => errorText(failure),
   )
   const why = signal?.aborted
@@ -391,7 +396,8 @@ function instanceOf(ctx: {
 
 /**
  * Removes one instance's container (after a graceful stop) and volume, found by its label, then
- * its files. Throws while anything labelled with it is left, so `neoRemoved` is never claimed.
+ * its files. Throws while anything labelled with it is left, and when a Docker command was killed
+ * at its deadline, so `neoRemoved` is never claimed unconfirmed.
  */
 async function removeInstance(
   docker: Docker,
@@ -514,7 +520,13 @@ async function waitHealthy(
       health === 'unhealthy' ||
       late
     ) {
-      const logs = await config.docker(['logs', '--tail', '30', containerId])
+      // The logs only explain; a `logs` that times out must not hide the state found above.
+      const logs = await config
+        .docker(['logs', '--tail', '30', containerId])
+        .catch((failure: unknown) => ({
+          stdout: '',
+          stderr: `(no log lines: ${errorText(failure)})`,
+        }))
       throw new NeoDownError(
         `the container is ${state.code === 0 ? status : 'gone'}${health ? ` (${health})` : ''}${late ? ` after ${config.readyTimeoutMs / 1_000} s` : ''}; its last log lines:\n${logs.stdout}${logs.stderr}`.trim(),
       )
@@ -575,17 +587,25 @@ function isDown(error: unknown): boolean {
   )
 }
 
-/** `why`, with the container's state when it is no longer running. */
+/**
+ * `why`, with the container's state when it is no longer running. Never throws: the caller is
+ * already reporting Neo down, and a Docker that does not answer must not turn that into another
+ * error.
+ */
 async function containerNote(
   ctx: { readonly config: DockerNeoConfig; readonly containerId: string },
   why: string,
 ): Promise<string> {
-  const state = await ctx.config.docker([
-    'inspect',
-    '--format',
-    '{{.State.Status}} {{.State.ExitCode}}',
-    ctx.containerId,
-  ])
+  const state = await ctx.config
+    .docker([
+      'inspect',
+      '--format',
+      '{{.State.Status}} {{.State.ExitCode}}',
+      ctx.containerId,
+    ])
+    .catch((failure: unknown) => errorText(failure))
+  if (typeof state === 'string')
+    return `${why}; Docker did not report the container's state (${state})`
   if (state.code !== 0) return `${why}; the container is gone`
   const [status, exitCode] = state.stdout.trim().split(' ')
   return status === 'running'
