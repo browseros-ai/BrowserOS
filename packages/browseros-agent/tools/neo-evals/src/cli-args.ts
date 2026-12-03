@@ -287,7 +287,7 @@ run flags, with defaults:
   --judge-passes N     judge passes; each item takes the majority status (${s.judge.passes})
   --max-turns N        model turns per task (${s.limits.maxTurns})
   --max-minutes N      minutes per task (${s.limits.minutes})
-  --jev on|off         mount the Jev key and check the Jev helpers are offered (${s.jev ? 'on' : 'off'})
+  --jev on|off         mount the Jev key (${s.jev ? 'on' : 'off'}); on is refused until Jev's spend can be capped
   --image TAG          Neo image (default: the tag built from this checkout)
 
 grade flags: --judge-model, --judge-effort, --judge-passes (default: the judge the run recorded),

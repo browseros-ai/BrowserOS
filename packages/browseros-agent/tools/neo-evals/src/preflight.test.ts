@@ -125,7 +125,12 @@ describe('preflightRun', () => {
   it('stops at a missing key or an unpriced model, before Docker, the image or the benchmark', async () => {
     const { deps, touched } = runDeps({ env: {} })
     const result = await preflightRun(
-      { taskIds: ['cmub-042'], agent: DEFAULTS.agent, judge: madeUpJudge },
+      {
+        taskIds: ['cmub-042'],
+        agent: DEFAULTS.agent,
+        judge: madeUpJudge,
+        jev: false,
+      },
       deps,
     )
     expect(result).toEqual({
@@ -138,6 +143,26 @@ describe('preflightRun', () => {
     expect(touched).toEqual([])
   })
 
+  it('refuses --jev on, saying why, before Docker, the image or the benchmark', async () => {
+    const { deps, touched } = runDeps()
+    const result = await preflightRun(
+      {
+        taskIds: ['cmub-042'],
+        agent: DEFAULTS.agent,
+        judge: DEFAULTS.judge.model,
+        jev: true,
+      },
+      deps,
+    )
+    expect(result).toEqual({
+      ok: false,
+      problems: [
+        "--jev on is refused for now: with Jev, Neo's helpers call their own model on the mounted key, and the spend cap cannot hold that spend. Run with --jev off.",
+      ],
+    })
+    expect(touched).toEqual([])
+  })
+
   it('refuses an agent output cap of 0 before Docker, the image or the benchmark', async () => {
     const { deps, touched } = runDeps()
     const result = await preflightRun(
@@ -145,6 +170,7 @@ describe('preflightRun', () => {
         taskIds: ['cmub-042'],
         agent: { ...DEFAULTS.agent, maxOutputTokens: 0 },
         judge: DEFAULTS.judge.model,
+        jev: false,
       },
       deps,
     )
@@ -162,6 +188,7 @@ describe('preflightRun', () => {
         taskIds: ['cmub-020', 'cmub-042'],
         agent: DEFAULTS.agent,
         judge: DEFAULTS.judge.model,
+        jev: false,
         image: 'neo-sdk:pinned',
       },
       deps,
@@ -188,6 +215,7 @@ describe('preflightRun', () => {
         taskIds: ['cmub-042', 'cmub-999'],
         agent: DEFAULTS.agent,
         judge: DEFAULTS.judge.model,
+        jev: false,
       },
       deps,
     )
@@ -208,7 +236,12 @@ describe('preflightRun', () => {
       },
     })
     const result = await preflightRun(
-      { taskIds: [], agent: DEFAULTS.agent, judge: DEFAULTS.judge.model },
+      {
+        taskIds: [],
+        agent: DEFAULTS.agent,
+        judge: DEFAULTS.judge.model,
+        jev: false,
+      },
       deps,
     )
     expect(result).toEqual({

@@ -86,6 +86,7 @@ async function run(command: Extract<Command, { kind: 'run' }>) {
       taskIds: command.tasks,
       agent: command.settings.agent,
       judge: command.settings.judge.model,
+      jev: command.settings.jev,
       ...(command.image === undefined ? {} : { image: command.image }),
     },
     { env: process.env, models, dockerProblem, resolveImage, publicTask },

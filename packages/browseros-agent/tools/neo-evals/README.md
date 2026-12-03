@@ -35,7 +35,7 @@ From `tools/neo-evals`: `bun src/cli.ts <command>` (or `bun run start <command>`
 | `--judge-passes N` | 1 |
 | `--max-turns N` | 100 per task |
 | `--max-minutes N` | 90 per task |
-| `--jev on\|off` | off |
+| `--jev on\|off` | off; `on` is refused for now (see Jev below) |
 | `--image TAG` | the Neo image built from this checkout |
 
 `grade` takes `--judge-model`, `--judge-effort`, `--judge-passes` (default: the judge the run
@@ -43,8 +43,13 @@ recorded) and `--max-usd`.
 
 **Preflight.** Before any Neo starts and before any paid call, `run` checks the API key, both
 models, Docker, the image and every task; `grade` checks the key and the judge. Each model must be
-in pi-ai's catalog, have a price there, and support the chosen effort. Otherwise the CLI names the
-model and the reason and stops. It never swaps in another model or guesses a price.
+in pi-ai's catalog, have a price there, support the chosen effort, and have an output cap
+(`maxOutputTokens`) from 1 to the catalog's `maxTokens`. Otherwise the CLI names the model and the
+reason and stops. It never swaps in another model or guesses a price.
+
+**Jev.** With `--jev on`, Neo's helpers call their own model on the mounted key. That spend never
+passes through the runner, so the cap cannot hold it, and preflight refuses `--jev on`. The plumbing
+stays: Jev waits for a way to cap its spend.
 
 **Stopping.** A spend-cap refusal or Ctrl-C lets the current task remove its Neo (and finish its
 grading), then stops the run. Tasks not started get a `not_run` row. A second Ctrl-C does not skip

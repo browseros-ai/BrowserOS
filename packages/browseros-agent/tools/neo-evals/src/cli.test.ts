@@ -220,6 +220,15 @@ describe('the cli process', () => {
     expect(result.stderr).not.toContain('Docker')
   })
 
+  it('refuses --jev on before Docker: the cap cannot hold what Jev spends', () => {
+    const result = cli(['run', '--jev', 'on'], { OPENAI_API_KEY: undefined })
+    expect(result.code).toBe(2)
+    expect(result.stderr).toContain(
+      "--jev on is refused for now: with Jev, Neo's helpers call their own model on the mounted key",
+    )
+    expect(result.stderr).not.toContain('Docker')
+  })
+
   it('prints usage for --help and exits 0', () => {
     const result = cli(['--help'])
     expect(result.code).toBe(0)
