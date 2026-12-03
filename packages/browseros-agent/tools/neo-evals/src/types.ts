@@ -269,6 +269,11 @@ export interface ReplyLine {
   readonly turn: number
   /** The reply's own text, as `TrajectoryStep.note` would hold it. Empty for a reply with none. */
   readonly text: string
+  /**
+   * The arguments of each tool call in the reply, as JSON text, as far as the model wrote them. A
+   * script that the output cap cut off never runs, so no step holds it; the leak check reads it here.
+   */
+  readonly calls: readonly string[]
   /** True when the output cap cut the reply off, so it reached neither Neo nor the answer. */
   readonly cutOff: boolean
 }
@@ -375,7 +380,7 @@ export type Status =
 /** One place the leak check matched. Names item ids, markers and steps, never rubric text. */
 export interface LeakHit {
   readonly rule: 'answer_key_address' | 'rubric_wording'
-  /** The step it was seen in; null for `answer.md`. */
+  /** The step it was seen in; null for `answer.md` and for a reply in `replies.jsonl` that reached no step. */
   readonly step: number | null
   readonly where: 'page' | 'download' | 'script' | 'reply' | 'note' | 'answer'
   /** Rule 2: the rubric item whose wording matched. */
