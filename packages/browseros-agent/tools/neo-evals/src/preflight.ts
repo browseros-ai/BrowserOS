@@ -20,9 +20,15 @@ const FLAGS: Record<ModelRole, { model: string; effort: string }> = {
   judge: { model: '--judge-model', effort: '--judge-effort' },
 }
 
-/** The environment variable each provider's API key comes from. */
-const KEY_VARIABLES: Readonly<Record<string, string>> = {
-  openai: 'OPENAI_API_KEY',
+/**
+ * The environment variable each provider's API key comes from, and how its API keys start. pi-ai sends
+ * an OpenAI credential without `sk-` as a ChatGPT sign-in token, with no output limit in the request.
+ * The budget refuses such a call, so the key is refused here, before the run's first Neo.
+ */
+const KEYS: Readonly<
+  Record<string, { readonly variable: string; readonly prefix: string }>
+> = {
+  openai: { variable: 'OPENAI_API_KEY', prefix: 'sk-' },
 }
 
 /**
@@ -53,17 +59,22 @@ export function modelProblem(
   return null
 }
 
-/** One problem per provider whose API key is missing from `env`. */
+/** One problem per provider whose API key is missing from `env`, or is not an API key. */
 function keyProblems(
   choices: readonly ModelChoice[],
   env: Readonly<Record<string, string | undefined>>,
 ): string[] {
-  const variables = new Set(
-    choices.flatMap((choice) => KEY_VARIABLES[choice.provider] ?? []),
-  )
-  return [...variables]
-    .filter((variable) => !env[variable]?.trim())
-    .map((variable) => `${variable} is not set.`)
+  const keys = new Set(choices.flatMap(({ provider }) => KEYS[provider] ?? []))
+  return [...keys].flatMap(({ variable, prefix }) => {
+    const key = env[variable]
+    if (!key?.trim()) return [`${variable} is not set.`]
+    // Tested as pi-ai tests it: the value as it is, untrimmed.
+    if (!key.startsWith(prefix))
+      return [
+        `${variable} does not start with ${prefix}, so pi-ai would send it as a ChatGPT sign-in token, without the output limit the spend cap holds for. Set an OpenAI API key.`,
+      ]
+    return []
+  })
 }
 
 export interface GradePreflightDeps {

@@ -42,7 +42,8 @@ From `tools/neo-evals`: `bun src/cli.ts <command>` (or `bun run start <command>`
 recorded) and `--max-usd`.
 
 **Preflight.** Before any Neo starts and before any paid call, `run` checks the API key, both
-models, Docker, the image and every task; `grade` checks the key and the judge. Each model must be
+models, Docker, the image and every task; `grade` checks the key and the judge. The key must be an
+OpenAI API key, which starts with `sk-` (see Spend cap). Each model must be
 in pi-ai's catalog, have a price there, support the chosen effort, and have an output cap
 (`maxOutputTokens`) from 1 to the catalog's `maxTokens`. Otherwise the CLI names the model and the
 reason and stops. It never swaps in another model or guesses a price.

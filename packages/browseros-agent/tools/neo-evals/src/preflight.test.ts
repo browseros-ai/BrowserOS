@@ -143,6 +143,28 @@ describe('preflightRun', () => {
     expect(touched).toEqual([])
   })
 
+  it('refuses an OpenAI key that is not an API key, before Docker, the image or the benchmark', async () => {
+    const { deps, touched } = runDeps({
+      env: { OPENAI_API_KEY: 'eyJhbGciOiJSUzI1NiJ9.a-sign-in-token' },
+    })
+    const result = await preflightRun(
+      {
+        taskIds: ['cmub-042'],
+        agent: DEFAULTS.agent,
+        judge: DEFAULTS.judge.model,
+        jev: false,
+      },
+      deps,
+    )
+    expect(result).toEqual({
+      ok: false,
+      problems: [
+        expect.stringContaining('OPENAI_API_KEY does not start with sk-'),
+      ],
+    })
+    expect(touched).toEqual([])
+  })
+
   it('refuses --jev on, saying why, before Docker, the image or the benchmark', async () => {
     const { deps, touched } = runDeps()
     const result = await preflightRun(
@@ -259,6 +281,15 @@ describe('preflightGrade', () => {
         models: catalog(),
       }),
     ).toEqual([])
+  })
+
+  it('refuses a key that is not an OpenAI API key, as run does', () => {
+    expect(
+      preflightGrade(DEFAULTS.judge.model, {
+        env: { OPENAI_API_KEY: ' sk-with-a-leading-space' },
+        models: catalog(),
+      }),
+    ).toEqual([expect.stringContaining('does not start with sk-')])
   })
 
   it('refuses a missing key and an unpriced judge: grading pays for the judge', () => {
