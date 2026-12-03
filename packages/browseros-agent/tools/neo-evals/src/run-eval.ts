@@ -85,7 +85,10 @@ export interface RunSummary {
   readonly summary: string
   /** Settled spend of this invocation, agent and judge. */
   readonly usd: number
-  /** Why the run stopped before its last task, or null when every task ran. */
+  /**
+   * What stopped it early: the spend cap or a Neo left behind before the last task, or Ctrl-C at any
+   * point, the last task included. Null when nothing did.
+   */
   readonly stoppedBy: StopCause | null
 }
 
@@ -212,12 +215,16 @@ export async function runEval(
     `run ${runDir}: ${tasks.length} task(s); agent ${settings.agent.modelId} (${settings.agent.effort}), judge ${settings.judge.model.modelId} (${settings.judge.model.effort}, ${settings.judge.passes} pass); cap ${usd(settings.maxUsd)}; ${settings.limits.maxTurns} turns and ${settings.limits.minutes} min per task; Jev ${settings.jev ? 'on' : 'off'}; image ${settings.image}`,
   )
 
+  // The first cause wins. Ctrl-C is recorded the moment it comes, not at the next task: in the
+  // last task there is no next task, and the exit code must still say the user stopped the run.
+  let stoppedBy: StopCause | null = null
   // Ctrl-C aborts `interrupt`; the current attempt sees it and tears down. Further presses only
   // say what is still running: nothing here ever leaves a Neo behind to exit sooner.
   const interrupt = new AbortController()
   let inAttempt = false
   const stopListening = (deps.interrupts ?? processInterrupts)(() => {
     if (!interrupt.signal.aborted) {
+      stoppedBy ??= 'interrupted'
       log(
         inAttempt
           ? 'Ctrl-C: stopping the run; removing this task’s Neo first.'
@@ -232,14 +239,9 @@ export async function runEval(
   })
 
   const verdicts: Verdict[] = []
-  let stoppedBy: StopCause | null = null
   try {
     for (const [index, task] of tasks.entries()) {
-      stoppedBy ??= budget.refused()
-        ? 'spend_cap'
-        : interrupt.signal.aborted
-          ? 'interrupted'
-          : null
+      stoppedBy ??= budget.refused() ? 'spend_cap' : null
       if (stoppedBy !== null) {
         verdicts.push(ungraded(task, 'not_run', null, []))
         continue
@@ -270,7 +272,7 @@ export async function runEval(
             ]),
           ),
         )
-        stoppedBy = 'neo_not_removed'
+        stoppedBy ??= 'neo_not_removed'
         log(`${task.id}: ${notRemovedNote(task.id)}`)
         continue
       }

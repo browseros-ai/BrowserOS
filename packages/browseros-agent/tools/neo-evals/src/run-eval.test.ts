@@ -239,6 +239,67 @@ describe('runEval', () => {
     )
   })
 
+  it('records Ctrl-C in the only task, which has no next task to notice it', async () => {
+    let press = () => {}
+    const interrupts: InterruptSource = (onInterrupt) => {
+      press = onInterrupt
+      return () => {}
+    }
+    const { models, startNeo } = bench({
+      scripts: { 'fix-001': 'loop' },
+      neo: () => ({
+        reply: (request) => {
+          if (request.step === 2) press()
+          return {}
+        },
+      }),
+    })
+    const summary = await runEval(
+      { tasks: TASKS.slice(0, 1), settings, runsRoot: join(root, 'runs') },
+      {
+        models,
+        startNeo,
+        clock: systemClock,
+        interrupts,
+        grade,
+        log: () => {},
+      },
+    )
+    expect(statuses(summary.verdicts)).toEqual([
+      ['fix-001', 'incomplete:interrupted'],
+    ])
+    expect(summary.stoppedBy).toBe('interrupted')
+  })
+
+  it('records Ctrl-C that lands while the last task is graded', async () => {
+    let press = () => {}
+    const interrupts: InterruptSource = (onInterrupt) => {
+      press = onInterrupt
+      return () => {}
+    }
+    const { models, startNeo } = bench()
+    const summary = await runEval(
+      { tasks: TASKS, settings, runsRoot: join(root, 'runs') },
+      {
+        models,
+        startNeo,
+        clock: systemClock,
+        interrupts,
+        grade: async (input) => {
+          if (input.taskId === 'fix-002') press()
+          return grade(input)
+        },
+        log: () => {},
+      },
+    )
+    // The grading in progress finishes; nothing was left to stop, yet the user did stop the run.
+    expect(statuses(summary.verdicts)).toEqual([
+      ['fix-001', 'scored'],
+      ['fix-002', 'scored'],
+    ])
+    expect(summary.stoppedBy).toBe('interrupted')
+  })
+
   it('grades a task the time limit ended, on the evidence it left', async () => {
     let fire = () => {}
     const clock: Clock = {

@@ -259,6 +259,15 @@ describe('the exit code', () => {
     ).toBe(1)
   })
 
+  it('is 130 after Ctrl-C, even when every task got graded', () => {
+    expect(
+      exitCode({
+        stoppedBy: 'interrupted',
+        verdicts: rows('scored', 'scored'),
+      }),
+    ).toBe(130)
+  })
+
   it('is 1 when a Neo was left behind and the run stopped there', () => {
     expect(
       exitCode({
