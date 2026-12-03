@@ -9,6 +9,8 @@ import { describe, expect, it } from 'bun:test'
 import type { AssistantMessage, Context, Message } from '@earendil-works/pi-ai'
 import { createModels } from '@earendil-works/pi-ai/models'
 import { openaiProvider } from '@earendil-works/pi-ai/providers/openai'
+import { isContextOverflow } from '@earendil-works/pi-ai/utils/overflow'
+import { isRetryableAssistantError } from '@earendil-works/pi-ai/utils/retry'
 import { budgetedModels } from './budget'
 
 /** gpt-6.2-sol, USD per token: its window, then the tier for an input above 272,000 tokens. */
@@ -122,22 +124,74 @@ describe('the request that goes out', () => {
       ])
     })
 
-  it('keeps what the caller’s own hooks do', async () => {
+  it('still reaches the caller’s own hooks, which may look at it', async () => {
     const { budget, model, options, sent } = openAi([answers(100)])
+    const looks: Array<(body: unknown) => unknown> = [
+      () => undefined,
+      (body) => body,
+      (body) => ({ ...(body as object) }),
+    ]
     const statuses: number[] = []
+    for (const onPayload of looks)
+      await budget.models.completeSimple(model, HELLO, {
+        ...options,
+        onPayload,
+        onResponse: ({ status }) => void statuses.push(status),
+      })
 
-    await budget.models.completeSimple(model, HELLO, {
-      ...options,
-      onPayload: (body) => ({ ...(body as object), metadata: { mine: 'yes' } }),
-      onResponse: ({ status }) => void statuses.push(status),
-    })
-
-    expect(sent[0]).toMatchObject({
-      metadata: { mine: 'yes' },
-      service_tier: 'default',
-    })
-    expect(statuses).toEqual([200])
+    expect(sent).toHaveLength(looks.length)
+    expect(statuses).toEqual([200, 200, 200])
+    expect(budget.refused()).toBe(false)
   })
+})
+
+/** The part of a request body these tests change. */
+interface Body {
+  max_output_tokens: number
+  input: unknown[]
+}
+
+describe('a hook that changes the request', () => {
+  const more = { role: 'user', content: 'x'.repeat(300_000) }
+  const edits: Record<string, (body: Body) => unknown> = {
+    'returns a higher output limit': (body) => ({
+      ...body,
+      max_output_tokens: 128_000,
+    }),
+    'returns more input': (body) => ({ ...body, input: [...body.input, more] }),
+    'raises the output limit in place': (body) => {
+      body.max_output_tokens = 128_000
+    },
+    'adds input in place, and returns the same body': (body) => {
+      body.input.push(more)
+      return body
+    },
+  }
+  for (const path of PATHS)
+    for (const [what, edit] of Object.entries(edits))
+      it(`is refused through ${path} before anything is sent, at no cost: it ${what}`, async () => {
+        const { budget, model, options, sent, ask } = openAi(
+          [answers(100)],
+          FULL_WINDOW_USD,
+        )
+        let told = 0
+        budget.onRefuse(() => told++)
+
+        const reply = await budget.models[path](model, HELLO, {
+          ...options,
+          onPayload: (body) => edit(body as Body),
+        }).result()
+
+        expect(sent).toEqual([])
+        expect(budget.spent()).toBe(0)
+        expect([budget.refused(), told]).toEqual([true, 1])
+        expect(reply.stopReason).toBe('error')
+        expect(reply.errorMessage).toContain('out of budget')
+        expect(isRetryableAssistantError(reply)).toBe(false)
+        expect(isContextOverflow(reply, model.contextWindow)).toBe(false)
+        // Its hold is free again: the cap has room for exactly one such call.
+        expect((await ask(HELLO)).stopReason).toBe('stop')
+      })
 })
 
 describe('the output limit', () => {
