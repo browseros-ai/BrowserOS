@@ -5,6 +5,7 @@ import {
   mkdir,
   mkdtemp,
   open,
+  readdir,
   readFile,
   rm,
   stat,
@@ -60,6 +61,29 @@ async function twoTaskRelease(root: string) {
     }),
   )
   return loadRelease(FIXTURE_PINS, root)
+}
+
+/** A run in which both tasks were scored, each with its sealed folder. */
+async function scoredRun() {
+  const { models, startNeo } = bench()
+  return runEval(
+    { tasks: TASKS, settings, runsRoot: join(root, 'runs') },
+    {
+      models,
+      startNeo,
+      clock: systemClock,
+      interrupts: quiet,
+      grade,
+      log: () => {},
+    },
+  )
+}
+
+/** The re-grade staging folders inside a run. */
+async function stagings(run: { runDir: string }): Promise<string[]> {
+  return (await readdir(run.runDir)).filter((name) =>
+    name.startsWith('.regrade-'),
+  )
 }
 
 let root = ''
@@ -510,6 +534,125 @@ describe('gradeRun', () => {
     expect(existsSync(join(run.runDir, 'scores.csv'))).toBe(true)
   })
 
+  it('publishes a re-grade only once every task is graded', async () => {
+    const run = await scoredRun()
+    const verdictFile = join(run.runDir, 'cmub-042', 'verdict.json')
+    const sealedFile = join(run.runDir, '.sealed', 'cmub-042', 'rubric.json')
+    const inodes = async () => ({
+      verdict: (await stat(verdictFile)).ino,
+      sealed: (await stat(sealedFile)).ino,
+    })
+    const before = await inodes()
+    let duringSecond: unknown = null
+    const regraded = await gradeRun(
+      { runDir: run.runDir, judge: settings.judge, maxUsd: 1 },
+      {
+        models: bench().models,
+        interrupts: quiet,
+        log: () => {},
+        grade: async (input) => {
+          if (input.taskId === 'cmub-020')
+            duringSecond = { ...(await inodes()), staging: await stagings(run) }
+          return grade(input)
+        },
+      },
+    )
+    // While the second task was graded, the first one's new results were still staged.
+    expect(duringSecond).toEqual({
+      ...before,
+      staging: [expect.stringMatching(/^\.regrade-/)],
+    })
+    const after = await inodes()
+    expect(after.verdict).not.toBe(before.verdict)
+    expect(after.sealed).not.toBe(before.sealed)
+    expect(await stagings(run)).toEqual([])
+    expect(statuses(regraded.verdicts)).toEqual([
+      ['cmub-042', 'scored'],
+      ['cmub-020', 'scored'],
+    ])
+  })
+
+  it('drops a re-grade stopped by Ctrl-C, keeping the earlier results whole', async () => {
+    const run = await scoredRun()
+    const files = [
+      'cmub-042/verdict.json',
+      'cmub-020/verdict.json',
+      'scores.csv',
+      '.sealed/cmub-042/judge-verdict.json',
+    ].map((file) => join(run.runDir, file))
+    const snapshot = () =>
+      Promise.all(
+        files.map(async (file) => ({
+          text: await readFile(file, 'utf8'),
+          ino: (await stat(file)).ino,
+        })),
+      )
+    const before = await snapshot()
+    let press = () => {}
+    const interrupts: InterruptSource = (onInterrupt) => {
+      press = onInterrupt
+      return () => {}
+    }
+    const lines: string[] = []
+    const regraded = await gradeRun(
+      // Three passes, so a published re-grade would differ from the run's own verdicts.
+      {
+        runDir: run.runDir,
+        judge: { ...settings.judge, passes: 3 },
+        maxUsd: 1,
+      },
+      {
+        models: bench().models,
+        interrupts,
+        log: (line) => lines.push(line),
+        grade: async (input) => {
+          press()
+          return grade(input)
+        },
+      },
+    )
+    expect(regraded.stoppedBy).toBe('interrupted')
+    // The task being graded finished; the next one never started.
+    expect(statuses(regraded.verdicts)).toEqual([['cmub-042', 'scored']])
+    expect(await snapshot()).toEqual(before)
+    expect(await stagings(run)).toEqual([])
+    expect(lines).toContain(
+      'stopped by Ctrl-C: nothing was published; the earlier verdicts and scores.csv stand',
+    )
+  })
+
+  it('swaps the sealed folder whole, so no file of an earlier grading stays', async () => {
+    const first = bench()
+    const run = await runEval(
+      { tasks: TASKS, settings, runsRoot: join(root, 'runs') },
+      {
+        models: first.models,
+        startNeo: first.startNeo,
+        clock: systemClock,
+        interrupts: quiet,
+        grade: async (input) => {
+          if (input.taskId === 'cmub-042') throw new TypeError('boom')
+          return grade(input)
+        },
+        log: () => {},
+      },
+    )
+    const sealed = join(run.runDir, '.sealed', 'cmub-042')
+    expect(existsSync(join(sealed, 'grade-error.txt'))).toBe(true)
+
+    const regraded = await gradeRun(
+      { runDir: run.runDir, judge: settings.judge, maxUsd: 1 },
+      { models: bench().models, interrupts: quiet, grade, log: () => {} },
+    )
+    expect(statuses(regraded.verdicts)[0]).toEqual(['cmub-042', 'scored'])
+    expect(existsSync(join(sealed, 'grade-error.txt'))).toBe(false)
+    expect(existsSync(join(sealed, 'judge-verdict.json'))).toBe(true)
+    expect((await stat(join(run.runDir, '.sealed'))).mode & 0o777).toBe(0o700)
+    expect(
+      (await json<Verdict>(run.runDir, 'cmub-042', 'verdict.json')).status,
+    ).toBe('scored')
+  })
+
   it('still sends every attempt to the grader after a refusal: a leak needs no judge call', async () => {
     const first = bench({
       neo: (taskId) =>
@@ -545,8 +688,8 @@ describe('gradeRun', () => {
       ['cmub-020', 'invalid_leak'],
     ])
 
-    // A priced judge whose worst case (a full 272,000-token window) is far past a $0.01 cap: the
-    // budget refuses its call before it is sent.
+    // A priced judge whose output cap alone (64,000 tokens at $10/M, $0.64) is far past a $0.01
+    // cap: the budget refuses its call before it is sent.
     const again = bench({
       judgeCost: { input: 1, output: 10, cacheRead: 0.1, cacheWrite: 2 },
     })

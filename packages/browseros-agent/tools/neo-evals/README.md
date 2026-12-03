@@ -19,7 +19,7 @@ From `tools/neo-evals`: `bun src/cli.ts <command>` (or `bun run start <command>`
 | Command | What it does |
 |---|---|
 | `run` | Runs the tasks, grades each one after its Neo is removed, writes `scores.csv` |
-| `grade <run-dir>` | Re-grades a run from its files and rewrites `scores.csv`. No Docker, no agent. A new invocation gets a new spend cap |
+| `grade <run-dir>` | Re-grades a run from its files and rewrites `scores.csv`. No Docker, no agent. A new invocation gets a new spend cap. The new results replace the old ones only once every task is graded |
 | `cleanup` | Removes Docker objects a crashed run left behind, found by this tool's label only |
 
 `run` flags (defaults from `DEFAULTS` in `src/types.ts`):
@@ -53,8 +53,10 @@ stays: Jev waits for a way to cap its spend.
 
 **Stopping.** A spend-cap refusal or Ctrl-C lets the current task remove its Neo (and finish its
 grading), then stops the run. Tasks not started get a `not_run` row. A second Ctrl-C does not skip
-the teardown. Exit codes: 0, every task scored or leaked; 1, some task incomplete or not run;
-2, a usage error or a preflight refusal; 130, stopped by Ctrl-C.
+the teardown. A Neo that could not be removed also stops the run: run `cleanup`, then run that task
+again. Ctrl-C during `grade` lets the current task's grading finish, then drops the re-grade and
+keeps the earlier results. Exit codes: 0, every task scored or leaked; 1, some task incomplete or
+not run; 2, a usage error or a preflight refusal; 130, stopped by Ctrl-C.
 
 ## Judge
 
@@ -70,7 +72,9 @@ Runs live outside the repo: `$NEO_EVALS_HOME/runs/<stamp>/` (default `~/.cache/n
 runs/<stamp>/
   run.json              # the selected tasks and the run settings; grade rebuilds every row from it
   scores.csv            # task_id,title,model,final_score,item_credit,zeroed,minutes,status
-  .sealed/<task>/       # 0700, grader only: rubric.json, judge-request.json, judge-verdict.json
+  .sealed/<task>/       # 0700, grader only: rubric.json, judge-request.json, judge-verdict.json,
+                        #   and grade-error.txt when grading threw (verdict.json names only its class)
+  .regrade-*/           # a re-grade in progress; removed when it is published or dropped
   <task>/
     instruction.md      # the task's instruction and start URL
     attempt.json        # how the attempt ended, written after Neo is removed, always
