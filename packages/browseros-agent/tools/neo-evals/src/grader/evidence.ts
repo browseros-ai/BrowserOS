@@ -9,7 +9,12 @@
 
 import { lstat, readFile, realpath } from 'node:fs/promises'
 import { resolve, sep } from 'node:path'
-import type { AttemptRecord, NeoRunLine, TrajectoryStep } from '../types'
+import type {
+  AttemptRecord,
+  DownloadedFile,
+  NeoRunLine,
+  TrajectoryStep,
+} from '../types'
 import type { ChosenScreenshot, LoadedScreenshot, OutputFile } from './packet'
 
 export interface Attempt {
@@ -33,10 +38,42 @@ export async function readAttempt(dir: string): Promise<Attempt> {
   return {
     record: JSON.parse(record) as AttemptRecord,
     steps: steps.records,
-    runs: runs.records,
+    runs: runs.records.map(withAddresses),
     answer: await readText(dir, 'answer.md'),
     tornLines: [...steps.torn, ...runs.torn],
   }
+}
+
+/**
+ * The line with the address of every download in its entries. A run saved before entries had a `url`
+ * holds the addresses in `raw`, Neo's own record, only, and a re-grade must find an answer key there too.
+ * Entries pair up by place: the runner writes one for each of Neo's, in Neo's order, while names repeat.
+ * An address that is still in no entry gets one of its own.
+ */
+function withAddresses(line: NeoRunLine): NeoRunLine {
+  if (line.kind !== 'run') return line
+  const recorded = recordedDownloads(line.raw)
+  const entries = line.downloads.map((entry, place) => ({
+    ...entry,
+    url: entry.url ?? recorded[place]?.url ?? null,
+  }))
+  const listed = new Set(entries.map(({ url }) => url))
+  const unlisted = recorded.filter(({ url }) => url && !listed.has(url))
+  return { ...line, downloads: [...entries, ...unlisted] }
+}
+
+/** The downloads in Neo's own record. What is not as Neo writes it reads as absent. */
+function recordedDownloads(raw: unknown): DownloadedFile[] {
+  const { downloads } = (raw ?? {}) as { downloads?: unknown }
+  if (!Array.isArray(downloads)) return []
+  return downloads
+    .filter((entry) => typeof entry === 'object' && entry !== null)
+    .map(({ suggestedFilename, url, size }: Record<string, unknown>) => ({
+      name: typeof suggestedFilename === 'string' ? suggestedFilename : '',
+      url: typeof url === 'string' ? url : null,
+      size: typeof size === 'number' ? size : 0,
+      file: null,
+    }))
 }
 
 async function readText(dir: string, file: string): Promise<string | null> {
