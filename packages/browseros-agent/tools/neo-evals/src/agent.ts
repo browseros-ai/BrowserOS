@@ -311,16 +311,23 @@ function finalAnswer(reply: AssistantMessage | null): string | null {
   return reply && reply.stopReason !== 'length' ? replyText(reply) : null
 }
 
-/** Keeps `limit` characters of `text`, from both ends: the value starts it, Neo's notes end it. */
+/**
+ * At most `limit` characters of `text`, the marker for the cut included. Both ends stay: the value starts a
+ * reply, Neo's notes end it.
+ */
 function clipMiddle(
   text: string,
   limit: number,
 ): { text: string; clipped: boolean } {
   if (text.length <= limit) return { text, clipped: false }
-  const head = text.slice(0, Math.ceil(limit * 0.6))
-  const tail = text.slice(text.length - (limit - head.length))
-  const marker = `[… ${text.length - limit} characters of this reply were cut here …]`
-  return { text: `${head}\n${marker}\n${tail}`, clipped: true }
+  const marker = (cut: number) =>
+    `\n[… ${cut} characters of this reply were cut here …]\n`
+  // Room for the longest marker this reply can need.
+  const kept = Math.max(0, limit - marker(text.length).length)
+  const head = text.slice(0, Math.ceil(kept * 0.6))
+  const tail = text.slice(text.length - (kept - head.length))
+  const clipped = head + marker(text.length - kept) + tail
+  return { text: clipped, clipped: true }
 }
 
 /**
