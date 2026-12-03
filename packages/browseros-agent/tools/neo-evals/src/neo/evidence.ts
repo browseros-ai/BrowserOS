@@ -15,6 +15,7 @@
 
 import { appendFile, mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { operations, recordWhole } from '../run-record'
 import {
   type DownloadedFile,
   type EvidenceSummary,
@@ -147,28 +148,6 @@ async function readRun(
 }
 
 /**
- * Whether Neo's record holds the whole run. Neo's own `complete` says the run ended and its
- * screenshot work finished, but a Neo that restarts marks the runs it cut off complete too. So a
- * record is also partial when Neo dropped operation events under disk pressure (`traceGaps`),
- * stopped or lost its store before the run's end was kept (status `interrupted`, or the restart
- * marker `codeWithheld`; the end is what records downloads and last screenshots), or lists fewer
- * operations than it counted. Values cut to Neo's storage bound (`resultTruncated`) leave a record
- * whole.
- */
-function recordWhole(record: RawRecord): boolean {
-  const gaps = typeof record.traceGaps === 'number' ? record.traceGaps : 0
-  const counted =
-    typeof record.operationCount === 'number' ? record.operationCount : 0
-  return (
-    record.complete === true &&
-    gaps === 0 &&
-    record.status !== 'interrupted' &&
-    record.codeWithheld !== 'unavailable' &&
-    operations(record).length >= counted
-  )
-}
-
-/**
  * A read failed. If the host API does not answer even its settings, Neo is gone as a whole and
  * no later read can succeed: that is `NeoDownError`, not a run of `missing` lines.
  */
@@ -199,14 +178,6 @@ async function fetchFile(
     await failUnlessReachable(source, error)
     return { error: errorText(error) }
   }
-}
-
-function operations(record: RawRecord): RawRecord[] {
-  return Array.isArray(record.operations)
-    ? record.operations.filter(
-        (op): op is RawRecord => typeof op === 'object' && op !== null,
-      )
-    : []
 }
 
 function pageOf(op: RawRecord): { url: string; title: string } | null {
