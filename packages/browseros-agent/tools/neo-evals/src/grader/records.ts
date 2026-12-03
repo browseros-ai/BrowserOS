@@ -36,18 +36,29 @@ function unlogged(count: number, logged: readonly number[]): number[] {
 }
 
 /**
- * The agent counts a turn as it writes down its reply, an empty one too, so each turn has a line. It can have
- * more: a reply that broke off has a line and counts as no turn, so it shares the number of the reply asked
- * again, or has the one after the last. A model call that failed before any word has neither.
+ * The agent counts a turn as it writes down its reply, an empty one too, so each turn has a line. A reply that
+ * broke off has a line and counts as no turn: it shares the number of the reply asked again, or has the one
+ * after the last. Only the number of lines can tell that such a line is gone. A model call that failed before
+ * any word has neither.
  */
 function missingReplies({ record, replies }: Attempt): string[] {
-  if (replies === null) return []
-  const logged = replies.map(({ turn }) => turn)
-  return numbered(
-    'no line in replies.jsonl',
-    'turn',
-    unlogged(record.turns, logged),
-  )
+  const lines = replies?.length ?? 0
+  // An older runner did not count the lines, and one before that kept no replies. Neither is a gap.
+  const { replyLines = lines } = record
+  const turns = replies
+    ? unlogged(
+        record.turns,
+        replies.map(({ turn }) => turn),
+      )
+    : []
+  return [
+    ...(lines === replyLines
+      ? []
+      : [
+          `whole lines in replies.jsonl: ${lines}, but attempt.json counts ${replyLines}`,
+        ]),
+    ...numbered('no line in replies.jsonl', 'turn', turns),
+  ]
 }
 
 function missingRuns({ record, steps, runs }: Attempt): string[] {

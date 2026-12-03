@@ -104,6 +104,7 @@ export function attemptRecord(
     toolsSeen: ['run'],
     settings: { ...DEFAULTS, image: 'neo-sdk:fixture' },
     repliesKept: true,
+    replyLines: 3,
     ...overrides,
   }
 }
@@ -147,6 +148,7 @@ export async function writeAttempt(
         missingFiles: 0,
       },
       repliesKept: replies ? true : undefined,
+      replyLines: replies?.length,
     }),
     files = {},
   }: AttemptFiles = {},

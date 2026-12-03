@@ -104,12 +104,38 @@ test.each<[string, Partial<Attempt>, string[]]>([
   [
     'the reply of one turn',
     { replies: repliesIn(1, 2) },
-    ['no line in replies.jsonl: turn 3'],
+    [
+      'whole lines in replies.jsonl: 2, but attempt.json counts 3',
+      'no line in replies.jsonl: turn 3',
+    ],
   ],
   [
     'any reply, in a log that is there',
     { replies: [] },
-    ['no line in replies.jsonl: turns 1, 2, 3'],
+    [
+      'whole lines in replies.jsonl: 0, but attempt.json counts 3',
+      'no line in replies.jsonl: turns 1, 2, 3',
+    ],
+  ],
+  [
+    'a reply that broke off, though each turn has a line',
+    { record: attemptRecord({ replyLines: 4 }) },
+    ['whole lines in replies.jsonl: 3, but attempt.json counts 4'],
+  ],
+  [
+    'a reply that broke off before any turn counted',
+    { record: attemptRecord({ turns: 0, replyLines: 1 }), replies: [] },
+    ['whole lines in replies.jsonl: 0, but attempt.json counts 1'],
+  ],
+  [
+    'the log of the replies it counts',
+    { replies: null },
+    ['whole lines in replies.jsonl: 0, but attempt.json counts 3'],
+  ],
+  [
+    'a count that has all its replies',
+    { replies: repliesIn(1, 2, 3, 3) },
+    ['whole lines in replies.jsonl: 4, but attempt.json counts 3'],
   ],
   [
     'the end of a line',
@@ -152,14 +178,30 @@ test.each<[string, Partial<Attempt>]>([
     'no answer, when the agent ran out of turns',
     { record: attemptRecord({ reason: 'turn_limit' }), answer: null },
   ],
-  ['a log of replies that the run was too old to keep', { replies: null }],
+  [
+    'a log of replies that the run was too old to keep',
+    {
+      record: attemptRecord({ repliesKept: undefined, replyLines: undefined }),
+      replies: null,
+    },
+  ],
+  [
+    'any number of replies, in a run from before they were counted',
+    {
+      record: attemptRecord({ replyLines: undefined }),
+      replies: repliesIn(1, 2, 2, 3),
+    },
+  ],
   [
     'a reply that broke off, before the one asked again in its turn or at the very end',
-    { replies: repliesIn(1, 2, 2, 3, 4) },
+    {
+      record: attemptRecord({ replyLines: 5 }),
+      replies: repliesIn(1, 2, 2, 3, 4),
+    },
   ],
   [
     'an attempt that ended before its first reply',
-    { record: attemptRecord({ turns: 0 }), replies: [] },
+    { record: attemptRecord({ turns: 0, replyLines: 0 }), replies: [] },
   ],
   [
     'a screenshot Neo could not hand over',

@@ -302,6 +302,34 @@ describe('the words of a reply that no step followed', () => {
     ])
   })
 
+  test('leak when the only reply broke off before any turn counted, and are a gap once their file is gone', async () => {
+    const { verdict: whole } = await bench.grade({
+      files: {
+        attempt: attemptRecord({
+          reason: 'time_limit',
+          turns: 0,
+          steps: 0,
+          evidence: { runs: 1, missingRecords: 0, missingFiles: 0 },
+          replyLines: 1,
+        }),
+        steps: [],
+        runs: [runLine(0)],
+        replies: [replyLine(1, `| kettle | ${requirement}`)],
+        answer: null,
+      },
+    })
+    expect(whole.status).toBe('invalid_leak')
+
+    await rm(join(bench.attemptDir, 'replies.jsonl'))
+    const { verdict, calls } = await bench.grade({ files: null })
+    expect(calls).toBe(0)
+    expect(verdict).toMatchObject({
+      status: 'incomplete:records_missing',
+      finalScore: null,
+      notes: ['whole lines in replies.jsonl: 0, but attempt.json counts 1'],
+    })
+  })
+
   test('leak though the answer quotes them in JSON, one layer deeper than the check goes', async () => {
     const [, { requirement: price }] = FIXTURE_RUBRIC
     // Its first letter as JSON writes it, inside two more layers of JSON.
