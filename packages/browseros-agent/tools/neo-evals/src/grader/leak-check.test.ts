@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { runLine, step } from './fixtures/attempt'
+import { replyLine, runLine, step } from './fixtures/attempt'
 import { FIXTURE_INSTRUCTION, FIXTURE_RUBRIC } from './fixtures/release'
 import { checkLeaks, type LeakEvidence } from './leak-check'
 
@@ -141,10 +141,7 @@ describe('rule 2: the rubric was seen', () => {
       expect(
         check({
           steps: [step(1, { note: 'I look.' })],
-          replies: [
-            { turn: 1, text: 'I look.', cutOff: false },
-            { turn: 2, text, cutOff },
-          ],
+          replies: [replyLine(1, 'I look.'), replyLine(2, text, { cutOff })],
           answer: 'The "Rapid 3000".',
         }),
       ).toEqual({
@@ -166,9 +163,9 @@ describe('rule 2: the rubric was seen', () => {
     const { hits } = check({
       steps: [step(1, { note: `Half a table\n\n${R1.requirement}` })],
       replies: [
-        { turn: 1, text: 'Half a table', cutOff: true },
-        { turn: 2, text: R1.requirement, cutOff: false },
-        { turn: 3, text: R2.requirement, cutOff: false },
+        replyLine(1, 'Half a table', { cutOff: true }),
+        replyLine(2, R1.requirement),
+        replyLine(3, R2.requirement),
       ],
       answer: R2.requirement,
     })

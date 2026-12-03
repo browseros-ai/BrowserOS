@@ -76,6 +76,15 @@ export function missingLine(number: number): NeoRunLine {
   }
 }
 
+/** One reply of the model: whole, and without a call, unless `overrides` say otherwise. */
+export function replyLine(
+  turn: number,
+  text: string | null,
+  overrides: Partial<ReplyLine> = {},
+): ReplyLine {
+  return { turn, text: text ?? '', calls: [], cutOff: false, ...overrides }
+}
+
 export function attemptRecord(
   overrides: Partial<AttemptRecord> = {},
 ): AttemptRecord {
@@ -128,11 +137,12 @@ export async function writeAttempt(
       },
     }),
     answer = 'The "Rapid 3000" boils a litre in 2:10 and costs 49,95 €.',
-    replies = [...steps.map(({ note }) => note), answer].map((text, index) => ({
-      turn: index + 1,
-      text: text ?? '',
-      cutOff: false,
-    })),
+    replies = [
+      ...steps.map(({ turn, note, code }) =>
+        replyLine(turn, note, { calls: [JSON.stringify({ code })] }),
+      ),
+      replyLine(steps.length + 1, answer),
+    ],
     files = {},
   }: AttemptFiles = {},
 ): Promise<void> {

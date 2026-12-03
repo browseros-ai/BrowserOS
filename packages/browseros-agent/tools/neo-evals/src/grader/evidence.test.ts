@@ -8,6 +8,7 @@ import {
   attemptRecord,
   neoRecord,
   type RunLine,
+  replyLine,
   runLine,
   step,
   writeAttempt,
@@ -215,10 +216,7 @@ describe('the words of a reply that no step followed', () => {
   const asked = (text: string): AttemptFiles => ({
     steps: [],
     runs: [runLine(0)],
-    replies: [
-      { turn: 1, text, cutOff: true },
-      { turn: 2, text: ANSWER, cutOff: false },
-    ],
+    replies: [replyLine(1, text, { cutOff: true }), replyLine(2, ANSWER)],
     answer: ANSWER,
   })
 

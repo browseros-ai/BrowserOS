@@ -9,6 +9,7 @@ import {
   type AttemptFiles,
   attemptRecord,
   missingLine,
+  replyLine,
   runLine,
   step,
   writeAttempt,
@@ -267,7 +268,9 @@ describe('an attempt the judge never sees', () => {
     [
       'a line of the replies that was cut off',
       {
-        files: { 'replies.jsonl': '{"turn":1,"text":"","cutOff":false}\n{"tu' },
+        files: {
+          'replies.jsonl': `${JSON.stringify(replyLine(1, 'I look.'))}\n{"turn":2,"te`,
+        },
       },
       'cut off in the middle: replies.jsonl:2',
     ],
