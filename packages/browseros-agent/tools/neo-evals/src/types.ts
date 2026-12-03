@@ -260,18 +260,27 @@ export const REPLIES_FILE = 'replies.jsonl'
 
 /**
  * One line of `replies.jsonl`: the text of one model reply, appended by `agent.ts` as the reply
- * arrives. A step's `note` and `answer.md` hold only words that reached a step or the answer. A reply
- * that the output cap cut off, with no step after it, reaches neither, so the leak check reads its
- * words here. A run saved before this file existed has none; its steps' notes still hold what they did.
+ * arrives. A step's `note` and `answer.md` hold only words that reached a step or the answer. Some
+ * replies reach neither: one that the output cap cut off with no step after it, one whose script never
+ * started because the attempt ended, and one that broke off with a stream error, which pi-durable asks
+ * again by itself. The leak check reads their words here. Two kinds of model words are in no file the
+ * grader reads: a reply cut short when the attempt is stopped, which pi-durable never hands over, and a
+ * compaction summary, kept only in the journal. A run saved before this file existed has none; its
+ * steps' notes still hold what they did.
  */
 export interface ReplyLine {
-  /** The model turn, from 1, as in `TrajectoryStep.turn`. */
+  /**
+   * The model turn, from 1, as in `TrajectoryStep.turn`. A reply that broke off shares it with the
+   * reply pi-durable asks again.
+   */
   readonly turn: number
   /** The reply's own text, as `TrajectoryStep.note` would hold it. Empty for a reply with none. */
   readonly text: string
   /**
-   * The arguments of each tool call in the reply, as JSON text, as far as the model wrote them. A
-   * script that the output cap cut off never runs, so no step holds it; the leak check reads it here.
+   * Each tool call in the reply, as far as the model wrote it: its arguments as JSON text, then, on a
+   * new line, pi-ai's `argumentsError` when it has one. A script that the output cap cut off never runs,
+   * so no step holds it. When the provider still closes such a call, pi-ai leaves the arguments empty
+   * and quotes the half-written script only in `argumentsError`.
    */
   readonly calls: readonly string[]
   /** True when the output cap cut the reply off, so it reached neither Neo nor the answer. */
