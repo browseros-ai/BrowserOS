@@ -210,7 +210,10 @@ export type NeoRunLine =
       readonly by: RunSource
       readonly runId: string
       readonly status: string
-      /** False when Neo had not finished writing the record after its retries. */
+      /**
+       * False when the record is not whole: Neo had not finished it, dropped operations from its
+       * trace, was interrupted or restarted, or lists fewer operations than it counted.
+       */
       readonly complete: boolean
       /** Each page an operation recorded, address and title, in first-seen order. */
       readonly pages: ReadonlyArray<{

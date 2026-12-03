@@ -1,5 +1,11 @@
 import { describe, expect, test } from 'bun:test'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import {
+  commandDeadlineMs,
+  type Docker,
+  DockerTimeoutError,
   LABELS,
   labelArgs,
   listOwned,
@@ -7,7 +13,9 @@ import {
   ownedFilter,
   publishedPort,
   removeOwned,
+  spawnDocker,
   TOOL_LABEL,
+  withDeadlines,
 } from './docker'
 import { fakeDocker } from './fake-docker'
 
@@ -142,6 +150,112 @@ describe('listing and removing', () => {
     expect(result.code).toBe(1)
   })
 })
+
+describe('deadlines', () => {
+  test('a command that never answers is ended at its deadline and rejects with DockerTimeoutError', async () => {
+    let ended: unknown = null
+    const stalled: Docker = (_args, signal) =>
+      new Promise(() => {
+        signal?.addEventListener('abort', () => {
+          ended = signal.reason
+        })
+      })
+    const docker = withDeadlines(stalled, () => 50)
+    const error = await docker(['inspect', 'abc']).catch((caught) => caught)
+    expect(error).toBeInstanceOf(DockerTimeoutError)
+    expect((error as Error).message).toBe(
+      'docker inspect did not finish within 0.05 s and was killed',
+    )
+    expect(ended).toBe(error)
+  })
+
+  test('a command that answers in time comes back as it answered, and is never ended after', async () => {
+    let signal: AbortSignal | undefined
+    const docker = withDeadlines(
+      async (_args, given) => {
+        signal = given
+        return { code: 3, stdout: 'out', stderr: 'err' }
+      },
+      () => 50,
+    )
+    expect(await docker(['ps'])).toEqual({
+      code: 3,
+      stdout: 'out',
+      stderr: 'err',
+    })
+    await Bun.sleep(100)
+    expect(signal?.aborted).toBe(false)
+  })
+
+  test('a stalled docker process is killed at the deadline, not left running', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'docker-stall-'))
+    try {
+      const pidFile = join(dir, 'pid')
+      const cli = join(dir, 'docker')
+      await writeFile(
+        cli,
+        `#!/bin/sh\necho $$ > '${pidFile}'\nexec sleep 600\n`,
+        { mode: 0o755 },
+      )
+      const started = performance.now()
+      const error = await withDeadlines(
+        spawnDocker(cli),
+        () => 500,
+      )(['rm', '-f', 'abc']).catch((caught) => caught)
+      expect(error).toBeInstanceOf(DockerTimeoutError)
+      expect(performance.now() - started).toBeLessThan(5_000)
+      const pid = Number(await readFile(pidFile, 'utf8'))
+      expect(await exits(pid, 3_000)).toBe(true)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('stop waits out its grace period first; a change gets longer than a read', () => {
+    const change = commandDeadlineMs(['rm', '-f', 'abc'])
+    expect(commandDeadlineMs(['stop', '--time', '25', 'abc'])).toBe(
+      change + 25_000,
+    )
+    for (const args of [
+      ['run', '-d', 'neo-sdk:x'],
+      ['volume', 'create', 'v'],
+      ['volume', 'rm', 'v'],
+    ])
+      expect(commandDeadlineMs(args)).toBe(change)
+    for (const args of [
+      ['inspect', 'abc'],
+      ['port', 'abc', '9010/tcp'],
+      ['logs', '--tail', '30', 'abc'],
+      ['ps', '-a'],
+      ['volume', 'ls'],
+      ['image', 'inspect', 'neo-sdk:x'],
+    ])
+      expect(commandDeadlineMs(args)).toBeLessThan(change)
+  })
+
+  test('a timed-out create may still make its object; a timed-out read or removal makes none', () => {
+    const creates = (args: string[]) => new DockerTimeoutError(args, 1).creates
+    expect(creates(['run', '-d', 'neo-sdk:x'])).toBe(true)
+    expect(creates(['volume', 'create', 'v'])).toBe(true)
+    expect(creates(['volume', 'rm', 'v'])).toBe(false)
+    expect(creates(['rm', '-f', 'abc'])).toBe(false)
+    expect(creates(['inspect', 'abc'])).toBe(false)
+  })
+})
+
+/** Whether `pid` is gone within `ms`: a killed process the runtime has reaped. */
+async function exits(pid: number, ms: number): Promise<boolean> {
+  const until = performance.now() + ms
+  while (performance.now() < until) {
+    try {
+      process.kill(pid, 0)
+    } catch {
+      return true
+    }
+    await Bun.sleep(20)
+  }
+  return false
+}
 
 describe('publishedPort', () => {
   test('reads the loopback port Docker picked', () => {

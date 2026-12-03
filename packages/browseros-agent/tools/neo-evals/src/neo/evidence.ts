@@ -7,9 +7,10 @@
  *     GET /v1/runs/{id}/downloads/{index}     ─▶ downloads/<step>-<index>-<name>
  *
  * Lines are appended as each run is read, so a Neo that dies halfway leaves what was read. One
- * record that cannot be read becomes a `missing` line (the grader's `records_missing`); one file
- * Neo cannot hand over is listed in its line's `missingFiles` (noted, not incomplete). Only a Neo
- * that is unreachable as a whole, which the host API's own settings read confirms, throws.
+ * record that cannot be read becomes a `missing` line, and one Neo did not keep whole a line with
+ * `complete: false` (both the grader's `records_missing`); one file Neo cannot hand over is listed
+ * in its line's `missingFiles` (noted, not incomplete). Only a Neo that is unreachable as a whole,
+ * which the host API's own settings read confirms, throws.
  */
 
 import { appendFile, mkdir, writeFile } from 'node:fs/promises'
@@ -136,13 +137,35 @@ async function readRun(
     by: entry.by,
     runId,
     status: typeof record.status === 'string' ? record.status : 'unknown',
-    complete: record.complete === true,
+    complete: recordWhole(record),
     pages: recordPages(record),
     screenshots,
     downloads,
     missingFiles,
     raw: record,
   }
+}
+
+/**
+ * Whether Neo's record holds the whole run. Neo's own `complete` says the run ended and its
+ * screenshot work finished, but a Neo that restarts marks the runs it cut off complete too. So a
+ * record is also partial when Neo dropped operation events under disk pressure (`traceGaps`),
+ * stopped or lost its store before the run's end was kept (status `interrupted`, or the restart
+ * marker `codeWithheld`; the end is what records downloads and last screenshots), or lists fewer
+ * operations than it counted. Values cut to Neo's storage bound (`resultTruncated`) leave a record
+ * whole.
+ */
+function recordWhole(record: RawRecord): boolean {
+  const gaps = typeof record.traceGaps === 'number' ? record.traceGaps : 0
+  const counted =
+    typeof record.operationCount === 'number' ? record.operationCount : 0
+  return (
+    record.complete === true &&
+    gaps === 0 &&
+    record.status !== 'interrupted' &&
+    record.codeWithheld !== 'unavailable' &&
+    operations(record).length >= counted
+  )
 }
 
 /**
