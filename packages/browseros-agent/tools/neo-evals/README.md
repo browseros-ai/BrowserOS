@@ -130,7 +130,7 @@ the mean), `incomplete:<reason>` (our side failed: no score, left out of the mea
 | Step | What | Cost |
 |---|---|---|
 | 1 | `bun run test`: unit tests, scripted model and judge, no Docker | $0 |
-| 2 | `bun run test:real-neo`: real Docker Neo, scripted model and judge. A normal task is scored; a seeded leak is `invalid_leak` with no judge call; container and volume are gone after each | $0 |
+| 2 | `bun run test:real-neo`: real Docker Neo, scripted model and judge. A normal task is scored; a seeded leak is `invalid_leak` with no judge call; container and volume are gone after each. Then the CLI's own `grade`, with a dummy key, under a cap that refuses its judge call before it is sent: it exits 1 and the run's results stay byte for byte | $0 |
 | 3 | Canary: one real task, real model and judge; `--max-usd` leaves about $3.5 for the judge | paid |
 | 4 | The ten | paid, under the cap |
 

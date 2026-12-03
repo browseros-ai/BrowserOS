@@ -9,6 +9,9 @@
  *   2. seeded leak: the model loads a local address that redirects to one holding `odysseysbench`
  *      → `invalid_leak`, score 0, no judge call. Neither the script nor its reply holds the
  *      marker, so the hit can only come from the page address Neo recorded.
+ *   3. the CLI's own `grade` on that run, as a subprocess with a dummy key and a cap no judge call
+ *      fits: the cap refuses the call before it is sent, so the re-grade fails, exits 1 and leaves
+ *      the run's verdicts, sealed files and scores.csv byte for byte as they were.
  *
  * The pages are served by this test on the Mac's loopback, which the container reaches as
  * host.docker.internal (Docker Desktop). Grading uses two real task ids, so the grader reads their
@@ -19,7 +22,15 @@
 
 import { afterAll, beforeAll, expect, test } from 'bun:test'
 import { existsSync } from 'node:fs'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import {
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises'
+import { type AddressInfo, createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Message } from '@earendil-works/pi-ai'
@@ -52,6 +63,8 @@ const PRICE = 'The blue kettle costs 42 euros'
 let image = ''
 let page: ReturnType<typeof Bun.serve> | undefined
 let runsRoot = ''
+/** The first test's run folder, once every check on it has passed. */
+let rehearsedRun = ''
 
 beforeAll(async () => {
   image = await resolveImage(process.env.NEO_EVALS_IMAGE)
@@ -110,6 +123,27 @@ async function labelled(runStamp: string, taskId: string): Promise<string[]> {
 function rubricIds(messages: readonly Message[]): string[] {
   const text = JSON.stringify(messages)
   return [...new Set([...text.matchAll(/\[(R\d+)\] /g)].map(([, id]) => id))]
+}
+
+/** A run's result, by path: each task's verdict.json, every sealed file, and scores.csv. */
+async function resultFiles(
+  runDir: string,
+  taskIds: readonly string[],
+): Promise<Record<string, string>> {
+  const sealed = await readdir(join(runDir, '.sealed'), { recursive: true })
+  const files = [
+    ...taskIds.map((id) => join(id, 'verdict.json')),
+    ...sealed.map((file) => join('.sealed', file)),
+    'scores.csv',
+  ]
+  const entries = await Promise.all(
+    files.map(async (file) => {
+      const path = join(runDir, file)
+      if (!(await stat(path)).isFile()) return []
+      return [[file, await readFile(path, 'utf8')] as const]
+    }),
+  )
+  return Object.fromEntries(entries.flat())
 }
 
 /** The text of the newest tool result: what Neo's last reply showed the model. */
@@ -349,6 +383,83 @@ test(
     expect(models.getProviders().map((provider) => provider.id)).toEqual([
       'faux',
     ])
+    rehearsedRun = summary.runDir
   },
   { timeout: 600_000 },
+)
+
+test(
+  'rehearsal: the CLI’s grade, whose judge call the cap refuses, exits 1 and leaves the run as it was',
+  async () => {
+    expect(rehearsedRun).not.toBe('')
+    // `run` records OpenAI's judge, and the CLI serves OpenAI's models only. This run recorded the
+    // scripted judge, so it is given the provider `run` would have written.
+    const manifestFile = join(rehearsedRun, 'run.json')
+    const manifest = JSON.parse(await readFile(manifestFile, 'utf8'))
+    manifest.settings.judge.model.provider = 'openai'
+    await writeFile(manifestFile, JSON.stringify(manifest))
+    const before = await resultFiles(rehearsedRun, [NORMAL, LEAK])
+
+    // A stand-in proxy that answers nothing. Whatever the CLI sends lands here, so the test sees that
+    // nothing was sent, and no request could reach OpenAI even if the cap let one by.
+    let sent = 0
+    const proxy = createServer((socket) => {
+      sent += 1
+      socket.destroy()
+    })
+    await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', resolve))
+    const proxyUrl = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`
+    // A judge call holds about $1.32, so a $0.01 cap refuses it. (`--max-usd 0` is a usage error.)
+    const cli = Bun.spawn(
+      [
+        process.execPath,
+        'src/cli.ts',
+        'grade',
+        rehearsedRun,
+        '--judge-model',
+        'gpt-6.2-sol',
+        '--judge-effort',
+        'xhigh',
+        '--max-usd',
+        '0.01',
+      ],
+      {
+        cwd: join(import.meta.dir, '..'),
+        env: {
+          ...process.env,
+          OPENAI_API_KEY: 'sk-rehearsal-dummy-key',
+          HTTPS_PROXY: proxyUrl,
+          https_proxy: proxyUrl,
+          NO_PROXY: '',
+          no_proxy: '',
+        },
+        stdout: 'pipe',
+        stderr: 'pipe',
+      },
+    )
+    const [code, out, err] = await Promise.all([
+      cli.exited,
+      new Response(cli.stdout).text(),
+      new Response(cli.stderr).text(),
+    ])
+    proxy.close()
+    const failure = out
+      .split('\n')
+      .find((line) => line.startsWith(`${NORMAL} failed to re-grade`))
+    console.log(
+      `rehearsal grade CLI: exit ${code}; ${failure ?? err.trim()}; requests sent ${sent}`,
+    )
+    expect(code).toBe(1)
+    expect(failure).toStartWith(
+      `${NORMAL} failed to re-grade (the spend cap refused its judge call), so the re-grade stopped there: nothing was published`,
+    )
+    expect(sent).toBe(0)
+    expect(await resultFiles(rehearsedRun, [NORMAL, LEAK])).toEqual(before)
+    expect(
+      (await readdir(rehearsedRun)).filter((name) =>
+        name.startsWith('.regrade-'),
+      ),
+    ).toEqual([])
+  },
+  { timeout: 120_000 },
 )
