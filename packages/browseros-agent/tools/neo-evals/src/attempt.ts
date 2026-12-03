@@ -32,6 +32,7 @@ import {
   type NeoInstance,
   NeoLeftBehindError,
   type PublicTask,
+  REPLIES_FILE,
   type RunReply,
   type RunRequest,
   type RunSettings,
@@ -155,7 +156,8 @@ function describe(error: unknown): string {
 /**
  * Runs one task start to finish and returns what `attempt.json` holds. A failure inside the attempt
  * never throws: it ends as the record's `reason`. It throws only when the task folder cannot be
- * written at all, or for `jev: true`.
+ * written at all, when its replies.jsonl is there but cannot be read (by then Neo is removed), or for
+ * `jev: true`.
  */
 export async function runAttempt(
   task: PublicTask,
@@ -314,10 +316,31 @@ export async function runAttempt(
     // In every record, a Neo that never started included: this runner keeps replies.jsonl, so the
     // grader reads a missing file as one with no lines, and deleting it cannot hide a turn.
     repliesKept: true,
+    // Counted last, when no reply can still come: the agent and Neo are both done by now. The
+    // grader holds the file to this number, so cutting or deleting it later cannot hide a reply,
+    // not even one that broke off before any turn was counted.
+    replyLines: await countLines(join(dir, REPLIES_FILE)),
   }
   // `grade` rebuilds the task's row from this file alone: a torn one would cost the attempt.
   await writeJsonWhole(join(dir, 'attempt.json'), record)
   return record
+}
+
+/**
+ * The newline-terminated lines of `file`: one per reply, as agent.ts appends each whole with its
+ * newline. 0 when the file is missing, as when Neo never started and the agent never ran. Any other
+ * failure to read it throws: our own log is broken, and a guess would let the grader pass a file
+ * that lost replies.
+ */
+async function countLines(file: string): Promise<number> {
+  let text: string
+  try {
+    text = await readFile(file, 'utf8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0
+    throw error
+  }
+  return text.split('\n').length - 1
 }
 
 /**

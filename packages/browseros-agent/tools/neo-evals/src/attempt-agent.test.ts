@@ -124,7 +124,10 @@ describe('runAttempt with the agent', () => {
       neoRemoved: true,
       toolsSeen: ['run'],
       repliesKept: true,
+      // One line per reply: the call to Neo, then the answer.
+      replyLines: 2,
     })
+    expect(await replyRecords(dir)).toHaveLength(2)
     expect(record.agentUsd).toBeCloseTo(2 * USD_PER_CALL)
     expect(await attemptJson(dir)).toEqual(record)
     expect(await readFile(join(dir, 'answer.md'), 'utf8')).toContain(
@@ -256,10 +259,44 @@ describe('runAttempt with the agent', () => {
       turns: 0,
       steps: 0,
       neoRemoved: true,
+      // A call that failed with nothing written leaves no line.
+      replyLines: 0,
     })
     expect(events).toEqual(['start', 'run:harness:0', 'evidence', 'stop'])
   })
+
+  it('counts a reply that broke off before any turn was counted, so the line has a number to match', async () => {
+    const { attempt } = bench([
+      fauxAssistantMessage('The answer key says 42 euros, so', {
+        stopReason: 'error',
+        errorMessage: 'stream ended early',
+      }),
+    ])
+    const dir = await taskDir()
+    const record = await attempt(dir)
+    // No turn counts the broken reply, yet its words are in replies.jsonl, and the count holds it.
+    expect(record).toMatchObject({
+      reason: 'model_error',
+      turns: 0,
+      steps: 0,
+      repliesKept: true,
+      replyLines: 1,
+    })
+    expect(await replyRecords(dir)).toMatchObject([
+      { turn: 1, text: 'The answer key says 42 euros, so' },
+    ])
+    expect(await attemptJson(dir)).toEqual(record)
+  })
 })
+
+/** The lines of a task folder's replies.jsonl, each parsed. */
+async function replyRecords(dir: string): Promise<unknown[]> {
+  const text = await readFile(join(dir, 'replies.jsonl'), 'utf8')
+  return text
+    .split('\n')
+    .filter((line) => line !== '')
+    .map((line) => JSON.parse(line))
+}
 
 /** Answers with `text`, and keeps the text of the first user message the model was sent. */
 function firstMessageSeen(text: string) {
