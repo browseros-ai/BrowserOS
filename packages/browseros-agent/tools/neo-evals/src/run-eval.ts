@@ -102,6 +102,32 @@ function newStamp(now: number): string {
   return `${day}-${time}-${crypto.randomUUID().slice(0, 4)}`
 }
 
+/** A clash this many times in a row is not chance: something else is making these folders. */
+const CLAIM_TRIES = 10
+
+/**
+ * Makes a new, empty run folder and returns its stamp. The random tail makes a clash unlikely, not
+ * impossible, and two runs in one folder would overwrite each other's files. A non-recursive mkdir
+ * fails on a folder that exists, so exactly one run claims each stamp; the other takes a new one.
+ */
+async function claimRunDir(
+  root: string,
+  now: number,
+): Promise<{ stamp: string; runDir: string }> {
+  await mkdir(root, { recursive: true })
+  for (let tries = 1; ; tries++) {
+    const stamp = newStamp(now)
+    const runDir = join(root, stamp)
+    try {
+      await mkdir(runDir)
+      return { stamp, runDir }
+    } catch (error) {
+      const clash = (error as NodeJS.ErrnoException).code === 'EEXIST'
+      if (!clash || tries >= CLAIM_TRIES) throw error
+    }
+  }
+}
+
 function describe(error: unknown): string {
   return error instanceof Error
     ? `${error.name}: ${error.message}`
@@ -198,9 +224,10 @@ export async function runEval(
   const { runAttempt } = await import('./attempt')
   const budget = budgetedModels(deps.models, settings.maxUsd)
   const startedAt = deps.clock.now()
-  const stamp = newStamp(startedAt)
-  const runDir = join(options.runsRoot ?? runsRoot(), stamp)
-  await mkdir(runDir, { recursive: true })
+  const { stamp, runDir } = await claimRunDir(
+    options.runsRoot ?? runsRoot(),
+    startedAt,
+  )
   const manifest: RunManifest = {
     stamp,
     startedAt: new Date(startedAt).toISOString(),

@@ -1,7 +1,7 @@
-import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { type Clock, systemClock } from './attempt'
@@ -113,6 +113,39 @@ describe('runEval', () => {
     expect(manifest.tasks).toEqual(TASKS)
     expect(manifest.settings).toEqual(settings)
     expect(lines).toContain(summary.summary)
+  })
+
+  it('claims a fresh run folder, taking a new stamp when its first one is taken', async () => {
+    const runs = join(root, 'runs')
+    const taken = join(runs, '20261202-093000-aaaa')
+    await mkdir(taken, { recursive: true })
+    await writeFile(join(taken, 'run.json'), 'another run’s manifest')
+    const uuid = spyOn(crypto, 'randomUUID')
+      .mockReturnValueOnce('aaaa0000-0000-4000-8000-000000000000')
+      .mockReturnValueOnce('bbbb0000-0000-4000-8000-000000000000')
+    try {
+      const { models, startNeo } = bench()
+      const summary = await runEval(
+        { tasks: [], settings, runsRoot: runs },
+        {
+          models,
+          startNeo,
+          clock: { ...systemClock, now: () => Date.UTC(2026, 11, 2, 9, 30) },
+          interrupts: quiet,
+          grade,
+          log: () => {},
+        },
+      )
+      expect(summary.runDir).toBe(join(runs, '20261202-093000-bbbb'))
+      expect(await readFile(join(taken, 'run.json'), 'utf8')).toBe(
+        'another run’s manifest',
+      )
+      expect((await readRunManifest(summary.runDir)).stamp).toBe(
+        '20261202-093000-bbbb',
+      )
+    } finally {
+      uuid.mockRestore()
+    }
   })
 
   it('scores a seeded leak 0 without asking the judge', async () => {
