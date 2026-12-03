@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { type Clock, systemClock } from './attempt'
@@ -460,6 +460,49 @@ describe('gradeRun', () => {
     expect(statuses(regraded.verdicts)).toEqual(statuses(run.verdicts))
     expect(again.events).toEqual(['judge:'])
     expect(existsSync(join(run.runDir, 'scores.csv'))).toBe(true)
+  })
+
+  it('gives an unreadable attempt.json a row with a note, and re-grades the other tasks', async () => {
+    const first = bench()
+    const run = await runEval(
+      { tasks: TASKS, settings, runsRoot: join(root, 'runs') },
+      {
+        models: first.models,
+        startNeo: first.startNeo,
+        clock: systemClock,
+        interrupts: quiet,
+        grade,
+        log: () => {},
+      },
+    )
+    const damaged = join(run.runDir, 'fix-001')
+    await writeFile(join(damaged, 'attempt.json'), '{"taskId": "fix-0')
+    const oldVerdict = await readFile(join(damaged, 'verdict.json'), 'utf8')
+    const reader = await open(join(damaged, 'verdict.json'), 'r')
+    const again = bench()
+    try {
+      const regraded = await gradeRun(
+        { runDir: run.runDir, judge: settings.judge, maxUsd: 1 },
+        { models: again.models, grade, log: () => {} },
+      )
+      expect(statuses(regraded.verdicts)).toEqual([
+        ['fix-001', 'incomplete:records_missing'],
+        ['fix-002', 'scored'],
+      ])
+      const note = regraded.verdicts[0]?.notes[0] ?? ''
+      expect(note).toStartWith('attempt.json could not be read (SyntaxError: ')
+      expect(note).toEndWith(
+        'so the task was not graded; run it again with --tasks fix-001',
+      )
+      // verdict.json was replaced by rename: a reader of the old one still has all of it.
+      expect(await reader.readFile('utf8')).toBe(oldVerdict)
+    } finally {
+      await reader.close()
+    }
+    expect((await json<Verdict>(damaged, 'verdict.json')).status).toBe(
+      'incomplete:records_missing',
+    )
+    expect(again.events).toEqual(['judge:'])
   })
 
   it('needs run.json to know a folder is a run', async () => {

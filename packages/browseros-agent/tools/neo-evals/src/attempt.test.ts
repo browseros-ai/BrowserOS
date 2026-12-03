@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test'
 import { existsSync } from 'node:fs'
-import { readFile } from 'node:fs/promises'
+import { mkdir, open, readdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { createModels } from '@earendil-works/pi-ai/models'
 import { idleCloseSeconds, runAttempt, systemClock } from './attempt'
@@ -68,6 +68,31 @@ describe('runAttempt before the agent', () => {
     expect(await readFile(join(dir, 'instruction.md'), 'utf8')).toBe(
       'Find the thing.\n\nStart URL: https://example.com/start\n',
     )
+  })
+
+  it('replaces attempt.json by rename, so no reader ever sees half of one', async () => {
+    const dir = await taskDir()
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, 'attempt.json'), 'an older record')
+    const reader = await open(join(dir, 'attempt.json'), 'r')
+    try {
+      const record = await runAttempt(task, dir, {
+        startNeo: recordingStart().start,
+        budget: idleBudget,
+        settings,
+        runStamp: 'stamp-1',
+        clock: systemClock,
+        interrupt: AbortSignal.abort('interrupted'),
+      })
+      expect(await reader.readFile('utf8')).toBe('an older record')
+      expect(await attemptJson(dir)).toEqual(record)
+    } finally {
+      await reader.close()
+    }
+    expect((await readdir(dir)).sort()).toEqual([
+      'attempt.json',
+      'instruction.md',
+    ])
   })
 
   it('treats any failed start as neo_down', async () => {

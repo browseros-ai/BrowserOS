@@ -18,6 +18,7 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { runAgent } from './agent'
+import { writeJsonAtomic } from './atomic-write'
 import type { Budget } from './budget'
 import {
   type AbortReason,
@@ -261,10 +262,8 @@ export async function runAttempt(
     toolsSeen: neo?.toolsSeen ?? [],
     settings,
   }
-  await writeFile(
-    join(dir, 'attempt.json'),
-    `${JSON.stringify(record, null, 2)}\n`,
-  )
+  // `grade` rebuilds the task's row from this file alone: a torn one would cost the attempt.
+  await writeJsonAtomic(join(dir, 'attempt.json'), record)
   return record
 }
 

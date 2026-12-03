@@ -13,9 +13,10 @@
  */
 
 import { existsSync } from 'node:fs'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Models } from '@earendil-works/pi-ai/models'
+import { writeJsonAtomic } from './atomic-write'
 import type { Clock } from './attempt'
 import { type Budget, budgetedModels } from './budget'
 import { type GradeInput, gradeAttempt } from './grader/grade'
@@ -161,10 +162,7 @@ function ungraded(
 }
 
 async function writeVerdict(dir: string, verdict: Verdict): Promise<Verdict> {
-  await writeFile(
-    join(dir, 'verdict.json'),
-    `${JSON.stringify(verdict, null, 2)}\n`,
-  )
+  await writeJsonAtomic(join(dir, 'verdict.json'), verdict)
   return verdict
 }
 
@@ -234,10 +232,7 @@ export async function runEval(
     tasks,
     settings,
   }
-  await writeFile(
-    join(runDir, 'run.json'),
-    `${JSON.stringify(manifest, null, 2)}\n`,
-  )
+  await writeJsonAtomic(join(runDir, 'run.json'), manifest)
   log(
     `run ${runDir}: ${tasks.length} task(s); agent ${settings.agent.modelId} (${settings.agent.effort}), judge ${settings.judge.model.modelId} (${settings.judge.model.effort}, ${settings.judge.passes} pass); cap ${usd(settings.maxUsd)}; ${settings.limits.maxTurns} turns and ${settings.limits.minutes} min per task; Jev ${settings.jev ? 'on' : 'off'}; image ${settings.image}`,
   )
@@ -340,6 +335,7 @@ export async function readRunManifest(runDir: string): Promise<RunManifest> {
   return manifest
 }
 
+/** Null when the run never wrote the file; throws when it is there but cannot be read or parsed. */
 async function readAttempt(dir: string): Promise<AttemptRecord | null> {
   const file = join(dir, 'attempt.json')
   if (!existsSync(file)) return null
@@ -378,9 +374,23 @@ export async function gradeRun(
   let stoppedBy: StopCause | null = null
   for (const task of manifest.tasks) {
     const dir = join(options.runDir, task.id)
-    const attempt = await readAttempt(dir)
+    // One damaged file costs only its own task: the others are still re-graded.
+    let attempt: AttemptRecord | null = null
+    let unreadable: string | null = null
+    try {
+      attempt = await readAttempt(dir)
+    } catch (error) {
+      unreadable = describe(error)
+    }
     let verdict: Verdict
-    if (attempt === null) {
+    if (unreadable !== null) {
+      verdict = await writeVerdict(
+        dir,
+        ungraded(task, 'incomplete:records_missing', null, [
+          `attempt.json could not be read (${unreadable}), so the task was not graded; run it again with --tasks ${task.id}`,
+        ]),
+      )
+    } else if (attempt === null) {
       verdict = existsSync(dir)
         ? await writeVerdict(
             dir,
