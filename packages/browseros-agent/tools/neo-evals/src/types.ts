@@ -369,6 +369,12 @@ export interface AttemptRecord {
    * existed has no such field, and its steps' notes hold what they did.
    */
   readonly repliesKept?: boolean
+  /**
+   * How many lines `replies.jsonl` held when this record was written, in every record that has
+   * `repliesKept`. The grader calls the records incomplete when the file holds another number, so a
+   * deleted or cut file cannot hide a reply, not even one that broke off before any turn was counted.
+   */
+  readonly replyLines?: number
 }
 
 // ── Grading ──────────────────────────────────────────────────────────────────────────────────────
