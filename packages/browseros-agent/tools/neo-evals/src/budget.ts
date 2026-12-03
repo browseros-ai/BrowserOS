@@ -225,6 +225,8 @@ function withinHold(
     maxTokens,
     maxRetries: 0,
     fetch: options?.fetch ?? patientFetch,
+    // pi-ai prices a reply by the tier it names, or else by this option, so a caller's own would misprice it.
+    ...(openAi ? { serviceTier: 'default' } : {}),
     async onPayload(payload, model) {
       // The hold is for the messages this body was built from, so a hook may look at it but not change it.
       // The JSON is compared, because a hook can also change the body in place. A changed one is refused, not
@@ -233,7 +235,7 @@ function withinHold(
       const held = JSON.stringify(payload)
       const body = (await options?.onPayload?.(payload, model)) ?? payload
       if (JSON.stringify(body) !== held) onEdit()
-      // Set in the body, because pi-ai's simple path drops the `serviceTier` option.
+      // In the body too, because pi-ai's simple path drops the `serviceTier` option.
       return openAi ? { ...(body as object), service_tier: 'default' } : body
     },
     async onResponse(response, model) {

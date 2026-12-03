@@ -48,8 +48,8 @@ const streams =
 
 const CREATED = { type: 'response.created', response: { id: 'resp_1' } }
 
-/** A whole reply that says ok, billed `inputTokens` of input. */
-function answers(inputTokens: number): Answer {
+/** A whole reply that says ok, billed `inputTokens` of input. It names the service tier only when given one. */
+function answers(inputTokens: number, serviceTier?: string): Answer {
   const item = { type: 'message', id: 'msg_1', role: 'assistant' }
   const content = [{ type: 'output_text', text: 'ok', annotations: [] }]
   const usage = {
@@ -71,7 +71,12 @@ function answers(inputTokens: number): Answer {
     },
     {
       type: 'response.completed',
-      response: { id: 'resp_1', status: 'completed', usage },
+      response: {
+        id: 'resp_1',
+        status: 'completed',
+        usage,
+        service_tier: serviceTier,
+      },
     },
   )
 }
@@ -192,6 +197,29 @@ describe('a hook that changes the request', () => {
         // Its hold is free again: the cap has room for exactly one such call.
         expect((await ask(HELLO)).stopReason).toBe('stop')
       })
+})
+
+describe('the price of a reply', () => {
+  const STANDARD_USD = 100_000 * 2e-6 + 5 * WINDOW.output
+
+  for (const serviceTier of ['flex', 'priority'])
+    it(`is the standard one when the reply names no tier, though the caller asked for ${serviceTier}`, async () => {
+      const { budget, model, options } = openAi([answers(100_000)])
+
+      await budget.models
+        .stream(model, HELLO, { ...options, serviceTier } as typeof options)
+        .result()
+
+      expect(budget.spent()).toBeCloseTo(STANDARD_USD, 10)
+    })
+
+  it('is that of the tier the reply names', async () => {
+    const { ask, budget } = openAi([answers(100_000, 'priority')])
+
+    await ask(HELLO)
+
+    expect(budget.spent()).toBeCloseTo(2 * STANDARD_USD, 10)
+  })
 })
 
 describe('the output limit', () => {
