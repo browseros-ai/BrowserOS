@@ -17,7 +17,6 @@
 import { existsSync } from 'node:fs'
 import {
   type FileHandle,
-  link,
   mkdir,
   mkdtemp,
   open,
@@ -93,10 +92,8 @@ const LOCK_FILE = '.lock'
 /** A lock is empty from the moment it is made until its owner writes its PID into it. */
 const OWNER_READS = 10
 const OWNER_WAIT_MS = 20
-/** Tries that lose to other processes this many times in a row: something keeps taking the lock. */
-const LOCK_TRIES = 5
 
-/** Another `run` or `grade` holds the run folder's lock. The CLI prints the message and exits 2. */
+/** The run folder's lock is there, held or left behind. The CLI prints the message and exits 2. */
 class RunLocked extends Error {
   override readonly name = 'RunLocked'
 }
@@ -104,8 +101,8 @@ class RunLocked extends Error {
 /** A run folder's lock, held until `release`. */
 export interface RunLock {
   /**
-   * Removes the lock if it is still this one. Never throws: a lock left behind names this process,
-   * and the next `run` or `grade` takes over a lock whose process is gone.
+   * Removes the lock if it is still this one. Never throws: a lock it cannot remove is left behind,
+   * and the next `run` or `grade` refuses it with a message that names it.
    */
   release(): Promise<void>
 }
@@ -121,8 +118,13 @@ interface LockOwner {
  * Makes one process at a time own a run folder: `run` for its whole run, `grade` for its whole
  * re-grade. Two re-grades of one run would publish and undo their renames over each other's, and
  * lose a verdict. The lock is a file made with `open(…, 'wx')`, which fails when it exists, holding
- * the owner's PID. A lock whose PID is not alive was left by a process that died: it is taken over,
- * and `log` says so. Throws `RunLocked` when a live process holds it.
+ * the owner's PID. Throws `RunLocked` when a lock is there, whoever made it.
+ *
+ * A lock whose PID is no longer alive was left by a process that died, and it is refused all the
+ * same, never taken over. Plain file operations cannot remove a lock only while it is still the
+ * stale one: a takeover could remove the fresh lock of a process that got there first, and admit two
+ * owners. So a lock appears only through `open(…, 'wx')`, and goes only by its owner's release or by
+ * the user's hand, as the message says.
  *
  * `grade` refuses a folder without run.json before it makes any file there. `run` locks the folder it
  * has just made, before it writes run.json.
@@ -130,7 +132,6 @@ interface LockOwner {
 export async function lockRunDir(
   runDir: string,
   command: 'run' | 'grade',
-  log: (line: string) => void,
 ): Promise<RunLock> {
   if (command === 'grade') runJson(runDir)
   const file = join(runDir, LOCK_FILE)
@@ -140,29 +141,23 @@ export async function lockRunDir(
     since: new Date().toISOString(),
   }
   const text = `${JSON.stringify(owner)}\n`
-  let stale: LockOwner | null = null
-  for (let tries = 1; tries <= LOCK_TRIES; tries++) {
-    if (await createLock(file, text)) {
-      if (stale !== null)
-        log(
-          `${file} was left by a \`${stale.command}\` (PID ${stale.pid}) that is no longer running; taken over`,
-        )
-      return { release: () => releaseLock(file, text) }
-    }
-    const held = await readLock(file)
-    if (held === null) continue // released meanwhile
-    if (held.owner === null)
-      throw new RunLocked(
-        `${file} holds no PID: another \`run\` or \`grade\` may be taking it right now, or it is damaged. If none is using ${runDir}, remove ${file} and try again.`,
-      )
-    if (alive(held.owner.pid))
-      throw new RunLocked(inUse(runDir, file, held.owner))
-    stale = held.owner
-    await removeStale(file, held.text)
-  }
-  throw new RunLocked(
-    `${runDir}: other processes kept taking ${file} first; try again`,
-  )
+  if (await createLock(file, text))
+    return { release: () => releaseLock(file, text) }
+  throw new RunLocked(await refusal(runDir, file))
+}
+
+/** Why the lock at `file` keeps this process out: who holds it, or who left it. */
+async function refusal(runDir: string, file: string): Promise<string> {
+  const owner = await readOwner(file)
+  const removeIt = `If no \`run\` or \`grade\` is using ${runDir}, remove ${file} and try again.`
+  if (owner === 'gone')
+    return `${runDir} was locked a moment ago by a \`run\` or \`grade\` that has just ended; try again.`
+  if (owner === null)
+    return `${file} holds no PID: another \`run\` or \`grade\` may be taking it right now, or it is damaged. ${removeIt}`
+  const { pid, command, since } = owner
+  if (!alive(pid))
+    return `${file} was left by a \`${command}\` (PID ${pid}, since ${since}) that is no longer running. ${removeIt}`
+  return `${runDir} is in use by a \`${command}\` (PID ${pid}, since ${since}), and one process at a time may write a run folder. Wait for it to end, then try again. If PID ${pid} is not neo-evals, remove ${file}.`
 }
 
 /** Makes the lock, holding `text`. False when a lock is there already. */
@@ -177,7 +172,7 @@ async function createLock(file: string, text: string): Promise<boolean> {
   try {
     await handle.writeFile(text)
   } catch (error) {
-    // An empty lock names no process, so nothing would ever take it over.
+    // An empty lock of our own would name no process and keep every later run or grade out.
     await rm(file, { force: true })
     throw error
   } finally {
@@ -186,20 +181,18 @@ async function createLock(file: string, text: string): Promise<boolean> {
   return true
 }
 
-/** The lock's text and the owner it names (null when it names none), or null when it is gone. */
-async function readLock(
-  file: string,
-): Promise<{ readonly text: string; readonly owner: LockOwner | null } | null> {
+/** The owner the lock names: null when it names none, `gone` when it was removed meanwhile. */
+async function readOwner(file: string): Promise<LockOwner | null | 'gone'> {
   for (let reads = 1; ; reads++) {
     let text: string
     try {
       text = await readFile(file, 'utf8')
     } catch (error) {
-      if (errorCode(error) === 'ENOENT') return null
+      if (errorCode(error) === 'ENOENT') return 'gone'
       throw error
     }
     const owner = lockOwner(text)
-    if (owner !== null || reads >= OWNER_READS) return { text, owner }
+    if (owner !== null || reads >= OWNER_READS) return owner
     await sleep(OWNER_WAIT_MS)
   }
 }
@@ -229,36 +222,13 @@ function alive(pid: number): boolean {
   }
 }
 
-/**
- * Removes a stale lock, unless another process has taken it over meanwhile. Unlinking the path
- * could remove a fresh lock that a faster process made since `staleText` was read. A rename to a
- * name of this process's own moves one file atomically, and its text then says which one it was: a
- * fresh lock goes back, and the next try finds it held. Three at once can still end with two owners:
- * should a third process take the path before the fresh lock goes back, `link` fails, and this take
- * stops with that error.
- */
-async function removeStale(file: string, staleText: string): Promise<void> {
-  const moved = `${file}.stale-${crypto.randomUUID()}`
-  try {
-    await rename(file, moved)
-  } catch (error) {
-    if (errorCode(error) === 'ENOENT') return // another process removed it first
-    throw error
-  }
-  if ((await readFile(moved, 'utf8')) !== staleText) await link(moved, file)
-  await rm(moved, { force: true })
-}
-
 async function releaseLock(file: string, text: string): Promise<void> {
   try {
+    // Only our own: a lock the user removed and another process has made since is that one's.
     if ((await readFile(file, 'utf8')) === text) await rm(file, { force: true })
   } catch {
-    // Gone or unreadable: either way nothing here can do more, and a lock left behind is taken over.
+    // Gone or unreadable: nothing here can do more, and a lock left behind is refused, named.
   }
-}
-
-function inUse(runDir: string, file: string, owner: LockOwner): string {
-  return `${runDir} is in use by a \`${owner.command}\` (PID ${owner.pid}, since ${owner.since}), and one process at a time may write a run folder. Wait for it to end, then try again. If PID ${owner.pid} is not neo-evals, remove ${file}.`
 }
 
 function errorCode(error: unknown): string | undefined {
@@ -333,7 +303,7 @@ export async function gradeRun(
   deps: GradeRunDeps,
 ): Promise<RunSummary> {
   const log = deps.log ?? printLine
-  const lock = options.lock ?? (await lockRunDir(options.runDir, 'grade', log))
+  const lock = options.lock ?? (await lockRunDir(options.runDir, 'grade'))
   try {
     return await regrade(options, deps, log)
   } finally {
@@ -494,10 +464,16 @@ async function regradeOne(
   run: Regrade,
 ): Promise<{ readonly verdict: Verdict; readonly problem: Failure | null }> {
   const sealedDir = join(run.staging, '.sealed', task.id)
+  // The judge is a re-grade's only paid caller, so what this task adds to the budget is its judge's.
+  const spentBefore = run.budget.spent()
   try {
     const verdict = await regradeTask(task, run)
-    const threw = run.threw.get(task.id)
-    return { verdict, problem: failure(verdict, run.budget, threw, sealedDir) }
+    const grading: TaskGrading = {
+      refused: run.budget.refused(),
+      paid: run.budget.spent() > spentBefore,
+      threw: run.threw.get(task.id),
+    }
+    return { verdict, problem: failure(verdict, grading, sealedDir) }
   } catch (error) {
     if (error instanceof AttemptUnreadable)
       return {
@@ -515,25 +491,44 @@ async function regradeOne(
   }
 }
 
+/** What one task's grading went through, besides its verdict. */
+interface TaskGrading {
+  /** The cap refused a judge call. The re-grade stops at the first failure, so it was this task's. */
+  readonly refused: boolean
+  /** Some judge call of this task settled above $0: it was sent, and paid for. */
+  readonly paid: boolean
+  /** The class of the error the grader threw, when it threw. */
+  readonly threw: string | undefined
+}
+
 /**
  * Why a graded task failed to re-grade, or null when it did not: a judge call that the cap refused
- * or that failed, or a grader that threw (`threw`: the error's class). A status the attempt decided,
- * such as a leak, missing or torn logs or its own spend cap, is a result.
+ * or that failed, or a grader that threw. A status the attempt decided, such as a leak, missing or
+ * torn logs or its own spend cap, is a result.
  */
 function failure(
   verdict: Verdict,
-  budget: Budget,
-  threw: string | undefined,
+  grading: TaskGrading,
   sealedDir: string,
 ): Failure | null {
-  // The judge is a re-grade's only paid caller, and the re-grade stops at the first failure, so a
-  // refusal is this task's judge call. A refused call was never sent, so nothing came back to keep.
-  if (budget.refused()) return { why: 'the spend cap refused its judge call' }
-  if (threw !== undefined)
+  // First, whatever else went wrong: the sealed error is the one copy of what the throw was.
+  if (grading.threw !== undefined)
     return {
-      why: `the grader threw ${threw}`,
+      why: `the grader threw ${grading.threw}`,
       sealed: `Its full error is sealed in ${join(sealedDir, 'grade-error.txt')}`,
     }
+  if (grading.refused) {
+    const why = 'the spend cap refused its judge call'
+    // The refused call was never sent. With more than one pass, the passes before it came back and
+    // were paid for, and staging holds their only copy. Each settled above $0, as preflight takes
+    // only a priced judge; a judge refused at its first call settled nothing, and leaves nothing.
+    return grading.paid
+      ? {
+          why,
+          sealed: `What its judge was asked, and the replies it paid for before that refusal, are sealed in ${sealedDir}`,
+        }
+      : { why }
+  }
   if (verdict.status === 'incomplete:judge_error')
     return {
       why: ['its judge call failed', ...verdict.notes].join('; '),

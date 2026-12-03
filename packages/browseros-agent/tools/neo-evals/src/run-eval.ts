@@ -136,7 +136,7 @@ export async function runEval(
   )
   // Held until the run has written scores.csv, so a `grade` pointed at a run still in progress
   // refuses instead of re-grading and publishing beside it.
-  const lock = await lockRunDir(runDir, 'run', log)
+  const lock = await lockRunDir(runDir, 'run')
   try {
     const manifest: RunManifest = {
       stamp,

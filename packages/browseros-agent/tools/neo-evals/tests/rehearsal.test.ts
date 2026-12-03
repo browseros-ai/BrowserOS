@@ -324,6 +324,7 @@ test(
         steps: 1,
         neoRemoved: true,
         toolsSeen: ['run'],
+        repliesKept: true,
       })
       expect(existsSync(join(summary.runDir, task.id, 'verdict.json'))).toBe(
         true,

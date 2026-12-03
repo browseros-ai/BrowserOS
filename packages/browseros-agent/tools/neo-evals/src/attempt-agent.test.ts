@@ -123,6 +123,7 @@ describe('runAttempt with the agent', () => {
       evidence: { runs: 2, missingRecords: 0, missingFiles: 0 },
       neoRemoved: true,
       toolsSeen: ['run'],
+      repliesKept: true,
     })
     expect(record.agentUsd).toBeCloseTo(2 * USD_PER_CALL)
     expect(await attemptJson(dir)).toEqual(record)

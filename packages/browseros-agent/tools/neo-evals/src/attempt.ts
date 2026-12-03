@@ -311,6 +311,9 @@ export async function runAttempt(
     neoRemoved: unremoved === null,
     toolsSeen: neo?.toolsSeen ?? [],
     settings,
+    // In every record, a Neo that never started included: this runner keeps replies.jsonl, so the
+    // grader reads a missing file as one with no lines, and deleting it cannot hide a turn.
+    repliesKept: true,
   }
   // `grade` rebuilds the task's row from this file alone: a torn one would cost the attempt.
   await writeJsonWhole(join(dir, 'attempt.json'), record)
