@@ -108,9 +108,9 @@ function rubricWording(evidence: LeakEvidence): LeakHit[] {
 }
 
 /**
- * What the model wrote that reached neither a step nor the answer: the output cap cut a reply off, or the
- * attempt ended before its script ran. Text counts as a note, the arguments of a call as a script. What did
- * reach one is read there, so that a leak is listed once.
+ * What the model wrote that reached neither a step nor the answer: the output cap cut a reply off, it broke
+ * off and was asked again in the same turn, or the attempt ended before its script ran. Text counts as a
+ * note, the arguments of a call as a script. What did reach one is read there, so that a leak is listed once.
  */
 function undelivered({ replies, steps, answer }: LeakEvidence) {
   const delivered = [...steps.map(({ note }) => note ?? ''), answer ?? '']
