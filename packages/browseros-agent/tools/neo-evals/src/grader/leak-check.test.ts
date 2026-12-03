@@ -177,6 +177,14 @@ describe('rule 2: the rubric was seen', () => {
     },
   )
 
+  test.each([
+    ['the one that broke off', [R1.requirement, 'I look.']],
+    ['the one asked again', ['I loo', R1.requirement]],
+  ])('two replies of one turn are both read: %s leaks', (_which, texts) => {
+    const { hits } = check({ replies: texts.map((text) => replyLine(1, text)) })
+    expect(hits).toMatchObject([{ step: null, where: 'note', itemId: 'R1' }])
+  })
+
   test('a reply that did reach a step or the answer is listed there, and only there', () => {
     const { hits } = check({
       steps: [step(1, { note: `Half a table\n\n${R1.requirement}` })],
