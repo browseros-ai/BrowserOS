@@ -160,19 +160,19 @@ describe('a link in the task folder is never followed', () => {
   })
 })
 
-test('what Neo could not hand over, or had not finished, is a note', async () => {
+test('a screenshot or download Neo could not hand over is a note, and the attempt is scored', async () => {
   const { verdict } = await bench.grade({
     files: {
       runs: [
+        runLine(0),
         runLine(1, { missingFiles: ['op-1.jpg: 404'] }),
-        runLine(2, { complete: false }),
+        runLine(2),
       ],
     },
   })
   expect(verdict.status).toBe('scored')
   expect(verdict.notes).toEqual([
     'Neo could not hand over every screenshot or download: step 1',
-    "Neo's record was not finished when it was read: step 2",
   ])
 })
 

@@ -1,7 +1,7 @@
 /**
  * Reads what an attempt left in its task folder: our own file formats and nothing else, so grading
  * needs neither Docker nor pi-durable. An evidence file that was never written reads as empty; what
- * that means for the attempt is for `decideStatus` to say.
+ * that means for the attempt is for `missingRecords` to say.
  *
  * What is read here goes to the judge's provider, so every read is one of `readEvidence`, which takes
  * nothing from outside the folder.
@@ -17,6 +17,8 @@ export interface Attempt {
   readonly steps: readonly TrajectoryStep[]
   readonly runs: readonly NeoRunLine[]
   readonly answer: string | null
+  /** Lines of the two logs that hold no whole record, such as `trajectory.jsonl:3`. */
+  readonly tornLines: readonly string[]
 }
 
 export async function readAttempt(dir: string): Promise<Attempt> {
@@ -26,11 +28,14 @@ export async function readAttempt(dir: string): Promise<Attempt> {
       `${dir} has no attempt.json to read: there is nothing to grade`,
     )
   }
+  const steps = await readLog<TrajectoryStep>(dir, 'trajectory.jsonl')
+  const runs = await readLog<NeoRunLine>(dir, 'neo-runs.jsonl')
   return {
     record: JSON.parse(record) as AttemptRecord,
-    steps: await readLines<TrajectoryStep>(dir, 'trajectory.jsonl'),
-    runs: await readLines<NeoRunLine>(dir, 'neo-runs.jsonl'),
+    steps: steps.records,
+    runs: runs.records,
     answer: await readText(dir, 'answer.md'),
+    tornLines: [...steps.torn, ...runs.torn],
   }
 }
 
@@ -38,16 +43,23 @@ async function readText(dir: string, file: string): Promise<string | null> {
   return (await readEvidence(dir, file))?.toString('utf8') ?? null
 }
 
-async function readLines<T>(dir: string, file: string): Promise<T[]> {
+/** A log's records. A line that a killed writer left half done is named, and the others still count. */
+async function readLog<T>(
+  dir: string,
+  file: string,
+): Promise<{ records: T[]; torn: string[] }> {
+  const records: T[] = []
+  const torn: string[] = []
   const lines = ((await readText(dir, file)) ?? '').split('\n')
-  return lines.flatMap((line, index) => {
-    if (line.trim() === '') return []
+  for (const [index, line] of lines.entries()) {
+    if (line.trim() === '') continue
     try {
-      return [JSON.parse(line) as T]
+      records.push(JSON.parse(line) as T)
     } catch {
-      throw new Error(`${dir}/${file}:${index + 1} is not a line of JSON`)
+      torn.push(`${file}:${index + 1}`)
     }
-  })
+  }
+  return { records, torn }
 }
 
 /** Reads the chosen screenshots. One that is gone or is no whole JPEG is named by step, not sent. */

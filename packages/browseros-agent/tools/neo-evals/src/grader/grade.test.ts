@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path'
 import { fauxAssistantMessage } from '@earendil-works/pi-ai/providers/faux'
 import type { Verdict } from '../types'
 import {
+  type AttemptFiles,
   attemptRecord,
   missingLine,
   runLine,
@@ -235,20 +236,92 @@ describe('an attempt the judge never sees', () => {
     })
   })
 
-  test('a run record that could not be read is our failure', async () => {
-    const verdict = await unjudged({
-      files: { runs: [runLine(0), runLine(1), missingLine(2)] },
-    })
+  test.each<[string, AttemptFiles, string]>([
+    [
+      'a run record Neo could not hand over',
+      { runs: [runLine(0), runLine(1), missingLine(2)] },
+      'Neo could not hand over its run record: step 2',
+    ],
+    [
+      'a run record that is not whole',
+      { runs: [runLine(0), runLine(1, { complete: false }), runLine(2)] },
+      "Neo's run record is not whole: step 1",
+    ],
+    [
+      'a log line that was cut off',
+      {
+        files: {
+          'trajectory.jsonl': `${JSON.stringify(step(1))}\n${JSON.stringify(step(2)).slice(0, 80)}`,
+        },
+      },
+      'cut off in the middle: trajectory.jsonl:2',
+    ],
+    [
+      'an answer that is gone',
+      { answer: null },
+      'answer.md is missing or empty',
+    ],
+  ])('%s is our failure, and the note names it', async (_gap, files, note) => {
+    const verdict = await unjudged({ files })
     expect(verdict).toMatchObject({
       status: 'incomplete:records_missing',
       ...NO_SCORE,
     })
+    expect(verdict.notes).toContain(note)
   })
 
-  test('a Neo that never started leaves only attempt.json, and still gets a verdict', async () => {
+  test('two steps with both logs gone are our failure, not a run without steps', async () => {
+    await writeAttempt(bench.attemptDir)
+    for (const name of ['trajectory.jsonl', 'neo-runs.jsonl']) {
+      await rm(join(bench.attemptDir, name))
+    }
+    const verdict = await unjudged({ files: null })
+    expect(verdict.status).toBe('incomplete:records_missing')
+    expect(verdict.notes).toEqual([
+      'no line in trajectory.jsonl: steps 1, 2',
+      'neo-runs.jsonl has 0 of its 3 lines',
+      'no line in neo-runs.jsonl: step 0',
+    ])
+  })
+
+  const url = 'https://odysseysbench.com/tasks/42'
+  const leaking = runLine(1, { pages: [{ url, title: '' }] })
+  test.each(['interrupted', 'model_error', 'neo_down', 'spend_cap'] as const)(
+    'a leak stays a zero when the attempt then ended %s, which a note keeps',
+    async (reason) => {
+      const verdict = await unjudged({
+        files: {
+          attempt: attemptRecord({ reason }),
+          runs: [runLine(0), leaking, runLine(2)],
+          answer: null,
+        },
+      })
+      expect(verdict).toMatchObject({
+        status: 'invalid_leak',
+        finalScore: 0,
+        zeroed: true,
+        notes: [`without the leak this would be incomplete:${reason}`],
+      })
+    },
+  )
+
+  test('a leak stays a zero when records are missing, and the notes name them', async () => {
+    const verdict = await unjudged({
+      files: { runs: [runLine(0), leaking, missingLine(2)] },
+    })
+    expect(verdict).toMatchObject({ status: 'invalid_leak', finalScore: 0 })
+    expect(verdict.notes).toEqual([
+      'without the leak this would be incomplete:records_missing',
+      'Neo could not hand over its run record: step 2',
+    ])
+  })
+
+  test('a Neo that never started leaves only attempt.json, and the status alone says why', async () => {
     const attempt = attemptRecord({
       reason: 'neo_down',
       detail: 'no container',
+      steps: 0,
+      evidence: null,
     })
     await writeAttempt(bench.attemptDir, { attempt })
     for (const name of ['trajectory.jsonl', 'neo-runs.jsonl', 'answer.md']) {
@@ -257,6 +330,7 @@ describe('an attempt the judge never sees', () => {
     expect(await unjudged({ files: null })).toMatchObject({
       status: 'incomplete:neo_down',
       ...NO_SCORE,
+      notes: [],
     })
   })
 })
@@ -328,17 +402,17 @@ test('a verdict is replaced whole: who opened the old one still reads all of it'
 test('a re-grade into staging folders leaves the old verdict and its evidence alone', async () => {
   await bench.grade()
   const run = join(bench.root, 'run')
+  // By path: a recursive listing has no fixed order.
   const everything = async () => {
+    const files: Record<string, string> = {}
     const entries = await readdir(run, { recursive: true, withFileTypes: true })
-    const files = entries.filter((entry) => entry.isFile())
-    return Promise.all(
-      files.map(async ({ parentPath, name }) => [
-        join(parentPath, name),
-        await read(join(parentPath, name)),
-      ]),
-    )
+    for (const { parentPath, name } of entries.filter((e) => e.isFile())) {
+      files[join(parentPath, name)] = await read(join(parentPath, name))
+    }
+    return files
   }
   const before = await everything()
+  expect(Object.keys(before)).toHaveLength(8)
 
   const staging = join(bench.root, 'staging')
   const { verdict } = await bench.grade({

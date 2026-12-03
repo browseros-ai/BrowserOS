@@ -1,25 +1,19 @@
 /**
- * How a graded attempt ends. Incomplete means our side failed and nothing else: it has
- * no score, is left out of the mean and is named. Everything the agent did, or ran out of time to
- * do, is judged on the evidence it left.
+ * How a graded attempt ends. A leak decides it first. Then incomplete, which means our side failed and
+ * nothing else: it has no score, is left out of the mean and is named. Everything else the agent did,
+ * or ran out of time to do, is judged on the evidence it left.
  */
 
-import type {
-  AttemptRecord,
-  LeakCheck,
-  NeoRunLine,
-  Status,
-  TrajectoryStep,
-} from '../types'
+import type { Status, StopReason } from '../types'
 
 /** What came of asking the judge. `refused` is the spend cap; `failed` is everything else. */
 export type JudgeOutcome = 'judged' | 'refused' | 'failed'
 
 export interface StatusFacts {
-  readonly attempt: AttemptRecord
-  readonly steps: readonly TrajectoryStep[]
-  readonly runs: readonly NeoRunLine[]
-  readonly leak: LeakCheck
+  readonly reason: StopReason
+  readonly leaked: boolean
+  /** Whether `missingRecords` found no gap. */
+  readonly recordsWhole: boolean
   /** Null while the judge has not been asked. */
   readonly judge: JudgeOutcome | null
 }
@@ -29,8 +23,14 @@ export function decideStatus(
   facts: StatusFacts & { readonly judge: JudgeOutcome },
 ): Status
 export function decideStatus(facts: StatusFacts): Status | null
-export function decideStatus(facts: StatusFacts): Status | null {
-  const { reason } = facts.attempt
+export function decideStatus({
+  reason,
+  leaked,
+  recordsWhole,
+  judge,
+}: StatusFacts): Status | null {
+  // A leak is a known zero, and it counts in the mean. A failure after it must not take it out again.
+  if (leaked) return 'invalid_leak'
   switch (reason) {
     case 'neo_down':
     case 'model_error':
@@ -38,9 +38,8 @@ export function decideStatus(facts: StatusFacts): Status | null {
     case 'interrupted':
       return `incomplete:${reason}`
   }
-  if (recordsMissing(facts)) return 'incomplete:records_missing'
-  if (facts.leak.leaked) return 'invalid_leak'
-  switch (facts.judge) {
+  if (!recordsWhole) return 'incomplete:records_missing'
+  switch (judge) {
     case null:
       return null
     case 'refused':
@@ -50,19 +49,4 @@ export function decideStatus(facts: StatusFacts): Status | null {
     case 'judged':
       return reason === 'answered' ? 'scored' : `scored:${reason}`
   }
-}
-
-/**
- * Whether some step's run record is absent. Leak rule 1 reads the addresses in those records, so an
- * attempt without all of them cannot be called clean. A step whose run has no line at all counts:
- * that is what an evidence pass that never ran leaves behind.
- */
-function recordsMissing({ steps, runs }: StatusFacts): boolean {
-  const recorded = new Set(
-    runs.flatMap((run) => (run.kind === 'run' ? [run.runId] : [])),
-  )
-  return (
-    runs.some((run) => run.kind === 'missing') ||
-    steps.some((step) => step.runId !== null && !recorded.has(step.runId))
-  )
 }
