@@ -163,8 +163,13 @@ describe('collectEvidence', () => {
     expect(first.raw).toEqual(records['run-a'])
     expect(second.status).toBe('error')
     expect(second.downloads).toEqual([
-      { name: 'quote.pdf', size: 3, file: 'downloads/001-0-quote.pdf' },
-      { name: 'big.zip', size: 0, file: null },
+      {
+        name: 'quote.pdf',
+        url: 'https://shop.test/q',
+        size: 3,
+        file: 'downloads/001-0-quote.pdf',
+      },
+      { name: 'big.zip', url: 'https://shop.test/z', size: 0, file: null },
     ])
     expect((await readdir(join(dir, 'screenshots'))).sort()).toEqual([
       '000-01-run-a.1.jpg',
@@ -244,7 +249,7 @@ describe('collectEvidence', () => {
       'run-a.1',
     ])
     expect(line.downloads).toEqual([
-      { name: '../../etc/passwd', size: 9, file: null },
+      { name: '../../etc/passwd', url: null, size: 9, file: null },
     ])
   })
 

@@ -114,6 +114,7 @@ test('downloads: the text of text files, the name of the rest, nothing from outs
   )
   const download = (name: string, file: string | null, size = 10) => ({
     name,
+    url: `https://files.example/${name}`,
     size,
     file,
   })

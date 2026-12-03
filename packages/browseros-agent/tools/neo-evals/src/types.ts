@@ -149,6 +149,15 @@ export class NeoDownError extends Error {
 }
 
 /**
+ * Thrown by `StartNeo` when start-up failed and removing the Docker objects it had created failed
+ * too, so part of this Neo may still be up. The attempt records `neoRemoved: false`, and the run
+ * stops: a Docker that cannot remove a container should not get the next task.
+ */
+export class NeoLeftBehindError extends Error {
+  override readonly name = 'NeoLeftBehindError'
+}
+
+/**
  * One disposable Neo: a fresh container with a fresh `/data` volume, no logins, cards or CAPTCHA keys.
  * Adapters: Docker Neo (`neo/`) and an in-memory fake (`neo/fake-neo.ts`) for tests.
  */
@@ -233,6 +242,8 @@ export interface Screenshot {
 
 export interface DownloadedFile {
   readonly name: string
+  /** Where Neo fetched it from, as its run record gives it. Leak rule 1 reads it. */
+  readonly url: string | null
   readonly size: number
   /** Relative to the task folder (`downloads/…`), or null when Neo kept no copy. */
   readonly file: string | null

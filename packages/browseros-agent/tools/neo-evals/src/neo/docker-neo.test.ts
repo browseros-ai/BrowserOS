@@ -467,7 +467,12 @@ describe('collectEvidence and stop', () => {
       await Bun.file(join(dir, second.screenshots[0]?.file ?? '')).exists(),
     ).toBe(true)
     expect(second.downloads).toEqual([
-      { name: 'quote.pdf', size: 4, file: 'downloads/001-0-quote.pdf' },
+      {
+        name: 'quote.pdf',
+        url: 'https://example.test/file',
+        size: 4,
+        file: 'downloads/001-0-quote.pdf',
+      },
     ])
 
     const before = r.fake.commands.length

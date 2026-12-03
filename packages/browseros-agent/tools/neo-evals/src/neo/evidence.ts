@@ -128,7 +128,7 @@ async function readRun(
         size = saved.bytes.length
       }
     }
-    downloads.push({ name: download.name, size, file })
+    downloads.push({ name: download.name, url: download.url, size, file })
   }
   return {
     kind: 'run',
@@ -227,9 +227,13 @@ function screenshotOperations(
 }
 
 /** The files the run's script was handed, as the record lists them. */
-function recordDownloads(
-  record: RawRecord,
-): Array<{ index: number; name: string; state: string; size: number }> {
+function recordDownloads(record: RawRecord): Array<{
+  index: number
+  name: string
+  url: string | null
+  state: string
+  size: number
+}> {
   const list = Array.isArray(record.downloads) ? record.downloads : []
   return list
     .filter(
@@ -242,6 +246,7 @@ function recordDownloads(
         typeof entry.suggestedFilename === 'string'
           ? entry.suggestedFilename
           : '',
+      url: typeof entry.url === 'string' ? entry.url : null,
       state: typeof entry.state === 'string' ? entry.state : 'unknown',
       size: typeof entry.size === 'number' ? entry.size : 0,
     }))
