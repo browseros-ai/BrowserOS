@@ -11,7 +11,8 @@
  *
  * Prices are pi-ai's catalog prices; there is no table here. Where a call's bill is not known, the
  * budget assumes the worst: no usage, or a reply cut off part-way, is charged the whole hold, and a
- * model the catalog does not list is never called.
+ * model the catalog does not list is never called. A 4xx status counts as free: the provider
+ * refused the request instead of running it.
  *
  * The hold assumes the input fits the catalog's context window. OpenAI takes longer inputs for some
  * models, at a dearer tier; pi-durable's compaction and the judge's packet bound keep calls inside.
@@ -43,7 +44,10 @@ export interface Budget {
    * custom credential store of the wrapped collection is not carried over.
    */
   readonly models: Models
-  /** USD settled so far: real cost of finished calls, full reserve for a call that reported no usage. */
+  /**
+   * USD settled so far: the real cost of a finished call, the whole hold of one whose bill is not known,
+   * nothing for a request the provider refused.
+   */
   spent(): number
   /** True once any call was refused. */
   refused(): boolean
@@ -82,13 +86,20 @@ export function budgetedModels(models: Models, capUsd: number): Budget {
       )
 
     inFlight.add(hold)
+    let status = 0
     const settle = (message?: AssistantMessage) => {
       inFlight.delete(hold)
+      // Refused, not run: nothing is billed.
+      if (status >= 400 && status < 500) return
       settled += billedUsd(message, hold.usd)
     }
     let stream: AssistantMessageEventStream
     try {
-      stream = call(withinHold(provider, options, maxTokens))
+      stream = call(
+        withinHold(provider, options, maxTokens, (seen) => {
+          status = seen
+        }),
+      )
     } catch (error) {
       settle()
       throw error
@@ -161,6 +172,7 @@ function withinHold(
   provider: Provider,
   options: StreamOptions | undefined,
   maxTokens: number,
+  onStatus: (status: number) => void,
 ): StreamOptions {
   return {
     ...options,
@@ -173,6 +185,10 @@ function withinHold(
       return provider.id === 'openai'
         ? { ...(body as object), service_tier: 'default' }
         : body
+    },
+    async onResponse(response, model) {
+      onStatus(response.status)
+      await options?.onResponse?.(response, model)
     },
   }
 }

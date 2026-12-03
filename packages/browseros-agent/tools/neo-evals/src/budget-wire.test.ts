@@ -1,6 +1,6 @@
 /**
- * The budget against pi-ai's real OpenAI adapter: what goes out, and what each request is held for. A stub
- * `fetch` stands in for OpenAI, so nothing leaves this machine and it costs $0.
+ * The budget against pi-ai's real OpenAI adapter: what goes out, what each request is held for, and what
+ * its answer costs. A stub `fetch` stands in for OpenAI, so nothing leaves this machine and it costs $0.
  *
  * A 500 is charged the whole hold, so `spent()` after one is the hold.
  */
@@ -14,6 +14,8 @@ import { budgetedModels } from './budget'
 /** gpt-6.2-sol's window, and its prices in USD per token. */
 const WINDOW = { tokens: 272_000, input: 2.5e-6, output: 10e-6 }
 const MAX_TOKENS = 16_000
+const FULL_WINDOW_USD =
+  WINDOW.tokens * WINDOW.input + MAX_TOKENS * WINDOW.output
 
 const user = (content: string): Message => ({
   role: 'user',
@@ -97,6 +99,8 @@ function openAi(script: Answer[], capUsd = 50) {
     model,
     options,
     sent,
+    ask: (context: Context) =>
+      budget.models.completeSimple(model, context, options),
   }
 }
 
@@ -165,4 +169,56 @@ describe('the output limit', () => {
         expect(limit).toBeLessThanOrEqual(held)
         expect(limit).toBeGreaterThan(0)
       })
+})
+
+describe('the answer’s status', () => {
+  for (const status of [400, 401, 404, 429])
+    it(`costs nothing at ${status}: OpenAI refused the request`, async () => {
+      const { ask, budget, sent } = openAi([refuses(status)])
+
+      expect((await ask(HELLO)).stopReason).toBe('error')
+
+      expect(sent).toHaveLength(1)
+      expect(budget.spent()).toBe(0)
+    })
+
+  const failures = {
+    'it is a 500': refuses(500),
+    'it is a 503': refuses(503),
+    'the stream broke off': streams(CREATED),
+    'the stream reported a rate limit': streams(CREATED, {
+      type: 'response.failed',
+      response: { status: 'failed', error: { code: 'rate_limit_exceeded' } },
+    }),
+  }
+  for (const [what, answer] of Object.entries(failures))
+    it(`costs the whole hold when ${what}: the model may have run`, async () => {
+      const { ask, budget } = openAi([answer])
+
+      expect((await ask(HELLO)).stopReason).toBe('error')
+
+      expect(budget.spent()).toBeCloseTo(FULL_WINDOW_USD, 10)
+    })
+
+  it('costs the whole hold when a finished reply names no usage', async () => {
+    const response = { id: 'resp_1', status: 'completed' }
+    const { ask, budget } = openAi([
+      streams(CREATED, { type: 'response.completed', response }),
+    ])
+
+    expect((await ask(HELLO)).stopReason).toBe('stop')
+
+    expect(budget.spent()).toBeCloseTo(FULL_WINDOW_USD, 10)
+  })
+
+  it('leaves the cap whole after a burst of refusals', async () => {
+    const burst = Array(30).fill(refuses(429))
+    const { ask, budget } = openAi([...burst, answers(100)], FULL_WINDOW_USD)
+    for (const _ of burst) await ask(HELLO)
+
+    const reply = await ask(HELLO)
+
+    expect(reply.stopReason).toBe('stop')
+    expect(budget.refused()).toBe(false)
+  })
 })
