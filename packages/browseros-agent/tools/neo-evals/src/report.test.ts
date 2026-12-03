@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, open, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { writeScores } from './report'
@@ -58,6 +58,7 @@ const LEAKED = verdict('cmub-020', {
   zeroed: true,
   judge: null,
   usd: { agent: 1, judge: 0 },
+  notes: ['without the leak this would be incomplete:interrupted'],
 })
 const JUDGE_FAILED = verdict('cmub-088', {
   ...NO_SCORE,
@@ -99,6 +100,19 @@ describe('scores.csv', () => {
     expect(csv).toContain('\na,"Compare ""fast"", quiet\nkettles",gpt-6.2-sol,')
     expect(csv).toContain('\nb,"one\rreturn",gpt-6.2-sol,')
   })
+
+  test('is replaced whole: who opened the old one still reads all of it', async () => {
+    const { csv: before } = await report(verdict('cmub-042'))
+    const reader = await open(join(runDir, 'scores.csv'))
+    try {
+      const { csv } = await report(NOT_RUN)
+      expect(csv).toContain('cmub-051')
+      expect(await reader.readFile('utf8')).toBe(before)
+    } finally {
+      await reader.close()
+    }
+    expect(await readdir(runDir)).toEqual(['scores.csv'])
+  })
 })
 
 describe('the summary', () => {
@@ -127,6 +141,7 @@ describe('the summary', () => {
     expect(line('cmub-022')).toContain('scored:turn_limit')
     expect(line('cmub-022')).toContain('50.0')
     expect(line('cmub-020')).toContain('invalid_leak')
+    expect(line('cmub-020')).toContain('would be incomplete:interrupted')
     expect(line('cmub-088')).toContain('incomplete:judge_error')
     expect(line('cmub-088')).toContain('the judge ran out of output tokens')
     expect(line('cmub-051')).toContain('not_run')
@@ -147,13 +162,22 @@ describe('the summary', () => {
     expect(summary).not.toContain('NaN')
   })
 
-  test('adds up what the run spent', async () => {
-    const { summary } = await report(
+  test('holds against the cap what this invocation spent, not what the run has on record', async () => {
+    const verdicts = [
       verdict('cmub-042'),
       verdict('cmub-020', { usd: { agent: 2.25, judge: 0.75 } }),
       NOT_RUN,
+    ]
+    const record = 'Recorded in the run: agent $3.25, judge $1.25.'
+
+    // A re-grade pays the judge again. An earlier invocation paid the agent.
+    const regraded = await writeScores(runDir, verdicts, SETTINGS, 1.25)
+    expect(regraded).toContain(
+      `Spent by this invocation: $1.25 of its $50.00 cap.\n${record}`,
     )
-    expect(summary).toContain('Spent $4.50: agent $3.25, judge $1.25')
-    expect(summary).toContain('$50.00')
+
+    const { summary } = await report(...verdicts)
+    expect(summary).toContain(record)
+    expect(summary).not.toContain('Spent')
   })
 })

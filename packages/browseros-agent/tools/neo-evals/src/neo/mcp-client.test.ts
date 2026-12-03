@@ -9,7 +9,8 @@ import {
 } from './mcp-client'
 
 /** What the stand-in endpoint answers next, and what it was sent. */
-let answer: (id: number) => Response = () => new Response(null, { status: 500 })
+let answer: (id: number) => Response | Promise<Response> = () =>
+  new Response(null, { status: 500 })
 const received: Array<{
   method: string
   params: Record<string, unknown>
@@ -36,7 +37,10 @@ const server = Bun.serve({
 })
 afterAll(() => server.stop(true))
 
-const mcp = () => new NeoMcp(new URL(`http://127.0.0.1:${server.port}/mcp`))
+const url = () => new URL(`http://127.0.0.1:${server.port}/mcp`)
+const mcp = (requestTimeoutMs = 5_000) => new NeoMcp(url(), requestTimeoutMs)
+/** An answer that never comes: Neo took the request and froze. */
+const never = () => new Promise<Response>(() => {})
 const meta = {
   requestId: 'req-1',
   taskId: 'cmub-042',
@@ -178,7 +182,7 @@ describe('NeoMcp.run', () => {
     })
     const port = closed.port
     closed.stop(true)
-    const gone = new NeoMcp(new URL(`http://127.0.0.1:${port}/mcp`))
+    const gone = new NeoMcp(new URL(`http://127.0.0.1:${port}/mcp`), 5_000)
     await expect(
       gone.run({ code: '', timeout: 1 }, meta),
     ).rejects.toBeInstanceOf(McpUnreachableError)
@@ -235,6 +239,41 @@ describe('start-up calls', () => {
       'tools/list',
     ])
     expect(tools.map((tool) => tool.name)).toEqual(['run', 'extra'])
+  })
+
+  test('a start-up request Neo takes and never answers is McpUnreachableError at its deadline', async () => {
+    const unanswered = async (call: Promise<unknown>, method: string) => {
+      const error = await call.catch((caught) => caught)
+      expect(error).toBeInstanceOf(McpUnreachableError)
+      expect((error as Error).message).toBe(
+        `${url()}: no answer to ${method} within 0.1 s`,
+      )
+    }
+    answer = never
+    await unanswered(mcp(100).initialize(), 'initialize')
+
+    answer = (id) =>
+      received.at(-1)?.method === 'initialize'
+        ? Response.json({ jsonrpc: '2.0', id, result: {} })
+        : never()
+    await unanswered(mcp(100).initialize(), 'notifications/initialized')
+
+    // Headers sent, and a body that never ends.
+    answer = () =>
+      new Response(new ReadableStream({ start() {} }), {
+        headers: { 'content-type': 'text/event-stream' },
+      })
+    await unanswered(mcp(100).listTools(), 'tools/list')
+  })
+
+  test("the caller's abort still ends a start-up request as the abort, not as unreachable", async () => {
+    answer = never
+    const controller = new AbortController()
+    const call = mcp(5_000).initialize(controller.signal)
+    setTimeout(() => controller.abort(new Error('interrupted')), 20)
+    const error = await call.catch((caught) => caught)
+    expect(error).not.toBeInstanceOf(McpUnreachableError)
+    expect(controller.signal.aborted).toBe(true)
   })
 })
 

@@ -257,6 +257,37 @@ describe('startNeo', () => {
     await nothingLeft(r)
   })
 
+  test('a Neo that never answers a start-up MCP request did not start: NeoDownError at the deadline, and nothing is left', async () => {
+    for (const method of [
+      'initialize',
+      'notifications/initialized',
+      'tools/list',
+    ]) {
+      const r = await rig({ freezeOn: method }, { startRequestTimeoutMs: 100 })
+      const error = await r.start().catch((caught) => caught)
+      expect(error).toBeInstanceOf(NeoDownError)
+      expect((error as Error).message).toMatch(
+        new RegExp(
+          `^Neo did not start: http://127\\.0\\.0\\.1:\\d+/mcp: no answer to ${method} within 0\\.1 s$`,
+        ),
+      )
+      await nothingLeft(r)
+    }
+  })
+
+  test('an abort while Neo is frozen at start still ends the start as the abort, and removes what it made', async () => {
+    const r = await rig(
+      { freezeOn: 'initialize' },
+      { startRequestTimeoutMs: 10_000 },
+    )
+    const controller = new AbortController()
+    setTimeout(() => controller.abort('interrupted'), 200)
+    await expect(r.start({ signal: controller.signal })).rejects.toBe(
+      'interrupted',
+    )
+    await nothingLeft(r)
+  })
+
   test('an aborted start removes what it made and throws the abort reason', async () => {
     const controller = new AbortController()
     const r = await rig()

@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { runLine, step } from './fixtures/attempt'
+import { jpeg } from './fixtures/jpeg'
 import { FIXTURE_INSTRUCTION, FIXTURE_RUBRIC } from './fixtures/release'
 import {
   buildPacket,
@@ -52,7 +53,7 @@ const screenshots = (count: number) =>
     step: index + 1,
     url: `https://shop.example/${index + 1}`,
     title: 'Kettles',
-    jpeg: Buffer.from([0xff, 0xd8, index]),
+    jpeg: jpeg(index + 1),
   }))
 
 describe('the sections the judge prompt names', () => {
@@ -105,17 +106,22 @@ describe('the sections the judge prompt names', () => {
 
   test('each screenshot follows its own label, as a JPEG', () => {
     const { content } = build({ screenshots: screenshots(2) }, SOL_INPUT)
+    const image = (step: number) => ({
+      type: 'image' as const,
+      mimeType: 'image/jpeg',
+      data: jpeg(step).toString('base64'),
+    })
     expect(content.slice(-5, -1)).toEqual([
       {
         type: 'text',
         text: '[screenshot after step 1] https://shop.example/1 (Kettles)',
       },
-      { type: 'image', mimeType: 'image/jpeg', data: '/9gA' },
+      image(1),
       {
         type: 'text',
         text: '[screenshot after step 2] https://shop.example/2 (Kettles)',
       },
-      { type: 'image', mimeType: 'image/jpeg', data: '/9gB' },
+      image(2),
     ])
   })
 

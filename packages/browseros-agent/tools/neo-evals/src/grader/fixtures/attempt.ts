@@ -97,13 +97,23 @@ export interface AttemptFiles {
   readonly files?: Readonly<Record<string, string | Uint8Array>>
 }
 
-/** Writes an attempt's folder as the attempt side leaves it. Two answered steps by default. */
+/**
+ * Writes an attempt's folder as the attempt side leaves it. Two answered steps by default, and
+ * `attempt.json` counts what the folder holds: a test that wants a gap gives it other counts.
+ */
 export async function writeAttempt(
   dir: string,
   {
-    attempt = attemptRecord(),
     steps = [step(1), step(2)],
     runs = [runLine(0), runLine(1), runLine(2)],
+    attempt = attemptRecord({
+      steps: steps.length,
+      evidence: {
+        runs: runs.length,
+        missingRecords: runs.filter(({ kind }) => kind === 'missing').length,
+        missingFiles: 0,
+      },
+    }),
     answer = 'The "Rapid 3000" boils a litre in 2:10 and costs 49,95 €.',
     files = {},
   }: AttemptFiles = {},

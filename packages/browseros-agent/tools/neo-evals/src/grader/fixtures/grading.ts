@@ -8,7 +8,7 @@ import type { UserMessage } from '@earendil-works/pi-ai'
 import type { FauxResponseStep } from '@earendil-works/pi-ai/providers/faux'
 import type { Release } from '../../odysseys'
 import type { JudgeSettings, Verdict } from '../../types'
-import { gradeAgainst } from '../grade'
+import { type GradeInput, gradeAgainst } from '../grade'
 import { type AttemptFiles, writeAttempt } from './attempt'
 import { ALL_MET, JUDGE, scriptedJudge, submits } from './judge'
 import { FIXTURE_TASK, fixtureRelease } from './release'
@@ -21,6 +21,8 @@ export interface Scenario {
   readonly settings?: Partial<JudgeSettings>
   /** The budget refuses the judge from this call on. */
   readonly allowedCalls?: number
+  /** In place of the bench's own: a staging folder, or a budget that several gradings share. */
+  readonly input?: Partial<GradeInput>
 }
 
 export interface GradingBench {
@@ -43,6 +45,7 @@ export function useGradingBench(): GradingBench {
       judge = [submits(ALL_MET)],
       settings = {},
       allowedCalls,
+      input = {},
     } = {}) {
       if (files !== null) await writeAttempt(bench.attemptDir, files)
       const scripted = scriptedJudge(judge, { allowedCalls })
@@ -52,6 +55,7 @@ export function useGradingBench(): GradingBench {
         sealedDir: bench.sealedDir,
         budget: scripted.budget,
         judge: { ...JUDGE, ...settings },
+        ...input,
       })
       return { verdict, calls: scripted.calls() }
     },

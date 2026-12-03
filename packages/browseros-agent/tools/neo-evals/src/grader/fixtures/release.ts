@@ -83,24 +83,32 @@ export function releaseFiles(
   }
 }
 
-/** Pins no server answers for: a load that reaches for the network fails at once. */
+let placedSums = sha256(releaseFiles().SHA256SUMS)
+
+/**
+ * Pins no server answers for: a load that reaches for the network fails at once. Tests place releases of
+ * their own, so the pinned checksum list is that of the release placed last.
+ */
 export const FIXTURE_PINS: ReleasePins = {
   repo: 'file:///nonexistent/odysseys-fixture.git',
   commit: '0123456789abcdef0123456789abcdef01234567',
+  get sumsSha256() {
+    return placedSums
+  },
   judgePromptSha256: sha256(FIXTURE_PROMPT),
 }
 
-/** Puts a release where the loader keeps one it has already fetched. */
+/** Puts a release where the loader keeps one it has already fetched, and pins its checksum list. */
 export async function placeRelease(
   root: string,
   files: Record<string, string> = releaseFiles(),
-  pins: ReleasePins = FIXTURE_PINS,
 ): Promise<void> {
-  const dir = join(root, 'odysseys2', pins.commit)
+  const dir = join(root, 'odysseys2', FIXTURE_PINS.commit)
   await mkdir(dir, { recursive: true })
   for (const [name, text] of Object.entries(files)) {
     await writeFile(join(dir, name), text)
   }
+  placedSums = sha256(files.SHA256SUMS)
 }
 
 export async function fixtureRelease(root: string): Promise<Release> {
