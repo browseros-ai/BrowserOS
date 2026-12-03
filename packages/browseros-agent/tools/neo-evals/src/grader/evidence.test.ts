@@ -170,6 +170,24 @@ describe('a link in the task folder is never followed', () => {
   })
 })
 
+test('a log of replies that is there and cannot be read is a gap, unlike one that was never kept', async () => {
+  const elsewhere = join(bench.root, 'replies.jsonl')
+  const replies = [1, 2, 3].map((turn) => replyLine(turn, 'I look.'))
+  await writeFile(
+    elsewhere,
+    replies.map((line) => `${JSON.stringify(line)}\n`),
+  )
+  await writeAttempt(bench.attemptDir, { replies: null })
+  await symlink(elsewhere, join(bench.attemptDir, 'replies.jsonl'))
+
+  const { verdict, calls } = await bench.grade({ files: null })
+  expect(calls).toBe(0)
+  expect(verdict).toMatchObject({
+    status: 'incomplete:records_missing',
+    notes: ['no line in replies.jsonl: turns 1, 2, 3'],
+  })
+})
+
 /** Grades an attempt whose step 1 left this run line. */
 function gradeRun(line: Partial<RunLine>) {
   const runs = [runLine(0), runLine(1, line), runLine(2)]

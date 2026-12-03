@@ -275,6 +275,20 @@ describe('an attempt the judge never sees', () => {
       'cut off in the middle: replies.jsonl:2',
     ],
     [
+      'the reply of a turn that is gone',
+      {
+        steps: [step(1)],
+        runs: [runLine(0), runLine(1)],
+        replies: [replyLine(2, 'The "Rapid 3000".')],
+      },
+      'no line in replies.jsonl: turn 1',
+    ],
+    [
+      'an empty log of the replies',
+      { files: { 'replies.jsonl': '' } },
+      'no line in replies.jsonl: turns 1, 2, 3',
+    ],
+    [
       'an answer that is gone',
       { answer: null },
       'answer.md is missing or empty',
@@ -338,10 +352,11 @@ describe('an attempt the judge never sees', () => {
     const attempt = attemptRecord({
       reason: 'neo_down',
       detail: 'no container',
+      turns: 0,
       steps: 0,
       evidence: null,
     })
-    await writeAttempt(bench.attemptDir, { attempt })
+    await writeAttempt(bench.attemptDir, { attempt, replies: null })
     for (const name of ['trajectory.jsonl', 'neo-runs.jsonl', 'answer.md']) {
       await rm(join(bench.attemptDir, name))
     }

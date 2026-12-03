@@ -128,14 +128,6 @@ export async function writeAttempt(
   {
     steps = [step(1), step(2)],
     runs = [runLine(0), runLine(1), runLine(2)],
-    attempt = attemptRecord({
-      steps: steps.length,
-      evidence: {
-        runs: runs.length,
-        missingRecords: runs.filter(({ kind }) => kind === 'missing').length,
-        missingFiles: 0,
-      },
-    }),
     answer = 'The "Rapid 3000" boils a litre in 2:10 and costs 49,95 €.',
     replies = [
       ...steps.map(({ turn, note, code }) =>
@@ -143,6 +135,17 @@ export async function writeAttempt(
       ),
       replyLine(steps.length + 1, answer),
     ],
+    attempt = attemptRecord({
+      turns: replies
+        ? Math.max(0, ...replies.map(({ turn }) => turn))
+        : steps.length + 1,
+      steps: steps.length,
+      evidence: {
+        runs: runs.length,
+        missingRecords: runs.filter(({ kind }) => kind === 'missing').length,
+        missingFiles: 0,
+      },
+    }),
     files = {},
   }: AttemptFiles = {},
 ): Promise<void> {

@@ -108,6 +108,18 @@ test.each([
   },
 )
 
+test('a clean attempt has no gap in its replies, cut off, empty or whole, and is judged', async () => {
+  const { record, verdict, judgeCalls } = await attemptAndGrade([
+    cutOff('First half'),
+    calls(['return await page.title()'], 'Once more.'),
+    says(' \n'),
+    says('The "Rapid 3000" is the fastest.'),
+  ])
+  expect(record).toMatchObject({ reason: 'answered', turns: 4, steps: 1 })
+  expect(verdict).toMatchObject({ status: 'scored', notes: [] })
+  expect(judgeCalls).toBe(1)
+})
+
 test('what did reach a step or the answer is listed there, and only there', async () => {
   const { hits } = await attemptAndGrade([
     cutOff(`First half, ${R1.requirement}`),
