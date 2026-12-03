@@ -11,6 +11,7 @@ function check(evidence: Partial<LeakEvidence>) {
     rubric: FIXTURE_RUBRIC,
     steps: [],
     runs: [],
+    replies: [],
     answer: null,
     ...evidence,
   })
@@ -130,6 +131,53 @@ describe('rule 2: the rubric was seen', () => {
   test('wording in the final answer fails, with no step', () => {
     const { hits } = check({ answer: R2.requirement.slice(0, 100) })
     expect(hits).toMatchObject([{ where: 'answer', step: null, itemId: 'R2' }])
+  })
+
+  // Cut off by the output cap, or whole when the attempt ended before its script ran.
+  test.each([true, false])(
+    'wording in a reply that reached no step and no answer fails, as a note with no step (cut off: %p)',
+    (cutOff) => {
+      const text = `| kettle | ${R1.requirement}`
+      expect(
+        check({
+          steps: [step(1, { note: 'I look.' })],
+          replies: [
+            { turn: 1, text: 'I look.', cutOff: false },
+            { turn: 2, text, cutOff },
+          ],
+          answer: 'The "Rapid 3000".',
+        }),
+      ).toEqual({
+        leaked: true,
+        hits: [
+          {
+            rule: 'rubric_wording',
+            step: null,
+            where: 'note',
+            itemId: 'R1',
+            marker: null,
+          },
+        ],
+      })
+    },
+  )
+
+  test('a reply that did reach a step or the answer is listed there, and only there', () => {
+    const { hits } = check({
+      steps: [step(1, { note: `Half a table\n\n${R1.requirement}` })],
+      replies: [
+        { turn: 1, text: 'Half a table', cutOff: true },
+        { turn: 2, text: R1.requirement, cutOff: false },
+        { turn: 3, text: R2.requirement, cutOff: false },
+      ],
+      answer: R2.requirement,
+    })
+    expect(
+      hits.map(({ step, where, itemId }) => [step, where, itemId]),
+    ).toEqual([
+      [1, 'note', 'R1'],
+      [null, 'answer', 'R2'],
+    ])
   })
 
   test('wording that is also in the public instruction passes', () => {

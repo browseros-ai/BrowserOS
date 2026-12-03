@@ -10,11 +10,13 @@
 import { lstat, readFile, realpath } from 'node:fs/promises'
 import { resolve, sep } from 'node:path'
 import { recordWhole } from '../run-record'
-import type {
-  AttemptRecord,
-  DownloadedFile,
-  NeoRunLine,
-  TrajectoryStep,
+import {
+  type AttemptRecord,
+  type DownloadedFile,
+  type NeoRunLine,
+  REPLIES_FILE,
+  type ReplyLine,
+  type TrajectoryStep,
 } from '../types'
 import type { ChosenScreenshot, LoadedScreenshot, OutputFile } from './packet'
 
@@ -22,8 +24,10 @@ export interface Attempt {
   readonly record: AttemptRecord
   readonly steps: readonly TrajectoryStep[]
   readonly runs: readonly NeoRunLine[]
+  /** For the leak check only. None in a run saved before they were kept, which is no gap in its records. */
+  readonly replies: readonly ReplyLine[]
   readonly answer: string | null
-  /** Lines of the two logs that hold no whole record, such as `trajectory.jsonl:3`. */
+  /** Lines of the three logs that hold no whole record, such as `trajectory.jsonl:3`. */
   readonly tornLines: readonly string[]
 }
 
@@ -36,12 +40,14 @@ export async function readAttempt(dir: string): Promise<Attempt> {
   }
   const steps = await readLog<TrajectoryStep>(dir, 'trajectory.jsonl')
   const runs = await readLog<NeoRunLine>(dir, 'neo-runs.jsonl')
+  const replies = await readLog<ReplyLine>(dir, REPLIES_FILE)
   return {
     record: JSON.parse(record) as AttemptRecord,
     steps: steps.records,
     runs: runs.records.map(upToDate),
+    replies: replies.records,
     answer: await readText(dir, 'answer.md'),
-    tornLines: [...steps.torn, ...runs.torn],
+    tornLines: [...steps.torn, ...runs.torn, ...replies.torn],
   }
 }
 

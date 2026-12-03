@@ -12,13 +12,20 @@
  */
 
 import { ANSWER_KEY_MARKERS, type RubricItem } from '../odysseys'
-import type { LeakCheck, LeakHit, NeoRunLine, TrajectoryStep } from '../types'
+import type {
+  LeakCheck,
+  LeakHit,
+  NeoRunLine,
+  ReplyLine,
+  TrajectoryStep,
+} from '../types'
 
 export interface LeakEvidence {
   readonly instruction: string
   readonly rubric: readonly RubricItem[]
   readonly steps: readonly TrajectoryStep[]
   readonly runs: readonly NeoRunLine[]
+  readonly replies: readonly ReplyLine[]
   readonly answer: string | null
 }
 
@@ -62,12 +69,8 @@ function answerKeyAddresses({ runs, steps }: LeakEvidence): LeakHit[] {
   })
 }
 
-function rubricWording({
-  instruction,
-  rubric,
-  steps,
-  answer,
-}: LeakEvidence): LeakHit[] {
+function rubricWording(evidence: LeakEvidence): LeakHit[] {
+  const { instruction, rubric, steps, answer } = evidence
   const given = squash(instruction)
   const probes = rubric
     .filter(({ requirement }) => requirement.length >= SHORTEST_REQUIREMENT)
@@ -83,6 +86,11 @@ function rubricWording({
       { step, where: 'reply' as const, text: reply },
     ]),
     { step: null, where: 'answer' as const, text: answer ?? '' },
+    ...undelivered(evidence).map((text) => ({
+      step: null,
+      where: 'note' as const,
+      text,
+    })),
   ]
   return seen.flatMap(({ step, where, text }) => {
     const readings = unescapedLayers(text).map(squash)
@@ -98,6 +106,18 @@ function rubricWording({
         marker: null,
       }))
   })
+}
+
+/**
+ * The words of the replies that reached neither a step's note nor the answer: the output cap cut one off,
+ * or the attempt ended before its script ran. Every other reply is read where it ended up, so that a
+ * leak is listed once.
+ */
+function undelivered({ replies, steps, answer }: LeakEvidence): string[] {
+  const delivered = [...steps.map(({ note }) => note ?? ''), answer ?? '']
+  return replies
+    .map(({ text }) => text)
+    .filter((text) => !delivered.some((words) => words.includes(text)))
 }
 
 /** Whitespace runs count as one space, so wording a page re-wrapped still matches. */

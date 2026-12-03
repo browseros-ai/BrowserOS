@@ -6,6 +6,8 @@ import {
   type AttemptRecord,
   DEFAULTS,
   type NeoRunLine,
+  REPLIES_FILE,
+  type ReplyLine,
   type TrajectoryStep,
 } from '../../types'
 import { FIXTURE_TASK } from './release'
@@ -101,13 +103,16 @@ export interface AttemptFiles {
   readonly steps?: readonly TrajectoryStep[]
   readonly runs?: readonly NeoRunLine[]
   readonly answer?: string | null
+  /** Null leaves the file out, as in a run saved before it existed. */
+  readonly replies?: readonly ReplyLine[] | null
   /** Any other file of the task folder, by its path in it. */
   readonly files?: Readonly<Record<string, string | Uint8Array>>
 }
 
 /**
- * Writes an attempt's folder as the attempt side leaves it. Two answered steps by default, and
- * `attempt.json` counts what the folder holds: a test that wants a gap gives it other counts.
+ * Writes an attempt's folder as the attempt side leaves it. Two answered steps by default, with the replies
+ * they and the answer came from, and `attempt.json` counts what the folder holds: a test that wants a gap
+ * gives it other counts.
  */
 export async function writeAttempt(
   dir: string,
@@ -123,6 +128,11 @@ export async function writeAttempt(
       },
     }),
     answer = 'The "Rapid 3000" boils a litre in 2:10 and costs 49,95 €.',
+    replies = [...steps.map(({ note }) => note), answer].map((text, index) => ({
+      turn: index + 1,
+      text: text ?? '',
+      cutOff: false,
+    })),
     files = {},
   }: AttemptFiles = {},
 ): Promise<void> {
@@ -133,6 +143,7 @@ export async function writeAttempt(
     'trajectory.jsonl': jsonl(steps),
     'neo-runs.jsonl': jsonl(runs),
     ...(answer === null ? {} : { 'answer.md': answer }),
+    ...(replies === null ? {} : { [REPLIES_FILE]: jsonl(replies) }),
     ...files,
   }
   for (const [name, data] of Object.entries(all)) {

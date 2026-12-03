@@ -265,6 +265,13 @@ describe('an attempt the judge never sees', () => {
       'cut off in the middle: trajectory.jsonl:2',
     ],
     [
+      'a line of the replies that was cut off',
+      {
+        files: { 'replies.jsonl': '{"turn":1,"text":"","cutOff":false}\n{"tu' },
+      },
+      'cut off in the middle: replies.jsonl:2',
+    ],
+    [
       'an answer that is gone',
       { answer: null },
       'answer.md is missing or empty',
@@ -459,7 +466,7 @@ test('a re-grade into staging folders leaves the old verdict and its evidence al
     return files
   }
   const before = await everything()
-  expect(Object.keys(before)).toHaveLength(8)
+  expect(Object.keys(before)).toHaveLength(9)
 
   const staging = join(bench.root, 'staging')
   const { verdict } = await bench.grade({

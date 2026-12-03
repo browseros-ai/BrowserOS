@@ -14,7 +14,7 @@ import {
 } from './fixtures/attempt'
 import { capture, useGradingBench } from './fixtures/grading'
 import { jpeg } from './fixtures/jpeg'
-import { FIXTURE_TASK } from './fixtures/release'
+import { FIXTURE_RUBRIC, FIXTURE_TASK } from './fixtures/release'
 
 const bench = useGradingBench()
 
@@ -206,6 +206,57 @@ test('a line as today’s runner writes it reads as it was written', async () =>
     }),
   })
   expect(read).toEqual(written)
+})
+
+describe('the words of a reply that no step followed', () => {
+  const [{ requirement }] = FIXTURE_RUBRIC
+  const ANSWER = 'The "Rapid 3000" is the fastest.'
+  /** A first reply that the output cap cut off, then the answer, with no script in between. */
+  const asked = (text: string): AttemptFiles => ({
+    steps: [],
+    runs: [runLine(0)],
+    replies: [
+      { turn: 1, text, cutOff: true },
+      { turn: 2, text: ANSWER, cutOff: false },
+    ],
+    answer: ANSWER,
+  })
+
+  test('leak when they hold rubric wording, though no other file does, and no judge is asked', async () => {
+    const files = asked(`| kettle | ${requirement}`)
+    const { verdict, calls } = await bench.grade({ files })
+    expect(calls).toBe(0)
+    expect(verdict).toMatchObject({
+      status: 'invalid_leak',
+      finalScore: 0,
+      zeroed: true,
+    })
+    expect(verdict.leak?.hits).toEqual([
+      {
+        rule: 'rubric_wording',
+        step: null,
+        where: 'note',
+        itemId: 'R1',
+        marker: null,
+      },
+    ])
+  })
+
+  test('are for the leak check only: the judge does not see them', async () => {
+    const judge = capture()
+    const { verdict } = await bench.grade({
+      files: asked('| kettle | half a tab'),
+      judge: [judge.respond],
+    })
+    expect(verdict.status).toBe('scored')
+    expect(judge.text()).toContain(ANSWER)
+    expect(judge.text()).not.toContain('half a tab')
+  })
+
+  test('are unknown in a run saved before its replies were kept, which is no gap', async () => {
+    const { verdict } = await bench.grade({ files: { replies: null } })
+    expect(verdict).toMatchObject({ status: 'scored', notes: [] })
+  })
 })
 
 describe('the address of a download', () => {
