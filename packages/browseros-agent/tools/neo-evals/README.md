@@ -45,8 +45,9 @@ recorded) and `--max-usd`.
 it cannot re-grade: one whose judge call the cap refused or that failed, or whose grading threw. A
 status the attempt itself decided, such as a leak, is not a failure. A failed re-grade publishes
 nothing. It prints which task failed and why, exits 1, and leaves every `verdict.json`, `.sealed/`
-and `scores.csv` byte for byte as they were. When a grading threw, its full error is sealed in the
-re-grade's `.regrade-*` folder, which is kept and named. Once every task is re-graded, the new
+and `scores.csv` byte for byte as they were. When a grading threw or a judge call failed, the
+re-grade's `.regrade-*` folder holds the only copy of what went wrong (the sealed error, or what the
+judge was asked and sent back), so it is kept and named. Once every task is re-graded, the new
 verdicts, sealed folder and `scores.csv` move in together. If one move fails, the moves already made
 are undone, newest first. If even the undo fails, the log names the `.regrade-*` folder that holds
 every file not in place, the earlier ones under `backup/`.
@@ -117,7 +118,8 @@ runs/<stamp>/
                         #   and grade-error.txt when grading threw (verdict.json names only its class)
   .lock                 # while a run or grade uses the folder: that process's PID
   .regrade-*/           # a re-grade in progress; removed once published, dropped or undone. Kept,
-                        #   and named in the log, when a grading threw or an undo failed
+                        #   and named in the log, when a grading threw, a judge call failed or an
+                        #   undo failed
   <task>/
     instruction.md      # the task's instruction and start URL
     attempt.json        # how the attempt ended, written after Neo is removed, always

@@ -334,6 +334,28 @@ async function regrade(
   log(
     `grade ${runDir}: ${manifest.tasks.length} task(s); judge ${options.judge.model.modelId} (${options.judge.model.effort}, ${options.judge.passes} pass); cap ${usd(options.maxUsd)}`,
   )
+  // In the run folder, so publishing is a rename on one filesystem. mkdtemp makes it 0700.
+  const staging = await mkdtemp(join(runDir, '.regrade-'))
+  // Removed at the end, unless it holds what is nowhere else: a grading's sealed error, a failed
+  // judge call's sealed reply, or what a publish that could not be undone left out of place. The
+  // log then names it.
+  let keepStaging = false
+  const threw = new Map<string, string>()
+  const run: Regrade = {
+    runDir,
+    staging,
+    budget,
+    judge: options.judge,
+    threw,
+    log,
+    // gradeTask turns a throw into an `incomplete:judge_error` row and seals the error, so only a
+    // watch on the grader itself can tell that row from a judge call that failed.
+    grader: watched(deps.grade ?? gradeAttempt, (taskId, kind) => {
+      threw.set(taskId, kind)
+      // gradeTask seals the error next, so staging stays from here on, even if writing the row fails.
+      keepStaging = true
+    }),
+  }
   // The judge call in flight may already be paid for, so Ctrl-C lets the current task finish.
   let interrupted = false
   const stopListening = (deps.interrupts ?? processInterrupts)(() => {
@@ -341,52 +363,22 @@ async function regrade(
       log('Ctrl-C: stopping after this task; the earlier results stay.')
     interrupted = true
   })
-  // gradeTask turns a throw into an `incomplete:judge_error` row and seals the error, so only a
-  // watch on the grader itself can tell that row from a judge call that failed.
-  const threw = new Map<string, string>()
-  const grader = deps.grade ?? gradeAttempt
-  const watched: Grader = async (input) => {
-    try {
-      return await grader(input)
-    } catch (error) {
-      threw.set(
-        input.taskId,
-        error instanceof Error ? error.name : typeof error,
-      )
-      throw error
-    }
-  }
-  // In the run folder, so publishing is a rename on one filesystem. mkdtemp makes it 0700.
-  const staging = await mkdtemp(join(runDir, '.regrade-'))
-  // Removed at the end, unless it holds what is nowhere else: a grading's sealed error, or what a
-  // publish that could not be undone left out of place.
-  let keepStaging = false
   try {
     const verdicts: Verdict[] = []
     let failed: string | null = null
     let kept = ''
     for (const task of manifest.tasks) {
       if (interrupted) break
-      const verdict = await regradeTask(
-        task,
-        runDir,
-        staging,
-        budget,
-        options.judge,
-        watched,
-      )
+      const { verdict, problem } = await regradeOne(task, run)
       verdicts.push(verdict)
       log(`${task.id}: ${scoreText(verdict)}`)
-      const why = failure(verdict, budget, threw.get(task.id))
-      if (why !== null) {
-        failed = `${task.id} failed to re-grade (${why}), so the re-grade stopped there`
-        if (threw.has(task.id)) {
-          // Its sealed error is the one record of what went wrong, so the folder holding it stays.
-          keepStaging = true
-          kept = `. Its full error is sealed in ${join(staging, '.sealed', task.id, 'grade-error.txt')}; remove ${staging} once read`
-        }
-        break
+      if (problem === null) continue
+      failed = `${task.id} failed to re-grade (${problem.why}), so the re-grade stopped there`
+      if (problem.sealed !== undefined) {
+        keepStaging = true
+        kept = `. ${problem.sealed}; remove ${staging} once read`
       }
+      break
     }
     if (interrupted || failed !== null) {
       if (interrupted && failed !== null) log(failed)
@@ -410,7 +402,7 @@ async function regrade(
     try {
       await publish(runDir, staging, verdicts, deps.rename ?? rename)
     } catch (error) {
-      keepStaging = error instanceof PublishStuck
+      if (error instanceof PublishStuck) keepStaging = true
       log(
         error instanceof PublishStuck
           ? `${error.message}: the run folder now mixes earlier and new results. Nothing is lost: what is not in place is in ${staging}, the earlier results under backup/`
@@ -433,38 +425,96 @@ async function regrade(
   }
 }
 
+/** What every task of one re-grade shares. */
+interface Regrade {
+  readonly runDir: string
+  readonly staging: string
+  readonly budget: Budget
+  readonly judge: JudgeSettings
+  /** Watched: each task whose grading threw goes into `threw`, with the error's class. */
+  readonly grader: Grader
+  readonly threw: ReadonlyMap<string, string>
+  readonly log: (line: string) => void
+}
+
+/** `grader`, telling `onThrow` of each throw (the task and the error's class) before passing it on. */
+function watched(
+  grader: Grader,
+  onThrow: (taskId: string, kind: string) => void,
+): Grader {
+  return async (input) => {
+    try {
+      return await grader(input)
+    } catch (error) {
+      onThrow(input.taskId, error instanceof Error ? error.name : typeof error)
+      throw error
+    }
+  }
+}
+
+/** Why a task failed to re-grade. */
+interface Failure {
+  readonly why: string
+  /** Where its record is sealed, when only staging holds it; staging then stays. */
+  readonly sealed?: string
+}
+
 /**
- * Why a task failed to re-grade, or null when it did not. Only the grading can fail one: a judge
- * call that the cap refused or that failed, or a grader that threw (`threw`: the error's class). A
- * status the attempt decided, such as a leak, missing records or its own spend cap, is a result.
+ * One task's new verdict, and why it failed to re-grade (null when it did not). Anything thrown is
+ * rethrown, once the log names what staging keeps of a grading that threw.
+ */
+async function regradeOne(
+  task: PublicTask,
+  run: Regrade,
+): Promise<{ readonly verdict: Verdict; readonly problem: Failure | null }> {
+  const sealedDir = join(run.staging, '.sealed', task.id)
+  try {
+    const verdict = await regradeTask(task, run)
+    const threw = run.threw.get(task.id)
+    return { verdict, problem: failure(verdict, run.budget, threw, sealedDir) }
+  } catch (error) {
+    const kind = run.threw.get(task.id)
+    if (kind !== undefined)
+      run.log(
+        `${task.id}: its grading threw ${kind}, and recording that failed too (${describe(error)}). Nothing was published; the earlier verdicts and scores.csv stand. What was sealed of it is in ${sealedDir}; remove ${run.staging} once read`,
+      )
+    throw error
+  }
+}
+
+/**
+ * Why a graded task failed to re-grade, or null when it did not: a judge call that the cap refused
+ * or that failed, or a grader that threw (`threw`: the error's class). A status the attempt decided,
+ * such as a leak, missing or torn logs or its own spend cap, is a result.
  */
 function failure(
   verdict: Verdict,
   budget: Budget,
   threw: string | undefined,
-): string | null {
+  sealedDir: string,
+): Failure | null {
   // The judge is a re-grade's only paid caller, and the re-grade stops at the first failure, so a
-  // refusal is this task's judge call.
-  if (budget.refused()) return 'the spend cap refused its judge call'
-  if (threw !== undefined) return `the grader threw ${threw}`
+  // refusal is this task's judge call. A refused call was never sent, so nothing came back to keep.
+  if (budget.refused()) return { why: 'the spend cap refused its judge call' }
+  if (threw !== undefined)
+    return {
+      why: `the grader threw ${threw}`,
+      sealed: `Its full error is sealed in ${join(sealedDir, 'grade-error.txt')}`,
+    }
   if (verdict.status === 'incomplete:judge_error')
-    return ['its judge call failed', ...verdict.notes].join('; ')
+    return {
+      why: ['its judge call failed', ...verdict.notes].join('; '),
+      sealed: `What its judge was asked and sent back is sealed in ${sealedDir}`,
+    }
   return null
 }
 
 /** One task of a re-grade: its new verdict and sealed folder go to `staging`, never to the run. */
-async function regradeTask(
-  task: PublicTask,
-  runDir: string,
-  staging: string,
-  budget: Budget,
-  judge: JudgeSettings,
-  grader: Grader,
-): Promise<Verdict> {
+async function regradeTask(task: PublicTask, run: Regrade): Promise<Verdict> {
   const dirs: GradeDirs = {
-    attemptDir: join(runDir, task.id),
-    verdictDir: join(staging, task.id),
-    sealedDir: join(staging, '.sealed', task.id),
+    attemptDir: join(run.runDir, task.id),
+    verdictDir: join(run.staging, task.id),
+    sealedDir: join(run.staging, '.sealed', task.id),
   }
   // One damaged file costs only its own task: the others are still re-graded.
   let attempt: AttemptRecord | null
@@ -494,7 +544,7 @@ async function regradeTask(
     )
   // A leak or a failed attempt is settled for free. A judge call that does not fit the cap is
   // refused, and the grader reports it as incomplete:spend_cap.
-  return gradeTask(grader, task, dirs, attempt, budget, judge)
+  return gradeTask(run.grader, task, dirs, attempt, run.budget, run.judge)
 }
 
 function describe(error: unknown): string {

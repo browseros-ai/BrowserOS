@@ -360,14 +360,15 @@ describe('gradeRun', () => {
     expect(await result(run.runDir)).toEqual(before)
   })
 
-  it('stops at a judge call that fails, and publishes nothing', async () => {
+  it('stops at a judge call that fails, publishes nothing, and keeps the one copy of its reply', async () => {
     const run = await scoredRun()
     const before = await result(run.runDir)
     const again = bench()
-    // The first task's judge answers; the second's runs out of output tokens.
+    // The first task's judge answers; the second's is cut off by its output limit.
+    const cutOff = '{"judgments": [{"itemId": "R1", "verdict": "me'
     again.faux.setResponses([
       () => submits(ALL_MET),
-      () => fauxAssistantMessage('{', { stopReason: 'length' }),
+      () => fauxAssistantMessage(cutOff, { stopReason: 'length' }),
     ])
     const regraded = await gradeRun(
       { runDir: run.runDir, judge: settings.judge, maxUsd: 1 },
@@ -377,11 +378,59 @@ describe('gradeRun', () => {
       ['cmub-042', 'scored'],
       ['cmub-020', 'incomplete:judge_error'],
     ])
-    expect(regraded.summary).toStartWith(
-      'cmub-020 failed to re-grade (its judge call failed; the judge ran out of output tokens), so the re-grade stopped there',
-    )
     expect(await result(run.runDir)).toEqual(before)
-    expect(await stagings(run)).toEqual([])
+    // No published file holds the cut-off reply, so the staging folder that seals it stays, named.
+    const kept = await stagings(run)
+    expect(kept).toHaveLength(1)
+    const staging = join(run.runDir, kept[0] ?? '')
+    const sealed = join(staging, '.sealed', 'cmub-020')
+    expect(regraded.summary).toBe(
+      `cmub-020 failed to re-grade (its judge call failed; the judge ran out of output tokens), so the re-grade stopped there: nothing was published; the earlier verdicts and scores.csv stand. What its judge was asked and sent back is sealed in ${sealed}; remove ${staging} once read`,
+    )
+    const report = JSON.parse(
+      await readFile(join(sealed, 'judge-verdict.json'), 'utf8'),
+    ) as { outcome: string; calls: unknown[] }
+    expect(report.outcome).toBe('failed')
+    expect(JSON.stringify(report.calls)).toContain(JSON.stringify(cutOff))
+    expect(existsSync(join(sealed, 'judge-request.json'))).toBe(true)
+  })
+
+  it('keeps, and names, the staging folder when a grading throws and recording that fails too', async () => {
+    const run = await scoredRun()
+    const before = await result(run.runDir)
+    const lines: string[] = []
+    await expect(
+      gradeRun(
+        { runDir: run.runDir, judge: settings.judge, maxUsd: 1 },
+        {
+          models: bench().models,
+          interrupts: quiet,
+          log: (line) => lines.push(line),
+          grade: async (input) => {
+            if (input.taskId === 'cmub-042') return grade(input)
+            // A file where the task's row goes, so writing the row after this throw fails as well.
+            await writeFile(input.verdictDir ?? input.attemptDir, 'in the way')
+            throw new TypeError('the rubric says: SECRET')
+          },
+        },
+      ),
+    ).rejects.toThrow('EEXIST')
+    expect(await result(run.runDir)).toEqual(before)
+    const kept = await stagings(run)
+    expect(kept).toHaveLength(1)
+    const staging = join(run.runDir, kept[0] ?? '')
+    const sealed = join(staging, '.sealed', 'cmub-020')
+    expect(await readFile(join(sealed, 'grade-error.txt'), 'utf8')).toStartWith(
+      'TypeError: the rubric says: SECRET\n',
+    )
+    const last = lines.at(-1) ?? ''
+    expect(last).toStartWith(
+      'cmub-020: its grading threw TypeError, and recording that failed too (Error: EEXIST: ',
+    )
+    expect(last).toEndWith(
+      `Nothing was published; the earlier verdicts and scores.csv stand. What was sealed of it is in ${sealed}; remove ${staging} once read`,
+    )
+    expect(lines.join('\n')).not.toContain('SECRET')
   })
 
   it('stops at a grading that throws, and keeps the staging folder that holds its sealed error', async () => {
