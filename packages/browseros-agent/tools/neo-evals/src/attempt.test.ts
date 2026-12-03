@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test'
 import { existsSync } from 'node:fs'
-import { readFile } from 'node:fs/promises'
+import { mkdir, open, readdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { createModels } from '@earendil-works/pi-ai/models'
 import { idleCloseSeconds, runAttempt, systemClock } from './attempt'
@@ -14,6 +14,7 @@ import {
 import {
   DEFAULTS,
   NeoDownError,
+  NeoLeftBehindError,
   type PublicTask,
   type RunSettings,
   type StartNeo,
@@ -69,6 +70,31 @@ describe('runAttempt before the agent', () => {
     )
   })
 
+  it('replaces attempt.json by rename, so no reader ever sees half of one', async () => {
+    const dir = await taskDir()
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, 'attempt.json'), 'an older record')
+    const reader = await open(join(dir, 'attempt.json'), 'r')
+    try {
+      const record = await runAttempt(task, dir, {
+        startNeo: recordingStart().start,
+        budget: idleBudget,
+        settings,
+        runStamp: 'stamp-1',
+        clock: systemClock,
+        interrupt: AbortSignal.abort('interrupted'),
+      })
+      expect(await reader.readFile('utf8')).toBe('an older record')
+      expect(await attemptJson(dir)).toEqual(record)
+    } finally {
+      await reader.close()
+    }
+    expect((await readdir(dir)).sort()).toEqual([
+      'attempt.json',
+      'instruction.md',
+    ])
+  })
+
   it('treats any failed start as neo_down', async () => {
     const dir = await taskDir()
     const record = await runAttempt(task, dir, {
@@ -84,7 +110,50 @@ describe('runAttempt before the agent', () => {
     expect(record.detail).toContain('port allocation failed')
   })
 
-  it('opens the start URL as harness step 0, labels Neo with the run, and sets the idle timeout past the time limit', async () => {
+  it('records neoRemoved false when a failed start could not remove what it made', async () => {
+    const dir = await taskDir()
+    const record = await runAttempt(task, dir, {
+      startNeo: async () => {
+        throw new NeoLeftBehindError(
+          'start-up failed (health check) and container c0ffee could not be removed',
+        )
+      },
+      budget: idleBudget,
+      settings,
+      runStamp: 'stamp-1',
+      clock: systemClock,
+    })
+    expect(record).toMatchObject({
+      reason: 'neo_down',
+      detail:
+        'NeoLeftBehindError: start-up failed (health check) and container c0ffee could not be removed',
+      neoRemoved: false,
+    })
+    expect(await attemptJson(dir)).toEqual(record)
+  })
+
+  it('still records neoRemoved false when Ctrl-C cut the start short and its cleanup failed', async () => {
+    const interrupt = new AbortController()
+    const record = await runAttempt(task, await taskDir(), {
+      startNeo: async () => {
+        interrupt.abort('interrupted')
+        throw new NeoLeftBehindError('volume v1 could not be removed')
+      },
+      budget: idleBudget,
+      settings,
+      runStamp: 'stamp-1',
+      clock: systemClock,
+      interrupt: interrupt.signal,
+    })
+    expect(record).toMatchObject({
+      reason: 'interrupted',
+      detail: 'NeoLeftBehindError: volume v1 could not be removed',
+      neoRemoved: false,
+    })
+  })
+
+  // What step 0 opens, and what the model is told of it, is tested with the agent (attempt-agent.test.ts).
+  it('labels Neo with the run, and sets the idle timeout past the time limit', async () => {
     const dir = await taskDir()
     const neo = recordingStart({ downFromStep: 0 })
     await runAttempt(task, dir, {
@@ -102,7 +171,6 @@ describe('runAttempt before the agent', () => {
       jev: false,
       idleCloseSeconds: 90 * 60 + 600,
     })
-    expect(neo.events).toContain('run:harness:0')
   })
 
   it('ends neo_down when Neo dies at step 0: no evidence to read, Neo still removed', async () => {

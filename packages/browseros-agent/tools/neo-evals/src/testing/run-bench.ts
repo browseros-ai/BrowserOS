@@ -1,5 +1,5 @@
 /**
- * Test bench for `runEval` and `gradeRun`: two made-up tasks, one faux provider for the agent and the
+ * Test bench for `runEval` and `gradeRun`: two fixture tasks, one faux provider for the agent and the
  * judge, and a fake Neo per task. No network, no Docker, $0. The release the tasks are graded against
  * is loaded in the test file itself: outside grader/, only tests may load a release (odysseys.test.ts).
  */
@@ -12,21 +12,27 @@ import {
   fauxAssistantMessage,
   fauxProvider,
   fauxToolCall,
+  type RegisterFauxProviderOptions,
 } from '@earendil-works/pi-ai/providers/faux'
 import { ALL_MET, submits } from '../grader/fixtures/judge'
 import { FIXTURE_INSTRUCTION } from '../grader/fixtures/release'
 import { type FakeNeoOptions, fakeNeo } from '../neo/fake-neo'
 import type { InterruptSource } from '../run-eval'
-import type {
-  NeoInstance,
-  PublicTask,
-  RunSettings,
-  StartNeo,
-  Verdict,
+import {
+  type NeoInstance,
+  NeoLeftBehindError,
+  type PublicTask,
+  type RunSettings,
+  type StartNeo,
+  type Verdict,
 } from '../types'
+import { billedFaux } from './billed-faux'
 
-/** Two made-up tasks over the fixture rubric (R1–R4), so nothing here needs the real benchmark. */
-export const TASKS: readonly PublicTask[] = ['fix-001', 'fix-002'].map(
+/**
+ * Two approved task ids (run.json may hold no others) with made-up public fields, graded over the
+ * fixture rubric (R1–R4), so nothing here needs the real benchmark.
+ */
+export const TASKS: readonly PublicTask[] = ['cmub-042', 'cmub-020'].map(
   (id) => ({
     id,
     title: `Kettles ${id}`,
@@ -64,6 +70,13 @@ export const settings: RunSettings = {
 /** `answer`: one neo_run, then the answer. `loop`: neo_run on every turn, until something stops it. */
 export type AgentScript = 'answer' | 'loop'
 
+export interface BenchNeo extends FakeNeoOptions {
+  /** `stop()` throws: Docker could not remove the container. */
+  readonly stopFails?: boolean
+  /** The start fails and cannot remove what it made: `NeoLeftBehindError`. */
+  readonly leftBehind?: boolean
+}
+
 /**
  * One faux provider for the agent and the judge. Each lifecycle step lands in `events` in order:
  * `start:`, `evidence:`, `stop:` from the fake Neo, `judge:` from the judge's model call, each with
@@ -72,13 +85,16 @@ export type AgentScript = 'answer' | 'loop'
 export function bench(
   options: {
     agentCost?: FauxModelDefinition['cost']
+    judgeCost?: FauxModelDefinition['cost']
+    /** Every model call, agent or judge, settles this much. Default: free. */
+    usdPerCall?: number
     scripts?: Record<string, AgentScript>
-    neo?: (taskId: string) => FakeNeoOptions & { stopFails?: boolean }
+    neo?: (taskId: string) => BenchNeo
   } = {},
 ) {
   const events: string[] = []
   let current = ''
-  const faux = fauxProvider({
+  const definition: RegisterFauxProviderOptions = {
     provider: 'faux',
     models: [
       {
@@ -94,10 +110,14 @@ export function bench(
         input: ['text', 'image'],
         contextWindow: 272_000,
         maxTokens: 128_000,
-        cost: FREE,
+        cost: options.judgeCost ?? FREE,
       },
     ],
-  })
+  }
+  const { faux, models } =
+    options.usdPerCall === undefined
+      ? unbilled(definition)
+      : billedFaux(options.usdPerCall, definition)
   const turns = new Map<string, number>()
   faux.setResponses(
     Array.from({ length: 200 }, () => (_context, _options, _state, model) => {
@@ -120,14 +140,16 @@ export function bench(
           )
     }),
   )
-  const models = createModels()
-  models.setProvider(faux.provider)
 
   const startNeo: StartNeo = async (startOptions) => {
     current = startOptions.taskId
     events.push(`start:${current}`)
     const taskId = current
     const config = options.neo?.(taskId) ?? {}
+    if (config.leftBehind)
+      throw new NeoLeftBehindError(
+        `start-up of ${taskId} failed, and its container could not be removed`,
+      )
     const inner = fakeNeo(config)
     const neo: NeoInstance = {
       image: inner.image,
@@ -147,6 +169,14 @@ export function bench(
     return neo
   }
   return { faux, models, startNeo, events }
+}
+
+/** pi-ai's faux provider as it is: it reports a cost of 0 whatever its models' prices are. */
+function unbilled(definition: RegisterFauxProviderOptions) {
+  const faux = fauxProvider(definition)
+  const models = createModels()
+  models.setProvider(faux.provider)
+  return { faux, models }
 }
 
 /** Ctrl-C never comes. */

@@ -4,10 +4,14 @@
  *   instruction.md → startNeo → step 0 (the harness opens the start URL) → runAgent (model ⇄ neo_run)
  *     → collectEvidence (only while Neo is up) → stop() → attempt.json
  *
+ * Step 0 is tried twice. If both tries fail, the agent still runs, and its first message says the
+ * page could not be opened and why, instead of claiming it is open.
+ *
  * Teardown is the invariant this module exists for. `stop()` runs in `finally` on every path
  * (answer, turn limit, time limit, Ctrl-C, Neo down, spend cap, a thrown error), and `attempt.json`
- * is written after it, with `neoRemoved: true` only once `stop()` resolved. The grader refuses an
- * attempt whose Neo is still up, so grading never overlaps a live browser.
+ * is written after it, with `neoRemoved: true` only once `stop()` resolved (a start that failed and
+ * could not remove what it made counts as not removed). The grader refuses an attempt whose Neo may
+ * still be up, so grading never overlaps a live browser, and the run stops there.
  *
  * pi-durable cannot say why a run stopped: a time-limit stop and Ctrl-C both end as `aborted`, a
  * spend-cap refusal as `model_error`. So every stop this module causes goes through one
@@ -25,6 +29,7 @@ import {
   type EvidenceSummary,
   NeoDownError,
   type NeoInstance,
+  NeoLeftBehindError,
   type PublicTask,
   type RunReply,
   type RunRequest,
@@ -33,6 +38,7 @@ import {
   type StartNeo,
   type StopReason,
 } from './types'
+import { writeJsonWhole } from './write-whole'
 
 /** Wall time, injectable so a test can end the time limit without waiting 90 minutes. */
 export interface Clock {
@@ -83,6 +89,48 @@ function instructionText(task: PublicTask): string {
 /** Step 0: the harness, not the model, opens the start page, so the model's first turn starts there. */
 function startPageScript(startUrl: string): string {
   return `await page.goto(${JSON.stringify(startUrl)}, { waitUntil: 'domcontentloaded' }); return { url: page.url(), title: await page.title() }`
+}
+
+/** Step 0 gets one more try after an error or a timeout: a first load that stalls often works next time. */
+const START_PAGE_TRIES = 2
+/** The most of Neo's reply that the model's first message quotes when the start page did not open. */
+const START_NOTE_CHARS = 500
+
+/**
+ * Opens the start page as harness step 0. Null when it opened; otherwise why not, clipped, for the
+ * model's first message: a model told the page is open when it is not may report a page it never
+ * saw. A NeoDownError still throws, as at any step: then Neo itself is gone.
+ */
+async function openStartPage(
+  neo: NeoInstance,
+  task: PublicTask,
+  settings: RunSettings,
+  signal: AbortSignal,
+  log: (line: string) => void,
+): Promise<string | null> {
+  let note: string | null = null
+  for (let tryNumber = 1; tryNumber <= START_PAGE_TRIES; tryNumber++) {
+    const reply = await neo.run({
+      code: startPageScript(task.startUrl),
+      step: 0,
+      by: 'harness',
+      timeoutMs: settings.limits.runTimeoutMs,
+      signal,
+    })
+    const failed =
+      reply.isError || reply.status === 'error' || reply.status === 'timeout'
+    if (!failed) return null
+    note = `${reply.status}: ${clip(reply.text, START_NOTE_CHARS)}`
+    log(
+      `${task.id}: opening the start page failed (try ${tryNumber} of ${START_PAGE_TRIES}): ${note}`,
+    )
+  }
+  return note
+}
+
+function clip(text: string, chars: number): string {
+  const trimmed = text.trim()
+  return trimmed.length <= chars ? trimmed : `${trimmed.slice(0, chars - 1)}…`
 }
 
 interface Ending {
@@ -147,6 +195,9 @@ export async function runAttempt(
   let evidence: EvidenceSummary | null = null
   let evidenceFailure: Ending | null = null
   let removeError: string | null = null
+  // A start that failed and then failed to remove what it had made hands back no instance to stop,
+  // yet part of that Neo may still be up. It must count as not removed, whatever ended the attempt.
+  let leftBehind: string | null = null
 
   try {
     try {
@@ -161,13 +212,13 @@ export async function runAttempt(
       })
       const live = neo
       stage = 'step 0'
-      await live.run({
-        code: startPageScript(task.startUrl),
-        step: 0,
-        by: 'harness',
-        timeoutMs: settings.limits.runTimeoutMs,
-        signal: stopping.signal,
-      })
+      const startNote = await openStartPage(
+        live,
+        task,
+        settings,
+        stopping.signal,
+        log,
+      )
       stage = 'agent'
       // The model's clock starts on the start page: Neo's start-up is not its time.
       cancelTimeLimit = clock.timer(settings.limits.minutes * 60_000, () =>
@@ -175,6 +226,7 @@ export async function runAttempt(
       )
       outcome = await runAgent({
         task,
+        startNote,
         dir,
         model: settings.agent,
         models: budget.models,
@@ -193,6 +245,7 @@ export async function runAttempt(
         signal: stopping.signal,
       })
     } catch (error) {
+      if (error instanceof NeoLeftBehindError) leftBehind = describe(error)
       // A start that failed is Neo down whatever it threw; so is a NeoDownError at any later stage.
       if (stage === 'start' || error instanceof NeoDownError) neoDown(error)
       // An abort names the reason itself (see `decide`); what it made a library throw is its echo.
@@ -231,17 +284,19 @@ export async function runAttempt(
     ? { steps: outcome.steps, turns: outcome.turns }
     : await countSteps(dir)
   const endedAt = clock.now()
+  const unremoved =
+    leftBehind ??
+    (removeError === null ? null : `Neo was not removed: ${removeError}`)
+  // A left-behind start that also ended the attempt as neo_down is already its detail.
+  const details = [ended.detail, unremoved].filter(
+    (text, index, all): text is string =>
+      text !== null && all.indexOf(text) === index,
+  )
   const record: AttemptRecord = {
     taskId: task.id,
     title: task.title,
     reason: ended.reason,
-    detail:
-      [
-        ended.detail,
-        removeError === null ? null : `Neo was not removed: ${removeError}`,
-      ]
-        .filter(Boolean)
-        .join('; ') || null,
+    detail: details.join('; ') || null,
     startedAt: new Date(startedAt).toISOString(),
     endedAt: new Date(endedAt).toISOString(),
     minutes: Math.round(((endedAt - startedAt) / 60_000) * 100) / 100,
@@ -249,14 +304,12 @@ export async function runAttempt(
     steps: counted.steps,
     agentUsd: budget.spent() - spentBefore,
     evidence,
-    neoRemoved: removeError === null,
+    neoRemoved: unremoved === null,
     toolsSeen: neo?.toolsSeen ?? [],
     settings,
   }
-  await writeFile(
-    join(dir, 'attempt.json'),
-    `${JSON.stringify(record, null, 2)}\n`,
-  )
+  // `grade` rebuilds the task's row from this file alone: a torn one would cost the attempt.
+  await writeJsonWhole(join(dir, 'attempt.json'), record)
   return record
 }
 

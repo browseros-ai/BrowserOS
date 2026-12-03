@@ -19,7 +19,7 @@ From `tools/neo-evals`: `bun src/cli.ts <command>` (or `bun run start <command>`
 | Command | What it does |
 |---|---|
 | `run` | Runs the tasks, grades each one after its Neo is removed, writes `scores.csv` |
-| `grade <run-dir>` | Re-grades a run from its files and rewrites `scores.csv`. No Docker, no agent. A new invocation gets a new spend cap |
+| `grade <run-dir>` | Re-grades a run from its files and rewrites `scores.csv`. No Docker, no agent. A new invocation gets a new spend cap. The new results replace the old ones only once every task is graded |
 | `cleanup` | Removes Docker objects a crashed run left behind, found by this tool's label only |
 
 `run` flags (defaults from `DEFAULTS` in `src/types.ts`):
@@ -35,7 +35,7 @@ From `tools/neo-evals`: `bun src/cli.ts <command>` (or `bun run start <command>`
 | `--judge-passes N` | 1 |
 | `--max-turns N` | 100 per task |
 | `--max-minutes N` | 90 per task |
-| `--jev on\|off` | off |
+| `--jev on\|off` | off; `on` is refused for now (see Jev below) |
 | `--image TAG` | the Neo image built from this checkout |
 
 `grade` takes `--judge-model`, `--judge-effort`, `--judge-passes` (default: the judge the run
@@ -43,13 +43,30 @@ recorded) and `--max-usd`.
 
 **Preflight.** Before any Neo starts and before any paid call, `run` checks the API key, both
 models, Docker, the image and every task; `grade` checks the key and the judge. Each model must be
-in pi-ai's catalog, have a price there, and support the chosen effort. Otherwise the CLI names the
-model and the reason and stops. It never swaps in another model or guesses a price.
+in pi-ai's catalog, have a price there, support the chosen effort, and have an output cap
+(`maxOutputTokens`) from 1 to the catalog's `maxTokens`. Otherwise the CLI names the model and the
+reason and stops. It never swaps in another model or guesses a price.
+
+**Spend cap.** `--max-usd` caps the whole invocation: agent, judge and compaction calls together.
+Before each call, the budget holds the most that call can cost, measured from the request as it
+goes out: its input (a full context window when that is more), its output limit, and the dearest
+price it can reach. A call that could break the cap is never sent. Every call pins OpenAI's standard
+service tier. At the default models a short agent call holds about $0.84 and a short judge call
+about $1.32; an agent turn near compaction holds about $1.69, and a long task's judge call about
+$3.5. So a canary's `--max-usd` must leave about $3.5 for judging. A call then settles at what it
+was billed. A request OpenAI refuses with a 4xx costs $0; a 5xx, a broken stream or a reply without
+usage is charged its whole hold.
+
+**Jev.** With `--jev on`, Neo's helpers call their own model on the mounted key. That spend never
+passes through the runner, so the cap cannot hold it, and preflight refuses `--jev on`. The plumbing
+stays: Jev waits for a way to cap its spend.
 
 **Stopping.** A spend-cap refusal or Ctrl-C lets the current task remove its Neo (and finish its
 grading), then stops the run. Tasks not started get a `not_run` row. A second Ctrl-C does not skip
-the teardown. Exit codes: 0, every task scored or leaked; 1, some task incomplete or not run;
-2, a usage error or a preflight refusal; 130, stopped by Ctrl-C.
+the teardown. A Neo that could not be removed also stops the run: run `cleanup`, then run that task
+again. Ctrl-C during `grade` lets the current task's grading finish, then drops the re-grade and
+keeps the earlier results. Exit codes: 0, every task scored or leaked; 1, some task incomplete or
+not run; 2, a usage error or a preflight refusal; 130, stopped by Ctrl-C.
 
 ## Judge
 
@@ -65,7 +82,9 @@ Runs live outside the repo: `$NEO_EVALS_HOME/runs/<stamp>/` (default `~/.cache/n
 runs/<stamp>/
   run.json              # the selected tasks and the run settings; grade rebuilds every row from it
   scores.csv            # task_id,title,model,final_score,item_credit,zeroed,minutes,status
-  .sealed/<task>/       # 0700, grader only: rubric.json, judge-request.json, judge-verdict.json
+  .sealed/<task>/       # 0700, grader only: rubric.json, judge-request.json, judge-verdict.json,
+                        #   and grade-error.txt when grading threw (verdict.json names only its class)
+  .regrade-*/           # a re-grade in progress; removed when it is published or dropped
   <task>/
     instruction.md      # the task's instruction and start URL
     attempt.json        # how the attempt ended, written after Neo is removed, always
@@ -86,7 +105,7 @@ the mean), `incomplete:<reason>` (our side failed: no score, left out of the mea
 |---|---|---|
 | 1 | `bun run test`: unit tests, scripted model and judge, no Docker | $0 |
 | 2 | `bun run test:real-neo`: real Docker Neo, scripted model and judge. A normal task is scored; a seeded leak is `invalid_leak` with no judge call; container and volume are gone after each | $0 |
-| 3 | Canary: one real task, real model and judge | paid |
+| 3 | Canary: one real task, real model and judge; `--max-usd` leaves about $3.5 for the judge | paid |
 | 4 | The ten | paid, under the cap |
 
 Step 2 needs a built Neo image: this checkout's own, or another named with

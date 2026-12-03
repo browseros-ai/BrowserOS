@@ -10,8 +10,8 @@ import {
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { writeWhole } from '../write-whole'
 import { openSealedDir } from './sealed'
-import { writeWhole } from './write-whole'
 
 let root: string
 beforeEach(async () => {

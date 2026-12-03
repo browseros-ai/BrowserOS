@@ -26,8 +26,9 @@ const KEY_VARIABLES: Readonly<Record<string, string>> = {
 }
 
 /**
- * Null when pi-ai's catalog lists `choice` with a price and supports its effort; otherwise why not.
- * pi-ai would quietly clamp an unsupported effort to another one, so that is refused here too.
+ * Null when pi-ai's catalog lists `choice` with a price and supports its effort and output cap;
+ * otherwise why not. pi-ai would quietly clamp an unsupported effort to another one, so that is
+ * refused here too.
  */
 export function modelProblem(
   models: Models,
@@ -44,6 +45,11 @@ export function modelProblem(
   const efforts = getSupportedThinkingLevels(model)
   if (!(efforts as readonly string[]).includes(choice.effort))
     return `${name} does not support effort ${choice.effort} (it supports ${efforts.join(', ')}). Pick another with ${flag.effort}.`
+  // The budget holds each call's output at this cap. A cap that is not a whole number of tokens, or
+  // that is past what the model can return, holds the wrong amount, so the spend cap would not bind.
+  const cap = choice.maxOutputTokens
+  if (!(Number.isInteger(cap) && cap > 0 && cap <= model.maxTokens))
+    return `${name} has an output cap of ${cap} tokens, but it must be a whole number from 1 to the ${model.maxTokens} the catalog allows, or the spend cap cannot hold each call. Pick another model with ${flag.model} <id>, or fix maxOutputTokens (DEFAULTS in src/types.ts; run.json for a re-grade).`
   return null
 }
 
@@ -79,9 +85,19 @@ export interface RunPreflightInput {
   readonly taskIds: readonly TaskId[]
   readonly agent: ModelChoice
   readonly judge: ModelChoice
+  /** The CLI's `--jev`. Refused while on: see `JEV_REFUSED`. */
+  readonly jev: boolean
   /** The CLI's `--image`, if given. */
   readonly image?: string
 }
+
+/**
+ * With Jev, Neo's helpers call their own model on the mounted key. Those calls never pass through the
+ * budget, so the spend cap can neither see nor stop them. The plumbing (`RunSettings.jev`, the key
+ * mount) stays for when that spend can be capped.
+ */
+const JEV_REFUSED =
+  "--jev on is refused for now: with Jev, Neo's helpers call their own model on the mounted key, and the spend cap cannot hold that spend. Run with --jev off."
 
 export interface RunPreflightDeps extends GradePreflightDeps {
   /** Null when the Docker daemon answers; otherwise why not. */
@@ -101,14 +117,15 @@ export type RunPreflight =
   | { readonly ok: false; readonly problems: readonly string[] }
 
 /**
- * Everything `run` needs before its first Neo: the key, both models priced, Docker up, the image,
- * and every selected task loaded from the benchmark (which also catches a mistyped task id).
+ * Everything `run` needs before its first Neo: Jev off, the key, both models priced, Docker up, the
+ * image, and every selected task loaded from the benchmark.
  */
 export async function preflightRun(
   input: RunPreflightInput,
   deps: RunPreflightDeps,
 ): Promise<RunPreflight> {
   const local = [
+    ...(input.jev ? [JEV_REFUSED] : []),
     ...keyProblems([input.agent, input.judge], deps.env),
     ...[
       modelProblem(deps.models, input.agent, 'agent'),

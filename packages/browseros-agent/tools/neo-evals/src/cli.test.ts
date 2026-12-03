@@ -2,10 +2,10 @@ import { describe, expect, it } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { bunVersionProblem } from './cli'
+import { bunVersionProblem, exitCode } from './cli'
 import { type CliDefaults, parseCommand, UsageError } from './cli-args'
 import { BACKUP_TASKS, TEN_TASKS } from './odysseys'
-import { DEFAULTS } from './types'
+import { DEFAULTS, type Status } from './types'
 
 const PACKAGE = join(import.meta.dir, '..')
 const CLI = join(import.meta.dir, 'cli.ts')
@@ -190,6 +190,18 @@ describe('parseCommand', () => {
       expect(() => parseCommand(argv, defaults)).toThrow(wanted)
     }
   })
+
+  it('takes only the approved tasks and their backups, and lists both when refusing', () => {
+    expect(
+      parseCommand(['run', '--tasks', 'cmub-036,cmub-042'], defaults),
+    ).toMatchObject({ kind: 'run', tasks: ['cmub-036', 'cmub-042'] })
+    // cmub-001 is in the release, so only this list keeps it out.
+    expect(() =>
+      parseCommand(['run', '--tasks', 'cmub-042,cmub-001,cmub-999'], defaults),
+    ).toThrow(
+      `--tasks takes only the approved tasks (${TEN_TASKS.join(' ')}) and their backups (${BACKUP_TASKS.join(' ')}); not cmub-001, cmub-999`,
+    )
+  })
 })
 
 describe('the cli process', () => {
@@ -205,6 +217,15 @@ describe('the cli process', () => {
     )
     expect(result.stderr).toContain('--judge-model <id>')
     expect(result.stderr).toContain('OPENAI_API_KEY is not set')
+    expect(result.stderr).not.toContain('Docker')
+  })
+
+  it('refuses --jev on before Docker: the cap cannot hold what Jev spends', () => {
+    const result = cli(['run', '--jev', 'on'], { OPENAI_API_KEY: undefined })
+    expect(result.code).toBe(2)
+    expect(result.stderr).toContain(
+      "--jev on is refused for now: with Jev, Neo's helpers call their own model on the mounted key",
+    )
     expect(result.stderr).not.toContain('Docker')
   })
 
@@ -229,5 +250,39 @@ describe('the cli process', () => {
     const result = cli(['grade', PACKAGE])
     expect(result.code).toBe(2)
     expect(result.stderr).toContain('has no run.json')
+  })
+})
+
+describe('the exit code', () => {
+  const rows = (...statuses: Status[]) => statuses.map((status) => ({ status }))
+
+  it('is 0 when every task scored or leaked, 1 when any did not', () => {
+    expect(
+      exitCode({ stoppedBy: null, verdicts: rows('scored', 'invalid_leak') }),
+    ).toBe(0)
+    expect(
+      exitCode({
+        stoppedBy: null,
+        verdicts: rows('scored', 'incomplete:model_error'),
+      }),
+    ).toBe(1)
+  })
+
+  it('is 130 after Ctrl-C, even when every task got graded', () => {
+    expect(
+      exitCode({
+        stoppedBy: 'interrupted',
+        verdicts: rows('scored', 'scored'),
+      }),
+    ).toBe(130)
+  })
+
+  it('is 1 when a Neo was left behind and the run stopped there', () => {
+    expect(
+      exitCode({
+        stoppedBy: 'neo_not_removed',
+        verdicts: rows('incomplete:neo_down', 'not_run'),
+      }),
+    ).toBe(1)
   })
 })

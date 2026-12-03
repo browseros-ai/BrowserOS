@@ -141,7 +141,11 @@ function judgeFlags(values: Values): JudgeFlags {
   }
 }
 
-function taskList(raw: string): TaskId[] {
+/**
+ * Only the approved tasks and their backups: the release holds more, and a task outside the list
+ * would pass every later check while measuring something the run was not meant to.
+ */
+function taskList(raw: string, defaults: CliDefaults): TaskId[] {
   const tasks = raw
     .split(',')
     .map((task) => task.trim())
@@ -150,6 +154,12 @@ function taskList(raw: string): TaskId[] {
   const repeated = tasks.find((task, index) => tasks.indexOf(task) !== index)
   if (repeated !== undefined)
     throw new UsageError(`--tasks names ${repeated} twice`)
+  const approved = new Set([...defaults.tasks, ...defaults.backups])
+  const unknown = tasks.filter((task) => !approved.has(task))
+  if (unknown.length > 0)
+    throw new UsageError(
+      `--tasks takes only the approved tasks (${defaults.tasks.join(' ')}) and their backups (${defaults.backups.join(' ')}); not ${unknown.join(', ')}`,
+    )
   return tasks
 }
 
@@ -170,7 +180,10 @@ function runCommand(values: Values, defaults: CliDefaults): Command {
     throw new UsageError('--image needs a tag')
   return {
     kind: 'run',
-    tasks: values.tasks === undefined ? defaults.tasks : taskList(values.tasks),
+    tasks:
+      values.tasks === undefined
+        ? defaults.tasks
+        : taskList(values.tasks, defaults),
     settings: {
       ...base,
       agent,
@@ -274,7 +287,7 @@ run flags, with defaults:
   --judge-passes N     judge passes; each item takes the majority status (${s.judge.passes})
   --max-turns N        model turns per task (${s.limits.maxTurns})
   --max-minutes N      minutes per task (${s.limits.minutes})
-  --jev on|off         mount the Jev key and check the Jev helpers are offered (${s.jev ? 'on' : 'off'})
+  --jev on|off         mount the Jev key (${s.jev ? 'on' : 'off'}); on is refused until Jev's spend can be capped
   --image TAG          Neo image (default: the tag built from this checkout)
 
 grade flags: --judge-model, --judge-effort, --judge-passes (default: the judge the run recorded),

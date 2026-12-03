@@ -14,6 +14,7 @@
 
 import type { CliDefaults, Command } from './cli-args'
 import type { RunSummary } from './run-eval'
+import type { Verdict } from './types'
 
 const MIN_BUN = [1, 4, 2] as const
 
@@ -40,8 +41,15 @@ export function bunVersionProblem(version: string | undefined): string | null {
 const out = (line: string) => process.stdout.write(`${line}\n`)
 const err = (line: string) => process.stderr.write(`${line}\n`)
 
-/** 0: every task scored (or leaked); 1: some task incomplete or not run; 130: stopped by Ctrl-C. */
-function exitCode(summary: RunSummary): number {
+/**
+ * 0: every task scored (or leaked); 1: some task incomplete or not run, a Neo left behind included;
+ * 130: Ctrl-C stopped the run or re-grade.
+ */
+export function exitCode(
+  summary: Pick<RunSummary, 'stoppedBy'> & {
+    readonly verdicts: ReadonlyArray<Pick<Verdict, 'status'>>
+  },
+): number {
   if (summary.stoppedBy === 'interrupted') return 130
   return summary.verdicts.every(
     (verdict) =>
@@ -78,6 +86,7 @@ async function run(command: Extract<Command, { kind: 'run' }>) {
       taskIds: command.tasks,
       agent: command.settings.agent,
       judge: command.settings.judge.model,
+      jev: command.settings.jev,
       ...(command.image === undefined ? {} : { image: command.image }),
     },
     { env: process.env, models, dockerProblem, resolveImage, publicTask },

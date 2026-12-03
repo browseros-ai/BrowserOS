@@ -29,6 +29,7 @@ import type {
   TaskId,
   Verdict,
 } from '../types'
+import { writeWhole } from '../write-whole'
 import {
   type Attempt,
   loadScreenshots,
@@ -48,7 +49,6 @@ import { inSteps, missingRecords } from './records'
 import { scoreJudgments } from './score'
 import { openSealedDir, type Seal } from './sealed'
 import { decideStatus, type StatusFacts } from './status'
-import { writeWhole } from './write-whole'
 
 export interface GradeInput {
   readonly taskId: TaskId

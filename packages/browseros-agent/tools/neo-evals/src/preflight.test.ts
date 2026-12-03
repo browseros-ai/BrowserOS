@@ -105,13 +105,32 @@ describe('modelProblem', () => {
     expect(problem).toContain('does not support effort minimal')
     expect(problem).toContain('--judge-effort')
   })
+
+  it('refuses an output cap that is not a whole number from 1 to the catalog maximum', () => {
+    const models = catalog()
+    const listed = models.getModel('openai', DEFAULTS.agent.modelId)
+    if (listed === undefined) throw new Error('the default agent is catalogued')
+    const withCap = (maxOutputTokens: number) =>
+      modelProblem(models, { ...DEFAULTS.agent, maxOutputTokens }, 'agent')
+    for (const cap of [0, -1, 1.5, Number.NaN, listed.maxTokens + 1])
+      expect(withCap(cap)).toBe(
+        `agent model openai/${DEFAULTS.agent.modelId} has an output cap of ${cap} tokens, but it must be a whole number from 1 to the ${listed.maxTokens} the catalog allows, or the spend cap cannot hold each call. Pick another model with --model <id>, or fix maxOutputTokens (DEFAULTS in src/types.ts; run.json for a re-grade).`,
+      )
+    expect(withCap(1)).toBeNull()
+    expect(withCap(listed.maxTokens)).toBeNull()
+  })
 })
 
 describe('preflightRun', () => {
   it('stops at a missing key or an unpriced model, before Docker, the image or the benchmark', async () => {
     const { deps, touched } = runDeps({ env: {} })
     const result = await preflightRun(
-      { taskIds: ['cmub-042'], agent: DEFAULTS.agent, judge: madeUpJudge },
+      {
+        taskIds: ['cmub-042'],
+        agent: DEFAULTS.agent,
+        judge: madeUpJudge,
+        jev: false,
+      },
       deps,
     )
     expect(result).toEqual({
@@ -124,6 +143,44 @@ describe('preflightRun', () => {
     expect(touched).toEqual([])
   })
 
+  it('refuses --jev on, saying why, before Docker, the image or the benchmark', async () => {
+    const { deps, touched } = runDeps()
+    const result = await preflightRun(
+      {
+        taskIds: ['cmub-042'],
+        agent: DEFAULTS.agent,
+        judge: DEFAULTS.judge.model,
+        jev: true,
+      },
+      deps,
+    )
+    expect(result).toEqual({
+      ok: false,
+      problems: [
+        "--jev on is refused for now: with Jev, Neo's helpers call their own model on the mounted key, and the spend cap cannot hold that spend. Run with --jev off.",
+      ],
+    })
+    expect(touched).toEqual([])
+  })
+
+  it('refuses an agent output cap of 0 before Docker, the image or the benchmark', async () => {
+    const { deps, touched } = runDeps()
+    const result = await preflightRun(
+      {
+        taskIds: ['cmub-042'],
+        agent: { ...DEFAULTS.agent, maxOutputTokens: 0 },
+        judge: DEFAULTS.judge.model,
+        jev: false,
+      },
+      deps,
+    )
+    expect(result).toEqual({
+      ok: false,
+      problems: [expect.stringContaining('has an output cap of 0 tokens')],
+    })
+    expect(touched).toEqual([])
+  })
+
   it('returns the image and every task in order once all checks pass', async () => {
     const { deps, touched } = runDeps()
     const result = await preflightRun(
@@ -131,6 +188,7 @@ describe('preflightRun', () => {
         taskIds: ['cmub-020', 'cmub-042'],
         agent: DEFAULTS.agent,
         judge: DEFAULTS.judge.model,
+        jev: false,
         image: 'neo-sdk:pinned',
       },
       deps,
@@ -157,6 +215,7 @@ describe('preflightRun', () => {
         taskIds: ['cmub-042', 'cmub-999'],
         agent: DEFAULTS.agent,
         judge: DEFAULTS.judge.model,
+        jev: false,
       },
       deps,
     )
@@ -177,7 +236,12 @@ describe('preflightRun', () => {
       },
     })
     const result = await preflightRun(
-      { taskIds: [], agent: DEFAULTS.agent, judge: DEFAULTS.judge.model },
+      {
+        taskIds: [],
+        agent: DEFAULTS.agent,
+        judge: DEFAULTS.judge.model,
+        jev: false,
+      },
       deps,
     )
     expect(result).toEqual({
@@ -204,5 +268,14 @@ describe('preflightGrade', () => {
         expect.stringContaining("is not in pi-ai's catalog"),
       ],
     )
+  })
+
+  it('refuses a judge whose output cap the catalog cannot give, as a re-grade read from run.json may hold', () => {
+    expect(
+      preflightGrade(
+        { ...DEFAULTS.judge.model, maxOutputTokens: 10_000_000 },
+        { env: { OPENAI_API_KEY: 'sk-test' }, models: catalog() },
+      ),
+    ).toEqual([expect.stringContaining('has an output cap of 10000000 tokens')])
   })
 })
