@@ -54,10 +54,10 @@ import type {
 export interface AgentInput {
   readonly task: PublicTask
   /**
-   * Why step 0 could not open the start page, already clipped; null or absent when it opened. The
-   * first message says which, so the model is never told the page is open when it is not.
+   * Why step 0 could not open the start page, already clipped; null when it opened. The first
+   * message says which, so the model is never told the page is open when it is not.
    */
-  readonly startNote?: string | null
+  readonly startNote: string | null
   /** The task folder. The agent writes trajectory.sqlite, trajectory.jsonl and answer.md here. */
   readonly dir: string
   readonly model: ModelChoice
@@ -102,7 +102,7 @@ export async function runAgent(input: AgentInput): Promise<AgentOutcome> {
     if (!stopping.aborted) failed.abort(error)
   }
 
-  const taskText = firstMessage(task, input.startNote ?? null)
+  const taskText = firstMessage(task, input.startNote)
   const registry = createRegistry()
   registry.install(
     defineExtension({

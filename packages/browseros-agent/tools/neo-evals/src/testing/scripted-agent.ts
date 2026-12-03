@@ -113,6 +113,7 @@ export function scriptedAgents() {
       run: (runNeo: Parameters<typeof runAgent>[0]['neo'] = neo) =>
         runAgent({
           task: TASK,
+          startNote: null,
           dir,
           model: {
             provider: faux.getModel().provider,
