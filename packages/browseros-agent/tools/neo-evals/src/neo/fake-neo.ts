@@ -115,7 +115,7 @@ export function fakeNeo(options: FakeNeoOptions = {}): FakeNeo {
               screenshots: [],
               downloads: [],
               missingFiles: [],
-              raw: { id: runId, fake: true },
+              raw: { id: runId, complete: true, fake: true },
             },
       )
       await appendFile(

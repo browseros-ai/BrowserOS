@@ -9,6 +9,7 @@
 
 import { lstat, readFile, realpath } from 'node:fs/promises'
 import { resolve, sep } from 'node:path'
+import { recordWhole } from '../run-record'
 import type {
   AttemptRecord,
   DownloadedFile,
@@ -38,28 +39,42 @@ export async function readAttempt(dir: string): Promise<Attempt> {
   return {
     record: JSON.parse(record) as AttemptRecord,
     steps: steps.records,
-    runs: runs.records.map(withAddresses),
+    runs: runs.records.map(upToDate),
     answer: await readText(dir, 'answer.md'),
     tornLines: [...steps.torn, ...runs.torn],
   }
 }
 
 /**
- * The line with the address of every download in its entries. A run saved before entries had a `url`
- * holds the addresses in `raw`, Neo's own record, only, and a re-grade must find an answer key there too.
- * Entries pair up by place: the runner writes one for each of Neo's, in Neo's order, while names repeat.
+ * A run line as today's runner would write it. An older one called a record complete that Neo had not
+ * kept whole, and left out the addresses of downloads. Neo's own record, `raw`, still tells both, and
+ * without them a re-grade could score an attempt that reached the answer key.
+ */
+function upToDate(line: NeoRunLine): NeoRunLine {
+  if (line.kind !== 'run') return line
+  return {
+    ...line,
+    // Only ever stricter: what the runner itself called partial stays so.
+    complete: line.complete && recordWhole(line.raw),
+    downloads: withAddresses(line.downloads, recordedDownloads(line.raw)),
+  }
+}
+
+/**
+ * Entries pair up with Neo's by place: the runner writes one for each, in Neo's order, while names repeat.
  * An address that is still in no entry gets one of its own.
  */
-function withAddresses(line: NeoRunLine): NeoRunLine {
-  if (line.kind !== 'run') return line
-  const recorded = recordedDownloads(line.raw)
-  const entries = line.downloads.map((entry, place) => ({
+function withAddresses(
+  downloads: readonly DownloadedFile[],
+  recorded: readonly DownloadedFile[],
+): DownloadedFile[] {
+  const entries = downloads.map((entry, place) => ({
     ...entry,
     url: entry.url ?? recorded[place]?.url ?? null,
   }))
   const listed = new Set(entries.map(({ url }) => url))
   const unlisted = recorded.filter(({ url }) => url && !listed.has(url))
-  return { ...line, downloads: [...entries, ...unlisted] }
+  return [...entries, ...unlisted]
 }
 
 /** The downloads in Neo's own record. What is not as Neo writes it reads as absent. */

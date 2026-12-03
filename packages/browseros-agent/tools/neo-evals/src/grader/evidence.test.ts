@@ -6,6 +6,7 @@ import { readAttempt } from './evidence'
 import {
   type AttemptFiles,
   attemptRecord,
+  neoRecord,
   type RunLine,
   runLine,
   step,
@@ -162,30 +163,67 @@ describe('a link in the task folder is never followed', () => {
   })
 })
 
+/** Grades an attempt whose step 1 left this run line. */
+function gradeRun(line: Partial<RunLine>) {
+  const runs = [runLine(0), runLine(1, line), runLine(2)]
+  return bench.grade({ files: { runs } })
+}
+
+/** The run line as it was written, and as the grader reads it. */
+async function readRun(line: Partial<RunLine>) {
+  const written = runLine(1, line)
+  await writeAttempt(bench.attemptDir, { runs: [written] })
+  const { runs } = await readAttempt(bench.attemptDir)
+  return { written, read: runs[0] }
+}
+
+test.each([
+  ['lost part of its trace', neoRecord(1, { traceGaps: 1 })],
+  ['is none of Neo’s', null],
+])(
+  'a record that %s is not whole, though an older runner called it complete',
+  async (_why, raw) => {
+    const { verdict, calls } = await gradeRun({ complete: true, raw })
+    expect(calls).toBe(0)
+    expect(verdict).toMatchObject({
+      status: 'incomplete:records_missing',
+      finalScore: null,
+      notes: ["Neo's run record is not whole: step 1"],
+    })
+  },
+)
+
+test('a line as today’s runner writes it reads as it was written', async () => {
+  const url = 'https://shop.example/kettles'
+  const file = { name: 'prices.csv', url, size: 10, file: null }
+  const { written, read } = await readRun({
+    downloads: [file],
+    raw: neoRecord(1, {
+      traceGaps: 0,
+      operationCount: 1,
+      operations: [{ id: 'run-1.1', name: 'page.goto', page: { url } }],
+      downloads: [{ index: 0, url, suggestedFilename: file.name }],
+    }),
+  })
+  expect(read).toEqual(written)
+})
+
 describe('the address of a download', () => {
   const KEY = 'https://codeload.example/odysseys2-benchmark/zip/main'
   const SHOP = ['https://shop.example/red', 'https://shop.example/blue']
 
-  /** A download as Neo's own record lists it. The page names it, so names repeat. */
-  const recorded = (url: string, index = 0) => ({
-    index,
-    url,
-    suggestedFilename: 'export.zip',
-    state: 'failed',
-  })
-  /** The runner's entry for it, as it was saved before entries had a `url`. */
+  /** Neo's own record of the run, with a download from each address. The page names it, so names repeat. */
+  const recordOf = (...urls: string[]) =>
+    neoRecord(1, {
+      downloads: urls.map((url, index) => ({
+        index,
+        url,
+        suggestedFilename: 'export.zip',
+        state: 'failed',
+      })),
+    })
+  /** The runner's entry for one, as it was saved before entries had a `url`. */
   const old = { name: 'export.zip', size: 0, file: null } as DownloadedFile
-
-  const gradeRun = async (overrides: Partial<RunLine>) => {
-    const runs = [runLine(0), runLine(1, overrides), runLine(2)]
-    return (await bench.grade({ files: { runs } })).verdict
-  }
-  const readRun = async (overrides: Partial<RunLine>) => {
-    const run = runLine(1, overrides)
-    await writeAttempt(bench.attemptDir, { runs: [run] })
-    const { runs } = await readAttempt(bench.attemptDir)
-    return { written: run, read: runs[0] }
-  }
   const LEAK = {
     status: 'invalid_leak',
     leak: {
@@ -202,13 +240,13 @@ describe('the address of a download', () => {
   }
 
   test('is in Neo’s own record when the run was saved before entries had one, and still leaks', async () => {
-    const raw = { downloads: [recorded(KEY)] }
-    expect(await gradeRun({ downloads: [old], raw })).toMatchObject(LEAK)
+    const run = { downloads: [old], raw: recordOf(KEY) }
+    expect((await gradeRun(run)).verdict).toMatchObject(LEAK)
   })
 
   test('goes to the entry at the same place, because names repeat', async () => {
-    const raw = { downloads: SHOP.map(recorded) }
-    const { read } = await readRun({ downloads: [old, old], raw })
+    const run = { downloads: [old, old], raw: recordOf(...SHOP) }
+    const { read } = await readRun(run)
     expect(read).toHaveProperty(
       'downloads',
       SHOP.map((url) => ({ ...old, url })),
@@ -221,12 +259,12 @@ describe('the address of a download', () => {
   ])(
     'gets an entry of its own where the run has %s, and leaks',
     async (_where, downloads) => {
-      const run = { downloads, raw: { downloads: [recorded(KEY)] } }
+      const run = { downloads, raw: recordOf(KEY) }
       expect((await readRun(run)).read).toHaveProperty('downloads', [
         ...downloads,
         { ...old, url: KEY },
       ])
-      expect(await gradeRun(run)).toMatchObject(LEAK)
+      expect((await gradeRun(run)).verdict).toMatchObject(LEAK)
     },
   )
 
@@ -234,11 +272,11 @@ describe('the address of a download', () => {
     const urls = [...SHOP, KEY]
     const run = {
       downloads: urls.map((url) => ({ ...old, url })),
-      raw: { downloads: urls.map(recorded) },
+      raw: recordOf(...urls),
     }
     const { written, read } = await readRun(run)
     expect(read).toEqual(written)
-    expect(await gradeRun(run)).toMatchObject(LEAK)
+    expect((await gradeRun(run)).verdict).toMatchObject(LEAK)
   })
 
   test.each([
