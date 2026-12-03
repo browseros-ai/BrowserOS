@@ -136,6 +136,30 @@ describe('a hook that changes the request', () => {
       })
 })
 
+describe('a hook that throws', () => {
+  for (const path of PATHS)
+    it(`costs nothing through ${path}, because nothing went out, and is no refusal`, async () => {
+      const { ask, budget, model, options, sent } = openAi(
+        [answers(100)],
+        FULL_WINDOW_USD,
+      )
+
+      const reply = await budget.models[path](model, HELLO, {
+        ...options,
+        onPayload() {
+          throw new Error('a broken observer')
+        },
+      }).result()
+
+      expect(reply.errorMessage).toContain('a broken observer')
+      expect(sent).toEqual([])
+      expect(budget.spent()).toBe(0)
+      expect(budget.refused()).toBe(false)
+      // The cap has room for exactly one call, and it is still there.
+      expect((await ask(HELLO)).stopReason).toBe('stop')
+    })
+})
+
 /** Runs `change` after that many microtasks. */
 function afterTicks(ticks: number, change: () => void): void {
   if (ticks === 0) change()
