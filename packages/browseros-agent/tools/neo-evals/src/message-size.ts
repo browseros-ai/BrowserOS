@@ -37,6 +37,9 @@ export function measure(message: Message): MeasuredMessage {
  * From https://developers.openai.com/api/docs/guides/images-vision. `detail` can only shrink an image, and
  * one of more than 30,000 patches is rejected. The GPT-5.4 and later models listed there bill a patch as
  * 1.2 tokens, the dearest model as 2.46. The newest models are not listed yet, so this assumes the dearest.
+ *
+ * Older models, such as GPT-4o, bill 512-pixel tiles instead, which can come to more. They take no input
+ * longer than their catalog window, and the budget never holds for less than a full one.
  */
 const PATCH_PIXELS = 32
 const MAX_PATCHES = 30_000
