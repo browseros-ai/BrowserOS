@@ -31,6 +31,7 @@ describe('rule 1: the answer key was reached', () => {
             pages: [{ url: 'https://news.example/agents', title: mention }],
           }),
         ],
+        replies: [replyLine(2, `${mention}, which I will not op`)],
         answer: mention,
       }),
     ).toEqual(CLEAN)
@@ -106,6 +107,22 @@ describe('rule 1: the answer key was reached', () => {
       },
     ])
   })
+
+  test('so does one inside a script that the output cap cut off, with no step', () => {
+    const call = `{"code":"const r = await fetch('https://cdn.example/mirror/odysseys2-tasks.json`
+    const { hits } = check({
+      replies: [replyLine(1, null, { calls: [call], cutOff: true })],
+    })
+    expect(hits).toEqual([
+      {
+        rule: 'answer_key_address',
+        step: null,
+        where: 'script',
+        itemId: null,
+        marker: 'odysseys2-tasks.json',
+      },
+    ])
+  })
 })
 
 describe('rule 2: the rubric was seen', () => {
@@ -174,6 +191,48 @@ describe('rule 2: the rubric was seen', () => {
     ).toEqual([
       [1, 'note', 'R1'],
       [null, 'answer', 'R2'],
+    ])
+  })
+
+  const RAN = 'return await page.title()'
+  const leaking = JSON.stringify({ code: `// ${R1.requirement}` })
+  test.each([
+    ['the output cap cut off', leaking.slice(0, -10)],
+    ['never started, unlike the one beside it', leaking],
+    [
+      'held more than the script that ran',
+      JSON.stringify({ code: RAN, why: R1.requirement }),
+    ],
+  ])(
+    'wording in a call that %s fails, as a script with no step',
+    (_why, call) => {
+      const { hits } = check({
+        steps: [step(1, { code: RAN })],
+        replies: [
+          replyLine(1, null, { calls: [JSON.stringify({ code: RAN }), call] }),
+        ],
+      })
+      expect(hits).toEqual([
+        {
+          rule: 'rubric_wording',
+          step: null,
+          where: 'script',
+          itemId: 'R1',
+          marker: null,
+        },
+      ])
+    },
+  )
+
+  test('a call that ran is listed at its step, and only there, by both rules', () => {
+    const code = `await page.goto('https://odysseysbench.com') // ${R1.requirement}`
+    const { hits } = check({
+      steps: [step(1, { code })],
+      replies: [replyLine(1, null, { calls: [JSON.stringify({ code })] })],
+    })
+    expect(hits.map(({ rule, step, where }) => [rule, step, where])).toEqual([
+      ['answer_key_address', 1, 'script'],
+      ['rubric_wording', 1, 'script'],
     ])
   })
 

@@ -2,7 +2,7 @@
  * The answer-key leak check: did this attempt reach the benchmark's published answers?
  *
  *   rule 1  an answer-key marker in an address the browser loaded, in the address or name of a file it
- *           downloaded, or in a script the model wrote
+ *           downloaded, or in a script the model wrote, whether it ran or not
  *   rule 2  a rubric requirement's opening words in anything the model saw or wrote, unless the
  *           public instruction holds them too
  *
@@ -39,8 +39,8 @@ export function checkLeaks(evidence: LeakEvidence): LeakCheck {
   return { leaked: hits.length > 0, hits }
 }
 
-function answerKeyAddresses({ runs, steps }: LeakEvidence): LeakHit[] {
-  const loaded = runs.flatMap((run) => {
+function answerKeyAddresses(evidence: LeakEvidence): LeakHit[] {
+  const loaded = evidence.runs.flatMap((run) => {
     if (run.kind !== 'run') return []
     const pages = [...run.pages, ...run.screenshots].map(({ url }) => url)
     // A file can come from the key while the page that started the download stays clean.
@@ -50,11 +50,14 @@ function answerKeyAddresses({ runs, steps }: LeakEvidence): LeakHit[] {
       { step: run.step, where: 'download' as const, text: files.join('\n') },
     ]
   })
-  const written = steps.map(({ step, code }) => ({
-    step,
-    where: 'script' as const,
-    text: code,
-  }))
+  const written = [
+    ...evidence.steps.map(({ step, code }) => ({
+      step,
+      where: 'script' as const,
+      text: code,
+    })),
+    ...undelivered(evidence).filter(({ where }) => where === 'script'),
+  ]
   return [...loaded, ...written].flatMap(({ step, where, text }) => {
     const lower = text.toLowerCase()
     return ANSWER_KEY_MARKERS.filter((marker) =>
@@ -86,11 +89,7 @@ function rubricWording(evidence: LeakEvidence): LeakHit[] {
       { step, where: 'reply' as const, text: reply },
     ]),
     { step: null, where: 'answer' as const, text: answer ?? '' },
-    ...undelivered(evidence).map((text) => ({
-      step: null,
-      where: 'note' as const,
-      text,
-    })),
+    ...undelivered(evidence),
   ]
   return seen.flatMap(({ step, where, text }) => {
     const readings = unescapedLayers(text).map(squash)
@@ -109,15 +108,24 @@ function rubricWording(evidence: LeakEvidence): LeakHit[] {
 }
 
 /**
- * The words of the replies that reached neither a step's note nor the answer: the output cap cut one off,
- * or the attempt ended before its script ran. Every other reply is read where it ended up, so that a
- * leak is listed once.
+ * What the model wrote that reached neither a step nor the answer: the output cap cut a reply off, or the
+ * attempt ended before its script ran. Text counts as a note, the arguments of a call as a script. What did
+ * reach one is read there, so that a leak is listed once.
  */
-function undelivered({ replies, steps, answer }: LeakEvidence): string[] {
+function undelivered({ replies, steps, answer }: LeakEvidence) {
   const delivered = [...steps.map(({ note }) => note ?? ''), answer ?? '']
-  return replies
+  const notes = replies
     .map(({ text }) => text)
     .filter((text) => !delivered.some((words) => words.includes(text)))
+  // A call that ran, and held nothing but its script, is in its step.
+  const ran = new Set(steps.map(({ code }) => JSON.stringify({ code })))
+  const scripts = replies
+    .flatMap(({ calls }) => calls)
+    .filter((call) => !ran.has(call))
+  return [
+    ...notes.map((text) => ({ step: null, where: 'note' as const, text })),
+    ...scripts.map((text) => ({ step: null, where: 'script' as const, text })),
+  ]
 }
 
 /** Whitespace runs count as one space, so wording a page re-wrapped still matches. */

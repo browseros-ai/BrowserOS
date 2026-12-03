@@ -1,7 +1,13 @@
 import { describe, expect, test } from 'bun:test'
 import { mkdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import type { DownloadedFile, StopReason, Verdict } from '../types'
+import type {
+  DownloadedFile,
+  LeakHit,
+  ReplyLine,
+  StopReason,
+  Verdict,
+} from '../types'
 import { readAttempt } from './evidence'
 import {
   type AttemptFiles,
@@ -213,42 +219,58 @@ describe('the words of a reply that no step followed', () => {
   const [{ requirement }] = FIXTURE_RUBRIC
   const ANSWER = 'The "Rapid 3000" is the fastest.'
   /** A first reply that the output cap cut off, then the answer, with no script in between. */
-  const asked = (text: string): AttemptFiles => ({
+  const asked = (first: Partial<ReplyLine>): AttemptFiles => ({
     steps: [],
     runs: [runLine(0)],
-    replies: [replyLine(1, text, { cutOff: true }), replyLine(2, ANSWER)],
+    replies: [
+      replyLine(1, null, { ...first, cutOff: true }),
+      replyLine(2, ANSWER),
+    ],
     answer: ANSWER,
   })
 
-  test('leak when they hold rubric wording, though no other file does, and no judge is asked', async () => {
-    const files = asked(`| kettle | ${requirement}`)
-    const { verdict, calls } = await bench.grade({ files })
-    expect(calls).toBe(0)
-    expect(verdict).toMatchObject({
-      status: 'invalid_leak',
-      finalScore: 0,
-      zeroed: true,
-    })
-    expect(verdict.leak?.hits).toEqual([
-      {
-        rule: 'rubric_wording',
-        step: null,
-        where: 'note',
-        itemId: 'R1',
-        marker: null,
-      },
-    ])
-  })
+  test.each<[string, Partial<ReplyLine>, LeakHit['where']]>([
+    ['its text', { text: `| kettle | ${requirement}` }, 'note'],
+    [
+      'a half-written script',
+      { calls: [JSON.stringify({ code: `// ${requirement}` }).slice(0, -10)] },
+      'script',
+    ],
+  ])(
+    'leak when %s holds rubric wording, though no other file does, and no judge is asked',
+    async (_place, first, where) => {
+      const { verdict, calls } = await bench.grade({ files: asked(first) })
+      expect(calls).toBe(0)
+      expect(verdict).toMatchObject({
+        status: 'invalid_leak',
+        finalScore: 0,
+        zeroed: true,
+      })
+      expect(verdict.leak?.hits).toEqual([
+        {
+          rule: 'rubric_wording',
+          step: null,
+          where,
+          itemId: 'R1',
+          marker: null,
+        },
+      ])
+    },
+  )
 
   test('are for the leak check only: the judge does not see them', async () => {
     const judge = capture()
     const { verdict } = await bench.grade({
-      files: asked('| kettle | half a tab'),
+      files: asked({
+        text: '| kettle | half a tab',
+        calls: ['{"code":"half a scri'],
+      }),
       judge: [judge.respond],
     })
     expect(verdict.status).toBe('scored')
     expect(judge.text()).toContain(ANSWER)
     expect(judge.text()).not.toContain('half a tab')
+    expect(judge.text()).not.toContain('half a scri')
   })
 
   test('are unknown in a run saved before its replies were kept, which is no gap', async () => {
