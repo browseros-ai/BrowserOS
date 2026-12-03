@@ -9,7 +9,8 @@
     "packages/*",
     "crates/*",
     "crates/neo-sdk/*",
-    "tools/neo-viewer"
+    "tools/neo-viewer",
+    "tools/neo-evals"
   ],
   "scripts": {
     "postinstall": "lefthook install || true",
@@ -67,6 +68,7 @@
     "test:neo-spec": "bun crates/neo-sdk/neo-playwright-tests/spec.ts",
     "remote": "python3 tools/remote-builds/remote.py",
     "neo:viewer": "cd tools/neo-viewer && bun run start",
+    "eval:odysseys": "bun tools/neo-evals/src/cli.ts run",
     "test:captcha-docker-e2e": "bash crates/neo-sdk/neo-captcha/testbed/docker/run.sh",
     "check": "bun run lint && bun run typecheck && bun run fallow",
     "typecheck": "bun run --filter '*' typecheck",
