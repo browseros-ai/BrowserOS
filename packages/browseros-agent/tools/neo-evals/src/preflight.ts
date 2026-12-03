@@ -94,11 +94,17 @@ export interface RunPreflightInput {
 /**
  * With Jev, Neo's helpers call their own model on the mounted key. Those calls never pass through the
  * budget, so the spend cap can neither see nor stop them. Preflight refuses Jev for the CLI, and
- * `runEval` refuses it with this same message for every other caller. The plumbing
- * (`RunSettings.jev`, the key mount) stays for when that spend can be capped.
+ * `refuseJev` refuses it with this same message in `runEval` and `runAttempt`, which a caller can
+ * reach without preflight. The plumbing (`RunSettings.jev`, the key mount) stays for when that spend
+ * can be capped.
  */
 export const JEV_REFUSED =
   "--jev on is refused for now: with Jev, Neo's helpers call their own model on the mounted key, and the spend cap cannot hold that spend. Run with --jev off."
+
+/** Throws `JEV_REFUSED` when Jev is on. Each runner calls it before it writes anything or starts Neo. */
+export function refuseJev(jev: boolean): void {
+  if (jev) throw new Error(JEV_REFUSED)
+}
 
 export interface RunPreflightDeps extends GradePreflightDeps {
   /** Null when the Docker daemon answers; otherwise why not. */

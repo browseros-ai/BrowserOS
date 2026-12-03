@@ -26,7 +26,7 @@ import {
   usd,
 } from './invocation'
 import { runsRoot } from './paths'
-import { JEV_REFUSED } from './preflight'
+import { refuseJev } from './preflight'
 import { writeScores } from './report'
 import {
   type GradeDirs,
@@ -124,7 +124,7 @@ export async function runEval(
   const { settings, tasks } = options
   // Preflight already refuses Jev for the CLI, but this runner is callable on its own. Jev on would
   // mount the key in Neo, whose helpers would then spend on it outside the cap.
-  if (settings.jev) throw new Error(JEV_REFUSED)
+  refuseJev(settings.jev)
   const log = deps.log ?? printLine
   const budget = budgetedModels(deps.models, settings.maxUsd)
   const startedAt = deps.clock.now()
