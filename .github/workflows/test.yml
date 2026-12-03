@@ -71,7 +71,8 @@ jobs:
     name: Tests / ${{ matrix.suite }}
     needs: discover
     if: needs.discover.outputs.has_any == 'true'
-    runs-on: ubuntu-latest
+    # Match the sandbox-enabled image used by owned-server-e2e for this suite.
+    runs-on: ${{ matrix.suite == 'server-root' && 'ubuntu-22.04' || 'ubuntu-latest' }}
     timeout-minutes: ${{ matrix.needs_rust && 45 || 20 }}
     defaults:
       run:
@@ -187,7 +188,8 @@ jobs:
           # Keep the suite headless by default. Individual visual cases can
           # request headed rendering; the wrapper starts Xvfb for those launches.
           BROWSEROS_TEST_HEADLESS: "true"
-          BROWSEROS_TEST_EXTRA_ARGS: --no-sandbox --disable-dev-shm-usage
+          # The owned root browser requires its sandbox; other launchers are unchanged.
+          BROWSEROS_TEST_EXTRA_ARGS: ${{ matrix.suite == 'server-root' && '--disable-dev-shm-usage' || '--no-sandbox --disable-dev-shm-usage' }}
           BROWSEROS_JUNIT_PATH: ${{ github.workspace }}/packages/browseros-agent/${{ matrix.junit_path }}
         run: |
           set +e
