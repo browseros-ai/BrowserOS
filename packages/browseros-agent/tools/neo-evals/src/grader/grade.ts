@@ -8,10 +8,11 @@
  * Two folders, never mixed. The task folder gets `verdict.json`: item ids, statuses and numbers. The
  * sealed folder gets what quotes the rubric: the rubric, the judge request and what the judge said.
  * It is created here and not a moment earlier, so no browser was alive while the answer key lay
- * next to its evidence.
+ * next to its evidence. A re-grade names a staging folder for each instead, and reads the task folder
+ * without changing it.
  */
 
-import { writeFile } from 'node:fs/promises'
+import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Budget } from '../budget'
 import {
@@ -46,11 +47,14 @@ import { selectScreenshots } from './packet'
 import { scoreJudgments } from './score'
 import { openSealedDir, type Seal } from './sealed'
 import { decideStatus } from './status'
+import { writeWhole } from './write-whole'
 
 export interface GradeInput {
   readonly taskId: TaskId
   /** `runs/<stamp>/<task>/`: reads attempt.json, trajectory.jsonl, neo-runs.jsonl, answer.md, screenshots/. */
   readonly attemptDir: string
+  /** Where verdict.json goes: `attemptDir`, unless a re-grade stages its results first. Created if missing. */
+  readonly verdictDir?: string
   /** `runs/<stamp>/.sealed/<task>/`, created here (0700) only after Neo is gone. */
   readonly sealedDir: string
   readonly budget: Budget
@@ -59,8 +63,8 @@ export interface GradeInput {
 
 /**
  * Grades one attempt after teardown: leak check, then the judge, then the score. Writes
- * verdict.json into the task folder and the rubric, judge request and judge verdict into the
- * sealed folder. Refuses to run while attempt.json says Neo is still up.
+ * verdict.json into `verdictDir` and the rubric, judge request and judge verdict into the sealed
+ * folder. Refuses to run while attempt.json says Neo is still up.
  */
 export async function gradeAttempt(input: GradeInput): Promise<Verdict> {
   return gradeAgainst({ publicTask, rubric, judgePrompt }, input)
@@ -72,6 +76,7 @@ export async function gradeAgainst(
   input: GradeInput,
 ): Promise<Verdict> {
   const { taskId, attemptDir, sealedDir, budget } = input
+  const verdictDir = input.verdictDir ?? attemptDir
   const attempt = await readAttempt(attemptDir)
   const { record } = attempt
   if (record.taskId !== taskId) {
@@ -112,8 +117,9 @@ export async function gradeAgainst(
     attempt: record,
     notes: [...evidenceNotes(attempt), ...notes],
   }
-  await writeFile(
-    join(attemptDir, 'verdict.json'),
+  await mkdir(verdictDir, { recursive: true })
+  await writeWhole(
+    join(verdictDir, 'verdict.json'),
     `${JSON.stringify(verdict, null, 2)}\n`,
   )
   return verdict

@@ -4,8 +4,8 @@
  * empty score cells and is left out of the mean, so nothing that failed on our side reads as a zero.
  */
 
-import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { writeWhole } from './grader/write-whole'
 import type { RunSettings, Verdict } from './types'
 
 const HEADER = [
@@ -30,7 +30,7 @@ export async function writeScores(
 ): Promise<string> {
   const path = join(runDir, 'scores.csv')
   const rows = verdicts.map((verdict) => row(verdict, settings.agent.modelId))
-  await writeFile(
+  await writeWhole(
     path,
     [HEADER, ...rows].map((cells) => `${cells.map(cell).join(',')}\n`).join(''),
   )

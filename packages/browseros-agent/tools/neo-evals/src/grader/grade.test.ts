@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { chmod, mkdir, readdir, rm, stat } from 'node:fs/promises'
+import { chmod, mkdir, open, readdir, rm, stat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { fauxAssistantMessage } from '@earendil-works/pi-ai/providers/faux'
 import type { Verdict } from '../types'
@@ -312,6 +312,51 @@ test('grading again replaces the verdict and everything sealed', async () => {
   )
   expect(await sealedFiles()).toEqual(['rubric.json'])
   expect(await mode(bench.sealedDir)).toBe(0o700)
+})
+
+test('a verdict is replaced whole: who opened the old one still reads all of it', async () => {
+  await bench.grade()
+  const before = await readVerdict()
+  const reader = await open(join(bench.attemptDir, 'verdict.json'))
+  try {
+    await bench.grade({ judge: [submits(judgment({ R1: 'met' }))] })
+    expect(await reader.readFile('utf8')).toBe(before)
+  } finally {
+    await reader.close()
+  }
+  expect(JSON.parse(await readVerdict())).toHaveProperty('finalScore', 25)
+})
+
+test('a re-grade into staging folders leaves the old verdict and its evidence alone', async () => {
+  await bench.grade()
+  const run = join(bench.root, 'run')
+  const everything = async () => {
+    const entries = await readdir(run, { recursive: true, withFileTypes: true })
+    const files = entries.filter((entry) => entry.isFile())
+    return Promise.all(
+      files.map(async ({ parentPath, name }) => [
+        join(parentPath, name),
+        await read(join(parentPath, name)),
+      ]),
+    )
+  }
+  const before = await everything()
+
+  const staging = join(bench.root, 'staging')
+  const { verdict } = await bench.grade({
+    files: null,
+    judge: [submits(judgment({ R1: 'met' }))],
+    input: {
+      verdictDir: join(staging, FIXTURE_TASK),
+      sealedDir: join(staging, '.sealed', FIXTURE_TASK),
+    },
+  })
+  expect(verdict.finalScore).toBe(25)
+  expect(await everything()).toEqual(before)
+  expect(
+    JSON.parse(await read(join(staging, FIXTURE_TASK, 'verdict.json'))),
+  ).toHaveProperty('finalScore', 25)
+  expect(await readdir(join(staging, '.sealed', FIXTURE_TASK))).toHaveLength(3)
 })
 
 test('grading loads neither pi-durable nor the Neo adapter', async () => {

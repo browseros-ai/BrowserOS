@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, open, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { writeScores } from './report'
@@ -98,6 +98,19 @@ describe('scores.csv', () => {
     )
     expect(csv).toContain('\na,"Compare ""fast"", quiet\nkettles",gpt-6.2-sol,')
     expect(csv).toContain('\nb,"one\rreturn",gpt-6.2-sol,')
+  })
+
+  test('is replaced whole: who opened the old one still reads all of it', async () => {
+    const { csv: before } = await report(verdict('cmub-042'))
+    const reader = await open(join(runDir, 'scores.csv'))
+    try {
+      const { csv } = await report(NOT_RUN)
+      expect(csv).toContain('cmub-051')
+      expect(await reader.readFile('utf8')).toBe(before)
+    } finally {
+      await reader.close()
+    }
+    expect(await readdir(runDir)).toEqual(['scores.csv'])
   })
 })
 
