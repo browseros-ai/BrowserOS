@@ -352,12 +352,10 @@ export async function runEval(
     stopListening()
   }
 
-  const summary = await writeScores(runDir, verdicts, settings)
+  // The verdicts hold what each attempt cost; only the budget knows what this invocation spent.
+  const summary = await writeScores(runDir, verdicts, settings, budget.spent())
   log(summary)
-  if (stoppedBy !== null)
-    log(
-      `stopped early (${stoppedBy}); spent ${usd(budget.spent())} of ${usd(settings.maxUsd)}`,
-    )
+  if (stoppedBy !== null) log(`stopped early (${stoppedBy})`)
   return { runDir, verdicts, summary, usd: budget.spent(), stoppedBy }
 }
 
@@ -464,7 +462,13 @@ export async function gradeRun(
       }
     }
     await publish(runDir, staging, verdicts)
-    const summary = await writeScores(runDir, verdicts, settings)
+    // Not the verdicts' agent costs: an earlier invocation paid those under its own cap.
+    const summary = await writeScores(
+      runDir,
+      verdicts,
+      settings,
+      budget.spent(),
+    )
     log(summary)
     return {
       runDir,

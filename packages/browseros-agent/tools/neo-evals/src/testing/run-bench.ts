@@ -12,6 +12,7 @@ import {
   fauxAssistantMessage,
   fauxProvider,
   fauxToolCall,
+  type RegisterFauxProviderOptions,
 } from '@earendil-works/pi-ai/providers/faux'
 import { ALL_MET, submits } from '../grader/fixtures/judge'
 import { FIXTURE_INSTRUCTION } from '../grader/fixtures/release'
@@ -25,6 +26,7 @@ import {
   type StartNeo,
   type Verdict,
 } from '../types'
+import { billedFaux } from './billed-faux'
 
 /**
  * Two approved task ids (run.json may hold no others) with made-up public fields, graded over the
@@ -84,13 +86,15 @@ export function bench(
   options: {
     agentCost?: FauxModelDefinition['cost']
     judgeCost?: FauxModelDefinition['cost']
+    /** Every model call, agent or judge, settles this much. Default: free. */
+    usdPerCall?: number
     scripts?: Record<string, AgentScript>
     neo?: (taskId: string) => BenchNeo
   } = {},
 ) {
   const events: string[] = []
   let current = ''
-  const faux = fauxProvider({
+  const definition: RegisterFauxProviderOptions = {
     provider: 'faux',
     models: [
       {
@@ -109,7 +113,11 @@ export function bench(
         cost: options.judgeCost ?? FREE,
       },
     ],
-  })
+  }
+  const { faux, models } =
+    options.usdPerCall === undefined
+      ? unbilled(definition)
+      : billedFaux(options.usdPerCall, definition)
   const turns = new Map<string, number>()
   faux.setResponses(
     Array.from({ length: 200 }, () => (_context, _options, _state, model) => {
@@ -132,8 +140,6 @@ export function bench(
           )
     }),
   )
-  const models = createModels()
-  models.setProvider(faux.provider)
 
   const startNeo: StartNeo = async (startOptions) => {
     current = startOptions.taskId
@@ -163,6 +169,14 @@ export function bench(
     return neo
   }
   return { faux, models, startNeo, events }
+}
+
+/** pi-ai's faux provider as it is: it reports a cost of 0 whatever its models' prices are. */
+function unbilled(definition: RegisterFauxProviderOptions) {
+  const faux = fauxProvider(definition)
+  const models = createModels()
+  models.setProvider(faux.provider)
+  return { faux, models }
 }
 
 /** Ctrl-C never comes. */

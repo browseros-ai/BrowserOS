@@ -534,6 +534,34 @@ describe('gradeRun', () => {
     expect(existsSync(join(run.runDir, 'scores.csv'))).toBe(true)
   })
 
+  it('reports what this invocation spent, which a re-grade does not inherit from the run', async () => {
+    // Two tasks, each two agent calls and one judge call, each call settling $0.25.
+    const first = bench({ usdPerCall: 0.25 })
+    const run = await runEval(
+      { tasks: TASKS, settings, runsRoot: join(root, 'runs') },
+      {
+        models: first.models,
+        startNeo: first.startNeo,
+        clock: systemClock,
+        interrupts: quiet,
+        grade,
+        log: () => {},
+      },
+    )
+    expect(run.summary).toContain(
+      'Spent by this invocation: $1.50 of its $5.00 cap.',
+    )
+    // A free judge: the re-grade spent nothing, though its verdicts still record the agent's cost.
+    const regraded = await gradeRun(
+      { runDir: run.runDir, judge: settings.judge, maxUsd: 1 },
+      { models: bench().models, interrupts: quiet, grade, log: () => {} },
+    )
+    expect(regraded.summary).toContain(
+      'Spent by this invocation: $0.00 of its $1.00 cap.',
+    )
+    expect(regraded.verdicts[0]?.usd.agent).toBeCloseTo(0.5)
+  })
+
   it('publishes a re-grade only once every task is graded', async () => {
     const run = await scoredRun()
     const verdictFile = join(run.runDir, 'cmub-042', 'verdict.json')
