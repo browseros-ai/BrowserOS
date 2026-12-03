@@ -4,6 +4,7 @@
  */
 
 import { expect, test } from 'bun:test'
+import { existsSync, statSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import {
@@ -14,7 +15,7 @@ import {
   fauxAssistantMessage,
   fauxToolCall,
 } from '@earendil-works/pi-ai/providers/faux'
-import { runAttempt, systemClock } from '../attempt'
+import { type Clock, runAttempt, systemClock } from '../attempt'
 import { budgetedModels } from '../budget'
 import { fakeStartNeo } from '../neo/fake-neo'
 import { billedFaux } from '../testing/billed-faux'
@@ -30,8 +31,25 @@ import {
 const bench = useGradingBench()
 const [R1, R2, R3] = FIXTURE_RUBRIC
 
+/** Time runs out once the first reply is on disk. After one that broke off, pi-durable waits two seconds to ask again. */
+const untilFirstReply: Clock = {
+  now: () => Date.now(),
+  timer(_ms, fire) {
+    const file = join(bench.attemptDir, REPLIES_FILE)
+    const poll = setInterval(() => {
+      if (!existsSync(file) || statSync(file).size === 0) return
+      clearInterval(poll)
+      fire()
+    }, 5)
+    return () => clearInterval(poll)
+  },
+}
+
 /** Runs an attempt whose model gives `replies` in order, then grades what it left. */
-async function attemptAndGrade(replies: AssistantMessage[]) {
+async function attemptAndGrade(
+  replies: AssistantMessage[],
+  clock: Clock = systemClock,
+) {
   const { faux, models } = billedFaux(1, {
     provider: 'faux',
     models: [
@@ -67,7 +85,7 @@ async function attemptAndGrade(replies: AssistantMessage[]) {
         image: 'neo-sdk:fake',
       },
       runStamp: 'stamp-1',
-      clock: systemClock,
+      clock,
     },
   )
   const { verdict, calls: judgeCalls } = await bench.grade({ files: null })
@@ -77,6 +95,12 @@ async function attemptAndGrade(replies: AssistantMessage[]) {
     itemId,
   ])
   return { record, verdict, hits, judgeCalls }
+}
+
+/** Grades the attempt again, after its replies.jsonl was deleted. */
+async function gradeWithoutReplies() {
+  await rm(join(bench.attemptDir, REPLIES_FILE))
+  return bench.grade({ files: null })
 }
 
 const script = { code: `// ${R2.requirement}` }
@@ -129,13 +153,37 @@ test('an attempt that was scored is incomplete once its replies.jsonl is gone, a
   ])
   expect(whole.status).toBe('scored')
 
-  await rm(join(bench.attemptDir, REPLIES_FILE))
-  const { verdict, calls: judgeCalls } = await bench.grade({ files: null })
+  const { verdict, calls: judgeCalls } = await gradeWithoutReplies()
   expect(verdict).toMatchObject({
     status: 'incomplete:records_missing',
     finalScore: null,
+    notes: [
+      'whole lines in replies.jsonl: 0, but attempt.json counts 2',
+      'no line in replies.jsonl: turns 1, 2',
+    ],
   })
-  expect(verdict.notes).toContain('no line in replies.jsonl: turns 1, 2')
+  expect(judgeCalls).toBe(0)
+})
+
+test('a leak in a reply that broke off before any turn counted is not hidden by deleting replies.jsonl', async () => {
+  const brokeOff = fauxAssistantMessage(`| kettle | ${R1.requirement}`, {
+    stopReason: 'error',
+    errorMessage:
+      'OpenAI Responses stream ended before a terminal response event',
+  })
+  const { record, verdict: whole } = await attemptAndGrade(
+    [brokeOff],
+    untilFirstReply,
+  )
+  expect(record).toMatchObject({ reason: 'time_limit', turns: 0, steps: 0 })
+  expect(whole.status).toBe('invalid_leak')
+
+  const { verdict, calls: judgeCalls } = await gradeWithoutReplies()
+  expect(verdict).toMatchObject({
+    status: 'incomplete:records_missing',
+    finalScore: null,
+    notes: ['whole lines in replies.jsonl: 0, but attempt.json counts 1'],
+  })
   expect(judgeCalls).toBe(0)
 })
 
