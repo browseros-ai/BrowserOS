@@ -136,6 +136,47 @@ describe('a hook that changes the request', () => {
       })
 })
 
+/** Runs `change` after that many microtasks. */
+function afterTicks(ticks: number, change: () => void): void {
+  if (ticks === 0) change()
+  else queueMicrotask(() => afterTicks(ticks - 1, change))
+}
+
+describe('an edit after the check', () => {
+  const LATE = 'words added after the check'
+  const edits: Record<string, (body: Body, schema: object) => void> = {
+    'a hook kept the body': ({ input }) => {
+      input.push({ role: 'user', content: LATE })
+    },
+    'the caller kept the schema of its tool': (_body, schema) => {
+      Object.assign(schema, { description: LATE })
+    },
+  }
+  for (const path of PATHS)
+    for (const [what, edit] of Object.entries(edits))
+      it(`does not reach the wire through ${path}: ${what}`, async () => {
+        const { budget, model, options, sent } = openAi([answers(100)])
+
+        // The SDK writes the body out a few microtasks after the check. An edit the check still sees is refused.
+        for (let ticks = 1; ticks <= 20; ticks++) {
+          const schema = { type: 'object', properties: {} }
+          const tool = { name: 'neo_run', description: '', parameters: schema }
+          await budget.models[path](
+            model,
+            { ...HELLO, tools: [tool] },
+            {
+              ...options,
+              onPayload: (body) =>
+                afterTicks(ticks, () => edit(body as Body, schema)),
+            },
+          ).result()
+        }
+
+        expect(sent.length).toBeGreaterThan(10)
+        expect(JSON.stringify(sent)).not.toContain(LATE)
+      })
+})
+
 describe('a request without the output limit that was held for', () => {
   const ways: Record<string, { model?: object; options?: object }> = {
     // pi-ai takes it for a ChatGPT sign-in token, and leaves the limit out.

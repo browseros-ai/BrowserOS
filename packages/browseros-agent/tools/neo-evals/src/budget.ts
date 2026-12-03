@@ -242,8 +242,11 @@ function withinHold(
       const body = (await options?.onPayload?.(payload, model)) ?? payload
       if (JSON.stringify(body) !== held)
         stop('was changed by a hook after its cost was held')
+      // Another provider's body can hold bytes or a signal, which a JSON copy would lose.
       if (!openAi) return body
-      const request = body as Record<string, unknown>
+      // What goes out is the checked text, read back. The body shares objects with the hook and with the caller's
+      // tools, and the SDK writes it out only some steps after this check: an edit in between would be sent.
+      const request: Record<string, unknown> = JSON.parse(held)
       // pi-ai leaves the limit out for a key that does not start with `sk-` (it takes it for a ChatGPT sign-in
       // token) and for a model whose `compat` drops it. The model may then write up to its own maximum.
       const limit = request.max_output_tokens
