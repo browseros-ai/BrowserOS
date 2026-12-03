@@ -72,6 +72,8 @@ const STOP_SECONDS = 25
 const READY_TIMEOUT_MS = 180_000
 /** After Neo's own run timeout it still cancels the script and replies; past this, it is gone. */
 const REPLY_GRACE_MS = 60_000
+/** Neo answers initialize and tools/list at once; one that has not after this did not start. */
+const START_REQUEST_TIMEOUT_MS = 30_000
 /** Neo's accepted range for `tabs.idleCloseSeconds`. */
 const IDLE_CLOSE_RANGE = { min: 60, max: 86_400 } as const
 
@@ -83,6 +85,11 @@ export interface DockerNeoConfig {
   readonly readyTimeoutMs: number
   /** How long past a run's own timeout to wait for Neo's reply before calling Neo gone. */
   readonly replyGraceMs: number
+  /**
+   * How long Neo may take to answer each start-up MCP request. The task's time limit has not
+   * begun yet, so this deadline is all that ends a start whose Neo froze: Neo did not start.
+   */
+  readonly startRequestTimeoutMs: number
   /** The owner every object is labelled with: this process on this host. */
   readonly pid: number
   readonly host: string
@@ -239,6 +246,7 @@ async function start(
     )
     const mcp = new NeoMcp(
       new URL(`http://127.0.0.1:${await port(MCP_PORT)}/mcp`),
+      config.startRequestTimeoutMs,
     )
     checkSettings(await firstSettings(host, options.signal), settings)
     await mcp.initialize(options.signal)
@@ -652,6 +660,7 @@ function defaultConfig(): DockerNeoConfig {
     jevKeyFile: defaultJevKeyFile(),
     readyTimeoutMs: READY_TIMEOUT_MS,
     replyGraceMs: REPLY_GRACE_MS,
+    startRequestTimeoutMs: START_REQUEST_TIMEOUT_MS,
     pid: process.pid,
     host: hostname(),
   }

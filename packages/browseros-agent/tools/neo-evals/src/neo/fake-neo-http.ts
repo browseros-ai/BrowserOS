@@ -33,6 +33,8 @@ export interface FakeNeoHttpOptions {
   readonly health?: FakeContainer['health']
   /** The startup file's load state Neo reports; `applied` by default. */
   readonly fileState?: string
+  /** An MCP method this Neo takes and never answers, as a Neo that froze would. */
+  readonly freezeOn?: string
   readonly run?: (
     args: { code: string; timeout: number },
     meta: Record<string, unknown>,
@@ -121,6 +123,8 @@ class FakeNeo {
       method: string
       params?: Record<string, unknown>
     }
+    if (message.method === this.options.freezeOn)
+      return new Promise<Response>(() => {})
     if (message.id === undefined) return new Response(null, { status: 202 })
     if (message.method === 'initialize') {
       return rpc(message.id, {

@@ -7,10 +7,11 @@
  *
  * Two failures are kept apart, because the caller treats them differently:
  * - `McpUnreachableError`: no usable answer at all (refused or reset, a non-2xx status, a stream
- *   that ended before the reply). For the eval that is Neo down.
+ *   that ended before the reply, a start-up request unanswered past its deadline). For the eval
+ *   that is Neo down.
  * - `McpRpcError`: Neo answered, with a JSON-RPC error. Neo refuses a bad call as a tool result,
  *   so this is rare; the caller decides.
- * An aborted signal surfaces as the fetch's own abort error, untouched.
+ * An aborted caller's signal surfaces as the fetch's own abort error, untouched.
  */
 
 import type { NeoTool, RunReply } from '../types'
@@ -56,7 +57,16 @@ export interface RunMeta {
 export class NeoMcp {
   private nextId = 0
 
-  constructor(readonly url: URL) {}
+  /**
+   * `requestTimeoutMs` bounds each start-up request (initialize, its notification, each tools/list
+   * page) on top of the caller's signal: they come before the task's time limit has begun, so a Neo
+   * that took the connection and froze would otherwise hold the run until Ctrl-C. A `run` is
+   * bounded by its caller instead, from the run's own timeout.
+   */
+  constructor(
+    readonly url: URL,
+    private readonly requestTimeoutMs: number,
+  ) {}
 
   async initialize(signal?: AbortSignal): Promise<void> {
     await this.call(
@@ -67,10 +77,12 @@ export class NeoMcp {
         clientInfo: { name: 'neo-evals', version: '0.1.0' },
       },
       signal,
+      this.requestTimeoutMs,
     )
     await this.post(
       { jsonrpc: '2.0', method: 'notifications/initialized' },
       signal,
+      this.requestTimeoutMs,
     )
   }
 
@@ -83,6 +95,7 @@ export class NeoMcp {
         'tools/list',
         cursor ? { cursor } : {},
         signal,
+        this.requestTimeoutMs,
       )) as { tools?: unknown[]; nextCursor?: unknown } | null
       for (const tool of page?.tools ?? []) tools.push(toTool(tool))
       cursor =
@@ -109,11 +122,13 @@ export class NeoMcp {
     method: string,
     params: unknown,
     signal?: AbortSignal,
+    timeoutMs?: number,
   ): Promise<unknown> {
     const id = ++this.nextId
     const { contentType, body } = await this.post(
       { jsonrpc: '2.0', id, method, params },
       signal,
+      timeoutMs,
     )
     const message = parseRpcBody(contentType, body, id)
     if (message.error !== undefined) {
@@ -126,10 +141,14 @@ export class NeoMcp {
     return message.result
   }
 
+  /** One POST, answered in full; `timeoutMs` bounds the answer, body included, when given. */
   private async post(
-    payload: unknown,
+    payload: { readonly method: string; readonly [key: string]: unknown },
     signal?: AbortSignal,
+    timeoutMs?: number,
   ): Promise<{ contentType: string; body: string }> {
+    const deadline =
+      timeoutMs === undefined ? undefined : AbortSignal.timeout(timeoutMs)
     let response: Response
     let body: string
     try {
@@ -141,13 +160,21 @@ export class NeoMcp {
           'mcp-protocol-version': PROTOCOL,
         },
         body: JSON.stringify(payload),
-        signal,
+        signal:
+          signal && deadline
+            ? AbortSignal.any([signal, deadline])
+            : (deadline ?? signal),
       })
       // An SSE reply ends when Neo closes the stream after the message; a connection that drops
       // first (the container died mid-run) rejects here or leaves a body without the reply.
       body = await response.text()
     } catch (error) {
       if (signal?.aborted) throw error
+      if (deadline?.aborted) {
+        throw new McpUnreachableError(
+          `${this.url}: no answer to ${payload.method} within ${(timeoutMs ?? 0) / 1_000} s`,
+        )
+      }
       throw new McpUnreachableError(`${this.url}: ${errorText(error)}`)
     }
     if (!response.ok) {
