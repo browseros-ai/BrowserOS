@@ -9,7 +9,7 @@
 
 import { chmod, lstat, mkdir, rm } from 'node:fs/promises'
 import { join } from 'node:path'
-import { writeWhole } from './write-whole'
+import { writeWhole } from '../write-whole'
 
 const FILES = [
   'rubric.json',

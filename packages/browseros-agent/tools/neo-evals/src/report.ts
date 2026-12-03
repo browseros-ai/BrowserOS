@@ -5,8 +5,8 @@
  */
 
 import { join } from 'node:path'
-import { writeWhole } from './grader/write-whole'
 import type { RunSettings, Verdict } from './types'
+import { writeWhole } from './write-whole'
 
 const HEADER = [
   'task_id',

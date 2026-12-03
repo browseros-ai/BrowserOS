@@ -21,7 +21,6 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { runAgent } from './agent'
-import { writeJsonAtomic } from './atomic-write'
 import type { Budget } from './budget'
 import {
   type AbortReason,
@@ -39,6 +38,7 @@ import {
   type StartNeo,
   type StopReason,
 } from './types'
+import { writeJsonWhole } from './write-whole'
 
 /** Wall time, injectable so a test can end the time limit without waiting 90 minutes. */
 export interface Clock {
@@ -309,7 +309,7 @@ export async function runAttempt(
     settings,
   }
   // `grade` rebuilds the task's row from this file alone: a torn one would cost the attempt.
-  await writeJsonAtomic(join(dir, 'attempt.json'), record)
+  await writeJsonWhole(join(dir, 'attempt.json'), record)
   return record
 }
 

@@ -16,7 +16,6 @@ import { existsSync } from 'node:fs'
 import { chmod, mkdir, mkdtemp, readFile, rename, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Models } from '@earendil-works/pi-ai/models'
-import { writeFileAtomic, writeJsonAtomic } from './atomic-write'
 import type { Clock } from './attempt'
 import { type Budget, budgetedModels } from './budget'
 import { type GradeInput, gradeAttempt } from './grader/grade'
@@ -32,6 +31,7 @@ import type {
   Status,
   Verdict,
 } from './types'
+import { writeJsonWhole, writeWhole } from './write-whole'
 
 /** `runs/<stamp>/run.json`: what was selected and how, so `grade` can rebuild every row later. */
 export interface RunManifest {
@@ -165,7 +165,7 @@ function ungraded(
 async function writeVerdict(dir: string, verdict: Verdict): Promise<Verdict> {
   // A re-grade's staging folder has no task folders until something is written there.
   await mkdir(dir, { recursive: true })
-  await writeJsonAtomic(join(dir, 'verdict.json'), verdict)
+  await writeJsonWhole(join(dir, 'verdict.json'), verdict)
   return verdict
 }
 
@@ -239,9 +239,7 @@ async function sealError(sealedDir: string, error: unknown): Promise<void> {
   await chmod(sealedDir, 0o700)
   const text =
     error instanceof Error ? (error.stack ?? describe(error)) : String(error)
-  await writeFileAtomic(join(sealedDir, 'grade-error.txt'), `${text}\n`, {
-    mode: 0o600,
-  })
+  await writeWhole(join(sealedDir, 'grade-error.txt'), `${text}\n`, 0o600)
 }
 
 function scoreText(verdict: Verdict): string {
@@ -271,7 +269,7 @@ export async function runEval(
     tasks,
     settings,
   }
-  await writeJsonAtomic(join(runDir, 'run.json'), manifest)
+  await writeJsonWhole(join(runDir, 'run.json'), manifest)
   log(
     `run ${runDir}: ${tasks.length} task(s); agent ${settings.agent.modelId} (${settings.agent.effort}), judge ${settings.judge.model.modelId} (${settings.judge.model.effort}, ${settings.judge.passes} pass); cap ${usd(settings.maxUsd)}; ${settings.limits.maxTurns} turns and ${settings.limits.minutes} min per task; Jev ${settings.jev ? 'on' : 'off'}; image ${settings.image}`,
   )
