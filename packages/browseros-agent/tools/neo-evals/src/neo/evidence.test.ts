@@ -313,6 +313,41 @@ describe('collectEvidence', () => {
     })
   })
 
+  test('a record Neo calls complete but did not keep whole is marked incomplete', async () => {
+    const dir = await taskDir()
+    const records = {
+      gaps: record('gaps', { operationCount: 5, traceGaps: 2 }),
+      interrupted: record('interrupted', {
+        operationCount: 5,
+        status: 'interrupted',
+      }),
+      restarted: record('restarted', {
+        operationCount: 5,
+        codeWithheld: 'unavailable',
+      }),
+      short: record('short', { operationCount: 7 }),
+      whole: record('whole', { operationCount: 5, resultTruncated: true }),
+    }
+    await collectEvidence(
+      source({ records }),
+      Object.keys(records).map((id, step) => run(step, id)),
+      dir,
+      't',
+    )
+    expect(
+      (await lines(dir)).map((line) => [
+        line.runId,
+        line.kind === 'run' && line.complete,
+      ]),
+    ).toEqual([
+      ['gaps', false],
+      ['interrupted', false],
+      ['restarted', false],
+      ['short', false],
+      ['whole', true],
+    ])
+  })
+
   test('one unreachable read with Neo still answering is a missing line', async () => {
     const dir = await taskDir()
     const summary = await collectEvidence(
