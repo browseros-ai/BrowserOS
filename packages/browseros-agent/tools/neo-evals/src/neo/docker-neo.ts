@@ -13,8 +13,9 @@
  *
  * The container mounts its volume, the settings file, the token and, with Jev on, the Jev key:
  * never a run folder or the benchmark checkout. A start that fails or is aborted removes what it
- * made before it throws. What a killed process leaves behind carries its pid; `cleanupStale`
- * removes it once that process is gone.
+ * made before it throws; when that removal is not confirmed it throws `NeoLeftBehindError`, and
+ * the run stops. What a killed process leaves behind carries its pid; `cleanupStale` removes it
+ * once that process is gone.
  */
 
 import { randomBytes, randomUUID } from 'node:crypto'
@@ -25,6 +26,7 @@ import { evalsHome } from '../paths'
 import {
   NeoDownError,
   type NeoInstance,
+  NeoLeftBehindError,
   type NeoTool,
   type RunReply,
   type RunRequest,
@@ -255,17 +257,40 @@ async function start(
       toolsSeen: tools.map((entry) => entry.name),
     })
   } catch (error) {
-    const leftover = await removeInstance(config.docker, instance, files).then(
-      () => '',
-      (failure) =>
-        `; removing its Docker objects failed too (${errorText(failure)})`,
-    )
-    if (options.signal?.aborted) throw options.signal.reason
-    const message = `Neo did not start: ${errorText(error)}${leftover}`
-    throw isDown(error)
-      ? new NeoDownError(message, { cause: error })
-      : new Error(message, { cause: error })
+    throw await failedStart(error, config, instance, files, options.signal)
   }
+}
+
+/**
+ * What a start that failed or was aborted throws, once it has removed what it made. When that
+ * removal is not confirmed, part of this Neo may still be up, and the caller holds no instance to
+ * stop: `NeoLeftBehindError`, so the attempt never claims its Neo removed.
+ */
+async function failedStart(
+  error: unknown,
+  config: DockerNeoConfig,
+  instance: string,
+  files: string,
+  signal: AbortSignal | undefined,
+): Promise<unknown> {
+  const unremoved = await removeInstance(config.docker, instance, files).then(
+    () => null,
+    (failure: unknown) => errorText(failure),
+  )
+  const why = signal?.aborted
+    ? `it was stopped: ${String(signal.reason)}`
+    : errorText(error)
+  if (unremoved !== null) {
+    return new NeoLeftBehindError(
+      `Neo did not start (${why}), and removing what it had made was not confirmed (${unremoved}), so part of it may still be up. Run \`cleanup\` once this run has ended.`,
+      { cause: error },
+    )
+  }
+  if (signal?.aborted) return signal.reason
+  const message = `Neo did not start: ${why}`
+  return isDown(error)
+    ? new NeoDownError(message, { cause: error })
+    : new Error(message, { cause: error })
 }
 
 function instanceOf(ctx: {

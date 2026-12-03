@@ -10,7 +10,12 @@ import {
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { NeoDownError, type NeoRunLine, type StartNeoOptions } from '../types'
+import {
+  NeoDownError,
+  NeoLeftBehindError,
+  type NeoRunLine,
+  type StartNeoOptions,
+} from '../types'
 import { type Docker, LABELS, TOOL_LABEL } from './docker'
 import {
   cleanupStale,
@@ -96,6 +101,14 @@ async function nothingLeft(r: Rig): Promise<void> {
   expect(r.fake.containers.size).toBe(0)
   expect(r.fake.volumes.size).toBe(0)
   expect(await readdir(r.config.filesRoot as string)).toEqual([])
+}
+
+/** The rig's Docker, with every `rm` refused the way a stuck removal answers. */
+function refusingRm(r: Rig): Docker {
+  return async (args) =>
+    args[0] === 'rm'
+      ? { code: 1, stdout: '', stderr: 'Error: removal in progress' }
+      : r.fake.docker(args)
 }
 
 describe('startNeo', () => {
@@ -226,6 +239,37 @@ describe('startNeo', () => {
       'interrupted',
     )
     await nothingLeft(r)
+  })
+
+  test('a failed start that cannot remove what it made is NeoLeftBehindError, naming both and cleanup', async () => {
+    const r = await rig({ tools: [{ name: 'evaluate', description: 'e' }] })
+    const error = await dockerStartNeo({ ...r.config, docker: refusingRm(r) })(
+      OPTIONS,
+    ).catch((caught) => caught)
+    expect(error).toBeInstanceOf(NeoLeftBehindError)
+    expect((error as Error).message).toMatch(
+      /^Neo did not start \(Neo must offer exactly one MCP tool, run; it offers evaluate\), and removing what it had made was not confirmed \(could not remove container neo-evals-cmub-042-\w+, volume neo-evals-cmub-042-\w+-data\), so part of it may still be up\. Run `cleanup` once this run has ended\.$/,
+    )
+    expect(r.fake.containers.size).toBe(1)
+  })
+
+  test('an aborted start that cannot remove what it made is NeoLeftBehindError, not the abort', async () => {
+    const controller = new AbortController()
+    const r = await rig()
+    const refusing = refusingRm(r)
+    const docker: Docker = async (args) => {
+      const result = await refusing(args)
+      if (args[0] === 'run') controller.abort('interrupted')
+      return result
+    }
+    const error = await dockerStartNeo({ ...r.config, docker })({
+      ...OPTIONS,
+      signal: controller.signal,
+    }).catch((caught) => caught)
+    expect(error).toBeInstanceOf(NeoLeftBehindError)
+    expect((error as Error).message).toMatch(
+      /^Neo did not start \(it was stopped: interrupted\), and removing what it had made was not confirmed \(could not remove container/,
+    )
   })
 })
 
