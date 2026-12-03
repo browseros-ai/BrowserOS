@@ -108,6 +108,33 @@ function failingOnto(target: string): NonNullable<GradeRunDeps['rename']> {
   }
 }
 
+/** The run folder's lock, and anything a takeover of it left behind. */
+async function lockFiles(run: { runDir: string }): Promise<string[]> {
+  return (await readdir(run.runDir)).filter((name) => name.startsWith('.lock'))
+}
+
+/** A lock's text, as `run` or `grade` writes it. */
+function lockText(pid: number, command: 'run' | 'grade'): string {
+  return `${JSON.stringify({ pid, command, since: '2026-12-02T09:30:00.000Z' })}\n`
+}
+
+/** The PID of a process that was alive a moment ago and has exited since. */
+function deadPid(): number {
+  return spawnSync(process.execPath, ['-e', '']).pid
+}
+
+type Settled<T> =
+  | { readonly value: T; readonly error?: undefined }
+  | { readonly value?: undefined; readonly error: unknown }
+
+/** A promise's outcome as a value, so two can be raced and both still looked at. */
+function settle<T>(promise: Promise<T>): Promise<Settled<T>> {
+  return promise.then(
+    (value) => ({ value }),
+    (error: unknown) => ({ error }),
+  )
+}
+
 let root = ''
 let grade: Grader
 beforeEach(async () => {
@@ -558,18 +585,20 @@ describe('gradeRun', () => {
         `${join(runDir, 'run.json')} lists task ${JSON.stringify(id)}, which is not an approved task or backup; grade reads only those`,
       )
     }
-    // Refused before any task: nothing graded, nothing written.
+    // Refused before any task: nothing graded, nothing written, and the lock released.
     expect(existsSync(join(runDir, 'scores.csv'))).toBe(false)
     expect(existsSync(join(runDir, TASKS[0]?.id ?? ''))).toBe(false)
+    expect(await lockFiles({ runDir })).toEqual([])
   })
 
-  it('needs run.json to know a folder is a run', async () => {
+  it('needs run.json to know a folder is a run, and puts no lock in one that is not', async () => {
     await expect(
       gradeRun(
         { runDir: root, judge: settings.judge, maxUsd: 1 },
         { models: bench().models, grade, log: () => {} },
       ),
     ).rejects.toThrow('has no run.json')
+    expect(await lockFiles({ runDir: root })).toEqual([])
   })
 
   it('loads neither the attempt side nor pi-durable', () => {
@@ -588,6 +617,186 @@ describe('gradeRun', () => {
       expect(path).not.toContain('pi-durable')
       expect(path).not.toContain('src/attempt.ts')
       expect(path).not.toContain('src/agent.ts')
+    }
+  })
+})
+
+describe('the run folder’s lock', () => {
+  it('lets one re-grade own a run at a time: others, started beside it or while it publishes, refuse before any paid call, and it publishes whole', async () => {
+    const run = await scoredRun()
+    const before = await result(run.runDir)
+    // A re-grade that gets to publishing waits at its first rename until the gate opens.
+    let openGate = () => {}
+    const gate = new Promise<void>((resolve) => {
+      openGate = resolve
+    })
+    let firstWaiting = () => {}
+    const publishing = new Promise<void>((resolve) => {
+      firstWaiting = resolve
+    })
+    let bothWaiting = () => {}
+    const both = new Promise<'both re-grades got to publishing'>((resolve) => {
+      bothWaiting = () => resolve('both re-grades got to publishing')
+    })
+    const waiting: number[] = []
+    const graded = [0, 0, 0]
+    const regrade = (index: number) =>
+      gradeRun(
+        // Three passes, so a published re-grade differs from the run's own verdicts.
+        {
+          runDir: run.runDir,
+          judge: { ...settings.judge, passes: 3 },
+          maxUsd: 1,
+        },
+        {
+          models: bench().models,
+          interrupts: quiet,
+          log: () => {},
+          grade: async (input) => {
+            graded[index] = (graded[index] ?? 0) + 1
+            return grade(input)
+          },
+          rename: async (from, to) => {
+            if (!waiting.includes(index)) {
+              waiting.push(index)
+              if (waiting.length === 1) firstWaiting()
+              if (waiting.length === 2) bothWaiting()
+              await gate
+            }
+            await fsRename(from, to)
+          },
+        },
+      )
+    const inUse = {
+      error: {
+        name: 'RunLocked',
+        message: expect.stringContaining(
+          `${run.runDir} is in use by a \`grade\` (PID ${process.pid}, since `,
+        ),
+      },
+    }
+    const outcomes = [settle(regrade(0)), settle(regrade(1))]
+    try {
+      // With the gate shut, the first to settle can only be one that never got to publishing.
+      const first = await Promise.race([
+        ...outcomes.map((outcome, index) =>
+          outcome.then((settled) => ({ index, ...settled })),
+        ),
+        both,
+      ])
+      expect(first).toMatchObject(inUse)
+      const refused = typeof first === 'string' ? -1 : first.index
+      const owner = 1 - refused
+      // Refused before it read anything: it graded nothing, so it asked no judge.
+      expect(graded[refused]).toBe(0)
+      // The owner, paused inside its publish, still holds the run: a third re-grade refuses too.
+      await publishing
+      expect(waiting).toEqual([owner])
+      expect(await settle(regrade(2))).toMatchObject(inUse)
+      expect(graded[2]).toBe(0)
+      openGate()
+      expect(await outcomes[owner]).toMatchObject({
+        value: { stoppedBy: null },
+      })
+    } finally {
+      openGate()
+      await Promise.all(outcomes)
+    }
+    // Published whole: every verdict, every sealed file and scores.csv is the owner's, three passes.
+    const after = await result(run.runDir)
+    expect(Object.keys(after).sort()).toEqual(Object.keys(before).sort())
+    for (const [file, { ino }] of Object.entries(after))
+      expect([file, ino]).not.toEqual([file, before[file]?.ino])
+    for (const task of TASKS)
+      expect(
+        (await json<Verdict>(run.runDir, task.id, 'verdict.json')).judge
+          ?.passes,
+      ).toBe(3)
+    expect(await stagings(run)).toEqual([])
+    expect(await lockFiles(run)).toEqual([])
+  })
+
+  it('takes over a lock whose process is gone, says so, and releases it at the end', async () => {
+    const run = await scoredRun()
+    const lockFile = join(run.runDir, '.lock')
+    const gone = deadPid()
+    await writeFile(lockFile, lockText(gone, 'grade'))
+    const lines: string[] = []
+    const regraded = await gradeRun(
+      { runDir: run.runDir, judge: settings.judge, maxUsd: 1 },
+      {
+        models: bench().models,
+        interrupts: quiet,
+        grade,
+        log: (line) => lines.push(line),
+      },
+    )
+    expect(lines[0]).toBe(
+      `${lockFile} was left by a \`grade\` (PID ${gone}) that is no longer running; taken over`,
+    )
+    expect(regraded.stoppedBy).toBeNull()
+    expect(statuses(regraded.verdicts)).toEqual([
+      ['cmub-042', 'scored'],
+      ['cmub-020', 'scored'],
+    ])
+    expect(await lockFiles(run)).toEqual([])
+  })
+
+  it('lets one of two re-grades started together take over a stale lock, and refuses the other', async () => {
+    const run = await scoredRun()
+    await writeFile(join(run.runDir, '.lock'), lockText(deadPid(), 'run'))
+    const outcomes = await Promise.all(
+      [0, 1].map(() =>
+        settle(
+          gradeRun(
+            { runDir: run.runDir, judge: settings.judge, maxUsd: 1 },
+            {
+              models: bench().models,
+              interrupts: quiet,
+              grade,
+              log: () => {},
+            },
+          ),
+        ),
+      ),
+    )
+    expect(outcomes.filter(({ error }) => error === undefined)).toHaveLength(1)
+    expect(outcomes.filter(({ error }) => error !== undefined)).toMatchObject([
+      { error: { name: 'RunLocked' } },
+    ])
+    expect(await lockFiles(run)).toEqual([])
+  })
+
+  it('refuses a lock a live process holds, another user’s included, or one naming no process, and leaves it as it was', async () => {
+    const run = await scoredRun()
+    const lockFile = join(run.runDir, '.lock')
+    for (const [text, says] of [
+      // PID 1 is alive, and not this user's: probing it is refused with EPERM.
+      [
+        lockText(1, 'run'),
+        `${run.runDir} is in use by a \`run\` (PID 1, since 2026-12-02T09:30:00.000Z)`,
+      ],
+      ['', `${lockFile} holds no PID`],
+    ] as const) {
+      await writeFile(lockFile, text)
+      const graded: string[] = []
+      await expect(
+        gradeRun(
+          { runDir: run.runDir, judge: settings.judge, maxUsd: 1 },
+          {
+            models: bench().models,
+            interrupts: quiet,
+            log: () => {},
+            grade: async (input) => {
+              graded.push(input.taskId)
+              return grade(input)
+            },
+          },
+        ),
+      ).rejects.toThrow(says)
+      expect(graded).toEqual([])
+      expect(await readFile(lockFile, 'utf8')).toBe(text)
+      expect(await stagings(run)).toEqual([])
     }
   })
 })

@@ -6,15 +6,27 @@
  * A re-grade replaces the run's result (every verdict.json, `.sealed/` and scores.csv) whole, or
  * leaves it exactly as it was:
  *
- *   each task, graded into staging ──▶ a task fails to re-grade, or Ctrl-C: stop, publish nothing
+ *   take the run folder's lock: one `run` or `grade` writes a run folder at a time
+ *     → each task, graded into staging ──▶ a task fails to re-grade, or Ctrl-C: stop, publish nothing
  *     → scores.csv, staged too
  *     → publish: per output, old → staging/backup/, new → into place
  *                  └─▶ a step throws: undo the steps done, newest first, and rethrow
+ *     → release the lock
  */
 
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, rename, rm } from 'node:fs/promises'
+import {
+  type FileHandle,
+  link,
+  mkdir,
+  mkdtemp,
+  open,
+  readFile,
+  rename,
+  rm,
+} from 'node:fs/promises'
 import { dirname, join } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { type Budget, budgetedModels } from './budget'
 import { gradeAttempt } from './grader/grade'
 import {
@@ -45,17 +57,23 @@ import type {
 } from './types'
 import { writeWhole } from './write-whole'
 
+/** run.json's path. Throws when it is missing: only `run` makes a run folder, and it writes one. */
+function runJson(runDir: string): string {
+  const file = join(runDir, 'run.json')
+  if (!existsSync(file))
+    throw new Error(
+      `${runDir} has no run.json, so it is not a run folder made by \`run\``,
+    )
+  return file
+}
+
 /**
  * Reads `run.json`, the one file that makes a folder a run folder. `grade` joins each task id onto
  * the run folder and writes there, so only the approved tasks and backups pass: an id like
  * `../elsewhere` would reach outside the run.
  */
 export async function readRunManifest(runDir: string): Promise<RunManifest> {
-  const file = join(runDir, 'run.json')
-  if (!existsSync(file))
-    throw new Error(
-      `${runDir} has no run.json, so it is not a run folder made by \`run\``,
-    )
+  const file = runJson(runDir)
   const manifest = JSON.parse(await readFile(file, 'utf8')) as RunManifest
   if (!Array.isArray(manifest.tasks) || typeof manifest.settings !== 'object')
     throw new Error(`${file} is not a run manifest`)
@@ -68,6 +86,183 @@ export async function readRunManifest(runDir: string): Promise<RunManifest> {
       )
   }
   return manifest
+}
+
+/** In a run folder while a `run` or `grade` uses it, naming that process. */
+const LOCK_FILE = '.lock'
+/** A lock is empty from the moment it is made until its owner writes its PID into it. */
+const OWNER_READS = 10
+const OWNER_WAIT_MS = 20
+/** Tries that lose to other processes this many times in a row: something keeps taking the lock. */
+const LOCK_TRIES = 5
+
+/** Another `run` or `grade` holds the run folder's lock. The CLI prints the message and exits 2. */
+class RunLocked extends Error {
+  override readonly name = 'RunLocked'
+}
+
+/** A run folder's lock, held until `release`. */
+export interface RunLock {
+  /**
+   * Removes the lock if it is still this one. Never throws: a lock left behind names this process,
+   * and the next `run` or `grade` takes over a lock whose process is gone.
+   */
+  release(): Promise<void>
+}
+
+/** What a lock file holds. */
+interface LockOwner {
+  readonly pid: number
+  readonly command: string
+  readonly since: string
+}
+
+/**
+ * Makes one process at a time own a run folder: `run` for its whole run, `grade` for its whole
+ * re-grade. Two re-grades of one run would publish and undo their renames over each other's, and
+ * lose a verdict. The lock is a file made with `open(…, 'wx')`, which fails when it exists, holding
+ * the owner's PID. A lock whose PID is not alive was left by a process that died: it is taken over,
+ * and `log` says so. Throws `RunLocked` when a live process holds it.
+ *
+ * `grade` refuses a folder without run.json before it makes any file there. `run` locks the folder it
+ * has just made, before it writes run.json.
+ */
+export async function lockRunDir(
+  runDir: string,
+  command: 'run' | 'grade',
+  log: (line: string) => void,
+): Promise<RunLock> {
+  if (command === 'grade') runJson(runDir)
+  const file = join(runDir, LOCK_FILE)
+  const owner: LockOwner = {
+    pid: process.pid,
+    command,
+    since: new Date().toISOString(),
+  }
+  const text = `${JSON.stringify(owner)}\n`
+  let stale: LockOwner | null = null
+  for (let tries = 1; tries <= LOCK_TRIES; tries++) {
+    if (await createLock(file, text)) {
+      if (stale !== null)
+        log(
+          `${file} was left by a \`${stale.command}\` (PID ${stale.pid}) that is no longer running; taken over`,
+        )
+      return { release: () => releaseLock(file, text) }
+    }
+    const held = await readLock(file)
+    if (held === null) continue // released meanwhile
+    if (held.owner === null)
+      throw new RunLocked(
+        `${file} holds no PID: another \`run\` or \`grade\` may be taking it right now, or it is damaged. If none is using ${runDir}, remove ${file} and try again.`,
+      )
+    if (alive(held.owner.pid))
+      throw new RunLocked(inUse(runDir, file, held.owner))
+    stale = held.owner
+    await removeStale(file, held.text)
+  }
+  throw new RunLocked(
+    `${runDir}: other processes kept taking ${file} first; try again`,
+  )
+}
+
+/** Makes the lock, holding `text`. False when a lock is there already. */
+async function createLock(file: string, text: string): Promise<boolean> {
+  let handle: FileHandle
+  try {
+    handle = await open(file, 'wx')
+  } catch (error) {
+    if (errorCode(error) === 'EEXIST') return false
+    throw error
+  }
+  try {
+    await handle.writeFile(text)
+  } catch (error) {
+    // An empty lock names no process, so nothing would ever take it over.
+    await rm(file, { force: true })
+    throw error
+  } finally {
+    await handle.close()
+  }
+  return true
+}
+
+/** The lock's text and the owner it names (null when it names none), or null when it is gone. */
+async function readLock(
+  file: string,
+): Promise<{ readonly text: string; readonly owner: LockOwner | null } | null> {
+  for (let reads = 1; ; reads++) {
+    let text: string
+    try {
+      text = await readFile(file, 'utf8')
+    } catch (error) {
+      if (errorCode(error) === 'ENOENT') return null
+      throw error
+    }
+    const owner = lockOwner(text)
+    if (owner !== null || reads >= OWNER_READS) return { text, owner }
+    await sleep(OWNER_WAIT_MS)
+  }
+}
+
+function lockOwner(text: string): LockOwner | null {
+  try {
+    const owner = JSON.parse(text) as Partial<LockOwner> | null
+    const named =
+      typeof owner?.pid === 'number' &&
+      Number.isSafeInteger(owner.pid) &&
+      owner.pid > 0 &&
+      typeof owner.command === 'string' &&
+      typeof owner.since === 'string'
+    return named ? (owner as LockOwner) : null
+  } catch {
+    return null
+  }
+}
+
+/** Whether a process with this PID is alive. EPERM: it is, as another user's. */
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return errorCode(error) === 'EPERM'
+  }
+}
+
+/**
+ * Removes a stale lock, unless another process has taken it over meanwhile. Unlinking the path
+ * could remove a fresh lock that a faster process made since `staleText` was read. A rename to a
+ * name of this process's own moves one file atomically, and its text then says which one it was: a
+ * fresh lock goes back, and the next try finds it held. Three at once can still end with two owners:
+ * should a third process take the path before the fresh lock goes back, `link` fails, and this take
+ * stops with that error.
+ */
+async function removeStale(file: string, staleText: string): Promise<void> {
+  const moved = `${file}.stale-${crypto.randomUUID()}`
+  try {
+    await rename(file, moved)
+  } catch (error) {
+    if (errorCode(error) === 'ENOENT') return // another process removed it first
+    throw error
+  }
+  if ((await readFile(moved, 'utf8')) !== staleText) await link(moved, file)
+  await rm(moved, { force: true })
+}
+
+async function releaseLock(file: string, text: string): Promise<void> {
+  try {
+    if ((await readFile(file, 'utf8')) === text) await rm(file, { force: true })
+  } catch {
+    // Gone or unreadable: either way nothing here can do more, and a lock left behind is taken over.
+  }
+}
+
+function inUse(runDir: string, file: string, owner: LockOwner): string {
+  return `${runDir} is in use by a \`${owner.command}\` (PID ${owner.pid}, since ${owner.since}), and one process at a time may write a run folder. Wait for it to end, then try again. If PID ${owner.pid} is not neo-evals, remove ${file}.`
+}
+
+function errorCode(error: unknown): string | undefined {
+  return (error as NodeJS.ErrnoException | null)?.code
 }
 
 /** Null when the run never wrote the file; throws when it is there but cannot be read or parsed. */
@@ -83,6 +278,11 @@ export interface GradeRunOptions {
   readonly judge: JudgeSettings
   /** A re-grade is a new invocation with its own cap. */
   readonly maxUsd: number
+  /**
+   * The run folder's lock, when the caller holds it already: the CLI takes it before it reads
+   * run.json, and releases it. Without one, gradeRun takes the lock itself and releases it.
+   */
+  readonly lock?: RunLock
 }
 
 export interface GradeRunDeps
@@ -96,18 +296,33 @@ export interface GradeRunDeps
  * folder and scores.csv together. Tasks the run never started stay `not_run`; a task killed
  * mid-attempt (no `attempt.json`) or whose Neo was not removed is reported, never graded.
  *
- * Everything new goes to a staging folder inside the run first. A task fails to re-grade when its
- * judge call was refused by the cap or failed, or its grading threw. The re-grade then stops there,
- * since grading on would spend on results that are never published, and nothing is published:
- * the earlier results stay exactly as they were. Ctrl-C (after the task being graded) drops the
- * re-grade the same way. A status the attempt decided, such as a leak, is a result like any other.
- * Throws when publishing fails, once the steps done are undone.
+ * The run folder's lock comes first, before anything is read: another `run` or `grade` holding it
+ * makes this throw `RunLocked`. Everything new goes to a staging folder inside the run. A task fails
+ * to re-grade when its judge call was refused by the cap or failed, or its grading threw. The
+ * re-grade then stops there, since grading on would spend on results that are never published, and
+ * nothing is published: the earlier results stay exactly as they were. Ctrl-C (after the task being
+ * graded) drops the re-grade the same way. A status the attempt decided, such as a leak, is a result
+ * like any other. Throws when publishing fails, once the steps done are undone.
  */
 export async function gradeRun(
   options: GradeRunOptions,
   deps: GradeRunDeps,
 ): Promise<RunSummary> {
   const log = deps.log ?? printLine
+  const lock = options.lock ?? (await lockRunDir(options.runDir, 'grade', log))
+  try {
+    return await regrade(options, deps, log)
+  } finally {
+    if (options.lock === undefined) await lock.release()
+  }
+}
+
+/** gradeRun, with the run folder's lock held. */
+async function regrade(
+  options: GradeRunOptions,
+  deps: GradeRunDeps,
+  log: (line: string) => void,
+): Promise<RunSummary> {
   const { runDir } = options
   const manifest = await readRunManifest(runDir)
   const settings: RunSettings = {

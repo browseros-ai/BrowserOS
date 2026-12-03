@@ -13,7 +13,9 @@
  */
 
 import type { CliDefaults, Command } from './cli-args'
+import type { RunLock } from './grade-run'
 import type { RunSummary } from './invocation'
+import type { RunManifest } from './run-eval'
 import type { Verdict } from './types'
 
 const MIN_BUN = [1, 4, 2] as const
@@ -44,6 +46,7 @@ const err = (line: string) => process.stderr.write(`${line}\n`)
 /**
  * 0: every task scored (or leaked); 1: some task incomplete or not run, a Neo left behind included,
  * and so a re-grade that stopped at a task it could not grade; 130: Ctrl-C stopped the run or re-grade.
+ * (2, a usage error, a preflight refusal or a run folder in use, comes before there is a summary.)
  */
 export function exitCode(
   summary: Pick<RunSummary, 'stoppedBy'> & {
@@ -107,24 +110,41 @@ async function run(command: Extract<Command, { kind: 'run' }>) {
 
 async function grade(command: Extract<Command, { kind: 'grade' }>) {
   const { applyJudgeFlags } = await import('./cli-args')
-  const { gradeRun, readRunManifest } = await import('./grade-run')
+  const { gradeRun, lockRunDir, readRunManifest } = await import('./grade-run')
   const { preflightGrade } = await import('./preflight')
-  let manifest: Awaited<ReturnType<typeof readRunManifest>>
+  // First, before run.json is read: from here to the end, this process alone writes the run folder.
+  // A `run` or `grade` already using it is refused here, long before any paid call.
+  let lock: RunLock
   try {
-    manifest = await readRunManifest(command.runDir)
+    lock = await lockRunDir(command.runDir, 'grade', out)
   } catch (error) {
-    err(`neo-evals: ${error instanceof Error ? error.message : String(error)}`)
+    err(`neo-evals: ${messageOf(error)}`)
     return 2
   }
-  const judge = applyJudgeFlags(manifest.settings.judge, command.judge)
-  const models = await openaiModels()
-  const problems = preflightGrade(judge.model, { env: process.env, models })
-  if (problems.length > 0) return refuse(problems)
-  const summary = await gradeRun(
-    { runDir: command.runDir, judge, maxUsd: command.maxUsd },
-    { models },
-  )
-  return exitCode(summary)
+  try {
+    let manifest: RunManifest
+    try {
+      manifest = await readRunManifest(command.runDir)
+    } catch (error) {
+      err(`neo-evals: ${messageOf(error)}`)
+      return 2
+    }
+    const judge = applyJudgeFlags(manifest.settings.judge, command.judge)
+    const models = await openaiModels()
+    const problems = preflightGrade(judge.model, { env: process.env, models })
+    if (problems.length > 0) return refuse(problems)
+    const summary = await gradeRun(
+      { runDir: command.runDir, judge, maxUsd: command.maxUsd, lock },
+      { models },
+    )
+    return exitCode(summary)
+  } finally {
+    await lock.release()
+  }
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
 }
 
 async function cleanup() {
