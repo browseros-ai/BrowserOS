@@ -20,6 +20,7 @@ import { writeJsonAtomic } from './atomic-write'
 import type { Clock } from './attempt'
 import { type Budget, budgetedModels } from './budget'
 import { type GradeInput, gradeAttempt } from './grader/grade'
+import { BACKUP_TASKS, TEN_TASKS } from './odysseys'
 import { runsRoot } from './paths'
 import { writeScores } from './report'
 import type {
@@ -322,7 +323,11 @@ export async function runEval(
   return { runDir, verdicts, summary, usd: budget.spent(), stoppedBy }
 }
 
-/** Reads `run.json`, the one file that makes a folder a run folder. */
+/**
+ * Reads `run.json`, the one file that makes a folder a run folder. `grade` joins each task id onto
+ * the run folder and writes there, so only the approved tasks and backups pass: an id like
+ * `../elsewhere` would reach outside the run.
+ */
 export async function readRunManifest(runDir: string): Promise<RunManifest> {
   const file = join(runDir, 'run.json')
   if (!existsSync(file))
@@ -332,6 +337,14 @@ export async function readRunManifest(runDir: string): Promise<RunManifest> {
   const manifest = JSON.parse(await readFile(file, 'utf8')) as RunManifest
   if (!Array.isArray(manifest.tasks) || typeof manifest.settings !== 'object')
     throw new Error(`${file} is not a run manifest`)
+  const approved = new Set<unknown>([...TEN_TASKS, ...BACKUP_TASKS])
+  for (const task of manifest.tasks as readonly unknown[]) {
+    const id = (task as { id?: unknown } | null)?.id
+    if (!approved.has(id))
+      throw new Error(
+        `${file} lists task ${JSON.stringify(id)}, which is not an approved task or backup; grade reads only those`,
+      )
+  }
   return manifest
 }
 

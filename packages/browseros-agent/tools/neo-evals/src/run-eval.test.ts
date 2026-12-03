@@ -81,18 +81,18 @@ describe('runEval', () => {
       },
     )
     expect(events).toEqual([
-      'start:fix-001',
-      'evidence:fix-001',
-      'stop:fix-001',
-      'judge:fix-001',
-      'start:fix-002',
-      'evidence:fix-002',
-      'stop:fix-002',
-      'judge:fix-002',
+      'start:cmub-042',
+      'evidence:cmub-042',
+      'stop:cmub-042',
+      'judge:cmub-042',
+      'start:cmub-020',
+      'evidence:cmub-020',
+      'stop:cmub-020',
+      'judge:cmub-020',
     ])
     expect(statuses(summary.verdicts)).toEqual([
-      ['fix-001', 'scored'],
-      ['fix-002', 'scored'],
+      ['cmub-042', 'scored'],
+      ['cmub-020', 'scored'],
     ])
     expect(summary.stoppedBy).toBeNull()
     for (const task of TASKS) {
@@ -107,8 +107,8 @@ describe('runEval', () => {
       ).toBe('scored')
     }
     const csv = await readFile(join(summary.runDir, 'scores.csv'), 'utf8')
-    expect(csv).toContain('fix-001')
-    expect(csv).toContain('fix-002')
+    expect(csv).toContain('cmub-042')
+    expect(csv).toContain('cmub-020')
     const manifest = await readRunManifest(summary.runDir)
     expect(manifest.tasks).toEqual(TASKS)
     expect(manifest.settings).toEqual(settings)
@@ -151,7 +151,7 @@ describe('runEval', () => {
   it('scores a seeded leak 0 without asking the judge', async () => {
     const { models, startNeo, events } = bench({
       neo: (taskId) =>
-        taskId === 'fix-001'
+        taskId === 'cmub-042'
           ? {
               reply: (request) => ({
                 pages:
@@ -179,11 +179,11 @@ describe('runEval', () => {
       },
     )
     expect(statuses(summary.verdicts)).toEqual([
-      ['fix-001', 'invalid_leak'],
-      ['fix-002', 'scored'],
+      ['cmub-042', 'invalid_leak'],
+      ['cmub-020', 'scored'],
     ])
     expect(summary.verdicts[0]?.finalScore).toBe(0)
-    expect(events).not.toContain('judge:fix-001')
+    expect(events).not.toContain('judge:cmub-042')
   })
 
   it('stops at a spend-cap refusal: the refused call is never sent, the rest are not run', async () => {
@@ -209,14 +209,14 @@ describe('runEval', () => {
     )
     expect(faux.state.callCount).toBe(0)
     expect(statuses(summary.verdicts)).toEqual([
-      ['fix-001', 'incomplete:spend_cap'],
-      ['fix-002', 'not_run'],
+      ['cmub-042', 'incomplete:spend_cap'],
+      ['cmub-020', 'not_run'],
     ])
     expect(summary.stoppedBy).toBe('spend_cap')
     expect(events).toEqual([
-      'start:fix-001',
-      'evidence:fix-001',
-      'stop:fix-001',
+      'start:cmub-042',
+      'evidence:cmub-042',
+      'stop:cmub-042',
     ])
     const csv = await readFile(join(summary.runDir, 'scores.csv'), 'utf8')
     expect(csv).toContain('not_run')
@@ -231,7 +231,7 @@ describe('runEval', () => {
       }
     }
     const { models, startNeo, events } = bench({
-      scripts: { 'fix-001': 'loop' },
+      scripts: { 'cmub-042': 'loop' },
       neo: () => ({
         reply: (request) => {
           if (request.step === 2) {
@@ -255,14 +255,14 @@ describe('runEval', () => {
       },
     )
     expect(statuses(summary.verdicts)).toEqual([
-      ['fix-001', 'incomplete:interrupted'],
-      ['fix-002', 'not_run'],
+      ['cmub-042', 'incomplete:interrupted'],
+      ['cmub-020', 'not_run'],
     ])
     expect(summary.stoppedBy).toBe('interrupted')
     expect(events).toEqual([
-      'start:fix-001',
-      'evidence:fix-001',
-      'stop:fix-001',
+      'start:cmub-042',
+      'evidence:cmub-042',
+      'stop:cmub-042',
     ])
     expect(
       lines.some((line) => line.startsWith('Ctrl-C: stopping the run')),
@@ -279,7 +279,7 @@ describe('runEval', () => {
       return () => {}
     }
     const { models, startNeo } = bench({
-      scripts: { 'fix-001': 'loop' },
+      scripts: { 'cmub-042': 'loop' },
       neo: () => ({
         reply: (request) => {
           if (request.step === 2) press()
@@ -299,7 +299,7 @@ describe('runEval', () => {
       },
     )
     expect(statuses(summary.verdicts)).toEqual([
-      ['fix-001', 'incomplete:interrupted'],
+      ['cmub-042', 'incomplete:interrupted'],
     ])
     expect(summary.stoppedBy).toBe('interrupted')
   })
@@ -319,7 +319,7 @@ describe('runEval', () => {
         clock: systemClock,
         interrupts,
         grade: async (input) => {
-          if (input.taskId === 'fix-002') press()
+          if (input.taskId === 'cmub-020') press()
           return grade(input)
         },
         log: () => {},
@@ -327,8 +327,8 @@ describe('runEval', () => {
     )
     // The grading in progress finishes; nothing was left to stop, yet the user did stop the run.
     expect(statuses(summary.verdicts)).toEqual([
-      ['fix-001', 'scored'],
-      ['fix-002', 'scored'],
+      ['cmub-042', 'scored'],
+      ['cmub-020', 'scored'],
     ])
     expect(summary.stoppedBy).toBe('interrupted')
   })
@@ -345,10 +345,10 @@ describe('runEval', () => {
       },
     }
     const { models, startNeo, events } = bench({
-      scripts: { 'fix-001': 'loop' },
+      scripts: { 'cmub-042': 'loop' },
       neo: (taskId) => ({
         reply: (request) => {
-          if (taskId === 'fix-001' && request.step === 3) fire()
+          if (taskId === 'cmub-042' && request.step === 3) fire()
           return {}
         },
       }),
@@ -358,10 +358,10 @@ describe('runEval', () => {
       { models, startNeo, clock, interrupts: quiet, grade, log: () => {} },
     )
     expect(statuses(summary.verdicts)).toEqual([
-      ['fix-001', 'scored:time_limit'],
-      ['fix-002', 'scored'],
+      ['cmub-042', 'scored:time_limit'],
+      ['cmub-020', 'scored'],
     ])
-    expect(events).toContain('judge:fix-001')
+    expect(events).toContain('judge:cmub-042')
   })
 
   it('stops ungraded when a Neo cannot be removed', async () => {
@@ -380,12 +380,12 @@ describe('runEval', () => {
       },
     )
     expect(statuses(summary.verdicts)).toEqual([
-      ['fix-001', 'incomplete:neo_down'],
-      ['fix-002', 'not_run'],
+      ['cmub-042', 'incomplete:neo_down'],
+      ['cmub-020', 'not_run'],
     ])
     expect(summary.stoppedBy).toBe('neo_not_removed')
     expect(summary.verdicts[0]?.notes[0]).toBe(
-      'Neo was not removed, so the task was not graded: run `cleanup`, then run it again with --tasks fix-001',
+      'Neo was not removed, so the task was not graded: run `cleanup`, then run it again with --tasks cmub-042',
     )
     expect(events.filter((event) => event.startsWith('judge:'))).toEqual([])
 
@@ -400,7 +400,7 @@ describe('runEval', () => {
 
   it('stops, and says to run cleanup, when a failed start left part of its Neo behind', async () => {
     const { models, startNeo, events } = bench({
-      neo: (taskId) => (taskId === 'fix-001' ? { leftBehind: true } : {}),
+      neo: (taskId) => (taskId === 'cmub-042' ? { leftBehind: true } : {}),
     })
     const lines: string[] = []
     const summary = await runEval(
@@ -415,18 +415,18 @@ describe('runEval', () => {
       },
     )
     expect(statuses(summary.verdicts)).toEqual([
-      ['fix-001', 'incomplete:neo_down'],
-      ['fix-002', 'not_run'],
+      ['cmub-042', 'incomplete:neo_down'],
+      ['cmub-020', 'not_run'],
     ])
     expect(summary.stoppedBy).toBe('neo_not_removed')
     expect(summary.verdicts[0]?.attempt).toMatchObject({
       neoRemoved: false,
       detail:
-        'NeoLeftBehindError: start-up of fix-001 failed, and its container could not be removed',
+        'NeoLeftBehindError: start-up of cmub-042 failed, and its container could not be removed',
     })
-    expect(events).toEqual(['start:fix-001'])
+    expect(events).toEqual(['start:cmub-042'])
     expect(lines).toContain(
-      'fix-001: Neo was not removed, so the task was not graded: run `cleanup`, then run it again with --tasks fix-001',
+      'cmub-042: Neo was not removed, so the task was not graded: run `cleanup`, then run it again with --tasks cmub-042',
     )
   })
 })
@@ -434,7 +434,7 @@ describe('runEval', () => {
 describe('gradeRun', () => {
   it('re-grades a finished run from its files, keeping tasks that never ran as not_run', async () => {
     const first = bench({
-      neo: (taskId) => (taskId === 'fix-001' ? { downFromStep: 1 } : {}),
+      neo: (taskId) => (taskId === 'cmub-042' ? { downFromStep: 1 } : {}),
     })
     const run = await runEval(
       { tasks: TASKS, settings, runsRoot: join(root, 'runs') },
@@ -448,8 +448,8 @@ describe('gradeRun', () => {
       },
     )
     expect(statuses(run.verdicts)).toEqual([
-      ['fix-001', 'incomplete:neo_down'],
-      ['fix-002', 'scored'],
+      ['cmub-042', 'incomplete:neo_down'],
+      ['cmub-020', 'scored'],
     ])
 
     const again = bench()
@@ -475,7 +475,7 @@ describe('gradeRun', () => {
         log: () => {},
       },
     )
-    const damaged = join(run.runDir, 'fix-001')
+    const damaged = join(run.runDir, 'cmub-042')
     await writeFile(join(damaged, 'attempt.json'), '{"taskId": "fix-0')
     const oldVerdict = await readFile(join(damaged, 'verdict.json'), 'utf8')
     const reader = await open(join(damaged, 'verdict.json'), 'r')
@@ -486,13 +486,13 @@ describe('gradeRun', () => {
         { models: again.models, grade, log: () => {} },
       )
       expect(statuses(regraded.verdicts)).toEqual([
-        ['fix-001', 'incomplete:records_missing'],
-        ['fix-002', 'scored'],
+        ['cmub-042', 'incomplete:records_missing'],
+        ['cmub-020', 'scored'],
       ])
       const note = regraded.verdicts[0]?.notes[0] ?? ''
       expect(note).toStartWith('attempt.json could not be read (SyntaxError: ')
       expect(note).toEndWith(
-        'so the task was not graded; run it again with --tasks fix-001',
+        'so the task was not graded; run it again with --tasks cmub-042',
       )
       // verdict.json was replaced by rename: a reader of the old one still has all of it.
       expect(await reader.readFile('utf8')).toBe(oldVerdict)
@@ -503,6 +503,33 @@ describe('gradeRun', () => {
       'incomplete:records_missing',
     )
     expect(again.events).toEqual(['judge:'])
+  })
+
+  it('refuses a run.json listing a task outside the approved tasks and backups', async () => {
+    const runDir = join(root, 'runs', 'hand-made')
+    await mkdir(runDir, { recursive: true })
+    for (const id of ['../../escape', 'cmub-001', null]) {
+      await writeFile(
+        join(runDir, 'run.json'),
+        JSON.stringify({
+          stamp: 'hand-made',
+          startedAt: new Date(0).toISOString(),
+          tasks: [TASKS[0], { ...TASKS[1], id }],
+          settings,
+        }),
+      )
+      await expect(
+        gradeRun(
+          { runDir, judge: settings.judge, maxUsd: 1 },
+          { models: bench().models, grade, log: () => {} },
+        ),
+      ).rejects.toThrow(
+        `${join(runDir, 'run.json')} lists task ${JSON.stringify(id)}, which is not an approved task or backup; grade reads only those`,
+      )
+    }
+    // Refused before any task: nothing graded, nothing written.
+    expect(existsSync(join(runDir, 'scores.csv'))).toBe(false)
+    expect(existsSync(join(runDir, TASKS[0]?.id ?? ''))).toBe(false)
   })
 
   it('needs run.json to know a folder is a run', async () => {

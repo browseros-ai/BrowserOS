@@ -1,5 +1,5 @@
 /**
- * Test bench for `runEval` and `gradeRun`: two made-up tasks, one faux provider for the agent and the
+ * Test bench for `runEval` and `gradeRun`: two fixture tasks, one faux provider for the agent and the
  * judge, and a fake Neo per task. No network, no Docker, $0. The release the tasks are graded against
  * is loaded in the test file itself: outside grader/, only tests may load a release (odysseys.test.ts).
  */
@@ -26,8 +26,11 @@ import {
   type Verdict,
 } from '../types'
 
-/** Two made-up tasks over the fixture rubric (R1–R4), so nothing here needs the real benchmark. */
-export const TASKS: readonly PublicTask[] = ['fix-001', 'fix-002'].map(
+/**
+ * Two approved task ids (run.json may hold no others) with made-up public fields, graded over the
+ * fixture rubric (R1–R4), so nothing here needs the real benchmark.
+ */
+export const TASKS: readonly PublicTask[] = ['cmub-042', 'cmub-020'].map(
   (id) => ({
     id,
     title: `Kettles ${id}`,
