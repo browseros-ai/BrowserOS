@@ -1,11 +1,14 @@
 /**
  * Reads what an attempt left in its task folder: our own file formats and nothing else, so grading
  * needs neither Docker nor pi-durable. An evidence file that was never written reads as empty; what
- * that means for the attempt is for `decideStatus` to say.
+ * that means for the attempt is for `missingRecords` to say.
+ *
+ * What is read here goes to the judge's provider, so every read is one of `readEvidence`, which takes
+ * nothing from outside the folder.
  */
 
-import { readFile } from 'node:fs/promises'
-import { join, resolve, sep } from 'node:path'
+import { lstat, readFile, realpath } from 'node:fs/promises'
+import { resolve, sep } from 'node:path'
 import type { AttemptRecord, NeoRunLine, TrajectoryStep } from '../types'
 import type { ChosenScreenshot, LoadedScreenshot, OutputFile } from './packet'
 
@@ -14,43 +17,52 @@ export interface Attempt {
   readonly steps: readonly TrajectoryStep[]
   readonly runs: readonly NeoRunLine[]
   readonly answer: string | null
+  /** Lines of the two logs that hold no whole record, such as `trajectory.jsonl:3`. */
+  readonly tornLines: readonly string[]
 }
 
 export async function readAttempt(dir: string): Promise<Attempt> {
-  const record = await readIfThere(join(dir, 'attempt.json'))
+  const record = await readText(dir, 'attempt.json')
   if (record === null) {
-    throw new Error(`${dir} has no attempt.json: there is nothing to grade`)
+    throw new Error(
+      `${dir} has no attempt.json to read: there is nothing to grade`,
+    )
   }
+  const steps = await readLog<TrajectoryStep>(dir, 'trajectory.jsonl')
+  const runs = await readLog<NeoRunLine>(dir, 'neo-runs.jsonl')
   return {
     record: JSON.parse(record) as AttemptRecord,
-    steps: await readLines<TrajectoryStep>(join(dir, 'trajectory.jsonl')),
-    runs: await readLines<NeoRunLine>(join(dir, 'neo-runs.jsonl')),
-    answer: await readIfThere(join(dir, 'answer.md')),
+    steps: steps.records,
+    runs: runs.records,
+    answer: await readText(dir, 'answer.md'),
+    tornLines: [...steps.torn, ...runs.torn],
   }
 }
 
-async function readIfThere(path: string): Promise<string | null> {
-  try {
-    return await readFile(path, 'utf8')
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
-    throw error
-  }
+async function readText(dir: string, file: string): Promise<string | null> {
+  return (await readEvidence(dir, file))?.toString('utf8') ?? null
 }
 
-async function readLines<T>(path: string): Promise<T[]> {
-  const lines = ((await readIfThere(path)) ?? '').split('\n')
-  return lines.flatMap((line, index) => {
-    if (line.trim() === '') return []
+/** A log's records. A line that a killed writer left half done is named, and the others still count. */
+async function readLog<T>(
+  dir: string,
+  file: string,
+): Promise<{ records: T[]; torn: string[] }> {
+  const records: T[] = []
+  const torn: string[] = []
+  const lines = ((await readText(dir, file)) ?? '').split('\n')
+  for (const [index, line] of lines.entries()) {
+    if (line.trim() === '') continue
     try {
-      return [JSON.parse(line) as T]
+      records.push(JSON.parse(line) as T)
     } catch {
-      throw new Error(`${path}:${index + 1} is not a line of JSON`)
+      torn.push(`${file}:${index + 1}`)
     }
-  })
+  }
+  return { records, torn }
 }
 
-/** Reads the chosen screenshots. One that is gone or is no JPEG is named by step, not sent. */
+/** Reads the chosen screenshots. One that is gone or is no whole JPEG is named by step, not sent. */
 export async function loadScreenshots(
   dir: string,
   chosen: readonly ChosenScreenshot[],
@@ -60,13 +72,24 @@ export async function loadScreenshots(
   for (const { file, ...shot } of chosen) {
     const jpeg = await readEvidence(dir, file)
     // One image the provider cannot decode would fail the whole judge call.
-    if (jpeg?.[0] === 0xff && jpeg[1] === 0xd8) {
+    if (jpeg && isWholeJpeg(jpeg)) {
       screenshots.push({ ...shot, jpeg })
     } else {
       unreadableSteps.push(shot.step)
     }
   }
   return { screenshots, unreadableSteps }
+}
+
+const JPEG_START = Buffer.from([0xff, 0xd8])
+const JPEG_END = Buffer.from([0xff, 0xd9])
+
+/** A JPEG ends in a marker of its own, so one that was cut short has lost it. */
+function isWholeJpeg(bytes: Buffer): boolean {
+  return (
+    bytes.subarray(0, 2).equals(JPEG_START) &&
+    bytes.subarray(-2).equals(JPEG_END)
+  )
 }
 
 /** Far above any text deliverable; a larger file is a video or an archive. */
@@ -94,11 +117,19 @@ export async function readOutputFiles(
 }
 
 /**
- * A file the evidence names, or null. Download names come from web pages, and what is read here is
- * sent to the judge's provider, so a name that leads out of the task folder reads as missing.
+ * One file of the task folder, or null when there is none to read. A link, or a name that leads out of
+ * the folder, reads as missing: download names come from web pages, and a run folder may be somebody
+ * else's copy, whose links would pick files of this machine to send.
  */
 async function readEvidence(dir: string, file: string): Promise<Buffer | null> {
-  const path = resolve(dir, file)
-  if (!path.startsWith(resolve(dir) + sep)) return null
-  return readFile(path).catch(() => null)
+  try {
+    const path = resolve(dir, file)
+    if (!(await lstat(path)).isFile()) return null
+    // `lstat` looks at the last name only. A folder on the way to it may be a link as well.
+    const folder = await realpath(dir)
+    if (!(await realpath(path)).startsWith(folder + sep)) return null
+    return await readFile(path)
+  } catch {
+    return null
+  }
 }
