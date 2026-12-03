@@ -265,11 +265,34 @@ function errorCode(error: unknown): string | undefined {
   return (error as NodeJS.ErrnoException | null)?.code
 }
 
-/** Null when the run never wrote the file; throws when it is there but cannot be read or parsed. */
+/**
+ * attempt.json is there but cannot be read or parsed. The run graded the task from that record, so
+ * the re-grade cannot redo the grading: a failure to re-grade, never a new result.
+ */
+class AttemptUnreadable extends Error {
+  override readonly name = 'AttemptUnreadable'
+}
+
+/** Null when the run never wrote attempt.json; `AttemptUnreadable` when it is there but unusable. */
 async function readAttempt(dir: string): Promise<AttemptRecord | null> {
-  const file = join(dir, 'attempt.json')
-  if (!existsSync(file)) return null
-  return JSON.parse(await readFile(file, 'utf8')) as AttemptRecord
+  let text: string
+  try {
+    text = await readFile(join(dir, 'attempt.json'), 'utf8')
+  } catch (error) {
+    if (errorCode(error) === 'ENOENT') return null
+    throw new AttemptUnreadable(
+      `its attempt.json could not be read: ${describe(error)}`,
+      { cause: error },
+    )
+  }
+  try {
+    return JSON.parse(text) as AttemptRecord
+  } catch (error) {
+    throw new AttemptUnreadable(
+      `its attempt.json could not be parsed: ${describe(error)}`,
+      { cause: error },
+    )
+  }
 }
 
 export interface GradeRunOptions {
@@ -298,11 +321,12 @@ export interface GradeRunDeps
  *
  * The run folder's lock comes first, before anything is read: another `run` or `grade` holding it
  * makes this throw `RunLocked`. Everything new goes to a staging folder inside the run. A task fails
- * to re-grade when its judge call was refused by the cap or failed, or its grading threw. The
- * re-grade then stops there, since grading on would spend on results that are never published, and
- * nothing is published: the earlier results stay exactly as they were. Ctrl-C (after the task being
- * graded) drops the re-grade the same way. A status the attempt decided, such as a leak, is a result
- * like any other. Throws when publishing fails, once the steps done are undone.
+ * to re-grade when its attempt.json cannot be read, its judge call was refused by the cap or failed,
+ * or its grading threw. The re-grade then stops there, since grading on would spend on results that
+ * are never published, and nothing is published: the earlier results stay exactly as they were.
+ * Ctrl-C (after the task being graded) drops the re-grade the same way. A status the attempt
+ * decided, such as a leak, is a result like any other. Throws when publishing fails, once the steps
+ * done are undone.
  */
 export async function gradeRun(
   options: GradeRunOptions,
@@ -460,8 +484,10 @@ interface Failure {
 }
 
 /**
- * One task's new verdict, and why it failed to re-grade (null when it did not). Anything thrown is
- * rethrown, once the log names what staging keeps of a grading that threw.
+ * One task's new verdict, and why it failed to re-grade (null when it did not). An attempt.json
+ * that cannot be used gets a row for this summary only: none of it is staged, so none of it can be
+ * published. Anything else thrown is rethrown, once the log names what staging keeps of a grading
+ * that threw.
  */
 async function regradeOne(
   task: PublicTask,
@@ -473,6 +499,13 @@ async function regradeOne(
     const threw = run.threw.get(task.id)
     return { verdict, problem: failure(verdict, run.budget, threw, sealedDir) }
   } catch (error) {
+    if (error instanceof AttemptUnreadable)
+      return {
+        verdict: ungraded(task, 'incomplete:records_missing', null, [
+          error.message,
+        ]),
+        problem: { why: error.message },
+      }
     const kind = run.threw.get(task.id)
     if (kind !== undefined)
       run.log(
@@ -509,25 +542,17 @@ function failure(
   return null
 }
 
-/** One task of a re-grade: its new verdict and sealed folder go to `staging`, never to the run. */
+/**
+ * One task of a re-grade: its new verdict and sealed folder go to `staging`, never to the run.
+ * Throws `AttemptUnreadable` when its attempt.json is there but cannot be used.
+ */
 async function regradeTask(task: PublicTask, run: Regrade): Promise<Verdict> {
   const dirs: GradeDirs = {
     attemptDir: join(run.runDir, task.id),
     verdictDir: join(run.staging, task.id),
     sealedDir: join(run.staging, '.sealed', task.id),
   }
-  // One damaged file costs only its own task: the others are still re-graded.
-  let attempt: AttemptRecord | null
-  try {
-    attempt = await readAttempt(dirs.attemptDir)
-  } catch (error) {
-    return writeVerdict(
-      dirs.verdictDir,
-      ungraded(task, 'incomplete:records_missing', null, [
-        `attempt.json could not be read (${describe(error)}), so the task was not graded; run it again with --tasks ${task.id}`,
-      ]),
-    )
-  }
+  const attempt = await readAttempt(dirs.attemptDir)
   if (attempt === null)
     return existsSync(dirs.attemptDir)
       ? writeVerdict(

@@ -2,10 +2,10 @@ import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import {
+  chmod,
   rename as fsRename,
   mkdir,
   mkdtemp,
-  open,
   readdir,
   readFile,
   rm,
@@ -16,11 +16,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fauxAssistantMessage } from '@earendil-works/pi-ai/providers/faux'
 import { systemClock } from './attempt'
+import { exitCode } from './cli'
 import { type GradeRunDeps, gradeRun } from './grade-run'
 import { ALL_MET, submits } from './grader/fixtures/judge'
 import { FIXTURE_PINS } from './grader/fixtures/release'
 import { gradeAgainst } from './grader/grade'
-import type { InterruptSource } from './invocation'
+import type { InterruptSource, RunSummary } from './invocation'
 import { loadRelease } from './odysseys'
 import { runEval } from './run-eval'
 import type { Grader } from './task-verdict'
@@ -569,48 +570,56 @@ describe('gradeRun', () => {
     ).toBe('scored')
   })
 
-  it('gives an unreadable attempt.json a row with a note, and re-grades the other tasks', async () => {
-    const first = bench()
-    const run = await runEval(
-      { tasks: TASKS, settings, runsRoot: join(root, 'runs') },
-      {
-        models: first.models,
-        startNeo: first.startNeo,
-        clock: systemClock,
-        interrupts: quiet,
-        grade,
-        log: () => {},
+  // The run graded each task from its attempt.json, so one the re-grade cannot use now is the
+  // re-grade failing: the scored verdict it would otherwise replace stands.
+  for (const [what, damage, says] of [
+    [
+      'cannot read',
+      (file: string) => chmod(file, 0o000),
+      "its attempt.json could not be read: Error: EACCES: permission denied, open '",
+    ],
+    [
+      'cannot parse',
+      (file: string) => writeFile(file, '{"taskId": "fix-0'),
+      'its attempt.json could not be parsed: SyntaxError: ',
+    ],
+  ] as const) {
+    // Root reads a file whatever its mode, so a chmod makes nothing unreadable there.
+    it.skipIf(what === 'cannot read' && process.getuid?.() === 0)(
+      `stops at an attempt.json it ${what}, and publishes nothing`,
+      async () => {
+        const run = await scoredRun()
+        const before = await result(run.runDir)
+        const file = join(run.runDir, 'cmub-042', 'attempt.json')
+        const { mode } = await stat(file)
+        await damage(file)
+        const again = bench()
+        let regraded: RunSummary | undefined
+        try {
+          regraded = await gradeRun(
+            { runDir: run.runDir, judge: settings.judge, maxUsd: 1 },
+            { models: again.models, interrupts: quiet, grade, log: () => {} },
+          )
+        } finally {
+          await chmod(file, mode & 0o777)
+        }
+        expect(regraded.summary).toStartWith(
+          `cmub-042 failed to re-grade (${says}`,
+        )
+        expect(regraded.summary).toEndWith(
+          '), so the re-grade stopped there: nothing was published; the earlier verdicts and scores.csv stand',
+        )
+        // It stopped there: the next task was never graded, and the exit code says it failed.
+        expect(again.events).toEqual([])
+        expect(statuses(regraded.verdicts)).toEqual([
+          ['cmub-042', 'incomplete:records_missing'],
+        ])
+        expect(exitCode(regraded)).toBe(1)
+        expect(await result(run.runDir)).toEqual(before)
+        expect(await stagings(run)).toEqual([])
       },
     )
-    const damaged = join(run.runDir, 'cmub-042')
-    await writeFile(join(damaged, 'attempt.json'), '{"taskId": "fix-0')
-    const oldVerdict = await readFile(join(damaged, 'verdict.json'), 'utf8')
-    const reader = await open(join(damaged, 'verdict.json'), 'r')
-    const again = bench()
-    try {
-      const regraded = await gradeRun(
-        { runDir: run.runDir, judge: settings.judge, maxUsd: 1 },
-        { models: again.models, grade, log: () => {} },
-      )
-      expect(statuses(regraded.verdicts)).toEqual([
-        ['cmub-042', 'incomplete:records_missing'],
-        ['cmub-020', 'scored'],
-      ])
-      const note = regraded.verdicts[0]?.notes[0] ?? ''
-      expect(note).toStartWith('attempt.json could not be read (SyntaxError: ')
-      expect(note).toEndWith(
-        'so the task was not graded; run it again with --tasks cmub-042',
-      )
-      // verdict.json was replaced by rename: a reader of the old one still has all of it.
-      expect(await reader.readFile('utf8')).toBe(oldVerdict)
-    } finally {
-      await reader.close()
-    }
-    expect((await json<Verdict>(damaged, 'verdict.json')).status).toBe(
-      'incomplete:records_missing',
-    )
-    expect(again.events).toEqual(['judge:'])
-  })
+  }
 
   it('refuses a run.json listing a task outside the approved tasks and backups', async () => {
     const runDir = join(root, 'runs', 'hand-made')
