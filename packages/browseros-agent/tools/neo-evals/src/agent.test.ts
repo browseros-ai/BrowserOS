@@ -217,7 +217,7 @@ describe('what the model sees', () => {
     expect((await agent.steps())[0]).toMatchObject({ runStatus: 'error' })
   })
 
-  it('sees both ends of a reply over the limit, and the trajectory records what it saw', async () => {
+  it('sees both ends of a reply over the limit, all within the limit, and the trajectory records what it saw', async () => {
     const reply = `${'H'.repeat(60)}${'M'.repeat(500)}${'T'.repeat(40)}`
     const agent = agentOver([calls(['long']), says('done')], {
       limits: { replyChars: 100 },
@@ -228,8 +228,9 @@ describe('what the model sees', () => {
 
     const [shown] = toolResults(agent.requests[1]?.messages)
     expect(shown).toBe(
-      `${'H'.repeat(60)}\n[… 500 characters of this reply were cut here …]\n${'T'.repeat(40)}`,
+      `${'H'.repeat(30)}\n[… 550 characters of this reply were cut here …]\n${'T'.repeat(20)}`,
     )
+    expect(shown).toHaveLength(100)
     expect((await agent.steps())[0]).toMatchObject({
       reply: shown,
       clipped: true,

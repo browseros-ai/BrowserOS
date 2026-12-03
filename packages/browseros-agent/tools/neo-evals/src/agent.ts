@@ -69,7 +69,7 @@ interface Progress {
   /** Model replies so far. A failed model call is not a reply. */
   turns: number
   steps: number
-  /** The newest reply's text, until the turn's first step takes it as its note. */
+  /** The text of the replies since the last step, until the next step takes it as its note. */
   note: string | null
   reply: AssistantMessage | null
 }
@@ -112,7 +112,10 @@ export async function runAgent(input: AgentInput): Promise<AgentOutcome> {
             if (['error', 'aborted'].includes(message.stopReason)) return
             progress.turns++
             progress.reply = message
-            progress.note = replyText(message)
+            // Added, not replaced: a reply that was asked again has no step of its own, and the leak check
+            // must still read its words.
+            const texts = [progress.note, replyText(message)].filter(Boolean)
+            progress.note = texts.join('\n\n') || null
           },
         }),
       ],
@@ -308,16 +311,23 @@ function finalAnswer(reply: AssistantMessage | null): string | null {
   return reply && reply.stopReason !== 'length' ? replyText(reply) : null
 }
 
-/** Keeps `limit` characters of `text`, from both ends: the value starts it, Neo's notes end it. */
+/**
+ * At most `limit` characters of `text`, the marker for the cut included. Both ends stay: the value starts a
+ * reply, Neo's notes end it.
+ */
 function clipMiddle(
   text: string,
   limit: number,
 ): { text: string; clipped: boolean } {
   if (text.length <= limit) return { text, clipped: false }
-  const head = text.slice(0, Math.ceil(limit * 0.6))
-  const tail = text.slice(text.length - (limit - head.length))
-  const marker = `[… ${text.length - limit} characters of this reply were cut here …]`
-  return { text: `${head}\n${marker}\n${tail}`, clipped: true }
+  const marker = (cut: number) =>
+    `\n[… ${cut} characters of this reply were cut here …]\n`
+  // Room for the longest marker this reply can need.
+  const kept = Math.max(0, limit - marker(text.length).length)
+  const head = text.slice(0, Math.ceil(kept * 0.6))
+  const tail = text.slice(text.length - (kept - head.length))
+  const clipped = head + marker(text.length - kept) + tail
+  return { text: clipped, clipped: true }
 }
 
 /**
