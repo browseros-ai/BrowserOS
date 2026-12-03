@@ -7,6 +7,7 @@ import {
 } from '@earendil-works/pi-ai/providers/faux'
 import type { JudgeSettings } from '../types'
 import { step } from './fixtures/attempt'
+import { jpeg } from './fixtures/jpeg'
 import {
   ALL_MET,
   JUDGE,
@@ -22,6 +23,7 @@ import {
 import { askJudge, prepareJudge, sealedRequest } from './judge'
 import type { PacketEvidence } from './packet'
 
+const PICTURE = jpeg('a kettle')
 const EVIDENCE: PacketEvidence = {
   task: {
     id: 'fix-001',
@@ -34,12 +36,7 @@ const EVIDENCE: PacketEvidence = {
   finalResult: 'The "Rapid 3000".',
   files: [],
   screenshots: [
-    {
-      step: 1,
-      url: 'https://shop.example/1',
-      title: '',
-      jpeg: Buffer.from('x'),
-    },
+    { step: 1, url: 'https://shop.example/1', title: '', jpeg: PICTURE },
   ],
 }
 
@@ -96,8 +93,8 @@ describe('the request', () => {
     const sealed = JSON.stringify(sealedRequest(request))
     expect(sealed).toContain('faux/judge')
     expect(sealed).toContain('<final_result>')
-    expect(sealed).toContain('1 bytes of image data left out')
-    expect(sealed).not.toContain(Buffer.from('x').toString('base64'))
+    expect(sealed).toContain(`${PICTURE.length} bytes of image data left out`)
+    expect(sealed).not.toContain(PICTURE.toString('base64'))
   })
 
   test('never asks for more output than the model gives', () => {

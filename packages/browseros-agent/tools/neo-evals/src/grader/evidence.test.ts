@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test'
+import { mkdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { StopReason, Verdict } from '../types'
 import {
@@ -6,8 +7,10 @@ import {
   attemptRecord,
   runLine,
   step,
+  writeAttempt,
 } from './fixtures/attempt'
 import { capture, useGradingBench } from './fixtures/grading'
+import { jpeg } from './fixtures/jpeg'
 import { FIXTURE_TASK } from './fixtures/release'
 
 const bench = useGradingBench()
@@ -28,9 +31,9 @@ describe('an attempt that ran out of its budget', () => {
   })
 })
 
-describe('the screenshots', () => {
-  const jpeg = (byte: number) => Buffer.from([0xff, 0xd8, 0xff, byte])
-  const withShots = (count: number): AttemptFiles => ({
+/** An attempt of `count` steps, each with a screenshot of its own. */
+function withShots(count: number): AttemptFiles {
+  return {
     steps: Array.from({ length: count }, (_, index) => step(index + 1)),
     runs: Array.from({ length: count + 1 }, (_, number) =>
       runLine(number, {
@@ -50,8 +53,10 @@ describe('the screenshots', () => {
         jpeg(number),
       ]),
     ),
-  })
+  }
+}
 
+describe('the screenshots', () => {
   test('are as many as the settings say, or as the task has of its own', async () => {
     const usual = capture()
     await bench.grade({
@@ -70,24 +75,88 @@ describe('the screenshots', () => {
     expect(own.images()).toHaveLength(5)
   })
 
-  test('that are missing or broken are a note, and the others are sent', async () => {
+  test('that are missing, broken or cut short are a note, and the others are sent', async () => {
     const judge = capture()
     const { verdict } = await bench.grade({
       files: {
-        ...withShots(4),
+        ...withShots(6),
         files: {
           'screenshots/1.jpg': jpeg(1),
           'screenshots/2.jpg': '<html>gone</html>',
-          'screenshots/4.jpg': jpeg(4),
+          'screenshots/4.jpg': jpeg(4).subarray(0, -2),
+          'screenshots/5.jpg': '',
+          'screenshots/6.jpg': jpeg(6),
         },
       },
       judge: [judge.respond],
     })
     expect(verdict.status).toBe('scored')
-    expect(judge.images()).toEqual([jpeg(1), jpeg(4)])
+    expect(judge.images()).toEqual([jpeg(1), jpeg(6)])
+    expect(verdict.notes).toEqual([
+      'no readable screenshot for the judge: steps 2, 3, 4, 5',
+    ])
+  })
+})
+
+describe('a link in the task folder is never followed', () => {
+  test('a screenshot that is a link, out of the folder or within it, is a note and is not sent', async () => {
+    const elsewhere = join(bench.root, 'private.jpg')
+    await writeFile(elsewhere, jpeg('a private picture'))
+    await writeAttempt(bench.attemptDir, withShots(3))
+    for (const [shot, target] of [
+      ['screenshots/2.jpg', elsewhere],
+      ['screenshots/3.jpg', '1.jpg'],
+    ] as const) {
+      await rm(join(bench.attemptDir, shot))
+      await symlink(target, join(bench.attemptDir, shot))
+    }
+
+    const judge = capture()
+    const { verdict } = await bench.grade({
+      files: null,
+      judge: [judge.respond],
+    })
+    expect(judge.images()).toEqual([jpeg(1)])
     expect(verdict.notes).toEqual([
       'no readable screenshot for the judge: steps 2, 3',
     ])
+  })
+
+  test('not even when a folder on the way is the link', async () => {
+    const elsewhere = join(bench.root, 'elsewhere')
+    await mkdir(elsewhere)
+    await writeFile(join(elsewhere, 'notes.txt'), 'a secret of the host')
+    const notes = { name: 'notes.txt', url: null, size: 20 }
+    await writeAttempt(bench.attemptDir, {
+      runs: [
+        runLine(0),
+        runLine(1, {
+          downloads: [{ ...notes, file: 'downloads/notes.txt' }],
+        }),
+        runLine(2),
+      ],
+    })
+    await symlink(elsewhere, join(bench.attemptDir, 'downloads'))
+
+    const judge = capture()
+    await bench.grade({ files: null, judge: [judge.respond] })
+    expect(judge.text()).toContain('notes.txt (20 bytes): could not be read')
+    expect(judge.text()).not.toContain('a secret of the host')
+  })
+
+  test('and the run’s own files are read the same way', async () => {
+    const elsewhere = join(bench.root, 'private.md')
+    await writeFile(elsewhere, 'a secret of the host')
+    await writeAttempt(bench.attemptDir, {
+      attempt: attemptRecord({ reason: 'time_limit' }),
+      answer: null,
+    })
+    await symlink(elsewhere, join(bench.attemptDir, 'answer.md'))
+
+    const judge = capture()
+    await bench.grade({ files: null, judge: [judge.respond] })
+    expect(judge.text()).toContain('no final result')
+    expect(judge.text()).not.toContain('a secret of the host')
   })
 })
 

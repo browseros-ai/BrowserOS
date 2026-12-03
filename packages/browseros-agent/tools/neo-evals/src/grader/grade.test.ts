@@ -11,6 +11,7 @@ import {
   writeAttempt,
 } from './fixtures/attempt'
 import { type Scenario, useGradingBench } from './fixtures/grading'
+import { jpeg } from './fixtures/jpeg'
 import { ALL_MET, JUDGE, judgment, submits } from './fixtures/judge'
 import {
   FIXTURE_PROMPT,
@@ -92,10 +93,7 @@ describe('an answered attempt', () => {
 
 describe('the answer key', () => {
   test('is sealed: 0700 folder, 0600 files, and no image data', async () => {
-    const jpeg = Buffer.concat([
-      Buffer.from([0xff, 0xd8, 0xff]),
-      Buffer.from('pixels of a kettle'),
-    ])
+    const picture = jpeg('a kettle')
     const shot = {
       file: 'screenshots/1.jpg',
       operationId: 'op-1',
@@ -105,7 +103,7 @@ describe('the answer key', () => {
     await bench.grade({
       files: {
         runs: [runLine(1, { screenshots: [shot] }), runLine(2)],
-        files: { 'screenshots/1.jpg': jpeg },
+        files: { 'screenshots/1.jpg': picture },
       },
     })
     expect(await mode(bench.sealedDir)).toBe(0o700)
@@ -118,8 +116,8 @@ describe('the answer key', () => {
       expect(await mode(join(bench.sealedDir, name))).toBe(0o600)
     }
     const request = await read(join(bench.sealedDir, 'judge-request.json'))
-    expect(request).toContain('bytes of image data left out')
-    expect(request).not.toContain(jpeg.toString('base64'))
+    expect(request).toContain(`${picture.length} bytes of image data left out`)
+    expect(request).not.toContain(picture.toString('base64'))
     expect(await read(join(bench.sealedDir, 'rubric.json'))).toContain(
       FIXTURE_RUBRIC[0].requirement.slice(0, 20),
     )
