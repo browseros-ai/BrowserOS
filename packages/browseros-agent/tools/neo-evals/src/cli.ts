@@ -46,7 +46,7 @@ const err = (line: string) => process.stderr.write(`${line}\n`)
 /**
  * 0: every task scored (or leaked); 1: some task incomplete or not run, a Neo left behind included,
  * and so a re-grade that stopped at a task it could not grade; 130: Ctrl-C stopped the run or re-grade.
- * (2, a usage error, a preflight refusal or a run folder in use, comes before there is a summary.)
+ * (2, a usage error, a preflight refusal or a locked run folder, comes before there is a summary.)
  */
 export function exitCode(
   summary: Pick<RunSummary, 'stoppedBy'> & {

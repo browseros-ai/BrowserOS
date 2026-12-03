@@ -101,7 +101,7 @@ grading), then stops the run. Tasks not started get a `not_run` row. A second Ct
 the teardown. A Neo that could not be removed also stops the run: run `cleanup`, then run that task
 again. Ctrl-C during `grade` lets the current task's grading finish, then drops the re-grade and
 keeps the earlier results. Exit codes: 0, every task scored or leaked; 1, some task incomplete or
-not run, or a re-grade that failed; 2, a usage error, a preflight refusal or a run folder in use;
+not run, or a re-grade that failed; 2, a usage error, a preflight refusal or a locked run folder;
 130, stopped by Ctrl-C.
 
 ## Judge
