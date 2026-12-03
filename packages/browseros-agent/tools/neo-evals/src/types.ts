@@ -262,7 +262,10 @@ export interface TrajectoryStep {
   readonly turn: number
   /** ISO time the call started. */
   readonly at: string
-  /** The model's own text in the same turn, on the turn's first step only. */
+  /**
+   * The model's own text in the same turn, on the turn's first step only, after the words of any
+   * reply before it that was cut off or empty and so never delivered.
+   */
   readonly note: string | null
   /** The script the model wrote. */
   readonly code: string
