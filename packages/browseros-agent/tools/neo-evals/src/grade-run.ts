@@ -2,11 +2,19 @@
  * `grade <run-dir>`: a finished run, graded again from its files under a cap of its own. Nothing here
  * loads the attempt side, so neither Docker nor pi-durable is needed. Each task goes through the
  * run's own grading step (task-verdict.ts), so a re-grade writes the rows a run would.
+ *
+ * A re-grade replaces the run's result (every verdict.json, `.sealed/` and scores.csv) whole, or
+ * leaves it exactly as it was:
+ *
+ *   each task, graded into staging ──▶ a task fails to re-grade, or Ctrl-C: stop, publish nothing
+ *     → scores.csv, staged too
+ *     → publish: per output, old → staging/backup/, new → into place
+ *                  └─▶ a step throws: undo the steps done, newest first, and rethrow
  */
 
 import { existsSync } from 'node:fs'
-import { mkdtemp, readFile, rename, rm } from 'node:fs/promises'
-import { join } from 'node:path'
+import { mkdir, mkdtemp, readFile, rename, rm } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import { type Budget, budgetedModels } from './budget'
 import { gradeAttempt } from './grader/grade'
 import {
@@ -16,7 +24,7 @@ import {
   usd,
 } from './invocation'
 import { BACKUP_TASKS, TEN_TASKS } from './odysseys'
-import { writeScores } from './report'
+import { closingSummary, scoresCsv } from './report'
 // Types only: loading run-eval.ts would load the attempt side, and pi-durable with it.
 import type { RunEvalDeps, RunManifest } from './run-eval'
 import {
@@ -35,6 +43,7 @@ import type {
   RunSettings,
   Verdict,
 } from './types'
+import { writeWhole } from './write-whole'
 
 /**
  * Reads `run.json`, the one file that makes a folder a run folder. `grade` joins each task id onto
@@ -76,19 +85,27 @@ export interface GradeRunOptions {
   readonly maxUsd: number
 }
 
+export interface GradeRunDeps
+  extends Pick<RunEvalDeps, 'models' | 'grade' | 'log' | 'interrupts'> {
+  /** Default: node's `rename`. Publishing is renames only, so a test fails one here. */
+  readonly rename?: (from: string, to: string) => Promise<void>
+}
+
 /**
- * Re-grades every task of a finished run from its files and rewrites `scores.csv`. Needs neither
- * Docker nor pi-durable. Tasks the run never started stay `not_run`; a task killed mid-attempt (no
- * `attempt.json`) or whose Neo was not removed is reported, never graded. Every other task goes to
- * the grader, even once the cap has refused a call: `stoppedBy` then says `spend_cap`.
+ * Re-grades every task of a finished run from its files, then publishes the new verdicts, sealed
+ * folder and scores.csv together. Tasks the run never started stay `not_run`; a task killed
+ * mid-attempt (no `attempt.json`) or whose Neo was not removed is reported, never graded.
  *
- * The run's earlier results stay whole until the re-grade is: new verdicts and sealed folders go to
- * a staging folder inside the run, and replace the old ones by rename only once every task is graded.
- * Ctrl-C (after the task being graded) drops the staging folder and leaves the earlier results.
+ * Everything new goes to a staging folder inside the run first. A task fails to re-grade when its
+ * judge call was refused by the cap or failed, or its grading threw. The re-grade then stops there,
+ * since grading on would spend on results that are never published, and nothing is published:
+ * the earlier results stay exactly as they were. Ctrl-C (after the task being graded) drops the
+ * re-grade the same way. A status the attempt decided, such as a leak, is a result like any other.
+ * Throws when publishing fails, once the steps done are undone.
  */
 export async function gradeRun(
   options: GradeRunOptions,
-  deps: Pick<RunEvalDeps, 'models' | 'grade' | 'log' | 'interrupts'>,
+  deps: GradeRunDeps,
 ): Promise<RunSummary> {
   const log = deps.log ?? printLine
   const { runDir } = options
@@ -109,10 +126,30 @@ export async function gradeRun(
       log('Ctrl-C: stopping after this task; the earlier results stay.')
     interrupted = true
   })
+  // gradeTask turns a throw into an `incomplete:judge_error` row and seals the error, so only a
+  // watch on the grader itself can tell that row from a judge call that failed.
+  const threw = new Map<string, string>()
+  const grader = deps.grade ?? gradeAttempt
+  const watched: Grader = async (input) => {
+    try {
+      return await grader(input)
+    } catch (error) {
+      threw.set(
+        input.taskId,
+        error instanceof Error ? error.name : typeof error,
+      )
+      throw error
+    }
+  }
   // In the run folder, so publishing is a rename on one filesystem. mkdtemp makes it 0700.
   const staging = await mkdtemp(join(runDir, '.regrade-'))
+  // Removed at the end, unless it holds what is nowhere else: a grading's sealed error, or what a
+  // publish that could not be undone left out of place.
+  let keepStaging = false
   try {
     const verdicts: Verdict[] = []
+    let failed: string | null = null
+    let kept = ''
     for (const task of manifest.tasks) {
       if (interrupted) break
       const verdict = await regradeTask(
@@ -121,44 +158,83 @@ export async function gradeRun(
         staging,
         budget,
         options.judge,
-        deps.grade ?? gradeAttempt,
+        watched,
       )
       verdicts.push(verdict)
       log(`${task.id}: ${scoreText(verdict)}`)
+      const why = failure(verdict, budget, threw.get(task.id))
+      if (why !== null) {
+        failed = `${task.id} failed to re-grade (${why}), so the re-grade stopped there`
+        if (threw.has(task.id)) {
+          // Its sealed error is the one record of what went wrong, so the folder holding it stays.
+          keepStaging = true
+          kept = `. Its full error is sealed in ${join(staging, '.sealed', task.id, 'grade-error.txt')}; remove ${staging} once read`
+        }
+        break
+      }
     }
-    if (interrupted) {
-      const summary =
-        'stopped by Ctrl-C: nothing was published; the earlier verdicts and scores.csv stand'
+    if (interrupted || failed !== null) {
+      if (interrupted && failed !== null) log(failed)
+      const summary = `${interrupted ? 'stopped by Ctrl-C' : failed}: nothing was published; the earlier verdicts and scores.csv stand${kept}`
       log(summary)
       return {
         runDir,
         verdicts,
         summary,
         usd: budget.spent(),
-        stoppedBy: 'interrupted',
+        stoppedBy: interrupted
+          ? 'interrupted'
+          : budget.refused()
+            ? 'spend_cap'
+            : null,
       }
     }
-    await publish(runDir, staging, verdicts)
+
+    // scores.csv belongs to the result as much as the verdicts do, so it waits in staging too.
+    await writeWhole(join(staging, 'scores.csv'), scoresCsv(verdicts, settings))
+    try {
+      await publish(runDir, staging, verdicts, deps.rename ?? rename)
+    } catch (error) {
+      keepStaging = error instanceof PublishStuck
+      log(
+        error instanceof PublishStuck
+          ? `${error.message}: the run folder now mixes earlier and new results. Nothing is lost: what is not in place is in ${staging}, the earlier results under backup/`
+          : `publishing failed (${describe(error)}); every step was undone, so the earlier verdicts and scores.csv stand`,
+      )
+      throw error
+    }
     // Not the verdicts' agent costs: an earlier invocation paid those under its own cap.
-    const summary = await writeScores(
-      runDir,
+    const summary = closingSummary(
       verdicts,
       settings,
+      join(runDir, 'scores.csv'),
       budget.spent(),
     )
     log(summary)
-    return {
-      runDir,
-      verdicts,
-      summary,
-      usd: budget.spent(),
-      stoppedBy: budget.refused() ? 'spend_cap' : null,
-    }
+    return { runDir, verdicts, summary, usd: budget.spent(), stoppedBy: null }
   } finally {
     stopListening()
-    // After a publish it holds only the old sealed folder; after Ctrl-C or a throw, the new results.
-    await rm(staging, { recursive: true, force: true })
+    if (!keepStaging) await rm(staging, { recursive: true, force: true })
   }
+}
+
+/**
+ * Why a task failed to re-grade, or null when it did not. Only the grading can fail one: a judge
+ * call that the cap refused or that failed, or a grader that threw (`threw`: the error's class). A
+ * status the attempt decided, such as a leak, missing records or its own spend cap, is a result.
+ */
+function failure(
+  verdict: Verdict,
+  budget: Budget,
+  threw: string | undefined,
+): string | null {
+  // The judge is a re-grade's only paid caller, and the re-grade stops at the first failure, so a
+  // refusal is this task's judge call.
+  if (budget.refused()) return 'the spend cap refused its judge call'
+  if (threw !== undefined) return `the grader threw ${threw}`
+  if (verdict.status === 'incomplete:judge_error')
+    return ['its judge call failed', ...verdict.notes].join('; ')
+  return null
 }
 
 /** One task of a re-grade: its new verdict and sealed folder go to `staging`, never to the run. */
@@ -201,8 +277,8 @@ async function regradeTask(
       dirs.verdictDir,
       ungraded(task, 'incomplete:neo_down', attempt, [notRemovedNote(task.id)]),
     )
-  // Even after a refusal: a leak or a failed attempt is settled for free, and the budget refuses
-  // each judge call that does not fit, which the grader reports as incomplete:spend_cap.
+  // A leak or a failed attempt is settled for free. A judge call that does not fit the cap is
+  // refused, and the grader reports it as incomplete:spend_cap.
   return gradeTask(grader, task, dirs, attempt, budget, judge)
 }
 
@@ -212,23 +288,58 @@ function describe(error: unknown): string {
     : String(error)
 }
 
+/** A publish that failed and could not be undone: some outputs are new, and staging holds the rest. */
+class PublishStuck extends Error {
+  override readonly name = 'PublishStuck'
+}
+
 /**
- * Moves a finished re-grade into the run. Each verdict.json replaces the old one by rename. The
- * sealed folder is swapped whole (the old one goes into staging, to be removed with it), so no task
- * keeps a sealed file from an earlier grading.
+ * Moves a staged re-grade into the run as one unit. Each output (every verdict.json, the sealed
+ * folder whole, scores.csv) takes up to two renames on one filesystem: the old one to `backup/` in
+ * staging, then the new one into place. A sealed folder is swapped, never merged, so no task keeps
+ * a file of an earlier grading. When a step throws, the steps done are undone newest first and the
+ * error is rethrown, so the run holds its earlier result again.
  */
 async function publish(
   runDir: string,
   staging: string,
   verdicts: readonly Verdict[],
+  rename: (from: string, to: string) => Promise<void>,
 ): Promise<void> {
-  for (const { taskId } of verdicts) {
-    const staged = join(staging, taskId, 'verdict.json')
-    if (existsSync(staged))
-      await rename(staged, join(runDir, taskId, 'verdict.json'))
+  const outputs = new Set([
+    ...verdicts.map(({ taskId }) => join(taskId, 'verdict.json')),
+    '.sealed',
+    'scores.csv',
+  ])
+  const done: Array<{ readonly from: string; readonly to: string }> = []
+  const move = async (from: string, to: string) => {
+    await rename(from, to)
+    done.push({ from, to })
   }
-  const sealed = join(runDir, '.sealed')
-  if (existsSync(sealed)) await rename(sealed, join(staging, 'old-sealed'))
-  if (existsSync(join(staging, '.sealed')))
-    await rename(join(staging, '.sealed'), sealed)
+  try {
+    for (const output of outputs) {
+      const live = join(runDir, output)
+      const backup = join(staging, 'backup', output)
+      const staged = join(staging, output)
+      if (existsSync(live)) {
+        await mkdir(dirname(backup), { recursive: true })
+        await move(live, backup)
+      }
+      if (existsSync(staged)) await move(staged, live)
+    }
+  } catch (error) {
+    // Newest first, so each new file leaves before its backup returns. Stop at an undo that fails:
+    // going on could rename a backup over a new file that never left, and lose it.
+    for (const { from, to } of done.reverse()) {
+      try {
+        await rename(to, from)
+      } catch (undoError) {
+        throw new PublishStuck(
+          `publishing failed (${describe(error)}), and so did undoing it (${describe(undoError)})`,
+          { cause: error },
+        )
+      }
+    }
+    throw error
+  }
 }

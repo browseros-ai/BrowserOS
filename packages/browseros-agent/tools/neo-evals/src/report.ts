@@ -19,13 +19,7 @@ const HEADER = [
   'status',
 ]
 
-/**
- * Writes `scores.csv` (one row per selected task, `not_run` included) and returns the closing
- * summary to print: the mean over scored and leaked rows, and every task that is not plainly `scored`.
- *
- * `invocationUsd` is what this invocation's budget settled. The verdicts cannot tell: after a re-grade
- * they still hold the agent's cost, which an earlier invocation paid under a cap of its own.
- */
+/** Writes `scores.csv` into the run folder and returns the closing summary to print. */
 export async function writeScores(
   runDir: string,
   verdicts: readonly Verdict[],
@@ -33,12 +27,22 @@ export async function writeScores(
   invocationUsd?: number,
 ): Promise<string> {
   const path = join(runDir, 'scores.csv')
+  await writeWhole(path, scoresCsv(verdicts, settings))
+  return closingSummary(verdicts, settings, path, invocationUsd)
+}
+
+/**
+ * The text of `scores.csv`: one row per selected task, `not_run` included. A re-grade stages it next
+ * to the new verdicts, since it publishes them together.
+ */
+export function scoresCsv(
+  verdicts: readonly Verdict[],
+  settings: RunSettings,
+): string {
   const rows = verdicts.map((verdict) => row(verdict, settings.agent.modelId))
-  await writeWhole(
-    path,
-    [HEADER, ...rows].map((cells) => `${cells.map(cell).join(',')}\n`).join(''),
-  )
-  return summary(verdicts, settings, path, invocationUsd)
+  return [HEADER, ...rows]
+    .map((cells) => `${cells.map(cell).join(',')}\n`)
+    .join('')
 }
 
 function row(verdict: Verdict, model: string): string[] {
@@ -64,7 +68,14 @@ function cell(text: string): string {
   return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text
 }
 
-function summary(
+/**
+ * The closing summary: the mean over scored and leaked rows, every task that is not plainly
+ * `scored`, and `path`, where scores.csv is.
+ *
+ * `invocationUsd` is what this invocation's budget settled. The verdicts cannot tell: after a re-grade
+ * they still hold the agent's cost, which an earlier invocation paid under a cap of its own.
+ */
+export function closingSummary(
   verdicts: readonly Verdict[],
   { agent, judge, maxUsd }: RunSettings,
   path: string,

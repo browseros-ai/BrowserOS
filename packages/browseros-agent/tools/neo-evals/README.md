@@ -19,7 +19,7 @@ From `tools/neo-evals`: `bun src/cli.ts <command>` (or `bun run start <command>`
 | Command | What it does |
 |---|---|
 | `run` | Runs the tasks, grades each one after its Neo is removed, writes `scores.csv` |
-| `grade <run-dir>` | Re-grades a run from its files and rewrites `scores.csv`. No Docker, no agent. A new invocation gets a new spend cap. The new results replace the old ones only once every task is graded |
+| `grade <run-dir>` | Re-grades a run from its files and rewrites `scores.csv`. No Docker, no agent. A new invocation gets a new spend cap. All or nothing: a failed re-grade leaves the earlier results exactly as they were |
 | `cleanup` | Removes Docker objects a crashed run left behind, found by this tool's label only |
 
 `run` flags (defaults from `DEFAULTS` in `src/types.ts`):
@@ -40,6 +40,16 @@ From `tools/neo-evals`: `bun src/cli.ts <command>` (or `bun run start <command>`
 
 `grade` takes `--judge-model`, `--judge-effort`, `--judge-passes` (default: the judge the run
 recorded) and `--max-usd`.
+
+**Re-grading.** `grade` replaces the run's results whole or not at all. It stops at the first task
+it cannot re-grade: one whose judge call the cap refused or that failed, or whose grading threw. A
+status the attempt itself decided, such as a leak, is not a failure. A failed re-grade publishes
+nothing. It prints which task failed and why, exits 1, and leaves every `verdict.json`, `.sealed/`
+and `scores.csv` byte for byte as they were. When a grading threw, its full error is sealed in the
+re-grade's `.regrade-*` folder, which is kept and named. Once every task is re-graded, the new
+verdicts, sealed folder and `scores.csv` move in together. If one move fails, the moves already made
+are undone, newest first. If even the undo fails, the log names the `.regrade-*` folder that holds
+every file not in place, the earlier ones under `backup/`.
 
 **Preflight.** Before any Neo starts and before any paid call, `run` checks the API key, both
 models, Docker, the image and every task; `grade` checks the key and the judge. The key must be an
@@ -81,7 +91,7 @@ grading), then stops the run. Tasks not started get a `not_run` row. A second Ct
 the teardown. A Neo that could not be removed also stops the run: run `cleanup`, then run that task
 again. Ctrl-C during `grade` lets the current task's grading finish, then drops the re-grade and
 keeps the earlier results. Exit codes: 0, every task scored or leaked; 1, some task incomplete or
-not run; 2, a usage error or a preflight refusal; 130, stopped by Ctrl-C.
+not run, or a re-grade that failed; 2, a usage error or a preflight refusal; 130, stopped by Ctrl-C.
 
 ## Judge
 
@@ -99,7 +109,8 @@ runs/<stamp>/
   scores.csv            # task_id,title,model,final_score,item_credit,zeroed,minutes,status
   .sealed/<task>/       # 0700, grader only: rubric.json, judge-request.json, judge-verdict.json,
                         #   and grade-error.txt when grading threw (verdict.json names only its class)
-  .regrade-*/           # a re-grade in progress; removed when it is published or dropped
+  .regrade-*/           # a re-grade in progress; removed once published, dropped or undone. Kept,
+                        #   and named in the log, when a grading threw or an undo failed
   <task>/
     instruction.md      # the task's instruction and start URL
     attempt.json        # how the attempt ended, written after Neo is removed, always
