@@ -22,6 +22,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { runAgent } from './agent'
 import type { Budget } from './budget'
+import { JEV_REFUSED } from './preflight'
 import {
   type AbortReason,
   type AgentOutcome,
@@ -154,7 +155,7 @@ function describe(error: unknown): string {
 /**
  * Runs one task start to finish and returns what `attempt.json` holds. A failure inside the attempt
  * never throws: it ends as the record's `reason`. It throws only when the task folder cannot be
- * written at all.
+ * written at all, or for `jev: true`.
  */
 export async function runAttempt(
   task: PublicTask,
@@ -162,6 +163,9 @@ export async function runAttempt(
   deps: AttemptDeps,
 ): Promise<AttemptRecord> {
   const { budget, clock, settings } = deps
+  // `runEval` refuses Jev first. This is the step that hands the flag to Neo, so a caller that skips
+  // `runEval` is refused here too, before Neo can mount the key that Jev spends outside the cap.
+  if (settings.jev) throw new Error(JEV_REFUSED)
   const log = deps.log ?? (() => {})
   const startedAt = clock.now()
   const spentBefore = budget.spent()

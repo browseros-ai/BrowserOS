@@ -6,6 +6,7 @@ import { createModels } from '@earendil-works/pi-ai/models'
 import { idleCloseSeconds, runAttempt, systemClock } from './attempt'
 import type { Budget } from './budget'
 import { fakeStartNeo } from './neo/fake-neo'
+import { JEV_REFUSED } from './preflight'
 import {
   attemptJson,
   recordingStart,
@@ -39,6 +40,26 @@ const idleBudget: Budget = {
 const taskDir = useTaskDirs(task.id)
 
 describe('runAttempt before the agent', () => {
+  it('refuses jev: true before it writes the task folder or starts Neo', async () => {
+    const dir = await taskDir()
+    let starts = 0
+    const start: StartNeo = async () => {
+      starts += 1
+      throw new NeoDownError('never reached')
+    }
+    await expect(
+      runAttempt(task, dir, {
+        startNeo: start,
+        budget: idleBudget,
+        settings: { ...settings, jev: true },
+        runStamp: 'stamp-1',
+        clock: systemClock,
+      }),
+    ).rejects.toThrow(JEV_REFUSED)
+    expect(starts).toBe(0)
+    expect(existsSync(join(dir, 'instruction.md'))).toBe(false)
+  })
+
   it('records neo_down when Neo cannot start, and still writes attempt.json and instruction.md', async () => {
     const dir = await taskDir()
     const start: StartNeo = async () => {
