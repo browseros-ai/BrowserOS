@@ -86,7 +86,10 @@ describe('runAttempt before the agent', () => {
       settings,
       // Even with no turn at all: the grader then reads the missing replies.jsonl as empty.
       repliesKept: true,
+      replyLines: 0,
     })
+    // The agent never ran, so there is no replies.jsonl to count.
+    expect(existsSync(join(dir, 'replies.jsonl'))).toBe(false)
     expect(await attemptJson(dir)).toEqual(record)
     expect(await readFile(join(dir, 'instruction.md'), 'utf8')).toBe(
       'Find the thing.\n\nStart URL: https://example.com/start\n',
@@ -214,6 +217,7 @@ describe('runAttempt before the agent', () => {
       neoRemoved: true,
       toolsSeen: ['run'],
       repliesKept: true,
+      replyLines: 0,
     })
     expect(await attemptJson(dir)).toEqual(record)
   })
