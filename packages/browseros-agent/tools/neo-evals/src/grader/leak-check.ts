@@ -35,13 +35,12 @@ export function checkLeaks(evidence: LeakEvidence): LeakCheck {
 function answerKeyAddresses({ runs, steps }: LeakEvidence): LeakHit[] {
   const loaded = runs.flatMap((run) => {
     if (run.kind !== 'run') return []
-    const addresses = [
-      ...[...run.pages, ...run.screenshots].map(({ url }) => url),
-      // A file can come from the key while the page that started the download stays clean.
-      ...run.downloads.flatMap(({ name, url }) => [name, url ?? '']),
-    ]
+    const pages = [...run.pages, ...run.screenshots].map(({ url }) => url)
+    // A file can come from the key while the page that started the download stays clean.
+    const files = run.downloads.flatMap(({ name, url }) => [name, url ?? ''])
     return [
-      { step: run.step, where: 'page' as const, text: addresses.join('\n') },
+      { step: run.step, where: 'page' as const, text: pages.join('\n') },
+      { step: run.step, where: 'download' as const, text: files.join('\n') },
     ]
   })
   const written = steps.map(({ step, code }) => ({
