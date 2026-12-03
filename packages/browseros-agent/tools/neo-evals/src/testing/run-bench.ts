@@ -17,12 +17,13 @@ import { ALL_MET, submits } from '../grader/fixtures/judge'
 import { FIXTURE_INSTRUCTION } from '../grader/fixtures/release'
 import { type FakeNeoOptions, fakeNeo } from '../neo/fake-neo'
 import type { InterruptSource } from '../run-eval'
-import type {
-  NeoInstance,
-  PublicTask,
-  RunSettings,
-  StartNeo,
-  Verdict,
+import {
+  type NeoInstance,
+  NeoLeftBehindError,
+  type PublicTask,
+  type RunSettings,
+  type StartNeo,
+  type Verdict,
 } from '../types'
 
 /** Two made-up tasks over the fixture rubric (R1–R4), so nothing here needs the real benchmark. */
@@ -64,6 +65,13 @@ export const settings: RunSettings = {
 /** `answer`: one neo_run, then the answer. `loop`: neo_run on every turn, until something stops it. */
 export type AgentScript = 'answer' | 'loop'
 
+export interface BenchNeo extends FakeNeoOptions {
+  /** `stop()` throws: Docker could not remove the container. */
+  readonly stopFails?: boolean
+  /** The start fails and cannot remove what it made: `NeoLeftBehindError`. */
+  readonly leftBehind?: boolean
+}
+
 /**
  * One faux provider for the agent and the judge. Each lifecycle step lands in `events` in order:
  * `start:`, `evidence:`, `stop:` from the fake Neo, `judge:` from the judge's model call, each with
@@ -73,7 +81,7 @@ export function bench(
   options: {
     agentCost?: FauxModelDefinition['cost']
     scripts?: Record<string, AgentScript>
-    neo?: (taskId: string) => FakeNeoOptions & { stopFails?: boolean }
+    neo?: (taskId: string) => BenchNeo
   } = {},
 ) {
   const events: string[] = []
@@ -128,6 +136,10 @@ export function bench(
     events.push(`start:${current}`)
     const taskId = current
     const config = options.neo?.(taskId) ?? {}
+    if (config.leftBehind)
+      throw new NeoLeftBehindError(
+        `start-up of ${taskId} failed, and its container could not be removed`,
+      )
     const inner = fakeNeo(config)
     const neo: NeoInstance = {
       image: inner.image,

@@ -14,6 +14,7 @@ import {
 import {
   DEFAULTS,
   NeoDownError,
+  NeoLeftBehindError,
   type PublicTask,
   type RunSettings,
   type StartNeo,
@@ -82,6 +83,48 @@ describe('runAttempt before the agent', () => {
     })
     expect(record.reason).toBe('neo_down')
     expect(record.detail).toContain('port allocation failed')
+  })
+
+  it('records neoRemoved false when a failed start could not remove what it made', async () => {
+    const dir = await taskDir()
+    const record = await runAttempt(task, dir, {
+      startNeo: async () => {
+        throw new NeoLeftBehindError(
+          'start-up failed (health check) and container c0ffee could not be removed',
+        )
+      },
+      budget: idleBudget,
+      settings,
+      runStamp: 'stamp-1',
+      clock: systemClock,
+    })
+    expect(record).toMatchObject({
+      reason: 'neo_down',
+      detail:
+        'NeoLeftBehindError: start-up failed (health check) and container c0ffee could not be removed',
+      neoRemoved: false,
+    })
+    expect(await attemptJson(dir)).toEqual(record)
+  })
+
+  it('still records neoRemoved false when Ctrl-C cut the start short and its cleanup failed', async () => {
+    const interrupt = new AbortController()
+    const record = await runAttempt(task, await taskDir(), {
+      startNeo: async () => {
+        interrupt.abort('interrupted')
+        throw new NeoLeftBehindError('volume v1 could not be removed')
+      },
+      budget: idleBudget,
+      settings,
+      runStamp: 'stamp-1',
+      clock: systemClock,
+      interrupt: interrupt.signal,
+    })
+    expect(record).toMatchObject({
+      reason: 'interrupted',
+      detail: 'NeoLeftBehindError: volume v1 could not be removed',
+      neoRemoved: false,
+    })
   })
 
   it('opens the start URL as harness step 0, labels Neo with the run, and sets the idle timeout past the time limit', async () => {

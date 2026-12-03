@@ -2,10 +2,10 @@ import { describe, expect, it } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { bunVersionProblem } from './cli'
+import { bunVersionProblem, exitCode } from './cli'
 import { type CliDefaults, parseCommand, UsageError } from './cli-args'
 import { BACKUP_TASKS, TEN_TASKS } from './odysseys'
-import { DEFAULTS } from './types'
+import { DEFAULTS, type Status } from './types'
 
 const PACKAGE = join(import.meta.dir, '..')
 const CLI = join(import.meta.dir, 'cli.ts')
@@ -241,5 +241,30 @@ describe('the cli process', () => {
     const result = cli(['grade', PACKAGE])
     expect(result.code).toBe(2)
     expect(result.stderr).toContain('has no run.json')
+  })
+})
+
+describe('the exit code', () => {
+  const rows = (...statuses: Status[]) => statuses.map((status) => ({ status }))
+
+  it('is 0 when every task scored or leaked, 1 when any did not', () => {
+    expect(
+      exitCode({ stoppedBy: null, verdicts: rows('scored', 'invalid_leak') }),
+    ).toBe(0)
+    expect(
+      exitCode({
+        stoppedBy: null,
+        verdicts: rows('scored', 'incomplete:model_error'),
+      }),
+    ).toBe(1)
+  })
+
+  it('is 1 when a Neo was left behind and the run stopped there', () => {
+    expect(
+      exitCode({
+        stoppedBy: 'neo_not_removed',
+        verdicts: rows('incomplete:neo_down', 'not_run'),
+      }),
+    ).toBe(1)
   })
 })

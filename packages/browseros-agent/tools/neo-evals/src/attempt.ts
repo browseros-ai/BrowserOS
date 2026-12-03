@@ -6,8 +6,9 @@
  *
  * Teardown is the invariant this module exists for. `stop()` runs in `finally` on every path
  * (answer, turn limit, time limit, Ctrl-C, Neo down, spend cap, a thrown error), and `attempt.json`
- * is written after it, with `neoRemoved: true` only once `stop()` resolved. The grader refuses an
- * attempt whose Neo is still up, so grading never overlaps a live browser.
+ * is written after it, with `neoRemoved: true` only once `stop()` resolved (a start that failed and
+ * could not remove what it made counts as not removed). The grader refuses an attempt whose Neo may
+ * still be up, so grading never overlaps a live browser, and the run stops there.
  *
  * pi-durable cannot say why a run stopped: a time-limit stop and Ctrl-C both end as `aborted`, a
  * spend-cap refusal as `model_error`. So every stop this module causes goes through one
@@ -25,6 +26,7 @@ import {
   type EvidenceSummary,
   NeoDownError,
   type NeoInstance,
+  NeoLeftBehindError,
   type PublicTask,
   type RunReply,
   type RunRequest,
@@ -147,6 +149,9 @@ export async function runAttempt(
   let evidence: EvidenceSummary | null = null
   let evidenceFailure: Ending | null = null
   let removeError: string | null = null
+  // A start that failed and then failed to remove what it had made hands back no instance to stop,
+  // yet part of that Neo may still be up. It must count as not removed, whatever ended the attempt.
+  let leftBehind: string | null = null
 
   try {
     try {
@@ -193,6 +198,7 @@ export async function runAttempt(
         signal: stopping.signal,
       })
     } catch (error) {
+      if (error instanceof NeoLeftBehindError) leftBehind = describe(error)
       // A start that failed is Neo down whatever it threw; so is a NeoDownError at any later stage.
       if (stage === 'start' || error instanceof NeoDownError) neoDown(error)
       // An abort names the reason itself (see `decide`); what it made a library throw is its echo.
@@ -231,17 +237,19 @@ export async function runAttempt(
     ? { steps: outcome.steps, turns: outcome.turns }
     : await countSteps(dir)
   const endedAt = clock.now()
+  const unremoved =
+    leftBehind ??
+    (removeError === null ? null : `Neo was not removed: ${removeError}`)
+  // A left-behind start that also ended the attempt as neo_down is already its detail.
+  const details = [ended.detail, unremoved].filter(
+    (text, index, all): text is string =>
+      text !== null && all.indexOf(text) === index,
+  )
   const record: AttemptRecord = {
     taskId: task.id,
     title: task.title,
     reason: ended.reason,
-    detail:
-      [
-        ended.detail,
-        removeError === null ? null : `Neo was not removed: ${removeError}`,
-      ]
-        .filter(Boolean)
-        .join('; ') || null,
+    detail: details.join('; ') || null,
     startedAt: new Date(startedAt).toISOString(),
     endedAt: new Date(endedAt).toISOString(),
     minutes: Math.round(((endedAt - startedAt) / 60_000) * 100) / 100,
@@ -249,7 +257,7 @@ export async function runAttempt(
     steps: counted.steps,
     agentUsd: budget.spent() - spentBefore,
     evidence,
-    neoRemoved: removeError === null,
+    neoRemoved: unremoved === null,
     toolsSeen: neo?.toolsSeen ?? [],
     settings,
   }

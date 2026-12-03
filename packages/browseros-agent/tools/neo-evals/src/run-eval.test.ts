@@ -303,6 +303,38 @@ describe('runEval', () => {
     expect(statuses(regraded.verdicts)).toEqual(statuses(summary.verdicts))
     expect(events.filter((event) => event.startsWith('judge:'))).toEqual([])
   })
+
+  it('stops, and says to run cleanup, when a failed start left part of its Neo behind', async () => {
+    const { models, startNeo, events } = bench({
+      neo: (taskId) => (taskId === 'fix-001' ? { leftBehind: true } : {}),
+    })
+    const lines: string[] = []
+    const summary = await runEval(
+      { tasks: TASKS, settings, runsRoot: join(root, 'runs') },
+      {
+        models,
+        startNeo,
+        clock: systemClock,
+        interrupts: quiet,
+        grade,
+        log: (line) => lines.push(line),
+      },
+    )
+    expect(statuses(summary.verdicts)).toEqual([
+      ['fix-001', 'incomplete:neo_down'],
+      ['fix-002', 'not_run'],
+    ])
+    expect(summary.stoppedBy).toBe('neo_not_removed')
+    expect(summary.verdicts[0]?.attempt).toMatchObject({
+      neoRemoved: false,
+      detail:
+        'NeoLeftBehindError: start-up of fix-001 failed, and its container could not be removed',
+    })
+    expect(events).toEqual(['start:fix-001'])
+    expect(lines).toContain(
+      'fix-001: Neo was not removed, so the task was not graded: run `cleanup`, then run it again with --tasks fix-001',
+    )
+  })
 })
 
 describe('gradeRun', () => {
