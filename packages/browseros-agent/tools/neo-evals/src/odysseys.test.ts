@@ -50,7 +50,21 @@ describe('a loaded release', () => {
   })
 })
 
+/** The checksum list of the release as it was published, whatever a test places. */
+const PUBLISHED_SUMS = sha256(releaseFiles().SHA256SUMS)
+
 describe('verification at load', () => {
+  test('refuses a cached copy with other tasks, even under a checksum list that matches them', async () => {
+    await placeRelease(
+      root,
+      releaseFiles({ 'odysseys2-tasks.json': '{"tasks":[]}' }),
+    )
+    const pins = { ...FIXTURE_PINS, sumsSha256: PUBLISHED_SUMS }
+    await expect(loadRelease(pins, root)).rejects.toThrow(
+      'SHA256SUMS is not the pinned',
+    )
+  })
+
   test('refuses a file that does not match SHA256SUMS, by name', async () => {
     const files = releaseFiles()
     await placeRelease(root, {
@@ -130,7 +144,13 @@ describe('the fetch', () => {
     // A later commit changes the tasks: only the pinned one may be loaded.
     await writeFile(join(repo, 'odysseys2-tasks.json'), '{"tasks":[]}')
     await git(repo, 'commit', '--quiet', '-am', 'later')
-    return { repo, pins: { ...FIXTURE_PINS, repo: `file://${repo}`, commit } }
+    const pins = {
+      ...FIXTURE_PINS,
+      repo: `file://${repo}`,
+      commit,
+      sumsSha256: PUBLISHED_SUMS,
+    }
+    return { repo, pins }
   }
 
   test('takes the pinned commit once, and needs no upstream after that', async () => {
