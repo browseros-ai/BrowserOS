@@ -3,8 +3,12 @@
  */
 
 import { describe, expect, it } from 'bun:test'
+import type { AssistantMessageEventStream } from '@earendil-works/pi-ai'
+import { createModels } from '@earendil-works/pi-ai/models'
+import { groqProvider } from '@earendil-works/pi-ai/providers/groq'
 import { isContextOverflow } from '@earendil-works/pi-ai/utils/overflow'
 import { isRetryableAssistantError } from '@earendil-works/pi-ai/utils/retry'
+import { budgetedModels } from './budget'
 import {
   answers,
   CREATED,
@@ -17,6 +21,34 @@ import {
 } from './testing/openai-wire'
 
 const PATHS = ['stream', 'streamSimple'] as const
+
+type Wire = ReturnType<typeof openAi>
+
+/**
+ * Makes `call` under a cap with room for exactly one. Expects the budget to stop it before it is sent: at no
+ * cost, for good, and with its hold free again. Returns what the caller reads in the reply.
+ */
+async function stoppedUnsent(
+  call: (wire: Wire) => AssistantMessageEventStream,
+): Promise<string | undefined> {
+  const wire = openAi([answers(100)], FULL_WINDOW_USD)
+  const { ask, budget, model, sent } = wire
+  let told = 0
+  budget.onRefuse(() => told++)
+
+  const reply = await call(wire).result()
+
+  expect(sent).toEqual([])
+  expect(budget.spent()).toBe(0)
+  expect([budget.refused(), told]).toEqual([true, 1])
+  expect(reply.stopReason).toBe('error')
+  expect(reply.errorMessage).toContain('out of budget')
+  // Either one would make pi-durable try again.
+  expect(isRetryableAssistantError(reply)).toBe(false)
+  expect(isContextOverflow(reply, model.contextWindow)).toBe(false)
+  expect((await ask(HELLO)).stopReason).toBe('stop')
+  return reply.errorMessage
+}
 
 describe('the request that goes out', () => {
   for (const path of PATHS)
@@ -52,6 +84,20 @@ describe('the request that goes out', () => {
     expect(statuses).toEqual([200, 200, 200])
     expect(budget.refused()).toBe(false)
   })
+
+  it('is left as pi-ai built it for another provider, whose fields are not OpenAI’s', async () => {
+    const models = createModels()
+    models.setProvider(groqProvider())
+    const { models: budgeted } = budgetedModels(models, 50)
+    const [model] = budgeted.getModels('groq')
+    if (!model) throw new Error('the pinned catalog lists no Groq model')
+    const { options, sent } = openAi([refuses(500)])
+
+    await budgeted.completeSimple(model, HELLO, options)
+
+    expect(sent).toHaveLength(1)
+    expect(sent[0]).not.toHaveProperty('service_tier')
+  })
 })
 
 /** The part of a request body these tests change. */
@@ -79,43 +125,59 @@ describe('a hook that changes the request', () => {
   for (const path of PATHS)
     for (const [what, edit] of Object.entries(edits))
       it(`is refused through ${path} before anything is sent, at no cost: it ${what}`, async () => {
-        const { budget, model, options, sent, ask } = openAi(
-          [answers(100)],
-          FULL_WINDOW_USD,
+        const why = await stoppedUnsent(({ budget, model, options }) =>
+          budget.models[path](model, HELLO, {
+            ...options,
+            onPayload: (body) => edit(body as Body),
+          }),
         )
-        let told = 0
-        budget.onRefuse(() => told++)
 
-        const reply = await budget.models[path](model, HELLO, {
-          ...options,
-          onPayload: (body) => edit(body as Body),
-        }).result()
+        expect(why).toContain('changed by a hook')
+      })
+})
 
-        expect(sent).toEqual([])
-        expect(budget.spent()).toBe(0)
-        expect([budget.refused(), told]).toEqual([true, 1])
-        expect(reply.stopReason).toBe('error')
-        expect(reply.errorMessage).toContain('out of budget')
-        expect(isRetryableAssistantError(reply)).toBe(false)
-        expect(isContextOverflow(reply, model.contextWindow)).toBe(false)
-        // Its hold is free again: the cap has room for exactly one such call.
-        expect((await ask(HELLO)).stopReason).toBe('stop')
+describe('a request without the output limit that was held for', () => {
+  const ways: Record<string, { model?: object; options?: object }> = {
+    // pi-ai takes it for a ChatGPT sign-in token, and leaves the limit out.
+    'the key does not start with sk-': {
+      options: { apiKey: 'a-sign-in-token' },
+    },
+    'the model’s compat drops it': {
+      model: { compat: { supportsMaxOutputTokens: false } },
+    },
+    'the caller’s model record raises it': {
+      model: { samplingParams: { max_output_tokens: 128_000 } },
+    },
+    'the caller’s model record clears it': {
+      model: { samplingParams: { max_output_tokens: null } },
+    },
+  }
+  for (const path of PATHS)
+    for (const [what, { model, options }] of Object.entries(ways))
+      it(`is refused through ${path} before anything is sent, at no cost: ${what}`, async () => {
+        const why = await stoppedUnsent((wire) =>
+          wire.budget.models[path]({ ...wire.model, ...model }, HELLO, {
+            ...wire.options,
+            ...options,
+          }),
+        )
+
+        expect(why).toContain('max_output_tokens')
+        expect(why).not.toContain('hook')
       })
 })
 
 describe('a call with samplingParams', () => {
   for (const path of PATHS)
-    it(`is refused through ${path}: pi-ai writes them over the finished request`, async () => {
-      const { budget, model, options, sent } = openAi([answers(100)])
+    it(`is refused through ${path}: pi-ai writes them over the finished request, even over the model`, async () => {
+      const why = await stoppedUnsent(({ budget, model, options }) =>
+        budget.models[path](model, HELLO, {
+          ...options,
+          samplingParams: { model: 'gpt-5.5-pro' },
+        }),
+      )
 
-      const reply = await budget.models[path](model, HELLO, {
-        ...options,
-        samplingParams: { max_output_tokens: 128_000 },
-      }).result()
-
-      expect(sent).toEqual([])
-      expect(budget.spent()).toBe(0)
-      expect(reply.errorMessage).toContain('out of budget')
+      expect(why).toContain('samplingParams')
     })
 })
 
@@ -167,10 +229,8 @@ describe('the output limit', () => {
           WINDOW.tokens * WINDOW.input + held * WINDOW.output,
           10,
         )
-        // Without a limit in the request, the model's own maximum is the limit.
-        const limit = sent[0]?.max_output_tokens ?? CATALOG_MAX
-        expect(limit).toBeLessThanOrEqual(held)
-        expect(limit).toBeGreaterThan(0)
+        expect(sent[0]?.max_output_tokens).toBeLessThanOrEqual(held)
+        expect(sent[0]?.max_output_tokens).toBeGreaterThan(0)
       })
 })
 

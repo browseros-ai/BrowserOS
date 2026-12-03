@@ -13,7 +13,8 @@
  *
  *   input    a full context window, or what the request itself can come to when that is more. The
  *            catalog's window is no limit: OpenAI takes longer inputs for some models, at a dearer tier
- *   output   the limit that goes out with the request, which `withinHold` sets
+ *   output   the limit that goes out with the request, which `withinHold` sets and then checks in OpenAI's
+ *            finished body
  *   prices   the dearest ones of every tier such an input can reach, at OpenAI's standard service tier,
  *            which `withinHold` pins
  *
@@ -48,9 +49,12 @@ export interface Budget {
   /**
    * The same providers, metered. One hold pays for one request, so `maxRetries` is forced to 0: a
    * caller that wants a retry makes another call. A call whose `onPayload` hook changes the body is
-   * refused; a hook may only look. So is one with `samplingParams`. A model may think in silence for as
-   * long as the caller's `signal` lets it, up to `SILENCE_LIMIT_MS`. Credentials come from the
-   * environment; a custom credential store of the wrapped collection is not carried over.
+   * refused; a hook may only look. So is one with `samplingParams`, and an OpenAI one whose body lacks the
+   * output limit that was held for, as with any key that does not start with `sk-`. Call it with this
+   * collection's own model records. pi-ai takes a reply's price, the URL and more `samplingParams` from the
+   * record it is given, and nothing here checks those. A model may think in silence for as long as the
+   * caller's `signal` lets it, up to `SILENCE_LIMIT_MS`. Credentials come from the environment; a custom
+   * credential store of the wrapped collection is not carried over.
    */
   readonly models: Models
   /**
@@ -130,11 +134,9 @@ export function budgetedModels(models: Models, capUsd: number): Budget {
     try {
       stream = call(
         withinHold(provider, options, maxTokens, {
-          onEdit() {
+          stop(problem) {
             notSent = true
-            return refuse(
-              `a hook changed the ${name} request after its cost was held`,
-            )
+            return refuse(`the ${name} request ${problem}`)
           },
           onStatus(seen) {
             status = seen
@@ -207,8 +209,8 @@ function metered(inner: Provider, send: Send): Provider {
 
 /** What `withinHold` sees of a call on its way out and back. */
 interface CallWatch {
-  /** A hook changed the body. Throws, so the call ends before it goes out. */
-  onEdit(): never
+  /** The finished body is not what was held for. Throws, so the call ends before it goes out, at no cost. */
+  stop(problem: string): never
   onStatus(status: number): void
 }
 
@@ -221,7 +223,7 @@ function withinHold(
   provider: Provider,
   options: StreamOptions | undefined,
   maxTokens: number,
-  { onEdit, onStatus }: CallWatch,
+  { stop, onStatus }: CallWatch,
 ): StreamOptions {
   const openAi = provider.id === 'openai'
   return {
@@ -238,9 +240,20 @@ function withinHold(
       // hook's additions would be in that bill but not in the messages.
       const held = JSON.stringify(payload)
       const body = (await options?.onPayload?.(payload, model)) ?? payload
-      if (JSON.stringify(body) !== held) onEdit()
+      if (JSON.stringify(body) !== held)
+        stop('was changed by a hook after its cost was held')
+      if (!openAi) return body
+      const request = body as Record<string, unknown>
+      // pi-ai leaves the limit out for a key that does not start with `sk-` (it takes it for a ChatGPT sign-in
+      // token) and for a model whose `compat` drops it. The model may then write up to its own maximum.
+      const limit = request.max_output_tokens
+      const covered = heldOutputTokens(maxTokens)
+      if (!(typeof limit === 'number' && limit <= covered))
+        stop(
+          `would go out with max_output_tokens ${limit}, but its cost was held for ${covered}`,
+        )
       // In the body too, because pi-ai's simple path drops the `serviceTier` option.
-      return openAi ? { ...(body as object), service_tier: 'default' } : body
+      return { ...request, service_tier: 'default' }
     },
     async onResponse(response, model) {
       onStatus(response.status)
@@ -300,6 +313,11 @@ function outputLimit(asked: number | undefined, model: Model<Api>): number {
 /** OpenAI takes no lower limit, so pi-ai raises a lower one to this. */
 const MIN_OUTPUT_TOKENS = 16
 
+/** The output a hold pays for: what a request may ask for at most, and what `worstCaseUsd` prices. */
+function heldOutputTokens(maxTokens: number): number {
+  return Math.max(maxTokens, MIN_OUTPUT_TOKENS)
+}
+
 /**
  * The most a call can cost: its input at the dearest input-side price and its output at the dearest output
  * price, over every tier the input can reach. The input is never put below a full window, so nothing
@@ -319,9 +337,10 @@ function worstCaseUsd(
     ...rates.flatMap((rate) => [rate.input, rate.cacheWrite, rate.cacheRead]),
   )
   const output = Math.max(...rates.map((rate) => rate.output))
-  const outputTokens = Math.max(maxTokens, MIN_OUTPUT_TOKENS)
   // Catalog prices are USD per million tokens.
-  return (inputTokens * input + outputTokens * output) / 1_000_000
+  return (
+    (inputTokens * input + heldOutputTokens(maxTokens) * output) / 1_000_000
+  )
 }
 
 /** The usage of a reply that came to its end, or null. Before an `error` or `aborted` end it may be partial. */
