@@ -3,7 +3,7 @@
 @custom-variant dark (&:is(.dark *));
 
 /*
- * BrowserClaw onboarding palette — Wiz blue/white/navy.
+ * BrowserOS neo onboarding palette — Wiz blue/white/navy.
  *
  * The shadcn primitives read --color-background, --color-foreground,
  * --color-primary, etc. We re-point those at plain app-palette variables so

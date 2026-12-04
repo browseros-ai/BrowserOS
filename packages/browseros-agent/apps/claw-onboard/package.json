@@ -3,7 +3,7 @@
   "type": "module",
   "private": true,
   "version": "0.0.19",
-  "description": "Standalone Vite app for the BrowserClaw onboarding flow.",
+  "description": "Standalone Vite app for the BrowserOS neo onboarding flow.",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",

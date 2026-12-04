@@ -371,9 +371,10 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          display_name="${PRODUCT/browserclaw/BrowserOS neo}"
           packages/browseros-agent/scripts/release/commit-update-snapshot.sh \
             "$DEFAULT_BRANCH" \
-            "chore(release): snapshot ${PRODUCT} server alpha v${VERSION}" \
+            "chore(release): snapshot ${display_name} server alpha v${VERSION}" \
             "$SNAPSHOT_PATH"
 
       - name: Publish committed alpha appcast
