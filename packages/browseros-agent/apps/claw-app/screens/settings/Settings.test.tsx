@@ -188,6 +188,7 @@ const globalDescriptors = new Map(
     'Event',
     'ResizeObserver',
     'getComputedStyle',
+    'chrome',
   ].map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)]),
 )
 
@@ -281,6 +282,25 @@ describe('Settings screen interactions', () => {
   function saveError(): string | null | undefined {
     return container.querySelector('[role="alert"]')?.textContent
   }
+
+  it('opens the current BrowserOS neo guide from Help', async () => {
+    await mount()
+    const createTab = mock(() => undefined)
+    Object.defineProperty(globalThis, 'chrome', {
+      configurable: true,
+      value: { tabs: { create: createTab } },
+    })
+    const guideButton = [...container.querySelectorAll('button')].find(
+      (button) => button.textContent?.includes('Open guide'),
+    )
+    if (!guideButton) throw new Error('missing Open guide button')
+    await act(async () => {
+      guideButton.dispatchEvent(new window.Event('click', { bubbles: true }))
+    })
+    expect(createTab).toHaveBeenCalledWith({
+      url: 'https://docs.browseros.com/',
+    })
+  })
 
   it('tests that cleaning up history also refreshes History’s agent list', async () => {
     // The confirm dialog animates; linkedom has no animation frames.
