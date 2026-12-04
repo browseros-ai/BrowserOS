@@ -1,4 +1,4 @@
-name: "Release: BrowserClaw Server"
+name: "Release: BrowserOS neo Server"
 
 on:
   push:
@@ -17,7 +17,7 @@ on:
         type: string
         default: ""
       publish_ota:
-        description: "Publish the live alpha-channel BrowserClaw server OTA release after finalization"
+        description: "Publish the live alpha-channel BrowserOS neo server OTA release after finalization"
         required: false
         type: boolean
         default: true
@@ -55,7 +55,7 @@ on:
         type: string
         default: ""
       publish_ota:
-        description: "Publish the live alpha-channel BrowserClaw server OTA release after finalization"
+        description: "Publish the live alpha-channel BrowserOS neo server OTA release after finalization"
         required: false
         type: boolean
         default: false
@@ -67,10 +67,10 @@ on:
         default: false
     outputs:
       version:
-        description: "Prepared BrowserClaw server version"
+        description: "Prepared BrowserOS neo server version"
         value: ${{ jobs.prepare.outputs.version }}
       tag:
-        description: "Prepared BrowserClaw server tag"
+        description: "Prepared BrowserOS neo server tag"
         value: ${{ jobs.prepare.outputs.tag }}
       release_sha:
         description: "Immutable source commit"
@@ -220,7 +220,7 @@ jobs:
           NOTES_FILE="/tmp/release-notes.md"
 
           if [ -z "$PREVIOUS_TAG" ]; then
-            echo "Initial BrowserClaw Server release." > "$CHANGELOG_FILE"
+            echo "Initial BrowserOS neo Server release." > "$CHANGELOG_FILE"
           else
             git log "$PREVIOUS_TAG..$RELEASE_SHA" --pretty=format:"- %s (%h)" > "$CHANGELOG_FILE"
             if [ ! -s "$CHANGELOG_FILE" ]; then
@@ -244,7 +244,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          TITLE="BrowserClaw Server - v$VERSION"
+          TITLE="BrowserOS neo Server - v$VERSION"
           RELEASE_SHA="${{ steps.release.outputs.release_sha }}"
 
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
@@ -464,7 +464,7 @@ jobs:
         working-directory: packages/browseros
         run: uv run browseros release component stamp --component claw-server-rust --version "$VERSION"
 
-      - name: Build BrowserClaw server
+      - name: Build BrowserOS neo server
         if: ${{ steps.recover.outputs.recovered != 'true' }}
         shell: bash
         working-directory: packages/browseros-agent
@@ -507,14 +507,14 @@ jobs:
           project_key = os.environ["CLAW_POSTHOG_KEY"].encode()
           binary = binary_path.read_bytes()
           if project_key not in binary:
-              raise SystemExit("Compiled BrowserClaw server does not contain CLAW_POSTHOG_KEY")
+              raise SystemExit("Compiled BrowserOS neo server does not contain CLAW_POSTHOG_KEY")
           playwright_run = os.environ["CLAW_PLAYWRIGHT_RUN"]
           enabled = b"browseros-claw-playwright-run=1;" in binary
           disabled = b"browseros-claw-playwright-run=0;" in binary
           # Older source refs have no marker and cannot serve Playwright.
           if enabled != (playwright_run == "1") or (enabled and disabled):
               raise SystemExit(
-                  f"Compiled BrowserClaw server does not match CLAW_PLAYWRIGHT_RUN={playwright_run}"
+                  f"Compiled BrowserOS neo server does not match CLAW_PLAYWRIGHT_RUN={playwright_run}"
               )
           PY
 
@@ -682,7 +682,7 @@ jobs:
       - name: Install R2 client
         run: python -m pip install "boto3>=1.35.1,<2"
 
-      - name: Upload immutable BrowserClaw server resources
+      - name: Upload immutable BrowserOS neo server resources
         env:
           CLAW_PLAYWRIGHT_RUN: ${{ inputs.playwright_run && '1' || '0' }}
           R2_ENDPOINT: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
@@ -720,7 +720,7 @@ jobs:
               # Versioned releases can predate the marker. Only opt-in requires it here.
               if enabled != (playwright_run == "1") or (enabled and disabled):
                   raise SystemExit(
-                      f"{target}: BrowserClaw server ZIP does not match CLAW_PLAYWRIGHT_RUN={playwright_run}"
+                      f"{target}: BrowserOS neo server ZIP does not match CLAW_PLAYWRIGHT_RUN={playwright_run}"
                   )
 
           def existing_object(key: str):
@@ -765,7 +765,7 @@ jobs:
           }
           for target, path in paths.items():
               if not path.is_file():
-                  raise SystemExit(f"Missing BrowserClaw server resource zip: {path}")
+                  raise SystemExit(f"Missing BrowserOS neo server resource zip: {path}")
               verify_playwright_run(path.read_bytes(), target)
 
           for target, path in paths.items():
@@ -820,7 +820,7 @@ jobs:
           set -euo pipefail
           mapfile -t assets < <(find dist/claw-server -maxdepth 1 -name 'browseros-claw-server-rust-resources-*.zip' | sort)
           if [ "${#assets[@]}" -ne 5 ]; then
-            echo "::error::Expected 5 BrowserClaw server resource zips, found ${#assets[@]}"
+            echo "::error::Expected 5 BrowserOS neo server resource zips, found ${#assets[@]}"
             exit 1
           fi
           if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
@@ -828,7 +828,7 @@ jobs:
               --draft \
               --target "$RELEASE_SHA" \
               --generate-notes \
-              --title "BrowserClaw Server - v$VERSION"
+              --title "BrowserOS neo Server - v$VERSION"
           fi
           # A deferred build never finalizes, so it may write only to a private
           # draft bound to this source. The resolver can reuse a same-source tag
@@ -970,7 +970,7 @@ jobs:
           with zipfile.ZipFile(path) as archive:
               binary = archive.read(f"resources/bin/browseros-claw-server{extension}")
           if b"browseros-claw-playwright-run=1;" in binary:
-              raise SystemExit(f"{target}: cannot finalize a Playwright-enabled BrowserClaw server")
+              raise SystemExit(f"{target}: cannot finalize a Playwright-enabled BrowserOS neo server")
           PY
           done
 
@@ -986,7 +986,7 @@ jobs:
           else
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git tag -a "$RELEASE_TAG" -m "BrowserClaw Server - v$VERSION" "$RELEASE_SHA"
+            git tag -a "$RELEASE_TAG" -m "BrowserOS neo Server - v$VERSION" "$RELEASE_SHA"
             git push origin "refs/tags/$RELEASE_TAG"
           fi
 
@@ -1085,8 +1085,14 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          if [ "$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft')" = "true" ]; then
-            gh release edit "$RELEASE_TAG" --draft=false --latest=false
+          title="BrowserOS neo Server - v$VERSION"
+          release="$(gh release view "$RELEASE_TAG" --json isDraft,name)"
+          is_draft="$(jq -r '.isDraft' <<< "$release")"
+          current_title="$(jq -r '.name' <<< "$release")"
+          if [ "$is_draft" = "true" ]; then
+            gh release edit "$RELEASE_TAG" --title "$title" --draft=false --latest=false
+          elif [ "$current_title" != "$title" ]; then
+            gh release edit "$RELEASE_TAG" --title "$title"
           fi
 
   publish-ota:
@@ -1142,7 +1148,7 @@ jobs:
 
       - uses: astral-sh/setup-uv@v8.3.2
 
-      - name: Reflect Claw server version on main via PR
+      - name: Reflect BrowserOS neo server version on main via PR
         env:
           DEFAULT_BRANCH: ${{ steps.source.outputs.default_branch }}
           GH_TOKEN: ${{ secrets.RELEASE_REFLECT_TOKEN || github.token }}
@@ -1152,6 +1158,7 @@ jobs:
           cargo_toml="packages/browseros-agent/apps/claw-server/Cargo.toml"
           lock="packages/browseros-agent/Cargo.lock"
           branch="chore-bump-claw-server-v${VERSION}"
+          title="chore: bump BrowserOS neo server version to ${VERSION}"
 
           git fetch origin "$DEFAULT_BRANCH" --no-tags
           git checkout -B "$DEFAULT_BRANCH" "origin/$DEFAULT_BRANCH"
@@ -1160,7 +1167,7 @@ jobs:
           if [ "$current" != "$VERSION" ]; then
             newest="$(printf '%s\n%s\n' "$current" "$VERSION" | sort -V | tail -n 1)"
             if [ "$newest" = "$current" ]; then
-              echo "Claw server source is already newer than released version $VERSION"
+              echo "BrowserOS neo server source is already newer than released version $VERSION"
               exit 0
             fi
           fi
@@ -1173,7 +1180,7 @@ jobs:
             pr_url="$(gh pr list --state open --head "$branch" --json url --jq '.[0].url // ""')"
             if [ -z "$pr_url" ]; then
               pr_url="$(gh pr create \
-                --title "chore: bump Claw server version to ${VERSION}" \
+                --title "$title" \
                 --body "Reflects the published claw-server/v${VERSION} resources." \
                 --base "$DEFAULT_BRANCH" \
                 --head "$branch")"
@@ -1187,11 +1194,11 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -b "$branch"
           git add "$cargo_toml" "$lock"
-          git commit -m "chore: bump Claw server version to ${VERSION}"
+          git commit -m "$title"
           head_sha="$(git rev-parse HEAD)"
           git push origin "$branch"
           pr_url="$(gh pr create \
-            --title "chore: bump Claw server version to ${VERSION}" \
+            --title "$title" \
             --body "Reflects the published claw-server/v${VERSION} resources." \
             --base "$DEFAULT_BRANCH" \
             --head "$branch")"
