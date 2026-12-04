@@ -1,8 +1,8 @@
 /* tslint:disable */
 /* eslint-disable */
 /**
- * BrowserClaw API
- * Implementation-neutral REST contract shared by BrowserClaw clients and servers.
+ * BrowserOS neo API
+ * Implementation-neutral REST contract shared by BrowserOS neo clients and servers.
  *
  * The version of the OpenAPI document: 1.0.0
  *
