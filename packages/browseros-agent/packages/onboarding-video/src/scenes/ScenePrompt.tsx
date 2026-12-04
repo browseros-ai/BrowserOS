@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  *
  * Scene 03: the prompt. The reader watches the operator type a real
- * BrowserClaw instruction into the terminal, character by character.
+ * BrowserOS neo instruction into the terminal, character by character.
  * On enter, an MCP packet leaves the terminal and travels to the
  * cockpit's landing-dot area.
  */
@@ -17,7 +17,7 @@ import { SceneLabel } from '../components/SceneLabel'
 import { palette } from '../palette'
 
 const PROMPT =
-  '> use browserclaw to book me the cheapest morning flight from SFO to NYC next Friday.'
+  '> use BrowserOS neo to book me the cheapest morning flight from SFO to NYC next Friday.'
 
 // Typewriter timing: prompt appears character by character over ~90 frames (3s).
 const TYPE_START = 0
