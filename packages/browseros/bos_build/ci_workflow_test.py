@@ -2563,8 +2563,9 @@ class DeferredComponentAttachmentTest(unittest.TestCase):
         title = "BrowserOS neo Server - v1.2.3"
         for draft, name, expected in (
             (True, "Old server title", [["--title", title, "--draft=false", "--latest=false"]]),
-            (False, "Old server title", [["--title", title]]),
+            (False, "BrowserClaw Server - v1.2.3", [["--title", title]]),
             (False, title, []),
+            (False, "Custom server release", []),
         ):
             with self.subTest(draft=draft, name=name):
                 result, calls = self.run_release_step(
