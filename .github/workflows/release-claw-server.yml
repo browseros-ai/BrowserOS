@@ -1091,7 +1091,7 @@ jobs:
           current_title="$(jq -r '.name' <<< "$release")"
           if [ "$is_draft" = "true" ]; then
             gh release edit "$RELEASE_TAG" --title "$title" --draft=false --latest=false
-          elif [ "$current_title" != "$title" ]; then
+          elif [ "$current_title" = "BrowserClaw Server - v$VERSION" ]; then
             gh release edit "$RELEASE_TAG" --title "$title"
           fi
 
