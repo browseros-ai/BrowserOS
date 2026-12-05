@@ -830,9 +830,86 @@ export function kindOf(
     return { is: 'wrapper' }
   if (onTop.contains(subject) || onTop === document.documentElement)
     return { is: 'nothing' }
+  const naming = namingControl(world, subject, chain)
+  if (naming)
+    return { is: 'control', ref: world.refs.forElement(naming, world.seq) }
   const clear = clearPoint(subject)
   if (clear) return { is: 'partial', position: clear }
   return { is: 'page' }
+}
+
+/**
+ * The control that the target names and that takes the target's press: what is on top is, or is
+ * in, a control whose accessible name holds the target's whole text as words, and the nearest
+ * element holding both the target and that control holds no other control. A custom accordion or
+ * method list draws an item's click area as a zero-size button's `::before` over the whole item
+ * (Stripe Checkout's payment methods: "Card" under its button "Pay with card"), so a press on the
+ * item's text lands on that button, which the page made to take it. A control from anywhere else,
+ * whatever it says, stays a cover to answer: pressing through another control is the clickjack the
+ * hit test exists to refuse. A target that is a control itself is never named this way: the nearest
+ * element holding both then holds two controls.
+ */
+function namingControl(
+  world: World,
+  subject: Element,
+  chain: readonly Element[],
+): Element | undefined {
+  const control = chain.find(coverControl)
+  if (!control || isFrame(control)) return undefined
+  const text = (subject.textContent ?? '').replace(/\s+/g, ' ').trim()
+  if (!/[\p{L}\p{N}]/u.test(text) || text.length > MAX_NAMING_TEXT)
+    return undefined
+  const name = world.injected.utils
+    .getElementAccessibleNameText(control, false)
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!wordsIn(name, text)) return undefined
+  let holder: Element | undefined = parentOrHost(subject)
+  while (holder && !composedHolds(holder, control))
+    holder = parentOrHost(holder)
+  if (
+    !holder ||
+    holder === document.body ||
+    holder === document.documentElement
+  )
+    return undefined
+  // A walk cut at its bound may miss a second control: then nothing is named.
+  const inside = composedDescendants(holder)
+  if (inside.length >= MAX_WALKED) return undefined
+  const controls = inside.filter(coverControl)
+  return controls.every(
+    (other) => other === control || composedHolds(control, other),
+  )
+    ? control
+    : undefined
+}
+
+/** The longest target text a control's name may stand for: a label, not a paragraph. */
+const MAX_NAMING_TEXT = 80
+
+/** Whether `text` stands in `name` as whole words, whatever the case. */
+function wordsIn(name: string, text: string): boolean {
+  const lower = name.toLocaleLowerCase()
+  const want = text.toLocaleLowerCase()
+  const edge = /[\p{L}\p{N}]/u
+  for (
+    let at = lower.indexOf(want);
+    at >= 0;
+    at = lower.indexOf(want, at + 1)
+  ) {
+    const before = lower[at - 1]
+    const after = lower[at + want.length]
+    if ((!before || !edge.test(before)) && (!after || !edge.test(after)))
+      return true
+  }
+  return false
+}
+
+/** Whether `inner` is `outer` or in its composed tree, across shadow roots. */
+function composedHolds(outer: Element, inner: Element): boolean {
+  for (let at: Element | undefined = inner; at; at = parentOrHost(at))
+    if (at === outer) return true
+  return false
 }
 
 /**
@@ -890,6 +967,30 @@ export type OwnChoice = {
 }
 
 /**
+ * The control the target names (`namingControl`), only as the cover that stood its checks, as a
+ * wrapper: one that just arrived may be a veil on its way somewhere. It takes the press at the
+ * target's own point, which is where the page drew it to take one.
+ */
+function namedPress(
+  world: World,
+  output: FailureOutput,
+  target: Element,
+  chain: readonly Element[],
+  point: Point,
+  allowed: OwnAllowed,
+): OwnChoice | undefined {
+  if (coverNumber(coverRoot(target, chain)) !== allowed.wrapper)
+    return undefined
+  const control = namingControl(world, target, chain)
+  if (!control) return undefined
+  return {
+    element: control,
+    point,
+    press: { case: 'control', markup: output.previewNode(control) },
+  }
+}
+
+/**
  * Covered-click C, the presses that land by themselves: what of `target`'s own may take a press
  * the interceptor refused at `point`. It goes by the covered answer's own kinds (`kindOf`), so
  * Neo presses where its answer would have told the agent to:
@@ -899,7 +1000,9 @@ export type OwnChoice = {
  *   radio or a switch, whose state shows what the press did. Over any other control a wrapper
  *   may be a blank veil, and a parent's text holds its button's own text, so no test of what
  *   the wrapper draws tells the two apart: the answer comes;
- * - a clear point of it, the one the answer prints, for a target whose point cannot matter.
+ * - a clear point of it, the one the answer prints, for a target whose point cannot matter;
+ * - the control it names, the one control of the item that holds both, drawn over it to take its
+ *   press: only the cover `allowed.wrapper` names, at the target's point (`namedPress`).
  * Never a frame, another control's label, or anything foreign. `undefined`: the answer comes.
  */
 export function ownPress(
@@ -946,6 +1049,8 @@ export function ownPress(
       press: { case: 'wrapper', markup: output.previewNode(onTop), checked },
     }
   }
+  if (kind.is === 'control')
+    return namedPress(world, output, target, chain, point, allowed)
   if (kind.is === 'partial') {
     const role = world.injected.utils.getAriaRole(target) ?? ''
     if (!POINT_ROLES.has(role) && target.localName !== 'summary')

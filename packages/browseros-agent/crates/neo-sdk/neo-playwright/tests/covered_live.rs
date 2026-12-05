@@ -566,6 +566,61 @@ async fn tests_that_a_target_with_no_point_role_is_not_pressed_at_a_clear_point(
     result
 }
 
+/// An accordion item's title under the item's own click area, a zero-size button "Pay with card"
+/// whose `::before` covers the item: the button is named for the title and is the item's one
+/// control, so it takes the press by itself, with one trusted click and the call log's line.
+#[tokio::test]
+#[ignore = "needs BrowserOS with CDP on BROWSEROS_CDP_PORT"]
+async fn tests_that_the_control_named_for_the_target_takes_its_press() -> TestResult {
+    let shape = Shape::shape("namedcontrol").await?;
+    let result = async {
+        shape.click("#target").await?;
+        assert!(
+            noted(
+                &shape,
+                "  the control named for it takes the press: <button"
+            ),
+            "{:?}",
+            notes(&shape)
+        );
+        assert_eq!(presses(&shape), 1, "one press, one line");
+        assert_eq!(shape.log().await?, ["control"]);
+        TestResult::Ok(())
+    }
+    .await;
+    shape.close().await;
+    result
+}
+
+/// A control that is not the target's is never pressed through, however it is drawn: one whose
+/// name does not hold the title ("Subscribe and pay" over "Bank"), and the named one in an item
+/// that holds a second control (a Terms link). The covered answer comes as a cover of the page,
+/// nothing saw a click, and the page stays.
+#[tokio::test]
+#[ignore = "needs BrowserOS with CDP on BROWSEROS_CDP_PORT"]
+async fn tests_that_a_control_not_named_for_the_target_is_not_pressed() -> TestResult {
+    each_shape(
+        &["foreigncontrol", "twocontrols"],
+        |shape, name| async move {
+            let result = async {
+                let (message, cover) = covered(shape.click("#target").await)?;
+                if text(&cover, "kind") == "control" || presses(&shape) != 0 {
+                    return Err(format!("{message}\n{:?}", notes(&shape)).into());
+                }
+                let log = shape.log().await?;
+                let path = shape.run.eval(&shape.page, "location.pathname").await?;
+                if !log.is_empty() || path != json!("/covered/covered.html") {
+                    return Err(format!("{name}: saw {log:?}, at {path}").into());
+                }
+                TestResult::Ok(())
+            }
+            .await;
+            (shape, result)
+        },
+    )
+    .await
+}
+
 /// A button under its parent's blank veil: its own wrapper, but a button has no state to show
 /// what a press on the wrapper did, so nothing is pressed and the covered answer comes.
 #[tokio::test]
