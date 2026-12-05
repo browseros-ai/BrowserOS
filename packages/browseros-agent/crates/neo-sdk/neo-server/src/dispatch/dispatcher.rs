@@ -1273,10 +1273,15 @@ mod read_only_tests {
         "page.addLocatorHandler",
         "page.ariaSnapshot",
         "page.ariaSnapshotJSON",
+        // Audited: switches `Runtime` on and straight off on the page's session to read the
+        // console history the browser stores, the window core's own action harvest opens; the
+        // page and its tab are left as they were.
+        "page.consoleMessages",
         "page.content",
         "page.frames",
         "page.locatorHandlerTriggered",
         "page.opener",
+        "page.pageErrors",
         "page.pdf",
         "page.removeLocatorHandler",
         "page.resolveLocatorHandler",

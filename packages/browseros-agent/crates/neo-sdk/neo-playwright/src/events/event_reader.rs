@@ -12,7 +12,7 @@ use crate::events::event_hub::EventRecord;
 use crate::events::file_chooser::FileChooser;
 use crate::events::frame_lifecycle::{EventFrame, FrameLifecycle};
 use crate::events::page_event::{
-    DialogId, DialogKind, DialogOpened, Location, OpenedPage, PageEvent, WindowKind,
+    self, DialogId, DialogKind, DialogOpened, Location, OpenedPage, PageEvent, WindowKind,
 };
 use crate::events::run_events::QueuedCall;
 use crate::events::{PageEventKind, Subscription};
@@ -192,7 +192,7 @@ struct Dialog {
 /// Playwright's `ConsoleMessage`: `type()`, `text()`, `args()`, `location()`, `timestamp()`.
 #[derive(Debug, Serialize, TS)]
 #[ts(rename = "ConsoleInfo")]
-struct ConsoleMessage {
+pub(crate) struct ConsoleMessage {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     worker: Option<super::worker_table::WorkerInfo>,
@@ -218,10 +218,39 @@ struct ConsoleArgument {
 /// The `Error` Playwright's `pageerror` passes.
 #[derive(Debug, Serialize, TS)]
 #[ts(rename = "PageErrorInfo")]
-struct PageError {
+pub(crate) struct PageError {
     name: String,
     message: String,
     stack: String,
+}
+
+/// The wire form of a recorded console message, as an event and as `page.consoleMessages()`
+/// hands it out.
+pub(crate) fn console_info(message: &page_event::ConsoleMessage) -> ConsoleMessage {
+    ConsoleMessage {
+        worker: message.worker.clone(),
+        kind: message.kind.clone(),
+        text: message.text.clone(),
+        args: message
+            .args
+            .iter()
+            .map(|arg| ConsoleArgument {
+                value: arg.value.clone().map(SerializedValue),
+                preview: arg.preview.clone(),
+            })
+            .collect(),
+        location: message.location.clone(),
+        timestamp: message.timestamp,
+    }
+}
+
+/// The wire form of a recorded page error, as an event and as `page.pageErrors()` hands it out.
+pub(crate) fn page_error_info(error: &page_event::PageError) -> PageError {
+    PageError {
+        name: error.name.clone(),
+        message: error.message.clone(),
+        stack: error.stack.clone(),
+    }
 }
 
 /// Playwright's `Download`: `url()` and `suggestedFilename()`. `id` is the browser's download
@@ -639,29 +668,11 @@ fn plain(event: &PageEvent, page: PageHandle) -> Option<Payload> {
         PageEvent::Crashed(_) => Payload::Crash { page },
         PageEvent::Console(message) => Payload::Console {
             page,
-            message: ConsoleMessage {
-                worker: message.worker.clone(),
-                kind: message.kind.clone(),
-                text: message.text.clone(),
-                args: message
-                    .args
-                    .iter()
-                    .map(|arg| ConsoleArgument {
-                        value: arg.value.clone().map(SerializedValue),
-                        preview: arg.preview.clone(),
-                    })
-                    .collect(),
-                location: message.location.clone(),
-                timestamp: message.timestamp,
-            },
+            message: console_info(message),
         },
         PageEvent::PageError(error) => Payload::PageError {
             page,
-            error: PageError {
-                name: error.name.clone(),
-                message: error.message.clone(),
-                stack: error.stack.clone(),
-            },
+            error: page_error_info(error),
         },
         PageEvent::Download(download) => Payload::Download {
             page,

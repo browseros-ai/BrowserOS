@@ -1172,6 +1172,127 @@ async fn tests_that_console_and_page_errors_reach_listeners_outside_hosted_mode(
     .await
 }
 
+/// `page.consoleMessages()` and `page.pageErrors()` read what the page logged before anyone
+/// asked, with no listener: one `Runtime.enable` (the browser replays its history before it
+/// answers) and the `Runtime.disable` right after, so reporting is not left on. Hosted
+/// BrowserOS reports neither, so both refuse there.
+#[tokio::test]
+#[ignore = "needs BrowserOS with CDP on BROWSEROS_CDP_PORT"]
+async fn tests_that_console_history_reads_what_the_page_logged_before_anyone_asked() -> TestResult {
+    let hosted = env::var("BROWSERCLAW_HOSTED_MODE").is_ok_and(|mode| mode == "1");
+    with_page(|run, server, page| async move {
+        let result =
+            async {
+                open(&run, &page, &server.url("/popups.html")).await?;
+                run.click(&page, "#log").await?;
+                // The click's error is thrown from a timer; let it land before reading.
+                time::sleep(Duration::from_millis(200)).await;
+                run.record_methods();
+                let messages = run
+                    .invoke("page.consoleMessages", json!({ "page": brand(&page) }))
+                    .await;
+                let errors = run
+                    .invoke(
+                        "page.pageErrors",
+                        json!({ "page": brand(&page), "filter": "all" }),
+                    )
+                    .await;
+                let methods = run.recorded_methods();
+                if hosted {
+                    for read in [messages, errors] {
+                        let refused = read.err().ok_or("hosted mode refuses the read")?;
+                        assert_eq!(
+                            refused.error_code(),
+                            Some(ErrorCode::Unsupported),
+                            "{refused:?}"
+                        );
+                    }
+                    return Ok(());
+                }
+                let messages = messages?;
+                let logged = messages["messages"]
+                    .as_array()
+                    .ok_or(format!("a message list: {messages}"))?;
+                let clicked = logged
+                    .iter()
+                    .find(|message| message["text"] == json!("clicked 7"))
+                    .ok_or(format!("the click's log: {messages}"))?;
+                assert_eq!(clicked["type"], json!("log"));
+                let errors = errors?;
+                let thrown = errors["errors"]
+                    .as_array()
+                    .ok_or(format!("an error list: {errors}"))?;
+                assert!(
+                    thrown.iter().any(|error| error["name"] == json!("Error")
+                        && error["message"] == json!("boom")),
+                    "the timer's error: {errors}"
+                );
+                let toggles: Vec<&String> = methods
+                    .iter()
+                    .filter(|method| method.starts_with("Runtime.") || method.starts_with("Log."))
+                    .collect();
+                assert_eq!(
+                    toggles,
+                    [
+                        "Runtime.enable",
+                        "Runtime.disable",
+                        "Runtime.enable",
+                        "Runtime.disable"
+                    ],
+                    "each read switches reporting on and straight off: {methods:?}"
+                );
+                Ok(())
+            }
+            .await;
+        (run, result)
+    })
+    .await
+}
+
+/// While a lease holds `Runtime` on for something that records no console messages (here a
+/// `pageerror` listener; `exposeBinding` takes the same lease), the browser replays nothing and
+/// the event log holds no messages: `page.consoleMessages()` refuses rather than answer an empty
+/// list, and `page.pageErrors()` returns what its listener recorded.
+#[tokio::test]
+#[ignore = "needs BrowserOS with CDP on BROWSEROS_CDP_PORT"]
+async fn tests_that_a_history_read_nothing_recorded_refuses_instead_of_answering_empty()
+-> TestResult {
+    if console_skipped_in_hosted_mode() {
+        return Ok(());
+    }
+    with_page(|run, server, page| async move {
+        let result = async {
+            open(&run, &page, &server.url("/popups.html")).await?;
+            run.invoke(
+                "events.listen",
+                json!({ "page": brand(&page), "event": "pageerror", "enabled": true, "since": now_ms()? }),
+            )
+            .await?;
+            run.click(&page, "#log").await?;
+            time::sleep(Duration::from_millis(200)).await;
+            let refused = run
+                .invoke("page.consoleMessages", json!({ "page": brand(&page) }))
+                .await
+                .err()
+                .ok_or("a read nothing recorded is refused, not answered empty")?;
+            assert_eq!(refused.error_code(), Some(ErrorCode::Unsupported), "{refused:?}");
+            let errors = run
+                .invoke("page.pageErrors", json!({ "page": brand(&page) }))
+                .await?;
+            assert!(
+                errors["errors"]
+                    .as_array()
+                    .is_some_and(|errors| errors.iter().any(|error| error["message"] == json!("boom"))),
+                "the listener's record: {errors}"
+            );
+            Ok(())
+        }
+        .await;
+        (run, result)
+    })
+    .await
+}
+
 /// Upstream emits `popup` for a popup its page closed in the same task, with a page already
 /// closed. The tab is gone before any listing names it, so Neo hands it out by the native tab id
 /// its target carried, and the context no longer lists it.

@@ -271,7 +271,12 @@ declare global {
  *   `download.path()` returned. A `{ name, mimeType, buffer }` payload needs no folder and totals
  *   under 10 MiB a call. A directory upload needs its tab in front, which the tabs Neo opens for
  *   a script never are.
- * - In hosted BrowserOS a script receives no console messages and no page errors, by design.
+ * - `page.consoleMessages()` and `page.pageErrors()` read, when called, what the browser still
+ *   stores for the page's current document, so `{ filter: 'all' }` returns no earlier document's.
+ *   While a `console` or `pageerror` listener is attached they return what it recorded instead,
+ *   and while only an exposed binding (or the other kind's listener) is, they refuse.
+ * - In hosted BrowserOS a script receives no console messages and no page errors, by design, and
+ *   `page.consoleMessages()` and `page.pageErrors()` refuse.
  */
 
 /**
