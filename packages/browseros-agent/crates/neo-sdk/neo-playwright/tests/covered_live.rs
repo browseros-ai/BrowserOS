@@ -594,13 +594,21 @@ async fn tests_that_the_control_named_for_the_target_takes_its_press() -> TestRe
 
 /// A control that is not the target's is never pressed through, however it is drawn: one whose
 /// name does not hold the title ("Subscribe and pay" over "Bank"), and the named one in an item
-/// that holds a second control (a Terms link). The covered answer comes as a cover of the page,
+/// that holds a second control (a Terms link), in the open or in a closed shadow root no walk can
+/// read; a link target inside a control named for it, under that control's overlay; and a title that
+/// draws only an icon and hides the control's name. The covered answer comes as a cover of the page,
 /// nothing saw a click, and the page stays.
 #[tokio::test]
 #[ignore = "needs BrowserOS with CDP on BROWSEROS_CDP_PORT"]
 async fn tests_that_a_control_not_named_for_the_target_is_not_pressed() -> TestResult {
     each_shape(
-        &["foreigncontrol", "twocontrols"],
+        &[
+            "foreigncontrol",
+            "twocontrols",
+            "closedcontrol",
+            "nestedcontrol",
+            "hiddentext",
+        ],
         |shape, name| async move {
             let result = async {
                 let (message, cover) = covered(shape.click("#target").await)?;

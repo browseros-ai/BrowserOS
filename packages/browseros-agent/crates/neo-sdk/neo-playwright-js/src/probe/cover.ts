@@ -846,8 +846,8 @@ export function kindOf(
  * (Stripe Checkout's payment methods: "Card" under its button "Pay with card"), so a press on the
  * item's text lands on that button, which the page made to take it. A control from anywhere else,
  * whatever it says, stays a cover to answer: pressing through another control is the clickjack the
- * hit test exists to refuse. A target that is a control itself is never named this way: the nearest
- * element holding both then holds two controls.
+ * hit test exists to refuse. A target that is a control, or sits inside the control on top, keeps
+ * its own action. Only the text the target draws counts, never text it hides.
  */
 function namingControl(
   world: World,
@@ -856,7 +856,11 @@ function namingControl(
 ): Element | undefined {
   const control = chain.find(coverControl)
   if (!control || isFrame(control)) return undefined
-  const text = (subject.textContent ?? '').replace(/\s+/g, ' ').trim()
+  // A target that is a control, or is inside the one on top, has its own action: the control on
+  // top is never pressed for it.
+  if (coverControl(subject) || composedHolds(control, subject)) return undefined
+  // The text the target draws, never text it hides, which could name another action's control.
+  const text = renderedText(subject).replace(/\s+/g, ' ').trim()
   if (!/[\p{L}\p{N}]/u.test(text) || text.length > MAX_NAMING_TEXT)
     return undefined
   const name = world.injected.utils
@@ -873,9 +877,15 @@ function namingControl(
     holder === document.documentElement
   )
     return undefined
-  // A walk cut at its bound may miss a second control: then nothing is named.
+  // A walk cut at its bound, or a component whose shadow root this world cannot read (a closed
+  // one, known as `drawsUnseen` knows it), may hide a second control: then nothing is named.
+  // Inside the control itself, anything is the control's.
   const inside = composedDescendants(holder)
   if (inside.length >= MAX_WALKED) return undefined
+  const unread = (element: Element) =>
+    element.localName.includes('-') && mayCarryRoot(element)
+  if (inside.some((at) => unread(at) && !composedHolds(control, at)))
+    return undefined
   const controls = inside.filter(coverControl)
   return controls.every(
     (other) => other === control || composedHolds(control, other),

@@ -355,6 +355,30 @@ const shapes = {
     stage.innerHTML = accordion('Card', 'Pay with card', '<a href="/elsewhere/terms" style="position: relative; z-index: 1">Terms</a>')
     document.querySelector('#item button').addEventListener('click', log('control'))
   },
+  nestedcontrol() {
+    // The target is a link "Card" inside a control named "Remove Card" whose own overlay covers
+    // it: the link keeps its own action, so the control on top is not pressed for it.
+    stage.innerHTML = `<style>#item { position: relative; width: 320px; padding: 12px }
+      #item .area { position: absolute; inset: 0 }</style>
+      <div id="item" role="button" aria-label="Remove Card" tabindex="0"><a id="target" href="/elsewhere/card">Card</a><div class="area"></div></div>`
+    document.getElementById('item').addEventListener('click', log('control'))
+    document.getElementById('target').addEventListener('click', log('target'))
+  },
+  hiddentext() {
+    // The title draws only an icon and hides "Subscribe and pay": only drawn text names a control,
+    // so the "Subscribe and pay" button on top is not pressed for it.
+    stage.innerHTML = accordion('<span style="display: inline-block; width: 16px; height: 16px; background: #888"></span><span style="display: none">Subscribe and pay</span>', 'Subscribe and pay')
+    document.querySelector('#item button').addEventListener('click', log('control'))
+  },
+  closedcontrol() {
+    // The named item, but a component with a closed shadow root holds a second control (a Terms
+    // link) that no walk from here can see: the item may not be that button's alone, so nothing
+    // is named and nothing is pressed.
+    stage.innerHTML = accordion('Card', 'Pay with card', '<x-terms></x-terms>')
+    const root = document.querySelector('x-terms').attachShadow({ mode: 'closed' })
+    root.innerHTML = '<a href="/elsewhere/terms" style="position: relative; z-index: 1">Terms</a>'
+    document.querySelector('#item button').addEventListener('click', log('control'))
+  },
   wrapperdead() {
     // The same blank wrapper with nothing behind it: a press on it changes nothing.
     stage.innerHTML = `<style>.option { position: relative; width: 200px; height: 40px }

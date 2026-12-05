@@ -9286,7 +9286,9 @@ ${value.stack}`;
     const control = chain.find(coverControl);
     if (!control || isFrame(control))
       return;
-    const text = (subject.textContent ?? "").replace(/\s+/g, " ").trim();
+    if (coverControl(subject) || composedHolds(control, subject))
+      return;
+    const text = renderedText(subject).replace(/\s+/g, " ").trim();
     if (!/[\p{L}\p{N}]/u.test(text) || text.length > MAX_NAMING_TEXT)
       return;
     const name = world.injected.utils.getElementAccessibleNameText(control, false).replace(/\s+/g, " ").trim();
@@ -9299,6 +9301,9 @@ ${value.stack}`;
       return;
     const inside = composedDescendants(holder);
     if (inside.length >= MAX_WALKED)
+      return;
+    const unread = (element) => element.localName.includes("-") && mayCarryRoot(element);
+    if (inside.some((at) => unread(at) && !composedHolds(control, at)))
       return;
     const controls = inside.filter(coverControl);
     return controls.every((other) => other === control || composedHolds(control, other)) ? control : undefined;
