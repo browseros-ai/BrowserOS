@@ -67,6 +67,12 @@ const leavesAt = (ms) => {
   setTimeout(() => cover.remove(), ms)
   return cover
 }
+// An accordion item: its title (the target) under a zero-size button whose ::before covers the
+// item, as a payment-method list draws its click area. `more` adds to the item.
+const accordion = (title, name, more = '') => `<style>#item { position: relative; width: 320px; padding: 12px }
+  #item .area { width: 0; height: 0; padding: 0; border: 0; background: none }
+  #item .area::before { content: ''; position: absolute; inset: 0; cursor: pointer }</style>
+  <div id="item"><div id="target">${title}</div>${more}<div><button type="button" class="area" aria-label="${name}"></button></div></div>`
 const shapes = {
   leaves3() {
     leavesAt(3000)
@@ -329,6 +335,49 @@ const shapes = {
     stage.innerHTML = `<style>#card::after { content: ''; position: absolute; inset: 0 }</style>
       <a href="/elsewhere/card" id="card" style="position: relative; display: block; width: 200px; height: 40px"><input type="radio" id="target" name="size" style="margin: 12px; width: 13px; height: 13px"></a>`
     document.getElementById('target').addEventListener('click', log('target'))
+  },
+  namedcontrol() {
+    // An accordion item whose click area is a zero-size button's ::before over the whole item
+    // (Stripe Checkout's payment methods): the title "Card" is under its button "Pay with card",
+    // the one control of the item, which opens it on a press.
+    stage.innerHTML = accordion('Card', 'Pay with card')
+    document.querySelector('#item button').addEventListener('click', log('control'))
+  },
+  foreigncontrol() {
+    // The same item drawn under another control's click area, whose name is not the title's:
+    // a press through it would run "Subscribe and pay", so it is a cover to answer.
+    stage.innerHTML = accordion('Bank', 'Subscribe and pay')
+    document.querySelector('#item button').addEventListener('click', log('control'))
+  },
+  twocontrols() {
+    // The named item, but holding a second control: the item is not that button's alone, so
+    // nothing is named and nothing is pressed.
+    stage.innerHTML = accordion('Card', 'Pay with card', '<a href="/elsewhere/terms" style="position: relative; z-index: 1">Terms</a>')
+    document.querySelector('#item button').addEventListener('click', log('control'))
+  },
+  nestedcontrol() {
+    // The target is a link "Card" inside a control named "Remove Card" whose own overlay covers
+    // it: the link keeps its own action, so the control on top is not pressed for it.
+    stage.innerHTML = `<style>#item { position: relative; width: 320px; padding: 12px }
+      #item .area { position: absolute; inset: 0 }</style>
+      <div id="item" role="button" aria-label="Remove Card" tabindex="0"><a id="target" href="/elsewhere/card">Card</a><div class="area"></div></div>`
+    document.getElementById('item').addEventListener('click', log('control'))
+    document.getElementById('target').addEventListener('click', log('target'))
+  },
+  hiddentext() {
+    // The title draws only an icon and hides "Subscribe and pay": only drawn text names a control,
+    // so the "Subscribe and pay" button on top is not pressed for it.
+    stage.innerHTML = accordion('<span style="display: inline-block; width: 16px; height: 16px; background: #888"></span><span style="display: none">Subscribe and pay</span>', 'Subscribe and pay')
+    document.querySelector('#item button').addEventListener('click', log('control'))
+  },
+  closedcontrol() {
+    // The named item, but a component with a closed shadow root holds a second control (a Terms
+    // link) that no walk from here can see: the item may not be that button's alone, so nothing
+    // is named and nothing is pressed.
+    stage.innerHTML = accordion('Card', 'Pay with card', '<x-terms></x-terms>')
+    const root = document.querySelector('x-terms').attachShadow({ mode: 'closed' })
+    root.innerHTML = '<a href="/elsewhere/terms" style="position: relative; z-index: 1">Terms</a>'
+    document.querySelector('#item button').addEventListener('click', log('control'))
   },
   wrapperdead() {
     // The same blank wrapper with nothing behind it: a press on it changes nothing.

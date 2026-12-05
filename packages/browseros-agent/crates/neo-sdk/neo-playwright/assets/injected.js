@@ -9274,10 +9274,58 @@ ${value.stack}`;
       return { is: "wrapper" };
     if (onTop.contains(subject) || onTop === document.documentElement)
       return { is: "nothing" };
+    const naming = namingControl(world, subject, chain);
+    if (naming)
+      return { is: "control", ref: world.refs.forElement(naming, world.seq) };
     const clear = clearPoint(subject);
     if (clear)
       return { is: "partial", position: clear };
     return { is: "page" };
+  }
+  function namingControl(world, subject, chain) {
+    const control = chain.find(coverControl);
+    if (!control || isFrame(control))
+      return;
+    if (coverControl(subject) || composedHolds(control, subject))
+      return;
+    const text = renderedText(subject).replace(/\s+/g, " ").trim();
+    if (!/[\p{L}\p{N}]/u.test(text) || text.length > MAX_NAMING_TEXT)
+      return;
+    const name = world.injected.utils.getElementAccessibleNameText(control, false).replace(/\s+/g, " ").trim();
+    if (!wordsIn(name, text))
+      return;
+    let holder = parentOrHost2(subject);
+    while (holder && !composedHolds(holder, control))
+      holder = parentOrHost2(holder);
+    if (!holder || holder === document.body || holder === document.documentElement)
+      return;
+    const inside = composedDescendants(holder);
+    if (inside.length >= MAX_WALKED)
+      return;
+    const unread = (element) => element.localName.includes("-") && mayCarryRoot(element);
+    if (inside.some((at) => unread(at) && !composedHolds(control, at)))
+      return;
+    const controls = inside.filter(coverControl);
+    return controls.every((other) => other === control || composedHolds(control, other)) ? control : undefined;
+  }
+  var MAX_NAMING_TEXT = 80;
+  function wordsIn(name, text) {
+    const lower = name.toLocaleLowerCase();
+    const want = text.toLocaleLowerCase();
+    const edge = /[\p{L}\p{N}]/u;
+    for (let at = lower.indexOf(want);at >= 0; at = lower.indexOf(want, at + 1)) {
+      const before = lower[at - 1];
+      const after = lower[at + want.length];
+      if ((!before || !edge.test(before)) && (!after || !edge.test(after)))
+        return true;
+    }
+    return false;
+  }
+  function composedHolds(outer, inner) {
+    for (let at = inner;at; at = parentOrHost2(at))
+      if (at === outer)
+        return true;
+    return false;
   }
   function folded(subject, point) {
     for (let at = parentOrHost2(subject);at; at = parentOrHost2(at)) {
@@ -9307,6 +9355,18 @@ ${value.stack}`;
     "menuitem",
     "option"
   ]);
+  function namedPress(world, output, target, chain, point, allowed) {
+    if (coverNumber(coverRoot(target, chain)) !== allowed.wrapper)
+      return;
+    const control = namingControl(world, target, chain);
+    if (!control)
+      return;
+    return {
+      element: control,
+      point,
+      press: { case: "control", markup: output.previewNode(control) }
+    };
+  }
   function ownPress(world, output, target, point, allowed) {
     const chain = hitChain(target, point);
     const onTop = chain?.[0];
@@ -9343,6 +9403,8 @@ ${value.stack}`;
         press: { case: "wrapper", markup: output.previewNode(onTop), checked }
       };
     }
+    if (kind.is === "control")
+      return namedPress(world, output, target, chain, point, allowed);
     if (kind.is === "partial") {
       const role = world.injected.utils.getAriaRole(target) ?? "";
       if (!POINT_ROLES.has(role) && target.localName !== "summary")
