@@ -20,6 +20,7 @@ import { resolveImage } from '../src/neo/image'
 import {
   defaultJevKeyFile,
   JEV_HELPERS,
+  LEGACY_JEV_HELPERS,
   usableJevKeyFile,
 } from '../src/neo/jev'
 import { NeoDownError, type NeoRunLine } from '../src/types'
@@ -241,7 +242,10 @@ describe('Docker Neo, real container', () => {
       const runStamp = stamp()
       const neo = await start(runStamp, true)
       try {
-        for (const helper of JEV_HELPERS) {
+        const expected = neo.tool.description.includes('`neo.jevFind(page')
+          ? JEV_HELPERS
+          : LEGACY_JEV_HELPERS
+        for (const helper of expected) {
           expect(neo.tool.description).toContain(`\`${helper}(page`)
         }
       } finally {

@@ -36,7 +36,7 @@ import {
   type FakeNeoHttpOptions,
   fakeNeoHttp,
 } from './fake-neo-http'
-import { JEV_HELPERS, JEV_KEY_MOUNT } from './jev'
+import { JEV_HELPERS, JEV_KEY_MOUNT, LEGACY_JEV_HELPERS } from './jev'
 
 const OPTIONS: StartNeoOptions = {
   taskId: 'cmub-042',
@@ -46,6 +46,7 @@ const OPTIONS: StartNeoOptions = {
   idleCloseSeconds: 6_000,
 }
 const JEV_DESCRIPTION = `${FAKE_RUN_DESCRIPTION}\nJev helpers: ${JEV_HELPERS.map((helper) => `\`${helper}(page, …)\``).join(', ')}`
+const LEGACY_JEV_DESCRIPTION = `${FAKE_RUN_DESCRIPTION}\nJev helpers: ${LEGACY_JEV_HELPERS.map((helper) => `\`${helper}(page, …)\``).join(', ')}`
 
 const temps: string[] = []
 const started: DockerNeo[] = []
@@ -407,12 +408,21 @@ describe('Jev', () => {
     expect(r.fake.commands).toEqual([])
   })
 
-  test('off, with the helpers offered: refused', async () => {
+  test('on: accepts an intact legacy Jev-on image description', async () => {
     const r = await rig({
-      tools: [{ name: 'run', description: JEV_DESCRIPTION }],
+      tools: [{ name: 'run', description: LEGACY_JEV_DESCRIPTION }],
     })
-    await expect(r.start({ jev: false })).rejects.toThrow(/Jev is off, but/)
-    await nothingLeft(r)
+    await r.start({ jev: true })
+  })
+
+  test('off, with the helpers offered: refused', async () => {
+    for (const description of [JEV_DESCRIPTION, LEGACY_JEV_DESCRIPTION]) {
+      const r = await rig({
+        tools: [{ name: 'run', description }],
+      })
+      await expect(r.start({ jev: false })).rejects.toThrow(/Jev is off, but/)
+      await nothingLeft(r)
+    }
   })
 })
 
