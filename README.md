@@ -26,6 +26,14 @@ Put Claude Code, Codex, Cursor, and OpenCode to work on your real tasks. <strong
 </p>
 
 <p align="center">
+<a href="https://github.com/browseros-ai/BrowserOS/releases?q=tag%3Aext-browserclaw%2Fv0">BrowserOS neo app releases</a> ·
+<a href="https://github.com/browseros-ai/BrowserOS/releases?q=tag%3Aclaw-server%2Fv0">BrowserOS neo server releases</a> ·
+<a href="https://github.com/browseros-ai/BrowserOS/releases?q=tag%3Aext-agent%2Fv0">Original BrowserOS app releases</a> ·
+<a href="https://github.com/browseros-ai/BrowserOS/releases?q=tag%3Aagent-server%2Fv0">Original BrowserOS server releases</a> ·
+<a href="https://github.com/browseros-ai/BrowserOS/releases">All releases</a>
+</p>
+
+<p align="center">
 <img src="docs/images/readme/neo-in-action.gif" width="830" alt="Codex asks BrowserOS neo to pick a flight; neo opens its own tab group and selects it.">
 </p>
 
