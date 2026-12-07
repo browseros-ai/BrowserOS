@@ -109,7 +109,15 @@ declare global {
   interface NeoStop {
     ask: string
     at: string
-    call: 'neo.find' | 'neo.findAll' | 'neo.check' | 'neo.choose' | 'neo.stop'
+    call:
+      | 'neo.jevFind'
+      | 'neo.jevFindAll'
+      | 'neo.jevCheck'
+      | 'neo.choose'
+      | 'neo.stop'
+      | 'neo.find'
+      | 'neo.findAll'
+      | 'neo.check'
     log: string[]
     lookalikes: NeoLookalike[]
     next: string
@@ -153,24 +161,24 @@ declare global {
     }>
     /** Find the one element described by `ask` on `page` (or a popup opened from it in this run).
      * With `optional: true`, returns `null` on `not_found` or `ambiguous` instead of stopping. Requires Jev. */
-    find(
+    jevFind(
       page: Page,
       ask: string,
       options?: { role?: string; timeout?: number; optional?: false },
     ): Promise<pw.Locator>
-    find(
+    jevFind(
       page: Page,
       ask: string,
       options: { role?: string; timeout?: number; optional: true },
     ): Promise<pw.Locator | null>
     /** Find every element matching `ask` in page order on `page` (or a popup opened from it in this run). Requires Jev. */
-    findAll(
+    jevFindAll(
       page: Page,
       ask: string,
       options?: { role?: string },
     ): Promise<pw.Locator[]>
     /** Check whether `claim` holds on `page` (or a popup opened from it in this run); polls until true when `timeout` > 0. Requires Jev. */
-    check(
+    jevCheck(
       page: Page,
       claim: string,
       options?: { timeout?: number },
@@ -183,6 +191,12 @@ declare global {
     ): Promise<T>
     /** Synchronously stop the script and return `{ stopped }` with the current tab, URL and log. */
     stop(page: Page, why: string): never
+    /** @deprecated Use `neo.jevFind`. Hidden compatibility alias kept for existing scripts. */
+    find: Neo['jevFind']
+    /** @deprecated Use `neo.jevFindAll`. Hidden compatibility alias kept for existing scripts. */
+    findAll: Neo['jevFindAll']
+    /** @deprecated Use `neo.jevCheck`. Hidden compatibility alias kept for existing scripts. */
+    check: Neo['jevCheck']
   }
 
   const neo: Neo

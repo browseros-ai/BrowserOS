@@ -8,7 +8,7 @@ use neo_telemetry::{TelemetryConfig, TelemetryError};
 
 use super::{ConfigError, Defaults};
 
-/// Opt-in flag for the Jev helpers (`neo.find`, `neo.findAll`, `neo.check`, `neo.choose`,
+/// Opt-in flag for the Jev helpers (`neo.jevFind`, `neo.jevFindAll`, `neo.jevCheck`, `neo.choose`,
 /// `neo.stop`). Exact `"1"` turns Jev on when a usable key file is also configured; unset or any
 /// other value leaves Jev off even when a key file is present.
 pub(crate) const JEV_ENABLED_ENV: &str = "NEO_JEV_ENABLED";
