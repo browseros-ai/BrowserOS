@@ -11,7 +11,10 @@ use crate::{
     page_signals::PageSignals,
     pages::{MovePageOptions, NewPageOptions, PageCreation, PageInfo, PageSession},
     pointer::Pointer,
-    profiles::{BrowserProfileInfo, LoadProfileOutcome, ProfileSelector, default_profile},
+    profiles::{
+        BrowserProfileInfo, LoadProfileOutcome, ProfileSelector, unbound_profile,
+        unbound_profile_missing,
+    },
     screenshot::{ScreenshotBackground, ScreenshotCaptureOptions, ScreenshotCaptureResult},
     windows::WindowInfo,
 };
@@ -853,12 +856,12 @@ impl BrowserView {
             ),
         };
         let mut catalog = self.read_catalog(&guard).await?;
-        let profile = default_profile(&catalog).cloned().ok_or_else(|| {
-            TargetError::DefaultProfileUnavailable(format!(
-                "no profile with directory \"{}\" exists",
-                crate::DEFAULT_PROFILE_DIRECTORY
-            ))
-        })?;
+        let choice_withheld = self.withheld.contains(NativeFeature::ProfileTargeting);
+        let profile = unbound_profile(&catalog, choice_withheld)
+            .cloned()
+            .ok_or_else(|| {
+                TargetError::DefaultProfileUnavailable(unbound_profile_missing(&catalog))
+            })?;
         if load && (!profile.loaded || profile.browser_context_id.is_none()) {
             // A concurrent capture may load it too; the native joins that load. Cancellation
             // can leave the load running, which only leaves Default loaded for the next call.
