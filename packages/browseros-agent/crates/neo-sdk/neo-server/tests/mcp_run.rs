@@ -1037,11 +1037,14 @@ fn jev_flag_off_with_key_keeps_helpers_unlisted_refused_and_key_protected() -> T
                 r"
                 const out = [];
                 for (const fn of [
+                    () => neo.jevFind(page, 'the button'),
+                    () => neo.jevFindAll(page, 'buttons'),
+                    () => neo.jevCheck(page, 'ok'),
+                    () => neo.choose(page, 'pick', ['a']),
+                    () => {{ neo.stop(page, 'halt'); }},
                     () => neo.find(page, 'the button'),
                     () => neo.findAll(page, 'buttons'),
                     () => neo.check(page, 'ok'),
-                    () => neo.choose(page, 'pick', ['a']),
-                    () => {{ neo.stop(page, 'halt'); }},
                 ]) {{
                     try {{ await fn(); out.push('ok'); }}
                     catch (e) {{ out.push([e.owner, e.code]); }}
@@ -1060,7 +1063,7 @@ fn jev_flag_off_with_key_keeps_helpers_unlisted_refused_and_key_protected() -> T
                 .ok_or("value")?;
             assert_eq!(
                 val["out"],
-                json!(vec![json!(["host", "jev_unavailable"]); 5])
+                json!(vec![json!(["host", "jev_unavailable"]); 8])
             );
             assert_eq!(
                 val["readErr"],
@@ -1105,12 +1108,12 @@ fn jev_flag_on_without_usable_credentials_stays_disabled() -> TestResult {
                 .ok_or("description")?
                 .to_string();
             assert!(
-                !desc.contains("neo.find"),
+                !desc.contains("neo.jevFind") && !desc.contains("neo.find"),
                 "unusable key must not list Jev helpers"
             );
             let result = run(
                 &client,
-                json!({ "code": "await neo.find(page, 'the button');" }),
+                json!({ "code": "await neo.jevFind(page, 'the button');" }),
                 None,
             )
             .await?;
@@ -1147,9 +1150,9 @@ fn jev_enabled_serves_structured_stop_log_and_records_stopped_trace() -> TestRes
             .ok_or("description")?
             .to_string();
         for needle in [
-            "neo.find",
-            "neo.findAll",
-            "neo.check",
+            "neo.jevFind",
+            "neo.jevFindAll",
+            "neo.jevCheck",
             "neo.choose",
             "neo.stop",
             "\"stopped\"",
@@ -1157,6 +1160,12 @@ fn jev_enabled_serves_structured_stop_log_and_records_stopped_trace() -> TestRes
             assert!(
                 desc.contains(needle),
                 "enabled MCP description must mention {needle}"
+            );
+        }
+        for legacy in ["neo.find", "neo.findAll", "neo.check"] {
+            assert!(
+                !desc.contains(legacy),
+                "enabled MCP description must omit hidden legacy alias {legacy}"
             );
         }
 
@@ -1250,7 +1259,7 @@ fn jev_enabled_rotates_key_on_401_without_leaking_secrets() -> TestResult {
                         page: { url: 'https://shop.example/cart', title: 'Cart', snapshot: '- button "Pay" [ref=e1]' },
                         ask: 'the Pay button'
                     };
-                    const a = await __neo.invoke('neo.find', input);
+                    const a = await __neo.invoke('neo.jevFind', input);
                     const b = await __neo.invoke('neo.find', input);
                     return { a: a.pick.ref, b: b.pick.ref };
                 "#
@@ -1285,6 +1294,12 @@ fn jev_enabled_rotates_key_on_401_without_leaking_secrets() -> TestResult {
             .ok_or("missing rot trace")?;
         let trace_text = format!("{rot_detail:?}");
         assert!(!trace_text.contains(STALE_KEY) && !trace_text.contains(FRESH_KEY));
+        let op_names: Vec<&str> = rot_detail
+            .operations
+            .iter()
+            .map(|op| op.name.as_str())
+            .collect();
+        assert_eq!(op_names, vec!["neo.jevFind", "neo.find"]);
 
         client.cancel().await?;
         stub.task.abort();

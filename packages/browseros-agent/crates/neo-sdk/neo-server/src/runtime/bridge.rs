@@ -327,7 +327,7 @@ impl Bridge {
     /// Whether the frozen registry lists Jev helpers for this process.
     #[must_use]
     pub(crate) fn jev_enabled(&self) -> bool {
-        self.dispatcher.registry().is_listed("neo.find")
+        self.dispatcher.registry().is_listed("neo.jevFind")
     }
 
     /// The bootstrap's abort of the op it keyed `key`: `{"key", "reason"}`. An op that already
