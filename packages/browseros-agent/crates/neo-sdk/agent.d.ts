@@ -113,11 +113,8 @@ declare global {
       | 'neo.jevFind'
       | 'neo.jevFindAll'
       | 'neo.jevCheck'
-      | 'neo.choose'
+      | 'neo.jevChoose'
       | 'neo.stop'
-      | 'neo.find'
-      | 'neo.findAll'
-      | 'neo.check'
     log: string[]
     lookalikes: NeoLookalike[]
     next: string
@@ -184,19 +181,13 @@ declare global {
       options?: { timeout?: number },
     ): Promise<boolean>
     /** Pick one string from `options` answering `question` for `page` (or a popup opened from it in this run). Requires Jev. */
-    choose<T extends string>(
+    jevChoose<T extends string>(
       page: Page,
       question: string,
       options: readonly T[],
     ): Promise<T>
     /** Synchronously stop the script and return `{ stopped }` with the current tab, URL and log. */
     stop(page: Page, why: string): never
-    /** @deprecated Use `neo.jevFind`. Hidden compatibility alias kept for existing scripts. */
-    find: Neo['jevFind']
-    /** @deprecated Use `neo.jevFindAll`. Hidden compatibility alias kept for existing scripts. */
-    findAll: Neo['jevFindAll']
-    /** @deprecated Use `neo.jevCheck`. Hidden compatibility alias kept for existing scripts. */
-    check: Neo['jevCheck']
   }
 
   const neo: Neo

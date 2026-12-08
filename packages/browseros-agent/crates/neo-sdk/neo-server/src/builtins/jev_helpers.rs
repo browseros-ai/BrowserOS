@@ -1,13 +1,3 @@
-//! Jev decision helpers (`neo.jevFind`, `neo.jevFindAll`, `neo.jevCheck`, `neo.choose`, `neo.stop`)
-//! served through the one dispatcher over the `neo-jev` crate.
-//!
-//! Each helper takes snapshot text captured by the prelude's `page.ariaSnapshot(..)` and delegates
-//! scoring and gating to the process's shared `neo_jev::Jev` client. Hidden legacy aliases
-//! (`neo.find`, `neo.findAll`, `neo.check`) share the same handlers and stay [`Listing::Hidden`]
-//! so existing callers keep working without appearing in listings. When Jev is disabled
-//! (`NEO_JEV_ENABLED != "1"` or no usable `NEO_JEV_KEY_FILE`), every helper is registered as
-//! [`Listing::Hidden`] and any call fails `host / jev_unavailable` without making HTTP requests.
-
 use std::future::{self, Future};
 use std::sync::Arc;
 
@@ -24,7 +14,7 @@ use crate::dispatch::{
     RegistryBuilder, RegistryError,
 };
 
-/// Maximum number of options `neo.choose` accepts (Jev's Choice limit).
+/// Maximum number of options `neo.jevChoose` accepts (Jev's Choice limit).
 const MAX_CHOOSE_OPTIONS: usize = 255;
 
 /// Why calls fail when Jev is disabled. Names only the env variables, never a path or key.
@@ -42,57 +32,26 @@ const LISTED_CHECK: &str = "neo.jevCheck(page, claim, { timeout? = 0 }) → bool
     `claim` holds on `page`; with `timeout`, looks again until true; stops when unsure at the \
     last look (`unsure`).";
 
-const LISTED_CHOOSE: &str = "neo.choose(page, question, options) → string: picks one of `options` \
+const LISTED_CHOOSE: &str = "neo.jevChoose(page, question, options) → string: picks one of `options` \
     (as given) that answers `question` for `page`; stops when unsure which leads (`unsure`).";
 
 const LISTED_STOP: &str = "neo.stop(page, why): stops the script synchronously (no `await`) with \
     the normal `{ stopped }` hand-back carrying reason, tab, viable refs, next step and recent \
     log.";
 
-/// Registers the Jev helpers and hidden legacy aliases: the five canonical helpers are listed when
-/// `jev` is `Some` and hidden when `None`, while legacy aliases stay [`Listing::Hidden`] so
-/// disabled startups advertise no Jev helpers and refuse calls with `host / jev_unavailable`.
 pub(crate) fn jev_helpers(
     builder: &mut RegistryBuilder,
     jev: Option<&Arc<Jev>>,
 ) -> Result<(), RegistryError> {
-    let listing = |line| {
-        if jev.is_some() {
-            Listing::Own(line)
-        } else {
-            Listing::Hidden
-        }
-    };
-    for (name, listing) in [
-        ("neo.jevFind", listing(LISTED_FIND)),
-        ("neo.find", Listing::Hidden),
-    ] {
-        builder.define(NeoFind {
-            name,
-            listing,
-            jev: jev.map(Arc::clone),
-        })?;
-    }
-    for (name, listing) in [
-        ("neo.jevFindAll", listing(LISTED_FIND_ALL)),
-        ("neo.findAll", Listing::Hidden),
-    ] {
-        builder.define(NeoFindAll {
-            name,
-            listing,
-            jev: jev.map(Arc::clone),
-        })?;
-    }
-    for (name, listing) in [
-        ("neo.jevCheck", listing(LISTED_CHECK)),
-        ("neo.check", Listing::Hidden),
-    ] {
-        builder.define(NeoCheck {
-            name,
-            listing,
-            jev: jev.map(Arc::clone),
-        })?;
-    }
+    builder.define(NeoFind {
+        jev: jev.map(Arc::clone),
+    })?;
+    builder.define(NeoFindAll {
+        jev: jev.map(Arc::clone),
+    })?;
+    builder.define(NeoCheck {
+        jev: jev.map(Arc::clone),
+    })?;
     builder.define(NeoChoose {
         jev: jev.map(Arc::clone),
     })?;
@@ -177,20 +136,14 @@ struct ChooseInput {
 struct StopInput {}
 
 struct NeoFind {
-    name: &'static str,
-    listing: Listing,
     jev: Option<Arc<Jev>>,
 }
 
 struct NeoFindAll {
-    name: &'static str,
-    listing: Listing,
     jev: Option<Arc<Jev>>,
 }
 
 struct NeoCheck {
-    name: &'static str,
-    listing: Listing,
     jev: Option<Arc<Jev>>,
 }
 
@@ -207,7 +160,7 @@ impl Method for NeoFind {
     type Output = FindVerdict;
 
     fn spec(&self) -> MethodSpec {
-        spec(self.name, self.listing)
+        spec("neo.jevFind", self.jev.is_some(), LISTED_FIND)
     }
 
     fn target(_input: &FindInput) -> Option<&PageTarget> {
@@ -216,7 +169,7 @@ impl Method for NeoFind {
 
     async fn call(&self, op: &OpCtx<Self>, input: FindInput) -> Result<FindVerdict, LeafError> {
         let jev = require_jev(self.jev.as_ref())?;
-        require_non_empty(self.name, "ask", &input.ask)?;
+        require_non_empty("neo.jevFind", "ask", &input.ask)?;
         let page = PageText::from(input.page);
         let opts = FindOpts {
             role: input.role,
@@ -236,7 +189,7 @@ impl Method for NeoFindAll {
     type Output = FindAllVerdict;
 
     fn spec(&self) -> MethodSpec {
-        spec(self.name, self.listing)
+        spec("neo.jevFindAll", self.jev.is_some(), LISTED_FIND_ALL)
     }
 
     fn target(_input: &FindAllInput) -> Option<&PageTarget> {
@@ -249,7 +202,7 @@ impl Method for NeoFindAll {
         input: FindAllInput,
     ) -> Result<FindAllVerdict, LeafError> {
         let jev = require_jev(self.jev.as_ref())?;
-        require_non_empty(self.name, "ask", &input.ask)?;
+        require_non_empty("neo.jevFindAll", "ask", &input.ask)?;
         let page = PageText::from(input.page);
         let opts = FindOpts {
             role: input.role,
@@ -269,7 +222,7 @@ impl Method for NeoCheck {
     type Output = CheckVerdict;
 
     fn spec(&self) -> MethodSpec {
-        spec(self.name, self.listing)
+        spec("neo.jevCheck", self.jev.is_some(), LISTED_CHECK)
     }
 
     fn target(_input: &CheckInput) -> Option<&PageTarget> {
@@ -278,7 +231,7 @@ impl Method for NeoCheck {
 
     async fn call(&self, op: &OpCtx<Self>, input: CheckInput) -> Result<CheckVerdict, LeafError> {
         let jev = require_jev(self.jev.as_ref())?;
-        require_non_empty(self.name, "claim", &input.claim)?;
+        require_non_empty("neo.jevCheck", "claim", &input.claim)?;
         let page = PageText::from(input.page);
         let verdict = jev.check(&page, &input.claim).await.map_err(fault_error)?;
         note_cost(op, verdict.cost, verdict.obstacle);
@@ -291,14 +244,7 @@ impl Method for NeoChoose {
     type Output = ChooseVerdict;
 
     fn spec(&self) -> MethodSpec {
-        spec(
-            "neo.choose",
-            if self.jev.is_some() {
-                Listing::Own(LISTED_CHOOSE)
-            } else {
-                Listing::Hidden
-            },
-        )
+        spec("neo.jevChoose", self.jev.is_some(), LISTED_CHOOSE)
     }
 
     fn target(_input: &ChooseInput) -> Option<&PageTarget> {
@@ -307,12 +253,12 @@ impl Method for NeoChoose {
 
     async fn call(&self, op: &OpCtx<Self>, input: ChooseInput) -> Result<ChooseVerdict, LeafError> {
         let jev = require_jev(self.jev.as_ref())?;
-        require_non_empty("neo.choose", "question", &input.question)?;
+        require_non_empty("neo.jevChoose", "question", &input.question)?;
         if input.options.is_empty() || input.options.len() > MAX_CHOOSE_OPTIONS {
             return Err(LeafError::definite(OperationError::script(
                 ErrorCode::INVALID_INPUT,
                 format_args!(
-                    "neo.choose: options must contain between 1 and {MAX_CHOOSE_OPTIONS} strings"
+                    "neo.jevChoose: options must contain between 1 and {MAX_CHOOSE_OPTIONS} strings"
                 ),
             )));
         }
@@ -331,14 +277,7 @@ impl Method for NeoStop {
     type Output = Value;
 
     fn spec(&self) -> MethodSpec {
-        spec(
-            "neo.stop",
-            if self.enabled {
-                Listing::Own(LISTED_STOP)
-            } else {
-                Listing::Hidden
-            },
-        )
+        spec("neo.stop", self.enabled, LISTED_STOP)
     }
 
     fn target(_input: &StopInput) -> Option<&PageTarget> {
@@ -362,9 +301,13 @@ impl Method for NeoStop {
     }
 }
 
-fn spec(name: &'static str, listing: Listing) -> MethodSpec {
+fn spec(name: &'static str, enabled: bool, listed: &'static str) -> MethodSpec {
     MethodSpec {
-        listing,
+        listing: if enabled {
+            Listing::Own(listed)
+        } else {
+            Listing::Hidden
+        },
         ..MethodSpec::new(name, Effect::Read)
     }
 }
