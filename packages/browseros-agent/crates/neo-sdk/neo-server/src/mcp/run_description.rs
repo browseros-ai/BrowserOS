@@ -21,7 +21,7 @@ Each run starts with fresh JavaScript; tabs stay open between runs.";
 /// (`neo.jevFind` is listed in the registry). Kept compact so hosts that truncate tool descriptions
 /// around 4,090 characters still show the helpers, the whole-flow example, the stopped hand-back,
 /// and the fallback look-act loop's exception.
-const JEV_AHEAD: &str = r#"When you can name the next control or page state in plain words, use the Jev helpers (`neo.jevFind`, `neo.jevFindAll`, `neo.jevCheck`, `neo.choose`, `neo.stop`) to chain steps in one script instead of stopping to snapshot.
+const JEV_AHEAD: &str = r#"When you can name the next control or page state in plain words, use the Jev helpers (`neo.jevFind`, `neo.jevFindAll`, `neo.jevCheck`, `neo.jevChoose`, `neo.stop`) to chain steps in one script instead of stopping to snapshot.
 Even on a page you have not seen yet, describe the usual control ('the search box', 'the Sign in button'): if it is missing or unclear, the helper stops safely at no more cost than taking a snapshot.
 A whole flow fits in one script: `await (await neo.jevFind(page, 'the search box')).fill('usb-c hub'); await (await neo.jevFind(page, 'the Search button')).click(); await (await neo.jevFind(page, 'the first result')).click(); if (!(await neo.jevCheck(page, 'a USB-C hub product page', { timeout: 5000 }))) neo.stop(page, 'not a hub page'); await (await neo.jevFind(page, 'the Add to cart button')).click(); return 'added'`.
 Confirm actions with `neo.jevCheck` and halt with `neo.stop(page, why)` when a condition fails; return a snapshot only when you must read the page to decide what to do next.
@@ -32,7 +32,7 @@ Jev helpers (also listed under SDK methods):
 - `neo.jevFind(page, ask, { role?, timeout? = 5000, optional? })` → Locator on the tab it looked at (follows popups opened in this run); stops on `not_found`/`ambiguous` (`optional: true` returns `null`).
 - `neo.jevFindAll(page, ask, { role? })` → `Locator[]` in page order; stops on `unsure`.
 - `neo.jevCheck(page, claim, { timeout? = 0 })` → boolean; with `timeout`, polls until true; stops on `unsure`.
-- `neo.choose(page, question, options)` → one string from `options`; stops on `unsure`.
+- `neo.jevChoose(page, question, options)` → one string from `options`; stops on `unsure`.
 - `neo.stop(page, why)` → synchronous (no `await`); returns the same `{ stopped }` hand-back."#;
 
 /// The habit a host's evaluation (13 Nov) showed models lacked: look, act on a ref, look
@@ -588,6 +588,7 @@ mod tests {
             "neo.jevFind",
             "neo.jevFindAll",
             "neo.jevCheck",
+            "neo.jevChoose",
             "neo.find",
             "neo.findAll",
             "neo.check",
@@ -648,7 +649,7 @@ mod tests {
             "neo.jevFind",
             "neo.jevFindAll",
             "neo.jevCheck",
-            "neo.choose",
+            "neo.jevChoose",
             "neo.stop",
             "\"stopped\"",
             "usb-c hub",
@@ -658,10 +659,10 @@ mod tests {
                 "first 3,800 characters must contain {needle}"
             );
         }
-        for legacy in ["neo.find", "neo.findAll", "neo.check"] {
+        for removed in ["neo.find", "neo.findAll", "neo.check", "neo.choose"] {
             assert!(
-                !description.contains(legacy),
-                "enabled description must omit hidden legacy alias {legacy}"
+                !description.contains(removed),
+                "enabled description must omit removed spelling {removed}"
             );
         }
         let exception = "call `neo.jevFind` or `neo.jevCheck` in the same script.";
@@ -685,7 +686,7 @@ mod tests {
             "- neo.jevFind(page, ask",
             "- neo.jevFindAll(page, ask",
             "- neo.jevCheck(page, claim",
-            "- neo.choose(page, question, options)",
+            "- neo.jevChoose(page, question, options)",
             "- neo.stop(page, why)",
         ] {
             assert!(

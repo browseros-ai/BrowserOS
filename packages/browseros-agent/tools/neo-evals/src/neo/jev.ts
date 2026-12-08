@@ -21,17 +21,27 @@ export const JEV_HELPERS = [
   'neo.jevFind',
   'neo.jevFindAll',
   'neo.jevCheck',
-  'neo.choose',
+  'neo.jevChoose',
   'neo.stop',
 ] as const
 
-export const LEGACY_JEV_HELPERS = [
+const OBSOLETE_JEV_HELPERS = [
   'neo.find',
   'neo.findAll',
   'neo.check',
   'neo.choose',
-  'neo.stop',
 ] as const
+
+function mentionedHelpers(
+  helpers: readonly string[],
+  description: string,
+): string[] {
+  return helpers.filter((helper) =>
+    new RegExp(`(?<![\\w$])${helper.replaceAll('.', '\\.')}(?![\\w$])`).test(
+      description,
+    ),
+  )
+}
 
 /** `NEO_EVALS_JEV_KEY_FILE`, else the dev kit's key, the one neo-grpo mounts too. */
 export function defaultJevKeyFile(): string {
@@ -75,58 +85,25 @@ export function jevContainerArgs(keyFile: string | null): string[] {
   ]
 }
 
-const ALL_JEV_HELPERS = [
-  ...JEV_HELPERS,
-  'neo.find',
-  'neo.findAll',
-  'neo.check',
-] as const
-
-function namedIn(helpers: readonly string[], description: string): string[] {
-  return helpers.filter((helper) =>
-    new RegExp(`\\b${helper.replaceAll('.', '\\.')}\\b`).test(description),
-  )
-}
-
-function hasAll(
-  found: readonly string[],
-  expected: readonly string[],
-): boolean {
-  return expected.every((helper) => found.includes(helper))
-}
-
-/**
- * Null when the `run` description matches the asked arm; otherwise why not. On: the description
- * must offer exactly one intact helper family (current or legacy) with no missing or mixed
- * aliases. Off: none is, so the off arm cannot quietly measure Jev.
- */
 export function jevProblem(jev: boolean, description: string): string | null {
-  const found = namedIn(ALL_JEV_HELPERS, description)
-  if (!jev) {
-    if (found.length > 0) {
-      return `Jev is off, but Neo's run description offers ${found.join(', ')}`
+  const named = mentionedHelpers(JEV_HELPERS, description)
+  const obsolete = mentionedHelpers(OBSOLETE_JEV_HELPERS, description)
+  if (jev) {
+    if (obsolete.length > 0) {
+      const absent = JEV_HELPERS.filter((helper) => !named.includes(helper))
+      const missing =
+        absent.length > 0 ? ` and does not offer ${absent.join(', ')}` : ''
+      return `Jev is on, but Neo's run description offers obsolete ${obsolete.join(', ')}${missing}`
+    }
+    if (named.length < JEV_HELPERS.length) {
+      const absent = JEV_HELPERS.filter((helper) => !named.includes(helper))
+      return `Jev is on, but Neo's run description does not offer ${absent.join(', ')}: the key was not usable or NEO_JEV_ENABLED was not applied`
     }
     return null
   }
-  const canonicalComplete = hasAll(found, JEV_HELPERS)
-  const legacyComplete = hasAll(found, LEGACY_JEV_HELPERS)
-  if (
-    (canonicalComplete && found.length === JEV_HELPERS.length) ||
-    (legacyComplete && found.length === LEGACY_JEV_HELPERS.length)
-  ) {
-    return null
+  const offered = [...named, ...obsolete]
+  if (offered.length > 0) {
+    return `Jev is off, but Neo's run description offers ${offered.join(', ')}`
   }
-  if (canonicalComplete || legacyComplete) {
-    const expected: readonly string[] = canonicalComplete
-      ? JEV_HELPERS
-      : LEGACY_JEV_HELPERS
-    const extra = found.filter((helper) => !expected.includes(helper))
-    return `Jev is on, but Neo's run description mixes current and legacy helpers: unexpected ${extra.join(', ')}`
-  }
-  const canonicalCount = JEV_HELPERS.filter((h) => found.includes(h)).length
-  const legacyCount = LEGACY_JEV_HELPERS.filter((h) => found.includes(h)).length
-  const expected =
-    legacyCount > canonicalCount ? LEGACY_JEV_HELPERS : JEV_HELPERS
-  const absent = expected.filter((helper) => !found.includes(helper))
-  return `Jev is on, but Neo's run description does not offer ${absent.join(', ')}: the key was not usable or NEO_JEV_ENABLED was not applied`
+  return null
 }

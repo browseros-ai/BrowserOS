@@ -1040,19 +1040,22 @@ fn jev_flag_off_with_key_keeps_helpers_unlisted_refused_and_key_protected() -> T
                     () => neo.jevFind(page, 'the button'),
                     () => neo.jevFindAll(page, 'buttons'),
                     () => neo.jevCheck(page, 'ok'),
-                    () => neo.choose(page, 'pick', ['a']),
+                    () => neo.jevChoose(page, 'pick', ['a']),
                     () => {{ neo.stop(page, 'halt'); }},
-                    () => neo.find(page, 'the button'),
-                    () => neo.findAll(page, 'buttons'),
-                    () => neo.check(page, 'ok'),
                 ]) {{
                     try {{ await fn(); out.push('ok'); }}
                     catch (e) {{ out.push([e.owner, e.code]); }}
                 }}
+                const removedProps = ['find', 'findAll', 'check', 'choose'].map((k) => k in neo);
+                const removedBridge = [];
+                for (const op of ['neo.find', 'neo.findAll', 'neo.check', 'neo.choose']) {{
+                    try {{ await __neo.invoke(op, {{}}); removedBridge.push('ok'); }}
+                    catch (e) {{ removedBridge.push([e.owner, e.code]); }}
+                }}
                 let readErr = null;
                 try {{ await context.addInitScript({{ path: {key_json} }}); }}
                 catch (e) {{ readErr = [e.owner, e.code, e.delivery]; }}
-                return {{ out, readErr }};
+                return {{ out, removedProps, removedBridge, readErr }};
                 "
             );
             let result = run(&client, json!({ "code": code }), None).await?;
@@ -1063,7 +1066,12 @@ fn jev_flag_off_with_key_keeps_helpers_unlisted_refused_and_key_protected() -> T
                 .ok_or("value")?;
             assert_eq!(
                 val["out"],
-                json!(vec![json!(["host", "jev_unavailable"]); 8])
+                json!(vec![json!(["host", "jev_unavailable"]); 5])
+            );
+            assert_eq!(val["removedProps"], json!([false, false, false, false]));
+            assert_eq!(
+                val["removedBridge"],
+                json!(vec![json!(["script", "method_unavailable"]); 4])
             );
             assert_eq!(
                 val["readErr"],
@@ -1107,10 +1115,12 @@ fn jev_flag_on_without_usable_credentials_stays_disabled() -> TestResult {
                 .and_then(|t| t.description.clone())
                 .ok_or("description")?
                 .to_string();
-            assert!(
-                !desc.contains("neo.jevFind") && !desc.contains("neo.find"),
-                "unusable key must not list Jev helpers"
-            );
+            for needle in ["neo.jevFind", "neo.jevChoose", "neo.find", "neo.choose"] {
+                assert!(
+                    !desc.contains(needle),
+                    "unusable key must not list {needle}"
+                );
+            }
             let result = run(
                 &client,
                 json!({ "code": "await neo.jevFind(page, 'the button');" }),
@@ -1153,7 +1163,7 @@ fn jev_enabled_serves_structured_stop_log_and_records_stopped_trace() -> TestRes
             "neo.jevFind",
             "neo.jevFindAll",
             "neo.jevCheck",
-            "neo.choose",
+            "neo.jevChoose",
             "neo.stop",
             "\"stopped\"",
         ] {
@@ -1162,10 +1172,10 @@ fn jev_enabled_serves_structured_stop_log_and_records_stopped_trace() -> TestRes
                 "enabled MCP description must mention {needle}"
             );
         }
-        for legacy in ["neo.find", "neo.findAll", "neo.check"] {
+        for removed in ["neo.find", "neo.findAll", "neo.check", "neo.choose"] {
             assert!(
-                !desc.contains(legacy),
-                "enabled MCP description must omit hidden legacy alias {legacy}"
+                !desc.contains(removed),
+                "enabled MCP description must omit removed spelling {removed}"
             );
         }
 
@@ -1260,7 +1270,7 @@ fn jev_enabled_rotates_key_on_401_without_leaking_secrets() -> TestResult {
                         ask: 'the Pay button'
                     };
                     const a = await __neo.invoke('neo.jevFind', input);
-                    const b = await __neo.invoke('neo.find', input);
+                    const b = await __neo.invoke('neo.jevFind', input);
                     return { a: a.pick.ref, b: b.pick.ref };
                 "#
             }),
@@ -1299,7 +1309,7 @@ fn jev_enabled_rotates_key_on_401_without_leaking_secrets() -> TestResult {
             .iter()
             .map(|op| op.name.as_str())
             .collect();
-        assert_eq!(op_names, vec!["neo.jevFind", "neo.find"]);
+        assert_eq!(op_names, vec!["neo.jevFind", "neo.jevFind"]);
 
         client.cancel().await?;
         stub.task.abort();

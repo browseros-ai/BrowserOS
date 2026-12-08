@@ -502,22 +502,26 @@ async fn hosted_composition_gates_jev_and_protects_key_file_when_off() -> Result
         off_init.get("jev").is_none(),
         "disabled hosted init must omit jev: {off_init}"
     );
-    for method in ["neo.jevFind", "neo.find"] {
-        let off_reply: Value = serde_json::from_str(
-            &off_run
-                .invoke(
-                    method.to_owned(),
-                    &json!({
-                        "page": { "url": "https://example.com/", "title": "", "snapshot": "- button \"Go\" [ref=e1]" },
-                        "ask": "the Go button"
-                    })
-                    .to_string(),
-                    "run:1:1",
-                )
-                .await,
-        )?;
-        assert_eq!(off_reply["err"]["owner"], "host");
-        assert_eq!(off_reply["err"]["code"], "jev_unavailable");
+    let off_reply: Value = serde_json::from_str(
+        &off_run
+            .invoke(
+                "neo.jevFind".to_owned(),
+                &json!({
+                    "page": { "url": "https://example.com/", "title": "", "snapshot": "- button \"Go\" [ref=e1]" },
+                    "ask": "the Go button"
+                })
+                .to_string(),
+                "run:1:1",
+            )
+            .await,
+    )?;
+    assert_eq!(off_reply["err"]["owner"], "host");
+    assert_eq!(off_reply["err"]["code"], "jev_unavailable");
+    for removed in ["neo.find", "neo.findAll", "neo.check", "neo.choose"] {
+        let removed_reply: Value =
+            serde_json::from_str(&off_run.invoke(removed.to_owned(), "{}", "run:1:2").await)?;
+        assert_eq!(removed_reply["err"]["owner"], "script");
+        assert_eq!(removed_reply["err"]["code"], "method_unavailable");
     }
     assert_eq!(
         stub.hits.load(Ordering::SeqCst),
@@ -590,33 +594,20 @@ async fn hosted_composition_enables_jev_and_rotates_key_on_401() -> Result<(), B
     let on_reply: Value = serde_json::from_str(&raw_reply)?;
     assert_eq!(on_reply["ok"]["outcome"], "found");
     assert_eq!(on_reply["ok"]["pick"]["ref"], "e1");
-    let legacy_raw_reply = on_run
-        .invoke(
-            "neo.find".to_owned(),
-            &json!({
-                "page": { "url": "https://example.com/", "title": "Shop", "snapshot": "- button \"Go\" [ref=e1]" },
-                "ask": "the Go button"
-            })
-            .to_string(),
-            "run:2:1",
-        )
-        .await;
-    assert!(!legacy_raw_reply.contains(STALE_KEY) && !legacy_raw_reply.contains(FRESH_KEY));
-    let legacy_reply: Value = serde_json::from_str(&legacy_raw_reply)?;
-    assert_eq!(legacy_reply["ok"]["outcome"], "found");
-    assert_eq!(legacy_reply["ok"]["pick"]["ref"], "e1");
+    for removed in ["neo.find", "neo.findAll", "neo.check", "neo.choose"] {
+        let removed_reply: Value =
+            serde_json::from_str(&on_run.invoke(removed.to_owned(), "{}", "run:2:1").await)?;
+        assert_eq!(removed_reply["err"]["owner"], "script");
+        assert_eq!(removed_reply["err"]["code"], "method_unavailable");
+    }
     assert_eq!(
         stub.hits.load(Ordering::SeqCst),
-        3,
-        "stale key 401 -> rotate -> retry once + legacy alias reuses rotated key"
+        2,
+        "stale key 401 -> rotate -> retry once"
     );
     assert_eq!(
         stub.seen_auth.lock().map(|g| g.clone()).unwrap_or_default(),
-        vec![
-            format!("Bearer {STALE_KEY}"),
-            format!("Bearer {FRESH_KEY}"),
-            format!("Bearer {FRESH_KEY}"),
-        ]
+        vec![format!("Bearer {STALE_KEY}"), format!("Bearer {FRESH_KEY}")]
     );
     on_run.finish().await?;
     on_stack.close().await?;
