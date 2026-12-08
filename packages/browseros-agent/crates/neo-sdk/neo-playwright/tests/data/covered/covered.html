@@ -370,6 +370,22 @@ const shapes = {
     stage.innerHTML = accordion('<span style="display: inline-block; width: 16px; height: 16px; background: #888"></span><span style="display: none">Subscribe and pay</span>', 'Subscribe and pay')
     document.querySelector('#item button').addEventListener('click', log('control'))
   },
+  dialogcontrol() {
+    // The title "Card" under a confirmation drawn inside the item, whose only button "Remove card"
+    // covers it: a dialog's control floats over the item, so it never takes the title's press.
+    stage.innerHTML = accordion('Card', 'Pay with card').replace(
+      '<div><button type="button" class="area" aria-label="Pay with card"></button></div>',
+      '<div role="dialog" aria-modal="true" aria-label="Confirm"><button type="button" class="area" aria-label="Remove card"></button></div>',
+    )
+    document.querySelector('#item button').addEventListener('click', log('control'))
+  },
+  bannercontrol() {
+    // The text "Cookies" under a fixed full-view consent banner drawn inside the same container,
+    // whose one invisible button "Accept cookies" covers it: a fixed layer is not the item's click
+    // area, so nothing is pressed.
+    stage.innerHTML = `<div id="item"><div id="target">Cookies</div><div style="position: fixed; inset: 0; z-index: 10"><button type="button" aria-label="Accept cookies" style="position: absolute; inset: 0; opacity: 0"></button></div></div>`
+    document.querySelector('#item button').addEventListener('click', log('control'))
+  },
   closedcontrol() {
     // The named item, but a component with a closed shadow root holds a second control (a Terms
     // link) that no walk from here can see: the item may not be that button's alone, so nothing

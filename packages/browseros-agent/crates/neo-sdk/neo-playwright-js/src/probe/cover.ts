@@ -846,8 +846,9 @@ export function kindOf(
  * (Stripe Checkout's payment methods: "Card" under its button "Pay with card"), so a press on the
  * item's text lands on that button, which the page made to take it. A control from anywhere else,
  * whatever it says, stays a cover to answer: pressing through another control is the clickjack the
- * hit test exists to refuse. A target that is a control, or sits inside the control on top, keeps
- * its own action. Only the text the target draws counts, never text it hides.
+ * hit test exists to refuse, and so is a control in a layer of its own over the item, a dialog or
+ * a fixed or sticky element (`inOwnLayer`). A target that is a control, or sits inside the control
+ * on top, keeps its own action. Only the text the target draws counts, never text it hides.
  */
 function namingControl(
   world: World,
@@ -874,7 +875,8 @@ function namingControl(
   if (
     !holder ||
     holder === document.body ||
-    holder === document.documentElement
+    holder === document.documentElement ||
+    inOwnLayer(world, control, holder)
   )
     return undefined
   // A walk cut at its bound, or a component whose shadow root this world cannot read (a closed
@@ -892,6 +894,28 @@ function namingControl(
   )
     ? control
     : undefined
+}
+
+/**
+ * Whether `control` is drawn in a layer of its own between it and `holder`: a dialog (as
+ * `whichDialog` names one, or an `aria-modal`, open `<dialog>` or popover), the top layer, or a
+ * fixed or sticky element. Such a control floats over the item instead of being its click area: a
+ * confirmation's only button ("Remove card") or a consent banner's ("Accept cookies") never takes a
+ * press aimed at the text under it.
+ */
+function inOwnLayer(world: World, control: Element, holder: Element): boolean {
+  for (
+    let at: Element | undefined = control;
+    at && at !== holder;
+    at = parentOrHost(at)
+  ) {
+    const role = world.injected.utils.getAriaRole(at) ?? ''
+    if (DIALOG_ROLES.has(role) || at.matches(DIALOGS) || inTopLayer(at))
+      return true
+    const { position } = getComputedStyle(at)
+    if (position === 'fixed' || position === 'sticky') return true
+  }
+  return false
 }
 
 /** The longest target text a control's name may stand for: a label, not a paragraph. */

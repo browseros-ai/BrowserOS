@@ -9297,7 +9297,7 @@ ${value.stack}`;
     let holder = parentOrHost2(subject);
     while (holder && !composedHolds(holder, control))
       holder = parentOrHost2(holder);
-    if (!holder || holder === document.body || holder === document.documentElement)
+    if (!holder || holder === document.body || holder === document.documentElement || inOwnLayer(world, control, holder))
       return;
     const inside = composedDescendants(holder);
     if (inside.length >= MAX_WALKED)
@@ -9307,6 +9307,17 @@ ${value.stack}`;
       return;
     const controls = inside.filter(coverControl);
     return controls.every((other) => other === control || composedHolds(control, other)) ? control : undefined;
+  }
+  function inOwnLayer(world, control, holder) {
+    for (let at = control;at && at !== holder; at = parentOrHost2(at)) {
+      const role = world.injected.utils.getAriaRole(at) ?? "";
+      if (DIALOG_ROLES.has(role) || at.matches(DIALOGS) || inTopLayer(at))
+        return true;
+      const { position } = getComputedStyle(at);
+      if (position === "fixed" || position === "sticky")
+        return true;
+    }
+    return false;
   }
   var MAX_NAMING_TEXT = 80;
   function wordsIn(name, text) {
