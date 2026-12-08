@@ -3,7 +3,7 @@
  * Copyright 2026 BrowserOS
  * SPDX-License-Identifier: AGPL-3.0-or-later
  *
- * Scene 01: the cockpit. Fades in the BrowserClaw chrome and lands
+ * Scene 01: the cockpit. Fades in the BrowserOS neo chrome and lands
  * the "first run will land here" dot marker with a small bounce. No
  * agent surface visible yet; the reader anchors on the destination.
  */

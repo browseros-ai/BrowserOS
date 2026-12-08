@@ -1,5 +1,5 @@
 /**
- * Codegen for the canonical BrowserClaw API. Reads the OpenAPI spec at
+ * Codegen for the canonical BrowserOS neo API. Reads the OpenAPI spec at
  * `contracts/claw-api/openapi.yaml` and emits language-specific DTOs:
  * TypeScript models into `packages/claw-api/src/generated` and Rust
  * models into `crates/claw-api/src/generated`, plus type-only OpenAPI
@@ -611,7 +611,7 @@ if (import.meta.main) {
   try {
     const trees = runGenerator(temporaryRoot)
     if (check) {
-      const label = 'BrowserClaw API'
+      const label = 'BrowserOS neo API'
       assertTreeMatches(
         trees.typescript,
         join(root, 'packages/claw-api/src/generated'),
@@ -627,11 +627,11 @@ if (import.meta.main) {
         join(root, 'packages/claw-api-client/src/generated'),
         label,
       )
-      console.log('BrowserClaw API generated output is current.')
+      console.log('BrowserOS neo API generated output is current.')
     } else {
       installGenerated(trees)
       console.log(
-        'Generated BrowserClaw TypeScript and Rust DTOs plus client operation types.',
+        'Generated BrowserOS neo TypeScript and Rust DTOs plus client operation types.',
       )
     }
   } finally {

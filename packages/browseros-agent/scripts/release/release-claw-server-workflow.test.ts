@@ -91,7 +91,7 @@ describe('release-claw-server workflow', () => {
     expect(publish).toContain('actions/setup-python@v6')
     expect(publish).toContain('python -m pip install "boto3>=1.35.1,<2"')
     expect(publish).not.toContain('pip install --user')
-    expect(publish).toContain('Expected 5 BrowserClaw server resource zips')
+    expect(publish).toContain('Expected 5 BrowserOS neo server resource zips')
     expect(publish).toContain('IfNoneMatch')
     expect(publish).toContain('status not in {409, 412}')
     expect(publish).toContain('Metadata={')
