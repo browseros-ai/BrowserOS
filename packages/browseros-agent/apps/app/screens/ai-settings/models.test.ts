@@ -3,6 +3,7 @@ import { getModelsDevModels } from '../../lib/llm-providers/models-dev'
 import { shouldOfferCustomModel } from './model-picker.helpers'
 import {
   getDefaultReasoningEffort,
+  getInitialReasoningEffort,
   getModelContextLength,
   getModelInfo,
   getModelsForProvider,
@@ -158,5 +159,26 @@ describe('modelSupportsReasoning', () => {
         supportsReasoning: false,
       }),
     ).toBe(false)
+  })
+})
+
+describe('initial effort in a provider form', () => {
+  it.each(['minimax/minimax-m4', 'minimax/minimax-m3.1-flash:free'])(
+    'defaults %s to max only when the saved configuration omits effort',
+    (modelId) => {
+      expect(getInitialReasoningEffort('openrouter', modelId)).toBe('max')
+      expect(getInitialReasoningEffort('openrouter', modelId, 'high')).toBe(
+        'high',
+      )
+      expect(getInitialReasoningEffort('openrouter', modelId, 'low')).toBe(
+        'low',
+      )
+    },
+  )
+
+  it('keeps existing form defaults for other models and blank forms', () => {
+    expect(getInitialReasoningEffort('openrouter', 'custom/model')).toBe('high')
+    expect(getInitialReasoningEffort('openai-compatible')).toBe('high')
+    expect(getInitialReasoningEffort('chatgpt-pro')).toBe('medium')
   })
 })

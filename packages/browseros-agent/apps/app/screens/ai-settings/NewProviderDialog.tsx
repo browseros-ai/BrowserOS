@@ -74,6 +74,7 @@ import {
 } from './model-picker.helpers'
 import {
   getDefaultReasoningEffort,
+  getInitialReasoningEffort,
   getModelContextLength,
   getModelInfo,
   getModelsForProvider,
@@ -111,10 +112,6 @@ const HEADERLESS_PROVIDER_TYPES = new Set<string>([
 
 function headerEntries(headers: LlmProviderConfig['headers']) {
   return Object.entries(headers ?? {}).map(([name, value]) => ({ name, value }))
-}
-
-function defaultReasoningEffort(type?: ProviderType) {
-  return type === 'chatgpt-pro' ? 'medium' : 'high'
 }
 
 /**
@@ -259,9 +256,11 @@ export const NewProviderDialog: FC<NewProviderDialogProps> = ({
       hasAccessKeyId: initialValues?.hasAccessKeyId ?? false,
       hasSecretAccessKey: initialValues?.hasSecretAccessKey ?? false,
       originalType: initialValues?.type,
-      reasoningEffort:
-        initialValues?.reasoningEffort ||
-        defaultReasoningEffort(initialValues?.type),
+      reasoningEffort: getInitialReasoningEffort(
+        initialValues?.type,
+        initialValues?.modelId,
+        initialValues?.reasoningEffort,
+      ),
       reasoningSummary: initialValues?.reasoningSummary || 'auto',
     },
   })
@@ -381,7 +380,7 @@ export const NewProviderDialog: FC<NewProviderDialogProps> = ({
   const handleTypeChange = (newType: ProviderType) => {
     form.setValue('type', newType)
     form.setValue('baseUrl', getDefaultBaseUrlForProviders(newType))
-    form.setValue('reasoningEffort', defaultReasoningEffort(newType))
+    form.setValue('reasoningEffort', getInitialReasoningEffort(newType))
     form.setValue('modelId', '')
   }
 
@@ -423,9 +422,11 @@ export const NewProviderDialog: FC<NewProviderDialogProps> = ({
         hasAccessKeyId: initialValues.hasAccessKeyId ?? false,
         hasSecretAccessKey: initialValues.hasSecretAccessKey ?? false,
         originalType: initialValues.type,
-        reasoningEffort:
-          initialValues.reasoningEffort ||
-          defaultReasoningEffort(initialValues.type),
+        reasoningEffort: getInitialReasoningEffort(
+          initialValues.type,
+          initialValues.modelId,
+          initialValues.reasoningEffort,
+        ),
         reasoningSummary: initialValues.reasoningSummary || 'auto',
       })
     }
@@ -453,7 +454,7 @@ export const NewProviderDialog: FC<NewProviderDialogProps> = ({
         hasAccessKeyId: false,
         hasSecretAccessKey: false,
         originalType: undefined,
-        reasoningEffort: defaultReasoningEffort(defaultType),
+        reasoningEffort: getInitialReasoningEffort(defaultType),
         reasoningSummary: 'auto',
       })
     }

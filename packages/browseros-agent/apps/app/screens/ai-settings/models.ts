@@ -113,17 +113,34 @@ export function getReasoningEffortOptions(
   return effort?.values.length ? effort.values : DEFAULT_EFFORT_VALUES
 }
 
+function modelEffortOverride(providerType?: ProviderType, modelId?: string) {
+  if (
+    providerType === 'openrouter' &&
+    (modelId === 'minimax/minimax-m3.1-flash:free' ||
+      modelId === 'minimax/minimax-m4')
+  ) {
+    return 'max'
+  }
+}
+
+export function getInitialReasoningEffort(
+  providerType?: ProviderType,
+  modelId?: string,
+  savedEffort?: string,
+): string {
+  return (
+    savedEffort ||
+    modelEffortOverride(providerType, modelId) ||
+    (providerType === 'chatgpt-pro' ? 'medium' : 'high')
+  )
+}
+
 export function getDefaultReasoningEffort(
   providerType: ProviderType,
   model: ModelInfo | undefined,
 ): string {
-  if (
-    providerType === 'openrouter' &&
-    (model?.modelId === 'minimax/minimax-m3.1-flash:free' ||
-      model?.modelId === 'minimax/minimax-m4')
-  ) {
-    return 'max'
-  }
+  const override = modelEffortOverride(providerType, model?.modelId)
+  if (override) return override
   const options = getReasoningEffortOptions(model)
   if (options.includes('medium')) return 'medium'
   if (options.includes('high')) return 'high'
