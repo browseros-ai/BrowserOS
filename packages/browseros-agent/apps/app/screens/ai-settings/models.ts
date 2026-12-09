@@ -55,6 +55,7 @@ export function getModelsForProvider(providerType: ProviderType): ModelInfo[] {
       if (providerType === 'openrouter' && model.id.startsWith('minimax/')) {
         return (
           model.id === 'minimax/minimax-m3.1-flash:free' ||
+          model.id === 'minimax/minimax-m4' ||
           model.id === 'minimax/minimax-m3'
         )
       }
@@ -118,7 +119,8 @@ export function getDefaultReasoningEffort(
 ): string {
   if (
     providerType === 'openrouter' &&
-    model?.modelId === 'minimax/minimax-m3.1-flash:free'
+    (model?.modelId === 'minimax/minimax-m3.1-flash:free' ||
+      model?.modelId === 'minimax/minimax-m4')
   ) {
     return 'max'
   }

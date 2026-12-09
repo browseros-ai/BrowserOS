@@ -135,6 +135,20 @@ describe('MiniMax gateway HTTP serialization (real SDKs, offline fetch)', () => 
       })
     }
 
+    it(`${pipeline}: forwards the selected M4 effort to OpenRouter`, async () => {
+      interceptRequests()
+      await send(pipeline, {
+        provider: 'openrouter',
+        model: 'minimax/minimax-m4',
+        apiKey: 'offline-test',
+        reasoningEffort: 'low',
+      })
+      expect(requests[0]?.body).toMatchObject({
+        model: 'minimax/minimax-m4',
+        reasoning: { effort: 'low' },
+      })
+    })
+
     it(`${pipeline}: rejects disabled Flash reasoning before HTTP`, async () => {
       interceptRequests()
       await expect(

@@ -10,12 +10,16 @@ import {
 } from './models'
 
 describe('MiniMax gateway choices', () => {
-  it('offers verified OpenRouter Flash first, then M3', () => {
+  it('offers verified OpenRouter MiniMax models in picker order', () => {
     expect(
       getModelsForProvider('openrouter')
         .filter((m) => m.modelId.startsWith('minimax/'))
         .map((m) => m.modelId),
-    ).toEqual(['minimax/minimax-m3.1-flash:free', 'minimax/minimax-m3'])
+    ).toEqual([
+      'minimax/minimax-m3.1-flash:free',
+      'minimax/minimax-m4',
+      'minimax/minimax-m3',
+    ])
     expect(
       getModelsDevModels('openrouter').find(
         (m) => m.id === 'minimax/minimax-m3.1-flash:free',
@@ -37,7 +41,10 @@ describe('MiniMax gateway choices', () => {
     it(`preserves ${provider} legacy metadata and explicit custom entry`, () => {
       const prefix = provider === 'openrouter' ? 'minimax/' : 'minimax.'
       const legacy = getModelsDevModels(provider).filter(
-        (m) => m.id.startsWith(prefix) && !m.id.includes('m3'),
+        (m) =>
+          m.id.startsWith(prefix) &&
+          !m.id.includes('m3') &&
+          m.id !== 'minimax/minimax-m4',
       )
       expect(legacy.length).toBeGreaterThan(0)
       const choices = getModelsForProvider(provider)
