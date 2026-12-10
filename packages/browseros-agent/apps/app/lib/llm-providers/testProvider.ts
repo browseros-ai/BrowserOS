@@ -1,3 +1,4 @@
+import { LLMConfigSchema } from '@browseros/shared/schemas/llm'
 import type { LlmProviderConfig } from './types'
 
 /**
@@ -33,6 +34,10 @@ export async function testProvider(
         apiKey: provider.apiKey,
         baseUrl: provider.baseUrl,
         headers: provider.headers,
+        // Saved providers may also contain catalog levels that the server does not accept.
+        reasoningEffort: LLMConfigSchema.shape.reasoningEffort.safeParse(
+          provider.reasoningEffort,
+        ).data,
         // Azure
         resourceName: provider.resourceName,
         // Bedrock

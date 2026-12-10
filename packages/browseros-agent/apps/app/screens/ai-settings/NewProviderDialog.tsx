@@ -537,6 +537,7 @@ export const NewProviderDialog: FC<NewProviderDialogProps> = ({
           supportsImages: values.supportsImages,
           contextWindow: values.contextWindow,
           temperature: values.temperature,
+          reasoningEffort: values.reasoningEffort,
           createdAt: Date.now(),
           updatedAt: Date.now(),
           resourceName: values.resourceName,

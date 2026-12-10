@@ -49,6 +49,34 @@ describe('testProvider — request body', () => {
     expect(lastCall?.body.headers).toEqual(headers)
   })
 
+  it.each(['minimax/minimax-m4', 'minimax/minimax-m3.1-flash:free'])(
+    'sends the selected OpenRouter effort for %s',
+    async (modelId) => {
+      for (const effort of ['low', 'medium', 'high', 'xhigh', 'max']) {
+        await testProvider(
+          baseProvider({
+            type: 'openrouter',
+            modelId,
+            reasoningEffort: effort,
+          }),
+          'http://127.0.0.1:9000',
+        )
+        expect(lastCall?.body.reasoningEffort).toBe(effort)
+      }
+    },
+  )
+
+  it.each([undefined, 'minimal'])(
+    'omits effort values the test endpoint cannot accept: %s',
+    async (reasoningEffort) => {
+      await testProvider(
+        baseProvider({ reasoningEffort }),
+        'http://127.0.0.1:9000',
+      )
+      expect(lastCall?.body).not.toHaveProperty('reasoningEffort')
+    },
+  )
+
   it('forwards model-backed fields for non-ACP providers', async () => {
     await testProvider(baseProvider(), 'http://127.0.0.1:9000')
     expect(lastCall?.url).toBe('http://127.0.0.1:9000/test-provider')
