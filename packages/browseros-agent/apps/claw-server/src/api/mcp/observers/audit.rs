@@ -3,7 +3,10 @@ use crate::{
     api::mcp::dispatch::{
         ToolCall, ToolObserver, ToolObserverContext, extract_page_id, result_page_id,
     },
-    db::audit_log::{RecordToolDispatchInput, redacted_args_json, result_meta},
+    db::{
+        audit_log::{RecordToolDispatchInput, redacted_args_json, result_meta},
+        profile_marks::{self, ProfileMark},
+    },
     ids::DispatchId,
     services::{
         audit::{AuditEvent, AuditPreview},
@@ -60,6 +63,10 @@ pub async fn record_local_tool_dispatch(
     state: &AppState,
     dispatch: LocalToolDispatch<'_>,
 ) -> anyhow::Result<()> {
+    // An ephemeral probe leaves no task row, so its local dispatch is not recorded either.
+    if dispatch.session.is_ephemeral() {
+        return Ok(());
+    }
     state
         .audit_worker
         .submit(AuditEvent::without_preview(RecordToolDispatchInput {
@@ -109,6 +116,11 @@ async fn build_event(
         );
         return None;
     };
+    // An ephemeral session is a handle-less probe, not a task: recording its dispatch would
+    // give it a task row, the orphan this path exists to stop. The tool still runs.
+    if identity.session.is_ephemeral() {
+        return None;
+    }
     let page_id = if call.flags.new_page {
         result_page_id(result)
     } else {
@@ -122,7 +134,7 @@ async fn build_event(
     // A sensitive dispatch skips its screenshot: a password or payment form would
     // otherwise sit on disk as an image beside the redacted args.
     let sensitive_script = call
-        .sensitive_credentials
+        .sensitive_input
         .load(std::sync::atomic::Ordering::Relaxed);
     let script_hints = browseros_mcp::AuditHints {
         redact_all_values: true,
@@ -138,7 +150,7 @@ async fn build_event(
         result.audit_hints.as_ref()
     };
     let skip_screenshot = sensitive_script
-        || call.tool().name == "credentials"
+        || browseros_mcp::tools::sensitive::is_sensitive_tool(call.tool().name)
         || result
             .audit_hints
             .as_ref()
@@ -165,7 +177,10 @@ async fn build_event(
                 .as_ref()
                 .map(|page| bounded_text(&page.title, AUDIT_TITLE_MAX)),
             args_json: redacted_args_json(&call.raw_args, audit_hints),
-            result_meta: tool_result_meta(result, cancelled),
+            result_meta: with_profile_mark(
+                tool_result_meta(result, cancelled),
+                profile_mark(call, result),
+            ),
             duration_ms,
             // Stamp the tool's start so a script dispatch sorts before the child
             // primitives it records while executing; top-level rows have no parent.
@@ -231,6 +246,51 @@ pub(crate) async fn persist_screenshot(
     }
     if let Err(error) = state.audit_log.mark_screenshot(row_id).await {
         warn!(error = %error, dispatch_id = %dispatch_id, "audit screenshot marker failed");
+    }
+}
+
+/// Why the plan turned this call away, if it did: a task bound to a profile that stopped, or a
+/// profile tool refused because the plan withholds profile choice. Read from the admitted view,
+/// which is what made the call fail.
+fn profile_mark(call: &ToolCall, result: &ToolResult) -> Option<ProfileMark> {
+    // A script whose own call was refused: whether or not the script caught it, the task
+    // stayed in Default, and the page should say so.
+    if call
+        .profile_refused
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return Some(ProfileMark::Refused);
+    }
+    if !result.is_error {
+        return None;
+    }
+    let view = call.view.as_ref()?;
+    if matches!(
+        view.admission_error(),
+        Some(browseros_core::error::TargetError::ProfileWithheld { .. })
+    ) {
+        return Some(ProfileMark::Stopped);
+    }
+    let profile_tool =
+        call.tool().metadata.requires == Some(browseros_core::NativeFeature::ProfileTargeting);
+    (profile_tool
+        && view
+            .native()
+            .withheld()
+            .contains(browseros_core::NativeFeature::ProfileTargeting))
+    .then_some(ProfileMark::Refused)
+}
+
+pub(crate) fn with_profile_mark(meta: String, mark: Option<ProfileMark>) -> String {
+    let Some(mark) = mark else {
+        return meta;
+    };
+    match serde_json::from_str::<Value>(&meta) {
+        Ok(Value::Object(mut fields)) => {
+            fields.insert(profile_marks::KEY.to_string(), Value::from(mark.as_str()));
+            Value::Object(fields).to_string()
+        }
+        _ => meta,
     }
 }
 
@@ -347,6 +407,68 @@ mod tests {
         Ok(())
     }
 
+    /// Calls the plan turned away carry a mark the task page reads: a bound task that stopped,
+    /// and a profile tool refused on Free. Other failures carry none.
+    #[tokio::test]
+    async fn plan_refusals_are_marked_for_the_task_page() -> anyhow::Result<()> {
+        use crate::api::mcp::{
+            service::capture_view,
+            test_support::{ProfileConnection, current_session},
+        };
+        let browser = current_session(ProfileConnection::new());
+        browser.pages.list().await?;
+        let mut stopped =
+            crate::api::mcp::test_support::tool_call("tabs", json!({ "action": "list" })).await?;
+        stopped.view = Some(
+            capture_view(
+                &stopped.state,
+                browser.clone(),
+                Some(ProfileConnection::binding("eng", 1, 1)),
+                false,
+            )
+            .await,
+        );
+        let mut refused = crate::api::mcp::test_support::tool_call(
+            "browser_profiles",
+            json!({ "action": "list" }),
+        )
+        .await?;
+        refused.view = Some(capture_view(&refused.state, browser.clone(), None, true).await);
+        let failed = ToolResult::error("failed");
+        let mut metas = Vec::new();
+        for call in [&stopped, &refused] {
+            apply(ToolObserverContext {
+                call,
+                result: &failed,
+                cancelled: false,
+                duration_ms: 1,
+            })
+            .await?;
+            call.state
+                .audit_worker
+                .flush_session(call.session_id.as_str())
+                .await?;
+            let rows = call
+                .state
+                .audit_log
+                .list_dispatches(ListDispatchesQuery::default())
+                .await?
+                .rows;
+            metas.push(rows[0].result_meta.clone().unwrap_or_default());
+        }
+        assert!(
+            metas[0].contains("\"planWithheld\":\"profileStop\""),
+            "{}",
+            metas[0]
+        );
+        assert!(
+            metas[1].contains("\"planWithheld\":\"profileLocked\""),
+            "{}",
+            metas[1]
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn local_tool_uses_the_shared_mixed_content_estimator() -> anyhow::Result<()> {
         let call =
@@ -425,7 +547,7 @@ mod tests {
             LocalToolDispatch {
                 session,
                 agent_label: "Codex",
-                tool_name: "pursue",
+                tool_name: "save_skill",
                 raw_args: &json!({}),
                 result: &result,
                 duration_ms: 5_000,
@@ -567,6 +689,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn card_early_failure_redacts_card_without_runtime_hints() -> anyhow::Result<()> {
+        let call = crate::api::mcp::test_support::tool_call(
+            "payment_cards",
+            json!({
+                "action":"fill", "page":1,
+                "card":{"number":"4111111111111111","expiryMonth":12,"expiryYear":2030,"cvc":"987"}
+            }),
+        )
+        .await?;
+        let result = ToolResult::error("unsupported native browser");
+        let event = build_event(&call, &result, 1, true)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("event missing"))?;
+        assert!(event.input.args_json.contains("\"action\":\"fill\""));
+        assert!(event.input.args_json.contains("[redacted]"));
+        assert!(!event.input.args_json.contains("4111111111111111"));
+        assert!(!event.input.args_json.contains("987"));
+        assert!(event.preview.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn cancelled_credential_script_redacts_parent_source_and_suppresses_preview()
     -> anyhow::Result<()> {
         let call = crate::api::mcp::test_support::tool_call(
@@ -576,7 +720,7 @@ mod tests {
             }),
         )
         .await?;
-        call.sensitive_credentials
+        call.sensitive_input
             .store(true, std::sync::atomic::Ordering::Relaxed);
         let result = ToolResult::error("cancelled");
         let event = build_event(&call, &result, 1, true)

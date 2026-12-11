@@ -21,6 +21,12 @@ on:
         required: false
         type: boolean
         default: true
+      playwright_run:
+        description: >-
+          Build a private draft with the Playwright MCP run enabled (requires publish_ota=false).
+          This uses up the server version. Production must build the next one.
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       mode:
@@ -53,6 +59,12 @@ on:
         required: false
         type: boolean
         default: false
+      playwright_run:
+        description: >-
+          Build a private draft with the Playwright MCP run enabled (requires publish_ota=false).
+          This uses up the server version. Production must build the next one.
+        type: boolean
+        default: false
     outputs:
       version:
         description: "Prepared BrowserClaw server version"
@@ -76,6 +88,8 @@ on:
         required: true
       R2_BUCKET:
         required: true
+      RELEASE_REFLECT_TOKEN:
+        required: false
       SPARKLE_PRIVATE_KEY:
         required: false
 
@@ -118,11 +132,17 @@ jobs:
         id: validate
         env:
           MODE: ${{ inputs.mode || 'build' }}
+          PLAYWRIGHT_RUN: ${{ inputs.playwright_run }}
+          PUBLISH_OTA: ${{ inputs.publish_ota }}
           REF: ${{ inputs.ref || '' }}
           STATE_OWNER: ${{ inputs.state_owner || 'component' }}
           VERSION: ${{ inputs.version || '' }}
         run: |
           set -euo pipefail
+          if [ "$PLAYWRIGHT_RUN" = true ] && [ "$PUBLISH_OTA" = true ]; then
+            echo "::error::playwright_run cannot be combined with publish_ota"
+            exit 1
+          fi
           if [ "$MODE" != "build" ] && [ "$MODE" != "finalize" ]; then
             echo "::error::mode must be build or finalize"
             exit 1
@@ -173,10 +193,16 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           MODE: ${{ steps.validate.outputs.mode }}
+          PLAYWRIGHT_RUN: ${{ inputs.playwright_run }}
           RELEASE_TAG: ${{ steps.release.outputs.tag }}
           RESERVATION: ${{ steps.release.outputs.reservation }}
         run: |
           set -euo pipefail
+          # Even if a tagged version has no ZIPs yet, it cannot hold a test build.
+          if [ "$MODE" = build ] && [ "$PLAYWRIGHT_RUN" = true ] && [ "$RESERVATION" = tag ]; then
+            echo "::error::playwright_run requires an untagged draft version"
+            exit 1
+          fi
           if [ "$EVENT_NAME" = "push" ] && [ "$RESERVATION" = "tag" ] && \
             [ "$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft' 2>/dev/null || true)" = "false" ]; then
             MODE="finalize"
@@ -274,7 +300,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-14
+          - runner: macos-26
           - runner: windows-latest
 
     steps:
@@ -310,13 +336,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Both macOS targets build on the arm64 image. darwin-x64 cross-compiles,
+          # and its "Verify stamped binary version" step runs the x86_64 binary
+          # under Rosetta 2, which GitHub installs on its arm64 macOS images.
           - target: darwin-arm64
             rust_target: aarch64-apple-darwin
-            runner: macos-14
+            runner: macos-26
             binary_ext: ""
           - target: darwin-x64
             rust_target: x86_64-apple-darwin
-            runner: macos-14
+            runner: macos-26
             binary_ext: ""
           - target: linux-arm64
             rust_target: aarch64-unknown-linux-gnu
@@ -440,6 +469,7 @@ jobs:
         shell: bash
         working-directory: packages/browseros-agent
         env:
+          CLAW_PLAYWRIGHT_RUN: ${{ inputs.playwright_run && '1' || '0' }}
           CLAW_POSTHOG_KEY: ${{ secrets.CLAW_POSTHOG_KEY }}
           # Optional. Without it the server writes its redacted run-failure reports to a
           # local log file instead of sending them, so a build without it still ships.
@@ -456,6 +486,15 @@ jobs:
           # The requested source ref can predate the source package rename.
           # Resolve its package identity from that checkout's release descriptor.
           server_package="$(uv run --directory ../browseros python -c 'from bos_build.release.components import component_by_id; print(component_by_id("claw-server-rust").package_name)')"
+          # rustc links macOS binaries for its per-arch default minimum, but the
+          # cc crate compiles the C dependencies (aws-lc, ring, SQLite, QuickJS)
+          # for the runner's Xcode SDK version when this is unset. Pin it to
+          # rustc's defaults so the shipped minimum macOS stays fixed across
+          # runner images.
+          case "$RUST_TARGET" in
+            aarch64-apple-darwin) export MACOSX_DEPLOYMENT_TARGET=11.0 ;;
+            x86_64-apple-darwin) export MACOSX_DEPLOYMENT_TARGET=10.12 ;;
+          esac
           cargo build --release --locked --target "$RUST_TARGET" \
             -p "$server_package" \
             --bin browseros-claw-server-rs
@@ -466,8 +505,17 @@ jobs:
           binary_name = f"browseros-claw-server-rs{os.environ['BINARY_EXT']}"
           binary_path = Path("target") / os.environ["RUST_TARGET"] / "release" / binary_name
           project_key = os.environ["CLAW_POSTHOG_KEY"].encode()
-          if project_key not in binary_path.read_bytes():
+          binary = binary_path.read_bytes()
+          if project_key not in binary:
               raise SystemExit("Compiled BrowserClaw server does not contain CLAW_POSTHOG_KEY")
+          playwright_run = os.environ["CLAW_PLAYWRIGHT_RUN"]
+          enabled = b"browseros-claw-playwright-run=1;" in binary
+          disabled = b"browseros-claw-playwright-run=0;" in binary
+          # Older source refs have no marker and cannot serve Playwright.
+          if enabled != (playwright_run == "1") or (enabled and disabled):
+              raise SystemExit(
+                  f"Compiled BrowserClaw server does not match CLAW_PLAYWRIGHT_RUN={playwright_run}"
+              )
           PY
 
       - name: Verify stamped binary version
@@ -636,12 +684,15 @@ jobs:
 
       - name: Upload immutable BrowserClaw server resources
         env:
+          CLAW_PLAYWRIGHT_RUN: ${{ inputs.playwright_run && '1' || '0' }}
           R2_ENDPOINT: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
         run: |
           set -euo pipefail
           python <<'PY'
           import hashlib
+          import io
           import os
+          import zipfile
           from pathlib import Path
 
           import boto3
@@ -658,6 +709,19 @@ jobs:
           version = os.environ["VERSION"]
           release_sha = os.environ["RELEASE_SHA"]
           targets = ("darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "windows-x64")
+          playwright_run = os.environ["CLAW_PLAYWRIGHT_RUN"]
+
+          def verify_playwright_run(data: bytes, target: str) -> None:
+              extension = ".exe" if target == "windows-x64" else ""
+              with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                  binary = archive.read(f"resources/bin/browseros-claw-server{extension}")
+              enabled = b"browseros-claw-playwright-run=1;" in binary
+              disabled = b"browseros-claw-playwright-run=0;" in binary
+              # Versioned releases can predate the marker. Only opt-in requires it here.
+              if enabled != (playwright_run == "1") or (enabled and disabled):
+                  raise SystemExit(
+                      f"{target}: BrowserClaw server ZIP does not match CLAW_PLAYWRIGHT_RUN={playwright_run}"
+                  )
 
           def existing_object(key: str):
               try:
@@ -695,14 +759,22 @@ jobs:
                       )
               return data
 
-          for target in targets:
-              path = Path(f"dist/claw-server/browseros-claw-server-rust-resources-{target}.zip")
+          paths = {
+              target: Path(f"dist/claw-server/browseros-claw-server-rust-resources-{target}.zip")
+              for target in targets
+          }
+          for target, path in paths.items():
               if not path.is_file():
                   raise SystemExit(f"Missing BrowserClaw server resource zip: {path}")
+              verify_playwright_run(path.read_bytes(), target)
+
+          for target, path in paths.items():
               data = path.read_bytes()
               key = f"claw-server-rust/prod-resources/{version}/{path.name}"
               existing = canonical_bytes(key, target)
               if existing is not None:
+                  if existing != data:
+                      verify_playwright_run(existing, target)
                   path.write_bytes(existing)
                   print(f"{'Reused' if existing == data else 'Recovered'} {key}")
                   continue
@@ -729,6 +801,8 @@ jobs:
                   existing = canonical_bytes(key, target)
                   if existing is None:
                       raise
+                  if existing != data:
+                      verify_playwright_run(existing, target)
                   path.write_bytes(existing)
                   print(f"Recovered {key} after concurrent upload")
                   continue
@@ -740,6 +814,7 @@ jobs:
           DEFER_FINALIZE: ${{ inputs.defer_finalize }}
           GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PLAYWRIGHT_RUN: ${{ inputs.playwright_run }}
           RESERVATION: ${{ needs.prepare.outputs.reservation }}
         run: |
           set -euo pipefail
@@ -762,7 +837,7 @@ jobs:
           # The metadata read is a plain assignment so any gh failure aborts
           # under set -e instead of skipping the guard before --clobber.
           # Without deferral, finalize verifies and publishes as before.
-          if [ "$DEFER_FINALIZE" = "true" ]; then
+          if [ "$DEFER_FINALIZE" = "true" ] || [ "$PLAYWRIGHT_RUN" = "true" ]; then
             release="$(gh release view "$RELEASE_TAG" --json isDraft,targetCommitish,assets)"
             is_draft="$(jq -r '.isDraft' <<< "$release")"
             case "$is_draft" in
@@ -773,6 +848,10 @@ jobs:
                 ;;
             esac
             if [ "$is_draft" = "false" ]; then
+              if [ "$PLAYWRIGHT_RUN" = true ]; then
+                echo "::error::Cannot attach Playwright builds to a public release"
+                exit 1
+              fi
               published_dir="$(mktemp -d)"
               for asset in "${assets[@]}"; do
                 name="$(basename "$asset")"
@@ -802,7 +881,8 @@ jobs:
     needs:
       - prepare
       - publish-versioned
-    if: ${{ always() && needs.prepare.result == 'success' && (needs.prepare.outputs.mode == 'finalize' || (needs.prepare.outputs.mode == 'build' && inputs.defer_finalize != true && needs.publish-versioned.result == 'success')) }}
+    # Opt-in builds stay private, including direct dispatches with publish_ota=false.
+    if: ${{ always() && needs.prepare.result == 'success' && (needs.prepare.outputs.mode == 'finalize' || (needs.prepare.outputs.mode == 'build' && inputs.defer_finalize != true && inputs.playwright_run != true && needs.publish-versioned.result == 'success')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -879,6 +959,19 @@ jobs:
               echo "::error::Draft asset does not match canonical R2 object: $name"
               exit 1
             fi
+            # Explicit finalize and tag runs can skip the build. Check the canonical
+            # artifact before it can become a public release or the latest server.
+            python - "$canonical" "$target" <<'PY'
+          import sys
+          import zipfile
+
+          path, target = sys.argv[1:]
+          extension = ".exe" if target == "windows-x64" else ""
+          with zipfile.ZipFile(path) as archive:
+              binary = archive.read(f"resources/bin/browseros-claw-server{extension}")
+          if b"browseros-claw-playwright-run=1;" in binary:
+              raise SystemExit(f"{target}: cannot finalize a Playwright-enabled BrowserClaw server")
+          PY
           done
 
       - name: Create annotated release tag
@@ -1023,18 +1116,36 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+    # Source versions have one writer: the repository named by
+    # RELEASE_REFLECT_REPO, else this one. BrowserOS-internal releases from a
+    # one-way mirror of the public repository, so it names public main (with a
+    # RELEASE_REFLECT_TOKEN that can push there) and receives the bump on its
+    # next upstream sync. Bumping the mirror itself would leave public behind.
+    env:
+      GH_REPO: ${{ vars.RELEASE_REFLECT_REPO || github.repository }}
     steps:
+      - name: Resolve version source
+        id: source
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_REFLECT_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+          default_branch="$(gh api "repos/$GH_REPO" --jq .default_branch)"
+          echo "default_branch=$default_branch" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-          ref: ${{ github.event.repository.default_branch || 'main' }}
+          repository: ${{ env.GH_REPO }}
+          ref: ${{ steps.source.outputs.default_branch }}
+          token: ${{ secrets.RELEASE_REFLECT_TOKEN || github.token }}
 
       - uses: astral-sh/setup-uv@v8.3.2
 
       - name: Reflect Claw server version on main via PR
         env:
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEFAULT_BRANCH: ${{ steps.source.outputs.default_branch }}
+          GH_TOKEN: ${{ secrets.RELEASE_REFLECT_TOKEN || github.token }}
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail

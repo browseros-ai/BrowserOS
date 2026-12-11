@@ -12,7 +12,7 @@ use browseros_mcp::{
     token_estimate::{TOKEN_ESTIMATOR_VERSION, estimate_tool_input_tokens},
 };
 use futures_util::future::BoxFuture;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tracing::warn;
 
 /// Host hook a `run`/`execute` script invokes around each browser primitive.
@@ -39,10 +39,14 @@ impl ScriptInnerCallHook {
 }
 
 impl InnerCallHook for ScriptInnerCallHook {
-    fn mark_credential_input(&self) {
+    fn mark_sensitive_input(&self) {
         self.call
-            .sensitive_credentials
+            .sensitive_input
             .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn hold_card_data<'a>(&'a self, page: u32) -> BoxFuture<'a, ()> {
+        Box::pin(self.call.state.visuals.hold_card_data(page))
     }
 
     fn acquire_tool_guard<'a>(
@@ -67,6 +71,11 @@ impl InnerCallHook for ScriptInnerCallHook {
             let Some(page) = page else {
                 return Ok(());
             };
+            if let Some(captcha) = &self.call.state.captcha
+                && let Some(message) = captcha.reservations().busy_message(page)
+            {
+                return Err(message);
+            }
             let Some(identity) = self.identity() else {
                 return Ok(());
             };
@@ -108,6 +117,46 @@ impl InnerCallHook for ScriptInnerCallHook {
         })
     }
 
+    fn begin_page_work<'a>(
+        &'a self,
+        method: &'a str,
+        page: u32,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            if !changes_page(method) {
+                return Ok(());
+            }
+            let (Some(identity), Some(browser)) = (self.identity(), &self.call.browser_session)
+            else {
+                return Ok(());
+            };
+            self.call
+                .state
+                .page_hold
+                .begin_action(
+                    browser,
+                    PageId(page),
+                    identity.session.id(),
+                    &self.call.dispatch_id,
+                    crate::services::page_hold::labels::for_script(method),
+                    None,
+                )
+                .await
+        })
+    }
+
+    fn end_page_work<'a>(&'a self, page: u32) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if let Some(browser) = &self.call.browser_session {
+                self.call
+                    .state
+                    .page_hold
+                    .end_action(browser, PageId(page), &self.call.dispatch_id)
+                    .await;
+            }
+        })
+    }
+
     fn record<'a>(&'a self, record: InnerCallRecord<'a>) -> BoxFuture<'a, ()> {
         // Strip the internal `tool:` routing prefix so the audit shows the plain
         // capability (read, wait, screenshot) rather than a routing detail.
@@ -118,8 +167,15 @@ impl InnerCallHook for ScriptInnerCallHook {
             .to_owned();
         let page = record.page;
         let is_error = record.is_error;
+        let plan_withheld = record.plan_withheld;
+        if plan_withheld {
+            self.call
+                .profile_refused
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         let duration_ms = record.duration_ms;
         let from_helper = record.from_helper;
+        let file_chooser_open = record.file_chooser_open;
         let output_token_estimate = record.output_token_estimate;
         let raw_args = record.args.clone();
         let args_json = redacted_script_args(record.method, record.args);
@@ -171,7 +227,10 @@ impl InnerCallHook for ScriptInnerCallHook {
                 url: live.as_ref().map(|page| page.url.clone()),
                 title: live.as_ref().map(|page| page.title.clone()),
                 args_json,
-                result_meta: child_result_meta(is_error, from_helper),
+                result_meta: crate::api::mcp::observers::audit::with_profile_mark(
+                    child_result_meta(is_error, from_helper, file_chooser_open),
+                    plan_withheld.then_some(crate::db::profile_marks::ProfileMark::Refused),
+                ),
                 duration_ms,
                 // None: child rows keep their completion time so they sort after
                 // the parent script dispatch, which is stamped with its start.
@@ -191,7 +250,7 @@ impl InnerCallHook for ScriptInnerCallHook {
                     if page.is_some()
                         && !self
                             .call
-                            .sensitive_credentials
+                            .sensitive_input
                             .load(std::sync::atomic::Ordering::Relaxed)
                     {
                         crate::api::mcp::observers::audit::persist_screenshot(
@@ -319,8 +378,15 @@ impl InnerCallHook for ScriptInnerCallHook {
 /// Result metadata for a child primitive: the standard summary, plus a
 /// `fromHelper` marker when the primitive ran inside a hot-loaded helper, so the
 /// distiller can skip a successful reuse's replayed actions.
-fn child_result_meta(is_error: bool, from_helper: bool) -> String {
-    let base = result_meta(is_error, false, &Value::Null, 0);
+fn child_result_meta(is_error: bool, from_helper: bool, file_chooser_open: bool) -> String {
+    // Carry the same safe interruption marker as a granular action. Script source, paths,
+    // native input ids and arbitrary return values remain outside child presentation metadata.
+    let structured = if file_chooser_open {
+        json!({"fileChooserOpen": true})
+    } else {
+        Value::Null
+    };
+    let base = result_meta(is_error, false, &structured, 0);
     if !from_helper {
         return base;
     }
@@ -332,21 +398,116 @@ fn child_result_meta(is_error: bool, from_helper: bool) -> String {
     value.to_string()
 }
 
+/// Script primitives that change a page and so hold it under the working overlay. Reads
+/// (`observe.*`, `tool:snapshot`, raw CDP that only reads, ...) never do.
+fn changes_page(method: &str) -> bool {
+    if let Some(cdp) = method.strip_prefix("cdp:") {
+        return !reads_only(cdp);
+    }
+    method.starts_with("input.")
+        || method.starts_with("nav.")
+        || matches!(
+            method,
+            "tool:act"
+                | "tool:navigate"
+                | "tool:upload"
+                | "tool:download"
+                | "tool:evaluate_in_page"
+        )
+}
+
+/// Raw CDP methods that only read the page. Anything else (navigation, input, script,
+/// DOM writes) is treated as changing it.
+fn reads_only(cdp_method: &str) -> bool {
+    let (domain, command) = cdp_method.split_once('.').unwrap_or((cdp_method, ""));
+    matches!(domain, "Accessibility" | "DOMSnapshot")
+        || matches!(domain, "DOM" | "CSS" | "Page" | "Network" | "Target")
+            && ["get", "describe", "query", "capture", "search", "resolve"]
+                .iter()
+                .any(|verb| command.starts_with(verb))
+}
+
+#[cfg(test)]
+mod page_work_tests {
+    use super::changes_page;
+
+    #[test]
+    fn raw_cdp_holds_a_page_unless_it_only_reads() {
+        for method in [
+            "cdp:Page.navigate",
+            "cdp:Input.dispatchMouseEvent",
+            "cdp:Runtime.evaluate",
+            "cdp:DOM.setAttributeValue",
+            "cdp:CSS.setStyleTexts",
+            "input.click",
+            "nav.goto",
+            "tool:act",
+        ] {
+            assert!(changes_page(method), "{method}");
+        }
+        for method in [
+            "cdp:DOM.getDocument",
+            "cdp:Page.captureScreenshot",
+            "cdp:Accessibility.getFullAXTree",
+            "cdp:CSS.getComputedStyleForNode",
+            "observe.snapshot",
+            "tool:snapshot",
+        ] {
+            assert!(!changes_page(method), "{method}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::api::mcp::test_support::tool_call;
     use crate::db::audit_log::ListDispatchesQuery;
     use crate::ids::ConvoId;
-    use browseros_cdp::{CdpError, CdpEvent, SessionId as CdpSessionId};
+    use browseros_cdp::{CdpError, CdpEvent, SessionId as CdpSessionId, TargetedEvents};
     use browseros_core::{BrowserSession, BrowserSessionHooks, CdpConnection};
     use futures_util::future::BoxFuture;
     use serde_json::json;
     use std::sync::Arc;
-    use tokio::sync::broadcast;
+    use tokio::sync::{broadcast, mpsc};
 
     fn hook_for(call: &crate::api::mcp::dispatch::ToolCall) -> ScriptInnerCallHook {
         ScriptInnerCallHook::new(call.clone())
+    }
+
+    #[tokio::test]
+    async fn tests_that_captcha_busy_refuses_script_primitives_before_ownership()
+    -> anyhow::Result<()> {
+        let mut call = tool_call("run", serde_json::json!({"code":"return 1"})).await?;
+        crate::api::mcp::guards::captcha_busy::tests::enable_captcha(&mut call)?;
+        let service = call
+            .state
+            .captcha
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing service"))?;
+        let _lease = service
+            .reservations()
+            .try_reserve(42, "cap_test")
+            .map_err(|_| anyhow::anyhow!("busy"))?;
+        let hook = hook_for(&call);
+        let expected = "page 42 is busy: solve_captcha (request cap_test) is working on an unknown CAPTCHA (detecting, 0s). Wait for it to return, then take a fresh snapshot.";
+        assert_eq!(hook.authorize(Some(42)).await, Err(expected.into()));
+        assert!(
+            call.foreign_pages
+                .lock()
+                .map_err(|_| anyhow::anyhow!("poisoned"))?
+                .is_empty()
+        );
+        assert!(hook.authorize(Some(7)).await.is_ok());
+        assert!(hook.authorize(None).await.is_ok());
+        call.identity = None;
+        assert_eq!(
+            hook_for(&call).authorize(Some(42)).await,
+            Err(expected.into())
+        );
+        call.state.captcha = None;
+        assert!(hook_for(&call).authorize(Some(42)).await.is_ok());
+        Ok(())
     }
 
     #[tokio::test]
@@ -460,13 +621,17 @@ mod tests {
     /// Minimal browser connection exposing one page (tab 11), enough for
     /// `pages.get_info` so the hook can open a session-tab window.
     struct OnePageConnection {
-        events: broadcast::Sender<CdpEvent>,
+        events: broadcast::Sender<Arc<CdpEvent>>,
+        targeted: TargetedEvents,
     }
 
     impl OnePageConnection {
         fn new() -> Arc<Self> {
             let (events, _) = broadcast::channel(1);
-            Arc::new(Self { events })
+            Arc::new(Self {
+                events,
+                targeted: TargetedEvents::default(),
+            })
         }
     }
 
@@ -538,8 +703,12 @@ mod tests {
             })
         }
 
-        fn events(&self) -> broadcast::Receiver<CdpEvent> {
+        fn events(&self) -> broadcast::Receiver<Arc<CdpEvent>> {
             self.events.subscribe()
+        }
+
+        fn events_targeted(&self, method: &str) -> mpsc::UnboundedReceiver<CdpEvent> {
+            self.targeted.subscribe(method)
         }
 
         fn is_connected(&self) -> bool {
@@ -751,6 +920,8 @@ mod tests {
             args: &json!([1, "e5"]),
             from_helper: false,
             is_error: false,
+            plan_withheld: false,
+            file_chooser_open: false,
             duration_ms: 3,
             output_token_estimate: 0,
         })
@@ -766,6 +937,60 @@ mod tests {
         Ok(())
     }
 
+    /// A profile call the plan refused inside a script marks its own row, and the script's
+    /// row too even when the script caught the error, so the task page says it stayed in Default.
+    #[tokio::test]
+    async fn a_plan_refusal_inside_run_marks_the_child_and_the_script() -> anyhow::Result<()> {
+        use crate::api::mcp::{
+            dispatch::{ToolObserver, ToolObserverContext},
+            observers::audit,
+        };
+        let call = tool_call("run", json!({ "code": "return 1" })).await?;
+        let hook = hook_for(&call);
+        hook.record(InnerCallRecord {
+            method: "tool:browser_profiles",
+            page: None,
+            args: &json!([{ "action": "list" }]),
+            from_helper: false,
+            is_error: true,
+            plan_withheld: true,
+            file_chooser_open: false,
+            duration_ms: 1,
+            output_token_estimate: 0,
+        })
+        .await;
+        let observe: ToolObserver = audit::apply;
+        observe(ToolObserverContext {
+            call: &call,
+            result: &browseros_mcp::ToolResult::text("caught", None),
+            cancelled: false,
+            duration_ms: 2,
+        })
+        .await?;
+        call.state
+            .audit_worker
+            .flush_session(call.session_id.as_str())
+            .await?;
+        let rows = call
+            .state
+            .audit_log
+            .list_dispatches(ListDispatchesQuery {
+                session_id: Some(call.session_id.as_str().to_string()),
+                ..Default::default()
+            })
+            .await?
+            .rows;
+        for name in ["browser_profiles", "run"] {
+            let row = rows
+                .iter()
+                .find(|row| row.tool_name == name)
+                .ok_or_else(|| anyhow::anyhow!("{name} row recorded"))?;
+            let meta: Value = serde_json::from_str(row.result_meta.as_deref().unwrap_or("{}"))?;
+            assert_eq!(meta["planWithheld"], "profileLocked", "{name}: {meta}");
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn record_writes_child_row_linked_to_parent() -> anyhow::Result<()> {
         let call = tool_call("run", json!({ "code": "return 1" })).await?;
@@ -777,6 +1002,8 @@ mod tests {
             args: &json!([4, "e5"]),
             from_helper: false,
             is_error: false,
+            plan_withheld: false,
+            file_chooser_open: true,
             duration_ms: 12,
             output_token_estimate: 42,
         })
@@ -800,6 +1027,8 @@ mod tests {
             Some(call.dispatch_id.as_str())
         );
         assert_eq!(child.page_id, Some(4));
+        let meta: Value = serde_json::from_str(child.result_meta.as_deref().unwrap_or("{}"))?;
+        assert_eq!(meta["fileChooserOpen"], true);
         // The inner primitive is measured with the v1 estimator so it no longer
         // taints the session: a non-zero input estimate from the method + args,
         // the passed-through output estimate, and the eligible version.

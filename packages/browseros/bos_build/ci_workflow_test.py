@@ -4,9 +4,14 @@
 import json
 import os
 import re
+import runpy
 import subprocess
 import tempfile
 import unittest
+import zipfile
+from contextlib import chdir
+from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
 from unittest import mock
 
@@ -30,6 +35,20 @@ EXPECTED_GIT_CONFIG = {
     "core.preloadindex": "true",
     "depot-tools.allowGlobalGitConfig": "true",
 }
+CLAW_SERVER_TARGETS = ("darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "windows-x64")
+
+
+def claw_server_zip_name(target: str) -> str:
+    return f"browseros-claw-server-rust-resources-{target}.zip"
+
+
+def claw_server_zip_bytes(target: str, mode: str | None, build: bytes = b"server") -> bytes:
+    extension = ".exe" if target == "windows-x64" else ""
+    marker = b"" if mode is None else f"browseros-claw-playwright-run={mode};".encode()
+    data = BytesIO()
+    with zipfile.ZipFile(data, "w") as archive:
+        archive.writestr(f"resources/bin/browseros-claw-server{extension}", build + marker)
+    return data.getvalue()
 
 
 def git_bash_path() -> str:
@@ -926,6 +945,7 @@ class ReleaseIntegrityWorkflowTest(unittest.TestCase):
         "macos_arch": ("choice", ["universal", "arm64"], "universal"),
         "linux_arch": ("choice", ["all", "x64", "arm64"], "all"),
         "publication": ("choice", ["alpha", "draft-only"], "alpha"),
+        "playwright_run": ("boolean", None, False),
     }
     NEO_ALPHA = "${{ needs.preflight.outputs.publication == 'alpha' }}"
     NEO_DRAFT_ONLY = "${{ needs.preflight.outputs.publication == 'draft-only' }}"
@@ -957,7 +977,7 @@ class ReleaseIntegrityWorkflowTest(unittest.TestCase):
                     inputs = triggers["workflow_dispatch"]["inputs"]
                     self.assertEqual(
                         {
-                            name: (spec["type"], spec["options"], spec["default"])
+                            name: (spec["type"], spec.get("options"), spec["default"])
                             for name, spec in inputs.items()
                         },
                         self.NEO_DISPATCH_INPUTS,
@@ -1238,6 +1258,48 @@ class ReleaseIntegrityWorkflowTest(unittest.TestCase):
         )
         self.assertIn("needs.publish_alpha.result == 'success'", reflect["if"])
 
+    def test_version_reflection_targets_the_configured_source_repository(self):
+        # BrowserOS-internal mirrors this repository one way, so its releases
+        # must reflect versions into the repository it mirrors, not itself.
+        token = "${{ secrets.RELEASE_REFLECT_TOKEN || github.token }}"
+        default_branch = "${{ steps.source.outputs.default_branch }}"
+        for workflow_name in (
+            "release-server.yml",
+            "release-claw-server.yml",
+            "release-extensions.yml",
+            "release-app-onboard.yml",
+            "release-claw-onboard.yml",
+        ):
+            workflow = self.load_workflow(workflow_name)
+            reflect = workflow["jobs"]["reflect-version"]
+            source, checkout = reflect["steps"][:2]
+            publish = next(
+                step
+                for step in reflect["steps"]
+                if "merge-release-pr.sh" in step.get("run", "")
+            )
+            with self.subTest(workflow=workflow_name):
+                self.assertEqual(
+                    reflect["env"]["GH_REPO"],
+                    "${{ vars.RELEASE_REFLECT_REPO || github.repository }}",
+                )
+                self.assertEqual(source["id"], "source")
+                self.assertEqual(source["env"]["GH_TOKEN"], token)
+                self.assertIn('gh api "repos/$GH_REPO"', source["run"])
+                self.assertTrue(checkout["uses"].startswith("actions/checkout@"))
+                self.assertEqual(
+                    checkout["with"],
+                    {
+                        "fetch-depth": 0,
+                        "repository": "${{ env.GH_REPO }}",
+                        "ref": default_branch,
+                        "token": token,
+                    },
+                )
+                self.assertEqual(publish["env"]["GH_TOKEN"], token)
+                self.assertEqual(publish["env"]["DEFAULT_BRANCH"], default_branch)
+                self.assertNotIn("--repo", publish["run"])
+
     def test_reusable_components_have_one_validated_state_owner(self):
         for workflow_name in (
             "release-server.yml",
@@ -1259,6 +1321,153 @@ class ReleaseIntegrityWorkflowTest(unittest.TestCase):
                 )
                 self.assertIn("component|suite", validate["run"])
                 self.assertIn("inputs.state_owner != 'suite'", reflect["if"])
+
+    def test_claw_server_builds_default_to_playwright_off(self):
+        workflow = self.load_workflow("release-claw-server.yml")
+        triggers = workflow.get("on", workflow.get(True))
+        for trigger in ("workflow_dispatch", "workflow_call"):
+            with self.subTest(trigger=trigger):
+                spec = triggers[trigger]["inputs"]["playwright_run"]
+                self.assertEqual(spec["type"], "boolean")
+                self.assertIs(spec["default"], False)
+
+        for job, name in (
+            ("build", "Build BrowserClaw server"),
+            ("publish-versioned", "Upload immutable BrowserClaw server resources"),
+        ):
+            with self.subTest(step=name):
+                step = self.named_step(workflow, job, name)
+                self.assertEqual(
+                    step["env"]["CLAW_PLAYWRIGHT_RUN"],
+                    "${{ inputs.playwright_run && '1' || '0' }}",
+                )
+
+    def test_claw_server_preflight_rejects_playwright_with_ota(self):
+        workflow = self.load_workflow("release-claw-server.yml")
+        step = self.named_step(workflow, "prepare", "Validate lifecycle inputs")
+        self.assertEqual(step["env"]["PLAYWRIGHT_RUN"], "${{ inputs.playwright_run }}")
+        self.assertEqual(step["env"]["PUBLISH_OTA"], "${{ inputs.publish_ota }}")
+        for playwright_run, publish_ota in (
+            ("true", "true"),
+            ("true", "false"),
+            ("false", "true"),
+            ("", ""),  # A tag push has no inputs.
+        ):
+            with (
+                self.subTest(playwright_run=playwright_run, publish_ota=publish_ota),
+                tempfile.TemporaryDirectory() as temp_dir,
+            ):
+                output = Path(temp_dir) / "output"
+                result = subprocess.run(
+                    [git_bash_path(), "-c", step["run"]],
+                    env={
+                        **os.environ,
+                        "GITHUB_OUTPUT": str(output),
+                        "MODE": "build",
+                        "PLAYWRIGHT_RUN": playwright_run,
+                        "PUBLISH_OTA": publish_ota,
+                        "REF": "",
+                        "STATE_OWNER": "component",
+                        "VERSION": "",
+                    },
+                    capture_output=True,
+                    text=True,
+                )
+                if playwright_run == publish_ota == "true":
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(
+                        "playwright_run cannot be combined with publish_ota", result.stdout
+                    )
+                    self.assertFalse(output.exists())
+                else:
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(output.read_text(encoding="utf-8"), "mode=build\n")
+
+    def test_claw_server_playwright_build_cannot_finalize_in_the_same_run(self):
+        jobs = self.load_workflow("release-claw-server.yml")["jobs"]
+        self.assertEqual(
+            " ".join(jobs["finalize"]["if"].split()),
+            "${{ always() && needs.prepare.result == 'success' "
+            "&& (needs.prepare.outputs.mode == 'finalize' "
+            "|| (needs.prepare.outputs.mode == 'build' && inputs.defer_finalize != true "
+            "&& inputs.playwright_run != true && needs.publish-versioned.result == 'success')) }}",
+        )
+
+    def test_claw_server_recovery_requires_the_requested_playwright_mode(self):
+        workflow = self.load_workflow("release-claw-server.yml")
+        step = self.named_step(
+            workflow, "publish-versioned", "Upload immutable BrowserClaw server resources"
+        )
+        # Run the workflow's Python with a fake R2 client in the same process.
+        _, opening, rest = step["run"].partition("<<'PY'\n")
+        script, closing, _ = rest.partition("\nPY\n")
+        self.assertTrue(opening and closing)
+        source, version = "1" * 40, "1.2.3"
+        target = "windows-x64"
+        name = claw_server_zip_name(target)
+        for requested, stored, succeeds in (
+            ("0", "1", False),
+            ("1", "0", False),
+            ("1", None, False),
+            ("0", None, True),
+            ("1", "1", True),
+        ):
+            with (
+                self.subTest(requested=requested, stored=stored),
+                tempfile.TemporaryDirectory() as temp_dir,
+            ):
+                root = Path(temp_dir)
+                entrypoint = root / "publish.py"
+                entrypoint.write_text(script, encoding="utf-8")
+                dist = root / "dist" / "claw-server"
+                dist.mkdir(parents=True)
+                stored_zip = claw_server_zip_bytes(target, stored, b"previous build")
+                response_by_key = {}
+                fresh_zips = {}
+                for artifact_target in CLAW_SERVER_TARGETS:
+                    filename = claw_server_zip_name(artifact_target)
+                    fresh = claw_server_zip_bytes(artifact_target, requested)
+                    fresh_zips[artifact_target] = fresh
+                    (dist / filename).write_bytes(fresh)
+                    canonical = stored_zip if artifact_target == target else fresh
+                    response_by_key[f"claw-server-rust/prod-resources/{version}/{filename}"] = {
+                        "Body": BytesIO(canonical),
+                        "Metadata": {
+                            "component": "claw-server-rust/prod-resources",
+                            "release-sha": source,
+                            "version": version,
+                            "target": artifact_target,
+                            "sha256": sha256(canonical).hexdigest(),
+                        },
+                    }
+
+                client = mock.Mock()
+                client.get_object.side_effect = lambda *, Bucket, Key: response_by_key[Key]
+                env = {
+                    "AWS_ACCESS_KEY_ID": "fake",
+                    "AWS_SECRET_ACCESS_KEY": "fake",
+                    "CLAW_PLAYWRIGHT_RUN": requested,
+                    "R2_BUCKET": "bucket",
+                    "R2_ENDPOINT": "https://r2.invalid",
+                    "RELEASE_SHA": source,
+                    "VERSION": version,
+                }
+                with (
+                    chdir(root),
+                    mock.patch.dict(os.environ, env),
+                    mock.patch("boto3.client", return_value=client),
+                ):
+                    if succeeds:
+                        runpy.run_path(str(entrypoint))
+                    else:
+                        with self.assertRaisesRegex(
+                            SystemExit, f"{target}: .*does not match CLAW_PLAYWRIGHT_RUN={requested}"
+                        ):
+                            runpy.run_path(str(entrypoint))
+
+                client.put_object.assert_not_called()
+                expected = stored_zip if succeeds else fresh_zips[target]
+                self.assertEqual((dist / name).read_bytes(), expected)
 
     def test_server_latest_aliases_reconcile_monotonically_inside_retained_lock(self):
         expected_groups = {
@@ -1714,7 +1923,8 @@ class LinuxReleaseSelectionTest(unittest.TestCase):
         self.assertEqual(dispatch["default"], "x64")
         self.assertEqual(triggers["workflow_call"]["inputs"]["arch"]["default"], "x64")
         build = self.workflow["jobs"]["build"]
-        self.assertEqual(build["strategy"]["max-parallel"], 1)
+        # Architectures build on separate VMs; release.json uses an R2 CAS.
+        self.assertNotIn("max-parallel", build["strategy"])
         self.assertEqual(build["with"]["arch"], "${{ matrix.arch }}")
 
 
@@ -1743,12 +1953,15 @@ class NeoReleaseSelectionTest(unittest.TestCase):
         macos_arch: str,
         publication: str,
         linux_arch: str | None = None,
+        *,
+        playwright_run: bool | None = None,
     ):
+        triggers = self.neo.get("on", self.neo.get(True))
+        inputs = triggers["workflow_dispatch"]["inputs"]
         if linux_arch is None:
-            triggers = self.neo.get("on", self.neo.get(True))
-            linux_arch = str(
-                triggers["workflow_dispatch"]["inputs"]["linux_arch"]["default"]
-            )
+            linux_arch = inputs["linux_arch"]["default"]
+        if playwright_run is None:
+            playwright_run = inputs["playwright_run"]["default"]
         step = self.step(self.neo, "preflight", "Validate release selection")
         self.assertEqual(
             step["env"],
@@ -1756,6 +1969,7 @@ class NeoReleaseSelectionTest(unittest.TestCase):
                 "MACOS_ARCH": "${{ inputs.macos_arch }}",
                 "LINUX_ARCH": "${{ inputs.linux_arch }}",
                 "PLATFORMS": "${{ inputs.platforms }}",
+                "PLAYWRIGHT_RUN": "${{ inputs.playwright_run }}",
                 "PUBLICATION": "${{ inputs.publication }}",
             },
         )
@@ -1771,6 +1985,7 @@ class NeoReleaseSelectionTest(unittest.TestCase):
                     "MACOS_ARCH": macos_arch,
                     "LINUX_ARCH": linux_arch,
                     "PLATFORMS": platforms,
+                    "PLAYWRIGHT_RUN": str(playwright_run).lower(),
                     "PUBLICATION": publication,
                 },
                 capture_output=True,
@@ -1795,6 +2010,7 @@ class NeoReleaseSelectionTest(unittest.TestCase):
                 "macos_arch": "universal",
                 "linux_arch": "all",
                 "platforms": "all",
+                "playwright_run": "false",
                 "publication": "alpha",
             },
         )
@@ -1812,6 +2028,7 @@ class NeoReleaseSelectionTest(unittest.TestCase):
                 "macos_arch": "arm64",
                 "linux_arch": "all",
                 "platforms": "macos",
+                "playwright_run": "false",
                 "publication": "draft-only",
             },
         )
@@ -1864,6 +2081,32 @@ class NeoReleaseSelectionTest(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("::error::", result.stdout)
                 self.assertEqual(outputs, {})
+
+    def test_preflight_forwards_playwright_opt_in_to_the_server(self):
+        result, outputs = self.run_selection(
+            "macos", "arm64", "draft-only", playwright_run=True
+        )
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(outputs["playwright_run"], "true")
+        jobs = self.neo["jobs"]
+        self.assertEqual(
+            jobs["preflight"]["outputs"]["playwright_run"],
+            "${{ steps.selection.outputs.playwright_run }}",
+        )
+        self.assertEqual(
+            jobs["server"]["with"]["playwright_run"],
+            "${{ needs.preflight.outputs.playwright_run == 'true' }}",
+        )
+
+    def test_preflight_rejects_playwright_for_alpha_publication(self):
+        result, outputs = self.run_selection(
+            "macos", "arm64", "alpha", playwright_run=True
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("playwright_run requires publication=draft-only", result.stdout)
+        self.assertEqual(outputs, {})
 
     def finalize_runs(
         self,
@@ -2049,7 +2292,7 @@ elif command == "download":
         raise SystemExit(1)
     target = Path(option("--dir"))
     target.mkdir(parents=True, exist_ok=True)
-    (target / name).write_text(release["assets"][name], encoding="utf-8")
+    (target / name).write_bytes(bytes.fromhex(release["assets"][name]))
 else:
     # Every other release subcommand mutates GitHub state.
     record({"command": command, "tag": tag, "args": args[3:],
@@ -2064,24 +2307,51 @@ else:
         if release is None:
             raise SystemExit(1)
         for path in (value for value in args[3:] if not value.startswith("--")):
-            release["assets"][Path(path).name] = Path(path).read_text(encoding="utf-8")
+            release["assets"][Path(path).name] = Path(path).read_bytes().hex()
     state_path.write_text(json.dumps(state))
+"""
+
+
+FAKE_CANONICAL_AWS = r"""#!/usr/bin/env python3
+import hashlib
+import json
+import os
+import sys
+from pathlib import Path
+
+operation = sys.argv[2]
+key = sys.argv[sys.argv.index("--key") + 1]
+name = Path(key).name
+target = name.removeprefix("browseros-claw-server-rust-resources-").removesuffix(".zip")
+data = (Path("canonical") / name).read_bytes()
+
+if operation == "head-object":
+    print(json.dumps({
+        "component": "claw-server-rust/prod-resources",
+        "release-sha": os.environ["RELEASE_SHA"],
+        "version": os.environ["VERSION"],
+        "target": target,
+        "sha256": hashlib.sha256(data).hexdigest(),
+    }))
+elif operation == "get-object":
+    Path(sys.argv[-1]).write_bytes(data)
+else:
+    raise SystemExit(f"unexpected fake aws operation: {operation}")
 """
 
 
 @unittest.skipIf(os.name == "nt", "component release scripts run on Linux runners")
 class DeferredComponentAttachmentTest(unittest.TestCase):
-    """Deferred component builds may write only to source-bound private drafts.
+    """Component release checks use private draft and canonical artifact fixtures.
 
     These run the shipped attachment scripts against a fake `gh` that keeps
     release state and records every mutating call, so "zero public writes" is
-    observed rather than inferred from the script text.
+    observed directly. The finalize check also reads fixture ZIPs through a fake AWS CLI.
     """
 
     SOURCE = "1" * 40
     OTHER = "2" * 40
     SERVER_TAG = "claw-server/v1.2.3"
-    SERVER_TARGETS = ("darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "windows-x64")
     EXTENSION_TAG = "ext-browserclaw/v1.2.3.0"
     CRX = "browserclaw-1.2.3.0.crx"
 
@@ -2100,23 +2370,40 @@ class DeferredComponentAttachmentTest(unittest.TestCase):
             step for step in workflow["jobs"][job]["steps"] if step.get("name") == step_name
         )
 
-    def run_attachment(self, step, *, files, releases, env):
+    def run_release_step(self, step, *, files, releases, env):
+        def file_bytes(content):
+            return content.encode() if isinstance(content, str) else content
+
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             fake_bin = root / "bin"
             fake_bin.mkdir()
-            gh = fake_bin / "gh"
-            gh.write_text(FAKE_GH, encoding="utf-8")
-            gh.chmod(0o755)
+            for name, script in (("gh", FAKE_GH), ("aws", FAKE_CANONICAL_AWS)):
+                command = fake_bin / name
+                command.write_text(script, encoding="utf-8")
+                command.chmod(0o755)
             work = root / "work"
             for relative, content in files.items():
                 path = work / relative
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(content, encoding="utf-8")
+                path.write_bytes(file_bytes(content))
             state = root / "state.json"
-            state.write_text(json.dumps({"releases": releases}), encoding="utf-8")
+            # The fake gh persists binary assets as hex strings in its JSON state file.
+            release_state = {
+                tag: {
+                    **release,
+                    "assets": {
+                        name: file_bytes(content).hex()
+                        for name, content in release["assets"].items()
+                    },
+                }
+                for tag, release in releases.items()
+            }
+            state.write_text(json.dumps({"releases": release_state}), encoding="utf-8")
             writes = root / "writes.jsonl"
             writes.touch()
+            scratch = root / "tmp"
+            scratch.mkdir()
             result = subprocess.run(
                 [git_bash_path(), "-c", step["run"]],
                 cwd=work,
@@ -2128,6 +2415,7 @@ class DeferredComponentAttachmentTest(unittest.TestCase):
                     "GH_TOKEN": "fake",
                     "RUNNER_TEMP": str(root / "runner-temp"),
                     "GIT_CEILING_DIRECTORIES": str(root),
+                    "TMPDIR": str(scratch),
                     **env,
                 },
                 capture_output=True,
@@ -2139,9 +2427,6 @@ class DeferredComponentAttachmentTest(unittest.TestCase):
             ]
         return result, calls
 
-    def server_zip(self, target: str) -> str:
-        return f"browseros-claw-server-rust-resources-{target}.zip"
-
     def run_server(
         self,
         release,
@@ -2151,38 +2436,41 @@ class DeferredComponentAttachmentTest(unittest.TestCase):
         drop=None,
         alter=None,
         json_fails=False,
+        playwright_run="false",
     ):
         step = self.script(
             "release-claw-server.yml", "publish-versioned", "Attach zips to private draft"
         )
         self.assertEqual(step["env"]["DEFER_FINALIZE"], "${{ inputs.defer_finalize }}")
+        self.assertEqual(step["env"]["PLAYWRIGHT_RUN"], "${{ inputs.playwright_run }}")
         self.assertEqual(
             step["env"]["RESERVATION"], "${{ needs.prepare.outputs.reservation }}"
         )
         files = {
-            f"dist/claw-server/{self.server_zip(target)}": f"canonical {target}"
-            for target in self.SERVER_TARGETS
+            f"dist/claw-server/{claw_server_zip_name(target)}": f"canonical {target}"
+            for target in CLAW_SERVER_TARGETS
         }
         releases = {}
         if release is not None:
             draft, target = release
             assets = {Path(path).name: content for path, content in files.items()}
             if drop:
-                del assets[self.server_zip(drop)]
+                del assets[claw_server_zip_name(drop)]
             if alter:
-                assets[self.server_zip(alter)] = "different bytes"
+                assets[claw_server_zip_name(alter)] = "different bytes"
             releases[self.SERVER_TAG] = {
                 "isDraft": draft,
                 "targetCommitish": target,
                 "assets": assets,
                 "jsonFails": json_fails,
             }
-        return self.run_attachment(
+        return self.run_release_step(
             step,
             files=files,
             releases=releases,
             env={
                 "DEFER_FINALIZE": defer,
+                "PLAYWRIGHT_RUN": playwright_run,
                 "RELEASE_SHA": self.SOURCE,
                 "RELEASE_TAG": self.SERVER_TAG,
                 "RESERVATION": reservation,
@@ -2249,11 +2537,73 @@ class DeferredComponentAttachmentTest(unittest.TestCase):
 
     def test_alpha_server_attachment_is_unchanged(self):
         result, calls = self.run_server(
-            (False, self.SOURCE), defer="", reservation="tag", alter="linux-x64"
+            (False, self.SOURCE),
+            defer="",
+            reservation="tag",
+            alter="linux-x64",
+            playwright_run="",
         )
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual([call["command"] for call in calls], ["upload"])
+
+    def test_playwright_server_cannot_attach_to_a_public_release(self):
+        result, calls = self.run_server(
+            (False, self.SOURCE), defer="false", reservation="tag", playwright_run="true"
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Cannot attach Playwright builds to a public release", result.stdout)
+        self.assertEqual(calls, [])
+
+    def test_claw_server_finalize_rejects_playwright_enabled_zips(self):
+        workflow = yaml.safe_load(
+            (WORKFLOW_DIR / "release-claw-server.yml").read_text(encoding="utf-8")
+        )
+        steps = workflow["jobs"]["finalize"]["steps"]
+        order = [step.get("name") for step in steps]
+        verify = steps[order.index("Verify prepared release")]
+        self.assertNotIn("if", verify)
+        for name in (
+            "Create annotated release tag",
+            "Copy versioned objects to latest",
+            "Publish private draft",
+        ):
+            self.assertLess(order.index(verify["name"]), order.index(name))
+
+        for mode in ("1", "0", None):
+            with self.subTest(mode=mode):
+                assets = {
+                    claw_server_zip_name(target): claw_server_zip_bytes(target, mode)
+                    for target in CLAW_SERVER_TARGETS
+                }
+                result, calls = self.run_release_step(
+                    verify,
+                    files={f"canonical/{name}": data for name, data in assets.items()},
+                    releases={
+                        self.SERVER_TAG: {
+                            "isDraft": True,
+                            "targetCommitish": self.SOURCE,
+                            "assets": assets,
+                        },
+                    },
+                    env={
+                        "R2_BUCKET": "bucket",
+                        "R2_ENDPOINT": "https://r2.invalid",
+                        "RELEASE_SHA": self.SOURCE,
+                        "RELEASE_TAG": self.SERVER_TAG,
+                        "RESERVATION": "reuse",
+                        "VERSION": "1.2.3",
+                    },
+                )
+                if mode == "1":
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(
+                        "cannot finalize a Playwright-enabled BrowserClaw server", result.stderr
+                    )
+                else:
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(calls, [])
 
     def run_extension(self, release, *, defer="true", asset=None, json_fails=False):
         step = self.script("release-extensions.yml", "build", "Attach CRX assets")
@@ -2268,7 +2618,7 @@ class DeferredComponentAttachmentTest(unittest.TestCase):
                 "assets": {} if asset is None else {self.CRX: asset},
                 "jsonFails": json_fails,
             }
-        return self.run_attachment(
+        return self.run_release_step(
             step,
             files={built: "canonical crx"},
             releases=releases,
@@ -3839,28 +4189,281 @@ class RepairUpdateFeedWorkflowTest(unittest.TestCase):
 
 
 class DockerImageWorkflowTest(unittest.TestCase):
-    PUSH_STEP = "Push amd64 and arm64"
-
     def setUp(self):
         self.workflow = yaml.safe_load(
             (WORKFLOW_DIR / "release-docker.yml").read_text(encoding="utf-8")
         )
-        self.job = self.workflow["jobs"]["image"]
-        self.steps = {step.get("name"): step for step in self.job["steps"]}
+        self.jobs = self.workflow["jobs"]
 
-    def test_only_the_image_job_can_write_packages(self):
+    def test_only_jobs_that_push_images_can_write_packages(self):
+        # verify pushes the image it tested by digest; publish names it.
         self.assertEqual(self.workflow["permissions"], {})
-        self.assertEqual(self.job["permissions"], {"contents": "read", "packages": "write"})
+        for name, job in self.jobs.items():
+            self.assertEqual(
+                job["permissions"].get("packages"),
+                "write" if name in ("verify", "publish") else None,
+            )
 
-    def test_smoke_test_gates_the_push(self):
-        names = [step.get("name") for step in self.job["steps"]]
-        self.assertLess(names.index("Smoke test"), names.index(self.PUSH_STEP))
-        self.assertNotIn("--push", self.steps["Build amd64 for the smoke test"]["run"])
-        self.assertIn("--push", self.steps[self.PUSH_STEP]["run"])
+    def test_server_builds_on_warpbuild_with_a_cargo_cache_and_a_queue_watchdog(self):
+        server = self.jobs["server"]
+        self.assertEqual(server["runs-on"], "warp-custom-browseros-ubuntu-2204-x64-32x")
+        self.assertIn("timeout-minutes", server)
+        cache = next(step for step in server["steps"]
+                     if step.get("uses", "").startswith("Swatinem/rust-cache@"))
+        self.assertEqual(cache["with"]["cache-provider"], "warpbuild")
+        # With no shared build-dir, CARGO_TARGET_DIR holds everything worth caching.
+        self.assertEqual(
+            cache["with"]["workspaces"],
+            "packages/browseros-agent -> ../../target/neo-docker",
+        )
+        self.assertEqual(cache["with"]["prefix-key"], "browseros-target-v1")
+        self.assertNotIn("cache-directories", cache["with"])
+        self.assertEqual(cache["with"]["shared-key"], "neo-docker-${{ matrix.rust_target }}")
+        # Without the environment hash the key ignores Cargo.lock and never refreshes.
+        self.assertNotIn("add-rust-environment-hash-key", cache["with"])
+        watchdog = self.jobs["queue-watchdog"]["steps"][0]["env"]
+        self.assertEqual(watchdog["RUNNER_LABEL"], server["runs-on"])
+        self.assertEqual(watchdog["CONCURRENCY_GROUP"], self.workflow["concurrency"]["group"])
+
+    def test_verify_checks_the_image_runs_this_commits_server_before_smoke(self):
+        steps = self.jobs["verify"]["steps"]
+        names = [step.get("name") for step in steps]
+        check = names.index("Check the image runs this commit's server")
+        self.assertLess(names.index("Build native image"), check)
+        self.assertLess(check, next(i for i, step in enumerate(steps) if step.get("id") == "smoke"))
+        run = steps[check]["run"]
+        self.assertIn('sha256sum "$RUNNER_TEMP/neo-servers/$ARCH/browseros-claw-server-rs"', run)
+        self.assertIn("find /usr/lib /opt -type f -name browseros-claw-server", run)
+
+    def test_publish_tags_the_images_verify_tested_without_building(self):
+        steps = self.jobs["verify"]["steps"]
+        names = [step.get("name") for step in steps]
+        smoke = next(i for i, step in enumerate(steps) if step.get("id") == "smoke")
+        push = names.index("Push the tested image by digest")
+        self.assertLess(smoke, push)
+        self.assertEqual(steps[push]["if"], "inputs.push")
+        self.assertIn("--push-by-digest", steps[push]["run"])
+        self.assertLess(push, names.index("Check the pushed image is the one tested"))
+
+        publish = self.jobs["publish"]
+        self.assertEqual(publish["needs"], "verify")
+        self.assertNotIn("environment", publish)
+        uses = [step.get("uses", "") for step in publish["steps"]]
+        self.assertFalse(any(use.startswith("docker/setup-qemu-action") for use in uses))
+        tag = next(step for step in publish["steps"]
+                   if step.get("name") == "Tag the tested amd64 and arm64 images")
+        self.assertIn('--from-digests "$RUNNER_TEMP/neo-digests"', tag["run"])
+        self.assertNotIn("--server-dir", tag["run"])
+
+    def test_native_smoke_checks_on_both_architectures_gate_publication(self):
+        verify = self.jobs["verify"]
+        self.assertEqual(verify["runs-on"], "${{ matrix.runner }}")
+        self.assertEqual(verify["strategy"]["matrix"]["include"], [
+            {"arch": "amd64", "runner": "ubuntu-latest"},
+            {"arch": "arm64", "runner": "ubuntu-24.04-arm"},
+        ])
+        self.assertIn("verify", self.jobs["publish"]["needs"])
+        steps = {step.get("name"): step for step in verify["steps"]}
+        self.assertNotIn("--push", steps["Build native image"]["run"])
+        smoke = next(step for step in verify["steps"] if step.get("id") == "smoke")
+        self.assertIn("for hosted in 1 0", smoke["run"])
+        self.assertIn("for extensions_disabled in false true", smoke["run"])
+        self.assertIn("< packages/browseros/docker/neo/check_extensions.py", smoke["run"])
+        self.assertIn('captcha_smoke.py "http://127.0.0.1:$port" "$hosted" "$KEYED"', smoke["run"])
+        self.assertEqual(self.jobs["publish"]["if"], "inputs.push")
+
+    def test_keyed_jobs_scope_secrets_to_preparation_and_always_clean_files(self):
+        # Only verify builds an image, so only verify holds provider keys.
+        job = self.jobs["verify"]
+        self.assertEqual(job["environment"], "neo-captcha")
+        self.assertNotIn("CAPSOLVER_API_KEY", job.get("env", {}))
+        self.assertNotIn("TWOCAPTCHA_API_KEY", job.get("env", {}))
+        cleanup = job["steps"][-1]
+        self.assertEqual(cleanup["if"], "always()")
+        self.assertIn('rm -f "$RUNNER_TEMP/neo-capsolver-key" "$RUNNER_TEMP/neo-2captcha-key"', cleanup["run"])
+        for name, other in self.jobs.items():
+            if name != "verify":
+                self.assertNotIn("CAPSOLVER_API_KEY", str(other))
+                self.assertNotIn("TWOCAPTCHA_API_KEY", str(other))
+
+    def test_server_override_preserves_production_telemetry_configuration(self):
+        build = next(step for step in self.jobs["server"]["steps"]
+                     if step.get("name") == "Build this commit's server")
+        self.assertEqual(build["env"]["CLAW_POSTHOG_KEY"], "${{ secrets.CLAW_POSTHOG_KEY }}")
+        self.assertEqual(build["env"]["CLAW_SENTRY_DSN"], "${{ secrets.CLAW_SENTRY_DSN }}")
+        self.assertIn('if [ -z "$CLAW_POSTHOG_KEY" ]', build["run"])
 
     def test_inputs_reach_shell_only_through_environment(self):
-        for step in self.job["steps"]:
-            self.assertNotIn("${{ inputs.", step.get("run", ""))
+        for job in self.jobs.values():
+            for step in job["steps"]:
+                self.assertNotIn("${{ inputs.", step.get("run", ""))
+
+
+
+class NeoSdkImageWorkflowTest(unittest.TestCase):
+    """The Neo SDK image's workflow: build and accept on every input change, publish only when
+    asked on a protected branch, with the CAPTCHA keys, and only to the SDK's own image, never
+    production's (ghcr.io/browseros-ai/neo)."""
+
+    def setUp(self):
+        self.path = WORKFLOW_DIR / "neo-sdk-image.yml"
+        self.text = self.path.read_text(encoding="utf-8")
+        self.workflow = yaml.safe_load(self.text)
+        # PyYAML reads the bare `on` key as the boolean True.
+        self.on = self.workflow.get("on", self.workflow.get(True))
+        self.jobs = self.workflow["jobs"]
+
+    def decide(self, **env: str) -> subprocess.CompletedProcess:
+        """Runs the preflight's decision script as GitHub would, with these event values."""
+        step = next(s for s in self.jobs["preflight"]["steps"] if s.get("id") == "decide")
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "output"
+            output.touch()
+            values = {
+                "EVENT": "",
+                "REF": "",
+                "REF_TYPE": "branch",
+                "REF_PROTECTED": "false",
+                "PUBLISH": "",
+                "CONFIRM": "",
+                **env,
+            }
+            result = subprocess.run(
+                [git_bash_path(), "-c", step["run"]],
+                env={**os.environ, **values, "GITHUB_OUTPUT": str(output)},
+                capture_output=True,
+                text=True,
+            )
+            result.stdout = output.read_text()
+        return result
+
+    def test_builds_and_tests_on_every_change_to_the_images_inputs(self):
+        expected = {
+            "packages/browseros-agent/Cargo.toml",
+            "packages/browseros-agent/Cargo.lock",
+            "packages/browseros-agent/crates/**",
+            # The CAPTCHA test bed sits under crates/ but is no build input (Dockerfile.dockerignore).
+            "!packages/browseros-agent/crates/neo-sdk/neo-captcha/testbed/**",
+            "packages/browseros-agent/apps/claw-server/**",
+            ".github/workflows/neo-sdk-image.yml",
+        }
+        self.assertEqual(set(self.on["pull_request"]["paths"]), expected)
+        self.assertEqual(set(self.on["push"]["paths"]), expected)
+        # The CAPTCHA keys' environment admits protected branches only, never a tag: no tag path.
+        self.assertNotIn("tags", self.on["push"])
+
+    def test_publishes_only_on_a_confirmed_manual_run_on_a_protected_branch(self):
+        main = {"REF": "refs/heads/main", "REF_TYPE": "branch", "REF_PROTECTED": "true"}
+        cases = [
+            ({"EVENT": "pull_request", "REF": "refs/pull/1/merge"}, "publish=false"),
+            ({"EVENT": "push", **main}, "publish=false"),
+            ({"EVENT": "push", "REF": "refs/heads/feat/claw-sdk"}, "publish=false"),
+            ({"EVENT": "push", "REF": "refs/tags/neo-sdk-v0.1.0", "REF_TYPE": "tag"}, "publish=false"),
+            ({"EVENT": "workflow_dispatch", **main, "PUBLISH": "false"}, "publish=false"),
+            ({"EVENT": "workflow_dispatch", **main, "PUBLISH": "true", "CONFIRM": "neo-sdk"}, "publish=true"),
+        ]
+        for env, expected in cases:
+            with self.subTest(env=env):
+                result = self.decide(**env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), expected)
+        refusals = [
+            {"EVENT": "workflow_dispatch", **main, "PUBLISH": "true", "CONFIRM": "yes"},
+            # The keys' environment would not admit these refs: refused before anything is built.
+            {"EVENT": "workflow_dispatch", "REF": "refs/heads/publish/x", "PUBLISH": "true", "CONFIRM": "neo-sdk"},
+            {
+                "EVENT": "workflow_dispatch",
+                "REF": "refs/tags/neo-sdk-v0.1.0",
+                "REF_TYPE": "tag",
+                "REF_PROTECTED": "true",
+                "PUBLISH": "true",
+                "CONFIRM": "neo-sdk",
+            },
+        ]
+        for env in refusals:
+            with self.subTest(refused=env):
+                refused = self.decide(**env)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertEqual(refused.stdout.strip(), "")
+
+    def test_the_keys_environment_is_named_only_by_a_publishing_run(self):
+        image = self.jobs["image"]
+        self.assertEqual(
+            image["environment"], "${{ needs.preflight.outputs.publish == 'true' && 'neo-captcha' || '' }}"
+        )
+        self.assertEqual([name for name, job in self.jobs.items() if "environment" in job], ["image"])
+        keys = next(step for step in image["steps"] if step.get("id") == "keys")
+        self.assertEqual(keys["if"], "needs.preflight.outputs.publish == 'true'")
+        self.assertEqual(
+            keys["env"],
+            {
+                "CAPSOLVER_API_KEY": "${{ secrets.CAPSOLVER_API_KEY }}",
+                "TWOCAPTCHA_API_KEY": "${{ secrets.TWOCAPTCHA_API_KEY }}",
+            },
+        )
+        # No other step reads the keys; their files stay out of the uploaded log folder and are
+        # removed whatever happens; an image without both keys is never pushed.
+        self.assertEqual(self.text.count("secrets.CAPSOLVER_API_KEY"), 1)
+        self.assertEqual(self.text.count("secrets.TWOCAPTCHA_API_KEY"), 1)
+        self.assertIn("umask 077", keys["run"])
+        self.assertIn('keys="$RUNNER_TEMP/neo-sdk-keys"', keys["run"])
+        cleanup = next(step for step in image["steps"] if step.get("name") == "Remove the CAPTCHA key files")
+        self.assertEqual(cleanup["if"], "always()")
+        self.assertIn('rm -rf "$RUNNER_TEMP/neo-sdk-keys"', cleanup["run"])
+        push = next(step for step in image["steps"] if step.get("name") == "Push the accepted image")
+        self.assertIn('.captchaKeys == ["capsolver", "2captcha"]', push["run"])
+
+    def test_publishing_runs_have_their_own_concurrency_group(self):
+        self.assertEqual(
+            self.workflow["concurrency"]["group"],
+            "${{ github.event_name == 'workflow_dispatch' && inputs.publish && 'neo-sdk-image-publish' || "
+            "format('neo-sdk-image-{0}', github.ref) }}",
+        )
+        self.assertEqual(
+            self.workflow["concurrency"]["cancel-in-progress"], "${{ github.event_name == 'pull_request' }}"
+        )
+
+    def test_nothing_is_pushed_before_every_check_passed(self):
+        self.assertEqual(set(self.jobs["image"]["needs"]), {"preflight", "scripts"})
+        self.assertEqual(set(self.jobs["publish"]["needs"]), {"preflight", "image"})
+
+    def test_every_registry_step_waits_for_the_publish_decision(self):
+        for name, job in self.jobs.items():
+            for step in job.get("steps", []):
+                touches_registry = "docker/login-action" in step.get("uses", "") or re.search(
+                    r"docker (push|buildx imagetools create)", step.get("run", "")
+                )
+                if not touches_registry:
+                    continue
+                with self.subTest(job=name, step=step.get("name", step.get("uses"))):
+                    guard = step.get("if") or job.get("if")
+                    self.assertEqual(guard, "needs.preflight.outputs.publish == 'true'")
+
+    def test_pushes_only_the_sdk_image_never_productions(self):
+        self.assertEqual(self.workflow["env"]["IMAGE"], "ghcr.io/browseros-ai/neo-sdk")
+        # The comments name production's image to say this is not it; the steps may not.
+        code = "\n".join(line for line in self.text.splitlines() if not line.lstrip().startswith("#"))
+        names = set(re.findall(r"ghcr\.io/[a-z0-9/_-]+", code))
+        self.assertEqual(names, {"ghcr.io/browseros-ai/neo-sdk"})
+        self.assertNotIn("latest", re.findall(r"\$IMAGE:([A-Za-z0-9_${}.-]+)", self.text))
+
+    def test_builds_and_accepts_each_architecture_natively_and_runs_the_scripts_tests(self):
+        matrix = self.jobs["image"]["strategy"]["matrix"]["include"]
+        self.assertEqual(
+            {(entry["arch"], entry["runner"]) for entry in matrix},
+            {("amd64", "ubuntu-24.04"), ("arm64", "ubuntu-24.04-arm")},
+        )
+        runs = "\n".join(step.get("run", "") for step in self.jobs["image"]["steps"])
+        self.assertIn('docker/build.sh --platform "linux/$ARCH"', runs)
+        self.assertIn("docker/accept.sh", runs)
+        scripts = "\n".join(step.get("run", "") for step in self.jobs["scripts"]["steps"])
+        self.assertIn('discover -s supervisor -p "*_test.py"', scripts)
+        self.assertIn("ruff check", scripts)
+
+    def test_changes_trigger_build_system_tests(self):
+        build_tests = yaml.safe_load((WORKFLOW_DIR / "bos-build-tests.yml").read_text(encoding="utf-8"))
+        on = build_tests.get("on", build_tests.get(True))
+        self.assertIn(".github/workflows/neo-sdk-image.yml", on["pull_request"]["paths"])
 
 
 if __name__ == "__main__":

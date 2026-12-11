@@ -5,14 +5,20 @@
 use crate::{
     constants::TOOL_POST_ACTION_CAPTURE_TIMEOUT,
     format::{
+        coverage::insert_coverage,
         diff::{DiffDetail, format_diff_result},
         snapshot::format_snapshot_result,
     },
     framework::{AuditHints, ToolCtx, ToolError, ToolExecResult, ToolResult, merge_structured},
+    trust_boundary::wrap_untrusted,
 };
-use browseros_core::{ConsoleEntry, PageId, settle::SettleOutcome};
+use browseros_core::{
+    ConsoleEntry, ConsoleMark, DocumentMark, FrameId, PageId, Ref, observer::SnapshotResult,
+    overlay, pointer, settle::SettleOutcome,
+};
 use rmcp::model::ContentBlock;
 use serde_json::{Value, json};
+use std::collections::{HashMap, hash_map::Entry};
 
 #[derive(Debug, Clone)]
 enum PostAction {
@@ -23,17 +29,38 @@ enum PostAction {
         page: u32,
         include_structured: bool,
         detail: DiffDetail,
+        /// Taken before the action ran, so the settle can tell a navigation it caused from
+        /// an earlier one.
+        since: DocumentMark,
     },
     Pages,
     Screenshot {
         page: u32,
     },
+    /// The lines a snapshot shows for fields an action just filled. Fill types the value and
+    /// leaves judging the result to the caller, so this is how the caller sees what the page
+    /// made of it: kept, reformatted ("440 212"), or rejected.
+    Fields {
+        page: u32,
+        fields: Vec<FieldTarget>,
+        since: DocumentMark,
+    },
+}
+
+/// A filled field: the ref the caller used, and the DOM node that ref named once the fill
+/// resolved it. The readback finds the field by that node.
+#[derive(Debug, Clone)]
+pub struct FieldTarget {
+    pub ref_id: Ref,
+    /// `None` when the ref named nothing the page knew at fill time.
+    pub node: Option<i64>,
+    pub frame: Option<FrameId>,
 }
 
 #[derive(Debug, Clone)]
 struct ConsoleSummary {
     page: u32,
-    since: u64,
+    since: ConsoleMark,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -44,6 +71,10 @@ pub struct ToolResponse {
     post_actions: Vec<PostAction>,
     console_summaries: Vec<ConsoleSummary>,
     audit_hints: Option<AuditHints>,
+    /// The full capture a snapshot or diff post-action took of each page during this build. A
+    /// later fields post-action reads that same capture, never the observer's shared latest one,
+    /// which another call on the page may have replaced since.
+    captures: HashMap<u32, SnapshotResult>,
 }
 
 #[derive(Debug, Clone)]
@@ -78,6 +109,30 @@ impl ToolResponse {
         merge_structured(&mut self.structured_content, value);
     }
 
+    /// Delivery is collected before an action can lose its acknowledgement.
+    /// Later error decoration must preserve that path while updating its status.
+    pub fn click_data(&mut self, value: Value) {
+        let mut click = self
+            .structured_content
+            .as_ref()
+            .and_then(|data| data.get("click"))
+            .cloned();
+        merge_structured(&mut click, value);
+        self.data(json!({"click": click}));
+    }
+
+    /// Automatic readbacks are additional parts of the primary result. Keep their
+    /// metadata in order rather than overwriting the action's fields or earlier pages.
+    fn context_data(&mut self, page: u32, kind: &str, data: Value) {
+        let structured = self.structured_content.get_or_insert_with(|| json!({}));
+        if let Some(object) = structured.as_object_mut() {
+            let contexts = object.entry("contexts").or_insert_with(|| json!([]));
+            if let Some(contexts) = contexts.as_array_mut() {
+                contexts.push(json!({ "page": page, "kind": kind, "data": data }));
+            }
+        }
+    }
+
     /// Record host-only audit hints (secret redaction, screenshot suppression) for
     /// this dispatch. Carried to the claw-server audit layer, never to the client.
     pub fn set_audit_hints(&mut self, hints: AuditHints) {
@@ -97,15 +152,36 @@ impl ToolResponse {
         }
     }
 
+    /// Appends the page's snapshot without settling first: callers return only after the page
+    /// was already found ready (goto, history and tab creation wait for readiness), and a
+    /// second wait was measured adding 300-600 ms to every `navigate` for nothing.
     pub fn include_snapshot(&mut self, page: u32) {
         self.post_actions.push(PostAction::Snapshot { page });
     }
 
-    pub fn include_diff(&mut self, page: u32, include_structured: bool, detail: DiffDetail) {
+    /// Appends what changed on the page, once the action that started at `since` has landed.
+    pub fn include_diff(
+        &mut self,
+        page: u32,
+        include_structured: bool,
+        detail: DiffDetail,
+        since: DocumentMark,
+    ) {
         self.post_actions.push(PostAction::Diff {
             page,
             include_structured,
             detail,
+            since,
+        });
+    }
+
+    /// Register after any diff of the same page, so the fields read the diff's capture. Without
+    /// one, they settle from `since` first, so a page script's reformatting has landed.
+    pub fn include_fields(&mut self, page: u32, fields: Vec<FieldTarget>, since: DocumentMark) {
+        self.post_actions.push(PostAction::Fields {
+            page,
+            fields,
+            since,
         });
     }
 
@@ -117,7 +193,7 @@ impl ToolResponse {
         self.post_actions.push(PostAction::Screenshot { page });
     }
 
-    pub fn include_console_summary(&mut self, page: u32, since: u64) {
+    pub fn include_console_summary(&mut self, page: u32, since: ConsoleMark) {
         self.console_summaries.push(ConsoleSummary { page, since });
     }
 
@@ -161,7 +237,23 @@ impl ToolResponse {
         }
 
         for summary in self.console_summaries.clone() {
-            if ctx.browser.page(PageId(summary.page)).await.is_ok() {
+            let page_id = PageId(summary.page);
+            if ctx.browser.page(page_id.clone()).await.is_ok() {
+                match ctx.browser.page_session(page_id.clone()).await {
+                    Ok(page) => {
+                        if let Err(err) = ctx
+                            .browser
+                            .signals()
+                            .harvest_console(&page_id, &page.session)
+                            .await
+                        {
+                            tracing::debug!("console harvest failed for page {}: {err}", page_id.0);
+                        }
+                    }
+                    Err(err) => {
+                        tracing::debug!("console harvest skipped for page {}: {err}", page_id.0);
+                    }
+                }
                 self.append_console_summary(ctx, summary);
             }
         }
@@ -193,22 +285,28 @@ impl ToolResponse {
                 self.throw_if_dialog_open(ctx, page)?;
                 let observer = ctx.browser.observe(browseros_core::PageId(page)).await?;
                 let snapshot = observer.snapshot().await?;
-                let formatted = format_snapshot_result(&snapshot.text, &snapshot.url, ctx).await;
+                let formatted =
+                    format_snapshot_result(&snapshot.text, &snapshot.coverage, &snapshot.url, ctx)
+                        .await;
                 self.text(format!("[Page {page} snapshot]\n{}", formatted.text));
+                self.context_data(page, "snapshot", formatted.structured);
+                self.captures.insert(page, snapshot);
                 Ok(())
             }
             PostAction::Diff {
                 page,
                 include_structured,
                 detail,
+                ..
             } => {
                 self.throw_if_dialog_open(ctx, page)?;
-                let diff = ctx
+                let (diff, capture) = ctx
                     .browser
                     .observe(browseros_core::PageId(page))
                     .await?
-                    .diff()
+                    .diff_with_capture()
                     .await?;
+                self.captures.insert(page, capture);
                 let origin = diff.after_url.as_deref().map(ToString::to_string);
                 let origin = match origin {
                     Some(origin) => origin,
@@ -221,8 +319,17 @@ impl ToolResponse {
                 };
                 let formatted = format_diff_result(&diff, &origin, ctx, detail).await;
                 self.text(format!("[Page {page} diff]\n{}", formatted.text));
+                self.context_data(page, "diff", formatted.structured);
                 if include_structured {
                     let mut structured = json!({ "changed": diff.changed });
+                    // Text changing and the page changing are different
+                    // questions on a page carrying a countdown or a carousel,
+                    // so say which one this was.
+                    if let Some(moved) = diff.arrangement_changed
+                        && let Value::Object(object) = &mut structured
+                    {
+                        object.insert("arrangementChanged".to_string(), Value::Bool(moved));
+                    }
                     if diff.url_changed
                         && let Value::Object(object) = &mut structured
                     {
@@ -236,8 +343,47 @@ impl ToolResponse {
                             diff.after_url.map(Value::String).unwrap_or(Value::Null),
                         );
                     }
+                    // The action's own success is the tool result; this says only how much of
+                    // the page its follow-up capture could read.
+                    insert_coverage(&mut structured, &diff.coverage, &diff.uncompared);
                     self.data(structured);
                 }
+                Ok(())
+            }
+            PostAction::Fields { page, fields, .. } => {
+                self.throw_if_dialog_open(ctx, page)?;
+                // Without a capture from this build, the observer's last one may predate the fill.
+                let capture = match self.captures.entry(page) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => entry.insert(
+                        ctx.browser
+                            .observe(browseros_core::PageId(page))
+                            .await?
+                            .snapshot()
+                            .await?,
+                    ),
+                };
+                // A field whose ref changed (the page re-rendered it before the fill) shows the
+                // ref it carries now, after the one the caller used.
+                let text = fields
+                    .iter()
+                    .map(|field| {
+                        let shown = field
+                            .node
+                            .and_then(|node| capture.line_for(node, field.frame.as_ref()));
+                        match shown {
+                            Some((now, line)) if *now == field.ref_id => line.to_string(),
+                            Some((_, line)) => format!("{} → {line}", field.ref_id),
+                            None if capture.may_lack_frame(field.frame.as_ref()) => {
+                                format!("{}: unknown, its frame could not be read", field.ref_id)
+                            }
+                            None => format!("{}: not on the page now", field.ref_id),
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let wrapped = wrap_untrusted(&text, &capture.url);
+                self.text(format!("[Page {page} fields]\n{wrapped}"));
                 Ok(())
             }
             PostAction::Pages => {
@@ -274,13 +420,32 @@ impl ToolResponse {
                 struct CaptureScreenshotResult {
                     data: String,
                 }
-                let result: CaptureScreenshotResult = page_session
+                let hidden = pointer::hide_for_capture(&page_session.session).await;
+                let overlay_hidden = overlay::hide_for_capture(&page_session.session).await;
+                let result = page_session
                     .session
-                    .send(
+                    .send::<_, CaptureScreenshotResult>(
                         "Page.captureScreenshot",
                         json!({ "format": "png", "captureBeyondViewport": false }),
                     )
-                    .await?;
+                    .await;
+                if hidden {
+                    pointer::restore_after_capture(&page_session.session).await;
+                }
+                if overlay_hidden {
+                    overlay::restore_after_capture(&page_session.session).await;
+                }
+                let result = result?;
+                if let Err(error) = ctx
+                    .output_files
+                    .image(&result.data, "image/png", &json!({ "page": page }))
+                    .await
+                {
+                    self.text(format!(
+                        "Screenshot captured, but could not retain its output: {error}"
+                    ));
+                    self.data(json!({ "outputWriteFailed": true }));
+                }
                 self.text(format!("[Page {page} screenshot]"));
                 self.image(result.data, "image/png");
                 Ok(())
@@ -293,9 +458,13 @@ impl ToolResponse {
         action: &PostAction,
         ctx: &ToolCtx,
     ) -> ToolExecResult<()> {
-        let Some(page) = action.settle_page() else {
+        let Some((page, since)) = action.settle_target() else {
             return Ok(());
         };
+        // Fields reuse a capture this response already took, and the page settled for that one.
+        if matches!(action, PostAction::Fields { .. }) && self.captures.contains_key(&page) {
+            return Ok(());
+        }
         if ctx
             .browser
             .signals()
@@ -310,7 +479,7 @@ impl ToolResponse {
             outcome = crate::settle::wait_for_action_settle(
                 &ctx.browser,
                 PageId(page),
-                browseros_core::timeouts::ACTION_SETTLE_DEFAULT_TIMEOUT,
+                since,
             ) => outcome,
         };
         match outcome {
@@ -417,18 +586,22 @@ impl BuiltToolResponse {
 }
 
 impl PostAction {
-    fn settle_page(&self) -> Option<u32> {
+    /// The page to settle before this post-action reads it, and the mark its action started at.
+    fn settle_target(&self) -> Option<(u32, DocumentMark)> {
         match self {
-            Self::Snapshot { page } | Self::Diff { page, .. } => Some(*page),
-            Self::Pages | Self::Screenshot { .. } => None,
+            Self::Diff { page, since, .. } | Self::Fields { page, since, .. } => {
+                Some((*page, *since))
+            }
+            Self::Snapshot { .. } | Self::Pages | Self::Screenshot { .. } => None,
         }
     }
 
     fn page(&self) -> Option<u32> {
         match self {
-            Self::Snapshot { page } | Self::Diff { page, .. } | Self::Screenshot { page } => {
-                Some(*page)
-            }
+            Self::Snapshot { page }
+            | Self::Diff { page, .. }
+            | Self::Screenshot { page }
+            | Self::Fields { page, .. } => Some(*page),
             Self::Pages => None,
         }
     }
@@ -440,6 +613,7 @@ impl PostAction {
             Self::Diff { page, .. } => format!("[page {page} diff unavailable: {reason}]"),
             Self::Pages => format!("[pages unavailable: {reason}]"),
             Self::Screenshot { page } => format!("[page {page} screenshot unavailable: {reason}]"),
+            Self::Fields { page, .. } => format!("[page {page} fields unavailable: {reason}]"),
         }
     }
 }
@@ -463,4 +637,265 @@ fn console_summary_line(page: u32, entries: &[ConsoleEntry]) -> Option<String> {
         entries.len(),
         first.summary_text()
     ))
+}
+
+#[cfg(test)]
+mod pointer_capture_tests {
+    use super::{PostAction, ToolResponse};
+    use crate::{
+        framework::{BrowserToolDefaults, BrowserToolOptions, ToolCtx},
+        output_file::create_browser_output_file_access,
+    };
+    use browseros_cdp::{CdpError, CdpEvent, TargetedEvents};
+    use browseros_core::{
+        Browser, CdpConnection, PageId, SessionId,
+        screenshot::{ScreenshotCaptureOptions, ScreenshotFormat},
+    };
+    use futures_util::future::BoxFuture;
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::{broadcast, mpsc};
+    use tokio_util::sync::CancellationToken;
+
+    #[derive(Clone, Copy, Debug)]
+    enum CapturePath {
+        Plain,
+        Annotated,
+        Browser,
+        PostAction,
+    }
+    const PATHS: [CapturePath; 4] = [
+        CapturePath::Plain,
+        CapturePath::Annotated,
+        CapturePath::Browser,
+        CapturePath::PostAction,
+    ];
+
+    struct CaptureConnection {
+        calls: Mutex<Vec<(String, Value)>>,
+        events: broadcast::Sender<Arc<CdpEvent>>,
+        targeted: TargetedEvents,
+        fail_hide: bool,
+        fail_capture: bool,
+    }
+
+    impl CaptureConnection {
+        fn new(fail_hide: bool, fail_capture: bool) -> Arc<Self> {
+            let (events, _) = broadcast::channel(8);
+            Arc::new(Self {
+                calls: Mutex::new(Vec::new()),
+                events,
+                targeted: TargetedEvents::default(),
+                fail_hide,
+                fail_capture,
+            })
+        }
+
+        fn capture_calls(&self) -> Vec<String> {
+            self.calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .filter_map(|(method, params)| {
+                    let expression = params["expression"].as_str().unwrap_or_default();
+                    if method == "Page.captureScreenshot" {
+                        Some("capture".to_string())
+                    } else if expression.contains("p.hide()") {
+                        Some("hide".to_string())
+                    } else if expression.contains("p.show()") {
+                        Some("show".to_string())
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        }
+
+        fn tab() -> Value {
+            json!({ "tabId": 101, "targetId": "target-1", "url": "https://example.test/", "title": "Example", "isActive": true,
+                "isLoading": false, "loadProgress": 1.0, "isPinned": false, "isHidden": false, "windowId": 1, "index": 0 })
+        }
+    }
+
+    impl CdpConnection for CaptureConnection {
+        fn send<'a>(
+            &'a self,
+            method: &'a str,
+            params: Value,
+            _session: Option<&'a SessionId>,
+        ) -> BoxFuture<'a, Result<Value, CdpError>> {
+            Box::pin(async move {
+                self.calls
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((method.to_string(), params.clone()));
+                match method {
+                    "Browser.getTabs" => Ok(json!({ "tabs": [Self::tab()] })),
+                    "Browser.getTabInfo" => Ok(json!({ "tab": Self::tab() })),
+                    "Target.attachToTarget" => Ok(json!({ "sessionId": "session-1" })),
+                    "Page.getFrameTree" => Ok(
+                        json!({ "frameTree": { "frame": { "id": "main", "loaderId": "loader-1", "url": "https://example.test/" } } }),
+                    ),
+                    "Accessibility.getFullAXTree" => Ok(json!({ "nodes": [] })),
+                    "Page.captureScreenshot" if self.fail_capture => {
+                        Err(CdpError::Transport("capture failed".into()))
+                    }
+                    "Page.captureScreenshot" => Ok(json!({ "data": "cG5n" })),
+                    "Runtime.evaluate"
+                        if self.fail_hide
+                            && params["expression"]
+                                .as_str()
+                                .is_some_and(|js| js.contains("p.hide()")) =>
+                    {
+                        Err(CdpError::Transport("hide failed".into()))
+                    }
+                    "Runtime.evaluate" => Ok(json!({ "result": { "value": true } })),
+                    "Page.enable"
+                    | "DOM.enable"
+                    | "Runtime.enable"
+                    | "Accessibility.enable"
+                    | "Runtime.runIfWaitingForDebugger"
+                    | "Target.setAutoAttach"
+                    | "Runtime.releaseObjectGroup" => Ok(json!({})),
+                    _ => Err(CdpError::Transport(format!(
+                        "unexpected capture fixture call: {method}"
+                    ))),
+                }
+            })
+        }
+
+        fn send_raw_json<'a>(
+            &'a self,
+            method: &'a str,
+            params: &'a str,
+            session: Option<&'a SessionId>,
+        ) -> BoxFuture<'a, Result<String, CdpError>> {
+            Box::pin(async move {
+                Ok(self
+                    .send(method, serde_json::from_str(params)?, session)
+                    .await?
+                    .to_string())
+            })
+        }
+
+        fn send_at_epoch<'a>(
+            &'a self,
+            expected_epoch: u64,
+            method: &'a str,
+            params: Value,
+            session: Option<&'a SessionId>,
+        ) -> BoxFuture<'a, Result<Value, CdpError>> {
+            Box::pin(async move {
+                if expected_epoch != 1 {
+                    return Err(CdpError::ConnectionEpochChanged {
+                        expected: expected_epoch,
+                        actual: 1,
+                    });
+                }
+                self.send(method, params, session).await
+            })
+        }
+
+        fn events(&self) -> broadcast::Receiver<Arc<CdpEvent>> {
+            self.events.subscribe()
+        }
+
+        fn events_targeted(&self, method: &str) -> mpsc::UnboundedReceiver<CdpEvent> {
+            self.targeted.subscribe(method)
+        }
+
+        fn is_connected(&self) -> bool {
+            true
+        }
+        fn connection_epoch(&self) -> u64 {
+            1
+        }
+    }
+
+    async fn capture(path: CapturePath, connection: Arc<CaptureConnection>) -> anyhow::Result<()> {
+        let browser = Browser::new(connection);
+        browser.list_pages().await?;
+        match path {
+            CapturePath::Browser => {
+                let capture = browser
+                    .screenshot(PageId(1), ScreenshotFormat::Png, None, false)
+                    .await?;
+                assert_eq!(capture.data, "cG5n");
+            }
+            CapturePath::Plain | CapturePath::Annotated => {
+                let capture = browser
+                    .view()
+                    .await
+                    .screenshot(
+                        PageId(1),
+                        ScreenshotCaptureOptions {
+                            annotate: Some(matches!(path, CapturePath::Annotated)),
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                assert_eq!(capture.data, "cG5n");
+                assert!(capture.annotations.is_empty());
+            }
+            CapturePath::PostAction => {
+                let ctx = ToolCtx::new(BrowserToolOptions {
+                    browser: browser.view().await,
+                    target: None,
+                    defaults: BrowserToolDefaults::default(),
+                    cancel: CancellationToken::new(),
+                    output_files: create_browser_output_file_access(),
+                    inner_call_hook: None,
+                    preloaded_helpers: Vec::new(),
+                });
+                let mut response = ToolResponse::new();
+                response
+                    .run_session_post_action(PostAction::Screenshot { page: 1 }, &ctx)
+                    .await?;
+                assert_eq!(response.content.len(), 2);
+                assert!(serde_json::to_string(&response.content)?.contains("cG5n"));
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tests_that_every_capture_hides_then_restores_the_pointer() -> anyhow::Result<()> {
+        for path in PATHS {
+            let connection = CaptureConnection::new(false, false);
+            capture(path, connection.clone()).await?;
+            assert_eq!(
+                connection.capture_calls(),
+                ["hide", "capture", "show"],
+                "{path:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tests_that_every_capture_restores_the_pointer_on_capture_failure() {
+        for path in PATHS {
+            let connection = CaptureConnection::new(false, true);
+            let error = capture(path, connection.clone()).await.err();
+            assert!(
+                error.is_some_and(|error| error.to_string().contains("capture failed")),
+                "{path:?}"
+            );
+            assert_eq!(
+                connection.capture_calls(),
+                ["hide", "capture", "show"],
+                "{path:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tests_that_every_capture_survives_a_failed_pointer_hide() -> anyhow::Result<()> {
+        for path in PATHS {
+            let connection = CaptureConnection::new(true, false);
+            capture(path, connection.clone()).await?;
+            assert_eq!(connection.capture_calls(), ["hide", "capture"], "{path:?}");
+        }
+        Ok(())
+    }
 }

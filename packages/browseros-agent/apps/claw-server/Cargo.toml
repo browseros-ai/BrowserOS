@@ -1,6 +1,6 @@
 [package]
 name = "claw-server"
-version = "0.0.77"
+version = "0.0.104"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -16,6 +16,8 @@ path = "src/main.rs"
 [dependencies]
 os_info = "3.15.0"
 harness-integrations.workspace = true
+neo-captcha.workspace = true
+neo-screencast.workspace = true
 browseros-cdp.workspace = true
 browseros-core.workspace = true
 browseros-decide.workspace = true
@@ -24,8 +26,11 @@ claw-api.workspace = true
 hosted-api.workspace = true
 
 anyhow.workspace = true
-axum.workspace = true
+axum = { workspace = true, features = ["ws"] }
 base64.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+ed25519-dalek.workspace = true
 clap.workspace = true
 futures-util.workspace = true
 posthog-rs.workspace = true
@@ -34,11 +39,14 @@ sentry.workspace = true
 sea-orm.workspace = true
 sea-orm-migration.workspace = true
 reqwest.workspace = true
+percent-encoding.workspace = true
+regex.workspace = true
 rmcp.workspace = true
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde-saphyr.workspace = true
+sha2.workspace = true
 pulldown-cmark.workspace = true
 thiserror.workspace = true
 time.workspace = true
@@ -54,8 +62,17 @@ ulid.workspace = true
 url.workspace = true
 uuid.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+# The SDK owns Unix signal and socket handling. Windows retains the disabled engine.
+neo-server.workspace = true
+
+[features]
+# Points billing at the staging gateway. Never enabled for a shipped build.
+billing-staging = []
+
 [dev-dependencies]
 syn = { version = "2", features = ["full", "visit"] }
+rquickjs.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite.workspace = true
 

@@ -1077,6 +1077,7 @@ mod tests {
                     frame_id: None,
                     document_id: None,
                     cursor_hits: None,
+                    clipped_text: None,
                     base_depth: 0,
                 },
             );
@@ -1109,6 +1110,7 @@ mod tests {
                     value: AxValue {
                         value_type: "string".into(),
                         value: Some(serde_json::json!(url)),
+                        sources: None,
                     },
                 });
         }
@@ -1133,6 +1135,7 @@ mod tests {
                 value: AxValue {
                     value_type: "booleanOrUndefined".to_string(),
                     value: Some(value),
+                    sources: None,
                 },
             });
         node

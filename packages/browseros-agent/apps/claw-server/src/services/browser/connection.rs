@@ -2,7 +2,7 @@ use super::TabRegistry;
 use crate::services::sessions::PageOwnership;
 use browseros_cdp::{CdpClient, ConnectOptions, ReconnectPolicy};
 use browseros_core::{
-    BrowserSession, BrowserSessionHooks, NativeCapabilities,
+    AccessibilityDomain, BrowserSession, BrowserSessionHooks, NativeCapabilities,
     pages::{OnPageDetached, PageManagerHooks},
 };
 use serde::Serialize;
@@ -178,13 +178,13 @@ impl BrowserService {
     async fn browser_session(&self, client: CdpClient) -> Arc<BrowserSession> {
         let epoch = client.epoch();
         let ownership = self.ownership.clone();
-        let on_page_detached: OnPageDetached = Arc::new(move |page_id| {
+        let on_page_detached: OnPageDetached = Arc::new(move |page_id, _tab, _target| {
             let ownership = ownership.clone();
             tokio::spawn(async move {
                 ownership.remove_page(&page_id).await;
             });
         });
-        let session = BrowserSession::new_with_native(
+        let session = BrowserSession::new_with_accessibility(
             Arc::new(client),
             BrowserSessionHooks {
                 page_manager: PageManagerHooks {
@@ -193,6 +193,7 @@ impl BrowserService {
                 },
             },
             self.native,
+            AccessibilityDomain::Enabled,
         );
         if let Err(error) = self
             .tab_registry
@@ -327,7 +328,7 @@ impl BrowserService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use browseros_cdp::{CdpError, CdpEvent, SessionId};
+    use browseros_cdp::{CdpError, CdpEvent, SessionId, TargetedEvents};
     use browseros_core::{BrowserSession, BrowserSessionHooks, CdpConnection};
     use futures_util::future::BoxFuture;
     use serde_json::Value;
@@ -336,11 +337,12 @@ mod tests {
         atomic::{AtomicBool, Ordering},
     };
     use tempfile::TempDir;
-    use tokio::sync::broadcast;
+    use tokio::sync::{broadcast, mpsc};
 
     struct TestConnection {
         connected: AtomicBool,
-        events: broadcast::Sender<CdpEvent>,
+        events: broadcast::Sender<Arc<CdpEvent>>,
+        targeted: TargetedEvents,
     }
 
     impl TestConnection {
@@ -349,6 +351,7 @@ mod tests {
             Arc::new(Self {
                 connected: AtomicBool::new(connected),
                 events,
+                targeted: TargetedEvents::default(),
             })
         }
     }
@@ -413,8 +416,12 @@ mod tests {
             })
         }
 
-        fn events(&self) -> broadcast::Receiver<CdpEvent> {
+        fn events(&self) -> broadcast::Receiver<Arc<CdpEvent>> {
             self.events.subscribe()
+        }
+
+        fn events_targeted(&self, method: &str) -> mpsc::UnboundedReceiver<CdpEvent> {
+            self.targeted.subscribe(method)
         }
 
         fn is_connected(&self) -> bool {
@@ -438,12 +445,13 @@ mod tests {
             Duration::from_secs(60),
             Duration::from_secs(60),
             Duration::from_secs(60),
+            Duration::from_secs(60),
         );
         Ok((
             BrowserService::new(
                 0,
                 sessions.ownership(),
-                TabRegistry::new(session_tabs),
+                TabRegistry::new(session_tabs, sessions.ownership()),
                 NativeCapabilities::default(),
             ),
             root,

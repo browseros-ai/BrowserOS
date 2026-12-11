@@ -1,0 +1,21 @@
+{
+  "name": "@browseros/neo-evals",
+  "type": "module",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Local eval runner: a model drives a disposable Neo container through neo_run on the Odysseys v2 tasks, then a private grader scores each attempt after teardown. Not shipped.",
+  "scripts": {
+    "start": "bun src/cli.ts",
+    "test": "bun test src",
+    "test:real-neo": "bun test tests",
+    "typecheck": "tsc --noEmit",
+    "lint": "bunx biome check",
+    "lint:fix": "bunx biome check --write --unsafe"
+  },
+  "dependencies": {
+    "@earendil-works/chord": "1.7.0",
+    "@earendil-works/pi-ai": "1.7.0",
+    "@earendil-works/pi-durable": "1.7.0",
+    "@earendil-works/pi-schema": "1.7.0"
+  }
+}

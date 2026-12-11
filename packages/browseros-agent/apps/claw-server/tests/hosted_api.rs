@@ -36,12 +36,16 @@ async fn app(mode: ServerMode) -> anyhow::Result<TestApp> {
         resources_dir: dir.path().join("resources"),
         browserclaw_dir: dir.path().join("browserclaw"),
         session_idle: Duration::from_secs(300),
+        session_complete_idle: Duration::from_secs(300),
+        mcp_transport_idle: Duration::from_secs(300),
         session_retention: Duration::from_secs(7_200),
         session_sweep_interval: Duration::from_secs(60),
         replay_retention_days: 7,
         dev_mode: false,
         native: Default::default(),
         mode,
+        behavior: claw_server::config::Behavior::defaults(mode),
+        behavior_ignored: Vec::new(),
     });
     let state = AppState::new_with_home(config, dir.path().join("home")).await?;
     Ok(TestApp {
@@ -223,6 +227,8 @@ async fn v1_is_not_served_outside_hosted_mode() -> anyhow::Result<()> {
         "/v1/sessions",
         "/v1/sessions/s1",
         "/v1/sessions/s1/recording",
+        "/v1/sessions/s1/screencast",
+        "/v1/sessions/s1/video",
     ] {
         let (status, _) = get(&app.router, uri).await?;
         assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");

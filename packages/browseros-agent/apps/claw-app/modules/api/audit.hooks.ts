@@ -6,19 +6,23 @@
  * Session audit surface for the cockpit and audit screens.
  *
  * useSessions        paginated session history (homepage + audit screen)
+ * useAuditAgents     every agent in the history, for the agent filter
  * useLiveSessions    complete connected-session snapshot for Running now
+ * useLiveSessionState one live session's activity, read from that snapshot
  * useSessionDetail   one session's summary + full dispatch list;
  *                    polls only while the session is live
  *
- * The URL helpers let <img src> render binary JPEG routes without
+ * The URL helper lets <img src> render stored screenshot JPEGs without
  * routing those payloads through the JSON client.
  */
 
 import {
+  type AuditAgentList,
   type AuditCleanupResult,
   type AuditRetention,
   type AuditStorageState,
   type Dispatch,
+  type LiveSessionState,
   type SessionDetail,
   type SessionList,
   type SessionScreenshotList,
@@ -26,10 +30,7 @@ import {
   type SessionSummary,
   type SetAuditRetentionRequest,
 } from '@browseros/claw-api'
-import {
-  buildSessionPreviewUrl,
-  buildSessionScreenshotUrl,
-} from '@browseros/claw-api-client'
+import { buildSessionScreenshotUrl } from '@browseros/claw-api-client'
 import { useEffect, useState } from 'react'
 import {
   createInfiniteQuery,
@@ -49,6 +50,8 @@ export interface UseSessionsVariables {
   profileId?: string
   slug?: string
   status?: SessionStatus
+  /** Only tasks that failed or were stopped, filtered before pagination. */
+  needsAttention?: boolean
   site?: string
   search?: string
   since?: number
@@ -74,6 +77,12 @@ export const useSessions = createInfiniteQuery<
   placeholderData: (previous) => previous,
 })
 
+/** Every agent in History, for the agent filter; not limited to a loaded page. */
+export const useAuditAgents = createQuery<AuditAgentList>({
+  queryKey: ['api', 'audit', 'agents'],
+  fetcher: async () => (await apiClient()).listAuditAgents(),
+})
+
 // Polling is opt-in at the call site (see cockpit.data.ts), never a factory
 // default, so consumers that only need a one-off snapshot do not poll.
 export const useLiveSessions = createQuery<SessionList>({
@@ -81,6 +90,25 @@ export const useLiveSessions = createQuery<SessionList>({
   fetcher: async () =>
     (await apiClient()).listSessions({ status: SessionStatus.Live }),
 })
+
+/** How often a live task's badge refreshes its activity when the cockpit is not polling. */
+const LIVE_STATE_POLL_MS = 5000
+
+/**
+ * Activity and pending help come from the live-session snapshot. History and detail
+ * responses omit them, so preserve the full state here for both badges and help controls.
+ * Home shares this query with its faster poll; `undefined` turns the lookup off.
+ */
+export function useLiveSessionState(
+  sessionId: string | undefined,
+): LiveSessionState | undefined {
+  const live = useLiveSessions({
+    enabled: sessionId !== undefined,
+    refetchInterval: LIVE_STATE_POLL_MS,
+  })
+  return live.data?.items.find((session) => session.sessionId === sessionId)
+    ?.live
+}
 
 export const useSessionDetail = createQuery<
   SessionDetail,
@@ -113,16 +141,6 @@ export function taskScreenshotUrl(
   baseUrl = apiBaseUrl(),
 ): string {
   return buildSessionScreenshotUrl(baseUrl, { sessionId, screenshotId })
-}
-
-/** Absolute URL for a fresh live-session JPEG; `refresh` only busts browser caches. */
-export function sessionPreviewUrl(
-  sessionId: string,
-  refresh: number,
-  baseUrl = apiBaseUrl(),
-  browserTabId?: number,
-): string {
-  return buildSessionPreviewUrl(baseUrl, { sessionId, refresh, browserTabId })
 }
 
 /**

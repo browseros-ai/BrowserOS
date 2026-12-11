@@ -5,8 +5,15 @@
 use super::{error, internal};
 use crate::{
     AppState,
-    db::audit_log::{ListTasksQuery, TaskDetail, TaskStatus, TaskSummary, ToolDispatchRow},
-    error::{CanonicalError, RequestId},
+    clock::now_epoch_ms,
+    db::{
+        audit_log::{ListTasksQuery, TaskDetail, TaskStatus, TaskSummary, ToolDispatchRow},
+        profile_marks::{ProfileMark, task_mark},
+        pursue_runs::{PursueOutcome, PursueRun, PursueStepKind, pursue_run},
+        ultrafast_ledger::UltrafastRecord,
+        ultrafast_runs::{UltrafastRunStats, ultrafast_run_stats},
+    },
+    error::{AppResult, CanonicalError, RequestId},
     ids::SessionId,
     services::{
         cockpit::{
@@ -14,7 +21,9 @@ use crate::{
             LiveTabProjection,
         },
         sessions::Session,
+        ultrafast_meter::{self, NeoWindow, NeoWindows},
     },
+    storage::JsonStore,
 };
 use axum::{
     Extension, Json,
@@ -22,8 +31,11 @@ use axum::{
     http::StatusCode,
 };
 use claw_api::models::{
-    CancelSessionResponse, Dispatch, ResolveHelpRequest, ResolveHelpResponse, SessionBrowserTab,
-    SessionDetail, SessionList, SessionStatus, SessionSummary, SessionTokenUsage,
+    CancelSessionResponse, Dispatch, PlanSavings, PlanSavingsMeter, PlanSavingsPeriod,
+    PlanSavingsPeriods, PlanSavingsSite, ResolveHelpRequest, ResolveHelpResponse,
+    SessionBrowserProfile, SessionBrowserTab, SessionDetail, SessionList, SessionPursueRun,
+    SessionPursueStep, SessionStatus, SessionStopReason, SessionSummary, SessionTokenUsage,
+    SessionUltrafastRun, SkillDraftStatus,
 };
 use std::{collections::HashMap, sync::Arc};
 
@@ -32,6 +44,7 @@ struct SessionQuery {
     profile_id: Option<String>,
     slug: Option<String>,
     status: Option<TaskStatus>,
+    needs_attention: bool,
     site: Option<String>,
     search: Option<String>,
     since: Option<i64>,
@@ -92,6 +105,7 @@ pub(super) async fn list(
         .list_tasks(ListTasksQuery {
             slug: query.slug,
             status: stored_status_filter,
+            needs_attention: query.needs_attention,
             site: query.site,
             search: query.search,
             since: query.since,
@@ -102,13 +116,38 @@ pub(super) async fn list(
         .await
         .map_err(|source| internal(&request_id, source))?;
     let live = live_sessions(&state).await;
+    let session_ids = result
+        .tasks
+        .iter()
+        .map(|task| task.session_id.clone())
+        .collect::<Vec<_>>();
+    let ultrafast = state
+        .audit_log
+        .ultrafast_run_stats(&session_ids)
+        .await
+        .map_err(|source| internal(&request_id, source))?;
+    let mut pursue = state
+        .audit_log
+        .pursue_runs(&session_ids)
+        .await
+        .map_err(|source| internal(&request_id, source))?;
+    let mut skill_names = state
+        .skills
+        .names_by_session(&session_ids)
+        .await
+        .map_err(|source| internal(&request_id, source))?;
     // profile_id lives on the live session's agent, and a done filter
     // must reconcile persisted-live rows. Both apply after pagination,
     // so a filtered page may come back short rather than backfilled.
     let mut items = Vec::with_capacity(result.tasks.len());
     for task in result.tasks {
         let session = live.get(task.session_id.as_str());
-        let summary = contract_summary(task, session).await;
+        let stats = ultrafast.get(task.session_id.as_str()).copied();
+        let pursued = pursue.remove(task.session_id.as_str());
+        let mut summary = contract_summary(task, session).await;
+        summary.ultrafast = stats.map(contract_ultrafast);
+        summary.pursue = pursued.map(contract_pursue);
+        summary.skill_name = skill_names.remove(summary.session_id.as_str());
         if response_status_filter
             .is_none_or(|status| summary.status == contract_status(status, true))
             && query
@@ -142,8 +181,263 @@ pub(super) async fn get(
                 "session not found",
             )
         })?;
-    let live = state.sessions.lookup(&SessionId::new(session_id)).await;
-    Ok(Json(contract_detail(task, live.as_ref()).await))
+    let skill_name = saved_skill(&state, &session_id)
+        .await
+        .map_err(|source| internal(&request_id, source))?;
+    let session_id = SessionId::new(session_id);
+    let binding = state.targets.get(&session_id).await;
+    let live = state.sessions.lookup(&session_id).await;
+    let mut detail = contract_detail(task, live.as_ref(), binding).await;
+    detail.session.skill_name = skill_name;
+    Ok(Json(detail))
+}
+
+/// The skill saved from this task, by the app or the agent, if there is one.
+async fn saved_skill(state: &AppState, session_id: &str) -> AppResult<Option<String>> {
+    Ok(state
+        .skills
+        .names_by_session(&[session_id.to_string()])
+        .await?
+        .remove(session_id))
+}
+
+/// GET /api/v1/sessions/{id}/skill-draft: where making a skill from this task stands.
+pub(super) async fn skill_draft(
+    Extension(request_id): Extension<RequestId>,
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> Result<Json<SkillDraftStatus>, CanonicalError> {
+    state
+        .audit_log
+        .get_task(&session_id)
+        .await
+        .map_err(|source| internal(&request_id, source))?
+        .ok_or_else(|| session_not_found(&request_id))?;
+    let skill_name = saved_skill(&state, &session_id)
+        .await
+        .map_err(|source| internal(&request_id, source))?;
+    let status = state
+        .skill_drafts
+        .status(&session_id, skill_name, now_epoch_ms())
+        .await
+        .map_err(|source| internal(&request_id, source))?;
+    Ok(Json(status))
+}
+
+/// POST /api/v1/sessions/{id}/skill-draft: writes a skill draft from this finished task through
+/// the decisions worker, or returns the draft already written. Ultrafast plans with skill drafts
+/// only. The draft runs on its own task, so leaving the page does not waste a paid draft.
+pub(super) async fn draft_skill(
+    Extension(request_id): Extension<RequestId>,
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> Result<Json<SkillDraftStatus>, CanonicalError> {
+    use crate::services::{billing::ULTRAFAST_FEATURE, skill_draft::digest};
+    if !state.ultrafast_enabled() || !state.billing.has_feature(ULTRAFAST_FEATURE).await {
+        return Err(error(
+            &request_id,
+            StatusCode::FORBIDDEN,
+            "not_entitled",
+            "this plan does not include making skills from tasks",
+        ));
+    }
+    let task = state
+        .audit_log
+        .get_task(&session_id)
+        .await
+        .map_err(|source| internal(&request_id, source))?
+        .ok_or_else(|| session_not_found(&request_id))?;
+    let live = state
+        .sessions
+        .lookup(&SessionId::new(session_id.clone()))
+        .await;
+    if !digest::ended_cleanly(&task.summary) || live.is_some() {
+        return Err(error(
+            &request_id,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "not_finished",
+            "only a finished task, or one stopped without errors, can become a skill",
+        ));
+    }
+    let skill_name = saved_skill(&state, &session_id)
+        .await
+        .map_err(|source| internal(&request_id, source))?;
+    if skill_name.is_some() {
+        let status = state
+            .skill_drafts
+            .status(&session_id, skill_name, now_epoch_ms())
+            .await
+            .map_err(|source| internal(&request_id, source))?;
+        return Ok(Json(status));
+    }
+    let request = digest::build(&task);
+    let drafter = state.decisions.skill_drafter(state.billing.clone());
+    let drafts = state.skill_drafts.clone();
+    let id = session_id.clone();
+    let written = tokio::spawn(async move {
+        drafts
+            .draft(&id, now_epoch_ms(), request, |request| async move {
+                match drafter {
+                    Some(drafter) => drafter.draft(&request).await,
+                    None => Err(claw_api::models::SkillDraftFailure::new(
+                        claw_api::models::SkillDraftFailureCode::UpstreamError,
+                    )),
+                }
+            })
+            .await
+    })
+    .await
+    .map_err(|join| {
+        internal(
+            &request_id,
+            crate::error::AppError::unavailable(join.to_string()),
+        )
+    })?
+    .map_err(|source| internal(&request_id, source))?;
+    Ok(Json(written))
+}
+
+fn session_not_found(request_id: &RequestId) -> CanonicalError {
+    error(
+        request_id,
+        StatusCode::NOT_FOUND,
+        "session_not_found",
+        "session not found",
+    )
+}
+
+/// How many of the newest ultrafast tasks the savings view lists.
+const SAVINGS_LATEST: usize = 3;
+
+/// GET /api/v1/plan/savings: what ultrafast has done on this computer, from the task history.
+pub(super) async fn savings(
+    Extension(request_id): Extension<RequestId>,
+    State(state): State<AppState>,
+) -> Result<Json<PlanSavings>, CanonicalError> {
+    let internal = |source| internal(&request_id, source);
+    // Save what the history still shows first, so nothing it holds is lost once it ages out.
+    let sessions = state
+        .audit_log
+        .all_ultrafast_sessions()
+        .await
+        .map_err(internal)?;
+    let records = sessions
+        .iter()
+        .map(UltrafastRecord::from)
+        .collect::<Vec<_>>();
+    state
+        .ultrafast_ledger
+        .record(&records)
+        .await
+        .map_err(internal)?;
+    let ledger = state.ultrafast_ledger.all().await.map_err(internal)?;
+    let totals = ledger
+        .iter()
+        .fold(UltrafastRunStats::default(), |sum, record| {
+            UltrafastRunStats {
+                duration_ms: sum.duration_ms.saturating_add(record.totals.duration_ms),
+                pages_read: sum.pages_read.saturating_add(record.totals.pages_read),
+                tokens_saved: sum.tokens_saved.saturating_add(record.totals.tokens_saved),
+            }
+        });
+    let in_history = sessions
+        .iter()
+        .map(|session| (session.session_id.as_str(), session))
+        .collect::<HashMap<_, _>>();
+    let live = live_sessions(&state).await;
+    let mut latest = Vec::with_capacity(SAVINGS_LATEST);
+    for record in &ledger {
+        if latest.len() == SAVINGS_LATEST {
+            break;
+        }
+        // A task whose history has aged out still counts, but has nothing left to list.
+        let Some(session) = in_history.get(record.session_id.as_str()) else {
+            continue;
+        };
+        let Some(task) = state
+            .audit_log
+            .get_task_summary(&session.session_id)
+            .await
+            .map_err(internal)?
+        else {
+            continue;
+        };
+        let mut summary = contract_summary(task, live.get(session.session_id.as_str())).await;
+        summary.ultrafast = session.measured.map(contract_ultrafast);
+        summary.pursue = session.pursue.clone().map(contract_pursue);
+        latest.push(summary);
+    }
+    let tasks = i64::try_from(ledger.len()).unwrap_or(i64::MAX);
+    let mut savings = PlanSavings::new(*contract_ultrafast(totals), tasks, latest);
+    savings.meter = meter(&state, &ledger)
+        .await
+        .map_err(internal)?
+        .map(Box::new);
+    Ok(Json(savings))
+}
+
+/// The Home meter, counted from the day this computer got ultrafast; `None` before that day.
+async fn meter(
+    state: &AppState,
+    records: &[UltrafastRecord],
+) -> AppResult<Option<PlanSavingsMeter>> {
+    let now = now_epoch_ms();
+    let first_run = records.iter().map(|record| record.first_run_at).min();
+    let store = JsonStore::new(state.config.browserclaw_dir.clone());
+    let Some(since) =
+        ultrafast_meter::since(&store, state.ultrafast_enabled(), first_run, now).await?
+    else {
+        return Ok(None);
+    };
+    let [since_start, month, week] = ultrafast_meter::period_starts(since, now);
+    let neo = NeoWindows {
+        since: neo_window(state, since_start).await?,
+        last_30_days: neo_window(state, month).await?,
+        last_7_days: neo_window(state, week).await?,
+    };
+    let meter = ultrafast_meter::meter(since, &neo, records, now);
+    let periods = PlanSavingsPeriods::new(
+        contract_period(&meter.periods.since),
+        contract_period(&meter.periods.last_30_days),
+        contract_period(&meter.periods.last_7_days),
+    );
+    let mut contract =
+        PlanSavingsMeter::new(meter.since, meter.tokens_saved, meter.run_times, periods);
+    contract.neo_step_share = meter.neo_step_share;
+    contract.fastest_run_ms = meter.fastest_run_ms;
+    Ok(Some(contract))
+}
+
+/// neo's own saving, time saved and tasks finished from sessions that ended at or after `start`.
+async fn neo_window(state: &AppState, start: i64) -> AppResult<NeoWindow> {
+    let window = state.session_efficiency.window_since(start).await?;
+    Ok(NeoWindow {
+        tokens_saved: window.raw_token_savings_estimate,
+        time_saved_ms: window.human_time_saved_ms,
+        tasks_finished: window.session_count,
+    })
+}
+
+fn contract_period(period: &ultrafast_meter::Period) -> PlanSavingsPeriod {
+    let mut contract = PlanSavingsPeriod::new(
+        period.tokens_saved,
+        period.runs,
+        period.pages_read,
+        period.duration_ms,
+        period.site_tasks,
+        period.site_tasks_finished,
+        period
+            .top_sites
+            .iter()
+            .map(|(site, runs)| PlanSavingsSite::new(site.clone(), *runs))
+            .collect(),
+        period.time_saved_ms,
+        period.tasks_finished,
+        period.run_times.clone(),
+    );
+    contract.fastest_run_ms = period.fastest_run_ms;
+    contract.neo_step_share = period.neo_step_share;
+    contract
 }
 
 pub(super) async fn cancel(
@@ -215,7 +509,13 @@ async fn live_sessions(state: &AppState) -> HashMap<String, Arc<Session>> {
         .collect()
 }
 
-async fn contract_detail(task: TaskDetail, live: Option<&Arc<Session>>) -> SessionDetail {
+/// `binding` is the task's saved browser profile, if one was chosen; the task page names it.
+async fn contract_detail(
+    task: TaskDetail,
+    live: Option<&Arc<Session>>,
+    binding: Option<browseros_core::target::TargetBinding>,
+) -> SessionDetail {
+    let profile_mark = task_mark(&task.dispatches);
     let screenshots = task
         .screenshot_dispatch_ids
         .into_iter()
@@ -223,17 +523,32 @@ async fn contract_detail(task: TaskDetail, live: Option<&Arc<Session>>) -> Sessi
     let profile_id = live
         .and_then(|session| session.agent().profile_id())
         .map(|profile_id| profile_id.as_str().to_string());
+    let ultrafast = ultrafast_run_stats(&task.dispatches).map(contract_ultrafast);
+    let pursue = pursue_run(&task.dispatches).map(contract_pursue);
     let dispatches = task
         .dispatches
         .into_iter()
         .map(|row| contract_dispatch(row, &screenshots, profile_id.as_ref()))
         .collect();
-    SessionDetail::new(contract_summary(task.summary, live).await, dispatches)
+    let mut summary = contract_summary(task.summary, live).await;
+    summary.ultrafast = ultrafast;
+    summary.pursue = pursue;
+    summary.browser_profile = binding
+        .filter(|binding| binding.intent.directory != browseros_core::DEFAULT_PROFILE_DIRECTORY)
+        .map(|binding| Box::new(SessionBrowserProfile::new(binding.intent.name)));
+    match profile_mark {
+        Some(ProfileMark::Stopped) => {
+            summary.stop_reason = Some(SessionStopReason::ProfileNeedsUltrafast);
+        }
+        Some(ProfileMark::Refused) => summary.profile_locked = Some(true),
+        None => {}
+    }
+    SessionDetail::new(summary, dispatches)
 }
 
 async fn contract_summary(task: TaskSummary, live: Option<&Arc<Session>>) -> SessionSummary {
     let name = match live {
-        Some(session) => session.label().await,
+        Some(session) => session.display_name(&task.title).await,
         None => task.title.clone(),
     };
     let token_usage = contract_token_usage(&task);
@@ -306,6 +621,48 @@ fn contract_token_usage(task: &TaskSummary) -> Option<Box<SessionTokenUsage>> {
     let output = js_safe_token_estimate(task.tool_output_token_estimate);
     let total = js_safe_token_estimate(input.saturating_add(output));
     Some(Box::new(SessionTokenUsage::new(input, output, total)))
+}
+
+fn contract_ultrafast(stats: UltrafastRunStats) -> Box<SessionUltrafastRun> {
+    Box::new(SessionUltrafastRun::new(
+        stats.duration_ms.max(0),
+        stats.pages_read.max(0),
+        js_safe_token_estimate(stats.tokens_saved),
+    ))
+}
+
+fn contract_pursue(run: PursueRun) -> Box<SessionPursueRun> {
+    use claw_api::models::{SessionPursueRunOutcome as Outcome, SessionPursueStepAction as Action};
+    let outcome = match run.outcome {
+        PursueOutcome::Completed => Outcome::Completed,
+        PursueOutcome::HandedBack => Outcome::HandedBack,
+    };
+    let steps = run
+        .steps
+        .into_iter()
+        .map(|step| SessionPursueStep {
+            action: match step.kind {
+                PursueStepKind::Click => Action::Click,
+                PursueStepKind::Type => Action::Type,
+                PursueStepKind::Press => Action::Press,
+                PursueStepKind::Check => Action::Check,
+                PursueStepKind::Uncheck => Action::Uncheck,
+                PursueStepKind::Select => Action::Select,
+                PursueStepKind::Scroll => Action::Scroll,
+                PursueStepKind::Drag => Action::Drag,
+                PursueStepKind::Dialog => Action::Dialog,
+                PursueStepKind::Open => Action::Open,
+                PursueStepKind::Back => Action::Back,
+                PursueStepKind::Reload => Action::Reload,
+            },
+            text: step.text,
+        })
+        .collect();
+    Box::new(SessionPursueRun::new(
+        outcome,
+        run.duration_ms.max(0),
+        steps,
+    ))
 }
 
 /// Clamps a token total into `[0, 2^53-1]` so it survives a round trip through a JavaScript client.
@@ -396,10 +753,16 @@ fn parse_query(
         Some("cancelled") => Some(TaskStatus::Cancelled),
         Some(_) => return Err(invalid_query(request_id, "invalid status")),
     };
+    let needs_attention = match raw.get("needsAttention").map(String::as_str) {
+        None | Some("false") => false,
+        Some("true") => true,
+        Some(_) => return Err(invalid_query(request_id, "invalid needsAttention")),
+    };
     Ok(SessionQuery {
         profile_id: raw.get("profileId").cloned(),
         slug: raw.get("slug").cloned(),
         status,
+        needs_attention,
         site: raw.get("site").cloned(),
         search: raw.get("search").cloned(),
         since: parse_integer(request_id, raw, "since", 0, i64::MAX)?,

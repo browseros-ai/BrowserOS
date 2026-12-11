@@ -22,6 +22,8 @@ Sentry.init({
   sendDefaultPii: true,
   environment: SENTRY_ENVIRONMENT,
   release: VERSION,
+  // Maintenance mode: a 10% sample still shows regressions without spending the shared quota.
+  sampleRate: 0.1,
 
   beforeSend(event) {
     // Group tool execution errors by tool name instead of generic "execute"

@@ -186,6 +186,8 @@ features:
       - chrome/browser/extensions/api/browser_os/browser_os_api_helpers.h
       - chrome/browser/extensions/api/browser_os/browser_os_api_utils.cc
       - chrome/browser/extensions/api/browser_os/browser_os_api_utils.h
+      - chrome/browser/extensions/api/browser_os/browser_os_attention_mac.h
+      - chrome/browser/extensions/api/browser_os/browser_os_attention_mac.mm
       - chrome/browser/extensions/api/browser_os/browser_os_change_detector.cc
       - chrome/browser/extensions/api/browser_os/browser_os_change_detector.h
       - chrome/browser/extensions/api/side_panel/side_panel_api.h
@@ -445,6 +447,7 @@ features:
       - components/content_settings/core/browser/cookie_settings_unittest.cc
       - components/payments/core/payment_prefs.cc
       - components/search/ntp_features.cc
+      - extensions/common/extension_features.cc
 
   cdp-fixes:
     description: "fix: chrome devtools protocol fixes"
@@ -536,3 +539,11 @@ features:
     files:
       - chrome/browser/signin/account_consistency_mode_manager.cc
       - chrome/browser/ui/views/profiles/avatar_toolbar_button_state_manager.cc
+
+  disable-browseros-features:
+    description: "feat: --disable-browseros-features switch"
+    files:
+      - "chrome/browser/browseros/customization/"
+      - "chrome/browser/prefs/chrome_command_line_pref_store.cc"
+      - "chrome/browser/ui/views/toolbar/toolbar_view.cc"
+      - "chrome/browser/ui/views/toolbar/avatar_toolbar_button_interface.cc"

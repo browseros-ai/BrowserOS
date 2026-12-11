@@ -55,12 +55,29 @@ pub enum CoreError {
     #[error("Provide either target element or both targetX and targetY.")]
     InvalidDragTarget,
     #[error(
-        "Element {target} is covered by <{blocker}> at its click point; the click would hit that element instead. Dismiss or interact with the covering element first (often a dialog, banner, or sticky header)."
+        "Element {target} is covered by <{blocker}>; no click was sent. {}Handle the obstruction, then retry.",
+        blocker_ref.as_ref().map(|id| format!("blocker ref={id}. ")).unwrap_or_default()
     )]
     ElementCovered {
-        target: CoveredElementTarget,
+        // Rich diagnostics are cold; keep the shared CoreError small for every Result.
+        target: Box<CoveredElementTarget>,
         blocker: String,
+        blocker_ref: Option<Ref>,
     },
+    /// Only geometry/coverage failures before dispatch authorize the internal fallback.
+    #[error("{0}")]
+    ClickPointUnavailable(String),
+    /// Retain the native obstruction so callers can still offer its actionable ref.
+    #[error("{native} DOM fallback was not sent: {reason}")]
+    ClickFallbackUnavailable {
+        native: Box<CoreError>,
+        reason: String,
+    },
+    /// Delivery may have happened; this deliberately does not carry a retryable CDP error.
+    #[error(
+        "Click outcome is unknown: {0}. The click may have been sent; inspect page state before another attempt. Do not automatically repeat it."
+    )]
+    ClickOutcomeUnknown(String),
     /// A gated native operation was refused before it was sent. See `crate::capabilities`.
     #[error(
         "native_feature_unavailable: {feature} needs BrowserOS {required} or newer; {}. The operation was not sent to the browser.",
@@ -74,10 +91,28 @@ pub enum CoreError {
         required: BrowserOsVersion,
         reported: Option<BrowserOsVersion>,
     },
+    /// The browser implements the feature, but the host withholds it (the plan lacks it).
+    #[error(
+        "plan_feature_unavailable: {}. The operation was not sent to the browser.",
+        feature.withheld_reason()
+    )]
+    FeatureWithheld { feature: NativeFeature },
+    #[error(
+        "The person took over this page and is using it. Stop and check with the user before you act on it again."
+    )]
+    PersonControl,
     #[error(transparent)]
     Cdp(#[from] CdpError),
     #[error(transparent)]
     Target(#[from] TargetError),
+    /// A page script threw; carries the exception's description, or its text when the
+    /// thrown value had none. See `crate::page_js`.
+    #[error("{0}")]
+    PageScript(String),
+    /// Chromium gave the frame no BrowserOS isolated world, so a script that must not run where
+    /// the page can see it was not run at all. See `PageJs::isolated_only`.
+    #[error("The page gave BrowserOS no isolated world for this script, so it did not run.")]
+    IsolatedWorldUnavailable,
     #[error("{0}")]
     Message(String),
 }
@@ -127,6 +162,13 @@ pub enum TargetError {
     NotBound,
     #[error("target_change_in_run: rebind between calls")]
     ChangeInRun,
+    /// The task is bound to a profile, but the host withholds profile choice (the plan lacks
+    /// it). The call stops rather than run in another signed-in account; the binding is kept.
+    #[error(
+        "plan_feature_unavailable: {}. This task was set to the {name} profile, so it stopped instead of switching accounts.",
+        crate::NativeFeature::ProfileTargeting.withheld_reason()
+    )]
+    ProfileWithheld { name: String },
 }
 
 impl CoreError {

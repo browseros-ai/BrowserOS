@@ -128,6 +128,11 @@
   --color-amber-tint: var(--amber-tint);
   --color-red: var(--red);
   --color-red-tint: var(--red-tint);
+  /* Status text on tinted surfaces, one step darker than the status hue so
+     small labels pass WCAG AA. */
+  --color-green-ink: var(--green-ink);
+  --color-amber-ink: var(--amber-ink);
+  --color-red-ink: var(--red-ink);
   --color-blue: var(--blue);
 
   /* Type families. Variable fonts get the "Variable" suffix; Newsreader is
@@ -148,6 +153,10 @@
   --shadow-card: 0 1px 2px var(--shadow-key), 0 1px 3px var(--shadow-ambient);
   --shadow-pop:
     0 8px 30px var(--shadow-pop-key), 0 2px 8px var(--shadow-pop-ambient);
+  /* A framed page picture inside a card, so a busy website reads as a preview. */
+  --shadow-shot:
+    0 0 0 1px var(--shot-ring), 0 10px 24px -12px var(--shot-key),
+    0 2px 6px -2px var(--shot-ambient);
 
   /* Tailwind's stock shadow scale, re-declared through the same indirection.
      33 live `shadow-{xs,sm,md,lg,xl,2xl}` utilities carry most of this app's
@@ -174,6 +183,19 @@
   --animate-pulse-dot: pulse-dot 1.4s ease-in-out infinite;
   --animate-fade-up: fade-up 0.4s cubic-bezier(0.2, 0.7, 0.3, 1) both;
   --animate-fade-in: fade-in 0.35s ease both;
+  /* Cockpit first-run demo (components/cockpit/OnboardingDemo). */
+  --animate-demo-rise: demo-rise 0.36s cubic-bezier(0.2, 0.7, 0.3, 1) both;
+  --animate-demo-blink: demo-blink 1.05s steps(1) infinite;
+  --animate-demo-bounce: demo-bounce 0.8s cubic-bezier(0.3, 0.1, 0.3, 1);
+  /* ultrafast pictures (components/pro/UltrafastPictures). */
+  --animate-uf-pop: uf-pop 0.26s cubic-bezier(0.16, 1, 0.3, 1) both;
+  --animate-uf-grow: uf-grow 1s linear both;
+  --animate-uf-flash: uf-flash 1.2s ease both;
+  /* Copying a skill (components/skills/SkillPhrase, PasteHint, UseSkill). */
+  --animate-copy-pop: copy-pop 0.4s cubic-bezier(0.34, 1.56, 0.64, 1);
+  --animate-copy-face: copy-face 0.45s cubic-bezier(0.34, 1.56, 0.64, 1) both;
+  --animate-copy-wave: copy-wave 0.6s cubic-bezier(0.34, 1.56, 0.64, 1) both;
+  --animate-copy-nudge: copy-nudge 1.2s ease-in-out 0.3s 2;
   --color-sidebar-ring: var(--sidebar-ring);
   --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
   --color-sidebar-primary: var(--sidebar-primary);
@@ -182,20 +204,27 @@
   --color-chart-3: var(--chart-3);
   --color-chart-2: var(--chart-2);
   --color-chart-1: var(--chart-1);
-  /* Explicit radius ramp from stylecn/wiz (PR #16). --radius-4xl is a
-     full pill so primary CTAs render as the Wiz signature pill button. */
-  --radius-sm: 4px;
-  --radius-md: 6px;
-  --radius-lg: 8px;
+  /* The radius scale, one role per step. sm 6: the 22px site chip and the
+     21px phrase chip, where 8 would read as a pill. md 8: text buttons,
+     selected tabs, tiles, thumbnails, preview frames, favicon and icon
+     tiles, text badges, tooltips and nav or row highlights. lg 10: inputs,
+     textareas, selects and the replay scrubber. xl 12: cards, dialogs,
+     popovers, menus and toasts. 2xl and 3xl collapse to 12 so the Card,
+     dialogs and vendored components written against the older, curvier ramp
+     follow without a per-file sweep. Tab list tracks
+     (motion/tabs.tsx) are their 8px selected tab plus the 4px inset, so the
+     two corners stay concentric. rounded-full is only for circles: avatars,
+     dots, switches and round icon buttons. Motion layout animations need
+     their corner inline (action-swap buttons, tab indicators, the select, the
+     centered modal's clip, popover-morph), and the takeover bar's CSS is
+     injected into pages, so those literals move with this scale by hand. */
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 10px;
   --radius-xl: 12px;
-  --radius-2xl: 16px;
-  --radius-3xl: 20px;
+  --radius-2xl: 12px;
+  --radius-3xl: 12px;
   --radius-4xl: 9999px;
-  /* The corner radius the material-design pass standardises on. Sits
-     between --radius-lg and --radius-xl rather than replacing either, so
-     screens can adopt it one at a time instead of the ramp shifting under
-     every existing component at once. */
-  --radius-9: 9px;
 }
 
 /* Keyframes lifted from the design prototype's \3c style> block */
@@ -226,6 +255,78 @@
   }
   to {
     opacity: 1;
+  }
+}
+
+@keyframes demo-rise {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+}
+
+@keyframes demo-blink {
+  50% {
+    opacity: 0;
+  }
+}
+
+@keyframes demo-bounce {
+  0%,
+  50%,
+  100% {
+    transform: none;
+  }
+  22% {
+    transform: translateY(-16px);
+  }
+  72% {
+    transform: translateY(-7px);
+  }
+}
+
+@keyframes uf-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.4);
+  }
+}
+
+@keyframes uf-grow {
+  from {
+    transform: scaleX(0);
+  }
+}
+
+@keyframes uf-flash {
+  from,
+  60% {
+    background-color: var(--color-amber-tint);
+  }
+}
+
+@keyframes copy-pop {
+  40% {
+    transform: scale(0.94);
+  }
+}
+
+@keyframes copy-face {
+  from {
+    opacity: 0;
+    transform: scale(0.5) translateY(4px);
+  }
+}
+
+@keyframes copy-wave {
+  40% {
+    transform: translateY(-5px);
+  }
+}
+
+@keyframes copy-nudge {
+  50% {
+    transform: translateX(3px);
   }
 }
 
@@ -354,8 +455,8 @@ body {
   --sidebar-border: #cbd5e1;
   --sidebar-ring: #0254ec;
 
-  /* Radius ramp explicit values from PR #16. --radius-4xl is a full pill
-     for buttons, which is the Wiz signature CTA shape. */
+  /* shadcn's base radius, read only by vendored calc() offsets. Every
+     rounded-* class comes from the explicit ramp in @theme instead. */
   --radius: 0.75rem;
 
   /* Shadow colours for the indirection set up in @theme inline. These four
@@ -365,6 +466,9 @@ body {
   --shadow-ambient: hsl(224 97% 13% / 0.04);
   --shadow-pop-key: hsl(224 97% 13% / 0.14);
   --shadow-pop-ambient: hsl(224 97% 13% / 0.08);
+  --shot-ring: hsl(224 60% 40% / 0.12);
+  --shot-key: hsl(224 97% 13% / 0.45);
+  --shot-ambient: hsl(224 97% 13% / 0.12);
   /* Tailwind's three stock shadow alphas, verbatim, so overriding the stock
      scale in @theme is a no-op in light mode. */
   --shadow-tint-1: rgb(0 0 0 / 0.05);
@@ -436,6 +540,9 @@ body {
   --amber-tint: hsl(42 90% 94%);
   --red: #e11d48;
   --red-tint: hsl(4 65% 95%);
+  --green-ink: #13793a;
+  --amber-ink: #8a5300;
+  --red-ink: #b8123b;
   --blue: #0e7490;
 
   /* Ledger table. The header is a quiet cool-tint strip with muted
@@ -547,6 +654,9 @@ body {
   --shadow-ambient: rgb(0 0 0 / 0.28);
   --shadow-pop-key: rgb(0 0 0 / 0.55);
   --shadow-pop-ambient: rgb(0 0 0 / 0.4);
+  --shot-ring: rgb(255 255 255 / 0.08);
+  --shot-key: rgb(0 0 0 / 0.7);
+  --shot-ambient: rgb(0 0 0 / 0.3);
   /* Tailwind's stock scale at 5-10% black is invisible on an L* 11 page.
      Same geometry, enough alpha to actually read. */
   --shadow-tint-1: rgb(0 0 0 / 0.3);
@@ -616,6 +726,9 @@ body {
   --amber-tint: #2a2113;
   --red: #ff6b81;
   --red-tint: #2b1618;
+  --green-ink: #3ecf8e;
+  --amber-ink: #f0b65c;
+  --red-ink: #ff8a9b;
   --blue: #6cc6e2;
 
   /* Ledger table, gray. Header and band are quiet steps between --card and

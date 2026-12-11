@@ -1,5 +1,5 @@
 import { describe, expect, it, mock } from 'bun:test'
-import { Harness } from '@browseros/claw-api'
+import { Harness, type Plan } from '@browseros/claw-api'
 import {
   ApiResponseError,
   buildSessionPreviewUrl,
@@ -103,6 +103,34 @@ describe('ClawApiClient', () => {
     )
   })
 
+  it('lists every audit agent from the exact route', async () => {
+    const agents = {
+      items: [
+        {
+          slug: 'claude-code',
+          label: 'Claude Code',
+          taskCount: 42,
+          lastStartedAt: 1_767_225_600_000,
+        },
+      ],
+    }
+    const requests: Request[] = []
+    const client = new ClawApiClient(baseUrl, {
+      fetch: async (input, init) => {
+        const request =
+          input instanceof Request ? input : new Request(input, init)
+        requests.push(request)
+        return Response.json(agents)
+      },
+    })
+
+    await expect(client.listAuditAgents()).resolves.toEqual(agents)
+    expect(requests[0]?.method).toBe('GET')
+    expect(new URL(requests[0]?.url ?? '').pathname).toBe(
+      '/api/v1/audit/agents',
+    )
+  })
+
   it('preserves standard API errors for cockpit stats', async () => {
     const client = new ClawApiClient(baseUrl, {
       fetch: async () =>
@@ -131,7 +159,7 @@ describe('ClawApiClient', () => {
         return Response.json({
           humanHelpEnabled: false,
           taskCleanupTipEnabled: false,
-          jevTokenSource: 'none',
+          workingOverlayEnabled: true,
         })
       },
     })
@@ -139,7 +167,7 @@ describe('ClawApiClient', () => {
     const settings = {
       humanHelpEnabled: false,
       taskCleanupTipEnabled: false,
-      jevTokenSource: 'none',
+      workingOverlayEnabled: true,
     } as const
     await expect(client.getAgentSettings()).resolves.toEqual(settings)
     await expect(
@@ -154,43 +182,6 @@ describe('ClawApiClient', () => {
     await expect(requests[1]?.text()).resolves.toBe(
       '{"humanHelpEnabled":false}',
     )
-  })
-
-  it('saves and removes the decision model token on its own route', async () => {
-    const requests: Request[] = []
-    const client = new ClawApiClient(baseUrl, {
-      fetch: async (input, init) => {
-        const request =
-          input instanceof Request ? input : new Request(input, init)
-        requests.push(request)
-        return Response.json({
-          humanHelpEnabled: true,
-          taskCleanupTipEnabled: false,
-          jevTokenSource: request.method === 'PUT' ? 'settings' : 'none',
-        })
-      },
-    })
-
-    await expect(
-      client.saveJevToken({ token: 'jev-a-token' }),
-    ).resolves.toEqual({
-      humanHelpEnabled: true,
-      taskCleanupTipEnabled: false,
-      jevTokenSource: 'settings',
-    })
-    await expect(client.removeJevToken()).resolves.toEqual({
-      humanHelpEnabled: true,
-      taskCleanupTipEnabled: false,
-      jevTokenSource: 'none',
-    })
-
-    expect(requests.map((request) => request.method)).toEqual(['PUT', 'DELETE'])
-    for (const request of requests) {
-      expect(new URL(request.url).pathname).toBe(
-        '/api/v1/settings/agent/jev-token',
-      )
-    }
-    await expect(requests[0]?.text()).resolves.toBe('{"token":"jev-a-token"}')
   })
 
   it('maps contract operations across JSON, NDJSON, text, blob, path, query, and headers', async () => {
@@ -344,6 +335,168 @@ describe('ClawApiClient', () => {
     }
   })
 
+  it('reads the code, message and details of an API error body', async () => {
+    const computers = [
+      {
+        installId: '2a9b7c6d-1e0f-4a3b-8c5d-6e7f8091a2b3',
+        label: 'DESKTOP-4FQ7K2L',
+        platform: 'windows',
+        lastSeenAt: 1_793_059_200_000,
+        activatedAt: 1_792_627_200_000,
+        thisComputer: false,
+      },
+    ]
+    const body = {
+      code: 'key_full',
+      message: 'This key is already on 5 computers. Remove one to use it here.',
+      requestId: 'request-key-full',
+      computers,
+    }
+    const client = new ClawApiClient(baseUrl, {
+      fetch: async () => Response.json(body, { status: 409 }),
+    })
+
+    const error = await client
+      .activatePlanKey({ key: 'pasted-key' })
+      .catch((caught: unknown) => caught)
+
+    expect(error).toBeInstanceOf(ApiResponseError)
+    const apiError = error as ApiResponseError
+    expect(apiError.code).toBe('key_full')
+    expect(apiError.apiMessage).toBe(body.message)
+    expect(apiError.requestId).toBe('request-key-full')
+    expect(apiError.details).toEqual({ computers })
+    expect(apiError.response.status).toBe(409)
+    await expect(apiError.response.json()).resolves.toEqual(body)
+  })
+
+  it('keeps the status message when the error body is not JSON', async () => {
+    const client = new ClawApiClient(baseUrl, {
+      fetch: async () =>
+        new Response('Bad Request', {
+          status: 400,
+          headers: { 'content-type': 'text/plain' },
+        }),
+    })
+
+    const error = await client
+      .startPlanCheckout({ plan: 'ultrafast', interval: 'month' })
+      .catch((caught: unknown) => caught)
+
+    expect(error).toBeInstanceOf(ApiResponseError)
+    const apiError = error as ApiResponseError
+    expect(apiError.message).toBe(
+      'BrowserOS neo API request failed with status 400',
+    )
+    expect(apiError.code).toBeUndefined()
+    expect(apiError.apiMessage).toBeUndefined()
+    expect(apiError.details).toBeUndefined()
+    expect(apiError.response.status).toBe(400)
+    await expect(apiError.response.text()).resolves.toBe('Bad Request')
+  })
+
+  it('sends plan requests to their exact routes', async () => {
+    const plan: Plan = {
+      available: true,
+      plan: 'ultrafast',
+      planName: 'ultrafast',
+      features: ['claw.ultrafast'],
+      status: 'ending',
+      periodEnd: 1_795_737_600_000,
+      endsAt: 1_795_737_600_000,
+      graceUntil: null,
+      onKey: true,
+      checkedAt: 1_793_145_600_000,
+      stale: false,
+    }
+    const key = { hint: '7K2QM', cap: 5, computers: [] }
+    const requests: Request[] = []
+    const client = new ClawApiClient(baseUrl, {
+      fetch: async (input, init) => {
+        const request =
+          input instanceof Request ? input : new Request(input, init)
+        requests.push(request)
+        const { pathname } = new URL(request.url)
+        if (pathname.endsWith('/rename')) return Response.json(key)
+        if (pathname.startsWith('/api/v1/plan/checkout/')) {
+          return Response.json({ status: 'open', plan: null })
+        }
+        return Response.json(plan)
+      },
+    })
+    const installId = '2a9b7c6d-1e0f-4a3b-8c5d-6e7f8091a2b3'
+
+    await expect(
+      client.renamePlanComputer({ installId, name: 'Studio iMac' }),
+    ).resolves.toEqual(key)
+    await expect(
+      client.getPlanCheckout({ checkoutId: 'checkout-1' }),
+    ).resolves.toEqual({ status: 'open', plan: null })
+    await expect(client.cancelPlan()).resolves.toEqual(plan)
+    await expect(client.refreshPlan()).resolves.toEqual(plan)
+
+    expect(
+      requests.map((request) => [
+        request.method,
+        new URL(request.url).pathname,
+      ]),
+    ).toEqual([
+      ['POST', `/api/v1/plan/key/computers/${installId}/rename`],
+      ['GET', '/api/v1/plan/checkout/checkout-1'],
+      ['POST', '/api/v1/plan/cancel'],
+      ['POST', '/api/v1/plan/refresh'],
+    ])
+    await expect(requests[0]?.json()).resolves.toEqual({ name: 'Studio iMac' })
+    await expect(requests[2]?.json()).resolves.toEqual({})
+  })
+
+  it('finds the developer tools only on a debug build and forgets this computer', async () => {
+    const free: Plan = {
+      available: true,
+      plan: null,
+      planName: null,
+      features: [],
+      status: 'none',
+      periodEnd: null,
+      endsAt: null,
+      graceUntil: null,
+      onKey: false,
+      checkedAt: null,
+      stale: false,
+    }
+    const requests: Request[] = []
+    const debug = new ClawApiClient(baseUrl, {
+      fetch: async (input, init) => {
+        const request =
+          input instanceof Request ? input : new Request(input, init)
+        requests.push(request)
+        return new URL(request.url).pathname === '/api/v1/plan/dev'
+          ? new Response(null, { status: 204 })
+          : Response.json(free)
+      },
+    })
+    await expect(debug.hasPlanDevTools()).resolves.toBe(true)
+    await expect(debug.forgetThisComputer()).resolves.toEqual(free)
+    expect(
+      requests.map((request) => [
+        request.method,
+        new URL(request.url).pathname,
+      ]),
+    ).toEqual([
+      ['GET', '/api/v1/plan/dev'],
+      ['POST', '/api/v1/plan/dev/forget-this-computer'],
+    ])
+
+    const release = new ClawApiClient(baseUrl, {
+      fetch: async () =>
+        Response.json(
+          { code: 'not_found', message: 'not found' },
+          { status: 404 },
+        ),
+    })
+    await expect(release.hasPlanDevTools()).resolves.toBe(false)
+  })
+
   it('does not clone successful response bodies', async () => {
     const response = Response.json({ items: [] })
     const originalClone = response.clone.bind(response)
@@ -357,7 +510,7 @@ describe('ClawApiClient', () => {
     expect(clone).not.toHaveBeenCalled()
   })
 
-  it('exposes all 18 facade operations', () => {
+  it('exposes all 20 facade operations', () => {
     const client = new ClawApiClient(baseUrl, {
       fetch: async () => Response.json({}),
     })
@@ -380,9 +533,11 @@ describe('ClawApiClient', () => {
       'listConnections',
       'connectHarness',
       'disconnectHarness',
+      'getClaudeDesktopExtension',
+      'installClaudeDesktopExtension',
     ] as const
 
-    expect(methods).toHaveLength(18)
+    expect(methods).toHaveLength(20)
     for (const method of methods) expect(client[method]).toBeFunction()
   })
 })
