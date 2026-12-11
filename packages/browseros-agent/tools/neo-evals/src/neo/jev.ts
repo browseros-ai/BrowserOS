@@ -18,12 +18,30 @@ import { join } from 'node:path'
 export const JEV_KEY_MOUNT = '/run/neo-keys/jev-api-key'
 
 export const JEV_HELPERS = [
+  'neo.jevFind',
+  'neo.jevFindAll',
+  'neo.jevCheck',
+  'neo.jevChoose',
+  'neo.stop',
+] as const
+
+const OBSOLETE_JEV_HELPERS = [
   'neo.find',
   'neo.findAll',
   'neo.check',
   'neo.choose',
-  'neo.stop',
 ] as const
+
+function mentionedHelpers(
+  helpers: readonly string[],
+  description: string,
+): string[] {
+  return helpers.filter((helper) =>
+    new RegExp(`(?<![\\w$])${helper.replaceAll('.', '\\.')}(?![\\w$])`).test(
+      description,
+    ),
+  )
+}
 
 /** `NEO_EVALS_JEV_KEY_FILE`, else the dev kit's key, the one neo-grpo mounts too. */
 export function defaultJevKeyFile(): string {
@@ -67,21 +85,25 @@ export function jevContainerArgs(keyFile: string | null): string[] {
   ]
 }
 
-/**
- * Null when the `run` description matches the asked arm; otherwise why not. On: every helper is
- * named (a blank key or an ignored variable leaves them out). Off: none is, so the off arm cannot
- * quietly measure Jev.
- */
 export function jevProblem(jev: boolean, description: string): string | null {
-  const named = JEV_HELPERS.filter((helper) =>
-    new RegExp(`\\b${helper.replace('.', '\\.')}\\b`).test(description),
-  )
-  if (jev && named.length < JEV_HELPERS.length) {
-    const absent = JEV_HELPERS.filter((helper) => !named.includes(helper))
-    return `Jev is on, but Neo's run description does not offer ${absent.join(', ')}: the key was not usable or NEO_JEV_ENABLED was not applied`
+  const named = mentionedHelpers(JEV_HELPERS, description)
+  const obsolete = mentionedHelpers(OBSOLETE_JEV_HELPERS, description)
+  if (jev) {
+    if (obsolete.length > 0) {
+      const absent = JEV_HELPERS.filter((helper) => !named.includes(helper))
+      const missing =
+        absent.length > 0 ? ` and does not offer ${absent.join(', ')}` : ''
+      return `Jev is on, but Neo's run description offers obsolete ${obsolete.join(', ')}${missing}`
+    }
+    if (named.length < JEV_HELPERS.length) {
+      const absent = JEV_HELPERS.filter((helper) => !named.includes(helper))
+      return `Jev is on, but Neo's run description does not offer ${absent.join(', ')}: the key was not usable or NEO_JEV_ENABLED was not applied`
+    }
+    return null
   }
-  if (!jev && named.length > 0) {
-    return `Jev is off, but Neo's run description offers ${named.join(', ')}`
+  const offered = [...named, ...obsolete]
+  if (offered.length > 0) {
+    return `Jev is off, but Neo's run description offers ${offered.join(', ')}`
   }
   return null
 }

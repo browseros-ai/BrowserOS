@@ -505,7 +505,7 @@ async fn hosted_composition_gates_jev_and_protects_key_file_when_off() -> Result
     let off_reply: Value = serde_json::from_str(
         &off_run
             .invoke(
-                "neo.find".to_owned(),
+                "neo.jevFind".to_owned(),
                 &json!({
                     "page": { "url": "https://example.com/", "title": "", "snapshot": "- button \"Go\" [ref=e1]" },
                     "ask": "the Go button"
@@ -517,6 +517,12 @@ async fn hosted_composition_gates_jev_and_protects_key_file_when_off() -> Result
     )?;
     assert_eq!(off_reply["err"]["owner"], "host");
     assert_eq!(off_reply["err"]["code"], "jev_unavailable");
+    for removed in ["neo.find", "neo.findAll", "neo.check", "neo.choose"] {
+        let removed_reply: Value =
+            serde_json::from_str(&off_run.invoke(removed.to_owned(), "{}", "run:1:2").await)?;
+        assert_eq!(removed_reply["err"]["owner"], "script");
+        assert_eq!(removed_reply["err"]["code"], "method_unavailable");
+    }
     assert_eq!(
         stub.hits.load(Ordering::SeqCst),
         0,
@@ -575,7 +581,7 @@ async fn hosted_composition_enables_jev_and_rotates_key_on_401() -> Result<(), B
     assert_eq!(on_init["jev"], json!(true));
     let raw_reply = on_run
         .invoke(
-            "neo.find".to_owned(),
+            "neo.jevFind".to_owned(),
             &json!({
                 "page": { "url": "https://example.com/", "title": "Shop", "snapshot": "- button \"Go\" [ref=e1]" },
                 "ask": "the Go button"
@@ -588,6 +594,12 @@ async fn hosted_composition_enables_jev_and_rotates_key_on_401() -> Result<(), B
     let on_reply: Value = serde_json::from_str(&raw_reply)?;
     assert_eq!(on_reply["ok"]["outcome"], "found");
     assert_eq!(on_reply["ok"]["pick"]["ref"], "e1");
+    for removed in ["neo.find", "neo.findAll", "neo.check", "neo.choose"] {
+        let removed_reply: Value =
+            serde_json::from_str(&on_run.invoke(removed.to_owned(), "{}", "run:2:1").await)?;
+        assert_eq!(removed_reply["err"]["owner"], "script");
+        assert_eq!(removed_reply["err"]["code"], "method_unavailable");
+    }
     assert_eq!(
         stub.hits.load(Ordering::SeqCst),
         2,

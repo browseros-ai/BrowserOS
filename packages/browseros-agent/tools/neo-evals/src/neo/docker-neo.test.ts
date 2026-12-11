@@ -46,6 +46,7 @@ const OPTIONS: StartNeoOptions = {
   idleCloseSeconds: 6_000,
 }
 const JEV_DESCRIPTION = `${FAKE_RUN_DESCRIPTION}\nJev helpers: ${JEV_HELPERS.map((helper) => `\`${helper}(page, …)\``).join(', ')}`
+const OLD_JEV_DESCRIPTION = `${FAKE_RUN_DESCRIPTION}\nJev helpers: \`neo.find(page, …)\`, \`neo.findAll(page, …)\`, \`neo.check(page, …)\`, \`neo.choose(page, …)\`, \`neo.stop(page, …)\``
 
 const temps: string[] = []
 const started: DockerNeo[] = []
@@ -407,11 +408,51 @@ describe('Jev', () => {
     expect(r.fake.commands).toEqual([])
   })
 
+  test('on: refuses an old-only Jev description and removes the container', async () => {
+    const r = await rig({
+      tools: [{ name: 'run', description: OLD_JEV_DESCRIPTION }],
+    })
+    await expect(r.start({ jev: true })).rejects.toThrow(
+      /Jev is on, but Neo's run description offers obsolete neo\.find, neo\.findAll, neo\.check, neo\.choose and does not offer neo\.jevFind, neo\.jevFindAll, neo\.jevCheck, neo\.jevChoose/,
+    )
+    await nothingLeft(r)
+  })
+
+  test('on: refuses a description that adds an obsolete alias alongside the current helpers', async () => {
+    const r = await rig({
+      tools: [
+        {
+          name: 'run',
+          description: `${JEV_DESCRIPTION}\nLegacy alias: \`neo.choose(page, …)\``,
+        },
+      ],
+    })
+    await expect(r.start({ jev: true })).rejects.toThrow(
+      /Jev is on, but Neo's run description offers obsolete neo\.choose/,
+    )
+    await nothingLeft(r)
+  })
+
   test('off, with the helpers offered: refused', async () => {
     const r = await rig({
       tools: [{ name: 'run', description: JEV_DESCRIPTION }],
     })
     await expect(r.start({ jev: false })).rejects.toThrow(/Jev is off, but/)
+    await nothingLeft(r)
+  })
+
+  test('off, with an obsolete helper offered alone: refused and removed', async () => {
+    const r = await rig({
+      tools: [
+        {
+          name: 'run',
+          description: `${FAKE_RUN_DESCRIPTION}\nUse \`neo.find(page, …)\``,
+        },
+      ],
+    })
+    await expect(r.start({ jev: false })).rejects.toThrow(
+      /Jev is off, but Neo's run description offers neo\.find/,
+    )
     await nothingLeft(r)
   })
 })

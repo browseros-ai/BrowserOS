@@ -32,8 +32,6 @@
     // Cached tabId -> openerTabId | null for open tabs seen this run, so nested popups (even if
     // an intermediate popup closes) and synchronous `neo.stop` resolve to the active popup tab.
     const openerCache = new Map()
-    // Per-tab earlier `neo.find` picks for reuse detection: tabId -> { url, picks: [{ ref, ask }] }.
-    // Cleared for a tab when its URL changes so fresh documents never collide on ref numbers.
     const picksByTab = new Map()
 
     // Every task operation settles as the Playwright provider's own operations do: before its
@@ -497,11 +495,11 @@
       )
     }
 
-    async function find(page, ask, options) {
+    async function jevFind(page, ask, options) {
       const site = nativeCallSite()
       if (!jevEnabled) {
         return await nativeInvoke(
-          'neo.find',
+          'neo.jevFind',
           {
             page: { url: '', title: '', snapshot: '' },
             ask: typeof ask === 'string' ? ask : '',
@@ -509,12 +507,12 @@
           { site },
         )
       }
-      requirePage('neo.find', page)
-      requireText('neo.find', 'ask', ask)
-      const opts = parseOptionsObject('neo.find', options)
-      const role = parseRole('neo.find', opts)
-      const timeout = parseTimeout('neo.find', opts, FIND_DEFAULT_TIMEOUT_MS)
-      const optional = parseOptional('neo.find', opts)
+      requirePage('neo.jevFind', page)
+      requireText('neo.jevFind', 'ask', ask)
+      const opts = parseOptionsObject('neo.jevFind', options)
+      const role = parseRole('neo.jevFind', opts)
+      const timeout = parseTimeout('neo.jevFind', opts, FIND_DEFAULT_TIMEOUT_MS)
+      const optional = parseOptional('neo.jevFind', opts)
       const deadline = dateNow() + timeout
       let lastLook = null
 
@@ -535,7 +533,7 @@
             ...(picked.length === 0 ? {} : { picked }),
           }
           verdict = await invokeJev(
-            'neo.find',
+            'neo.jevFind',
             payload,
             site,
             ask,
@@ -554,7 +552,7 @@
           const pick = verdict.pick
           recordPick(tab, pageText.url, pick.ref, ask)
           logInfo(
-            `neo.find ${JSON.stringify(ask)} -> ${pick.ref} ${pick.label} p${fmtP(pick.p)}`,
+            `neo.jevFind ${JSON.stringify(ask)} -> ${pick.ref} ${pick.label} p${fmtP(pick.p)}`,
           )
           return targetPage.getByRef(pick.ref)
         }
@@ -562,13 +560,13 @@
           const lookalikes = toLookalikes(verdict.lookalikes)
           if (optional) {
             logInfo(
-              `neo.find ${JSON.stringify(ask)} -> null (ambiguous${formatLookalikeTrail(lookalikes)})`,
+              `neo.jevFind ${JSON.stringify(ask)} -> null (ambiguous${formatLookalikeTrail(lookalikes)})`,
             )
             return null
           }
           const reused = verdict.flags?.reused ?? null
           raiseStop({
-            call: 'neo.find',
+            call: 'neo.jevFind',
             ask,
             at: site,
             why: 'ambiguous',
@@ -576,7 +574,7 @@
             url: pageText.url,
             lookalikes,
             reused,
-            logSummary: `neo.find ${JSON.stringify(ask)} -> stopped: ambiguous${formatLookalikeTrail(lookalikes)}`,
+            logSummary: `neo.jevFind ${JSON.stringify(ask)} -> stopped: ambiguous${formatLookalikeTrail(lookalikes)}`,
           })
         }
         const remaining = deadline - dateNow()
@@ -585,12 +583,12 @@
           continue
         }
         if (optional) {
-          logInfo(`neo.find ${JSON.stringify(ask)} -> null (not_found)`)
+          logInfo(`neo.jevFind ${JSON.stringify(ask)} -> null (not_found)`)
           return null
         }
         const lookalikes = toLookalikes(verdict.lookalikes)
         raiseStop({
-          call: 'neo.find',
+          call: 'neo.jevFind',
           ask,
           at: site,
           why: 'not_found',
@@ -598,16 +596,16 @@
           url: pageText.url,
           lookalikes,
           reused: null,
-          logSummary: `neo.find ${JSON.stringify(ask)} -> stopped: not_found${formatLookalikeTrail(lookalikes)}`,
+          logSummary: `neo.jevFind ${JSON.stringify(ask)} -> stopped: not_found${formatLookalikeTrail(lookalikes)}`,
         })
       }
     }
 
-    async function findAll(page, ask, options) {
+    async function jevFindAll(page, ask, options) {
       const site = nativeCallSite()
       if (!jevEnabled) {
         return await nativeInvoke(
-          'neo.findAll',
+          'neo.jevFindAll',
           {
             page: { url: '', title: '', snapshot: '' },
             ask: typeof ask === 'string' ? ask : '',
@@ -615,10 +613,10 @@
           { site },
         )
       }
-      requirePage('neo.findAll', page)
-      requireText('neo.findAll', 'ask', ask)
-      const opts = parseOptionsObject('neo.findAll', options)
-      const role = parseRole('neo.findAll', opts)
+      requirePage('neo.jevFindAll', page)
+      requireText('neo.jevFindAll', 'ask', ask)
+      const opts = parseOptionsObject('neo.jevFindAll', options)
+      const role = parseRole('neo.jevFindAll', opts)
       const targetPage = await resolveTargetPage(page)
       const pageText = await capturePage(targetPage, false)
       const tab = typeof targetPage.tabId === 'number' ? targetPage.tabId : null
@@ -628,7 +626,7 @@
         ...(role === undefined ? {} : { role }),
       }
       const verdict = await invokeJev(
-        'neo.findAll',
+        'neo.jevFindAll',
         payload,
         site,
         ask,
@@ -638,7 +636,7 @@
       if (isArray(verdict.unsure) && verdict.unsure.length > 0) {
         const lookalikes = toLookalikes(verdict.unsure)
         raiseStop({
-          call: 'neo.findAll',
+          call: 'neo.jevFindAll',
           ask,
           at: site,
           why: 'unsure',
@@ -646,7 +644,7 @@
           url: pageText.url,
           lookalikes,
           reused: null,
-          logSummary: `neo.findAll ${JSON.stringify(ask)} -> stopped: unsure${formatLookalikeTrail(lookalikes)}`,
+          logSummary: `neo.jevFindAll ${JSON.stringify(ask)} -> stopped: unsure${formatLookalikeTrail(lookalikes)}`,
         })
       }
       const picks = isArray(verdict.picks) ? verdict.picks : []
@@ -658,16 +656,16 @@
               .map((pick) => pick.ref)
               .join(', ')}${picks.length > 5 ? ', …' : ''}`
       logInfo(
-        `neo.findAll ${JSON.stringify(ask)} -> ${picks.length} match${picks.length === 1 ? '' : 'es'}${refs}`,
+        `neo.jevFindAll ${JSON.stringify(ask)} -> ${picks.length} match${picks.length === 1 ? '' : 'es'}${refs}`,
       )
       return picks.map((pick) => targetPage.getByRef(pick.ref))
     }
 
-    async function check(page, claim, options) {
+    async function jevCheck(page, claim, options) {
       const site = nativeCallSite()
       if (!jevEnabled) {
         return await nativeInvoke(
-          'neo.check',
+          'neo.jevCheck',
           {
             page: { url: '', title: '', snapshot: '' },
             claim: typeof claim === 'string' ? claim : '',
@@ -675,10 +673,14 @@
           { site },
         )
       }
-      requirePage('neo.check', page)
-      requireText('neo.check', 'claim', claim)
-      const opts = parseOptionsObject('neo.check', options)
-      const timeout = parseTimeout('neo.check', opts, CHECK_DEFAULT_TIMEOUT_MS)
+      requirePage('neo.jevCheck', page)
+      requireText('neo.jevCheck', 'claim', claim)
+      const opts = parseOptionsObject('neo.jevCheck', options)
+      const timeout = parseTimeout(
+        'neo.jevCheck',
+        opts,
+        CHECK_DEFAULT_TIMEOUT_MS,
+      )
       const deadline = dateNow() + timeout
       let lastLook = null
 
@@ -692,7 +694,7 @@
           verdict = lastLook.verdict
         } else {
           verdict = await invokeJev(
-            'neo.check',
+            'neo.jevCheck',
             { page: pageText, claim },
             site,
             claim,
@@ -709,7 +711,7 @@
         }
         if (!verdict.unsure && verdict.yes === true) {
           logInfo(
-            `neo.check ${JSON.stringify(claim)} -> true p${fmtP(verdict.p)}`,
+            `neo.jevCheck ${JSON.stringify(claim)} -> true p${fmtP(verdict.p)}`,
           )
           return true
         }
@@ -720,7 +722,7 @@
         }
         if (verdict.unsure) {
           raiseStop({
-            call: 'neo.check',
+            call: 'neo.jevCheck',
             ask: claim,
             at: site,
             why: 'unsure',
@@ -728,21 +730,21 @@
             url: pageText.url,
             lookalikes: [],
             reused: null,
-            logSummary: `neo.check ${JSON.stringify(claim)} -> stopped: unsure p${fmtP(verdict.p)}`,
+            logSummary: `neo.jevCheck ${JSON.stringify(claim)} -> stopped: unsure p${fmtP(verdict.p)}`,
           })
         }
         logInfo(
-          `neo.check ${JSON.stringify(claim)} -> false p${fmtP(verdict.p)}`,
+          `neo.jevCheck ${JSON.stringify(claim)} -> false p${fmtP(verdict.p)}`,
         )
         return false
       }
     }
 
-    async function choose(page, question, options) {
+    async function jevChoose(page, question, options) {
       const site = nativeCallSite()
       if (!jevEnabled) {
         return await nativeInvoke(
-          'neo.choose',
+          'neo.jevChoose',
           {
             page: { url: '', title: '', snapshot: '' },
             question: typeof question === 'string' ? question : '',
@@ -751,8 +753,8 @@
           { site },
         )
       }
-      requirePage('neo.choose', page)
-      requireText('neo.choose', 'question', question)
+      requirePage('neo.jevChoose', page)
+      requireText('neo.jevChoose', 'question', question)
       if (
         !isArray(options) ||
         options.length === 0 ||
@@ -760,16 +762,16 @@
         !options.every((item) => typeof item === 'string')
       ) {
         throw refuse(
-          'neo.choose',
+          'neo.jevChoose',
           'invalid_input',
-          `neo.choose: options must be an array of 1 to ${MAX_CHOOSE_OPTIONS} strings`,
+          `neo.jevChoose: options must be an array of 1 to ${MAX_CHOOSE_OPTIONS} strings`,
         )
       }
       const targetPage = await resolveTargetPage(page)
       const pageText = await capturePage(targetPage, true)
       const tab = typeof targetPage.tabId === 'number' ? targetPage.tabId : null
       const verdict = await invokeJev(
-        'neo.choose',
+        'neo.jevChoose',
         { page: pageText, question, options },
         site,
         question,
@@ -778,7 +780,7 @@
       )
       if (verdict.clear === true) {
         logInfo(
-          `neo.choose ${JSON.stringify(question)} -> ${JSON.stringify(verdict.choice)} p${fmtP(verdict.p)}`,
+          `neo.jevChoose ${JSON.stringify(question)} -> ${JSON.stringify(verdict.choice)} p${fmtP(verdict.p)}`,
         )
         return verdict.choice
       }
@@ -789,7 +791,7 @@
             .join(' · ')
         : ''
       raiseStop({
-        call: 'neo.choose',
+        call: 'neo.jevChoose',
         ask: question,
         at: site,
         why: 'unsure',
@@ -797,7 +799,7 @@
         url: pageText.url,
         lookalikes: [],
         reused: null,
-        logSummary: `neo.choose ${JSON.stringify(question)} -> stopped: unsure${ranked ? ` · ${ranked}` : ''}`,
+        logSummary: `neo.jevChoose ${JSON.stringify(question)} -> stopped: unsure${ranked ? ` · ${ranked}` : ''}`,
       })
     }
 
@@ -856,10 +858,10 @@
         ),
       // Every completed CAPTCHA solve returns a factual result object describing what Neo did.
       solveCaptcha: (page) => invoke('neo.solveCaptcha', { page }),
-      find,
-      findAll,
-      check,
-      choose,
+      jevFind,
+      jevFindAll,
+      jevCheck,
+      jevChoose,
       stop,
     })
   })

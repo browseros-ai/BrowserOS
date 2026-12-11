@@ -1337,8 +1337,8 @@ async fn a_stopped_refusal_brand_sends_nothing_and_keeps_the_stop_record()
     let stop_record = json!({
         "ask": "the Checkout button",
         "at": "run:3:10",
-        "call": "neo.find",
-        "log": ["[info] neo.find \"the Checkout button\" -> stopped: not_found"],
+        "call": "neo.jevFind",
+        "log": ["[info] neo.jevFind \"the Checkout button\" -> stopped: not_found"],
         "lookalikes": [],
         "next": "Not an error; nothing was undone.",
         "tab": 42,
@@ -1351,7 +1351,7 @@ async fn a_stopped_refusal_brand_sends_nothing_and_keeps_the_stop_record()
         "reason": "not_found",
         "stop": stop_record,
     });
-    let (operation, reply) = harness.submit(&run, "neo.find", brand.clone()).await;
+    let (operation, reply) = harness.submit(&run, "neo.jevFind", brand.clone()).await;
     let refusal = failure(reply)?;
     assert_eq!(
         (
@@ -1377,7 +1377,7 @@ async fn a_stopped_refusal_brand_sends_nothing_and_keeps_the_stop_record()
         "no door rule ran for the stopped brand"
     );
     let row = harness.row(operation).await?;
-    assert_eq!(row.name, "neo.find");
+    assert_eq!(row.name, "neo.jevFind");
     assert_eq!(row.outcome, Some(Outcome::Error));
     assert_eq!(row.delivery, Some(Delivery::NotSent));
     assert_eq!(

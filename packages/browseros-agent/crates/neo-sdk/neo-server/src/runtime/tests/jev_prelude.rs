@@ -1,8 +1,3 @@
-//! End-to-end runtime tests for the Jev helpers (`neo.find`, `neo.findAll`, `neo.check`,
-//! `neo.choose`, `neo.stop`), covering real QuickJS, `bootstrap.js`, `playwright_prelude.js`,
-//! `neo_prelude.js`, the real `Dispatcher`, `builtins::jev_helpers`, and `neo-jev` against a
-//! local axum Jev stub.
-
 use std::fs;
 use std::future::{self, Future};
 use std::path::Path;
@@ -14,7 +9,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
 use axum::{Json, Router};
 use neo_jev::{Jev, JevConfig};
-use neo_telemetry::Telemetry;
+use neo_telemetry::{SpanValue, Telemetry, TelemetryConfig, Vocabulary};
 use neo_trace::{Delivery, Effect, ErrorOwner, Outcome, RunId};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -29,6 +24,7 @@ use crate::dispatch::{
     OperationError, PageChange, PageFact, PageTarget, RegistryBuilder, RunCtx, RunStart,
 };
 use crate::runtime::{Script, ScriptEnd, ScriptOutcome, run_script};
+use crate::telemetry_rig::Scrape;
 use crate::test_rig::{TestError, TestRig, on_neo_runtime};
 use crate::test_support::FakeCdp;
 
@@ -222,6 +218,16 @@ impl JevPrelude {
         page: Option<&PageRef>,
         code: &str,
     ) -> Result<(Arc<RunCtx>, ScriptEnd), TestError> {
+        self.run_on_with_telemetry(page, code, &Telemetry::noop())
+            .await
+    }
+
+    async fn run_on_with_telemetry(
+        &self,
+        page: Option<&PageRef>,
+        code: &str,
+        telemetry: &Telemetry,
+    ) -> Result<(Arc<RunCtx>, ScriptEnd), TestError> {
         let view = self.rig.link.view().ok_or("link up")?;
         let start = RunStart {
             id: RunId::new(),
@@ -234,7 +240,7 @@ impl JevPrelude {
             default_page: page.cloned(),
             tabs_scope: TabsScope::Browser,
             access: None,
-            telemetry: Telemetry::noop().internal_run(),
+            telemetry: telemetry.internal_run(),
         };
         let (run, _guard) = RunCtx::start(&self.dispatcher, start);
         let pages = self
@@ -646,10 +652,10 @@ fn disabled_jev_refuses_all_five_helpers_without_snapshots_or_http() -> Result<(
                 r"
                 const results = [];
                 const calls = [
-                    () => neo.find(page, 'the Go button'),
-                    () => neo.findAll(page, 'buttons'),
-                    () => neo.check(page, 'shop page'),
-                    () => neo.choose(page, 'tier', ['A', 'B']),
+                    () => neo.jevFind(page, 'the Go button'),
+                    () => neo.jevFindAll(page, 'buttons'),
+                    () => neo.jevCheck(page, 'shop page'),
+                    () => neo.jevChoose(page, 'tier', ['A', 'B']),
                     () => { neo.stop(page, 'halt'); },
                 ];
                 for (const fn of calls) {
@@ -679,6 +685,34 @@ fn disabled_jev_refuses_all_five_helpers_without_snapshots_or_http() -> Result<(
             ]),
             "every helper including sync neo.stop throws host/jev_unavailable when disabled"
         );
+        let vocabulary = Vocabulary::new(
+            env.dispatcher.registry().names(),
+            ErrorCode::all().map(ErrorCode::as_str),
+        );
+        for name in [
+            "neo.jevFind",
+            "neo.jevFindAll",
+            "neo.jevCheck",
+            "neo.jevChoose",
+            "neo.stop",
+        ] {
+            assert_eq!(
+                vocabulary.op_label(name),
+                name,
+                "disabled registry keeps {name} in telemetry vocabulary"
+            );
+            assert!(
+                !env.dispatcher.registry().is_listed(name),
+                "disabled registry keeps {name} hidden"
+            );
+        }
+        for removed in ["neo.find", "neo.findAll", "neo.check", "neo.choose"] {
+            assert_eq!(
+                vocabulary.op_label(removed),
+                Vocabulary::UNKNOWN,
+                "removed spelling {removed} must not be registered in telemetry vocabulary"
+            );
+        }
         assert_eq!(
             env.total_snapshots(),
             0,
@@ -752,9 +786,9 @@ fn find_relook_reuses_verdict_while_page_unchanged_and_succeeds_on_change() -> R
             .run_on(
                 Some(&tab),
                 r"
-                const save = await neo.find(page, 'the Save button', { role: 'button', timeout: 2500 });
+                const save = await neo.jevFind(page, 'the Save button', { role: 'button', timeout: 2500 });
                 await save.click();
-                const absent = await neo.find(page, 'the Missing button', { timeout: 0, optional: true });
+                const absent = await neo.jevFind(page, 'the Missing button', { timeout: 0, optional: true });
                 return { absent };
                 ",
             )
@@ -785,7 +819,7 @@ fn find_relook_reuses_verdict_while_page_unchanged_and_succeeds_on_change() -> R
         let (_, static_end) = env
             .run_on(
                 Some(&static_tab),
-                "return await neo.find(page, 'the Missing button', { timeout: 600, optional: true });",
+                "return await neo.jevFind(page, 'the Missing button', { timeout: 600, optional: true });",
             )
             .await?;
         assert_eq!(returned(static_end)?, Value::Null);
@@ -817,14 +851,14 @@ fn find_not_found_stops_and_records_stopped_refusal_in_trace() -> Result<(), Tes
                 Some(&tab),
                 r"
                 console.log('checked editor');
-                await neo.find(page, 'the Missing button', { timeout: 0 });
+                await neo.jevFind(page, 'the Missing button', { timeout: 0 });
                 return 'unreachable';
                 ",
             )
             .await?;
         let stopped_value = returned(stop_end)?;
         let stop = &stopped_value["stopped"];
-        assert_eq!(stop["call"], "neo.find");
+        assert_eq!(stop["call"], "neo.jevFind");
         assert_eq!(stop["why"], "not_found");
         assert_eq!(stop["ask"], "the Missing button");
         assert_eq!(stop["tab"], tab.tab.0);
@@ -839,11 +873,9 @@ fn find_not_found_stops_and_records_stopped_refusal_in_trace() -> Result<(), Tes
         );
         let log_lines: Vec<String> = serde_json::from_value(stop["log"].clone())?;
         assert!(log_lines.iter().any(|l| l == "checked editor"));
-        assert!(
-            log_lines
-                .iter()
-                .any(|l| l.contains("[info] neo.find \"the Missing button\" -> stopped: not_found"))
-        );
+        assert!(log_lines.iter().any(|l| {
+            l.contains("[info] neo.jevFind \"the Missing button\" -> stopped: not_found")
+        }));
 
         env.rig.sink.flush().await?;
         let detail = env.rig.store.run(run.id()).await?.ok_or("missing run")?;
@@ -852,6 +884,7 @@ fn find_not_found_stops_and_records_stopped_refusal_in_trace() -> Result<(), Tes
             .iter()
             .find(|op| op.error.as_ref().is_some_and(|e| e.code == "stopped"))
             .ok_or("missing stopped op in trace")?;
+        assert_eq!(stopped_op.name, "neo.jevFind");
         assert_eq!(stopped_op.outcome, Some(Outcome::Error));
         assert_eq!(stopped_op.delivery, Some(Delivery::NotSent));
         assert_eq!(
@@ -904,7 +937,7 @@ fn find_ambiguous_stops_or_returns_null_when_optional_without_polling() -> Resul
         let (_, amb_end) = env
             .run_on(
                 Some(&tab),
-                "return await neo.find(page, 'the duplicate field', { timeout: 2000 });",
+                "return await neo.jevFind(page, 'the duplicate field', { timeout: 2000 });",
             )
             .await?;
         assert_eq!(env.hits() - before, 1, "ambiguous must not poll/retry");
@@ -923,9 +956,9 @@ fn find_ambiguous_stops_or_returns_null_when_optional_without_polling() -> Resul
             .run_on(
                 Some(&tab),
                 r"
-                const split = await neo.find(page, 'the duplicate field', { timeout: 2000, optional: true });
-                await neo.find(page, 'first ask', { timeout: 0 });
-                const reused = await neo.find(page, 'second ask', { timeout: 2000, optional: true });
+                const split = await neo.jevFind(page, 'the duplicate field', { timeout: 2000, optional: true });
+                await neo.jevFind(page, 'first ask', { timeout: 0 });
+                const reused = await neo.jevFind(page, 'second ask', { timeout: 2000, optional: true });
                 return { split, reused };
                 ",
             )
@@ -960,19 +993,19 @@ fn find_per_tab_picks_detect_reuse_and_reset_on_navigation() -> Result<(), TestE
                 Some(&tab_a),
                 &format!(
                     r"
-                    const first = await neo.find(page, 'first ask', {{ timeout: 0 }});
+                    const first = await neo.jevFind(page, 'first ask', {{ timeout: 0 }});
                     await first.click();
                     const other = context.pages().find(p => p.tabId === {});
-                    const onOther = await neo.find(other, 'different ask', {{ timeout: 0 }});
+                    const onOther = await neo.jevFind(other, 'different ask', {{ timeout: 0 }});
                     await onOther.click();
                     let reusedStop = null;
                     try {{
-                        await neo.find(page, 'different ask', {{ timeout: 0 }});
+                        await neo.jevFind(page, 'different ask', {{ timeout: 0 }});
                     }} catch (e) {{
                         reusedStop = e.stop ?? null;
                     }}
                     await page.goto('https://flights.example/fresh');
-                    const afterNav = await neo.find(page, 'different ask', {{ timeout: 0 }});
+                    const afterNav = await neo.jevFind(page, 'different ask', {{ timeout: 0 }});
                     await afterNav.click();
                     return {{ reusedWhy: reusedStop?.why, reusedNext: reusedStop?.next }};
                     ",
@@ -1076,12 +1109,12 @@ fn find_all_check_choose_and_sync_stop_cover_success_and_stop_cases() -> Result<
             .run_on(
                 Some(&tab),
                 r"
-                const addButtons = await neo.findAll(page, 'Add buttons', { role: 'button' });
+                const addButtons = await neo.jevFindAll(page, 'Add buttons', { role: 'button' });
                 for (const b of addButtons) await b.click();
-                const none = await neo.findAll(page, 'no matches', { role: 'button' });
-                const isCheckout = await neo.check(page, 'checkout shown');
-                const isError = await neo.check(page, 'error banner');
-                const cabin = await neo.choose(page, 'clear cabin', ['Basic', 'Economy', 'Business']);
+                const none = await neo.jevFindAll(page, 'no matches', { role: 'button' });
+                const isCheckout = await neo.jevCheck(page, 'checkout shown');
+                const isError = await neo.jevCheck(page, 'error banner');
+                const cabin = await neo.jevChoose(page, 'clear cabin', ['Basic', 'Economy', 'Business']);
                 let caughtStop = null;
                 try {
                     neo.stop(page, 'caught locally');
@@ -1114,18 +1147,18 @@ fn find_all_check_choose_and_sync_stop_cover_success_and_stop_cases() -> Result<
 
         for (code, expected_call, expected_why) in [
             (
-                "await neo.findAll(page, 'unsure items');",
-                "neo.findAll",
+                "await neo.jevFindAll(page, 'unsure items');",
+                "neo.jevFindAll",
                 "unsure",
             ),
             (
-                "await neo.check(page, 'always unsure');",
-                "neo.check",
+                "await neo.jevCheck(page, 'always unsure');",
+                "neo.jevCheck",
                 "unsure",
             ),
             (
-                "await neo.choose(page, 'unclear cabin', ['A', 'B', 'C']);",
-                "neo.choose",
+                "await neo.jevChoose(page, 'unclear cabin', ['A', 'B', 'C']);",
+                "neo.jevChoose",
                 "unsure",
             ),
             ("neo.stop(page, 'not a hub page');", "neo.stop", "script"),
@@ -1162,7 +1195,7 @@ fn timed_check_reuses_verdict_while_page_unchanged_and_rechecks_on_change() -> R
         let (_, ready_end) = env
             .run_on(
                 Some(&poll_tab),
-                "return await neo.check(page, 'becomes ready', { timeout: 2500 });",
+                "return await neo.jevCheck(page, 'becomes ready', { timeout: 2500 });",
             )
             .await?;
         assert_eq!(returned(ready_end)?, json!(true));
@@ -1190,7 +1223,7 @@ fn timed_check_reuses_verdict_while_page_unchanged_and_rechecks_on_change() -> R
         let (_, idle_end) = env
             .run_on(
                 Some(&idle_tab),
-                "return await neo.check(page, 'error banner', { timeout: 600 });",
+                "return await neo.jevCheck(page, 'error banner', { timeout: 600 });",
             )
             .await?;
         assert_eq!(returned(idle_end)?, json!(false));
@@ -1226,7 +1259,7 @@ fn transport_faults_jev_down_and_too_big_produce_normal_stops_without_leaking_ke
         let (_, down_end) = env
             .run_on(
                 Some(&normal_tab),
-                "await neo.find(page, 'the Go button', { timeout: 0 });",
+                "await neo.jevFind(page, 'the Go button', { timeout: 0 });",
             )
             .await?;
         let down_json = serde_json::to_string(&returned(down_end)?)?;
@@ -1243,7 +1276,7 @@ fn transport_faults_jev_down_and_too_big_produce_normal_stops_without_leaking_ke
         let (_, big_end) = env
             .run_on(
                 Some(&big_tab),
-                "await neo.find(page, 'the Go button', { timeout: 0 });",
+                "await neo.jevFind(page, 'the Go button', { timeout: 0 });",
             )
             .await?;
         assert_eq!(env.hits(), hits_before, "too_big fails before HTTP");
@@ -1451,7 +1484,7 @@ fn popups_opened_in_this_run_are_followed_nested_and_fall_back_when_closed() -> 
                 Some(&tab_a),
                 r#"
                 // Before opening a popup in this run, `page` stays on tab A (not old_popup).
-                await (await neo.find(page, 'the Start button', { timeout: 0 })).click();
+                await (await neo.jevFind(page, 'the Start button', { timeout: 0 })).click();
                 // Open popup B from A, nested popup C from B, and an unrelated tab during this run.
                 const b = await __neo.invoke('test.openPopup', {
                     url: 'https://site.example/popup-1',
@@ -1471,14 +1504,14 @@ fn popups_opened_in_this_run_are_followed_nested_and_fall_back_when_closed() -> 
                     snapshots: ['- button "Wrong" [ref=e999]'],
                 });
                 // Follows nested popup C (ignoring unrelated tab and old_popup).
-                await (await neo.find(page, 'the Pay button', { timeout: 0 })).click();
+                await (await neo.jevFind(page, 'the Pay button', { timeout: 0 })).click();
                 let syncTab = null;
                 try { neo.stop(page, 'check active popup'); } catch (e) { syncTab = e.stop?.tab; }
                 // Close C mid-run -> falls back to B; close B mid-run -> falls back to A.
                 await __neo.invoke('page.close', { page: { $neo: 'page', tab: c.tab } });
-                await (await neo.find(page, 'the Confirm button', { timeout: 0 })).click();
+                await (await neo.jevFind(page, 'the Confirm button', { timeout: 0 })).click();
                 await __neo.invoke('page.close', { page: { $neo: 'page', tab: b.tab } });
-                await (await neo.find(page, 'the Start button', { timeout: 0 })).click();
+                await (await neo.jevFind(page, 'the Start button', { timeout: 0 })).click();
                 return { b: b.tab, c: c.tab, syncTab };
                 "#,
             )
@@ -1531,7 +1564,7 @@ fn earlier_run_popups_do_not_hijack_page_and_verbatim_next_line_clicks_lookalike
                     opener: b.tab,
                     snapshots: ['- button "Pay card 1" [ref=e541]\n- button "Pay card 2" [ref=e542]'],
                 });
-                await neo.find(page, 'the ambiguous pay button', { timeout: 0 });
+                await neo.jevFind(page, 'the ambiguous pay button', { timeout: 0 });
                 "#,
             )
             .await?;
@@ -1563,11 +1596,11 @@ fn earlier_run_popups_do_not_hijack_page_and_verbatim_next_line_clicks_lookalike
             Some(&(tab_c, "locator('aria-ref=e541')".to_owned()))
         );
 
-        // Run 3 starts with B and C already open from Run 1; `neo.find(page, ...)` stays on tab A.
+        // Run 3 starts with B and C already open from Run 1; `neo.jevFind(page, ...)` stays on tab A.
         let (_, stay_end) = env
             .run_on(
                 Some(&tab_a),
-                "await (await neo.find(page, 'the Start button', { timeout: 0 })).click();",
+                "await (await neo.jevFind(page, 'the Start button', { timeout: 0 })).click();",
             )
             .await?;
         returned(stay_end)?;
@@ -1630,9 +1663,9 @@ fn key_rotation_after_401_retries_once_and_persists_new_key_without_leaks() -> R
             .run_on(
                 Some(&tab),
                 r"
-                const first = await neo.find(page, 'the Go button', { timeout: 0 });
+                const first = await neo.jevFind(page, 'the Go button', { timeout: 0 });
                 await first.click();
-                const second = await neo.find(page, 'the Go button', { timeout: 0 });
+                const second = await neo.jevFind(page, 'the Go button', { timeout: 0 });
                 await second.click();
                 return 'rotated';
                 ",
@@ -1662,6 +1695,233 @@ fn key_rotation_after_401_retries_once_and_persists_new_key_without_leaks() -> R
         let detail = env.rig.store.run(run.id()).await?.ok_or("missing run")?;
         let trace_dump = format!("{detail:?}");
         assert!(!trace_dump.contains(OLD_KEY) && !trace_dump.contains(NEW_KEY));
+        Ok(())
+    })
+}
+
+fn telemetry_stub() -> StubHandler {
+    Arc::new(|_, body, _| {
+        let Some(map) = body["questions"].as_object() else {
+            return ok_answers(&json!({}));
+        };
+        if map.contains_key("pick_0") {
+            let ask = map["pick_0"]["instructions"]["ask"].as_str().unwrap_or("");
+            let probs = if ask == "the Missing button" {
+                json!({ "e1": 0.08, "none": 0.92 })
+            } else {
+                json!({ "e1": 0.96, "e2": 0.02, "none": 0.02 })
+            };
+            return ok_answers(&json!({
+                "pick_0": { "probabilities": probs },
+                "obstacle": { "probabilities": { "none": 0.99 } }
+            }));
+        }
+        if map.contains_key("claim") {
+            return ok_answers(&json!({
+                "claim": { "noul": 0.95 },
+                "obstacle": { "probabilities": { "none": 0.99 } }
+            }));
+        }
+        if map.contains_key("choose") {
+            return ok_answers(&json!({
+                "choose": { "probabilities": { "o0": 0.05, "o1": 0.90, "o2": 0.05 } },
+                "obstacle": { "probabilities": { "none": 0.99 } }
+            }));
+        }
+        let mut answers = Map::new();
+        answers.insert(
+            "obstacle".to_owned(),
+            json!({ "probabilities": { "none": 0.99 } }),
+        );
+        for id in map.keys() {
+            if id == "obstacle" {
+                continue;
+            }
+            let p = if id == "e1" || id == "e3" { 0.92 } else { 0.08 };
+            answers.insert(id.clone(), json!({ "noul": p }));
+        }
+        ok_answers(&Value::Object(answers))
+    })
+}
+
+#[test]
+fn removed_legacy_names_are_absent_from_neo_registry_and_bridge() -> Result<(), TestError> {
+    on_neo_runtime(async {
+        let env = JevPrelude::start(true, telemetry_stub()).await?;
+        let registry = env.dispatcher.registry();
+        for name in [
+            "neo.jevFind",
+            "neo.jevFindAll",
+            "neo.jevCheck",
+            "neo.jevChoose",
+            "neo.stop",
+        ] {
+            assert!(registry.is_listed(name), "canonical {name} must be listed");
+        }
+        for removed in ["neo.find", "neo.findAll", "neo.check", "neo.choose"] {
+            assert!(
+                !registry.is_listed(removed),
+                "removed spelling {removed} must not be listed"
+            );
+        }
+
+        let snap = "- button \"Add A\" [ref=e1]";
+        let tab = env
+            .open_tab("https://shop.example/cutover", "Cutover", None, vec![snap])
+            .await?;
+
+        let (_, end) = env
+            .run_on(
+                Some(&tab),
+                r"
+                const keys = Object.keys(neo);
+                const allProps = Object.getOwnPropertyNames(neo);
+                const present = ['find', 'findAll', 'check', 'choose'].map((k) => k in neo);
+                const jsCalls = [];
+                for (const k of ['find', 'findAll', 'check', 'choose']) {
+                    try { await neo[k](page, 'x'); jsCalls.push('ok'); }
+                    catch (e) { jsCalls.push(e.name); }
+                }
+                const bridgeCalls = [];
+                for (const op of ['neo.find', 'neo.findAll', 'neo.check', 'neo.choose']) {
+                    try { await __neo.invoke(op, {}); bridgeCalls.push('ok'); }
+                    catch (e) { bridgeCalls.push([e instanceof NeoError, e.owner, e.code, e.delivery]); }
+                }
+                let chooseErr = '';
+                try {
+                    await __neo.invoke('neo.jevChoose', {
+                        page: { url: 'https://shop.example/cutover', title: 'Cutover', snapshot: '' },
+                        question: '   ',
+                        options: ['a'],
+                    });
+                } catch (e) {
+                    chooseErr = e.message;
+                }
+                return { keys, allProps, present, jsCalls, bridgeCalls, chooseErr };
+                ",
+            )
+            .await?;
+        let val = returned(end)?;
+        let keys: Vec<String> = serde_json::from_value(val["keys"].clone())?;
+        let all_props: Vec<String> = serde_json::from_value(val["allProps"].clone())?;
+        for canonical in ["jevFind", "jevFindAll", "jevCheck", "jevChoose", "stop"] {
+            assert!(
+                keys.iter().any(|k| k == canonical),
+                "missing {canonical}: {keys:?}"
+            );
+        }
+        for removed in ["find", "findAll", "check", "choose"] {
+            assert!(
+                !all_props.iter().any(|k| k == removed),
+                "removed property {removed} must not exist on neo: {all_props:?}"
+            );
+        }
+        assert_eq!(val["present"], json!([false, false, false, false]));
+        assert_eq!(
+            val["jsCalls"],
+            json!(["TypeError", "TypeError", "TypeError", "TypeError"])
+        );
+        assert_eq!(
+            val["bridgeCalls"],
+            json!(vec![
+                json!([
+                    true,
+                    "script",
+                    "method_unavailable",
+                    "not_sent"
+                ]);
+                4
+            ])
+        );
+        assert!(
+            val["chooseErr"]
+                .as_str()
+                .is_some_and(|m| m.starts_with("neo.jevChoose:")),
+            "validation error must name neo.jevChoose: {val}"
+        );
+        assert_eq!(env.hits(), 0, "removed names must never hit Jev");
+        Ok(())
+    })
+}
+
+#[test]
+fn telemetry_labels_canonical_jev_ops_and_marks_removed_names_unknown() -> Result<(), TestError> {
+    on_neo_runtime(async {
+        let env = JevPrelude::start(true, telemetry_stub()).await?;
+        let vocabulary = Vocabulary::new(
+            env.dispatcher.registry().names(),
+            ErrorCode::all().map(ErrorCode::as_str),
+        );
+        let (telemetry, probe) = Telemetry::in_memory(&TelemetryConfig::default());
+        telemetry.bind_vocabulary(vocabulary.clone());
+
+        let snap = "- button \"Add A\" [ref=e1]\n- button \"Details\" [ref=e2]\n- button \"Add B\" [ref=e3]";
+        let tab = env
+            .open_tab("https://shop.example/metrics", "Metrics", None, vec![snap])
+            .await?;
+
+        let (_, end) = env
+            .run_on_with_telemetry(
+                Some(&tab),
+                r"
+                await neo.jevFind(page, 'Add A', { timeout: 0 });
+                await neo.jevFindAll(page, 'Add buttons');
+                await neo.jevCheck(page, 'checkout shown');
+                await neo.jevChoose(page, 'pick tier', ['Basic', 'Pro', 'Max']);
+                await neo.jevFind(page, 'the Missing button', { timeout: 0 });
+                ",
+                &telemetry,
+            )
+            .await?;
+        assert_eq!(returned(end)?["stopped"]["call"], "neo.jevFind");
+
+        let op_lines = Scrape::of(&telemetry)?.lines_of(&["neo_operations_total"]);
+        for expected in [
+            r#"neo_operations_total{neo_error_owner="none",neo_op_name="neo.jevFind",neo_op_outcome="ok"} 2"#,
+            r#"neo_operations_total{neo_error_owner="none",neo_op_name="neo.jevFindAll",neo_op_outcome="ok"} 1"#,
+            r#"neo_operations_total{neo_error_owner="none",neo_op_name="neo.jevCheck",neo_op_outcome="ok"} 1"#,
+            r#"neo_operations_total{neo_error_owner="none",neo_op_name="neo.jevChoose",neo_op_outcome="ok"} 1"#,
+            r#"neo_operations_total{neo_error_owner="script",neo_op_name="neo.jevFind",neo_op_outcome="error"} 1"#,
+        ] {
+            assert!(
+                op_lines.iter().any(|line| line == expected),
+                "expected exact telemetry metric `{expected}` in {op_lines:#?}"
+            );
+        }
+        let spans = probe.spans();
+        for expected_op in [
+            "neo.jevFind",
+            "neo.jevFindAll",
+            "neo.jevCheck",
+            "neo.jevChoose",
+        ] {
+            let matched: Vec<_> = spans
+                .iter()
+                .filter(|span| {
+                    matches!(
+                        span.attributes.get("neo.op.name"),
+                        Some(SpanValue::Str(name)) if name == expected_op
+                    )
+                })
+                .collect();
+            assert!(
+                !matched.is_empty(),
+                "expected op span with neo.op.name={expected_op} in {spans:#?}"
+            );
+            for span in matched {
+                assert_eq!(
+                    span.name, expected_op,
+                    "op span for {expected_op} must not intern as unknown: {span:#?}"
+                );
+            }
+        }
+        for removed in ["neo.find", "neo.findAll", "neo.check", "neo.choose"] {
+            assert_eq!(
+                vocabulary.op_label(removed),
+                Vocabulary::UNKNOWN,
+                "removed op {removed} must map to unknown"
+            );
+        }
         Ok(())
     })
 }
