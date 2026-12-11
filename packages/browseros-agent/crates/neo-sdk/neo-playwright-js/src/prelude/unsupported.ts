@@ -91,15 +91,11 @@ export const UNSUPPORTED = {
       'Neo keeps agent tabs in the background; act on the page directly',
     cancelPickLocator: NO_INSPECTOR,
     clearConsoleMessages:
-      'Neo keeps no console history; hosted BrowserOS emits no console events',
+      "Neo reads the browser's own console history and cannot clear it; keep the messages after a message's timestamp() instead",
     clearPageErrors:
-      'Neo keeps no error history; hosted BrowserOS emits no pageerror events',
-    consoleMessages:
-      'Neo keeps no console history; hosted BrowserOS emits no console events',
+      "Neo reads the browser's own error history and cannot clear it; compare with an earlier page.pageErrors() instead",
     evaluateHandle: NO_HANDLES,
     hideHighlight: NO_INSPECTOR,
-    pageErrors:
-      'Neo keeps no error history; hosted BrowserOS emits no pageerror events',
     pause: NO_INSPECTOR,
     pickLocator: NO_INSPECTOR,
     requests: 'Neo does not record network requests',

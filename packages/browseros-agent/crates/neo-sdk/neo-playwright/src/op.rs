@@ -397,6 +397,8 @@ mod tests {
             ("webStorage.setItem", &[], true),
             ("webStorage.removeItem", &[], true),
             ("webStorage.clear", &[], true),
+            ("page.consoleMessages", &[], true),
+            ("page.pageErrors", &[], true),
             ("context.pages", &[], true),
             ("context.newPage", &[], true),
             ("context.addInitScript", &[MainWorld, HostFiles], true),

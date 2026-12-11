@@ -12,6 +12,8 @@ import type { CallHeader } from '../wire'
 import type { AddStyleTagInput } from './types/AddStyleTagInput'
 import type { AddTagInput } from './types/AddTagInput'
 import type { Bytes } from './types/Bytes'
+import type { ConsoleHistoryInput } from './types/ConsoleHistoryInput'
+import type { ConsoleMessages } from './types/ConsoleMessages'
 import type { ContentInput } from './types/ContentInput'
 import type { DocumentInput } from './types/DocumentInput'
 import type { EvalOnSelectorInput } from './types/EvalOnSelectorInput'
@@ -29,6 +31,7 @@ import type { NavigationReply } from './types/NavigationReply'
 import type { NavigationResult } from './types/NavigationResult'
 import type { OpenerResult } from './types/OpenerResult'
 import type { PageBindingInput } from './types/PageBindingInput'
+import type { PageErrors } from './types/PageErrors'
 import type { PageFrames } from './types/PageFrames'
 import type { PageOnlyInput } from './types/PageOnlyInput'
 import type { PageScriptInput } from './types/PageScriptInput'
@@ -58,6 +61,9 @@ export type { AddTagInput } from './types/AddTagInput'
 export type { Animations } from './types/Animations'
 export type { Bytes } from './types/Bytes'
 export type { Caret } from './types/Caret'
+export type { ConsoleHistoryFilter } from './types/ConsoleHistoryFilter'
+export type { ConsoleHistoryInput } from './types/ConsoleHistoryInput'
+export type { ConsoleMessages } from './types/ConsoleMessages'
 export type { ContentInput } from './types/ContentInput'
 export type { Dimensions } from './types/Dimensions'
 export type { DocumentInput } from './types/DocumentInput'
@@ -83,6 +89,7 @@ export type { NavigationReply } from './types/NavigationReply'
 export type { NavigationResult } from './types/NavigationResult'
 export type { OpenerResult } from './types/OpenerResult'
 export type { PageBindingInput } from './types/PageBindingInput'
+export type { PageErrors } from './types/PageErrors'
 export type { PageFrames } from './types/PageFrames'
 export type { PageOnlyInput } from './types/PageOnlyInput'
 export type { PageScriptInput } from './types/PageScriptInput'
@@ -148,6 +155,8 @@ export type PageInputs = {
   'webStorage.setItem': StorageSetInput
   'webStorage.removeItem': StorageKeyInput
   'webStorage.clear': StorageInput
+  'page.consoleMessages': ConsoleHistoryInput
+  'page.pageErrors': ConsoleHistoryInput
 }
 
 /** Each page op's result. */
@@ -189,6 +198,8 @@ export type PageOutputs = {
   'webStorage.setItem': null
   'webStorage.removeItem': null
   'webStorage.clear': null
+  'page.consoleMessages': ConsoleMessages
+  'page.pageErrors': PageErrors
 }
 
 /**
@@ -199,6 +210,8 @@ export type PageOutputs = {
 export const PAGE_OPTION_KEYS = {
   'page.screenshot': ['type', 'quality', 'omitBackground', 'fullPage', 'clip', 'animations', 'caret', 'style', 'scale', 'maskColor', 'mask'],
   'page.pdf': ['scale', 'displayHeaderFooter', 'headerTemplate', 'footerTemplate', 'printBackground', 'landscape', 'pageRanges', 'format', 'width', 'height', 'preferCSSPageSize', 'margin', 'tagged', 'outline'],
+  'page.consoleMessages': ['filter'],
+  'page.pageErrors': ['filter'],
 } as const
 
 /**
@@ -428,6 +441,18 @@ export const PAGE_SEND = {
     input: StorageInput,
     signal?: SignalLike,
   ): Promise<null> => invoke('webStorage.clear', site, call, input, signal),
+  'page.consoleMessages': (
+    site: CallSite,
+    call: CallHeader,
+    input: ConsoleHistoryInput,
+    signal?: SignalLike,
+  ): Promise<ConsoleMessages> => invoke('page.consoleMessages', site, call, input, signal),
+  'page.pageErrors': (
+    site: CallSite,
+    call: CallHeader,
+    input: ConsoleHistoryInput,
+    signal?: SignalLike,
+  ): Promise<PageErrors> => invoke('page.pageErrors', site, call, input, signal),
 }
 
 // Each route row against Playwright's own protocol at the pin (upstream-check.ts): tsc
@@ -563,3 +588,13 @@ type _webStorage_removeItem_result = Assert<VoidIsNull<'webStorage.removeItem', 
 // webStorage.clear: Page.webStorageClear
 type _webStorage_clear = Assert<UpstreamCheck<'webStorage.clear', StorageInput, pw.PageWebStorageClearParams, never, never, never>>
 type _webStorage_clear_result = Assert<VoidIsNull<'webStorage.clear', pw.PageWebStorageClearResult, null>>
+// page.consoleMessages: Page.consoleMessages
+//   behaves: Neo reads what the browser still stores, the current document's messages, when asked instead of keeping them as they come; arguments are their reported values
+type _page_consoleMessages = Assert<ExactUpstreamCheck<'page.consoleMessages', ConsoleHistoryInput, pw.PageConsoleMessagesParams, never, never, never>>
+type _page_consoleMessages_keys = Assert<KeysCheck<'page.consoleMessages', (typeof PAGE_OPTION_KEYS)['page.consoleMessages'][number], pw.PageConsoleMessagesOptions>>
+type _page_consoleMessages_result = Assert<VoidIsNull<'page.consoleMessages', pw.PageConsoleMessagesResult, ConsoleMessages>>
+// page.pageErrors: Page.pageErrors
+//   behaves: Neo reads what the browser still stores, the current document's errors, when asked instead of keeping them as they come
+type _page_pageErrors = Assert<ExactUpstreamCheck<'page.pageErrors', ConsoleHistoryInput, pw.PagePageErrorsParams, never, never, never>>
+type _page_pageErrors_keys = Assert<KeysCheck<'page.pageErrors', (typeof PAGE_OPTION_KEYS)['page.pageErrors'][number], pw.PagePageErrorsOptions>>
+type _page_pageErrors_result = Assert<VoidIsNull<'page.pageErrors', pw.PagePageErrorsResult, PageErrors>>
