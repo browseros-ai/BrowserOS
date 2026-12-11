@@ -20,6 +20,11 @@ updates:
       - dependency-name: "*"
         update-types:
           - "version-update:semver-major"
+      # Biome minors change lint rules and Tailwind class order across the
+      # whole tree, so they land in a dedicated upgrade PR, not this group.
+      - dependency-name: "@biomejs/biome"
+        update-types:
+          - "version-update:semver-minor"
     groups:
       minor-and-patch:
         update-types:
