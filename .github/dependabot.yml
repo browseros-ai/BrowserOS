@@ -50,6 +50,9 @@ updates:
       - dependency-name: "*"
         update-types:
           - "version-update:semver-major"
+      # The ref is the Rust toolchain version itself; it is bumped by hand
+      # together with the clippy lint set, never by dependabot.
+      - dependency-name: "dtolnay/rust-toolchain"
     groups:
       minor-and-patch:
         update-types:
