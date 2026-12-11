@@ -472,6 +472,11 @@ features:
       - chrome/browser/ui/profiles/profile_picker.h
       - chrome/browser/ui/views/profiles/profile_management_flow_controller.cc
 
+  mac-bundle-path-diagnostics:
+    description: "fix: name the macOS bundle path when startup cannot load it"
+    files:
+      - base/apple/bundle_locations.mm
+
   misc:
     description: "chore: miscellaneous patches"
     files:
