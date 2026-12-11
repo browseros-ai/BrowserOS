@@ -592,6 +592,9 @@ fn todo(facts: &CoverFacts) -> String {
         CoverKind::Labels { r#ref } => {
             format!("it labels the control on top. Act on that control: getByRef('{ref}').")
         }
+        CoverKind::Control { .. } => "the control on top is named for it and takes its press \
+                                      here. Click it again."
+            .to_owned(),
         CoverKind::Nothing => {
             "it takes no pointer at its centre. It may be text and not a control.".to_owned()
         }
@@ -661,6 +664,7 @@ fn kind_name(kind: &CoverKind) -> &'static str {
         CoverKind::Label { .. } => "label",
         CoverKind::Wrapper => "wrapper",
         CoverKind::Labels { .. } => "labels",
+        CoverKind::Control { .. } => "control",
         CoverKind::Nothing => "nothing",
         CoverKind::Folded => "folded",
     }

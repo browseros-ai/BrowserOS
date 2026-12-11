@@ -229,7 +229,7 @@ notice: boolean, kind: CoverKind, };
 /**
  * How the cover stands to the control, which picks the answer's line (spec section 2's table).
  */
-export type CoverKind = { "is": "page" } | { "is": "frame", inside?: boolean, } | { "is": "partial", position: Point, } | { "is": "label", links: number, position?: Point, } | { "is": "wrapper" } | { "is": "labels", ref: string, } | { "is": "nothing" } | { "is": "folded" };
+export type CoverKind = { "is": "page" } | { "is": "frame", inside?: boolean, } | { "is": "partial", position: Point, } | { "is": "label", links: number, position?: Point, } | { "is": "wrapper" } | { "is": "labels", ref: string, } | { "is": "control", ref: string, } | { "is": "nothing" } | { "is": "folded" };
 
 /**
  * Which cover stood at one check of a pointer action (covered-click spec section 1): the root
@@ -422,14 +422,14 @@ wrapper?: number, };
 /**
  * Which of the target's own takes a press that lands by itself.
  */
-export type OwnCase = "label" | "wrapper" | "point";
+export type OwnCase = "label" | "wrapper" | "point" | "control";
 
 /**
  * A press that lands by itself (covered-click C): what takes it, as the call log names it.
  */
 export type OwnPress = { case: OwnCase, 
 /**
- * The label's or the wrapper's markup, as the call log prints an element.
+ * The label's, the wrapper's or the control's markup, as the call log prints an element.
  */
 markup?: string, 
 /**
