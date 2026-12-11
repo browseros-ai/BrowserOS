@@ -1,0 +1,8 @@
+# Pin C/C++ deps to the target baseline. ubuntu-latest (26.04) ships
+# amd64v3 GCC, which otherwise compiles SQLite/etc. with AVX2/FMA and
+# the release binary SIGILLs on older CPUs (#3779).
+[env]
+CFLAGS_x86_64_unknown_linux_gnu = "-march=x86-64 -mtune=generic"
+CXXFLAGS_x86_64_unknown_linux_gnu = "-march=x86-64 -mtune=generic"
+CFLAGS_aarch64_unknown_linux_gnu = "-march=armv8-a"
+CXXFLAGS_aarch64_unknown_linux_gnu = "-march=armv8-a"

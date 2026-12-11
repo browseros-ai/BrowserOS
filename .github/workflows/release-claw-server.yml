@@ -531,6 +531,18 @@ jobs:
             exit 1
           fi
 
+      # Boot the shipped Linux binary under qemu on old CPUs.
+      - name: Verify CPU baseline
+        if: ${{ steps.recover.outputs.recovered != 'true' && runner.os == 'Linux' }}
+        shell: bash
+        working-directory: packages/browseros-agent
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends qemu-user
+          scripts/release/check-cpu-baseline.sh \
+            "target/$RUST_TARGET/release/browseros-claw-server-rs" "$RUST_TARGET"
+
       - name: Package artifact zip
         id: package
         if: ${{ steps.recover.outputs.recovered != 'true' }}
