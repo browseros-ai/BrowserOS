@@ -101,6 +101,20 @@ export const SUITES: Record<string, SuiteConfig> = {
     needs_browser: false,
     needs_rust: false,
   },
+  'agent-cursor': {
+    suite: 'agent-cursor',
+    command: '(cd packages/agent-cursor && bun run test)',
+    junit_path: 'test-results/agent-cursor.xml',
+    needs_browser: false,
+    needs_rust: false,
+  },
+  'browseros-playwright-js': {
+    suite: 'browseros-playwright-js',
+    command: '(cd crates/neo-sdk/neo-playwright-js && bun run test)',
+    junit_path: 'test-results/browseros-playwright-js.xml',
+    needs_browser: false,
+    needs_rust: false,
+  },
   build: {
     suite: 'build',
     command: 'bun run ./scripts/run-bun-test.ts ./scripts/build',
@@ -130,12 +144,59 @@ export const SUITES: Record<string, SuiteConfig> = {
     needs_browser: false,
     needs_rust: true,
   },
+  // The workspace quality suite already applies claw-sdk's [lints] table and
+  // clippy.toml. Only check.sh adds Google's rustfmt options and the forbidden
+  // dependency graph check, so it runs as its own suite.
+  'claw-sdk-quality': {
+    suite: 'claw-sdk-quality',
+    command: 'crates/neo-sdk/check.sh',
+    junit_path: 'test-results/claw-sdk-quality.xml',
+    needs_browser: false,
+    needs_rust: true,
+  },
   'claw-mcp': {
     suite: 'claw-mcp',
     command: 'bun run test:claw-mcp-contract',
     junit_path: 'test-results/claw-mcp.xml',
     needs_browser: true,
     needs_rust: true,
+  },
+  'sdk-desktop-fixtures': {
+    suite: 'sdk-desktop-fixtures',
+    command:
+      'bun crates/neo-sdk/neo-server/tests/desktop-fixtures/check.ts --run',
+    junit_path: 'test-results/sdk-desktop-fixtures.xml',
+    needs_browser: true,
+    needs_rust: true,
+  },
+  // Its server, shared and web tests, as its own `bun run test` picks them. tests/ holds the
+  // real-image suite, which needs a built Neo SDK image. Biome already lints it through the
+  // package-wide `bun run lint`.
+  'neo-viewer': {
+    suite: 'neo-viewer',
+    command:
+      'bun run ./scripts/run-bun-test.ts --cwd=./tools/neo-viewer ./tools/neo-viewer/server ./tools/neo-viewer/shared ./tools/neo-viewer/web',
+    junit_path: 'test-results/neo-viewer.xml',
+    needs_browser: false,
+    needs_rust: false,
+  },
+  // The eval runner's unit tests, as its own `bun run test` picks them: a scripted model and a fake
+  // Neo, no network. Its `test:real-neo` needs Docker and a built Neo image, so it stays manual.
+  'neo-evals': {
+    suite: 'neo-evals',
+    command:
+      'bun run ./scripts/run-bun-test.ts --cwd=./tools/neo-evals ./tools/neo-evals/src',
+    junit_path: 'test-results/neo-evals.xml',
+    needs_browser: false,
+    needs_rust: false,
+  },
+  captcha: {
+    suite: 'captcha',
+    command:
+      'bun run ./scripts/run-bun-test.ts ./crates/neo-sdk/neo-captcha/testbed',
+    junit_path: 'test-results/captcha.xml',
+    needs_browser: false,
+    needs_rust: false,
   },
 }
 
@@ -154,9 +215,14 @@ const PACKAGE_SUITES: Record<string, string[]> = {
   '@browseros/claw-app': ['claw-app'],
   '@browseros/claw-onboard': ['claw-onboard'],
   '@browseros/app-onboard': ['app-onboard'],
+  '@browseros/agent-cursor': ['agent-cursor', 'build'],
+  '@browseros/neo-playwright-js': ['browseros-playwright-js'],
   // The build suite exercises scripts/build, which uses build-server-tools, so
   // an affected build-server-tools (or a scripts/ change, handled below) runs it.
   '@browseros/build-server-tools': ['build'],
+  '@browseros/neo-server': ['claw-sdk-quality'],
+  '@browseros/neo-viewer': ['neo-viewer'],
+  '@browseros/neo-evals': ['neo-evals'],
 }
 
 /**
@@ -171,10 +237,25 @@ export interface AffectedPackage {
 }
 
 function isRustPackage(path: string): boolean {
-  return path.startsWith('crates/') || path === 'apps/claw-server'
+  // Colocating the JS sibling under crates/ must keep its existing JavaScript-only suites.
+  return (
+    (path.startsWith('crates/') &&
+      path !== 'crates/neo-sdk/neo-playwright-js') ||
+    path === 'apps/claw-server'
+  )
 }
 
 const AGENT = 'packages/browseros-agent/'
+
+// SDK browser contracts follow their own inputs, independently of the workspace-wide
+// Rust suites. Core/CDP are linked; MCP is an explicit shared compatibility watch.
+const SDK_FIXTURE_ROOTS = [
+  'crates/neo-sdk/',
+  'crates/browseros-core/',
+  'crates/browseros-cdp/',
+  'crates/browseros-mcp/',
+  'contracts/claw-mcp/',
+]
 
 /**
  * A change to the test harness itself (this workflow, this discovery script, or
@@ -209,9 +290,32 @@ export function computeAffectedSuites(
     if (isRustPackage(pkg.path)) {
       for (const suite of RUST_SUITES) keys.add(suite)
     }
+    if (SDK_FIXTURE_ROOTS.some((root) => `${pkg.path}/`.startsWith(root)))
+      keys.add('sdk-desktop-fixtures')
   }
 
   // Path signals for things that are not workspace packages.
+  if (
+    changedFiles.includes(
+      `${AGENT}crates/browseros-core/src/assets/agent-cursor.js`,
+    )
+  ) {
+    keys.add('agent-cursor')
+    keys.add('build')
+  }
+  // The crate's assets and probe-protocol.json are built from the vendored sources in the
+  // Rust crate, which is not a dependency of the build package, so a change to any of them
+  // must rerun the freshness test.
+  if (
+    changedFiles.some(
+      (f) =>
+        f.startsWith(`${AGENT}crates/neo-sdk/neo-playwright/assets/`) ||
+        f.startsWith(`${AGENT}crates/neo-sdk/neo-playwright/third_party/`) ||
+        f ===
+          `${AGENT}crates/neo-sdk/neo-playwright/tests/data/probe-protocol.json`,
+    )
+  )
+    keys.add('browseros-playwright-js')
   if (
     changedFiles.some(
       (f) =>
@@ -242,6 +346,24 @@ export function computeAffectedSuites(
   ) {
     keys.add('claw-mcp')
   }
+  if (
+    changedFiles.some((f) =>
+      f.startsWith(`${AGENT}crates/neo-sdk/neo-captcha/testbed/`),
+    )
+  )
+    keys.add('captcha')
+  // File paths also cover inputs outside Turbo packages, including fixture pages and
+  // SDK files above the individual crate roots. The trailing slash keeps sibling names out.
+  if (
+    changedFiles.some((f) =>
+      SDK_FIXTURE_ROOTS.some((root) => f.startsWith(`${AGENT}${root}`)),
+    )
+  )
+    keys.add('sdk-desktop-fixtures')
+  // claw-server's tests check that every key the shipped behaviour file
+  // documents applies on this server.
+  if (changedFiles.includes('packages/browseros/docker/neo/neo.toml'))
+    keys.add('claw-server')
 
   return Object.keys(SUITES)
     .filter((key) => keys.has(key))

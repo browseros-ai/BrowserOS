@@ -1,13 +1,13 @@
 import { describe, expect, it, mock } from 'bun:test'
 import type { CockpitStats } from '@browseros/claw-api'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { parseHTML } from 'linkedom'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { MemoryRouter } from 'react-router'
 import type { TaskSummary } from '@/modules/api/audit.hooks'
 import * as _auditHooks from '@/modules/api/audit.hooks'
 import * as _cockpitStatsHooks from '@/modules/api/cockpit.hooks'
 import * as _connectionsHooks from '@/modules/api/connections.hooks'
+import * as _planHooks from '@/modules/api/plan.hooks'
 import * as _cockpitData from './cockpit.data'
 import type { LiveSessionCardRecord } from './cockpit.helpers'
 
@@ -16,6 +16,8 @@ const connectionsHookResultKey = '__browserclawConnectionsHookResult'
 const sessionsHookResultKey = '__browserclawSessionsHookResult'
 const statsHookOptionsKey = '__browserclawStatsHookOptions'
 const statsHookResultKey = '__browserclawStatsHookResult'
+const planHookResultKey = '__browserclawPlanHookResult'
+const savingsHookResultKey = '__browserclawSavingsHookResult'
 
 function hookState() {
   return globalThis as Record<string, unknown>
@@ -79,6 +81,22 @@ mock.module('@/modules/api/cockpit.hooks', () => ({
       }
     )
   },
+}))
+
+mock.module('@/modules/api/plan.hooks', () => ({
+  ..._planHooks,
+  usePlan: () =>
+    hookState()[planHookResultKey] ?? {
+      data: undefined,
+      isPending: true,
+      isError: false,
+    },
+  usePlanSavings: () =>
+    hookState()[savingsHookResultKey] ?? {
+      data: undefined,
+      isPending: true,
+      isError: false,
+    },
 }))
 
 const { Cockpit } = await import('./Cockpit')
@@ -156,6 +174,7 @@ function setConnectionsState(state: ConnectionsState) {
               state === 'installed'
                 ? [
                     {
+                      harness: 'Codex',
                       installed: true,
                       message: 'Configured in Codex.',
                     },
@@ -196,6 +215,7 @@ function renderApp(
     liveSessions?: LiveSessionCardRecord[]
     sessions?: SessionsState
     stats?: StatsState
+    ultrafast?: boolean
   } = {},
 ): string {
   setCockpitSessions(options.liveSessions ?? [])
@@ -203,6 +223,30 @@ function renderApp(
   setSessionsState(options.sessions ?? 'history')
   setStatsState(options.stats ?? 'loading')
   hookState()[statsHookOptionsKey] = undefined
+  hookState()[planHookResultKey] = {
+    data: { features: options.ultrafast ? ['claw.ultrafast'] : [] },
+    isPending: false,
+    isError: false,
+  }
+  hookState()[savingsHookResultKey] = options.ultrafast
+    ? {
+        data: {
+          totals: { durationMs: 80_000, pagesRead: 38, tokensSaved: 253_678 },
+          tasks: 5,
+          latest: [],
+          meter: {
+            since: 1,
+            tokensSaved: 253_678,
+            runTimes: [],
+            neoStepShare: 64,
+            fastestRunMs: 3_095,
+            periods: { since: { timeSavedMs: 36 * 60_000 } },
+          },
+        },
+        isPending: false,
+        isError: false,
+      }
+    : undefined
 
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -216,150 +260,94 @@ function renderApp(
   )
 }
 
-describe('Cockpit (v2)', () => {
-  it('renders the three-part Schibsted hero with a cobalt italic middle segment', () => {
-    const html = renderApp({ stats: 'measured' })
-    const document = parseHTML(html).document
-    const hero = document.querySelector('[data-cockpit-hero]')
-    const segments = [
-      ...document.querySelectorAll('[data-cockpit-hero-segment]'),
-    ]
+const liveSession: LiveSessionCardRecord = {
+  sessionId: 'session-connected',
+  slug: 'claude-code',
+  label: 'Claude Code',
+  agentName: 'Claude Code',
+  name: 'Find a flight',
+  color: '#2F6FE0',
+  startedAt: 100,
+  state: 'idle',
+  selectedTab: null,
+  browserTabs: [],
+  toolCount: 0,
+  recentTools: [],
+}
 
-    expect(hero?.tagName).toBe('H1')
-    expect(segments.map((segment) => segment.textContent)).toEqual([
-      'What are your agents',
-      'working on',
-      'right now?',
-    ])
-    const heroClasses = hero?.getAttribute('class') ?? ''
-    for (const className of [
-      'flex',
-      'flex-wrap',
-      'items-baseline',
-      'gap-[9px]',
-      'pt-1',
-      'font-sans',
-      'font-extrabold',
-      'text-[28px]',
-      'text-cyanotype-ink',
-      'leading-[1.15]',
-      'tracking-[-0.025em]',
-    ]) {
-      expect(heroClasses).toContain(className)
-    }
-    const accentClasses = segments[1]?.getAttribute('class') ?? ''
-    for (const className of ['font-bold', 'text-cyanotype-blue', 'italic']) {
-      expect(accentClasses).toContain(className)
-    }
-  })
+describe('Cockpit', () => {
+  it('shows first-run onboarding until an agent is connected or a task exists', () => {
+    const firstRun = renderApp({ connections: 'empty', sessions: 'empty' })
+    expect(firstRun).toContain('Your turn')
+    expect(firstRun).not.toMatch(/Good (morning|afternoon|evening)/)
+    expect(statsQueryEnabled()).toBe(false)
 
-  it('renders measured idle stats between the hero and recent activity', () => {
-    const html = renderApp({ stats: 'measured' })
-
-    const heroIndex = html.indexOf('working on')
-    const savedStatsIndex = html.indexOf('Since you started')
-    const recentActivityIndex = html.indexOf('Recent activity')
-    expect(heroIndex).toBeGreaterThan(-1)
-    expect(savedStatsIndex).toBeGreaterThan(heroIndex)
-    expect(recentActivityIndex).toBeGreaterThan(savedStatsIndex)
-    expect(html).not.toContain('Running now')
+    const ready = renderApp({ connections: 'installed', sessions: 'history' })
+    expect(ready).toMatch(/Good (morning|afternoon|evening)/)
     expect(statsQueryEnabled()).toBe(true)
   })
 
-  it('always renders RunningGrid for a live session', () => {
-    const html = renderApp({
-      liveSessions: [liveSession('session-live')],
-      stats: 'measured',
-    })
-
-    expect(html).toContain('Running now')
-    expect(html).not.toContain('Since you started')
+  it('waits for both onboarding probes before choosing a shell or loading stats', () => {
+    const html = renderApp({ connections: 'pending', sessions: 'empty' })
+    expect(html).not.toContain('Your turn')
     expect(statsQueryEnabled()).toBe(false)
   })
 
-  it('keeps first-run and waiting onboarding shells free of saved stats', () => {
-    const firstRun = renderApp({
+  it('shows the live Home for a connected session even before any setup or history', () => {
+    const html = renderApp({
       connections: 'empty',
       sessions: 'empty',
-      stats: 'measured',
+      liveSessions: [liveSession],
     })
-    expect(firstRun).toContain('You watch. Your agent')
-    expect(firstRun).toContain('Hand off your first task')
-    expect(firstRun).toContain('onboarding-recording/video.mp4')
-    expect(firstRun).not.toContain('Since you started')
-    expect(statsQueryEnabled()).toBe(false)
+    expect(html).toContain('Your AI agents are working on one task.')
+    expect(html).toContain('data-stop-session="session-connected"')
+    expect(html).not.toContain('Your turn')
+  })
+
+  it('shows savings right under the greeting once neo has finished a task', () => {
+    const measured = renderApp({ connections: 'installed', stats: 'measured' })
+    expect(measured).toMatch(/<\/header><section aria-label="Savings"/)
+    expect(measured).toContain('AI tokens saved')
 
     const waiting = renderApp({
       connections: 'installed',
-      sessions: 'empty',
       stats: 'measured',
+      liveSessions: [
+        {
+          ...liveSession,
+          helpRequest: {
+            requestId: 'help-1',
+            reason: 'Enter the verification code',
+            browserTabId: 77,
+            requestedAt: 100,
+          },
+        },
+      ],
     })
-    expect(waiting).toContain('Waiting for your first run')
-    expect(waiting).toContain('Manage agents')
-    expect(waiting).not.toContain('Since you started')
-    expect(statsQueryEnabled()).toBe(false)
+    expect(waiting.indexOf('aria-label="Savings"')).toBeGreaterThan(-1)
+    expect(waiting.indexOf('aria-label="Savings"')).toBeLessThan(
+      waiting.indexOf('aria-label="Waiting for you"'),
+    )
+
+    const none = renderApp({ connections: 'installed', stats: 'unmeasured' })
+    expect(none).not.toContain('aria-label="Savings"')
   })
 
-  for (const stats of ['loading', 'error', 'unmeasured'] as const) {
-    it(`preserves Recent activity while idle stats are ${stats}`, () => {
-      const html = renderApp({ stats })
-
-      expect(html).toContain('Recent activity')
-      expect(html).not.toContain('Since you started')
-      expect(html).not.toContain('Running now')
-      expect(statsQueryEnabled()).toBe(true)
-    })
-  }
-
-  it('does not query stats before the onboarding probes resolve', () => {
-    const html = renderApp({
-      connections: 'pending',
-      sessions: 'empty',
+  it('gives an ultrafast customer the ultrafast card in place of the savings strip', () => {
+    const customer = renderApp({
+      connections: 'installed',
       stats: 'measured',
+      ultrafast: true,
     })
+    expect(customer).toMatch(
+      /<\/header><div class="@container"><section aria-label="ultrafast"/,
+    )
+    expect(customer).toContain('tokens saved')
+    expect(customer).toContain('steps done by neo')
+    expect(customer).not.toContain('aria-label="Savings"')
 
-    expect(html).toContain('Recent activity')
-    expect(html).toContain('No recent activity')
-    expect(html).not.toContain('Since you started')
-    expect(statsQueryEnabled()).toBe(false)
-  })
-
-  it('does NOT render an add-profile tile in the default v2 build', () => {
-    const html = renderApp()
-    expect(html).not.toContain('New profile')
-    expect(html).not.toContain('harness . logins . guardrails')
-  })
-
-  it('shows a connected zero-tab live session before configuration or activity', () => {
-    const html = renderApp({
-      connections: 'empty',
-      liveSessions: [liveSession('session-connected')],
-      sessions: 'empty',
-      stats: 'measured',
-    })
-
-    expect(html).toContain('Running now')
-    expect(html).toContain('data-session-card="session-connected"')
-    expect(html).toContain('data-stop-session="session-connected"')
-    expect(html).not.toContain('You watch. Your agent')
-    expect(html).not.toContain('Set up MCP endpoint')
-    expect(html).not.toContain('Since you started')
-    expect(statsQueryEnabled()).toBe(false)
+    const free = renderApp({ connections: 'installed', stats: 'measured' })
+    expect(free).toContain('aria-label="Savings"')
+    expect(free).not.toContain('aria-label="ultrafast"')
   })
 })
-
-function liveSession(sessionId: string): LiveSessionCardRecord {
-  return {
-    sessionId,
-    slug: 'codex',
-    label: 'Codex',
-    name: 'Connected session',
-    color: '#7A5AF8',
-    startedAt: 100,
-    state: 'idle',
-    selectedTab: null,
-    browserTabs: [],
-    toolCount: 0,
-    recentTools: [],
-  }
-}

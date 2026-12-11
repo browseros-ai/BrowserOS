@@ -57,7 +57,7 @@ export function ReplayViewport({
   speed,
 }: ReplayViewportProps) {
   return (
-    <div className="relative flex flex-1 flex-col overflow-hidden rounded-2xl border border-border-2 bg-card shadow-sm">
+    <div className="relative flex flex-1 flex-col overflow-hidden rounded-md border border-border-2 bg-card shadow-sm">
       <Chrome url={url ?? site} />
       <div className="relative flex flex-1 items-stretch justify-center overflow-hidden bg-bg-sunken">
         <PlayerCanvas
@@ -68,6 +68,30 @@ export function ReplayViewport({
           speed={speed}
         />
         {action && <Caption action={action} />}
+      </div>
+    </div>
+  )
+}
+
+/**
+ * The same frame as the viewport around a still picture, shown while the
+ * recording downloads so the player keeps its size when playback is ready.
+ */
+export function ReplayPoster({ url, src }: { url: string; src?: string }) {
+  return (
+    <div
+      data-replay-poster
+      className="relative flex flex-1 flex-col overflow-hidden rounded-md border border-border-2 bg-card shadow-sm"
+    >
+      <Chrome url={url} />
+      <div className="relative flex flex-1 overflow-hidden bg-bg-sunken">
+        {src ? (
+          <img
+            src={src}
+            alt=""
+            className="absolute inset-0 h-full w-full object-contain"
+          />
+        ) : null}
       </div>
     </div>
   )
@@ -132,7 +156,13 @@ function readRecordedSize(events: readonly ReplayEvent[]): {
 }
 
 function alignPlayer(replayer: Replayer, target: PlayerTarget): void {
-  const ms = Math.max(MIN_RENDER_SEEK_MS, target.trackTime * 1000)
+  const totalMs = replayer.getMetaData().totalTime
+  // The track ends at its last event, but rrweb seeks strictly before a target.
+  // Cross that boundary only at the end so middle seeks keep their semantics.
+  const ms = Math.max(
+    MIN_RENDER_SEEK_MS,
+    target.trackTime >= totalMs / 1000 ? totalMs + 1 : target.trackTime * 1000,
+  )
   replayer.setConfig({ speed: target.speed })
   if (target.isPlaying && target.live) replayer.play(ms)
   else replayer.pause(ms)
@@ -262,7 +292,7 @@ function Caption({ action }: { action: ReplayFrame }) {
   return (
     <div
       data-replay-caption
-      className="absolute bottom-5 left-1/2 z-10 flex max-w-[82%] -translate-x-1/2 items-center gap-2.5 rounded-full bg-ink-deep/90 px-4 py-2 shadow-xl backdrop-blur"
+      className="absolute bottom-5 left-1/2 z-10 flex max-w-[82%] -translate-x-1/2 items-center gap-2.5 rounded-md bg-ink-deep/90 px-4 py-2 shadow-xl backdrop-blur"
     >
       <span
         className={cn(

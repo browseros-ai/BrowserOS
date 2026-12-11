@@ -175,6 +175,20 @@ export interface ResolveHelpResponse {
 /**
  *
  * @export
+ * @interface SessionBrowserProfile
+ */
+export interface SessionBrowserProfile {
+    /**
+     * The profile's display name, such as Work.
+     * @type {string}
+     * @memberof SessionBrowserProfile
+     */
+    name: string;
+}
+
+/**
+ *
+ * @export
  * @interface SessionBrowserTab
  */
 export interface SessionBrowserTab {
@@ -269,6 +283,82 @@ export interface SessionList {
 }
 
 /**
+ * What neo did with pursue in this session, derived from the steps it recorded while pursue ran.
+ * @export
+ * @interface SessionPursueRun
+ */
+export interface SessionPursueRun {
+    /**
+     * How the session's last pursue ended: neo finished the goal, or handed the page back to the agent.
+     * @type {SessionPursueRunOutcomeEnum}
+     * @memberof SessionPursueRun
+     */
+    outcome: SessionPursueRunOutcomeEnum;
+    /**
+     * Time the session's pursue calls took, in milliseconds.
+     * @type {number}
+     * @memberof SessionPursueRun
+     */
+    durationMs: number;
+    /**
+     * The steps neo took on the page, in order.
+     * @type {Array<SessionPursueStep>}
+     * @memberof SessionPursueRun
+     */
+    steps: Array<SessionPursueStep>;
+}
+
+
+/**
+ * @export
+ */
+export const SessionPursueRunOutcomeEnum = {
+    Completed: 'completed',
+    HandedBack: 'handed_back'
+} as const;
+export type SessionPursueRunOutcomeEnum = typeof SessionPursueRunOutcomeEnum[keyof typeof SessionPursueRunOutcomeEnum];
+
+/**
+ * One thing neo did on the page during pursue.
+ * @export
+ * @interface SessionPursueStep
+ */
+export interface SessionPursueStep {
+    /**
+     * The kind of step, as recorded.
+     * @type {SessionPursueStepActionEnum}
+     * @memberof SessionPursueStep
+     */
+    action: SessionPursueStepActionEnum;
+    /**
+     * What the step carried when it was recorded: the text typed, the key pressed, the option chosen, or the site opened. Absent when nothing was recorded or the value was redacted.
+     * @type {string}
+     * @memberof SessionPursueStep
+     */
+    text?: string;
+}
+
+
+/**
+ * @export
+ */
+export const SessionPursueStepActionEnum = {
+    Click: 'click',
+    Type: 'type',
+    Press: 'press',
+    Check: 'check',
+    Uncheck: 'uncheck',
+    Select: 'select',
+    Scroll: 'scroll',
+    Drag: 'drag',
+    Dialog: 'dialog',
+    Open: 'open',
+    Back: 'back',
+    Reload: 'reload'
+} as const;
+export type SessionPursueStepActionEnum = typeof SessionPursueStepActionEnum[keyof typeof SessionPursueStepActionEnum];
+
+/**
  *
  * @export
  * @interface SessionScreenshot
@@ -319,6 +409,15 @@ export const SessionStatus = {
     Cancelled: 'cancelled'
 } as const;
 export type SessionStatus = typeof SessionStatus[keyof typeof SessionStatus];
+
+/**
+ * Why the task stopped on its own. profileNeedsUltrafast: the task was set to work in a browser profile, and choosing a profile comes with ultrafast, which is off on this computer.
+ * @export
+ */
+export const SessionStopReason = {
+    ProfileNeedsUltrafast: 'profileNeedsUltrafast'
+} as const;
+export type SessionStopReason = typeof SessionStopReason[keyof typeof SessionStopReason];
 
 /**
  *
@@ -435,11 +534,47 @@ export interface SessionSummary {
      */
     tokenUsage?: SessionTokenUsage;
     /**
+     * Present only when this session had an ultrafast run: a skill that ran to the end without the agent, or a pursue that read the page.
+     * @type {SessionUltrafastRun}
+     * @memberof SessionSummary
+     */
+    ultrafast?: SessionUltrafastRun;
+    /**
+     * Present only when this session had a pursue call that finished its goal or handed the page back.
+     * @type {SessionPursueRun}
+     * @memberof SessionSummary
+     */
+    pursue?: SessionPursueRun;
+    /**
      * Present only on summaries returned by an explicit `status=live` list query.
      * @type {LiveSessionState}
      * @memberof SessionSummary
      */
     live?: LiveSessionState;
+    /**
+     * The skill saved from this task, when there is one.
+     * @type {string}
+     * @memberof SessionSummary
+     */
+    skillName?: string;
+    /**
+     * The browser profile this task was set to work in, when it is not the original Default profile. Present on task detail only.
+     * @type {SessionBrowserProfile}
+     * @memberof SessionSummary
+     */
+    browserProfile?: SessionBrowserProfile;
+    /**
+     * True when an agent asked to choose a browser profile on a plan without ultrafast, so the task stayed in the Default profile. Present on task detail only.
+     * @type {boolean}
+     * @memberof SessionSummary
+     */
+    profileLocked?: boolean;
+    /**
+     *
+     * @type {SessionStopReason}
+     * @memberof SessionSummary
+     */
+    stopReason?: SessionStopReason;
 }
 
 /**
@@ -466,6 +601,32 @@ export interface SessionTokenUsage {
      * @memberof SessionTokenUsage
      */
     totalTokenEstimate: number;
+}
+
+/**
+ * What neo did on its own in this session's ultrafast runs (skills that ran without the agent, and pursue runs that read the page), summed.
+ * @export
+ * @interface SessionUltrafastRun
+ */
+export interface SessionUltrafastRun {
+    /**
+     * Time those runs took, in milliseconds.
+     * @type {number}
+     * @memberof SessionUltrafastRun
+     */
+    durationMs: number;
+    /**
+     * Pages neo read itself during those runs.
+     * @type {number}
+     * @memberof SessionUltrafastRun
+     */
+    pagesRead: number;
+    /**
+     * Estimated tokens of page text neo read itself that never went to the agent.
+     * @type {number}
+     * @memberof SessionUltrafastRun
+     */
+    tokensSaved: number;
 }
 
 /**

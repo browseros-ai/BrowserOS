@@ -22,6 +22,8 @@ const DELETED_ROOT_MODULES: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Layer {
     ApiHttp,
+    /// The partner-facing hosted API (`/v1`), kept apart from the cockpit's `api/http`.
+    ApiHosted,
     ApiMcp,
     Service(String),
     Db,
@@ -33,6 +35,7 @@ enum Layer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Target {
     ApiHttp,
+    ApiHosted,
     ApiMcp,
     AppState,
     Service(String),
@@ -138,6 +141,26 @@ fn tab_cleanup_to_browser_is_an_allowed_service_edge() {
 }
 
 #[test]
+fn capture_reads_session_tabs_through_cockpit_and_sessions() {
+    assert!(
+        violations(
+            "services/capture/ports.rs",
+            "use crate::services::{cockpit::SessionVisualService, sessions::Sessions};"
+        )
+        .is_empty()
+    );
+    let errors = violations(
+        "services/capture/ports.rs",
+        "use crate::services::harness::HarnessService;",
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("services/capture -> services/harness"))
+    );
+}
+
+#[test]
 fn services_cannot_depend_on_api() {
     let errors = violations("services/browser/example.rs", "use crate::api::http;");
     assert!(
@@ -196,6 +219,56 @@ fn api_http_cannot_define_manual_serialized_response_dtos() {
 }
 
 #[test]
+fn hosted_api_and_cockpit_contract_stay_apart() {
+    let errors = violations(
+        "api/hosted/example.rs",
+        "use claw_api::models::SessionSummary;",
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("must not use the cockpit contract"))
+    );
+    for relative in ["api/http/example.rs", "services/cockpit/example.rs"] {
+        let errors = violations(relative, "use hosted_api::Session;");
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("hosted_api is only for api/hosted")),
+            "{relative}"
+        );
+    }
+    let errors = violations("api/hosted/example.rs", "use crate::api::http::router;");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("api/hosted -> api/http"))
+    );
+    let errors = violations("api/http/example.rs", "use crate::api::hosted::router;");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("api/http -> api/hosted"))
+    );
+    let errors = violations(
+        "api/hosted/example.rs",
+        "#[derive(serde::Serialize)] struct ManualResponse { value: bool }",
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("use hosted_api models"))
+    );
+    assert!(
+        violations(
+            "api/hosted/example.rs",
+            "use hosted_api::Session; use crate::{AppState, services::replay::ReplayService};"
+        )
+        .is_empty()
+    );
+}
+
+#[test]
 fn analytics_catalog_and_sdk_have_single_source_boundaries()
 -> Result<(), Box<dyn std::error::Error>> {
     let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -210,6 +283,18 @@ fn analytics_catalog_and_sdk_have_single_source_boundaries()
         "agent_session_efficiency_computed",
         "harness_connected",
         "harness_disconnected",
+        "page_hold_started",
+        "page_reach_in",
+        "page_taken_over",
+        "tool_calls_daily",
+        "skill_first_run",
+        "skill_flow_verified",
+        "skill_run",
+        "skill_saved",
+        "run_skill_refused",
+        "skill_flow_repaired",
+        "skill_flow_paused",
+        "ultrafast_state_changed",
     ];
     let mut wire_locations = wire_names
         .iter()
@@ -250,7 +335,16 @@ fn analytics_catalog_and_sdk_have_single_source_boundaries()
         sdk_locations,
         ["analytics/aliases.rs", "analytics/service.rs"]
     );
-    assert_eq!(claw_server::analytics::events::ALL.len(), 8);
+    let mut catalog_names = claw_server::analytics::events::ALL
+        .map(|definition| definition.name())
+        .to_vec();
+    let mut checked_names = wire_names.to_vec();
+    catalog_names.sort_unstable();
+    checked_names.sort_unstable();
+    assert_eq!(
+        catalog_names, checked_names,
+        "every catalog event is checked for a single source"
+    );
     Ok(())
 }
 
@@ -289,6 +383,13 @@ fn check_source(relative: &Path, source: &str) -> Result<(), Vec<String>> {
             ));
         }
     }
+    if layer == Layer::ApiHosted {
+        for name in &visitor.serialized_structs {
+            failures.push(format!(
+                "{display}: manual serialized response DTO `{name}` is forbidden; use hosted_api models"
+            ));
+        }
+    }
     if display == "api/http/cockpit.rs"
         && !visitor.paths.contains(&vec![
             "claw_api".to_string(),
@@ -302,6 +403,22 @@ fn check_source(relative: &Path, source: &str) -> Result<(), Vec<String>> {
     }
 
     for path in visitor.paths {
+        // The hosted API's contract changes only additively and the cockpit's freely, so
+        // neither side may build on the other's generated types.
+        if path.first().is_some_and(|root| root == "claw_api") && layer == Layer::ApiHosted {
+            failures.push(format!(
+                "{display}: `{}`: api/hosted must not use the cockpit contract (claw_api)",
+                path.join("::")
+            ));
+            continue;
+        }
+        if path.first().is_some_and(|root| root == "hosted_api") && layer != Layer::ApiHosted {
+            failures.push(format!(
+                "{display}: `{}`: hosted_api is only for api/hosted",
+                path.join("::")
+            ));
+            continue;
+        }
         if path
             .first()
             .is_some_and(|root| root == "sea_orm" || root == "sea_orm_migration")
@@ -339,6 +456,7 @@ fn classify(relative: &Path) -> Result<Layer, String> {
         .collect::<Vec<_>>();
     match parts.as_slice() {
         [api, surface, ..] if api == "api" && surface == "http" => Ok(Layer::ApiHttp),
+        [api, surface, ..] if api == "api" && surface == "hosted" => Ok(Layer::ApiHosted),
         [api, surface, ..] if api == "api" && surface == "mcp" => Ok(Layer::ApiMcp),
         [services, name, ..] if services == "services" => Ok(Layer::Service(
             name.strip_suffix(".rs").unwrap_or(name).to_string(),
@@ -346,6 +464,8 @@ fn classify(relative: &Path) -> Result<Layer, String> {
         [db, ..] if db == "db" => Ok(Layer::Db),
         [identity, ..] if identity == "identity" => Ok(Layer::Identity),
         [analytics, ..] if analytics == "analytics" => Ok(Layer::Support),
+        // `config.rs`'s submodules, such as the behaviour file reader.
+        [config, ..] if config == "config" => Ok(Layer::Support),
         [file] if matches!(file.as_str(), "app.rs" | "runtime.rs" | "main.rs") => {
             Ok(Layer::Composition)
         }
@@ -353,7 +473,13 @@ fn classify(relative: &Path) -> Result<Layer, String> {
         [file]
             if matches!(
                 file.as_str(),
-                "clock.rs" | "config.rs" | "error.rs" | "ids.rs" | "lib.rs" | "storage.rs"
+                "clock.rs"
+                    | "config.rs"
+                    | "error.rs"
+                    | "free_path.rs"
+                    | "ids.rs"
+                    | "lib.rs"
+                    | "storage.rs"
             ) =>
         {
             Ok(Layer::Support)
@@ -377,6 +503,7 @@ fn crate_target(path: &[String], failures: &mut Vec<String>, display: &str) -> O
     match root {
         "api" => match path.get(2).map(String::as_str) {
             Some("http") => Some(Target::ApiHttp),
+            Some("hosted") => Some(Target::ApiHosted),
             Some("mcp") => Some(Target::ApiMcp),
             _ => Some(Target::Support),
         },
@@ -390,9 +517,8 @@ fn crate_target(path: &[String], failures: &mut Vec<String>, display: &str) -> O
         "identity" => Some(Target::Identity),
         "app" | "runtime" => Some(Target::Composition),
         "AppState" => Some(Target::AppState),
-        "analytics" | "clock" | "config" | "error" | "ids" | "storage" | "AppResult" => {
-            Some(Target::Support)
-        }
+        "analytics" | "clock" | "config" | "error" | "free_path" | "ids" | "storage"
+        | "AppResult" => Some(Target::Support),
         _ => None,
     }
 }
@@ -403,6 +529,15 @@ fn edge_allowed(source: &Layer, target: &Target) -> bool {
         Layer::ApiHttp => matches!(
             target,
             Target::ApiHttp
+                | Target::AppState
+                | Target::Service(_)
+                | Target::Db
+                | Target::Identity
+                | Target::Support
+        ),
+        Layer::ApiHosted => matches!(
+            target,
+            Target::ApiHosted
                 | Target::AppState
                 | Target::Service(_)
                 | Target::Db
@@ -422,7 +557,11 @@ fn edge_allowed(source: &Layer, target: &Target) -> bool {
             Target::Service(target) if source == target => true,
             Target::Service(target) => allowed_service_edge(source, target),
             Target::Db | Target::Identity | Target::Support => true,
-            Target::ApiHttp | Target::ApiMcp | Target::AppState | Target::Composition => false,
+            Target::ApiHttp
+            | Target::ApiHosted
+            | Target::ApiMcp
+            | Target::AppState
+            | Target::Composition => false,
         },
         Layer::Db => matches!(target, Target::Db | Target::Support),
         Layer::Identity | Layer::Support => matches!(target, Target::Identity | Target::Support),
@@ -434,16 +573,30 @@ fn allowed_service_edge(source: &str, target: &str) -> bool {
         (source, target),
         ("browser", "sessions")
             | ("cockpit", "browser" | "sessions" | "profiles")
+            // Live views read a session's liveness and its ranked tabs, the preview's ranking.
+            | ("capture", "cockpit" | "sessions")
             | ("recordings", "browser")
             | ("replay", "recordings")
             | ("tab_cleanup", "browser")
             | ("skills", "harness")
+            // A take over interrupts the session's calls on the page; the person's own switch
+            // gates the overlay.
+            | ("page_hold", "agent_settings" | "browser" | "sessions")
+            // SKILL.md is rendered from the prose a skill's ultrafast flow is numbered against.
+            | ("skills", "flow")
+            // The decisions worker is reached with the licence billing holds.
+            | ("decisions", "billing")
+            // The decisions worker writes skill drafts from the task digest skill_draft builds.
+            | ("decisions", "skill_draft")
+            // A draft's name follows the same neo- naming rule as every saved skill.
+            | ("skill_draft", "skills")
     )
 }
 
 fn layer_name(layer: &Layer) -> String {
     match layer {
         Layer::ApiHttp => "api/http".to_string(),
+        Layer::ApiHosted => "api/hosted".to_string(),
         Layer::ApiMcp => "api/mcp".to_string(),
         Layer::Service(name) => format!("services/{name}"),
         Layer::Db => "db".to_string(),
@@ -456,6 +609,7 @@ fn layer_name(layer: &Layer) -> String {
 fn target_name(target: &Target) -> String {
     match target {
         Target::ApiHttp => "api/http".to_string(),
+        Target::ApiHosted => "api/hosted".to_string(),
         Target::ApiMcp => "api/mcp".to_string(),
         Target::AppState => "AppState".to_string(),
         Target::Service(name) => format!("services/{name}"),

@@ -117,14 +117,14 @@ async fn default_target_result(ctx: &ToolCtx) -> ToolResult {
     };
     let summary = match (&status.profile, &status.error) {
         (_, Some(err)) => {
-            format!("no browser target is set; the default profile is unavailable: {err}")
+            format!("unbound: no browser target is set; the default profile is unavailable: {err}")
         }
         (Some(profile), None) => format!(
-            "no browser target is set; calls use the default profile {} (directory {DEFAULT_PROFILE_DIRECTORY})",
+            "unbound: no browser target is set; calls use the default profile {} (directory {DEFAULT_PROFILE_DIRECTORY})",
             profile.name
         ),
         (None, None) => format!(
-            "no browser target is set; calls use the default profile (directory {DEFAULT_PROFILE_DIRECTORY})"
+            "unbound: no browser target is set; calls use the default profile (directory {DEFAULT_PROFILE_DIRECTORY})"
         ),
     };
     text_result(
@@ -147,11 +147,26 @@ fn binding_result(
         data["previous"] = json!(previous);
     }
     text_result(
-        format!(
-            "{action}: selected profile {}",
-            binding.intent.browser_profile_id
-        ),
+        format!("{action}: {}", binding_summary(&binding)),
         Some(data),
+    )
+}
+
+/// Content-first MCP clients drop structuredContent, so the text alone must state the scope.
+fn binding_summary(binding: &TargetBinding) -> String {
+    let intent = &binding.intent;
+    let window = match &intent.window {
+        None => "no window selected".to_string(),
+        Some(WindowSelection::Working { window_id }) => {
+            format!("working window {window_id} (strict=false)")
+        }
+        Some(WindowSelection::Pinned { window_id }) => {
+            format!("pinned window {window_id} (strict=true)")
+        }
+    };
+    format!(
+        "selected profile {} (name {:?}), {window}",
+        intent.browser_profile_id, intent.name
     )
 }
 
@@ -170,13 +185,12 @@ fn handler<'a>(
                     let status = ctx.browser.status(&binding).await;
                     text_result(
                         format!(
-                            "selected profile {}{}",
-                            binding.intent.browser_profile_id,
+                            "bound: {}; status: {}",
+                            binding_summary(&binding),
                             status
                                 .error
                                 .as_ref()
-                                .map(|err| format!(": {err}"))
-                                .unwrap_or_default()
+                                .map_or_else(|| "ok".to_string(), |err| format!("error: {err}"))
                         ),
                         Some(
                             json!({ "action": "get", "bound": true, "binding": binding, "status": status }),

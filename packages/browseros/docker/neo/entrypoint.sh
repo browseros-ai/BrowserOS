@@ -10,11 +10,16 @@
 # websockify exits, the container exits and Docker's restart policy takes over.
 set -euo pipefail
 
-readonly PROFILE=/data/profile
-readonly DOWNLOADS=/data/downloads
+: "${NEO_DATA_DIR:=/data}"
+readonly NEO_DATA_DIR
+readonly PROFILE="$NEO_DATA_DIR/profile"
+# Downloads may be shared with an agent without exposing the private browser profile.
+readonly DOWNLOADS="${NEO_DOWNLOAD_DIR:-$NEO_DATA_DIR/downloads}"
+# MCP outputs are private, session-scoped artifacts, independent of download filenames.
+readonly OUTPUTS="${NEO_OUTPUT_DIR:-$NEO_DATA_DIR/tool-output}"
 # claw-server's database, recordings, skills and agent settings. It defaults to
 # ~/.browserclaw, which is not on the volume and would vanish with the container.
-readonly CLAW_DATA=/data/browserclaw
+readonly CLAW_DATA="$NEO_DATA_DIR/browserclaw"
 readonly NEO_HOME=/home/neo
 readonly XDG_DIR=/tmp/neo-xdg
 readonly CONFIGURED=/tmp/neo-configured
@@ -25,8 +30,16 @@ readonly MCP_URL=http://127.0.0.1:9010
 readonly CDP_PORT=9110
 readonly SERVER_PORT=9210
 
-: "${NEO_SCREEN:=1600x1000}" "${NEO_HUMAN_HELP:=false}" "${NEO_SANDBOX:=false}" "${NEO_ARGS:=}"
+: "${NEO_SCREEN:=1600x1000}" "${NEO_SANDBOX:=false}" "${NEO_ARGS:=}"
+: "${NEO_SOFTWARE_GRAPHICS:=true}"
+# Agents drive Neo over MCP, which needs none of the bundled BrowserOS
+# extensions, so they are off unless a deployment wants their UI or rrweb page
+# recordings back (README).
+: "${NEO_DISABLE_BROWSEROS_EXTENSIONS:=true}"
 : "${PUID:=1000}" "${PGID:=1000}"
+# Shared browser/server deployment flag (README). Hosted mode hides local-agent
+# MCP tools and enables hosted browser reporting; both processes require exact 1.
+: "${BROWSERCLAW_HOSTED_MODE:=1}"
 
 is_true() {
   case "${1,,}" in
@@ -39,6 +52,22 @@ is_true() {
 log() { printf '[neo] %s\n' "$*"; }
 die() { log "$*" >&2; exit 1; }
 
+# This directory becomes private and owned by Neo; it must identify a data
+# folder rather than the container root or a working-directory-relative path.
+[[ "$NEO_DATA_DIR" = /* ]] || die "NEO_DATA_DIR must be an absolute path"
+[ "$(realpath -m -- "$NEO_DATA_DIR")" != / ] || die "NEO_DATA_DIR must not be the filesystem root"
+
+[[ "$DOWNLOADS" = /* ]] || die "NEO_DOWNLOAD_DIR must be an absolute path"
+[ "$(realpath -m -- "$DOWNLOADS")" != / ] || die "NEO_DOWNLOAD_DIR must not be the filesystem root"
+[[ "$OUTPUTS" = /* ]] || die "NEO_OUTPUT_DIR must be an absolute path"
+[ "$(realpath -m -- "$OUTPUTS")" != / ] || die "NEO_OUTPUT_DIR must not be the filesystem root"
+
+# Validate before starting services so the browser and its server agree.
+case "$BROWSERCLAW_HOSTED_MODE" in
+  0 | 1) ;;
+  *) die "BROWSERCLAW_HOSTED_MODE must be 0 or 1, got '$BROWSERCLAW_HOSTED_MODE'" ;;
+esac
+
 # Starts "$@" as the neo user in the background. The subshell execs, so $! is
 # the program's own pid (setpriv, env and Neo's launcher all exec in turn) and
 # signals reach it directly; a plain backgrounded function would leave $! on
@@ -46,7 +75,8 @@ die() { log "$*" >&2; exit 1; }
 spawn_as_neo() {
   (exec setpriv --reuid=neo --regid=neo --init-groups \
     env HOME="$NEO_HOME" USER=neo DISPLAY=:1 XDG_RUNTIME_DIR="$XDG_DIR" LANG=C.UTF-8 \
-      BROWSERCLAW_DIR="$CLAW_DATA" "$@") &
+      BROWSERCLAW_DIR="$CLAW_DATA" BROWSERCLAW_HOSTED_MODE="$BROWSERCLAW_HOSTED_MODE" \
+      BROWSEROS_OUTPUT_DIR="$OUTPUTS" "$@") &
 }
 
 # Bind-mounted host folders are owned by the host user; running Neo as that
@@ -58,38 +88,62 @@ apply_ids() {
   chown -R neo:neo "$NEO_HOME"
 }
 
-prepare_data() {
-  mkdir -p "$PROFILE" "$DOWNLOADS" "$CLAW_DATA" "$XDG_DIR" "$NEO_HOME/.config/gtk-3.0" "$NEO_HOME/.config/gtk-4.0"
-  chown neo:neo /data "$PROFILE" "$DOWNLOADS" "$CLAW_DATA" "$XDG_DIR"
-  chmod 700 "$XDG_DIR"
-  ln -sfn "$DOWNLOADS" "$NEO_HOME/Downloads"
+# Applies a jq update to one of Chromium's JSON state files (Local State,
+# Preferences), creating the file when missing. Those files also hold every
+# setting the user made, so they are updated in place and never replaced. Run
+# it only while Neo is stopped: Chromium rewrites these files as it exits.
+# Returns non-zero when the file is not valid JSON or cannot be written, and
+# callers decide whether that stops startup. Callers test it with ||, which
+# turns off errexit inside, so every step is checked explicitly.
+merge_json() {
+  local file=$1 update=$2 tmp
+  tmp=$(mktemp) || return 1
+  if [ -s "$file" ]; then
+    jq "$update" "$file" > "$tmp"
+  else
+    jq -n "$update" > "$tmp"
+  fi && mv "$tmp" "$file" && chown neo:neo "$file" && return 0
+  rm -f "$tmp"
+  return 1
+}
 
-  # There is no taskbar to restore a minimized window from, so hide Neo's
-  # minimize button. Chromium takes its frame-button layout from GTK.
-  for gtk in gtk-3.0 gtk-4.0; do
-    printf '[Settings]\ngtk-decoration-layout=:maximize,close\n' > "$NEO_HOME/.config/$gtk/settings.ini"
-  done
-  chown -R neo:neo "$NEO_HOME/.config"
+prepare_data() {
+  mkdir -p "$PROFILE" "$DOWNLOADS" "$OUTPUTS" "$CLAW_DATA" "$XDG_DIR"
+  # Derived images may share the parent mount with other users. Limit ownership
+  # changes to Neo's root and data folders, and keep the cookies private there.
+  chown neo:neo "$NEO_DATA_DIR" "$PROFILE" "$DOWNLOADS" "$OUTPUTS" "$CLAW_DATA" "$XDG_DIR"
+  chmod 700 "$NEO_DATA_DIR" "$OUTPUTS" "$XDG_DIR"
+  ln -sfn "$DOWNLOADS" "$NEO_HOME/Downloads"
 
   # Neo's MCP proxy drops connections that are not from loopback unless this
   # Local State pref is set, and Docker's port forwarding arrives from the
-  # bridge address. Merge it: the file holds the profile's other browser-wide
-  # settings and must never be replaced.
-  local state="$PROFILE/Local State" tmp
-  tmp=$(mktemp)
-  if [ -s "$state" ]; then
-    jq '.browseros.server.allow_remote_in_mcp = true' "$state" > "$tmp" \
-      || die "$state is not valid JSON; fix or remove it"
-  else
-    echo '{"browseros":{"server":{"allow_remote_in_mcp":true}}}' > "$tmp"
-  fi
-  mv "$tmp" "$state"
-  chown neo:neo "$state"
+  # bridge address.
+  merge_json "$PROFILE/Local State" '.browseros.server.allow_remote_in_mcp = true' \
+    || die "Could not update $PROFILE/Local State; if it is not valid JSON, fix or remove it"
 
   # Chromium's profile lock outlives the container that held it. No Neo can be
   # running against this profile yet, so a lock here is stale. (One container
   # per data folder; two would corrupt the profile.)
   rm -f "$PROFILE"/SingletonLock "$PROFILE"/SingletonSocket "$PROFILE"/SingletonCookie
+
+  # Disabling network updates still lets Chromium select a previously downloaded
+  # server. Clear only its ready selectors (legacy and Claw layouts), so an old
+  # profile cannot override this image's server. Keep downloaded files and all
+  # application data; the browser/server processes have not started yet.
+  rm -f "$PROFILE/.browseros/current_version" \
+    "$PROFILE/.browseros/BrowserClawServer/current_version"
+}
+
+# Viewers can't zoom Neo (see start_neo), but the menu's zoom buttons still
+# work, so pages zoomed before, per site or through a changed default, go back
+# to 100%. start_neo runs it before every launch, while Neo is stopped, so a
+# level saved before Neo closed is gone when it comes back. Only zoom levels are dropped, and a profile whose preferences
+# cannot be read keeps them and still starts.
+forget_zoom_levels() {
+  local prefs="$PROFILE/Default/Preferences"
+  [ -s "$prefs" ] || return 0
+  merge_json "$prefs" 'del(.partition.per_host_zoom_levels, .partition.default_zoom_level)' \
+    || log "Could not clear saved zoom levels in $prefs"
 }
 
 start_display() {
@@ -120,26 +174,112 @@ start_display() {
 # container was started with security options that allow it (README).
 sandbox_flags=(--no-sandbox)
 is_true "$NEO_SANDBOX" && sandbox_flags=()
-# Reject a malformed NEO_HUMAN_HELP now, not after Neo has started.
-is_true "$NEO_HUMAN_HELP" || :
+
+# Suppress only BrowserOS's managed extension provider. Keep these arguments
+# additive to NEO_ARGS so callers retain their own flags; user extensions and
+# the native MCP server stay enabled.
+browseros_extension_flags=()
+if is_true "$NEO_DISABLE_BROWSEROS_EXTENSIONS"; then
+  browseros_extension_flags=(--disable-browseros-extensions)
+fi
+
+# Containers and microVMs rarely have a GPU, so Chromium draws with Mesa's
+# llvmpipe on the CPU, and its software-rendering list turns WebGL off there.
+# --ignore-gpu-blocklist lets WebGL1/2 run on llvmpipe; --disable-gpu-compositing
+# keeps compositing, painting and video on Chromium's software path, which
+# skipping the blocklist would otherwise move onto llvmpipe too. No WebGPU:
+# --enable-unsafe-webgpu relaxes WebGPU's safety rules for every site, and
+# BrowserOS drops its hosted GPU identity under it, so pages would see llvmpipe
+# and SwiftShader. Testers can add it through NEO_ARGS (README "Graphics").
+gpu_flags=()
+if is_true "$NEO_SOFTWARE_GRAPHICS"; then
+  gpu_flags=(--ignore-gpu-blocklist --disable-gpu-compositing)
+fi
+
+# The viewer is for watching agents and for a person taking over a login, code
+# or payment, so Neo hides the browser controls neither needs (README lists the
+# names). --disable-browseros-features forces their prefs for this run only:
+# the values beat choices saved in the profile, are never written to it, and
+# cannot be changed from the viewer. Chromium keeps the last value of a repeated
+# switch, so a deployment replaces this whole list with its own
+# --disable-browseros-features in NEO_ARGS, which start_neo passes last.
+# Browsers before 0.51.2.5 ignore the switch and show every control.
+readonly HIDDEN_BROWSEROS_FEATURES=VerticalTabs,HomeButton,SplitTabButton,TabSearchButton,BookmarkEditing,WebAppInstall,AvatarButton,ExtensionsToolbar,NewTabPage
 
 # --no-sandbox is deliberate here, so drop Chromium's "unsupported command-line
 # flag" bar for it. Written only in that mode: the same policy would also hide
 # warnings for risky flags passed through NEO_ARGS. This build reads policies
 # from /etc/chromium/policies.
+#
+# Cards are filled from the deployment's own secure storage (payment_cards
+# with a supplied card), never kept in the profile: /data/profile is encrypted
+# only with Chromium's fixed --password-store=basic key. Turning payment
+# autofill off stops Chromium offering to save a submitted card; supplied fills
+# still work.
+#
+# In hosted mode nobody sits at the browser to answer "Save password?",
+# "Update password?", "Save address?" or a leaked-password warning, and the
+# bubbles cover the viewer, so those are all off. Leak checks have their own
+# policy because Chromium runs them on a submitted login even with saving off.
+# Logins then follow the card model: agents fill ones the deployment supplies
+# (credentials fill with a username and password). Chromium gates its prompts
+# and the Passwords DevTools domain's `add` on the same setting, so
+# `credentials add` is refused in this mode too; logins already in the profile
+# still fill.
 apply_policies() {
   local managed=/etc/chromium/policies/managed
-  rm -f "$managed/neo-docker.json"
+  mkdir -p "$managed"
+  echo '{"AutofillCreditCardEnabled": false}' > "$managed/neo-payments.json"
+  # A reused profile can remember another download folder or Save As prompting. Policy
+  # fixes the deployment's folder for every profile while Chrome still owns naming and
+  # its download history; CDP only observes the final path, never redirects each click.
+  jq -n --arg directory "$DOWNLOADS" \
+    '{DownloadDirectory: $directory, PromptForDownloadLocation: false}' \
+    > "$managed/neo-downloads.json"
+  rm -f "$managed/neo-docker.json" "$managed/neo-hosted.json"
   if [ "${#sandbox_flags[@]}" -gt 0 ]; then
-    mkdir -p "$managed"
     echo '{"CommandLineFlagSecurityWarningsEnabled": false}' > "$managed/neo-docker.json"
+  fi
+  if [ "$BROWSERCLAW_HOSTED_MODE" = 1 ]; then
+    echo '{"PasswordManagerEnabled": false, "PasswordLeakDetectionEnabled": false, "AutofillAddressEnabled": false}' \
+      > "$managed/neo-hosted.json"
   fi
 }
 
+# The two parts of the minimal frame that --disable-browseros-features has no
+# names for (see HIDDEN_BROWSEROS_FEATURES): the bookmarks bar and the window
+# buttons. Applied each time the container starts.
+apply_minimal_ui() {
+  local managed=/etc/chromium/policies/managed
+  mkdir -p "$managed"
+  echo '{"BookmarkBarEnabled": false}' > "$managed/neo-minimal-ui.json"
+
+  # Chromium takes its frame-button layout from GTK. openbox keeps Neo
+  # maximized, there is no taskbar to restore a minimized window from, and Neo
+  # is restarted here whenever it closes, so the frame needs no buttons.
+  local gtk
+  for gtk in gtk-3.0 gtk-4.0; do
+    mkdir -p "$NEO_HOME/.config/$gtk"
+    printf '[Settings]\ngtk-decoration-layout=:\n' > "$NEO_HOME/.config/$gtk/settings.ini"
+  done
+  chown -R neo:neo "$NEO_HOME/.config"
+}
+
+# Viewers can't zoom Neo: the page a viewer pinches is the page agents work in,
+# so viewers zoom their own browser instead (README "Zoom"). --disable-pinch
+# stops touch pinch, and openbox-rc.xml takes the zoom keys and Ctrl + mouse
+# wheel (noVNC's pinch) before they reach the browser. setViewport's zoom is
+# DevTools emulation, not browser zoom, and still works.
 start_neo() {
+  forget_zoom_levels
+  # Releases verify the packaged/overlaid server, so pin it for the image's
+  # lifetime. Keep this outside NEO_ARGS, which Compose/callers may replace.
+  # NEO_ARGS goes last so a caller's value for a repeated switch wins.
   # shellcheck disable=SC2086  # NEO_ARGS is a flag list by design
   spawn_as_neo browserclaw \
     "${sandbox_flags[@]}" \
+    "${browseros_extension_flags[@]}" \
+    "${gpu_flags[@]}" \
     --user-data-dir="$PROFILE" \
     --no-first-run \
     --no-default-browser-check \
@@ -147,8 +287,11 @@ start_neo() {
     --browseros-proxy-port=9010 \
     --browseros-cdp-port="$CDP_PORT" \
     --browseros-server-port="$SERVER_PORT" \
+    --disable-browseros-server-updater \
     --hide-crash-restore-bubble \
     --start-maximized \
+    --disable-pinch \
+    --disable-browseros-features="$HIDDEN_BROWSEROS_FEATURES" \
     $NEO_ARGS
   neo_pid=$!
   neo_signaled=0
@@ -156,18 +299,17 @@ start_neo() {
 
 # Applies container-level agent settings once claw-server answers, then marks
 # the container configured; the healthcheck waits for that marker so agents
-# never connect before the settings hold. The setting persists in the profile,
-# and is re-applied on every start so NEO_HUMAN_HELP stays the source of truth.
+# never connect before the settings hold. Hosted mode already keeps human help
+# off, but a claw-server older than hosted-mode support ignores the flag and
+# defaults human help on, so it is switched off here too on every start.
 configure_neo() {
-  local human_help=false
-  is_true "$NEO_HUMAN_HELP" && human_help=true
   for _ in $(seq 1 240); do
     curl -fsS "$MCP_URL/system/ready" >/dev/null 2>&1 && break
     sleep 0.5
   done
   curl -fsS "$MCP_URL/system/ready" >/dev/null 2>&1 || { log "Neo did not become ready"; return 1; }
   curl -fsS -X PUT "$MCP_URL/api/v1/settings/agent" -H 'Content-Type: application/json' \
-    -d "{\"humanHelpEnabled\":$human_help}" >/dev/null || { log "Could not apply agent settings"; return 1; }
+    -d '{"humanHelpEnabled":false}' >/dev/null || { log "Could not apply agent settings"; return 1; }
   touch "$CONFIGURED"
   log "Ready. These are the container's ports; use the host ports you mapped with -p."
   log "  Viewer: http://localhost:6080"
@@ -216,6 +358,7 @@ rm -f "$CONFIGURED"
 apply_ids
 prepare_data
 apply_policies
+apply_minimal_ui
 start_display
 start_neo
 configure_neo &

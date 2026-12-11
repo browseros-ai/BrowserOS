@@ -1,5 +1,6 @@
 use crate::api::mcp::{
     dispatch::{ToolEffect, ToolEffectContext},
+    hosted::rename_tip,
     naming::session_group_title,
 };
 use browseros_mcp::ToolResult;
@@ -7,8 +8,12 @@ use futures_util::future::BoxFuture;
 use rmcp::model::ContentBlock;
 
 /// Appends a bounded rename reminder while the generated session label remains active.
+/// The SDK run owns its reminder. Its internal pursue dispatches must leave that budget alone.
 pub fn apply(context: ToolEffectContext<'_>) -> BoxFuture<'_, anyhow::Result<Option<ToolResult>>> {
     Box::pin(async move {
+        if context.call.state.config.serves_playwright_run() {
+            return Ok(None);
+        }
         if context.result.is_error {
             return Ok(None);
         }
@@ -20,8 +25,9 @@ pub fn apply(context: ToolEffectContext<'_>) -> BoxFuture<'_, anyhow::Result<Opt
         };
         let title = session_group_title(&identity.session, &label);
         let mut result = context.result.clone();
-        result.content.push(ContentBlock::text(format!(
-            "Tip: this session is \"{title}\" — rename it with name_session name=\"<2-3 word task label>\""
+        result.content.push(ContentBlock::text(rename_tip(
+            context.call.state.config.mode,
+            &title,
         )));
         Ok(Some(result))
     })
@@ -106,6 +112,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hosted_tips_point_at_the_task_name_argument() -> anyhow::Result<()> {
+        let call = crate::api::mcp::test_support::tool_call_in_mode(
+            "tabs",
+            json!({ "action": "list" }),
+            crate::config::ServerMode::Hosted,
+        )
+        .await?;
+        let result = apply_result(&call, &ToolResult::text("ok", None)).await?;
+        let tip = result
+            .content
+            .last()
+            .and_then(ContentBlock::as_text)
+            .map(|text| text.text.clone())
+            .unwrap_or_default();
+        assert!(tip.contains("taskName="), "{tip}");
+        assert!(!tip.contains("name_session"), "{tip}");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn separate_sessions_have_independent_nudge_budgets() -> anyhow::Result<()> {
         let first =
             crate::api::mcp::test_support::tool_call("tabs", json!({ "action": "list" })).await?;
@@ -120,4 +146,7 @@ mod tests {
         assert_eq!(apply_result(&second, &success).await?.content.len(), 2);
         Ok(())
     }
+
+    #[cfg(unix)]
+    mod playwright;
 }

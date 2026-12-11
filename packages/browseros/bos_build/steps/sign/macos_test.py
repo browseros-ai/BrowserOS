@@ -14,6 +14,7 @@ from unittest import mock
 import yaml
 
 from ...core.context import Context
+from ...lib.testing import MockBrowserOSRoot
 from ...core.products import get_product_descriptor
 from ...lib.notarization import NOTARYTOOL_WAIT_TIMEOUT
 from . import macos as macos_module
@@ -299,11 +300,20 @@ class SignModuleGuardWiringTest(unittest.TestCase):
             chromium_src = Path(tmp) / "src"
             app_path = Path(tmp) / "out" / "BrowserOS.app"
             source_root = (
-                chromium_src / "chrome" / "browser" / "browseros" / "server" / "resources"
+                chromium_src
+                / "chrome"
+                / "browser"
+                / "browseros"
+                / "server"
+                / "resources"
             )
             _write_exec(source_root / "bin" / "third_party" / "rg")
 
+            package = MockBrowserOSRoot(
+                Path(tmp) / "patches", chromium_version="158.0.8127.18"
+            ).with_patch_store()
             ctx = Context(
+                patch_root=package.root,
                 chromium_src=chromium_src,
                 architecture="arm64",
                 build_type="release",
@@ -319,7 +329,12 @@ class SignModuleGuardWiringTest(unittest.TestCase):
             chromium_src = Path(tmp) / "src"
             app_path = Path(tmp) / "out" / "BrowserOS.app"
             source_root = (
-                chromium_src / "chrome" / "browser" / "browseros" / "server" / "resources"
+                chromium_src
+                / "chrome"
+                / "browser"
+                / "browseros"
+                / "server"
+                / "resources"
             )
             bundle_root = (
                 app_path
@@ -332,7 +347,11 @@ class SignModuleGuardWiringTest(unittest.TestCase):
             _write_exec(source_root / "bin" / "third_party" / "rg")
             _write_exec(bundle_root / "bin" / "third_party" / "rg")
 
+            package = MockBrowserOSRoot(
+                Path(tmp) / "patches", chromium_version="158.0.8127.18"
+            ).with_patch_store()
             ctx = Context(
+                patch_root=package.root,
                 chromium_src=chromium_src,
                 architecture="arm64",
                 build_type="release",
@@ -1023,6 +1042,78 @@ class VerifySignatureComponentTest(unittest.TestCase):
                     for c in calls
                 )
             )
+
+
+class HelperEntitlementsSigningTest(unittest.TestCase):
+    HELPER_ENTITLEMENTS = {
+        "BrowserOS Dev Helper.app": "helper-entitlements.plist",
+        "BrowserOS Dev Helper (Renderer).app": "helper-renderer-entitlements.plist",
+        "BrowserOS Dev Helper (GPU).app": "helper-gpu-entitlements.plist",
+        "BrowserOS Dev Helper (Plugin).app": "helper-plugin-entitlements.plist",
+        "BrowserOS Dev Helper (Alerts).app": None,
+    }
+
+    def test_each_helper_is_signed_with_its_entitlements(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = Context(
+                chromium_src=Path(tmp) / "src",
+                architecture="arm64",
+                build_type="debug",
+            )
+            app_path = Path(tmp) / "out" / "BrowserOS Dev.app"
+            helpers_dir = (
+                app_path
+                / "Contents"
+                / "Frameworks"
+                / ctx.product.mac_framework_name(ctx.build_type)
+                / "Helpers"
+            )
+            for helper_name in self.HELPER_ENTITLEMENTS:
+                (helpers_dir / helper_name).mkdir(parents=True)
+            _write_exec(app_path / "Contents" / "MacOS" / "BrowserOS Dev")
+            calls = []
+
+            with mock.patch.object(
+                macos_module, "run_command", _fake_run_command(calls)
+            ):
+                self.assertTrue(
+                    macos_module.sign_all_components(
+                        app_path, "Developer ID Application", ctx.root_dir, ctx
+                    )
+                )
+
+            signed = {
+                Path(cmd[-1]).name: cmd
+                for cmd in calls
+                if cmd[0] == "codesign" and "--sign" in cmd
+            }
+            for helper_name, entitlements_name in self.HELPER_ENTITLEMENTS.items():
+                with self.subTest(helper=helper_name):
+                    cmd = signed[helper_name]
+                    if entitlements_name is None:
+                        self.assertNotIn("--entitlements", cmd)
+                    else:
+                        entitlements = Path(cmd[cmd.index("--entitlements") + 1])
+                        self.assertEqual(
+                            entitlements,
+                            ctx.get_entitlements_dir() / entitlements_name,
+                        )
+
+    def test_base_helper_entitlements_only_disable_library_validation(self):
+        entitlements_path = (
+            Path(__file__).resolve().parents[3]
+            / "resources"
+            / "entitlements"
+            / "helper-entitlements.plist"
+        )
+
+        with entitlements_path.open("rb") as handle:
+            entitlements = plistlib.load(handle)
+
+        self.assertEqual(
+            entitlements,
+            {"com.apple.security.cs.disable-library-validation": True},
+        )
 
 
 if __name__ == "__main__":

@@ -7,7 +7,12 @@ use crate::{
             prelude::{AgentSessionEnds, AgentSessionStarts, Tasks, ToolDispatches},
             tasks, tool_dispatches,
         },
+        pursue_runs::{PursueRun, pursue_outcome, pursue_run, pursue_step_share},
         session_efficiency_stats::ELIGIBLE_TOKEN_ESTIMATOR_VERSION,
+        ultrafast_runs::{
+            UltrafastRunStats, finished_without_agent, pursue_reads, ultrafast_run_stats,
+            ultrafast_runs,
+        },
     },
     error::AppResult,
     ids::DispatchId,
@@ -16,15 +21,36 @@ use browseros_mcp::token_estimate::estimate_tool_output_tokens;
 use rmcp::model::ContentBlock;
 use sea_orm::{
     ActiveValue::{NotSet, Set},
-    ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, FromQueryResult, QueryFilter, QueryOrder,
-    QuerySelect, Statement, TransactionTrait,
-    sea_query::{Condition, Expr, ExprTrait, Func, OnConflict},
+    ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, FromQueryResult, PaginatorTrait,
+    QueryFilter, QueryOrder, QuerySelect, Statement, TransactionTrait,
+    sea_query::{Condition, Expr, ExprTrait, Func, OnConflict, Query, SelectStatement},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::{HashMap, HashSet};
 use url::Url;
 
 pub use crate::db::entities::tool_dispatches::Model as ToolDispatchRow;
+
+/// A session where ultrafast did work: what it counts toward the savings totals, what neo
+/// measured, what it did with pursue, and when its last row was recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UltrafastSession {
+    pub session_id: String,
+    /// The measured stats plus the time of pursue calls recorded before pages were counted.
+    pub totals: UltrafastRunStats,
+    pub measured: Option<UltrafastRunStats>,
+    pub pursue: Option<PursueRun>,
+    /// How long each ultrafast run in the session took.
+    pub run_durations: Vec<i64>,
+    /// neo's browser steps during pursue and every browser step in the session, when neo took any.
+    pub pursue_step_share: Option<(i64, i64)>,
+    /// When neo's first and last ultrafast runs in the session started, not the agent's calls.
+    pub first_run_at: i64,
+    pub last_run_at: i64,
+    /// The site the task ran on, as the task list shows it.
+    pub site: Option<String>,
+}
 
 const ARGS_JSON_MAX: usize = 4096;
 const RESULT_META_MAX: usize = 4096;
@@ -33,6 +59,7 @@ const RESULT_STRUCTURED_KEYS_MAX: usize = 16;
 const RESULT_JSON_STRING_MAX: usize = 192;
 const SUSTAINED_ERROR_TAIL: usize = 3;
 const OPERATOR_CANCELLATION_REASON: &str = "Operation cancelled by the User";
+pub(crate) const SDK_RUN_ID_KEY: &str = "sdkRunId";
 
 #[derive(Clone)]
 pub struct AuditLog {
@@ -229,6 +256,14 @@ impl From<agent_session_ends::Model> for SessionEndEvent {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, FromQueryResult)]
+pub struct AuditAgentSummary {
+    pub slug: String,
+    pub label: String,
+    pub task_count: i64,
+    pub last_started_at: i64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListTasksResult {
@@ -236,14 +271,33 @@ pub struct ListTasksResult {
     pub next_cursor: Option<i64>,
 }
 
+/// How many times a session id was opened and closed. A session can still gain rows while any
+/// start lacks its end: teardown writes the end only after the session's in-flight calls have
+/// drained and been recorded, and a reused id (legacy transport) opens a second life after the
+/// first one ended.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionLifecycle {
+    pub starts: u64,
+    pub ends: u64,
+    /// When the latest end was recorded.
+    pub last_end_at: Option<i64>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ListTasksQuery {
     pub agent_id: Option<String>,
     pub slug: Option<String>,
+    /// Exact `clientInfo.name` a session's start recorded. Unlike `slug`, which follows a
+    /// declared `agentName` when there is one, this is what the client reported itself as.
+    pub client_name: Option<String>,
     pub status: Option<TaskStatus>,
+    /// Only tasks that failed or were stopped, the ones worth a second look.
+    pub needs_attention: bool,
     pub site: Option<String>,
     pub search: Option<String>,
     pub since: Option<i64>,
+    /// Inclusive upper bound on `started_at`, the mirror of `since`.
+    pub until: Option<i64>,
     pub cursor: Option<i64>,
     pub limit: Option<i64>,
 }
@@ -316,12 +370,22 @@ impl AuditLog {
             "cancellationReason": OPERATOR_CANCELLATION_REASON,
             "cancellationKind": "cockpit.operator-cancelled",
         });
+        let mut cancelled_meta: serde_json::Value =
+            serde_json::from_str(&result_meta(true, true, &structured_content, 1))?;
+        // Stop replaces the outcome. Keep the host label and run marker so
+        // readers can still recognize the parent and its recorded operations.
+        if let Some(name) = declared_task_name(std::slice::from_ref(&dispatch)) {
+            cancelled_meta["taskName"] = json!(name);
+        }
+        if let Some(marker) = sdk_run_marker(&dispatch) {
+            cancelled_meta[SDK_RUN_ID_KEY] = marker;
+        }
         let output_token_estimate =
             estimate_tool_output_tokens(&[ContentBlock::text(OPERATOR_CANCELLATION_REASON)]);
         ToolDispatches::update_many()
             .col_expr(
                 tool_dispatches::Column::ResultMeta,
-                Expr::value(Some(result_meta(true, true, &structured_content, 1))),
+                Expr::value(Some(cancelled_meta.to_string())),
             )
             .col_expr(
                 tool_dispatches::Column::ToolOutputTokenEstimate,
@@ -461,12 +525,12 @@ impl AuditLog {
         // row. An existence check would see the first end and skip the second start, so the
         // reused session would stay `live` forever, which is the exact state being repaired.
         //
-        // The end is stamped at `created_at + duration_ms`, not `created_at`. A dispatch row
-        // records when its tool *started*, so a session killed part way through a ninety
-        // second `run` would otherwise have its end backdated to before that run began.
-        // Local-tool rows stamp write time instead, where adding the duration overshoots by
-        // a few milliseconds; an upper bound on the last evidence of life is the right
-        // direction to err.
+        // The end is stamped at `created_at + duration_ms`, not `created_at`. A top-level
+        // dispatch row records when its tool *started*, so a session killed part way through
+        // a ninety second `run` would otherwise have its end backdated to before that run
+        // began. Steps inside a script stamp write time instead, where adding the duration
+        // overshoots by a few milliseconds; an upper bound on the last evidence of life is
+        // the right direction to err.
         let statement = Statement::from_sql_and_values(
             DbBackend::Sqlite,
             r"
@@ -582,24 +646,38 @@ impl AuditLog {
                         Expr::col(tasks::Column::Site).into(),
                         Expr::value(""),
                     ]))
-                    .like(pattern),
+                    .like(pattern.clone()),
                 );
             if !summary_matches.is_empty() {
                 any = any.add(tasks::Column::SessionId.is_in(summary_matches));
             }
-            any
+            // The label above prefers `clientInfo.title`, so the reported name is matched
+            // through the session's start rows.
+            any.add(tasks::Column::SessionId.in_subquery(sessions_started_by(
+                Func::lower(Expr::col(agent_session_starts::Column::ClientName)).like(pattern),
+            )))
         });
         let condition = Condition::all()
             .add(tasks::Column::DispatchCount.gt(0))
             .add_option(query.agent_id.map(|value| tasks::Column::AgentId.eq(value)))
             .add_option(query.slug.map(|value| tasks::Column::Slug.eq(value)))
+            .add_option(query.client_name.map(|value| {
+                tasks::Column::SessionId.in_subquery(sessions_started_by(
+                    agent_session_starts::Column::ClientName.eq(value),
+                ))
+            }))
             .add_option(
                 query
                     .status
                     .map(|value| tasks::Column::Status.eq(value.as_str())),
             )
+            .add_option(query.needs_attention.then(|| {
+                tasks::Column::Status
+                    .is_in([TaskStatus::Failed.as_str(), TaskStatus::Cancelled.as_str()])
+            }))
             .add_option(query.site.map(|value| tasks::Column::Site.eq(value)))
             .add_option(query.since.map(|value| tasks::Column::StartedAt.gte(value)))
+            .add_option(query.until.map(|value| tasks::Column::StartedAt.lte(value)))
             .add_option(search_condition)
             .add_option(query.cursor.map(|value| tasks::Column::CursorId.lt(value)));
         let mut tasks = Tasks::find()
@@ -619,6 +697,72 @@ impl AuditLog {
             None
         };
         Ok(ListTasksResult { tasks, next_cursor })
+    }
+
+    /// Every agent with a listable task, most tasks first. Covers the whole history rather than a
+    /// page, so History can offer all of them as filters.
+    pub async fn list_agents(&self) -> AppResult<Vec<AuditAgentSummary>> {
+        // SQLite fills a bare column in a MAX() aggregate from the row holding the maximum, so
+        // `label` is the one from the agent's most recent task.
+        let statement = Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            r"
+            SELECT slug,
+                   agent_label AS label,
+                   COUNT(*) AS task_count,
+                   MAX(started_at) AS last_started_at
+            FROM tasks
+            WHERE dispatch_count > 0
+            GROUP BY slug
+            ORDER BY task_count DESC, last_started_at DESC
+            ",
+            [],
+        );
+        Ok(AuditAgentSummary::find_by_statement(statement)
+            .all(self.db.connection())
+            .await?)
+    }
+
+    pub async fn session_lifecycle(&self, session_id: &str) -> AppResult<SessionLifecycle> {
+        let conn = self.db.connection();
+        let starts = AgentSessionStarts::find()
+            .filter(agent_session_starts::Column::SessionId.eq(session_id))
+            .count(conn)
+            .await?;
+        let ends = AgentSessionEnds::find()
+            .filter(agent_session_ends::Column::SessionId.eq(session_id))
+            .count(conn)
+            .await?;
+        let last_end_at = AgentSessionEnds::find()
+            .filter(agent_session_ends::Column::SessionId.eq(session_id))
+            .order_by_desc(agent_session_ends::Column::CreatedAt)
+            .one(conn)
+            .await?
+            .map(|end| end.created_at);
+        Ok(SessionLifecycle {
+            starts,
+            ends,
+            last_end_at,
+        })
+    }
+
+    /// The `clientInfo.name` each session's first start recorded, keyed by session id.
+    /// Dispatch rows carry a display label instead, which prefers `clientInfo.title`; sessions
+    /// with no start row are missing from the map.
+    pub async fn client_names(&self, session_ids: &[String]) -> AppResult<HashMap<String, String>> {
+        let mut names = HashMap::with_capacity(session_ids.len());
+        if session_ids.is_empty() {
+            return Ok(names);
+        }
+        let starts = AgentSessionStarts::find()
+            .filter(agent_session_starts::Column::SessionId.is_in(session_ids.iter().cloned()))
+            .order_by_asc(agent_session_starts::Column::Id)
+            .all(self.db.connection())
+            .await?;
+        for start in starts {
+            names.entry(start.session_id).or_insert(start.client_name);
+        }
+        Ok(names)
     }
 
     /// Returns the audit summary for one session without loading its dispatch history.
@@ -658,6 +802,168 @@ impl AuditLog {
             start_event,
             end_event,
         }))
+    }
+
+    /// Ultrafast stats for each listed session that had an ultrafast run (a skill run without the
+    /// agent, or a pursue that read the page); sessions without one are missing from the map.
+    pub async fn ultrafast_run_stats(
+        &self,
+        session_ids: &[String],
+    ) -> AppResult<HashMap<String, UltrafastRunStats>> {
+        if session_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let candidates = ToolDispatches::find()
+            .filter(tool_dispatches::Column::SessionId.is_in(session_ids.iter().cloned()))
+            .filter(tool_dispatches::Column::ToolName.is_in(["run_skill", "pursue"]))
+            .all(self.db.connection())
+            .await?;
+        Ok(self
+            .ultrafast_sessions(candidates)
+            .await?
+            .into_iter()
+            .filter_map(|session| session.measured.map(|stats| (session.session_id, stats)))
+            .collect())
+    }
+
+    /// What neo did with pursue in each listed session that had a pursue call finish or hand
+    /// back; sessions without one are missing from the map.
+    pub async fn pursue_runs(
+        &self,
+        session_ids: &[String],
+    ) -> AppResult<HashMap<String, PursueRun>> {
+        if session_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let conn = self.db.connection();
+        let with_pursue = ToolDispatches::find()
+            .filter(tool_dispatches::Column::SessionId.is_in(session_ids.iter().cloned()))
+            .filter(tool_dispatches::Column::ToolName.eq("pursue"))
+            .all(conn)
+            .await?
+            .into_iter()
+            .filter(|row| pursue_outcome(row).is_some())
+            .map(|row| row.session_id)
+            .collect::<std::collections::HashSet<_>>();
+        if with_pursue.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let rows = ToolDispatches::find()
+            .filter(tool_dispatches::Column::SessionId.is_in(with_pursue))
+            .filter(tool_dispatches::Column::ToolName.is_in(["pursue", "act", "navigate"]))
+            .order_by_asc(tool_dispatches::Column::CreatedAt)
+            .order_by_asc(tool_dispatches::Column::Id)
+            .all(conn)
+            .await?;
+        let mut grouped: HashMap<String, Vec<ToolDispatchRow>> = HashMap::new();
+        for row in rows {
+            grouped.entry(row.session_id.clone()).or_default().push(row);
+        }
+        Ok(grouped
+            .into_iter()
+            .filter_map(|(session_id, rows)| pursue_run(&rows).map(|run| (session_id, run)))
+            .collect())
+    }
+
+    /// Every session where ultrafast did work (a skill that ran without the agent, or a pursue
+    /// that finished or handed back), newest run first.
+    pub async fn all_ultrafast_sessions(&self) -> AppResult<Vec<UltrafastSession>> {
+        let candidates = ToolDispatches::find()
+            .filter(tool_dispatches::Column::ToolName.is_in(["run_skill", "pursue"]))
+            .all(self.db.connection())
+            .await?;
+        let mut sessions = self.ultrafast_sessions(candidates).await?;
+        sessions.sort_by(|a, b| {
+            b.last_run_at
+                .cmp(&a.last_run_at)
+                .then_with(|| b.session_id.cmp(&a.session_id))
+        });
+        Ok(sessions)
+    }
+
+    /// The listed sessions where ultrafast did work, such as the ones about to be deleted.
+    pub async fn ultrafast_sessions_in(
+        &self,
+        session_ids: &[String],
+    ) -> AppResult<Vec<UltrafastSession>> {
+        if session_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let candidates = ToolDispatches::find()
+            .filter(tool_dispatches::Column::SessionId.is_in(session_ids.iter().cloned()))
+            .filter(tool_dispatches::Column::ToolName.is_in(["run_skill", "pursue"]))
+            .all(self.db.connection())
+            .await?;
+        self.ultrafast_sessions(candidates).await
+    }
+
+    /// Loads the sessions whose `run_skill` or `pursue` rows show ultrafast did work and derives
+    /// each one's stats and pursue steps from all of its rows.
+    async fn ultrafast_sessions(
+        &self,
+        candidates: Vec<ToolDispatchRow>,
+    ) -> AppResult<Vec<UltrafastSession>> {
+        let mut sessions = Vec::new();
+        let with_runs = candidates
+            .into_iter()
+            .filter(|row| {
+                (row.tool_name == "run_skill" && finished_without_agent(row))
+                    || pursue_reads(row).is_some()
+                    || pursue_outcome(row).is_some()
+            })
+            .map(|row| row.session_id)
+            .collect::<std::collections::HashSet<_>>();
+        if with_runs.is_empty() {
+            return Ok(sessions);
+        }
+        let conn = self.db.connection();
+        let sites = Tasks::find()
+            .filter(tasks::Column::SessionId.is_in(with_runs.iter().cloned()))
+            .all(conn)
+            .await?
+            .into_iter()
+            .filter_map(|task| Some((task.session_id, task.site?)))
+            .collect::<HashMap<_, _>>();
+        let rows = ToolDispatches::find()
+            .filter(tool_dispatches::Column::SessionId.is_in(with_runs))
+            .order_by_asc(tool_dispatches::Column::CreatedAt)
+            .order_by_asc(tool_dispatches::Column::Id)
+            .all(conn)
+            .await?;
+        let mut grouped: HashMap<String, Vec<ToolDispatchRow>> = HashMap::new();
+        for row in rows {
+            grouped.entry(row.session_id.clone()).or_default().push(row);
+        }
+        for (session_id, dispatches) in grouped {
+            let measured = ultrafast_run_stats(&dispatches);
+            let pursue = pursue_run(&dispatches);
+            if measured.is_none() && pursue.is_none() {
+                continue;
+            }
+            // Pursue calls from before pages were counted still add the time neo worked.
+            let unmeasured_ms = dispatches
+                .iter()
+                .filter(|row| pursue_outcome(row).is_some() && pursue_reads(row).is_none())
+                .map(|row| row.duration_ms.unwrap_or(0).max(0))
+                .fold(0_i64, i64::saturating_add);
+            let mut totals = measured.unwrap_or_default();
+            totals.duration_ms = totals.duration_ms.saturating_add(unmeasured_ms);
+            let runs = ultrafast_runs(&dispatches);
+            let first_run_at = runs.iter().map(|run| run.at).min().unwrap_or(0);
+            let last_run_at = runs.iter().map(|run| run.at).max().unwrap_or(0);
+            sessions.push(UltrafastSession {
+                site: sites.get(&session_id).cloned(),
+                session_id,
+                totals,
+                measured,
+                pursue,
+                run_durations: runs.iter().map(|run| run.duration_ms).collect(),
+                pursue_step_share: pursue_step_share(&dispatches),
+                first_run_at,
+                last_run_at,
+            });
+        }
+        Ok(sessions)
     }
 
     pub async fn list_session_screenshots(
@@ -775,15 +1081,31 @@ async fn recompute_task<C: ConnectionTrait>(conn: &C, session_id: &str) -> AppRe
         .or_else(|| start.as_ref().map(|event| event.agent_label.clone()))
         .unwrap_or_else(|| "agent".to_string());
     let site = first_site_of(&dispatches);
-    let title = site
-        .as_ref()
-        .map(|site| format!("Browsed {site}"))
+    let title = declared_task_name(&dispatches)
+        .or_else(|| site.as_ref().map(|site| format!("Browsed {site}")))
         .unwrap_or_else(|| format!("Session on {agent_label}"));
     let cursor_id = last_dispatch.map(|row| row.id).unwrap_or(0);
     let last_at = last_dispatch
         .map(|row| row.created_at)
         .unwrap_or(started_at);
-    let duration_ms = ended_at.unwrap_or(last_at).saturating_sub(started_at);
+    // Active span: first activity to the last tool finishing. The session-end timestamp is the
+    // retirement moment (idle sweep / stop), not when work stopped, so it must not inflate the
+    // duration with the idle tail before teardown.
+    // Child steps inside a script stamp their write (completion) time, so created_at is already
+    // their end; adding duration would double-count a slow child (e.g. a long wait inside a run).
+    // Top-level rows stamp the tool start, so their end is created_at + duration.
+    let last_activity_end = dispatches
+        .iter()
+        .map(|row| {
+            if row.parent_dispatch_id.is_some() {
+                row.created_at
+            } else {
+                row.created_at + row.duration_ms.unwrap_or(0)
+            }
+        })
+        .max()
+        .unwrap_or(last_at);
+    let duration_ms = last_activity_end.saturating_sub(started_at).max(0);
     let error_count = dispatches
         .iter()
         .filter(|row| result_is_error(row.result_meta.as_deref()))
@@ -881,6 +1203,16 @@ async fn query_dispatches_for_session<C: ConnectionTrait>(
         .await?)
 }
 
+/// `SELECT session_id FROM agent_session_starts WHERE <condition>`, for filtering tasks by
+/// what their start rows recorded.
+fn sessions_started_by(condition: impl sea_orm::sea_query::IntoCondition) -> SelectStatement {
+    Query::select()
+        .column(agent_session_starts::Column::SessionId)
+        .from(AgentSessionStarts)
+        .cond_where(condition)
+        .to_owned()
+}
+
 async fn query_start<C: ConnectionTrait>(
     conn: &C,
     session_id: &str,
@@ -903,17 +1235,46 @@ async fn query_end<C: ConnectionTrait>(
         .await?)
 }
 
+/// The SDK writer leaves the marker present even if it never received an engine run ID.
+fn sdk_run_marker(row: &ToolDispatchRow) -> Option<serde_json::Value> {
+    if row.tool_name != "run" || row.parent_dispatch_id.is_some() {
+        return None;
+    }
+    let mut meta: serde_json::Value = serde_json::from_str(row.result_meta.as_deref()?).ok()?;
+    meta.as_object_mut()?.remove(SDK_RUN_ID_KEY)
+}
+
 fn derive_status(dispatches: &[ToolDispatchRow], end: Option<&SessionEndEvent>) -> TaskStatus {
     let Some(end) = end else {
         return TaskStatus::Live;
     };
+    // Catalog script children count toward the error tail. The SDK parent
+    // records the outcome of the whole run, so exclude only its correlated
+    // operations.
+    let sdk_parents: HashSet<&str> = dispatches
+        .iter()
+        .filter_map(|row| {
+            sdk_run_marker(row)?;
+            row.dispatch_id.as_deref()
+        })
+        .collect();
+    let tail = dispatches
+        .iter()
+        .rev()
+        .filter(|row| {
+            !row.parent_dispatch_id
+                .as_deref()
+                .is_some_and(|parent| sdk_parents.contains(parent))
+        })
+        .take(SUSTAINED_ERROR_TAIL)
+        .collect::<Vec<_>>();
     match end.kind.as_str() {
         "cancelled" => TaskStatus::Cancelled,
-        "errored" if dispatches.is_empty() => TaskStatus::Failed,
-        "closed" if dispatches.is_empty() => TaskStatus::Done,
+        "errored" if tail.is_empty() => TaskStatus::Failed,
+        "closed" if tail.is_empty() => TaskStatus::Done,
         "closed" | "errored"
-            if dispatches.len() >= SUSTAINED_ERROR_TAIL
-                && dispatches[dispatches.len() - SUSTAINED_ERROR_TAIL..]
+            if tail.len() == SUSTAINED_ERROR_TAIL
+                && tail
                     .iter()
                     .all(|row| result_is_error(row.result_meta.as_deref())) =>
         {
@@ -924,10 +1285,44 @@ fn derive_status(dispatches: &[ToolDispatchRow], end: Option<&SessionEndEvent>) 
     }
 }
 
+/// Audit rows sort by run start. Use the recorded completion time for overlapping
+/// declarations; row identity breaks equal-millisecond ties in audit arrival order.
+fn declared_task_name(dispatches: &[ToolDispatchRow]) -> Option<String> {
+    dispatches
+        .iter()
+        .filter(|row| row.tool_name == "run" && row.parent_dispatch_id.is_none())
+        .filter_map(|row| {
+            let meta =
+                serde_json::from_str::<serde_json::Value>(row.result_meta.as_deref()?).ok()?;
+            let name = meta
+                .get("taskName")
+                .and_then(serde_json::Value::as_str)
+                .filter(|name| !name.is_empty())?
+                .to_owned();
+            Some((row, name))
+        })
+        .max_by_key(|(row, _)| {
+            (
+                row.created_at
+                    .saturating_add(row.duration_ms.unwrap_or(0).max(0)),
+                row.id,
+            )
+        })
+        .map(|(_, name)| name)
+}
+
 fn first_site_of(dispatches: &[ToolDispatchRow]) -> Option<String> {
     for row in dispatches {
         if let Some(url) = row.url.as_deref().and_then(hostname_of) {
             return Some(url);
+        }
+        // SDK rows have no URL. Their host-only metadata keeps skill drafts
+        // working without persisting page values or changing first-site order.
+        if let Some(host) = row.result_meta.as_deref().and_then(|raw| {
+            let meta: serde_json::Value = serde_json::from_str(raw).ok()?;
+            meta.get("siteHost")?.as_str().map(str::to_owned)
+        }) {
+            return Some(host);
         }
     }
     for row in dispatches {
@@ -981,22 +1376,80 @@ pub fn bounded_args_json(value: &serde_json::Value) -> String {
 /// dropped on purpose so the ledger leaks neither the value nor its size.
 const REDACTED_MARKER: &str = "[redacted]";
 
-/// Like `bounded_args_json`, but first strips secret values the tool flagged. For a
-/// sensitive `fill`, only the values of the flagged refs are replaced (sibling
-/// fields such as a username stay readable); `redact_all_values` replaces every
-/// `value`/`text`/`fields[].value`, used when the target carried no ref to key on.
+/// Scrubs explicit password fields even without runtime hints, before bounding.
+/// Hints additionally redact selected field values or all values/script source.
+/// Typed credential metadata remains readable; raw CDP strings use the separate
+/// context-aware script boundary below, including when their JSON is malformed.
 pub fn redacted_args_json(
     value: &serde_json::Value,
     hints: Option<&browseros_mcp::AuditHints>,
 ) -> String {
-    match hints {
-        Some(hints) if hints.redact_all_values || !hints.sensitive_refs.is_empty() => {
-            let mut redacted = value.clone();
-            redact_args(&mut redacted, hints);
-            bounded_args_json(&redacted)
-        }
-        _ => bounded_args_json(value),
+    // Explicit password fields are sensitive even when admission/cancellation
+    // prevented the handler from supplying runtime hints. Scrub before bounding,
+    // since truncation can otherwise persist a prefix of the secret.
+    let mut redacted = value.clone();
+    redact_secret_fields(&mut redacted);
+    if let Some(hints) = hints {
+        redact_args(&mut redacted, hints);
     }
+    bounded_args_json(&redacted)
+}
+
+/// Script CDP parameters can be malformed, so parsing cannot authorize keeping
+/// their bytes. Password and card params are omitted wholesale at this string
+/// boundary; typed tool options keep metadata and scrub password and card fields.
+pub fn redacted_script_args(method: &str, args: &serde_json::Value) -> String {
+    let mut sanitized = args.clone();
+    if let Some(values) = sanitized.as_array_mut()
+        && browseros_mcp::tools::sensitive::is_sensitive_primitive(method, values)
+    {
+        let parameter = match method {
+            "cdp" => Some(1),
+            "cdpJsonForPage" => Some(2),
+            _ => None,
+        };
+        if let Some(parameter) = parameter.and_then(|index| values.get_mut(index)) {
+            *parameter = json!(REDACTED_MARKER);
+        }
+    }
+    redacted_args_json(&sanitized, None)
+}
+
+fn redact_secret_fields(value: &mut serde_json::Value) -> bool {
+    let mut changed = false;
+    match value {
+        serde_json::Value::Object(object) => {
+            for (key, value) in object {
+                // `card` holds a card number and security code.
+                if key == "password" || key == "card" {
+                    *value = json!(REDACTED_MARKER);
+                    changed = true;
+                } else {
+                    changed |= redact_secret_fields(value);
+                }
+            }
+        }
+        serde_json::Value::Array(values) => {
+            for value in values {
+                changed |= redact_secret_fields(value);
+            }
+        }
+        serde_json::Value::String(text) => {
+            // Raw CDP paramsJson crosses as a serialized object in an argument
+            // array. Preserve other strings byte-for-byte, including JSON whose
+            // formatting the script might rely on. Parent source uses its hint.
+            if let Ok(mut nested) = serde_json::from_str::<serde_json::Value>(text)
+                && (nested.is_object() || nested.is_array())
+                && redact_secret_fields(&mut nested)
+                && let Ok(scrubbed) = serde_json::to_string(&nested)
+            {
+                *text = scrubbed;
+                changed = true;
+            }
+        }
+        _ => {}
+    }
+    changed
 }
 
 fn redact_args(value: &mut serde_json::Value, hints: &browseros_mcp::AuditHints) {
@@ -1009,7 +1462,7 @@ fn redact_args(value: &mut serde_json::Value, hints: &browseros_mcp::AuditHints)
             .and_then(serde_json::Value::as_str)
             .is_some_and(|ref_id| hints.sensitive_refs.iter().any(|r| r == ref_id));
     if redact_top {
-        for key in ["value", "text"] {
+        for key in ["value", "text", "code"] {
             if object.contains_key(key) {
                 object.insert(key.to_string(), json!(REDACTED_MARKER));
             }
@@ -1059,6 +1512,32 @@ pub fn result_meta(
     {
         summary["cancellationKind"] = json!(bounded_json_string(cancellation_kind));
     }
+    // Preserve only the interruption marker, never filesystem paths or chooser node ids.
+    // The extension renders selection as a separate step from opening the chooser.
+    if structured_content
+        .get("fileChooserOpen")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        summary["fileChooserOpen"] = json!(true);
+    }
+    // pursue's ending, so the task timeline can tell a hand back from a finish.
+    if let Some(outcome) = structured_content
+        .get("outcome")
+        .and_then(serde_json::Value::as_str)
+        .filter(|outcome| matches!(*outcome, "completed" | "handed_back" | "cancelled"))
+    {
+        summary["outcome"] = json!(outcome);
+        // What neo read itself during the run, for the session's ultrafast numbers.
+        for key in ["pagesRead", "pageTokens"] {
+            if let Some(count) = structured_content
+                .get(key)
+                .and_then(serde_json::Value::as_u64)
+            {
+                summary[key] = json!(count);
+            }
+        }
+    }
     let serialized = summary.to_string();
     debug_assert!(serialized.len() <= RESULT_META_MAX);
     serialized
@@ -1100,8 +1579,8 @@ fn truncate_utf8(value: &str, max_bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        AuditLog, ListTasksQuery, RecordToolDispatchInput, TaskStatus, bounded_args_json,
-        redacted_args_json, result_meta,
+        AuditLog, ListTasksQuery, RecordToolDispatchInput, SDK_RUN_ID_KEY, TaskStatus,
+        bounded_args_json, redacted_args_json, result_meta,
     };
     use crate::db::{DATABASE_FILENAME, Database};
     use browseros_mcp::AuditHints;
@@ -1124,6 +1603,57 @@ mod tests {
     fn parse(json_text: &str) -> serde_json::Value {
         serde_json::from_str(json_text)
             .unwrap_or_else(|err| panic!("args_json is valid JSON: {err}"))
+    }
+
+    #[test]
+    fn malformed_credential_cdp_parameters_are_redacted_before_parsing() {
+        let args = json!([
+            1,
+            "Passwords.fillCredential",
+            "{\"password\":\"synthetic-malformed-secret\",}"
+        ]);
+        let out = super::redacted_script_args("cdpJsonForPage", &args);
+        assert!(!out.contains("synthetic-malformed-secret"));
+        assert!(out.contains("Passwords.fillCredential"));
+        assert!(out.contains("[redacted]"));
+    }
+
+    #[test]
+    fn malformed_card_cdp_parameters_are_redacted_before_parsing() {
+        for method in ["Payments.fillCard", "Autofill.trigger"] {
+            let args = json!([1, method, "{\"card\":{\"number\":\"4111111111111111\",}"]);
+            let out = super::redacted_script_args("cdpJsonForPage", &args);
+            assert!(!out.contains("4111111111111111"));
+            assert!(out.contains(method));
+            assert!(out.contains("[redacted]"));
+        }
+    }
+
+    #[test]
+    fn redacts_card_objects_in_tool_options() {
+        let args = json!({
+            "action": "fill",
+            "page": 1,
+            "card": {"number": "4111111111111111", "expiryMonth": 12, "expiryYear": 2030, "cvc": "987"}
+        });
+        let output = redacted_args_json(&args, None);
+        assert!(!output.contains("4111111111111111"));
+        assert!(!output.contains("987"));
+        assert!(output.contains("\"action\":\"fill\""));
+        assert!(output.contains("[redacted]"));
+    }
+
+    #[test]
+    fn redacts_passwords_in_script_arrays_and_serialized_cdp_parameters() {
+        let args = json!([
+            1,
+            "Passwords.fillCredential",
+            json!({"username":"synthetic-user", "password":"synthetic-cdp-secret"}).to_string()
+        ]);
+        let output = redacted_args_json(&args, None);
+        assert!(!output.contains("synthetic-cdp-secret"));
+        assert!(output.contains("synthetic-user"));
+        assert!(output.contains("[redacted]"));
     }
 
     #[test]
@@ -1246,6 +1776,36 @@ mod tests {
 
         assert!(meta.len() <= 4096);
         serde_json::from_str::<serde_json::Value>(&meta)?;
+        Ok(())
+    }
+
+    #[test]
+    fn result_metadata_keeps_only_a_known_pursue_outcome() -> anyhow::Result<()> {
+        let handed_back = result_meta(false, false, &json!({ "outcome": "handed_back" }), 1);
+        let free_text = result_meta(false, false, &json!({ "outcome": "anything else" }), 1);
+
+        let handed_back: serde_json::Value = serde_json::from_str(&handed_back)?;
+        let free_text: serde_json::Value = serde_json::from_str(&free_text)?;
+        assert_eq!(handed_back["outcome"], "handed_back");
+        assert!(free_text.get("outcome").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn result_metadata_keeps_what_pursue_read() -> anyhow::Result<()> {
+        let pursued = result_meta(
+            false,
+            false,
+            &json!({ "outcome": "completed", "pagesRead": 5, "pageTokens": 18_204 }),
+            1,
+        );
+        let other_tool = result_meta(false, false, &json!({ "pagesRead": 5 }), 1);
+
+        let pursued: serde_json::Value = serde_json::from_str(&pursued)?;
+        let other_tool: serde_json::Value = serde_json::from_str(&other_tool)?;
+        assert_eq!(pursued["pagesRead"], 5);
+        assert_eq!(pursued["pageTokens"], 18_204);
+        assert!(other_tool.get("pagesRead").is_none());
         Ok(())
     }
 
@@ -1526,6 +2086,85 @@ mod tests {
         Ok(())
     }
 
+    /// Duration measures the active span (first activity to the last tool finishing), not the
+    /// wall-clock to teardown. Idle auto-complete stamps the session-end event minutes after the
+    /// last tool, so that idle tail must not inflate the reported duration.
+    #[tokio::test]
+    async fn duration_excludes_the_idle_tail_before_teardown() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let audit = AuditLog::new(Database::open(dir.path().join(DATABASE_FILENAME)).await?);
+
+        // No session start row, so the span is anchored on the first dispatch. Both dispatches are
+        // stamped in the past; the end event below is stamped at now(), the idle tail.
+        const BASE: i64 = 1_700_000_000_000;
+        let mut first = dispatch("idle", "https://one.example.com", false);
+        first.created_at = Some(BASE);
+        first.duration_ms = 10;
+        audit.record_tool_dispatch(first).await?;
+        let mut last = dispatch("idle", "https://two.example.com", false);
+        last.created_at = Some(BASE + 5_000);
+        last.duration_ms = 200;
+        audit.record_tool_dispatch(last).await?;
+
+        audit
+            .record_session_end("idle", "closed", Some("idle auto-complete"))
+            .await?;
+
+        let task = audit
+            .get_task("idle")
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("task missing"))?;
+        // Active span: (last dispatch created_at + its duration) - first dispatch created_at.
+        assert_eq!(
+            task.summary.duration_ms, 5_200,
+            "duration must be the active span, not the wall-clock including the idle tail"
+        );
+        let ended_at = task
+            .summary
+            .ended_at
+            .ok_or_else(|| anyhow::anyhow!("end missing"))?;
+        assert!(
+            ended_at > BASE + 5_200,
+            "the late end event ({ended_at}) is the retirement moment, well past the active span"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn duration_excludes_a_slow_completion_stamped_child() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let audit = AuditLog::new(Database::open(dir.path().join(DATABASE_FILENAME)).await?);
+
+        // A top-level script stamps its tool START, so its end is created_at + duration. A child
+        // step inside the script stamps its WRITE (completion) time, so its created_at is already
+        // its end; adding its duration would double-count it. Here a 30s child inside a 2s script
+        // must not inflate the active span.
+        const BASE: i64 = 1_700_000_000_000;
+        let mut script = dispatch("slow-child", "https://script.example.com", false);
+        script.created_at = Some(BASE);
+        script.duration_ms = 2_000;
+        let script_id = script.dispatch_id.clone();
+        audit.record_tool_dispatch(script).await?;
+
+        let mut child = dispatch("slow-child", "https://child.example.com", false);
+        child.created_at = Some(BASE + 1_900);
+        child.duration_ms = 30_000;
+        child.parent_dispatch_id = Some(script_id);
+        audit.record_tool_dispatch(child).await?;
+
+        let task = audit
+            .get_task("slow-child")
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("task missing"))?;
+        // Active span is the top-level script's end (BASE + 2_000) minus its start (BASE), not the
+        // child overshoot (BASE + 1_900 + 30_000 - BASE = 31_900).
+        assert_eq!(
+            task.summary.duration_ms, 2_000,
+            "a slow completion-stamped child must not inflate the active span"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn task_summary_reports_unmeasured_for_any_legacy_dispatch() -> anyhow::Result<()> {
         let dir = tempdir()?;
@@ -1614,6 +2253,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn operator_cancellation_preserves_the_sdk_marker_and_task_name() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let audit = AuditLog::new(Database::open(dir.path().join(DATABASE_FILENAME)).await?);
+        for (session_id, end_kind, expected_status, marker) in [
+            (
+                "named-closed",
+                "closed",
+                TaskStatus::Done,
+                Some(json!("sdk-1")),
+            ),
+            (
+                "named-cancelled",
+                "cancelled",
+                TaskStatus::Cancelled,
+                Some(json!(null)),
+            ),
+            ("named-catalog", "closed", TaskStatus::Done, None),
+        ] {
+            let mut run = dispatch(session_id, "https://example.com", false);
+            run.tool_name = "run".to_string();
+            let mut meta = json!({
+                "isError": false,
+                "taskName": "submit-local-request",
+                "unrelatedResult": "must not survive cancellation",
+            });
+            if let Some(marker) = &marker {
+                meta[SDK_RUN_ID_KEY] = marker.clone();
+            }
+            run.result_meta = meta.to_string();
+            let dispatch_id = run.dispatch_id.clone();
+            audit.record_tool_dispatch(run).await?;
+            audit.record_session_end(session_id, end_kind, None).await?;
+
+            for _ in 0..2 {
+                assert!(audit.mark_dispatch_operator_cancelled(&dispatch_id).await?);
+                let summary = audit
+                    .get_task_summary(session_id)
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("named task missing"))?;
+                assert_eq!(summary.title, "submit-local-request");
+                assert_eq!(summary.status, expected_status);
+                let rows = audit.list_dispatches(Default::default()).await?.rows;
+                let row = rows
+                    .iter()
+                    .find(|row| row.dispatch_id.as_deref() == Some(dispatch_id.as_str()))
+                    .ok_or_else(|| anyhow::anyhow!("cancelled dispatch missing"))?;
+                let meta = parse(row.result_meta.as_deref().unwrap_or("null"));
+                assert_eq!(meta["taskName"], "submit-local-request");
+                assert_eq!(meta.get(SDK_RUN_ID_KEY), marker.as_ref());
+                assert_eq!(meta["isError"], true);
+                assert_eq!(meta["cancelled"], true);
+                assert_eq!(meta["cancellationKind"], "cockpit.operator-cancelled");
+                assert!(meta.get("unrelatedResult").is_none());
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn migrations_and_dispatch_pagination_work() -> anyhow::Result<()> {
         let dir = tempdir()?;
         let audit = AuditLog::new(Database::open(dir.path().join(DATABASE_FILENAME)).await?);
@@ -1675,6 +2373,91 @@ mod tests {
             .await?;
         assert_eq!(failed.tasks.len(), 1);
         assert_eq!(failed.tasks[0].session_id, "b1");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn agents_cover_the_whole_history_with_their_latest_label() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let audit = AuditLog::new(Database::open(dir.path().join(DATABASE_FILENAME)).await?);
+        for (session, slug, label, at) in [
+            ("c1", "claude-code", "Claude", 1_000),
+            ("x1", "codex", "Codex", 2_000),
+            ("c2", "claude-code", "Claude Code", 3_000),
+        ] {
+            audit
+                .record_tool_dispatch(RecordToolDispatchInput {
+                    slug: slug.to_string(),
+                    agent_label: label.to_string(),
+                    created_at: Some(at),
+                    ..dispatch(session, "https://example.com", false)
+                })
+                .await?;
+        }
+        // A session that never dispatched has no task in History, so its agent is left out.
+        audit
+            .record_session_start("z1", "agent-z", "zed", "Zed", "zed", "1.0")
+            .await?;
+
+        let agents = audit.list_agents().await?;
+        let rows = agents
+            .iter()
+            .map(|agent| {
+                (
+                    agent.slug.as_str(),
+                    agent.label.as_str(),
+                    agent.task_count,
+                    agent.last_started_at,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rows,
+            [
+                ("claude-code", "Claude Code", 2, 3_000),
+                ("codex", "Codex", 1, 2_000),
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn needs_attention_pages_only_failed_and_stopped_tasks() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let audit = AuditLog::new(Database::open(dir.path().join(DATABASE_FILENAME)).await?);
+        // f1 failed (three errors), d1 finished, f2 was stopped, d2 finished.
+        for _ in 0..3 {
+            audit
+                .record_tool_dispatch(dispatch("f1", "https://example.com", true))
+                .await?;
+        }
+        audit.record_session_end("f1", "closed", None).await?;
+        for (session, end) in [("d1", "closed"), ("f2", "cancelled"), ("d2", "closed")] {
+            audit
+                .record_tool_dispatch(dispatch(session, "https://example.com", false))
+                .await?;
+            audit.record_session_end(session, end, None).await?;
+        }
+        let first = audit
+            .list_tasks(ListTasksQuery {
+                needs_attention: true,
+                limit: Some(1),
+                ..Default::default()
+            })
+            .await?;
+        assert_eq!(first.tasks.len(), 1);
+        assert_eq!(first.tasks[0].session_id, "f2");
+        let second = audit
+            .list_tasks(ListTasksQuery {
+                needs_attention: true,
+                cursor: first.next_cursor,
+                limit: Some(1),
+                ..Default::default()
+            })
+            .await?;
+        assert_eq!(second.tasks.len(), 1);
+        assert_eq!(second.tasks[0].session_id, "f1");
+        assert_eq!(second.next_cursor, None);
         Ok(())
     }
 
@@ -1764,6 +2547,133 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sdk_site_metadata_survives_without_page_values() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let audit = AuditLog::new(Database::open(dir.path().join(DATABASE_FILENAME)).await?);
+        let mut run = dispatch("sdk-site", "https://unused.example.com/private", false);
+        run.tool_name = "run".to_string();
+        run.url = None;
+        run.title = None;
+        run.args_json = json!({"code": "[redacted]"}).to_string();
+        run.result_meta = json!({"isError": false}).to_string();
+        let parent = run.dispatch_id.clone();
+        audit.record_tool_dispatch(run.clone()).await?;
+        run.dispatch_id = crate::ids::DispatchId::new();
+        run.parent_dispatch_id = Some(parent);
+        run.tool_name = "nav.goto".to_string();
+        run.result_meta = json!({"isError": false, "siteHost": "shop.example.com"}).to_string();
+        audit.record_tool_dispatch(run).await?;
+        audit.record_session_end("sdk-site", "closed", None).await?;
+        let task = audit
+            .get_task("sdk-site")
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("task missing"))?;
+        assert_eq!(task.summary.site.as_deref(), Some("shop.example.com"));
+        assert!(
+            task.dispatches
+                .iter()
+                .all(|row| row.url.is_none() && row.title.is_none())
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_last_declared_sdk_task_name_survives_later_rows_and_closure() -> anyhow::Result<()>
+    {
+        let dir = tempdir()?;
+        let audit = AuditLog::new(Database::open(dir.path().join(DATABASE_FILENAME)).await?);
+        for (index, name, is_error) in [
+            (0, Some("first-task"), false),
+            (1, Some("failed-task"), true),
+            (2, None, false),
+        ] {
+            let mut run = dispatch("named-sdk", "https://example.com", is_error);
+            run.tool_name = "run".to_string();
+            run.created_at = Some(1000 + index * 10);
+            run.result_meta = json!({ "taskName": name, "isError": is_error }).to_string();
+            let parent = run.dispatch_id.clone();
+            audit.record_tool_dispatch(run).await?;
+
+            let mut child = dispatch("named-sdk", "https://example.com", false);
+            child.tool_name = "run".to_string();
+            child.created_at = Some(1001 + index * 10);
+            child.parent_dispatch_id = Some(parent);
+            child.result_meta = json!({ "taskName": "child-name" }).to_string();
+            audit.record_tool_dispatch(child).await?;
+        }
+        audit
+            .set_task_summary("named-sdk", "A separate searchable summary")
+            .await?;
+        audit
+            .record_session_end("named-sdk", "closed", None)
+            .await?;
+
+        let summary = audit
+            .get_task_summary("named-sdk")
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("named SDK task missing"))?;
+        assert_eq!(summary.title, "failed-task");
+        assert_eq!(
+            summary.task_summary.as_deref(),
+            Some("A separate searchable summary")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn task_names_follow_run_completion_instead_of_start_order() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let audit = AuditLog::new(Database::open(dir.path().join(DATABASE_FILENAME)).await?);
+        for (started_at, duration_ms, name) in
+            [(2000, 100, "finishes-first"), (1000, 2000, "finishes-last")]
+        {
+            let mut run = dispatch("overlapping-names", "https://example.com", false);
+            run.tool_name = "run".to_string();
+            run.created_at = Some(started_at);
+            run.duration_ms = duration_ms;
+            run.result_meta = json!({ "taskName": name }).to_string();
+            audit.record_tool_dispatch(run).await?;
+        }
+        audit
+            .record_session_end("overlapping-names", "closed", None)
+            .await?;
+        let summary = audit
+            .get_task_summary("overlapping-names")
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("overlapping task missing"))?;
+        assert_eq!(summary.title, "finishes-last");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn legacy_names_and_summaries_keep_the_site_client_title_fallback() -> anyhow::Result<()>
+    {
+        let dir = tempdir()?;
+        let audit = AuditLog::new(Database::open(dir.path().join(DATABASE_FILENAME)).await?);
+        for (session_id, url, expected) in [
+            ("legacy-site", "https://example.com", "Browsed example.com"),
+            ("legacy-client", "about:blank", "Session on Agent"),
+        ] {
+            let mut legacy = dispatch(session_id, url, false);
+            legacy.tool_name = "name_session".to_string();
+            legacy.args_json = json!({ "name": "legacy-name" }).to_string();
+            legacy.result_meta = json!({ "taskName": "non-run-name" }).to_string();
+            audit.record_tool_dispatch(legacy).await?;
+            audit
+                .set_task_summary(session_id, "An existing prose summary")
+                .await?;
+            audit.record_session_end(session_id, "closed", None).await?;
+
+            let summary = audit
+                .get_task_summary(session_id)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("legacy task missing"))?;
+            assert_eq!(summary.title, expected);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn completed_session_failure_requires_three_error_tail() -> anyhow::Result<()> {
         let dir = tempdir()?;
         let audit = AuditLog::new(Database::open(dir.path().join(DATABASE_FILENAME)).await?);
@@ -1792,6 +2702,95 @@ mod tests {
             .ok_or_else(|| anyhow::anyhow!("three-error task missing"))?;
         assert_eq!(three_errors.status, TaskStatus::Failed);
         assert_eq!(three_errors.error_count, 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_sdk_children_are_excluded_from_the_run_error_tail() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let audit = AuditLog::new(Database::open(dir.path().join(DATABASE_FILENAME)).await?);
+        for (case, outcomes, expected) in [
+            ("two", vec![false, true, true], TaskStatus::Done),
+            ("three", vec![false, true, true, true], TaskStatus::Failed),
+            ("recovered", vec![true, true, true, false], TaskStatus::Done),
+        ] {
+            for (recording, sdk_run, children, expected) in [
+                ("standalone", false, false, expected),
+                ("sdk", true, true, expected),
+                ("catalog", false, true, TaskStatus::Done),
+            ] {
+                let session_id = format!("{case}-{recording}");
+                for (index, is_error) in outcomes.iter().enumerate() {
+                    let mut run = dispatch(&session_id, "https://example.com", *is_error);
+                    run.tool_name = "run".to_string();
+                    run.created_at = Some(1000 + i64::try_from(index)? * 10);
+                    if sdk_run {
+                        run.result_meta = json!({
+                            "isError": is_error,
+                            (SDK_RUN_ID_KEY): format!("sdk-{index}"),
+                        })
+                        .to_string();
+                    }
+                    let parent = run.dispatch_id.clone();
+                    audit.record_tool_dispatch(run).await?;
+                    if children {
+                        // The same successful child breaks a catalog error tail
+                        // and leaves an SDK error tail intact.
+                        for (offset, child_error) in [(1, true), (2, false)] {
+                            let mut step =
+                                dispatch(&session_id, "https://example.com", child_error);
+                            step.tool_name = "read".to_string();
+                            step.created_at = Some(1000 + i64::try_from(index)? * 10 + offset);
+                            step.parent_dispatch_id = Some(parent.clone());
+                            audit.record_tool_dispatch(step).await?;
+                        }
+                    }
+                }
+                audit
+                    .record_session_end(&session_id, "closed", None)
+                    .await?;
+                let summary = audit
+                    .get_task_summary(&session_id)
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("task missing"))?;
+                assert_eq!(summary.status, expected, "{session_id}");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn catalog_child_errors_count_when_sdk_operations_interleave() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let audit = AuditLog::new(Database::open(dir.path().join(DATABASE_FILENAME)).await?);
+        let session_id = "mixed-children";
+        let mut catalog = dispatch(session_id, "https://example.com", false);
+        catalog.tool_name = "run".to_string();
+        catalog.created_at = Some(1000);
+        let mut sdk = dispatch(session_id, "https://example.com", false);
+        sdk.tool_name = "run".to_string();
+        sdk.created_at = Some(1001);
+        sdk.result_meta = json!({ "isError": false, (SDK_RUN_ID_KEY): "sdk-1" }).to_string();
+        let catalog_key = catalog.dispatch_id.clone();
+        let sdk_key = sdk.dispatch_id.clone();
+        audit.record_tool_dispatch(catalog).await?;
+        audit.record_tool_dispatch(sdk).await?;
+        for offset in 0..3 {
+            let mut catalog_step = dispatch(session_id, "https://example.com", true);
+            catalog_step.parent_dispatch_id = Some(catalog_key.clone());
+            catalog_step.created_at = Some(1010 + offset * 2);
+            audit.record_tool_dispatch(catalog_step).await?;
+            let mut sdk_step = dispatch(session_id, "https://example.com", false);
+            sdk_step.parent_dispatch_id = Some(sdk_key.clone());
+            sdk_step.created_at = Some(1011 + offset * 2);
+            audit.record_tool_dispatch(sdk_step).await?;
+        }
+        audit.record_session_end(session_id, "closed", None).await?;
+        let summary = audit
+            .get_task_summary(session_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("task missing"))?;
+        assert_eq!(summary.status, TaskStatus::Failed);
         Ok(())
     }
 

@@ -1,7 +1,7 @@
 use crate::{
     AppState,
     api::mcp::dispatch::{ToolCall, ToolIdentity, linked_cancel_token},
-    config::Config,
+    config::{Behavior, Config, ServerMode},
     identity::{ClientIdentity, ConversationIdentity},
     ids::SessionId,
     services::sessions::{ClawTargetStore, Session},
@@ -28,6 +28,25 @@ pub(crate) fn current_session(
 }
 
 pub async fn tool_call(tool_name: &str, raw_args: Value) -> anyhow::Result<ToolCall> {
+    tool_call_in_mode(tool_name, raw_args, ServerMode::Desktop).await
+}
+
+pub async fn tool_call_in_mode(
+    tool_name: &str,
+    raw_args: Value,
+    mode: ServerMode,
+) -> anyhow::Result<ToolCall> {
+    tool_call_with_behavior(tool_name, raw_args, mode, Behavior::defaults(mode)).await
+}
+
+/// A tool call whose server runs `mode` with `behavior` instead of that mode's defaults, as a
+/// behaviour file would configure it.
+pub async fn tool_call_with_behavior(
+    tool_name: &str,
+    raw_args: Value,
+    mode: ServerMode,
+    behavior: Behavior,
+) -> anyhow::Result<ToolCall> {
     let dir = tempfile::tempdir()?;
     let root = dir.path().join("browserclaw");
     let home = dir.path().join("home");
@@ -39,6 +58,8 @@ pub async fn tool_call(tool_name: &str, raw_args: Value) -> anyhow::Result<ToolC
         resources_dir: root.join("resources"),
         browserclaw_dir: root,
         session_idle: Duration::from_secs(300),
+        session_complete_idle: Duration::from_secs(300),
+        mcp_transport_idle: Duration::from_secs(300),
         session_retention: Duration::from_secs(7_200),
         session_sweep_interval: Duration::from_secs(60),
         replay_retention_days: 7,
@@ -47,6 +68,9 @@ pub async fn tool_call(tool_name: &str, raw_args: Value) -> anyhow::Result<ToolC
             capabilities: current_native(),
             asserted: false,
         },
+        mode,
+        behavior,
+        behavior_ignored: Vec::new(),
     });
     let state = AppState::new_with_home(config, home).await?;
     let session = Session::new(
@@ -103,7 +127,8 @@ pub async fn tool_call(tool_name: &str, raw_args: Value) -> anyhow::Result<ToolC
 /// Synthetic CDP peer for host integration tests. It models native catalog,
 /// tab/window identity and group movement so routing errors have visible effects.
 pub(crate) struct ProfileConnection {
-    events: tokio::sync::broadcast::Sender<browseros_cdp::CdpEvent>,
+    events: tokio::sync::broadcast::Sender<std::sync::Arc<browseros_cdp::CdpEvent>>,
+    targeted: browseros_cdp::TargetedEvents,
     pub profiles: std::sync::Mutex<Vec<Value>>,
     pub windows: std::sync::Mutex<Vec<Value>>,
     pub tabs: std::sync::Mutex<Vec<Value>>,
@@ -136,6 +161,7 @@ impl ProfileConnection {
         let (events, _) = tokio::sync::broadcast::channel(8);
         Arc::new(Self {
             events,
+            targeted: browseros_cdp::TargetedEvents::default(),
             profiles: std::sync::Mutex::new(vec![
                 serde_json::json!({"browserProfileId":"eng", "name":"eng", "directory":"Synthetic-eng", "loaded":true, "browserContextId":"ctx-eng"}),
                 serde_json::json!({"browserProfileId":"ops", "name":"ops", "directory":"Synthetic-ops", "loaded":true, "browserContextId":"ctx-ops"}),
@@ -181,7 +207,7 @@ impl ProfileConnection {
         expected_epoch: Option<u64>,
         method: &'a str,
         params: Value,
-        _session: Option<&'a browseros_core::SessionId>,
+        session: Option<&'a browseros_core::SessionId>,
     ) -> futures_util::future::BoxFuture<'a, Result<Value, browseros_cdp::CdpError>> {
         Box::pin(async move {
             use serde_json::json;
@@ -251,6 +277,36 @@ impl ProfileConnection {
                         .cloned()
                         .ok_or_else(|| error("Tab not found"))?;
                     Ok(json!({"tab":tab}))
+                }
+                "Browser.closeTab" => {
+                    let mut tabs = self.tabs.lock().unwrap_or_else(|p| p.into_inner());
+                    // Match on whichever id the caller sent, so a missing id never
+                    // matches a tab that also lacks it.
+                    let index = tabs
+                        .iter()
+                        .position(|tab| {
+                            if params["tabId"].is_null() {
+                                !params["targetId"].is_null()
+                                    && tab["targetId"] == params["targetId"]
+                            } else {
+                                tab["tabId"] == params["tabId"]
+                            }
+                        })
+                        .ok_or_else(|| error("Tab not found"))?;
+                    let closed = tabs.remove(index);
+                    // A closed tab leaves its group, and an emptied group goes away.
+                    let mut groups = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+                    for group in groups.iter_mut() {
+                        if let Some(members) = group["tabIds"].as_array_mut() {
+                            members.retain(|member| *member != closed["tabId"]);
+                        }
+                    }
+                    groups.retain(|group| {
+                        group["tabIds"]
+                            .as_array()
+                            .is_some_and(|members| !members.is_empty())
+                    });
+                    Ok(json!({}))
                 }
                 "Browser.createTab" => {
                     let window_id = params.get("windowId").and_then(Value::as_i64).unwrap_or(2);
@@ -368,10 +424,26 @@ impl ProfileConnection {
                     Ok(json!({}))
                 }
                 "Target.detachFromTarget" => Ok(json!({})),
+                // A new tab opens on about:blank and is then navigated; the navigation commits
+                // the requested URL on the tab whose session sent it.
+                "Page.navigate" => {
+                    let target = session
+                        .and_then(|session| session.as_str().strip_prefix("S-"))
+                        .map(|target| target.trim_matches('"').to_string());
+                    let mut tabs = self.tabs.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(tab) = tabs
+                        .iter_mut()
+                        .find(|tab| target.as_deref() == tab["targetId"].as_str())
+                    {
+                        tab["url"] = params["url"].clone();
+                    }
+                    Ok(json!({"frameId":"F","loaderId":"L"}))
+                }
                 "Target.attachToTarget" => {
                     Ok(json!({"sessionId":format!("S-{}", params["targetId"])}))
                 }
                 "Page.enable"
+                | "Page.setInterceptFileChooserDialog"
                 | "DOM.enable"
                 | "Runtime.enable"
                 | "Accessibility.enable"
@@ -494,8 +566,14 @@ impl browseros_core::CdpConnection for ProfileConnection {
                 .to_string())
         })
     }
-    fn events(&self) -> tokio::sync::broadcast::Receiver<browseros_cdp::CdpEvent> {
+    fn events(&self) -> tokio::sync::broadcast::Receiver<std::sync::Arc<browseros_cdp::CdpEvent>> {
         self.events.subscribe()
+    }
+    fn events_targeted(
+        &self,
+        method: &str,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<browseros_cdp::CdpEvent> {
+        self.targeted.subscribe(method)
     }
     fn is_connected(&self) -> bool {
         true

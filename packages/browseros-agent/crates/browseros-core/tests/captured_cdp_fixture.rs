@@ -58,6 +58,7 @@ fn mint_refs(nodes: &[AxNode]) -> usize {
         frame_id: None,
         document_id: None,
         cursor_hits: None,
+        clipped_text: None,
         base_depth: 0,
     };
     let rendered = render_snapshot(nodes, &mut options).text;

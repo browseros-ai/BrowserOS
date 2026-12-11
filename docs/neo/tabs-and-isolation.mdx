@@ -25,6 +25,43 @@ Close an AI's session and its tab group closes with it. The tabs it opened go aw
 
 If you close one of an AI's tabs while it's still running, the AI notices right away. Nothing gets stuck.
 
+## Keep agents in separate windows
+
+Tab groups are labels, not walls. They tell each AI which tabs are its own, and a well-behaved AI stays in its lane, but nothing stops it from working in a tab outside its group. When several AIs share one signed-in profile and you want each one held to its own window, pin each task to a window with `browser_target`.
+
+| | Tab group | Strict window pin |
+|---|---|---|
+| What it does | Labels which tabs an AI opened | Restricts every call of a task to one window |
+| Set up by | Automatic, one group per session | `browser_target` `action="set_window"` with `strict=true` |
+| Pages outside it | Listed and usable | Left out of listings; using one fails with `page_out_of_scope` or `window_out_of_scope` |
+
+A pin with `strict=false` (the default) only chooses where new tabs open. It does not restrict anything.
+
+### Pin a task to its own window
+
+Each task needs its own session so that its pin is its own. Then, for each task:
+
+1. Create a normal window in the profile with `windows` `action="create"` and note its window id. Create it before pinning: while a strict pin is set, creating a window fails with `pinned_window_restricts`.
+2. Pin the task to it with `browser_target` `action="set_window"`, `windowId=<id>`, `strict=true`.
+3. Read it back with `browser_target` `action="get"`. It should say the task is bound, name the profile and the pinned window, and report a healthy status before the AI touches any page.
+
+From then on, every call in that task, including a whole `run` script, sees only that window. Change the pin between calls, never inside `run`: changing it inside a script fails with `target_change_in_run`.
+
+### After a reconnect
+
+The pin belongs to the task, not to the connection, and it survives known reconnects.
+
+- If your client connects without its own transport session id, BrowserOS neo hands it a session handle in every result (in `_meta` under `com.browseros.neo/session`, in the result text, and as `session` in structured results). Pass it back as `session` on later calls and the task keeps its pin, even across a server restart.
+- If your client never sees a session handle, its continuity is its tab group id instead. On the first `tabs` call of a new connection, run `tabs` `action="list"`, find your task's group, and pass its id as `groupId` on `tabs` `action="new"`. That recovers the task's binding before the new tab is created.
+
+Either way, read the binding back with `browser_target` `action="get"` before continuing.
+
+If the pinned window was closed, calls fail with `pinned_window_closed`. BrowserOS neo never moves the task to whatever window happens to be focused. Recover explicitly: pin a new window, or use `action="clear_window"` to keep the profile and drop the window, or `action="clear"` to return to the Default profile.
+
+### Limits
+
+A strict pin keeps cooperating agents from acting on each other's windows by accident. It is not a security boundary: an agent can change or clear its own pin at any time, so a pin does not contain an agent that sets out to leave its window. Agents sharing a profile also share its logins, so signing out in one window signs out every task in that profile.
+
 ## Where to next
 
 <CardGroup cols={2}>
