@@ -13,16 +13,12 @@ keywords: ["Claude Desktop MCP", "Claude Cowork MCP", "BrowserOS neo Claude Desk
     Download BrowserOS neo from [browseros.com/agents](https://browseros.com/agents) if you haven't already. Launch it at least once so the local server is running.
   </Step>
   <Step title="Download the BrowserOS neo extension">
-    Head to the [releases page](https://github.com/browseros-ai/browserclaw-claude-desktop/releases) and grab the latest `browserclaw-<version>.mcpb` file. This is the Claude Desktop extension package.
+    Download the `browseros-neo-<version>.mcpb` file from the [latest extension release](https://github.com/browseros-ai/browserclaw-claude-desktop/releases/latest).
   </Step>
-  <Step title="Drag it onto Claude Desktop">
-    Open Claude Desktop's Settings window and drag the `.mcpb` file onto it. Claude Desktop registers the extension and starts using BrowserOS neo's tools right away.
+  <Step title="Install the extension in Claude Desktop">
+    In Claude Desktop, open **Settings → Extensions → Advanced settings → Install extension**. Select the `.mcpb` file you downloaded.
   </Step>
 </Steps>
-
-<Note>
-The repo and the `.mcpb` file still carry the product's old name, BrowserClaw. Only the product was renamed, not the release artifacts, so download the file spelled exactly as above.
-</Note>
 
 ## Verify
 
@@ -40,15 +36,15 @@ Cowork runs inside Claude Desktop, so the same extension unlocks it there as wel
 
 ## Where the extension came from
 
-The extension is a small forwarding wrapper: Claude Desktop talks to it locally, and it forwards every call to BrowserOS neo's local endpoint. Nothing goes to a server we control. Source, install file, and privacy policy live in the [browserclaw-claude-desktop repo](https://github.com/browseros-ai/browserclaw-claude-desktop).
+The extension is a small forwarding wrapper: Claude Desktop talks to it locally, and it forwards every call to BrowserOS neo's local endpoint. Nothing goes to a server we control. The [Claude Desktop extension repository](https://github.com/browseros-ai/browserclaw-claude-desktop) links to the source, download, and privacy policy.
 
 ## Troubleshooting
 
-**Claude says `BrowserClaw is not running`.** Open BrowserOS neo. The local server starts with the app. The message uses the old product name because it comes from the extension, which still ships under it.
+**Claude says BrowserOS neo is not running.** Open BrowserOS neo and try again. The local server starts with the app.
 
 **The extension does not load.** Restart Claude Desktop. If it still fails, remove the extension from Settings and install the latest release again.
 
-**Claude is not using the browser when it should.** Say `Use BrowserClaw for this` the first time and Claude picks up the tools. That is the name of the MCP entry, so it is the name Claude recognizes.
+**Claude is not using the browser when it should.** Ask Claude to `use BrowserOS neo` for the task.
 
 ## Where to next
 

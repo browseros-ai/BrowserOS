@@ -82,7 +82,7 @@ function render(): string {
 }
 
 describe('BrowserClawMcpBanner', () => {
-  it('renders the MCP-specific BrowserClaw pitch', () => {
+  it('renders the MCP-specific BrowserOS neo pitch', () => {
     const html = render()
 
     expect(html).toContain('For better MCP support, use BrowserOS neo')
@@ -108,13 +108,13 @@ describe('BrowserClawMcpBanner', () => {
     )
   })
 
-  it('opens browserclaw.ai and tracks the click', async () => {
+  it('opens the BrowserOS neo page and tracks the click', async () => {
     render()
 
     await renderedCtaClick?.()
 
     expect(trackedEvents).toEqual([BROWSERCLAW_MCP_BANNER_CLICKED_EVENT])
-    expect(createdTabs).toEqual([{ url: 'https://browserclaw.ai' }])
+    expect(createdTabs).toEqual([{ url: 'https://browseros.com/agents/' }])
     expect(capturedErrors).toEqual([])
   })
 

@@ -21,7 +21,7 @@ High level:
 - macOS.
 - Go.
 - Bun.
-- Rust/Cargo for the BrowserClaw server.
+- Rust/Cargo for the BrowserOS neo server.
 - BrowserOS installed at `/Applications/BrowserOS.app`; BrowserOS neo optionally installed at `/Applications/BrowserOS neo.app`.
 - A separate BrowserOS monorepo checkout for alpha dogfood.
 

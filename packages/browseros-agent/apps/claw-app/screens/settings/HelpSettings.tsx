@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router'
 import { Button } from '@/components/motion/button/base'
 import { SettingRow, SettingsSection } from './settings.components'
 
-export const GUIDE_URL = 'https://docs.browseros.com/browserclaw'
+export const GUIDE_URL = 'https://docs.browseros.com/'
 export const SUPPORT_DETAILS_ROUTE = '/diagnostics'
 
 /**

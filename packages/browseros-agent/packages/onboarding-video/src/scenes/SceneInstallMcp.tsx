@@ -10,7 +10,7 @@
  * floating endpoint card pops in with the local endpoint URL and
  * a Connect action, then flips to a "connected" green check.
  * Establishes the FIRST action the reader must take before their
- * agent can do anything: install BrowserClaw as an MCP.
+ * agent can do anything: connect BrowserOS neo over MCP.
  */
 
 import { AbsoluteFill, Easing, interpolate, useCurrentFrame } from 'remotion'

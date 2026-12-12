@@ -1,6 +1,6 @@
 # bos_build
 
-The build and release system for BrowserOS and BrowserClaw. One Python CLI
+The build and release system for BrowserOS and BrowserOS neo. One Python CLI
 (`browseros`) turns a Chromium checkout into signed, packaged browsers, then
 ships them.
 
@@ -29,7 +29,7 @@ live.
 | --- | --- |
 | Build on my machine | `browseros build --preset debug` |
 | See exactly what a build will run | `browseros build --preset release --show-plan` |
-| Release BrowserOS or BrowserClaw | `gh workflow run release-browseros.yml` |
+| Release BrowserOS or BrowserOS neo | `gh workflow run release-browseros.yml` |
 | Make a staged release live | `browseros release publish`, then `browseros release appcast --publish` |
 | Release an extension CRX to alpha | `gh workflow run release-extensions.yml` |
 | Preview or promote extension feeds | `gh workflow run release-extension-feeds.yml` |
@@ -304,11 +304,11 @@ its own package file:
 | Bundle | Version source | Workflow | Tag |
 | --- | --- | --- | --- |
 | BrowserOS agent server | `packages/browseros-agent/apps/server/package.json` | `release-server.yml` | `agent-server/v*` |
-| BrowserClaw server | `.../apps/claw-server/Cargo.toml` | `release-claw-server.yml` | `claw-server/v*` |
+| BrowserOS neo server | `.../apps/claw-server/Cargo.toml` | `release-claw-server.yml` | `claw-server/v*` |
 | BrowserOS onboarding | `.../apps/app-onboard/package.json` | `release-app-onboard.yml` | `app-onboard/v*` |
-| BrowserClaw onboarding | `.../apps/claw-onboard/package.json` | `release-claw-onboard.yml` | `claw-onboard/v*` |
+| BrowserOS neo onboarding | `.../apps/claw-onboard/package.json` | `release-claw-onboard.yml` | `claw-onboard/v*` |
 
-BrowserClaw browser builds and server OTA both consume the server bundles
+BrowserOS neo browser builds and server OTA both consume the server bundles
 published under the historical `claw-server-rust/prod-resources` key. The source
 package is `claw-server`; release records still use the `claw-server-rust` ID.
 Packaging
