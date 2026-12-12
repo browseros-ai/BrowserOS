@@ -1,8 +1,8 @@
 openapi: 3.0.3
 info:
-  title: BrowserClaw API
+  title: BrowserOS neo API
   version: 1.0.0
-  description: Implementation-neutral REST contract shared by BrowserClaw clients and servers.
+  description: Implementation-neutral REST contract shared by BrowserOS neo clients and servers.
 servers:
   - url: http://127.0.0.1:9200
 paths:
