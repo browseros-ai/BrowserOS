@@ -1332,8 +1332,8 @@ class ReleaseIntegrityWorkflowTest(unittest.TestCase):
                 self.assertIs(spec["default"], False)
 
         for job, name in (
-            ("build", "Build BrowserClaw server"),
-            ("publish-versioned", "Upload immutable BrowserClaw server resources"),
+            ("build", "Build BrowserOS neo server"),
+            ("publish-versioned", "Upload immutable BrowserOS neo server resources"),
         ):
             with self.subTest(step=name):
                 step = self.named_step(workflow, job, name)
@@ -1396,7 +1396,7 @@ class ReleaseIntegrityWorkflowTest(unittest.TestCase):
     def test_claw_server_recovery_requires_the_requested_playwright_mode(self):
         workflow = self.load_workflow("release-claw-server.yml")
         step = self.named_step(
-            workflow, "publish-versioned", "Upload immutable BrowserClaw server resources"
+            workflow, "publish-versioned", "Upload immutable BrowserOS neo server resources"
         )
         # Run the workflow's Python with a fake R2 client in the same process.
         _, opening, rest = step["run"].partition("<<'PY'\n")
@@ -2274,6 +2274,7 @@ if command == "view":
         raise SystemExit(1)
     document = {
         "isDraft": release["isDraft"],
+        "name": release.get("name", tag),
         "targetCommitish": release["targetCommitish"],
         "assets": [{"name": name} for name in sorted(release["assets"])],
     }
@@ -2383,6 +2384,7 @@ class DeferredComponentAttachmentTest(unittest.TestCase):
                 command.write_text(script, encoding="utf-8")
                 command.chmod(0o755)
             work = root / "work"
+            work.mkdir()
             for relative, content in files.items():
                 path = work / relative
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -2556,6 +2558,31 @@ class DeferredComponentAttachmentTest(unittest.TestCase):
         self.assertIn("Cannot attach Playwright builds to a public release", result.stdout)
         self.assertEqual(calls, [])
 
+    def test_claw_server_release_title_on_finalize_and_retry(self):
+        step = self.script("release-claw-server.yml", "finalize", "Publish private draft")
+        title = "BrowserOS neo Server - v1.2.3"
+        for draft, name, expected in (
+            (True, "Old server title", [["--title", title, "--draft=false", "--latest=false"]]),
+            (False, "BrowserClaw Server - v1.2.3", [["--title", title]]),
+            (False, title, []),
+            (False, "Custom server release", []),
+        ):
+            with self.subTest(draft=draft, name=name):
+                result, calls = self.run_release_step(
+                    step,
+                    files={},
+                    releases={
+                        self.SERVER_TAG: {
+                            "isDraft": draft, "name": name,
+                            "targetCommitish": self.SOURCE, "assets": {},
+                        }
+                    },
+                    env={"RELEASE_TAG": self.SERVER_TAG, "VERSION": "1.2.3"},
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(all(call["command"] == "edit" for call in calls))
+                self.assertEqual([call["args"] for call in calls], expected)
+
     def test_claw_server_finalize_rejects_playwright_enabled_zips(self):
         workflow = yaml.safe_load(
             (WORKFLOW_DIR / "release-claw-server.yml").read_text(encoding="utf-8")
@@ -2599,7 +2626,7 @@ class DeferredComponentAttachmentTest(unittest.TestCase):
                 if mode == "1":
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn(
-                        "cannot finalize a Playwright-enabled BrowserClaw server", result.stderr
+                        "cannot finalize a Playwright-enabled BrowserOS neo server", result.stderr
                     )
                 else:
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
