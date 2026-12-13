@@ -16,6 +16,7 @@ use crate::{
         unbound_profile_missing,
     },
     screenshot::{ScreenshotBackground, ScreenshotCaptureOptions, ScreenshotCaptureResult},
+    settle::SettleOptions,
     windows::WindowInfo,
 };
 use browseros_cdp::{CdpError, CdpEvent};
@@ -1419,7 +1420,22 @@ impl BrowserView {
     pub async fn open_page(
         &self,
         url: &str,
+        opts: NewPageOptions,
+    ) -> Result<OpenedPage, CoreError> {
+        self.open_page_with_options(url, opts, &SettleOptions::default())
+            .await
+    }
+
+    /// [`Self::open_page`] with settle options for the load that follows
+    /// creation (`settleMode` / `maxSettleMs`). The tab is registered from its
+    /// create reply before any settling, and a settle ceiling expiry comes
+    /// back as `load: Some(Ok(outcome))` with `outcome.settle.partial`, never
+    /// as a dead page id.
+    pub async fn open_page_with_options(
+        &self,
+        url: &str,
         mut opts: NewPageOptions,
+        settle_opts: &SettleOptions,
     ) -> Result<OpenedPage, CoreError> {
         // An explicit context asks createTab for profile routing, the same gated behavior the
         // raw guard refuses; older natives would ignore it and open in the last-active window.
@@ -1431,14 +1447,27 @@ impl BrowserView {
                 return Err(cdp_policy::unsupported("Browser.createTab"));
             }
             opts.window_id = opts.window_id.or(self.unbound_default_window);
+            // The open-gate permit for this logical open is acquired inside
+            // `new_page_info`; do not pre-acquire here (double acquisition
+            // self-deadlocks at cap 1 — see `open_gate`'s lock-order contract).
             let (creation, fresh) = self.session.pages.new_page_info(opts).await?;
             let original = creation.original.clone();
-            self.retain_created_page(creation)?;
+            // The tab exists but no caller has it yet: a failure to retain or
+            // derive the creation view closes it again (agent34, Issue 12).
+            let creating_view = match self
+                .retain_created_page(creation.clone())
+                .and_then(|()| self.with_expected_created_page(&original))
+            {
+                Ok(view) => view,
+                Err(err) => {
+                    self.session.pages.close_created(&creation).await;
+                    return Err(err);
+                }
+            };
             // An unbound view resolves pages by ID, which would follow a reconciliation or a
             // reconnect onto another target. Load through the creation's own incarnation.
-            let creating_view = self.with_expected_created_page(&original)?;
             let access = Arc::new(PageAccess::new(creating_view, original));
-            return self.load_opened(fresh, access, url).await;
+            return self.load_opened(fresh, access, url, settle_opts).await;
         };
         scope.context()?;
         if opts
@@ -1464,6 +1493,25 @@ impl BrowserView {
         if let Some(group) = &opts.tab_group_id {
             self.validate_group(group, Some(window)).await?;
         }
+        // Outer Issue 7 cap first (see `open_gate`): one permit for this logical
+        // open, acquired after validation (which may list) and before the inner
+        // creation lock — the same permit -> creation -> state order as
+        // `new_page_info`. Keyed on the bound profile so fairness shares are
+        // per profile until transport-session identity reaches core. Held for
+        // the rest of this call, so it also bounds this branch's initial load;
+        // the creation lock below is dropped earlier, at registration.
+        let _open_permit = self
+            .session
+            .pages
+            .acquire_open_slot(scope.profile.browser_profile_id.as_str())
+            .await?;
+        // Serialize native creation against other views' creations on the shared
+        // browser (see `PageManager::lock_creation`): from `createTab` until the
+        // creation is registered, no other creation may interleave. The gate is
+        // dropped before any refresh/group/navigation follow-up, which re-admits
+        // the page through its creation receipt as before. Validation above (which
+        // may list) deliberately happens before the gate is taken.
+        let creation_guard = self.session.pages.lock_creation().await;
         let created = self
             .cdp(
                 "Browser.createTab",
@@ -1474,40 +1522,82 @@ impl BrowserView {
         let guard = self
             .epoch_guard()?
             .ok_or_else(|| CoreError::Message("missing bound page epoch".into()))?;
-        let creation = self
+        // The browser already created the tab. Every failure below happens
+        // before the page reaches a caller, so each one closes the tab again
+        // instead of leaving an ownerless about:blank behind (agent34,
+        // Issue 12). A creation the registry refused was never registered;
+        // it is closed by the exact target the browser returned.
+        let creation = match self
             .session
             .pages
             .adopt_created(created["tab"].clone(), crate::pages::BLANK_URL, guard)
-            .await?;
-        self.retain_created_page(creation.clone())?;
+            .await
+        {
+            Ok(creation) => creation,
+            Err(err) => {
+                // Release the creation lock before the close send (W2-14
+                // merge note): holding it across the send is deadlock-free
+                // (closeTab never takes creation_lock) but needlessly stalls
+                // other creations behind a CDP round-trip.
+                drop(creation_guard);
+                if let Some(target_id) = created["tab"]["targetId"].as_str() {
+                    let _: Result<Value, CoreError> = self
+                        .cdp(
+                            "Browser.closeTab",
+                            json!({"targetId": target_id}),
+                            None,
+                        )
+                        .await;
+                }
+                return Err(err);
+            }
+        };
+        drop(creation_guard);
         // Seed the capability from the native create reply BEFORE its first refresh. Asking
         // page_access(PageId) here would adopt a replacement reconciled during that await.
-        let creating_view = self.with_expected_created_page(&creation.original)?;
-        let access = PageAccess::new(creating_view.clone(), creation.original);
-        if let Some(group) = opts.tab_group_id {
-            let fresh = access.fresh().await?;
-            creating_view
-                .cdp(
-                    "Browser.addTabsToGroup",
-                    json!({"groupId":group,"tabIds":[fresh.tab_id.0]}),
-                    None,
-                )
-                .await?;
+        let setup = async {
+            self.retain_created_page(creation.clone())?;
+            let creating_view = self.with_expected_created_page(&creation.original)?;
+            let access = PageAccess::new(creating_view.clone(), creation.original.clone());
+            if let Some(group) = &opts.tab_group_id {
+                let fresh = access.fresh().await?;
+                creating_view
+                    .cdp(
+                        "Browser.addTabsToGroup",
+                        json!({"groupId":group,"tabIds":[fresh.tab_id.0]}),
+                        None,
+                    )
+                    .await?;
+            }
+            let settled = access.fresh().await?;
+            Ok::<_, CoreError>((settled, access))
         }
-        let settled = access.fresh().await?;
-        self.load_opened(settled, Arc::new(access), url).await
+        .await;
+        let (settled, access) = match setup {
+            Ok(ready) => ready,
+            Err(err) => {
+                self.session.pages.close_created(&creation).await;
+                return Err(err);
+            }
+        };
+        self.load_opened(settled, Arc::new(access), url, settle_opts).await
     }
 
     /// Loads `url` into a tab just opened on about:blank, reporting how the load went.
     ///
     /// `access` is seeded from the creation reply, never resolved anew by page ID: a tab
-    /// reconciled onto a new target meanwhile is neither navigated nor adopted. The load then
-    /// reports `PageTargetChanged`, and the page keeps the identity its creation returned.
+    /// reconciled onto a new target *before* the load starts is neither navigated nor
+    /// adopted. The load then reports `PageTargetChanged`, and the page keeps the
+    /// identity its creation returned. A replacement that lands *after* the navigation
+    /// was sent is adopted at exit by tab (the wait has already completed on the held
+    /// session) and reported via `settle.target_changed`, so the handed-back page id
+    /// still resolves — to the incarnation the tab now sits on.
     async fn load_opened(
         &self,
         page: PageInfo,
         access: Arc<PageAccess>,
         url: &str,
+        settle_opts: &SettleOptions,
     ) -> Result<OpenedPage, CoreError> {
         if url.is_empty() || url == crate::pages::BLANK_URL {
             return Ok(OpenedPage { page, load: None });
@@ -1516,11 +1606,16 @@ impl BrowserView {
             .session
             .nav(page.page_id.clone())
             .with_access(access.clone())
-            .goto(url)
+            .goto_with_options(url, settle_opts)
             .await;
         // The page as the load left it: the registry still holds the about:blank it was
-        // created on.
-        let page = access.fresh().await.unwrap_or(page);
+        // created on. A load that ran resolves through exit adoption; a load that was
+        // refused (entry swap, unloadable URL) keeps the strict readback, so a
+        // pre-load replacement is never adopted here.
+        let page = match &load {
+            Ok(_) => access.fresh_after_load().await.unwrap_or(page),
+            Err(_) => access.fresh().await.unwrap_or(page),
+        };
         Ok(OpenedPage {
             page,
             load: Some(load),

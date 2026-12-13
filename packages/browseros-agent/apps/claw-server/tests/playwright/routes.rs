@@ -100,7 +100,16 @@ async fn older_native_lists_and_teaches_no_profile_surface() -> anyhow::Result<(
             .collect::<Vec<_>>();
         assert!(!names.contains(&"browser_profiles"), "{native}: {names:?}");
         assert!(!names.contains(&"browser_target"), "{native}: {names:?}");
-        assert_eq!(names, ["run", "request_human_help", "await_human_help"]);
+        assert_eq!(
+            names,
+            [
+                "run",
+                "request_human_help",
+                "await_human_help",
+                "poll_human_help",
+                "list_human_help"
+            ]
+        );
         for tool in tools {
             let description = tool["description"].as_str().unwrap_or_default();
             assert!(
@@ -140,7 +149,13 @@ async fn mcp_initialize_list_guard_audit_and_delete() -> anyhow::Result<()> {
         .iter()
         .filter_map(|tool| tool["name"].as_str())
         .collect();
-    let expected = vec!["run", "request_human_help", "await_human_help"];
+    let expected = vec![
+        "run",
+        "request_human_help",
+        "await_human_help",
+        "poll_human_help",
+        "list_human_help",
+    ];
     assert_eq!(listed, expected);
 
     let blocked = json!({

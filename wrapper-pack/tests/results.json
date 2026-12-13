@@ -1,0 +1,61 @@
+{
+  "suites": [
+    {
+      "suite": "01-gate JS neo-guard (agent07 copy)",
+      "ok": true,
+      "seconds": 1.6,
+      "summary": "\u2139 duration_ms 1565.29567",
+      "output_tail": "\u2139 pass 14\n\u2139 fail 0\n\u2139 cancelled 0\n\u2139 skipped 0\n\u2139 todo 0\n\u2139 duration_ms 1565.29567"
+    },
+    {
+      "suite": "01-gate PY open_gate (agent17 copy)",
+      "ok": true,
+      "seconds": 1.17,
+      "summary": "OK",
+      "output_tail": "[timeout] queue_timeout: waited 50ms for an open slot (cap=1, queue_depth=1); retry the call | dict={'error': 'queue_timeout', 'code': 'queue_timeout', 'retryable': True, 'message': 'queue_timeout: waited 50ms for an open slot (cap=1, queue_depth=1); retry the call', 'session': 'waiter', 'waited_ms': 50.3, 'timeout_ms': 50, 'queue_depth': 1, 'cap': 1, 'suggested_retry_after_ms': 250}\n..............\n----------------------------------------------------------------------\nRan 14 tests in 1.092s\n\nOK"
+    },
+    {
+      "suite": "02-retry PY ladder (new)",
+      "ok": true,
+      "seconds": 0.07,
+      "summary": "OK",
+      "output_tail": "..............\n----------------------------------------------------------------------\nRan 14 tests in 0.001s\n\nOK"
+    },
+    {
+      "suite": "02-retry JS ladder (new mirror)",
+      "ok": true,
+      "seconds": 0.08,
+      "summary": "\u2139 duration_ms 50.406012",
+      "output_tail": "\u2139 pass 6\n\u2139 fail 0\n\u2139 cancelled 0\n\u2139 skipped 0\n\u2139 todo 0\n\u2139 duration_ms 50.406012"
+    },
+    {
+      "suite": "03-router slicing+fetch+discover fakes (new+agent15/22)",
+      "ok": true,
+      "seconds": 0.09,
+      "summary": "OK",
+      "output_tail": "...............\n----------------------------------------------------------------------\nRan 15 tests in 0.009s\n\nOK"
+    },
+    {
+      "suite": "04-groupid recorder (new)",
+      "ok": true,
+      "seconds": 0.14,
+      "summary": "OK",
+      "output_tail": "........\n----------------------------------------------------------------------\nRan 8 tests in 0.086s\n\nOK"
+    },
+    {
+      "suite": "05-human-help poller vs agent19 service fake (new+copy)",
+      "ok": true,
+      "seconds": 0.07,
+      "summary": "OK",
+      "output_tail": "........\n----------------------------------------------------------------------\nRan 8 tests in 0.010s\n\nOK"
+    },
+    {
+      "suite": "06-config text snippets (not applied)",
+      "ok": true,
+      "seconds": 0.0,
+      "summary": "8/8 text checks",
+      "output_tail": ""
+    }
+  ],
+  "all_ok": true
+}

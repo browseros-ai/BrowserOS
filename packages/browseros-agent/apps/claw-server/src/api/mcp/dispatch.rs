@@ -15,7 +15,7 @@ use browseros_mcp::{
 use futures_util::future::BoxFuture;
 use rmcp::{
     ErrorData as McpError,
-    model::{CallToolResult, ContentBlock},
+    model::{CallToolResult, ContentBlock, MetaObject},
 };
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Instant};
@@ -306,6 +306,24 @@ const EFFECTS: &[NamedToolEffect] = &[
         // Also an appended label: a saved profile target the native could not apply.
         name: "scope-notice",
         run: effects::scope_notice::apply,
+    },
+    NamedToolEffect {
+        // After the ownership/group/scope effects, so the stamp reads the
+        // ownership, group title, and profile they settled. Additive
+        // structured field plus a text line on observation results about
+        // a page; never an error (Issue 9).
+        name: "result-stamp",
+        run: crate::api::mcp::result_stamp::apply,
+    },
+    NamedToolEffect {
+        // Issue 4 (agent11 patch, resolved onto the Issue 9 stamp entry):
+        // Rewrites a bare "Unknown page" into the typed server_restarted
+        // error when the page predates this boot (see
+        // effects::server_restarted_notice). Registered after result-stamp
+        // (agent11's original slot, taken by that entry) so it rewrites the
+        // final error text the agent reads.
+        name: "server-restarted-notice",
+        run: effects::server_restarted_notice::apply,
     },
     NamedToolEffect {
         name: "helper-discovery",
@@ -691,6 +709,20 @@ fn wire_result(result: ToolResult, include_structured: bool) -> CallToolResult {
         CallToolResult::success(result.content)
     };
     call_result.structured_content = structured;
+    // Mirror the observer-context stamp (added by the result-stamp effect)
+    // into `_meta` for programmatic clients, which is where the session
+    // handle already rides. Additive: existing meta keys are untouched.
+    if let Some(stamp) = call_result
+        .structured_content
+        .as_ref()
+        .and_then(|value| value.get(crate::api::mcp::result_stamp::STAMP_FIELD))
+        .cloned()
+    {
+        call_result.meta.get_or_insert_with(MetaObject::new).insert(
+            crate::api::mcp::result_stamp::STAMP_META_KEY.to_string(),
+            stamp,
+        );
+    }
     call_result
 }
 
@@ -2498,6 +2530,8 @@ mod tests {
                 "page-ownership-notice",
                 "captcha-status",
                 "scope-notice",
+                "result-stamp",
+                "server-restarted-notice",
                 "helper-discovery",
             ]
         );

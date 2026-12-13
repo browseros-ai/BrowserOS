@@ -349,7 +349,12 @@ async fn desktop_lists_only_run_and_gated_exceptions() -> anyhow::Result<()> {
                 let mut expected = vec!["run"];
                 if exceptions {
                     if help == HumanHelp::On {
-                        expected.extend([REQUEST_HELP_TOOL_NAME, AWAIT_HELP_TOOL_NAME]);
+                        expected.extend([
+                            REQUEST_HELP_TOOL_NAME,
+                            AWAIT_HELP_TOOL_NAME,
+                            POLL_HELP_TOOL_NAME,
+                            LIST_HELP_TOOL_NAME,
+                        ]);
                     }
                     if pursue {
                         expected.push(PURSUE_TOOL_NAME);
@@ -526,6 +531,9 @@ async fn await_human_help_reports_the_hand_back_note_and_clears_it() -> anyhow::
                 browser_tab_id: Some(5000000000),
                 url: None,
                 title: None,
+                page_id: None,
+                ttl_ms: None,
+                supersede: false,
             },
         )
         .await;
@@ -577,6 +585,9 @@ async fn operator_stop_keeps_the_original_native_help_tab() -> anyhow::Result<()
                 browser_tab_id: Some(5000000000),
                 url: None,
                 title: None,
+                page_id: None,
+                ttl_ms: None,
+                supersede: false,
             },
         )
         .await;

@@ -1,0 +1,55 @@
+// wrapper.js.example — how neo-guard.js wires into an MCP wrapper (EXAMPLE ONLY).
+//
+// Provenance: distilled from Agent 07's fix.patch wrapper.js hunks
+// (upstream-clone/server/wrapper.js in agent07-issue2-fix/). The full
+// patched wrapper (discovery, transport, reconnect) lives there; this
+// file shows ONLY the guard integration points so the gate can be
+// reused in front of any inner MCP client (e.g. a stdio proxy to
+// http://127.0.0.1:9010/mcp) without copying the whole wrapper.
+//
+// This file is NOT runnable as-is (no imports resolved) and was NOT
+// applied anywhere by W2-15. See README.md in this folder.
+
+import { createNeoGuard, errorToToolResult, isTimeoutLikeError } from './neo-guard.js'
+
+// --- 1. create the guard once (env-backed defaults; see config.example.toml)
+// NEO_MAX_CONCURRENT_OPENS (default 2), NEO_RUN_BUDGET_DEFAULT_MS /
+// NEO_RUN_BUDGET_MAX_MS (default 60_000), NEO_QUEUE_TIMEOUT_MS.
+const guard = createNeoGuard()
+logInfo('neo guard ready', guard.config)
+
+// --- 2. timeouts must NOT trigger reconnect-retry (silent retry-storm fix)
+// In callWithReconnect(state, version, op):
+//   try { return await op(state.inner) }
+//   catch (err) {
+//     if (isTimeoutLikeError(err)) throw err   // <-- added by the patch
+//     // ...existing reconnect-and-retry-once logic unchanged...
+//   }
+
+// --- 3. route open-class tool calls through the guard
+server.setRequestHandler(CallToolRequestSchema, async (request) => {
+  try {
+    const { result, meta } = await guard.execute({
+      toolName: request.params.name,
+      params: request.params.arguments ?? {},
+      timeoutMs: request.params.arguments?.timeout,
+      executor: ({ signal, budgetMs }) =>
+        callWithReconnect(state, version, (inner) =>
+          inner.client.callTool(request.params, undefined, {
+            ...(signal ? { signal } : {}),
+            ...(budgetMs ? { timeout: budgetMs } : {}),
+          }),
+        ),
+    })
+    if (meta.gated) logInfo('tool call ok', meta)
+    return result // inner result object untouched on success
+  } catch (err) {
+    if (typeof err?.code === 'string' && err.code.startsWith('NEO_')) {
+      return errorToToolResult(err) // typed JSON: code/stage/requestId/retryable
+    }
+    // ...existing connection-failure tool-result handling unchanged...
+  }
+})
+
+// Non-gated tools (read_output, snapshots on open pages) bypass the gate
+// inside execute() — single-agent behaviour is unchanged.

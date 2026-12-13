@@ -5,7 +5,7 @@ use crate::{
     timeouts,
 };
 use serde::Deserialize;
-use std::{future::Future, time::Duration};
+use std::{future::Future, str::FromStr, time::Duration};
 use tokio::{
     sync::watch,
     time::{Instant, sleep, timeout, timeout_at},
@@ -113,6 +113,204 @@ impl ReadinessReading {
     }
 }
 
+/// How an arrival (`goto` / tab-open) load wait ends its settle. Agent09's
+/// `settleMode`: `quiet` keeps the shipped behaviour, `dom-ready` is the escape
+/// for pages whose DOM never goes quiet, `none` does not wait at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettleMode {
+    #[default]
+    Quiet,
+    DomReady,
+    None,
+}
+
+impl SettleMode {
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SettleMode::Quiet => "quiet",
+            SettleMode::DomReady => "dom-ready",
+            SettleMode::None => "none",
+        }
+    }
+}
+
+impl FromStr for SettleMode {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "quiet" => Ok(SettleMode::Quiet),
+            "dom-ready" => Ok(SettleMode::DomReady),
+            "none" => Ok(SettleMode::None),
+            other => Err(format!(
+                "unknown settleMode {other:?}; expected \"quiet\", \"dom-ready\" or \"none\""
+            )),
+        }
+    }
+}
+
+/// `settleMode` + `maxSettleMs` for an arrival load. Defaults are wired to the
+/// shipped constants, not placeholders: quiet interval
+/// [`timeouts::ACTION_SETTLE_DOM_QUIET`] (100 ms) and arrival ceiling
+/// [`timeouts::ARRIVAL_READY_BUDGET`] (1500 ms).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettleOptions {
+    pub mode: SettleMode,
+    /// `None` keeps the arrival ceiling. `Some` is the caller's `maxSettleMs`.
+    pub max_settle_ms: Option<Duration>,
+    pub quiet: Duration,
+}
+
+impl Default for SettleOptions {
+    fn default() -> Self {
+        Self {
+            mode: SettleMode::Quiet,
+            max_settle_ms: None,
+            quiet: timeouts::ACTION_SETTLE_DOM_QUIET,
+        }
+    }
+}
+
+impl SettleOptions {
+    /// The ceiling this wait may use before `caller_budget` cuts it shorter.
+    /// A caller budget is a hard cap (the remaining run budget), never a way
+    /// to stretch an arrival wait past its own ceiling.
+    #[must_use]
+    pub fn effective_ceiling(&self, caller_budget: Duration) -> Duration {
+        self.max_settle_ms
+            .unwrap_or(timeouts::ARRIVAL_READY_BUDGET)
+            .min(caller_budget)
+    }
+}
+
+/// Why an arrival settle ended the way it did. Timeout reasons are data, not
+/// errors: a ceiling expiry returns `partial: true` (see [`ArrivalSettle`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ArrivalSettleReason {
+    #[default]
+    Quiet,
+    DomReady,
+    SkippedNone,
+    TimeoutStillMutating,
+    TimeoutNeverShowing,
+    TimeoutNeverComplete,
+    Unreadable,
+}
+
+impl ArrivalSettleReason {
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ArrivalSettleReason::Quiet => "quiet",
+            ArrivalSettleReason::DomReady => "dom-ready",
+            ArrivalSettleReason::SkippedNone => "none",
+            ArrivalSettleReason::TimeoutStillMutating => "timeout-still-mutating",
+            ArrivalSettleReason::TimeoutNeverShowing => "timeout-never-showing",
+            ArrivalSettleReason::TimeoutNeverComplete => "timeout-never-complete",
+            ArrivalSettleReason::Unreadable => "unreadable",
+        }
+    }
+
+    /// The timeout reason for the last readings a ceiling-expired wait saw.
+    #[must_use]
+    pub fn timeout(mode: SettleMode, ever_showing: bool, complete: bool) -> Self {
+        if !ever_showing {
+            ArrivalSettleReason::TimeoutNeverShowing
+        } else if mode == SettleMode::DomReady && !complete {
+            ArrivalSettleReason::TimeoutNeverComplete
+        } else {
+            ArrivalSettleReason::TimeoutStillMutating
+        }
+    }
+}
+
+/// Outcome of an arrival settle wait. Timeout is `Ok` with `partial: true`:
+/// the page handle was registered before the wait and stays registered, so a
+/// follow-up snapshot/read resolves instead of reporting `Unknown page`.
+/// `network_events_ignored` is 0 by construction: the shipped probe counts
+/// no network activity, so websocket/long-poll traffic can only delay quiet
+/// when it actually mutates the DOM, which the counter correctly reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArrivalSettle {
+    pub settled: bool,
+    pub partial: bool,
+    pub elapsed_ms: u64,
+    pub mode: SettleMode,
+    pub reason: ArrivalSettleReason,
+    pub mutations_observed: u64,
+    pub network_events_ignored: u64,
+    pub showing: bool,
+    pub complete: bool,
+    /// The registry rebound this page onto a replacement target mid-load and
+    /// the exit re-resolution adopted it by tab (W2-17 semantics): the settle
+    /// outcome stands, and callers additionally surface the target change as
+    /// load data (`page_target_changed …; re-resolved by tab …`) instead of
+    /// failing the load or handing back the replaced incarnation.
+    pub target_changed: bool,
+}
+
+impl Default for ArrivalSettle {
+    fn default() -> Self {
+        Self {
+            settled: false,
+            partial: false,
+            elapsed_ms: 0,
+            mode: SettleMode::Quiet,
+            reason: ArrivalSettleReason::SkippedNone,
+            mutations_observed: 0,
+            network_events_ignored: 0,
+            showing: false,
+            complete: false,
+            target_changed: false,
+        }
+    }
+}
+
+impl ArrivalSettle {
+    #[must_use]
+    pub fn skipped_none(mode: SettleMode, elapsed_ms: u64) -> Self {
+        Self {
+            settled: true,
+            partial: false,
+            elapsed_ms,
+            mode,
+            reason: ArrivalSettleReason::SkippedNone,
+            mutations_observed: 0,
+            network_events_ignored: 0,
+            showing: false,
+            complete: false,
+            target_changed: false,
+        }
+    }
+
+    /// No settle wait ran at all (a download answered before arrival).
+    #[must_use]
+    pub fn not_applicable(mode: SettleMode) -> Self {
+        Self {
+            settled: false,
+            ..Self::skipped_none(mode, 0)
+        }
+    }
+
+    /// The JSON shape tools serialise next to the page id on a partial arrival:
+    /// `{"partial":true,"elapsedMs":…,"reason":"timeout-still-mutating",…}`.
+    #[must_use]
+    pub fn to_json_value(&self) -> serde_json::Value {
+        serde_json::json!({
+            "partial": self.partial,
+            "settled": self.settled,
+            "elapsedMs": self.elapsed_ms,
+            "settleMode": self.mode.as_str(),
+            "reason": self.reason.as_str(),
+            "mutations": self.mutations_observed,
+            "networkEventsIgnored": self.network_events_ignored,
+            "showing": self.showing,
+            "complete": self.complete,
+            "targetChanged": self.target_changed,
+        })
+    }
+}
+
 /// Installs the readiness counter if it is missing, then reads it once.
 ///
 /// For callers running their own loop and their own timeout, such as the
@@ -165,6 +363,119 @@ pub async fn wait_for_representation_stable(
             .is_err()
         {
             return Readiness::StillMoving;
+        }
+    }
+}
+
+/// [`wait_for_representation_stable`] with agent09's options: the same probe
+/// readings, reported as an [`ArrivalSettle`] instead of a bare [`Readiness`].
+/// A ceiling expiry (or an unreadable page) is a partial result, never an
+/// error and never a reason to drop the page handle.
+pub async fn wait_for_representation_settle(
+    session: &ProtocolSession,
+    opts: &SettleOptions,
+    caller_budget: Duration,
+) -> ArrivalSettle {
+    let started = Instant::now();
+    if opts.mode == SettleMode::None {
+        return ArrivalSettle::skipped_none(opts.mode, 0);
+    }
+    let ceiling = opts.effective_ceiling(caller_budget);
+    let report = |settled: bool,
+                  reason: ArrivalSettleReason,
+                  mutations_observed: u64,
+                  showing: bool,
+                  complete: bool|
+     -> ArrivalSettle {
+        ArrivalSettle {
+            settled,
+            partial: !settled,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            mode: opts.mode,
+            reason,
+            mutations_observed,
+            network_events_ignored: 0,
+            showing,
+            complete,
+            target_changed: false,
+        }
+    };
+    if ceiling.is_zero() {
+        return report(
+            false,
+            ArrivalSettleReason::timeout(opts.mode, false, false),
+            0,
+            false,
+            false,
+        );
+    }
+    let deadline = started + ceiling;
+    let mut previous: Option<u64> = None;
+    let mut mutations_observed: u64 = 0;
+    let mut ever_showing = false;
+    let mut last_showing = false;
+    let mut last_complete = false;
+    loop {
+        let reading = match read_reading(session, deadline).await {
+            Ok(reading) => reading,
+            Err(Readiness::Unknown { .. }) => {
+                return report(
+                    false,
+                    ArrivalSettleReason::Unreadable,
+                    mutations_observed,
+                    last_showing,
+                    last_complete,
+                );
+            }
+            Err(_) => {
+                return report(
+                    false,
+                    ArrivalSettleReason::timeout(opts.mode, ever_showing, last_complete),
+                    mutations_observed,
+                    last_showing,
+                    last_complete,
+                );
+            }
+        };
+        ever_showing |= reading.showing;
+        last_showing = reading.showing;
+        last_complete = reading.complete;
+        let settled_reason = match opts.mode {
+            SettleMode::DomReady if reading.showing && reading.complete => {
+                Some(ArrivalSettleReason::DomReady)
+            }
+            SettleMode::Quiet
+                if !reading.installed
+                    && previous == Some(reading.count)
+                    && reading.settled_enough() =>
+            {
+                Some(ArrivalSettleReason::Quiet)
+            }
+            _ => None,
+        };
+        if let Some(reason) = settled_reason {
+            return report(
+                true,
+                reason,
+                mutations_observed,
+                last_showing,
+                last_complete,
+            );
+        }
+        if !reading.installed
+            && let Some(previous_count) = previous
+        {
+            mutations_observed += reading.count.abs_diff(previous_count);
+        }
+        previous = Some(reading.count);
+        if sleep_for_budget(opts.quiet, deadline).await.is_err() {
+            return report(
+                false,
+                ArrivalSettleReason::timeout(opts.mode, ever_showing, last_complete),
+                mutations_observed,
+                last_showing,
+                last_complete,
+            );
         }
     }
 }
@@ -646,6 +957,204 @@ mod tests {
             "three intervals should have passed, took {:?}",
             start.elapsed()
         );
+        Ok(())
+    }
+
+    // ---- Issue 3: agent09 scenarios as upstream equivalents (W2-10) ----
+    // Agent09's prototype counted network events separately; the shipped probe
+    // has no such counter, so its two network scenarios collapse into the
+    // mutations-only assertions below (network noise cannot block quiet by
+    // construction, and `network_events_ignored` stays 0).
+
+    #[test]
+    fn issue3_defaults_wire_to_shipped_constants_and_modes_parse() {
+        use std::str::FromStr;
+        let defaults = super::SettleOptions::default();
+        assert_eq!(defaults.mode, super::SettleMode::Quiet);
+        assert_eq!(defaults.quiet, timeouts::ACTION_SETTLE_DOM_QUIET);
+        assert_eq!(defaults.quiet, Duration::from_millis(100));
+        // No maxSettleMs: the 1500 ms arrival ceiling, capped by any caller budget.
+        assert_eq!(timeouts::ARRIVAL_READY_BUDGET, Duration::from_millis(1_500));
+        assert_eq!(
+            defaults.effective_ceiling(Duration::from_secs(60)),
+            Duration::from_millis(1_500)
+        );
+        assert_eq!(
+            defaults.effective_ceiling(Duration::from_millis(200)),
+            Duration::from_millis(200)
+        );
+        let capped = super::SettleOptions {
+            max_settle_ms: Some(Duration::from_millis(400)),
+            ..defaults
+        };
+        assert_eq!(
+            capped.effective_ceiling(Duration::from_secs(60)),
+            Duration::from_millis(400)
+        );
+        assert_eq!(
+            super::SettleMode::from_str("quiet").unwrap(),
+            super::SettleMode::Quiet
+        );
+        assert_eq!(
+            super::SettleMode::from_str("dom-ready").unwrap(),
+            super::SettleMode::DomReady
+        );
+        assert_eq!(
+            super::SettleMode::from_str("none").unwrap(),
+            super::SettleMode::None
+        );
+        assert!(super::SettleMode::from_str("network-idle").is_err());
+    }
+
+    async fn settle_report(
+        session: &crate::BrowserSession,
+        page_id: crate::PageId,
+        opts: &super::SettleOptions,
+        caller_budget: Duration,
+    ) -> Result<super::ArrivalSettle, CoreError> {
+        let page = session.pages.get_session(page_id).await?;
+        Ok(super::wait_for_representation_settle(&page.session, opts, caller_budget).await)
+    }
+
+    #[tokio::test]
+    async fn issue3_static_page_settles_quiet_not_partial() -> Result<(), CoreError> {
+        let (session, page_id) = harness_reading(VecDeque::from([
+            reading(3, true, true, true),
+            reading(3, false, true, true),
+        ]))
+        .await?;
+        let report = settle_report(
+            &session,
+            page_id.clone(),
+            &super::SettleOptions::default(),
+            Duration::from_secs(5),
+        )
+        .await?;
+        assert!(report.settled && !report.partial, "{report:?}");
+        assert_eq!(report.reason, super::ArrivalSettleReason::Quiet);
+        assert_eq!(report.mutations_observed, 0);
+        assert_eq!(report.network_events_ignored, 0);
+        assert!(report.elapsed_ms >= 100 && report.elapsed_ms < 1_500);
+        assert!(!report.target_changed);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn issue3_forever_mutating_page_is_partial_at_ceiling_not_error() -> Result<(), CoreError>
+    {
+        let readings: VecDeque<Value> = (0..12).map(|n| reading(n, n == 0, true, true)).collect();
+        let (session, page_id) = harness_reading(readings).await?;
+        let report = settle_report(
+            &session,
+            page_id.clone(),
+            &super::SettleOptions::default(),
+            Duration::from_millis(350),
+        )
+        .await?;
+        assert!(report.partial && !report.settled, "{report:?}");
+        assert_eq!(
+            report.reason,
+            super::ArrivalSettleReason::TimeoutStillMutating
+        );
+        assert!(report.mutations_observed > 0, "{report:?}");
+        assert!(report.elapsed_ms >= 300, "{report:?}");
+        let json = report.to_json_value();
+        assert_eq!(json["partial"], true);
+        assert_eq!(json["reason"], "timeout-still-mutating");
+        // The handle survives a partial settle: still in the registry.
+        assert!(session.pages.get_info(page_id).await.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn issue3_dom_ready_settles_a_mutating_complete_page() -> Result<(), CoreError> {
+        let (session, page_id) = harness_reading(VecDeque::from([
+            reading(0, true, true, true),
+            reading(7, false, true, true),
+        ]))
+        .await?;
+        let opts = super::SettleOptions {
+            mode: super::SettleMode::DomReady,
+            ..super::SettleOptions::default()
+        };
+        let report =
+            settle_report(&session, page_id.clone(), &opts, Duration::from_secs(5)).await?;
+        assert!(report.settled && !report.partial, "{report:?}");
+        assert_eq!(report.reason, super::ArrivalSettleReason::DomReady);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn issue3_none_mode_returns_immediately_without_probing() -> Result<(), CoreError> {
+        // A stalled probe would hang any probing wait; `none` must not probe.
+        let (session, page_id) = stalled_session().await?;
+        let opts = super::SettleOptions {
+            mode: super::SettleMode::None,
+            ..super::SettleOptions::default()
+        };
+        let report =
+            settle_report(&session, page_id.clone(), &opts, Duration::from_secs(5)).await?;
+        assert!(report.settled && !report.partial, "{report:?}");
+        assert_eq!(report.reason, super::ArrivalSettleReason::SkippedNone);
+        assert_eq!(report.elapsed_ms, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn issue3_eventually_quiet_page_settles_not_partial() -> Result<(), CoreError> {
+        let (session, page_id) = harness_reading(VecDeque::from([
+            reading(0, true, true, false),
+            reading(4, false, true, false),
+            reading(9, false, true, false),
+            reading(9, false, true, false),
+        ]))
+        .await?;
+        let report = settle_report(
+            &session,
+            page_id.clone(),
+            &super::SettleOptions::default(),
+            timeouts::ARRIVAL_READY_BUDGET,
+        )
+        .await?;
+        assert!(report.settled && !report.partial, "{report:?}");
+        assert!(report.mutations_observed >= 5, "{report:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn issue3_never_showing_page_partials_with_reason() -> Result<(), CoreError> {
+        let (session, page_id) =
+            harness_reading(VecDeque::from([reading(0, false, false, false)])).await?;
+        let report = settle_report(
+            &session,
+            page_id.clone(),
+            &super::SettleOptions::default(),
+            Duration::from_millis(350),
+        )
+        .await?;
+        assert!(report.partial && !report.settled, "{report:?}");
+        assert_eq!(
+            report.reason,
+            super::ArrivalSettleReason::TimeoutNeverShowing
+        );
+        Ok(())
+    }
+
+    /// Agent09's did-not-answer case, upstream shape: an unreadable page is a
+    /// partial result, and its registry handle is retained for a later retry.
+    #[tokio::test]
+    async fn issue3_unreadable_page_partials_and_keeps_handle() -> Result<(), CoreError> {
+        let (session, page_id) = stalled_session().await?;
+        let report = settle_report(
+            &session,
+            page_id.clone(),
+            &super::SettleOptions::default(),
+            Duration::from_millis(400),
+        )
+        .await?;
+        assert!(report.partial && !report.settled, "{report:?}");
+        assert_eq!(report.reason, super::ArrivalSettleReason::Unreadable);
+        assert!(session.pages.get_info(page_id).await.is_some());
         Ok(())
     }
 }

@@ -1,6 +1,6 @@
 //! Closing agent tabs nobody uses any more.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -45,6 +45,15 @@ const SWEEP_BUDGET: Duration = Duration::from_secs(30);
 /// Its idle clock restarts when the last of them ends, so "idle" means that both the agent and
 /// the owner stopped using it, and no host keep remains. Only `TabOrigin::Agent` tabs are candidates (the agent's own
 /// and their popups), so the owner's own tabs are never closed.
+///
+/// One more kind of candidate, added for the about:blank leak (agent34, Issue 12): a `Found`
+/// tab a fresh browser listing still shows on `about:blank`, no task owns, no run in flight
+/// used, the host does not hold, and nothing has touched for the same idle time. A failed or
+/// abandoned open leaves exactly that shape when nothing ever named the tab to the registry,
+/// which the agent rule above can then never reach. An untouched `about:blank` tab with no
+/// owner is reaped after the idle time; a tab with a task owner, a host hold, or any recent
+/// use is left alone, and the listing is re-read right before each close, so a tab navigated
+/// to a real page in between is kept.
 ///
 /// Neo's blank tab (`NeoTab`) keeps the browser open, so every idle agent tab may close; each
 /// close first makes sure of that tab (`PlaywrightFacade::keep_blank_tab`). The janitor still
@@ -104,9 +113,6 @@ impl TabJanitor {
             .collect();
         let idle_time = self.settings.tab_idle_close();
         let idle: Vec<PageRef> = self.tabs.idle_agent_tabs(idle_time, now, &holds);
-        if idle.is_empty() {
-            return None;
-        }
         let Some(view) = self.link.view() else {
             tracing::debug!(
                 tabs = idle.len(),
@@ -117,10 +123,39 @@ impl TabJanitor {
         // Nothing would close when the idle tabs are all the browser has and only one is left
         // to keep: no run then, so an idle keeper tab does not leave a run in the trace every
         // minute.
-        let open = time::timeout(SWEEP_BUDGET, self.browser_tabs())
+        let listed = time::timeout(SWEEP_BUDGET, self.browser_tabs_with_urls())
             .await
             .ok()
             .flatten()?;
+        let open: Vec<TabId> = listed.iter().map(|(tab, _)| *tab).collect();
+        // Orphaned about:blank tabs the agent rule cannot reach (agent34, Issue 12): still
+        // `Found`, still blank on this listing, ownerless and untouched for the idle time.
+        let blanks: HashSet<TabId> = listed
+            .iter()
+            .filter(|(_, url)| url == "about:blank")
+            .map(|(tab, _)| *tab)
+            .collect();
+        let mut orphan_holds = holds.clone();
+        for tab in &blanks {
+            if !orphan_holds.contains_key(tab)
+                && let Some(hold) = self.holds.hold(*tab)
+            {
+                orphan_holds.insert(*tab, hold);
+            }
+        }
+        let orphans = self
+            .tabs
+            .orphan_blank_tabs(idle_time, now, &orphan_holds, &blanks);
+        let mut idle = idle;
+        for page in &orphans {
+            if !idle.contains(page) {
+                idle.push(page.clone());
+            }
+        }
+        if idle.is_empty() {
+            return None;
+        }
+        let orphan_tabs: HashSet<TabId> = orphans.iter().map(|page| page.tab).collect();
         let closable = idle.iter().filter(|page| open.contains(&page.tab)).count();
         let others = open
             .iter()
@@ -149,7 +184,8 @@ impl TabJanitor {
                 telemetry: self.tabs.telemetry().internal_run(),
             },
         );
-        let Swept { closed, kept } = self.close_each(&run, &idle, idle_time, now, deadline).await;
+        let Swept { closed, kept } =
+            self.close_each(&run, &idle, idle_time, now, deadline, &orphan_tabs).await;
         // The ops' tasks end right after answering; drained so their records precede the run's.
         let mut ops = run.close_ops();
         while ops.join_next().await.is_some() {}
@@ -179,6 +215,7 @@ impl TabJanitor {
         idle_time: Duration,
         now: Instant,
         deadline: Instant,
+        orphans: &HashSet<TabId>,
     ) -> Swept {
         let mut closed: Vec<TabId> = Vec::new();
         let mut kept = Vec::new();
@@ -187,18 +224,29 @@ impl TabJanitor {
                 kept.push(page.tab.0);
                 continue;
             }
-            let Ok(Some(open)) = time::timeout_at(deadline, self.browser_tabs()).await else {
+            let Ok(Some(listed)) = time::timeout_at(deadline, self.browser_tabs_with_urls()).await
+            else {
                 kept.push(page.tab.0);
                 continue;
             };
+            let open: Vec<TabId> = listed.iter().map(|(tab, _)| *tab).collect();
             if !open.contains(&page.tab) {
                 continue;
             }
             // After the listing's round trip, right before the close: a run may have used the
-            // tab, or a host fitted it, since the sweep chose it.
+            // tab, or a host fitted it, since the sweep chose it. An orphan must also still be
+            // on about:blank in this listing: one navigated to a real page since the sweep
+            // chose it is a page somebody wanted, not a leak.
             let hold = self.holds.hold(page.tab);
-            if !self.tabs.still_idle(page.tab, idle_time, now, hold) {
-                tracing::debug!(run = %run.id(), tab = page.tab.0, "an idle agent tab was used again before its close; left open");
+            let still_blank = listed
+                .iter()
+                .any(|(tab, url)| tab == &page.tab && url == "about:blank");
+            let closable = self.tabs.still_idle(page.tab, idle_time, now, hold)
+                || (orphans.contains(&page.tab)
+                    && still_blank
+                    && self.tabs.still_orphan_blank(page.tab, idle_time, now, hold));
+            if !closable {
+                tracing::debug!(run = %run.id(), tab = page.tab.0, "a sweep candidate tab was used again before its close; left open");
                 continue;
             }
             if !self.leaves_another(&open, page.tab, &closed) {
@@ -254,17 +302,24 @@ impl TabJanitor {
         }
     }
 
-    /// Every tab the browser has open, from its own inventory (`Browser.getTabs`): the owner's
-    /// tabs, the tab it opened at launch and internal pages included, which core's page list
-    /// leaves out in part. `None` when the browser did not answer; the janitor then closes
-    /// nothing, since it cannot tell which tab is the last.
-    async fn browser_tabs(&self) -> Option<Vec<TabId>> {
+    /// Every tab the browser has open with the URL it shows, from its own inventory
+    /// (`Browser.getTabs`), internal pages included, which core's page list leaves out in
+    /// part. The URL is what tells an orphaned about:blank leak from a tab somebody is
+    /// using (agent34, Issue 12). `None` when the browser did not answer; the janitor then
+    /// closes nothing, since it cannot tell which tab is the last.
+    async fn browser_tabs_with_urls(&self) -> Option<Vec<(TabId, String)>> {
         let session = self.link.linked().await;
         let listed: Result<browser::GetTabsResult, _> = ProtocolSession::root(session.connection())
             .send("Browser.getTabs", json!({}))
             .await;
         match listed {
-            Ok(listed) => Some(listed.tabs.iter().map(|tab| TabId(tab.tab_id)).collect()),
+            Ok(listed) => Some(
+                listed
+                    .tabs
+                    .iter()
+                    .map(|tab| (TabId(tab.tab_id), tab.url.clone()))
+                    .collect(),
+            ),
             Err(error) => {
                 tracing::debug!(%error, "the browser did not list its tabs; no idle tab closed");
                 None

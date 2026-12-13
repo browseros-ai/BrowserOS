@@ -2,8 +2,8 @@
 //! Pursue still dispatches catalog tools inside the host.
 
 use super::super::{
-    AWAIT_HELP_TOOL_NAME, ClawMcpService, PURSUE_TOOL_NAME, PageNaming, REQUEST_HELP_TOOL_NAME,
-    pursue,
+    AWAIT_HELP_TOOL_NAME, ClawMcpService, LIST_HELP_TOOL_NAME, POLL_HELP_TOOL_NAME,
+    PURSUE_TOOL_NAME, PageNaming, REQUEST_HELP_TOOL_NAME, pursue,
 };
 use crate::services::agent_settings::HumanHelp;
 use browseros_mcp::ToolResult;
@@ -12,10 +12,12 @@ use serde_json::Value;
 /// Hides the shared tools when false. Cached waits can still drain and cached
 /// pursue calls receive a handback.
 pub(super) const LIST_EXCEPTIONS: bool = true;
-const EXCEPTIONS: [&str; 3] = [
+const EXCEPTIONS: [&str; 5] = [
     PURSUE_TOOL_NAME,
     REQUEST_HELP_TOOL_NAME,
     AWAIT_HELP_TOOL_NAME,
+    POLL_HELP_TOOL_NAME,
+    LIST_HELP_TOOL_NAME,
 ];
 #[derive(Clone, Copy)]
 enum Exposure {
@@ -130,7 +132,8 @@ impl Surface {
             Exposure::Run => true,
             Exposure::Exception if self.list_exceptions => match name {
                 PURSUE_TOOL_NAME => self.pursue_offered,
-                REQUEST_HELP_TOOL_NAME | AWAIT_HELP_TOOL_NAME => self.human_help == HumanHelp::On,
+                REQUEST_HELP_TOOL_NAME | AWAIT_HELP_TOOL_NAME | POLL_HELP_TOOL_NAME
+                | LIST_HELP_TOOL_NAME => self.human_help == HumanHelp::On,
                 _ => unreachable!("exception names come from EXCEPTIONS"),
             },
             Exposure::Exception | Exposure::Retired | Exposure::Internal => false,

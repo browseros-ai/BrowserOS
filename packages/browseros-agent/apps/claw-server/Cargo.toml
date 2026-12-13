@@ -22,6 +22,7 @@ browseros-cdp.workspace = true
 browseros-core.workspace = true
 browseros-decide.workspace = true
 browseros-mcp.workspace = true
+neo-takeover.workspace = true
 claw-api.workspace = true
 hosted-api.workspace = true
 

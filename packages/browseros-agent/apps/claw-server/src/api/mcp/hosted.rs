@@ -14,8 +14,9 @@
 use super::{
     naming::{SESSION_NAME_INPUT_MAX_LEN, normalize_small_name},
     service::{
-        AWAIT_HELP_TOOL_NAME, MARK_SKILL_RUN_TOOL_NAME, NAME_SESSION_TOOL_NAME, PURSUE_TOOL_NAME,
-        REQUEST_HELP_TOOL_NAME, RUN_SKILL_TOOL_NAME, SAVE_SKILL_TOOL_NAME,
+        AWAIT_HELP_TOOL_NAME, GET_HELP_TOOL_NAME, LIST_HELP_TOOL_NAME, MARK_SKILL_RUN_TOOL_NAME,
+        NAME_SESSION_TOOL_NAME, POLL_HELP_TOOL_NAME, PURSUE_TOOL_NAME, REQUEST_HELP_TOOL_NAME,
+        RUN_SKILL_TOOL_NAME, SAVE_SKILL_TOOL_NAME,
     },
 };
 use crate::config::ServerMode;
@@ -92,7 +93,8 @@ pub fn refusal(mode: ServerMode, tool: &str) -> Option<&'static str> {
         SAVE_SKILL_TOOL_NAME | MARK_SKILL_RUN_TOOL_NAME | RUN_SKILL_TOOL_NAME => {
             Some(SKILLS_REFUSAL)
         }
-        REQUEST_HELP_TOOL_NAME | AWAIT_HELP_TOOL_NAME => Some(HUMAN_HELP_REFUSAL),
+        REQUEST_HELP_TOOL_NAME | AWAIT_HELP_TOOL_NAME | POLL_HELP_TOOL_NAME
+        | GET_HELP_TOOL_NAME | LIST_HELP_TOOL_NAME => Some(HUMAN_HELP_REFUSAL),
         PURSUE_TOOL_NAME => Some(PURSUE_REFUSAL),
         _ => None,
     }
@@ -163,12 +165,15 @@ pub fn rename_tip(mode: ServerMode, title: &str) -> String {
 mod tests {
     use super::*;
 
-    const HIDDEN: [&str; 5] = [
+    const HIDDEN: [&str; 8] = [
         NAME_SESSION_TOOL_NAME,
         SAVE_SKILL_TOOL_NAME,
         MARK_SKILL_RUN_TOOL_NAME,
         REQUEST_HELP_TOOL_NAME,
         AWAIT_HELP_TOOL_NAME,
+        POLL_HELP_TOOL_NAME,
+        GET_HELP_TOOL_NAME,
+        LIST_HELP_TOOL_NAME,
     ];
 
     #[test]

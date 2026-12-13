@@ -7,7 +7,7 @@ use crate::{
     ids::ConvoId,
     services::{
         browser::color_for_slug,
-        sessions::{PageOwnership, ScopedGroupKey, Session, TabGroup, TitleSync},
+        sessions::{GroupPageInput, PageOwnership, ScopedGroupKey, Session, TabGroup, TitleSync},
     },
 };
 use browseros_core::{BrowserSession, PageId, WindowId, target::BrowserView};
@@ -39,7 +39,51 @@ fn groups_automatically(call: &ToolCall) -> bool {
 /// Creates or joins the durable tab group for a successful `tabs new` call.
 pub fn apply(context: ToolEffectContext<'_>) -> BoxFuture<'_, anyhow::Result<Option<ToolResult>>> {
     Box::pin(async move {
-        if context.result.is_error || !groups_automatically(context.call) {
+        if context.result.is_error {
+            return Ok(None);
+        }
+        // Reattach recovery, independent of automatic grouping: a reconnect passing
+        // groupId gets its persisted pages reconciled against the live browser before
+        // any grouping work, so pages whose ids changed across a restart (browser
+        // restarted, ids remapped by (group, url)) rejoin instead of orphaning. The
+        // task binding recovery itself stays with correlate_group. Best-effort: a
+        // listing or persistence failure is logged and the call proceeds as before.
+        if let Some(group_id) = context
+            .call
+            .raw_args
+            .get("groupId")
+            .and_then(Value::as_str)
+            .filter(|group| !group.trim().is_empty())
+            && let Some(view) = &context.call.view
+        {
+            match view.list_pages().await {
+                Ok(listing) => {
+                    let live: Vec<GroupPageInput> = listing
+                        .pages
+                        .iter()
+                        .filter(|page| page.group_id.as_deref() == Some(group_id))
+                        .map(|page| GroupPageInput {
+                            page_id: page.page_id.0,
+                            tab_id: page.tab_id.0,
+                            target_id: Some(page.target_id.as_str().to_string()),
+                            url: page.url.clone(),
+                            title: page.title.clone(),
+                        })
+                        .collect();
+                    if let Err(error) = context
+                        .call
+                        .state
+                        .targets
+                        .reconcile_group(group_id, &live)
+                        .await
+                    {
+                        warn!(%error, "tab group reconcile on reattach failed");
+                    }
+                }
+                Err(error) => warn!(%error, "tab group reconcile listing failed"),
+            }
+        }
+        if !groups_automatically(context.call) {
             return Ok(None);
         }
         if context.call.identity.is_none() || context.call.browser_session.is_none() {
@@ -112,7 +156,7 @@ async fn own_group_candidates_notice(context: &ToolEffectContext<'_>) -> Option<
         "note: a new tab group is being started for this session. These open groups have a matching client prefix and may be \
          earlier tasks: {}. If you are \
          continuing one of them, pass its id as groupId on tabs action=\"new\" and your pages go \
-         there instead. Existing tabs keep their actual ownership; a known group also recovers its task binding.",
+         there instead. Existing tabs keep their actual ownership until you list with that groupId, which reclaims them as yours; a known group also recovers its task binding.",
         candidates.join("; ")
     ))
 }
@@ -550,6 +594,23 @@ async fn ensure_captured_tab_group(
         {
             warn!(%error, "tab group task correlation persistence failed");
         }
+        if let Err(error) = call
+            .state
+            .targets
+            .record_group_page(
+                &group_id,
+                GroupPageInput {
+                    page_id: page.page_id.0,
+                    tab_id: page.tab_id.0,
+                    target_id: Some(page.target_id.as_str().to_string()),
+                    url: page.url.clone(),
+                    title: page.title.clone(),
+                },
+            )
+            .await
+        {
+            warn!(%error, "captured tab group page persistence failed");
+        }
         if let Err(error) = dispatch_tab_groups(
             tab_groups,
             browser,
@@ -726,6 +787,25 @@ async fn ensure_agent_tab_group_unlocked(
         .await
     {
         warn!(%error, "tab group task correlation persistence failed");
+    }
+    if let Some(session) = call.browser_session.as_ref()
+        && let Some(info) = session.pages.get_info(PageId(page_id)).await
+        && let Err(error) = call
+            .state
+            .targets
+            .record_group_page(
+                &group_id,
+                GroupPageInput {
+                    page_id: info.page_id.0,
+                    tab_id: info.tab_id.0,
+                    target_id: Some(info.target_id.as_str().to_string()),
+                    url: info.url.clone(),
+                    title: info.title.clone(),
+                },
+            )
+            .await
+    {
+        warn!(%error, "tab group page persistence failed");
     }
     if let Err(reason) = dispatch_tab_groups(
         tab_groups,

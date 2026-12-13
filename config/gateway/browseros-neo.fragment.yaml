@@ -1,0 +1,71 @@
+# gateway-config.fragment.yaml — W2-07 Issue 2 disposable proof fragment
+# Agent: W2-07 (Wave2) · Source evidence: agent06 report + litellm v1.102.0
+# container code re-verified read-only 2026-12-13 (see report.md §2).
+#
+# DISPOSABLE / PROPOSAL ONLY — not applied to the local gateway
+# (`litellm-litellm-1`, :4000) and not applied on the VPS. Merge the two
+# marked keys into the existing `mcp_servers.browseros_neo` entry of the
+# real gateway config when the operator chooses to roll this out.
+#
+# Merge as:
+#   mcp_servers:
+#     browseros_neo:
+#       instructions: ...            # existing, unchanged
+#       url: http://127.0.0.1:9010/mcp   # existing, unchanged
+#       transport: http              # existing, unchanged
+#       description: ...             # existing, unchanged
+#       mcp_info: ...                # existing, unchanged
+#       timeout: 120                 # <-- ADD (this fragment)
+#       max_concurrent_requests: 4   # <-- ADD (this fragment)
+
+mcp_servers:
+  browseros_neo:
+    # --- ADD: per-server tool-call timeout, seconds. -------------------
+    # Before: unset -> falls back to MCP_CLIENT_TIMEOUT = 60.0s
+    #   (litellm/constants.py:176, env LITELLM_MCP_CLIENT_TIMEOUT, unset
+    #    in the running container -> default 60.0).
+    # Mint site (manager:6058-6067, v1.102.0):
+    #   _timeout = mcp_server.timeout if mcp_server.timeout is not None
+    #              else MCP_CLIENT_TIMEOUT
+    #   await asyncio.wait_for(asyncio.gather(*tasks), timeout=_timeout)
+    #   -> HTTPException 504 {"error":"timeout",
+    #        "message":"MCP tool call timed out after {_timeout}s"}
+    # The same per-server value also sizes the SDK client timeout
+    # (manager:4254/4283/4323 `MCPClient(timeout=server.timeout or 60.0)`),
+    # so this one key overrides BOTH 60s timers at the gateway layer.
+    # Why 120 (> neo 60s): neo's own `run` budget defaults AND caps at
+    # 60000ms (agent06 live tools/list). The gateway timer starts FIRST
+    # (call arrival), neo's starts LAST (script execution), so timeout
+    # must exceed neo's 60s by (a) forwarding/session overhead and
+    # (b) semaphore queue wait (see below) — otherwise the bare 504
+    # always pre-empts neo's structured, retryable timeout error.
+    # Range guidance (agent06 fix #1): 90–120s. 120 chosen here because
+    # with max_concurrent_requests=4, a queued 5th call can wait up to
+    # ~one full 60s run ahead of it before its own 60s budget starts;
+    # 90s would already 504 in that worst case, 120s just covers it.
+    timeout: 120
+
+    # --- ADD: outbound concurrency semaphore for this upstream. --------
+    # Before: unset -> None -> _get_call_semaphore returns None ->
+    #   _limit_outbound_concurrency is a no-op (manager:5764-5784):
+    #   unlimited concurrent calls forwarded to one neo/Chromium ->
+    #   collide (agent06: opens race CDP target creation).
+    # After: asyncio.Semaphore(4) per server_id (cached, manager:5765ff);
+    #   excess calls QUEUE in the gateway instead of colliding upstream.
+    # Type/code evidence: types/mcp_server/mcp_server_manager.py:205-209
+    #   `timeout: float | None`, `max_concurrent_requests: int | None`
+    #   ("None or <=0 means unlimited"); config ingestion at
+    #   manager:2637-2638 `server_config.get("timeout"/"max_concurrent_requests")`.
+    # CRITICAL COUPLING (agent06 + re-verified): the semaphore acquire
+    # sits INSIDE the timed tasks (manager:5994/6016, gathered under the
+    # wait_for at :6060), so queue wait consumes the SAME `_timeout`.
+    # max_concurrent_requests without the raised timeout above would
+    # merely move the 504 from collision to queue expiry. The pair
+    # must ship together.
+    # Why 4: agent06 ceiling estimate ≈4–6 concurrent fresh navigations
+    # across ALL agents on one neo instance (15–20 collide). 4 is the
+    # conservative end; it also bounds gateway-side queued runaways.
+    # Note this is a GLOBAL (per-upstream) gate — unlike the agent07
+    # wrapper guard (per-wrapper-process) and agent17 server cap
+    # (per neo process, all sessions). See report.md §4 boundaries.
+    max_concurrent_requests: 4

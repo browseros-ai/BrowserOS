@@ -55,10 +55,10 @@ const SHARED_BROWSER_GUIDANCE: &str = r#"Shared with other agents:
   section, including the tabs that now read as another agent's: after a
   reconnect, yours are among those. Group titles use <client>/<task>; the client
   prefix is shared, so identify your task and group id. Pass its id as groupId
-  on tabs action="new" and your pages keep going to that group. A known group
-  recovers its task binding before creation; existing tabs keep their actual
-  ownership, instead of being left behind while a
-  second group starts. Record
+  on tabs action="new" and your pages keep going to that group; a known group
+  recovers its task binding before creation. Pass its id as groupId on
+  tabs action="list" to reclaim the tabs already in it as yours, instead of
+  being left behind while a second group starts. Record
   the id when you first see it so you can skip the lookup later. Only you know
   which task you are continuing, so only you can say.
 - Preserve useful pages: leave anything the user may want to inspect open
@@ -114,7 +114,11 @@ scripts can watch it: only when the user explicitly asks to run code in the page
 or the other tools cannot answer.
 
 Parallelize when it helps: independent subtasks get their own tabs — at most
-5 at a time unless the user asks for more.
+5 at a time unless the user asks for more. That 5 is a total for the shared
+browser, not per agent: total concurrent opens across ALL agents sharing
+this browser should stay ≤5 (about 1-2 each when several agents are
+active), and on page_target_changed/504 drop to sequential, one open at a
+time.
 
 Reuse what already works. A run's result may include helpersAvailable: saved
 helpers for the hosts your tabs are on, each with an ageDays freshness signal, a
@@ -148,17 +152,21 @@ with the same tabs; a finished task's tabs close 30 minutes after it ends, by
 default. A call that fails with "Session not found" (HTTP 404) means your MCP
 client's session with BrowserOS neo expired after sitting idle (24 hours by
 default). Starting a new session is your client's job, not yours. Once it has
-reconnected, retry the call once, then run tabs action="list" and pass your
-groupId on tabs action="new"."#;
+reconnected, retry the call once, then run tabs action="list" with your
+groupId to reclaim your tabs, and pass it on tabs action="new" to keep
+working in that group."#;
 
 const HUMAN_HELP_GUIDANCE: &str = r#"Ask a human when you are blocked by something only a person can do: a sign-in, a
 one-time code, a captcha, an account choice, or an approval you should not make.
 Call request_human_help with the page that needs the person and a short reason (and
-a resumeHint for what you will do after). It returns a status: while it is "waiting",
-call await_human_help again and
-do nothing else on the page; stop waiting only when the status is "resolved" (a
-human handed control back, continue the task), "cancelled", or "timed_out". Do not
-keep retrying the block on your own."#;
+a resumeHint for what you will do after). It returns immediately with a durable
+requestId (status "waiting") and does not block: poll it with poll_human_help,
+find it with list_human_help, or wait on it with await_human_help (bounded by
+waitMs; pass the requestId so any later session can adopt it). While it is
+"waiting", do nothing else on the page; stop waiting only when the status is
+"resolved" (a human handed control back, continue the task), "cancelled", or
+"expired" (legacyStatus "timed_out": no human responded in time — decide whether
+to ask again or stop). Do not keep retrying the block on your own."#;
 
 /// Used instead while human help is off, so agents are never told to call a hidden tool.
 const ASK_IN_CHAT_GUIDANCE: &str = r#"If you are blocked by something only a person can do (a sign-in, a one-time code,
@@ -206,10 +214,10 @@ pub(super) const RECONNECT_GROUP_GUIDANCE: &str = r#"anything. It reports the ta
   section, including the tabs that now read as another agent's: after a
   reconnect, yours are among those. Group titles use <client>/<task>; the client
   prefix is shared, so identify your task and group id. Pass its id as groupId
-  on tabs action="new" and your pages keep going to that group. A known group
-  recovers its task binding before creation; existing tabs keep their actual
-  ownership, instead of being left behind while a
-  second group starts. Record
+  on tabs action="new" and your pages keep going to that group; a known group
+  recovers its task binding before creation. Pass its id as groupId on
+  tabs action="list" to reclaim the tabs already in it as yours, instead of
+  being left behind while a second group starts. Record
   the id when you first see it so you can skip the lookup later."#;
 pub(super) const CLOSE_GROUP_CLAUSE: &str =
     ", unless a tool reply asks you to close your task's tab group.";

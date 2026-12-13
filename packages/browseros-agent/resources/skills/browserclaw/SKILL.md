@@ -14,7 +14,7 @@ When a task needs a browser or a website (open it, read it, act on it, fill a fo
 - Open your own tab with `tabs` action `"new"` for work of your own. You may also use the user's tabs and other agents' tabs: ownership is a label telling you whose a tab is, never a barrier.
 - A tab that is not yours is still someone's. Leave it as you found it unless the user asked you to change it, and prefer your own tab for anything exploratory. If a tool says the person took over a page, stop and check with the user before you act on that page again.
 - Preserve useful pages when the task ends, unless a tool reply asks you to close your task's tab group. A task that sits quiet for 5 minutes ends, and your next call picks it up again with the same tabs; a finished task's tabs close 30 minutes after it ends, by default.
-- Give independent subtasks their own tabs, at most 5 at a time unless the user asks for more.
+- Give independent subtasks their own tabs, at most 5 at a time unless the user asks for more. That 5 is a total for the shared browser, not per agent: total concurrent opens across ALL agents sharing this browser should stay ≤5 (about 1-2 each when several agents are active).
 
 ## Core loop: snapshot -> act -> verify
 
@@ -35,7 +35,7 @@ Derive the page you work on inside the same script that uses it. When you do car
 ## Writing a `run` script
 
 - **The sandbox is neither Node nor the page.** No `fetch`, `require` or `document` in scope; read the page through `page.snapshot`, `page.read` and `page.grep`, which run no script in it. `page.evaluateInPage` runs your own script inside the page, where page scripts can watch it; use it only when the user explicitly asks to run code in the page or those cannot answer.
-- **One bounded chunk per call.** A run is hard-capped at 30 seconds and cannot be extended. Batching reads of loaded pages is cheap; batching fresh navigations is not, so keep to about five new pages per call.
+- **One bounded chunk per call.** A run is hard-capped at 30 seconds and cannot be extended. Batching reads of loaded pages is cheap; batching fresh navigations is not, so keep to about five new pages per call. If you see `page_target_changed`/`Unknown page`/504, drop to sequential single-page work (one open/read at a time, reuse one page) with a brief backoff, instead of retrying the fan-out.
 - **Re-derive handles, do not assume them.** A page id from an earlier turn may point at a tab that has closed or changed hands. List your own pages, or open a new one.
 - **Wait on the thing, not the clock.** Wait for the selector or text you need; it returns the moment it appears. Never loop, re-checking with a fixed pause between tries.
 - **Never pause after opening, navigating or a page-changing `evaluateInPage`.** Each already returns settled, and `evaluateInPage` reports `changed` so you can tell. `sleep(ms)` exists, but after any of those it only adds the time you picked. For an effect that is entirely asynchronous, pass `{ settle: true }` to `evaluateInPage` rather than guessing a duration.

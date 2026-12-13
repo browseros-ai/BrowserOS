@@ -503,18 +503,77 @@ impl OutputStore {
     }
 
     pub async fn describe(&self, id: &str) -> io::Result<OutputReference> {
-        let directory = self.output_dir(id)?;
-        real_dir(&self.root).await?;
-        real_dir(&self.session_dir()).await?;
-        real_dir(&directory).await?;
+        self.load_output(id).await.map(|(_, output)| output)
+    }
+
+    /// Resolve `id` to its on-disk directory + validated manifest.
+    ///
+    /// Issue 5 (agent12 probe): the MCP gateway in front of this server does
+    /// not pin one upstream session across tool calls, so a spill written
+    /// under session A was unreachable from session B -- `read_output` died
+    /// with a raw ENOENT and `output.id` was dead on arrival through the
+    /// gateway. The output ID is an unguessable UUIDv4 capability: presenting
+    /// the exact ID is the credential. Lookup therefore tries the caller's
+    /// own session first, then the same ID under any other session root,
+    /// applying identical validation either way (real dirs, no symlinks,
+    /// regular manifest, manifest ID == requested ID, not expired). Every
+    /// miss collapses to the same friendly `unavailable()` -- no raw OS
+    /// errors, no existence oracle beyond what holding the ID already gives.
+    /// Gateway-side session pinning remains desirable (affinity, quota
+    /// accounting); this is the server half that makes retrieval work
+    /// regardless.
+    async fn load_output(&self, id: &str) -> io::Result<(PathBuf, OutputReference)> {
+        // Validate the ID shape up front (also rejects path traversal).
+        Uuid::parse_str(id).map_err(|_| unavailable())?;
+        if let Ok(loaded) = self.load_from(&self.session_dir(), id).await {
+            return Ok(loaded);
+        }
+        // Fall back to other sessions' roots. A missing/unreadable root is
+        // simply "not found anywhere", never a leaked OS error.
+        let mut entries = match fs::read_dir(&*self.root).await {
+            Ok(entries) => entries,
+            Err(_) => return Err(unavailable()),
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if !name.starts_with("s-") || PathBuf::from(name) == self.session_dir_name() {
+                continue;
+            }
+            let session_dir = entry.path();
+            if let Ok(loaded) = self.load_from(&session_dir, id).await {
+                return Ok(loaded);
+            }
+        }
+        Err(unavailable())
+    }
+
+    fn session_dir_name(&self) -> PathBuf {
+        PathBuf::from(self.session_dir().file_name().unwrap_or_default())
+    }
+
+    async fn load_from(
+        &self,
+        session_dir: &Path,
+        id: &str,
+    ) -> io::Result<(PathBuf, OutputReference)> {
+        let directory = session_dir.join(id);
+        // Map every OS-level failure (missing dir/file included) to
+        // `unavailable()` at this read boundary: a foreign or never-created
+        // session must not surface raw `No such file or directory (os error 2)`.
+        real_dir(&self.root).await.map_err(|_| unavailable())?;
+        real_dir(session_dir).await.map_err(|_| unavailable())?;
+        real_dir(&directory).await.map_err(|_| unavailable())?;
         let path = directory.join("manifest.json");
-        regular_file(&path).await?;
+        regular_file(&path).await.map_err(|_| unavailable())?;
         let mut bytes = Vec::new();
         fs::File::open(path)
-            .await?
+            .await
+            .map_err(|_| unavailable())?
             .take(64 * 1024 + 1)
             .read_to_end(&mut bytes)
-            .await?;
+            .await
+            .map_err(|_| unavailable())?;
         if bytes.len() > 64 * 1024 {
             return Err(unavailable());
         }
@@ -522,7 +581,7 @@ impl OutputStore {
         if output.id != id || now_ms() >= output.expires_at {
             return Err(unavailable());
         }
-        Ok(output)
+        Ok((directory, output))
     }
 
     pub async fn read(
@@ -555,7 +614,7 @@ impl OutputStore {
         limit: usize,
         align_utf8: bool,
     ) -> io::Result<OutputChunk> {
-        let output = self.describe(id).await?;
+        let (directory, output) = self.load_output(id).await?;
         let part = output
             .parts
             .into_iter()
@@ -564,7 +623,7 @@ impl OutputStore {
         if name.contains(['/', '\\']) || name.starts_with('.') {
             return Err(unavailable());
         }
-        let path = self.output_dir(id)?.join(name);
+        let path = directory.join(name);
         regular_file(&path).await?;
         let mut file = fs::File::open(path).await?;
         if file.metadata().await?.len() != part.bytes || offset > part.bytes {
@@ -769,4 +828,111 @@ async fn session_usage(session: &Path) -> io::Result<(usize, u64)> {
         }
     }
     Ok((count, bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    async fn published(root: &Path, session: &str, retention: Duration) -> (OutputStore, OutputReference) {
+        let store = OutputStore::new(root.to_path_buf(), session).with_retention(retention);
+        store
+            .write_part("result", "json", br#"{"value":"x"}"#)
+            .await
+            .expect("write part");
+        let reference = store
+            .finish(&json!({"value": "x"}))
+            .await
+            .expect("finish")
+            .expect("published reference");
+        (store, reference)
+    }
+
+    // Issue 5 / agent12 probe: the gateway does not pin upstream sessions, so
+    // an output written under session A must still be readable by presenting
+    // its ID from session B (the ID itself is the capability).
+    #[tokio::test]
+    async fn output_is_readable_from_another_session_by_id() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("outputs");
+        let (_writer, reference) = published(&root, "session-a", RETENTION).await;
+
+        let reader = OutputStore::new(root.clone(), "session-b");
+        let described = reader
+            .describe(&reference.id)
+            .await
+            .expect("cross-session describe by id");
+        assert_eq!(described.id, reference.id);
+        let chunk = reader
+            .read(&reference.id, "result.json", 0, 1024)
+            .await
+            .expect("cross-session read by id");
+        assert_eq!(chunk.bytes, br#"{"value":"x"}"#);
+    }
+
+    // Unknown IDs collapse to the friendly error -- never a raw OS ENOENT.
+    #[tokio::test]
+    async fn unknown_id_is_unavailable_not_os_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("outputs");
+        let _ = published(&root, "session-a", RETENTION).await;
+        let reader = OutputStore::new(root, "session-b");
+        let error = reader
+            .describe(&Uuid::new_v4().to_string())
+            .await
+            .expect_err("unknown id must fail");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(
+            error.to_string().contains("Output unavailable"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            !error.to_string().contains("os error 2"),
+            "raw OS error leaked: {error}"
+        );
+    }
+
+    // A store whose root/session dirs do not exist at all (the gateway probe
+    // shape) reports `unavailable()`, not ENOENT.
+    #[tokio::test]
+    async fn missing_root_is_unavailable_not_os_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = OutputStore::new(dir.path().join("never-created"), "ghost");
+        let error = store
+            .describe(&Uuid::new_v4().to_string())
+            .await
+            .expect_err("missing root must fail");
+        assert!(error.to_string().contains("Output unavailable"), "{error}");
+        assert!(!error.to_string().contains("os error 2"), "{error}");
+    }
+
+    // Cross-session lookup does not weaken expiry: the ID is a capability
+    // only until `expiresAt`.
+    #[tokio::test]
+    async fn expired_output_stays_unavailable_across_sessions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("outputs");
+        let (_writer, reference) = published(&root, "session-a", Duration::ZERO).await;
+        let reader = OutputStore::new(root, "session-b");
+        let error = reader
+            .describe(&reference.id)
+            .await
+            .expect_err("expired output must fail");
+        assert!(error.to_string().contains("Output unavailable"), "{error}");
+    }
+
+    // Malformed / traversing IDs never reach the filesystem scan.
+    #[tokio::test]
+    async fn malformed_id_is_unavailable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = OutputStore::new(dir.path().join("outputs"), "session-a");
+        for id in ["../escape", "", "not-a-uuid", "..%2f..%2fetc"] {
+            let error = store
+                .describe(id)
+                .await
+                .expect_err("malformed id must fail");
+            assert!(error.to_string().contains("Output unavailable"), "{id}: {error}");
+        }
+    }
 }

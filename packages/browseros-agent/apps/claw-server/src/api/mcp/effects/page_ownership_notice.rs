@@ -38,7 +38,7 @@ use futures_util::future::BoxFuture;
 
 /// The same-client note's advice to rejoin the earlier task's tab group. `tab_grouping`
 /// rewrites it under explicit grouping, where that task never had a group to rejoin.
-pub(crate) const RECLAIM_ADVICE: &str = "If that was you and you are continuing that work, pass its tab group id as groupId on tabs action=\"new\" to take it back; tabs action=\"list\" reports the id.";
+pub(crate) const RECLAIM_ADVICE: &str = "If that was you and you are continuing that work, pass its tab group id as groupId on tabs action=\"new\" to take it back, or on tabs action=\"list\" to reclaim its tabs as yours at once; tabs action=\"list\" reports the id.";
 
 /// Appends a one-line note when the acted-on page belongs to someone else.
 ///

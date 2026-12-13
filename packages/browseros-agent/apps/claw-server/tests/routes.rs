@@ -548,6 +548,8 @@ async fn mcp_initialize_list_guard_audit_and_delete() -> anyhow::Result<()> {
         "mark_skill_run",
         "request_human_help",
         "await_human_help",
+        "poll_human_help",
+        "list_human_help",
     ];
     assert_eq!(listed, expected);
 
@@ -3388,6 +3390,8 @@ async fn hosted_mode_refuses_hidden_tools_with_the_alternative() -> anyhow::Resu
         ("mark_skill_run", "Skills are not available"),
         ("request_human_help", "tell the user"),
         ("await_human_help", "tell the user"),
+        ("poll_human_help", "tell the user"),
+        ("list_human_help", "tell the user"),
     ] {
         let body = stateless_mcp_request(
             &app.router,
@@ -3511,6 +3515,9 @@ async fn help_events_announce_each_change_to_the_open_requests() -> anyhow::Resu
                 browser_tab_id: Some(3),
                 url: None,
                 title: None,
+                page_id: None,
+                ttl_ms: None,
+                supersede: false,
             },
         )
         .await;

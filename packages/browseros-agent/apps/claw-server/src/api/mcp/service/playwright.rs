@@ -9,8 +9,9 @@ pub(super) mod surface;
 
 use super::{
     AGENT_NAME_ARG, AGENT_NAME_ARG_DESCRIPTION, AGENT_NAME_TASK_SENTENCE, AWAIT_HELP_TOOL_NAME,
-    ClawMcpService, PURSUE_TOOL_NAME, REQUEST_HELP_TOOL_NAME, TOOL_LIST_WATCH_LIVENESS,
-    await_help_tool, pursue, request_help_tool, session_handle, tab_grouping,
+    ClawMcpService, LIST_HELP_TOOL_NAME, POLL_HELP_TOOL_NAME, PURSUE_TOOL_NAME,
+    REQUEST_HELP_TOOL_NAME, TOOL_LIST_WATCH_LIVENESS, await_help_tool, list_help_tool, poll_help_tool,
+    pursue, request_help_tool, session_handle, tab_grouping,
 };
 use crate::{
     AppState,
@@ -26,14 +27,16 @@ use surface::{Admission, Surface};
 use tokio::sync::watch;
 
 const SESSION_DESCRIPTION: &str = "Opaque logical task handle. When a client has no transport session, the server returns it in every result. Pass it as session on later calls to keep the same SDK task. Find its pages with context.pages() and page.taskId. Omit it on the first call or to start a separate task after Stop; a stopped handle stays stopped.";
-pub(in crate::api::mcp::service) const REQUEST_HELP_DESCRIPTION: &str = "Ask a human to take over a tab for sign-in, a one-time code, a captcha, an account choice, or an approval. Pass page.tabId from a run script as page, a short reason, and optionally details, resumeHint and kind. This waits briefly and returns the same tab id as page. If status is waiting, call await_human_help until resolved, cancelled or timed_out. Do nothing else on that tab while waiting.";
+pub(in crate::api::mcp::service) const REQUEST_HELP_DESCRIPTION: &str = "Ask a human to take over a tab for sign-in, a one-time code, a captcha, an account choice, or an approval. Pass page.tabId from a run script as page, a short reason, and optionally details, resumeHint and kind. This returns immediately with a durable requestId (and the same tab id as page) and does not block unless waitMs > 0. Poll it with poll_human_help, find it with list_human_help, or await it by requestId until resolved, cancelled or expired (legacyStatus timed_out). Do nothing else on that tab while waiting.";
 const AGENT_NAME_TASK_SENTENCE_PLAYWRIGHT: &str =
     "Name your task with neo.createTask(name) in run.";
 
-const TOOLS: [&str; 4] = [
+const TOOLS: [&str; 6] = [
     "run",
     REQUEST_HELP_TOOL_NAME,
     AWAIT_HELP_TOOL_NAME,
+    POLL_HELP_TOOL_NAME,
+    LIST_HELP_TOOL_NAME,
     PURSUE_TOOL_NAME,
 ];
 
@@ -41,6 +44,8 @@ const TOOLS: [&str; 4] = [
 pub(super) struct Playwright {
     request_help_tool: Tool,
     await_help_tool: Tool,
+    poll_help_tool: Tool,
+    list_help_tool: Tool,
 }
 
 /// Admission runs before session resolution so a refusal creates no task.
@@ -59,10 +64,12 @@ impl Playwright {
                 json!("The native tab id from page.tabId in a run script. The cockpit brings exactly this tab to the front.");
             let mut await_help_tool = await_help_tool();
             Arc::make_mut(&mut await_help_tool.input_schema)["properties"]["requestId"]["description"] =
-                json!("The requestId returned by request_human_help. Optional; the server correlates this request by session.");
+                json!("The requestId returned by request_human_help. Optional only as a legacy fallback: with no requestId the server adopts your session's sole pending request.");
             Self {
                 request_help_tool,
                 await_help_tool,
+                poll_help_tool: poll_help_tool(),
+                list_help_tool: list_help_tool(),
             }
         })
     }
@@ -123,6 +130,8 @@ impl Playwright {
             }
             REQUEST_HELP_TOOL_NAME => self.request_help_tool.clone(),
             AWAIT_HELP_TOOL_NAME => self.await_help_tool.clone(),
+            POLL_HELP_TOOL_NAME => self.poll_help_tool.clone(),
+            LIST_HELP_TOOL_NAME => self.list_help_tool.clone(),
             PURSUE_TOOL_NAME => playwright_pursue_tool(),
             _ => return None,
         };

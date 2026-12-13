@@ -41,7 +41,7 @@ struct ReadOutputArgs {
 pub fn definition() -> crate::framework::ToolDef {
     super::output_def::<ReadOutputArgs>(
         "read_output",
-        "Read a saved Neo tool result by outputId in the same logical session. Omit part to list parts; read text/JSON in bounded chunks using nextOffset. Screenshots return inline images; encoding=base64 returns exact file bytes for saving/sending. Outputs expire after 24 hours. Reading never repeats the browser action and accepts no filesystem paths.",
+        "Read a saved Neo tool result by outputId. The ID itself is the credential: presenting it authorizes reads until expiry, even if an intervening gateway rotated the upstream MCP session. Omit part to list parts; read text/JSON in bounded chunks using nextOffset. Screenshots return inline images; encoding=base64 returns exact file bytes for saving/sending. Outputs expire after 24 hours. Reading never repeats the browser action and accepts no filesystem paths.",
         Some(super::read_only_annotations()),
         handler,
     )

@@ -35,6 +35,10 @@ const RUN_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 const RUN_STACK_SIZE_BYTES: usize = 512 * 1024;
 const MAX_LOG_ENTRIES: usize = 1_000;
 const MAX_LOG_BYTES: usize = 1_000_000;
+/// Above this encoded size the return value is no longer pretty-printed for
+/// display; it is preserved whole via the oversized-result spill (preview +
+/// output.id) instead of being rejected (Issue 5: the old hard error lost
+/// the already-computed value irrecoverably).
 const MAX_RETURN_VALUE_BYTES: usize = 2_000_000;
 /// What a run hands back to the model inline: its return value plus its logs, in UTF-8 bytes.
 /// About 10k estimated tokens. The script itself reads pages
@@ -65,8 +69,8 @@ Page handle (refs eN come from a snapshot's text/refs):
   page.snapshot({ mode, depth }?)    -> { text, refs, url, partial, frameErrors? }. mode "interactive" plus depth keeps a big page small; it leaves out layout-table wrappers and writes links on the page's own origin as paths, which resolve against url. partial: some frame was not fully read (frameErrors says which and why), so content it holds is unknown, not absent; every ref returned still works.
   page.diff()                        -> { text, added, removed, changed, partial, frameErrors?, uncomparedFrames? }. uncomparedFrames: frames the previous capture read differently, left out of the diff rather than counted as added or removed.
   page.resolveRef(ref)               -> { backendNodeId, sessionId }
-  page.read(selector?)               -> the whole page as a markdown STRING, so the script can search or slice all of it; return only what you need
-  page.grep(pattern, { over, limit }?) -> matching lines as a STRING
+  page.read(selector?, opts?)        -> the whole page as a markdown STRING when nothing was truncated; opts { maxChars (default 30000 bytes, max 150000, null = uncapped), from, to } slice it, and any truncation returns { content, contentLength, truncated, hasMore, nextFrom, from, to } instead -- page with from=nextFrom until hasMore is false. A selector matching nothing throws selector_not_found.
+  page.grep(pattern, { over, limit, maxScanChars }?) -> matching lines as a STRING when nothing truncated; scan cap (default 200000 bytes, null = uncapped) degrades to { matches: [{lineNumber, text, partialLine}], matchCount, totalMatches, grepTruncated, matchesTruncated, scannedChars, contentLength }. Absence (0 hits) is only proven when grepTruncated is false.
   page.click(ref) / fill(ref,value) / hover(ref) / selectOption(ref,value)
     click scrolls, briefly waits and tries exposed points before native input. If preparation fails before a press, a single left click uses DOM fallback once: it presses the element itself, through banners, overlays and open dialogs, and logs it (inert: true when the target was behind a dialog); verify application state. Disabled, invisible and detached targets are refused. If neither path dispatches, the error includes the blocker ref/reason. An unknown click outcome must not be automatically repeated.
     fill types the value and leaves the result to the page, which may reformat it ("440 212") or reject it; after filling a form, page.snapshot() shows what each field holds. Date, time, color and range inputs take the value in their own format (2026-10-29, 14:30, #ff8800, 75) and hold it as the browser stores it (a range clamps to its bounds); fill throws only on a date or time the browser cannot parse
@@ -86,9 +90,9 @@ Reusable helpers (self-healing): saved helpers for a host, hot-loaded as helpers
   page.listHelpers() -> { host, helpers: [{ name, ageDays, candidate }] }; page.readHelper(name) -> source string
 Raw CDP: browser.cdp(method, params?, sessionId?) / page.cdp(method, paramsJson). Methods or parameters that need a newer BrowserOS return native_feature_unavailable without being sent.
 
-What a run returns to you, its return value plus its logs, is kept inline up to 30000 UTF-8 bytes (raise it with maxChars, up to 150000). Past that you get a preview and output.id; use read_output in the same session to retrieve the complete JSON result and logs. The separate maximum return value is 2000000 bytes. Return only what the task needs to keep context small.
+What a run returns to you, its return value plus its logs, is kept inline up to 30000 UTF-8 bytes (raise it with maxChars, up to 150000). Past that you get a preview and output.id; use read_output with that outputId to retrieve the complete JSON result and logs. There is no hard return-value rejection: values over 2000000 bytes are spilled whole the same way (preview + output.id/path), never silently dropped. Return only what the task needs to keep context small.
 
-Do the whole task in as few run calls as possible: loop over all the items in one call rather than one run per item. Parallelize independent work with Promise.all so N pages cost one wait cycle, not N. Keep steps on the same page sequential. The run budget includes navigation and waiting: batching reads of already-loaded pages is cheap, batching navigations is not, so keep it to about 5 fresh pages per call and split the rest into more calls. Efficient pattern:
+Do the whole task in as few run calls as possible: loop over all the items in one call rather than one run per item. Parallelize independent work with Promise.all so N pages cost one wait cycle, not N. Keep steps on the same page sequential. The run budget includes navigation and waiting: batching reads of already-loaded pages is cheap, batching navigations is not, so keep it to about 5 fresh pages per call and split the rest into more calls. This ~5 budget is for the whole browser, not per agent: total concurrent opens across ALL agents sharing this browser should stay ≤5, so if other agents are active, take only a 1-2 page share. If you see page_target_changed/504 (or Unknown page), drop to sequential: one open/read at a time, reusing one page where possible, with a brief backoff before retrying. Efficient pattern:
   const pages = await Promise.all(urls.map(u => browser.open(u)));
   await Promise.all(pages.map(p => p.waitForSelector('.result')));
   return await Promise.all(pages.map(p => p.read()));"#;
@@ -645,7 +649,6 @@ type SharedLogs = Arc<Mutex<CapturedLogs>>;
 
 enum JsonValueError<'js> {
     Js(CaughtError<'js>),
-    Limit(String),
 }
 
 impl RunOutcome {
@@ -881,9 +884,6 @@ async fn execute_quickjs(
                             return_text,
                             logs_snapshot(&logs),
                         ))
-                    }
-                    Err(JsonValueError::Limit(message)) => {
-                        Ok(RunOutcome::failure(message, logs_snapshot(&logs)))
                     }
                     Err(JsonValueError::Js(err)) => {
                         Err(RunError::Engine(js_error_message(&ctx, err)))
@@ -1456,13 +1456,37 @@ impl BrowserBridge {
             "nav.goto" => {
                 let page_id = page_arg(&args, 0)?;
                 let url = string_arg(&args, 1, "url")?;
-                let nav = self.control.race(self.ctx.browser.nav(page_id)).await?;
+                let nav = self
+                    .control
+                    .race(self.ctx.browser.nav(page_id.clone()))
+                    .await?;
                 let outcome = self.control.race(nav.goto(&url)).await?;
-                Ok(BrowserCallValue::Json(if outcome.download {
+                // Additive only: a settled, unrebound goto keeps today's exact
+                // shape. A partial settle (or an adopted replacement target)
+                // is data on the same value, never a throw.
+                let mut value = if outcome.download {
                     json!({ "download": true })
                 } else {
                     json!({ "status": outcome.status })
-                }))
+                };
+                if outcome.settle.partial {
+                    if let Some(object) = value.as_object_mut() {
+                        object.insert("partial".into(), json!(true));
+                        object.insert("settle".into(), outcome.settle.to_json_value());
+                    }
+                }
+                if outcome.settle.target_changed
+                    && let Some(object) = value.as_object_mut()
+                {
+                    object.insert(
+                        "loadError".into(),
+                        json!(format!(
+                            "page_target_changed: {}; re-resolved by tab",
+                            page_id.0
+                        )),
+                    );
+                }
+                Ok(BrowserCallValue::Json(value))
             }
             "nav.back" => {
                 let page_id = page_arg(&args, 0)?;
@@ -1617,7 +1641,21 @@ impl BrowserBridge {
         // Text-producing primitives return their text, not the metadata: a
         // script wants the markdown from read and the matching lines from grep,
         // not { format, path, contentLength }.
+        // Issue 5 exception (agent13 adapter rule): when the primitive ran in
+        // object mode -- slicing/scan options were passed, or its structured
+        // content carries `content`/`matches` because truncation occurred --
+        // the script gets the structured object instead of the bare string,
+        // so truncation can never be silent. No options + nothing truncated
+        // keeps the legacy STRING shape byte-identical.
         if matches!(tool_name, "read" | "grep") {
+            let object_mode = result.structured_content.as_ref().is_some_and(|structured| {
+                structured.get("content").is_some() || structured.get("matches").is_some()
+            });
+            if object_mode {
+                return Ok(BrowserCallValue::Json(
+                    result.structured_content.expect("checked above"),
+                ));
+            }
             return Ok(BrowserCallValue::Json(Value::String(tool_result_text(
                 &result,
             ))));
@@ -1923,10 +1961,22 @@ fn json_safe_value<'js>(
     let Some(encoded) = encoded else {
         return Ok((None, None));
     };
+    // Issue 5 (agent12): a return over this size used to be a hard error and
+    // the value was LOST (no spill, no output.id -- unrecoverable since the
+    // script already ran). It is now preserved like any oversized result:
+    // the parsed value flows to `into_capped_tool_result`, which spills the
+    // complete JSON and returns a preview + output.id/path. The compact
+    // encoded form doubles as the display text here -- pretty-printing a
+    // multi-MB value would only inflate memory before the spill.
     if encoded.len() > MAX_RETURN_VALUE_BYTES {
-        return Err(JsonValueError::Limit(format!(
-            "run return value exceeded {MAX_RETURN_VALUE_BYTES} byte limit"
-        )));
+        let value = serde_json::from_str(&encoded).map_err(|err| {
+            JsonValueError::Js(CaughtError::Error(rquickjs::Error::new_from_js_message(
+                "string",
+                "JSON",
+                err.to_string(),
+            )))
+        })?;
+        return Ok((Some(value), Some(encoded)));
     }
     let display: Function<'_> = ctx
         .globals()
@@ -3255,20 +3305,58 @@ try {
     }
 
     #[tokio::test]
-    async fn run_rejects_excessive_return_output_as_structured_error() -> anyhow::Result<()> {
-        let result = run_tool(
-            &format!("return 'x'.repeat({});", MAX_RETURN_VALUE_BYTES + 1),
-            None,
+    async fn run_spills_excessive_return_output_instead_of_losing_it() -> anyhow::Result<()> {
+        // Issue 5 (agent12): returns over MAX_RETURN_VALUE_BYTES used to be a
+        // hard error with the value lost (no spill path/id). They now spill
+        // whole like any oversized result: preview + writtenToFile + output.id.
+        let directory = tempfile::tempdir()?;
+        let mut ctx = test_ctx();
+        ctx.output_files =
+            crate::output_store::OutputStore::new(directory.path().join("outputs"), "huge");
+        let result = execute_tool(
+            &definition(),
+            json!({ "code": format!("return 'x'.repeat({});", MAX_RETURN_VALUE_BYTES + 1) }),
+            &ctx,
         )
-        .await?;
-        assert!(result.is_error);
+        .await
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        assert!(!result.is_error, "{:?}", result.structured_content);
+        let structured = result
+            .structured_content
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing structured content"))?;
+        assert_eq!(structured["ok"], json!(true));
+        assert_eq!(structured["writtenToFile"], json!(true));
+        assert!(
+            structured["contentLength"].as_u64().is_some_and(|len| {
+                len > MAX_RETURN_VALUE_BYTES as u64
+            }),
+            "{structured}"
+        );
+        let id = structured
+            .pointer("/output/id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("missing complete saved output"))?;
+        let mut bytes = Vec::new();
+        let mut offset = 0;
+        loop {
+            let chunk = ctx
+                .output_files
+                .read(id, "result.json", offset, 64 * 1024)
+                .await?;
+            bytes.extend(chunk.bytes);
+            match chunk.next_offset {
+                Some(next) => offset = next,
+                None => break,
+            }
+        }
+        let saved: Value = serde_json::from_slice(&bytes)?;
         assert_eq!(
-            result.structured_content,
-            Some(json!({
-                "ok": false,
-                "logs": [],
-                "error": format!("run return value exceeded {MAX_RETURN_VALUE_BYTES} byte limit")
-            }))
+            saved
+                .pointer("/structuredContent/value")
+                .and_then(Value::as_str)
+                .map(str::len),
+            Some(MAX_RETURN_VALUE_BYTES + 1)
         );
         Ok(())
     }

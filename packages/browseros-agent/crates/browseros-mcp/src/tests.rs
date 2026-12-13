@@ -1680,6 +1680,48 @@ async fn tabs_new_keeps_a_tab_whose_url_cannot_load_and_says_why() {
     );
 }
 
+/// Issue 3 (agent09 semantics): a page that never goes quiet opens anyway —
+/// the reply carries `partial: true` as data with the live page id, instead
+/// of throwing or handing back a dead handle.
+#[tokio::test]
+async fn tabs_new_reports_partial_when_the_page_never_settles() {
+    let (ctx, connection, _page) = harness_ctx().await;
+    let page_changes = connection.clone();
+    tokio::spawn(async move {
+        for _ in 0..60 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            page_changes.mutations.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let result = execute_tool(
+        &tool_by_name("tabs"),
+        json!({
+            "action": "new",
+            "url": "https://forever-mutating.example/",
+            "maxSettleMs": 300
+        }),
+        &ctx,
+    )
+    .await
+    .unwrap_or_else(|err| panic!("tabs new should return a tool result: {err}"));
+    assert!(!result.is_error, "{}", result_text(&result));
+    assert!(
+        result_text(&result).contains("has not settled"),
+        "{}",
+        result_text(&result)
+    );
+    assert_eq!(data_field(&result, "page"), Some(json!(2)));
+    assert_eq!(data_field(&result, "partial"), Some(json!(true)));
+    let settle = data_field(&result, "settle").unwrap_or_else(|| {
+        panic!(
+            "partial reply must carry the settle report: {}",
+            result_text(&result)
+        )
+    });
+    assert_eq!(settle["reason"], "timeout-still-mutating");
+    assert_eq!(data_field(&result, "loadError"), None);
+}
+
 #[tokio::test]
 async fn tabs_new_reports_a_url_that_is_a_file_download() {
     let (ctx, connection, _page) = harness_ctx().await;

@@ -10,6 +10,7 @@ pub mod observers;
 mod page_naming;
 mod prompt;
 pub mod pursue;
+pub(crate) mod result_stamp;
 pub mod script_hook;
 mod service;
 mod session_handle;
