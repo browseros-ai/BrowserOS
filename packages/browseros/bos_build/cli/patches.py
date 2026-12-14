@@ -27,6 +27,8 @@ def ensure(
         raise typer.Exit(1) from exc
     if preserved:
         typer.echo(f"Keeping {root} with {preserved}", err=True)
+    # The footer always identifies the checkout on disk. Callers must check
+    # the exit status before treating that commit as a successful pin.
     typer.echo(f"patches={head}")
     if preserved and ref is not None:
         raise typer.Exit(1)

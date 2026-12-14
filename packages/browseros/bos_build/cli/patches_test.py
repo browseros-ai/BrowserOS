@@ -255,13 +255,28 @@ class PatchesEnsureTest(unittest.TestCase):
 
     def test_redacts_credentials_from_failed_git_trace(self):
         env = {
-            "BROWSEROS_PATCHES_REPO": "https://user:dummy-token@localhost/patches",
+            "BROWSEROS_PATCHES_REPO": "https://user:dummy@hidden-token@localhost/patches",
             "GIT_TRACE": "1",
         }
         result = CliRunner().invoke(app, ["patches", "ensure"], env=env)
         self.assertEqual(result.exit_code, 1)
-        self.assertNotIn("dummy-token", result.output)
+        self.assertNotIn("dummy", result.output)
+        self.assertNotIn("hidden-token", result.output)
         self.assertIn("not allowed", result.output)
+
+    def test_filters_parent_git_parameters_without_changing_quoted_values(self):
+        self.ensure(self.seed)
+        # Git uses both 'key=value' and 'key'='value' forms to pass -c to hooks.
+        params = (
+            "'core.bare=true' "
+            r"'http.extraHeader'='X-Test: a '\''quoted'\'' core.bare value' "
+            "'core.workTree'='other checkout'"
+        )
+        with mock.patch.dict(os.environ, GIT_CONFIG_PARAMETERS=params):
+            config = git_output(self.checkout, "config", "--list").splitlines()
+        self.assertNotIn("core.bare=true", config)
+        self.assertNotIn("core.worktree=other checkout", config)
+        self.assertIn("http.extraheader=X-Test: a 'quoted' core.bare value", config)
 
     def test_preserves_edits_hidden_by_index_flags(self):
         self.ensure(self.seed)

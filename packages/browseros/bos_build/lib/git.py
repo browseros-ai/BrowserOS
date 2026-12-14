@@ -5,7 +5,10 @@ import re
 import subprocess
 from pathlib import Path
 
-_URL_CREDENTIALS_RE = re.compile(r"://[^/@\s]+@")
+# A trace can echo even a malformed URL. Hide everything through the last
+# userinfo separator in the authority if the password contains a raw @.
+_URL_CREDENTIALS_RE = re.compile(r"://[^/\s]+@")
+_CHECKOUT_CONFIG = {"core.bare", "core.worktree"}
 
 
 # A hook or CI process can export another checkout's Git paths. Keep
@@ -32,8 +35,19 @@ def redact_git_credentials(text: str) -> str:
     return _URL_CREDENTIALS_RE.sub("://***@", text)
 
 
-def _git_environment() -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if k not in _REPOSITORY_ENV}
+def _filter_parent_parameters(parameters: str) -> str:
+    # A parent git -c passes 'key=value' or 'key'='value' to its hooks.
+    # Match whole arguments, including quoted spaces and backslash escapes,
+    # so credential headers and helpers keep their original quoting.
+    arguments = re.findall(r"(?:'[^']*'|\\.|[^\s'\\])+", parameters)
+    return " ".join(
+        arg
+        for arg in arguments
+        if arg.partition("=")[0].strip("'").lower() not in _CHECKOUT_CONFIG
+    )
+
+
+def _filter_numbered_config(env: dict[str, str]) -> None:
     # CI can pass checkout settings alongside credentials and URL rewrites.
     # Preserve the latter in order. Git requires contiguous key/value indices.
     count = int(env.get("GIT_CONFIG_COUNT", "0") or "0")
@@ -43,13 +57,22 @@ def _git_environment() -> dict[str, str]:
         value = env.pop(f"GIT_CONFIG_VALUE_{index}", None)
         if key is None or value is None:
             raise ValueError(f"Incomplete Git configuration at index {index}")
-        if key.lower() in {"core.bare", "core.worktree"}:
+        if key.lower() in _CHECKOUT_CONFIG:
             continue
         env[f"GIT_CONFIG_KEY_{kept}"] = key
         env[f"GIT_CONFIG_VALUE_{kept}"] = value
         kept += 1
     if kept != count:
         env["GIT_CONFIG_COUNT"] = str(kept)
+
+
+def _git_environment() -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in _REPOSITORY_ENV}
+    if "GIT_CONFIG_PARAMETERS" in env:
+        env["GIT_CONFIG_PARAMETERS"] = _filter_parent_parameters(
+            env["GIT_CONFIG_PARAMETERS"]
+        )
+    _filter_numbered_config(env)
     return env
 
 
