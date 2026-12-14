@@ -406,16 +406,6 @@ non-interactive Python surface the build steps depend on.
 | [`docs/windows-install-verification.md`](docs/windows-install-verification.md) | You are hand-verifying a Windows installer before shipping |
 | [`docs/docker-image.md`](docs/docker-image.md) | You are building, testing, or publishing the Neo Docker image |
 
-Team-only context lives in the `.internal-docs/` submodule (private; nothing
-there is needed to build BrowserOS):
-
-- `setup/release-browser.md` — the operator runbook for one browser release,
-  including rollback
-- `setup/release-server.md` — publishing server, claw-server, and onboard bundles
-- `setup/nightlies.md` — the two mac nightlies and the machine behind them
-- `architecture/release-workflows.md` — how the workflows fit together. Older
-  than `docs/release-ci.md`; when they disagree, the workflow files win.
-
 ## Tests
 
 The public suite uses a fixture under `bos_build/testdata/patch_root/`.

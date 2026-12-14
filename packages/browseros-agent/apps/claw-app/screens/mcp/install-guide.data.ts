@@ -109,13 +109,7 @@ export const SKILLS_PACK = 'browseros-ai/browseros'
 /** The one skill in that pack meant for users, rather than for working on this repo. */
 export const SKILL_NAME = 'browseros-neo'
 
-/**
- * Scoped to the single skill on purpose. `npx skills add <pack>` with no
- * flag installs five skills, four of them ours for working on this codebase:
- * ask-internal, write-internal-docs, sup-writing-plans and write-docs. One of
- * those points an agent at a private repo, so none of them belong in a user's
- * agent. Verified by running both forms.
- */
+/** Scope the install to neo so users don't pick up contributor skills. */
 export const SKILL_INSTALL_COMMAND = `npx skills add ${SKILLS_PACK} --skill ${SKILL_NAME}`
 
 /** The name the MCP server should be given, matching what the skill looks for. */
