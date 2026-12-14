@@ -148,6 +148,28 @@ BROWSERCLAW_DIR=~/.browserclaw-copy-prod bun run dev:claw:watch
 
 The supervisor logs the selected browser profile and Claw state directory at startup. `dev:cleanup` removes temporary directories, including those created by `:new`, and preserves `~/.browserclaw-dev` and other state outside the temp directories. `--only-temps` also stops watch owners before deleting their directories; it skips explicit port cleanup. Existing state nested inside an older browser profile is left in place; point `BROWSERCLAW_DIR` at it to resume it.
 
+## Test human help across MCP sessions
+
+On a local neo server with human help enabled, call `request_human_help` with a
+page, a reason and `waitSeconds: 0`. Save the returned `requestId`. Both help
+tools accept that id from another session on the same running server. Passing
+an id always reattaches and never creates a replacement. Without an id,
+await uses the caller's session. Waits default to 25 seconds and accept 0–75.
+
+Call `await_human_help` with `{"list": true}` and optionally `page` to discover
+unconsumed requests. Listing leaves results intact. Poll by id to consume
+a terminal result. A server restart clears the in-memory registry.
+
+- `waiting` leaves the page blocked, including after a call interruption.
+- `resolved` means a person handed control back.
+- `cancelled` means the task was stopped.
+- `timed_out` with `reason: expired` means the 20-minute deadline passed.
+  `reason: no_open_request` means the handle is unknown or already consumed.
+
+Check the extension for reminders every two minutes while the request is
+live. Search the task audit for the request id to correlate tool calls with
+`human_help_event` rows for open, resolve, cancel or expiry.
+
 ## Rust build caching
 
 Optional, and only worth it if you keep several worktrees of this repo. If you build in one checkout, skip this section entirely.

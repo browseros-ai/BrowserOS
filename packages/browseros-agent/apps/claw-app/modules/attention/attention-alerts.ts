@@ -86,7 +86,13 @@ export function createAttentionAlerts(): AttentionAlerts {
           requireInteraction: true,
           priority: 2,
         })
-      } catch {}
+      } catch (error) {
+        console.warn(
+          'Could not show human help notification',
+          help.requestId,
+          error,
+        )
+      }
       const native = nativeAttention()
       // The native request only works on macOS; elsewhere it answers false
       // and the window's own attention flash (the Windows taskbar) takes over.
@@ -100,7 +106,13 @@ export function createAttentionAlerts(): AttentionAlerts {
     async clear(requestId, browserTabId) {
       try {
         await chrome.notifications.clear(requestId)
-      } catch {}
+      } catch (error) {
+        console.warn(
+          'Could not clear human help notification',
+          requestId,
+          error,
+        )
+      }
       await drawAttention(browserTabId, false)
     },
     async setCount(count) {

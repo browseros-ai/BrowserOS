@@ -3,10 +3,8 @@
  * Copyright 2026 BrowserOS
  * SPDX-License-Identifier: AGPL-3.0-or-later
  *
- * Turns snapshots of the live sessions into alerts: each new help request is
- * announced once, each finished one is cleared, and the count stays current.
- * What was announced is kept outside the worker, so a restarted background
- * never announces the same request twice.
+ * Remind on the existing alarm and snapshot stream. Persist the last attempt
+ * so a sleeping extension worker cannot reset the reminder interval.
  */
 
 import type { SessionSummary } from '@browseros/claw-api'
@@ -18,6 +16,7 @@ export interface AnnouncedHelp {
   requestId: string
   sessionId: string
   browserTabId: number
+  lastAttempt?: number
 }
 
 export interface AnnouncedStore {
@@ -28,6 +27,7 @@ export interface AnnouncedStore {
 export interface HelpWatcherOptions {
   alerts: AttentionAlerts
   store: AnnouncedStore
+  now?: () => number
 }
 
 export interface HelpWatcher {
@@ -37,8 +37,10 @@ export interface HelpWatcher {
   lookup: (requestId: string) => Promise<AnnouncedHelp | undefined>
 }
 
+const REMINDER_MS = 2 * 60_000
+
 export function createHelpWatcher(options: HelpWatcherOptions): HelpWatcher {
-  const { alerts, store } = options
+  const { alerts, store, now = Date.now } = options
   // Snapshots arrive from the alarm and from page polls at once; one at a time
   // keeps a request from being announced twice.
   let queue: Promise<void> = Promise.resolve()
@@ -46,28 +48,37 @@ export function createHelpWatcher(options: HelpWatcherOptions): HelpWatcher {
   const apply = async (sessions: readonly SessionSummary[]) => {
     const open = openHelpRequests(sessions)
     const announced = await store.load()
-    const { started, ended } = diffHelp(
-      announced.map((help) => help.requestId),
-      open,
-    )
-    for (const help of started) await alerts.show(help)
-    for (const requestId of ended) {
-      const gone = announced.find((help) => help.requestId === requestId)
-      if (gone) await alerts.clear(requestId, gone.browserTabId)
-    }
-    await alerts.setCount(open.length)
-    await store.save(
-      open.map(({ requestId, sessionId, browserTabId }) => ({
+    const time = now()
+    const previous = new Map(announced.map((help) => [help.requestId, help]))
+    const { ended } = diffHelp([...previous.keys()], open)
+    const next: AnnouncedHelp[] = []
+    for (const help of open) {
+      const { requestId, sessionId, browserTabId } = help
+      const lastAttempt = previous.get(requestId)?.lastAttempt
+      const due = lastAttempt === undefined || time - lastAttempt >= REMINDER_MS
+      if (due) await alerts.show(help)
+      next.push({
         requestId,
         sessionId,
         browserTabId,
-      })),
-    )
+        lastAttempt: due ? time : lastAttempt,
+      })
+    }
+    for (const requestId of ended) {
+      const gone = previous.get(requestId)
+      if (gone) await alerts.clear(requestId, gone.browserTabId)
+    }
+    await alerts.setCount(open.length)
+    await store.save(next)
   }
 
   return {
     sync(sessions) {
-      queue = queue.then(() => apply(sessions)).catch(() => {})
+      queue = queue
+        .then(() => apply(sessions))
+        .catch((error) => {
+          console.warn('Could not sync human help alerts', error)
+        })
       return queue
     },
     async lookup(requestId) {

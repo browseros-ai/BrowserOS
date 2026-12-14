@@ -113,7 +113,7 @@ fn ultrafast_change_reason(
     }
 }
 
-/// Overall cap on how long a human-help request stays open before it is reaped, so a crashed or
+/// Overall cap on how long a human-help request stays visible in the cockpit, so a crashed or
 /// non-looping agent never leaves a stale "needs you" request behind.
 const HELP_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(20 * 60);
 

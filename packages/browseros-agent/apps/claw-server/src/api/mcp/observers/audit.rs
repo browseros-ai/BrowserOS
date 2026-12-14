@@ -69,37 +69,41 @@ pub async fn record_local_tool_dispatch(
     }
     state
         .audit_worker
-        .submit(AuditEvent::without_preview(RecordToolDispatchInput {
-            agent_id: bounded_text(
-                dispatch.session.convo_id().as_str(),
-                AUDIT_IDENTITY_TEXT_MAX,
-            ),
-            slug: bounded_text(dispatch.session.agent().slug(), AUDIT_IDENTITY_TEXT_MAX),
-            agent_label: bounded_text(dispatch.agent_label, AUDIT_IDENTITY_TEXT_MAX),
-            session_id: dispatch.session.id().as_str().to_string(),
-            tool_name: bounded_text(dispatch.tool_name, AUDIT_TOOL_NAME_MAX),
-            page_id: None,
-            tab_id: None,
-            target_id: None,
-            url: None,
-            title: None,
-            args_json: redacted_args_json(dispatch.raw_args, dispatch.result.audit_hints.as_ref()),
-            result_meta: tool_result_meta(dispatch.result, false),
-            duration_ms: dispatch.duration_ms,
-            // Recorded right after the tool returns, so back-date by its duration: every
-            // top-level row is stamped with its start, which readers order calls by.
-            created_at: Some(crate::clock::now_epoch_ms().saturating_sub(dispatch.duration_ms)),
-            dispatch_id: dispatch.dispatch_id,
-            parent_dispatch_id: None,
-            tool_input_token_estimate: estimate_tool_input_tokens(
-                dispatch.tool_name,
-                dispatch.raw_args,
-            ),
-            tool_output_token_estimate: estimate_tool_output_tokens(&dispatch.result.content),
-            token_estimator_version: TOKEN_ESTIMATOR_VERSION,
-        }))
+        .submit(AuditEvent::without_preview(local_dispatch_input(dispatch)))
         .await?;
     Ok(())
+}
+
+pub(crate) fn local_dispatch_input(dispatch: LocalToolDispatch<'_>) -> RecordToolDispatchInput {
+    RecordToolDispatchInput {
+        agent_id: bounded_text(
+            dispatch.session.convo_id().as_str(),
+            AUDIT_IDENTITY_TEXT_MAX,
+        ),
+        slug: bounded_text(dispatch.session.agent().slug(), AUDIT_IDENTITY_TEXT_MAX),
+        agent_label: bounded_text(dispatch.agent_label, AUDIT_IDENTITY_TEXT_MAX),
+        session_id: dispatch.session.id().as_str().to_string(),
+        tool_name: bounded_text(dispatch.tool_name, AUDIT_TOOL_NAME_MAX),
+        page_id: None,
+        tab_id: None,
+        target_id: None,
+        url: None,
+        title: None,
+        args_json: redacted_args_json(dispatch.raw_args, dispatch.result.audit_hints.as_ref()),
+        result_meta: tool_result_meta(dispatch.result, false),
+        duration_ms: dispatch.duration_ms,
+        // Recorded right after the tool returns, so back-date by its duration: every
+        // top-level row is stamped with its start, which readers order calls by.
+        created_at: Some(crate::clock::now_epoch_ms().saturating_sub(dispatch.duration_ms)),
+        dispatch_id: dispatch.dispatch_id,
+        parent_dispatch_id: None,
+        tool_input_token_estimate: estimate_tool_input_tokens(
+            dispatch.tool_name,
+            dispatch.raw_args,
+        ),
+        tool_output_token_estimate: estimate_tool_output_tokens(&dispatch.result.content),
+        token_estimator_version: TOKEN_ESTIMATOR_VERSION,
+    }
 }
 
 async fn build_event(

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'bun:test'
+import { afterEach, describe, expect, it, spyOn } from 'bun:test'
 import type { OpenHelp } from './attention.helpers'
 import { createAttentionAlerts } from './attention-alerts'
 
@@ -68,6 +68,28 @@ function stubChrome(withNative: boolean, nativeRequests = true) {
 }
 
 describe('createAttentionAlerts', () => {
+  it('logs failed notifications and still flashes the window', async () => {
+    const calls = stubChrome(false)
+    const error = new Error('notification denied')
+    const warning = spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      Object.assign(chrome.notifications, {
+        create: async () => {
+          throw error
+        },
+      })
+      await createAttentionAlerts().show(help)
+      expect(warning).toHaveBeenCalledWith(
+        'Could not show human help notification',
+        help.requestId,
+        error,
+      )
+      expect(calls).toEqual(['drawAttention true'])
+    } finally {
+      warning.mockRestore()
+    }
+  })
+
   it('keeps the dock bouncing and badged through BrowserOS when it can', async () => {
     const calls = stubChrome(true)
     const alerts = createAttentionAlerts()

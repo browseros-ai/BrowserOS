@@ -116,6 +116,24 @@ describe('createHelpWatcher', () => {
     ])
   })
 
+  it('reminds across worker restarts until the request ends', async () => {
+    const { calls, alerts, store } = fakes()
+    let time = 0
+    const restart = () => createHelpWatcher({ alerts, store, now: () => time })
+    await restart().sync([session('a', {})])
+    time = 119_999
+    await restart().sync([session('a', {})])
+    time++
+    await restart().sync([session('a', {})])
+    time *= 2
+    await restart().sync([])
+    expect(calls.filter((call) => call.startsWith('show'))).toEqual([
+      'show req-a',
+      'show req-a',
+    ])
+    expect(calls).toContain('clear req-a tab 7')
+  })
+
   it('does not announce twice when snapshots arrive together', async () => {
     const { calls, alerts, store } = fakes()
     const watcher = createHelpWatcher({
@@ -141,7 +159,7 @@ describe('createHelpWatcher', () => {
     })
     await watcher.sync([session('a', {})])
 
-    expect(await watcher.lookup('req-a')).toEqual({
+    expect(await watcher.lookup('req-a')).toMatchObject({
       requestId: 'req-a',
       sessionId: 'a',
       browserTabId: 7,

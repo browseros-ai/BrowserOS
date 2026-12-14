@@ -479,6 +479,7 @@ pub(super) async fn cancel(
             }
         },
     };
+    state.help.cancel(&session_id).await;
     Ok(Json(CancelSessionResponse::new(
         SessionStatus::Cancelled,
         i64::try_from(cancelled_dispatches).unwrap_or(i64::MAX),

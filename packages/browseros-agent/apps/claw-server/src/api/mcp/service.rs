@@ -8,7 +8,7 @@ use crate::{
         effects::tab_groups::apply_agent_tab_group_title,
         hosted,
         naming::{SESSION_NAME_INPUT_MAX_LEN, normalize_small_name, session_group_title},
-        observers::audit::{LocalToolDispatch, record_local_tool_dispatch},
+        observers::audit::{LocalToolDispatch, local_dispatch_input, record_local_tool_dispatch},
         page_naming::{NamedPage, PageNaming},
         prompt::{mcp_instructions, with_pursue_guidance},
         session_handle, tab_grouping,
@@ -80,13 +80,13 @@ const MARK_SKILL_RUN_DESCRIPTION: &str = "Mark this browser session as a run of 
 pub(super) const REQUEST_HELP_TOOL_NAME: &str = "request_human_help";
 const REQUEST_HELP_DESCRIPTION: &str = "Ask a human to take over a page when you hit something only a person can do: a sign-in, a one-time code, a captcha, an account choice, or an approval you should not make yourself. Pass `page` (the id of the page that needs the person, the same number you use with snapshot and act) and a short `reason` (what you need); optionally `details` (what the human should know), a `resumeHint` (what you will do after, so the human knows the task continues), and a `kind` (login, captcha, approval, other). This blocks for a short while and returns a status. If the status is \"waiting\", call await_human_help to keep waiting; do nothing else on the page until the status is \"resolved\". The cockpit shows your request so a human can take over that tab and hand control back.";
 pub(super) const AWAIT_HELP_TOOL_NAME: &str = "await_human_help";
-const AWAIT_HELP_DESCRIPTION: &str = "Keep waiting on an open human-help request. Call this repeatedly after request_human_help until the status is \"resolved\" (the human handed control back), \"cancelled\" (the run was stopped), or \"timed_out\" (no human responded in time). Do nothing else on the page while waiting.";
+const AWAIT_HELP_DESCRIPTION: &str = "Wait by requestId across sessions or omit it for this session. Use list=true to discover requests, optionally by page. Leave the page alone while waiting. Only resolved means a human handed back control. Stop on cancelled or timed_out (expired at 20 minutes or no_open_request for a missing handle).";
 /// For an agent whose cached tool list still offers request_human_help after the user turned
 /// human help off.
 const HUMAN_HELP_OFF_MESSAGE: &str = "Human help is turned off in BrowserOS neo settings. Do not wait for a human here: stop and tell the user in your chat what you need.";
 /// How long each wait call blocks before returning a `waiting` status. Short enough to stay under
 /// any reasonable client tool-call timeout so an agent that cannot hold a long call just re-calls.
-const HELP_WAIT_CHUNK: std::time::Duration = std::time::Duration::from_secs(75);
+const HELP_WAIT_CHUNK: std::time::Duration = std::time::Duration::from_secs(25);
 
 /// Whether a handle-less modern call opens a task or runs ephemerally.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -599,9 +599,78 @@ impl ClawMcpService {
         lifecycle.client_info = Some(client_info_from_implementation(&request.client_info));
     }
 
-    /// Looks up an existing store session for `session_id` or mints one under it.
-    /// Does not touch `self.lifecycle`, so a caller that must stay out of the
-    /// transport-close cleanup can start a session without arming that teardown.
+    async fn call_help(
+        &self,
+        started: &StartedSession,
+        tool: &str,
+        args: &Value,
+        ct: CancellationToken,
+    ) -> CallToolResult {
+        let start = StdInstant::now();
+        let result = if args
+            .get("waitSeconds")
+            .is_some_and(|v| !matches!(v.as_u64(), Some(0..=75)))
+        {
+            CallToolResult::error(vec![rmcp::model::ContentBlock::text(
+                "waitSeconds must be an integer from 0 to 75",
+            )])
+        } else if tool == REQUEST_HELP_TOOL_NAME {
+            self.call_request_human_help(started, args, ct).await
+        } else {
+            self.call_await_human_help(started, args, ct).await
+        };
+        // Never copy reason, details, resume hints or human notes into audit storage.
+        let body = result.structured_content.as_ref();
+        let id = body.and_then(|v| v["requestId"].as_str());
+        let status = body.and_then(|v| v["status"].as_str()).unwrap_or("error");
+        let interrupted = body
+            .and_then(|v| v["interrupted"].as_bool())
+            .unwrap_or(false);
+        tracing::info!(tool, request_id = ?id, session_id = %started.session.id(), status, interrupted, "human help dispatch");
+        let mut summary = ToolResult::text(status, None);
+        summary.is_error = result.is_error.unwrap_or(false);
+        let metadata = json!({ "requestId": id, "status": status, "interrupted": interrupted });
+        if let Err(error) = record_local_tool_dispatch(
+            &self.state,
+            LocalToolDispatch {
+                session: &started.session,
+                agent_label: &started.agent_label,
+                tool_name: tool,
+                raw_args: &metadata,
+                result: &summary,
+                duration_ms: i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX),
+                dispatch_id: DispatchId::new(),
+            },
+        )
+        .await
+        {
+            warn!(%error, "human help dispatch audit failed");
+        }
+        result
+    }
+
+    /// Snapshot attribution so deadline events can be written after disconnect.
+    fn help_audit(
+        &self,
+        started: &StartedSession,
+    ) -> Option<(
+        Arc<crate::services::audit::AuditWorker>,
+        crate::db::audit_log::RecordToolDispatchInput,
+    )> {
+        (!started.session.is_ephemeral()).then(|| {
+            let input = local_dispatch_input(LocalToolDispatch {
+                session: &started.session,
+                agent_label: &started.agent_label,
+                tool_name: "human_help_event",
+                raw_args: &json!({}),
+                result: &ToolResult::text("", None),
+                duration_ms: 0,
+                dispatch_id: DispatchId::new(),
+            });
+            (self.state.audit_worker.clone(), input)
+        })
+    }
+
     async fn call_request_human_help(
         &self,
         started: &StartedSession,
@@ -614,6 +683,11 @@ impl ClawMcpService {
             return CallToolResult::error(vec![rmcp::model::ContentBlock::text(
                 HUMAN_HELP_OFF_MESSAGE,
             )]);
+        }
+        if raw_args.get("requestId").is_some() {
+            return self
+                .call_await_human_help(started, raw_args, request_ct)
+                .await;
         }
         let Some(reason) = raw_args
             .get("reason")
@@ -665,10 +739,20 @@ impl ClawMcpService {
             url,
             title,
         };
-        let entry = self.state.help.open(started.session.id(), params).await;
+        let entry = self
+            .state
+            .help
+            .open_on_page(
+                started.session.id(),
+                params,
+                Some(i64::from(named.page.0)),
+                self.help_audit(started),
+            )
+            .await;
         // The extension's takeover bar owns the page while the person helps.
         self.state.page_hold.quiet(&named.page).await;
-        self.run_help_wait(started, &entry, request_ct).await
+        self.run_help_wait(started, &entry, raw_args, request_ct)
+            .await
     }
 
     /// The tab, url and title of the page the agent named for its help request, so takeover brings the
@@ -706,17 +790,56 @@ impl ClawMcpService {
     async fn call_await_human_help(
         &self,
         started: &StartedSession,
+        raw_args: &Value,
         request_ct: CancellationToken,
     ) -> CallToolResult {
-        match self.state.help.get(started.session.id()).await {
-            Some(entry) => self.run_help_wait(started, &entry, request_ct).await,
+        if raw_args["list"] == true {
+            if self.human_help() == HumanHelp::Off {
+                return CallToolResult::error(vec![rmcp::model::ContentBlock::text(
+                    HUMAN_HELP_OFF_MESSAGE,
+                )]);
+            }
+            if raw_args.get("requestId").is_some()
+                || raw_args
+                    .get("page")
+                    .is_some_and(|v| !matches!(v.as_i64(), Some(1..)))
+            {
+                return CallToolResult::error(vec![rmcp::model::ContentBlock::text(
+                    "List without requestId and optionally filter by a positive page id.",
+                )]);
+            }
+            let requests = self
+                .state
+                .help
+                .list(
+                    self.page_naming().help_reply_names_tab(),
+                    raw_args["page"].as_i64(),
+                )
+                .await;
+            return ToolResult::text(
+                format!("Unconsumed human-help requests: {}", json!(requests)),
+                Some(json!({"status":"listed","requests":requests})),
+            )
+            .into_call_tool_result();
+        }
+        let entry = match raw_args.get("requestId") {
+            None => self.state.help.get(started.session.id()).await,
+            Some(Value::String(id)) if !id.trim().is_empty() => self.state.help.by_id(id).await,
+            Some(_) => {
+                return CallToolResult::error(vec![rmcp::model::ContentBlock::text(
+                    "requestId must be a non-empty string",
+                )]);
+            }
+        };
+        match entry {
+            Some(entry) => self.run_help_wait(started, &entry, raw_args, request_ct).await,
             // No entry is the safe-terminal case, not a resume: the request may have
             // expired and been reaped before this reattach, so reporting "resolved"
             // could tell the agent a human helped when none did. "timed_out" never
             // falsely clears a block; the agent decides whether to ask again or stop.
             None => ToolResult::text(
                 "No open human-help request is waiting (it was never opened or has already ended). A human did not hand control back here, so do not assume the block is cleared: decide whether to ask again with request_human_help or stop.",
-                Some(json!({ "status": "timed_out" })),
+                Some(json!({ "status": "timed_out", "reason": "no_open_request" })),
             )
             .into_call_tool_result(),
         }
@@ -726,6 +849,7 @@ impl ClawMcpService {
         &self,
         started: &StartedSession,
         entry: &Arc<HelpEntry>,
+        raw_args: &Value,
         request_ct: CancellationToken,
     ) -> CallToolResult {
         let dispatch_id = DispatchId::new();
@@ -739,31 +863,35 @@ impl ClawMcpService {
                 "BrowserOS neo session is no longer live",
             )]);
         }
-        // A terminal cancel (cockpit Stop via the dispatch token, or session teardown via the
-        // child token) discards the request; the per-call request token only ends this wait, so a
-        // client that times out one chunk and re-calls keeps its request. The never-cancelled
-        // placeholder keeps the request token out of the terminal path.
-        let terminal = linked_cancel_token(
-            started.session.child_token(),
-            CancellationToken::new(),
-            dispatch_cancel.clone(),
-        );
-        let outcome = self
-            .state
-            .help
-            .wait_chunk(
-                started.session.id(),
-                entry,
-                HELP_WAIT_CHUNK,
-                &terminal,
-                &request_ct,
-            )
-            .await;
+        // Session teardown and Stop both cancel active dispatches. Only an
+        // operator stop ends the owner's request. A successor may stop its
+        // own wait without affecting the original session.
+        let chunk = raw_args["waitSeconds"]
+            .as_u64()
+            .map(std::time::Duration::from_secs)
+            .unwrap_or(HELP_WAIT_CHUNK);
+        let outcome = tokio::select! {
+            biased;
+            () = dispatch_cancel.cancelled() => {
+                if started.session.operator_stop_requested() {
+                    self.state.help.cancel(started.session.id()).await;
+                }
+                HelpWaitOutcome::Interrupted
+            }
+            result = self.state.help.wait_chunk(entry, chunk, &request_ct) => result,
+        };
         let result = help_wait_result(entry.request_id(), outcome);
         let mut result = finish_local_dispatch(started.session.as_ref(), &dispatch_id, result)
             .await
             .into_call_tool_result();
-        // Stop can replace the local result. Attach the original native tab after that handoff.
+        // Stop replaces the local result. Keep its cancellation metadata and
+        // restore the help handle so callers can correlate the terminal result.
+        if let Some(body) = result.structured_content.as_mut()
+            && body["cancellationKind"] == "cockpit.operator-cancelled"
+        {
+            body["status"] = json!("cancelled");
+            body["requestId"] = json!(entry.request_id());
+        }
         if self.page_naming().help_reply_names_tab()
             && let Some(tab_id) = entry.browser_tab_id()
         {
@@ -1619,13 +1747,9 @@ impl ServerHandler for ClawMcpService {
                 .await)
         } else if is_mark_skill_run {
             Ok(self.call_mark_skill_run(&started, &raw_args).await)
-        } else if is_request_help {
+        } else if is_request_help || is_await_help {
             Ok(self
-                .call_request_human_help(&started, &raw_args, context.ct.clone())
-                .await)
-        } else if is_await_help {
-            Ok(self
-                .call_await_human_help(&started, context.ct.clone())
+                .call_help(&started, &request.name, &raw_args, context.ct.clone())
                 .await)
         } else if is_solve_captcha {
             Ok(super::captcha::call_solve_captcha(
@@ -1941,8 +2065,24 @@ fn mark_skill_run_tool() -> Tool {
     )
 }
 
+fn help_wait_properties() -> Value {
+    json!({
+        "requestId": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Reattach by id across sessions on this server. An unknown id never opens a request."
+        },
+        "waitSeconds": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 75,
+            "description": "Seconds to wait this call (default 25, 0 to poll)."
+        }
+    })
+}
+
 fn request_help_tool() -> Tool {
-    let Value::Object(input_schema) = json!({
+    let Value::Object(mut input_schema) = json!({
         "type": "object",
         "properties": {
             "page": {
@@ -1968,10 +2108,15 @@ fn request_help_tool() -> Tool {
                 "description": "The kind of help, used for the cockpit icon."
             }
         },
-        "required": ["page", "reason"]
+        "anyOf":[{"required": ["page", "reason"]}, {"required": ["requestId"]}]
     }) else {
         unreachable!();
     };
+    if let (Some(Value::Object(props)), Value::Object(wait)) =
+        (input_schema.get_mut("properties"), help_wait_properties())
+    {
+        props.extend(wait);
+    }
     Tool::new(
         REQUEST_HELP_TOOL_NAME,
         REQUEST_HELP_DESCRIPTION,
@@ -1986,15 +2131,25 @@ fn request_help_tool() -> Tool {
 }
 
 fn await_help_tool() -> Tool {
-    let Value::Object(input_schema) = json!({
-        "type": "object",
-        "properties": {
-            "requestId": {
-                "type": "string",
-                "description": "The requestId returned by request_human_help. Optional; the server keys the wait by session."
-            }
-        }
-    }) else {
+    let Value::Object(mut props) = help_wait_properties() else {
+        unreachable!()
+    };
+    props.insert(
+        "list".into(),
+        json!({
+            "type": "boolean",
+            "description": "List unconsumed requests across sessions without waiting or consuming results."
+        }),
+    );
+    props.insert(
+        "page".into(),
+        json!({
+            "type": "integer",
+            "minimum": 1,
+            "description": "Optional page filter for list."
+        }),
+    );
+    let Value::Object(input_schema) = json!({ "type": "object", "properties": props }) else {
         unreachable!();
     };
     Tool::new(AWAIT_HELP_TOOL_NAME, AWAIT_HELP_DESCRIPTION, input_schema).with_annotations(
@@ -2031,7 +2186,7 @@ fn help_wait_result(request_id: &str, outcome: HelpWaitOutcome) -> ToolResult {
         }
         HelpWaitOutcome::Waiting { elapsed_seconds } => ToolResult::text(
             format!(
-                "Still waiting for a human ({elapsed_seconds}s so far). Call await_human_help to keep waiting; do nothing else on the page."
+                "Still waiting for a human ({elapsed_seconds}s so far, requestId {request_id}). Call await_human_help to keep waiting; do nothing else on the page."
             ),
             Some(
                 json!({ "status": "waiting", "requestId": request_id, "elapsedSeconds": elapsed_seconds }),
@@ -2044,12 +2199,14 @@ fn help_wait_result(request_id: &str, outcome: HelpWaitOutcome) -> ToolResult {
         // This wait call was interrupted but the request is still open; if the agent sees this, it
         // should reattach with await_human_help rather than act on the page.
         HelpWaitOutcome::Interrupted => ToolResult::text(
-            "The wait call ended before a human responded. Call await_human_help to keep waiting; do nothing else on the page.",
-            Some(json!({ "status": "waiting", "requestId": request_id })),
+            format!(
+                "Wait interrupted. Call await_human_help with requestId {request_id} and leave the page alone."
+            ),
+            Some(json!({ "status": "waiting", "requestId": request_id, "interrupted":true })),
         ),
         HelpWaitOutcome::TimedOut => ToolResult::text(
             "No human responded in time. Decide whether to ask again with request_human_help or stop.",
-            Some(json!({ "status": "timed_out", "requestId": request_id })),
+            Some(json!({ "status": "timed_out", "requestId": request_id, "reason":"expired" })),
         ),
     }
 }
@@ -3763,7 +3920,7 @@ mod tests {
             .map_err(|error| anyhow::anyhow!("{error:?}"))?;
 
         let result = service
-            .call_await_human_help(&started, CancellationToken::new())
+            .call_await_human_help(&started, &json!({}), CancellationToken::new())
             .await;
 
         // A reaped-then-reattached request must never read as a resume; timed_out is the
@@ -3775,6 +3932,144 @@ mod tests {
             structured.get("status").and_then(Value::as_str),
             Some("timed_out")
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn human_help_audit_correlates_an_interrupted_wait_without_private_text()
+    -> anyhow::Result<()> {
+        let call = crate::api::mcp::test_support::tool_call("tabs", json!({})).await?;
+        let service = ClawMcpService::new(call.state.clone());
+        let started = service
+            .ensure_session_started(SessionId::new("audit-help"))
+            .await
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        let params = HelpOpenParams {
+            request_id: "audit-id".into(),
+            reason: "Enter the code".into(),
+            details: None,
+            resume_hint: None,
+            kind: None,
+            browser_tab_id: Some(7),
+            url: None,
+            title: None,
+        };
+        call.state
+            .help
+            .open_on_page(
+                started.session.id(),
+                params,
+                Some(42),
+                service.help_audit(&started),
+            )
+            .await;
+        let token = CancellationToken::new();
+        token.cancel();
+        let _ = service
+            .call_help(
+                &started,
+                REQUEST_HELP_TOOL_NAME,
+                &json!({"requestId":"audit-id","reason":"Enter the code"}),
+                token,
+            )
+            .await;
+        assert!(
+            call.state
+                .help
+                .resolve(started.session.id(), Some("private note".into()))
+                .await
+        );
+        call.state
+            .audit_worker
+            .flush_session(started.session.id().as_str())
+            .await?;
+        let rows = call
+            .state
+            .audit_log
+            .list_dispatches(crate::db::audit_log::ListDispatchesQuery::default())
+            .await?
+            .rows;
+        let mut events = Vec::new();
+        let mut interrupted = false;
+        for row in rows {
+            let args = row.args_json.as_deref().unwrap_or("{}");
+            assert!(!args.contains("Enter the code"));
+            assert!(!args.contains("private note"));
+            let metadata: Value = serde_json::from_str(args)?;
+            if row.tool_name == "human_help_event" {
+                assert_eq!(metadata["requestId"], "audit-id");
+                events.push(metadata["event"].clone());
+            } else if row.tool_name == REQUEST_HELP_TOOL_NAME {
+                interrupted = metadata["interrupted"] == true;
+            }
+        }
+        assert!(events.contains(&json!("open")));
+        assert!(events.contains(&json!("resolve")));
+        assert!(interrupted);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn help_id_overrides_the_callers_session_and_list_does_not_consume() -> anyhow::Result<()>
+    {
+        let call = crate::api::mcp::test_support::tool_call("tabs", json!({})).await?;
+        let service = ClawMcpService::new(call.state.clone());
+        let started = service
+            .ensure_session_started(SessionId::new("successor"))
+            .await
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        let owner = SessionId::new("owner");
+        let params = |id: &str| HelpOpenParams {
+            request_id: id.into(),
+            reason: "private".into(),
+            details: None,
+            resume_hint: None,
+            kind: None,
+            browser_tab_id: Some(7),
+            url: None,
+            title: None,
+        };
+        call.state
+            .help
+            .open_on_page(&owner, params("original"), Some(42), None)
+            .await;
+        call.state
+            .help
+            .open(started.session.id(), params("other"))
+            .await;
+        let query = |tool: &'static str, args: Value| {
+            let service = &service;
+            let started = &started;
+            async move {
+                service
+                    .call_help(started, tool, &args, CancellationToken::new())
+                    .await
+                    .structured_content
+                    .unwrap_or_default()
+            }
+        };
+        let list = query(AWAIT_HELP_TOOL_NAME, json!({"list":true,"page":42})).await;
+        assert_eq!(list["requests"][0]["requestId"], "original");
+        assert!(!list.to_string().contains("private"));
+        for tool in [REQUEST_HELP_TOOL_NAME, AWAIT_HELP_TOOL_NAME] {
+            let result = query(tool, json!({"requestId":"original","waitSeconds":0})).await;
+            assert_eq!(result["requestId"], "original");
+            assert_eq!(result["status"], "waiting");
+        }
+        assert!(call.state.help.resolve(&owner, Some("done".into())).await);
+        let result = query(
+            AWAIT_HELP_TOOL_NAME,
+            json!({"requestId":"original","waitSeconds":0}),
+        )
+        .await;
+        assert_eq!(result["note"], "done");
+        let missing = query(
+            AWAIT_HELP_TOOL_NAME,
+            json!({"requestId":"original","waitSeconds":0}),
+        )
+        .await;
+        assert_eq!(missing["reason"], "no_open_request");
+        assert!(call.state.help.by_id("other").await.is_some());
         Ok(())
     }
 
@@ -3815,7 +4110,7 @@ mod tests {
         );
 
         let result = service
-            .call_await_human_help(&started, CancellationToken::new())
+            .call_await_human_help(&started, &json!({}), CancellationToken::new())
             .await;
 
         let Some(structured) = result.structured_content.clone() else {
@@ -3998,7 +4293,9 @@ mod tests {
         // An ended call token returns the first wait chunk at once and leaves the request open.
         let call_ended = CancellationToken::new();
         call_ended.cancel();
-        let opened = service.call_await_human_help(&started, call_ended).await;
+        let opened = service
+            .call_await_human_help(&started, &json!({}), call_ended)
+            .await;
         assert_eq!(status_of(&opened), Some("waiting"));
 
         call.state
@@ -4012,7 +4309,7 @@ mod tests {
                 .await
         );
         let result = service
-            .call_await_human_help(&started, CancellationToken::new())
+            .call_await_human_help(&started, &json!({}), CancellationToken::new())
             .await;
 
         assert_eq!(status_of(&result), Some("resolved"));
