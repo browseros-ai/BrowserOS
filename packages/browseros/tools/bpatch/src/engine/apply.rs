@@ -4,11 +4,12 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 
+use crate::engine::Refusal;
 use crate::engine::progress::ProgressEvent;
 use crate::engine::state::{
-    BpatchCommitKind, DriftFile, DriftSource, ResolvedState, StateContext,
+    AppliedState, BpatchCommitKind, DriftFile, DriftSource, ResolvedState, StateContext,
     format_annotate_trailers, format_apply_trailers, format_state_apply_trailers,
-    parse_bpatch_authored_base, unassigned_feature_name,
+    parse_apply_trailers, parse_bpatch_authored_base, unassigned_feature_name,
 };
 use crate::git::{GitAdapter, TreeDiffEntry};
 use crate::process::Git;
@@ -60,6 +61,8 @@ pub struct AppliedApply {
     pub previous_store_short_rev: Option<String>,
     /// Files changed between the current checkout and target tree.
     pub files_changed: usize,
+    /// Checkout-only changes excluded from this store migration.
+    pub preserved: Vec<PreservedGroup>,
     /// Store-managed file count loaded from the store.
     pub store_managed_files: usize,
     /// Final checkout tree materialized by this apply.
@@ -155,9 +158,33 @@ struct CommitGroup {
     files: Vec<TreeDiffEntry>,
 }
 
-pub(crate) struct ApplyTargetTrees {
+/// Paths left intact during a store migration, grouped by their last writer.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct PreservedGroup {
+    /// Full checkout commit, or none if no touch was found before the stamp.
+    pub commit: Option<String>,
+    /// Subject of the last change, for human inspection.
+    pub subject: String,
+    /// All retained paths, even when the text renderer abbreviates the group.
+    pub paths: Vec<PathBuf>,
+}
+
+/// The same plan drives the read-only preview and the locked apply. The store
+/// delta can require a commit even when the checkout already has the bytes.
+pub(crate) struct ApplyPlan {
     pub checkout_tree: String,
-    pub store_delta: Vec<TreeDiffEntry>,
+    store_delta: Vec<TreeDiffEntry>,
+    pub checkout_delta: Vec<TreeDiffEntry>,
+    pub preserved: Vec<PreservedGroup>,
+    pub action: ApplyAction,
+}
+
+/// The decision after checking the planned tree, checkout drift and stamp.
+pub(crate) enum ApplyAction {
+    Converged,
+    AdvanceStamp,
+    CommitFeatures,
+    Drift(Vec<DriftFile>),
 }
 
 struct StoreRevisionSnapshot {
@@ -188,34 +215,9 @@ pub fn apply(
     }
 
     let checkout = GitAdapter::new(&ctx.checkout);
-    let target = build_apply_target_trees(&checkout, &ctx.store_dir, &store, &state, progress)?;
-
+    let target = plan_apply(&checkout, &ctx.store_dir, &store, &state, progress)?;
     checkout.refresh_index()?;
-    let has_uncommitted_drift = state
-        .drift
-        .files()
-        .iter()
-        .any(|file| matches!(file.source, DriftSource::Uncommitted));
-    let checkout_matches_target = state.head_tree == target.checkout_tree;
-    let store_revision_changed = state
-        .applied
-        .as_ref()
-        .is_some_and(|applied| applied.store_rev != state.store.head_rev);
-    let applied_checkout_matches_head = state.applied.as_ref().is_some_and(|applied| {
-        applied.store_rev == state.store.head_rev && applied.tree == state.head_tree
-    });
-    let committed_drift_is_store_delta =
-        committed_drift_covered_by_store_delta(state.drift.files(), &target.store_delta);
-    let target_is_safe = state.drift.is_clean()
-        || (state.drift_anchor_kind == Some(BpatchCommitKind::Apply)
-            && checkout_matches_target
-            && !has_uncommitted_drift
-            && committed_drift_is_store_delta);
-    if checkout_matches_target
-        && !store_revision_changed
-        && (target.store_delta.is_empty() || applied_checkout_matches_head)
-        && target_is_safe
-    {
+    if matches!(target.action, ApplyAction::Converged) {
         return Ok(ApplyOutcome::Converged(ConvergedApply {
             store_rev: state.store.head_rev,
             store_short_rev: state.store.short_head_rev,
@@ -223,24 +225,18 @@ pub fn apply(
         }));
     }
 
-    if !target_is_safe {
-        return Ok(ApplyOutcome::Drift(DriftApply {
-            files: state.drift.files().to_vec(),
-        }));
+    if let ApplyAction::Drift(files) = target.action {
+        return Ok(ApplyOutcome::Drift(DriftApply { files }));
     }
 
-    let delta = checkout.diff_tree_name_status(&state.head_tree, &target.checkout_tree)?;
-    let collisions = untracked_add_collisions(&checkout, &delta)?;
-    if !collisions.is_empty() {
-        return Ok(ApplyOutcome::Drift(DriftApply { files: collisions }));
-    }
+    let delta = &target.checkout_delta;
     let commit_delta = if delta.is_empty() {
         &target.store_delta
     } else {
-        &delta
+        delta
     };
 
-    let chain = if target.store_delta.is_empty() && store_revision_changed {
+    let chain = if matches!(target.action, ApplyAction::AdvanceStamp) {
         author_state_commit(
             &checkout,
             &state.head_rev,
@@ -268,6 +264,9 @@ pub fn apply(
         )?
     };
 
+    // Planning may refresh the real index's stat cache but leaves staged
+    // entries intact. Materialize updates both the index and worktree before
+    // finalize_head publishes the stamp and re-syncs the index.
     progress(ProgressEvent::Start {
         phase: "materialize",
         total: Some(delta.len()),
@@ -297,6 +296,7 @@ pub fn apply(
         base_display: state.base.display,
         previous_store_short_rev: state.applied.map(|applied| applied.short_store_rev),
         files_changed: delta.len(),
+        preserved: target.preserved,
         store_managed_files: store
             .patches()
             .keys()
@@ -305,23 +305,6 @@ pub fn apply(
         target_tree: target.checkout_tree,
         commits: chain.commits,
     }))
-}
-
-fn committed_drift_covered_by_store_delta(
-    drift: &[DriftFile],
-    store_delta: &[TreeDiffEntry],
-) -> bool {
-    let mut changed_paths = BTreeSet::new();
-    for entry in store_delta {
-        changed_paths.insert(entry.path.as_path());
-        if let Some(old_path) = entry.old_path.as_deref() {
-            changed_paths.insert(old_path);
-        }
-    }
-    drift
-        .iter()
-        .filter(|file| matches!(file.source, DriftSource::Committed))
-        .all(|file| changed_paths.contains(file.path.as_path()))
 }
 
 /// Authors an unchanged-tree commit when only the store revision advanced.
@@ -485,6 +468,14 @@ pub(crate) fn untracked_add_collisions(
     git: &GitAdapter,
     delta: &[TreeDiffEntry],
 ) -> Result<Vec<DriftFile>> {
+    untracked_collisions(git, delta, false)
+}
+
+fn untracked_collisions(
+    git: &GitAdapter,
+    delta: &[TreeDiffEntry],
+    check_prefixes: bool,
+) -> Result<Vec<DriftFile>> {
     let added = delta
         .iter()
         .filter(|entry| entry.status == "A")
@@ -496,9 +487,11 @@ pub(crate) fn untracked_add_collisions(
 
     git.refresh_index()?;
     let untracked = untracked_paths(&git.status_porcelain_z()?)?;
-    Ok(added
+    Ok(untracked
         .into_iter()
-        .filter(|path| untracked.contains(path))
+        .filter(|path| {
+            added.contains(path) || (check_prefixes && conflicts_with_addition(path, &added))
+        })
         .map(|path| DriftFile {
             path,
             status: "??".to_string(),
@@ -506,6 +499,18 @@ pub(crate) fn untracked_add_collisions(
             annotation: "untracked, would be overwritten".to_string(),
         })
         .collect())
+}
+
+// Git reports untracked leaves. Check their parents as well as additions
+// below an untracked file. Path ordering keeps descendants together.
+fn conflicts_with_addition(path: &Path, added: &BTreeSet<PathBuf>) -> bool {
+    path.ancestors()
+        .skip(1)
+        .any(|parent| added.contains(parent))
+        || added
+            .range(path.to_owned()..)
+            .next()
+            .is_some_and(|child| child.starts_with(path))
 }
 
 fn untracked_paths(bytes: &[u8]) -> Result<BTreeSet<PathBuf>> {
@@ -540,56 +545,291 @@ fn pull_store(store_dir: &Path, progress: &mut dyn FnMut(ProgressEvent<'_>)) -> 
     Ok(())
 }
 
-/// Builds the raw store tree and exact overlaid checkout tree for an apply plan.
-pub(crate) fn build_apply_target_trees(
+/// Overlay the store changes on HEAD using a temporary index. Check the
+/// resulting tree before either command reports or persists the migration.
+pub(crate) fn plan_apply(
     git: &GitAdapter,
     store_dir: &Path,
     store: &Store,
     state: &ResolvedState,
     progress: &mut dyn FnMut(ProgressEvent<'_>),
-) -> Result<ApplyTargetTrees> {
+) -> Result<ApplyPlan> {
+    let migration = state.missing_store_stamp();
+    if let Some(applied) = migration
+        && (applied.base != state.base.sha || applied.base != store.metadata().base_commit)
+    {
+        return Err(Refusal(
+            "cannot migrate a stamp from another repo across a Chromium base change".into(),
+        )
+        .into());
+    }
     let store_target_tree =
         build_store_target_tree(git, store_dir, store, &state.base.sha, progress)
             .context("building target tree from store patches")?;
-    let applied_matches_store_worktree = state
-        .applied
-        .as_ref()
-        .is_some_and(|applied| applied.store_rev == state.store.head_rev)
-        && Git::new(store_dir)
-            .run(&["status", "--porcelain", "-z", "--", "."])?
-            .is_empty();
-    let applied_store_tree = match &state.applied {
-        Some(_) if applied_matches_store_worktree => store_target_tree.clone(),
-        Some(applied) => {
-            let snapshot = materialize_store_revision(store_dir, &applied.store_rev)?;
-            let applied_store = Store::load(&snapshot.dir).with_context(|| {
-                format!(
-                    "loading store revision {} from {}",
-                    applied.store_rev,
-                    snapshot.dir.display()
-                )
-            })?;
-            if applied_store.metadata().base_commit != applied.base {
-                // Base-bump continue records the pre-repin store revision with its resolved new-base tree.
-                applied.tree.clone()
-            } else {
-                build_store_target_tree(git, &snapshot.dir, &applied_store, &applied.base, progress)
-                    .context("building previous target tree from applied store revision")?
-            }
-        }
-        None => state.base.sha.clone(),
-    };
-    let store_delta = git
+    let applied_store_tree =
+        previous_store_tree(git, store_dir, state, &store_target_tree, progress)?;
+    let mut store_delta = git
         .diff_tree_name_status(&applied_store_tree, &store_target_tree)?
         .into_iter()
         .filter(|entry| stores_entry(store, entry))
         .collect::<Vec<_>>();
+    let preserved = if let Some(applied) = migration {
+        // The stamp identifies dropped patches. A later annotation can edit,
+        // delete or resurrect a declared file even when the patch is identical.
+        if applied.tree != state.head_tree {
+            store_delta.retain(|entry| !declared(store, &entry.path));
+            store_delta.extend(
+                git.diff_tree_name_status(&state.head_tree, &store_target_tree)?
+                    .into_iter()
+                    .filter(|entry| declared(store, &entry.path)),
+            );
+        }
+        preserve_checkout_paths(git, store, applied, &state.head_rev, &mut store_delta)?
+    } else {
+        Vec::new()
+    };
     let checkout_tree =
         build_tree_from_source_entries(git, &state.head_tree, &store_target_tree, &store_delta)?;
-    Ok(ApplyTargetTrees {
+    let checkout_delta = git.diff_tree_name_status(&state.head_tree, &checkout_tree)?;
+    if migration.is_some() {
+        verify_migration_delta(&store_delta, &checkout_delta)?;
+        verify_declarations(git, store, &checkout_tree, &store_target_tree)?;
+    }
+    let action = apply_action(git, state, &checkout_tree, &store_delta, &checkout_delta)?;
+    Ok(ApplyPlan {
         checkout_tree,
         store_delta,
+        checkout_delta,
+        preserved,
+        action,
     })
+}
+
+/// Reconstruct the exact store when its history exists. Across repositories,
+/// the stamped checkout tree is the only record of the previous patches.
+fn previous_store_tree(
+    git: &GitAdapter,
+    store_dir: &Path,
+    state: &ResolvedState,
+    target: &str,
+    progress: &mut dyn FnMut(ProgressEvent<'_>),
+) -> Result<String> {
+    let Some(applied) = &state.applied else {
+        return Ok(state.base.sha.clone());
+    };
+    if !applied.store_rev_available {
+        return Ok(applied.tree.clone());
+    }
+    if applied.store_rev == state.store.head_rev
+        && Git::new(store_dir)
+            .run(&["status", "--porcelain", "-z", "--", "."])?
+            .is_empty()
+    {
+        return Ok(target.to_owned());
+    }
+    let snapshot = materialize_store_revision(store_dir, &applied.store_rev)?;
+    let applied_store = Store::load(&snapshot.dir).with_context(|| {
+        format!(
+            "loading store revision {} from {}",
+            applied.store_rev,
+            snapshot.dir.display()
+        )
+    })?;
+    if applied_store.metadata().base_commit != applied.base {
+        // Base-bump continue records the pre-repin revision with its resolved new-base tree.
+        return Ok(applied.tree.clone());
+    }
+    build_store_target_tree(git, &snapshot.dir, &applied_store, &applied.base, progress)
+        .context("building previous target tree from applied store revision")
+}
+
+fn apply_action(
+    git: &GitAdapter,
+    state: &ResolvedState,
+    checkout_tree: &str,
+    store_delta: &[TreeDiffEntry],
+    checkout_delta: &[TreeDiffEntry],
+) -> Result<ApplyAction> {
+    let matches_target = state.head_tree == checkout_tree;
+    let migrating = state.missing_store_stamp().is_some();
+    if !state.drift.is_clean()
+        && (migrating || !drift_matches_target(state, matches_target, store_delta))
+    {
+        return Ok(ApplyAction::Drift(state.drift.files().to_vec()));
+    }
+    let collisions = untracked_collisions(git, checkout_delta, migrating)?;
+    if !collisions.is_empty() {
+        return Ok(ApplyAction::Drift(collisions));
+    }
+    let revision_changed = state
+        .applied
+        .as_ref()
+        .is_some_and(|applied| applied.store_rev != state.store.head_rev);
+    let already_applied = state
+        .applied
+        .as_ref()
+        .is_some_and(|applied| applied.tree == state.head_tree);
+    if matches_target && !revision_changed && (store_delta.is_empty() || already_applied) {
+        Ok(ApplyAction::Converged)
+    } else if store_delta.is_empty() && revision_changed {
+        Ok(ApplyAction::AdvanceStamp)
+    } else {
+        Ok(ApplyAction::CommitFeatures)
+    }
+}
+
+// An already committed store update can be stamped when HEAD exactly matches
+// the target. An uncommitted edit or unrelated drift always blocks the write.
+fn drift_matches_target(
+    state: &ResolvedState,
+    matches_target: bool,
+    store_delta: &[TreeDiffEntry],
+) -> bool {
+    if !matches_target || state.drift_anchor_kind != Some(BpatchCommitKind::Apply) {
+        return false;
+    }
+    let changed = store_delta
+        .iter()
+        .flat_map(|entry| entry.old_path.iter().chain([&entry.path]))
+        .collect::<BTreeSet<_>>();
+    state
+        .drift
+        .files()
+        .iter()
+        .all(|file| matches!(file.source, DriftSource::Committed) && changed.contains(&file.path))
+}
+
+// Git can implicitly remove a file when adding a descendant or replacing its
+// directory. A tree diff compares both blob IDs and modes, including entries
+// outside the requested delta that the temporary index displaced.
+fn verify_migration_delta(allowed: &[TreeDiffEntry], actual: &[TreeDiffEntry]) -> Result<()> {
+    let allowed = allowed
+        .iter()
+        .map(|entry| &entry.path)
+        .collect::<BTreeSet<_>>();
+    for path in actual
+        .iter()
+        .flat_map(|entry| entry.old_path.iter().chain([&entry.path]))
+    {
+        if !allowed.contains(path) {
+            return Err(Refusal(format!(
+                "store path conflict: migration would overwrite preserved checkout path {}",
+                path.display()
+            ))
+            .into());
+        }
+    }
+    Ok(())
+}
+
+fn declared(store: &Store, path: &Path) -> bool {
+    path.to_str()
+        .is_some_and(|path| store.patches().contains_key(path) && store.stores_path(path))
+}
+
+/// A migration stamp is valid only when every declaration agrees with the
+/// store tree, including mode-only changes and paths deleted by a patch.
+fn verify_declarations(git: &GitAdapter, store: &Store, planned: &str, target: &str) -> Result<()> {
+    for entry in git.diff_tree_name_status(planned, target)? {
+        for path in entry.old_path.iter().chain([&entry.path]) {
+            if declared(store, path) {
+                return Err(Refusal(format!(
+                    "store path conflict: migration cannot materialize declared path {}",
+                    path.display()
+                ))
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Split the recorded-tree delta before diff and apply consume it. The stamp
+/// includes checkout-only content, so absence from the new store alone cannot
+/// distinguish a dropped patch from an annotation or a downloaded file.
+fn preserve_checkout_paths(
+    git: &GitAdapter,
+    store: &Store,
+    applied: &AppliedState,
+    head: &str,
+    delta: &mut Vec<TreeDiffEntry>,
+) -> Result<Vec<PreservedGroup>> {
+    let mut pending = BTreeSet::new();
+    let newer = if head == applied.commit {
+        Vec::new()
+    } else {
+        git.diff_tree_name_status(&applied.commit, head)?
+    };
+    for entry in delta.iter().chain(&newer) {
+        if stores_entry(store, entry) && !store.patches().contains_key(path_arg(&entry.path)?) {
+            pending.insert(entry.path.clone());
+        }
+    }
+    if pending.is_empty() {
+        return Ok(Vec::new());
+    }
+    let preserved = checkout_owned_groups(git, applied, head, pending)?;
+    let keep = preserved
+        .iter()
+        .flat_map(|group| &group.paths)
+        .collect::<BTreeSet<_>>();
+    delta.retain(|entry| !keep.contains(&entry.path));
+    Ok(preserved)
+}
+
+/// A newer annotation advances the drift anchor independently of the stamp.
+/// Walk once from HEAD, protecting those edits before classifying ownership
+/// in base..stamp. The newest first-parent touch wins for each path.
+fn checkout_owned_groups(
+    git: &GitAdapter,
+    applied: &AppliedState,
+    head: &str,
+    mut pending: BTreeSet<PathBuf>,
+) -> Result<Vec<PreservedGroup>> {
+    let range = format!("{}..{head}", applied.base);
+    let mut reached_stamp = false;
+    let mut preserved = Vec::new();
+    for commit in git.first_parent_commits(Some(&range), None)? {
+        reached_stamp |= commit == applied.commit;
+        let paths = take_touched_paths(git, &commit, &mut pending)?;
+        // A state-only commit records freshness without writing patch files.
+        // Only a feature apply proves ownership. Preserve ambiguous changes.
+        if !paths.is_empty() && (!reached_stamp || !is_feature_apply(git, &commit)?) {
+            preserved.push(PreservedGroup {
+                subject: git.commit_subject(&commit)?,
+                commit: Some(commit),
+                paths,
+            });
+        }
+        if pending.is_empty() {
+            break;
+        }
+    }
+    if !pending.is_empty() {
+        preserved.push(PreservedGroup {
+            commit: None,
+            subject: "unknown origin".to_string(),
+            paths: pending.into_iter().collect(),
+        });
+    }
+    Ok(preserved)
+}
+
+fn take_touched_paths(
+    git: &GitAdapter,
+    commit: &str,
+    pending: &mut BTreeSet<PathBuf>,
+) -> Result<Vec<PathBuf>> {
+    Ok(git
+        .diff_tree_name_status(&format!("{commit}^"), commit)?
+        .into_iter()
+        .flat_map(|entry| entry.old_path.into_iter().chain([entry.path]))
+        .filter(|path| pending.remove(path))
+        .collect())
+}
+
+fn is_feature_apply(git: &GitAdapter, commit: &str) -> Result<bool> {
+    Ok(parse_apply_trailers(&git.commit_trailers(commit)?)?.is_some_and(|stamp| !stamp.state_only))
 }
 
 /// Materializes one historical store subtree without changing the store worktree.

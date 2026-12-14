@@ -29,6 +29,9 @@ pub struct StatusReport {
     pub applied_store_rev: Option<String>,
     /// Short applied store revision, when present.
     pub applied_store_short_rev: Option<String>,
+    /// Explains a stamp whose history is unavailable in this store.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub store_notice: Option<&'static str>,
     /// Materialized checkout tree cache or recovered tree, when present.
     pub applied_tree: Option<String>,
     /// Number of apply-authored feature commits since base.
@@ -125,6 +128,7 @@ pub fn run(ctx: &StateContext) -> Result<StatusReport> {
         store_revs_ahead: state.store.revs_ahead,
         applied_store_rev: applied.map(|applied| applied.store_rev.clone()),
         applied_store_short_rev: applied.map(|applied| applied.short_store_rev.clone()),
+        store_notice: super::render::store_notice(applied),
         applied_tree: applied.map(|applied| applied.tree.clone()),
         feature_commits: applied
             .map(|applied| applied.feature_commit_count)
@@ -162,6 +166,9 @@ pub fn render_human(report: &StatusReport) -> String {
         ));
     } else {
         out.push_str("applied  none\n");
+    }
+    if let Some(notice) = report.store_notice {
+        out.push_str(&format!("note     {notice}\n"));
     }
 
     if report.drift.is_empty() {

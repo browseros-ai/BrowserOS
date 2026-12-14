@@ -61,6 +61,41 @@ fn fresh_and_apply_trailer_state_resolve() -> Result<()> {
 }
 
 #[test]
+fn status_and_diff_report_a_stamp_from_another_repo() -> Result<()> {
+    let scenario = applied_scenario(false)?;
+    let store = FixtureRepo::new()?;
+    let store_dir = seed_store(&store, &scenario.base)?;
+    let new_rev = store.commit("fresh store")?;
+    drop(scenario.store);
+
+    let ctx = StateContext::new(scenario.checkout.path(), &store_dir);
+    let notice = "stamped from another repo";
+    let report = status::run(&ctx)?;
+    assert_eq!(report.store_rev, new_rev);
+    assert_eq!(report.applied_store_rev.as_ref(), Some(&scenario.store_rev));
+    assert_eq!(report.applied_tree, Some(scenario.applied_tree));
+    assert_eq!(report.store_revs_ahead, None);
+    assert!(status::render_human(&report).contains(notice));
+    assert!(status::render_json(&report)?.contains(notice));
+
+    let diff = diff::run(&ctx)?;
+    assert_eq!(diff.applied_store_rev, Some(scenario.store_rev));
+    assert_eq!(diff.files_changed, 1);
+    assert_eq!(
+        diff.groups[0].files[0].path,
+        Path::new("chrome/browser/ui/llmchat/panel.cc")
+    );
+    assert!(diff::render_human(&diff).contains(notice));
+    assert!(diff::render_json(&diff)?.contains(notice));
+    assert_eq!(
+        scenario.checkout.git_adapter().head_rev()?,
+        scenario.apply_commit
+    );
+    assert!(scenario.checkout.status_porcelain()?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn missing_tree_trailer_recovers_by_recomputing_current_store() -> Result<()> {
     let scenario = applied_scenario(false)?;
     let resolved = state::resolve(&StateContext::new(

@@ -111,7 +111,7 @@ pub struct StoreRepoState {
     pub head_rev: String,
     /// Short store repository HEAD sha.
     pub short_head_rev: String,
-    /// Number of store revisions ahead of the applied store rev.
+    /// Commits ahead, when the checkout has a stamp this store can resolve.
     pub revs_ahead: Option<usize>,
 }
 
@@ -124,6 +124,8 @@ pub struct AppliedState {
     pub short_commit: String,
     /// Store revision recorded in the trailer commit.
     pub store_rev: String,
+    /// Whether this store has the recorded object and can reconstruct its patches.
+    pub store_rev_available: bool,
     /// Short form of the recorded store revision.
     pub short_store_rev: String,
     /// Base revision recorded in the trailer commit.
@@ -134,6 +136,15 @@ pub struct AppliedState {
     pub feature_commit_count: usize,
     /// Subject of the newest apply-authored commit.
     pub last_subject: String,
+}
+
+impl ResolvedState {
+    /// Only an unavailable revision requires migration-specific planning and output.
+    pub(crate) fn missing_store_stamp(&self) -> Option<&AppliedState> {
+        self.applied
+            .as_ref()
+            .filter(|stamp| !stamp.store_rev_available)
+    }
 }
 
 /// Drift state relative to the newest bpatch-authored commit tree.
@@ -217,6 +228,26 @@ impl StoreRepo {
         Ok(self.git.short_rev(rev)?)
     }
 
+    fn has_revision(&self, rev: &str) -> Result<bool> {
+        // A full trailer SHA can abbreviate successfully even in an unrelated repo.
+        // Git 2.45+ honors GIT_NO_LAZY_FETCH in partial clones. Only a quiet
+        // missing-object result permits fallback, even on older Git versions.
+        let output = self
+            .git
+            .process()
+            .with_env("GIT_NO_LAZY_FETCH", "1")
+            .output(&["cat-file", "-e", "--", rev])?;
+        match output.status.code() {
+            Some(0) => Ok(true),
+            Some(1) if output.stderr.is_empty() => Ok(false),
+            _ => Err(anyhow!(
+                "checking store revision {rev} failed ({}): {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            )),
+        }
+    }
+
     /// Counts store repository commits ahead of an applied revision.
     pub fn revs_ahead(&self, applied_rev: &str) -> Result<usize> {
         Ok(self.git.rev_list_count(&format!("{applied_rev}..HEAD"))?)
@@ -264,9 +295,16 @@ pub fn resolve(ctx: &StateContext) -> Result<ResolvedState> {
     let applied = latest_apply
         .map(|entry| {
             let tree = applied_tree(&checkout, &ctx.store_dir, &store_head, &entry)?;
+            let rev = entry.trailers.store_rev.as_str();
+            let store_rev_available = rev == store_head || store_repo.has_revision(rev)?;
             Ok::<_, anyhow::Error>(AppliedState {
                 short_commit: checkout.short_rev(&entry.commit)?,
-                short_store_rev: store_repo.short_rev(&entry.trailers.store_rev)?,
+                short_store_rev: if store_rev_available {
+                    store_repo.short_rev(rev)?
+                } else {
+                    rev.chars().take(12).collect()
+                },
+                store_rev_available,
                 feature_commit_count: feature_commit_count(&checkout, &entry.trailers.base)?,
                 base: entry.trailers.base,
                 store_rev: entry.trailers.store_rev,
@@ -282,6 +320,7 @@ pub fn resolve(ctx: &StateContext) -> Result<ResolvedState> {
         short_head_rev: store_repo.short_rev(&store_head)?,
         revs_ahead: applied
             .as_ref()
+            .filter(|applied| applied.store_rev_available)
             .map(|applied| store_repo.revs_ahead(&applied.store_rev))
             .transpose()?,
         head_rev: store_head,

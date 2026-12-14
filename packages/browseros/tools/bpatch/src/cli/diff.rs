@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use serde::Serialize;
 
-use crate::engine::apply::build_apply_target_trees;
+use super::render::files_label;
+use crate::engine::apply::{ApplyAction, PreservedGroup, plan_apply};
 use crate::engine::progress;
 use crate::engine::state::{StateContext, resolve, unassigned_feature_name};
 use crate::git::GitAdapter;
@@ -23,6 +24,12 @@ pub struct DiffReport {
     pub store_rev: String,
     /// Applied store revision, when present.
     pub applied_store_rev: Option<String>,
+    /// Explains a stamp whose history is unavailable in this store.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub store_notice: Option<&'static str>,
+    /// Checkout-only paths that apply will preserve while changing stores.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub preserved: Vec<PreservedGroup>,
     /// Number of files that apply would touch.
     pub files_changed: usize,
     /// Number of feature groups touched.
@@ -39,8 +46,10 @@ pub struct DiffReport {
 pub enum DiffResult {
     /// Current checkout already matches the store target.
     Converged,
-    /// Applying current store patches would touch files.
+    /// Apply would commit file changes or advance the store stamp.
     Changes,
+    /// Checkout drift blocks apply. The planned files remain visible.
+    Drift,
 }
 
 /// One feature group in a diff report.
@@ -79,15 +88,15 @@ pub fn run(ctx: &StateContext) -> Result<DiffReport> {
     let state = resolve(ctx)?;
     let store = Store::load(&ctx.store_dir)?;
     let checkout = GitAdapter::new(&ctx.checkout);
-    let target = build_apply_target_trees(
+    let target = plan_apply(
         &checkout,
         &ctx.store_dir,
         &store,
         &state,
         &mut progress::noop(),
     )?;
-    let entries = checkout
-        .diff_tree_name_status(&state.head_tree, &target.checkout_tree)?
+    let entries = target
+        .checkout_delta
         .into_iter()
         .filter(|entry| {
             entry
@@ -121,16 +130,24 @@ pub fn run(ctx: &StateContext) -> Result<DiffReport> {
         .collect::<Vec<_>>();
     let files_changed = groups.iter().map(|group| group.files.len()).sum();
     let rebuild_scope = rebuild_scope(build_files_changed);
+    let store_notice = super::render::store_notice(state.applied.as_ref());
 
     Ok(DiffReport {
-        result: if files_changed == 0 {
-            DiffResult::Converged
-        } else {
-            DiffResult::Changes
+        // Existing stores expose a file-only preview. Only migration needs
+        // to distinguish a pending stamp or refusal from an empty file diff.
+        result: match (state.missing_store_stamp(), target.action) {
+            (Some(_), ApplyAction::Drift(_)) => DiffResult::Drift,
+            (Some(_), ApplyAction::AdvanceStamp | ApplyAction::CommitFeatures) => {
+                DiffResult::Changes
+            }
+            _ if files_changed == 0 => DiffResult::Converged,
+            _ => DiffResult::Changes,
         },
         base: state.base.display,
         base_sha: state.base.sha,
         store_rev: state.store.head_rev,
+        store_notice,
+        preserved: target.preserved,
         applied_store_rev: state.applied.map(|applied| applied.store_rev),
         files_changed,
         features_changed: groups.len(),
@@ -142,14 +159,30 @@ pub fn run(ctx: &StateContext) -> Result<DiffReport> {
 /// Renders a human diff report.
 pub fn render_human(report: &DiffReport) -> String {
     let mut out = String::new();
+    if let Some(notice) = report.store_notice {
+        out.push_str(&format!("{notice}\n"));
+    }
+    super::render::append_preserved(&mut out, &report.preserved);
+    if report.result == DiffResult::Drift {
+        out.push_str("apply would refuse due to checkout drift\n");
+    }
     if report.files_changed == 0 {
-        out.push_str("apply would touch 0 files — already converged\n");
+        out.push_str(match report.result {
+            DiffResult::Drift => "planned changes: 0 files\n",
+            DiffResult::Changes => "apply would touch 0 files and update the store stamp\n",
+            DiffResult::Converged => "apply would touch 0 files — already converged\n",
+        });
         out.push_str(&format!("rebuild scope: {}\n", report.rebuild_scope.hint));
         return out;
     }
 
+    let action = if report.result == DiffResult::Drift {
+        "planned changes:"
+    } else {
+        "apply would touch"
+    };
     out.push_str(&format!(
-        "apply would touch {} {} · {} {}:\n",
+        "{action} {} {} · {} {}:\n",
         report.files_changed,
         files_label(report.files_changed),
         report.features_changed,
@@ -202,10 +235,6 @@ fn rebuild_scope(build_files_changed: usize) -> RebuildScope {
 fn is_build_file(path: &Path) -> bool {
     path.file_name().is_some_and(|name| name == "BUILD.gn")
         || path.extension().is_some_and(|ext| ext == "gni")
-}
-
-fn files_label(count: usize) -> &'static str {
-    if count == 1 { "file" } else { "files" }
 }
 
 fn features_label(count: usize) -> &'static str {

@@ -2,9 +2,43 @@ use std::io::{self, IsTerminal, Write};
 
 use anyhow::Result;
 
+use crate::engine::apply::PreservedGroup;
 use crate::engine::progress::{self, ProgressEvent};
+use crate::engine::state::AppliedState;
 
 const CLEAR_LINE: &str = "\r\x1b[K";
+
+/// Explain the unavailable history consistently in status and diff, including JSON.
+pub(crate) fn store_notice(applied: Option<&AppliedState>) -> Option<&'static str> {
+    applied
+        .is_some_and(|applied| !applied.store_rev_available)
+        .then_some("checkout was stamped from another repo")
+}
+
+/// A single annotation can account for hundreds of files. Keep both human
+/// reports concise while JSON retains every path for audit or automation.
+pub(crate) fn append_preserved(out: &mut String, groups: &[PreservedGroup]) {
+    const SAMPLE: usize = 3;
+    for group in groups {
+        let count = group.paths.len();
+        let label = files_label(count);
+        let revision = group
+            .commit
+            .as_deref()
+            .map(|sha| format!("{sha:.12} "))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "  preserved {count} {label} from {revision}{}\n",
+            group.subject
+        ));
+        for path in group.paths.iter().take(SAMPLE) {
+            out.push_str(&format!("    {}\n", path.display()));
+        }
+        if count > SAMPLE {
+            out.push_str(&format!("    … and {} more (see --json)\n", count - SAMPLE));
+        }
+    }
+}
 
 /// Returns true when prompts and live progress are allowed.
 pub fn is_interactive(json: bool) -> bool {
@@ -119,7 +153,7 @@ fn total_label(total: Option<usize>) -> String {
         .unwrap_or_else(|| "?".to_string())
 }
 
-fn files_label(count: usize) -> &'static str {
+pub(crate) fn files_label(count: usize) -> &'static str {
     if count == 1 { "file" } else { "files" }
 }
 

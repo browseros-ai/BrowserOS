@@ -11,6 +11,8 @@ The tool is built for three operators: a human doing the daily loop, cron applyi
 Install `bpatch` with `make install` from `packages/browseros/tools/bpatch`.
 Use Git 2.40 or newer. Base upgrades use `git merge-tree --write-tree --merge-base`. Set `PREFIX` to choose the final binary directory, for example `make install PREFIX=/usr/local/bin`.
 
+For a partial clone of the patch store, use Git 2.45 or newer so the stamped revision check stays local. Git 2.40–2.44 can attempt a lazy fetch and report an error when the stamp comes from another repository. A full clone avoids that limitation.
+
 With Git access to `browseros-ai/chromium-patches`, start at the public repo root. Fetch the private clone for this worktree and display the store path without changing your machine config.
 
 ```bash
@@ -114,7 +116,7 @@ Global flags:
 | --- | --- | --- | --- |
 | `bpatch init [STORE]` | global flags | `0`, `1` | Write `store = "<abs path>"` to `~/.config/bpatch/config.toml`, preserving other config keys and comments. |
 | `bpatch status` | global flags | `0`, `3`, `1` | Show checkout base, store rev, applied trailers, and drift. |
-| `bpatch diff` | global flags | `0`, `3`, `1` | Show what `apply` would touch, grouped by feature, with rebuild-scope hint. |
+| `bpatch diff` | global flags | `0`, `3`, `1` | Preview changes by feature, rebuild scope, pending store stamps and preserved checkout paths. |
 | `bpatch apply` | `--pull`, global flags | `0`, `2`, `3`, `1` | Converge the checkout or report conflicts/drift. Use `--pull` only on a branch with an upstream. |
 | `bpatch annotate` | `--rest <NAME>`, `--triage`, global flags | `0`, `2`, `3`, `1` | Commit dirty bos_build output into feature commits, one resource commit for `store:false` groups, and report unclaimed leftovers. |
 | `bpatch extract [SPEC]` | `--feature <FEATURE>`, `--commit`, `--repin`, global flags | `0`, `3`, `1` | Extract `<rev>` or `<rev1>..<rev2>` into the store, or repin existing store patches to the checkout base. |
@@ -133,6 +135,18 @@ Global flags:
 
 `status`, `diff`, `apply`, `abort`, and `continue` also accept an optional positional checkout selector, for example `bpatch apply ch1`. Use `-C/--checkout` for verbs with their own positional arguments, such as `extract`.
 
+### Switching patch stores
+
+When the current store lacks the stamped revision, `status` and `diff` say the checkout was stamped from another repo. On the same Chromium base, `apply` enforces the new store's declarations, including modes and deletions, even if an annotation changed a file after the stamp. Paths excluded with `store: false` stay outside this comparison.
+
+For paths absent from the new store, `apply` compares the recorded checkout tree with the new store. It reverts a dropped patch only when a feature apply last changed the path on the first-parent history through the stamp and no later edit superseded it. A state-only stamp records the revision without claiming files.
+
+`diff` and `apply` group preserved paths by the last commit to touch them. Text shows a count and up to three paths per group. The JSON `preserved` list includes every path. A clean preview can report `changes` with zero files when only the stamp needs updating. After `apply` records it, a repeat reports `converged`.
+
+During migration, `diff --json` reports `result` as `"drift"` (process exit 0) when local changes or an untracked file block the write. It still shows the planned changes. `apply` refuses with exit 3. Both commands refuse with exit 3 if migration would displace a preserved tracked file or use a stamp from a different Chromium base.
+
+When the stamped revision is available, `diff` keeps its file-only result. It reports `converged` for zero changed files and `changes` otherwise, even with local drift or a metadata-only advance.
+
 ## Exit Codes
 
 | Code | Meaning |
@@ -142,7 +156,7 @@ Global flags:
 | `3` | Drift/refusal or `extract` needs a feature decision. |
 | `1` | CLI, git, lock, config, or unexpected error. |
 
-With `--json`, every command emits a single object carrying `result` and `exit`.
+With `--json`, commands emit a single object. Successful `status` and `diff` previews include `result` and omit `exit`. Use the process exit code for these previews. Migration refusals that stop planning include `result`, `reason` and `exit`.
 
 ## Annotating bos_build Output
 
