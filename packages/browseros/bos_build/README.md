@@ -9,12 +9,43 @@ Run everything from `packages/browseros`:
 ```bash
 cd packages/browseros
 uv sync                 # once
-cp .env.example .env    # once, then fill in what you need
 uv run browseros --help
 ```
 
 Every `browseros …` command below is really `uv run browseros …`. Drop the
 prefix if you have the venv activated.
+
+## Fetch the Chromium patches
+
+For a browser build, fetch the patches from the private
+`browseros-ai/chromium-patches` repository using your Git credentials. From `packages/browseros` in each
+public worktree, run the following before preparing Chromium source.
+
+```bash
+uv run browseros patches ensure
+uv run browseros build --preset debug --show-plan
+```
+
+The first command prints `patches=<sha>`. The second prints the selected
+patch root and Chromium version without compiling. The [package layout](../README.md#directory-structure)
+shows where the two repositories meet.
+
+```text
+packages/browseros/
+├── bos_build/            public build recipes
+├── chromium_files/       public branding
+└── chromium/             ignored clone, one per worktree
+    ├── CHROMIUM_VERSION
+    ├── BASE_COMMIT
+    ├── chromium_patches/
+    ├── v8_patches/
+    └── series_patches/
+```
+
+Keep your Chromium source checkout separate and select it with `--chromium-src`.
+For another patch revision or clone, see [Chromium patch root](docs/build-cli.md#chromium-patch-root).
+For local credentials, copy `.env.example` to `.env` once and fill in the
+variables your plan requires.
 
 ## Read this first
 
@@ -76,7 +107,7 @@ DEV (`patchkit/`) — over shared plumbing (`lib/`) and product data
 ```
 bos_build/
   browseros.py  entry — the `browseros` Typer app (also `python -m bos_build`)
-  cli/          thin Typer wrappers (build, source, product, dev, release, ext, ota)
+  cli/          Typer wrappers (build, patches, source, product, dev, release, ext, ota)
   core/         engine: context, step registry, planner, runner, pipeline,
                 resolver, events, product descriptor model — zero domain knowledge
   lib/          plumbing: env, utils, logger, paths, notify, sparkle, versions, r2
@@ -95,7 +126,7 @@ bos_build/
 
 ## Build locally
 
-Always start by looking at the plan. It needs no Chromium checkout:
+Once you have the patches, preview a release without a Chromium source checkout.
 
 ```bash
 browseros build --preset release --show-plan
@@ -351,11 +382,11 @@ non-interactive Python surface the build steps depend on.
 | Thing | Source |
 | --- | --- |
 | Browser version | `packages/browseros/resources/BROWSEROS_VERSION` |
-| Chromium pin | `packages/browseros/CHROMIUM_VERSION`, `BASE_COMMIT` |
+| Chromium pin | `packages/browseros/chromium/CHROMIUM_VERSION` and `packages/browseros/chromium/BASE_COMMIT` |
 | Pipeline shape | `bos_build/core/planner.py` |
 | Steps and their required env | `bos_build/steps/`, printed by `--show-plan` |
 | Product identity | `bos_build/products/<id>/product.py` |
-| Patch stack map | `packages/browseros/chromium_patches/.features.yaml` |
+| Patch stack map | `packages/browseros/chromium/chromium_patches/.features.yaml` |
 | Which source resources ship | `products/resource_sources.py`, `release/server_resources.py`, `config/copy_resources.yaml` |
 | Published-resource compatibility | `config/download_resources.yaml` |
 | Family release transaction identity and state | `release/suite.py` |
@@ -384,6 +415,9 @@ there is needed to build BrowserOS):
   than `docs/release-ci.md`; when they disagree, the workflow files win.
 
 ## Tests
+
+The public suite uses a fixture under `bos_build/testdata/patch_root/`.
+Tests that need real patches skip when the private clone is absent.
 
 ```bash
 uv run python -m unittest discover -s bos_build -t . -p "*_test.py"

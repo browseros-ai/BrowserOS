@@ -8,25 +8,44 @@ The tool is built for three operators: a human doing the daily loop, cron applyi
 
 ## Quick Start
 
-Configure the store once:
+Install `bpatch` with `make install` from `packages/browseros/tools/bpatch`.
+Use Git 2.40 or newer. Base upgrades use `git merge-tree --write-tree --merge-base`. Set `PREFIX` to choose the final binary directory, for example `make install PREFIX=/usr/local/bin`.
 
-```console
-$ bpatch init /Users/shadowfax/code/browseros-project/packages/browseros/chromium_patches
-initialized store /Users/shadowfax/code/browseros-project/packages/browseros/chromium_patches
-config      /Users/shadowfax/.config/bpatch/config.toml
+With Git access to `browseros-ai/chromium-patches`, start at the public repo root. Fetch the private clone for this worktree and display the store path without changing your machine config.
+
+```bash
+cd packages/browseros
+uv run browseros patches ensure
+bpatch --store "$PWD/chromium/chromium_patches" ls
 ```
 
-Run `bpatch init` from inside `chromium_patches/` to use the current directory. `--store <STORE>` overrides the config file for commands that read the store.
+The build CLI reads the [whole patch clone](../../README.md#directory-structure). Point `bpatch` one level deeper, at the per-file Chromium patches.
+
+```text
+packages/browseros/chromium/    private Git clone, ignored by BrowserOS
+├── CHROMIUM_VERSION
+├── BASE_COMMIT
+├── chromium_patches/           bpatch --store
+│   ├── .store.yaml
+│   └── .features.yaml
+├── v8_patches/
+└── series_patches/
+```
+
+Use `--store` for worktree-specific commands. For a persistent default, run
+`bpatch init chromium/chromium_patches` from `packages/browseros`. This writes
+the absolute path to `~/.config/bpatch/config.toml`. Use a long-lived clone
+for that setting so removing a worktree won't break other checkouts.
 
 Checkout aliases are optional and live in the same config file:
 
 ```toml
 # ~/.config/bpatch/config.toml
-store = "/Users/shadowfax/code/browseros-project/packages/browseros/chromium_patches"
+store = "/Users/dev/BrowserOS/packages/browseros/chromium/chromium_patches"
 
 [checkouts]
-ch1 = "/Users/shadowfax/ch1-src"
-ch2 = "/Users/shadowfax/ch2-src"
+ch1 = "/Users/dev/ch1-src"
+ch2 = "/Users/dev/ch2-src"
 ```
 
 Without a checkout selector, `bpatch` discovers the checkout from the current directory as before.
@@ -35,29 +54,21 @@ List the machine-level paths from anywhere:
 
 ```console
 $ bpatch ls
-config     /Users/shadowfax/.config/bpatch/config.toml
-store      /Users/shadowfax/code/browseros-project/packages/browseros/chromium_patches
+config     /Users/dev/.config/bpatch/config.toml
+store      /Users/dev/BrowserOS/packages/browseros/chromium/chromium_patches
 checkouts
-  ch1              /Users/shadowfax/ch1-src
-  ch2              /Users/shadowfax/ch2-src
+  ch1              /Users/dev/ch1-src
+  ch2              /Users/dev/ch2-src
 ```
 
-Requirements: Git 2.40 or newer; base-bump conflict sessions use `git merge-tree --write-tree --merge-base`.
-
-Install from this directory:
-
-```console
-$ make install
-```
-
-`make install PREFIX=/usr/local/bin` installs somewhere else; `PREFIX` is the final binary directory.
+Run the daily loop from the upstream Chromium source checkout, or select it with `-C`. When extracting changes, create a branch inside the private clone first. Commit the resulting patches and open the patch PR there.
 
 Daily loop:
 
 ```console
 $ bpatch status
 base     148.0.7204.1 (9f8e7d6)
-store    ~/code/browseros-project/.../chromium_patches @ 8c1f2ab   (2 revs ahead)
+store    ~/BrowserOS/packages/browseros/chromium/chromium_patches @ 8c1f2ab   (2 revs ahead)
 applied  store @ 55e0d3c  ·  41 feature commits  ·  last: feat: llmchat
 tree     clean — no drift
 
@@ -155,11 +166,11 @@ rest 2 -> 1 commit "wip: wip-frame-experiments"
 
 Use `--triage --json` when an agent needs the unclaimed-path plan without opening an editor. Annotate commits carry `Bpatch-Base` and `Bpatch-Annotated`; they intentionally do not claim a store revision. After feature commits are reviewed, fold them back with `bpatch extract <rev-range>`.
 
-Resource groups are seeded from a clean checkout by running the build without applying patches, then claiming the resulting dirty paths:
+To seed a resource group, start in `packages/browseros` with a clean Chromium checkout and the store configured above. Run just the resource steps on a checkout at the pinned base, then claim the files in the source checkout.
 
 ```console
-$ bos_build build --debug --skip patches
-$ bpatch feature add build-resources --store=false --from-dirty
+$ uv run browseros build --modules download_resources,resources,bundled_extensions,chromium_replace,string_replaces --chromium-src ~/chromium/src
+$ bpatch -C ~/chromium/src feature add build-resources --store=false --from-dirty
 scanned 217 dirty paths · collapsed to 9 dirs + 12 files · 214 new, 3 already claimed
 updated feature "build-resources" in .features.yaml
 next: --commit to commit the store repo
@@ -167,7 +178,11 @@ next: --commit to commit the store repo
 
 ## Troubleshooting
 
-If `status`, `diff`, or `apply` says the current path does not look like a Chromium checkout, you are probably running `bpatch` from the BrowserOS repo that contains `chromium_patches`, or from another git repo that is not the Chromium checkout. `cd` into the Chromium checkout that has the store base commit and re-run with the same `--store` path.
+If `status`, `diff`, or `apply` cannot find a Chromium checkout, point `-C` at the upstream source tree containing the base commit. From `packages/browseros`, you can select both paths explicitly.
+
+```bash
+bpatch --store "$PWD/chromium/chromium_patches" -C ~/chromium/src status
+```
 
 ## Cron Recipe
 
@@ -246,7 +261,7 @@ features:
 
 ## Cutover Notes From `tools/patch`
 
-The old Go tool has been removed from the repo. `chromium_patches/.features.yaml`
+The old Go tool has been removed from the repo. The private clone's `chromium_patches/.features.yaml`
 is now the single feature registry for both bpatch and bos_build's Python patch
 reader.
 

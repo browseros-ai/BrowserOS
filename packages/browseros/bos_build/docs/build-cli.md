@@ -1,7 +1,9 @@
 # Build CLI Reference
 
 Everything `browseros build` can do beyond the common invocations in
-[`../README.md`](../README.md). Run these from `packages/browseros`.
+[`../README.md`](../README.md). Run these from `packages/browseros` with the virtual
+environment active, or prefix each `browseros` command with `uv run`.
+[Fetch the patches](#chromium-patch-root) before planning a browser build.
 
 ## Seeing and tweaking a plan
 
@@ -66,41 +68,62 @@ Only the `configure` step writes `args.gn`. A plan that skips it (for example
 `--from compile`) reuses the existing file untouched, including any overrides a
 previous invocation wrote there.
 
-## External Chromium patch packages
+## Chromium patch root
 
-`--patch-root` selects another `packages/browseros` directory as the source of
-`CHROMIUM_VERSION`, `BASE_COMMIT`, `chromium_patches` (including ownership and
-store metadata), optional `v8_patches`, and `series_patches`. The version and
-canonical store base must agree. V8 patches run before Chromium patches, and
-their base must match the V8 gitlink in the selected Chromium base. Optional
-V8 store metadata and ownership are validated before execution; the gitlink
-check runs as soon as the Chromium commit is available, before source selection
-or reset. Symlinks inside external patch inputs are rejected so resume can
-identify all consumed bytes; a symlink to the package root itself is supported.
+The default `--patch-root` is `packages/browseros/chromium/`. Run
+`browseros patches ensure` in each worktree to clone the private
+`browseros-ai/chromium-patches` repository there. Git uses your credentials.
+The public repo ignores this clone. See the [full layout](../../README.md#directory-structure).
 
-Build code, profiles, GN flags, branding overlays, resource manifests, product
-version, and build offset still come from the repository running the command.
-Omitting `--patch-root` keeps the existing single-repository behavior.
-
-```bash
-# Inspect the selected inputs without a Chromium checkout.
-browseros build --preset debug --patch-root /path/to/internal/packages/browseros --show-plan
-
-# Use the selected package with an existing source checkout.
-browseros build --preset debug --chromium-src /path/to/chromium/src \
-  --patch-root /path/to/internal/packages/browseros
+```text
+packages/browseros/chromium/    --patch-root
+├── CHROMIUM_VERSION
+├── BASE_COMMIT
+├── chromium_patches/           bpatch --store
+├── v8_patches/
+└── series_patches/
 ```
 
-The option works with presets, modules profiles, and direct `--modules`/phase
-flags. It is a CLI-only path; profiles remain portable. When provisioning source
-separately, pass the same package's `CHROMIUM_VERSION` to `browseros source ensure` with
-`--version-file`.
+```bash
+browseros patches ensure
+browseros build --preset debug --show-plan
+```
 
-Resume checkpoints include the external pin files and patch-store contents,
-including V8 and platform series. Editing those inputs invalidates a prior
-checkpoint even when the build repository has not changed. External patch
-packages cannot be combined with `--lane-manifest`: release-lane evidence
-currently attests one source repository and cannot represent this split.
+Check the final `patches=<sha>` line and the plan's `Chromium patch root:`
+and `Chromium version:` lines. A plan reads the patch files without needing
+the upstream source tree. Use `--chromium-src` for that separate tree.
+
+- With a clean clone, `patches ensure` fetches and selects remote `main`.
+  Use `browseros patches ensure --ref <commit-or-branch>` to select a revision.
+- If the clone has uncommitted changes or unpublished commits, the command
+  leaves them in place. It reports the current revision and succeeds without
+  `--ref`. With `--ref` it fails so a pinned build cannot silently use local work.
+- Set `BROWSEROS_PATCHES_REPO` to change the Git URL used for cloning.
+  To use an existing clone elsewhere, pass its root to `--patch-root`.
+
+```bash
+# Select the default clone explicitly.
+browseros build --preset debug --patch-root ./chromium --show-plan
+
+# Preview a plan without private access using the public test fixture.
+browseros build --preset debug --patch-root bos_build/testdata/patch_root --show-plan
+```
+
+The fixture is for checking plans only. For a real build, the root must
+contain the pin files, Chromium patches and ordered series. The pin files
+must agree with `chromium_patches/.store.yaml`. If present, V8 patches run
+before Chromium patches and must match the Chromium base's V8 gitlink.
+The CLI accepts a symlink to the root and rejects links inside patch inputs.
+
+`--patch-root` works with presets, profiles, modules and phase flags. It
+applies to one build invocation. If you provision source separately for
+another root, also pass that root's `CHROMIUM_VERSION` file to
+`browseros source ensure` via `--version-file`. Build code, profiles, GN flags,
+branding, resources, product version and build offset stay in the public repo.
+
+Changes to the pins or patch contents invalidate resume checkpoints.
+`--lane-manifest` only accepts the default patch root, whether selected
+implicitly or explicitly.
 
 ## Modules profiles — "you own this list now"
 
@@ -139,10 +162,13 @@ Note that `--prep` does **not** apply `series_patches`. Run
 
 ## Remote and ephemeral runners
 
-A fresh machine needs nothing outside this package:
+Set `CHROMIUM_ROOT` to the disposable runner's gclient root. Fetch the
+patches before provisioning so the source and build use the same pin.
+For a pinned run, replace the fetch below with `uv run browseros patches ensure --ref <commit>`.
 
 ```bash
 uv sync
+uv run browseros patches ensure
 uv run browseros source ensure --root "$CHROMIUM_ROOT" --reset
 uv run browseros source clean-outputs --root "$CHROMIUM_ROOT" --all-products --arch x64
 uv run browseros build --profile release-ci --chromium-src "$CHROMIUM_ROOT/src" --arch x64
