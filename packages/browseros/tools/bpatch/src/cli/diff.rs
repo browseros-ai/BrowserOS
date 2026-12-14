@@ -45,7 +45,7 @@ pub struct DiffReport {
 pub enum DiffResult {
     /// Current checkout already matches the store target.
     Converged,
-    /// Applying current store patches would touch files.
+    /// Apply would change files or replace a stamp from another repository.
     Changes,
 }
 
@@ -127,9 +127,10 @@ pub fn run(ctx: &StateContext) -> Result<DiffReport> {
         .collect::<Vec<_>>();
     let files_changed = groups.iter().map(|group| group.files.len()).sum();
     let rebuild_scope = rebuild_scope(build_files_changed);
+    let store_notice = super::render::store_notice(state.applied.as_ref());
 
     Ok(DiffReport {
-        result: if files_changed == 0 {
+        result: if files_changed == 0 && store_notice.is_none() {
             DiffResult::Converged
         } else {
             DiffResult::Changes
@@ -137,7 +138,7 @@ pub fn run(ctx: &StateContext) -> Result<DiffReport> {
         base: state.base.display,
         base_sha: state.base.sha,
         store_rev: state.store.head_rev,
-        store_notice: super::render::store_notice(state.applied.as_ref()),
+        store_notice,
         preserved: target.preserved,
         applied_store_rev: state.applied.map(|applied| applied.store_rev),
         files_changed,

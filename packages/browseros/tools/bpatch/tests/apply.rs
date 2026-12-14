@@ -138,7 +138,9 @@ fn assert_replacement_restamps_once(
     let files = worktree_snapshot(checkout.path())?;
     let preview = diff::run(&ctx)?;
     assert_eq!(preview.files_changed, 0);
-    assert_eq!(serde_json::to_value(&preview)?["preserved"], preserved);
+    let preview_json = serde_json::to_value(&preview)?;
+    assert_eq!(preview_json["result"], "changes");
+    assert_eq!(preview_json["preserved"], preserved);
     let result = run_apply(&dir, checkout, false);
     assert_eq!(result.exit_code(), 0);
     assert_eq!(serde_json::to_value(&result)?["preserved"], preserved);
@@ -171,11 +173,10 @@ fn assert_replacement_restamps_once(
     let second = run_apply(&dir, checkout, false);
     assert!(matches!(second, ApplyReport::Converged { .. }));
     assert!(serde_json::to_value(&second)?.get("preserved").is_none());
-    assert!(
-        serde_json::to_value(diff::run(&ctx)?)?
-            .get("preserved")
-            .is_none()
-    );
+    let after = serde_json::to_value(diff::run(&ctx)?)?;
+    assert_eq!(after["result"], "converged");
+    assert!(after.get("preserved").is_none());
+    assert!(after.get("store_notice").is_none());
     assert_eq!(git.head_rev()?, head);
     assert_eq!(worktree_snapshot(checkout.path())?, files);
     assert!(checkout.status_porcelain()?.is_empty());
@@ -195,8 +196,12 @@ fn migration_refuses_to_use_an_applied_tree_from_an_older_base() -> Result<()> {
     let store = FixtureRepo::new()?;
     let dir = seed_store(&store, &new_base)?;
     let ctx = StateContext::new(checkout.path(), &dir);
-    assert!(diff::run(&ctx).unwrap_err().to_string().contains("base"));
-    assert_ne!(run_apply(&dir, checkout, false).exit_code(), 0);
+    let refusal = "cannot migrate a stamp from another repo across a Chromium base change";
+    assert_eq!(diff::run(&ctx).unwrap_err().to_string(), refusal);
+    match run_apply(&dir, checkout, false) {
+        ApplyReport::Error { reason, exit: 1 } => assert_eq!(reason, refusal),
+        other => panic!("expected cross-base refusal, got {other:?}"),
+    }
     assert_eq!(checkout.git_adapter().head_rev()?, head);
     Ok(())
 }
