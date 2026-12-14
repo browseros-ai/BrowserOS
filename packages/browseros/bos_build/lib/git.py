@@ -32,14 +32,34 @@ def redact_git_credentials(text: str) -> str:
     return _URL_CREDENTIALS_RE.sub("://***@", text)
 
 
+def _git_environment() -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in _REPOSITORY_ENV}
+    # CI can pass checkout settings alongside credentials and URL rewrites.
+    # Preserve the latter in order. Git requires contiguous key/value indices.
+    count = int(env.get("GIT_CONFIG_COUNT", "0") or "0")
+    kept = 0
+    for index in range(count):
+        key = env.pop(f"GIT_CONFIG_KEY_{index}", None)
+        value = env.pop(f"GIT_CONFIG_VALUE_{index}", None)
+        if key is None or value is None:
+            raise ValueError(f"Incomplete Git configuration at index {index}")
+        if key.lower() in {"core.bare", "core.worktree"}:
+            continue
+        env[f"GIT_CONFIG_KEY_{kept}"] = key
+        env[f"GIT_CONFIG_VALUE_{kept}"] = value
+        kept += 1
+    if kept != count:
+        env["GIT_CONFIG_COUNT"] = str(kept)
+    return env
+
+
 def git_output(root: Path, *args: str) -> str:
     """Run Git with the selected checkout's index, worktree and object database."""
-    env = {k: v for k, v in os.environ.items() if k not in _REPOSITORY_ENV}
     try:
         result = subprocess.run(
             ["git", *args],
             cwd=root,
-            env=env,
+            env=_git_environment(),
             capture_output=True,
             text=True,
             errors="replace",

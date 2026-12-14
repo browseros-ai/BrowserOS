@@ -10,6 +10,17 @@ from ..lib.git import git_output as _git
 DEFAULT_REPO = "https://github.com/browseros-ai/chromium-patches.git"
 
 
+def _source(fallback: str) -> str:
+    # Git runs in different directories for clone and update. Resolve a relative
+    # override at the call site, leaving URLs and scp-style remotes to Git.
+    repo = os.environ.get("BROWSEROS_PATCHES_REPO")
+    if not repo:
+        return fallback
+    if ":" in repo.partition("/")[0] or Path(repo).is_absolute():
+        return repo
+    return str(Path(repo).resolve())
+
+
 def _branch_tip(root: Path, name: str, namespace: str) -> str | None:
     refs = _git(root, "for-each-ref", "--format=%(refname) %(objectname)", namespace)
     for line in refs.splitlines():
@@ -147,7 +158,7 @@ def _snapshot_remote(root: Path, remote: Path) -> bool:
     # Compare against a disposable snapshot first. Fetching into the checkout
     # itself would move origin refs even when we later discover unpublished work.
     origin = _git(root, "remote", "get-url", "origin")
-    repo = os.environ.get("BROWSEROS_PATCHES_REPO") or origin
+    repo = _source(origin)
     _git(
         root,
         "clone",
@@ -192,18 +203,18 @@ def _fetch_snapshot(root: Path, remote: Path, target: str, using_origin: bool) -
 
 
 def _clone(root: Path, requested: str) -> str:
-    repo = os.environ.get("BROWSEROS_PATCHES_REPO") or DEFAULT_REPO
-    _git(
-        root.parent,
-        "clone",
-        "--origin=origin",
-        "--branch=main",
-        "--",
-        repo,
-        str(root),
-    )
-    target = _target(root, requested, "refs/remotes/origin/")
-    return _switch(root, _git(root, "rev-parse", "HEAD"), target)
+    # Resolve the pin before populating the worktree. A bad pin must not leave
+    # a --no-checkout clone that looks like local deletions on the next run.
+    with TemporaryDirectory(dir=root.parent) as tmp:
+        clone = Path(tmp) / root.name
+        args = ("clone", "--origin=origin", "--no-checkout", "--")
+        _git(root.parent, *args, _source(DEFAULT_REPO), str(clone))
+        target = _target(clone, requested, "refs/remotes/origin/")
+        selection = ["--guess", "main"] if requested == "main" else ["--detach", target]
+        _git(clone, "switch", *selection)
+        head = _git(clone, "rev-parse", "HEAD")
+        clone.rename(root)
+        return head
 
 
 def ensure_checkout(root: Path, ref: str | None) -> tuple[str, str]:

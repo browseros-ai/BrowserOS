@@ -4,6 +4,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+from contextlib import chdir
 from pathlib import Path
 from unittest import mock
 
@@ -11,6 +12,7 @@ from typer.testing import CliRunner
 
 from bos_build.browseros import app
 from bos_build.lib import paths
+from bos_build.lib.git import git_output
 
 
 def git(repo: Path, *args: str) -> str:
@@ -64,6 +66,34 @@ class PatchesEnsureTest(unittest.TestCase):
         self.assertEqual((self.checkout / "patch").read_text(), "seed")
         self.ensure(self.seed)
 
+    def test_relative_override_uses_the_callers_directory_on_every_run(self):
+        with (
+            chdir(self.remote.parent),
+            mock.patch.dict(os.environ, BROWSEROS_PATCHES_REPO="upstream"),
+        ):
+            self.ensure(self.seed)
+            tip = commit(self.remote, "updated")
+            self.ensure(tip)
+            self.assertEqual(git(self.checkout, "rev-parse", "origin/main"), tip)
+
+    def test_clones_explicit_branch_without_main(self):
+        git(self.remote, "branch", "-m", "release")
+        self.ensure(self.seed, "--ref", "release")
+        self.ensure(commit(self.remote, "next"), "--ref", "release")
+
+    def test_clones_explicit_commit_without_main(self):
+        git(self.remote, "branch", "-m", "trunk")
+        commit(self.remote, "newer")
+        self.ensure(self.seed, "--ref", self.seed)
+        self.assertEqual((self.checkout / "patch").read_text(), "seed")
+
+    def test_invalid_initial_pin_leaves_no_partial_checkout(self):
+        result = CliRunner().invoke(app, ["patches", "ensure", "--ref", "missing"])
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn("missing", result.output)
+        self.assertFalse(self.checkout.exists())
+        self.ensure(self.seed)
+
     def test_updates_clean_checkout_without_rewriting_a_user_branch(self):
         self.ensure(self.seed)
         git(self.checkout, "switch", "-qc", "mine")
@@ -74,6 +104,7 @@ class PatchesEnsureTest(unittest.TestCase):
         self.ensure(commit(self.remote, "newer"))
 
     def test_pins_remote_branch_and_commit_then_returns_to_main(self):
+        self.ensure(self.seed)
         git(self.remote, "switch", "-qc", "feature/one")
         tip = commit(self.remote, "feature")
         self.ensure(tip, "--ref", "feature/one")
@@ -201,6 +232,26 @@ class PatchesEnsureTest(unittest.TestCase):
         self.assertIn("separate", result.output)
         self.assertEqual(git(primary, "rev-parse", "origin/main"), self.seed)
         self.assertEqual(git(self.checkout, "rev-parse", "HEAD"), self.seed)
+
+    def test_ignores_counted_checkout_config_but_preserves_transport(self):
+        self.ensure(self.seed)
+        updated = commit(self.remote, "upstream")
+        env = {
+            "GIT_CONFIG_COUNT": "3",
+            "GIT_CONFIG_KEY_0": "core.bare",
+            "GIT_CONFIG_VALUE_0": "true",
+            "GIT_CONFIG_KEY_1": f"url.{self.remote.as_uri()}.insteadOf",
+            "GIT_CONFIG_VALUE_1": "test:patches",
+            "GIT_CONFIG_KEY_2": "core.workTree",
+            "GIT_CONFIG_VALUE_2": str(self.remote),
+        }
+        with mock.patch.dict(os.environ, env, BROWSEROS_PATCHES_REPO="test:patches"):
+            result = CliRunner().invoke(app, ["patches", "ensure"])
+            config = git_output(self.checkout, "config", "--list")
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(git(self.checkout, "rev-parse", "HEAD"), updated)
+        self.assertNotIn("core.bare=true", config)
+        self.assertNotIn("core.worktree=", config)
 
     def test_redacts_credentials_from_failed_git_trace(self):
         env = {
