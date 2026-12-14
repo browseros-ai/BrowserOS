@@ -148,9 +148,8 @@ browseros build --preset release --product browseros --arch arm64 \
   --resource-mode source --source-sha "$(git rev-parse HEAD)" \
   --no-sign --no-upload --chromium-src ~/chromium/src
 
-# Release-shaped Windows build against a checkout you already have (one line —
-# a Windows path and a shell line-continuation both want the backslash).
-browseros build --preset release --provision none --no-clean --product browserclaw --arch x64 --sign --upload --chromium-src C:\src\chromium-3\src
+# Windows release build on a prepared checkout. Quote the path to preserve backslashes in Bash.
+browseros build --preset release --provision none --no-clean --product browserclaw --arch x64 --sign --upload --chromium-src 'C:\src\chromium-3\src'
 
 # Retry signing after a checkpointed macOS build run with just --preset release.
 browseros build --preset release --from sign_macos

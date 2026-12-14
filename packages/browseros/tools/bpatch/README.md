@@ -186,13 +186,19 @@ bpatch --store "$PWD/chromium/chromium_patches" -C ~/chromium/src status
 
 ## Cron Recipe
 
-Use a dedicated BrowserOS worktree and a separate Chromium source checkout. Set `BROWSEROS_ROOT` and `CHROMIUM_SRC` to their absolute paths in the job environment. Give the job Git read access to the private repo and put `uv`, `bpatch`, `jq` and `autoninja` on its `PATH`. This example assumes a configured macOS arm64 debug build.
+Dedicate one BrowserOS worktree and one Chromium source checkout to this job. Set `BROWSEROS_ROOT` and `CHROMIUM_SRC` to their absolute paths. Give the job Git read access to the private repo and put `uv`, `bpatch`, `jq` and `autoninja` on its `PATH`. This example assumes a configured macOS arm64 debug build.
 
-Save the following script and schedule it once per checkout. `patches ensure` can detach HEAD when it advances the clone. An explicit `--ref main` makes local changes or unpublished commits a failure, so the script stops before applying anything. Without a ref, the command can preserve local work and exit successfully.
+**Prevent overlapping runs.** Configure the scheduler to skip or queue the next run until the entire script exits. Reserve both the managed store and the source checkout from before `patches ensure` through the end of `autoninja`. Other jobs and manual work must use their own pair. The `bpatch` checkout lock covers only `apply`. A second refresh could change the store while the first apply reads it, or a second apply could change source during compilation.
+
+The script also uses an atomic `mkdir` to reject a duplicate launch for this dedicated pair. If a killed job leaves the lock directory behind, confirm that all three commands have stopped before removing it.
 
 ```bash
 #!/bin/bash
 set -euo pipefail
+lock_dir="$BROWSEROS_ROOT/.bpatch-refresh.lock"
+mkdir "$lock_dir"
+trap 'rmdir "$lock_dir"' EXIT
+
 cd "$BROWSEROS_ROOT/packages/browseros"
 uv run browseros patches ensure --ref main
 result=$(bpatch --store "$PWD/chromium/chromium_patches" -C "$CHROMIUM_SRC" apply --json)
@@ -203,7 +209,7 @@ if jq -e '.files_changed > 0' <<<"$result" >/dev/null; then
 fi
 ```
 
-Apply uses the revision selected by `patches ensure`. Omit `--pull` because Git cannot pull on a detached HEAD. A lock failure or a conflict stops the script. A converged checkout reports `files_changed: 0` and skips the build.
+`patches ensure` can detach HEAD when it advances the clone, so apply without `--pull`. The explicit `--ref main` stops the script before apply if the clone contains local changes or unpublished commits. Without a ref, the command can preserve local work and exit successfully. A converged checkout reports `files_changed: 0` and skips the build.
 
 ## Agent Upgrade Guide
 
