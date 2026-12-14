@@ -36,6 +36,46 @@ struct AnnotateScenario {
 }
 
 #[test]
+fn apply_migrates_a_stamp_from_another_repo_and_converges() -> Result<()> {
+    let scenario = applied_rev1_scenario()?;
+    drop(scenario.store);
+    let checkout = &scenario.checkout;
+    let store = FixtureRepo::new()?;
+    let store_dir = seed_store(&store, &scenario.base)?;
+
+    // The replacement store changes panel.cc and drops the old panel.h patch.
+    // Comparing against the base would miss the header that must be restored.
+    let panel = "chrome/browser/ui/llmchat/panel.cc";
+    checkout.write_file(panel, "current panel\n")?;
+    checkout.git().run(&["add", panel])?;
+    let new_rev = commit_store_from_index(&store, checkout, &scenario.base, &[panel], "new store")?;
+    checkout
+        .git()
+        .run(&["restore", "--staged", "--worktree", panel])?;
+
+    match run_apply(&store_dir, checkout, false) {
+        ApplyReport::Applied { files_changed, .. } => assert_eq!(files_changed, 2),
+        other => panic!("expected applied report, got {other:?}"),
+    }
+    assert_eq!(checkout.read_file(panel)?, "current panel\n");
+    assert_eq!(
+        checkout.read_file("chrome/browser/ui/llmchat/panel.h")?,
+        "base header\n"
+    );
+    let git = checkout.git_adapter();
+    let head = git.head_rev()?;
+    let tree = git.tree_id("HEAD")?;
+    assert_apply_trailers(&git, "HEAD", &new_rev, &scenario.base, Some(&tree))?;
+    assert!(checkout.status_porcelain()?.is_empty());
+    assert!(matches!(
+        run_apply(&store_dir, checkout, false),
+        ApplyReport::Converged { .. }
+    ));
+    assert_eq!(git.head_rev()?, head);
+    Ok(())
+}
+
+#[test]
 fn behind_checkout_touches_only_store_delta() -> Result<()> {
     let scenario = applied_rev1_scenario()?;
     write_checkout_rev2(&scenario.checkout, false)?;

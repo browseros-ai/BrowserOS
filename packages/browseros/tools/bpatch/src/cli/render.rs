@@ -3,8 +3,16 @@ use std::io::{self, IsTerminal, Write};
 use anyhow::Result;
 
 use crate::engine::progress::{self, ProgressEvent};
+use crate::engine::state::AppliedState;
 
 const CLEAR_LINE: &str = "\r\x1b[K";
+
+/// Explain the unavailable history consistently in status and diff, including JSON.
+pub(crate) fn store_notice(applied: Option<&AppliedState>) -> Option<&'static str> {
+    applied
+        .is_some_and(|applied| !applied.store_rev_available)
+        .then_some("checkout was stamped from another repo")
+}
 
 /// Returns true when prompts and live progress are allowed.
 pub fn is_interactive(json: bool) -> bool {

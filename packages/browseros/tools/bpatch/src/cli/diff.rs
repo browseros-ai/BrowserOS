@@ -23,6 +23,9 @@ pub struct DiffReport {
     pub store_rev: String,
     /// Applied store revision, when present.
     pub applied_store_rev: Option<String>,
+    /// Explains a stamp whose history is unavailable in this store.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub store_notice: Option<&'static str>,
     /// Number of files that apply would touch.
     pub files_changed: usize,
     /// Number of feature groups touched.
@@ -131,6 +134,7 @@ pub fn run(ctx: &StateContext) -> Result<DiffReport> {
         base: state.base.display,
         base_sha: state.base.sha,
         store_rev: state.store.head_rev,
+        store_notice: super::render::store_notice(state.applied.as_ref()),
         applied_store_rev: state.applied.map(|applied| applied.store_rev),
         files_changed,
         features_changed: groups.len(),
@@ -142,6 +146,9 @@ pub fn run(ctx: &StateContext) -> Result<DiffReport> {
 /// Renders a human diff report.
 pub fn render_human(report: &DiffReport) -> String {
     let mut out = String::new();
+    if let Some(notice) = report.store_notice {
+        out.push_str(&format!("{notice}\n"));
+    }
     if report.files_changed == 0 {
         out.push_str("apply would touch 0 files — already converged\n");
         out.push_str(&format!("rebuild scope: {}\n", report.rebuild_scope.hint));

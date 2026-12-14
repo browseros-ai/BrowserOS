@@ -560,6 +560,9 @@ pub(crate) fn build_apply_target_trees(
             .is_empty();
     let applied_store_tree = match &state.applied {
         Some(_) if applied_matches_store_worktree => store_target_tree.clone(),
+        // Across store histories the checkout is the only record of the old
+        // patches. Comparing its applied tree to the target also finds removals.
+        Some(applied) if !applied.store_rev_available => applied.tree.clone(),
         Some(applied) => {
             let snapshot = materialize_store_revision(store_dir, &applied.store_rev)?;
             let applied_store = Store::load(&snapshot.dir).with_context(|| {
