@@ -34,11 +34,9 @@ class V8PinPreparationTest(unittest.TestCase):
         )
         self.upstream._git("commit", "-m", "different V8 pin")
         self.base = self.upstream._git("rev-parse", "HEAD").stdout.strip()
-        self.package = (
-            MockBrowserOSRoot(self.root / "package")
-            .with_patch_store(self.base)
-            .with_v8_store()
-        )
+        self.package = MockBrowserOSRoot(
+            self.root / "package", base_commit=self.base
+        ).with_v8_store()
 
     def _fetch(self, src, _version, _strategy):
         self.chromium._git("fetch", str(self.upstream.src), self.base)
@@ -46,7 +44,7 @@ class V8PinPreparationTest(unittest.TestCase):
 
     def test_fetched_pin_is_checked_before_checkout_or_reset(self):
         validate_v8_gitlink(
-            self.package.root, self.chromium.src, allow_missing_base=True
+            self.package.patch_root, self.chromium.src, allow_missing_base=True
         )
         with (
             mock.patch.object(provision, "_fetch_pin", side_effect=self._fetch),
@@ -58,7 +56,7 @@ class V8PinPreparationTest(unittest.TestCase):
                     self.chromium.src,
                     "158.0.8127.18",
                     reset=True,
-                    patch_root=self.package.root,
+                    patch_root=self.package.patch_root,
                 )
             reset.assert_not_called()
             mutate.assert_not_called()
@@ -75,7 +73,7 @@ class V8PinPreparationTest(unittest.TestCase):
                     self.chromium.src,
                     "158.0.8127.18",
                     step_name="fetch",
-                    patch_root=self.package.root,
+                    patch_root=self.package.patch_root,
                 )
             checkout.assert_not_called()
             sync.assert_not_called()

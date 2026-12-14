@@ -4,10 +4,21 @@
 import re
 import unittest
 
-from ...lib.paths import get_package_root
+from ...lib.patch_metadata import read_patch_text
+from ...lib.paths import default_patch_root, get_patches_dir
+from ...lib.testing import check_patch
 
 
-PATCHES = get_package_root() / "chromium_patches"
+PATCHES = get_patches_dir(default_patch_root())
+MANIFEST = "chrome/installer/mini_installer/chrome.release"
+BUILD = "chrome/browser/browseros/bundled_extensions/BUILD.gn"
+
+
+def setUpModule() -> None:
+    if not default_patch_root().exists():
+        raise unittest.SkipTest(
+            "Private Chromium patches unavailable. Run 'browseros patches ensure'."
+        )
 
 
 def _patched_source(relative_path: str) -> str:
@@ -15,7 +26,7 @@ def _patched_source(relative_path: str) -> str:
     source_lines: list[str] = []
     in_hunk = False
 
-    for line in (PATCHES / relative_path).read_text().splitlines():
+    for line in read_patch_text(PATCHES / relative_path).splitlines():
         if line.startswith("@@"):
             in_hunk = True
             continue
@@ -41,13 +52,13 @@ def _conditional_sources(source: str, condition: str) -> set[str]:
         re.DOTALL,
     )
     if match is None:
-        raise AssertionError(f"missing GN condition: {condition}")
+        raise AssertionError(f"{BUILD}: missing GN condition for {condition}")
     return _source_literals(match.group("body"))
 
 
 class ProductPayloadManifestPatchTest(unittest.TestCase):
     def test_windows_manifest_carries_both_server_layouts(self) -> None:
-        manifest = _patched_source("chrome/installer/mini_installer/chrome.release")
+        manifest = _patched_source(MANIFEST)
         browseros_block = "\n".join(
             (
                 "BrowserOSServer\\default\\resources\\*.*: %(VersionDir)s\\BrowserOSServer\\default\\resources\\",
@@ -66,29 +77,35 @@ class ProductPayloadManifestPatchTest(unittest.TestCase):
             )
         )
 
-        self.assertIn(browseros_block, manifest)
-        self.assertIn(browserclaw_block, manifest)
-        self.assertNotIn(
-            "BrowserClawServer\\default\\resources\\bin\\third_party", manifest
+        check_patch(MANIFEST, browseros_block in manifest, "missing BrowserOS layout")
+        check_patch(
+            MANIFEST, browserclaw_block in manifest, "missing BrowserClaw layout"
+        )
+        check_patch(
+            MANIFEST,
+            "BrowserClawServer\\default\\resources\\bin\\third_party" not in manifest,
+            "unexpected BrowserClaw third-party payload",
         )
 
     def test_windows_manifest_carries_bundled_extensions(self) -> None:
-        manifest = _patched_source("chrome/installer/mini_installer/chrome.release")
+        manifest = _patched_source(MANIFEST)
 
-        self.assertIn(
-            "browseros_extensions\\*.*: %(VersionDir)s\\browseros_extensions\\",
-            manifest.splitlines(),
+        check_patch(
+            MANIFEST,
+            "browseros_extensions\\*.*: %(VersionDir)s\\browseros_extensions\\"
+            in manifest.splitlines(),
+            "missing bundled extensions entry",
         )
 
     def test_gn_sources_follow_product_matrix(self) -> None:
-        build = _patched_source("chrome/browser/browseros/bundled_extensions/BUILD.gn")
+        build = _patched_source(BUILD)
         assignment = re.search(
             r"_bundled_extensions_sources = \[(?P<body>.*?)\n\]",
             build,
             re.DOTALL,
         )
-        self.assertIsNotNone(assignment)
-        assert assignment is not None
+        if assignment is None:
+            self.fail(f"{BUILD}: missing bundled extension sources assignment")
 
         manifest = "bundled_extensions.json"
         agent = "bflpfmnmnokmjhmgnolecpppdbdophmk.crx"
@@ -104,21 +121,33 @@ class ProductPayloadManifestPatchTest(unittest.TestCase):
             "browseros_allow_runtime_product_override || browseros_product_browserclaw",
         )
 
-        self.assertIn('import("//chrome/browser/browseros/buildflags.gni")', build)
-        self.assertEqual(base_sources, {manifest, bug_reporter})
-        self.assertEqual(browseros_sources, {agent})
-        self.assertEqual(browserclaw_sources, {browserclaw})
-        self.assertEqual(
-            base_sources | browseros_sources,
-            {manifest, agent, bug_reporter},
+        check_patch(
+            BUILD,
+            'import("//chrome/browser/browseros/buildflags.gni")' in build,
+            "missing product build flags import",
         )
-        self.assertEqual(
-            base_sources | browserclaw_sources,
-            {manifest, browserclaw, bug_reporter},
+        check_patch(
+            BUILD, base_sources == {manifest, bug_reporter}, "incorrect shared payload"
         )
-        self.assertEqual(
-            base_sources | browseros_sources | browserclaw_sources,
-            {manifest, agent, browserclaw, bug_reporter},
+        check_patch(BUILD, browseros_sources == {agent}, "incorrect BrowserOS sources")
+        check_patch(
+            BUILD, browserclaw_sources == {browserclaw}, "incorrect BrowserClaw sources"
+        )
+        check_patch(
+            BUILD,
+            base_sources | browseros_sources == {manifest, agent, bug_reporter},
+            "incorrect BrowserOS payload",
+        )
+        check_patch(
+            BUILD,
+            base_sources | browserclaw_sources == {manifest, browserclaw, bug_reporter},
+            "incorrect BrowserClaw payload",
+        )
+        check_patch(
+            BUILD,
+            base_sources | browseros_sources | browserclaw_sources
+            == {manifest, agent, browserclaw, bug_reporter},
+            "incorrect runtime override payload",
         )
 
 

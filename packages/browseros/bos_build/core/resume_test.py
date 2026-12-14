@@ -50,6 +50,7 @@ class ResumeCheckpointTest(unittest.TestCase):
         self.base = Path(self.temp.name)
         self.repo_root = self.base / "repo"
         self.browseros = MockBrowserOSRoot(self.repo_root / "packages/browseros")
+        (self.browseros.root / ".gitignore").write_text("/chromium/\n")
         self._init_repo(self.repo_root)
         self.chromium = MockChromium(self.base / "chromium").with_git()
         self.env = mock.patch.dict(
@@ -172,36 +173,43 @@ class ResumeCheckpointTest(unittest.TestCase):
         with self.assertRaisesRegex(ResumeValidationError, "BrowserOS source"):
             validate_resume_before_execution([(resumed, ("sign_macos",))])
 
+    def test_ignored_default_patch_edit_invalidates_resume(self):
+        self._write_compile_checkpoint()
+        self.browseros.add_patch("chrome/example.cc", "edited patch")
+
+        with self.assertRaisesRegex(ResumeValidationError, "Chromium pin"):
+            validate_resume_before_execution([(self._context(), ("sign_macos",))])
+
     def test_external_patch_edits_invalidate_resume_without_main_changes(self):
         package = MockBrowserOSRoot(
             self.base / "external", chromium_version="158.0.8127.18"
-        ).with_patch_store()
+        )
         patch = package.add_patch("chrome/example.cc", "first patch")
         package.with_v8_store()
-        v8 = package.root / "v8_patches"
+        v8 = package.patch_root / "v8_patches"
         (v8 / "example.cc").write_text("first V8 patch")
-        ctx = self._context(patch_root=package.root)
+        ctx = self._context(patch_root=package.patch_root)
         self.assertTrue(ctx.resume_state.enabled, ctx.resume_state.unresumable_reason)
         app = ctx.get_app_path()
         app.parent.mkdir(parents=True)
         app.write_bytes(b"browser")
         ctx.artifact_registry.add("built_app", app)
         write_step_checkpoint(ctx, _CompileStep(), self.plan[0][1])
-        unchanged = self._context(patch_root=package.root)
+        unchanged = self._context(patch_root=package.patch_root)
         validate_resume_before_execution([(unchanged, ("sign_macos",))])
 
         for path in (
             patch,
-            package.root / "chromium_patches/.features.yaml",
-            package.root / "series_patches/series",
+            package.patch_root / "chromium_patches/.features.yaml",
+            package.patch_root / "series_patches/series",
             v8 / "example.cc",
             v8 / ".store.yaml",
-            package.root / "CHROMIUM_VERSION",
+            package.patch_root / "CHROMIUM_VERSION",
         ):
             with self.subTest(path=path):
                 original = path.read_text()
                 path.write_text(original + "\n")
-                resumed = self._context(patch_root=package.root)
+                resumed = self._context(patch_root=package.patch_root)
                 self.assertEqual(
                     ctx.resume_state.candidate["browseros_source"],
                     resumed.resume_state.candidate["browseros_source"],

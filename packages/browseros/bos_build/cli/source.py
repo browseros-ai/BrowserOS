@@ -14,7 +14,7 @@ from ..core.checkout_lock import ChromiumCheckoutLock
 from ..core.context import Context
 from ..core.products import get_product_descriptor
 from ..steps.setup.clean import CleanModule, clean_ci_outputs
-from ..lib.paths import get_package_root
+from ..lib.paths import default_patch_root, require_patch_root
 from ..lib.utils import log_error, log_info
 from ..steps.source import cache as source_cache
 from ..steps.source.provision import STRATEGIES, ensure, read_pinned_version
@@ -33,6 +33,14 @@ cache_app = typer.Typer(
     pretty_exceptions_show_locals=False,
 )
 app.add_typer(cache_app, name="cache")
+
+
+def _pinned_version(version_file: Path | None) -> str:
+    """Explicit pins keep standalone source provisioning independent of the store."""
+    pin = version_file or require_patch_root(default_patch_root()) / "CHROMIUM_VERSION"
+    if not pin.is_file():
+        raise ValueError(f"Version pin file not found: {pin}")
+    return read_pinned_version(pin)
 
 
 @app.command("ensure")
@@ -55,7 +63,7 @@ def ensure_cmd(
     version_file: Optional[Path] = typer.Option(
         None,
         "--version-file",
-        help="CHROMIUM_VERSION pin file (default: package root)",
+        help="CHROMIUM_VERSION pin file (default: Chromium patch store)",
     ),
     reset: bool = typer.Option(
         False, "--reset", help="Discard source and dependency changes before syncing"
@@ -80,12 +88,11 @@ def ensure_cmd(
         log_error(f"Invalid --strategy '{strategy}'. Valid: {', '.join(STRATEGIES)}")
         raise typer.Exit(1)
 
-    pin_file = version_file or get_package_root() / "CHROMIUM_VERSION"
-    if not pin_file.exists():
-        log_error(f"Version pin file not found: {pin_file}")
+    try:
+        version = _pinned_version(version_file)
+    except (OSError, KeyError, ValueError) as exc:
+        log_error(str(exc))
         raise typer.Exit(1)
-
-    version = read_pinned_version(pin_file)
     log_info(f"Pinned Chromium version: {version}")
     log_info(f"Chromium root: {root.resolve()}")
 
@@ -125,6 +132,7 @@ def clean_outputs_cmd(
             chromium_src=src,
             product=get_product_descriptor(product),
             build_type="release",
+            artifact_only=True,
             architecture="arm64" if arch == "universal" else arch,
             plan_architectures=(arch,),
         )
@@ -159,9 +167,7 @@ def workspace_cmd(
     from ..steps.source.workspace import prepare_workspaces
 
     try:
-        version = read_pinned_version(
-            version_file or get_package_root() / "CHROMIUM_VERSION"
-        )
+        version = _pinned_version(version_file)
         prepare_workspaces(base_src, version, _products(products), runner_temp, run_tag)
     except Exception as exc:
         log_error(f"Workspace preparation failed: {exc}")

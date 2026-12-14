@@ -8,7 +8,8 @@ from types import SimpleNamespace
 from typing import Dict, List, Optional
 from unittest import mock
 
-from bos_build.lib.paths import get_package_root
+from bos_build.lib.paths import default_patch_root
+from bos_build.lib.testing import TEST_PATCH_ROOT
 from bos_build.patchkit.features_io import canonical_features_path
 from bos_build.patchkit.doctor import (
     ApplyFailure,
@@ -264,7 +265,7 @@ class FeatureFilterTest(unittest.TestCase):
 
 
 def _fake_git(failing_fragments: set, calls: Optional[List] = None):
-    """run_git_command stand-in failing patches whose path contains a fragment."""
+    """Git subprocess stand-in failing patches whose path contains a fragment."""
 
     def fake(cmd, cwd, **kwargs):
         if calls is not None:
@@ -272,7 +273,7 @@ def _fake_git(failing_fragments: set, calls: Optional[List] = None):
         failed = any(fragment in cmd[-1] for fragment in failing_fragments)
         return SimpleNamespace(
             returncode=1 if failed else 0,
-            stderr="error: patch failed\n" if failed else "",
+            stderr="synthetic-marker" if failed else "",
         )
 
     return fake
@@ -283,7 +284,7 @@ class CheckApplyTest(unittest.TestCase):
         patches = _patches_dir(self, ["chrome/a.cc", "chrome/b.cc", "chrome/orphan.cc"])
         features = {"one": _feature(["chrome/a.cc", "chrome/b.cc"])}
         with mock.patch(
-            "bos_build.patchkit.batch_apply.run_git_command",
+            "bos_build.patchkit.git_apply.subprocess.run",
             _fake_git({"b.cc", "orphan.cc"}),
         ):
             report = check_apply(features, patches, Path("/fake/src"))
@@ -294,14 +295,14 @@ class CheckApplyTest(unittest.TestCase):
         )
         self.assertEqual(report.features_affected, 2)
         self.assertEqual(report.against, "/fake/src")
-        self.assertIn("patch failed", report.failures[0].error)
+        self.assertEqual(report.failures[0].error, "git apply --check exited 1")
 
     def test_markers_excluded_from_apply_set(self):
         patches = _patches_dir(self, ["chrome/a.cc", "chrome/gone.cc.deleted"])
         features = {"one": _feature(["chrome/a.cc", "chrome/gone.cc"])}
         calls = []
         with mock.patch(
-            "bos_build.patchkit.batch_apply.run_git_command", _fake_git(set(), calls)
+            "bos_build.patchkit.git_apply.subprocess.run", _fake_git(set(), calls)
         ):
             report = check_apply(features, patches, Path("/fake/src"))
         self.assertEqual((report.total, report.clean, report.failures), (1, 1, []))
@@ -318,7 +319,7 @@ class CheckApplyTest(unittest.TestCase):
         }
         calls = []
         with mock.patch(
-            "bos_build.patchkit.batch_apply.run_git_command", _fake_git(set(), calls)
+            "bos_build.patchkit.git_apply.subprocess.run", _fake_git(set(), calls)
         ):
             report = check_apply(features, patches, Path("/fake/src"), feature="one")
         self.assertEqual(report.total, 2)
@@ -337,7 +338,7 @@ class CheckApplyTest(unittest.TestCase):
             "zzz": _feature(["chrome/a.cc"]),
         }
         with mock.patch(
-            "bos_build.patchkit.batch_apply.run_git_command", _fake_git({"a.cc"})
+            "bos_build.patchkit.git_apply.subprocess.run", _fake_git({"a.cc"})
         ):
             report = check_apply(features, patches, Path("/fake/src"), feature="zzz")
         self.assertEqual([f.feature for f in report.failures], ["zzz"])
@@ -460,10 +461,15 @@ class LoadFeaturesTest(unittest.TestCase):
         )
         self.assertEqual(list(load_features(root)), ["one"])
 
-    def test_feature_with_null_body_is_a_value_error(self):
-        root = self._root("features:\n  foo:\n")
-        with self.assertRaisesRegex(ValueError, "foo"):
+    def test_blank_feature_body_is_an_empty_bpatch_entry(self):
+        root = self._root("features:\n  foo:  # reserved\n")
+        self.assertEqual(load_features(root), {"foo": {"files": []}})
+
+    def test_feature_with_explicit_null_body_is_a_value_error(self):
+        root = self._root("features:\n  foo: null\n")
+        with self.assertRaisesRegex(ValueError, "feature #1") as caught:
             load_features(root)
+        self.assertNotIn("foo", str(caught.exception))
 
     def test_non_mapping_top_level_is_a_value_error(self):
         root = self._root("- not\n- a\n- mapping\n")
@@ -478,10 +484,16 @@ class LoadFeaturesTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "list of paths"):
             load_features(root)
 
-    def test_non_string_feature_key_is_a_value_error(self):
-        # yaml parses a bare `on:` key as a boolean
-        root = self._root('features:\n  on:\n    description: "feat: x"\n')
-        with self.assertRaisesRegex(ValueError, "must be a string"):
+    def test_scalar_feature_names_preserve_original_spelling(self):
+        names = (
+            "off", "on", "yes", "no", "true", "false", "null", "01", "1", "2026-01-01",
+        )
+        root = self._root("features:\n" + "".join(f"  {key}: {{}}\n" for key in names))
+        self.assertEqual(list(load_features(root)), list(names))
+
+    def test_non_scalar_feature_key_is_a_value_error(self):
+        root = self._root("features: {? [one, two] : {}}")
+        with self.assertRaises(ValueError):
             load_features(root)
 
     def test_store_false_features_are_filtered_after_shape_validation(self):
@@ -497,9 +509,10 @@ class LoadFeaturesTest(unittest.TestCase):
 
 class RepoTruthTest(unittest.TestCase):
     def test_repo_features_consistent_with_patches(self):
+        root = default_patch_root()
         errors = [
             finding
-            for finding in diagnose_repo(get_package_root())
+            for finding in diagnose_repo(root if root.exists() else TEST_PATCH_ROOT)
             if finding.severity == "error"
         ]
         self.assertEqual(

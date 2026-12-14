@@ -35,6 +35,9 @@ gclient.json
 AGENTS.md
 **/resources/binaries/
 
+# Per-worktree private Chromium patch clone
+packages/browseros/chromium/
+
 packages/browseros/build/tools/
 packages/browseros/build/extensions/
 

@@ -8,10 +8,17 @@ from pathlib import Path
 from unittest import mock
 
 from bos_build.core.resolver import resolve_config, resolve_pipeline
-from bos_build.lib.testing import MockBrowserOSRoot, MockChromium
+from bos_build.lib.testing import TEST_PATCH_ROOT, MockBrowserOSRoot, MockChromium
 
 
 class ResolveConfigDirectModeTest(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(
+            mock.patch(
+                "bos_build.lib.paths.default_patch_root", return_value=TEST_PATCH_ROOT
+            )
+        )
+
     def test_missing_chromium_src_everywhere_raises(self):
         env = {k: v for k, v in os.environ.items() if k not in ("CHROMIUM_SRC", "ARCH")}
         with mock.patch.dict(os.environ, env, clear=True):
@@ -24,10 +31,10 @@ class ResolveConfigDirectModeTest(unittest.TestCase):
             m = MockChromium(Path(tmp))
             package = MockBrowserOSRoot(
                 Path(tmp) / "patches", chromium_version="158.0.8127.18"
-            ).with_patch_store()
+            )
             cli_args = {
                 "chromium_src": str(m.src),
-                "patch_root": package.root,
+                "patch_root": package.patch_root,
                 "arch": "arm64",
                 "build_type": "release",
             }
@@ -43,11 +50,11 @@ class ResolveConfigDirectModeTest(unittest.TestCase):
             chromium = MockChromium(Path(tmp) / "chromium")
             package = MockBrowserOSRoot(
                 Path(tmp) / "patches", chromium_version="158.0.8127.18"
-            ).with_patch_store()
-            contexts = resolve_config(
-                {"chromium_src": chromium.src, "patch_root": package.root}
             )
-            self.assertEqual(contexts[0].get_patch_root(), package.root.resolve())
+            contexts = resolve_config(
+                {"chromium_src": chromium.src, "patch_root": package.patch_root}
+            )
+            self.assertEqual(contexts[0].get_patch_root(), package.patch_root.resolve())
             self.assertEqual(contexts[0].chromium_version, "158.0.8127.18")
 
     def test_env_chromium_src_used_when_no_cli(self):

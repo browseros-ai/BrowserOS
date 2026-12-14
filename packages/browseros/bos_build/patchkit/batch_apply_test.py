@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Tests for non-interactive batch patch application."""
 
+import io
 import subprocess
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -74,6 +76,8 @@ class BatchApplyTest(unittest.TestCase):
             Context,
             SimpleNamespace(
                 chromium_src=self.repo,
+                get_patch_root=lambda: self.root,
+                get_base_commit_path=lambda: self.root / "BASE_COMMIT",
                 get_patches_dir=lambda: self.patches_dir,
             ),
         )
@@ -96,11 +100,29 @@ class BatchApplyTest(unittest.TestCase):
         self.assertEqual(applied, 0)
         self.assertEqual(len(failed), 1)
 
+    def test_batch_failure_identifies_patch_and_stage_without_git_output(self):
+        patch = self.patches_dir / "example.patch"
+        # Git repeats the missing filename from the diff in its diagnostics.
+        patch.write_text(
+            "--- a/synthetic-marker\n+++ b/synthetic-marker\n"
+            "@@ -1 +1 @@\n-old\n+new\n"
+        )
+        for dry_run, stage in ((True, "--check"), (False, "--3way")):
+            with self.subTest(dry_run=dry_run):
+                output = io.StringIO()
+                with redirect_stderr(output), redirect_stdout(output):
+                    result = apply_all_patches(self._ctx(), dry_run=dry_run)
+                self.assertEqual(result, (0, ["example.patch"]))
+                self.assertNotIn("synthetic-marker", output.getvalue())
+                self.assertIn("example.patch", output.getvalue())
+                self.assertIn(stage, output.getvalue())
+
     def test_missing_patches_dir_is_a_noop(self):
         ctx = cast(
             Context,
             SimpleNamespace(
                 chromium_src=self.repo,
+                get_patch_root=lambda: self.root,
                 get_patches_dir=lambda: self.root / "nope",
             ),
         )
@@ -235,18 +257,19 @@ class CheckPatchAppliesTest(unittest.TestCase):
             "line two changed", (self.repo / "chrome" / "a.txt").read_text()
         )
 
-    def test_failing_patch_returns_stderr(self):
+    def test_failing_patch_returns_only_a_safe_check_diagnostic(self):
         bad = self.patches_dir / "chrome" / "a.txt"
         bad.parent.mkdir(parents=True)
         bad.write_text(
-            "--- a/chrome/a.txt\n+++ b/chrome/a.txt\n"
+            "--- a/synthetic-marker\n+++ b/synthetic-marker\n"
             "@@ -1,1 +1,1 @@\n-no such line\n+replacement\n"
         )
 
         ok, error = check_patch_applies(bad, self.repo)
 
         self.assertFalse(ok)
-        self.assertTrue(error)
+        self.assertIn("git apply --check", error or "")
+        self.assertNotIn("synthetic-marker", error or "")
 
 
 if __name__ == "__main__":

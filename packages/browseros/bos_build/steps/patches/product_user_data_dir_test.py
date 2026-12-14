@@ -8,14 +8,24 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from ...lib.paths import get_package_root
+from ...lib.patch_metadata import read_patch_text
+from ...lib.paths import default_patch_root, get_patches_dir
+from ...lib.testing import check_patch
 
 
-PATCHES = get_package_root() / "chromium_patches"
+PATCHES = get_patches_dir(default_patch_root())
+INSTALL_MODES = "chrome/install_static/chromium_install_modes.h"
+
+
+def setUpModule() -> None:
+    if not default_patch_root().exists():
+        raise unittest.SkipTest(
+            "Private Chromium patches unavailable. Run 'browseros patches ensure'."
+        )
 
 
 def _patch(relative_path: str) -> str:
-    return (PATCHES / relative_path).read_text()
+    return read_patch_text(PATCHES / relative_path)
 
 
 def _patched_install_modes() -> str:
@@ -25,8 +35,7 @@ def _patched_install_modes() -> str:
     complete resulting header so shared upstream IIDs remain covered alongside
     product-specific registrations, regardless of hunk boundaries.
     """
-    relative_path = "chrome/install_static/chromium_install_modes.h"
-    patch = _patch(relative_path)
+    patch = _patch(INSTALL_MODES)
     fixture = Path(__file__).with_name("fixtures") / "chromium_install_modes.h.txt"
     # Git may check out text with CRLF on Windows; blob IDs describe LF bytes.
     upstream = fixture.read_text(encoding="utf-8").encode("utf-8")
@@ -36,26 +45,31 @@ def _patched_install_modes() -> str:
         b"blob " + str(len(upstream)).encode() + b"\0" + upstream,
         usedforsecurity=False,
     ).hexdigest()
-    if f"\nindex {blob}.." not in patch:
-        raise AssertionError("refresh the install modes fixture for this patch base")
+    check_patch(
+        INSTALL_MODES,
+        f"\nindex {blob}.." in patch,
+        "refresh the install modes fixture for this patch base",
+    )
 
     # Only this disposable directory is writable; no Chromium checkout or
     # network is needed by the existing identity assertions.
     with tempfile.TemporaryDirectory() as temporary:
-        destination = Path(temporary) / relative_path
+        destination = Path(temporary) / INSTALL_MODES
         destination.parent.mkdir(parents=True)
         destination.write_bytes(upstream)
         result = subprocess.run(
             ["git", "apply", "-"],
             input=patch.encode("utf-8"),
             cwd=temporary,
-            capture_output=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
         )
-        if result.returncode:
-            raise AssertionError(
-                f"install identity patch failed: {result.stderr.decode('utf-8')}"
-            )
-        return destination.read_text()
+        check_patch(
+            INSTALL_MODES,
+            result.returncode == 0,
+            f"git apply on the upstream fixture exited {result.returncode}",
+        )
+        return read_patch_text(destination)
 
 
 def _product_identity_branches(source: str) -> tuple[str, str]:
@@ -67,7 +81,7 @@ def _product_identity_branches(source: str) -> tuple[str, str]:
         re.DOTALL,
     )
     if match is None:
-        raise AssertionError("missing BrowserClaw install identity buildflag branch")
+        raise AssertionError(f"{INSTALL_MODES}: missing BrowserClaw buildflag branch")
     return match.group("browserclaw"), match.group("browseros")
 
 
@@ -80,20 +94,21 @@ def _field_initializer(source: str, field: str) -> str:
         re.DOTALL,
     )
     if match is None:
-        raise AssertionError(f"missing initializer for {field}")
+        raise AssertionError(f"{INSTALL_MODES}: missing initializer for {field}")
     value = match.group("value")
     return value if value.startswith(('L"', '"')) else re.sub(r"\s+", "", value)
 
 
-def _guid(initializer: str) -> str:
+def _guid(source: str, field: str) -> str:
     """Return a GUID initializer in canonical text form."""
+    initializer = _field_initializer(source, field)
     literal = re.search(r"\{([0-9A-Fa-f-]{36})\}", initializer)
     if literal is not None:
         return literal.group(1).upper()
 
     values = [int(token, 16) for token in re.findall(r"0x[0-9A-Fa-f]+", initializer)]
     if len(values) != 11:
-        raise AssertionError(f"invalid GUID initializer: {initializer}")
+        raise AssertionError(f"{INSTALL_MODES}: invalid GUID initializer for {field}")
     return (
         f"{values[0]:08X}-{values[1]:04X}-{values[2]:04X}-"
         f"{values[3]:02X}{values[4]:02X}-"
@@ -107,58 +122,76 @@ class ProductUserDataDirPatchTest(unittest.TestCase):
         plist = _patch("chrome/app/app-Info.plist")
         buildflags = _patch("chrome/browser/browseros/buildflags.gni")
 
-        self.assertIn(
-            '"BROWSEROS_PRODUCT_DIR_NAME=$browseros_product_dir_name"', build
+        check_patch(
+            "chrome/BUILD.gn",
+            '"BROWSEROS_PRODUCT_DIR_NAME=$browseros_product_dir_name"' in build,
+            "missing product directory define",
         )
-        self.assertRegex(
-            plist,
-            re.compile(
+        check_patch(
+            "chrome/app/app-Info.plist",
+            re.search(
                 r"\+\t<key>CrProductDirName</key>\n"
-                r"\+\t<string>\$\{BROWSEROS_PRODUCT_DIR_NAME\}</string>"
-            ),
+                r"\+\t<string>\$\{BROWSEROS_PRODUCT_DIR_NAME\}</string>",
+                plist,
+            )
+            is not None,
+            "missing product directory substitution",
         )
-        self.assertRegex(
-            buildflags,
-            re.compile(
-                r'\+if \(browseros_product_browserclaw\) \{\n'
+        check_patch(
+            "chrome/browser/browseros/buildflags.gni",
+            re.search(
+                r"\+if \(browseros_product_browserclaw\) \{\n"
                 r'\+  browseros_product_dir_name = "BrowserClaw"\n'
-                r'\+\} else \{\n'
+                r"\+\} else \{\n"
                 r'\+  browseros_product_dir_name = "BrowserOS"\n'
-                r'\+\}'
-            ),
+                r"\+\}",
+                buildflags,
+            )
+            is not None,
+            "incorrect macOS profile directory selection",
         )
 
     def test_linux_profile_roots_are_product_specific(self) -> None:
         linux_paths = _patch("chrome/common/chrome_paths_linux.cc")
 
-        self.assertRegex(
-            linux_paths,
-            re.compile(
+        check_patch(
+            "chrome/common/chrome_paths_linux.cc",
+            re.search(
                 r"\+#elif BUILDFLAG\(BROWSEROS_PRODUCT_BROWSERCLAW\)\n"
                 r'\+  std::string data_dir_basename = "browser-claw";\n'
                 r" #else\n"
                 r'-  std::string data_dir_basename = "chromium";\n'
-                r'\+  std::string data_dir_basename = "browser-os";'
-            ),
+                r'\+  std::string data_dir_basename = "browser-os";',
+                linux_paths,
+            )
+            is not None,
+            "incorrect Linux profile directory selection",
         )
 
     def test_windows_profile_roots_are_product_specific(self) -> None:
         install_modes = _patched_install_modes()
         browserclaw, browseros = _product_identity_branches(install_modes)
 
-        self.assertEqual(
-            install_modes.count("#if BUILDFLAG(BROWSEROS_PRODUCT_BROWSERCLAW)"),
-            1,
+        check_patch(
+            INSTALL_MODES,
+            install_modes.count("#if BUILDFLAG(BROWSEROS_PRODUCT_BROWSERCLAW)") == 1,
+            "expected one BrowserClaw buildflag branch",
         )
-        self.assertIn(
-            'inline constexpr wchar_t kProductPathName[] = L"BrowserClaw";',
-            browserclaw,
+        check_patch(
+            INSTALL_MODES,
+            'inline constexpr wchar_t kProductPathName[] = L"BrowserClaw";'
+            in browserclaw,
+            "incorrect BrowserClaw path name",
         )
-        self.assertIn(
-            'inline constexpr wchar_t kProductPathName[] = L"BrowserOS";', browseros
+        check_patch(
+            INSTALL_MODES,
+            'inline constexpr wchar_t kProductPathName[] = L"BrowserOS";' in browseros,
+            "incorrect BrowserOS path name",
         )
-        self.assertNotIn("GetProduct", install_modes)
-        self.assertNotIn("browseros_product.h", install_modes)
+        for symbol in ("GetProduct", "browseros_product.h"):
+            check_patch(
+                INSTALL_MODES, symbol not in install_modes, f"unexpected {symbol}"
+            )
 
     def test_windows_install_identity_branches_are_complete(self) -> None:
         install_modes = _patched_install_modes()
@@ -169,26 +202,26 @@ class ProductUserDataDirPatchTest(unittest.TestCase):
             re.DOTALL,
         )
 
-        self.assertIsNotNone(identity_struct)
-        assert identity_struct is not None
-        self.assertNotIn("app_guid", identity_struct.group("body"))
-        self.assertNotIn("elevator_iid", identity_struct.group("body"))
-        self.assertNotIn("tracing_service_iid", identity_struct.group("body"))
-        self.assertNotIn(
-            "legacy_command_execute_clsid", identity_struct.group("body")
-        )
-        self.assertEqual(
-            browserclaw.count(
-                "inline constexpr ProductInstallIdentity kProductInstallIdentity"
-            ),
-            1,
-        )
-        self.assertEqual(
-            browseros.count(
-                "inline constexpr ProductInstallIdentity kProductInstallIdentity"
-            ),
-            1,
-        )
+        if identity_struct is None:
+            self.fail(f"{INSTALL_MODES}: missing ProductInstallIdentity structure")
+        for field in (
+            "app_guid",
+            "elevator_iid",
+            "tracing_service_iid",
+            "legacy_command_execute_clsid",
+        ):
+            check_patch(
+                INSTALL_MODES,
+                field not in identity_struct.group("body"),
+                f"unexpected product-specific {field}",
+            )
+        declaration = "inline constexpr ProductInstallIdentity kProductInstallIdentity"
+        for product, branch in (("BrowserClaw", browserclaw), ("BrowserOS", browseros)):
+            check_patch(
+                INSTALL_MODES,
+                branch.count(declaration) == 1,
+                f"expected one {product} identity declaration",
+            )
 
         expected_fields = {
             "base_app_name": ('L"BrowserOS neo"', 'L"BrowserOS"'),
@@ -211,14 +244,22 @@ class ProductUserDataDirPatchTest(unittest.TestCase):
         }
         for field, (browserclaw_value, browseros_value) in expected_fields.items():
             with self.subTest(field=field, product="browserclaw"):
-                self.assertEqual(
-                    _field_initializer(browserclaw, field), browserclaw_value
+                check_patch(
+                    INSTALL_MODES,
+                    _field_initializer(browserclaw, field) == browserclaw_value,
+                    f"incorrect BrowserClaw {field}",
                 )
             with self.subTest(field=field, product="browseros"):
-                self.assertEqual(_field_initializer(browseros, field), browseros_value)
+                check_patch(
+                    INSTALL_MODES,
+                    _field_initializer(browseros, field) == browseros_value,
+                    f"incorrect BrowserOS {field}",
+                )
 
-        self.assertIn('L"924012147-"', browserclaw)
-        self.assertIn('L"924012148-"', browseros)
+        check_patch(
+            INSTALL_MODES, 'L"924012147-"' in browserclaw, "wrong BrowserClaw SID"
+        )
+        check_patch(INSTALL_MODES, 'L"924012148-"' in browseros, "wrong BrowserOS SID")
 
         for field in (
             "base_app_name",
@@ -234,7 +275,11 @@ class ProductUserDataDirPatchTest(unittest.TestCase):
             "tracing_service_clsid",
             "sandbox_sid_prefix",
         ):
-            self.assertIn(f"kProductInstallIdentity.{field}", install_modes)
+            check_patch(
+                INSTALL_MODES,
+                f"kProductInstallIdentity.{field}" in install_modes,
+                f"missing identity reference for {field}",
+            )
 
     def test_windows_install_clsids_are_product_specific(self) -> None:
         install_modes = _patched_install_modes()
@@ -245,14 +290,14 @@ class ProductUserDataDirPatchTest(unittest.TestCase):
             "elevator_clsid",
             "tracing_service_clsid",
         )
-        browserclaw_guids = {
-            _guid(_field_initializer(browserclaw, field)) for field in guid_fields
-        }
-        browseros_guids = {
-            _guid(_field_initializer(browseros, field)) for field in guid_fields
-        }
+        browserclaw_guids = {_guid(browserclaw, field) for field in guid_fields}
+        browseros_guids = {_guid(browseros, field) for field in guid_fields}
 
-        self.assertTrue(browserclaw_guids.isdisjoint(browseros_guids))
+        check_patch(
+            INSTALL_MODES,
+            browserclaw_guids.isdisjoint(browseros_guids),
+            "product GUIDs overlap",
+        )
         expected_clsids = {
             "toast_activator_clsid": (
                 "D0A19C03-EE25-463B-B38F-08516D2B1A79",
@@ -272,13 +317,16 @@ class ProductUserDataDirPatchTest(unittest.TestCase):
             browseros_clsid,
         ) in expected_clsids.items():
             with self.subTest(field=field, product="browserclaw"):
-                self.assertEqual(
-                    _guid(_field_initializer(browserclaw, field)),
-                    browserclaw_clsid,
+                check_patch(
+                    INSTALL_MODES,
+                    _guid(browserclaw, field) == browserclaw_clsid,
+                    f"incorrect BrowserClaw {field}",
                 )
             with self.subTest(field=field, product="browseros"):
-                self.assertEqual(
-                    _guid(_field_initializer(browseros, field)), browseros_clsid
+                check_patch(
+                    INSTALL_MODES,
+                    _guid(browseros, field) == browseros_clsid,
+                    f"incorrect BrowserOS {field}",
                 )
 
     def test_windows_install_shared_identity_matches_implemented_interfaces(
@@ -287,12 +335,16 @@ class ProductUserDataDirPatchTest(unittest.TestCase):
         install_modes = _patched_install_modes()
         browserclaw, browseros = _product_identity_branches(install_modes)
 
-        self.assertEqual(install_modes.count('.app_guid = L"",'), 1)
-        self.assertNotRegex(install_modes, r'\.app_guid\s*=\s*L"\{')
-        self.assertNotIn("elevator_iid", browserclaw)
-        self.assertNotIn("elevator_iid", browseros)
-        self.assertNotIn("tracing_service_iid", browserclaw)
-        self.assertNotIn("tracing_service_iid", browseros)
+        check_patch(
+            INSTALL_MODES,
+            install_modes.count('.app_guid = L"",') == 1,
+            "expected one empty application GUID",
+        )
+        check_patch(
+            INSTALL_MODES,
+            re.search(r'\.app_guid\s*=\s*L"\{', install_modes) is None,
+            "unexpected application GUID literal",
+        )
 
         expected_iids = {
             "elevator_iid": "BB19A0E5-00C6-4966-94B2-5AFEC6FED93A",
@@ -302,9 +354,20 @@ class ProductUserDataDirPatchTest(unittest.TestCase):
         }
         for field, expected_iid in expected_iids.items():
             with self.subTest(field=field):
-                self.assertEqual(install_modes.count(f".{field} ="), 1)
-                self.assertEqual(
-                    _guid(_field_initializer(install_modes, field)), expected_iid
+                check_patch(
+                    INSTALL_MODES,
+                    field not in browserclaw and field not in browseros,
+                    f"{field} must be shared between products",
+                )
+                check_patch(
+                    INSTALL_MODES,
+                    install_modes.count(f".{field} =") == 1,
+                    f"expected one shared {field}",
+                )
+                check_patch(
+                    INSTALL_MODES,
+                    _guid(install_modes, field) == expected_iid,
+                    f"incorrect shared {field}",
                 )
 
 

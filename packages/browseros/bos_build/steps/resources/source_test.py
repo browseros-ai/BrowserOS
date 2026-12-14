@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest import mock
 
 from bos_build.core.context import Context
+from bos_build.lib.testing import MockBrowserOSRoot
 from bos_build.release.prepared_resources import PreparedResourcesManifest
 from bos_build.release.server_resources import ServerResourceResult
 from bos_build.steps.resources.source import (
@@ -23,6 +24,9 @@ class SourceResourcesStepTest(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        self.package = MockBrowserOSRoot(
+            self.root / "packages/browseros", chromium_version="128.0.0.0"
+        )
         self.chromium = self.root / "chromium"
         self.chromium.mkdir()
         self.prepared = self.root / "prepared"
@@ -41,7 +45,7 @@ class SourceResourcesStepTest(unittest.TestCase):
 
     def _context(self, *, prepared: bool = True) -> Context:
         return Context(
-            root_dir=self.root / "packages/browseros",
+            root_dir=self.package.root,
             chromium_src=self.chromium,
             architecture="x64",
             build_type="release",

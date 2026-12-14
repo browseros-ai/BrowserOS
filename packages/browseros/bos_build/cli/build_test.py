@@ -29,7 +29,7 @@ from bos_build.cli.build import (
 from bos_build.core.checkout_lock import ChromiumCheckoutLock
 from bos_build.core.planner import Switches, plan
 from bos_build.core.resume import ResumeState
-from bos_build.lib.testing import MockBrowserOSRoot, MockChromium
+from bos_build.lib.testing import TEST_PATCH_ROOT, MockBrowserOSRoot, MockChromium
 from bos_build.lib.utils import get_platform, get_platform_arch
 
 runner = CliRunner()
@@ -82,19 +82,12 @@ def plan_lines(output: str):
 
 class _PinnedSourceTest(unittest.TestCase):
     def setUp(self):
-        # Generic planner/CLI tests use a supported source pin independently
-        # of the repository's release policy. Policy tests below use real pins.
-        pin = (
-            "158.0.8127.18",
-            {"MAJOR": "158", "MINOR": "0", "BUILD": "8127", "PATCH": "18"},
+        # Run the real metadata validators even on a public checkout.
+        self.enterContext(
+            mock.patch(
+                "bos_build.lib.paths.default_patch_root", return_value=TEST_PATCH_ROOT
+            )
         )
-        for target in (
-            "bos_build.cli.build.load_chromium_version",
-            "bos_build.lib.versions.load_chromium_version",
-        ):
-            patcher = mock.patch(target, return_value=pin)
-            patcher.start()
-            self.addCleanup(patcher.stop)
 
 
 class _ProfileMixin(_PinnedSourceTest):
@@ -771,7 +764,159 @@ class PatchRootCliTest(_ProfileMixin):
         self.base = Path(temp.name)
         self.external = MockBrowserOSRoot(
             self.base / "patches", chromium_version="158.0.8127.18"
-        ).with_patch_store()
+        )
+
+    def test_missing_default_reports_recovery_before_checkout(self):
+        with mock.patch("bos_build.lib.paths.get_package_root", return_value=self.base):
+            result = invoke("--preset", "debug", "--show-plan")
+        self.assertEqual(result.exit_code, 1)
+        self.assertEqual(len(result.output.splitlines()), 1)
+        self.assertIn(str(self.base.resolve() / "chromium"), result.output)
+        self.assertIn("browseros patches ensure", result.output)
+
+    def test_lane_manifest_accepts_the_default_folder_and_plan_names_it(self):
+        with mock.patch(
+            "bos_build.lib.paths.get_package_root", return_value=self.external.root
+        ):
+            for args in ((), ("--patch-root", str(self.external.patch_root))):
+                with self.subTest(args=args):
+                    result = invoke(
+                        "--preset",
+                        "release",
+                        "--resource-mode",
+                        "source",
+                        "--lane-manifest",
+                        str(self.base / "lane.json"),
+                        *args,
+                        "--show-plan",
+                    )
+                    self.assertEqual(result.exit_code, 0, combined(result))
+                    self.assertIn(
+                        f"Chromium patch root: {self.external.patch_root.resolve()}",
+                        result.output,
+                    )
+                    self.assertIn("Chromium version: 158.0.8127.18", result.output)
+
+    def test_lane_rejects_a_linked_managed_folder_even_without_an_override(self):
+        managed = self.base / "chromium"
+        managed.symlink_to(self.external.patch_root, target_is_directory=True)
+        with mock.patch("bos_build.lib.paths.get_package_root", return_value=self.base):
+            for root in (None, managed, self.external.patch_root):
+                with self.subTest(root=root):
+                    args = ("--patch-root", str(root)) if root else ()
+                    result = invoke(
+                        "--preset", "release", "--resource-mode", "source",
+                        "--lane-manifest", str(self.base / "lane.json"),
+                        *args, "--show-plan",
+                    )
+                    self.assertEqual(result.exit_code, 1, combined(result))
+                    self.assertIn("--lane-manifest", result.output)
+                    self.assertIn(str(managed), result.output)
+
+            result = invoke(
+                "--preset", "debug", "--patch-root", str(managed), "--show-plan"
+            )
+            self.assertEqual(result.exit_code, 0, combined(result))
+            self.assertIn(str(self.external.patch_root.resolve()), result.output)
+
+    def test_plan_and_doctor_keep_bpatch_generated_feature_names_distinct(self):
+        # bpatch feature add emits bare keys. Quoting these via safe_dump
+        # would mask collisions between on/yes and off/no in a YAML 1.1 reader.
+        names = ("off", "on", "yes", "no")
+        registry = 'version: "1.0"\nfeatures:\n'
+        for name in names:
+            path = f"chrome/test-{name}.cc"
+            self.external.add_patch(path, "synthetic")
+            registry += (
+                f'\n  {name}:\n    description: "feat: synthetic {name}"\n'
+                f'    files:\n      - "{path}"\n'
+            )
+        registry += (
+            '\n  generated:\n    description: "feat: synthetic generated"\n'
+            '    store: false\n    files:\n      - "chrome/VERSION"\n'
+        )
+        registry_path = self.external.patch_root / "chromium_patches/.features.yaml"
+        registry_path.write_text(registry)
+        with mock.patch(
+            "bos_build.lib.paths.get_package_root", return_value=self.external.root
+        ):
+            plan = invoke("--preset", "debug", "--show-plan")
+            self.assertEqual(plan.exit_code, 0, combined(plan))
+            for name in names:
+                with self.subTest(name=name):
+                    doctor = runner.invoke(app, ["dev", "doctor", "--feature", name])
+                    self.assertEqual(doctor.exit_code, 0, combined(doctor))
+            doctor = runner.invoke(app, ["dev", "doctor"])
+            self.assertEqual(doctor.exit_code, 0, combined(doctor))
+
+    def test_plan_and_doctor_agree_on_optional_registry_fields(self):
+        path = self.external.patch_root / "chromium_patches/.features.yaml"
+        with mock.patch(
+            "bos_build.lib.paths.get_package_root", return_value=self.external.root
+        ):
+            for registry in (
+                "",
+                "# no features yet\n",
+                "---\n",
+                "{}",
+                "features: null",
+                "features: {one: {description: 'feat: example'}}",
+                "features: {one: {description: 'feat: example', files: null}}",
+                "features: {off: {store: false, files: [chrome/VERSION]}}",
+            ):
+                with self.subTest(registry=registry):
+                    path.write_text(registry)
+                    plan = invoke("--preset", "debug", "--show-plan")
+                    doctor = runner.invoke(app, ["dev", "doctor"])
+                    self.assertEqual(plan.exit_code, 0, combined(plan))
+                    self.assertEqual(doctor.exit_code, 0, combined(doctor))
+
+    def test_plan_and_doctor_reject_invalid_registry_shapes(self):
+        path = self.external.patch_root / "chromium_patches/.features.yaml"
+        with mock.patch(
+            "bos_build.lib.paths.get_package_root", return_value=self.external.root
+        ):
+            for registry in (
+                "null",
+                "[]",
+                "features: []",
+                "features: false",
+                "features: {one: null}",
+                "features: {one: ''}",
+                "features: {one: {store: off}}",
+                "features: {one: {store: 'false'}}",
+                "features: {one: {store: []}}",
+                "features: {one: {files: {}}}",
+                "features: {one: {files: false}}",
+                "features: {one: {store: false, files: [[]]}}",
+            ):
+                with self.subTest(registry=registry):
+                    path.write_text(registry)
+                    plan = invoke("--preset", "debug", "--show-plan")
+                    doctor = runner.invoke(app, ["dev", "doctor"])
+                    self.assertEqual(plan.exit_code, 1, combined(plan))
+                    self.assertEqual(doctor.exit_code, 2, combined(doctor))
+                    self.assertIn(".features.yaml", plan.output)
+                    self.assertIn(".features.yaml", doctor.output)
+
+    def test_default_plan_reports_metadata_location_without_yaml_excerpts(self):
+        self.external.with_v8_store()
+        with mock.patch(
+            "bos_build.lib.paths.get_package_root", return_value=self.external.root
+        ):
+            for store in ("chromium_patches", "v8_patches"):
+                for filename in (".store.yaml", ".features.yaml"):
+                    path = self.external.patch_root / store / filename
+                    with self.subTest(path=path):
+                        original = path.read_text()
+                        path.write_text("first: value\nsecond: ] # synthetic-marker\n")
+                        result = invoke("--preset", "debug", "--show-plan")
+                        path.write_text(original)
+                        self.assertEqual(result.exit_code, 1, combined(result))
+                        self.assertNotIn("synthetic-marker", combined(result))
+                        self.assertIn(str(path.resolve()), result.output)
+                        self.assertIn("line 2, column 9", result.output)
+                        self.assertEqual(len(result.output.splitlines()), 1)
 
     def test_show_plan_without_checkout_in_every_mode(self):
         profile = self._profile("modules: [clean]\n")
@@ -789,7 +934,9 @@ class PatchRootCliTest(_ProfileMixin):
                 ),
             ):
                 result = invoke(
-                    *selection, "--patch-root", str(self.external.root), "--show-plan"
+                    *selection,
+                    "--patch-root", str(self.external.patch_root),
+                    "--show-plan",
                 )
                 self.assertEqual(result.exit_code, 0, combined(result))
                 self.assertIn("158.0.8127.18", plain_output(result))
@@ -804,13 +951,15 @@ class PatchRootCliTest(_ProfileMixin):
                     **self._preset_kwargs(
                         **selection,
                         chromium_src=chromium.src,
-                        patch_root=self.external.root,
+                        patch_root=self.external.patch_root,
                     )
                 )
                 runs = projection.build_runs()
                 self.assertTrue(runs)
                 for ctx, _steps in runs:
-                    self.assertEqual(ctx.get_patch_root(), self.external.root.resolve())
+                    self.assertEqual(
+                        ctx.get_patch_root(), self.external.patch_root.resolve()
+                    )
                     self.assertEqual(ctx.chromium_version, "158.0.8127.18")
 
     def test_lane_manifest_rejects_external_package_before_execution(self):
@@ -824,7 +973,7 @@ class PatchRootCliTest(_ProfileMixin):
                 "--preset",
                 "debug",
                 "--patch-root",
-                str(self.external.root),
+                str(self.external.patch_root),
                 "--lane-manifest",
                 str(self.base / "lane.json"),
             )
@@ -834,7 +983,7 @@ class PatchRootCliTest(_ProfileMixin):
 
     def test_invalid_v8_package_rejected_before_execution(self):
         self.external.with_v8_store()
-        (self.external.root / "v8_patches/.store.yaml").unlink()
+        (self.external.patch_root / "v8_patches/.store.yaml").unlink()
         with (
             scrubbed_env(),
             mock.patch(
@@ -842,14 +991,14 @@ class PatchRootCliTest(_ProfileMixin):
             ) as execute,
         ):
             result = invoke(
-                "--preset", "release", "--patch-root", str(self.external.root)
+                "--preset", "release", "--patch-root", str(self.external.patch_root)
             )
         self.assertEqual(result.exit_code, 1)
         self.assertIn("Invalid V8 patch store", plain_output(result))
         execute.assert_not_called()
 
     def test_invalid_patch_package_rejected_before_execution(self):
-        (self.external.root / "BASE_COMMIT").write_text("b" * 40)
+        (self.external.patch_root / "BASE_COMMIT").write_text("b" * 40)
         with (
             scrubbed_env(),
             mock.patch(
@@ -857,7 +1006,7 @@ class PatchRootCliTest(_ProfileMixin):
             ) as execute,
         ):
             result = invoke(
-                "--modules", "clean", "--patch-root", str(self.external.root)
+                "--modules", "clean", "--patch-root", str(self.external.patch_root)
             )
         self.assertEqual(result.exit_code, 1)
         self.assertIn("disagree", plain_output(result))
@@ -873,7 +1022,7 @@ class ReleaseFloorCliTest(unittest.TestCase):
             package.root / "bos_build/config/BROWSEROS_RELEASE_MIN_CHROMIUM_VERSION"
         ).write_text("158.0.8127.18\n")
         root = mock.patch(
-            "bos_build.cli.build.get_package_root", return_value=package.root
+            "bos_build.lib.paths.get_package_root", return_value=package.root
         )
         root.start()
         self.addCleanup(root.stop)
@@ -912,7 +1061,7 @@ class ReleaseFloorCliTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             package = MockBrowserOSRoot(
                 Path(temp), chromium_version="158.0.8127.18"
-            ).with_patch_store()
+            )
             profile = Path(temp) / "release.yaml"
             profile.write_text("modules: [compile]\nbuild_type: release\n")
             for selection in (
@@ -922,7 +1071,9 @@ class ReleaseFloorCliTest(unittest.TestCase):
             ):
                 with self.subTest(selection=selection), scrubbed_env():
                     result = invoke(
-                        *selection, "--patch-root", str(package.root), "--show-plan"
+                        *selection,
+                        "--patch-root", str(package.patch_root),
+                        "--show-plan",
                     )
                     self.assertEqual(result.exit_code, 0, combined(result))
                     self.assertIn("158.0.8127.18", plain_output(result))

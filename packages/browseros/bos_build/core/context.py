@@ -13,15 +13,14 @@ from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional
 
-from ..lib import versions as versions_mod
+from ..lib import paths, versions as versions_mod
 from ..lib.env import EnvConfig
-from ..lib.paths import get_feature_registry_path, get_package_root
 from .products import (
     ProductDescriptor,
     default_product_descriptor,
     get_product_descriptor,
 )
-from .patch_source import load_external_patch_version
+from .patch_source import select_build_patch_source
 from ..lib.utils import (
     get_platform,
     get_platform_arch,
@@ -62,7 +61,7 @@ class ArtifactRegistry:
 class Context:
     """Resolved build state shared across build steps."""
 
-    root_dir: Path = field(default_factory=get_package_root)
+    root_dir: Path = field(default_factory=paths.get_package_root)
     # A separate patch package supplies one coherent upstream pin and patch
     # stack. Resources, product identity, and build recipes stay in root_dir.
     patch_root: Optional[Path] = None
@@ -75,8 +74,8 @@ class Context:
     # run still fetches every arch's resources. Empty = single-arch/unknown.
     plan_architectures: tuple = ()
     build_type: str = "debug"
-    # Publication contexts validate existing artifacts and receipts, never build
-    # Chromium. Their local pin must not invent or reject the artifact's source.
+    # Publication, output cleanup and branding use only public product paths.
+    # Their optional version belongs to the artifact, never to a local clone.
     artifact_only: bool = False
     chromium_version: str = ""
     browseros_build_offset: str = ""
@@ -107,7 +106,6 @@ class Context:
     env: EnvConfig = field(init=False)
 
     def __post_init__(self):
-        self.patch_root = (self.patch_root or self.root_dir).expanduser().resolve()
         if not isinstance(self.product, ProductDescriptor):
             self.product = get_product_descriptor(self.product)
 
@@ -125,20 +123,15 @@ class Context:
         self.out_dir = f"out{sep}Default_{self.product.id}_{self.architecture}"
 
         version_dict: Dict[str, str] = {}
-        if self.uses_external_patches:
-            version, version_dict = load_external_patch_version(self.get_patch_root())
+        if not self.artifact_only:
+            self.patch_root, version, version_dict = select_build_patch_source(
+                self.root_dir, self.patch_root, self.build_type
+            )
             if self.chromium_version and self.chromium_version != version:
                 raise ValueError("chromium_version disagrees with the selected patch root")
             self.chromium_version = version
-        elif not self.chromium_version:
-            self.chromium_version, version_dict = versions_mod.load_chromium_version(
-                self.get_patch_root()
-            )
-
-        if not self.artifact_only:
-            versions_mod.validate_release_chromium_version(
-                self.root_dir, self.chromium_version, self.build_type
-            )
+        elif self.chromium_version and not self.browseros_chromium_version:
+            version_dict = versions_mod.chromium_version_parts(self.chromium_version)
 
         if not self.browseros_build_offset:
             self.browseros_build_offset = versions_mod.load_build_offset(self.root_dir)
@@ -318,18 +311,14 @@ class Context:
     # Dev CLI specific methods
     def get_patch_root(self) -> Path:
         """Return the selected package containing the upstream pin and patches."""
-        return self.patch_root or self.root_dir
-
-    @property
-    def uses_external_patches(self) -> bool:
-        return self.get_patch_root().resolve() != self.root_dir.resolve()
+        return self.patch_root or paths.default_patch_root(self.root_dir)
 
     def get_base_commit_path(self) -> Path:
         return self.get_patch_root() / "BASE_COMMIT"
 
     def get_patches_dir(self) -> Path:
         """Get individual patches directory"""
-        return join_paths(self.get_patch_root(), "chromium_patches")
+        return paths.get_patches_dir(self.get_patch_root())
 
     def get_chromium_replace_files_dir(self) -> Path:
         """Get chromium files replacement directory"""
@@ -366,7 +355,7 @@ class Context:
 
     def get_features_yaml_path(self) -> Path:
         """Get the canonical feature registry path."""
-        return get_feature_registry_path(self.get_patch_root())
+        return paths.get_feature_registry_path(self.get_patch_root())
 
     def get_patch_path_for_file(self, file_path: str) -> Path:
         """Convert a chromium file path to patch file path"""

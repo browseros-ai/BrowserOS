@@ -274,10 +274,8 @@ def _candidate_contract(
 
 def _chromium_pin_identity(ctx: Context) -> dict[str, Any]:
     identity: dict[str, Any] = {"version": ctx.chromium_version}
-    if not ctx.uses_external_patches:
-        return identity
-    # The main repository's HEAD cannot detect edits in an external patch
-    # package. Bind its bytes so resume never reuses a different source stack.
+    # Even the default patch clone is ignored by the public repo. Bind its
+    # bytes so resume never reuses outputs from a different patch stack.
     try:
         identity.update(
             {

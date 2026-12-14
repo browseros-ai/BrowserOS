@@ -124,7 +124,8 @@ class MockBrowserOSRootTest(unittest.TestCase):
     def test_version_files_written(self):
         with tempfile.TemporaryDirectory() as tmp:
             r = MockBrowserOSRoot(Path(tmp))
-            self.assertIn("MAJOR=137", (r.root / "CHROMIUM_VERSION").read_text())
+            pin = r.root / "chromium/CHROMIUM_VERSION"
+            self.assertIn("MAJOR=137", pin.read_text())
             self.assertEqual(
                 (r.root / "bos_build" / "config" / "BROWSEROS_BUILD_OFFSET")
                 .read_text()
@@ -141,7 +142,7 @@ class MockBrowserOSRootTest(unittest.TestCase):
             patch = r.add_patch("chrome/foo.cc.patch", "--- a/x\n")
             repl = r.add_replacement_file("chrome/bar.h", "// custom\n")
             self.assertEqual(
-                patch, r.root / "chromium_patches" / "chrome" / "foo.cc.patch"
+                patch, r.root / "chromium/chromium_patches" / "chrome" / "foo.cc.patch"
             )
             self.assertEqual(patch.read_text(), "--- a/x\n")
             self.assertEqual(
@@ -165,7 +166,7 @@ class MockBrowserOSRootTest(unittest.TestCase):
                 }
             }
             path = r.write_features_yaml(features)
-            self.assertEqual(path, get_feature_registry_path(r.root))
+            self.assertEqual(path, get_feature_registry_path(r.patch_root))
             loaded = yaml.safe_load(path.read_text())
             self.assertEqual(loaded["features"], features)
 
@@ -209,9 +210,12 @@ class MakeContextTest(unittest.TestCase):
             self.assertEqual(ctx.semantic_version, "0.31.0")
             self.assertEqual(ctx.get_sparkle_version(), "10000.0.31.0.0")
             self.assertEqual(
-                ctx.get_features_yaml_path(), get_feature_registry_path(r.root.resolve())
+                ctx.get_features_yaml_path(),
+                get_feature_registry_path(r.patch_root.resolve()),
             )
-            self.assertEqual(ctx.get_patches_dir(), r.root.resolve() / "chromium_patches")
+            self.assertEqual(
+                ctx.get_patches_dir(), r.root.resolve() / "chromium/chromium_patches"
+            )
 
 
 if __name__ == "__main__":
