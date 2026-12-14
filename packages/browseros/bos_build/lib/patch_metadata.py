@@ -7,12 +7,15 @@ import yaml
 from yaml.constructor import ConstructorError
 from yaml.nodes import MappingNode, Node, ScalarNode
 
+_BOOL_TAG = "tag:yaml.org,2002:bool"
+
 
 def _blank(node: Node) -> bool:
     """An omitted YAML value is distinct from an explicit null in bpatch."""
     return (
         isinstance(node, ScalarNode)
         and node.tag == "tag:yaml.org,2002:null"
+        and node.style is None
         and node.value == ""
     )
 
@@ -40,12 +43,26 @@ class _FeatureRegistryLoader(yaml.SafeLoader):
             name = ScalarNode(self.DEFAULT_SCALAR_TAG, name.value)
         if _blank(spec):
             spec = MappingNode(self.DEFAULT_MAPPING_TAG, [])
+        elif isinstance(spec, MappingNode):
+            for i, (field, flag) in enumerate(spec.value):
+                if field.value != "store" or not isinstance(flag, ScalarNode):
+                    continue
+                if flag.tag not in (self.DEFAULT_SCALAR_TAG, _BOOL_TAG):
+                    continue
+                # bpatch reads the plain boolean spelling even with !!str.
+                # A tag cannot turn quoted text or "off" into a boolean.
+                implicit = (flag.style is None, False)
+                tag = self.resolve(ScalarNode, flag.value, implicit)
+                if tag != _BOOL_TAG:
+                    tag = self.DEFAULT_SCALAR_TAG
+                if tag != flag.tag:
+                    spec.value[i] = field, ScalarNode(tag, flag.value, style=flag.style)
         return name, spec
 
     def resolve(self, kind, value, implicit):
         # Only true/false are boolean store flags in bpatch.
         tag = super().resolve(kind, value, implicit)
-        if tag == "tag:yaml.org,2002:bool" and value.lower() not in ("true", "false"):
+        if tag == _BOOL_TAG and value.lower() not in ("true", "false"):
             return self.DEFAULT_SCALAR_TAG
         return tag
 
