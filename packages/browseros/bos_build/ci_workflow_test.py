@@ -172,10 +172,79 @@ class ChromiumPatchesWorkflowTest(unittest.TestCase):
                         self.assertFalse((Path(tmp) / "output.lookup").exists())
 
     @unittest.skipIf(os.name == "nt", "Nightly transactions run on Ubuntu")
+    def test_nightly_retry_only_inspects_the_published_transaction(self):
+        # Private main has moved from A to B. Neither a lookup nor an allocating
+        # reconciliation may run again, even when publication failed on attempt 1.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gh = root / "gh"
+            gh.write_text('#!/bin/bash\necho lookup >> "$RUNNER_TEMP/calls"\necho "$PRIVATE_MAIN"\n')
+            gh.chmod(0o755)
+            uv = root / "uv"
+            uv.write_text(r"""#!/bin/bash
+set -eu
+echo "$5" >> "$RUNNER_TEMP/calls"
+[[ "$*" == "run browseros release suite inspect "* ]] || exit 1
+[[ "$*" == *"--product $PRODUCT "* ]] || exit 1
+[[ "$STATE" != missing ]] || exit 1
+printf '{"state":"open","draft":%s}\n' "$STATE" > "$RUNNER_TEMP/release-suite.json"
+""")
+            uv.chmod(0o755)
+            for product in ("browseros", "browserclaw"):
+                steps = self.workflow(f"nightly-macos-{product}")["jobs"]["transaction"]["steps"]
+                candidate = next(s for s in steps if s.get("id") == "candidate")
+                reconcile = next(s for s in steps if s.get("id") == "transaction")
+                with self.subTest(product=product):
+                    self.assertEqual(candidate.get("if"), "github.run_attempt == '1'")
+                env = {
+                    "PATH": tmp + os.pathsep + os.environ["PATH"],
+                    "GITHUB_OUTPUT": str(root / "output"), "RUNNER_TEMP": tmp,
+                    "GITHUB_RUN_ATTEMPT": "2", "PRIVATE_MAIN": "b" * 40,
+                    "GH_TOKEN": "test-credential",
+                    "GITHUB_REPOSITORY": "browseros-ai/BrowserOS", "PRODUCT": product,
+                    "DEFAULT_BRANCH": "main", "SOURCE_REF": "refs/heads/main",
+                    "GITHUB_SHA": "c" * 40, "BROWSEROS_NIGHTLY_PATCHES_SHA": "",
+                }
+                calls = root / "calls"
+                calls.write_text("")
+                output = root / "output"
+                output.write_text("")
+                subprocess.run(
+                    ["bash", "-e", "-c", candidate["run"]], cwd=REPO_ROOT,
+                    env={**env, "GITHUB_RUN_ATTEMPT": "1", "PRIVATE_MAIN": "a" * 40},
+                    check=True, capture_output=True, text=True,
+                )
+                self.assertEqual(calls.read_text(), "lookup\n")
+                self.assertEqual(output.read_text(), "sha=" + "a" * 40 + "\n")
+                output.write_text("")
+                calls.write_text("")
+                # The resolver itself must also refuse an accidental second lookup.
+                result = subprocess.run(
+                    ["bash", "-e", "-c", candidate["run"]], cwd=REPO_ROOT,
+                    env=env, capture_output=True, text=True,
+                )
+                with self.subTest(product=product, step="candidate"):
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(calls.read_text(), "")
+                    self.assertEqual(output.read_text(), "")
+                for state in ("missing", "false", "true"):
+                    with self.subTest(product=product, draft=state):
+                        calls.write_text("")
+                        result = subprocess.run(
+                            ["bash", "-e", "-c", 'git() { echo "$GITHUB_SHA"; }\n' + reconcile["run"]],
+                            cwd=root, env={**env, "STATE": state},
+                            capture_output=True, text=True,
+                        )
+                        self.assertEqual(calls.read_text(), "inspect\n")
+                        self.assertEqual(result.returncode == 0, state == "true", result.stderr)
+                        if state == "missing":
+                            self.assertIn("new dispatch", result.stdout + result.stderr)
+
+    @unittest.skipIf(os.name == "nt", "Nightly transactions run on Ubuntu")
     def test_nightly_rebuild_uses_only_the_original_reservation_pin(self):
         script = REPO_ROOT / ".github/scripts/resolve-chromium-patches.sh"
         pin = "a" * 40
-        trailer = f"Chromium-Patches: {pin}"
+        trailer = f"Chromium-Patches: {pin}\nChromium-Patches-Run: 123"
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "output"
 
@@ -185,7 +254,10 @@ class ChromiumPatchesWorkflowTest(unittest.TestCase):
             git("init", "-q")
             git("config", "user.name", "Test")
             git("config", "user.email", "test@example.com")
-            for metadata in (trailer, "", "Chromium-Patches: main", f"{trailer}\n{trailer}"):
+            for metadata in (
+                trailer, "", trailer.replace(pin, "main"), f"{trailer}\n{trailer}",
+                trailer.replace("123", "456"), f"Chromium-Patches: {pin}",
+            ):
                 with self.subTest(metadata=metadata):
                     git("commit", "-q", "--allow-empty", "-m", f"reservation\n\n{metadata}")
                     reservation = git("rev-parse", "HEAD")
@@ -198,6 +270,8 @@ class ChromiumPatchesWorkflowTest(unittest.TestCase):
                             "GITHUB_OUTPUT": str(output),
                             "PATCHES_REF": "b" * 40,
                             "PATCHES_RESERVATION_SHA": reservation,
+                            "GITHUB_RUN_ATTEMPT": "2",
+                            "GITHUB_RUN_ID": "123",
                         },
                     )
                     valid = metadata == trailer
@@ -240,7 +314,7 @@ class ChromiumPatchesWorkflowTest(unittest.TestCase):
                             reconcile["env"]["BROWSEROS_NIGHTLY_PATCHES_SHA"],
                             "${{ steps.candidate.outputs.sha }}",
                         )
-                        self.assertEqual(resolve["run"], reserved["run"] + " --nightly-candidate")
+                        self.assertEqual(resolve["run"], reserved["run"])
                         self.assertEqual(reserved["env"], {
                             "PATCHES_RESERVATION_SHA": "${{ steps.transaction.outputs.reservation_sha }}",
                         })
@@ -2243,6 +2317,25 @@ print(json.dumps({
         self.assertIn("/BrowserOS_*.dmg\n!", browseros_path)
         self.assertIn("/BrowserOS_neo_*.dmg", browseros_path)
         self.assertTrue(neo_path.endswith("/BrowserOS_neo_*.dmg"))
+
+    def test_macos_only_uploads_after_stale_dmg_cleanup_even_if_build_fails(self):
+        jobs = self.load_workflow("release-macos.yml")["jobs"]
+        if not isinstance(jobs, dict):
+            self.fail("Expected release-macos jobs")
+        steps = jobs["build"]["steps"]
+        cleanup = next(s for s in steps if s.get("name") == "Remove stale selected-product DMGs")
+        build = next(s for s in steps if s.get("name") == "Build selected products")
+        self.assertLess(steps.index(cleanup), steps.index(build))
+        self.assertIn("set -euo pipefail", cleanup["run"])
+        for label, product in (("BrowserOS", "browseros"), ("BrowserOS neo", "browserclaw")):
+            upload = next(s for s in steps if s.get("name") == f"Upload {label} DMG artifact")
+            self.assertLess(steps.index(build), steps.index(upload))
+            self.assertEqual(
+                " ".join(upload["if"].split()),
+                "always() && steps.sync.outcome == 'success' && "
+                f"steps.{cleanup['id']}.outcome == 'success' && "
+                f"(steps.inputs.outputs.products == '{product}' || steps.inputs.outputs.products == 'all')",
+            )
 
     def test_macos_runner_queue_retains_pending_builds(self):
         workflow = self.load_workflow("release-macos.yml")

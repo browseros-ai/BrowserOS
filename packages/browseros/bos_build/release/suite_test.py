@@ -1011,7 +1011,9 @@ class GitHubSuiteBackendTest(unittest.TestCase):
             request = SuiteRequest("nightly", source_sha, "main", "main")
 
             with (
-                mock.patch.dict(os.environ, BROWSEROS_NIGHTLY_PATCHES_SHA="a" * 40),
+                mock.patch.dict(
+                    os.environ, BROWSEROS_NIGHTLY_PATCHES_SHA="a" * 40, GITHUB_RUN_ID="123"
+                ),
                 mock.patch(
                     "bos_build.release.suite.create_pull_request",
                     return_value="https://github.com/owner/repo/pull/77",
@@ -1039,7 +1041,7 @@ class GitHubSuiteBackendTest(unittest.TestCase):
             self.assertTrue(create_pr.call_args.kwargs["draft"])
             self.assertEqual(recovered.reservation_sha, record.reservation_sha)
             self.assertIn(
-                f"Chromium-Patches: {'a' * 40}",
+                f"Chromium-Patches: {'a' * 40}\nChromium-Patches-Run: 123",
                 self._git(repo, "show", "-s", "--format=%B", recovered.reservation_sha),
             )
             self.assertEqual(

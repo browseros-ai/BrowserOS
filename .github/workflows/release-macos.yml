@@ -363,6 +363,7 @@ jobs:
           echo "value=$version" >> "$GITHUB_OUTPUT"
 
       - name: Remove stale selected-product DMGs
+        id: clear_dmgs
         env:
           BROWSEROS_REPO: ${{ steps.inputs.outputs.browseros_repo }}
           PRODUCT_IDS: ${{ steps.inputs.outputs.product_ids }}
@@ -503,10 +504,13 @@ jobs:
           overwrite: true
           retention-days: 30
 
-      # Keep completed DMGs if a later step fails. Both uploads require a
-      # successful sync so they never read a previous run's checkout.
+      # Sync validates the checkout but preserves ignored releases. Require
+      # stale DMG removal before either upload, then keep completed artifacts
+      # even if another product or a later step fails.
       - name: Upload BrowserOS DMG artifact
-        if: always() && steps.sync.outcome == 'success' && (steps.inputs.outputs.products == 'browseros' || steps.inputs.outputs.products == 'all')
+        if: >-
+          always() && steps.sync.outcome == 'success' && steps.clear_dmgs.outcome == 'success' &&
+          (steps.inputs.outputs.products == 'browseros' || steps.inputs.outputs.products == 'all')
         uses: actions/upload-artifact@v7
         with:
           name: BrowserOS_v${{ steps.version.outputs.value }}_${{ steps.inputs.outputs.arch }}
@@ -518,7 +522,9 @@ jobs:
           overwrite: true
 
       - name: Upload BrowserOS neo DMG artifact
-        if: always() && steps.sync.outcome == 'success' && (steps.inputs.outputs.products == 'browserclaw' || steps.inputs.outputs.products == 'all')
+        if: >-
+          always() && steps.sync.outcome == 'success' && steps.clear_dmgs.outcome == 'success' &&
+          (steps.inputs.outputs.products == 'browserclaw' || steps.inputs.outputs.products == 'all')
         uses: actions/upload-artifact@v7
         with:
           name: BrowserOS_neo_v${{ steps.version.outputs.value }}_${{ steps.inputs.outputs.arch }}

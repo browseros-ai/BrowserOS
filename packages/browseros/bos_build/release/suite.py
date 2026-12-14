@@ -1350,7 +1350,13 @@ class GitHubSuiteBackend:
                 if request.mode == "nightly" and "BROWSEROS_NIGHTLY_PATCHES_SHA" in os.environ:
                     patches_sha = os.environ["BROWSEROS_NIGHTLY_PATCHES_SHA"]
                     _validate_sha(patches_sha, "Chromium patches SHA")
+                    # Transaction IDs span dispatches of the same public SHA.
+                    # A retry must distinguish its pin from a later run's.
+                    run_id = os.environ.get("GITHUB_RUN_ID", "")
+                    if not re.fullmatch(r"[0-9]+", run_id):
+                        raise ValueError("Missing or invalid nightly run ID")
                     message += f"\n\nChromium-Patches: {patches_sha}"
+                    message += f"\nChromium-Patches-Run: {run_id}"
                 self._git(
                     "-c",
                     "user.name=BrowserOS CI",
