@@ -129,8 +129,9 @@ patch SHA for its reservation. After the public checkout syncs, the worker
 uses the secret to fetch that revision into `packages/browseros/chromium/`
 before preparing the Chromium workspace.
 
-The worker runs this command from `packages/browseros` with `PRODUCT` set
-to `browseros` or `browserclaw`.
+The `nightly-macos` profile sets `resource_mode: published`. From
+`packages/browseros`, the worker runs the following command with
+`PRODUCT` set to `browseros` or `browserclaw`.
 
 ```bash
 uv run browseros build --profile nightly-macos --product "$PRODUCT" \
