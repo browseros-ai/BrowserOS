@@ -100,8 +100,9 @@ the upstream source tree. Use `--chromium-src` for that separate tree.
 - If the clone has uncommitted changes or unpublished commits, the command
   leaves them in place. It reports the current revision and succeeds without
   `--ref`. With `--ref` it fails so a pinned build cannot silently use local work.
-- Set `BROWSEROS_PATCHES_REPO` to change the Git URL used for cloning.
-  To use an existing clone elsewhere, pass its root to `--patch-root`.
+- Set `BROWSEROS_PATCHES_REPO` to override the Git URL for a clone or update.
+  An update leaves the configured `origin` unchanged. To build from a clone
+  elsewhere, pass its root to `--patch-root`.
 
 ```bash
 # Select the default clone explicitly.
@@ -115,7 +116,9 @@ The fixture is for checking plans only. For a real build, the root must
 contain the pin files, Chromium patches and ordered series. The pin files
 must agree with `chromium_patches/.store.yaml`. If present, V8 patches run
 before Chromium patches and must match the Chromium base's V8 gitlink.
-The CLI accepts a symlink to the root and rejects links inside patch inputs.
+Local builds can follow a symlink to the root. Links inside patch inputs
+are rejected. Keep `chromium/` as a plain Git clone with its own `.git/`
+directory for `patches ensure`.
 
 `--patch-root` works with presets, profiles, modules and phase flags. It
 applies to one build invocation. If you provision source separately for
@@ -124,8 +127,9 @@ another root, also pass that root's `CHROMIUM_VERSION` file to
 branding, resources, product version and build offset stay in the public repo.
 
 Changes to the pins or patch contents invalidate resume checkpoints.
-`--lane-manifest` only accepts the default patch root, whether selected
-implicitly or explicitly.
+`--lane-manifest` requires the default patch directory itself. You can
+omit `--patch-root` or pass `--patch-root ./chromium`. An external clone
+or a symlink at `chromium/` fails this check.
 
 ## Modules profiles — "you own this list now"
 
