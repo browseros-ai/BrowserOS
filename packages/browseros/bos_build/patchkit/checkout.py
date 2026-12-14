@@ -35,11 +35,16 @@ def _target(root: Path, ref: str, namespace: str) -> str:
     raise ValueError(f"Unknown patches branch or commit: {ref}")
 
 
+def _is_link(path: Path) -> bool:
+    # Windows junctions can redirect the checkout just like symbolic links.
+    return path.is_symlink() or path.is_junction()
+
+
 def _require_plain_clone(root: Path) -> None:
     # The index, refs and objects must belong to this checkout. A .git file
     # can select a linked worktree whose fetch would update a sibling's refs.
     metadata = root / ".git"
-    if root.is_symlink() or metadata.is_symlink() or not metadata.is_dir():
+    if _is_link(root) or _is_link(metadata) or not metadata.is_dir():
         raise ValueError(f"Expected a separate Git clone at {root}")
     locations = _git(
         root,
@@ -204,7 +209,7 @@ def _clone(root: Path, requested: str) -> str:
 def ensure_checkout(root: Path, ref: str | None) -> tuple[str, str]:
     """Return the checked-out SHA and any reason the checkout was preserved."""
     requested = ref if ref is not None else "main"
-    if not root.exists() and not root.is_symlink():
+    if not root.exists() and not _is_link(root):
         return _clone(root, requested), ""
 
     _require_plain_clone(root)

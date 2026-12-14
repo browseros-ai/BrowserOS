@@ -293,3 +293,20 @@ class PatchesEnsureTest(unittest.TestCase):
         self.assertIn(local, result.output)
         self.assertEqual(git(self.checkout, "rev-parse", "HEAD"), self.seed)
         self.assertEqual(git(self.checkout, "rev-parse", "memo"), local)
+
+    def test_refuses_a_junction_to_another_clone(self):
+        self.ensure(self.seed)
+        commit(self.remote, "upstream")
+        # Simulate only the Windows junction check so this also runs on POSIX.
+        for junction in (self.checkout, self.checkout / ".git"):
+            with mock.patch.object(
+                Path,
+                "is_junction",
+                autospec=True,
+                side_effect=lambda path: path == junction,
+            ):
+                result = CliRunner().invoke(app, ["patches", "ensure"])
+            self.assertEqual(result.exit_code, 1, result.output)
+            self.assertIn("separate Git clone", result.output)
+            self.assertEqual(git(self.checkout, "rev-parse", "HEAD"), self.seed)
+            self.assertEqual(git(self.checkout, "rev-parse", "origin/main"), self.seed)
