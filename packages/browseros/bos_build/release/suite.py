@@ -1343,9 +1343,10 @@ class GitHubSuiteBackend:
                 )
                 if staged != set(relative):
                     raise ValueError("Suite reservation contains unexpected files")
-                # Freeze the nightly CI input atomically with the reservation,
-                # including a push interrupted before PR creation. A retry reads
-                # the winning commit's trailer, even if private main has moved.
+                # Record the nightly pin and run ID in the reservation commit.
+                # A retry can recover its pin only from a published draft PR.
+                # If the branch push succeeded but PR creation was interrupted,
+                # a new dispatch must reconcile the branch.
                 message = f"chore(release): reserve {request.mode} {request.product or 'family'} transaction"
                 if request.mode == "nightly" and "BROWSEROS_NIGHTLY_PATCHES_SHA" in os.environ:
                     patches_sha = os.environ["BROWSEROS_NIGHTLY_PATCHES_SHA"]
