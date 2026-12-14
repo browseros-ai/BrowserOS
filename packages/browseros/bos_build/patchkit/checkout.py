@@ -2,10 +2,12 @@
 
 import os
 import re
+import stat
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from ..lib.git import git_output as _git
+from ..lib.git import git_path_records
 
 DEFAULT_REPO = "https://github.com/browseros-ai/chromium-patches.git"
 
@@ -79,8 +81,8 @@ def _pending_work(root: Path) -> str:
     if changes:
         return f"uncommitted changes\n{changes}"
     # Status can report a clean tree even with edited files under these flags.
-    for entry in _git(root, "ls-files", "-v", "-z").split("\0"):
-        if entry and (entry[0].islower() or entry[0] == "S"):
+    for entry in git_path_records(root, "ls-files", "-v"):
+        if entry[0].islower() or entry[0] == "S":
             flag = "skip-worktree" if entry[0].upper() == "S" else "assume-unchanged"
             return f"{flag} on {entry[2:]}"
     return _pending_operation(root / ".git")
@@ -107,14 +109,13 @@ def _tips(root: Path, namespace: str) -> list[str]:
     return _git(root, "for-each-ref", "--format=%(objectname)", namespace).splitlines()
 
 
-def _unpublished(root: Path, remote: Path, head: str, using_origin: bool) -> str:
-    # --reference lets the bare clone see local objects, but its refs belong
-    # solely to the remote. Include detached HEAD and every local branch.
-    # An override may have independent history. Also credit work already
-    # published to the original source without contacting or modifying it.
-    published = [] if using_origin else _tips(root, "refs/remotes/origin/")
+def _unpublished(
+    root: Path, snapshot: Path, head: str, cached_origin: list[str]
+) -> str:
+    # --reference exposes local objects to the bare snapshot, but --all sees
+    # only the selected source's refs. Check detached HEAD and every branch.
     local = _git(
-        remote,
+        snapshot,
         "log",
         "-1",
         "--format=%h %s",
@@ -122,27 +123,63 @@ def _unpublished(root: Path, remote: Path, head: str, using_origin: bool) -> str
         *_tips(root, "refs/heads/"),
         "--not",
         "--all",
-        *published,
+        *cached_origin,
         "--",
     )
     return f"unpushed commit {local}" if local else ""
 
 
-def _ignored_collision(root: Path, remote: Path, target: str) -> str:
-    # Git normally overwrites ignored files on switch. Check the incoming tree
-    # before fetching, including file/directory replacements in either direction.
-    ignored = _git(
-        root, "ls-files", "-z", "--others", "--ignored", "--exclude-standard"
+# Map each (device, inode) to the original Git path to report on a conflict.
+IgnoredEntries = dict[tuple[int, int], str]
+
+
+def _ignored_entries(root: Path) -> IgnoredEntries:
+    # A new file can replace a whole directory. Remember one ignored child
+    # for each ancestor so the diagnostic names the work that would be lost.
+    names = git_path_records(
+        root, "ls-files", "--others", "--ignored", "--exclude-standard"
     )
+    entries = {}
+    for name in names:
+        path = root
+        for part in Path(name).parts:
+            path = path / part
+            info = path.lstat()
+            entries[info.st_dev, info.st_ino] = name
+    return entries
+
+
+def _blocking_file(root: Path, incoming: str, ignored: IgnoredEntries) -> str:
+    # Ask the checkout filesystem which entry each component selects. This
+    # handles case and normalization aliases without folding distinct names.
+    # Stop at symlinks and never follow them outside the checkout.
+    path = root
+    parts = Path(incoming).parts
+    for depth, part in enumerate(parts, 1):
+        path = path / part
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return ""
+        local = ignored.get((info.st_dev, info.st_ino))
+        if not local:
+            return ""
+        if depth == len(parts) or not stat.S_ISDIR(info.st_mode):
+            return local
+    return ""
+
+
+def _ignored_collision(root: Path, snapshot: Path, head: str, target: str) -> str:
+    ignored = _ignored_entries(root)
     if not ignored:
         return ""
-    paths = _git(remote, "ls-tree", "-rz", "--name-only", target)
-    incoming = {Path(name) for name in paths.split("\0") if name}
-    occupied = incoming | {parent for path in incoming for parent in path.parents}
-    for name in ignored.rstrip("\0").split("\0"):
-        path = Path(name)
-        if path in occupied or incoming.intersection(path.parents):
-            return f"ignored file in the way: {name}"
+    # Only newly occupied paths can collide with untracked work. Treat a
+    # rename as delete/add so its destination is always checked.
+    additions = ("--name-only", "--no-renames", "--diff-filter=A")
+    incoming = git_path_records(snapshot, "diff", *additions, head, target, "--")
+    for name in incoming:
+        if local := _blocking_file(root, name, ignored):
+            return f"ignored file in the way: {local}"
     return ""
 
 
@@ -154,11 +191,9 @@ def _switch(root: Path, head: str, target: str) -> str:
     return _git(root, "rev-parse", "HEAD")
 
 
-def _snapshot_remote(root: Path, remote: Path) -> bool:
+def _snapshot_remote(root: Path, snapshot: Path, source: str) -> None:
     # Compare against a disposable snapshot first. Fetching into the checkout
     # itself would move origin refs even when we later discover unpublished work.
-    origin = _git(root, "remote", "get-url", "origin")
-    repo = _source(origin)
     _git(
         root,
         "clone",
@@ -167,36 +202,48 @@ def _snapshot_remote(root: Path, remote: Path) -> bool:
         "--reference",
         str(root),
         "--",
-        repo,
-        str(remote),
+        source,
+        str(snapshot),
     )
-    return repo == origin
 
 
-def _update(root: Path, remote: Path, ref: str, head: str) -> tuple[str, str]:
-    using_origin = _snapshot_remote(root, remote)
-    unpublished = _unpublished(root, remote, head, using_origin)
+def _update(root: Path, snapshot: Path, ref: str, head: str) -> tuple[str, str]:
+    origin = _git(root, "remote", "get-url", "origin")
+    source = _source(origin)
+    _snapshot_remote(root, snapshot, source)
+    # An alternate source may have independent history. Only then credit old
+    # origin tips. A stale tracking ref must never mask missing work on origin.
+    refresh_origin = source == origin
+    cached = [] if refresh_origin else _tips(root, "refs/remotes/origin/")
+    unpublished = _unpublished(root, snapshot, head, cached)
     if unpublished:
         return head, unpublished
-    target = _target(remote, ref, "refs/heads/")
-    collision = _ignored_collision(root, remote, target)
+    target = _target(snapshot, ref, "refs/heads/")
+    collision = _ignored_collision(root, snapshot, head, target)
     if collision:
         return head, collision
-    _fetch_snapshot(root, remote, target, using_origin)
+    # First durable write. A later switch failure can leave fetched objects
+    # and tracking refs in place. Git checks for concurrent edits at switch.
+    _fetch_snapshot(root, snapshot, target, refresh_origin)
     return _switch(root, head, target), ""
 
 
-def _fetch_snapshot(root: Path, remote: Path, target: str, using_origin: bool) -> None:
-    # An override selects this run's source. It must never reconfigure origin
-    # or put another repository's branch tips in origin's namespace.
-    tracking = ["refs/heads/*:refs/remotes/origin/*"] if using_origin else []
+def _fetch_snapshot(
+    root: Path, snapshot: Path, target: str, refresh_origin: bool
+) -> None:
+    # Prune only origin's tracking namespace to allow topic -> topic/next.
+    # An alternate source contributes objects only. Neither source may prune
+    # local tags or branches, even with fetch.pruneTags enabled.
+    tracking = ["refs/heads/*:refs/remotes/origin/*"] if refresh_origin else []
     _git(
         root,
         "fetch",
+        "--prune" if refresh_origin else "--no-prune",
+        "--no-prune-tags",
         "--no-tags",
         "--no-write-fetch-head",
         "--refmap=",
-        str(remote),
+        str(snapshot),
         target,
         *tracking,
     )

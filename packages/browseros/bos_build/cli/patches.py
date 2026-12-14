@@ -12,13 +12,18 @@ app = typer.Typer(
 )
 
 
-@app.command()
+@app.command(
+    help=(
+        "Clone or update patches. Local work stays in place and blocks --ref.\n\n"
+        "Files marked assume-unchanged or skip-worktree can hide edits. Even when "
+        "status looks clean, ensure keeps the checkout and leaves those flags set."
+    )
+)
 def ensure(
     ref: str | None = typer.Option(
         None, help="Commit or remote branch (default: main)"
     ),
 ) -> None:
-    """Clone or update patches. Local work stays in place and blocks --ref."""
     root = paths.default_patch_root()
     try:
         head, preserved = ensure_checkout(root, ref)

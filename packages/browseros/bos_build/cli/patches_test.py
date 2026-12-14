@@ -55,6 +55,7 @@ class PatchesEnsureTest(unittest.TestCase):
     def ensure(self, expected: str, *args: str, exit_code: int = 0) -> str:
         result = CliRunner().invoke(app, ["patches", "ensure", *args])
         self.assertEqual(result.exit_code, exit_code, result.output or result.exception)
+        self.assertTrue(result.stdout, result.output)
         self.assertEqual(result.stdout.splitlines()[-1], f"patches={expected}")
         self.assertEqual(git(self.checkout, "rev-parse", "HEAD"), expected)
         return result.output
@@ -206,6 +207,36 @@ class PatchesEnsureTest(unittest.TestCase):
         git(self.remote, "switch", "-qc", "new")
         self.ensure(commit(self.remote, "new branch"), "--ref", "new")
 
+    def test_refreshes_stale_tracking_names_without_moving_local_branches(self):
+        git(self.remote, "branch", "topic")
+        self.ensure(self.seed)
+        git(self.checkout, "switch", "-qc", "topic")
+        git(self.checkout, "tag", "local-tag")
+        git(self.checkout, "config", "fetch.pruneTags", "true")
+        git(self.remote, "branch", "-m", "topic", "topic/next")
+        tip = commit(self.remote, "advance")
+        self.ensure(tip, "--ref", tip)
+        self.assertEqual(git(self.checkout, "rev-parse", "origin/main"), tip)
+        self.assertEqual(
+            git(self.checkout, "rev-parse", "origin/topic/next"), self.seed
+        )
+        git(self.remote, "branch", "-m", "topic/next", "topic")
+        self.ensure(commit(self.remote, "advance again"))
+        self.assertEqual(git(self.checkout, "rev-parse", "origin/topic"), self.seed)
+        self.assertEqual(git(self.checkout, "rev-parse", "topic"), self.seed)
+        self.assertEqual(git(self.checkout, "rev-parse", "local-tag"), self.seed)
+
+    def test_stale_tracking_tip_cannot_hide_a_now_unpublished_branch(self):
+        git(self.remote, "switch", "-qc", "topic")
+        local = commit(self.remote, "removed upstream")
+        git(self.remote, "switch", "-q", "main")
+        self.ensure(self.seed)
+        git(self.checkout, "branch", "mine", "origin/topic")
+        git(self.remote, "branch", "-D", "topic")
+        git(self.remote, "branch", "topic/next")
+        self.assert_held(commit(self.remote, "advance"), "removed upstream")
+        self.assertEqual(git(self.checkout, "rev-parse", "origin/topic"), local)
+
     def test_ignores_inherited_git_repository_and_index(self):
         self.ensure(self.seed)
         other = self.checkout.parent / "other"
@@ -292,6 +323,15 @@ class PatchesEnsureTest(unittest.TestCase):
                 self.assertEqual((self.checkout / "patch").read_text(), "local edit")
                 git(self.checkout, "update-index", f"--no-{flag}", "patch")
 
+    def test_holds_clean_flagged_paths_without_clearing_flags(self):
+        self.ensure(self.seed)
+        tip = commit(self.remote, "advance")
+        for flag in ("assume-unchanged", "skip-worktree"):
+            git(self.checkout, "update-index", f"--{flag}", "patch")
+            self.assert_held(tip, f"{flag} on patch")
+            git(self.checkout, "update-index", f"--no-{flag}", "patch")
+        self.ensure(tip)
+
     def test_dirty_check_leaves_the_index_byte_for_byte_unchanged(self):
         self.ensure(self.seed)
         index = self.checkout / ".git/index"
@@ -335,18 +375,62 @@ class PatchesEnsureTest(unittest.TestCase):
         )
         self.assertEqual(git(self.checkout, "rev-parse", "origin/main"), self.seed)
 
-    def test_ignored_collision_reports_the_file_and_keeps_head(self):
+    def checkout_state(self):
+        return (
+            git(self.checkout, "symbolic-ref", "HEAD"),
+            git(self.checkout, "show-ref", "--head"),
+            git(self.checkout, "reflog", "show", "--all", "--format=%H %gs"),
+            git(self.checkout, "count-objects", "-v"),
+            (self.checkout / ".git/index").read_bytes(),
+            (self.checkout / "patch").read_bytes(),
+        )
+
+    def assert_held(self, tip: str, reason: str):
+        before = self.checkout_state()
+        for args, code in [((), 0), (("--ref", tip), 1)]:
+            with self.subTest(args=args):
+                self.assertIn(reason, self.ensure(self.seed, *args, exit_code=code))
+                self.assertEqual(self.checkout_state(), before)
+
+    def add_ignored_and_upstream(self, local: str, incoming: str) -> str:
         self.ensure(self.seed)
-        (self.checkout / ".git/info/exclude").write_text("draft\n")
-        draft = self.checkout / "draft"
-        draft.write_text("mine")
-        (self.remote / "draft").write_text("upstream")
-        git(self.remote, "add", "draft")
-        tip = commit(self.remote, "starts tracking draft")
-        self.assertIn("draft", self.ensure(self.seed))
-        self.assertIn("draft", self.ensure(self.seed, "--ref", tip, exit_code=1))
-        self.assertEqual(draft.read_text(), "mine")
-        self.assertEqual(git(self.checkout, "rev-parse", "origin/main"), self.seed)
+        (self.checkout / ".git/info/exclude").write_text("*\n")
+        (self.checkout / local).parent.mkdir(exist_ok=True)
+        (self.checkout / local).write_text("mine")
+        (self.remote / incoming).parent.mkdir(exist_ok=True)
+        (self.remote / incoming).write_text("upstream")
+        git(self.remote, "add", incoming)
+        return commit(self.remote, "starts tracking incoming path")
+
+    def test_ignored_collision_reports_the_file_and_keeps_head(self):
+        self.assert_held(self.add_ignored_and_upstream("draft", "draft"), "draft")
+        self.assertEqual((self.checkout / "draft").read_text(), "mine")
+
+    def test_ignored_collision_uses_the_checkout_filesystem_for_case(self):
+        tip = self.add_ignored_and_upstream("draft", "Draft")
+        if (self.checkout / "Draft").exists():
+            self.assert_held(tip, "draft")
+        else:
+            self.ensure(tip)
+            self.assertEqual((self.checkout / "Draft").read_text(), "upstream")
+        self.assertEqual((self.checkout / "draft").read_text(), "mine")
+
+    def test_ignored_file_blocks_an_incoming_directory(self):
+        tip = self.add_ignored_and_upstream("draft", "draft/file")
+        self.assert_held(tip, "draft")
+        self.assertEqual((self.checkout / "draft").read_text(), "mine")
+
+    def test_ignored_directory_contents_block_an_incoming_file(self):
+        tip = self.add_ignored_and_upstream("draft/file", "draft")
+        self.assert_held(tip, "draft/file")
+        self.assertEqual((self.checkout / "draft/file").read_text(), "mine")
+
+    @unittest.skipIf(os.name == "nt", "Windows forbids CR and LF in filenames")
+    def test_ignored_cr_and_incoming_lf_are_different_paths(self):
+        tip = self.add_ignored_and_upstream("note\rfile", "note\nfile")
+        self.ensure(tip)
+        self.assertEqual((self.checkout / "note\rfile").read_text(), "mine")
+        self.assertEqual((self.checkout / "note\nfile").read_text(), "upstream")
 
     def test_rejects_a_pin_known_only_to_the_local_object_store(self):
         self.ensure(self.seed)

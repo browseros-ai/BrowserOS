@@ -76,7 +76,7 @@ def _git_environment() -> dict[str, str]:
     return env
 
 
-def git_output(root: Path, *args: str) -> str:
+def _git_bytes(root: Path, *args: str) -> bytes:
     """Run Git with the selected checkout's index, worktree and object database."""
     try:
         result = subprocess.run(
@@ -84,12 +84,23 @@ def git_output(root: Path, *args: str) -> str:
             cwd=root,
             env=_git_environment(),
             capture_output=True,
-            text=True,
-            errors="replace",
             check=True,
         )
     except subprocess.CalledProcessError as exc:
         # Keep Git's diagnostic without echoing the clone command and its URL.
-        reason = redact_git_credentials(exc.stderr.strip())
+        reason = redact_git_credentials(exc.stderr.decode(errors="replace").strip())
         raise RuntimeError(reason or f"git {args[0]} failed in {root}") from None
-    return result.stdout.rstrip("\n")
+    return result.stdout
+
+
+def git_output(root: Path, *args: str) -> str:
+    """Decode Git's line-oriented output for commands and diagnostics."""
+    return _git_bytes(root, *args).decode(errors="replace").rstrip("\r\n")
+
+
+def git_path_records(root: Path, command: str, *args: str) -> list[str]:
+    """Split Git's -z protocol before decoding paths with filesystem semantics."""
+    # Text mode folds CR into LF. Replacement decoding can also collapse two
+    # different filenames. os.fsdecode preserves native path bytes on POSIX.
+    raw = _git_bytes(root, command, "-z", *args)
+    return [os.fsdecode(record) for record in raw.split(b"\0") if record]
