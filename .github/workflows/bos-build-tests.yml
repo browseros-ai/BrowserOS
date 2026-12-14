@@ -51,8 +51,7 @@ jobs:
         github.ref == 'refs/heads/main' && github.ref_protected) ||
        (github.event_name == 'pull_request' &&
         github.event.pull_request.head.repo.full_name == github.repository &&
-        github.event.pull_request.user.login != 'dependabot[bot]' &&
-        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)))
+        github.event.pull_request.user.login != 'dependabot[bot]'))
     runs-on: ubuntu-latest
     permissions: {}
     outputs:
@@ -61,7 +60,20 @@ jobs:
       - id: token
         env:
           AVAILABLE: ${{ secrets.CHROMIUM_PATCHES_TOKEN != '' }}
-        run: echo "available=$AVAILABLE" >> "$GITHUB_OUTPUT"
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # A PR's author association does not establish current push access.
+          # The public repository token can read permissions without any checkout.
+          if [[ "$AVAILABLE" == true && "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            permission="$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$PR_AUTHOR/permission" --jq .permission)"
+            case "$permission" in
+              admin|write) ;;
+              *) AVAILABLE=false ;;
+            esac
+          fi
+          echo "available=$AVAILABLE" >> "$GITHUB_OUTPUT"
 
   real-patches:
     name: bos_build / real Chromium patches

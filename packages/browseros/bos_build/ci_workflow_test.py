@@ -297,10 +297,11 @@ class ChromiumPatchesWorkflowTest(unittest.TestCase):
         self.assertEqual(gate["permissions"], {})
         self.assertEqual(len(gate["steps"]), 1)
         probe = gate["steps"][0]
-        self.assertEqual(probe["env"], {"AVAILABLE": "${{ secrets.CHROMIUM_PATCHES_TOKEN != '' }}"})
+        self.assertEqual(probe["env"]["AVAILABLE"], "${{ secrets.CHROMIUM_PATCHES_TOKEN != '' }}")
+        self.assertEqual(probe["env"]["PR_AUTHOR"], "${{ github.event.pull_request.user.login }}")
+        self.assertEqual(probe["env"]["GH_TOKEN"], "${{ github.token }}")
         self.assertEqual(gate["outputs"]["available"], "${{ steps.token.outputs.available }}")
         self.assertEqual(probe["id"], "token")
-        self.assertEqual(probe["run"], 'echo "available=$AVAILABLE" >> "$GITHUB_OUTPUT"')
         self.assertEqual(
             " ".join(gate["if"].split()),
             "github.repository == 'browseros-ai/BrowserOS' && "
@@ -309,9 +310,7 @@ class ChromiumPatchesWorkflowTest(unittest.TestCase):
             "github.ref == 'refs/heads/main' && github.ref_protected) || "
             "(github.event_name == 'pull_request' && "
             "github.event.pull_request.head.repo.full_name == github.repository && "
-            "github.event.pull_request.user.login != 'dependabot[bot]' && "
-            """contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), """
-            "github.event.pull_request.author_association)))",
+            "github.event.pull_request.user.login != 'dependabot[bot]'))",
         )
         proof = jobs["real-patches"]
         self.assertEqual(proof["needs"], "patch-access")
@@ -331,6 +330,45 @@ class ChromiumPatchesWorkflowTest(unittest.TestCase):
         self.assertIn("browseros build --preset release --show-plan", plan["run"])
         for job in ("tests", "windows-git-bootstrap"):
             self.assertNotIn("CHROMIUM_PATCHES_TOKEN", str(jobs[job]))
+
+    @unittest.skipIf(os.name == "nt", "Access checks run on Ubuntu")
+    def test_missing_token_or_read_only_author_skips_the_private_job(self):
+        probe = self.workflow("bos-build-tests")["jobs"]["patch-access"]["steps"][0]
+        with tempfile.TemporaryDirectory() as tmp:
+            gh = Path(tmp) / "gh"
+            gh.write_text(
+                '#!/bin/bash\n'
+                'test "$*" = "api repos/org/repo/collaborators/author/permission --jq .permission" '
+                '|| exit 1\necho "$PERMISSION"\n'
+            )
+            gh.chmod(0o755)
+            for event, available, permission, expected in (
+                ("pull_request", "false", "admin", "false"),
+                ("pull_request", "true", "read", "false"),
+                ("pull_request", "true", "none", "false"),
+                ("pull_request", "true", "write", "true"),
+                ("pull_request", "true", "admin", "true"),
+                ("workflow_dispatch", "true", "", "true"),
+                ("push", "false", "", "false"),
+            ):
+                with self.subTest(event=event, available=available, permission=permission):
+                    output = Path(tmp) / "output"
+                    output.write_text("")
+                    subprocess.run(
+                        ["bash", "-e", "-c", probe["run"]],
+                        env={
+                            "PATH": tmp + os.pathsep + os.environ["PATH"],
+                            "GITHUB_EVENT_NAME": event,
+                            "GITHUB_OUTPUT": str(output),
+                            "GITHUB_REPOSITORY": "org/repo",
+                            "PR_AUTHOR": "author",
+                            "AVAILABLE": available,
+                            "PERMISSION": permission,
+                        },
+                        check=True,
+                        capture_output=True,
+                    )
+                    self.assertEqual(output.read_text(), f"available={expected}\n")
 
     @unittest.skipIf(os.name == "nt", "The persistent runner uses macOS Git")
     def test_mac_fetch_scopes_credentials_and_checks_head_before_reporting(self):
