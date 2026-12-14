@@ -68,7 +68,7 @@ describe('renderCappedChangelog', () => {
   })
 
   it('preserves initial release text when no previous tag exists', () => {
-    const content = 'Initial BrowserClaw Server release.\n'
+    const content = 'Initial BrowserOS neo Server release.\n'
 
     expect(
       renderCappedChangelog(content, {

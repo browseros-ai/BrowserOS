@@ -244,7 +244,7 @@ gh workflow run release-linux.yml \
   -f products=browseros \
   -f upload_to_r2=false
 
-# BrowserClaw unsigned Windows verification without R2 upload.
+# BrowserOS neo unsigned Windows verification without R2 upload.
 gh workflow run release-windows.yml \
   -f products=browserclaw \
   -f sign=false \

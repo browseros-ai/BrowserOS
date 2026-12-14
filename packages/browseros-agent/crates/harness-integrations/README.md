@@ -1,6 +1,6 @@
 # harness-integrations
 
-`harness-integrations` manages BrowserClaw integrations with AI coding harnesses. It has two runtime responsibilities:
+`harness-integrations` manages BrowserOS neo integrations with AI coding harnesses. It has two runtime responsibilities:
 
 - install and remove MCP server entries in each harness's real configuration file;
 - reconcile product-owned agent skills into each harness's global skill directory.
@@ -31,7 +31,7 @@ Both APIs are synchronous. Async callers should use their runtime's blocking-tas
 
 ## Differences from the TypeScript package
 
-- The shared catalog is limited to the seven BrowserClaw harness targets listed above.
+- The shared catalog is limited to the seven BrowserOS neo harness targets listed above.
 - Emitters support JSON, JSONC, and TOML. YAML-only agents are outside this catalog.
 - JSON and JSONC use `jsonc-parser`'s mutable CST so comments and untouched formatting survive edits.
 - TOML uses `toml_edit`, preserving comments that the TypeScript package's TOML serializer loses.

@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Contract-typed BrowserClaw HTTP client.",
+  "description": "Contract-typed BrowserOS neo HTTP client.",
   "scripts": {
     "test": "bun test",
     "typecheck": "tsc --noEmit"

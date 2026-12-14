@@ -6,7 +6,7 @@ import { BROWSERCLAW_MCP_BANNER_CLICKED_EVENT } from '@/lib/constants/analyticsE
 import { track } from '@/lib/metrics/track'
 import { sentry } from '@/lib/sentry/sentry'
 
-const BROWSERCLAW_URL = 'https://browserclaw.ai'
+const BROWSEROS_NEO_URL = 'https://browseros.com/agents/'
 
 /**
  * Permanent BrowserOS neo pitch on the MCP settings page — deliberately no dismiss
@@ -22,10 +22,12 @@ export const BrowserClawMcpBanner: FC = () => {
   const handleClick = async () => {
     track(BROWSERCLAW_MCP_BANNER_CLICKED_EVENT)
     try {
-      await chrome.tabs.create({ url: BROWSERCLAW_URL })
+      await chrome.tabs.create({ url: BROWSEROS_NEO_URL })
     } catch (error) {
       sentry.captureException(error, {
-        extra: { message: 'Failed to open BrowserClaw site from MCP settings' },
+        extra: {
+          message: 'Failed to open BrowserOS neo site from MCP settings',
+        },
       })
     }
   }
