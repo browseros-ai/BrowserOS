@@ -12,6 +12,8 @@ concurrency:
 
 jobs:
   preflight:
+    # Resolve private inputs only from protected public main. Downstream
+    # component publishers and signing jobs trust this dispatch's exact SHA.
     if: >-
       github.repository == 'browseros-ai/BrowserOS' &&
       github.event_name == 'workflow_dispatch' &&

@@ -10,6 +10,13 @@ if [[ -n "${PATCHES_RESERVATION_SHA+x}" ]]; then
   [[ "$PATCHES_RESERVATION_SHA" =~ ^[0-9a-f]{40}$ ]]
   sha="$(git show -s --format='%(trailers:key=Chromium-Patches,valueonly,separator=%x2C)' "$PATCHES_RESERVATION_SHA")"
 elif [[ -z "$sha" ]]; then
+  # Failed-job retries can reuse a successful parent's output. An all-jobs
+  # retry with no saved input must not select today's main for the same run.
+  # Only nightlies reconcile a candidate against a durable reservation first.
+  if [[ "${GITHUB_RUN_ATTEMPT:-}" != 1 && "${1:-}" != --nightly-candidate ]]; then
+    echo "::error::Missing original Chromium patches pin. Re-run failed jobs or start a new dispatch." >&2
+    exit 1
+  fi
   : "${GH_TOKEN:?A read token is required to resolve the Chromium patches}"
   sha="$(gh api repos/browseros-ai/chromium-patches/git/ref/heads/main --jq .object.sha)"
 fi

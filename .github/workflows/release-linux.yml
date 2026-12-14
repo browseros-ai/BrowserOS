@@ -125,6 +125,8 @@ concurrency:
 
 jobs:
   plan:
+    # A direct dispatch can read private patches. Require protected public
+    # main here too so it cannot bypass the product preflight's trust check.
     if: >-
       github.repository == 'browseros-ai/BrowserOS' &&
       github.event_name == 'workflow_dispatch' &&

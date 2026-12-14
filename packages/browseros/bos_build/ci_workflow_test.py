@@ -118,6 +118,7 @@ class ChromiumPatchesWorkflowTest(unittest.TestCase):
                         env={
                             "PATH": tmp + os.pathsep + os.environ["PATH"],
                             "GITHUB_OUTPUT": str(output),
+                            "GITHUB_RUN_ATTEMPT": "1",
                             "GH_TOKEN": "test-credential",
                             "PATCHES_REF": pin,
                             "REPLY_SHA": response,
@@ -131,6 +132,43 @@ class ChromiumPatchesWorkflowTest(unittest.TestCase):
                         "api repos/browseros-ai/chromium-patches/git/ref/heads/main --jq .object.sha"
                     ])
                     self.assertNotIn("test-credential", result.stdout + result.stderr)
+
+    @unittest.skipIf(os.name == "nt", "Release pin resolution runs on Ubuntu")
+    def test_release_reruns_require_the_original_pin_before_component_work(self):
+        pin = "a" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "output"
+            gh = Path(tmp) / "gh"
+            gh.write_text('#!/bin/bash\ntouch "$GITHUB_OUTPUT.lookup"\necho ' + "b" * 40 + "\n")
+            gh.chmod(0o755)
+            for name in ("browseros", "browserclaw", "linux", "windows", "macos"):
+                jobs = self.workflow(f"release-{name}")["jobs"]
+                producer = "plan" if "plan" in jobs else "preflight"
+                dependent = "server" if producer == "preflight" else "build"
+                self.assertIn(producer, jobs[dependent]["needs"])
+                step = next(s for s in jobs[producer]["steps"] if s.get("id") == "patches")
+                # A called platform can still receive its successful parent's
+                # output on a failed-jobs retry. Standalone inputs also survive.
+                for original in (("", pin) if producer == "plan" else ("",)):
+                    with self.subTest(workflow=name, original=original):
+                        output.write_text("")
+                        (Path(tmp) / "output.lookup").unlink(missing_ok=True)
+                        result = subprocess.run(
+                            ["bash", "-e", "-c", step["run"]],
+                            cwd=REPO_ROOT,
+                            env={
+                                "PATH": tmp + os.pathsep + os.environ["PATH"],
+                                "GH_TOKEN": "test-credential",
+                                "GITHUB_OUTPUT": str(output),
+                                "GITHUB_RUN_ATTEMPT": "2",
+                                "PATCHES_REF": original,
+                            },
+                            capture_output=True,
+                            text=True,
+                        )
+                        self.assertEqual(result.returncode == 0, bool(original), result.stderr)
+                        self.assertEqual(output.read_text(), f"sha={pin}\n" if original else "")
+                        self.assertFalse((Path(tmp) / "output.lookup").exists())
 
     @unittest.skipIf(os.name == "nt", "Nightly transactions run on Ubuntu")
     def test_nightly_rebuild_uses_only_the_original_reservation_pin(self):
@@ -201,7 +239,7 @@ class ChromiumPatchesWorkflowTest(unittest.TestCase):
                             reconcile["env"]["BROWSEROS_NIGHTLY_PATCHES_SHA"],
                             "${{ steps.candidate.outputs.sha }}",
                         )
-                        self.assertEqual(reserved["run"], resolve["run"])
+                        self.assertEqual(resolve["run"], reserved["run"] + " --nightly-candidate")
                         self.assertEqual(reserved["env"], {
                             "PATCHES_RESERVATION_SHA": "${{ steps.transaction.outputs.reservation_sha }}",
                         })

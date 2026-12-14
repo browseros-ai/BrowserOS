@@ -76,6 +76,9 @@ permissions:
 
 jobs:
   build:
+    # Only the two protected nightly callers validate a reservation before
+    # handing it to the persistent signing runner. Its parent must match the
+    # dispatch SHA so another caller cannot choose code for this machine.
     if: >-
       github.repository == 'browseros-ai/BrowserOS' &&
       github.event_name == 'workflow_dispatch' &&

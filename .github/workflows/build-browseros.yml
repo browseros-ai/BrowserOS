@@ -130,6 +130,8 @@ permissions:
 
 jobs:
   build:
+    # The caller can supply a public ref. Bind the checkout to the protected
+    # dispatch SHA so other revisions cannot execute with private build inputs.
     if: >-
       github.repository == 'browseros-ai/BrowserOS' &&
       github.event_name == 'workflow_dispatch' &&
