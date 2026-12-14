@@ -10,7 +10,7 @@ import re
 import subprocess
 
 from ..lib import paths
-from ..lib.patch_metadata import load_patch_yaml, read_patch_text
+from ..lib.patch_metadata import load_feature_registry, load_patch_yaml, read_patch_text
 from ..lib.versions import load_chromium_version, validate_release_chromium_version
 
 
@@ -59,7 +59,7 @@ def load_external_patch_version(root: Path) -> tuple[str, dict[str, str]]:
             or metadata.get("base_version") != version
         ):
             raise ValueError("BASE_COMMIT, CHROMIUM_VERSION, and .store.yaml disagree")
-        _validate_ownership(store)
+        load_feature_registry(store / ".features.yaml")
         load_v8_patch_base(root)
         series_dir = root / "series_patches"
         if not (series_dir / "series").is_file():
@@ -104,21 +104,6 @@ def _reject_symlink(path: Path) -> None:
         raise ValueError(f"symlinks are not supported in patch inputs: {path}")
 
 
-def _validate_ownership(store: Path) -> None:
-    data = load_patch_yaml(store / ".features.yaml")
-    features = data.get("features") if isinstance(data, dict) else None
-    if not isinstance(features, dict) or any(
-        not isinstance(name, str)
-        or not isinstance(feature, dict)
-        or not isinstance(feature.get("files"), list)
-        or not all(isinstance(path, str) for path in feature["files"])
-        for name, feature in features.items()
-    ):
-        raise ValueError(
-            f"{store}/.features.yaml must contain a feature map with file lists"
-        )
-
-
 def load_v8_patch_base(root: Path) -> str | None:
     """Validate the optional nested store without requiring a source checkout."""
     store = root / "v8_patches"
@@ -135,7 +120,7 @@ def load_v8_patch_base(root: Path) -> str | None:
             r"\d+\.\d+\.\d+\.\d+", version
         ):
             raise ValueError(".store.yaml base_version must contain a four-part version")
-        _validate_ownership(store)
+        load_feature_registry(store / ".features.yaml")
     except (OSError, ValueError) as exc:
         raise ValueError(f"Invalid V8 patch store {store}: {exc}") from exc
     return base

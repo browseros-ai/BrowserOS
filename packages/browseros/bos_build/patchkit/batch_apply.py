@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, List, Optional, Tuple
 from ..lib.patch_metadata import load_patch_yaml
 from ..lib.utils import log_info, log_error, log_success, log_warning
 from .extract.utils import run_git_command
+from .git_apply import apply_patch_file
 
 if TYPE_CHECKING:
     from ..core.context import Context
@@ -75,12 +76,10 @@ def check_patch_applies(
     patch_path: Path, chromium_src: Path
 ) -> Tuple[bool, Optional[str]]:
     """Quiet dry-run of one patch (git apply --check); never modifies the tree."""
-    result = run_git_command(
-        ["git", "apply", "--check", "-p1", str(patch_path)], cwd=chromium_src
+    # The batch checker historically uses Git's strict whitespace matching.
+    return apply_patch_file(
+        patch_path, chromium_src, dry_run=True, ignore_whitespace=False, timeout=60
     )
-    if result.returncode == 0:
-        return True, None
-    return False, result.stderr
 
 
 def apply_single_patch(
@@ -119,49 +118,15 @@ def apply_single_patch(
 
     if dry_run:
         success, error = check_patch_applies(patch_path, chromium_src)
-        if success:
-            log_success(f"  ✓ Would apply: {display_path}")
-            return True, None
-        else:
-            log_error(f"  ✗ Would fail: {display_path}")
-            return False, error
     else:
-        # Try standard apply first
-        result = run_git_command(
-            [
-                "git",
-                "apply",
-                "--ignore-whitespace",
-                "--whitespace=nowarn",
-                "-p1",
-                str(patch_path),
-            ],
-            cwd=chromium_src,
-        )
+        success, error = apply_patch_file(patch_path, chromium_src, timeout=60)
 
-        if result.returncode != 0:
-            # Try with 3-way merge
-            result = run_git_command(
-                [
-                    "git",
-                    "apply",
-                    "--ignore-whitespace",
-                    "--whitespace=nowarn",
-                    "-p1",
-                    "--3way",
-                    str(patch_path),
-                ],
-                cwd=chromium_src,
-            )
-
-        if result.returncode == 0:
-            log_success(f"  ✓ Applied: {display_path}")
-            return True, None
-        else:
-            log_error(f"  ✗ Failed: {display_path}")
-            if result.stderr:
-                log_error(f"    {result.stderr}")
-            return False, result.stderr
+    if success:
+        action = "Would apply" if dry_run else "Applied"
+        log_success(f"  ✓ {action}: {display_path}")
+    else:
+        log_error(f"  ✗ {display_path}: {error}")
+    return success, error
 
 
 def create_patch_commit(

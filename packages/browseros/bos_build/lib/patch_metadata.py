@@ -33,3 +33,34 @@ def load_patch_yaml(path: Path) -> Any:
             location = f" at character {position + 1}"
     # Raising outside the handler also keeps the parser out of __context__.
     raise ValueError(f"Invalid YAML in {path}{location}")
+
+
+def load_feature_registry(path: Path) -> dict:
+    """Validate one canonical bpatch registry before filtering or editing it.
+
+    bpatch treats omitted and null features/files as empty. Other falsy
+    values are shape errors, including on entries marked store: false.
+    """
+    data = load_patch_yaml(path)
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: top level must be a mapping")
+    if data.get("features") is None:
+        data["features"] = {}
+    features = data["features"]
+    if not isinstance(features, dict):
+        raise ValueError(f"{path}: 'features' must be a mapping")
+    for index, (name, spec) in enumerate(features.items(), 1):
+        # A malformed key can contain private text. Report its position only.
+        location = f"{path}: feature #{index}"
+        if not isinstance(name, str):
+            raise ValueError(f"{location} name must be a string")
+        if not isinstance(spec, dict):
+            raise ValueError(f"{location} must be a mapping with description/files")
+        if spec.get("files") is None:
+            spec["files"] = []
+        files = spec["files"]
+        if not isinstance(files, list) or not all(
+            isinstance(item, str) for item in files
+        ):
+            raise ValueError(f"{location} files must be a list of paths")
+    return data

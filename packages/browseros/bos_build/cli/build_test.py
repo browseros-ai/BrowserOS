@@ -819,6 +819,47 @@ class PatchRootCliTest(_ProfileMixin):
             self.assertEqual(result.exit_code, 0, combined(result))
             self.assertIn(str(self.external.patch_root.resolve()), result.output)
 
+    def test_plan_and_doctor_agree_on_optional_registry_fields(self):
+        path = self.external.patch_root / "chromium_patches/.features.yaml"
+        with mock.patch(
+            "bos_build.lib.paths.get_package_root", return_value=self.external.root
+        ):
+            for registry in (
+                "{}",
+                "features: null",
+                "features: {one: {description: 'feat: example'}}",
+                "features: {one: {description: 'feat: example', files: null}}",
+            ):
+                with self.subTest(registry=registry):
+                    path.write_text(registry)
+                    plan = invoke("--preset", "debug", "--show-plan")
+                    doctor = runner.invoke(app, ["dev", "doctor"])
+                    self.assertEqual(plan.exit_code, 0, combined(plan))
+                    self.assertEqual(doctor.exit_code, 0, combined(doctor))
+
+    def test_plan_and_doctor_reject_invalid_registry_shapes(self):
+        path = self.external.patch_root / "chromium_patches/.features.yaml"
+        with mock.patch(
+            "bos_build.lib.paths.get_package_root", return_value=self.external.root
+        ):
+            for registry in (
+                "[]",
+                "features: []",
+                "features: false",
+                "features: {one: null}",
+                "features: {one: {files: {}}}",
+                "features: {one: {files: false}}",
+                "features: {one: {store: false, files: [[]]}}",
+            ):
+                with self.subTest(registry=registry):
+                    path.write_text(registry)
+                    plan = invoke("--preset", "debug", "--show-plan")
+                    doctor = runner.invoke(app, ["dev", "doctor"])
+                    self.assertEqual(plan.exit_code, 1, combined(plan))
+                    self.assertEqual(doctor.exit_code, 2, combined(doctor))
+                    self.assertIn(".features.yaml", plan.output)
+                    self.assertIn(".features.yaml", doctor.output)
+
     def test_default_plan_reports_metadata_location_without_yaml_excerpts(self):
         self.external.with_v8_store()
         with mock.patch(

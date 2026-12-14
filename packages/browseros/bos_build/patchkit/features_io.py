@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from ..core.context import Context
-from ..lib.patch_metadata import load_patch_yaml
+from ..lib.patch_metadata import load_feature_registry
 from ..lib.paths import get_feature_registry_path
 from ..lib.utils import log_info, log_success, log_warning
 from .validation import validate_feature_name, validate_description, VALID_PREFIXES
@@ -33,7 +33,7 @@ def load_features_yaml(features_file: Path) -> Dict:
     if not features_file.exists():
         return {"version": "1.0", "features": {}}
 
-    return load_patch_yaml(features_file) or {"version": "1.0", "features": {}}
+    return load_feature_registry(features_file)
 
 
 def save_features_yaml(features_file: Path, data: Dict) -> None:
@@ -216,9 +216,6 @@ def add_files_to_feature(
     """
     features_file = ctx.get_features_yaml_path()
     data = load_features_yaml(features_file)
-
-    if "features" not in data:
-        data["features"] = {}
 
     features = data["features"]
 

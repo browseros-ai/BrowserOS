@@ -23,6 +23,17 @@ TEST_PATCH_ROOT = Path(__file__).resolve().parents[1] / "testdata" / "patch_root
 DEFAULT_CHROMIUM_VERSION = "137.0.7151.69"
 DEFAULT_BUILD_OFFSET = "80"
 
+
+def check_patch(path: str, passed: bool, requirement: str) -> None:
+    """Report a public test expectation without exposing private patch operands.
+
+    unittest can append the compared source even with a custom assertion
+    message. Evaluate comparisons at the call site and pass only a boolean.
+    """
+    if not passed:
+        raise AssertionError(f"{path}: {requirement}")
+
+
 # Realistic-enough sample for branding string replacement tests: contains the
 # brand terms string_replaces.py rewrites and the "Google Play" exception it
 # must preserve.

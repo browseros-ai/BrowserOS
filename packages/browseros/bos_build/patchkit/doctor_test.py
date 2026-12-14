@@ -265,7 +265,7 @@ class FeatureFilterTest(unittest.TestCase):
 
 
 def _fake_git(failing_fragments: set, calls: Optional[List] = None):
-    """run_git_command stand-in failing patches whose path contains a fragment."""
+    """Git subprocess stand-in failing patches whose path contains a fragment."""
 
     def fake(cmd, cwd, **kwargs):
         if calls is not None:
@@ -273,7 +273,7 @@ def _fake_git(failing_fragments: set, calls: Optional[List] = None):
         failed = any(fragment in cmd[-1] for fragment in failing_fragments)
         return SimpleNamespace(
             returncode=1 if failed else 0,
-            stderr="error: patch failed\n" if failed else "",
+            stderr="synthetic-marker" if failed else "",
         )
 
     return fake
@@ -284,7 +284,7 @@ class CheckApplyTest(unittest.TestCase):
         patches = _patches_dir(self, ["chrome/a.cc", "chrome/b.cc", "chrome/orphan.cc"])
         features = {"one": _feature(["chrome/a.cc", "chrome/b.cc"])}
         with mock.patch(
-            "bos_build.patchkit.batch_apply.run_git_command",
+            "bos_build.patchkit.git_apply.subprocess.run",
             _fake_git({"b.cc", "orphan.cc"}),
         ):
             report = check_apply(features, patches, Path("/fake/src"))
@@ -295,14 +295,14 @@ class CheckApplyTest(unittest.TestCase):
         )
         self.assertEqual(report.features_affected, 2)
         self.assertEqual(report.against, "/fake/src")
-        self.assertIn("patch failed", report.failures[0].error)
+        self.assertEqual(report.failures[0].error, "git apply --check exited 1")
 
     def test_markers_excluded_from_apply_set(self):
         patches = _patches_dir(self, ["chrome/a.cc", "chrome/gone.cc.deleted"])
         features = {"one": _feature(["chrome/a.cc", "chrome/gone.cc"])}
         calls = []
         with mock.patch(
-            "bos_build.patchkit.batch_apply.run_git_command", _fake_git(set(), calls)
+            "bos_build.patchkit.git_apply.subprocess.run", _fake_git(set(), calls)
         ):
             report = check_apply(features, patches, Path("/fake/src"))
         self.assertEqual((report.total, report.clean, report.failures), (1, 1, []))
@@ -319,7 +319,7 @@ class CheckApplyTest(unittest.TestCase):
         }
         calls = []
         with mock.patch(
-            "bos_build.patchkit.batch_apply.run_git_command", _fake_git(set(), calls)
+            "bos_build.patchkit.git_apply.subprocess.run", _fake_git(set(), calls)
         ):
             report = check_apply(features, patches, Path("/fake/src"), feature="one")
         self.assertEqual(report.total, 2)
@@ -338,7 +338,7 @@ class CheckApplyTest(unittest.TestCase):
             "zzz": _feature(["chrome/a.cc"]),
         }
         with mock.patch(
-            "bos_build.patchkit.batch_apply.run_git_command", _fake_git({"a.cc"})
+            "bos_build.patchkit.git_apply.subprocess.run", _fake_git({"a.cc"})
         ):
             report = check_apply(features, patches, Path("/fake/src"), feature="zzz")
         self.assertEqual([f.feature for f in report.failures], ["zzz"])

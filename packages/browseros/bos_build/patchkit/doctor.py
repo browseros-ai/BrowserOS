@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Set
 
+from ..lib.patch_metadata import load_feature_registry
 from ..lib.paths import get_patches_dir
 from .batch_apply import MARKER_SUFFIXES, METADATA_ROOT_FILES
 from .features_io import canonical_features_path, patch_backed_features
@@ -199,30 +200,8 @@ def check_repo(
 
 def load_features(patch_root: Path) -> Dict:
     """Load and shape-validate the canonical patch-backed feature map."""
-    from .features_io import load_features_yaml
-
-    features_file = canonical_features_path(patch_root)
-    data = load_features_yaml(features_file)
-    if not isinstance(data, dict):
-        raise ValueError(f"{features_file}: top level must be a mapping")
-    features = data.get("features") or {}
-    if not isinstance(features, dict):
-        raise ValueError(f"{features_file}: 'features' must be a mapping")
-    for index, (name, spec) in enumerate(features.items(), 1):
-        # An invalid key can contain arbitrary private text. Identify the
-        # offending entry by its position in the registry instead.
-        location = f"{features_file}: feature #{index}"
-        if not isinstance(name, str):
-            # yaml parses bare on/yes/true/1 keys as non-strings
-            raise ValueError(f"{location} name must be a string")
-        if not isinstance(spec, dict):
-            raise ValueError(f"{location} must be a mapping with description/files")
-        files = spec.get("files") or []
-        if not isinstance(files, list) or not all(
-            isinstance(entry, str) for entry in files
-        ):
-            raise ValueError(f"{location} files must be a list of paths")
-    return patch_backed_features(features)
+    data = load_feature_registry(canonical_features_path(patch_root))
+    return patch_backed_features(data["features"])
 
 
 def diagnose_repo(patch_root: Path, feature: Optional[str] = None) -> List[Finding]:
