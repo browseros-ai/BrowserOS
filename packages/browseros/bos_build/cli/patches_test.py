@@ -37,15 +37,16 @@ class PatchesEnsureTest(unittest.TestCase):
         self.enterContext(
             mock.patch.object(paths, "default_patch_root", return_value=self.checkout)
         )
-        self.enterContext(
-            mock.patch.dict(
-                os.environ,
-                {
-                    "BROWSEROS_PATCHES_REPO": str(self.remote),
-                    "GIT_CONFIG_GLOBAL": os.devnull,
-                },
-            )
+        # Fixture setup must never inherit a hook's index or real checkout.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(
+            BROWSEROS_PATCHES_REPO=str(self.remote),
+            GIT_CONFIG_GLOBAL=os.devnull,
+            GIT_CONFIG_NOSYSTEM="1",
+            GIT_ALLOW_PROTOCOL="file",
+            LC_ALL="C",
         )
+        self.enterContext(mock.patch.dict(os.environ, env, clear=True))
         git(Path(tmp), "init", "-q", "-b", "main", str(self.remote))
         self.seed = commit(self.remote, "seed")
 
@@ -173,3 +174,122 @@ class PatchesEnsureTest(unittest.TestCase):
         )
         git(self.remote, "switch", "-qc", "new")
         self.ensure(commit(self.remote, "new branch"), "--ref", "new")
+
+    def test_ignores_inherited_git_repository_and_index(self):
+        self.ensure(self.seed)
+        other = self.checkout.parent / "other"
+        git(self.remote, "clone", "-q", str(self.remote), str(other))
+        updated = commit(self.remote, "upstream")
+        env = {
+            "GIT_DIR": str(other / ".git"),
+            "GIT_INDEX_FILE": str(other / ".git/index"),
+        }
+        result = CliRunner().invoke(app, ["patches", "ensure"], env=env)
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(git(other, "rev-parse", "HEAD"), self.seed)
+        self.assertEqual(git(other, "status", "--porcelain"), "")
+        self.assertEqual(git(self.checkout, "rev-parse", "HEAD"), updated)
+        self.assertEqual(git(self.checkout, "status", "--porcelain"), "")
+
+    def test_refuses_a_linked_worktree_before_fetch(self):
+        primary = self.remote.parent / "primary"
+        git(self.remote, "clone", "-q", str(self.remote), str(primary))
+        git(primary, "worktree", "add", "-q", "--detach", str(self.checkout))
+        commit(self.remote, "new version")
+        result = CliRunner().invoke(app, ["patches", "ensure"])
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertIn("separate", result.output)
+        self.assertEqual(git(primary, "rev-parse", "origin/main"), self.seed)
+        self.assertEqual(git(self.checkout, "rev-parse", "HEAD"), self.seed)
+
+    def test_redacts_credentials_from_failed_git_trace(self):
+        env = {
+            "BROWSEROS_PATCHES_REPO": "https://user:dummy-token@localhost/patches",
+            "GIT_TRACE": "1",
+        }
+        result = CliRunner().invoke(app, ["patches", "ensure"], env=env)
+        self.assertEqual(result.exit_code, 1)
+        self.assertNotIn("dummy-token", result.output)
+        self.assertIn("not allowed", result.output)
+
+    def test_preserves_edits_hidden_by_index_flags(self):
+        self.ensure(self.seed)
+        git(self.remote, "commit", "-q", "--allow-empty", "-m", "advance")
+        for flag in ("assume-unchanged", "skip-worktree"):
+            with self.subTest(flag=flag):
+                git(self.checkout, "update-index", f"--{flag}", "patch")
+                (self.checkout / "patch").write_text("local edit")
+                self.assertIn(f"{flag} on patch", self.ensure(self.seed))
+                self.assertIn(
+                    flag, self.ensure(self.seed, "--ref", "main", exit_code=1)
+                )
+                self.assertEqual((self.checkout / "patch").read_text(), "local edit")
+                git(self.checkout, "update-index", f"--no-{flag}", "patch")
+
+    def test_dirty_check_leaves_the_index_byte_for_byte_unchanged(self):
+        self.ensure(self.seed)
+        index = self.checkout / ".git/index"
+        before = index.read_bytes()
+        os.utime(self.checkout / "patch", (100, 100))
+        (self.checkout / "notes").write_text("local")
+        self.assertIn("notes", self.ensure(self.seed))
+        self.assertEqual(index.read_bytes(), before)
+
+    def test_unpublished_commit_keeps_remote_tracking_refs_and_objects(self):
+        self.ensure(self.seed)
+        local = commit(self.checkout, "local")
+        commit(self.remote, "remote")
+        before = git(self.checkout, "show-ref")
+        objects = git(self.checkout, "count-objects", "-v")
+        self.assertIn("unpushed", self.ensure(local))
+        self.assertIn("unpushed", self.ensure(local, "--ref", "main", exit_code=1))
+        self.assertEqual(git(self.checkout, "show-ref"), before)
+        self.assertEqual(git(self.checkout, "count-objects", "-v"), objects)
+
+    def test_pins_a_new_tag_only_commit_without_moving_a_local_tag(self):
+        self.ensure(self.seed)
+        git(self.checkout, "tag", "saved", self.seed)
+        git(self.remote, "switch", "-q", "--detach")
+        tagged = commit(self.remote, "tagged only")
+        git(self.remote, "tag", "-a", "saved", "-m", "published")
+        git(self.remote, "switch", "-q", "main")
+        self.ensure(tagged, "--ref", tagged)
+        self.ensure(self.seed, "--ref", self.seed)
+        self.assertEqual(git(self.checkout, "rev-parse", "refs/tags/saved"), self.seed)
+
+    def test_applies_an_override_without_repointing_origin(self):
+        self.ensure(self.seed)
+        alternate = self.remote.parent / "alternate"
+        git(self.remote.parent, "init", "-q", "-b", "main", str(alternate))
+        pin = commit(alternate, "from alternate")
+        with mock.patch.dict(os.environ, BROWSEROS_PATCHES_REPO=str(alternate)):
+            self.ensure(pin, "--ref", pin)
+        self.assertEqual(
+            git(self.checkout, "remote", "get-url", "origin"), str(self.remote)
+        )
+        self.assertEqual(git(self.checkout, "rev-parse", "origin/main"), self.seed)
+
+    def test_ignored_collision_reports_the_file_and_keeps_head(self):
+        self.ensure(self.seed)
+        (self.checkout / ".git/info/exclude").write_text("draft\n")
+        draft = self.checkout / "draft"
+        draft.write_text("mine")
+        (self.remote / "draft").write_text("upstream")
+        git(self.remote, "add", "draft")
+        tip = commit(self.remote, "starts tracking draft")
+        self.assertIn("draft", self.ensure(self.seed))
+        self.assertIn("draft", self.ensure(self.seed, "--ref", tip, exit_code=1))
+        self.assertEqual(draft.read_text(), "mine")
+        self.assertEqual(git(self.checkout, "rev-parse", "origin/main"), self.seed)
+
+    def test_rejects_a_pin_known_only_to_the_local_object_store(self):
+        self.ensure(self.seed)
+        git(self.checkout, "switch", "-q", "--detach")
+        local = commit(self.checkout, "local tag")
+        git(self.checkout, "tag", "memo")
+        git(self.checkout, "switch", "-q", "main")
+        result = CliRunner().invoke(app, ["patches", "ensure", "--ref", local])
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertIn(local, result.output)
+        self.assertEqual(git(self.checkout, "rev-parse", "HEAD"), self.seed)
+        self.assertEqual(git(self.checkout, "rev-parse", "memo"), local)
