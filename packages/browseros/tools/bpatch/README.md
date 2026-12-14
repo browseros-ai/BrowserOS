@@ -32,10 +32,10 @@ packages/browseros/chromium/    private Git clone, ignored by BrowserOS
 └── series_patches/
 ```
 
-Use `--store` for worktree-specific commands. For a persistent default, run
-`bpatch init chromium/chromium_patches` from `packages/browseros`. This writes
-the absolute path to `~/.config/bpatch/config.toml`. Use a long-lived clone
-for that setting so removing a worktree won't break other checkouts.
+Choose how `bpatch` will find the store after you switch to your Chromium source checkout.
+
+- **Per worktree.** From `packages/browseros`, run `export PATCH_STORE="$PWD/chromium/chromium_patches"`. Then add `--store "$PATCH_STORE"` to each command, for example `bpatch --store "$PATCH_STORE" status`. The flag applies to one invocation.
+- **Persistent default.** From `packages/browseros` in a long-lived worktree, run `bpatch init chromium/chromium_patches`. This saves the absolute path in `~/.config/bpatch/config.toml`. The examples below that omit `--store` assume this setup.
 
 Checkout aliases are optional and live in the same config file:
 
