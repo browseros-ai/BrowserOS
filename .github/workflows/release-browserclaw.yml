@@ -54,12 +54,17 @@ concurrency:
 
 jobs:
   preflight:
+    if: >-
+      github.repository == 'browseros-ai/BrowserOS' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' && github.ref_protected
     name: Resolve main release
     permissions:
       contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
+      patches_sha: ${{ steps.patches.outputs.sha }}
       build_linux: ${{ steps.selection.outputs.build_linux }}
       build_macos: ${{ steps.selection.outputs.build_macos }}
       build_windows: ${{ steps.selection.outputs.build_windows }}
@@ -145,6 +150,12 @@ jobs:
         with:
           fetch-depth: 0
           ref: ${{ github.sha }}
+
+      - name: Pin Chromium patches before starting any builds
+        id: patches
+        env:
+          GH_TOKEN: ${{ secrets.CHROMIUM_PATCHES_TOKEN }}
+        run: bash .github/scripts/resolve-chromium-patches.sh
 
       - uses: astral-sh/setup-uv@v8.3.2
 
@@ -238,6 +249,7 @@ jobs:
       actions: write
       contents: read
     with:
+      patches-ref: ${{ needs.preflight.outputs.patches_sha }}
       products: browserclaw
       arch: ${{ needs.preflight.outputs.linux_arch }}
       upload_to_r2: true
@@ -257,6 +269,7 @@ jobs:
       actions: write
       contents: read
     with:
+      patches-ref: ${{ needs.preflight.outputs.patches_sha }}
       products: browserclaw
       sign: true
       upload_to_r2: true
@@ -275,6 +288,7 @@ jobs:
     permissions:
       contents: read
     with:
+      patches-ref: ${{ needs.preflight.outputs.patches_sha }}
       products: browserclaw
       arch: ${{ needs.preflight.outputs.macos_arch }}
       # draft-only test builds must not reach Slack, including the lane's

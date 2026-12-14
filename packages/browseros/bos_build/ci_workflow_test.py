@@ -86,6 +86,297 @@ NEO_FINALIZE_CONDITION = (
 )
 
 
+class ChromiumPatchesWorkflowTest(unittest.TestCase):
+    """Exercise the private input contract at the workflow and shell boundaries."""
+
+    @unittest.skipIf(os.name == "nt", "Pin resolution runs on Ubuntu")
+    def test_resolver_freezes_main_once_and_rejects_invalid_pins(self):
+        script = REPO_ROOT / ".github/scripts/resolve-chromium-patches.sh"
+        sha = "a" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Never contact GitHub, including when the local shell is logged in.
+            gh = root / "gh"
+            gh.write_text(
+                '#!/bin/bash\necho "$*" >> "$GITHUB_OUTPUT.calls"\necho "$REPLY_SHA"\n'
+            )
+            gh.chmod(0o755)
+            for pin, response, valid in (
+                ("", sha, True),
+                (sha, "unexpected lookup", True),
+                ("main", sha, False),
+                ("", "truncated", False),
+                ("", sha + "\nsha=other", False),
+            ):
+                with self.subTest(pin=pin, response=response):
+                    output = root / "output"
+                    calls = root / "output.calls"
+                    output.write_text("")
+                    calls.write_text("")
+                    result = subprocess.run(
+                        ["bash", str(script)],
+                        env={
+                            "PATH": tmp + os.pathsep + os.environ["PATH"],
+                            "GITHUB_OUTPUT": str(output),
+                            "GH_TOKEN": "test-credential",
+                            "PATCHES_REF": pin,
+                            "REPLY_SHA": response,
+                        },
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(result.returncode == 0, valid, result.stderr)
+                    self.assertEqual(output.read_text(), f"sha={sha}\n" if valid else "")
+                    self.assertEqual(calls.read_text().splitlines(), [] if pin else [
+                        "api repos/browseros-ai/chromium-patches/git/ref/heads/main --jq .object.sha"
+                    ])
+                    self.assertNotIn("test-credential", result.stdout + result.stderr)
+
+    @staticmethod
+    def workflow(name):
+        return yaml.safe_load((WORKFLOW_DIR / f"{name}.yml").read_text(encoding="utf-8"))
+
+    def test_one_pin_reaches_every_release_and_nightly_lane(self):
+        for product in ("browseros", "browserclaw"):
+            for name, root, lanes in (
+                (f"release-{product}", "preflight", ("linux", "windows", "macos")),
+                (f"nightly-macos-{product}", "transaction", (f"build-{product}",)),
+            ):
+                with self.subTest(workflow=name):
+                    workflow = self.workflow(name)
+                    self.assertEqual(set(workflow.get("on", workflow.get(True))), {"workflow_dispatch"})
+                    jobs = workflow["jobs"]
+                    producer = jobs[root]
+                    resolve, = [
+                        s for s in producer["steps"]
+                        if "resolve-chromium-patches.sh" in s.get("run", "")
+                    ]
+                    self.assertEqual(resolve["env"], {
+                        "GH_TOKEN": "${{ secrets.CHROMIUM_PATCHES_TOKEN }}",
+                    })
+                    self.assertEqual(
+                        producer["outputs"]["patches_sha"], "${{ steps.patches.outputs.sha }}"
+                    )
+                    self.assertEqual(resolve["id"], "patches")
+                    for lane in lanes:
+                        self.assertIn(root, jobs[lane]["needs"])
+                        self.assertEqual(
+                            jobs[lane]["with"]["patches-ref"],
+                            f"${{{{ needs.{root}.outputs.patches_sha }}}}",
+                        )
+                        self.assertEqual(jobs[lane]["secrets"], "inherit")
+
+    def test_platforms_resolve_before_fanout_and_forward_the_named_secret(self):
+        for name in (
+            "release-linux", "release-windows", "release-macos",
+            "build-browseros", "reusable-build-macos-nightly",
+        ):
+            with self.subTest(workflow=name):
+                workflow = self.workflow(name)
+                triggers = workflow.get("on", workflow.get(True))
+                call = triggers["workflow_call"]
+                self.assertTrue(call["inputs"]["patches-ref"]["required"])
+                self.assertTrue(call["secrets"]["CHROMIUM_PATCHES_TOKEN"]["required"])
+                build = workflow["jobs"]["build"]
+                if name.startswith("release-"):
+                    self.assertEqual(
+                        triggers["workflow_dispatch"]["inputs"]["patches-ref"]["default"], ""
+                    )
+                    plan = workflow["jobs"]["plan"]
+                    self.assertIn("plan", build["needs"])
+                    resolve = next(s for s in plan["steps"] if s.get("id") == "patches")
+                    self.assertIn("resolve-chromium-patches.sh", resolve["run"])
+                    self.assertEqual(resolve["env"]["PATCHES_REF"], "${{ inputs.patches-ref }}")
+                    self.assertIn(f"/{name}.yml@refs/heads/main", resolve["env"]["GH_TOKEN"])
+                    self.assertEqual(plan["outputs"]["patches_sha"], "${{ steps.patches.outputs.sha }}")
+                    if name != "release-macos":
+                        self.assertEqual(
+                            build["with"]["patches-ref"], "${{ needs.plan.outputs.patches_sha }}"
+                        )
+                        self.assertEqual(
+                            build["secrets"]["CHROMIUM_PATCHES_TOKEN"],
+                            "${{ secrets.CHROMIUM_PATCHES_TOKEN }}",
+                        )
+                else:
+                    self.assertEqual(set(triggers), {"workflow_call"})
+
+    def test_only_protected_main_dispatches_can_start_full_builds(self):
+        for name, job in (
+            ("release-browseros", "preflight"),
+            ("release-browserclaw", "preflight"),
+            ("nightly-macos-browseros", "transaction"),
+            ("nightly-macos-browserclaw", "transaction"),
+            ("release-linux", "plan"), ("release-windows", "plan"),
+            ("release-macos", "plan"), ("release-macos", "build"),
+            ("build-browseros", "build"), ("reusable-build-macos-nightly", "build"),
+        ):
+            with self.subTest(workflow=name, job=job):
+                guard = self.workflow(name)["jobs"][job]["if"]
+                self.assertIn("github.repository == 'browseros-ai/BrowserOS'", guard)
+                self.assertIn("github.event_name == 'workflow_dispatch'", guard)
+                self.assertIn("github.ref == 'refs/heads/main' && github.ref_protected", guard)
+                if name == "release-macos" and job == "build":
+                    self.assertIn("inputs.ref == github.sha", guard)
+                    self.assertIn("inputs.candidate_sha == github.sha", guard)
+                if name == "reusable-build-macos-nightly":
+                    self.assertIn("inputs.source_sha == github.sha", guard)
+                    for product in ("browseros", "browserclaw"):
+                        self.assertIn(f"/nightly-macos-{product}.yml@refs/heads/main", guard)
+
+    def test_every_store_consumer_has_its_pinned_checkout_first(self):
+        # Discover consumers across workflows so adding a lane without patches fails.
+        for path in WORKFLOW_DIR.glob("*.y*ml"):
+            text = path.read_text(encoding="utf-8")
+            if "browseros build" not in text and "browseros source ensure" not in text:
+                continue
+            for job, spec in yaml.safe_load(text)["jobs"].items():
+                steps = spec.get("steps", [])
+                for index, step in enumerate(steps):
+                    for line in step.get("run", "").splitlines():
+                        if not re.search(r"\bbrowseros (?:build|source ensure)\b", line):
+                            continue
+                        with self.subTest(workflow=path.name, job=job, command=line):
+                            if (path.name, job) == ("bos-build-tests.yml", "tests"):
+                                self.assertRegex(line, r"browseros build (?:--list|.*--show-plan)")
+                                if "--show-plan" in line and (Path(__file__).parent / "testdata/patch_root").is_dir():
+                                    self.assertIn("--patch-root bos_build/testdata/patch_root", line)
+                                continue
+                            prior = steps[:index]
+                            if path.name in ("release-macos.yml", "reusable-build-macos-nightly.yml"):
+                                self.check_mac_patches(path.name, prior)
+                            else:
+                                self.check_hosted_patches(path.name, prior)
+
+    def check_hosted_patches(self, workflow, prior):
+        checkout, = [
+            s for s in prior if s.get("with", {}).get("repository") == "browseros-ai/chromium-patches"
+        ]
+        self.assertEqual(checkout["uses"], "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1")
+        self.assertNotIn("if", checkout)
+        self.assertEqual(checkout["with"]["token"], "${{ secrets.CHROMIUM_PATCHES_TOKEN }}")
+        self.assertEqual(checkout["with"]["path"], "packages/browseros/chromium")
+        self.assertIs(checkout["with"]["persist-credentials"], False)
+        if workflow == "build-browseros.yml":
+            self.assertEqual(checkout["with"]["ref"], "${{ inputs.patches-ref }}")
+            pin = next(s for s in prior if s.get("id") == "pin")
+            self.assertLess(prior.index(checkout), prior.index(pin))
+            self.assertIn('load_chromium_version(Path("packages/browseros/chromium"))', pin["run"])
+        else:
+            self.assertEqual(checkout["with"]["ref"], "${{ steps.patches.outputs.sha }}")
+        mask = next(s for s in prior if s.get("id") == "patches")
+        self.assertLess(prior.index(mask), prior.index(checkout))
+        self.assertIn("core.setSecret", mask["with"]["script"])
+        self.assertTrue(any("GITHUB_STEP_SUMMARY" in s.get("run", "") for s in prior))
+
+    def check_mac_patches(self, workflow, prior):
+        sync = next(i for i, s in enumerate(prior) if s.get("name", "").startswith("Sync build repo"))
+        workspace = next(i for i, s in enumerate(prior) if s.get("id") == "chromium_workspace")
+        ensure, = [
+            s for s in prior[sync + 1:workspace]
+            if s.get("run") == "bash ../../.github/scripts/macos-chromium-patches.sh"
+        ]
+        self.assertNotIn("if", ensure)
+        self.assertEqual(ensure["working-directory"], "${{ steps.inputs.outputs.browseros_repo }}/packages/browseros")
+        self.assertEqual(
+            ensure["env"]["PATCHES_SHA"],
+            "${{ needs.plan.outputs.patches_sha }}" if workflow == "release-macos.yml"
+            else "${{ inputs.patches-ref }}",
+        )
+        self.assertEqual(ensure["env"]["CHROMIUM_PATCHES_TOKEN"], "${{ secrets.CHROMIUM_PATCHES_TOKEN }}")
+        self.assertIn("git remote get-url origin", prior[sync]["run"])
+        self.assertIn("$package_root/chromium/CHROMIUM_VERSION", MACOS_CHROMIUM_WORKSPACE_HELPER.read_text())
+
+    def test_real_patch_proof_requires_both_a_trusted_event_and_a_secret(self):
+        workflow = self.workflow("bos-build-tests")
+        triggers = workflow.get("on", workflow.get(True))
+        self.assertEqual(set(triggers), {"push", "workflow_dispatch", "pull_request"})
+        self.assertEqual(triggers["push"]["branches"], ["main"])
+        self.assertIn(".github/scripts/resolve-chromium-patches.sh", triggers["pull_request"]["paths"])
+        jobs = workflow["jobs"]
+        gate = jobs["patch-access"]
+        self.assertEqual(gate["permissions"], {})
+        self.assertEqual(len(gate["steps"]), 1)
+        probe = gate["steps"][0]
+        self.assertEqual(probe["env"], {"AVAILABLE": "${{ secrets.CHROMIUM_PATCHES_TOKEN != '' }}"})
+        self.assertEqual(gate["outputs"]["available"], "${{ steps.token.outputs.available }}")
+        self.assertEqual(probe["id"], "token")
+        self.assertEqual(probe["run"], 'echo "available=$AVAILABLE" >> "$GITHUB_OUTPUT"')
+        self.assertEqual(
+            " ".join(gate["if"].split()),
+            "github.repository == 'browseros-ai/BrowserOS' && "
+            "github.actor != 'dependabot[bot]' && github.triggering_actor != 'dependabot[bot]' && "
+            "(((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && "
+            "github.ref == 'refs/heads/main' && github.ref_protected) || "
+            "(github.event_name == 'pull_request' && "
+            "github.event.pull_request.head.repo.full_name == github.repository && "
+            "github.event.pull_request.user.login != 'dependabot[bot]' && "
+            """contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), """
+            "github.event.pull_request.author_association)))",
+        )
+        proof = jobs["real-patches"]
+        self.assertEqual(proof["needs"], "patch-access")
+        self.assertEqual(proof["if"], "needs.patch-access.outputs.available == 'true'")
+        self.assertEqual(proof["runs-on"], "ubuntu-latest")
+        self.assertEqual(proof["permissions"], {"contents": "read"})
+        steps = proof["steps"]
+        pin = next(s for s in steps if s.get("id") == "patches")
+        self.assertIn("ref: 'heads/main'", pin["with"]["script"])
+        self.assertIn("core.setOutput('sha', sha)", pin["with"]["script"])
+        checkout = next(s for s in steps if s.get("with", {}).get("repository"))
+        tests = next(s for s in steps if "unittest discover" in s.get("run", ""))
+        plan = next(s for s in steps if "browseros build" in s.get("run", ""))
+        self.assertLess(steps.index(pin), steps.index(checkout))
+        self.assertLess(steps.index(checkout), steps.index(tests))
+        self.assertLess(steps.index(tests), steps.index(plan))
+        self.assertIn("browseros build --preset release --show-plan", plan["run"])
+        for job in ("tests", "windows-git-bootstrap"):
+            self.assertNotIn("CHROMIUM_PATCHES_TOKEN", str(jobs[job]))
+
+    @unittest.skipIf(os.name == "nt", "The persistent runner uses macOS Git")
+    def test_mac_fetch_scopes_credentials_and_checks_head_before_reporting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = root / "chromium"
+            subprocess.run(["git", "init", "-q", str(store)], check=True)
+            subprocess.run(
+                ["git", "-c", "user.name=CI", "-c", "user.email=ci@example.org",
+                 "commit", "-qm", "fixture", "--allow-empty"],
+                cwd=store, check=True,
+            )
+            sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=store, text=True).strip()
+            summary = root / "summary"
+            # Exercise Git's actual credential selection without contacting a remote.
+            uv = root / "uv"
+            uv.write_text(r"""#!/bin/bash
+set -euo pipefail
+test "$*" = "run browseros patches ensure --ref $PATCHES_SHA"
+printf 'url=%s\n\n' "$BROWSEROS_PATCHES_REPO" | git credential fill | grep -qx 'password=test-credential'
+if printf 'url=https://github.com/other/project.git\n\n' | git credential fill; then exit 1; fi
+echo "private Git output"
+""")
+            uv.chmod(0o755)
+            for pin in ("0" * 40, sha):
+                result = subprocess.run(
+                    ["bash", str(REPO_ROOT / ".github/scripts/macos-chromium-patches.sh")],
+                    cwd=root,
+                    env={
+                        "PATH": tmp + os.pathsep + os.environ["PATH"],
+                        "HOME": tmp,
+                        "GIT_CONFIG_NOSYSTEM": "1",
+                        "PATCHES_SHA": pin,
+                        "CHROMIUM_PATCHES_TOKEN": "test-credential",
+                        "GITHUB_STEP_SUMMARY": str(summary),
+                    },
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode == 0, pin == sha, result.stderr)
+                self.assertNotIn("test-credential", result.stdout + result.stderr)
+                self.assertNotIn("private Git output", result.stdout + result.stderr)
+                self.assertEqual(summary.exists(), pin == sha)
+            self.assertEqual(summary.read_text(), f"patches={sha}\n")
+            self.assertNotIn("test-credential", (store / ".git/config").read_text())
+
+
 class ChromiumBuildWorkflowTest(unittest.TestCase):
     REMOVED_RESOURCE_INPUTS = {
         "browseros_server_version",
@@ -267,7 +558,8 @@ class ChromiumBuildWorkflowTest(unittest.TestCase):
             }.isdisjoint(dispatch_inputs)
         )
         self.assertTrue(self.REMOVED_RESOURCE_INPUTS.isdisjoint(inputs))
-        self.assertIn('git checkout --detach "$CANDIDATE_SHA"', sync["run"])
+        self.assertIn('test "$TARGET_REF" = "$GITHUB_SHA"', sync["run"])
+        self.assertIn('git merge-base --is-ancestor "$TARGET_REF" origin/main', sync["run"])
         self.assertIn('git checkout --detach "$TARGET_REF"', sync["run"])
         self.assertIn("git rev-parse HEAD)", sync["run"])
         self.assertEqual(download["uses"], "actions/download-artifact@v8")
@@ -350,7 +642,7 @@ class ChromiumBuildWorkflowTest(unittest.TestCase):
             build["env"]["PROD_MACOS_BROWSERCLAW_PASSKEY_PROFILE_PATH"],
             "${{ steps.macos_signing.outputs.browserclaw_passkey_profile_path }}",
         )
-        self.assertEqual(cleanup["if"], "always()")
+        self.assertEqual(cleanup["if"], "always() && steps.sync.outcome == 'success'")
         self.assertEqual(
             cleanup["env"]["MACOS_SIGNING_STATE_PATH"],
             "${{ steps.macos_signing.outputs.state_path }}",
@@ -1811,11 +2103,11 @@ print(json.dumps({
             '--chromium-src "${{ steps.inputs.outputs.chromium_src }}"',
             build["run"],
         )
-        self.assertEqual(workspace_cleanup["if"], "always()")
+        self.assertEqual(workspace_cleanup["if"], "always() && steps.sync.outcome == 'success'")
         self.assertNotIn("MACOS_CHROMIUM_WORKSPACE_STATE_PATH", workspace_cleanup.get("env", {}))
         self.assertIn("macos-chromium-workspace.sh", workspace_cleanup["run"])
         self.assertIn(" cleanup", workspace_cleanup["run"])
-        self.assertEqual(keychain_cleanup["if"], "always()")
+        self.assertEqual(keychain_cleanup["if"], "always() && steps.sync.outcome == 'success'")
 
 
 class LinuxReleaseSelectionTest(unittest.TestCase):
@@ -1831,7 +2123,7 @@ class LinuxReleaseSelectionTest(unittest.TestCase):
         self, products: str, arch: str, mode: str = "published", *, pinned: bool = False,
         resource_versions: dict[str, str] | None = None,
     ):
-        step = self.workflow["jobs"]["plan"]["steps"][0]
+        step = next(s for s in self.workflow["jobs"]["plan"]["steps"] if s.get("id") == "plan")
         self.assertNotIn("${{", step["run"])
         with tempfile.TemporaryDirectory() as temp_dir:
             output = Path(temp_dir) / "output"
@@ -2749,6 +3041,7 @@ class ProductNightlyWorkflowTest(unittest.TestCase):
                     {
                         "state_ref",
                         "source_sha",
+                        "patches_sha",
                         "reservation_sha",
                         "browser_version",
                         server,
@@ -3052,6 +3345,7 @@ class ProductNightlyWorkflowTest(unittest.TestCase):
             set(triggers["workflow_call"]["inputs"]),
             {
                 "product",
+                "patches-ref",
                 "state_ref",
                 "source_sha",
                 "reservation_sha",

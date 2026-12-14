@@ -7,6 +7,10 @@ name: "Reusable: Chromium Browser Build"
 on:
   workflow_call:
     inputs:
+      patches-ref:
+        description: "Chromium patches commit frozen by the caller"
+        required: true
+        type: string
       platform:
         description: "Target platform: linux or windows"
         required: true
@@ -92,6 +96,8 @@ on:
         description: "Uploaded lane-manifest artifact name"
         value: ${{ jobs.build.outputs.lane-artifact }}
     secrets:
+      CHROMIUM_PATCHES_TOKEN:
+        required: true
       R2_ACCOUNT_ID:
         required: false
       R2_ACCESS_KEY_ID:
@@ -124,6 +130,12 @@ permissions:
 
 jobs:
   build:
+    if: >-
+      github.repository == 'browseros-ai/BrowserOS' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' && github.ref_protected &&
+      (inputs.ref == '' || inputs.ref == github.sha) &&
+      (inputs.candidate-sha == '' || inputs.candidate-sha == github.sha)
     name: build (${{ inputs.product }} ${{ inputs.platform }}-${{ inputs.arch }})
     runs-on: ${{ inputs.runner }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
@@ -228,6 +240,40 @@ jobs:
           test "$(git config --global --get core.preloadindex)" = true
           test "$(git config --global --get depot-tools.allowGlobalGitConfig)" = true
 
+      # Git prints the commit subject on detached checkout, even with advice disabled.
+      - name: Mask the private commit message
+        id: patches
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PATCHES_SHA: ${{ inputs.patches-ref }}
+        with:
+          github-token: ${{ secrets.CHROMIUM_PATCHES_TOKEN }}
+          script: |
+            const repo = {owner: 'browseros-ai', repo: 'chromium-patches'}
+            const sha = process.env.PATCHES_SHA
+            if (!/^[a-f0-9]{40}$/.test(sha)) throw new Error('Expected a Chromium patches commit')
+            const {data} = await github.rest.git.getCommit({...repo, commit_sha: sha})
+            for (const line of data.message.split(/\r?\n/)) {
+              if (line.trim()) core.setSecret(line.trim())
+            }
+
+      - name: Check out pinned Chromium patches
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: browseros-ai/chromium-patches
+          ref: ${{ inputs.patches-ref }}
+          token: ${{ secrets.CHROMIUM_PATCHES_TOKEN }}
+          path: packages/browseros/chromium
+          persist-credentials: false
+
+      - name: Verify and record Chromium patches
+        env:
+          PATCHES_SHA: ${{ inputs.patches-ref }}
+        run: |
+          set -euo pipefail
+          test "$(git -C packages/browseros/chromium rev-parse HEAD)" = "$PATCHES_SHA"
+          echo "patches=$PATCHES_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: Record build source
         id: source
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
@@ -269,8 +315,14 @@ jobs:
         id: pin
         run: |
           set -euo pipefail
-          . packages/browseros/CHROMIUM_VERSION
-          version="$MAJOR.$MINOR.$BUILD.$PATCH"
+          # Parse the private version file as data. Only a numeric version can
+          # be interpolated into the public cache key and runner output file.
+          version="$(uv run --project packages/browseros python -c '
+          from pathlib import Path
+          from bos_build.lib.versions import load_chromium_version
+          print(load_chromium_version(Path("packages/browseros/chromium"))[0])
+          ')"
+          [[ "$version" =~ ^[0-9]+(\.[0-9]+){3}$ ]]
 
           # Keep the checkout outside the workspace so actions/checkout
           # never touches it. pwd -W yields a native path on Windows.
@@ -441,7 +493,9 @@ jobs:
               --toolchain-id "workflow-run=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
             )
           fi
-          uv run browseros build "${args[@]}"
+          # Publish step names only. Compiler errors can quote private patch content.
+          uv run browseros build "${args[@]}" 2>&1 |
+            awk '/^🔧 Running step: [a-zA-Z0-9_-]+[[:space:]]*$/ { print; fflush() }'
 
       - name: Resolve lane artifact name
         id: lane_name

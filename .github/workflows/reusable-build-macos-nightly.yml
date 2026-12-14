@@ -3,6 +3,10 @@ name: "Reusable: Build macOS nightly"
 on:
   workflow_call:
     inputs:
+      patches-ref:
+        description: "Chromium patches commit frozen by the caller"
+        required: true
+        type: string
       product:
         description: Internal product topology key
         required: true
@@ -36,6 +40,8 @@ on:
         description: Actions artifact containing the signed DMG
         value: ${{ jobs.build.outputs.artifact_name }}
     secrets:
+      CHROMIUM_PATCHES_TOKEN:
+        required: true
       BROWSEROS_CONFIG_URL:
         required: true
       CLAW_POSTHOG_KEY:
@@ -70,6 +76,13 @@ permissions:
 
 jobs:
   build:
+    if: >-
+      github.repository == 'browseros-ai/BrowserOS' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' && github.ref_protected &&
+      inputs.source_sha == github.sha &&
+      (github.workflow_ref == 'browseros-ai/BrowserOS/.github/workflows/nightly-macos-browseros.yml@refs/heads/main' ||
+       github.workflow_ref == 'browseros-ai/BrowserOS/.github/workflows/nightly-macos-browserclaw.yml@refs/heads/main')
     name: Build signed ${{ inputs.product }} nightly
     runs-on: [self-hosted, macOS, ARM64, browseros-builder]
     concurrency:
@@ -137,6 +150,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Sync build repo to transaction reservation
+        id: sync
         env:
           BROWSEROS_REPO: ${{ steps.inputs.outputs.browseros_repo }}
           RESERVATION_SHA: ${{ inputs.reservation_sha }}
@@ -152,6 +166,12 @@ jobs:
             state_remote_ref="refs/remotes/origin/$STATE_REF"
             state_refspec="+refs/heads/$STATE_REF:$state_remote_ref"
           fi
+          # Never reset a mirror or a developer checkout configured for a different repository.
+          origin="$(git remote get-url origin)"
+          case "${origin%.git}" in
+            "https://github.com/$GITHUB_REPOSITORY"|"git@github.com:$GITHUB_REPOSITORY"|"ssh://git@github.com/$GITHUB_REPOSITORY") ;;
+            *) echo "::error::BROWSEROS_REPO_PATH must track the public repository"; exit 1 ;;
+          esac
           git fetch origin --tags --prune --prune-tags --force \
             '+refs/heads/main:refs/remotes/origin/main' \
             "$state_refspec"
@@ -168,6 +188,14 @@ jobs:
           test "$(git rev-parse HEAD)" = "$RESERVATION_SHA"
 
       - uses: astral-sh/setup-uv@v8.3.2
+
+      - name: Ensure pinned Chromium patches in the persistent build repo
+        working-directory: ${{ steps.inputs.outputs.browseros_repo }}/packages/browseros
+        shell: bash
+        env:
+          PATCHES_SHA: ${{ inputs.patches-ref }}
+          CHROMIUM_PATCHES_TOKEN: ${{ secrets.CHROMIUM_PATCHES_TOKEN }}
+        run: bash ../../.github/scripts/macos-chromium-patches.sh
 
       - name: Setup disposable Chromium workspace
         id: chromium_workspace
@@ -244,17 +272,19 @@ jobs:
             --root "$(dirname "$CHROMIUM_SRC")" \
             --product "$PRODUCT" \
             --arch arm64
+          # Publish step names only. Compiler errors can quote private patch content.
           uv run browseros build \
             --profile nightly-macos \
             --product "$PRODUCT" \
             --arch arm64 \
             --resource-mode published \
-            --chromium-src "$CHROMIUM_SRC"
+            --chromium-src "$CHROMIUM_SRC" 2>&1 |
+            awk '/^🔧 Running step: [a-zA-Z0-9_-]+[[:space:]]*$/ { print; fflush() }'
 
-      # Both cleanups are unconditional because the self-hosted runner outlives
-      # this job; leaking either resource poisons the next queued product build.
+      # After sync, clean up even on cancellation. Never run a cleanup script
+      # from the old checkout when validation or sync failed.
       - name: Clean up disposable Chromium workspace
-        if: always()
+        if: always() && steps.sync.outcome == 'success'
         shell: bash
         run: |
           set -euo pipefail
@@ -262,7 +292,7 @@ jobs:
           if [ -f "$script" ]; then bash "$script" cleanup; fi
 
       - name: Clean up macOS signing keychain
-        if: always()
+        if: always() && steps.sync.outcome == 'success'
         env:
           MACOS_SIGNING_STATE_PATH: ${{ steps.macos_signing.outputs.state_path }}
         shell: bash

@@ -1,6 +1,9 @@
 name: Build System Tests
 
 on:
+  workflow_dispatch:
+  push:
+    branches: [main]
   pull_request:
     branches:
       - main
@@ -12,7 +15,9 @@ on:
       - "packages/browseros/pyproject.toml"
       - "packages/browseros/uv.lock"
       - "tools/release_secrets/**"
+      - ".github/scripts/macos-chromium-patches.sh"
       - ".github/scripts/macos-chromium-workspace.sh"
+      - ".github/scripts/resolve-chromium-patches.sh"
       - ".github/scripts/macos-signing-keychain.sh"
       - ".github/workflows/bos-build-tests.yml"
       - ".github/workflows/build-browseros.yml"
@@ -36,6 +41,93 @@ on:
       - ".github/workflows/release-windows.yml"
 
 jobs:
+  # Job conditions cannot read secrets. Keep the boolean probe independent of
+  # repository code so a PR cannot write its own authorization output.
+  patch-access:
+    if: >-
+      github.repository == 'browseros-ai/BrowserOS' &&
+      github.actor != 'dependabot[bot]' && github.triggering_actor != 'dependabot[bot]' &&
+      (((github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+        github.ref == 'refs/heads/main' && github.ref_protected) ||
+       (github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        github.event.pull_request.user.login != 'dependabot[bot]' &&
+        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)))
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      available: ${{ steps.token.outputs.available }}
+    steps:
+      - id: token
+        env:
+          AVAILABLE: ${{ secrets.CHROMIUM_PATCHES_TOKEN != '' }}
+        run: echo "available=$AVAILABLE" >> "$GITHUB_OUTPUT"
+
+  real-patches:
+    name: bos_build / real Chromium patches
+    needs: patch-access
+    if: needs.patch-access.outputs.available == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Git prints the commit subject on detached checkout, even with advice disabled.
+      - name: Pin Chromium patches and mask the private commit message
+        id: patches
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          github-token: ${{ secrets.CHROMIUM_PATCHES_TOKEN }}
+          script: |
+            const repo = {owner: 'browseros-ai', repo: 'chromium-patches'}
+            const sha = (await github.rest.git.getRef({...repo, ref: 'heads/main'})).data.object.sha
+            if (!/^[a-f0-9]{40}$/.test(sha)) throw new Error('Expected a Chromium patches commit')
+            const {data} = await github.rest.git.getCommit({...repo, commit_sha: sha})
+            for (const line of data.message.split(/\r?\n/)) {
+              if (line.trim()) core.setSecret(line.trim())
+            }
+            core.setOutput('sha', sha)
+
+      - name: Check out pinned Chromium patches
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: browseros-ai/chromium-patches
+          ref: ${{ steps.patches.outputs.sha }}
+          token: ${{ secrets.CHROMIUM_PATCHES_TOKEN }}
+          path: packages/browseros/chromium
+          persist-credentials: false
+
+      - name: Verify and record Chromium patches
+        env:
+          PATCHES_SHA: ${{ steps.patches.outputs.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git -C packages/browseros/chromium rev-parse HEAD)" = "$PATCHES_SHA"
+          echo "patches=$PATCHES_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: astral-sh/setup-uv@v8.3.2
+
+      # Failed patch assertions can include entire source hunks in the traceback.
+      - name: Run bos_build tests with real Chromium patches
+        working-directory: packages/browseros
+        run: |
+          if ! uv run python -m unittest discover -s bos_build -t . -p "*_test.py" >/dev/null 2>&1; then
+            echo "::error::bos_build tests failed with the pinned Chromium patches"
+            exit 1
+          fi
+
+      - name: Check the release plan without a Chromium checkout
+        working-directory: packages/browseros
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The release preset owns the build type. Only publish the numeric pin.
+          uv run browseros build --preset release --show-plan 2>/dev/null |
+            grep -E '^Chromium version: [0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'
+
   tests:
     name: bos_build / unittest + ruff
     runs-on: ubuntu-latest

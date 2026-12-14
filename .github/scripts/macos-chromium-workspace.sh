@@ -24,7 +24,7 @@ case "${1:-}" in
     exec uv run --project "$package_root" browseros source workspace \
       --base-src "${base_src/#\~/$HOME}" \
       --products "$products" \
-      --version-file "${BROWSEROS_CHROMIUM_VERSION_FILE:-$package_root/CHROMIUM_VERSION}" \
+      --version-file "${BROWSEROS_CHROMIUM_VERSION_FILE:-$package_root/chromium/CHROMIUM_VERSION}" \
       --runner-temp "$RUNNER_TEMP" \
       --run-tag "$run_tag"
     ;;
