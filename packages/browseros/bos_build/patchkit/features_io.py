@@ -10,9 +10,9 @@ from ..lib.utils import log_info, log_success, log_warning
 from .validation import validate_feature_name, validate_description, VALID_PREFIXES
 
 
-def canonical_features_path(root_dir: Path) -> Path:
-    """Return the canonical feature registry path for a BrowserOS package root."""
-    return get_feature_registry_path(root_dir)
+def canonical_features_path(patch_root: Path) -> Path:
+    """Return the canonical feature registry path for the selected patch store."""
+    return get_feature_registry_path(patch_root)
 
 
 def is_patch_backed_feature(spec: object) -> bool:

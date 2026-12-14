@@ -8,7 +8,8 @@ from types import SimpleNamespace
 from typing import Dict, List, Optional
 from unittest import mock
 
-from bos_build.lib.paths import get_package_root
+from bos_build.lib.paths import default_patch_root
+from bos_build.lib.testing import TEST_PATCH_ROOT
 from bos_build.patchkit.features_io import canonical_features_path
 from bos_build.patchkit.doctor import (
     ApplyFailure,
@@ -497,9 +498,10 @@ class LoadFeaturesTest(unittest.TestCase):
 
 class RepoTruthTest(unittest.TestCase):
     def test_repo_features_consistent_with_patches(self):
+        root = default_patch_root()
         errors = [
             finding
-            for finding in diagnose_repo(get_package_root())
+            for finding in diagnose_repo(root if root.exists() else TEST_PATCH_ROOT)
             if finding.severity == "error"
         ]
         self.assertEqual(

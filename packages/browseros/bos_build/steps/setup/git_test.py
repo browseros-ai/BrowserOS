@@ -32,9 +32,8 @@ class GitSetupValidateTest(unittest.TestCase):
             tempfile.TemporaryDirectory() as root_tmp,
         ):
             root = MockBrowserOSRoot(Path(root_tmp))
-            (root.root / "CHROMIUM_VERSION").unlink()
             ctx = make_context(MockChromium(Path(chromium_tmp)), root)
-            self.assertEqual(ctx.chromium_version, "")
+            ctx.chromium_version = ""
             with self.assertRaises(ValidationError):
                 GitSetupModule().validate(ctx)
 

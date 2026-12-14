@@ -177,7 +177,7 @@ def doctor(
     """
     import yaml
 
-    from ..lib.paths import get_package_root
+    from ..lib.paths import default_patch_root, get_patches_dir, require_patch_root
     from ..patchkit.doctor import (
         build_report,
         check_apply,
@@ -193,9 +193,9 @@ def doctor(
         )
         raise typer.Exit(2)
 
-    root = get_package_root()
-    patches_dir = root / "chromium_patches"
     try:
+        root = require_patch_root(default_patch_root())
+        patches_dir = get_patches_dir(root)
         features = load_features(root)
         findings = check_repo(features, patches_dir, feature)
         apply_report = (

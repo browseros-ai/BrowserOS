@@ -29,24 +29,27 @@ class PatchSourceTest(unittest.TestCase):
             chromium_version="158.0.8127.18",
             build_offset="999",
             browseros_version="9.9.9.9",
-        ).with_patch_store()
+        )
 
     def _context(self, **kwargs):
-        return Context(root_dir=self.main.root, patch_root=self.external.root, **kwargs)
+        return Context(
+            root_dir=self.main.root, patch_root=self.external.patch_root, **kwargs
+        )
 
     def test_patch_package_changes_upstream_inputs_only(self):
         ctx = self._context()
         self.assertEqual(ctx.chromium_version, "158.0.8127.18")
         self.assertEqual(
-            ctx.get_patches_dir(), self.external.root.resolve() / "chromium_patches"
+            ctx.get_patches_dir(),
+            self.external.patch_root.resolve() / "chromium_patches",
         )
         self.assertEqual(
             ctx.get_series_patches_dir(),
-            self.external.root.resolve() / "series_patches",
+            self.external.patch_root.resolve() / "series_patches",
         )
         self.assertEqual(
             ctx.get_features_yaml_path(),
-            self.external.root.resolve() / "chromium_patches/.features.yaml",
+            self.external.patch_root.resolve() / "chromium_patches/.features.yaml",
         )
         self.assertEqual(resolve_base_commit(ctx, None), "a" * 40)
         self.assertEqual(ctx.browseros_build_offset, "258")
@@ -69,12 +72,12 @@ class PatchSourceTest(unittest.TestCase):
             )
         )
 
-    def test_default_package_remains_unchanged(self):
+    def test_default_store_is_nested_in_the_build_package(self):
         ctx = Context(root_dir=self.main.root)
-        self.assertFalse(ctx.uses_external_patches)
+        self.assertEqual(ctx.get_patch_root(), self.main.root.resolve() / "chromium")
         self.assertEqual(ctx.chromium_version, "155.0.8081.12")
         self.assertEqual(
-            ctx.get_patches_dir(), self.main.root.resolve() / "chromium_patches"
+            ctx.get_patches_dir(), self.main.root.resolve() / "chromium/chromium_patches"
         )
 
     def test_explicit_version_cannot_override_external_pin(self):
@@ -84,19 +87,23 @@ class PatchSourceTest(unittest.TestCase):
     def test_mismatched_pin_is_rejected(self):
         for name in ("BASE_COMMIT", "CHROMIUM_VERSION"):
             with self.subTest(name=name):
-                path = self.external.root / name
+                path = self.external.patch_root / name
                 before = path.read_text()
                 path.write_text(
                     "b" * 40 if name == "BASE_COMMIT" else before.replace("158", "159")
                 )
                 with self.assertRaisesRegex(ValueError, "disagree"):
-                    load_external_patch_version(self.external.root)
+                    load_external_patch_version(self.external.patch_root)
                 path.write_text(before)
 
     def test_incomplete_package_is_rejected(self):
-        for name in ("chromium_patches/.features.yaml", "series_patches/series"):
+        for name in (
+            "CHROMIUM_VERSION",
+            "chromium_patches/.features.yaml",
+            "series_patches/series",
+        ):
             with self.subTest(name=name):
-                path = self.external.root / name
+                path = self.external.patch_root / name
                 before = path.read_text()
                 path.unlink()
                 with self.assertRaisesRegex(ValueError, "Invalid Chromium patch root"):
@@ -104,8 +111,8 @@ class PatchSourceTest(unittest.TestCase):
                 path.write_text(before)
 
     def test_common_and_all_platform_series_reject_outside_paths(self):
-        series = self.external.root / "series_patches"
-        outside = self.external.root.parent / "outside.patch"
+        series = self.external.patch_root / "series_patches"
+        outside = self.external.patch_root.parent / "outside.patch"
         outside.write_text("external patch bytes")
         for name in ("series", "series.macos", "series.windows", "series.linux"):
             for entry in (
@@ -128,7 +135,7 @@ class PatchSourceTest(unittest.TestCase):
                     path.write_text("")
 
     def test_contained_series_with_comments_remain_valid(self):
-        series = self.external.root / "series_patches"
+        series = self.external.patch_root / "series_patches"
         (series / "nested").mkdir()
         (series / "nested/fix.patch").write_text("patch bytes")
         (series / "series.macos").write_text(
@@ -139,7 +146,7 @@ class PatchSourceTest(unittest.TestCase):
     def test_external_input_symlinks_are_rejected(self):
         self.external.with_v8_store()
         self.external.add_patch("chrome/example.cc", "patch")
-        nested = self.external.root / "series_patches/nested"
+        nested = self.external.patch_root / "series_patches/nested"
         nested.mkdir()
         for name in (
             "CHROMIUM_VERSION",
@@ -151,8 +158,8 @@ class PatchSourceTest(unittest.TestCase):
             "v8_patches/.store.yaml",
         ):
             with self.subTest(name=name):
-                path = self.external.root / name
-                target = self.external.root.parent / "link-target"
+                path = self.external.patch_root / name
+                target = self.external.patch_root.parent / "link-target"
                 path.rename(target)
                 path.symlink_to(target, target_is_directory=target.is_dir())
                 with self.assertRaisesRegex(ValueError, "symlinks are not supported"):
@@ -161,14 +168,14 @@ class PatchSourceTest(unittest.TestCase):
                 target.rename(path)
 
     def test_package_root_symlink_resolves_to_valid_package(self):
-        alias = self.external.root.parent / "alias"
-        alias.symlink_to(self.external.root, target_is_directory=True)
+        alias = self.external.patch_root.parent / "alias"
+        alias.symlink_to(self.external.patch_root, target_is_directory=True)
         ctx = Context(root_dir=self.main.root, patch_root=alias)
-        self.assertEqual(ctx.get_patch_root(), self.external.root.resolve())
+        self.assertEqual(ctx.get_patch_root(), self.external.patch_root.resolve())
 
     def test_v8_metadata_is_validated_without_a_checkout(self):
         self.external.with_v8_store()
-        store = self.external.root / "v8_patches"
+        store = self.external.patch_root / "v8_patches"
         self._context()
         cases = (
             (".store.yaml", None),
@@ -197,8 +204,8 @@ class PatchSourceTest(unittest.TestCase):
 
         chromium = MockChromium(self.external.root.parent / "chromium").with_git()
         base = chromium._git("rev-parse", "HEAD").stdout.strip()
-        (self.external.root / "BASE_COMMIT").write_text(base)
-        (self.external.root / "chromium_patches/.store.yaml").write_text(
+        (self.external.patch_root / "BASE_COMMIT").write_text(base)
+        (self.external.patch_root / "chromium_patches/.store.yaml").write_text(
             yaml.safe_dump(
                 {
                     "base_commit": base,
@@ -219,19 +226,21 @@ class PatchSourceTest(unittest.TestCase):
         chromium._git("update-index", "--add", "--cacheinfo", "160000", "b" * 40, "v8")
         chromium._git("commit", "-m", "pin V8")
         base = chromium._git("rev-parse", "HEAD").stdout.strip()
-        (self.external.root / "BASE_COMMIT").write_text(base)
-        validate_v8_gitlink(self.external.root, chromium.src)
+        (self.external.patch_root / "BASE_COMMIT").write_text(base)
+        validate_v8_gitlink(self.external.patch_root, chromium.src)
 
     def test_missing_revision_defers_only_until_provisioning(self):
         self.external.with_v8_store()
         chromium = MockChromium(self.external.root.parent / "chromium").with_git()
-        validate_v8_gitlink(self.external.root, chromium.src, allow_missing_base=True)
+        validate_v8_gitlink(
+            self.external.patch_root, chromium.src, allow_missing_base=True
+        )
         with self.assertRaisesRegex(ValueError, "unavailable for V8 validation"):
-            validate_v8_gitlink(self.external.root, chromium.src)
+            validate_v8_gitlink(self.external.patch_root, chromium.src)
 
     def test_resume_architecture_clone_keeps_external_pin(self):
         sibling = _context_for_arch(self._context(), "arm64")
-        self.assertEqual(sibling.get_patch_root(), self.external.root.resolve())
+        self.assertEqual(sibling.get_patch_root(), self.external.patch_root.resolve())
         self.assertEqual(sibling.chromium_version, "158.0.8127.18")
 
 

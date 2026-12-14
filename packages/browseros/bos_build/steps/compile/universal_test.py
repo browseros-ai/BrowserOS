@@ -10,7 +10,7 @@ from unittest import mock
 from . import universal
 from .universal import UNIVERSAL_ARCHITECTURES, MergeUniversalModule
 from ...core.context import Context
-from ...lib.testing import MockBrowserOSRoot
+from ...lib.testing import TEST_PATCH_ROOT
 from ...core.resume import ResumeState, checkpoint_path, write_step_checkpoint
 from ...core.step import Step, ValidationError, all_steps
 
@@ -28,12 +28,9 @@ class _SignStep(Step):
 
 
 def _universal_ctx(chromium_src: Path) -> Context:
-    package = MockBrowserOSRoot(
-        chromium_src / "patches", chromium_version="158.0.8127.18"
-    ).with_patch_store()
     return Context(
         chromium_src=chromium_src,
-        patch_root=package.root,
+        patch_root=TEST_PATCH_ROOT,
         architecture="universal",
         build_type="release",
     )

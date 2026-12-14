@@ -74,6 +74,8 @@ class BatchApplyTest(unittest.TestCase):
             Context,
             SimpleNamespace(
                 chromium_src=self.repo,
+                get_patch_root=lambda: self.root,
+                get_base_commit_path=lambda: self.root / "BASE_COMMIT",
                 get_patches_dir=lambda: self.patches_dir,
             ),
         )
@@ -101,6 +103,7 @@ class BatchApplyTest(unittest.TestCase):
             Context,
             SimpleNamespace(
                 chromium_src=self.repo,
+                get_patch_root=lambda: self.root,
                 get_patches_dir=lambda: self.root / "nope",
             ),
         )

@@ -17,9 +17,9 @@ import yaml
 
 from ..core.context import Context
 from ..core.products import get_product_descriptor
-from .versions import load_chromium_version
-from .paths import get_feature_registry_path
+from .paths import default_patch_root, get_feature_registry_path
 
+TEST_PATCH_ROOT = Path(__file__).resolve().parents[1] / "testdata" / "patch_root"
 DEFAULT_CHROMIUM_VERSION = "137.0.7151.69"
 DEFAULT_BUILD_OFFSET = "80"
 
@@ -151,8 +151,8 @@ class MockChromium:
 class MockBrowserOSRoot:
     """Minimal fake of the packages/browseros root (ctx.root_dir).
 
-    The constructor writes the version files Context.__post_init__ reads;
-    patches, replacement files, and config files are opt-in.
+    Each package has a valid empty patch clone. Individual patch contents,
+    replacement files and build configuration are opt-in.
     """
 
     def __init__(
@@ -161,11 +161,23 @@ class MockBrowserOSRoot:
         chromium_version: str = DEFAULT_CHROMIUM_VERSION,
         build_offset: str = DEFAULT_BUILD_OFFSET,
         browseros_version: str = "0.31.0.0",
+        base_commit: str = "a" * 40,
     ):
         self.root = root
         root.mkdir(parents=True, exist_ok=True)
 
-        _write_version_file(root / "CHROMIUM_VERSION", chromium_version)
+        self.patch_root = default_patch_root(root)
+        _write_version_file(self.patch_root / "CHROMIUM_VERSION", chromium_version)
+        (self.patch_root / "BASE_COMMIT").write_text(base_commit + "\n")
+        self.write_features_yaml({})
+        (self.patch_root / "chromium_patches" / ".store.yaml").write_text(
+            yaml.safe_dump(
+                {"base_commit": base_commit, "base_version": chromium_version}
+            )
+        )
+        series = self.patch_root / "series_patches" / "series"
+        series.parent.mkdir(parents=True, exist_ok=True)
+        series.write_text("")
 
         offset_file = root / "bos_build" / "config" / "BROWSEROS_BUILD_OFFSET"
         offset_file.parent.mkdir(parents=True, exist_ok=True)
@@ -177,22 +189,9 @@ class MockBrowserOSRoot:
             prefix="BROWSEROS_",
         )
 
-    def with_patch_store(self, base_commit: str = "a" * 40) -> "MockBrowserOSRoot":
-        """Add the coherent pin/store/ownership/series inputs of a patch package."""
-        (self.root / "BASE_COMMIT").write_text(base_commit + "\n")
-        version, _ = load_chromium_version(self.root)
-        self.write_features_yaml({})
-        (self.root / "chromium_patches" / ".store.yaml").write_text(
-            yaml.safe_dump({"base_commit": base_commit, "base_version": version})
-        )
-        series = self.root / "series_patches" / "series"
-        series.parent.mkdir()
-        series.write_text("")
-        return self
-
     def with_v8_store(self, base_commit: str = "b" * 40) -> "MockBrowserOSRoot":
         """Add a valid optional V8 store to the test patch package."""
-        store = self.root / "v8_patches"
+        store = self.patch_root / "v8_patches"
         store.mkdir()
         (store / ".store.yaml").write_text(
             yaml.safe_dump(
@@ -207,7 +206,7 @@ class MockBrowserOSRoot:
 
     def add_patch(self, relative_path: str, content: str) -> Path:
         """Create a patch file under chromium_patches/ and return its path."""
-        path = self.root / "chromium_patches" / relative_path
+        path = self.patch_root / "chromium_patches" / relative_path
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content)
         return path
@@ -228,7 +227,7 @@ class MockBrowserOSRoot:
 
     def write_features_yaml(self, features: Dict) -> Path:
         """Write the canonical feature registry wrapping the given features mapping."""
-        path = get_feature_registry_path(self.root)
+        path = get_feature_registry_path(self.patch_root)
         path.parent.mkdir(parents=True, exist_ok=True)
         with open(path, "w") as f:
             yaml.safe_dump(

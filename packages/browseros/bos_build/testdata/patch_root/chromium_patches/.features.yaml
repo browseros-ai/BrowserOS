@@ -1,0 +1,22 @@
+# Synthetic metadata for the public build-plan and bpatch store tests.
+version: "1.0"
+features:
+  browseros-core:
+    description: "chore: empty fixture"
+    files: []
+  build-resources:
+    description: "resource: bos_build outputs"
+    store: false
+    files:
+      - chrome/BROWSEROS_VERSION
+      - chrome/VERSION
+      - chrome/app/chromium_strings.grd
+      - chrome/app/settings_chromium_strings.grdp
+      - chrome/app/theme/chromium/
+      - chrome/app/theme/default_100_percent/chromium/
+      - chrome/app/theme/default_200_percent/chromium/
+      - chrome/browser/browseros/claw_server/resources/
+      - chrome/browser/browseros/server/resources/
+      - chrome/browser/browseros/onboarding/resources/
+      - chrome/enterprise_companion/branding.gni
+      - chrome/updater/branding.gni

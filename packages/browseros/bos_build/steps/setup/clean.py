@@ -67,6 +67,7 @@ class CleanModule(Step):
                 chromium_src=ctx.chromium_src,
                 architecture=architecture,
                 build_type=ctx.build_type,
+                artifact_only=ctx.artifact_only,
                 product=ctx.product,
             )
             out_path = out_ctx.chromium_src / out_ctx.out_dir

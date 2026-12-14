@@ -122,7 +122,7 @@ def add_file_to_replacements(
         )
         return False
 
-    ctx = Context(root_dir=root_dir, chromium_src=chromium_src)
+    ctx = Context(root_dir=root_dir, chromium_src=chromium_src, artifact_only=True)
     replacement_dir = ctx.get_chromium_replace_roots()[1]
     dest_file = replacement_dir / relative_path
 

@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Set
 
+from ..lib.paths import get_patches_dir
 from .batch_apply import MARKER_SUFFIXES, METADATA_ROOT_FILES
 from .features_io import canonical_features_path, patch_backed_features
 from .validation import validate_description, validate_feature_name
@@ -196,11 +197,11 @@ def check_repo(
     return sorted(findings, key=lambda f: (f.check, f.feature or "", f.path or ""))
 
 
-def load_features(root_dir: Path) -> Dict:
+def load_features(patch_root: Path) -> Dict:
     """Load and shape-validate the canonical patch-backed feature map."""
     from .features_io import load_features_yaml
 
-    features_file = canonical_features_path(root_dir)
+    features_file = canonical_features_path(patch_root)
     data = load_features_yaml(features_file)
     if not isinstance(data, dict):
         raise ValueError(f"{features_file}: top level must be a mapping")
@@ -228,9 +229,9 @@ def load_features(root_dir: Path) -> Dict:
     return patch_backed_features(features)
 
 
-def diagnose_repo(root_dir: Path, feature: Optional[str] = None) -> List[Finding]:
-    """Repo-local checks against a browseros package root."""
-    return check_repo(load_features(root_dir), root_dir / "chromium_patches", feature)
+def diagnose_repo(patch_root: Path, feature: Optional[str] = None) -> List[Finding]:
+    """Repo-local checks against the selected patch store."""
+    return check_repo(load_features(patch_root), get_patches_dir(patch_root), feature)
 
 
 def check_apply(
@@ -271,7 +272,7 @@ def check_apply(
 
 
 def build_report(
-    root_dir: Path,
+    patch_root: Path,
     features: Dict,
     findings: List[Finding],
     apply_report: Optional[ApplyReport] = None,
@@ -284,10 +285,10 @@ def build_report(
     errors = sum(1 for f in findings if f.severity == "error")
     warnings = sum(1 for f in findings if f.severity == "warning")
     report: Dict = {
-        "root": str(root_dir),
+        "root": str(patch_root),
         "feature": feature,
         "repo": {
-            "patches": len(find_patch_files(root_dir / "chromium_patches")),
+            "patches": len(find_patch_files(get_patches_dir(patch_root))),
             "features": len(features),
             "errors": errors,
             "warnings": warnings,

@@ -4,10 +4,17 @@
 import re
 import unittest
 
-from ...lib.paths import get_package_root
+from ...lib.paths import default_patch_root, get_patches_dir
 
 
-PATCHES = get_package_root() / "chromium_patches"
+PATCHES = get_patches_dir(default_patch_root())
+
+
+def setUpModule() -> None:
+    if not default_patch_root().exists():
+        raise unittest.SkipTest(
+            "Private Chromium patches unavailable. Run 'browseros patches ensure'."
+        )
 
 
 def _patched_source(relative_path: str) -> str:

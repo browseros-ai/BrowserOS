@@ -309,15 +309,12 @@ def apply_all_patches(
     # patches, which may depend on the new inspector interface. This belongs in
     # the required patch step, including debug prep, not optional series patches.
     chromium_store = build_ctx.get_patches_dir()
-    package_root = chromium_store.parent
-    v8_store = package_root / "v8_patches"
+    v8_store = build_ctx.get_patch_root() / "v8_patches"
     stores = []
     if v8_store.exists():
         metadata = yaml.safe_load((v8_store / ".store.yaml").read_text())
         v8_base = metadata["base_commit"]
-        chromium_base = (
-            reset_to or (package_root / "BASE_COMMIT").read_text().strip()
-        )
+        chromium_base = reset_to or build_ctx.get_base_commit_path().read_text().strip()
         pin = run_git_command(
             ["git", "ls-tree", chromium_base, "--", "v8"],
             cwd=build_ctx.chromium_src,

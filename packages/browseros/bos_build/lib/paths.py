@@ -1,9 +1,6 @@
 #!/usr/bin/env python3
 """
-Package root detection for BrowserOS build system
-
-This module provides a single function to find the browseros package root
-directory, regardless of the current working directory.
+Paths for the public build package and its private Chromium patch checkout.
 
 IMPORTANT: This module must have NO local imports to avoid circular dependencies.
 It is imported by both context.py and env.py at module load time.
@@ -45,6 +42,25 @@ def get_package_root() -> Path:
     )
 
 
-def get_feature_registry_path(root_dir: Path) -> Path:
-    """Return the canonical bpatch feature registry for a BrowserOS package root."""
-    return root_dir / "chromium_patches" / ".features.yaml"
+def default_patch_root(package_root: Path | None = None) -> Path:
+    """Locate the per-worktree patch clone, even before patches ensure creates it."""
+    return (package_root or get_package_root()) / "chromium"
+
+
+def require_patch_root(root: Path) -> Path:
+    """Check only at a store reader, so unrelated commands work in public clones."""
+    if not root.is_dir():
+        raise ValueError(
+            f"Missing Chromium patch root {root}. Run 'browseros patches ensure'."
+        )
+    return root
+
+
+def get_patches_dir(patch_root: Path) -> Path:
+    """Directory shared by patch application, extraction and the patch doctor."""
+    return patch_root / "chromium_patches"
+
+
+def get_feature_registry_path(patch_root: Path) -> Path:
+    """Return the canonical bpatch feature registry in the selected patch store."""
+    return get_patches_dir(patch_root) / ".features.yaml"

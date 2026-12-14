@@ -110,16 +110,16 @@ class ReleaseChromiumFloorTest(unittest.TestCase):
     def test_release_external_pin_meets_main_owned_floor(self):
         external = MockBrowserOSRoot(
             self.package.root.parent / "external", chromium_version="158.0.8127.18"
-        ).with_patch_store()
+        )
         ctx = Context(
-            root_dir=self.package.root, patch_root=external.root, build_type="release"
+            root_dir=self.package.root,
+            patch_root=external.patch_root,
+            build_type="release",
         )
         self.assertEqual(ctx.chromium_version, "158.0.8127.18")
 
-    def test_release_synced_internal_pin_meets_floor(self):
-        (self.package.root / "CHROMIUM_VERSION").write_text(
-            "MAJOR=158\nMINOR=0\nBUILD=8127\nPATCH=18\n"
-        )
+    def test_release_default_pin_meets_floor(self):
+        MockBrowserOSRoot(self.package.root, chromium_version="158.0.8127.18")
         self.assertEqual(
             Context(root_dir=self.package.root, build_type="release").chromium_version,
             "158.0.8127.18",
@@ -146,6 +146,14 @@ class ReleaseChromiumFloorTest(unittest.TestCase):
             Context(root_dir=self.package.root, build_type="release").chromium_version,
             "155.0.8059.26",
         )
+
+    def test_publication_does_not_require_the_patch_clone(self):
+        self.package.patch_root.rename(self.package.root / "other")
+        ctx = Context(
+            root_dir=self.package.root, build_type="release", artifact_only=True
+        )
+        self.assertEqual(ctx.chromium_version, "")
+        self.assertEqual(ctx.semantic_version, "0.31.0")
 
     def test_artifact_factories_preserve_their_pin_without_build_validation(self):
         from bos_build.cli import release, ota, ext, release_feeds

@@ -18,10 +18,10 @@ from typing import Dict, Tuple
 from .utils import join_paths
 
 
-def load_chromium_version(root_dir: Path) -> Tuple[str, Dict[str, str]]:
+def load_chromium_version(patch_root: Path) -> Tuple[str, Dict[str, str]]:
     """Parse CHROMIUM_VERSION into ("MAJOR.MINOR.BUILD.PATCH", parts)."""
     version_dict: Dict[str, str] = {}
-    version_file = join_paths(root_dir, "CHROMIUM_VERSION")
+    version_file = join_paths(patch_root, "CHROMIUM_VERSION")
 
     if version_file.exists():
         for line in version_file.read_text().strip().split("\n"):
@@ -53,8 +53,8 @@ def validate_release_chromium_version(
         )
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+", version):
         raise ValueError(f"Invalid selected Chromium version for release: {version!r}")
-    # Resetting the product build offset must not let a release use the older
-    # public patch package. Compare source versions; debug and older layouts
+    # Resetting the product build offset must not let a release use an older
+    # patch package. Compare source versions; debug and older layouts
     # without this policy keep their existing behavior.
     if tuple(map(int, version.split("."))) < tuple(map(int, minimum.split("."))):
         raise ValueError(

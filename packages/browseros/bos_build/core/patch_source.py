@@ -11,11 +11,13 @@ import subprocess
 
 import yaml
 
+from ..lib.paths import require_patch_root
 from ..lib.versions import load_chromium_version
 
 
 def load_external_patch_version(root: Path) -> tuple[str, dict[str, str]]:
     """Validate the selected package's pin, store metadata, and series layout."""
+    require_patch_root(root)
     try:
         # A root symlink is resolved by Context. Links inside the package would
         # let mutable bytes escape the directory fingerprint used for resume.
