@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
+# Even in a debug run, never trace the token check or Git's credential exchange.
+{ set +x; } 2>/dev/null
 set -euo pipefail
+unset "${!GIT_TRACE@}" GIT_CURL_VERBOSE
 
 # The persistent build tree lives outside GITHUB_WORKSPACE. Give only this
 # invocation of patches ensure a read credential, without writing it to a

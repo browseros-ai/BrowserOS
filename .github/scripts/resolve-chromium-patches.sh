@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
+# The read token is step-scoped. Keep it out of shell and API debug logs.
+{ set +x; } 2>/dev/null
 set -euo pipefail
+unset GH_DEBUG
 
 # Resolve before matrix expansion. A called platform must reuse its parent's
 # commit, even if main advances between products, architectures or retries.

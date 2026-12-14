@@ -275,14 +275,12 @@ jobs:
             --root "$(dirname "$CHROMIUM_SRC")" \
             --product "$PRODUCT" \
             --arch arm64
-          # Publish step names only. Compiler errors can quote private patch content.
           uv run browseros build \
             --profile nightly-macos \
             --product "$PRODUCT" \
             --arch arm64 \
             --resource-mode published \
-            --chromium-src "$CHROMIUM_SRC" 2>&1 |
-            awk '/^🔧 Running step: [a-zA-Z0-9_-]+[[:space:]]*$/ { print; fflush() }'
+            --chromium-src "$CHROMIUM_SRC"
 
       # After sync, clean up even on cancellation. Never run a cleanup script
       # from the old checkout when validation or sync failed.

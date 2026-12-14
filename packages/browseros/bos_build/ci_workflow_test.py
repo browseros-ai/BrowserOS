@@ -5,6 +5,7 @@ import json
 import os
 import re
 import runpy
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -114,7 +115,7 @@ class ChromiumPatchesWorkflowTest(unittest.TestCase):
                     output.write_text("")
                     calls.write_text("")
                     result = subprocess.run(
-                        ["bash", str(script)],
+                        ["bash", "-x", str(script)],
                         env={
                             "PATH": tmp + os.pathsep + os.environ["PATH"],
                             "GITHUB_OUTPUT": str(output),
@@ -335,25 +336,25 @@ class ChromiumPatchesWorkflowTest(unittest.TestCase):
                                 self.check_hosted_patches(path.name, prior)
 
     def check_hosted_patches(self, workflow, prior):
+        public, = [s for s in prior if s.get("uses", "").startswith("actions/checkout@")]
+        self.assertNotIn("repository", public["with"])
+        self.assertIs(public["with"]["persist-credentials"], False)
         checkout, = [
-            s for s in prior if s.get("with", {}).get("repository") == "browseros-ai/chromium-patches"
+            s for s in prior if s.get("run") == "bash .github/scripts/checkout-chromium-patches.sh"
         ]
-        self.assertEqual(checkout["uses"], "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1")
+        self.assertLess(prior.index(public), prior.index(checkout))
         self.assertNotIn("if", checkout)
-        self.assertEqual(checkout["with"]["token"], "${{ secrets.CHROMIUM_PATCHES_TOKEN }}")
-        self.assertEqual(checkout["with"]["path"], "packages/browseros/chromium")
-        self.assertIs(checkout["with"]["persist-credentials"], False)
+        self.assertEqual(checkout["shell"], "bash")
+        self.assertEqual(
+            checkout["env"]["CHROMIUM_PATCHES_TOKEN"], "${{ secrets.CHROMIUM_PATCHES_TOKEN }}"
+        )
         if workflow == "build-browseros.yml":
-            self.assertEqual(checkout["with"]["ref"], "${{ inputs.patches-ref }}")
+            self.assertEqual(checkout["env"]["PATCHES_SHA"], "${{ inputs.patches-ref }}")
             pin = next(s for s in prior if s.get("id") == "pin")
             self.assertLess(prior.index(checkout), prior.index(pin))
             self.assertIn('load_chromium_version(Path("packages/browseros/chromium"))', pin["run"])
         else:
-            self.assertEqual(checkout["with"]["ref"], "${{ steps.patches.outputs.sha }}")
-        mask = next(s for s in prior if s.get("id") == "patches")
-        self.assertLess(prior.index(mask), prior.index(checkout))
-        self.assertIn("core.setSecret", mask["with"]["script"])
-        self.assertTrue(any("GITHUB_STEP_SUMMARY" in s.get("run", "") for s in prior))
+            self.assertEqual(checkout["env"]["PATCHES_SHA"], "${{ steps.patches.outputs.sha }}")
 
     def check_mac_patches(self, workflow, prior):
         sync = next(i for i, s in enumerate(prior) if s.get("name", "").startswith("Sync build repo"))
@@ -408,9 +409,9 @@ class ChromiumPatchesWorkflowTest(unittest.TestCase):
         self.assertEqual(proof["permissions"], {"contents": "read"})
         steps = proof["steps"]
         pin = next(s for s in steps if s.get("id") == "patches")
-        self.assertIn("ref: 'heads/main'", pin["with"]["script"])
-        self.assertIn("core.setOutput('sha', sha)", pin["with"]["script"])
-        checkout = next(s for s in steps if s.get("with", {}).get("repository"))
+        self.assertEqual(pin["run"], "bash .github/scripts/resolve-chromium-patches.sh")
+        self.assertEqual(pin["env"]["GH_TOKEN"], "${{ secrets.CHROMIUM_PATCHES_TOKEN }}")
+        checkout = next(s for s in steps if "checkout-chromium-patches.sh" in s.get("run", ""))
         tests = next(s for s in steps if "unittest discover" in s.get("run", ""))
         plan = next(s for s in steps if "browseros build" in s.get("run", ""))
         self.assertLess(steps.index(pin), steps.index(checkout))
@@ -489,6 +490,108 @@ uv() {
                     )
                     self.assertEqual(output.read_text(), f"available={expected}\n")
 
+    @unittest.skipIf(os.name == "nt", "Exercise the hosted Bash helper on a POSIX runner")
+    def test_hosted_fetch_is_exact_quiet_and_leaves_no_credential(self):
+        script = REPO_ROOT / ".github/scripts/checkout-chromium-patches.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source"
+            url = "https://github.com/browseros-ai/chromium-patches.git"
+            git = shutil.which("git")
+            if git is None:
+                self.fail("Git is required for the hosted checkout test")
+            env = {
+                "HOME": tmp, "PATH": os.environ["PATH"], "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_ALLOW_PROTOCOL": "file", "GIT_TERMINAL_PROMPT": "0",
+            }
+
+            def run_git(*args, cwd=source):
+                return subprocess.check_output(
+                    [git, *args], cwd=cwd, env=env, text=True
+                ).strip()
+
+            run_git("init", "-q", "-b", "main", str(source), cwd=root)
+            run_git("config", "--global", f"url.{source.as_uri()}.insteadOf", url)
+            run_git("config", "user.name", "Private Committer")
+            run_git("config", "user.email", "private@example.org")
+            for name in ("private-file", "later-file"):
+                (source / name).write_text("private patch body")
+                run_git("add", name)
+                run_git("commit", "-qm", "private commit subject")
+            first = run_git("rev-parse", "HEAD~1")
+            latest = run_git("rev-parse", "HEAD")
+            token = "synthetic-test-credential"
+            # Instrument the Git process boundary. Check real credential lookup,
+            # emit sensitive diagnostics and simulate a checkout of the wrong ref.
+            wrapper = root / "git"
+            wrapper.write_text(r"""#!/bin/bash
+set -eu
+if [[ "$*" == *synthetic-test-credential* ]]; then touch "$HOME/argv-leak"; exit 1; fi
+if [[ " $* " == *" fetch "* ]]; then
+  result="$(printf 'url=%s\n\n' "$TEST_URL" | "$REAL_GIT" credential fill)"
+  [[ "$result" == *"password=synthetic-test-credential"* ]]
+  if printf 'url=https://github.com/other/project.git\n\n' | "$REAL_GIT" credential fill; then exit 1; fi
+  echo "Private Committer <private@example.org>"
+  echo "private patch body" >&2
+fi
+if [[ "$MISMATCH" == yes && " $* " == *" rev-parse "* ]]; then
+  echo 0000000000000000000000000000000000000000
+  exit 0
+fi
+exec "$REAL_GIT" "$@"
+""")
+            wrapper.chmod(0o755)
+            for index, (pin, debug, mismatch, expected) in enumerate((
+                (first, False, False, first),
+                (first, True, False, first),
+                ("main", True, False, ""),
+                ("0" * 40, False, False, ""),
+                (first, True, True, ""),
+                (latest, False, False, latest),
+            )):
+                with self.subTest(pin=pin, debug=debug, mismatch=mismatch):
+                    workspace = root / str(index)
+                    target = workspace / "packages/browseros/chromium"
+                    target.parent.mkdir(parents=True)
+                    summary = workspace / "summary"
+                    trace = workspace / "trace"
+                    result = subprocess.run(
+                        ["bash", *(["-x"] if debug else []), str(script)],
+                        cwd=workspace,
+                        env={
+                            **env, "PATH": tmp + os.pathsep + env["PATH"],
+                            "REAL_GIT": git, "TEST_URL": url,
+                            "MISMATCH": "yes" if mismatch else "no",
+                            "GITHUB_STEP_SUMMARY": str(summary),
+                            "CHROMIUM_PATCHES_TOKEN": token, "PATCHES_SHA": pin,
+                            **({"GIT_TRACE": str(trace), "GIT_TRACE2_EVENT": str(trace),
+                                "ACTIONS_STEP_DEBUG": "true"} if debug else {}),
+                        },
+                        capture_output=True, text=True,
+                    )
+                    self.assertFalse(trace.exists())
+                    self.assertFalse((root / "argv-leak").exists())
+                    self.assertEqual(result.returncode == 0, bool(expected), result.stderr)
+                    if expected:
+                        self.assertEqual(run_git("rev-parse", "HEAD", cwd=target), expected)
+                        count = 1 if expected == first else 2
+                        self.assertEqual(result.stdout, f"patches={expected} files={count}\n")
+                        self.assertEqual(result.stderr, "")
+                        self.assertEqual(summary.read_text(), f"patches={expected}\n")
+                    else:
+                        self.assertEqual(result.stdout, "")
+                        self.assertEqual(
+                            result.stderr,
+                            f"::error::Chromium patches checkout failed (exit {result.returncode})\n",
+                        )
+                        self.assertFalse(summary.exists())
+                    if (target / ".git").exists():
+                        config = run_git("config", "--local", "--list", cwd=target)
+                        self.assertNotIn("credential", config.lower())
+                        self.assertNotIn(token, config)
+            self.assertFalse((root / ".git-credentials").exists())
+            self.assertNotIn(token, (root / ".gitconfig").read_text())
+
     @unittest.skipIf(os.name == "nt", "The persistent runner uses macOS Git")
     def test_mac_fetch_scopes_credentials_and_checks_head_before_reporting(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -514,7 +617,7 @@ echo "private Git output"
             uv.chmod(0o755)
             for pin in ("0" * 40, sha):
                 result = subprocess.run(
-                    ["bash", str(REPO_ROOT / ".github/scripts/macos-chromium-patches.sh")],
+                    ["bash", "-x", str(REPO_ROOT / ".github/scripts/macos-chromium-patches.sh")],
                     cwd=root,
                     env={
                         "PATH": tmp + os.pathsep + os.environ["PATH"],

@@ -56,38 +56,19 @@ jobs:
         with:
           persist-credentials: false
 
-      # Git prints the commit subject on detached checkout, even with advice disabled.
-      - name: Pin Chromium patches and mask the private commit message
+      - name: Pin Chromium patches for the real-input check
         id: patches
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
-        with:
-          github-token: ${{ secrets.CHROMIUM_PATCHES_TOKEN }}
-          script: |
-            const repo = {owner: 'browseros-ai', repo: 'chromium-patches'}
-            const sha = (await github.rest.git.getRef({...repo, ref: 'heads/main'})).data.object.sha
-            if (!/^[a-f0-9]{40}$/.test(sha)) throw new Error('Expected a Chromium patches commit')
-            const {data} = await github.rest.git.getCommit({...repo, commit_sha: sha})
-            for (const line of data.message.split(/\r?\n/)) {
-              if (line.trim()) core.setSecret(line.trim())
-            }
-            core.setOutput('sha', sha)
+        env:
+          GH_TOKEN: ${{ secrets.CHROMIUM_PATCHES_TOKEN }}
+        run: bash .github/scripts/resolve-chromium-patches.sh
 
-      - name: Check out pinned Chromium patches
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: browseros-ai/chromium-patches
-          ref: ${{ steps.patches.outputs.sha }}
-          token: ${{ secrets.CHROMIUM_PATCHES_TOKEN }}
-          path: packages/browseros/chromium
-          persist-credentials: false
-
-      - name: Verify and record Chromium patches
+      # The checkout action can log private commit metadata in debug mode.
+      - name: Fetch and verify pinned Chromium patches
+        shell: bash
         env:
           PATCHES_SHA: ${{ steps.patches.outputs.sha }}
-        run: |
-          set -euo pipefail
-          test "$(git -C packages/browseros/chromium rev-parse HEAD)" = "$PATCHES_SHA"
-          echo "patches=$PATCHES_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
+          CHROMIUM_PATCHES_TOKEN: ${{ secrets.CHROMIUM_PATCHES_TOKEN }}
+        run: bash .github/scripts/checkout-chromium-patches.sh
 
       - uses: astral-sh/setup-uv@v8.3.2
 

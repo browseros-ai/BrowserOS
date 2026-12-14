@@ -466,9 +466,7 @@ jobs:
                 --toolchain-id "workflow-run=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
               )
             fi
-            # Publish step names only. Compiler errors can quote private patch content.
-            uv run browseros build "${args[@]}" 2>&1 |
-              awk '/^🔧 Running step: [a-zA-Z0-9_-]+[[:space:]]*$/ { print; fflush() }'
+            uv run browseros build "${args[@]}"
           done
 
       # Clean up even on cancellation after sync. A failed sync can leave

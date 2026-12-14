@@ -208,6 +208,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          persist-credentials: false
           ref: ${{ inputs.candidate-sha || inputs.ref || github.sha }}
 
       - name: Verify exact candidate checkout
@@ -242,39 +243,13 @@ jobs:
           test "$(git config --global --get core.preloadindex)" = true
           test "$(git config --global --get depot-tools.allowGlobalGitConfig)" = true
 
-      # Git prints the commit subject on detached checkout, even with advice disabled.
-      - name: Mask the private commit message
-        id: patches
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      # The checkout action can log private commit metadata in debug mode.
+      - name: Fetch and verify pinned Chromium patches
+        shell: bash
         env:
           PATCHES_SHA: ${{ inputs.patches-ref }}
-        with:
-          github-token: ${{ secrets.CHROMIUM_PATCHES_TOKEN }}
-          script: |
-            const repo = {owner: 'browseros-ai', repo: 'chromium-patches'}
-            const sha = process.env.PATCHES_SHA
-            if (!/^[a-f0-9]{40}$/.test(sha)) throw new Error('Expected a Chromium patches commit')
-            const {data} = await github.rest.git.getCommit({...repo, commit_sha: sha})
-            for (const line of data.message.split(/\r?\n/)) {
-              if (line.trim()) core.setSecret(line.trim())
-            }
-
-      - name: Check out pinned Chromium patches
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: browseros-ai/chromium-patches
-          ref: ${{ inputs.patches-ref }}
-          token: ${{ secrets.CHROMIUM_PATCHES_TOKEN }}
-          path: packages/browseros/chromium
-          persist-credentials: false
-
-      - name: Verify and record Chromium patches
-        env:
-          PATCHES_SHA: ${{ inputs.patches-ref }}
-        run: |
-          set -euo pipefail
-          test "$(git -C packages/browseros/chromium rev-parse HEAD)" = "$PATCHES_SHA"
-          echo "patches=$PATCHES_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
+          CHROMIUM_PATCHES_TOKEN: ${{ secrets.CHROMIUM_PATCHES_TOKEN }}
+        run: bash .github/scripts/checkout-chromium-patches.sh
 
       - name: Record build source
         id: source
@@ -495,9 +470,7 @@ jobs:
               --toolchain-id "workflow-run=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
             )
           fi
-          # Publish step names only. Compiler errors can quote private patch content.
-          uv run browseros build "${args[@]}" 2>&1 |
-            awk '/^🔧 Running step: [a-zA-Z0-9_-]+[[:space:]]*$/ { print; fflush() }'
+          uv run browseros build "${args[@]}"
 
       - name: Resolve lane artifact name
         id: lane_name
