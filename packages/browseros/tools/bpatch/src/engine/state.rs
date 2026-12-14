@@ -221,7 +221,8 @@ impl StoreRepo {
 
     fn has_revision(&self, rev: &str) -> Result<bool> {
         // A full trailer SHA can abbreviate successfully even in an unrelated repo.
-        // Probe the object itself. Only a missing object permits the tree fallback.
+        // Disable lazy fetch so the probe stays local in a partial clone. Only
+        // Git's quiet missing-object result permits fallback. Propagate errors.
         let output = self
             .git
             .process()

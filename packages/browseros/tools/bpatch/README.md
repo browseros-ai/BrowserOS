@@ -114,7 +114,7 @@ Global flags:
 | --- | --- | --- | --- |
 | `bpatch init [STORE]` | global flags | `0`, `1` | Write `store = "<abs path>"` to `~/.config/bpatch/config.toml`, preserving other config keys and comments. |
 | `bpatch status` | global flags | `0`, `3`, `1` | Show checkout base, store rev, applied trailers, and drift. |
-| `bpatch diff` | global flags | `0`, `3`, `1` | Show what `apply` would touch, grouped by feature, with rebuild-scope hint. |
+| `bpatch diff` | global flags | `0`, `3`, `1` | Preview changes by feature, rebuild scope, pending store stamps and preserved checkout paths. |
 | `bpatch apply` | `--pull`, global flags | `0`, `2`, `3`, `1` | Converge the checkout or report conflicts/drift. Use `--pull` only on a branch with an upstream. |
 | `bpatch annotate` | `--rest <NAME>`, `--triage`, global flags | `0`, `2`, `3`, `1` | Commit dirty bos_build output into feature commits, one resource commit for `store:false` groups, and report unclaimed leftovers. |
 | `bpatch extract [SPEC]` | `--feature <FEATURE>`, `--commit`, `--repin`, global flags | `0`, `3`, `1` | Extract `<rev>` or `<rev1>..<rev2>` into the store, or repin existing store patches to the checkout base. |
@@ -132,6 +132,14 @@ Global flags:
 `ls` is machine-level and does not accept `-C/--checkout`. It reads the configured store and aliases from `~/.config/bpatch/config.toml`; `--store <STORE>` only overrides the displayed store path for that invocation.
 
 `status`, `diff`, `apply`, `abort`, and `continue` also accept an optional positional checkout selector, for example `bpatch apply ch1`. Use `-C/--checkout` for verbs with their own positional arguments, such as `extract`.
+
+### Switching patch stores
+
+When the current store lacks the stamped revision, `status` and `diff` say the checkout was stamped from another repo. On the same Chromium base, `apply` compares the recorded checkout tree with the new store. It reverts a dropped patch only when a feature apply last changed the path on the first-parent history through the stamp and no later edit superseded it. A state-only stamp records the revision without claiming files. Paths excluded with `store: false` stay outside this comparison.
+
+`diff` and `apply` group preserved paths by the last commit to touch them. Text shows a count and up to three paths per group. The JSON `preserved` list includes every path. A clean preview can report `changes` with zero files when only the stamp needs updating. After `apply` records it, a repeat reports `converged`.
+
+If drift blocks the write, `diff` still shows the planned changes and reports `drift` (exit 0). `apply` refuses with exit 3. Both commands refuse with exit 3 if migration would displace a preserved file or use a stamp from a different Chromium base.
 
 ## Exit Codes
 

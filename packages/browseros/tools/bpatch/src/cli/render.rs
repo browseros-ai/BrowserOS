@@ -21,7 +21,7 @@ pub(crate) fn append_preserved(out: &mut String, groups: &[PreservedGroup]) {
     const SAMPLE: usize = 3;
     for group in groups {
         let count = group.paths.len();
-        let label = if count == 1 { "file" } else { "files" };
+        let label = files_label(count);
         let revision = group
             .commit
             .as_deref()
@@ -153,7 +153,7 @@ fn total_label(total: Option<usize>) -> String {
         .unwrap_or_else(|| "?".to_string())
 }
 
-fn files_label(count: usize) -> &'static str {
+pub(crate) fn files_label(count: usize) -> &'static str {
     if count == 1 { "file" } else { "files" }
 }
 

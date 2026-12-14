@@ -212,7 +212,7 @@ pub fn run(
         Ok(outcome) => report_from_outcome(outcome),
         Err(err) => ApplyReport::Error {
             reason: format!("{err:#}"),
-            exit: 1,
+            exit: super::error_exit(&err),
         },
     }
 }

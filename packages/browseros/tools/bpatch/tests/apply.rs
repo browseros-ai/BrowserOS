@@ -184,6 +184,109 @@ fn assert_replacement_restamps_once(
 }
 
 #[test]
+fn migration_keeps_an_annotation_above_the_stamp_when_a_patch_is_dropped() -> Result<()> {
+    let scenario = applied_rev1_scenario()?;
+    let checkout = &scenario.checkout;
+    let panel = "chrome/browser/ui/llmchat/panel.cc";
+    checkout.write_file(panel, "edit after apply\n")?;
+    let annotation = checkout.commit_with_trailers(
+        "edit panel",
+        &[(TRAILER_BASE, &scenario.base), (TRAILER_ANNOTATED, "true")],
+    )?;
+    let store = FixtureRepo::new()?;
+    let dir = seed_store(&store, &scenario.base)?;
+    let preview = diff::run(&StateContext::new(checkout.path(), &dir))?;
+    let kept = json!([{"commit": annotation, "subject": "edit panel", "paths": [panel]}]);
+    assert_eq!(serde_json::to_value(&preview)?["preserved"], kept);
+    assert_eq!(preview.files_changed, 1);
+    let report = run_apply(&dir, checkout, false);
+    assert_eq!(serde_json::to_value(report)?["preserved"], kept);
+    assert_eq!(checkout.read_file(panel)?, "edit after apply\n");
+    assert_eq!(
+        checkout.read_file("chrome/browser/ui/llmchat/panel.h")?,
+        "base header\n"
+    );
+    let head = checkout.git_adapter().head_rev()?;
+    assert!(matches!(
+        run_apply(&dir, checkout, false),
+        ApplyReport::Converged { .. }
+    ));
+    assert_eq!(checkout.git_adapter().head_rev()?, head);
+    Ok(())
+}
+
+#[test]
+fn migration_refuses_a_store_file_above_or_below_a_preserved_file() -> Result<()> {
+    let parent = "chrome/local";
+    let child = "chrome/local/nested.cc";
+    for (preserve, declare) in [(child, parent), (parent, child)] {
+        let scenario = applied_rev1_scenario()?;
+        let checkout = &scenario.checkout;
+        checkout.write_file(preserve, "keep this\n")?;
+        checkout.commit_with_trailers(
+            "local addition",
+            &[(TRAILER_BASE, &scenario.base), (TRAILER_ANNOTATED, "true")],
+        )?;
+        scenario
+            .store
+            .git()
+            .run(&["commit", "--allow-empty", "-m", "advance store"])?;
+        assert!(matches!(
+            run_apply(&scenario.store_dir, checkout, false),
+            ApplyReport::Applied { .. }
+        ));
+        let replacement = FixtureRepo::new()?;
+        let dir = seed_store(&replacement, &scenario.base)?;
+        replacement.write_file(format!("chromium_patches/{declare}"),
+            format!("diff --git a/{declare} b/{declare}\nnew file mode 100644\n--- /dev/null\n+++ b/{declare}\n@@ -0,0 +1 @@\n+store file\n"))?;
+        replacement.commit("conflicting store addition")?;
+        let head = checkout.git_adapter().head_rev()?;
+        let ctx = StateContext::new(checkout.path(), &dir);
+        let reason = diff::run(&ctx).unwrap_err().to_string();
+        assert!(
+            reason.contains("conflict") && reason.contains(preserve),
+            "{reason}"
+        );
+        match run_apply(&dir, checkout, false) {
+            ApplyReport::Error {
+                reason: error,
+                exit: 3,
+            } => assert_eq!(error, reason),
+            other => panic!("expected path conflict, got {other:?}"),
+        }
+        assert_eq!(checkout.git_adapter().head_rev()?, head);
+        assert_eq!(checkout.read_file(preserve)?, "keep this\n");
+        assert!(checkout.status_porcelain()?.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn migration_diff_reports_drift_even_when_only_the_stamp_would_change() -> Result<()> {
+    let scenario = applied_rev1_scenario()?;
+    let checkout = &scenario.checkout;
+    let store = FixtureRepo::new()?;
+    let prefix = format!("--prefix={}/", store.path().display());
+    scenario
+        .store
+        .git()
+        .run(&["checkout-index", "--all", &prefix])?;
+    store.commit("replacement")?;
+    let dir = store.path().join("chromium_patches");
+    checkout.write_file("chrome/browser/ui/llmchat/panel.cc", "uncommitted\n")?;
+    let preview = diff::run(&StateContext::new(checkout.path(), &dir))?;
+    assert_eq!(preview.files_changed, 0);
+    assert_eq!(serde_json::to_value(&preview)?["result"], "drift");
+    let text = diff::render_human(&preview);
+    assert!(text.contains("refuse") && !text.contains("update the store stamp"));
+    assert!(matches!(
+        run_apply(&dir, checkout, false),
+        ApplyReport::Drift { .. }
+    ));
+    Ok(())
+}
+
+#[test]
 fn migration_refuses_to_use_an_applied_tree_from_an_older_base() -> Result<()> {
     let scenario = applied_rev1_scenario()?;
     let checkout = &scenario.checkout;
@@ -199,7 +302,7 @@ fn migration_refuses_to_use_an_applied_tree_from_an_older_base() -> Result<()> {
     let refusal = "cannot migrate a stamp from another repo across a Chromium base change";
     assert_eq!(diff::run(&ctx).unwrap_err().to_string(), refusal);
     match run_apply(&dir, checkout, false) {
-        ApplyReport::Error { reason, exit: 1 } => assert_eq!(reason, refusal),
+        ApplyReport::Error { reason, exit: 3 } => assert_eq!(reason, refusal),
         other => panic!("expected cross-base refusal, got {other:?}"),
     }
     assert_eq!(checkout.git_adapter().head_rev()?, head);
