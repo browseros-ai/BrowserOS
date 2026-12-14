@@ -1,41 +1,25 @@
 ---
 name: write-docs
-description: Write BrowserOS feature documentation. Use when the user wants to create or update documentation for a BrowserOS feature. This skill explores the codebase to understand features and writes concise Mintlify MDX docs.
+description: Write or update a BrowserOS or BrowserOS neo feature page in MDX.
 allowed-tools: Read, Grep, Glob, Bash, Task, Write, Edit
 disable-model-invocation: true
 ---
 
 # Write BrowserOS Documentation
 
-This skill helps write documentation for BrowserOS features. It follows a structured workflow to create high-quality, concise documentation pages.
+## Step 1: Verify the feature
 
-## Workflow
+1. Identify the product and feature. Ask the user if either is unclear.
+2. Verify the workflow against the relevant UI and server in `packages/browseros-agent/apps/` or the browser tooling in `packages/browseros/`. If the implementation is outside the public tree, confirm the steps in the running product or with the user.
+3. Identify the problem the feature solves, how to enable it, and its main use cases.
 
-### Step 1: Understand the Feature
+## Step 2: Gather Screenshots
 
-Before writing documentation, explore the codebase to understand the feature:
+Check `docs/images/` for a current screenshot. If a step needs a new one, ask the user for the specific view, check it for private data, and save the approved image in `docs/images/`.
 
-1. **Ask the user** which feature they want to document
-2. **Search the codebase** at `../browseros-server` (sibling directory) to find relevant code:
-   - Use `Grep` to search for feature-related keywords
-   - Use `Glob` to find relevant files
-   - Read key files to understand how the feature works
-3. **Identify key aspects**:
-   - What problem does this feature solve?
-   - How does the user enable/configure it?
-   - What are the main use cases?
+## Step 3: Write the Documentation
 
-### Step 2: Gather Screenshots
-
-Ask the user to provide screenshots for the documentation:
-
-1. Tell the user: "Please copy a screenshot to your clipboard (Cmd+C) that shows [specific UI element]"
-2. Run: `python scripts/save_clipboard.py docs/images/<feature-name>.png`
-3. Repeat for any additional screenshots needed
-
-### Step 3: Write the Documentation
-
-Create the MDX file at `docs/features/<feature-name>.mdx` (or appropriate location) following this structure:
+Find the existing page in `docs/docs.json`. For a new feature, follow a sibling under `docs/browseros/features/` or `docs/neo/`. Write one page for a first-time user. Show what they can do and how to check the result.
 
 ```mdx
 ---
@@ -47,71 +31,19 @@ description: "One sentence describing what this feature does"
 
 ## How It Works
 
-[Explain the core mechanics in 2-3 paragraphs max]
+[Explain the user-visible behavior in up to three short paragraphs.]
 
 ## Getting Started
 
-[Step-by-step instructions to use the feature]
-
-1. Step one
-2. Step two
-3. Step three
-
-## [Optional: Additional Sections]
-
-[Only if necessary - keep the doc to ONE PAGE maximum]
+1. [Where to start]
+2. [What to choose, using the exact UI label]
+3. [How to confirm it worked]
 ```
 
-### Step 4: Update Navigation
+## Step 4: Update Navigation
 
-Add the new page to `docs/docs.json` under the appropriate group in the `navigation.groups` array.
+For a new page, add its path relative to `docs/`, without `.mdx`, to the matching `navigation.products[].groups[].pages` array in `docs/docs.json`.
 
-### Step 5: Preview
+## Step 5: Preview
 
-Tell the user to run `mint dev` in the `docs/` directory to preview the documentation.
-
-## Documentation Style Guide
-
-- **Concise**: Maximum one page length
-- **Clear**: Write for first-time BrowserOS users
-- **Practical**: Focus on how to use the feature, not internal implementation details
-- **Visual**: Use screenshots to show, not just tell
-- **No fluff**: Skip unnecessary introductions or conclusions
-
-## Example: Ad Blocking Doc Structure
-
-```mdx
----
-title: "Ad Blocking"
-description: "BrowserOS blocks 10x more ads than Chrome out of the box"
----
-
-BrowserOS ships with built-in ad blocking that works immediately—no extensions required.
-
-## How It Works
-
-[2-3 paragraphs explaining the mechanics]
-
-## BrowserOS vs Chrome
-
-[Comparison with data/screenshots]
-
-## What This Means
-
-[1 paragraph on the practical benefits]
-```
-
-## Key Directories
-
-- **Docs location**: `docs/`
-- **Images**: `docs/images/`
-- **Feature code**: `../browseros-server/` (sibling directory)
-- **Config**: `docs/docs.json`
-
-## Core Features to Document
-
-The user mentioned these features need documentation:
-1. BrowserOS MCP Server
-2. Connecting other MCPs to BrowserOS assistant
-3. Scheduled tasks
-4. [Additional features discovered in codebase]
+Run `mint dev` from `docs/` when available. Check that the page opens from its product menu and its images and links resolve. Report any checks you couldn't run.

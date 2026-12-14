@@ -32,6 +32,8 @@ gclient.json
 .env
 .env.production
 .grove/
+# Older checkouts may still contain private files here.
+/.internal-docs/
 AGENTS.md
 **/resources/binaries/
 
