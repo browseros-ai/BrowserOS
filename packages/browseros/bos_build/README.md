@@ -152,12 +152,14 @@ browseros build --preset release --product browseros --arch arm64 \
 # a Windows path and a shell line-continuation both want the backslash).
 browseros build --preset release --provision none --no-clean --product browserclaw --arch x64 --sign --upload --chromium-src C:\src\chromium-3\src
 
-# Resume after a failure, without recompiling.
+# Retry signing after a checkpointed macOS build run with just --preset release.
 browseros build --preset release --from sign_macos
 
 # Subtract steps from the composed plan.
 browseros build --preset release --skip upload,series_patches
 ```
+
+For retries, keep the original flags and [pin resource versions before the first run](docs/build-cli.md#--from).
 
 Profiles are saved switch sets in `profiles/`:
 

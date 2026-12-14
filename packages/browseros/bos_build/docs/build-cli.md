@@ -20,7 +20,7 @@ browseros build --preset release --show-plan
 # Comment out steps, as an operation: subtract from the composed plan
 browseros build --preset release --skip upload,series_patches
 
-# Resume the tail after a failure without recompiling
+# Resume a checkpointed macOS build originally run with just --preset release
 browseros build --preset release --from sign_macos
 
 # One-off GN overrides while iterating (appended last, so they win)
@@ -49,10 +49,17 @@ evolve. It is subtraction from the canonical plan, never a copy of it.
 
 ### `--from`
 
-Resumes the composed (post-skip) run timeline at a step. Earlier runs are
-dropped, the first run containing the step is sliced, later runs stay whole. A
-failed universal merge resumes with just
-`--arch universal --from merge_universal` — no recompiles.
+Append `--from <step>` to the original command. Keep the same flags,
+source, patch contents, configuration and component versions. The build
+checks the full plan against saved checkpoints, then starts at the
+requested step. For example, keep `--arch universal` and add
+`--from merge_universal` to retry the merge without recompiling.
+
+To resume with published resources, pin the exact versions on both runs.
+Set `BUNDLED_PRODUCT_EXTENSION_VERSION`, `ONBOARDING_RESOURCE_VERSION`
+and the product's server version (`BROWSEROS_SERVER_RESOURCE_VERSION` or
+`BROWSERCLAW_SERVER_RESOURCE_VERSION`). A preview with `--show-plan`
+prints the remaining steps without validating the checkpoints.
 
 CLI-only: a resume is a one-off, so there is no `from:` profile key.
 
@@ -96,6 +103,7 @@ and `Chromium version:` lines. A plan reads the patch files without needing
 the upstream source tree. Use `--chromium-src` for that separate tree.
 
 - With a clean clone, `patches ensure` fetches and selects remote `main`.
+  Moving to another revision detaches HEAD and leaves local branch tips intact.
   Use `browseros patches ensure --ref <commit-or-branch>` to select a revision.
 - If the clone has uncommitted changes or unpublished commits, the command
   leaves them in place. It reports the current revision and succeeds without
@@ -149,18 +157,24 @@ Planner-owned keys (`preset`, `clean`, `provision`, `download`, `sign`,
 rejected alongside `modules:`. You own the list; edit it directly. Shipped
 profiles stay switch-based, and a golden test keeps them from drifting.
 
-The same escape hatch exists on the command line for one-off runs:
+The profile above needs an already configured output directory. The
+following module and phase examples are **plan previews only**. The
+`clean` step deletes the output directory, including `args.gn`, and
+`compile` requires it. For a fresh build use a preset, which includes
+`configure` before `compile`.
+
+Preview a custom module list or list the available steps.
 
 ```bash
-browseros build --modules clean,compile,sign_macos --product browseros
+browseros build --modules clean,compile,sign_macos --product browseros --show-plan
 browseros build --list                                # every available step
 ```
 
-Phase flags are the middle ground — auto-ordered, no explicit step list:
+Preview the order the CLI assigns to phase flags.
 
 ```bash
-browseros build --setup --build --sign --package
-browseros build --build --sign                        # skip setup
+browseros build --setup --build --sign --package --show-plan
+browseros build --build --sign --show-plan
 ```
 
 Note that `--prep` does **not** apply `series_patches`. Run

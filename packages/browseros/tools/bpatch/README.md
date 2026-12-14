@@ -115,7 +115,7 @@ Global flags:
 | `bpatch init [STORE]` | global flags | `0`, `1` | Write `store = "<abs path>"` to `~/.config/bpatch/config.toml`, preserving other config keys and comments. |
 | `bpatch status` | global flags | `0`, `3`, `1` | Show checkout base, store rev, applied trailers, and drift. |
 | `bpatch diff` | global flags | `0`, `3`, `1` | Show what `apply` would touch, grouped by feature, with rebuild-scope hint. |
-| `bpatch apply` | `--pull`, global flags | `0`, `2`, `3`, `1` | Optionally fast-forward the store repo, then converge the checkout or report conflicts/drift. |
+| `bpatch apply` | `--pull`, global flags | `0`, `2`, `3`, `1` | Converge the checkout or report conflicts/drift. Use `--pull` only on a branch with an upstream. |
 | `bpatch annotate` | `--rest <NAME>`, `--triage`, global flags | `0`, `2`, `3`, `1` | Commit dirty bos_build output into feature commits, one resource commit for `store:false` groups, and report unclaimed leftovers. |
 | `bpatch extract [SPEC]` | `--feature <FEATURE>`, `--commit`, `--repin`, global flags | `0`, `3`, `1` | Extract `<rev>` or `<rev1>..<rev2>` into the store, or repin existing store patches to the checkout base. |
 | `bpatch feature list` | global flags | `0`, `1` | List features, owned patch counts, and last applied sequence numbers. |
@@ -166,11 +166,11 @@ rest 2 -> 1 commit "wip: wip-frame-experiments"
 
 Use `--triage --json` when an agent needs the unclaimed-path plan without opening an editor. Annotate commits carry `Bpatch-Base` and `Bpatch-Annotated`; they intentionally do not claim a store revision. After feature commits are reviewed, fold them back with `bpatch extract <rev-range>`.
 
-To seed a resource group, start in `packages/browseros` with a clean Chromium checkout and the store configured above. Run just the resource steps on a checkout at the pinned base, then claim the files in the source checkout.
+Start in `packages/browseros` with a clean Chromium source checkout at the pinned base. Create a branch in the private clone before editing it. Run the resource steps, then claim their outputs in this worktree's store. The global `--store` selects the directory to edit. The feature flag `--store=false` marks the files as generated resources.
 
 ```console
 $ uv run browseros build --modules download_resources,resources,bundled_extensions,chromium_replace,string_replaces --chromium-src ~/chromium/src
-$ bpatch -C ~/chromium/src feature add build-resources --store=false --from-dirty
+$ bpatch --store "$PWD/chromium/chromium_patches" -C ~/chromium/src feature add build-resources --store=false --from-dirty
 scanned 217 dirty paths · collapsed to 9 dirs + 12 files · 214 new, 3 already claimed
 updated feature "build-resources" in .features.yaml
 next: --commit to commit the store repo
@@ -186,24 +186,24 @@ bpatch --store "$PWD/chromium/chromium_patches" -C ~/chromium/src status
 
 ## Cron Recipe
 
-```cron
-# crontab (per checkout)
-*/30 * * * * cd /Users/shadowfax/ch1-src && bpatch apply --pull --json >> ~/logs/bpatch-ch1.jsonl 2>&1; \
-             tail -1 ~/logs/bpatch-ch1.jsonl | jq -e '.files_changed > 0' >/dev/null && \
-             autoninja -C out/Default_arm64 chrome
+Use a dedicated BrowserOS worktree and a separate Chromium source checkout. Set `BROWSEROS_ROOT` and `CHROMIUM_SRC` to their absolute paths in the job environment. Give the job Git read access to the private repo and put `uv`, `bpatch`, `jq` and `autoninja` on its `PATH`. This example assumes a configured macOS arm64 debug build.
 
-# night 1 — store moved
-{"result":"applied","store_rev":"8c1f2ab","base":"148.0.7204.1","files_changed":3,
- "commits":[{"feature":"llmchat","seq":2,"sha":"7ab19c2"}],"exit":0}
+Save the following script and schedule it once per checkout. `patches ensure` can detach HEAD when it advances the clone. An explicit `--ref main` makes local changes or unpublished commits a failure, so the script stops before applying anything. Without a ref, the command can preserve local work and exit successfully.
 
-# night 2 — nothing new: no build triggered, no writes, lock released in <1s
-{"result":"converged","store_rev":"8c1f2ab","files_changed":0,"exit":0}
-
-# night 3 — a second bpatch already running on this checkout
-{"result":"error","reason":"lock held by pid 4127 (started 02:00:03)","exit":1}
+```bash
+#!/bin/bash
+set -euo pipefail
+cd "$BROWSEROS_ROOT/packages/browseros"
+uv run browseros patches ensure --ref main
+result=$(bpatch --store "$PWD/chromium/chromium_patches" -C "$CHROMIUM_SRC" apply --json)
+printf '%s\n' "$result"
+if jq -e '.files_changed > 0' <<<"$result" >/dev/null; then
+  cd "$CHROMIUM_SRC"
+  autoninja -C out/Default_browseros_arm64 chrome
+fi
 ```
 
-The checkout lock is per checkout and fails fast for a second invocation. Converged nights are exact no-ops: no commits, no writes, and `files_changed:0`. JSON mode writes one log line per run, so cron can gate `autoninja` with `jq` without parsing progress text.
+Apply uses the revision selected by `patches ensure`. Omit `--pull` because Git cannot pull on a detached HEAD. A lock failure or a conflict stops the script. A converged checkout reports `files_changed: 0` and skips the build.
 
 ## Agent Upgrade Guide
 
@@ -271,7 +271,7 @@ reader.
 | `diff` | `bpatch diff` |
 | `apply` / checkout catch-up | `bpatch apply` |
 | annotate dirty bos_build output | `bpatch annotate` |
-| store refresh by pulling first | `bpatch apply --pull` |
+| refresh a managed store before applying | [Cron recipe](#cron-recipe) |
 | `extract` | `bpatch extract <rev>` or `bpatch extract <rev1>..<rev2>` |
 | feature inventory | `bpatch feature list` |
 | feature creation/top-up | `bpatch feature add <name> <path> [--desc ...]` or `bpatch feature add <name> --from-dirty` |

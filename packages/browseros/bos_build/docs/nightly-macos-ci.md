@@ -17,7 +17,7 @@ gh workflow run nightly-macos-browserclaw.yml --ref main
 `.github/workflows/reusable-build-macos-nightly.yml` is named
 **Reusable: Build macOS nightly** and accepts only `workflow_call`. It retains the
 existing signed arm64 build, provisioning profiles, published resources, deferred
-R2 upload, and unconditional Chromium-workspace and signing-keychain cleanup.
+R2 upload, and cleanup after a successful build repo sync.
 
 ## Product transaction
 
@@ -123,10 +123,17 @@ The reusable worker requires `[self-hosted, macOS, ARM64, browseros-builder]` an
 shares `macos-build` with full releases. Component allocation retains
 `release-component-allocation`; both locks retain pending jobs with `queue: max`.
 
-The profile keeps `resource_mode: published` and executes:
+Set the Actions secret `CHROMIUM_PATCHES_TOKEN` with read-only access to
+the contents of `browseros-ai/chromium-patches`. Each nightly records the
+patch SHA for its reservation. After the public checkout syncs, the worker
+uses the secret to fetch that revision into `packages/browseros/chromium/`
+before preparing the Chromium workspace.
+
+The worker runs this command from `packages/browseros` with `PRODUCT` set
+to `browseros` or `browserclaw`.
 
 ```bash
-uv run browseros build --profile nightly-macos --product <browseros-or-browserclaw> \
+uv run browseros build --profile nightly-macos --product "$PRODUCT" \
   --arch arm64 --resource-mode published --chromium-src "$CHROMIUM_SRC"
 ```
 
@@ -135,8 +142,12 @@ Set `BROWSEROS_REPO_PATH` to the persistent BrowserOS checkout and
 run in the logged-in GUI user's session with Xcode, depot_tools, `uv`, `gh`,
 signing/notarization credentials, and enough disk for disposable workspaces.
 The Chromium helper fetches the exact pin and syncs the CI base before copying it
-under the same checkout lock into a product-qualified APFS workspace;
-both workspace and signing-keychain cleanup run under `if: always()`.
+under the same checkout lock into a product-qualified APFS workspace.
+
+Workspace and signing-keychain cleanup use
+`if: always() && steps.sync.outcome == 'success'`. Once the build repo
+syncs, cleanup runs even on failure or cancellation. If sync fails, the
+runner skips cleanup to avoid executing scripts from a stale checkout.
 
 The optional `PROD_MACOS_BROWSEROS_PASSKEY_PROFILE_B64` and
 `PROD_MACOS_BROWSERCLAW_PASSKEY_PROFILE_B64` secrets remain product-specific.
