@@ -45,8 +45,8 @@ jobs:
           fetch-depth: 0
           ref: ${{ github.sha }}
 
-      - name: Pin Chromium patches before starting any builds
-        id: patches
+      - name: Resolve Chromium patches for a new reservation
+        id: candidate
         env:
           GH_TOKEN: ${{ secrets.CHROMIUM_PATCHES_TOKEN }}
         run: bash .github/scripts/resolve-chromium-patches.sh
@@ -57,6 +57,7 @@ jobs:
         id: transaction
         working-directory: packages/browseros
         env:
+          BROWSEROS_NIGHTLY_PATCHES_SHA: ${{ steps.candidate.outputs.sha }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           GH_TOKEN: ${{ github.token }}
           SOURCE_REF: ${{ github.ref }}
@@ -84,6 +85,14 @@ jobs:
             echo "::error::Only an open transaction can start builds. Recover post-build publication with Re-run failed jobs on its original workflow run."
             exit 1
           fi
+
+      # Reconciliation can return an existing reservation. Only its recorded
+      # pin can reach the builder, including on a full workflow rerun.
+      - name: Read the reserved Chromium patches commit
+        id: patches
+        env:
+          PATCHES_RESERVATION_SHA: ${{ steps.transaction.outputs.reservation_sha }}
+        run: bash .github/scripts/resolve-chromium-patches.sh
 
   prepare-claw-server:
     name: Prepare exact BrowserOS neo server

@@ -1343,6 +1343,14 @@ class GitHubSuiteBackend:
                 )
                 if staged != set(relative):
                     raise ValueError("Suite reservation contains unexpected files")
+                # Freeze the nightly CI input atomically with the reservation,
+                # including a push interrupted before PR creation. A retry reads
+                # the winning commit's trailer, even if private main has moved.
+                message = f"chore(release): reserve {request.mode} {request.product or 'family'} transaction"
+                if request.mode == "nightly" and "BROWSEROS_NIGHTLY_PATCHES_SHA" in os.environ:
+                    patches_sha = os.environ["BROWSEROS_NIGHTLY_PATCHES_SHA"]
+                    _validate_sha(patches_sha, "Chromium patches SHA")
+                    message += f"\n\nChromium-Patches: {patches_sha}"
                 self._git(
                     "-c",
                     "user.name=BrowserOS CI",
@@ -1350,7 +1358,7 @@ class GitHubSuiteBackend:
                     "user.email=ci@browseros.com",
                     "commit",
                     "-m",
-                    f"chore(release): reserve {request.mode} {request.product or 'family'} transaction",
+                    message,
                     cwd=worktree,
                 )
                 local_sha = self._git("rev-parse", "HEAD", cwd=worktree)

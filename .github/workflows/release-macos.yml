@@ -467,6 +467,8 @@ jobs:
               awk '/^🔧 Running step: [a-zA-Z0-9_-]+[[:space:]]*$/ { print; fflush() }'
           done
 
+      # Clean up even on cancellation after sync. A failed sync can leave
+      # scripts from a previous checkout in the persistent build tree.
       - name: Clean up disposable Chromium workspace
         if: always() && steps.sync.outcome == 'success'
         shell: bash

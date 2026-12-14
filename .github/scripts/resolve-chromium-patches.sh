@@ -4,7 +4,12 @@ set -euo pipefail
 # Resolve before matrix expansion. A called platform must reuse its parent's
 # commit, even if main advances between products, architectures or retries.
 sha="${PATCHES_REF:-}"
-if [[ -z "$sha" ]]; then
+if [[ -n "${PATCHES_RESERVATION_SHA+x}" ]]; then
+  # Only the reservation that won publication owns the nightly pin. Never
+  # fall back to main, even for an empty output or a pre-split reservation.
+  [[ "$PATCHES_RESERVATION_SHA" =~ ^[0-9a-f]{40}$ ]]
+  sha="$(git show -s --format='%(trailers:key=Chromium-Patches,valueonly,separator=%x2C)' "$PATCHES_RESERVATION_SHA")"
+elif [[ -z "$sha" ]]; then
   : "${GH_TOKEN:?A read token is required to resolve the Chromium patches}"
   sha="$(gh api repos/browseros-ai/chromium-patches/git/ref/heads/main --jq .object.sha)"
 fi

@@ -4,45 +4,14 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
+  # Cover all PRs, including docs-only changes. Public Ubuntu and Windows
+  # checks share these events. Only patch-access can admit the private job.
   pull_request:
-    branches:
-      - main
-    paths:
-      - "packages/browseros/bos_build/**"
-      - "packages/browseros/docker/neo/**"
-      - "packages/browseros/tools/vendor_uploads/**"
-      - "packages/browseros/chromium_files/products/**"
-      - "packages/browseros/pyproject.toml"
-      - "packages/browseros/uv.lock"
-      - "tools/release_secrets/**"
-      - ".github/scripts/macos-chromium-patches.sh"
-      - ".github/scripts/macos-chromium-workspace.sh"
-      - ".github/scripts/resolve-chromium-patches.sh"
-      - ".github/scripts/macos-signing-keychain.sh"
-      - ".github/workflows/bos-build-tests.yml"
-      - ".github/workflows/build-browseros.yml"
-      - ".github/workflows/nightly-macos-browseros.yml"
-      - ".github/workflows/nightly-macos-browserclaw.yml"
-      - ".github/workflows/neo-sdk-image.yml"
-      - ".github/workflows/reusable-build-macos-nightly.yml"
-      - ".github/workflows/publish-server-ota.yml"
-      - ".github/workflows/repair-update-feed.yml"
-      - ".github/workflows/release-app-onboard.yml"
-      - ".github/workflows/release-browseros.yml"
-      - ".github/workflows/release-browserclaw.yml"
-      - ".github/workflows/release-claw-onboard.yml"
-      - ".github/workflows/release-claw-server.yml"
-      - ".github/workflows/release-docker.yml"
-      - ".github/workflows/release-extension-feeds.yml"
-      - ".github/workflows/release-extensions.yml"
-      - ".github/workflows/release-linux.yml"
-      - ".github/workflows/release-macos.yml"
-      - ".github/workflows/release-server.yml"
-      - ".github/workflows/release-windows.yml"
 
 jobs:
-  # Job conditions cannot read secrets. Keep the boolean probe independent of
-  # repository code so a PR cannot write its own authorization output.
+  # Job conditions cannot read secrets. This probe runs no checked-out code,
+  # but pull_request uses the PR's workflow definition. Repository writers
+  # who can change and run that definition must be trusted with the secret.
   patch-access:
     if: >-
       github.repository == 'browseros-ai/BrowserOS' &&
