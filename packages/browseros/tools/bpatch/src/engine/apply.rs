@@ -264,8 +264,9 @@ pub fn apply(
         )?
     };
 
-    // Planning and authoring only wrote objects and temporary indexes. Update
-    // the working files first, then publish the stamp and sync the real index.
+    // Planning may refresh the real index's stat cache but leaves staged
+    // entries intact. Materialize updates both the index and worktree before
+    // finalize_head publishes the stamp and re-syncs the index.
     progress(ProgressEvent::Start {
         phase: "materialize",
         total: Some(delta.len()),
@@ -467,6 +468,14 @@ pub(crate) fn untracked_add_collisions(
     git: &GitAdapter,
     delta: &[TreeDiffEntry],
 ) -> Result<Vec<DriftFile>> {
+    untracked_collisions(git, delta, false)
+}
+
+fn untracked_collisions(
+    git: &GitAdapter,
+    delta: &[TreeDiffEntry],
+    check_prefixes: bool,
+) -> Result<Vec<DriftFile>> {
     let added = delta
         .iter()
         .filter(|entry| entry.status == "A")
@@ -478,9 +487,11 @@ pub(crate) fn untracked_add_collisions(
 
     git.refresh_index()?;
     let untracked = untracked_paths(&git.status_porcelain_z()?)?;
-    Ok(added
+    Ok(untracked
         .into_iter()
-        .filter(|path| untracked.contains(path))
+        .filter(|path| {
+            added.contains(path) || (check_prefixes && conflicts_with_addition(path, &added))
+        })
         .map(|path| DriftFile {
             path,
             status: "??".to_string(),
@@ -488,6 +499,18 @@ pub(crate) fn untracked_add_collisions(
             annotation: "untracked, would be overwritten".to_string(),
         })
         .collect())
+}
+
+// Git reports untracked leaves. Check their parents as well as additions
+// below an untracked file. Path ordering keeps descendants together.
+fn conflicts_with_addition(path: &Path, added: &BTreeSet<PathBuf>) -> bool {
+    path.ancestors()
+        .skip(1)
+        .any(|parent| added.contains(parent))
+        || added
+            .range(path.to_owned()..)
+            .next()
+            .is_some_and(|child| child.starts_with(path))
 }
 
 fn untracked_paths(bytes: &[u8]) -> Result<BTreeSet<PathBuf>> {
@@ -531,10 +554,7 @@ pub(crate) fn plan_apply(
     state: &ResolvedState,
     progress: &mut dyn FnMut(ProgressEvent<'_>),
 ) -> Result<ApplyPlan> {
-    let migration = state
-        .applied
-        .as_ref()
-        .filter(|stamp| !stamp.store_rev_available);
+    let migration = state.missing_store_stamp();
     if let Some(applied) = migration
         && (applied.base != state.base.sha || applied.base != store.metadata().base_commit)
     {
@@ -554,6 +574,16 @@ pub(crate) fn plan_apply(
         .filter(|entry| stores_entry(store, entry))
         .collect::<Vec<_>>();
     let preserved = if let Some(applied) = migration {
+        // The stamp identifies dropped patches. A later annotation can edit,
+        // delete or resurrect a declared file even when the patch is identical.
+        if applied.tree != state.head_tree {
+            store_delta.retain(|entry| !declared(store, &entry.path));
+            store_delta.extend(
+                git.diff_tree_name_status(&state.head_tree, &store_target_tree)?
+                    .into_iter()
+                    .filter(|entry| declared(store, &entry.path)),
+            );
+        }
         preserve_checkout_paths(git, store, applied, &state.head_rev, &mut store_delta)?
     } else {
         Vec::new()
@@ -563,6 +593,7 @@ pub(crate) fn plan_apply(
     let checkout_delta = git.diff_tree_name_status(&state.head_tree, &checkout_tree)?;
     if migration.is_some() {
         verify_migration_delta(&store_delta, &checkout_delta)?;
+        verify_declarations(git, store, &checkout_tree, &store_target_tree)?;
     }
     let action = apply_action(git, state, &checkout_tree, &store_delta, &checkout_delta)?;
     Ok(ApplyPlan {
@@ -620,10 +651,13 @@ fn apply_action(
     checkout_delta: &[TreeDiffEntry],
 ) -> Result<ApplyAction> {
     let matches_target = state.head_tree == checkout_tree;
-    if !state.drift.is_clean() && !drift_matches_target(state, matches_target, store_delta) {
+    let migrating = state.missing_store_stamp().is_some();
+    if !state.drift.is_clean()
+        && (migrating || !drift_matches_target(state, matches_target, store_delta))
+    {
         return Ok(ApplyAction::Drift(state.drift.files().to_vec()));
     }
-    let collisions = untracked_add_collisions(git, checkout_delta)?;
+    let collisions = untracked_collisions(git, checkout_delta, migrating)?;
     if !collisions.is_empty() {
         return Ok(ApplyAction::Drift(collisions));
     }
@@ -683,6 +717,28 @@ fn verify_migration_delta(allowed: &[TreeDiffEntry], actual: &[TreeDiffEntry]) -
                 path.display()
             ))
             .into());
+        }
+    }
+    Ok(())
+}
+
+fn declared(store: &Store, path: &Path) -> bool {
+    path.to_str()
+        .is_some_and(|path| store.patches().contains_key(path) && store.stores_path(path))
+}
+
+/// A migration stamp is valid only when every declaration agrees with the
+/// store tree, including mode-only changes and paths deleted by a patch.
+fn verify_declarations(git: &GitAdapter, store: &Store, planned: &str, target: &str) -> Result<()> {
+    for entry in git.diff_tree_name_status(planned, target)? {
+        for path in entry.old_path.iter().chain([&entry.path]) {
+            if declared(store, path) {
+                return Err(Refusal(format!(
+                    "store path conflict: migration cannot materialize declared path {}",
+                    path.display()
+                ))
+                .into());
+            }
         }
     }
     Ok(())

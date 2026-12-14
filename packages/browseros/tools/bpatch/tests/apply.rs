@@ -184,6 +184,81 @@ fn assert_replacement_restamps_once(
 }
 
 #[test]
+fn migration_reapplies_unchanged_declarations_after_annotation() -> Result<()> {
+    let scenario = applied_rev1_scenario()?;
+    let checkout = &scenario.checkout;
+    let panel = "chrome/browser/ui/llmchat/panel.cc";
+    let header = "chrome/browser/ui/llmchat/panel.h";
+    let expected = checkout.git_adapter().tree_id("HEAD")?;
+    checkout.write_file(panel, "newer edit\n")?;
+    checkout.remove_file(header)?;
+    checkout.commit_with_trailers(
+        "edit and remove declared paths",
+        &[(TRAILER_BASE, &scenario.base), (TRAILER_ANNOTATED, "true")],
+    )?;
+    let replacement = FixtureRepo::new()?;
+    let prefix = format!("--prefix={}/", replacement.path().display());
+    scenario
+        .store
+        .git()
+        .run(&["checkout-index", "--all", &prefix])?;
+    let rev = replacement.commit("same declarations")?;
+    let dir = replacement.path().join("chromium_patches");
+    let preview = diff::run(&StateContext::new(checkout.path(), &dir))?;
+    assert_eq!(preview.files_changed, 2);
+    assert!(preview.preserved.is_empty());
+    assert!(matches!(
+        run_apply(&dir, checkout, false),
+        ApplyReport::Applied {
+            files_changed: 2,
+            ..
+        }
+    ));
+    let git = checkout.git_adapter();
+    assert_eq!(git.tree_id("HEAD")?, expected);
+    assert_apply_trailers(&git, "HEAD", &rev, &scenario.base, Some(&expected))?;
+    let head = git.head_rev()?;
+    assert!(matches!(
+        run_apply(&dir, checkout, false),
+        ApplyReport::Converged { .. }
+    ));
+    assert_eq!(git.head_rev()?, head);
+    Ok(())
+}
+
+#[test]
+fn migration_blocks_untracked_files_above_and_below_store_additions() -> Result<()> {
+    let parent = "chrome/new";
+    let child = "chrome/new/child.cc";
+    for (local, declared) in [(parent, child), (child, parent)] {
+        let scenario = applied_rev1_scenario()?;
+        let checkout = &scenario.checkout;
+        checkout.plant_untracked(local, "keep me\n")?;
+        let replacement = FixtureRepo::new()?;
+        let dir = seed_store(&replacement, &scenario.base)?;
+        add_store_file(&replacement, declared)?;
+        let preview = diff::run(&StateContext::new(checkout.path(), &dir))?;
+        assert_eq!(preview.result, diff::DiffResult::Drift);
+        match run_apply(&dir, checkout, false) {
+            ApplyReport::Drift { files, exit: 3 } => assert_eq!(files[0].path, Path::new(local)),
+            other => panic!("expected untracked collision, got {other:?}"),
+        }
+        assert_eq!(checkout.read_file(local)?, "keep me\n");
+        assert_eq!(checkout.git_adapter().head_rev()?, scenario.rev1_commit);
+    }
+    Ok(())
+}
+
+fn add_store_file(store: &FixtureRepo, path: &str) -> Result<()> {
+    let patch = format!(
+        "diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1 @@\n+store file\n"
+    );
+    store.write_file(format!("chromium_patches/{path}"), patch)?;
+    store.commit("store addition")?;
+    Ok(())
+}
+
+#[test]
 fn migration_keeps_an_annotation_above_the_stamp_when_a_patch_is_dropped() -> Result<()> {
     let scenario = applied_rev1_scenario()?;
     let checkout = &scenario.checkout;
@@ -237,9 +312,7 @@ fn migration_refuses_a_store_file_above_or_below_a_preserved_file() -> Result<()
         ));
         let replacement = FixtureRepo::new()?;
         let dir = seed_store(&replacement, &scenario.base)?;
-        replacement.write_file(format!("chromium_patches/{declare}"),
-            format!("diff --git a/{declare} b/{declare}\nnew file mode 100644\n--- /dev/null\n+++ b/{declare}\n@@ -0,0 +1 @@\n+store file\n"))?;
-        replacement.commit("conflicting store addition")?;
+        add_store_file(&replacement, declare)?;
         let head = checkout.git_adapter().head_rev()?;
         let ctx = StateContext::new(checkout.path(), &dir);
         let reason = diff::run(&ctx).unwrap_err().to_string();
@@ -879,6 +952,11 @@ fn drift_refuses_apply_and_leaves_worktree_unchanged() -> Result<()> {
         .write_file("chrome/browser/ui/llmchat/panel.cc", "manual drift\n")?;
     let before = worktree_snapshot(scenario.checkout.path())?;
 
+    let preview = diff::run(&StateContext::new(
+        scenario.checkout.path(),
+        &scenario.store_dir,
+    ))?;
+    assert_eq!(preview.result, diff::DiffResult::Changes);
     let report = run_apply(&scenario.store_dir, &scenario.checkout, false);
 
     match report {
@@ -1258,6 +1336,11 @@ fn store_revision_without_managed_delta_records_state_once() -> Result<()> {
         .write_file("docs/store-note.txt", "metadata-only store change\n")?;
     let store_rev = scenario.store.commit("store metadata only")?;
 
+    let preview = diff::run(&StateContext::new(
+        scenario.checkout.path(),
+        &scenario.store_dir,
+    ))?;
+    assert_eq!(preview.result, diff::DiffResult::Converged);
     let report = run_apply(&scenario.store_dir, &scenario.checkout, false);
 
     match report {

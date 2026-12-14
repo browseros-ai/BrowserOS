@@ -133,10 +133,15 @@ pub fn run(ctx: &StateContext) -> Result<DiffReport> {
     let store_notice = super::render::store_notice(state.applied.as_ref());
 
     Ok(DiffReport {
-        result: match target.action {
-            ApplyAction::Converged => DiffResult::Converged,
-            ApplyAction::Drift(_) => DiffResult::Drift,
-            ApplyAction::AdvanceStamp | ApplyAction::CommitFeatures => DiffResult::Changes,
+        // Existing stores expose a file-only preview. Only migration needs
+        // to distinguish a pending stamp or refusal from an empty file diff.
+        result: match (state.missing_store_stamp(), target.action) {
+            (Some(_), ApplyAction::Drift(_)) => DiffResult::Drift,
+            (Some(_), ApplyAction::AdvanceStamp | ApplyAction::CommitFeatures) => {
+                DiffResult::Changes
+            }
+            _ if files_changed == 0 => DiffResult::Converged,
+            _ => DiffResult::Changes,
         },
         base: state.base.display,
         base_sha: state.base.sha,

@@ -138,6 +138,15 @@ pub struct AppliedState {
     pub last_subject: String,
 }
 
+impl ResolvedState {
+    /// Only an unavailable revision requires migration-specific planning and output.
+    pub(crate) fn missing_store_stamp(&self) -> Option<&AppliedState> {
+        self.applied
+            .as_ref()
+            .filter(|stamp| !stamp.store_rev_available)
+    }
+}
+
 /// Drift state relative to the newest bpatch-authored commit tree.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DriftState {
@@ -221,8 +230,8 @@ impl StoreRepo {
 
     fn has_revision(&self, rev: &str) -> Result<bool> {
         // A full trailer SHA can abbreviate successfully even in an unrelated repo.
-        // Disable lazy fetch so the probe stays local in a partial clone. Only
-        // Git's quiet missing-object result permits fallback. Propagate errors.
+        // Git 2.45+ honors GIT_NO_LAZY_FETCH in partial clones. Only a quiet
+        // missing-object result permits fallback, even on older Git versions.
         let output = self
             .git
             .process()

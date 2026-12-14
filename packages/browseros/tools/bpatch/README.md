@@ -11,6 +11,8 @@ The tool is built for three operators: a human doing the daily loop, cron applyi
 Install `bpatch` with `make install` from `packages/browseros/tools/bpatch`.
 Use Git 2.40 or newer. Base upgrades use `git merge-tree --write-tree --merge-base`. Set `PREFIX` to choose the final binary directory, for example `make install PREFIX=/usr/local/bin`.
 
+For a partial clone of the patch store, use Git 2.45 or newer so the stamped revision check stays local. Git 2.40–2.44 can attempt a lazy fetch and report an error when the stamp comes from another repository. A full clone avoids that limitation.
+
 With Git access to `browseros-ai/chromium-patches`, start at the public repo root. Fetch the private clone for this worktree and display the store path without changing your machine config.
 
 ```bash
@@ -135,11 +137,15 @@ Global flags:
 
 ### Switching patch stores
 
-When the current store lacks the stamped revision, `status` and `diff` say the checkout was stamped from another repo. On the same Chromium base, `apply` compares the recorded checkout tree with the new store. It reverts a dropped patch only when a feature apply last changed the path on the first-parent history through the stamp and no later edit superseded it. A state-only stamp records the revision without claiming files. Paths excluded with `store: false` stay outside this comparison.
+When the current store lacks the stamped revision, `status` and `diff` say the checkout was stamped from another repo. On the same Chromium base, `apply` enforces the new store's declarations, including modes and deletions, even if an annotation changed a file after the stamp. Paths excluded with `store: false` stay outside this comparison.
+
+For paths absent from the new store, `apply` compares the recorded checkout tree with the new store. It reverts a dropped patch only when a feature apply last changed the path on the first-parent history through the stamp and no later edit superseded it. A state-only stamp records the revision without claiming files.
 
 `diff` and `apply` group preserved paths by the last commit to touch them. Text shows a count and up to three paths per group. The JSON `preserved` list includes every path. A clean preview can report `changes` with zero files when only the stamp needs updating. After `apply` records it, a repeat reports `converged`.
 
-If drift blocks the write, `diff` still shows the planned changes and reports `drift` (exit 0). `apply` refuses with exit 3. Both commands refuse with exit 3 if migration would displace a preserved file or use a stamp from a different Chromium base.
+During migration, `diff --json` reports `result` as `"drift"` (process exit 0) when local changes or an untracked file block the write. It still shows the planned changes. `apply` refuses with exit 3. Both commands refuse with exit 3 if migration would displace a preserved tracked file or use a stamp from a different Chromium base.
+
+When the stamped revision is available, `diff` keeps its file-only result. It reports `converged` for zero changed files and `changes` otherwise, even with local drift or a metadata-only advance.
 
 ## Exit Codes
 
@@ -150,7 +156,7 @@ If drift blocks the write, `diff` still shows the planned changes and reports `d
 | `3` | Drift/refusal or `extract` needs a feature decision. |
 | `1` | CLI, git, lock, config, or unexpected error. |
 
-With `--json`, every command emits a single object carrying `result` and `exit`.
+With `--json`, commands emit a single object. Successful `status` and `diff` previews include `result` and omit `exit`. Use the process exit code for these previews. Migration refusals that stop planning include `result`, `reason` and `exit`.
 
 ## Annotating bos_build Output
 
