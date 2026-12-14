@@ -4,9 +4,11 @@ Windows release/debug plans run `windows_sdk` after source preparation and befor
 
 The selected Chromium tag supplies both SDK directory pins (`build/vs_toolchain.py` and `build/toolchain/win/setup_toolchain.py`) and the package requirement (`docs/windows_build_instructions.md`). For example, SDK package `10.0.28000.2270` installs into directory `10.0.28000.0`. An older source checkout or conflicting requirements fail before installation.
 
-To check an already prepared checkout without building:
+Start at the BrowserOS repo root with [Git access to the private patches](../README.md#fetch-the-chromium-patches).
+Fetch the patches for this worktree and check a Chromium checkout already prepared at the same pin.
 
 ```powershell
+uv run --project packages/browseros browseros patches ensure
 uv run --project packages/browseros browseros build --modules windows_sdk `
   --chromium-src C:/chromium/src --arch x64 --build-type release
 ```
