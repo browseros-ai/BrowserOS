@@ -208,24 +208,20 @@ def load_features(patch_root: Path) -> Dict:
     features = data.get("features") or {}
     if not isinstance(features, dict):
         raise ValueError(f"{features_file}: 'features' must be a mapping")
-    for name, spec in features.items():
+    for index, (name, spec) in enumerate(features.items(), 1):
+        # An invalid key can contain arbitrary private text. Identify the
+        # offending entry by its position in the registry instead.
+        location = f"{features_file}: feature #{index}"
         if not isinstance(name, str):
             # yaml parses bare on/yes/true/1 keys as non-strings
-            raise ValueError(
-                f"{features_file}: feature name must be a string (got {name!r})"
-            )
+            raise ValueError(f"{location} name must be a string")
         if not isinstance(spec, dict):
-            raise ValueError(
-                f"{features_file}: feature '{name}' must be a mapping "
-                "with description/files"
-            )
+            raise ValueError(f"{location} must be a mapping with description/files")
         files = spec.get("files") or []
         if not isinstance(files, list) or not all(
             isinstance(entry, str) for entry in files
         ):
-            raise ValueError(
-                f"{features_file}: feature '{name}' files must be a list of paths"
-            )
+            raise ValueError(f"{location} files must be a list of paths")
     return patch_backed_features(features)
 
 

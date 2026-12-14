@@ -175,8 +175,6 @@ def doctor(
     written to the chromium tree. Exit 0 healthy / 1 findings / 2 usage or
     environment errors.
     """
-    import yaml
-
     from ..lib.paths import default_patch_root, get_patches_dir, require_patch_root
     from ..patchkit.doctor import (
         build_report,
@@ -201,7 +199,7 @@ def doctor(
         apply_report = (
             check_apply(features, patches_dir, against, feature) if against else None
         )
-    except (ValueError, yaml.YAMLError, GitError) as e:
+    except (ValueError, GitError) as e:
         log_error(str(e))
         raise typer.Exit(2)
 

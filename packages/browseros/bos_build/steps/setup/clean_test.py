@@ -3,10 +3,14 @@
 
 import tempfile
 import unittest
+from functools import partial
 from pathlib import Path
 from unittest import mock
 
+from typer.testing import CliRunner
+
 from . import clean
+from ...browseros import app
 from ...core.context import Context
 from ...core.products import get_product_descriptor
 from ...core.resume import checkpoint_dir
@@ -29,6 +33,22 @@ class CleanValidateTest(unittest.TestCase):
 
 
 class CleanExecuteTest(unittest.TestCase):
+    def test_source_clean_outputs_ignores_a_malformed_local_pin(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        package = MockBrowserOSRoot(tmp / "package")
+        (package.patch_root / "CHROMIUM_VERSION").write_text("MAJOR=155\n")
+        checkout = tmp / "checkout"
+        out = checkout / "src/out/Default_browseros_arm64"
+        out.mkdir(parents=True)
+        with mock.patch(
+            "bos_build.cli.source.Context", partial(Context, root_dir=package.root)
+        ):
+            result = CliRunner().invoke(
+                app, ["source", "clean-outputs", "--root", str(checkout)]
+            )
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertFalse(out.exists())
+
     def test_removes_out_dir_and_sparkle_and_resets_git(self):
         with (
             tempfile.TemporaryDirectory() as chromium_tmp,

@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from ..core.context import Context
+from ..lib.patch_metadata import load_patch_yaml
 from ..lib.paths import get_feature_registry_path
 from ..lib.utils import log_info, log_success, log_warning
 from .validation import validate_feature_name, validate_description, VALID_PREFIXES
@@ -32,11 +33,7 @@ def load_features_yaml(features_file: Path) -> Dict:
     if not features_file.exists():
         return {"version": "1.0", "features": {}}
 
-    with open(features_file, "r", encoding="utf-8") as f:
-        content = yaml.safe_load(f)
-        if not content:
-            return {"version": "1.0", "features": {}}
-        return content
+    return load_patch_yaml(features_file) or {"version": "1.0", "features": {}}
 
 
 def save_features_yaml(features_file: Path, data: Dict) -> None:

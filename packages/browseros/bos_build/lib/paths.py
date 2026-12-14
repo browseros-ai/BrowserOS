@@ -56,6 +56,21 @@ def require_patch_root(root: Path) -> Path:
     return root
 
 
+def require_lane_patch_root(override: Path | None) -> Path:
+    """A release lane must use the managed directory itself, even by default."""
+    managed = default_patch_root()
+    # Resolving both paths first would allow a link at chromium/ to authorize
+    # its own destination. Ancestor aliases (such as /var on macOS) are fine.
+    if managed.is_symlink() or managed.is_junction():
+        raise ValueError(f"--lane-manifest requires a real directory at {managed}")
+    if override is not None:
+        selected = override.expanduser().absolute()
+        selected_path = selected.parent.resolve() / selected.name
+        if selected_path != managed.parent.resolve() / managed.name:
+            raise ValueError("--lane-manifest does not support an external --patch-root")
+    return require_patch_root(managed)
+
+
 def get_patches_dir(patch_root: Path) -> Path:
     """Directory shared by patch application, extraction and the patch doctor."""
     return patch_root / "chromium_patches"

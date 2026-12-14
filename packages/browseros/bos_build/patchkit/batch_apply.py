@@ -9,8 +9,7 @@ need it, so this stays in Python.
 from pathlib import Path
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
-import yaml
-
+from ..lib.patch_metadata import load_patch_yaml
 from ..lib.utils import log_info, log_error, log_success, log_warning
 from .extract.utils import run_git_command
 
@@ -312,7 +311,7 @@ def apply_all_patches(
     v8_store = build_ctx.get_patch_root() / "v8_patches"
     stores = []
     if v8_store.exists():
-        metadata = yaml.safe_load((v8_store / ".store.yaml").read_text())
+        metadata = load_patch_yaml(v8_store / ".store.yaml")
         v8_base = metadata["base_commit"]
         chromium_base = reset_to or build_ctx.get_base_commit_path().read_text().strip()
         pin = run_git_command(

@@ -15,26 +15,41 @@ from pathlib import Path
 import re
 from typing import Dict, Tuple
 
+from .patch_metadata import read_patch_text
 from .utils import join_paths
+
+
+_CHROMIUM_FIELDS = ("MAJOR", "MINOR", "BUILD", "PATCH")
+
+
+def chromium_version_parts(version: str) -> dict[str, str]:
+    """Split an explicit artifact pin into the same fields as CHROMIUM_VERSION."""
+    return dict(zip(_CHROMIUM_FIELDS, version.split("."), strict=True))
+
+
+def read_chromium_pin(path: Path) -> tuple[str, dict[str, str]]:
+    """Parse the pin for builds and standalone provisioning without logging values."""
+    parts = {}
+    for number, line in enumerate(read_patch_text(path).splitlines(), 1):
+        if not line.strip():
+            continue
+        key, separator, value = line.partition("=")
+        key, value = key.strip(), value.strip()
+        if not separator or (
+            key in _CHROMIUM_FIELDS and not re.fullmatch(r"[0-9]+", value)
+        ):
+            raise ValueError(f"Invalid Chromium pin in {path} at line {number}")
+        parts[key] = value
+    for key in _CHROMIUM_FIELDS:
+        if key not in parts:
+            raise ValueError(f"Missing {key} in {path}")
+    return ".".join(parts[key] for key in _CHROMIUM_FIELDS), parts
 
 
 def load_chromium_version(patch_root: Path) -> Tuple[str, Dict[str, str]]:
     """Parse CHROMIUM_VERSION into ("MAJOR.MINOR.BUILD.PATCH", parts)."""
-    version_dict: Dict[str, str] = {}
     version_file = join_paths(patch_root, "CHROMIUM_VERSION")
-
-    if version_file.exists():
-        for line in version_file.read_text().strip().split("\n"):
-            key, value = line.split("=")
-            version_dict[key] = value
-
-        chromium_version = (
-            f"{version_dict['MAJOR']}.{version_dict['MINOR']}."
-            f"{version_dict['BUILD']}.{version_dict['PATCH']}"
-        )
-        return chromium_version, version_dict
-
-    return "", version_dict
+    return read_chromium_pin(version_file) if version_file.exists() else ("", {})
 
 
 def validate_release_chromium_version(

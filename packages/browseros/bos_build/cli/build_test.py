@@ -797,6 +797,47 @@ class PatchRootCliTest(_ProfileMixin):
                     )
                     self.assertIn("Chromium version: 158.0.8127.18", result.output)
 
+    def test_lane_rejects_a_linked_managed_folder_even_without_an_override(self):
+        managed = self.base / "chromium"
+        managed.symlink_to(self.external.patch_root, target_is_directory=True)
+        with mock.patch("bos_build.lib.paths.get_package_root", return_value=self.base):
+            for root in (None, managed, self.external.patch_root):
+                with self.subTest(root=root):
+                    args = ("--patch-root", str(root)) if root else ()
+                    result = invoke(
+                        "--preset", "release", "--resource-mode", "source",
+                        "--lane-manifest", str(self.base / "lane.json"),
+                        *args, "--show-plan",
+                    )
+                    self.assertEqual(result.exit_code, 1, combined(result))
+                    self.assertIn("--lane-manifest", result.output)
+                    self.assertIn(str(managed), result.output)
+
+            result = invoke(
+                "--preset", "debug", "--patch-root", str(managed), "--show-plan"
+            )
+            self.assertEqual(result.exit_code, 0, combined(result))
+            self.assertIn(str(self.external.patch_root.resolve()), result.output)
+
+    def test_default_plan_reports_metadata_location_without_yaml_excerpts(self):
+        self.external.with_v8_store()
+        with mock.patch(
+            "bos_build.lib.paths.get_package_root", return_value=self.external.root
+        ):
+            for store in ("chromium_patches", "v8_patches"):
+                for filename in (".store.yaml", ".features.yaml"):
+                    path = self.external.patch_root / store / filename
+                    with self.subTest(path=path):
+                        original = path.read_text()
+                        path.write_text("first: value\nsecond: ] # synthetic-marker\n")
+                        result = invoke("--preset", "debug", "--show-plan")
+                        path.write_text(original)
+                        self.assertEqual(result.exit_code, 1, combined(result))
+                        self.assertNotIn("synthetic-marker", combined(result))
+                        self.assertIn(str(path.resolve()), result.output)
+                        self.assertIn("line 2, column 9", result.output)
+                        self.assertEqual(len(result.output.splitlines()), 1)
+
     def test_show_plan_without_checkout_in_every_mode(self):
         profile = self._profile("modules: [clean]\n")
         for selection in (

@@ -96,6 +96,17 @@ class PatchSourceTest(unittest.TestCase):
                     load_external_patch_version(self.external.patch_root)
                 path.write_text(before)
 
+    def test_invalid_yaml_does_not_chain_the_raw_parser_error(self):
+        path = self.external.patch_root / "chromium_patches/.store.yaml"
+        path.write_text("key: ] # synthetic-marker\n")
+        with self.assertRaises(ValueError) as caught:
+            self._context()
+        error = caught.exception
+        while error is not None:
+            self.assertNotIsInstance(error, yaml.YAMLError)
+            self.assertNotIn("synthetic-marker", str(error))
+            error = error.__context__
+
     def test_incomplete_package_is_rejected(self):
         for name in (
             "CHROMIUM_VERSION",

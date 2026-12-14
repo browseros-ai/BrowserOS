@@ -9,17 +9,30 @@ from pathlib import Path, PureWindowsPath
 import re
 import subprocess
 
-import yaml
+from ..lib import paths
+from ..lib.patch_metadata import load_patch_yaml, read_patch_text
+from ..lib.versions import load_chromium_version, validate_release_chromium_version
 
-from ..lib.paths import require_patch_root
-from ..lib.versions import load_chromium_version
+
+def select_build_patch_source(
+    package_root: Path, override: Path | None, build_type: str
+) -> tuple[Path, str, dict[str, str]]:
+    """Apply the same source policy to plan projection and build execution.
+
+    Projection runs before Context construction and needs no Chromium source tree.
+    The public package owns the release floor even with a local patch override.
+    """
+    root = (override or paths.default_patch_root(package_root)).expanduser().resolve()
+    version, parts = load_external_patch_version(root)
+    validate_release_chromium_version(package_root, version, build_type)
+    return root, version, parts
 
 
 def load_external_patch_version(root: Path) -> tuple[str, dict[str, str]]:
     """Validate the selected package's pin, store metadata, and series layout."""
-    require_patch_root(root)
+    paths.require_patch_root(root)
     try:
-        # A root symlink is resolved by Context. Links inside the package would
+        # Local overrides may resolve a link. Links inside the package would
         # let mutable bytes escape the directory fingerprint used for resume.
         for name in (
             "CHROMIUM_VERSION",
@@ -36,11 +49,11 @@ def load_external_patch_version(root: Path) -> tuple[str, dict[str, str]]:
         version, parts = load_chromium_version(root)
         if not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", version):
             raise ValueError("CHROMIUM_VERSION must contain a four-part version")
-        base = (root / "BASE_COMMIT").read_text(encoding="utf-8").strip()
+        base = read_patch_text(root / "BASE_COMMIT").strip()
         if not re.fullmatch(r"[0-9a-f]{40}", base):
             raise ValueError("BASE_COMMIT must contain a full commit SHA")
         store = root / "chromium_patches"
-        metadata = yaml.safe_load((store / ".store.yaml").read_text(encoding="utf-8"))
+        metadata = load_patch_yaml(store / ".store.yaml")
         if not isinstance(metadata, dict) or (
             metadata.get("base_commit") != base
             or metadata.get("base_version") != version
@@ -55,7 +68,7 @@ def load_external_patch_version(root: Path) -> tuple[str, dict[str, str]]:
         # cannot consume patch bytes outside the tree bound to resume identity.
         for series in (series_dir / "series", *sorted(series_dir.glob("series.*"))):
             list(parse_series(series))
-    except (OSError, ValueError, KeyError, yaml.YAMLError) as exc:
+    except (OSError, ValueError) as exc:
         raise ValueError(f"Invalid Chromium patch root {root}: {exc}") from exc
     return version, parts
 
@@ -68,7 +81,7 @@ def parse_series(series_path: Path) -> Iterator[str]:
     reference patch bytes outside its package when moved between build hosts.
     """
     root = series_path.parent.resolve()
-    for line in series_path.read_text(encoding="utf-8").splitlines():
+    for number, line in enumerate(read_patch_text(series_path).splitlines(), 1):
         entry = line.strip()
         if not entry or entry.startswith("#"):
             continue
@@ -80,7 +93,9 @@ def parse_series(series_path: Path) -> Iterator[str]:
             or ".." in path.parts
             or not (root / entry).resolve().is_relative_to(root)
         ):
-            raise ValueError(f"Series patch path must stay within {root}: {entry}")
+            raise ValueError(
+                f"Series patch path must stay within {root} ({series_path}, line {number})"
+            )
         yield entry
 
 
@@ -90,7 +105,7 @@ def _reject_symlink(path: Path) -> None:
 
 
 def _validate_ownership(store: Path) -> None:
-    data = yaml.safe_load((store / ".features.yaml").read_text(encoding="utf-8"))
+    data = load_patch_yaml(store / ".features.yaml")
     features = data.get("features") if isinstance(data, dict) else None
     if not isinstance(features, dict) or any(
         not isinstance(name, str)
@@ -110,18 +125,18 @@ def load_v8_patch_base(root: Path) -> str | None:
     if not store.exists():
         return None
     try:
-        data = yaml.safe_load((store / ".store.yaml").read_text(encoding="utf-8"))
+        data = load_patch_yaml(store / ".store.yaml")
         if not isinstance(data, dict):
             raise ValueError(".store.yaml must contain a mapping")
         base, version = data.get("base_commit"), data.get("base_version")
         if not isinstance(base, str) or not re.fullmatch(r"[0-9a-f]{40}", base):
-            raise ValueError("base_commit must contain a full commit SHA")
+            raise ValueError(".store.yaml base_commit must contain a full commit SHA")
         if not isinstance(version, str) or not re.fullmatch(
             r"\d+\.\d+\.\d+\.\d+", version
         ):
-            raise ValueError("base_version must contain a four-part version")
+            raise ValueError(".store.yaml base_version must contain a four-part version")
         _validate_ownership(store)
-    except (OSError, ValueError, yaml.YAMLError) as exc:
+    except (OSError, ValueError) as exc:
         raise ValueError(f"Invalid V8 patch store {store}: {exc}") from exc
     return base
 
@@ -133,7 +148,7 @@ def validate_v8_gitlink(
     v8_base = load_v8_patch_base(root)
     if v8_base is None:
         return
-    base = (root / "BASE_COMMIT").read_text(encoding="utf-8").strip()
+    base = read_patch_text(root / "BASE_COMMIT").strip()
     if not (chromium_src / ".git").exists():
         available = False
     else:

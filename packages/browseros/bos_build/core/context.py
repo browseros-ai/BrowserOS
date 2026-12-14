@@ -20,7 +20,7 @@ from .products import (
     default_product_descriptor,
     get_product_descriptor,
 )
-from .patch_source import load_external_patch_version
+from .patch_source import select_build_patch_source
 from ..lib.utils import (
     get_platform,
     get_platform_arch,
@@ -74,8 +74,8 @@ class Context:
     # run still fetches every arch's resources. Empty = single-arch/unknown.
     plan_architectures: tuple = ()
     build_type: str = "debug"
-    # Publication, output cleanup and branding can use product paths without
-    # preparing Chromium. A local pin must not gate those operations.
+    # Publication, output cleanup and branding use only public product paths.
+    # Their optional version belongs to the artifact, never to a local clone.
     artifact_only: bool = False
     chromium_version: str = ""
     browseros_build_offset: str = ""
@@ -106,7 +106,6 @@ class Context:
     env: EnvConfig = field(init=False)
 
     def __post_init__(self):
-        self.patch_root = self.get_patch_root().expanduser().resolve()
         if not isinstance(self.product, ProductDescriptor):
             self.product = get_product_descriptor(self.product)
 
@@ -125,28 +124,14 @@ class Context:
 
         version_dict: Dict[str, str] = {}
         if not self.artifact_only:
-            version, version_dict = load_external_patch_version(self.get_patch_root())
+            self.patch_root, version, version_dict = select_build_patch_source(
+                self.root_dir, self.patch_root, self.build_type
+            )
             if self.chromium_version and self.chromium_version != version:
                 raise ValueError("chromium_version disagrees with the selected patch root")
             self.chromium_version = version
-            versions_mod.validate_release_chromium_version(
-                self.root_dir, self.chromium_version, self.build_type
-            )
-        elif not self.chromium_version:
-            # Existing artifacts can be published without installing a patch store.
-            self.chromium_version, version_dict = versions_mod.load_chromium_version(
-                self.get_patch_root()
-            )
-        elif not self.browseros_chromium_version:
-            # An artifact can predate the installed checkout. Its explicit pin
-            # owns the derived version even when the store is absent or newer.
-            version_dict = dict(
-                zip(
-                    ("MAJOR", "MINOR", "BUILD", "PATCH"),
-                    self.chromium_version.split("."),
-                    strict=True,
-                )
-            )
+        elif self.chromium_version and not self.browseros_chromium_version:
+            version_dict = versions_mod.chromium_version_parts(self.chromium_version)
 
         if not self.browseros_build_offset:
             self.browseros_build_offset = versions_mod.load_build_offset(self.root_dir)

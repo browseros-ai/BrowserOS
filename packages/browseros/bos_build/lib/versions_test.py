@@ -29,6 +29,22 @@ class VersionsTest(unittest.TestCase):
     def test_chromium_version_missing_file_is_empty(self):
         self.assertEqual(versions.load_chromium_version(self.root), ("", {}))
 
+    def test_bad_pin_identifies_the_location_without_echoing_the_input(self):
+        pin = self.root / "CHROMIUM_VERSION"
+        for content, location in (
+            (b"MAJOR=158\nMINOR=synthetic-marker\n", "line 2"),
+            (b"MAJOR=158\n", "MINOR"),
+            (b"MAJOR=158\n\xff", "byte 10"),
+        ):
+            with self.subTest(location=location):
+                pin.write_bytes(content)
+                with self.assertRaises(ValueError) as caught:
+                    versions.load_chromium_version(self.root)
+                message = str(caught.exception)
+                self.assertIn(str(pin), message)
+                self.assertIn(location, message)
+                self.assertNotIn("synthetic-marker", message)
+
     def test_build_offset(self):
         offset_file = self.root / "bos_build" / "config" / "BROWSEROS_BUILD_OFFSET"
         offset_file.parent.mkdir(parents=True)
@@ -164,9 +180,10 @@ class ReleaseChromiumFloorTest(unittest.TestCase):
         )
         self.assertEqual(ctx.browseros_chromium_version, "158.0.8207.18")
 
-    def test_artifact_factories_preserve_their_pin_without_build_validation(self):
+    def test_artifact_factories_ignore_a_malformed_local_pin(self):
         from bos_build.cli import release, ota, ext, release_feeds
 
+        (self.package.patch_root / "CHROMIUM_VERSION").write_text("MAJOR=155\n")
         with (
             mock.patch.object(
                 release, "get_package_root", return_value=self.package.root
@@ -192,7 +209,8 @@ class ReleaseChromiumFloorTest(unittest.TestCase):
         for ctx in contexts:
             self.assertTrue(ctx.artifact_only)
             self.assertEqual(ctx.build_type, "release")
-            self.assertEqual(ctx.chromium_version, "155.0.8059.26")
+            self.assertEqual(ctx.chromium_version, "")
+            self.assertEqual(ctx.browseros_chromium_version, "")
 
     def test_full_version_comparison_is_numeric(self):
         versions.validate_release_chromium_version(

@@ -8,7 +8,6 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import yaml
 from typer.testing import CliRunner
 
 from bos_build.browseros import app
@@ -96,14 +95,15 @@ class DoctorCliTest(unittest.TestCase):
         self.assertIn("unknown feature", combined(result))
 
     def test_broken_features_yaml_is_a_clean_usage_error(self):
-        with mock.patch(
-            "bos_build.patchkit.doctor.load_features",
-            side_effect=yaml.YAMLError("features.yaml is broken"),
-        ):
-            result = invoke("doctor")
+        path = self.package.patch_root / "chromium_patches/.features.yaml"
+        path.write_text("features:\n  key: ] # synthetic-marker\n")
+        result = invoke("doctor")
 
         self.assertEqual(result.exit_code, 2, combined(result))
-        self.assertIn("features.yaml is broken", combined(result))
+        self.assertNotIn("synthetic-marker", combined(result))
+        self.assertIn(str(path), result.output)
+        self.assertIn("line 2, column 8", result.output)
+        self.assertEqual(len(result.output.splitlines()), 1)
 
     def test_findings_render_and_exit_1(self):
         finding = Finding(

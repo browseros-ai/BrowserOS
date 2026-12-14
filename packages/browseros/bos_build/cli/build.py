@@ -11,14 +11,11 @@ from typing import Callable, List, Optional, Tuple
 import typer
 
 from ..core.context import Context
-from ..core.patch_source import load_external_patch_version
+from ..core.patch_source import select_build_patch_source
 from ..core.checkout_lock import CheckoutLockError, ChromiumCheckoutLock
 from ..core.products import get_product_descriptor
 from ..lib import paths
-from ..lib.versions import (
-    load_semantic_version,
-    validate_release_chromium_version,
-)
+from ..lib.versions import load_semantic_version
 from ..core.pipeline import validate_pipeline, show_available_modules
 from ..core.planner import (
     Profile,
@@ -310,15 +307,12 @@ def main(
     if lane_manifest is not None and not has_preset:
         log_error("--lane-manifest requires preset/profile mode")
         raise typer.Exit(1)
-    if (
-        lane_manifest is not None
-        and patch_root is not None
-        and patch_root.expanduser().resolve() != paths.default_patch_root().resolve()
-    ):
-        # Release lanes use the managed checkout. Arbitrary local overrides
-        # are outside the lane's source selection.
-        log_error("--lane-manifest does not support an external --patch-root")
-        raise typer.Exit(1)
+    if lane_manifest is not None:
+        try:
+            patch_root = paths.require_lane_patch_root(patch_root)
+        except ValueError as exc:
+            log_error(str(exc))
+            raise typer.Exit(1)
     if toolchain and lane_manifest is None:
         log_error("--toolchain-id requires --lane-manifest")
         raise typer.Exit(1)
@@ -571,9 +565,9 @@ class _PlanProjection:
 
 def _patch_source_header(patch_root: Optional[Path], build_type: str) -> List[str]:
     """Validate selected patch inputs without requiring a Chromium checkout."""
-    root = (patch_root or paths.default_patch_root()).expanduser().resolve()
-    version, _ = load_external_patch_version(root)
-    validate_release_chromium_version(paths.get_package_root(), version, build_type)
+    root, version, _ = select_build_patch_source(
+        paths.get_package_root(), patch_root, build_type
+    )
     return [f"Chromium patch root: {root}", f"Chromium version: {version}"]
 
 

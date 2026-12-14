@@ -463,8 +463,9 @@ class LoadFeaturesTest(unittest.TestCase):
 
     def test_feature_with_null_body_is_a_value_error(self):
         root = self._root("features:\n  foo:\n")
-        with self.assertRaisesRegex(ValueError, "foo"):
+        with self.assertRaisesRegex(ValueError, "feature #1") as caught:
             load_features(root)
+        self.assertNotIn("foo", str(caught.exception))
 
     def test_non_mapping_top_level_is_a_value_error(self):
         root = self._root("- not\n- a\n- mapping\n")

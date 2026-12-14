@@ -7,7 +7,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 
-from .chromium_replace import ChromiumReplaceModule, replace_chromium_files_impl
+from .chromium_replace import (
+    ChromiumReplaceModule,
+    add_file_to_replacements,
+    replace_chromium_files_impl,
+)
 from ...core.context import Context
 from ...core.step import ValidationError
 from ...lib.testing import MockBrowserOSRoot, MockChromium, make_context
@@ -23,6 +27,18 @@ class ReplaceChromiumFilesTest(unittest.TestCase):
         root = MockBrowserOSRoot(Path(root_tmp.name))
         ctx = make_context(chromium, root, build_type=build_type)
         return chromium, root, ctx
+
+    def test_adding_branding_ignores_a_malformed_local_pin(self):
+        chromium, root, ctx = self._make("release")
+        (root.patch_root / "CHROMIUM_VERSION").write_text("MAJOR=155\n")
+        chromium.add_file("branding.h", "// brand\n")
+        self.assertTrue(
+            add_file_to_replacements(
+                chromium.src / "branding.h", chromium.src, root.root
+            )
+        )
+        dest = ctx.get_chromium_replace_roots()[1] / "branding.h"
+        self.assertEqual(dest.read_text(), "// brand\n")
 
     def test_missing_chromium_files_dir_is_noop(self):
         _, _, ctx = self._make("release")
