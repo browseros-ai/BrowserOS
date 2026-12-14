@@ -17,9 +17,9 @@ prefix if you have the venv activated.
 
 ## Fetch the Chromium patches
 
-For a browser build, fetch the patches from the private
-`browseros-ai/chromium-patches` repository using your Git credentials. From `packages/browseros` in each
-public worktree, run the following before preparing Chromium source.
+Use Git credentials with read access to the private
+`browseros-ai/chromium-patches` repository. From `packages/browseros` in each
+public worktree, fetch the patches before preparing Chromium source.
 
 ```bash
 uv run browseros patches ensure
@@ -27,8 +27,8 @@ uv run browseros build --preset debug --show-plan
 ```
 
 The first command prints `patches=<sha>`. The second prints the selected
-patch root and Chromium version without compiling. The [package layout](../README.md#directory-structure)
-shows where the two repositories meet.
+patch root and Chromium version without compiling. See the complete
+[package layout](../README.md#directory-structure).
 
 ```text
 packages/browseros/
@@ -42,12 +42,13 @@ packages/browseros/
     └── series_patches/
 ```
 
-Keep your Chromium source checkout separate and select it with `--chromium-src`.
-For another patch revision or clone, see [Chromium patch root](docs/build-cli.md#chromium-patch-root).
-For local credentials, copy `.env.example` to `.env` once and fill in the
-variables your plan requires.
+Copy `.env.example` to `.env` once and fill in the variables your plan
+requires. Keep your Chromium source checkout separate. For builds that
+omit `--chromium-src`, set `CHROMIUM_SRC` in `.env` to the absolute path
+of that checkout's `src/` directory. To select another patch revision or
+clone, see [Chromium patch root](docs/build-cli.md#chromium-patch-root).
 
-## Read this first
+## Build or release
 
 **`browseros build` builds a binary. It does not release a product.**
 

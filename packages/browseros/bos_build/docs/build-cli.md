@@ -4,6 +4,8 @@ Everything `browseros build` can do beyond the common invocations in
 [`../README.md`](../README.md). Run these from `packages/browseros` with the virtual
 environment active, or prefix each `browseros` command with `uv run`.
 [Fetch the patches](#chromium-patch-root) before planning a browser build.
+To run a build that omits `--chromium-src`, set `CHROMIUM_SRC` to the
+absolute path of the upstream `src/` directory.
 
 ## Seeing and tweaking a plan
 
