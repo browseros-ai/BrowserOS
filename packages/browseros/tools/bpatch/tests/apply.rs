@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use bpatch::cli::apply::{self as cli_apply, ApplyReport};
+use bpatch::cli::diff;
 use bpatch::engine::apply::ApplyOptions;
 use bpatch::engine::lock::CheckoutLock;
 use bpatch::engine::progress;
@@ -17,7 +18,7 @@ use bpatch::engine::state::{
 };
 use bpatch::process::Git;
 use fixtures::FixtureRepo;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 struct ApplyScenario {
     checkout: FixtureRepo,
@@ -69,6 +70,175 @@ fn apply_migrates_a_stamp_from_another_repo_and_converges() -> Result<()> {
     assert!(checkout.status_porcelain()?.is_empty());
     assert!(matches!(
         run_apply(&store_dir, checkout, false),
+        ApplyReport::Converged { .. }
+    ));
+    assert_eq!(git.head_rev()?, head);
+    Ok(())
+}
+
+#[test]
+fn identical_replacement_store_only_advances_the_stamp() -> Result<()> {
+    let scenario = applied_rev1_scenario()?;
+    assert_replacement_restamps_once(&scenario.checkout, scenario.store, Value::Null)
+}
+
+#[test]
+fn identical_replacement_preserves_annotated_additions_and_edits() -> Result<()> {
+    let scenario = annotated_store_delta_scenario()?;
+    // The annotation added generated_bundle.js and edited the existing panel.h.
+    // Neither is part of the store at the time of the first apply.
+    scenario
+        .store
+        .remove_file("chromium_patches/chrome/browser/ui/llmchat/panel.h")?;
+    scenario.store.commit("leave header to annotate")?;
+    assert!(matches!(
+        run_apply(&scenario.store_dir, &scenario.checkout, false),
+        ApplyReport::Applied { .. }
+    ));
+    assert_replacement_restamps_once(
+        &scenario.checkout,
+        scenario.store,
+        json!([{
+            "commit": scenario.annotate_commit,
+            "subject": "feat: llmchat from bos_build",
+            "paths": ["chrome/browser/ui/llmchat/generated_bundle.js", "chrome/browser/ui/llmchat/panel.h"]
+        }]),
+    )?;
+    assert_eq!(
+        scenario
+            .checkout
+            .read_file("chrome/browser/ui/llmchat/generated_bundle.js")?,
+        "annotated only\n"
+    );
+    assert_eq!(
+        scenario
+            .checkout
+            .read_file("chrome/browser/ui/llmchat/panel.h")?,
+        "annotated header\n"
+    );
+    Ok(())
+}
+
+fn assert_replacement_restamps_once(
+    checkout: &FixtureRepo,
+    original: FixtureRepo,
+    preserved: Value,
+) -> Result<()> {
+    // Copy only tracked bytes into a fresh history, then remove access to the old store.
+    let replacement = FixtureRepo::new()?;
+    let prefix = format!("--prefix={}/", replacement.path().display());
+    original.git().run(&["checkout-index", "--all", &prefix])?;
+    let rev = replacement.commit("replacement store")?;
+    drop(original);
+
+    let dir = replacement.path().join("chromium_patches");
+    let ctx = StateContext::new(checkout.path(), &dir);
+    let git = checkout.git_adapter();
+    let before = git.head_rev()?;
+    let files = worktree_snapshot(checkout.path())?;
+    let preview = diff::run(&ctx)?;
+    assert_eq!(preview.files_changed, 0);
+    assert_eq!(serde_json::to_value(&preview)?["preserved"], preserved);
+    let result = run_apply(&dir, checkout, false);
+    assert_eq!(result.exit_code(), 0);
+    assert_eq!(serde_json::to_value(&result)?["preserved"], preserved);
+    if !preserved.is_null() {
+        for text in [
+            diff::render_human(&preview),
+            cli_apply::render_human(&result),
+        ] {
+            assert!(text.contains("feat: llmchat from bos_build"));
+            assert!(text.contains("2 files"));
+            assert!(text.contains("generated_bundle.js"));
+        }
+    }
+    match result {
+        ApplyReport::Applied {
+            files_changed,
+            commits,
+            ..
+        } => {
+            assert_eq!(files_changed, 0);
+            assert_eq!(commits.len(), 1);
+        }
+        other => panic!("expected a state-only migration, got {other:?}"),
+    }
+    assert_eq!(git.rev_parse("HEAD^")?, before);
+    let stamp = state::parse_apply_trailers(&git.commit_trailers("HEAD")?)?.expect("stamp");
+    assert!(stamp.state_only);
+    assert_eq!(stamp.store_rev, rev);
+    let head = git.head_rev()?;
+    let second = run_apply(&dir, checkout, false);
+    assert!(matches!(second, ApplyReport::Converged { .. }));
+    assert!(serde_json::to_value(&second)?.get("preserved").is_none());
+    assert!(
+        serde_json::to_value(diff::run(&ctx)?)?
+            .get("preserved")
+            .is_none()
+    );
+    assert_eq!(git.head_rev()?, head);
+    assert_eq!(worktree_snapshot(checkout.path())?, files);
+    assert!(checkout.status_porcelain()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn migration_refuses_to_use_an_applied_tree_from_an_older_base() -> Result<()> {
+    let scenario = applied_rev1_scenario()?;
+    let checkout = &scenario.checkout;
+    let new_base = checkout.git_adapter().head_rev()?;
+    checkout.write_file("chrome/browser/ui/llmchat/panel.cc", "new annotation\n")?;
+    let head = checkout.commit_with_trailers(
+        "annotate on a newer base",
+        &[(TRAILER_BASE, &new_base), (TRAILER_ANNOTATED, "true")],
+    )?;
+    let store = FixtureRepo::new()?;
+    let dir = seed_store(&store, &new_base)?;
+    let ctx = StateContext::new(checkout.path(), &dir);
+    assert!(diff::run(&ctx).unwrap_err().to_string().contains("base"));
+    assert_ne!(run_apply(&dir, checkout, false).exit_code(), 0);
+    assert_eq!(checkout.git_adapter().head_rev()?, head);
+    Ok(())
+}
+
+#[test]
+fn state_only_stamp_does_not_claim_a_manual_edit_during_migration() -> Result<()> {
+    let scenario = applied_rev1_scenario()?;
+    let checkout = &scenario.checkout;
+    let path = "chrome/browser/ui/llmchat/panel.cc";
+    checkout.write_file(path, "manual edit\n")?;
+    let manual = checkout.commit("local change")?;
+    let git = checkout.git_adapter();
+    let stamp = state::format_state_apply_trailers(
+        &scenario.store.git_adapter().head_rev()?,
+        &scenario.base,
+        &git.tree_id("HEAD")?,
+    );
+    checkout.git().run(&[
+        "commit",
+        "--allow-empty",
+        "-m",
+        "advance state",
+        "-m",
+        &stamp,
+    ])?;
+    let store = FixtureRepo::new()?;
+    let dir = seed_store(&store, &scenario.base)?;
+    let ctx = StateContext::new(checkout.path(), &dir);
+    let preview = diff::run(&ctx)?;
+    let header = "chrome/browser/ui/llmchat/panel.h";
+    assert_eq!(preview.files_changed, 1);
+    assert_eq!(preview.groups[0].files[0].path, Path::new(header));
+    let kept = json!([{"commit": manual,"subject":"local change","paths":[path]}]);
+    assert_eq!(serde_json::to_value(&preview)?["preserved"], kept);
+    let result = run_apply(&dir, checkout, false);
+    assert_eq!(result.exit_code(), 0);
+    assert_eq!(serde_json::to_value(&result)?["preserved"], kept);
+    assert_eq!(checkout.read_file(header)?, "base header\n");
+    assert_eq!(checkout.read_file(path)?, "manual edit\n");
+    let head = git.head_rev()?;
+    assert!(matches!(
+        run_apply(&dir, checkout, false),
         ApplyReport::Converged { .. }
     ));
     assert_eq!(git.head_rev()?, head);

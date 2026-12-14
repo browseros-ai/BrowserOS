@@ -3,7 +3,9 @@ use std::path::PathBuf;
 use anyhow::Result;
 use serde::Serialize;
 
-use crate::engine::apply::{self as engine_apply, ApplyOptions, ApplyOutcome, BaseMismatch};
+use crate::engine::apply::{
+    self as engine_apply, ApplyOptions, ApplyOutcome, BaseMismatch, PreservedGroup,
+};
 use crate::engine::conflict;
 use crate::engine::lock::CheckoutLock;
 use crate::engine::progress::ProgressEvent;
@@ -23,6 +25,9 @@ pub enum ApplyReport {
         base: String,
         /// Count of files materialized.
         files_changed: usize,
+        /// Checkout-only paths retained while changing stores.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        preserved: Vec<PreservedGroup>,
         /// Feature commits authored by this apply.
         commits: Vec<ApplyCommitReport>,
         /// Process exit code for this result.
@@ -218,6 +223,7 @@ pub fn render_human(report: &ApplyReport) -> String {
         ApplyReport::Applied {
             store_rev,
             files_changed,
+            preserved,
             commits,
             previous_store_rev,
             store_managed_files,
@@ -244,6 +250,7 @@ pub fn render_human(report: &ApplyReport) -> String {
                 untouched,
                 files_label(untouched)
             ));
+            super::render::append_preserved(&mut out, preserved);
             for commit in commits {
                 out.push_str(&format!(
                     "  ✓ commit {} \"{}\"   [Bpatch-Store-Rev: {}]\n",
@@ -344,6 +351,7 @@ fn report_from_outcome(outcome: ApplyOutcome) -> ApplyReport {
             store_rev: applied.store_short_rev,
             base: applied.base_display,
             files_changed: applied.files_changed,
+            preserved: applied.preserved,
             commits: applied
                 .commits
                 .into_iter()

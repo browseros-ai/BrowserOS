@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use serde::Serialize;
 
-use crate::engine::apply::build_apply_target_trees;
+use crate::engine::apply::{PreservedGroup, build_apply_target_trees};
 use crate::engine::progress;
 use crate::engine::state::{StateContext, resolve, unassigned_feature_name};
 use crate::git::GitAdapter;
@@ -26,6 +26,9 @@ pub struct DiffReport {
     /// Explains a stamp whose history is unavailable in this store.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub store_notice: Option<&'static str>,
+    /// Checkout-only paths that apply will preserve while changing stores.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub preserved: Vec<PreservedGroup>,
     /// Number of files that apply would touch.
     pub files_changed: usize,
     /// Number of feature groups touched.
@@ -135,6 +138,7 @@ pub fn run(ctx: &StateContext) -> Result<DiffReport> {
         base_sha: state.base.sha,
         store_rev: state.store.head_rev,
         store_notice: super::render::store_notice(state.applied.as_ref()),
+        preserved: target.preserved,
         applied_store_rev: state.applied.map(|applied| applied.store_rev),
         files_changed,
         features_changed: groups.len(),
@@ -149,8 +153,13 @@ pub fn render_human(report: &DiffReport) -> String {
     if let Some(notice) = report.store_notice {
         out.push_str(&format!("{notice}\n"));
     }
+    super::render::append_preserved(&mut out, &report.preserved);
     if report.files_changed == 0 {
-        out.push_str("apply would touch 0 files — already converged\n");
+        if report.store_notice.is_some() {
+            out.push_str("apply would touch 0 files and update the store stamp\n");
+        } else {
+            out.push_str("apply would touch 0 files — already converged\n");
+        }
         out.push_str(&format!("rebuild scope: {}\n", report.rebuild_scope.hint));
         return out;
     }
