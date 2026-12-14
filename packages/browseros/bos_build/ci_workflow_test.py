@@ -382,6 +382,36 @@ class ChromiumPatchesWorkflowTest(unittest.TestCase):
         for job in ("tests", "windows-git-bootstrap"):
             self.assertNotIn("CHROMIUM_PATCHES_TOKEN", str(jobs[job]))
 
+    @unittest.skipIf(os.name == "nt", "The private proof runs on Ubuntu")
+    def test_private_proof_fails_without_publishing_diagnostics_or_artifacts(self):
+        steps = self.workflow("bos-build-tests")["jobs"]["real-patches"]["steps"]
+        for step in steps:
+            self.assertFalse(step.get("uses", "").startswith("actions/upload-artifact@"))
+        # Both unittest assertion failures and Git errors can quote private source.
+        # Run the workflow's actual shell commands with a failing stand-in for uv.
+        failure = """
+uv() {
+  touch "$RUNNER_TEMP/invoked"
+  echo "Chromium version: 1.2.3.4"
+  echo "private-stdout"
+  echo "private-stderr" >&2
+  return 17
+}
+"""
+        for command in ("unittest discover", "browseros build"):
+            with self.subTest(command=command), tempfile.TemporaryDirectory() as tmp:
+                run = next(s["run"] for s in steps if command in s.get("run", ""))
+                result = subprocess.run(
+                    ["bash", "-e", "-c", failure + run],
+                    cwd=tmp,
+                    env={"PATH": os.environ["PATH"], "RUNNER_TEMP": tmp},
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertTrue((Path(tmp) / "invoked").exists())
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("private-", result.stdout + result.stderr)
+
     @unittest.skipIf(os.name == "nt", "Access checks run on Ubuntu")
     def test_missing_token_or_read_only_author_skips_the_private_job(self):
         probe = self.workflow("bos-build-tests")["jobs"]["patch-access"]["steps"][0]
