@@ -15,11 +15,13 @@ disable-model-invocation: true
 
 ## Step 2: Gather Screenshots
 
-Check `docs/images/` for a current screenshot. If a step needs a new one, ask the user for the specific view, check it for private data, and save the approved image in `docs/images/`.
+Find the existing page in `docs/docs.json`. For a new feature, choose a sibling page under `docs/browseros/features/` or `docs/neo/`.
+
+When a step needs a screenshot, follow the page's image references, then check nearby asset folders and `docs/images/`. Reuse a current screenshot if it shows the step. If none fits, ask the user for the specific view, check it for private data, and save the approved image alongside the related assets.
 
 ## Step 3: Write the Documentation
 
-Find the existing page in `docs/docs.json`. For a new feature, follow a sibling under `docs/browseros/features/` or `docs/neo/`. Write one page for a first-time user. Show what they can do and how to check the result.
+Follow the style of a sibling MDX page. Write one page for a first-time user. Show what they can do and how to check the result.
 
 ```mdx
 ---
