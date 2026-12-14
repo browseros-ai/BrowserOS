@@ -461,8 +461,12 @@ class LoadFeaturesTest(unittest.TestCase):
         )
         self.assertEqual(list(load_features(root)), ["one"])
 
-    def test_feature_with_null_body_is_a_value_error(self):
-        root = self._root("features:\n  foo:\n")
+    def test_blank_feature_body_is_an_empty_bpatch_entry(self):
+        root = self._root("features:\n  foo:  # reserved\n")
+        self.assertEqual(load_features(root), {"foo": {"files": []}})
+
+    def test_feature_with_explicit_null_body_is_a_value_error(self):
+        root = self._root("features:\n  foo: null\n")
         with self.assertRaisesRegex(ValueError, "feature #1") as caught:
             load_features(root)
         self.assertNotIn("foo", str(caught.exception))
@@ -480,10 +484,16 @@ class LoadFeaturesTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "list of paths"):
             load_features(root)
 
-    def test_non_string_feature_key_is_a_value_error(self):
-        # yaml parses a bare `on:` key as a boolean
-        root = self._root('features:\n  on:\n    description: "feat: x"\n')
-        with self.assertRaisesRegex(ValueError, "must be a string"):
+    def test_scalar_feature_names_preserve_original_spelling(self):
+        names = (
+            "off", "on", "yes", "no", "true", "false", "null", "01", "1", "2026-01-01",
+        )
+        root = self._root("features:\n" + "".join(f"  {key}: {{}}\n" for key in names))
+        self.assertEqual(list(load_features(root)), list(names))
+
+    def test_non_scalar_feature_key_is_a_value_error(self):
+        root = self._root("features: {? [one, two] : {}}")
+        with self.assertRaises(ValueError):
             load_features(root)
 
     def test_store_false_features_are_filtered_after_shape_validation(self):

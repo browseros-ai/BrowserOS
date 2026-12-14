@@ -819,16 +819,50 @@ class PatchRootCliTest(_ProfileMixin):
             self.assertEqual(result.exit_code, 0, combined(result))
             self.assertIn(str(self.external.patch_root.resolve()), result.output)
 
+    def test_plan_and_doctor_keep_bpatch_generated_feature_names_distinct(self):
+        # bpatch feature add emits bare keys. Quoting these via safe_dump
+        # would mask collisions between on/yes and off/no in a YAML 1.1 reader.
+        names = ("off", "on", "yes", "no")
+        registry = 'version: "1.0"\nfeatures:\n'
+        for name in names:
+            path = f"chrome/test-{name}.cc"
+            self.external.add_patch(path, "synthetic")
+            registry += (
+                f'\n  {name}:\n    description: "feat: synthetic {name}"\n'
+                f'    files:\n      - "{path}"\n'
+            )
+        registry += (
+            '\n  generated:\n    description: "feat: synthetic generated"\n'
+            '    store: false\n    files:\n      - "chrome/VERSION"\n'
+        )
+        registry_path = self.external.patch_root / "chromium_patches/.features.yaml"
+        registry_path.write_text(registry)
+        with mock.patch(
+            "bos_build.lib.paths.get_package_root", return_value=self.external.root
+        ):
+            plan = invoke("--preset", "debug", "--show-plan")
+            self.assertEqual(plan.exit_code, 0, combined(plan))
+            for name in names:
+                with self.subTest(name=name):
+                    doctor = runner.invoke(app, ["dev", "doctor", "--feature", name])
+                    self.assertEqual(doctor.exit_code, 0, combined(doctor))
+            doctor = runner.invoke(app, ["dev", "doctor"])
+            self.assertEqual(doctor.exit_code, 0, combined(doctor))
+
     def test_plan_and_doctor_agree_on_optional_registry_fields(self):
         path = self.external.patch_root / "chromium_patches/.features.yaml"
         with mock.patch(
             "bos_build.lib.paths.get_package_root", return_value=self.external.root
         ):
             for registry in (
+                "",
+                "# no features yet\n",
+                "---\n",
                 "{}",
                 "features: null",
                 "features: {one: {description: 'feat: example'}}",
                 "features: {one: {description: 'feat: example', files: null}}",
+                "features: {off: {store: false, files: [chrome/VERSION]}}",
             ):
                 with self.subTest(registry=registry):
                     path.write_text(registry)
@@ -843,10 +877,15 @@ class PatchRootCliTest(_ProfileMixin):
             "bos_build.lib.paths.get_package_root", return_value=self.external.root
         ):
             for registry in (
+                "null",
                 "[]",
                 "features: []",
                 "features: false",
                 "features: {one: null}",
+                "features: {one: ''}",
+                "features: {one: {store: off}}",
+                "features: {one: {store: 'false'}}",
+                "features: {one: {store: []}}",
                 "features: {one: {files: {}}}",
                 "features: {one: {files: false}}",
                 "features: {one: {store: false, files: [[]]}}",
