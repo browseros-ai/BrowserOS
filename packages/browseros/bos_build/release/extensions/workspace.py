@@ -6,23 +6,17 @@ build from the working tree instead of cloning this monorepo into itself."""
 
 import json
 import os
-import re
 import subprocess
 from pathlib import Path
 from typing import Callable, Iterable, List, Optional
 
 from dotenv import set_key
 
+from ...lib.git import redact_git_credentials
 from ...lib.utils import log_info, log_success, log_warning
 from .specs import ExtensionSpec, ExternalRepoSource, InRepoSource
 
 RunGit = Callable[..., None]
-
-_URL_CREDENTIALS_RE = re.compile(r"://[^/@\s]+@")
-
-
-def _redact_credentials(text: str) -> str:
-    return _URL_CREDENTIALS_RE.sub("://***@", text)
 
 
 def _format_git_error(args: List[str], stderr: str) -> str:
@@ -32,7 +26,7 @@ def _format_git_error(args: List[str], stderr: str) -> str:
     this string reaches Slack via the notify subscriber, which unlike the
     Actions log does no secret masking.
     """
-    return _redact_credentials(f"git {' '.join(args)} failed: {stderr.strip()}")
+    return redact_git_credentials(f"git {' '.join(args)} failed: {stderr.strip()}")
 
 
 def _run_git(args: List[str], cwd: Optional[Path] = None) -> None:
