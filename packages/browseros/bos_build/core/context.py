@@ -137,6 +137,16 @@ class Context:
             self.chromium_version, version_dict = versions_mod.load_chromium_version(
                 self.get_patch_root()
             )
+        elif not self.browseros_chromium_version:
+            # An artifact can predate the installed checkout. Its explicit pin
+            # owns the derived version even when the store is absent or newer.
+            version_dict = dict(
+                zip(
+                    ("MAJOR", "MINOR", "BUILD", "PATCH"),
+                    self.chromium_version.split("."),
+                    strict=True,
+                )
+            )
 
         if not self.browseros_build_offset:
             self.browseros_build_offset = versions_mod.load_build_offset(self.root_dir)

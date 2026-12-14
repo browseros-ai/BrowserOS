@@ -155,6 +155,15 @@ class ReleaseChromiumFloorTest(unittest.TestCase):
         self.assertEqual(ctx.chromium_version, "")
         self.assertEqual(ctx.semantic_version, "0.31.0")
 
+    def test_publication_derives_version_from_the_artifact_pin(self):
+        # The installed store belongs to a different build than this artifact.
+        ctx = Context(
+            root_dir=self.package.root,
+            artifact_only=True,
+            chromium_version="158.0.8127.18",
+        )
+        self.assertEqual(ctx.browseros_chromium_version, "158.0.8207.18")
+
     def test_artifact_factories_preserve_their_pin_without_build_validation(self):
         from bos_build.cli import release, ota, ext, release_feeds
 
