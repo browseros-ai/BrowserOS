@@ -49,6 +49,7 @@ pub enum HelpWaitOutcome {
     /// is preserved so the agent's next wait call reattaches instead of losing the request.
     Interrupted,
     TimedOut,
+    AlreadyConsumed,
 }
 
 pub struct HelpEntry {
@@ -268,6 +269,15 @@ impl HelpRegistry {
     }
 
     pub async fn list(&self, native: bool, page: Option<i64>) -> Vec<serde_json::Value> {
+        self.list_visible_to(native, page, None).await
+    }
+
+    pub(crate) async fn list_visible_to(
+        &self,
+        native: bool,
+        page: Option<i64>,
+        viewer: Option<&SessionId>,
+    ) -> Vec<serde_json::Value> {
         let mut locked = self.entries.lock().await;
         prune(&mut locked);
         let mut entries: Vec<_> = locked
@@ -287,7 +297,10 @@ impl HelpRegistry {
                 _ => "waiting",
             };
             rows.push(json!({
-                "requestId": entry.request_id,
+                // A request ID is the credential for reattachment. Discovery
+                // may show other requests' status without giving away that credential.
+                "requestId": viewer.filter(|session| *session == &entry.owner)
+                    .map(|_| entry.request_id()),
                 "page": entry.page(native),
                 "status": status,
                 "kind": entry.kind,
@@ -305,14 +318,15 @@ impl HelpRegistry {
         Self::finish(&entry, HelpWaitOutcome::Resolved { note }, &self.changes).await
     }
 
-    pub async fn cancel(&self, session: &SessionId) {
-        if let Some(entry) = self.get(session).await {
-            self.expire(&entry).await;
-            Self::finish(&entry, HelpWaitOutcome::Cancelled, &self.changes).await;
-        }
+    pub async fn cancel(&self, session: &SessionId) -> bool {
+        let Some(entry) = self.get(session).await else {
+            return false;
+        };
+        self.expire(&entry).await;
+        Self::finish(&entry, HelpWaitOutcome::Cancelled, &self.changes).await
     }
 
-    async fn remove_if_current(&self, entry: &Arc<HelpEntry>) {
+    async fn remove_if_current(&self, entry: &Arc<HelpEntry>) -> bool {
         let mut entries = self.entries.lock().await;
         if entries
             .get(entry.request_id())
@@ -320,10 +334,34 @@ impl HelpRegistry {
         {
             entries.remove(entry.request_id());
             self.announce_change();
+            return true;
         }
+        false
     }
 
     pub async fn wait_chunk(
+        &self,
+        session: &SessionId,
+        entry: &Arc<HelpEntry>,
+        chunk: Duration,
+        terminal_cancel: &tokio_util::sync::CancellationToken,
+        call_cancel: &tokio_util::sync::CancellationToken,
+    ) -> HelpWaitOutcome {
+        tokio::select! {
+            biased;
+            () = terminal_cancel.cancelled() => {
+                if &entry.owner != session {
+                    return HelpWaitOutcome::Interrupted;
+                }
+                self.expire(entry).await;
+                Self::finish(entry, HelpWaitOutcome::Cancelled, &self.changes).await;
+                self.wait_request(entry, Duration::ZERO, call_cancel).await
+            }
+            result = self.wait_request(entry, chunk, call_cancel) => result,
+        }
+    }
+
+    pub(crate) async fn wait_request(
         &self,
         entry: &Arc<HelpEntry>,
         chunk: Duration,
@@ -342,8 +380,13 @@ impl HelpRegistry {
         self.expire(entry).await;
         let result = outcome.borrow().clone();
         if let Some(result) = result {
-            self.remove_if_current(entry).await;
-            return result;
+            // Waiters can share an Arc before resolution. Only the one that
+            // removes the registry entry may act on the terminal outcome.
+            return if self.remove_if_current(entry).await {
+                result
+            } else {
+                HelpWaitOutcome::AlreadyConsumed
+            };
         }
         HelpWaitOutcome::Waiting {
             elapsed_seconds: entry.created.elapsed().as_secs() as i64,
@@ -403,6 +446,28 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     #[tokio::test]
+    async fn only_one_waiter_consumes_the_hand_back() {
+        let registry = HelpRegistry::new(Duration::from_secs(60));
+        let owner = SessionId::new("owner");
+        let entry = registry.open(&owner, params("single")).await;
+        assert!(registry.resolve(&owner, Some("done".into())).await);
+        let (first, second) = tokio::join!(
+            wait(&registry, &entry, Duration::ZERO),
+            wait(&registry, &entry, Duration::ZERO),
+        );
+        assert!(matches!(
+            (first, second),
+            (
+                HelpWaitOutcome::Resolved { .. },
+                HelpWaitOutcome::AlreadyConsumed
+            ) | (
+                HelpWaitOutcome::AlreadyConsumed,
+                HelpWaitOutcome::Resolved { .. }
+            )
+        ));
+    }
+
+    #[tokio::test]
     async fn listeners_hear_open_resolve_and_removal() {
         let registry = HelpRegistry::new(Duration::from_secs(60));
         let session = SessionId::new("s1".to_string());
@@ -452,7 +517,7 @@ mod tests {
         chunk: Duration,
     ) -> HelpWaitOutcome {
         registry
-            .wait_chunk(entry, chunk, &CancellationToken::new())
+            .wait_request(entry, chunk, &CancellationToken::new())
             .await
     }
 
@@ -515,7 +580,7 @@ mod tests {
         let call = CancellationToken::new();
         call.cancel();
         let outcome = registry
-            .wait_chunk(&entry, Duration::from_secs(1), &call)
+            .wait_request(&entry, Duration::from_secs(1), &call)
             .await;
         assert_eq!(outcome, HelpWaitOutcome::Interrupted);
         // The request survives so the agent's next call reattaches.

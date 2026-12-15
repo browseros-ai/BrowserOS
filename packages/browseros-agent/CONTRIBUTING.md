@@ -152,12 +152,14 @@ The supervisor logs the selected browser profile and Claw state directory at sta
 
 On a local neo server with human help enabled, call `request_human_help` with a
 page, a reason and `waitSeconds: 0`. Save the returned `requestId`. Both help
-tools accept that id from another session on the same running server. Passing
+tools accept that id from another session on the same running server. Share
+that id only with the session taking over. Passing
 an id always reattaches and never creates a replacement. Without an id,
 await uses the caller's session. Waits default to 25 seconds and accept 0–75.
 
 Call `await_human_help` with `{"list": true}` and optionally `page` to discover
-unconsumed requests. Listing leaves results intact. Poll by id to consume
+unconsumed requests. Listing shows the request ID only to its owning session.
+Listing leaves results intact. Poll by id to consume
 a terminal result. A server restart clears the in-memory registry.
 
 - `waiting` leaves the page blocked, including after a call interruption.

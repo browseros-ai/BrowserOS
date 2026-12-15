@@ -102,9 +102,7 @@ pub(super) async fn list(
             }
         }
         if unfiltered {
-            let orphans = orphaned_help_sessions(&state, &items, slug.as_deref())
-                .await
-                .map_err(|source| internal(&request_id, source))?;
+            let orphans = orphaned_help_sessions(&state, &items, slug.as_deref()).await;
             items.extend(orphans);
         }
         return Ok(Json(SessionList::new(items)));
@@ -464,6 +462,7 @@ pub(super) async fn cancel(
         .map_err(|source| internal(&request_id, source))?
     {
         Some(cancelled_dispatches) => cancelled_dispatches,
+        None if state.help.cancel(&session_id).await => 0,
         None => match state
             .audit_log
             .get_task_summary(session_id.as_str())
@@ -518,7 +517,7 @@ async fn orphaned_help_sessions(
     state: &AppState,
     listed: &[SessionSummary],
     slug: Option<&str>,
-) -> AppResult<Vec<SessionSummary>> {
+) -> Vec<SessionSummary> {
     let mut orphans = Vec::new();
     for owner in state.help.waiting_owners().await {
         if listed.iter().any(|item| item.session_id == owner.as_str()) {
@@ -527,8 +526,13 @@ async fn orphaned_help_sessions(
         let Some(help) = state.help.snapshot(&owner, None, None, None).await else {
             continue;
         };
-        let Some(task) = state.audit_log.get_task_summary(owner.as_str()).await? else {
-            continue;
+        let task = match state.audit_log.get_task_summary(owner.as_str()).await {
+            Ok(Some(task)) => task,
+            Ok(None) => continue,
+            Err(error) => {
+                tracing::warn!(session_id = %owner, %error, "Could not load orphaned human help session");
+                continue;
+            }
         };
         if slug.is_some_and(|slug| slug != task.slug) {
             continue;
@@ -550,7 +554,7 @@ async fn orphaned_help_sessions(
         }
         orphans.push(summary);
     }
-    Ok(orphans)
+    orphans
 }
 
 async fn live_sessions(state: &AppState) -> HashMap<String, Arc<Session>> {

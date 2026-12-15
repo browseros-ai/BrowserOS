@@ -811,9 +811,10 @@ impl ClawMcpService {
             let requests = self
                 .state
                 .help
-                .list(
+                .list_visible_to(
                     self.page_naming().help_reply_names_tab(),
                     raw_args["page"].as_i64(),
+                    Some(started.session.id()),
                 )
                 .await;
             return ToolResult::text(
@@ -878,7 +879,7 @@ impl ClawMcpService {
                 }
                 HelpWaitOutcome::Interrupted
             }
-            result = self.state.help.wait_chunk(entry, chunk, &request_ct) => result,
+            result = self.state.help.wait_request(entry, chunk, &request_ct) => result,
         };
         let result = help_wait_result(entry.request_id(), outcome);
         let mut result = finish_local_dispatch(started.session.as_ref(), &dispatch_id, result)
@@ -2203,6 +2204,10 @@ fn help_wait_result(request_id: &str, outcome: HelpWaitOutcome) -> ToolResult {
                 "Wait interrupted. Call await_human_help with requestId {request_id} and leave the page alone."
             ),
             Some(json!({ "status": "waiting", "requestId": request_id, "interrupted":true })),
+        ),
+        HelpWaitOutcome::AlreadyConsumed => ToolResult::text(
+            "Another waiter already received the hand-back result.",
+            Some(json!({ "status": "timed_out", "reason": "no_open_request" })),
         ),
         HelpWaitOutcome::TimedOut => ToolResult::text(
             "No human responded in time. Decide whether to ask again with request_human_help or stop.",
@@ -4049,7 +4054,8 @@ mod tests {
             }
         };
         let list = query(AWAIT_HELP_TOOL_NAME, json!({"list":true,"page":42})).await;
-        assert_eq!(list["requests"][0]["requestId"], "original");
+        assert_eq!(list["requests"][0]["status"], "waiting");
+        assert!(list["requests"][0]["requestId"].is_null());
         assert!(!list.to_string().contains("private"));
         for tool in [REQUEST_HELP_TOOL_NAME, AWAIT_HELP_TOOL_NAME] {
             let result = query(tool, json!({"requestId":"original","waitSeconds":0})).await;

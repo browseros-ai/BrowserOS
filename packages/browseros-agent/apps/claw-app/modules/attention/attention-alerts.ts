@@ -74,6 +74,7 @@ async function drawAttention(browserTabId: number, on: boolean): Promise<void> {
 }
 
 export function createAttentionAlerts(): AttentionAlerts {
+  let bouncingRequest: string | undefined
   return {
     async show(help) {
       try {
@@ -101,7 +102,8 @@ export function createAttentionAlerts(): AttentionAlerts {
             native.requestAttention({ critical: true }, done),
           )
         : false
-      if (!requested) await drawAttention(help.browserTabId, true)
+      if (requested) bouncingRequest = help.requestId
+      else await drawAttention(help.browserTabId, true)
     },
     async clear(requestId, browserTabId) {
       try {
@@ -112,6 +114,11 @@ export function createAttentionAlerts(): AttentionAlerts {
           requestId,
           error,
         )
+      }
+      if (bouncingRequest === requestId) {
+        const native = nativeAttention()
+        if (native) await callNative((done) => native.cancelAttention(done))
+        bouncingRequest = undefined
       }
       await drawAttention(browserTabId, false)
     },

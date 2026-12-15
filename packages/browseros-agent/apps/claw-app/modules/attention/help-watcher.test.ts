@@ -134,6 +134,24 @@ describe('createHelpWatcher', () => {
     expect(calls).toContain('clear req-a tab 7')
   })
 
+  it('preserves successful announcements when a later alert fails', async () => {
+    const { alerts, calls, store } = fakes()
+    const show = alerts.show
+    alerts.show = async (help) => {
+      if (help.requestId === 'req-b') throw new Error('alert failed')
+      await show(help)
+    }
+    const watcher = createHelpWatcher({ alerts, store })
+    const sessions = [session('a', {}), session('b', {})]
+    await watcher.sync(sessions)
+    alerts.show = show
+    await watcher.sync(sessions)
+    expect(calls.filter((call) => call.startsWith('show'))).toEqual([
+      'show req-a',
+      'show req-b',
+    ])
+  })
+
   it('does not announce twice when snapshots arrive together', async () => {
     const { calls, alerts, store } = fakes()
     const watcher = createHelpWatcher({
