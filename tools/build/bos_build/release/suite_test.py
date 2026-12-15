@@ -740,15 +740,31 @@ class GitHubSuiteBackendTest(unittest.TestCase):
         self._git(repo, "push", "-u", "origin", "main")
         return repo, remote, self._git(repo, "rev-parse", "HEAD")
 
-    def test_discover_reservations_after_claw_source_rename(self) -> None:
+    def test_discover_reservations_after_browser_and_claw_moves(self) -> None:
         self._check_claw_reservation_after_rename("")
 
-    def test_reconcile_product_reserved_before_claw_source_rename(self) -> None:
+    def test_reconcile_product_reserved_before_browser_and_claw_moves(self) -> None:
         self._check_claw_reservation_after_rename("browserclaw")
 
     def _check_claw_reservation_after_rename(self, product: str) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             repo, _, _ = self._repository(Path(temp_dir))
+            # The published reservation predates both moves. Its exact tree
+            # must replay on the old paths even when main has moved on.
+            old_package = Path("packages") / "browseros"
+            moves = (
+                (
+                    Path("browser/BROWSEROS_VERSION"),
+                    old_package / "resources/BROWSEROS_VERSION",
+                ),
+                (
+                    Path("tools/build/bos_build/config/BROWSEROS_BUILD_OFFSET"),
+                    old_package / "bos_build/config/BROWSEROS_BUILD_OFFSET",
+                ),
+            )
+            for new, old in moves:
+                (repo / old.parent).mkdir(parents=True, exist_ok=True)
+                self._git(repo, "mv", str(new), str(old))
             current = COMPONENTS["claw-server-rust"]
             legacy = replace(
                 current,
@@ -813,8 +829,11 @@ class GitHubSuiteBackendTest(unittest.TestCase):
                 path.write_text(
                     path.read_text().replace('"claw-server-rust"', '"claw-server"')
                 )
+            for new, old in moves:
+                (repo / new.parent).mkdir(parents=True, exist_ok=True)
+                self._git(repo, "mv", str(old), str(new))
             self._git(repo, "add", ".")
-            self._git(repo, "commit", "-m", "rename Claw source")
+            self._git(repo, "commit", "-m", "move browser inputs and rename Claw source")
             self._git(repo, "push", "origin", "main")
 
             records = backend.discover_branch_reservations()

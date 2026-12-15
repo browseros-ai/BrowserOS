@@ -5,10 +5,45 @@ import argparse
 import re
 import sys
 from pathlib import Path
-from typing import Sequence
+from typing import NamedTuple, Sequence
 
 
 BUMP_MODES = ("none", "offset-only", "offset+build", "offset+patch")
+
+
+class VersionLayout(NamedTuple):
+    """Relative paths for one release tree, including pre-move reservations.
+
+    The version and offset advance together. Never resolve one from the
+    running CLI and the other from a checkout being reconstructed.
+    """
+
+    version_dir: Path
+    build_dir: Path
+
+    @property
+    def version_file(self) -> Path:
+        return self.version_dir / "BROWSEROS_VERSION"
+
+    @property
+    def offset_file(self) -> Path:
+        return self.build_dir / "bos_build/config/BROWSEROS_BUILD_OFFSET"
+
+    def paths(self) -> tuple[str, str]:
+        return self.version_file.as_posix(), self.offset_file.as_posix()
+
+
+CURRENT_LAYOUT = VersionLayout(Path("browser"), Path("tools/build"))
+_OLD_PACKAGE = Path("packages") / "browseros"
+LEGACY_LAYOUT = VersionLayout(_OLD_PACKAGE / "resources", _OLD_PACKAGE)
+
+
+def version_layout(worktree: Path) -> VersionLayout:
+    """Select one layout for the entire tree. Partial migrations must fail."""
+    # Ignored outputs may leave an empty browser folder on older branches.
+    if any((worktree / path).exists() for path in CURRENT_LAYOUT.paths()):
+        return CURRENT_LAYOUT
+    return LEGACY_LAYOUT
 
 
 def _read_int_setting(text: str, key: str) -> int:
@@ -48,8 +83,9 @@ def bump_version(repo_root: Path, mode: str) -> str:
     if mode not in BUMP_MODES:
         raise ValueError(f"Unsupported bump mode: {mode}")
 
-    offset_file = repo_root / "tools/build" / "bos_build" / "config" / "BROWSEROS_BUILD_OFFSET"
-    version_file = repo_root / "browser" / "BROWSEROS_VERSION"
+    layout = version_layout(repo_root)
+    offset_file = repo_root / layout.offset_file
+    version_file = repo_root / layout.version_file
     offset = int(offset_file.read_text().strip()) if mode != "none" else None
     version_text = version_file.read_text()
     next_version_text = version_text

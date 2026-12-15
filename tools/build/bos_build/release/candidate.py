@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Mapping, Protocol, Sequence
 
 from ..lib.versions import load_semantic_version
+from ..scripts.bump_version import version_layout
 from ..products.resource_sources import source_resources_for_product
 from .components import (
     AllocationRecord,
@@ -409,7 +410,9 @@ class GitHubCandidateBackend:
                         raise ValueError(
                             f"Candidate {component} version does not match its metadata"
                         )
-                browser_version = load_semantic_version(worktree / "browser")
+                browser_version = load_semantic_version(
+                    worktree / version_layout(worktree).version_dir
+                )
                 if browser_version != record.browser_version:
                     raise ValueError(
                         "Candidate browser version does not match its metadata"
@@ -681,7 +684,7 @@ class GitHubCandidateBackend:
         return versions
 
     def read_browser_version(self) -> str:
-        browser_root = self.repo_root / "browser"
+        browser_root = self.repo_root / version_layout(self.repo_root).version_dir
         version = load_semantic_version(browser_root)
         if not version:
             raise ValueError(f"Browser version is empty: {browser_root}")
