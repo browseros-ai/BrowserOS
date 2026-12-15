@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant as StdInstant};
 
 use browseros_core::TabId;
 use futures_util::future;
@@ -20,10 +20,11 @@ use serde_json::{Value, json};
 use tokio::time;
 
 use self::harness::{GATE_PARTIES, Harness, SeenCheck, within};
+use super::operation_guard::{Ending, Settlement};
 use crate::browser::{PageRef, TabsScope};
 use crate::dispatch::{
-    Call, Caller, ErrorCode, OpFailure, OpReply, OpsReport, PendingReply, RunCtx, RunEnd,
-    StopReason, TEXT_CHARS,
+    Call, Caller, ErrorCode, MethodSpec, OpFailure, OpLine, OpReply, OpsReport, PendingReply,
+    RunCtx, RunEnd, StopReason, TEXT_CHARS,
 };
 
 /// The page brand a script sends for `page`.
@@ -286,6 +287,33 @@ async fn the_deadline_lists_the_ops_it_cut_short_with_their_running_time()
     assert!(
         report.at_deadline[0].ran >= Duration::from_millis(20),
         "with how long it had run"
+    );
+
+    // An op whose method returned but which is still waiting on its page facts when the
+    // deadline fires is listed, timed to the deadline, even though it then settles with a value.
+    let (run, _guard) = harness.run()?;
+    let spec = MethodSpec::new("page.title", Effect::Read);
+    let line = OpLine {
+        operation: OperationId::new(run.id(), 1),
+        name: spec.name,
+        site: None,
+    };
+    let opened = StdInstant::now()
+        .checked_sub(Duration::from_millis(30))
+        .ok_or("the clock starts too early to back-date an op")?;
+    run.op_opened(line.clone(), &spec, opened);
+    run.stop(StopReason::Deadline);
+    let marked = run.report().at_deadline;
+    time::sleep(Duration::from_millis(40)).await;
+    let late = Settlement::decide(false, &spec, Ending::Returned(json!("title")));
+    run.settled(line, &spec, &late);
+    let report = run.report();
+    assert_eq!(report.at_deadline, marked, "settling later changes nothing");
+    assert_eq!(report.at_deadline.len(), 1, "the op waiting on its facts");
+    assert!(
+        report.at_deadline[0].ran < Duration::from_millis(60),
+        "timed to the deadline, not to its late settle: {:?}",
+        report.at_deadline[0].ran
     );
 
     // Any other stop leaves the list empty: it explains a timeout only.

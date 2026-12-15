@@ -7,6 +7,7 @@ use std::mem;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
+use std::time::Instant as StdInstant;
 
 use browseros_core::{BrowserView, TabId};
 use neo_takeover::LockId;
@@ -195,6 +196,9 @@ struct RunLedger {
     unknown: Vec<OpLine>,
     not_awaited: Vec<OpLine>,
     at_deadline: Vec<SlowOp>,
+    /// The script's ops still running, in start order, with when each opened: what the
+    /// deadline snapshots into `at_deadline` when it fires.
+    in_flight: Vec<(OpLine, StdInstant)>,
     /// Pages this run closed, so a later use is the script's mistake, not Neo's.
     closed_by_run: HashSet<TabId>,
     /// Tabs this run's own opens named, for task reach and close permission ([`RunCtx::opened`]).
@@ -456,8 +460,36 @@ impl RunCtx {
     /// Stops the run. The first reason wins, and it is recorded before the token fires, so
     /// whatever wakes on the token reads the reason that woke it.
     pub(crate) fn stop(&self, reason: StopReason) {
-        let _ = self.stop.set(reason);
+        if self.stop.set(reason).is_ok() && reason == StopReason::Deadline {
+            self.mark_deadline(StdInstant::now());
+        }
         self.cancel.cancel();
+    }
+
+    /// The deadline fired at `at`: every script op still running is where the budget went,
+    /// timed to that moment. Taken here rather than as each op settles, because an op can
+    /// finish its method just before the deadline and still be waiting on its page facts.
+    fn mark_deadline(&self, at: StdInstant) {
+        let mut ledger = self.lock_ledger();
+        let cut: Vec<SlowOp> = ledger
+            .in_flight
+            .iter()
+            .map(|(line, opened)| SlowOp {
+                line: line.clone(),
+                ran: at.saturating_duration_since(*opened),
+            })
+            .collect();
+        ledger.at_deadline = cut;
+    }
+
+    /// A script op opened at `opened`: it counts toward [`RunCtx::mark_deadline`] until it
+    /// settles. Background ops are the run's own listeners, not the script's work, so they
+    /// never do.
+    pub(super) fn op_opened(&self, line: OpLine, spec: &MethodSpec, opened: StdInstant) {
+        match spec.lifetime {
+            Lifetime::Operation => self.lock_ledger().in_flight.push((line, opened)),
+            Lifetime::Background => {}
+        }
     }
 
     /// Why the run stopped; `None` while it runs.
@@ -581,14 +613,8 @@ impl RunCtx {
         }
     }
 
-    /// An op settled after running for `ran`: the effects roll-up and the reply's lines.
-    pub(super) fn settled(
-        &self,
-        line: OpLine,
-        spec: &MethodSpec,
-        settled: &Settlement,
-        ran: Duration,
-    ) {
+    /// An op settled: the effects roll-up and the reply's lines.
+    pub(super) fn settled(&self, line: OpLine, spec: &MethodSpec, settled: &Settlement) {
         let unknown_write = match (spec.effect, settled.delivery) {
             (Effect::Write, Delivery::Unknown) => true,
             (Effect::Write, Delivery::NotSent | Delivery::Done)
@@ -609,12 +635,9 @@ impl RunCtx {
         let cut_short = stopped_by == Some(StopReason::ScriptReturned);
         let mut ledger = self.lock_ledger();
         ledger.wrote |= sent_write;
-        if stopped_by == Some(StopReason::Deadline) {
-            ledger.at_deadline.push(SlowOp {
-                line: line.clone(),
-                ran,
-            });
-        }
+        ledger
+            .in_flight
+            .retain(|(open, _)| open.operation != line.operation);
         match (unknown_write, cut_short) {
             (true, true) => {
                 ledger.unknown.push(line.clone());
