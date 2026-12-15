@@ -503,6 +503,18 @@ impl OutputStore {
     }
 
     pub async fn describe(&self, id: &str) -> io::Result<OutputReference> {
+        // A caller whose session never saved anything has no directory yet. Report that
+        // the same way as any other unreadable ID instead of leaking the OS error.
+        self.describe_owned(id).await.map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                unavailable()
+            } else {
+                error
+            }
+        })
+    }
+
+    async fn describe_owned(&self, id: &str) -> io::Result<OutputReference> {
         let directory = self.output_dir(id)?;
         real_dir(&self.root).await?;
         real_dir(&self.session_dir()).await?;

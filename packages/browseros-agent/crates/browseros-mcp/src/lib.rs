@@ -14,6 +14,7 @@ pub mod service;
 mod settle;
 pub mod token_estimate;
 pub mod tools;
+pub mod truncation;
 pub mod trust_boundary;
 
 #[cfg(test)]

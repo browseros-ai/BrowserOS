@@ -35,6 +35,8 @@ const RUN_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 const RUN_STACK_SIZE_BYTES: usize = 512 * 1024;
 const MAX_LOG_ENTRIES: usize = 1_000;
 const MAX_LOG_BYTES: usize = 1_000_000;
+/// Above this a return value is no longer parsed into the inline result: it is saved whole as
+/// a preview plus output.id, the same as an over-inline result, instead of being dropped.
 const MAX_RETURN_VALUE_BYTES: usize = 2_000_000;
 /// What a run hands back to the model inline: its return value plus its logs, in UTF-8 bytes.
 /// About 10k estimated tokens. The script itself reads pages
@@ -510,6 +512,9 @@ struct RunOutput {
     path: Option<String>,
     #[serde(rename = "contentLength", skip_serializing_if = "Option::is_none")]
     content_length: Option<usize>,
+    /// True when this result is a preview; the complete value and logs are behind output.id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    truncated: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     output: Option<crate::output_store::OutputReference>,
 }
@@ -630,6 +635,8 @@ struct RunOutcome {
     ok: bool,
     value: Option<Value>,
     return_text: Option<String>,
+    /// The JSON-encoded return value when it is too large to parse inline.
+    oversized_value: Option<String>,
     logs: Vec<String>,
     error: Option<String>,
 }
@@ -645,15 +652,27 @@ type SharedLogs = Arc<Mutex<CapturedLogs>>;
 
 enum JsonValueError<'js> {
     Js(CaughtError<'js>),
-    Limit(String),
+}
+
+/// A script's return value, JSON-safe and ready for the result.
+enum ReturnValue {
+    Absent,
+    Inline(Value, String),
+    Oversized(String),
 }
 
 impl RunOutcome {
-    fn success(value: Option<Value>, return_text: Option<String>, logs: Vec<String>) -> Self {
+    fn success(returned: ReturnValue, logs: Vec<String>) -> Self {
+        let (value, return_text, oversized_value) = match returned {
+            ReturnValue::Absent => (None, None, None),
+            ReturnValue::Inline(value, text) => (Some(value), Some(text), None),
+            ReturnValue::Oversized(encoded) => (None, None, Some(encoded)),
+        };
         Self {
             ok: true,
             value,
             return_text,
+            oversized_value,
             logs,
             error: None,
         }
@@ -664,6 +683,7 @@ impl RunOutcome {
             ok: false,
             value: None,
             return_text: None,
+            oversized_value: None,
             logs,
             error: Some(error.into()),
         }
@@ -678,10 +698,19 @@ impl RunOutcome {
         }
         // The saved primary result is typed JSON, independent of the display preview.
         // Trusted callers can recover value/logs without parsing formatted prose.
-        let complete = json!({ "isError": !self.ok, "structuredContent": self.structured_value(), "text": [text] });
+        let complete = match &self.oversized_value {
+            // Spliced in already encoded: parsing a value this large is what the ceiling
+            // avoids, and the preview stands in for the text so it is not stored twice.
+            Some(encoded) => format!(
+                r#"{{"isError":false,"structuredContent":{{"ok":true,"value":{encoded},"logs":{}}},"text":[{}]}}"#,
+                json!(self.logs),
+                json!(safe_prefix(&text, inline_limit))
+            ),
+            None => json!({ "isError": !self.ok, "structuredContent": self.structured_value(), "text": [text] })
+                .to_string(),
+        };
         let saved =
-            write_temp_tool_output_file(&ctx.output_files, "result", "json", &complete.to_string())
-                .await;
+            write_temp_tool_output_file(&ctx.output_files, "result", "json", &complete).await;
         let advice = format!(
             "Return only what you need, or raise maxChars (up to {MAX_INLINE_OVERRIDE_BYTES}) to receive more inline."
         );
@@ -701,6 +730,7 @@ impl RunOutcome {
             "logs": [],
             "writtenToFile": saved.is_ok(),
             "contentLength": text.len(),
+            "truncated": true,
         });
         if let Ok(path) = &saved {
             structured["path"] = json!(path.to_string_lossy());
@@ -866,7 +896,7 @@ async fn execute_quickjs(
 
             match promise.into_future::<JsValue<'_>>().await.catch(&ctx) {
                 Ok(value) => match json_safe_value(&ctx, value) {
-                    Ok((value, return_text)) => {
+                    Ok(returned) => {
                         if control.is_cancelled() {
                             return Err(RunError::Cancelled);
                         }
@@ -876,14 +906,7 @@ async fn execute_quickjs(
                                 logs_snapshot(&logs),
                             ));
                         }
-                        Ok(RunOutcome::success(
-                            value,
-                            return_text,
-                            logs_snapshot(&logs),
-                        ))
-                    }
-                    Err(JsonValueError::Limit(message)) => {
-                        Ok(RunOutcome::failure(message, logs_snapshot(&logs)))
+                        Ok(RunOutcome::success(returned, logs_snapshot(&logs)))
                     }
                     Err(JsonValueError::Js(err)) => {
                         Err(RunError::Engine(js_error_message(&ctx, err)))
@@ -1910,7 +1933,7 @@ fn json_to_js<'js>(ctx: &Ctx<'js>, value: Value) -> rquickjs::Result<JsValue<'js
 fn json_safe_value<'js>(
     ctx: &Ctx<'js>,
     value: JsValue<'js>,
-) -> Result<(Option<Value>, Option<String>), JsonValueError<'js>> {
+) -> Result<ReturnValue, JsonValueError<'js>> {
     let encode: Function<'_> = ctx
         .globals()
         .get("__browserosJsonSafeString")
@@ -1921,12 +1944,10 @@ fn json_safe_value<'js>(
         .catch(ctx)
         .map_err(JsonValueError::Js)?;
     let Some(encoded) = encoded else {
-        return Ok((None, None));
+        return Ok(ReturnValue::Absent);
     };
     if encoded.len() > MAX_RETURN_VALUE_BYTES {
-        return Err(JsonValueError::Limit(format!(
-            "run return value exceeded {MAX_RETURN_VALUE_BYTES} byte limit"
-        )));
+        return Ok(ReturnValue::Oversized(encoded));
     }
     let display: Function<'_> = ctx
         .globals()
@@ -1944,7 +1965,7 @@ fn json_safe_value<'js>(
             err.to_string(),
         )))
     })?;
-    Ok((Some(value), Some(return_text)))
+    Ok(ReturnValue::Inline(value, return_text))
 }
 
 fn js_error_message<'js>(ctx: &Ctx<'js>, error: CaughtError<'js>) -> String {
@@ -1986,7 +2007,11 @@ fn format_outcome(outcome: &RunOutcome) -> String {
         sections.push(format!("error: {error}"));
     } else {
         sections.push("ok".to_string());
-        if let Some(value) = &outcome.return_text {
+        if let Some(value) = outcome
+            .return_text
+            .as_ref()
+            .or(outcome.oversized_value.as_ref())
+        {
             sections.push(format!("return: {value}"));
         }
     }
@@ -3255,21 +3280,59 @@ try {
     }
 
     #[tokio::test]
-    async fn run_rejects_excessive_return_output_as_structured_error() -> anyhow::Result<()> {
-        let result = run_tool(
-            &format!("return 'x'.repeat({});", MAX_RETURN_VALUE_BYTES + 1),
-            None,
+    async fn run_keeps_an_oversized_return_as_a_saved_preview() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut ctx = test_ctx();
+        ctx.output_files =
+            crate::output_store::OutputStore::new(directory.path().join("outputs"), "oversized");
+        let length = MAX_RETURN_VALUE_BYTES + 1;
+        let result = execute_tool(
+            &definition(),
+            json!({ "code": format!("console.log('kept'); return 'x'.repeat({length});") }),
+            &ctx,
         )
-        .await?;
-        assert!(result.is_error);
+        .await
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        assert!(!result.is_error);
+        assert!(tool_result_text(&result).contains("Result truncated at 30000 bytes"));
+        let structured = result
+            .structured_content
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing structured content"))?;
+        assert_eq!(structured["ok"], json!(true));
+        assert_eq!(structured["truncated"], json!(true));
+        assert_eq!(structured["writtenToFile"], json!(true));
+        let id = structured
+            .pointer("/output/id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("an oversized return must stay retrievable"))?;
+        let mut bytes = Vec::new();
+        let mut offset = 0;
+        loop {
+            let chunk = ctx
+                .output_files
+                .read(id, "result.json", offset, 64 * 1024)
+                .await?;
+            bytes.extend(chunk.bytes);
+            match chunk.next_offset {
+                Some(next) => offset = next,
+                None => break,
+            }
+        }
+        let saved: Value = serde_json::from_slice(&bytes)?;
         assert_eq!(
-            result.structured_content,
-            Some(json!({
-                "ok": false,
-                "logs": [],
-                "error": format!("run return value exceeded {MAX_RETURN_VALUE_BYTES} byte limit")
-            }))
+            saved
+                .pointer("/structuredContent/value")
+                .and_then(Value::as_str)
+                .map(str::len),
+            Some(length)
         );
+        assert_eq!(
+            saved.pointer("/structuredContent/logs"),
+            Some(&json!(["kept"]))
+        );
+        // The value is stored once; the text part is only the preview.
+        assert!(bytes.len() < 2 * length, "{}", bytes.len());
         Ok(())
     }
 

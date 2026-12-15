@@ -83,18 +83,28 @@ fn handler<'a>(
                     .unwrap_or_default()
             }
         };
-        let limit = clamp_limit(args.limit);
-        let matches = haystack
-            .split('\n')
-            .filter(|line| regex.is_match(line))
-            .take(limit)
-            .map(ToString::to_string)
-            .collect::<Vec<_>>();
+        let (matches, total_matches) = select_matches(&haystack, &regex, clamp_limit(args.limit));
         let over = over_name(&args.over);
+        let limited = matches.len() < total_matches;
+        let counts = |truncated: bool| {
+            json!({
+                "page": args.page,
+                "over": over,
+                "count": matches.len(),
+                "totalMatches": total_matches,
+                "truncated": truncated
+            })
+        };
+        let limit_note = limited.then(|| {
+            format!(
+                "Showing {} of {total_matches} matching lines. Raise limit (max {GREP_MAX_MATCHES}) or narrow the pattern to see the rest.",
+                matches.len()
+            )
+        });
         if matches.is_empty() {
             return Ok(Some(text_result(
-                "no matches",
-                Some(json!({ "page": args.page, "over": over, "count": 0 })),
+                limit_note.unwrap_or_else(|| "no matches".to_string()),
+                Some(counts(limited)),
             )));
         }
         let origin = ctx
@@ -113,7 +123,7 @@ fn handler<'a>(
             // bounded for the model, just like read/evaluate inside the SDK.
             return Ok(Some(text_result(
                 wrap_untrusted(&full_matches_text, &origin),
-                Some(json!({ "page": args.page, "over": over, "count": matches.len() })),
+                Some(counts(limited)),
             )));
         }
         let rendered_text = rendered_matches.join("\n");
@@ -133,56 +143,75 @@ fn handler<'a>(
             .await
             {
                 Ok(path) => {
+                    let mut structured = counts(true);
+                    structured["path"] = json!(path.to_string_lossy());
                     return Ok(Some(text_result(
                         [
                             wrap_untrusted(&inline_text, &origin),
                             format!(
-                                "Grep output truncated for {} match(es). Full matches ({} chars) saved to: {}",
+                                "Grep output truncated for {} match(es). Full matches ({} bytes) saved to: {}",
                                 matches.len(),
                                 full_matches_text.len(),
                                 path.display()
                             ),
                         ]
+                        .into_iter()
+                        .chain(limit_note)
+                        .collect::<Vec<_>>()
                         .join("\n\n"),
-                        Some(json!({
-                            "page": args.page,
-                            "over": over,
-                            "count": matches.len(),
-                            "truncated": true,
-                            "path": path.to_string_lossy()
-                        })),
+                        Some(structured),
                     )));
                 }
                 Err(err) => {
                     let save_error = err.to_string();
+                    let mut structured = counts(true);
+                    structured["writtenToFile"] = json!(false);
+                    structured["outputWriteFailed"] = json!(true);
+                    structured["error"] = json!(save_error);
                     return Ok(Some(text_result(
                         [
                             wrap_untrusted(&inline_text, &origin),
                             format!(
-                                "Grep output truncated for {} match(es). Full matches ({} chars) could not be saved to a BrowserOS output file: {save_error}",
+                                "Grep output truncated for {} match(es). Full matches ({} bytes) could not be saved to a BrowserOS output file: {save_error}",
                                 matches.len(),
                                 full_matches_text.len()
                             ),
                         ]
+                        .into_iter()
+                        .chain(limit_note)
+                        .collect::<Vec<_>>()
                         .join("\n\n"),
-                        Some(json!({
-                            "page": args.page,
-                            "over": over,
-                            "count": matches.len(),
-                            "truncated": true,
-                            "writtenToFile": false,
-                            "outputWriteFailed": true,
-                            "error": save_error
-                        })),
+                        Some(structured),
                     )));
                 }
             }
         }
         Ok(Some(text_result(
-            wrap_untrusted(&rendered_text, &origin),
-            Some(json!({ "page": args.page, "over": over, "count": matches.len() })),
+            [wrap_untrusted(&rendered_text, &origin)]
+                .into_iter()
+                .chain(limit_note)
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+            Some(counts(limited)),
         )))
     })
+}
+
+/// The first `limit` matching lines and the count of all of them. The full count makes
+/// "200 of 200" distinguishable from "200 of 20,000", so a capped sweep is never read as
+/// proof that nothing else matched.
+fn select_matches(haystack: &str, regex: &regex::Regex, limit: usize) -> (Vec<String>, usize) {
+    let matching = haystack
+        .split('\n')
+        .filter(|line| regex.is_match(line))
+        .collect::<Vec<_>>();
+    let total = matching.len();
+    let selected = matching
+        .into_iter()
+        .take(limit)
+        .map(ToString::to_string)
+        .collect();
+    (selected, total)
 }
 
 pub(crate) fn clamp_limit(limit: Option<f64>) -> usize {
@@ -211,5 +240,29 @@ fn over_name(over: &GrepOver) -> &'static str {
     match over {
         GrepOver::Ax => "ax",
         GrepOver::Content => "content",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::select_matches;
+
+    #[test]
+    fn counts_every_match_even_past_the_limit() -> anyhow::Result<()> {
+        let regex = regex::Regex::new("item")?;
+        let haystack = (0..250)
+            .map(|index| format!("item {index}"))
+            .chain(["other".to_string()])
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (selected, total) = select_matches(&haystack, &regex, 200);
+        assert_eq!(selected.len(), 200);
+        assert_eq!(total, 250);
+        let (none, total) = select_matches(&haystack, &regex, 0);
+        assert!(none.is_empty());
+        assert_eq!(total, 250);
+        let (exact, total) = select_matches("item 1\nitem 2", &regex, 200);
+        assert_eq!((exact.len(), total), (2, 2));
+        Ok(())
     }
 }

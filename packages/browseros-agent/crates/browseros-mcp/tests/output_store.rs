@@ -513,3 +513,29 @@ async fn output_tool_runs_without_browser_dependencies_and_supports_content_only
     ));
     Ok(())
 }
+
+#[tokio::test]
+async fn a_session_with_no_saved_outputs_gets_the_unavailable_error_not_an_os_error()
+-> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("outputs");
+    let owner = OutputStore::new(root.clone(), "owner");
+    owner.write_part("part", "txt", b"saved").await?;
+    let output = owner
+        .finish(&json!({"done": true}))
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("missing output"))?;
+    // A gateway that opens a new upstream session per request lands here: a session
+    // that has never written anything, so its directory does not exist.
+    let error = OutputStore::new(root, "fresh-session")
+        .read(&output.id, "part.txt", 0, 64)
+        .await
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("another session must not read the output"))?;
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    assert_eq!(
+        error.to_string(),
+        "Output unavailable: unknown, expired, or owned by another session"
+    );
+    Ok(())
+}
