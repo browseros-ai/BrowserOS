@@ -316,6 +316,9 @@ def github_create(
         "--target",
         help="Commit SHA or branch for the release tag",
     ),
+    patches_sha: Optional[str] = typer.Option(
+        None, "--patches-sha", help="Require receipts from this Chromium patches commit"
+    ),
     linux_arch: Optional[str] = typer.Option(
         None, "--linux-arch", help="Expected Linux artifact set: x64, arm64, or all"
     ),
@@ -342,6 +345,7 @@ def github_create(
         workflow_run_id=workflow_run_id,
         workflow_run_attempt=workflow_run_attempt,
         target=target,
+        patches_sha=patches_sha,
     )
     execute_module(ctx, module)
 

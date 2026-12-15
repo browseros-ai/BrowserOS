@@ -566,6 +566,7 @@ class GithubModule(Step):
         workflow_run_attempt: str = "",
         target: str = "",
         linux_arch: Optional[str] = None,
+        patches_sha: Optional[str] = None,
     ):
         self.draft = draft
         self.skip_upload = skip_upload
@@ -574,6 +575,7 @@ class GithubModule(Step):
         self.macos_arch = macos_arch
         self.linux_arch = linux_arch
         self.source_sha = source_sha
+        self.patches_sha = patches_sha
         self.workflow_run_id = workflow_run_id
         self.workflow_run_attempt = workflow_run_attempt
         self.target = target
@@ -645,7 +647,9 @@ class GithubModule(Step):
         log_info(f"  Draft: {self.draft}")
 
         release_title = self.title or f"{ctx.product.display_name} v{tag_version}"
-        notes = generate_release_notes(tag_version, metadata, ctx.product)
+        notes = generate_release_notes(
+            tag_version, metadata, ctx.product, expected_patches_sha=self.patches_sha
+        )
 
         log_info("\nCreating GitHub release...")
         success, result = create_github_release(

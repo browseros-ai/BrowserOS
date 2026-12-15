@@ -91,6 +91,7 @@ def _release_provenance(ctx: Context) -> dict[str, object]:
         }
     provenance.update(
         {
+            "patches_sha": ctx.verified_patches_sha(),
             "reservation_sha": os.environ.get("BROWSEROS_BUILD_RESERVATION_SHA", ""),
             "workflow_run_id": os.environ.get("GITHUB_RUN_ID", ""),
             "workflow_run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT", ""),
@@ -246,6 +247,7 @@ def merge_release_metadata(existing: Optional[Dict], new: Dict) -> Dict:
     linux = existing.get("platform") == new.get("platform") == "linux"
     provenance_fields = (
         "source_sha",
+        "patches_sha",
         "reservation_sha",
         "parent_sha",
         "component_versions",

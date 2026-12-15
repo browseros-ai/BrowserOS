@@ -1736,6 +1736,10 @@ class ReleaseIntegrityWorkflowTest(unittest.TestCase):
                 finalize = self.named_step(
                     workflow, "finalize", "Create or refresh browser draft"
                 )
+                self.assertEqual(
+                    finalize["env"]["PATCHES_SHA"],
+                    "${{ needs.preflight.outputs.patches_sha }}",
+                )
                 if workflow_name == "release-browseros.yml":
                     self.assertNotIn("if", jobs["finalize"])
                     selection = ("--platforms all", "--macos-arch universal")
@@ -1762,6 +1766,7 @@ class ReleaseIntegrityWorkflowTest(unittest.TestCase):
                     f"--product {config['product']}",
                     *selection,
                     '--source-sha "$SOURCE_SHA"',
+                    '--patches-sha "$PATCHES_SHA"',
                     '--workflow-run-id "$GITHUB_RUN_ID"',
                     '--target "$SOURCE_SHA"',
                 ):

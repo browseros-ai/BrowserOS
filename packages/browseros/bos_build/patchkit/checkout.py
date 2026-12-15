@@ -105,6 +105,35 @@ def _pending_operation(git_dir: Path) -> str:
     return ""
 
 
+def require_patches_sha(value: object) -> str:
+    """Validate the canonical Git object ID shared by build and release evidence."""
+    if (
+        not isinstance(value, str)
+        or not re.fullmatch(r"[0-9a-f]{40}", value)
+        or value == "0" * 40
+    ):
+        raise ValueError("patches_sha must be a full Chromium patches commit SHA")
+    return value
+
+
+def release_patches_sha(root: Path) -> str:
+    """Read the commit covering the Chromium pin and patch inputs without fetching."""
+    # Git would otherwise walk up to the public checkout for a copied store.
+    # A hosted runner can have a detached shallow checkout with no origin.
+    try:
+        _require_plain_clone(root)
+        head = _git(root, "rev-parse", "--verify", "HEAD^{commit}")
+        # A global ignore rule can hide an extra patch even from status.
+        if _pending_work(root) or git_path_records(
+            root, "ls-files", "--others", "--", "CHROMIUM_VERSION", "BASE_COMMIT",
+            "chromium_patches", "v8_patches", "series_patches",
+        ):
+            raise ValueError("Release evidence requires a clean Chromium patches checkout")
+    except (OSError, RuntimeError) as exc:
+        raise ValueError("Cannot verify the Chromium patches checkout") from exc
+    return require_patches_sha(head)
+
+
 def _tips(root: Path, namespace: str) -> list[str]:
     return _git(root, "for-each-ref", "--format=%(objectname)", namespace).splitlines()
 

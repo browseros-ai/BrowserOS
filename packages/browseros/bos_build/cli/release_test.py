@@ -342,6 +342,7 @@ def _github_metadata(product: str = "browserclaw"):
             "platform": "win",
             "chromium_version": "140.0.0.0",
             "source_sha": "a" * 40,
+            "patches_sha": "c" * 40,
             "workflow_run_id": "123",
             "workflow_run_attempt": "1",
             "artifacts": {
@@ -421,16 +422,38 @@ class GithubCreateCliIntegrityTest(unittest.TestCase):
         self.assertNotEqual(result.exit_code, 0)
         self.assertIn("No release metadata", plain_output(result))
 
+    def test_draft_rejects_missing_mixed_and_wrong_preflight_patch_evidence(self):
+        for value, args in (
+            (None, ()),
+            ("short", ()),
+            ("d" * 40, ()),
+            ("c" * 40, ("--platforms", "windows", "--patches-sha", "d" * 40)),
+        ):
+            metadata = {**_github_metadata(), **_linux_metadata()}
+            if value is None:
+                del metadata["win"]["patches_sha"]
+            else:
+                metadata["win"]["patches_sha"] = value
+            with (
+                self.subTest(value=value, args=args),
+                self.patches(metadata),
+                mock.patch.object(github_module, "create_github_release") as create,
+            ):
+                result = self.invoke_create(*args)
+                self.assertNotEqual(result.exit_code, 0)
+                self.assertIn("patches_sha", plain_output(result))
+                create.assert_not_called()
+
     def test_linux_arm64_draft_transfers_only_the_selected_pair(self):
         metadata = _linux_metadata()
         names = [
             artifact["filename"] for artifact in metadata["linux"]["artifacts"].values()
         ]
         with (
-            self.patches(metadata),
+            self.patches({**metadata, "win": {"patches_sha": "d" * 40}}),
             mock.patch.object(
                 github_module, "create_github_release", return_value=(True, "draft")
-            ),
+            ) as create,
             mock.patch.object(
                 github_module,
                 "download_and_upload_artifacts",
@@ -449,11 +472,14 @@ class GithubCreateCliIntegrityTest(unittest.TestCase):
                 "arm64",
                 "--source-sha",
                 "a" * 40,
+                "--patches-sha",
+                "c" * 40,
                 "--workflow-run-id",
                 "123",
             )
         self.assertEqual(result.exit_code, 0, plain_output(result))
         self.assertEqual(transfer.call_args.args[2], metadata)
+        self.assertIn(f"Chromium patches: `{'c' * 40}`", create.call_args.args[3])
 
     def test_linux_arm64_draft_rejects_a_stale_x64_receipt_before_creation(self):
         metadata = _linux_metadata()

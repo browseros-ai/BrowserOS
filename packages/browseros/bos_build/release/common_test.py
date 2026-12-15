@@ -66,6 +66,7 @@ def _release_metadata(
         "version": version,
         "platform": platform,
         "source_sha": source_sha,
+        "patches_sha": "d" * 40,
         "workflow_run_id": run_id,
         "workflow_run_attempt": run_attempt,
         "artifacts": {
@@ -277,6 +278,7 @@ class ReleaseContractTest(unittest.TestCase):
         )
 
         self.assertIn("## BrowserOS neo v0.49.0", notes)
+        self.assertIn(f"Chromium patches: `{'d' * 40}`", notes)
         self.assertNotIn("## BrowserOS v", notes)
 
 

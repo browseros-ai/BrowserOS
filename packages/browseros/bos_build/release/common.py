@@ -10,6 +10,7 @@ from ..lib.env import EnvConfig
 from ..lib.utils import log_warning
 from ..core.products import ProductDescriptor, default_product_descriptor
 from ..lib.r2 import get_release_json, get_r2_client, BOTO3_AVAILABLE
+from ..patchkit.checkout import require_patches_sha
 
 PLATFORMS = ["macos", "win", "linux"]
 PLATFORM_DISPLAY_NAMES = {"macos": "macOS", "win": "Windows", "linux": "Linux"}
@@ -343,8 +344,20 @@ def generate_release_notes(
     version: str,
     metadata: Dict[str, Dict],
     product: Optional[ProductDescriptor] = None,
+    *,
+    expected_patches_sha: str | None = None,
 ) -> str:
-    """Generate markdown release notes from metadata"""
+    """Render a draft only when its selected receipts prove one patch revision."""
+    # Both draft paths pass only the selected platforms here. Manual drafts
+    # can omit the preflight pin, but still need unanimous receipt evidence.
+    revisions = {
+        require_patches_sha(release.get("patches_sha")) for release in metadata.values()
+    }
+    if expected_patches_sha is not None:
+        revisions.add(require_patches_sha(expected_patches_sha))
+    if not metadata or len(revisions) != 1:
+        raise ValueError("Release metadata patches_sha mismatch")
+    patches_sha = revisions.pop()
     product = product or default_product_descriptor()
     chromium_version = "unknown"
     for platform in PLATFORMS:
@@ -355,6 +368,8 @@ def generate_release_notes(
     notes = f"""## {product.display_name} v{version}
 
 Chromium version: {chromium_version}
+
+Chromium patches: `{patches_sha}`
 
 ### Downloads
 

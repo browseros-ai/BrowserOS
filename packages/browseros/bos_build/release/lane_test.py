@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests for browser lane attestations and the release gate."""
 
+import json
 import tempfile
 import unittest
 from dataclasses import replace
@@ -11,6 +12,7 @@ from unittest import mock
 from bos_build.core.context import ArtifactRegistry
 from bos_build.release.lane import (
     ArtifactAttestation,
+    LaneGate,
     LaneManifest,
     LaneOutcome,
     build_lane_manifest,
@@ -20,6 +22,7 @@ from bos_build.release.prepared_resources import PreparedResourcesManifest
 
 
 CANDIDATE_SHA = "2" * 40
+PATCHES_SHA = "a" * 40
 PARENT_SHA = "1" * 40
 COMMON_DIGEST = "3" * 64
 
@@ -51,6 +54,7 @@ def _manifest(
         product="browseros",
         parent_sha=PARENT_SHA,
         candidate_sha=CANDIDATE_SHA,
+        patches_sha=PATCHES_SHA,
         browser_version="0.31.0",
         component_versions={
             "server": "0.0.128",
@@ -127,6 +131,8 @@ class LaneManifestTest(unittest.TestCase):
             )
             context = SimpleNamespace(
                 resource_mode="source",
+                source_sha=CANDIDATE_SHA,
+                verified_patches_sha=lambda: PATCHES_SHA,
                 prepared_resources=root,
                 artifact_registry=registry,
                 architecture="x64",
@@ -185,6 +191,8 @@ class LaneManifestTest(unittest.TestCase):
             )
             context = SimpleNamespace(
                 resource_mode="source",
+                source_sha=CANDIDATE_SHA,
+                verified_patches_sha=lambda: PATCHES_SHA,
                 prepared_resources=root,
                 artifact_registry=registry,
             )
@@ -192,6 +200,11 @@ class LaneManifestTest(unittest.TestCase):
                 mock.patch("bos_build.release.lane.get_platform", return_value="macos"),
                 mock.patch("bos_build.release.lane.detect_artifacts", return_value=paths),
             ):
+                other = SimpleNamespace(
+                    source_sha=CANDIDATE_SHA, verified_patches_sha=lambda: "b" * 40
+                )
+                with self.assertRaisesRegex(ValueError, "architectures disagree"):
+                    build_lane_manifest([context, other])
                 lane = build_lane_manifest([context], {"runner": "warp"})
 
         self.assertEqual(lane.lane_id, "macos-universal")
@@ -212,6 +225,7 @@ class LaneManifestTest(unittest.TestCase):
         self.assertEqual(loaded, manifest)
         self.assertEqual(loaded.parent_sha, PARENT_SHA)
         self.assertEqual(loaded.candidate_sha, CANDIDATE_SHA)
+        self.assertEqual(loaded.patches_sha, PATCHES_SHA)
         self.assertEqual(set(loaded.server_checksums), {"darwin-arm64", "darwin-x64"})
         self.assertEqual(set(loaded.outcomes), {"macos-arm64", "macos-x64", "macos-universal"})
 
@@ -220,6 +234,8 @@ class LaneManifestTest(unittest.TestCase):
 
         self.assertTrue(gate.passed)
         self.assertEqual(gate.candidate_sha, CANDIDATE_SHA)
+        self.assertEqual(gate.patches_sha, PATCHES_SHA)
+        self.assertIn(f"Chromium patches: `{PATCHES_SHA}`", gate.summary())
         self.assertEqual(
             set(gate.outcomes),
             {
@@ -231,6 +247,33 @@ class LaneManifestTest(unittest.TestCase):
             },
         )
         self.assertEqual(type(gate).from_dict(gate.to_dict()), gate)
+
+    def test_gate_rejects_mixed_or_unidentified_patch_revisions(self) -> None:
+        lanes = _complete_lanes()
+        lanes[1] = replace(lanes[1], patches_sha="b" * 40)
+        with self.assertRaisesRegex(ValueError, "patches SHA mismatch"):
+            gate_lane_manifests(lanes)
+
+        for invalid in ("", "a" * 12, "z" * 40, "0" * 40, "a" * 40 + "\n"):
+            with (
+                self.subTest(invalid=invalid),
+                self.assertRaisesRegex(ValueError, "patches_sha"),
+            ):
+                gate_lane_manifests([replace(lane, patches_sha=invalid) for lane in lanes])
+
+    def test_legacy_and_incomplete_evidence_cannot_authorize_a_release(self) -> None:
+        lanes = _complete_lanes()
+        for evidence, reader in (
+            (lanes[0], LaneManifest.from_dict),
+            (gate_lane_manifests(lanes), LaneGate.from_dict),
+        ):
+            document = json.loads(evidence.to_json())
+            del document["patches_sha"]
+            with self.assertRaisesRegex(ValueError, "patches_sha"):
+                reader(document)
+            document["schema"] = evidence.schema.replace("-v2", "-v1")
+            with self.assertRaisesRegex(ValueError, "Unsupported"):
+                reader(document)
 
     def test_gate_rejects_missing_duplicate_and_failed_lanes(self) -> None:
         with self.assertRaisesRegex(ValueError, "lane set"):

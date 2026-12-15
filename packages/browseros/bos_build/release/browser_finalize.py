@@ -90,6 +90,7 @@ class FinalizationRecord:
     product: str
     parent_sha: str
     candidate_sha: str
+    patches_sha: str
     merge_sha: str
     browser_version: str
     component_versions: Mapping[str, str]
@@ -134,6 +135,7 @@ class FinalizationRecord:
             f"- Product: `{self.product}`\n"
             f"- Parent: `{self.parent_sha}`\n"
             f"- Candidate: `{self.candidate_sha}`\n"
+            f"- Chromium patches: `{self.patches_sha}`\n"
             f"- Candidate PR: [#{self.pull_request_number}]({self.pull_request_url})\n"
             f"- Merge commit: `{self.merge_sha}`\n"
             f"- Browser version: `{self.browser_version}`\n"
@@ -187,6 +189,7 @@ def _validate_metadata(
     for platform, release in selected.items():
         identity = {
             "parent_sha": candidate.parent_sha,
+            "patches_sha": gate.patches_sha,
             "component_versions": dict(candidate.component_versions),
             "common_manifest_digest": gate.common_manifest_digest,
         }
@@ -274,6 +277,7 @@ def finalize_browser_release(
         product=candidate.product,
         parent_sha=candidate.parent_sha,
         candidate_sha=candidate.candidate_sha,
+        patches_sha=gate.patches_sha,
         merge_sha=candidate.merge_sha,
         browser_version=candidate.browser_version,
         component_versions=dict(candidate.component_versions),

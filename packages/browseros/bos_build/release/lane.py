@@ -11,12 +11,15 @@ from typing import Mapping, Sequence
 
 from ..core.context import Context
 from ..lib.utils import get_platform
+from ..patchkit.checkout import require_patches_sha
 from ..steps.storage.upload import detect_artifacts
 from .prepared_resources import load_prepared_resources
 
 
-LANE_SCHEMA = "browseros-release-lane-v1"
-GATE_SCHEMA = "browseros-release-gate-v1"
+# v1 cannot prove which ignored checkout supplied the patches. Never infer
+# that identity from the finalizer's filesystem or from a sibling lane.
+LANE_SCHEMA = "browseros-release-lane-v2"
+GATE_SCHEMA = "browseros-release-gate-v2"
 REQUIRED_OUTCOMES = frozenset(
     {
         "linux-x64",
@@ -114,6 +117,7 @@ class LaneManifest:
     product: str
     parent_sha: str
     candidate_sha: str
+    patches_sha: str
     browser_version: str
     component_versions: Mapping[str, str]
     common_manifest_digest: str
@@ -131,6 +135,7 @@ class LaneManifest:
             "product": self.product,
             "parent_sha": self.parent_sha,
             "candidate_sha": self.candidate_sha,
+            "patches_sha": self.patches_sha,
             "browser_version": self.browser_version,
             "component_versions": dict(self.component_versions),
             "common_manifest_digest": self.common_manifest_digest,
@@ -193,6 +198,7 @@ class LaneManifest:
             raise ValueError("Lane manifest evidence entries are invalid")
         return cls(
             **strings,
+            patches_sha=require_patches_sha(document.get("patches_sha")),
             component_versions=maps["component_versions"],
             server_checksums=maps["server_checksums"],
             artifacts=artifacts,
@@ -215,6 +221,7 @@ class LaneGate:
     product: str
     parent_sha: str
     candidate_sha: str
+    patches_sha: str
     browser_version: str
     component_versions: Mapping[str, str]
     common_manifest_digest: str
@@ -247,6 +254,7 @@ class LaneGate:
             f"- Product: `{self.product}`\n"
             f"- Parent: `{self.parent_sha}`\n"
             f"- Candidate: `{self.candidate_sha}`\n"
+            f"- Chromium patches: `{self.patches_sha}`\n"
             f"- Browser: `{self.browser_version}`\n"
             f"- Components: {versions}\n"
             f"- Common resources: `{self.common_manifest_digest}`\n"
@@ -312,6 +320,7 @@ class LaneGate:
             raise ValueError("Release gate outcome set is incomplete")
         return cls(
             **strings,
+            patches_sha=require_patches_sha(document.get("patches_sha")),
             component_versions=maps["component_versions"],
             lanes=sequences["lanes"],
             outcomes=sequences["outcomes"],
@@ -332,6 +341,7 @@ def _identity_mismatch(field: str) -> str:
         "product": "product",
         "parent_sha": "parent",
         "candidate_sha": "candidate",
+        "patches_sha": "Chromium patches SHA",
         "browser_version": "browser version",
         "component_versions": "component versions",
         "common_manifest_digest": "common manifest digest",
@@ -354,6 +364,9 @@ def gate_lane_manifests(manifests: Sequence[LaneManifest]) -> LaneGate:
             f"extra {extra or '-'}"
         )
     for manifest in manifests:
+        if manifest.schema != LANE_SCHEMA:
+            raise ValueError("Unsupported lane manifest schema")
+        require_patches_sha(manifest.patches_sha)
         if manifest.result != "success":
             raise ValueError(f"Release lane {manifest.lane_id} failed")
         required_outcomes, required_servers = LANE_REQUIREMENTS[manifest.lane_id]
@@ -384,6 +397,7 @@ def gate_lane_manifests(manifests: Sequence[LaneManifest]) -> LaneGate:
         "product",
         "parent_sha",
         "candidate_sha",
+        "patches_sha",
         "browser_version",
         "component_versions",
         "common_manifest_digest",
@@ -465,6 +479,7 @@ def gate_lane_manifests(manifests: Sequence[LaneManifest]) -> LaneGate:
         product=first.product,
         parent_sha=first.parent_sha,
         candidate_sha=first.candidate_sha,
+        patches_sha=first.patches_sha,
         browser_version=first.browser_version,
         component_versions=dict(first.component_versions),
         common_manifest_digest=first.common_manifest_digest,
@@ -534,7 +549,12 @@ def build_lane_manifest(
     first = contexts[0]
     if first.resource_mode != "source" or first.prepared_resources is None:
         raise ValueError("Lane attestations require source-mode prepared resources")
+    patches_sha = first.verified_patches_sha()
     common = load_prepared_resources(first.prepared_resources)
+    if any(ctx.source_sha != common.source_sha for ctx in contexts):
+        raise ValueError("Lane source SHA does not match prepared resources")
+    if any(ctx.verified_patches_sha() != patches_sha for ctx in contexts[1:]):
+        raise ValueError("Lane architectures disagree on Chromium patches SHA")
     release_artifacts = _release_artifacts(contexts)
     paths = detect_artifacts(contexts[-1])
     signed_names = set()
@@ -605,6 +625,7 @@ def build_lane_manifest(
         product=common.product,
         parent_sha=common.parent_sha,
         candidate_sha=common.source_sha,
+        patches_sha=patches_sha,
         browser_version=common.browser_version,
         component_versions=dict(common.component_versions),
         common_manifest_digest=common.digest(),

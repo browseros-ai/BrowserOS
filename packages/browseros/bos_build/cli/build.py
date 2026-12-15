@@ -34,6 +34,7 @@ from ..core.resume import (
 )
 from ..core.resolver import resolve_config, resolve_pipeline
 from ..lib.notify import slack_subscriber
+from ..patchkit.checkout import release_patches_sha
 from ..release.lane import write_lane_manifest
 from ..core.runner import StepExecutionError, run as run_pipeline
 from ..core.step import (
@@ -411,6 +412,15 @@ def main(
         raise typer.Exit(1)
 
     try:
+        # Universal builds share one patch checkout across all architectures.
+        # Freeze its identity before the first run, including published-resource
+        # builds whose only evidence is the upload step's release.json.
+        if runs and (
+            lane_manifest is not None or any("upload" in steps for _, steps in runs)
+        ):
+            patches_sha = release_patches_sha(runs[0][0].get_patch_root())
+            for ctx, _ in runs:
+                ctx.patches_sha = patches_sha
         _execute_runs_with_checkout_lock(
             runs,
             lock_wait=lock_wait,

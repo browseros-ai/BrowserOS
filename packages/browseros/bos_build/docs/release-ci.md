@@ -54,6 +54,28 @@ pins come from that checkout's bundled manifest.
 This prevents another release from changing mutable `latest` or feed aliases
 while a native browser lane waits for a runner.
 
+## Chromium patch evidence
+
+Preflight resolves one private commit. Each native build records the full
+commit from its clean patch checkout as `patches_sha` in `release.json`.
+Linux retains a sibling architecture on retry only when its patch revision
+also matches. Both products pass the preflight commit to
+`release github create --patches-sha`. Every selected receipt must match,
+including on a single-platform refresh. Manual drafts without that option
+still require one valid revision across the selected receipts. The draft
+notes show the commit next to the Chromium version.
+
+For source-mode builds, `release browser gate` requires v2 lane manifests
+with the same `candidate_sha` and `patches_sha`. The v2 gate carries both
+through candidate merge and finalization. Finalization checks the uploaded
+receipts against the gate before creating or refreshing a draft.
+
+Existing artifacts remain available for inspection and download. A v1 lane
+manifest or gate cannot authorize a new release, and a receipt without
+`patches_sha` cannot create or refresh a draft. Rebuild affected lanes from
+the same patch commit. The finalizer never fills in missing evidence from
+another lane or the current tip of the patches repository.
+
 ## Dispatch
 
 A dispatch without inputs is a full release: it publishes the product's server

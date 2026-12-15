@@ -139,6 +139,18 @@ Changes to the pins or patch contents invalidate resume checkpoints.
 omit `--patch-root` or pass `--patch-root ./chromium`. An external clone
 or a symlink at `chromium/` fails this check.
 
+Builds that write a lane manifest or run the upload step require a clean
+Git clone for the patch store. The CLI reads its commit before running any
+architecture and verifies it again when writing release evidence. A copied
+directory, uncommitted patch or changed checkout stops the build. Plan
+previews can still use the fixture, and local builds without release
+evidence can still use uncommitted patches.
+
+Source-mode lane manifests record the public `candidate_sha` and the private
+`patches_sha`. The latter identifies the Chromium pin and all patch sets.
+The [release gate and draft checks](release-ci.md#chromium-patch-evidence)
+require that commit across platforms.
+
 ## Modules profiles — "you own this list now"
 
 For the rare run that genuinely wants an arbitrary sequence, a profile may carry

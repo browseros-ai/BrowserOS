@@ -21,6 +21,7 @@ from .products import (
     get_product_descriptor,
 )
 from .patch_source import select_build_patch_source
+from ..patchkit.checkout import release_patches_sha
 from ..lib.utils import (
     get_platform,
     get_platform_arch,
@@ -96,6 +97,7 @@ class Context:
     prepared_resources: Optional[Path] = None
     prepared_resources_supplied: bool = False
     source_sha: str = ""
+    patches_sha: str = ""
     resume_state: Any = None
 
     # Third party pins
@@ -312,6 +314,15 @@ class Context:
     def get_patch_root(self) -> Path:
         """Return the selected package containing the upstream pin and patches."""
         return self.patch_root or paths.default_patch_root(self.root_dir)
+
+    def verified_patches_sha(self) -> str:
+        """Recheck the build's original pin before emitting a receipt or lane."""
+        if (
+            not self.patches_sha
+            or release_patches_sha(self.get_patch_root()) != self.patches_sha
+        ):
+            raise ValueError("Chromium patches commit missing or changed during the build")
+        return self.patches_sha
 
     def get_base_commit_path(self) -> Path:
         return self.get_patch_root() / "BASE_COMMIT"

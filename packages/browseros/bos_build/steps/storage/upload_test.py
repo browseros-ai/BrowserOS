@@ -49,6 +49,7 @@ def _upload_ctx(
             artifact_prefix=artifact_prefix,
         ),
         architecture="x64",
+        verified_patches_sha=lambda: "c" * 40,
         chromium_version="136.0.0.0",
         browseros_chromium_version="136.0.0.0.1",
         get_dist_dir=lambda: dist_dir,
@@ -202,6 +203,7 @@ class UploadMetadataTest(unittest.TestCase):
             )
 
         self.assertEqual(release["source_sha"], "b" * 40)
+        self.assertEqual(release["patches_sha"], "c" * 40)
 
     def test_published_release_json_records_exact_component_versions(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -281,6 +283,7 @@ class UploadMetadataTest(unittest.TestCase):
             )
 
         self.assertEqual(release["source_sha"], "2" * 40)
+        self.assertEqual(release["patches_sha"], "c" * 40)
         self.assertEqual(release["parent_sha"], "1" * 40)
         self.assertEqual(release["component_versions"], manifest.component_versions)
         self.assertEqual(release["common_manifest_digest"], manifest.digest())
@@ -610,6 +613,7 @@ class UploadMetadataTest(unittest.TestCase):
             "platform": "linux",
             "version": "1.2.3",
             "source_sha": "a" * 40,
+            "patches_sha": "c" * 40,
             "workflow_run_id": "123",
             "component_versions": {
                 "claw-server-rust": "0.0.68",
@@ -667,6 +671,8 @@ class UploadMetadataTest(unittest.TestCase):
         # Architecture retries may cross attempts, never release identities.
         for field, changed in (
             ("source_sha", "b" * 40),
+            ("patches_sha", "b" * 40),
+            ("patches_sha", None),
             ("workflow_run_id", "456"),
             ("component_versions", {"claw-server-rust": "0.0.69"}),
         ):
