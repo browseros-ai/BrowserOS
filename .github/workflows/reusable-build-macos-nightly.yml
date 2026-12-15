@@ -179,7 +179,8 @@ jobs:
             '+refs/heads/main:refs/remotes/origin/main' \
             "$state_refspec"
           git reset --hard
-          git clean -fd
+          # Leave untracked files in the former workspace for the cache migration.
+          git clean -fd -e /packages/
           # The PR-head ref survives source-branch deletion and makes the
           # immutable reservation object reachable. Later state-only commits
           # are never browser inputs, even when this is a full-run retry.
@@ -189,6 +190,11 @@ jobs:
           git checkout --detach "$RESERVATION_SHA"
           git reset --hard "$RESERVATION_SHA"
           test "$(git rev-parse HEAD)" = "$RESERVATION_SHA"
+
+      - name: Migrate ignored agent caches
+        working-directory: ${{ steps.inputs.outputs.browseros_repo }}
+        shell: bash
+        run: bash .github/scripts/macos-agent-caches.sh
 
       - uses: astral-sh/setup-uv@v8.3.2
 

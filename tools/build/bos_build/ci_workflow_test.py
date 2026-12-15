@@ -858,6 +858,53 @@ class ChromiumBuildWorkflowTest(unittest.TestCase):
                     else "x64",
                 )
 
+    def test_macos_agent_caches_move_only_after_verified_checkout(self):
+        for name in ("release-macos.yml", "reusable-build-macos-nightly.yml"):
+            with self.subTest(workflow=name):
+                steps = self.load_workflow(name)["jobs"]["build"]["steps"]
+                sync = next(step for step in steps if step.get("id") == "sync")
+                self.assertIn("git clean -fd -e /packages/", sync["run"])
+                migrate = steps[steps.index(sync) + 1]
+                self.assertEqual(
+                    migrate["working-directory"], "${{ steps.inputs.outputs.browseros_repo }}"
+                )
+                self.assertEqual(migrate["run"], "bash .github/scripts/macos-agent-caches.sh")
+
+    @unittest.skipIf(os.name == "nt", "The signing runner uses macOS Bash and symlinks")
+    def test_macos_agent_caches_preserve_other_files_and_existing_destinations(self):
+        script = REPO_ROOT / ".github/scripts/macos-agent-caches.sh"
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = Path(temporary)
+            old = repo / "packages" / "browseros-agent"
+            new = repo / "agent"
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            (repo / ".gitignore").write_text("node_modules/\ntarget/\n")
+            for package in ("", "apps/app", "apps/linked", "apps/tracked"):
+                (new / package).mkdir(parents=True, exist_ok=True)
+                (new / package / "package.json").write_text("{}")
+            for cache in ("target", "node_modules", "apps/app/node_modules",
+                          "apps/tracked/node_modules", "crates/core/src/target"):
+                (old / cache).mkdir(parents=True)
+                (old / cache / "marker").write_text("old")
+            (new / "target").mkdir()
+            (new / "target/marker").write_text("new")
+            (repo / "other/node_modules").mkdir(parents=True)
+            (old / "apps/linked").symlink_to(repo / "other", target_is_directory=True)
+            (old / ".env").write_text("preserve")
+            subprocess.run(["git", "add", "agent"], cwd=repo, check=True)
+            subprocess.run(["git", "add", "-f", str(old / "apps/tracked")], cwd=repo, check=True)
+            for _ in range(2):
+                subprocess.run(["bash", str(script)], cwd=repo, check=True)
+                for cache in ("node_modules", "apps/app/node_modules"):
+                    self.assertEqual((new / cache / "marker").read_text(), "old")
+                    self.assertFalse((old / cache).exists())
+                self.assertEqual((new / "target/marker").read_text(), "new")
+                for cache in ("target", "apps/tracked/node_modules", "crates/core/src/target"):
+                    self.assertEqual((old / cache / "marker").read_text(), "old")
+                self.assertTrue((repo / "other/node_modules").is_dir())
+                self.assertFalse((new / "apps/linked/node_modules").exists())
+                self.assertEqual((old / ".env").read_text(), "preserve")
+
     def test_persistent_macos_lane_uses_one_source_build(self):
         workflow = self.load_workflow("release-macos.yml")
         triggers = workflow.get("on", workflow.get(True))
