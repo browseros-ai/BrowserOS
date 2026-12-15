@@ -677,17 +677,17 @@ impl ClawMcpService {
         raw_args: &Value,
         request_ct: CancellationToken,
     ) -> CallToolResult {
-        // Only new asks are refused: a request opened before the switch flipped still resolves
-        // through await_human_help, so no waiting agent is stranded.
-        if self.human_help() == HumanHelp::Off {
-            return CallToolResult::error(vec![rmcp::model::ContentBlock::text(
-                HUMAN_HELP_OFF_MESSAGE,
-            )]);
-        }
+        // Resuming by id comes first so a request opened before the switch flipped still resolves;
+        // only new asks are refused while human help is off.
         if raw_args.get("requestId").is_some() {
             return self
                 .call_await_human_help(started, raw_args, request_ct)
                 .await;
+        }
+        if self.human_help() == HumanHelp::Off {
+            return CallToolResult::error(vec![rmcp::model::ContentBlock::text(
+                HUMAN_HELP_OFF_MESSAGE,
+            )]);
         }
         let Some(reason) = raw_args
             .get("reason")
@@ -4256,6 +4256,62 @@ mod tests {
             );
         }
         assert!(call.state.help.get(started.session.id()).await.is_none());
+        Ok(())
+    }
+
+    /// Turning human help off refuses new asks but must not strand a request that is already
+    /// open: resuming it by id still returns the hand-back.
+    #[tokio::test]
+    async fn tests_that_a_request_resumes_by_id_while_human_help_is_off() -> anyhow::Result<()> {
+        let call = crate::api::mcp::test_support::tool_call("tabs", json!({})).await?;
+        let service = ClawMcpService::new(call.state.clone());
+        let started = service
+            .ensure_session_started(SessionId::new("mcp-help-off-resume"))
+            .await
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        let owner = SessionId::new("owner");
+        call.state
+            .help
+            .open(
+                &owner,
+                HelpOpenParams {
+                    request_id: "open-before-off".into(),
+                    reason: "Enter the code".into(),
+                    details: None,
+                    resume_hint: None,
+                    kind: None,
+                    browser_tab_id: Some(7),
+                    url: None,
+                    title: None,
+                },
+            )
+            .await;
+        assert!(call.state.help.resolve(&owner, Some("done".into())).await);
+        call.state
+            .agent_settings
+            .set_human_help(HumanHelp::Off)
+            .await?;
+
+        let resumed = service
+            .call_request_human_help(
+                &started,
+                &json!({"requestId":"open-before-off","waitSeconds":0}),
+                CancellationToken::new(),
+            )
+            .await;
+        assert_ne!(resumed.is_error, Some(true));
+        let body = resumed.structured_content.unwrap_or_default();
+        assert_eq!(body["status"], "resolved");
+        assert_eq!(body["note"], "done");
+
+        let refused = service
+            .call_request_human_help(
+                &started,
+                &json!({"reason":"Enter the code"}),
+                CancellationToken::new(),
+            )
+            .await;
+        assert_eq!(refused.is_error, Some(true));
         Ok(())
     }
 
