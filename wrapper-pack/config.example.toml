@@ -1,0 +1,50 @@
+# config.example.toml — every knob the wrapper-pack exposes, in one place.
+# EXAMPLE ONLY (Agent 30 §3.4 name/shape). Nothing in wrapper-pack reads
+# TOML today: knobs are env vars / constructor args in each component.
+# This file is the map from knob -> env var -> component that reads it.
+# NOT APPLIED ANYWHERE by W2-15.
+
+[gate]  # 01-gate neo-guard.js (Agent 07 verbatim) / open_gate.py (Agent 17)
+# NEO_MAX_CONCURRENT_OPENS — concurrent open-class calls per gate process.
+# JS default 2 (matches Agent 32 rule). Python OpenGate default 3
+# (Agent 17 server proposal) — wrapper-pack recommends setting 2.
+max_concurrent_opens = 2
+# NEO_RUN_BUDGET_DEFAULT_MS — default per-call budget. Default 60000.
+run_budget_default_ms = 60000
+# NEO_RUN_BUDGET_MAX_MS — deployment cap; asking above it fails typed
+# NEO_BUDGET_CAP_EXCEEDED before queueing. Default 60000 (today's behaviour).
+# Raising the WRAPPER cap alone does not extend neo's own 60s server cap —
+# pair with 06-config-snippets/litellm-mcp.yaml.snippet timeout raise.
+run_budget_max_ms = 60000
+# NEO_QUEUE_TIMEOUT_MS — waiter budget in the FIFO queue (default: call budget).
+queue_timeout_ms = 60000
+# Python gate only: NEO_OPEN_QUEUE_TIMEOUT_MS (default 30000),
+# NEO_MAX_OPENS_PER_SESSION (default ceil(cap/2) while others wait).
+
+[retry]  # 02-retry retry_client.py / retry_backoff.js (NEW, ladder delays)
+# GUIDE §1.2 ladder. scale=1.0 production; tests use 0.001.
+delays_s = [5, 15, 30]
+max_primary_attempts = 2
+jitter_s = 0.0  # >0 staggers agents; parent/stagger preferred (GUIDE §1.2)
+
+[router]  # 03-router fetch_docs.py (Agent 15) + read_slice.py (NEW)
+# fetch_docs --timeout / --max-bytes CLI flags (defaults 20s / 10MiB).
+# GITHUB_TOKEN env raises api.github.com quota (60/h/IP unauthenticated).
+fetch_timeout_s = 20
+fetch_max_bytes = 10485760
+# read_slice.section defaults: slice limit 30000, read_all slice 65536 —
+# mirror Agent 31 fixed-read contract; change only with the contract.
+
+[session]  # 04-groupid groupid_recorder.py (NEW)
+# Path is caller-chosen (suggest: task progress dir). No knob reads env.
+
+[human_help]  # 05-human-help human_help_poller.py (NEW) + human_help.py (Agent 19)
+# One short wait per GUIDE §5.3: default max 60s, hard cap 120s per wait().
+wait_max_s = 60
+wait_hard_cap_s = 120
+# Agent 19 server semantics: ttl default 240s, range 1s..900s;
+# await chunk default 30s, max 120s; pollAfterMs hint 5000.
+
+[watchdog]  # 06-config-snippets/watchdog-probe.sh.snippet (TEXT ONLY)
+# BROWSEROS_NEO_PROBE_TIMEOUT_S — proposed curl -m raise 8 -> 20 (Agent 06).
+probe_timeout_s = 20

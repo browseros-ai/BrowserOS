@@ -35,6 +35,15 @@ struct NavigateArgs {
     action: NavigateAction,
     /// Required when action is "url".
     url: Option<String>,
+    /// How action="url" waits for the page to settle: "quiet" (default),
+    /// "dom-ready" (once showing and complete, even if it keeps changing),
+    /// or "none" (immediately). Only for action="url".
+    #[serde(default, rename = "settleMode")]
+    settle_mode: Option<String>,
+    /// Settle ceiling for action="url" in milliseconds. Omit for the default
+    /// arrival ceiling (1500 ms).
+    #[serde(default, rename = "maxSettleMs")]
+    max_settle_ms: Option<u64>,
 }
 
 pub fn definition() -> crate::framework::ToolDef {
@@ -50,6 +59,7 @@ fn handler<'a>(
         let args: NavigateArgs = parse_args(raw)?;
         let nav = ctx.browser.nav(PageId(args.page)).await?;
         let mut status = None;
+        let mut settle = None;
         let action = match args.action {
             NavigateAction::Url => {
                 let Some(url) = args.url.as_deref().filter(|url| !url.is_empty()) else {
@@ -57,7 +67,10 @@ fn handler<'a>(
                         "navigate: url is required for action=\"url\".",
                     )));
                 };
-                let outcome = nav.goto(url).await?;
+                let settle_opts =
+                    crate::settle::settle_options(args.settle_mode.as_deref(), args.max_settle_ms)?;
+                let outcome = nav.goto_with_options(url, &settle_opts).await?;
+                settle = Some(outcome.settle);
                 if outcome.download {
                     response.text(format!(
                         "{url} is a file, so the browser downloaded it; the page did not change."
@@ -108,10 +121,31 @@ fn handler<'a>(
             .filter(|status| *status >= 400)
             .map(|status| format!(" (HTTP {status})"))
             .unwrap_or_default();
-        response.text(format!("navigated ({action}) -> {origin}{http_error}"));
+        let settle_note = settle.filter(|settle| settle.partial || settle.target_changed);
+        let settle_suffix = match settle_note {
+            Some(settle) if settle.partial => {
+                format!(". The page has not settled ({}).", settle.reason.as_str())
+            }
+            _ => String::new(),
+        };
+        response.text(format!(
+            "navigated ({action}) -> {origin}{http_error}{settle_suffix}"
+        ));
         let mut data = json!({ "page": args.page, "url": origin });
         if let Some(status) = status {
             data["status"] = json!(status);
+        }
+        if let Some(settle) = settle_note {
+            if settle.partial {
+                data["partial"] = json!(true);
+                data["settle"] = settle.to_json_value();
+            }
+            if settle.target_changed {
+                data["loadError"] = json!(format!(
+                    "page_target_changed: {}; re-resolved by tab",
+                    args.page
+                ));
+            }
         }
         response.data(data);
         response.include_snapshot(args.page);

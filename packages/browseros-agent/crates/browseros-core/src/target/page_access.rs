@@ -14,13 +14,18 @@ pub(crate) struct PageAccess {
     view: BrowserView,
     page: crate::PageId,
     target: TargetId,
+    /// The incarnation this capability was seeded from. Kept so a load wait can
+    /// tell a pruned registry entry (same tab, same target: re-register it)
+    /// from a closed tab (hand back this snapshot as the load-error handle).
+    original: PageInfo,
 }
 impl PageAccess {
     pub(super) fn new(view: BrowserView, page: PageInfo) -> Self {
         Self {
             view,
-            page: page.page_id,
-            target: page.target_id,
+            target: page.target_id.clone(),
+            page: page.page_id.clone(),
+            original: page,
         }
     }
     pub(crate) async fn fresh(&self) -> Result<PageInfo, CoreError> {
@@ -29,6 +34,116 @@ impl PageAccess {
             return Err(TargetError::PageTargetChanged(self.page.clone()).into());
         }
         Ok(fresh)
+    }
+    /// Admission for the waits of a load already in flight (`wait_for_load` and
+    /// its document wait, and the `load_opened` readback). The agent08 race:
+    /// a concurrent global listing prunes or re-lists this entry mid-load, so
+    /// `fresh()` reports `UnknownPage` for a tab that is still loading on the
+    /// session the wait already holds. Here that is recovered, not propagated:
+    ///
+    /// - registry holds this page id on the same target: admit it;
+    /// - registry holds it (under any page id) on a *different* target:
+    ///   `PageTargetChanged`, exactly as [`Self::fresh`] — a genuine swap is
+    ///   never adopted by a load wait;
+    /// - the page id is unknown but the same tab + target reappear in a fresh
+    ///   listing: re-register that incarnation under the original page id
+    ///   ([`crate::pages::PageManager::restore_incarnation`]) and admit it, so
+    ///   the handle handed back is live, not dead;
+    /// - the tab is gone from a fresh listing altogether: hand back the
+    ///   creation snapshot. The wait keeps polling the session it holds and
+    ///   ends partial (or on the target error a dead session raises); the
+    ///   caller reports that as its load error carrying this handle, and the
+    ///   handle stops resolving only once the tab is actually closed/destroyed.
+    ///
+    /// Every other caller keeps [`Self::fresh`]'s strictness.
+    pub(crate) async fn fresh_during_load(&self) -> Result<PageInfo, CoreError> {
+        match self.view.page(self.page.clone()).await {
+            Ok(fresh) if fresh.target_id == self.target => Ok(fresh),
+            Ok(_) => Err(TargetError::PageTargetChanged(self.page.clone()).into()),
+            Err(CoreError::UnknownPage(_)) => self.reregister_during_load().await,
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Exit re-resolution after a load wait (W2-17 fix #3): like
+    /// [`Self::fresh_during_load`], except a replacement target for the same
+    /// tab is *adopted* — the tab is the stable identity, its target churned
+    /// mid-commit — and handed back under this page id, never as an error and
+    /// never as the replaced incarnation. A tab that is gone altogether falls
+    /// back to the creation snapshot, as in `fresh_during_load`.
+    pub(crate) async fn fresh_after_load(&self) -> Result<PageInfo, CoreError> {
+        match self.fresh_during_load().await {
+            Ok(info) => Ok(info),
+            Err(CoreError::Target(TargetError::PageTargetChanged(_))) => {
+                match self.adopt_by_tab().await? {
+                    Some(info) => Ok(info),
+                    None => Err(TargetError::PageTargetChanged(self.page.clone()).into()),
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The registry entry now describing this capability's tab, under this
+    /// capability's page id, whatever target it currently sits on. `None`
+    /// when no entry matches the tab with the creation's profile/context.
+    async fn adopt_by_tab(&self) -> Result<Option<PageInfo>, CoreError> {
+        if let Some(entry) = self.view.session.pages.get_info(self.page.clone()).await
+            && entry.tab_id == self.original.tab_id
+            && entry.browser_profile_id == self.original.browser_profile_id
+            && entry.live_browser_context_id == self.original.live_browser_context_id
+        {
+            return Ok(Some(entry));
+        }
+        let pages = self.view.session.pages.list().await?;
+        let Some(found) = pages
+            .iter()
+            .find(|info| info.tab_id == self.original.tab_id)
+        else {
+            return Ok(None);
+        };
+        if found.browser_profile_id != self.original.browser_profile_id
+            || found.live_browser_context_id != self.original.live_browser_context_id
+        {
+            return Ok(None);
+        }
+        Ok(Some(
+            self.view
+                .session
+                .pages
+                .restore_incarnation(PageInfo {
+                    page_id: self.page.clone(),
+                    ..found.clone()
+                })
+                .await?,
+        ))
+    }
+
+    async fn reregister_during_load(&self) -> Result<PageInfo, CoreError> {
+        // The refresh that just reported UnknownPage already listed once; a
+        // mid-commit tab can be missing from that snapshot and present in the
+        // next, so look once more before falling back to the snapshot.
+        let pages = self.view.session.pages.list().await?;
+        let Some(found) = pages
+            .iter()
+            .find(|info| info.tab_id == self.original.tab_id)
+        else {
+            return Ok(self.original.clone());
+        };
+        if found.target_id != self.target
+            || found.browser_profile_id != self.original.browser_profile_id
+            || found.live_browser_context_id != self.original.live_browser_context_id
+        {
+            return Err(TargetError::PageTargetChanged(self.page.clone()).into());
+        }
+        self.view
+            .session
+            .pages
+            .restore_incarnation(PageInfo {
+                page_id: self.page.clone(),
+                ..found.clone()
+            })
+            .await
     }
     pub(crate) async fn session(self: &Arc<Self>) -> Result<PageSession, CoreError> {
         self.session_admitted(None).await

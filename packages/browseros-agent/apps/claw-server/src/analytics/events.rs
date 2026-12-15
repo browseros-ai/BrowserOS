@@ -354,12 +354,15 @@ fn normalize_token(value: &Value, accepted: &[&str]) -> Option<Value> {
 
 /// Tools the server registers next to the shared browser catalog. Usage reports keep their names;
 /// anything else is dropped or reported as `other`.
-const SERVER_TOOL_NAMES: [&str; 7] = [
+const SERVER_TOOL_NAMES: [&str; 10] = [
     "save_skill",
     "mark_skill_run",
     "run_skill",
     "request_human_help",
     "await_human_help",
+    "poll_human_help",
+    "get_human_help",
+    "list_human_help",
     "solve_captcha",
     "pursue",
 ];

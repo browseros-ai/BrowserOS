@@ -2,9 +2,11 @@ use crate::AppState;
 use crate::api::mcp::dispatch::{
     ToolEffect, ToolEffectContext, ToolIdentity, extract_page_id, result_page_id,
 };
+use crate::services::sessions::GroupPageInput;
 use browseros_core::{BrowserSession, PageId};
 use futures_util::future::BoxFuture;
 use std::sync::Arc;
+use tracing::warn;
 
 /// Updates ownership for successful tab creation and closure results.
 pub fn apply(
@@ -49,6 +51,15 @@ pub fn apply(
                     .session_tabs
                     .enqueue_release_tab_for_session(page.tab_id.0, session_id);
             }
+            if let Err(error) = context
+                .call
+                .state
+                .targets
+                .forget_group_page(page_id.0)
+                .await
+            {
+                warn!(%error, "tab group page forget on close failed");
+            }
             context
                 .call
                 .state
@@ -77,6 +88,27 @@ pub(crate) async fn record_new_page(
         && let Some(info) = browser.pages.get_info(PageId(page_id)).await
     {
         let target_id = info.target_id.as_str().to_string();
+        // Persist the new page under its tab group (when core already placed it in
+        // one) so a server restart can reattach the group instead of orphaning it.
+        // The grouping effect records pages it places itself; failure is logged only.
+        if let Some(group) = &info.group_id {
+            if let Err(error) = state
+                .targets
+                .record_group_page(
+                    group,
+                    GroupPageInput {
+                        page_id,
+                        tab_id: info.tab_id.0,
+                        target_id: Some(target_id.clone()),
+                        url: info.url.clone(),
+                        title: info.title.clone(),
+                    },
+                )
+                .await
+            {
+                warn!(%error, "tab group page persistence failed");
+            }
+        }
         state
             .tab_activity
             .record_tool(crate::services::cockpit::RecordToolInput {

@@ -8,6 +8,7 @@ use neo_trace::Effect;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+use crate::browser::{OpenFor, OpenIntent, PageRef, TabRegistry};
 use crate::dispatch::{
     self, ErrorCode, LeafError, Listing, Method, MethodSpec, OpCtx, OperationError, PageScript,
     PageTarget, RegistryBuilder, RegistryError, TEXT_CHARS,
@@ -123,6 +124,14 @@ impl<const ENABLED: bool> Method for NeoCdp<ENABLED> {
         protect_neo_tab(op, &input.method, &params).await?;
         // Session lookup and the reserved-tab check can wait. Recheck at the send boundary.
         op.recheck()?;
+        // A raw `Target.createTarget` opens a tab no `context.newPage` intent
+        // covers. Take the agent open intent before asking, and claim it with
+        // the tab the browser returns, so the tab is the agent's from birth
+        // and the idle-tab janitor can reclaim it (agent34, Issue 12). An
+        // intent dropped unclaimed (the send failed, or this op was
+        // cancelled) leaves the tab to the janitor's orphan sweep.
+        let opening = (input.method == "Target.createTarget")
+            .then(|| op.tabs().life().expect_open(OpenFor::Agent));
         op.mark_sent();
         let result = op
             .race_answer(view.cdp(
@@ -132,8 +141,39 @@ impl<const ENABLED: bool> Method for NeoCdp<ENABLED> {
             ))
             .await?
             .map_err(answer_error)?;
+        if let Some(opening) = opening {
+            claim_created_tab(view, op.tabs(), opening, &result).await;
+        }
         Ok(result.to_string())
     }
+}
+
+/// Claims the open intent of a raw `Target.createTarget` with the tab the
+/// browser returned for it, and marks that tab the agent's for the janitor.
+/// A reply without a resolvable tab claims nothing: the dropped intent
+/// gives up its hold and the tab is born `found`, for the janitor's orphan
+/// sweep to reap once it is an untouched about:blank (agent34, Issue 12).
+async fn claim_created_tab(
+    view: &browseros_core::BrowserView,
+    tabs: &TabRegistry,
+    opening: OpenIntent,
+    result: &Value,
+) {
+    let Some(target) = result["targetId"].as_str() else {
+        return;
+    };
+    let Ok(info) = view
+        .cdp("Browser.getTabInfo", json!({ "targetId": target }), None)
+        .await
+    else {
+        return;
+    };
+    let Ok(resolved) = serde_json::from_value::<GetTabInfoResult>(info) else {
+        return;
+    };
+    let tab = TabId(resolved.tab.tab_id);
+    opening.claim(tab);
+    tabs.opened_by_agent(&PageRef { tab }, tabs.seen());
 }
 
 /// Raw close commands name their victim in params, outside the page handle the door resolves.

@@ -3656,6 +3656,62 @@ async fn a_bound_view_never_loads_or_adopts_a_replaced_tab() -> TestResult {
     a_replaced_tab_is_not_loaded_or_adopted(bound, &native).await
 }
 
+/// Issue 3 (agent08 race, W2-17 semantics): a registry prune/re-list of this
+/// tab mid-load must not lose the incarnation — `fresh_during_load` falls back
+/// to the creation snapshot while the tab is missing and re-registers the same
+/// incarnation under the original page id when it reappears; a genuine target
+/// swap is refused by both during-load entry admission and strict `fresh()`,
+/// and adopted only by the exit re-resolution (`fresh_after_load`).
+#[tokio::test]
+async fn during_load_admission_reregisters_a_pruned_incarnation_and_adopts_only_at_exit()
+-> TestResult {
+    let native = Native::new();
+    let view = unbound_view(&native);
+    let page = page_id(&view, 1).await?;
+    let info = view.page(page.clone()).await?;
+    let access = Arc::new(PageAccess::new(view.clone(), info.clone()));
+
+    // The tab vanishes from the native inventory (prune race): the during-load
+    // check hands back the creation snapshot instead of `UnknownPage`, while
+    // strict `fresh()` still reports the page unknown.
+    native.lock().tabs.retain(|tab| tab["tabId"] != 1);
+    let fell_back = access.fresh_during_load().await?;
+    assert_eq!(fell_back.page_id, info.page_id);
+    assert_eq!(fell_back.target_id, info.target_id);
+    assert!(matches!(
+        access.fresh().await,
+        Err(CoreError::UnknownPage(_))
+    ));
+
+    // The same incarnation reappears: re-registered under the original page id,
+    // so the strict read resolves again with the same target.
+    native.lock().tabs.push(tab(1, 11, "eng"));
+    let restored = access.fresh_during_load().await?;
+    assert_eq!(restored.page_id, info.page_id);
+    assert_eq!(restored.target_id, info.target_id);
+    assert_eq!(view.page(page.clone()).await?.target_id, info.target_id);
+
+    // A genuine swap (same tab, replacement target): refused during the load
+    // and by strict `fresh()`, adopted only at load exit.
+    for tab in &mut native.lock().tabs {
+        if tab["tabId"] == 1 {
+            tab["targetId"] = json!("replacement-target");
+        }
+    }
+    assert!(matches!(
+        access.fresh_during_load().await,
+        Err(CoreError::Target(TargetError::PageTargetChanged(_)))
+    ));
+    assert!(matches!(
+        access.fresh().await,
+        Err(CoreError::Target(TargetError::PageTargetChanged(_)))
+    ));
+    let adopted = access.fresh_after_load().await?;
+    assert_eq!(adopted.page_id, info.page_id);
+    assert_eq!(adopted.target_id.as_str(), "replacement-target");
+    Ok(())
+}
+
 #[test]
 fn an_emitted_event_reaches_its_targeted_subscriber_and_not_the_broadcast() -> TestResult {
     let native = Native::new();

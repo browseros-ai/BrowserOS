@@ -617,6 +617,62 @@ impl TabRegistry {
             .is_some_and(|entry| entry.is_idle(busy, hold, idle, now))
     }
 
+    /// The orphaned about:blank tabs among `blanks` (tabs a fresh browser listing showed on
+    /// `about:blank`), longest untouched first, for the janitor (agent34, Issue 12). A tab
+    /// qualifies only while it is still `Found` (never attributed to the agent, so the ordinary
+    /// idle rule never reaches it), no task owns it, no run in flight used it, the host does not
+    /// hold it now, and nothing used it for `idle`. That is the shape a failed or abandoned
+    /// open leaves behind: created, never named to the registry, never navigated. A tab with a
+    /// task owner or a recent use is a tab somebody may still come back to, and is left alone.
+    pub(crate) fn orphan_blank_tabs(
+        &self,
+        idle: Duration,
+        now: Instant,
+        holds: &HashMap<TabId, TabHold>,
+        blanks: &HashSet<TabId>,
+    ) -> Vec<PageRef> {
+        let mut state = self.lock();
+        let in_runs: HashSet<TabId> = state.runs.values().flatten().copied().collect();
+        let owned_tabs: HashSet<TabId> = state
+            .open
+            .keys()
+            .filter(|tab| state.tasks.owner(**tab).is_some())
+            .copied()
+            .collect();
+        let mut orphans: Vec<(Instant, PageRef)> = Vec::new();
+        for (tab, entry) in &mut state.open {
+            if !blanks.contains(tab) {
+                continue;
+            }
+            let owned = owned_tabs.contains(tab);
+            let busy = in_runs.contains(tab);
+            if entry.is_orphan_blank(owned, busy, holds.get(tab).copied(), idle, now) {
+                orphans.push((entry.touched, PageRef { tab: *tab }));
+            }
+        }
+        orphans.sort_by_key(|(touched, page)| (*touched, page.tab.0));
+        orphans.into_iter().map(|(_, page)| page).collect()
+    }
+
+    /// Whether `tab` is still an orphaned about:blank by the rule of
+    /// [`TabRegistry::orphan_blank_tabs`], with `hold` asked just now. The janitor asks it
+    /// right before each close, as with [`TabRegistry::still_idle`].
+    pub(crate) fn still_orphan_blank(
+        &self,
+        tab: TabId,
+        idle: Duration,
+        now: Instant,
+        hold: Option<TabHold>,
+    ) -> bool {
+        let mut state = self.lock();
+        let busy = state.runs.values().any(|used| used.contains(&tab));
+        let owned = state.tasks.owner(tab).is_some();
+        state
+            .open
+            .get_mut(&tab)
+            .is_some_and(|entry| entry.is_orphan_blank(owned, busy, hold, idle, now))
+    }
+
     /// Whether Neo saw `tab` close, within the close history it keeps. A browser's own listing
     /// can still show a tab for a moment after its close was answered.
     #[must_use]
@@ -724,6 +780,32 @@ impl TabEntry {
     /// ended, is kept in the clock, so a claim the host forgets an hour later still counts.
     fn is_idle(&mut self, busy: bool, hold: Option<TabHold>, idle: Duration, now: Instant) -> bool {
         if self.origin != TabOrigin::Agent || busy {
+            return false;
+        }
+        match hold {
+            Some(TabHold::Now) => {
+                self.touched = self.touched.max(now);
+                return false;
+            }
+            Some(TabHold::Until(ended)) => self.touched = self.touched.max(ended),
+            None => {}
+        }
+        now.saturating_duration_since(self.touched) >= idle
+    }
+
+    /// The orphan rule for one entry (agent34, Issue 12): a `Found` tab no task owns, used by
+    /// no run in flight, held by the host neither now nor until a moment the clock already
+    /// counts, and untouched for `idle`. A live hold restarts its clock, as in
+    /// [`TabEntry::is_idle`], so a tab the host is showing the owner is never reaped.
+    fn is_orphan_blank(
+        &mut self,
+        owned: bool,
+        busy: bool,
+        hold: Option<TabHold>,
+        idle: Duration,
+        now: Instant,
+    ) -> bool {
+        if self.origin != TabOrigin::Found || owned || busy {
             return false;
         }
         match hold {
@@ -1009,6 +1091,47 @@ mod tests {
             vec![agent],
             "a touch keeps an agent tab the janitor's"
         );
+    }
+
+    /// Regression (agent34, Issue 12): an about:blank tab nothing ever named to the
+    /// registry (a failed or abandoned open) is born `Found`, so the agent idle rule
+    /// never reaches it. The orphan rule offers exactly those tabs to the janitor once
+    /// untouched for the idle time, and never a task-owned, agent, recent or busy one.
+    #[test]
+    fn only_untouched_ownerless_found_blank_tabs_are_orphans() -> Result<(), Box<dyn Error>> {
+        let tabs = TabRegistry::new();
+        let orphan = page(1, 101);
+        let owned = page(2, 102);
+        let agent = page(3, 103);
+        let task = TaskId::parse("task-1")?;
+        tabs.ensure_task(&task)?;
+        // Discovered by the tab watcher, never touched by an op: first sighting is
+        // the entry's clock start.
+        tabs.touched(&orphan, tabs.seen());
+        tabs.touched(&owned, tabs.seen());
+        tabs.own(&owned, &task)?;
+        tabs.opened_by_agent(&agent, tabs.seen());
+        let idle = Duration::from_mins(30);
+        let blanks: HashSet<TabId> = [orphan.tab, owned.tab, agent.tab].into_iter().collect();
+        assert!(
+            tabs.orphan_blank_tabs(idle, Instant::now(), &HashMap::new(), &blanks)
+                .is_empty(),
+            "a blank tab touched just now is not an orphan yet"
+        );
+        let later = Instant::now() + idle;
+        assert_eq!(
+            tabs.orphan_blank_tabs(idle, later, &HashMap::new(), &blanks),
+            vec![orphan.clone()],
+            "the ownerless found blank is the janitor's; the task's tab and the agent's tab are not"
+        );
+        assert!(tabs.still_orphan_blank(orphan.tab, idle, later, None));
+        assert!(!tabs.still_orphan_blank(owned.tab, idle, later, None));
+        assert!(!tabs.still_orphan_blank(agent.tab, idle, later, None));
+        assert!(
+            !tabs.still_orphan_blank(orphan.tab, idle, Instant::now(), None),
+            "a recent touch keeps the blank tab"
+        );
+        Ok(())
     }
 
     #[test]

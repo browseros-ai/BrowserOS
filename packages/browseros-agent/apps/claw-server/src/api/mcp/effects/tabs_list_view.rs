@@ -4,7 +4,7 @@ use browseros_mcp::ToolResult;
 use futures_util::future::BoxFuture;
 use rmcp::model::ContentBlock;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 /// Replaces successful tabs-list results with the caller's ownership view.
 pub fn apply(context: ToolEffectContext<'_>) -> BoxFuture<'_, anyhow::Result<Option<ToolResult>>> {
@@ -21,6 +21,14 @@ pub fn apply(context: ToolEffectContext<'_>) -> BoxFuture<'_, anyhow::Result<Opt
         let Some(pages) = structured.get("pages").and_then(Value::as_array) else {
             return Ok(None);
         };
+        // Reconnect recovery (Issue 9): a caller that names its previous
+        // group with groupId on action="list" and whose task owns that
+        // group (the service layer correlated it before capture) reclaims
+        // the listed tabs in it as its own, instead of merely continuing
+        // in the group while they read as another agent's. Runs before
+        // annotation so the reclaimed tabs render under "Your tabs:".
+        let hint = hinted_group(context.call);
+        let reclaimed = reclaim_hinted_group(context.call, pages, hint.as_deref()).await;
         let annotated = annotate_pages_with_ownership(
             &context.call.state,
             &identity.ownership_key,
@@ -28,13 +36,73 @@ pub fn apply(context: ToolEffectContext<'_>) -> BoxFuture<'_, anyhow::Result<Opt
             "page",
         )
         .await;
+        let mut rendered = render_tabs(&annotated);
+        if !reclaimed.is_empty() {
+            rendered.push_str(&format!(
+                "\nNote: reclaimed {} tab(s) from group {} as yours after reconnect.",
+                reclaimed.len(),
+                hint.as_deref().unwrap_or("-")
+            ));
+        }
         Ok(Some(ToolResult {
-            content: vec![ContentBlock::text(render_tabs(&annotated))],
+            content: vec![ContentBlock::text(rendered)],
             structured_content: Some(json!({ "pages": annotated })),
             is_error: false,
             audit_hints: None,
         }))
     })
+}
+
+/// The group a caller named with `groupId` on this list call, trimmed.
+/// `TabsArgs` already accepts the field on every action; only `new` used
+/// it before, and `list` now reclaims with it.
+fn hinted_group(call: &crate::api::mcp::dispatch::ToolCall) -> Option<String> {
+    call.raw_args
+        .get("groupId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|group| !group.is_empty())
+        .map(str::to_string)
+}
+
+/// Reclaims the listed pages that sit in the hinted group for the caller,
+/// but only when the caller's task owns that group in the persisted
+/// target bindings. That gate is what separates "continuing my earlier
+/// task" (correlated by the service layer before capture) from borrowing
+/// somebody else's group, which keeps its owner's tabs.
+async fn reclaim_hinted_group(
+    call: &crate::api::mcp::dispatch::ToolCall,
+    pages: &[Value],
+    hint: Option<&str>,
+) -> Vec<PageId> {
+    let Some(hint) = hint else {
+        return Vec::new();
+    };
+    let Some(identity) = &call.identity else {
+        return Vec::new();
+    };
+    if !call
+        .state
+        .targets
+        .owns_group(&call.session_id, hint)
+        .await
+    {
+        return Vec::new();
+    }
+    let in_group = pages
+        .iter()
+        .filter(|page| page.get("groupId").and_then(Value::as_str) == Some(hint))
+        .filter_map(|page| page_id(page, "page"))
+        .map(PageId)
+        .collect::<BTreeSet<_>>();
+    if in_group.is_empty() {
+        return Vec::new();
+    }
+    call.state
+        .sessions
+        .ownership()
+        .reclaim_group(hint, &identity.ownership_key, &in_group)
+        .await
 }
 
 /// Tags each page with its ownership bucket ("mine" / "user" / "other-agent"),
@@ -410,6 +478,177 @@ mod tests {
             ownership.owner_of_page(&PageId(2)).await,
             None,
             "fresh global reconcile removes the closed hidden page"
+        );
+        Ok(())
+    }
+
+    /// Reconnect recovery: the previous conversation owned pages 2-3 in
+    /// group G1. The remade connection (session s1) names G1 on list after
+    /// the service layer correlated it, so both tabs read as the caller's
+    /// and the listing says they were reclaimed. Without the hint or the
+    /// correlation they stay another agent's.
+    #[tokio::test]
+    async fn list_with_a_known_group_id_reclaims_its_tabs_as_mine() -> anyhow::Result<()> {
+        use crate::ids::SessionId;
+        use crate::services::sessions::TabGroupColor;
+
+        async fn setup(
+            hinted: bool,
+        ) -> anyhow::Result<(
+            crate::api::mcp::dispatch::ToolCall,
+            crate::ids::ConvoId,
+        )> {
+            let args = if hinted {
+                json!({ "action": "list", "groupId": "G1" })
+            } else {
+                json!({ "action": "list" })
+            };
+            let call = crate::api::mcp::test_support::tool_call("tabs", args).await?;
+            let previous = crate::ids::ConvoId::new("codex-old");
+            let ownership = call.state.sessions.ownership();
+            ownership.claim_page(previous.clone(), PageId(2)).await;
+            ownership.claim_page(previous.clone(), PageId(3)).await;
+            ownership
+                .set_tab_group_with_title(
+                    previous,
+                    "G1".to_string(),
+                    TabGroupColor::Purple,
+                    "codex/research".to_string(),
+                )
+                .await;
+            if hinted {
+                // What the service layer does before capture on tabs
+                // action="list" with a groupId: correlate the remade
+                // connection to the group's persisted task.
+                call.state
+                    .targets
+                    .remember_group(&SessionId::new("old-session"), "G1")
+                    .await?;
+                call.state
+                    .targets
+                    .correlate_group(&call.session_id, "G1")
+                    .await?;
+            }
+            let caller = call
+                .identity
+                .as_ref()
+                .unwrap_or_else(|| unreachable!())
+                .ownership_key
+                .clone();
+            Ok((call, caller))
+        }
+
+        let result = ToolResult::text(
+            "all tabs",
+            Some(json!({
+                "pages": [
+                    { "page": 2, "url": "https://a.test", "groupId": "G1" },
+                    { "page": 3, "url": "https://b.test", "groupId": "G1" },
+                    { "page": 4, "url": "https://user.test" }
+                ]
+            })),
+        );
+
+        let (call, caller) = setup(true).await?;
+        let annotated = apply(ToolEffectContext {
+            call: &call,
+            result: &result,
+            cancelled: false,
+            duration_ms: 1,
+        })
+        .await?
+        .unwrap_or_else(|| unreachable!("expected annotated list"));
+        let pages = annotated
+            .structured_content
+            .as_ref()
+            .and_then(|value| value.get("pages"))
+            .and_then(Value::as_array)
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(pages[0]["ownership"], "mine", "{pages:?}");
+        assert_eq!(pages[1]["ownership"], "mine", "{pages:?}");
+        assert_eq!(pages[2]["ownership"], "user", "{pages:?}");
+        assert_eq!(
+            call.state.sessions.ownership().owner_of_page(&PageId(2)).await,
+            Some(caller)
+        );
+        let rendered = annotated
+            .content
+            .first()
+            .and_then(|block| block.as_text())
+            .map(|text| text.text.clone())
+            .unwrap_or_default();
+        assert!(rendered.contains("reclaimed 2 tab(s) from group G1"), "{rendered}");
+        assert!(rendered.contains("Your tabs:"), "{rendered}");
+
+        // No hint: the same pages stay another agent's.
+        let (call, _) = setup(false).await?;
+        let annotated = apply(ToolEffectContext {
+            call: &call,
+            result: &result,
+            cancelled: false,
+            duration_ms: 1,
+        })
+        .await?
+        .unwrap_or_else(|| unreachable!("expected annotated list"));
+        let pages = annotated
+            .structured_content
+            .as_ref()
+            .and_then(|value| value.get("pages"))
+            .and_then(Value::as_array)
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(pages[0]["ownership"], "other-agent", "{pages:?}");
+        Ok(())
+    }
+
+    /// A group the caller's task does not own is borrowed, not reclaimed:
+    /// correlation lets an explicitly selected task place pages there, but
+    /// `owns_group` stays false and the existing tabs keep their owner.
+    #[tokio::test]
+    async fn list_with_an_unowned_group_id_does_not_reclaim() -> anyhow::Result<()> {
+        use crate::ids::SessionId;
+
+        let call = crate::api::mcp::test_support::tool_call(
+            "tabs",
+            json!({ "action": "list", "groupId": "G1" }),
+        )
+        .await?;
+        let previous = crate::ids::ConvoId::new("codex-old");
+        call.state
+            .sessions
+            .ownership()
+            .claim_page(previous.clone(), PageId(2))
+            .await;
+        call.state
+            .targets
+            .remember_group(&SessionId::new("old-session"), "G1")
+            .await?;
+        // No correlate_group: this session never adopted the group.
+        let result = ToolResult::text(
+            "all tabs",
+            Some(json!({
+                "pages": [
+                    { "page": 2, "url": "https://a.test", "groupId": "G1" }
+                ]
+            })),
+        );
+        let annotated = apply(ToolEffectContext {
+            call: &call,
+            result: &result,
+            cancelled: false,
+            duration_ms: 1,
+        })
+        .await?
+        .unwrap_or_else(|| unreachable!("expected annotated list"));
+        let pages = annotated
+            .structured_content
+            .as_ref()
+            .and_then(|value| value.get("pages"))
+            .and_then(Value::as_array)
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(pages[0]["ownership"], "other-agent", "{pages:?}");
+        assert_eq!(
+            call.state.sessions.ownership().owner_of_page(&PageId(2)).await,
+            Some(previous)
         );
         Ok(())
     }

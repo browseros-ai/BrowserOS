@@ -72,6 +72,7 @@ pub(in crate::api::mcp::service) async fn call(
     let mut pending_steps = None;
     let mut sdk_run_id = None;
     let mut task_name = None;
+    let mut touched_tabs: Vec<i64> = Vec::new();
     let mut result = match outcome {
         Some(Ok(outcome)) => {
             task_name = after_run::naming::created_task_name(&outcome);
@@ -92,6 +93,10 @@ pub(in crate::api::mcp::service) async fn call(
                     Vec::new()
                 }),
             };
+            touched_tabs = operations
+                .iter()
+                .filter_map(|operation| operation.opened_tab().or(operation.tab_id))
+                .collect();
             let mut notes = after_run::tabs::apply(state, started, &operations, created_at).await;
             notes.extend(after_run::naming::apply(state, started, &outcome).await);
             let mut steps =
@@ -155,5 +160,18 @@ pub(in crate::api::mcp::service) async fn call(
     {
         result = CallToolResult::error(vec![ContentBlock::text("Operation cancelled by the User")]);
     }
+    // Observer-context stamp (Issue 9), read after `after_run` claimed the
+    // run's tabs so ownership reflects the claim. Additive: `_meta`, a
+    // structured `neoStamp` when the reply carries structured content,
+    // and one text line.
+    let stamp = crate::api::mcp::result_stamp::stamp_for_run(
+        state,
+        started.session.id(),
+        started.session.convo_id(),
+        &started.agent_label,
+        &touched_tabs,
+    )
+    .await;
+    crate::api::mcp::result_stamp::attach_to_call_result(&mut result, &stamp);
     result
 }

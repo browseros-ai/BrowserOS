@@ -1,7 +1,8 @@
 use crate::{
-    CoreError, PageId, PageJs,
+    CoreError, PageId, PageJs, TargetError,
     page_signals::{DocumentMark, DocumentSince, PageSignals},
     pages::{PageManager, PageSession},
+    settle::{ArrivalSettle, ArrivalSettleReason, SettleMode, SettleOptions},
     target::page_access::PageAccess,
     timeouts,
 };
@@ -19,6 +20,10 @@ pub struct GotoOutcome {
     pub status: Option<u16>,
     /// The URL answered with a file, so the browser downloaded it and the page stayed put.
     pub download: bool,
+    /// How the arrival settle ended. `partial: true` means the ceiling was
+    /// reached with the page still moving: the navigation succeeded, the page
+    /// handle is still valid, and the caller should say so instead of failing.
+    pub settle: ArrivalSettle,
 }
 
 #[derive(Deserialize)]
@@ -105,8 +110,20 @@ impl Navigation {
     /// error page, and a URL that turns out to be a file reports the download instead of
     /// waiting for a page that never comes.
     pub async fn goto(&self, url: &str) -> Result<GotoOutcome, CoreError> {
+        self.goto_with_options(url, &SettleOptions::default()).await
+    }
+
+    /// [`Self::goto`] with caller-chosen settle options (`settleMode` /
+    /// `maxSettleMs`, see [`SettleOptions`]). A settle ceiling expiry stays an
+    /// `Ok` carrying `settle.partial: true`; only a navigation that did not
+    /// happen (dialog, unloadable URL, genuine target swap) is an error.
+    pub async fn goto_with_options(
+        &self,
+        url: &str,
+        opts: &SettleOptions,
+    ) -> Result<GotoOutcome, CoreError> {
         if let Some(access) = &self.access {
-            access.fresh().await?;
+            access.fresh_during_load().await?;
         }
         self.throw_if_dialog_open()?;
         let (page, mark, reply) = self
@@ -117,6 +134,7 @@ impl Navigation {
             return Ok(GotoOutcome {
                 status: None,
                 download: true,
+                settle: ArrivalSettle::not_applicable(opts.mode),
             });
         }
         if let Some(error) = reply.error_text.filter(|error| !error.is_empty()) {
@@ -126,7 +144,7 @@ impl Navigation {
         }
         // Chromium answers Page.navigate only once the document committed, so a navigation
         // that has not started by now was a same-document one.
-        wait_for_load(
+        let settle = wait_for_load(
             &page,
             &self.page_signals,
             &self.page_id,
@@ -135,6 +153,7 @@ impl Navigation {
                 mark,
                 expects_new_document: false,
             },
+            opts,
         )
         .await?;
         let status = timeout(
@@ -148,6 +167,7 @@ impl Navigation {
         Ok(GotoOutcome {
             status,
             download: false,
+            settle,
         })
     }
 
@@ -168,8 +188,10 @@ impl Navigation {
                 mark,
                 expects_new_document: true,
             },
+            &SettleOptions::default(),
         )
-        .await
+        .await?;
+        Ok(())
     }
 
     /// Goes one entry back in the tab's history. False when there is none: the page is left
@@ -221,6 +243,7 @@ impl Navigation {
                 mark,
                 expects_new_document: true,
             },
+            &SettleOptions::default(),
         )
         .await?;
         Ok(true)
@@ -246,8 +269,13 @@ struct Arrival {
 }
 
 /// Waits until the document `arrival` asked for has reached DOMContentLoaded, or loading
-/// stopped without one, or it never started within the grace. Dialogs and admission are
-/// checked each time round, like the readiness loop after it.
+/// stopped without one, or it never started within the grace. Dialogs are checked each
+/// time round, like the readiness loop after it. Registry failures
+/// (`UnknownPage` / `PageTargetChanged`) are *recorded* in `admission_error`, not
+/// propagated (W2-17 fix #2): this wait already holds the page session the navigation
+/// ran on, so a mid-load prune/rebind must not abort it — the exit re-resolution in
+/// [`wait_for_load`] settles the incarnation once, after the settle outcome is known.
+/// Scope/epoch losses are not registry churn and still propagate at once.
 async fn wait_for_document(
     page: &PageSession,
     page_signals: &PageSignals,
@@ -255,12 +283,27 @@ async fn wait_for_document(
     access: Option<&PageAccess>,
     arrival: Arrival,
     deadline: tokio::time::Instant,
+    admission_error: &mut Option<CoreError>,
 ) -> Result<(), CoreError> {
     let grace_ends = tokio::time::Instant::now() + timeouts::NAVIGATION_START_GRACE;
     let mut changes = page_signals.document_changes();
     while tokio::time::Instant::now() < deadline {
-        if let Some(access) = access {
-            access.fresh().await?;
+        if admission_error.is_none()
+            && let Some(access) = access
+        {
+            match access.fresh_during_load().await {
+                Ok(_) => {}
+                Err(error)
+                    if matches!(
+                        error,
+                        CoreError::UnknownPage(_)
+                            | CoreError::Target(TargetError::PageTargetChanged(_))
+                    ) =>
+                {
+                    *admission_error = Some(error);
+                }
+                Err(error) => return Err(error),
+            }
         }
         if let Some(message) = page_signals.pending_dialog_line(page_id) {
             return Err(CoreError::Message(message));
@@ -297,28 +340,84 @@ async fn wait_for_document(
 /// and `complete` remains one of the two ways to satisfy that.
 ///
 /// Everything else here is unchanged on purpose: the dialog check still runs
-/// each time round, a target error still propagates rather than being retried,
-/// and `fresh()` still admits before each shared read.
+/// each time round, and a target error from the held session's own readings
+/// still propagates rather than being retried. Admission during the wait is
+/// `fresh_during_load`, not `fresh`, and its failures are recorded, not
+/// propagated (W2-17): the loop already holds the `PageSession` the navigation
+/// ran on, so a registry prune/re-list of this very tab mid-load must not turn
+/// a completed settle into `Unknown page` (agent08). The incarnation question
+/// is settled once at exit by `fresh_after_load`: same target, recovered; a
+/// replacement target for the same tab, adopted by tab and reported via
+/// `settle.target_changed`; no incarnation to adopt, the recorded error.
 ///
 /// Readiness alone cannot tell the old document from the new one: a reload or a
 /// history step is acknowledged before its document replaces the old one, which
 /// then reads as quiet. So the asked-for document has to arrive first.
+///
+/// The ceiling expiry is reported, not thrown (agent09): the returned
+/// [`ArrivalSettle`] carries `partial: true` and the timeout reason, and the
+/// page handle — registered before this wait began — stays valid.
 async fn wait_for_load(
     page: &PageSession,
     page_signals: &PageSignals,
     page_id: &PageId,
     access: Option<&PageAccess>,
     arrival: Arrival,
-) -> Result<(), CoreError> {
+    opts: &SettleOptions,
+) -> Result<ArrivalSettle, CoreError> {
+    let started = tokio::time::Instant::now();
+    if opts.mode == SettleMode::None {
+        let mut report =
+            ArrivalSettle::skipped_none(opts.mode, started.elapsed().as_millis() as u64);
+        if let Some(access) = access {
+            let resolved = access.fresh_after_load().await?;
+            report.target_changed = resolved.target_id != page.target_id;
+        }
+        return Ok(report);
+    }
     let session = &page.session;
-    let deadline = tokio::time::Instant::now() + timeouts::ARRIVAL_READY_BUDGET;
-    wait_for_document(page, page_signals, page_id, access, arrival, deadline).await?;
+    let deadline = started + opts.effective_ceiling(timeouts::ARRIVAL_READY_BUDGET);
+    let mut admission_error: Option<CoreError> = None;
+    wait_for_document(
+        page,
+        page_signals,
+        page_id,
+        access,
+        arrival,
+        deadline,
+        &mut admission_error,
+    )
+    .await?;
     let mut previous: Option<u64> = None;
+    let mut mutations_observed: u64 = 0;
+    let mut ever_showing = false;
+    let mut last_showing = false;
+    let mut last_complete = false;
+    let mut settled_reason: Option<ArrivalSettleReason> = None;
     while tokio::time::Instant::now() < deadline {
         // The sleep is an async handoff. Admit before reading the shared dialog cache, which
         // may now belong to a tab dragged out of this capture even before the next CDP send.
-        if let Some(access) = access {
-            access.fresh().await?;
+        // Recorded, not propagated: the session in hand keeps answering either way,
+        // and the exit re-resolution below decides the incarnation once.
+        if admission_error.is_none()
+            && let Some(access) = access
+        {
+            match access.fresh_during_load().await {
+                Ok(_) => {}
+                Err(error)
+                    if matches!(
+                        error,
+                        CoreError::UnknownPage(_)
+                            | CoreError::Target(TargetError::PageTargetChanged(_))
+                    ) =>
+                {
+                    admission_error = Some(error);
+                }
+                // Scope/epoch/profile losses are not registry churn: they
+                // propagate at once, before the dialog readback below, exactly
+                // as strict `fresh()` did.
+                Err(error) => return Err(error),
+            }
         }
         if let Some(message) = page_signals.pending_dialog_line(page_id) {
             return Err(CoreError::Message(message));
@@ -333,15 +432,58 @@ async fn wait_for_load(
         }
         // Navigation can tear down the execution context; errors and timeouts mean not ready yet, so keep polling.
         if let Ok(Ok(reading)) = result {
-            if !reading.installed && previous == Some(reading.count) && reading.settled_enough() {
-                break;
+            ever_showing |= reading.showing;
+            last_showing = reading.showing;
+            last_complete = reading.complete;
+            let reason = match opts.mode {
+                SettleMode::DomReady if reading.showing && reading.complete => {
+                    Some(ArrivalSettleReason::DomReady)
+                }
+                SettleMode::Quiet
+                    if !reading.installed
+                        && previous == Some(reading.count)
+                        && reading.settled_enough() =>
+                {
+                    Some(ArrivalSettleReason::Quiet)
+                }
+                _ => None,
+            };
+            if !reading.installed
+                && let Some(previous_count) = previous
+            {
+                mutations_observed += reading.count.abs_diff(previous_count);
             }
             previous = Some(reading.count);
+            if let Some(reason) = reason {
+                settled_reason = Some(reason);
+                break;
+            }
         }
-        sleep(timeouts::ACTION_SETTLE_DOM_QUIET).await;
+        sleep(opts.quiet).await;
     }
+    // Exit re-resolution: a mid-load prune/rebind the loop rode out is settled
+    // here, once. Adoption of a replacement target is reported on the outcome
+    // (`target_changed`), not thrown; a recorded error with no adoptable
+    // incarnation is thrown only when this call itself cannot resolve one.
+    let mut target_changed = false;
     if let Some(access) = access {
-        access.fresh().await?;
+        let resolved = access.fresh_after_load().await?;
+        target_changed = resolved.target_id != page.target_id;
+    } else if let Some(error) = admission_error {
+        return Err(error);
     }
-    Ok(())
+    let reason = settled_reason
+        .unwrap_or_else(|| ArrivalSettleReason::timeout(opts.mode, ever_showing, last_complete));
+    Ok(ArrivalSettle {
+        settled: settled_reason.is_some(),
+        partial: settled_reason.is_none(),
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        mode: opts.mode,
+        reason,
+        mutations_observed,
+        network_events_ignored: 0,
+        showing: last_showing,
+        complete: last_complete,
+        target_changed,
+    })
 }

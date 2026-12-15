@@ -1,6 +1,9 @@
 use crate::api::mcp::dispatch::{ToolEffect, ToolEffectContext, extract_page_id};
+use crate::services::sessions::GroupPageInput;
+use browseros_core::{PageId, pages::PageInfo};
 use browseros_mcp::ToolResult;
 use futures_util::future::BoxFuture;
+use tracing::warn;
 
 /// Records successful page-targeted dispatches in the activity registry.
 pub fn apply(context: ToolEffectContext<'_>) -> BoxFuture<'_, anyhow::Result<Option<ToolResult>>> {
@@ -36,6 +39,46 @@ pub fn apply(context: ToolEffectContext<'_>) -> BoxFuture<'_, anyhow::Result<Opt
                 tool_name: context.call.tool().name.to_string(),
             })
             .await;
+        // Refresh the persisted tab-group page view from the post-dispatch page, so a
+        // navigation (or any page-targeted call) is what a later server restart
+        // reconciles against. Falls back to the pre-dispatch snapshot when the live
+        // page cannot be read. Persistence failure is logged, never surfaced: this
+        // effect must not change the call's result.
+        let fresh = match &context.call.browser_session {
+            Some(browser) => browser.pages.get_info(PageId(page_id)).await,
+            None => None,
+        };
+        let owned: PageInfo;
+        let current: &PageInfo = match &fresh {
+            Some(fresh_page) => {
+                owned = fresh_page.clone();
+                &owned
+            }
+            None => info,
+        };
+        if !current.url.is_empty() || current.group_id.is_some() {
+            let input = GroupPageInput {
+                page_id,
+                tab_id: current.tab_id.0,
+                target_id: Some(current.target_id.as_str().to_string()),
+                url: current.url.clone(),
+                title: current.title.clone(),
+            };
+            let persisted = match &current.group_id {
+                Some(group) => {
+                    context
+                        .call
+                        .state
+                        .targets
+                        .record_group_page(group, input)
+                        .await
+                }
+                None => context.call.state.targets.record_page_seen(input).await,
+            };
+            if let Err(error) = persisted {
+                warn!(%error, "tab group page persistence failed");
+            }
+        }
         Ok(None)
     })
 }

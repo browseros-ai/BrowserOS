@@ -15,12 +15,13 @@ macro_rules! group_recovery_guidance {
 action=\"list\" reports the tab group id of every grouped page. Record yours on \
 your first list of a task, before you need it. Ownership is per connection: every \
 remade connection starts a new session and loses it, so list before you open \
-anything on a new connection and pass that id as groupId on action=\"new\". Your \
-pages then keep going to that group instead of a second one being started for the \
-same task, and the tabs already in it read as yours again. If you no longer have \
-the id, find it in the listing: after a reconnect your tabs read as another \
-agent's, and your group is titled with your own name as <yourName>/<task>. Only \
-action=\"new\" reclaims; groupId is ignored on the other actions."
+anything on a new connection and pass that id as groupId on action=\"new\" to keep \
+working in that group, or on action=\"list\" to reclaim the tabs already in it as \
+yours. Your pages then keep going to that group instead of a second one being \
+started for the same task, and the tabs already in it read as yours again. If \
+you no longer have the id, find it in the listing: after a reconnect your tabs \
+read as another agent's, and your group is titled with your own name as \
+<yourName>/<task>. action=\"active\" and action=\"close\" ignore groupId."
     };
 }
 
@@ -77,10 +78,21 @@ struct TabsArgs {
     _background: Option<bool>,
     /// Page id for action="close".
     page: Option<u32>,
-    /// Tab group id for action="new". Pass the group id a previous call reported
+    /// Tab group id for action="new", or for action="list" to reclaim the tabs
+    /// already in that group as yours after a reconnect. Pass the group id a previous call reported
     /// to keep continuing work in the same group; omit it to use your own group.
     #[serde(default, rename = "groupId")]
     group_id: Option<String>,
+    /// How action="new" waits for the page to settle: "quiet" (default: until
+    /// it stops changing), "dom-ready" (once showing and complete, even if it
+    /// keeps changing), or "none" (immediately). A page that never goes quiet
+    /// within maxSettleMs still opens, with "partial": true in the reply.
+    #[serde(default, rename = "settleMode")]
+    settle_mode: Option<String>,
+    /// Settle ceiling for action="new" in milliseconds. Omit for the default
+    /// arrival ceiling (1500 ms).
+    #[serde(default, rename = "maxSettleMs")]
+    max_settle_ms: Option<u64>,
 }
 
 pub fn definition() -> crate::framework::ToolDef {
@@ -164,9 +176,11 @@ fn handler<'a>(
                     super::page_creation::tab_group_for_creation(ctx, args.group_id.clone(), None)
                         .await?;
                 let url = args.url.as_deref().unwrap_or("about:blank");
+                let settle_opts =
+                    crate::settle::settle_options(args.settle_mode.as_deref(), args.max_settle_ms)?;
                 let opened = ctx
                     .browser
-                    .open_page(
+                    .open_page_with_options(
                         url,
                         NewPageOptions {
                             // Never foreground: focus decisions belong to the user
@@ -176,6 +190,7 @@ fn handler<'a>(
                             browser_context_id: None,
                             tab_group_id,
                         },
+                        &settle_opts,
                     )
                     .await?;
                 let page = opened.page;
@@ -214,6 +229,24 @@ fn handler<'a>(
                                 opened_line.push_str(&format!(" (HTTP {status})"));
                             }
                             data["status"] = json!(status);
+                        }
+                        if outcome.settle.partial {
+                            data["partial"] = json!(true);
+                            data["settle"] = outcome.settle.to_json_value();
+                            opened_line.push_str(&format!(
+                                ". The page has not settled ({}); it is usable, but may still be changing.",
+                                outcome.settle.reason.as_str()
+                            ));
+                        }
+                        if outcome.settle.target_changed {
+                            let note = format!(
+                                "page_target_changed: {}; re-resolved by tab {}",
+                                page.page_id.0, page.tab_id.0
+                            );
+                            data["loadError"] = json!(note);
+                            opened_line.push_str(&format!(
+                                ". {note}; the snapshot attached is of the tab's current incarnation."
+                            ));
                         }
                     }
                     Some(Err(error)) => {

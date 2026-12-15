@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# watchdog-probe.sh.snippet — TEXT SNIPPET ONLY. NOT APPLIED BY W2-15 ANYWHERE.
+# Source: Agent 06 report fix #4 (watchdog hardening); Agent 30 §3.4 (systemd
+# watchdog with restart-visibility, Issue 4 ops half).
+#
+# Problem (verified locally by Agent 06): probe budget is `curl -m 8` on an
+# MCP `initialize`; under Issues 1-2 overload an initialize taking >8s
+# counts as a fail, two in a row (~2 min apart) restart neo mid-task —
+# destroying sessions and manufacturing Issue 4. The watchdog fired
+# cleanly in Agent 06's window; this is hardening, not a live fault.
+#
+# --- BEFORE (current probe line, shown for diff context only) -------------
+# probe() {
+#   curl -sS -m 8 -o /dev/null -w '%{http_code}' \
+#     -X POST "http://127.0.0.1:9010/mcp" ... -d '{"...initialize..."}'
+# }
+#
+# --- AFTER (snippet — apply by hand to YOUR watchdog script if adopted) --
+# Raise probe timeout 8s -> 20s. Trade-off: worst-case dead-server
+# detection becomes ~2x(60s timer + 20s probe) instead of 2x(60+8)s.
+# Settle with evidence: if initialize p99 under load is <8s, keep 8.
+
+PROBE_TIMEOUT_S="${BROWSEROS_NEO_PROBE_TIMEOUT_S:-20}"   # was hardcoded: curl -m 8
+
+probe() {
+  curl -sS -m "$PROBE_TIMEOUT_S" -o /dev/null -w '%{http_code}' \
+    -X POST "http://127.0.0.1:9010/mcp" \
+    -H 'Content-Type: application/json' \
+    -H 'Accept: application/json, text/event-stream' \
+    -H 'Mcp-Protocol-Version: 2025-06-18' \
+    -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"watchdog","version":"1"}}}' \
+    2>/dev/null || true
+}
+
+# Alternative hardening (Agent 06): treat slow-but-eventually-200 as
+# HEALTHY (only connection-refused / 5xx / timeout-at-20s count as fails),
+# and log probe duration so overload slowdowns are visible BEFORE a
+# restart. Restart-visibility (Agent 30 §3.4): after any restart, emit
+# one journal line agents can detect — e.g.:
+#   echo "browseros-neo restarted at $(date -Is) after 2 failed probes (http=$CODE)"
+# Agents pair this with 04-groupid boot-id checks; a restart with no
+# journal line looks exactly like "page gone" (Issue 4).
+#
+# NOT A UNIT FILE: timer/service units stay as they are
+# (OnUnitActiveSec=60 per Agent 06 inventory). Change only the probe.

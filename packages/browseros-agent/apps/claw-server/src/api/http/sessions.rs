@@ -496,6 +496,11 @@ pub(super) async fn resolve_help(
         .map(|note| note.trim().to_string())
         .filter(|note| !note.is_empty());
     let resolved = state.help.resolve(&session_id, note).await;
+    tracing::info!(
+        session = %crate::ids::log_fingerprint(session_id.as_str()),
+        resolved,
+        "human-help resolve via cockpit"
+    );
     Json(ResolveHelpResponse::new(resolved))
 }
 

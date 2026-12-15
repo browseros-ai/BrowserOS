@@ -1,9 +1,13 @@
 use crate::{
-    constants::{GREP_MATCH_LINE_MAX_CHARS, GREP_MAX_MATCHES, INLINE_PAGE_CONTENT_MAX_CHARS},
+    constants::{
+        GREP_DEFAULT_MAX_SCAN_CHARS, GREP_MATCH_LINE_MAX_CHARS, GREP_MAX_MATCHES,
+        INLINE_PAGE_CONTENT_MAX_CHARS,
+    },
     framework::{
         ToolCtx, ToolExecResult, ToolResult, error_result, parse_args, pending_dialog_result,
         text_result,
     },
+    large_page::{grep_scan, resolve_cap},
     output_file::write_temp_tool_output_file,
     trust_boundary::wrap_untrusted,
 };
@@ -18,7 +22,11 @@ const DEFAULT_LIMIT: usize = 50;
 const LINE_TRUNCATION_MARKER: &str = "... [truncated]";
 const DESCRIPTION: &str = "\
 Search the page without dumping it. over=\"ax\" greps the snapshot lines \
-(matches keep their [ref=eN]); over=\"content\" greps visible text. Returns matching lines.";
+(matches keep their [ref=eN]); over=\"content\" greps visible text. Returns matching lines. \
+Scanning is capped by default (maxScanChars, default 200000 UTF-8 bytes; null = uncapped): \
+results always carry grepTruncated/matchesTruncated, scannedChars, contentLength and \
+totalMatches (counted over the whole scanned prefix). Absence (0 hits) only proves \
+nothing was found when grepTruncated is false.";
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -38,6 +46,11 @@ struct GrepArgs {
     over: GrepOver,
     /// Max matching lines (default 50).
     limit: Option<f64>,
+    /// Max UTF-8 bytes of extracted text scanned (default 200000). Absent
+    /// selects the default; explicit `null` scans everything. Hits in the
+    /// scanned prefix still return, flagged with `grepTruncated`.
+    #[serde(rename = "maxScanChars", default)]
+    max_scan_chars: Option<Option<f64>>,
 }
 
 pub fn definition() -> crate::framework::ToolDef {
@@ -84,17 +97,46 @@ fn handler<'a>(
             }
         };
         let limit = clamp_limit(args.limit);
-        let matches = haystack
-            .split('\n')
-            .filter(|line| regex.is_match(line))
-            .take(limit)
-            .map(ToString::to_string)
-            .collect::<Vec<_>>();
+        // Scan-layer cap (Issue 5), below the output-spill layer further down:
+        // bounds regex work over at most `maxScanChars` bytes and returns
+        // flagged partial hits instead of timing out the whole call. The
+        // total is counted over the whole scanned prefix before `limit`
+        // clipping, so capped sweeps distinguish "200 of 200" from
+        // "200 of 20,000" (agent12). Known remaining bound: extraction still
+        // materialises the full page string in the browser; chunked
+        // extraction is a follow-up.
+        let max_scan_chars = match resolve_cap(
+            args.max_scan_chars,
+            "maxScanChars",
+            GREP_DEFAULT_MAX_SCAN_CHARS,
+            None,
+        ) {
+            Ok(cap) => cap,
+            Err(message) => return Ok(Some(error_result(format!("grep: {message}")))),
+        };
+        let scan = grep_scan(&haystack, &regex, limit, max_scan_chars);
+        let matches: Vec<String> = scan.matches.iter().map(|m| m.text.clone()).collect();
         let over = over_name(&args.over);
         if matches.is_empty() {
+            let text = if scan.grep_truncated {
+                format!(
+                    "no matches in the scanned prefix ({} of {} bytes scanned; grepTruncated: absence not proven for the unscanned tail)",
+                    scan.scanned_chars, scan.content_length
+                )
+            } else {
+                "no matches".to_string()
+            };
             return Ok(Some(text_result(
-                "no matches",
-                Some(json!({ "page": args.page, "over": over, "count": 0 })),
+                text,
+                Some(json!({
+                    "page": args.page, "over": over, "count": 0,
+                    "totalMatches": scan.total_matches,
+                    "truncated": scan.grep_truncated,
+                    "grepTruncated": scan.grep_truncated,
+                    "matchesTruncated": scan.matches_truncated,
+                    "scannedChars": scan.scanned_chars,
+                    "contentLength": scan.content_length
+                })),
             )));
         }
         let origin = ctx
@@ -111,9 +153,35 @@ fn handler<'a>(
         if ctx.within_script {
             // A script consumes the selected matches itself; only its outer return is
             // bounded for the model, just like read/evaluate inside the SDK.
+            // Legacy STRING shape only when nothing truncated and no scan
+            // options were passed; otherwise the SDK bridge returns the
+            // structured object (with `matches`) so truncation is loud.
+            let object_mode =
+                args.max_scan_chars.is_some() || scan.grep_truncated || scan.matches_truncated;
+            let mut structured = json!({
+                "page": args.page, "over": over,
+                "count": scan.match_count,
+                "totalMatches": scan.total_matches,
+                "truncated": scan.grep_truncated || scan.matches_truncated,
+                "grepTruncated": scan.grep_truncated,
+                "matchesTruncated": scan.matches_truncated,
+                "scannedChars": scan.scanned_chars,
+                "contentLength": scan.content_length
+            });
+            if object_mode {
+                structured["matches"] = json!(scan
+                    .matches
+                    .iter()
+                    .map(|m| json!({
+                        "lineNumber": m.line_number,
+                        "text": m.text,
+                        "partialLine": m.partial_line
+                    }))
+                    .collect::<Vec<_>>());
+            }
             return Ok(Some(text_result(
                 wrap_untrusted(&full_matches_text, &origin),
-                Some(json!({ "page": args.page, "over": over, "count": matches.len() })),
+                Some(structured),
             )));
         }
         let rendered_text = rendered_matches.join("\n");
@@ -148,7 +216,12 @@ fn handler<'a>(
                             "page": args.page,
                             "over": over,
                             "count": matches.len(),
+                            "totalMatches": scan.total_matches,
                             "truncated": true,
+                            "grepTruncated": scan.grep_truncated,
+                            "matchesTruncated": scan.matches_truncated,
+                            "scannedChars": scan.scanned_chars,
+                            "contentLength": scan.content_length,
                             "path": path.to_string_lossy()
                         })),
                     )));
@@ -169,7 +242,12 @@ fn handler<'a>(
                             "page": args.page,
                             "over": over,
                             "count": matches.len(),
+                            "totalMatches": scan.total_matches,
                             "truncated": true,
+                            "grepTruncated": scan.grep_truncated,
+                            "matchesTruncated": scan.matches_truncated,
+                            "scannedChars": scan.scanned_chars,
+                            "contentLength": scan.content_length,
                             "writtenToFile": false,
                             "outputWriteFailed": true,
                             "error": save_error
@@ -180,7 +258,16 @@ fn handler<'a>(
         }
         Ok(Some(text_result(
             wrap_untrusted(&rendered_text, &origin),
-            Some(json!({ "page": args.page, "over": over, "count": matches.len() })),
+            Some(json!({
+                "page": args.page, "over": over,
+                "count": matches.len(),
+                "totalMatches": scan.total_matches,
+                "truncated": scan.grep_truncated || scan.matches_truncated,
+                "grepTruncated": scan.grep_truncated,
+                "matchesTruncated": scan.matches_truncated,
+                "scannedChars": scan.scanned_chars,
+                "contentLength": scan.content_length
+            })),
         )))
     })
 }

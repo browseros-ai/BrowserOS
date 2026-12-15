@@ -57,16 +57,42 @@ impl JsonStore {
     where
         T: Serialize,
     {
+        use tokio::io::AsyncWriteExt;
+
         let abs = self.resolve(rel_path)?;
         let parent = abs
             .parent()
             .map(Path::to_path_buf)
             .ok_or_else(|| AppError::InvalidStoragePath(rel_path.to_string()))?;
-        fs::create_dir_all(&parent).await.with_path(parent)?;
+        fs::create_dir_all(&parent)
+            .await
+            .with_path(parent.clone())?;
         let tmp = abs.with_extension(tmp_extension(abs.extension()));
         let body = serde_json::to_string_pretty(value)?;
-        fs::write(&tmp, body).await.with_path(tmp.clone())?;
-        fs::rename(&tmp, &abs).await.with_path(abs)
+        // Durable rename: sync the temp file before it replaces the target, then sync
+        // the folder so the rename itself survives a crash. Callers persist on every
+        // mutation (target bindings, tab-group pages) rather than only at shutdown, so
+        // a watchdog kill must not lose the last acknowledged write. The folder sync is
+        // best-effort: the file contents are already synced, and some filesystems do
+        // not support directory sync.
+        {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp)
+                .await
+                .with_path(tmp.clone())?;
+            file.write_all(body.as_bytes())
+                .await
+                .with_path(tmp.clone())?;
+            file.sync_all().await.with_path(tmp.clone())?;
+        }
+        fs::rename(&tmp, &abs).await.with_path(abs)?;
+        if let Ok(dir) = fs::File::open(&parent).await {
+            let _ = dir.sync_all().await;
+        }
+        Ok(())
     }
 
     /// Writes a file only its owner can read.

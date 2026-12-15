@@ -288,7 +288,7 @@ async fn fresh_services_share_quota_admission_for_the_last_output_slot() -> anyh
 }
 
 #[tokio::test]
-async fn saved_call_retains_typed_parts_across_reconnect_and_rejects_other_sessions()
+async fn saved_call_retains_typed_parts_across_reconnect_and_rejects_other_sessions_by_id_only()
 -> anyhow::Result<()> {
     let root = std::env::temp_dir().join(format!("neo-output-test-{}", uuid::Uuid::new_v4()));
     let call = OutputStore::new(root.clone(), "owner-session");
@@ -315,12 +315,20 @@ async fn saved_call_retains_typed_parts_across_reconnect_and_rejects_other_sessi
         serde_json::from_slice::<serde_json::Value>(&primary.bytes)?,
         json!({"value": [1, 2], "logs": ["done"]})
     );
-    assert!(
-        OutputStore::new(root.clone(), "other-session")
-            .describe(&output.id)
-            .await
-            .is_err()
-    );
+    // Issue 5 (agent12 probe): the gateway in front of neo does not pin one
+    // upstream session across tool calls, so session-locked retrieval made
+    // `output.id` dead on arrival through it. The unguessable output ID is
+    // now the credential: presenting it from another session authorizes the
+    // read (same expiry/symlink/manifest validation), while unknown or
+    // malformed IDs still fail below.
+    let presented = OutputStore::new(root.clone(), "other-session")
+        .describe(&output.id)
+        .await?;
+    assert_eq!(presented.id, output.id);
+    let presented_pdf = OutputStore::new(root.clone(), "other-session")
+        .read(&output.id, "pdf.pdf", 0, 64)
+        .await?;
+    assert_eq!(presented_pdf.bytes, b"%PDF-1.7\0\xff");
     assert!(
         reconnected
             .read(&output.id, "../result.json", 0, 100)

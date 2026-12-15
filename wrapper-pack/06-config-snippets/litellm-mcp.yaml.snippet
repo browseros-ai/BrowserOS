@@ -1,0 +1,33 @@
+# litellm-mcp.yaml.snippet — TEXT SNIPPET ONLY. NOT APPLIED BY W2-15 ANYWHERE.
+# Source: Agent 06 report (Issue 2 chain) fixes #1/#2; wrapper-pack default
+# reconciled with Agent 32 §1 (≤2 browser agents / 1 open each).
+#
+# WHY: three equal 60s timers (agent execute cap, LiteLLM MCP_CLIENT_TIMEOUT
+# 60.0s, neo run budget 60000ms) mean the gateway's bare 504 fires BEFORE
+# neo's structured timeout can surface. Break the coincidence: gateway
+# timeout ABOVE neo's max budget so neo's typed error reaches the agent.
+#
+# VERIFY field names/units against YOUR litellm version before use
+# (Agent 06 read container ghcr.io/berriai/litellm:v1.102.0:
+# litellm/constants.py MCP_CLIENT_TIMEOUT=60.0s; per-server override
+# `timeout`; outbound semaphore opt-in via `max_concurrent_requests`).
+
+mcp_servers:
+  browseros_neo:
+    url: "http://127.0.0.1:9010/mcp"   # existing server (unchanged)
+    transport: "http"                  # existing transport (adjust to your config's key!)
+    # --- Agent 06 fix #1: above neo's 60000ms max (90-120s) ---
+    timeout: 120                       # seconds; neo errors now win over gateway 504
+    # --- concurrency: Agent 06 recommends 4-6 at the gateway ---
+    # max_concurrent_requests: 4       # calls incl. reads at gateway level
+    # wrapper-pack gate (01-gate) enforces 2 concurrent OPENS in front of
+    # :9010; gateway cap counts ALL tool calls. Start at 2 if the gate is
+    # NOT deployed and you want one enforced number; raise only with
+    # queue-depth evidence. WARNING (Agent 06): semaphore acquire sits
+    # INSIDE the wait_for, so queue wait eats this same timeout — never
+    # raise concurrency without the timeout raise above.
+    max_concurrent_requests: 2
+
+# Agent 06 fix #1 alternative/complement: instruct agents to pass
+# timeout: 30000-45000 on neo `run` so neo's own budget expires first
+# and its structured, retryable error surfaces instead of the 504.

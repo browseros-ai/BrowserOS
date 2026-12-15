@@ -60,6 +60,7 @@ mod fit_rule;
 mod fits;
 mod follow;
 mod front;
+pub mod human_help;
 mod limits;
 mod lock_decision;
 mod locks;
@@ -85,6 +86,13 @@ pub use displays::{Admitted, DisplayBinding, DisplayEnd, DisplayRequest, Display
 pub use fit_rule::FitMode;
 pub use fits::{BarAction, BarOutcome, BrowserBar, Fit, FitState, Fits, Fitted, Keyboard};
 pub use front::{Forward, Front, FrontError};
+pub use human_help::{
+    CreateHumanHelpRequest, FakeClock, FakePageTransport, HumanHelpClock, HumanHelpError,
+    HumanHelpIdFactory, HumanHelpList, HumanHelpRecord, HumanHelpResult, HumanHelpService,
+    HumanHelpStore, HumanHelpView, JsonFileHumanHelpStore, ListHumanHelpFilter,
+    MemoryHumanHelpStore, PageInfo, PageTransport, SequentialIds, StoredStatus, SystemClock,
+    UuidIds,
+};
 pub use locks::{
     Lock, LockBinding, LockEnd, LockEnded, LockTarget, LockTtl, Locks, NamedLock, OwnerHasControl,
     Reads,

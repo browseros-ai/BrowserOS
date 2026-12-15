@@ -2,6 +2,7 @@ use crate::{
     BrowserContextId, BrowserProfileId, CoreError, PageId, ProtocolSession, SessionId, TabId,
     TargetError, TargetId, WindowId,
     connection::{CdpConnection, EXCLUDED_URL_PREFIXES, EpochGuard},
+    open_gate::{GatePermit, OpenGate},
     profiles::ProfileMeta,
     target::PageAdmission,
     timeouts,
@@ -73,6 +74,21 @@ impl PageInfo {
             && self.browser_profile_id == other.browser_profile_id
             && self.live_browser_context_id == other.live_browser_context_id
     }
+
+    /// The stable native identity of a tab: the target and tab a creation returned.
+    /// Window/profile/context are placement and admission metadata, rechecked by the
+    /// owning view's scope (`with_expected_created_page`, `admit_page`) on later calls;
+    /// different native replies for the same tab (createTab, getTabInfo, a concurrent
+    /// listing) can report them with different completeness. Creation-local checks
+    /// that ask "is the registry entry still the tab this call created?" must key on
+    /// this identity, or a listing that rewrites the entry with a less complete reply
+    /// fails the creation with `PageTargetChanged` although ownership never changed.
+    /// A different target or tab is a genuine replacement and still fails there.
+    pub(crate) fn same_tab_incarnation(&self, other: &Self) -> bool {
+        self.page_id == other.page_id
+            && self.target_id == other.target_id
+            && self.tab_id == other.tab_id
+    }
 }
 
 /// Identity authority taken from the native create reply, before registration/readiness can
@@ -104,6 +120,13 @@ struct PageState {
     /// started before that registration. A listing numbered at or below this may have been
     /// answered before the browser state the entry holds, so it neither prunes nor rewrites it.
     fresh_as_of: HashMap<PageId, u64>,
+    /// When an `agent_created` entry was registered from its create reply. A listing
+    /// that misses such an entry younger than [`timeouts::ARRIVAL_READY_BUDGET`] does
+    /// not prune it (agent08 fix #3 / W2-17): a snapshot taken mid-commit can miss a
+    /// tab that is still loading, and eight re-admissions are still to come in that
+    /// window. The entry stays unlisted in that reply either way; only the cache —
+    /// and the detach hooks — wait out the grace. Adopted entries prune as before.
+    created_at: HashMap<PageId, std::time::Instant>,
     connection_epoch: u64,
     next_page_id: u32,
 }
@@ -130,6 +153,23 @@ pub struct PageManager {
     /// (a run's first `context.newPage` reported target closed). The numbers let a listing tell
     /// which entries are newer than its reply ([`PageState::fresh_as_of`]).
     listings: AtomicU64,
+    /// Serializes target creation across every view sharing this manager: one browser
+    /// serves every agent, so parallel opens must not interleave their
+    /// create -> register -> readback sequences. Held only for creation (bounded by
+    /// the readback poll), never across navigation, so single-agent opens are
+    /// unchanged and parallel opens queue for creation only, then load in parallel.
+    /// Listings do not take it: they stay free-running and are kept safe by the
+    /// `fresh_as_of` numbering plus the target+tab identity check in
+    /// `register_created`/`publish_created_readback`. Lock order is
+    /// creation -> state, and no creation path calls `list`, so it cannot re-enter.
+    creation_lock: Mutex<()>,
+    /// Outer concurrency cap for creation (Issue 7; see `open_gate`): bounds how
+    /// many opens may be in flight across every view sharing this manager and
+    /// gives excess opens a bounded, typed wait instead of an unbounded queue
+    /// on `creation_lock`. Always acquired *before* `creation_lock` (permit ->
+    /// creation -> state); never acquired while either inner lock is held, and
+    /// never twice for one logical open — see `open_gate`'s module docs.
+    open_gate: Arc<OpenGate>,
     /// Never held across a send on `cdp`, because a send refused as gone takes this lock to
     /// forget its session (see `BrowserSession::forget_session`).
     state: Mutex<PageState>,
@@ -149,7 +189,36 @@ impl PageManager {
             file_transfers: None,
             accessibility: crate::AccessibilityDomain::Off,
             listings: AtomicU64::new(0),
+            creation_lock: Mutex::new(()),
+            open_gate: OpenGate::from_env(),
         }
+    }
+
+    /// The creation serialization gate (see `creation_lock`). Bound creation in
+    /// `BrowserView::open_page` holds it across its `Browser.createTab` and
+    /// `adopt_created` only; `new_page_info` holds it for its whole sequence.
+    pub(crate) async fn lock_creation(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.creation_lock.lock().await
+    }
+
+    /// The outer Issue 7 cap (see `open_gate`). Exposed for diagnostics
+    /// (`snapshot()`); acquisition goes through `acquire_open_slot`.
+    pub(crate) fn open_gate(&self) -> &Arc<OpenGate> {
+        &self.open_gate
+    }
+
+    /// Acquire an open-gate permit for one logical creation, before any inner
+    /// lock (see `open_gate` for the lock-order contract). A queue timeout
+    /// creates no target, so it cannot orphan a handle: it surfaces as a
+    /// `queue_timeout: ...; retry the call` message the caller may retry.
+    pub(crate) async fn acquire_open_slot(
+        &self,
+        session_key: &str,
+    ) -> Result<GatePermit, CoreError> {
+        self.open_gate
+            .acquire(session_key, None)
+            .await
+            .map_err(|err| CoreError::Message(err.to_string()))
     }
 
     pub(crate) fn with_file_transfers(
@@ -235,11 +304,23 @@ impl PageManager {
                 continue;
             };
             if !seen.contains(&info.target_id) && state.predates(&page_id, listing) {
+                // Prune grace: a young agent-created tab a listing missed is
+                // mid-commit more often than closed; keep its entry (unlisted
+                // in this reply) so its load wait's re-admissions still resolve.
+                let in_grace = state.agent_created.contains(&page_id)
+                    && state
+                        .created_at
+                        .get(&page_id)
+                        .is_some_and(|at| at.elapsed() < timeouts::ARRIVAL_READY_BUDGET);
+                if in_grace {
+                    continue;
+                }
                 let info = state.pages.remove(&page_id);
                 if let Some(info) = info {
                     state.sessions.remove(&info.target_id);
                     state.agent_created.remove(&page_id);
                     state.fresh_as_of.remove(&page_id);
+                    state.created_at.remove(&page_id);
                     let after = self.hooks.on_page_removed.as_ref().map(|hook| hook(&info));
                     detached.push((page_id, info.tab_id, info.target_id, after));
                 }
@@ -367,6 +448,56 @@ impl PageManager {
             .cloned()
     }
 
+    /// Re-register an incarnation that reconciliation pruned (or re-listed under a
+    /// fresh page id) while its load was still in flight, under the page id its
+    /// creator was handed. Same tab + same target is the same incarnation, so
+    /// this is recovery, not adoption: a different target under the same page id
+    /// is still refused, and a duplicate entry the re-listing allocated for the
+    /// same tab collapses silently (no detach hook: the tab never closed).
+    /// Removal still belongs to [`Self::close`] and to a listing that no longer
+    /// sees the tab at all.
+    pub(crate) async fn restore_incarnation(&self, info: PageInfo) -> Result<PageInfo, CoreError> {
+        let mut state = self.state.lock().await;
+        if let Some(current) = state.pages.get(&info.page_id) {
+            if current.target_id == info.target_id && current.tab_id == info.tab_id {
+                return Ok(current.clone());
+            }
+            return Err(TargetError::PageTargetChanged(info.page_id.clone()).into());
+        }
+        let duplicates = state
+            .pages
+            .values()
+            .filter(|page| page.tab_id == info.tab_id || page.target_id == info.target_id)
+            .map(|page| page.page_id.clone())
+            .collect::<Vec<_>>();
+        let mut was_agent_created = false;
+        let mut created_at = None;
+        for page_id in duplicates {
+            if let Some(old) = state.pages.remove(&page_id) {
+                state.sessions.remove(&old.target_id);
+                state.fresh_as_of.remove(&page_id);
+                if let Some(at) = state.created_at.remove(&page_id) {
+                    created_at = Some(at);
+                }
+                if state.agent_created.remove(&page_id) {
+                    was_agent_created = true;
+                }
+            }
+        }
+        state.pages.insert(info.page_id.clone(), info.clone());
+        if was_agent_created {
+            state.agent_created.insert(info.page_id.clone());
+            state.created_at.insert(
+                info.page_id.clone(),
+                created_at.unwrap_or_else(std::time::Instant::now),
+            );
+        }
+        state
+            .fresh_as_of
+            .insert(info.page_id.clone(), self.listings.load(Ordering::SeqCst));
+        Ok(info)
+    }
+
     pub async fn get_tab_id(&self, page_id: PageId) -> Option<TabId> {
         self.state
             .lock()
@@ -492,6 +623,13 @@ impl PageManager {
                 if updated.target_id != info.target_id {
                     state.sessions.remove(&info.target_id);
                 }
+                // A refresh reply applied now is newer than any listing started
+                // before this point, exactly as for a creation registration:
+                // stamp it so such a listing cannot rewrite or prune it with its
+                // older reply (see `fresh_as_of`).
+                state
+                    .fresh_as_of
+                    .insert(page_id.clone(), self.listings.load(Ordering::SeqCst));
                 state.pages.insert(page_id, updated.clone());
                 Ok(Some(updated))
             }
@@ -532,13 +670,27 @@ impl PageManager {
         &self,
         opts: NewPageOptions,
     ) -> Result<(PageCreation, PageInfo), CoreError> {
+        // Outer cap first (Issue 7, see `open_gate`): bounded, typed wait for an
+        // open slot before anything is created. This is the ONLY permit for this
+        // logical open — callers (the unbound branch of `open_page`) must not
+        // pre-acquire. Unbound creation has no transport-session identity in
+        // core, so it shares the "default" bucket (global cap/timeout apply;
+        // fairness is FIFO within it).
+        let _open_permit = self.acquire_open_slot("default").await?;
+        // One creation at a time on the shared browser (see `creation_lock`): the
+        // native create, registration and readback below are one critical section.
+        // No step here lists tabs, so holding the gate cannot re-enter it.
+        let _creation = self.lock_creation().await;
         self.ensure_connected().await?;
         let epoch = self.cdp.connection_epoch();
         let root = ProtocolSession::root(self.cdp.clone());
         let mut params = serde_json::Map::new();
         params.insert("url".to_string(), Value::String(BLANK_URL.to_string()));
-        if let Some(context) = opts.browser_context_id {
-            params.insert("browserContextId".to_string(), Value::String(context.0));
+        if let Some(ref context) = opts.browser_context_id {
+            params.insert(
+                "browserContextId".to_string(),
+                Value::String(context.0.clone()),
+            );
         }
         if let Some(background) = opts.background {
             params.insert("background".to_string(), Value::Bool(background));
@@ -552,6 +704,25 @@ impl PageManager {
         let creation = self
             .register_created(created.tab, BLANK_URL, epoch, None)
             .await?;
+        // The tab exists in the browser from here on. Anything below that fails
+        // before the caller receives the page must close it again: the handle
+        // was never handed out, and an about:blank tab nobody owns is only
+        // reaped by the host's idle sweep, if it is ever attributed to the
+        // agent at all (agent34, Issue 12).
+        let result = self.finish_new_page(&creation, opts, root.clone()).await;
+        if result.is_err() {
+            self.close_created(&creation).await;
+        }
+        result
+    }
+
+    async fn finish_new_page(
+        &self,
+        creation: &PageCreation,
+        opts: NewPageOptions,
+        root: ProtocolSession,
+    ) -> Result<(PageCreation, PageInfo), CoreError> {
+        let creation = creation.clone();
         let root = root.with_epoch_guard(Some(creation.guard.clone()));
         let tab_id = creation.original.tab_id.0;
 
@@ -609,6 +780,58 @@ impl PageManager {
         Ok((creation, tab))
     }
 
+    /// Best-effort close of a tab this manager created whose open then failed
+    /// before the page was handed to any caller (agent34, Issue 12). The tab
+    /// is closed only while the registry still maps its page to the exact
+    /// incarnation creation returned: if a concurrent listing rebound the
+    /// page to a replacement target, that replacement is someone else's tab
+    /// and is left alone. A tab the browser already dropped needs no close.
+    /// Errors are swallowed: the original creation failure is the result the
+    /// caller sees, and the host's orphan sweep is the backstop for a close
+    /// that could not be sent (a lost connection closes nothing).
+    pub(crate) async fn close_created(&self, creation: &PageCreation) {
+        let original = &creation.original;
+        let still_ours = {
+            let state = self.state.lock().await;
+            state
+                .pages
+                .get(&original.page_id)
+                .is_none_or(|current| original.same_incarnation(current))
+        };
+        if still_ours {
+            let root = ProtocolSession::root(self.cdp.clone());
+            let _: Result<Value, CoreError> = root
+                .send("Browser.closeTab", json!({ "tabId": original.tab_id.0 }))
+                .await;
+        }
+        let mut detached = None;
+        {
+            let mut state = self.state.lock().await;
+            if state
+                .pages
+                .get(&original.page_id)
+                .is_some_and(|current| original.same_incarnation(current))
+            {
+                let removed = state.pages.remove(&original.page_id);
+                state.sessions.remove(&original.target_id);
+                state.agent_created.remove(&original.page_id);
+                state.fresh_as_of.remove(&original.page_id);
+                let after = removed
+                    .as_ref()
+                    .and_then(|info| self.hooks.on_page_removed.as_ref().map(|hook| hook(info)));
+                detached = removed.map(|info| (info.tab_id, info.target_id, after));
+            }
+        }
+        if let Some((tab_id, target_id, after)) = detached {
+            if let Some(after) = after {
+                after();
+            }
+            if let Some(callback) = &self.hooks.on_page_detached {
+                callback(original.page_id.clone(), tab_id, target_id);
+            }
+        }
+    }
+
     /// Return the actual native create snapshot, rather than only its reusable registry ID.
     /// A bound view must seed admission from this return before its first readiness await.
     pub(crate) async fn adopt_created(
@@ -651,13 +874,20 @@ impl PageManager {
         // A concurrent global reconciliation may have seen creation already, or may have
         // rebound its native tab. Preserve the allocated ID, but never overwrite replacement
         // identity with an older response and then treat a fresh read as original creation.
+        // Ownership here is the native tab identity (`same_tab_incarnation`): a listing
+        // that registered this same tab may report its placement with different
+        // completeness than the create reply, and that alone is not a replacement.
+        // Placement admission is rechecked by the owning view against its scope.
         if let Some(current) = state.pages.get(&page_id)
-            && !original.same_incarnation(current)
+            && !original.same_tab_incarnation(current)
         {
             return Err(TargetError::PageTargetChanged(page_id).into());
         }
         state.pages.insert(page_id.clone(), original.clone());
         state.agent_created.insert(page_id.clone());
+        state
+            .created_at
+            .insert(page_id.clone(), std::time::Instant::now());
         // Any listing started before now may have been answered before this tab existed.
         state
             .fresh_as_of
@@ -685,6 +915,13 @@ impl PageManager {
     /// Readbacks can update loading/title/group data only while both the native response and
     /// the registry still describe creation. This check also closes the registration lock
     /// handoff: another global list cannot make a replacement authoritative for this call.
+    /// "Still describe creation" is the native tab identity (`same_tab_incarnation`):
+    /// a concurrent listing triggered by another agent's open may rewrite this entry
+    /// from a reply that reports placement (window/profile/context) less completely
+    /// than the create reply, and a readback reply may do the same. That is not a
+    /// target change; expecting the full placement here made parallel opens fail
+    /// `PageTargetChanged` mid-creation. A different target or tab still fails, and
+    /// placement admission remains the owning view's scope check on later calls.
     async fn publish_created_readback(
         &self,
         creation: &PageCreation,
@@ -692,14 +929,17 @@ impl PageManager {
     ) -> Result<(), CoreError> {
         let mut state = self.state.lock().await;
         creation.guard.check(self.cdp.as_ref())?;
-        if !creation.original.same_incarnation(fresh)
+        if !creation.original.same_tab_incarnation(fresh)
             || state
                 .pages
                 .get(&creation.original.page_id)
-                .is_none_or(|current| !creation.original.same_incarnation(current))
+                .is_none_or(|current| !creation.original.same_tab_incarnation(current))
         {
             return Err(TargetError::PageTargetChanged(creation.original.page_id.clone()).into());
         }
+        state
+            .fresh_as_of
+            .insert(fresh.page_id.clone(), self.listings.load(Ordering::SeqCst));
         state.pages.insert(fresh.page_id.clone(), fresh.clone());
         Ok(())
     }
@@ -727,6 +967,7 @@ impl PageManager {
         state.sessions.remove(&removed.target_id);
         state.agent_created.remove(&page_id);
         state.fresh_as_of.remove(&page_id);
+        state.created_at.remove(&page_id);
         let after = self
             .hooks
             .on_page_removed
@@ -933,11 +1174,13 @@ impl PageManager {
             .get(&page_id)
             .and_then(|info| info.window_id);
         let updated = page_info_from_tab(page_id.clone(), tab, prior_window);
-        self.state
-            .lock()
-            .await
-            .pages
-            .insert(page_id, updated.clone());
+        let mut state = self.state.lock().await;
+        // As in `refresh_with_epoch`: this reply was applied now, so no listing
+        // started earlier may rewrite or prune it with an older reply.
+        state
+            .fresh_as_of
+            .insert(page_id.clone(), self.listings.load(Ordering::SeqCst));
+        state.pages.insert(page_id, updated.clone());
         Ok(updated)
     }
 }
@@ -1234,10 +1477,13 @@ mod tests {
     }
 
     /// One held method: `sent` fires as each call goes out, and each `resume` answers one.
+    /// `sent_count` counts calls as they go out; a `Notify` permit coalesces repeats, so a
+    /// test asserting that a second call has *not* gone out yet must poll the count.
     struct Hold {
         method: &'static str,
         sent: tokio::sync::Notify,
         resume: tokio::sync::Notify,
+        sent_count: std::sync::atomic::AtomicUsize,
     }
 
     impl HoldingConnection {
@@ -1248,6 +1494,7 @@ mod tests {
                     method,
                     sent: tokio::sync::Notify::new(),
                     resume: tokio::sync::Notify::new(),
+                    sent_count: std::sync::atomic::AtomicUsize::new(0),
                 })
                 .collect();
             Self { inner, holds }
@@ -1262,9 +1509,18 @@ mod tests {
 
         async fn wait_if_held(&self, method: &str) {
             if let Ok(hold) = self.hold(method) {
+                hold.sent_count
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 hold.sent.notify_one();
                 hold.resume.notified().await;
             }
+        }
+
+        fn sent_count(&self, method: &str) -> Result<usize, String> {
+            Ok(self
+                .hold(method)?
+                .sent_count
+                .load(std::sync::atomic::Ordering::SeqCst))
         }
     }
 
@@ -1465,6 +1721,17 @@ mod tests {
         assert!(manager.get_info(page.clone()).await.is_some());
         assert!(manager.is_agent_created(&page).await);
 
+        // The prune grace (Issue 3) keeps a young agent-created entry a listing
+        // missed; expire it here so this still proves the listing-number prune.
+        {
+            use std::time::{Duration, Instant};
+            manager
+                .state
+                .lock()
+                .await
+                .created_at
+                .insert(page.clone(), Instant::now() - Duration::from_secs(2));
+        }
         tabs.resume.notify_one();
         assert!(manager.list().await?.is_empty());
         assert!(
@@ -1478,6 +1745,435 @@ mod tests {
             [page],
             "only the later listing detached the page"
         );
+        Ok(())
+    }
+
+    async fn wait_sent(
+        connection: &HoldingConnection,
+        method: &str,
+        at_least: usize,
+    ) -> Result<(), Box<dyn Error>> {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if connection.sent_count(method)? >= at_least {
+                    return Ok::<(), String>(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .map_err(|_| format!("timed out waiting for {at_least} {method} sends"))??;
+        Ok(())
+    }
+
+    /// Parallel opens (several agents sharing one browser, each told to fan out):
+    /// creations are serialized, so a second `Browser.createTab` is not sent until
+    /// the first creation has registered and read back its tab. Without the gate
+    /// both creations are in flight at once and their register/readback steps race
+    /// the shared registry, surfacing as `PageTargetChanged` mid-open.
+    #[tokio::test]
+    async fn concurrent_creations_are_serialized() -> Result<(), Box<dyn Error>> {
+        use std::sync::Arc;
+        let connection = Arc::new(HoldingConnection::new(
+            TestConnection::new([
+                (
+                    "Browser.createTab",
+                    json!({ "tab": tab_json(7, "target-7") }),
+                ),
+                (
+                    "Browser.createTab",
+                    json!({ "tab": tab_json(8, "target-8") }),
+                ),
+                (
+                    "Browser.getTabInfo",
+                    json!({ "tab": tab_json(7, "target-7") }),
+                ),
+                (
+                    "Browser.getTabInfo",
+                    json!({ "tab": tab_json(8, "target-8") }),
+                ),
+            ]),
+            &["Browser.createTab"],
+        ));
+        let manager = Arc::new(PageManager::new(
+            connection.clone(),
+            PageManagerHooks::default(),
+        ));
+        let create = connection.hold("Browser.createTab")?;
+
+        let first = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.new_page_info(NewPageOptions::default()).await }
+        });
+        let second = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.new_page_info(NewPageOptions::default()).await }
+        });
+
+        wait_sent(&connection, "Browser.createTab", 1).await?;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(
+            connection.sent_count("Browser.createTab")?,
+            1,
+            "a second creation sent Browser.createTab while the first was in flight"
+        );
+
+        create.resume.notify_one();
+        let (created_first, _) = first.await??;
+        wait_sent(&connection, "Browser.createTab", 2).await?;
+        create.resume.notify_one();
+        let (created_second, _) = second.await??;
+
+        assert_ne!(
+            created_first.original.page_id, created_second.original.page_id,
+            "each parallel open keeps its own page"
+        );
+        assert_ne!(
+            created_first.original.target_id, created_second.original.target_id,
+            "each parallel open keeps its own target"
+        );
+        assert!(
+            manager
+                .get_info(created_first.original.page_id.clone())
+                .await
+                .is_some()
+        );
+        assert!(
+            manager
+                .get_info(created_second.original.page_id.clone())
+                .await
+                .is_some()
+        );
+        Ok(())
+    }
+    /// Issue 3 prune grace: a listing that misses a just-created tab does not
+    /// prune it within the arrival budget, but still does not report it open;
+    /// once the grace has passed the same listing prunes it as closed.
+    #[tokio::test]
+    async fn prune_grace_keeps_a_young_agent_created_tab_a_listing_missed()
+    -> Result<(), Box<dyn Error>> {
+        use std::time::{Duration, Instant};
+        let connection = TestConnection::new([
+            (
+                "Browser.createTab",
+                json!({ "tab": tab_json(7, "target-7") }),
+            ),
+            (
+                "Browser.getTabInfo",
+                json!({ "tab": tab_json(7, "target-7") }),
+            ),
+            ("Browser.getTabs", json!({ "tabs": [] })),
+            ("Browser.getTabs", json!({ "tabs": [] })),
+        ]);
+        let manager = PageManager::new(connection, PageManagerHooks::default());
+        let page = manager.new_blank_page(NewPageOptions::default()).await?;
+
+        // Mid-commit miss: unlisted in the reply, but the entry survives.
+        assert!(manager.list().await?.is_empty());
+        assert!(
+            manager.get_info(page.clone()).await.is_some(),
+            "the young agent-created entry must survive a missed listing"
+        );
+
+        manager
+            .state
+            .lock()
+            .await
+            .created_at
+            .insert(page.clone(), Instant::now() - Duration::from_secs(2));
+        assert!(manager.list().await?.is_empty());
+        assert!(
+            manager.get_info(page).await.is_none(),
+            "past the grace, a missed listing prunes the closed tab"
+        );
+        Ok(())
+    }
+
+    /// The listing a tab watcher runs for another agent's open can rewrite a
+    /// just-created tab's registry entry between registration and readback. When
+    /// that listing's reply reports the same tab's placement less completely than
+    /// the create reply (here: no windowId, with profile sidecar), the creation
+    /// must still succeed: target+tab ownership never changed, and placement is
+    /// admission metadata the owning view rechecks. Before the identity check
+    /// this failed the open with `PageTargetChanged`.
+    #[tokio::test]
+    async fn a_listing_with_incomplete_placement_does_not_fail_a_creation_readback()
+    -> Result<(), Box<dyn Error>> {
+        use std::sync::Arc;
+        let mut listed_tab = tab_json(7, "target-7");
+        listed_tab["browserProfileId"] = json!("eng");
+        listed_tab["liveBrowserContextId"] = json!("live-eng");
+        if let Some(object) = listed_tab.as_object_mut() {
+            object.remove("windowId");
+        }
+
+        let connection = Arc::new(HoldingConnection::new(
+            TestConnection::new([
+                (
+                    "Browser.createTab",
+                    json!({ "tab": tab_json(7, "target-7") }),
+                ),
+                (
+                    "Browser.getTabInfo",
+                    json!({ "tab": tab_json(7, "target-7") }),
+                ),
+                ("Browser.getTabs", json!({ "tabs": [listed_tab] })),
+            ]),
+            &["Browser.getTabInfo"],
+        ));
+        let manager = Arc::new(PageManager::new(
+            connection.clone(),
+            PageManagerHooks::default(),
+        ));
+        let readback = connection.hold("Browser.getTabInfo")?;
+
+        let creation = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.new_page_info(NewPageOptions::default()).await }
+        });
+        // The creation has registered its tab and is awaiting its readback.
+        wait_sent(&connection, "Browser.getTabInfo", 1).await?;
+
+        // Another agent's listing lands in that window.
+        let listed = manager.list().await?;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            listed[0].window_id, None,
+            "fixture: the listing reports this tab's placement incompletely"
+        );
+        assert_eq!(listed[0].target_id.0, "target-7");
+
+        readback.resume.notify_one();
+        let (created, tab) = creation.await??;
+        assert_eq!(created.original.target_id.0, "target-7");
+        assert_eq!(tab.tab_id.0, 7);
+        assert!(
+            manager
+                .get_info(created.original.page_id.clone())
+                .await
+                .is_some(),
+            "the created page stays registered after the listing"
+        );
+        Ok(())
+    }
+
+    /// Issue 7 wiring: with the open gate saturated (cap 1), a second open
+    /// queues on the *gate* — before the creation lock and before any
+    /// `Browser.createTab` is sent — and proceeds once the first creation
+    /// completes. This is the layered order (permit -> creation lock) that
+    /// keeps the two gates from inverting.
+    #[tokio::test]
+    async fn open_gate_queues_before_creation_when_saturated() -> Result<(), Box<dyn Error>> {
+        use crate::open_gate::{OpenGate, OpenGateConfig};
+        use std::sync::Arc;
+        let connection = Arc::new(HoldingConnection::new(
+            TestConnection::new([
+                (
+                    "Browser.createTab",
+                    json!({ "tab": tab_json(7, "target-7") }),
+                ),
+                (
+                    "Browser.createTab",
+                    json!({ "tab": tab_json(8, "target-8") }),
+                ),
+                (
+                    "Browser.getTabInfo",
+                    json!({ "tab": tab_json(7, "target-7") }),
+                ),
+                (
+                    "Browser.getTabInfo",
+                    json!({ "tab": tab_json(8, "target-8") }),
+                ),
+            ]),
+            &["Browser.createTab"],
+        ));
+        let mut manager = PageManager::new(connection.clone(), PageManagerHooks::default());
+        manager.open_gate = OpenGate::new(OpenGateConfig {
+            max_concurrent: 1,
+            queue_timeout: std::time::Duration::from_secs(5),
+            per_session_limit: 1,
+        });
+        let manager = Arc::new(manager);
+        let create = connection.hold("Browser.createTab")?;
+
+        let first = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.new_page_info(NewPageOptions::default()).await }
+        });
+        let second = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.new_page_info(NewPageOptions::default()).await }
+        });
+
+        wait_sent(&connection, "Browser.createTab", 1).await?;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(connection.sent_count("Browser.createTab")?, 1);
+        let snap = manager.open_gate().snapshot();
+        assert_eq!(snap.active, 1, "first creation holds the only permit");
+        assert_eq!(
+            snap.waiting, 1,
+            "second open queues on the gate, not the creation lock"
+        );
+
+        create.resume.notify_one();
+        let (created_first, _) = first.await??;
+        wait_sent(&connection, "Browser.createTab", 2).await?;
+        create.resume.notify_one();
+        let (created_second, _) = second.await??;
+        assert_ne!(
+            created_first.original.page_id, created_second.original.page_id,
+            "both opens complete with distinct pages once the slot frees"
+        );
+        Ok(())
+    }
+
+    /// Issue 7 wiring: a saturated gate with a short queue timeout fails the
+    /// excess open with the typed `queue_timeout` text and sends no
+    /// `Browser.createTab` for it — no target exists to orphan, unlike the
+    /// `page_target_changed` failures this replaces under fan-out.
+    #[tokio::test]
+    async fn open_gate_timeout_is_typed_and_creates_no_target() -> Result<(), Box<dyn Error>> {
+        use crate::open_gate::{OpenGate, OpenGateConfig};
+        use std::sync::Arc;
+        let connection = Arc::new(HoldingConnection::new(
+            TestConnection::new([
+                (
+                    "Browser.createTab",
+                    json!({ "tab": tab_json(7, "target-7") }),
+                ),
+                (
+                    "Browser.getTabInfo",
+                    json!({ "tab": tab_json(7, "target-7") }),
+                ),
+            ]),
+            &["Browser.createTab"],
+        ));
+        let mut manager = PageManager::new(connection.clone(), PageManagerHooks::default());
+        manager.open_gate = OpenGate::new(OpenGateConfig {
+            max_concurrent: 1,
+            queue_timeout: std::time::Duration::from_millis(50),
+            per_session_limit: 1,
+        });
+        let manager = Arc::new(manager);
+        let create = connection.hold("Browser.createTab")?;
+
+        let first = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.new_page_info(NewPageOptions::default()).await }
+        });
+        wait_sent(&connection, "Browser.createTab", 1).await?;
+
+        let timed_out = manager.new_page_info(NewPageOptions::default()).await;
+        // Match rather than `expect_err`: `PageCreation` is not `Debug`.
+        let err = match timed_out {
+            Ok(_) => panic!("saturated gate must time out the excess open"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("queue_timeout"),
+            "typed queue_timeout expected, got: {err}"
+        );
+        assert_eq!(
+            connection.sent_count("Browser.createTab")?,
+            1,
+            "the timed-out open created no target"
+        );
+
+        create.resume.notify_one();
+        let _ = first.await??;
+        Ok(())
+    }
+
+    /// Regression (agent34, Issue 12): a tab the browser created whose
+    /// readiness readbacks never answer must be closed again, not left as an
+    /// ownerless about:blank no handle was ever handed out for.
+    #[tokio::test]
+    async fn failed_creation_closes_its_tab() -> Result<(), Box<dyn Error>> {
+        use crate::testing::cdp_error;
+        let mut responses = vec![(
+            "Browser.createTab",
+            json!({ "tab": tab_json(7, "target-7") }),
+        )];
+        for _ in 0..crate::timeouts::NEW_PAGE_ANSWERS_ATTEMPTS {
+            responses.push(("Browser.getTabInfo", cdp_error("no such tab")));
+        }
+        responses.push(("Browser.closeTab", json!({})));
+        let connection = TestConnection::new(responses);
+        let manager = PageManager::new(connection.clone(), PageManagerHooks::default());
+
+        let result = manager.new_blank_page(NewPageOptions::default()).await;
+        assert!(result.is_err(), "the unanswered creation fails: {result:?}");
+        let calls = connection.calls()?;
+        let closes: Vec<_> = calls
+            .iter()
+            .filter(|call| call.method == "Browser.closeTab")
+            .collect();
+        assert_eq!(closes.len(), 1, "the created tab is closed: {calls:?}");
+        assert_eq!(closes[0].params, json!({ "tabId": 7 }));
+        assert!(
+            manager.known_page_ids().await.is_empty(),
+            "no registry entry remains for the closed tab"
+        );
+        Ok(())
+    }
+    /// Issue 3 restore: an incarnation pruned mid-load and re-listed under a
+    /// fresh page id collapses back under its original id; a same-id entry on
+    /// a different target is still refused.
+    #[tokio::test]
+    async fn restore_incarnation_collapses_a_relisted_duplicate_under_the_original_id()
+    -> Result<(), Box<dyn Error>> {
+        let connection = TestConnection::new([
+            (
+                "Browser.getTabs",
+                json!({ "tabs": [tab_json(7, "target-7")] }),
+            ),
+            (
+                "Browser.getTabs",
+                json!({ "tabs": [tab_json(7, "target-7")] }),
+            ),
+        ]);
+        let manager = PageManager::new(connection, PageManagerHooks::default());
+        let original = manager.list().await?.remove(0);
+
+        // Simulate the prune: entry and its bookkeeping gone.
+        {
+            let mut state = manager.state.lock().await;
+            state.pages.remove(&original.page_id);
+            state.fresh_as_of.remove(&original.page_id);
+        }
+        // The tab reappears in a listing under a newly allocated page id.
+        let duplicate = manager.list().await?.remove(0);
+        assert_ne!(duplicate.page_id, original.page_id);
+
+        let restored = manager
+            .restore_incarnation(crate::pages::PageInfo {
+                page_id: original.page_id.clone(),
+                ..duplicate.clone()
+            })
+            .await?;
+        assert_eq!(restored.page_id, original.page_id);
+        assert_eq!(
+            manager.get_info_by_tab(crate::TabId(7)).await,
+            Some(restored.clone())
+        );
+        assert_eq!(manager.known_page_ids().await.len(), 1);
+
+        // Same page id, different target: refused, entry untouched.
+        let swapped = crate::pages::PageInfo {
+            target_id: crate::TargetId("replacement".into()),
+            ..restored.clone()
+        };
+        let refused = manager.restore_incarnation(swapped).await;
+        assert!(
+            matches!(
+                refused,
+                Err(crate::CoreError::Target(
+                    crate::TargetError::PageTargetChanged(_)
+                ))
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(manager.get_info(original.page_id).await, Some(restored));
         Ok(())
     }
 }

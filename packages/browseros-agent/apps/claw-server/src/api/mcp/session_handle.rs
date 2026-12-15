@@ -43,10 +43,10 @@ const META_KEY: &str = "com.browseros.neo/session";
 // they do not have and away from the tab group id, which is the signal that works
 // for them. Naming the alternative here matters because this text is read at the
 // moment an agent is deciding how to keep continuity.
-pub const SESSION_ARG_DESCRIPTION: &str = "Opaque logical task handle, including its browser_target binding. You receive one only if your client connects without its own transport session id: the server returns it in every tool result's `_meta` under `com.browseros.neo/session`, in result text, and as `session` in structured results. Pass it as `session` on later calls; natural successors retain the task's latest target even across server restart. If you never see one, your continuity across a remade connection is your tab group id instead: pass a known groupId on tabs action=\"new\" to recover its task binding before creation. Existing tabs keep their actual ownership. Omit session on the first call or to start a separate task after Stop; a stopped handle stays stopped. Stale browser targets require explicit browser_target reselection or clear.";
+pub const SESSION_ARG_DESCRIPTION: &str = "Opaque logical task handle, including its browser_target binding. You receive one only if your client connects without its own transport session id: the server returns it in every tool result's `_meta` under `com.browseros.neo/session`, in result text, and as `session` in structured results. Pass it as `session` on later calls; natural successors retain the task's latest target even across server restart. If you never see one, your continuity across a remade connection is your tab group id instead: pass a known groupId on tabs action=\"new\" to recover its task binding before creation, or on tabs action=\"list\" to reclaim the tabs already in that group as yours. Omit session on the first call or to start a separate task after Stop; a stopped handle stays stopped. Stale browser targets require explicit browser_target reselection or clear.";
 /// The sentence of [`SESSION_ARG_DESCRIPTION`] that promises the server's own tab group.
 /// `tab_grouping` rewrites it under explicit grouping.
-pub(super) const SESSION_GROUP_CONTINUITY: &str = "If you never see one, your continuity across a remade connection is your tab group id instead: pass a known groupId on tabs action=\"new\" to recover its task binding before creation. Existing tabs keep their actual ownership. ";
+pub(super) const SESSION_GROUP_CONTINUITY: &str = "If you never see one, your continuity across a remade connection is your tab group id instead: pass a known groupId on tabs action=\"new\" to recover its task binding before creation, or on tabs action=\"list\" to reclaim the tabs already in that group as yours. ";
 const OUTPUT_DESCRIPTION: &str =
     "This browser session's handle. Pass it as the `session` argument on every following call.";
 
@@ -59,9 +59,17 @@ pub(super) fn offer(mut tool: Tool) -> Tool {
         SESSION_ARG_DESCRIPTION,
     ));
     // Root-level even for the `oneOf` target schemas, which apply it to every branch.
-    tool.output_schema = tool
-        .output_schema
-        .map(|output| Arc::new(with_property(output.as_ref().clone(), OUTPUT_DESCRIPTION)));
+    // The result stamp rides in the same structured envelope (see `result_stamp`), so it is
+    // declared here for the same schema-validation reason as the handle.
+    tool.output_schema = tool.output_schema.map(|output| {
+        let with_session = with_property(output.as_ref().clone(), OUTPUT_DESCRIPTION);
+        Arc::new(with_typed_property(
+            with_session,
+            crate::api::mcp::result_stamp::STAMP_FIELD,
+            "object",
+            crate::api::mcp::result_stamp::STAMP_OUTPUT_DESCRIPTION,
+        ))
+    });
     tool
 }
 
@@ -77,14 +85,23 @@ pub(super) fn offer_described(tool: Tool, description: &str) -> Tool {
     tool
 }
 
-fn with_property(mut schema: JsonObject, description: &str) -> JsonObject {
+fn with_property(schema: JsonObject, description: &str) -> JsonObject {
+    with_typed_property(schema, FIELD, "string", description)
+}
+
+fn with_typed_property(
+    mut schema: JsonObject,
+    field: &str,
+    field_type: &str,
+    description: &str,
+) -> JsonObject {
     let properties = schema
         .entry("properties")
         .or_insert_with(|| Value::Object(JsonObject::new()));
     if let Value::Object(properties) = properties {
         properties.insert(
-            FIELD.to_string(),
-            json!({ "type": "string", "description": description }),
+            field.to_string(),
+            json!({ "type": field_type, "description": description }),
         );
     }
     schema

@@ -594,6 +594,96 @@ impl PageOwnership {
         }
     }
 
+    /// Re-binds the given pages to `to` after a reconnect, when the caller proved
+    /// continuity by naming `group_ref` (the same signal `correlate_group` trusts
+    /// for target recovery; the caller gates on owning that group before calling).
+    ///
+    /// `pages` is the caller's own listing filtered to members of the group, so a
+    /// page in another group of the same previous conversation is not swept up.
+    /// Pages with no live claim (the in-memory store was lost to a server restart;
+    /// the browser still lists them in the group) are claimed for `to` too. The
+    /// group record moves with its pages when a conversation still holds it.
+    /// Returns the pages whose owner actually changed (or was newly set).
+    pub async fn reclaim_group(
+        &self,
+        group_ref: &str,
+        to: &ConvoId,
+        pages: &BTreeSet<PageId>,
+    ) -> Vec<PageId> {
+        let mut inner = self.inner.write().await;
+        let mut record: Option<TabGroup> = None;
+        for convo in inner.convos.values() {
+            if let Some(group) = convo.retained_groups.get(group_ref) {
+                record = Some(group.clone());
+                break;
+            }
+            if convo
+                .group
+                .as_ref()
+                .is_some_and(|group| group.group_ref.as_deref() == Some(group_ref))
+            {
+                record = convo.group.clone();
+                break;
+            }
+        }
+        let mut moved = Vec::new();
+        for page_id in pages {
+            match inner.page_owners.get(page_id).cloned() {
+                Some(owner) if &owner == to => {}
+                Some(owner) => {
+                    if let Some(previous) = inner.convos.get_mut(&owner) {
+                        previous.pages.remove(page_id);
+                    }
+                    inner.page_owners.insert(page_id.clone(), to.clone());
+                    moved.push(page_id.clone());
+                }
+                None => {
+                    inner.page_owners.insert(page_id.clone(), to.clone());
+                    moved.push(page_id.clone());
+                }
+            }
+        }
+        if !pages.is_empty() {
+            inner
+                .convos
+                .entry(to.clone())
+                .or_default()
+                .pages
+                .extend(pages.iter().cloned());
+            // Detach the group from every other conversation that holds it, then
+            // install it (the moved record, or a bare ref when the store lost it
+            // to a restart) on the reclaiming conversation.
+            for (id, convo) in inner.convos.iter_mut() {
+                if id == to {
+                    continue;
+                }
+                convo.retained_groups.remove(group_ref);
+                convo.scoped_groups.retain(|_, value| value != group_ref);
+                if convo
+                    .group
+                    .as_ref()
+                    .is_some_and(|group| group.group_ref.as_deref() == Some(group_ref))
+                {
+                    convo.group = None;
+                }
+            }
+            let record = record.unwrap_or_else(|| TabGroup {
+                group_ref: Some(group_ref.to_string()),
+                ..TabGroup::default()
+            });
+            let target = inner.convos.entry(to.clone()).or_default();
+            target
+                .retained_groups
+                .entry(group_ref.to_string())
+                .or_insert_with(|| record.clone());
+            if target.group.is_none() {
+                target.group = Some(record);
+            }
+        }
+        inner.remove_empty_convos();
+        moved
+    }
+
     /// Removes all durable ownership and tab-group state for a conversation.
     pub async fn forget(&self, convo_id: &ConvoId) {
         let mut inner = self.inner.write().await;
@@ -869,6 +959,73 @@ mod tests {
                 .tab_group_state(&codex)
                 .await
                 .is_some_and(|state| !state.title_sync_pending)
+        );
+    }
+
+    /// Reconnect recovery: the previous conversation's pages in the named group
+    /// (and only those) become the successor's, the group record moves with its
+    /// desired title, and a page whose claim was lost to a restart is claimed.
+    #[tokio::test]
+    async fn reclaim_group_moves_only_the_named_groups_pages() {
+        let ownership = PageOwnership::new();
+        let previous = ConvoId::new("codex-old");
+        let successor = ConvoId::new("codex-new");
+        let other = ConvoId::new("cowork-other");
+        for page in [PageId(1), PageId(2), PageId(3)] {
+            ownership.claim_page(previous.clone(), page).await;
+        }
+        ownership.claim_page(other.clone(), PageId(9)).await;
+        ownership
+            .set_tab_group_with_title(
+                previous.clone(),
+                "group-1".to_string(),
+                TabGroupColor::Purple,
+                "codex/research".to_string(),
+            )
+            .await;
+
+        // Listing evidence: pages 1-2 sit in group-1, page 4 lost its claim to a
+        // restart, page 3 belongs to the same previous conversation but was
+        // dragged elsewhere (not in the reclaim set).
+        let in_group = BTreeSet::from([PageId(1), PageId(2), PageId(4)]);
+        let moved = ownership
+            .reclaim_group("group-1", &successor, &in_group)
+            .await;
+
+        assert_eq!(moved, vec![PageId(1), PageId(2), PageId(4)]);
+        for page in [PageId(1), PageId(2), PageId(4)] {
+            assert_eq!(
+                ownership.owner_of_page(&page).await,
+                Some(successor.clone()),
+                "page {page:?} reclaimed"
+            );
+        }
+        assert_eq!(
+            ownership.owner_of_page(&PageId(3)).await,
+            Some(previous.clone()),
+            "a page outside the reclaim set keeps its owner"
+        );
+        assert_eq!(
+            ownership.tab_group_ref(&successor).await.as_deref(),
+            Some("group-1")
+        );
+        assert_eq!(
+            ownership
+                .tab_group_state(&successor)
+                .await
+                .unwrap_or_else(|| unreachable!())
+                .desired_title
+                .as_deref(),
+            Some("codex/research")
+        );
+        assert_eq!(ownership.tab_group_ref(&previous).await, None);
+
+        // Reclaiming again under the same owner changes nothing.
+        assert!(
+            ownership
+                .reclaim_group("group-1", &successor, &in_group)
+                .await
+                .is_empty()
         );
     }
 }

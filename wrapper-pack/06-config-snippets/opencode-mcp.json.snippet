@@ -1,0 +1,40 @@
+// opencode-mcp.json.snippet — TEXT SNIPPET ONLY (JSONC). NOT APPLIED BY W2-15.
+// Merge the shape below into YOUR opencode MCP config by hand; this file
+// is documentation and loads nothing. Observed local shape (read-only,
+// 2026-12-13): entry "browseros-neo" exists disabled pointing at
+// http://127.0.0.1:9010/mcp; "litellm-toolsearch" points at
+// http://localhost:4000/mcp with an Authorization bearer header.
+// Paths/keys below are illustrative — match your installation's schema.
+
+{
+  "mcp": {
+    // Option A (recommended with wrapper-pack): point at the GATE wrapper
+    // in front of :9010, not at neo directly, so 01-gate queue/budget
+    // applies to every caller of THIS entry. Timeout must exceed the
+    // gate/neo budget (default 60s) or the client mints its own bare
+    // timeout first — same 60/60 coincidence as Agent 06, one layer up.
+    "browseros-neo-guarded": {
+      "type": "remote",
+      "url": "http://127.0.0.1:<guard-port>/mcp",
+      "enabled": true,
+      "timeout": 120000
+    },
+
+    // Option B (no gate): direct neo entry — keep for comparison/debugging
+    // only. Unguarded concurrent opens will collide (Issue 1/7).
+    "browseros-neo": {
+      "type": "remote",
+      "url": "http://127.0.0.1:9010/mcp",
+      "enabled": false,
+      "timeout": 120000
+    },
+
+    // Existing gateway path (reference shape only):
+    "litellm-toolsearch": {
+      "type": "remote",
+      "url": "http://localhost:4000/mcp",
+      "headers": { "Authorization": "Bearer {env:LITELLM_TOOLSEARCH_KEY}" },
+      "enabled": true
+    }
+  }
+}
