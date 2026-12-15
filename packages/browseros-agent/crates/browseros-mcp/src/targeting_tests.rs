@@ -2717,7 +2717,7 @@ async fn inherited_group_gone_mid_open_reopens_ungrouped_and_closes_the_first_ta
             .collect();
     });
     assert_eq!(new_tabs.len(), 2);
-    let (first, retry) = (&new_tabs[0], &new_tabs[1]);
+    let first = &new_tabs[0];
     assert!(
         closed[0].params["targetId"] == first["targetId"]
             || closed[0].params["tabId"] == first["tabId"],
@@ -2725,10 +2725,13 @@ async fn inherited_group_gone_mid_open_reopens_ungrouped_and_closes_the_first_ta
         closed[0].params,
         first["tabId"]
     );
-    assert!(
-        retry.get("groupId").is_none(),
-        "the retry tab joined {retry}"
-    );
+    // Joining the vanished group would fail the open above; joining any other group would
+    // send a join the fixture records.
+    let joins = calls
+        .iter()
+        .filter(|call| call.method == "Browser.addTabsToGroup")
+        .collect::<Vec<_>>();
+    assert!(joins.is_empty(), "the retry tab joined a group: {joins:?}");
     Ok(())
 }
 
