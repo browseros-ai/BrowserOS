@@ -227,6 +227,9 @@
       "depth"
     ],
     "page.close": [],
+    "page.consoleMessages": [
+      "filter"
+    ],
     "page.content": [
       "includeShadow"
     ],
@@ -263,6 +266,9 @@
     ],
     "page.locatorHandlerTriggered": [],
     "page.opener": [],
+    "page.pageErrors": [
+      "filter"
+    ],
     "page.pdf": [
       "displayHeaderFooter",
       "footerTemplate",
@@ -3877,6 +3883,19 @@
         }
       }
     ],
+    "page.consoleMessages": [
+      {
+        "call": {
+          "api": "page.consoleMessages",
+          "timeoutMs": 0
+        },
+        "page": {
+          "$neo": "page",
+          "tab": 1007
+        },
+        "filter": "all"
+      }
+    ],
     "page.content": [
       {
         "call": {
@@ -4368,6 +4387,19 @@
           "$neo": "page",
           "tab": 1007
         }
+      }
+    ],
+    "page.pageErrors": [
+      {
+        "call": {
+          "api": "page.pageErrors",
+          "timeoutMs": 0
+        },
+        "page": {
+          "$neo": "page",
+          "tab": 1007
+        },
+        "filter": "since-navigation"
       }
     ],
     "page.pdf": [

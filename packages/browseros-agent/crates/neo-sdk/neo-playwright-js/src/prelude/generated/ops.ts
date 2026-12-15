@@ -469,6 +469,16 @@ export const OPS = {
     target: 'page',
     lifetime: 'operation',
   },
+  'page.consoleMessages': {
+    effect: 'read',
+    target: 'page',
+    lifetime: 'operation',
+  },
+  'page.pageErrors': {
+    effect: 'read',
+    target: 'page',
+    lifetime: 'operation',
+  },
   'context.pages': {
     effect: 'read',
     target: null,

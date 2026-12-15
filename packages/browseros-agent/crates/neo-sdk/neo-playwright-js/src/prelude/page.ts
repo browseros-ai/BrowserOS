@@ -39,6 +39,7 @@ import {
   type ScriptParams,
 } from './evaluation'
 import { EventDeadline } from './event-deadline'
+import { ConsoleMessage, pageError } from './event-values'
 import { checkReported, isReported } from './events'
 import {
   type AriaSnapshotOptions,
@@ -808,6 +809,38 @@ export class Page extends EventEmitter {
 
   content(options: ContentOptions = {}): Promise<string> {
     return this._mainFrame._content('page.content', options)
+  }
+
+  /**
+   * The console messages the page logged, oldest first, at most the newest 200: what the
+   * browser still stores for the current document, read when asked rather than kept as they
+   * come, so nothing is collected while no script asks. An argument is its reported value.
+   */
+  async consoleMessages(
+    options: { filter?: 'all' | 'since-navigation' } = {},
+  ): Promise<ConsoleMessage[]> {
+    const site = captureSite()
+    const api = 'page.consoleMessages'
+    const { messages } = await send['page.consoleMessages'](
+      site,
+      { api, timeoutMs: 0 },
+      { page: await this._brand(api), filter: options.filter },
+    )
+    return messages.map((info) => new ConsoleMessage(this, info))
+  }
+
+  /** The uncaught errors the page threw, as `consoleMessages()` reads its messages. */
+  async pageErrors(
+    options: { filter?: 'all' | 'since-navigation' } = {},
+  ): Promise<Error[]> {
+    const site = captureSite()
+    const api = 'page.pageErrors'
+    const { errors } = await send['page.pageErrors'](
+      site,
+      { api, timeoutMs: 0 },
+      { page: await this._brand(api), filter: options.filter },
+    )
+    return errors.map(pageError)
   }
 
   async emulateMedia(options: MediaOptions = {}): Promise<void> {

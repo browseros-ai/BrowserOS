@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use tokio::time;
 use ts_rs::TS;
 
+use crate::events::console_history;
 use crate::listed_enum::listed_enum;
 use crate::op_input::OpArgs;
 use crate::op_scope::OpScope;
@@ -66,6 +67,8 @@ listed_enum! {
         WebStorageSetItem,
         WebStorageRemoveItem,
         WebStorageClear,
+        ConsoleMessages,
+        PageErrors,
     }
 }
 
@@ -96,6 +99,8 @@ impl PageOp {
             Self::WebStorageSetItem => web_storage::SET_ITEM_SPEC,
             Self::WebStorageRemoveItem => web_storage::REMOVE_ITEM_SPEC,
             Self::WebStorageClear => web_storage::CLEAR_SPEC,
+            Self::ConsoleMessages => console_history::MESSAGES_SPEC,
+            Self::PageErrors => console_history::ERRORS_SPEC,
             Self::SetViewportSize => viewport_size::SPEC,
             Self::Goto => OpSpec::write(
                 "page.goto",
@@ -391,6 +396,20 @@ fn route<'a, R: Route<'a>>(op: PageOp, r: R) -> R::Out {
         PageOp::WebStorageSetItem => r.op(wire::command("Page.webStorageSetItem"), web_storage::set_item),
         PageOp::WebStorageRemoveItem => r.op(wire::command("Page.webStorageRemoveItem"), web_storage::remove_item),
         PageOp::WebStorageClear => r.op(wire::command("Page.webStorageClear"), web_storage::clear),
+        PageOp::ConsoleMessages => r.op(
+            wire::command("Page.consoleMessages").behaves(
+                "Neo reads what the browser still stores, the current document's messages, when \
+                 asked instead of keeping them as they come; arguments are their reported values",
+            ),
+            console_history::messages,
+        ),
+        PageOp::PageErrors => r.op(
+            wire::command("Page.pageErrors").behaves(
+                "Neo reads what the browser still stores, the current document's errors, when \
+                 asked instead of keeping them as they come",
+            ),
+            console_history::errors,
+        ),
         // The script ops box their handlers, as the other families box their leaves: a script's
         // guard and its polls are the largest state a page op holds, and every op's future is as
         // large as its largest leaf.

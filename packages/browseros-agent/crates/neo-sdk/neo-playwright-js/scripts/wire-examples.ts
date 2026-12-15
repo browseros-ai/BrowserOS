@@ -86,6 +86,8 @@ const ANSWERS = {
   },
   'page.frames': FRAMES,
   'page.opener': { opener: null },
+  'page.consoleMessages': { messages: [] },
+  'page.pageErrors': { errors: [] },
   'page.evaluate': { value: { v: 'null' } },
   'worker.evaluate': { v: 'null' },
   'page.addScriptTag': { element: ELEMENT },
@@ -221,6 +223,7 @@ const EVERY_OP = `
   await page.waitForURL('**/a'); await page.waitForLoadState(); await page.title(); await page.content()
   await page.content({ includeShadow: true })
   await page.requestGC();
+  await page.consoleMessages({ filter: 'all' }); await page.pageErrors({ filter: 'since-navigation' })
   await page.emulateMedia({ media: 'print', colorScheme: 'dark', reducedMotion: 'reduce', forcedColors: 'active', contrast: 'more' });
   await page.localStorage.getItem('token'); await page.sessionStorage.setItem('flag', '1')
   await page.localStorage.items(); await page.localStorage.removeItem('token'); await page.sessionStorage.clear()

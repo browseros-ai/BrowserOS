@@ -21,9 +21,6 @@ import type { EventWaitInput } from './types/EventWaitInput'
 import type { InterceptFileChooserInput } from './types/InterceptFileChooserInput'
 import type { Pumped } from './types/Pumped'
 
-export type { ConsoleArgInfo } from './types/ConsoleArgInfo'
-export type { ConsoleInfo } from './types/ConsoleInfo'
-export type { ConsoleLocation } from './types/ConsoleLocation'
 export type { DialogAcceptInput } from './types/DialogAcceptInput'
 export type { DialogDismissInput } from './types/DialogDismissInput'
 export type { DialogId } from './types/DialogId'
@@ -43,10 +40,8 @@ export type { EventWaitInput } from './types/EventWaitInput'
 export type { FileChooserInfo } from './types/FileChooserInfo'
 export type { InterceptFileChooserInput } from './types/InterceptFileChooserInput'
 export type { InterceptedEvent } from './types/InterceptedEvent'
-export type { PageErrorInfo } from './types/PageErrorInfo'
 export type { PopupTab } from './types/PopupTab'
 export type { Pumped } from './types/Pumped'
-export type { WorkerInfo } from './types/WorkerInfo'
 
 /** Each event op's input, after the `call` header every op shares. */
 export type EventInputs = {
