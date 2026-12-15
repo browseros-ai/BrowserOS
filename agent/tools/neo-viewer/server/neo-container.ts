@@ -99,12 +99,12 @@ export function imageTag(parts: {
 }
 
 /**
- * Where `build.sh` lives and the tree whose changes it calls dirty: `packages/browseros-agent`,
+ * Where `build.sh` lives and the tree whose changes it calls dirty: `agent`,
  * which holds every input of the Neo SDK image (its supervisor too, since it stopped sharing the
  * default image's folder).
  */
 export interface Checkout {
-  /** `packages/browseros-agent`. */
+  /** `agent`. */
   agent: string
 }
 

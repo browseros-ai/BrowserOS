@@ -67,7 +67,7 @@ func TestPrintRepoPathHelpExplainsOnlyRepoPath(t *testing.T) {
 		"Repo path is the root BrowserOS repo clone for alpha dogfood.",
 		"Use a separate clone from your everyday dev checkout if you can.",
 		"Example: /Users/you/code/browseros-alpha",
-		"not packages/browseros-agent",
+		"not agent",
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("missing %q in\n%s", want, got)

@@ -1,4 +1,4 @@
-# The context is packages/browseros-agent. The server needs every workspace member's manifest
+# The context is agent. The server needs every workspace member's manifest
 # and sources plus its lockfile. The standalone viewer builds in its own context.
 *
 !Cargo.toml

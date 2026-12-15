@@ -112,19 +112,17 @@ describe('computeAffectedSuites', () => {
     expect(
       suiteNames(
         [],
-        [
-          'packages/browseros-agent/crates/browseros-core/src/assets/agent-cursor.js',
-        ],
+        ['agent/crates/browseros-core/src/assets/agent-cursor.js'],
       ),
     ).toEqual(['agent-cursor', 'build', 'sdk-desktop-fixtures'])
   })
 
   it('tests that a vendored Playwright or engine asset change selects the engine freshness suite', () => {
     for (const changed of [
-      'packages/browseros-agent/crates/neo-sdk/neo-playwright/assets/injected.js',
-      'packages/browseros-agent/crates/neo-sdk/neo-playwright/assets/prelude.js',
-      'packages/browseros-agent/crates/neo-sdk/neo-playwright/tests/data/probe-protocol.json',
-      'packages/browseros-agent/crates/neo-sdk/neo-playwright/third_party/playwright/packages/injected/src/injectedScript.ts',
+      'agent/crates/neo-sdk/neo-playwright/assets/injected.js',
+      'agent/crates/neo-sdk/neo-playwright/assets/prelude.js',
+      'agent/crates/neo-sdk/neo-playwright/tests/data/probe-protocol.json',
+      'agent/crates/neo-sdk/neo-playwright/third_party/playwright/packages/injected/src/injectedScript.ts',
     ]) {
       expect(suiteNames([], [changed])).toEqual([
         'browseros-playwright-js',
@@ -149,7 +147,7 @@ describe('computeAffectedSuites', () => {
     expect(
       suiteNames(
         [pkg('@browseros/claw-server', 'apps/claw-server')],
-        ['packages/browseros-agent/apps/claw-server/src/lib.rs'],
+        ['agent/apps/claw-server/src/lib.rs'],
       ),
     ).not.toContain('sdk-desktop-fixtures')
   })
@@ -158,7 +156,7 @@ describe('computeAffectedSuites', () => {
     expect(
       suiteNames(
         [pkg('@browseros/browseros-core-rust', 'crates/browseros-core')],
-        ['packages/browseros-agent/crates/browseros-core/src/lib.rs'],
+        ['agent/crates/browseros-core/src/lib.rs'],
       ),
     ).toEqual([
       'claw-server',
@@ -192,7 +190,7 @@ describe('computeAffectedSuites', () => {
       'contracts/claw-mcp/fixtures/pages/act.html',
       'contracts/claw-mcp/tests/cases-act.ts',
     ]) {
-      expect(suiteNames([], [`packages/browseros-agent/${path}`])).toContain(
+      expect(suiteNames([], [`agent/${path}`])).toContain(
         'sdk-desktop-fixtures',
       )
     }
@@ -206,10 +204,7 @@ describe('computeAffectedSuites', () => {
       'crates/browseros-core-other',
     ]) {
       expect(
-        suiteNames(
-          [pkg('test-package', path)],
-          [`packages/browseros-agent/${path}/src/lib.rs`],
-        ),
+        suiteNames([pkg('test-package', path)], [`agent/${path}/src/lib.rs`]),
       ).not.toContain('sdk-desktop-fixtures')
     }
   })
@@ -227,17 +222,12 @@ describe('computeAffectedSuites', () => {
   })
 
   it('adds the build suite when scripts change', () => {
-    expect(
-      suiteNames([], ['packages/browseros-agent/scripts/build/server.ts']),
-    ).toEqual(['build'])
+    expect(suiteNames([], ['agent/scripts/build/server.ts'])).toEqual(['build'])
   })
 
   it('adds the release suite for release scripts and workflows', () => {
     expect(
-      suiteNames(
-        [],
-        ['packages/browseros-agent/scripts/release/commit-update-snapshot.sh'],
-      ),
+      suiteNames([], ['agent/scripts/release/commit-update-snapshot.sh']),
     ).toEqual(['release'])
     for (const nightlyWorkflow of [
       '.github/workflows/nightly-macos-browseros.yml',
@@ -251,9 +241,9 @@ describe('computeAffectedSuites', () => {
   it('runs the full matrix on a test-harness change', () => {
     for (const harnessFile of [
       '.github/workflows/test.yml',
-      'packages/browseros-agent/ci/affected-suites.ts',
-      'packages/browseros-agent/scripts/run-bun-test.ts',
-      'packages/browseros-agent/scripts/run-cargo-test.ts',
+      'agent/ci/affected-suites.ts',
+      'agent/scripts/run-bun-test.ts',
+      'agent/scripts/run-cargo-test.ts',
     ]) {
       expect(new Set(suiteNames([], [harnessFile]))).toEqual(
         new Set(Object.keys(SUITES)),
@@ -270,18 +260,13 @@ describe('computeAffectedSuites', () => {
   })
 
   it('adds claw-mcp when the claw-api or claw-mcp contract changes', () => {
-    expect(
-      suiteNames(
-        [],
-        ['packages/browseros-agent/contracts/claw-api/openapi.yaml'],
-      ),
-    ).toEqual(['claw-mcp'])
-    expect(
-      suiteNames(
-        [],
-        ['packages/browseros-agent/contracts/claw-mcp/tools.json'],
-      ),
-    ).toEqual(['claw-mcp', 'sdk-desktop-fixtures'])
+    expect(suiteNames([], ['agent/contracts/claw-api/openapi.yaml'])).toEqual([
+      'claw-mcp',
+    ])
+    expect(suiteNames([], ['agent/contracts/claw-mcp/tools.json'])).toEqual([
+      'claw-mcp',
+      'sdk-desktop-fixtures',
+    ])
   })
 
   it('ignores unrelated non-package files', () => {
@@ -291,9 +276,7 @@ describe('computeAffectedSuites', () => {
   it('tests that CAPTCHA test bed changes select SDK fixtures and the existing unit suite', () => {
     const suites = computeAffectedSuites(
       [],
-      [
-        'packages/browseros-agent/crates/neo-sdk/neo-captcha/testbed/e2e/runner.ts',
-      ],
+      ['agent/crates/neo-sdk/neo-captcha/testbed/e2e/runner.ts'],
     )
     expect(suites.map((suite) => suite.suite)).toEqual([
       'sdk-desktop-fixtures',
@@ -321,7 +304,7 @@ describe('computeAffectedSuites', () => {
         pkg('@browseros/app', 'apps/app'),
         pkg('@browseros/browseros-mcp-rust', 'crates/browseros-mcp'),
       ],
-      ['packages/browseros-agent/contracts/claw-api/openapi.yaml'],
+      ['agent/contracts/claw-api/openapi.yaml'],
     )
     // claw-mcp appears once even though both the rust crate and the contract
     // path request it, and the order follows the SUITES declaration.

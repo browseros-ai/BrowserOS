@@ -11,15 +11,19 @@ set -euo pipefail
 base_ref="${1:-origin/main}"
 image="tufin/oasdiff:v1.34.1"
 repo="$(git rev-parse --show-toplevel)"
-spec="packages/browseros-agent/crates/neo-sdk/neo-sdk-api/openapi.yaml"
-levels="packages/browseros-agent/crates/neo-sdk/neo-sdk-api/oasdiff-levels.txt"
+spec="agent/crates/neo-sdk/neo-sdk-api/openapi.yaml"
+levels="agent/crates/neo-sdk/neo-sdk-api/oasdiff-levels.txt"
 base="$(git -C "$repo" merge-base "$base_ref" HEAD)"
 
-# A merge-base can predate the source move. Resolve its path independently so relocating the
-# candidate never turns an existing compatibility comparison into a successful skip.
-base_spec="$spec"
+# A merge base can predate the workspace move. Always compare the candidate with
+# the spec from that commit, even when the two live in different directories.
+base_workspace=agent
+if ! git -C "$repo" cat-file -e "$base:$base_workspace/package.json" 2>/dev/null; then
+  base_workspace="packages/browseros-$base_workspace"
+fi
+base_spec="$base_workspace/${spec#agent/}"
 if ! git -C "$repo" cat-file -e "$base:$base_spec" 2>/dev/null; then
-  base_spec="packages/browseros-agent/contracts/claw-sdk-api/openapi.yaml"
+  base_spec="$base_workspace/contracts/claw-sdk-api/openapi.yaml"
   if ! git -C "$repo" cat-file -e "$base:$base_spec" 2>/dev/null; then
     echo "No claw-sdk API spec at $base; nothing to compare against."
     exit 0

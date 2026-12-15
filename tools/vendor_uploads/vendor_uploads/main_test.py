@@ -397,8 +397,7 @@ class ServerResourceManifestContractTest(unittest.TestCase):
         # Resolve the agent manifest from the repository root.
         manifest_path = (
             Path(__file__).resolve().parents[3]
-            / "packages"
-            / "browseros-agent"
+            / "agent"
             / "scripts"
             / "build"
             / "config"

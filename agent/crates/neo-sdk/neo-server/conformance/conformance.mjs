@@ -23,7 +23,7 @@ const require = createRequire(import.meta.url),
 const here = import.meta.dirname,
   server = resolve(here, '..'),
   agent = resolve(server, '../../..'),
-  repo = resolve(agent, '../..')
+  repo = resolve(agent, '..')
 const [command = 'help', ...args] = process.argv.slice(2)
 const option = (name, fallback) => {
   const index = args.indexOf(name)

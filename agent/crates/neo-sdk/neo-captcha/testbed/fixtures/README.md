@@ -1,6 +1,6 @@
 # CAPTCHA fixtures
 
-From `packages/browseros-agent`:
+From `agent`:
 
 ```sh
 bun run captcha:fixtures

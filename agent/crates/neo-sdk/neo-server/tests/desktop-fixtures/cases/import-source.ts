@@ -396,7 +396,7 @@ export function parseManifestCases(
     if (row.source !== undefined) {
       const source = text(row.source)
       requireCondition(
-        /^packages\/browseros-agent\/contracts\/claw-mcp\/tests\/cases-[a-z-]+\.ts:\d+-\d+$/.test(
+        /^agent\/contracts\/claw-mcp\/tests\/cases-[a-z-]+\.ts:\d+-\d+$/.test(
           source,
         ),
         'Provenance must name a public repository source location',

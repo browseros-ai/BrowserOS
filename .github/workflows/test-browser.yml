@@ -4,24 +4,24 @@ on:
   pull_request:
     paths:
       - .github/workflows/test-browser.yml
-      - packages/browseros-agent/tools/browser-process.mjs
-      - packages/browseros-agent/tools/test-browser*.mjs
-      - packages/browseros-agent/tools/fixtures/test-browser*.mjs
-      - packages/browseros-agent/crates/neo-sdk/neo-playwright-tests/node/browser*.mjs
-      - packages/browseros-agent/crates/neo-sdk/neo-playwright-tests/node/lifecycle.test.mjs
-      - packages/browseros-agent/crates/neo-sdk/neo-playwright-tests/node/process-ownership.test.mjs
-      - packages/browseros-agent/package.json
+      - agent/tools/browser-process.mjs
+      - agent/tools/test-browser*.mjs
+      - agent/tools/fixtures/test-browser*.mjs
+      - agent/crates/neo-sdk/neo-playwright-tests/node/browser*.mjs
+      - agent/crates/neo-sdk/neo-playwright-tests/node/lifecycle.test.mjs
+      - agent/crates/neo-sdk/neo-playwright-tests/node/process-ownership.test.mjs
+      - agent/package.json
   push:
     branches: [main]
     paths:
       - .github/workflows/test-browser.yml
-      - packages/browseros-agent/tools/browser-process.mjs
-      - packages/browseros-agent/tools/test-browser*.mjs
-      - packages/browseros-agent/tools/fixtures/test-browser*.mjs
-      - packages/browseros-agent/crates/neo-sdk/neo-playwright-tests/node/browser*.mjs
-      - packages/browseros-agent/crates/neo-sdk/neo-playwright-tests/node/lifecycle.test.mjs
-      - packages/browseros-agent/crates/neo-sdk/neo-playwright-tests/node/process-ownership.test.mjs
-      - packages/browseros-agent/package.json
+      - agent/tools/browser-process.mjs
+      - agent/tools/test-browser*.mjs
+      - agent/tools/fixtures/test-browser*.mjs
+      - agent/crates/neo-sdk/neo-playwright-tests/node/browser*.mjs
+      - agent/crates/neo-sdk/neo-playwright-tests/node/lifecycle.test.mjs
+      - agent/crates/neo-sdk/neo-playwright-tests/node/process-ownership.test.mjs
+      - agent/package.json
   workflow_dispatch:
 
 permissions:
@@ -46,7 +46,7 @@ jobs:
     timeout-minutes: 5
     defaults:
       run:
-        working-directory: packages/browseros-agent
+        working-directory: agent
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v6
@@ -54,7 +54,7 @@ jobs:
           node-version: ${{ matrix.node }}
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version-file: packages/browseros-agent/package.json
+          bun-version-file: agent/package.json
       # Process fixtures use the public CLI; no browser install, Rust build, or Docker daemon.
       - name: Verify lifecycle and ownership
         run: >-

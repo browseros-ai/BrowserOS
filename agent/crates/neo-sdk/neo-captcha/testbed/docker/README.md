@@ -2,7 +2,7 @@
 
 The test bed against the Neo SDK image (`crates/neo-sdk/neo-server/docker`): the released neo
 browser and this checkout's `browseros-claw-sdk`, in a throwaway container. From
-`packages/browseros-agent`:
+`agent`:
 
 ```sh
 bun run test:captcha-docker-e2e -- --keys placeholder
@@ -11,7 +11,7 @@ bun run test:captcha-docker-e2e -- --keys none --expect-tool-missing --only no-c
 bun run test:captcha-docker-e2e -- --image neo-sdk:<tag> --keep
 
 # Paid run: real CapSolver and 2Captcha keys, at most 12 paid tasks unless --paid-task-limit
-bun run test:captcha-docker-e2e -- --keys real --paid --out ../../.llm/captcha-paid
+bun run test:captcha-docker-e2e -- --keys real --paid --out ../.llm/captcha-paid
 ```
 
 Needs Docker with Linux support for the engine's architecture, jq, and Bun. No Chromium build.
@@ -42,7 +42,7 @@ named by those variables, else `~/.config/browseros/captcha/{capsolver,2captcha}
 an image or passed as build arguments.
 
 Results and `proof.json` (image, provenance, running-server hashes, tools, step timings) go to
-`../../.llm/captcha-docker-results` unless `--out` is set. `--keep` leaves the container, its
+`../.llm/captcha-docker-results` unless `--out` is set. `--keep` leaves the container, its
 network and its mounts for inspection and prints the cleanup commands; otherwise all three are
 removed on exit. `--clean` also removes the image this run built. A setup blocker from the runner
 exits 2; any other failure exits 1.

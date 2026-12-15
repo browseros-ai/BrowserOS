@@ -45,7 +45,7 @@ POOL_NO_REPLY = (
 )
 HELPER = "/usr/local/lib/browseros-remote-builds/"
 # The snapshot naming guard needs the root ignore policy as well as nested policies.
-INCLUDE = ["packages/browseros-agent", ".github/workflows/test.yml", ".gitignore"]
+INCLUDE = ["agent", ".github/workflows/test.yml", ".gitignore"]
 LEGACY_SUPERVISOR = ["browser/docker/neo/" + name for name in
                      ("neo-server-info.sh", "openbox-rc.xml", "entrypoint.sh", "healthcheck.sh", "neo-quit.py")]
 JOB_KINDS = {"gate", "image", "viewer-image", "spec", "detector", "run"}
@@ -575,14 +575,14 @@ def execute(profile: dict, action: str, arguments: list[str]) -> int:
         raise Failure("this client requires the complete Crabbox v0.83.0 release")
     repository = Path(checked(["git", "rev-parse", "--show-toplevel"]).strip())
     current = Path.cwd().resolve().relative_to(repository.resolve())
-    cwd = current if action == "run" else Path("packages/browseros-agent")
+    cwd = current if action == "run" else Path("agent")
     job = uuid.uuid4().hex
     runs = Path(profile.get("runs", "~/.local/state/browseros-remote-builds/runs")).expanduser()
     run_dir = runs / job
     run_dir.mkdir(parents=True, mode=0o700)
     config = run_dir / "crabbox.json"
     include = list(INCLUDE)
-    dockerfile = repository / "packages/browseros-agent/crates/neo-sdk/neo-server/docker/Dockerfile"
+    dockerfile = repository / "agent/crates/neo-sdk/neo-server/docker/Dockerfile"
     if action in {"image", "viewer-image"} and "--from=neo-docker" in dockerfile.read_text():
         # Older SDK images share five supervisor sources with production. Select
         # only these actual inputs, without editing them or sending that whole tree.
@@ -608,7 +608,7 @@ def execute(profile: dict, action: str, arguments: list[str]) -> int:
         (run_dir / "job.json").write_text(json.dumps(job_metadata))
         prefix = ["python3", HELPER + "guest.py", "run", "--job", job, "--source-root"]
         command = ["--cwd", str(cwd), "--revision", metadata["revision"], "--dirty", str(metadata["dirty"]).lower(),
-                   "--", *command_for(action, arguments, snapshot / "packages/browseros-agent")]
+                   "--", *command_for(action, arguments, snapshot / "agent")]
         # Only the owned source-root position expands on the guest. All caller
         # arguments, including a literal "$PWD", retain their exact argument value.
         shell = "exec " + shlex.join(prefix) + ' "$PWD" ' + shlex.join(command)

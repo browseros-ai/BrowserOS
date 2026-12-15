@@ -16,11 +16,11 @@ func TestWriteDogfoodSidecarConfigUsesExplicitResourceDirectory(t *testing.T) {
 	}{
 		{
 			name:         "BrowserOS",
-			resourcesDir: "/repo/packages/browseros-agent/resources",
+			resourcesDir: "/repo/agent/resources",
 		},
 		{
 			name:         "BrowserClaw",
-			resourcesDir: "/repo/packages/browseros-agent/apps/claw-server/resources",
+			resourcesDir: "/repo/agent/apps/claw-server/resources",
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {

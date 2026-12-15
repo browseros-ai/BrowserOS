@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { browserosServerBuildProduct } from '../build/server/descriptor'
 
-const repoRoot = resolve(import.meta.dir, '../../../..')
+const repoRoot = resolve(import.meta.dir, '../../..')
 const workflow = readFileSync(
   resolve(repoRoot, '.github/workflows/release-server.yml'),
   'utf8',

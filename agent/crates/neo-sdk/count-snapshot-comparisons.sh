@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Sums the snapshot comparisons a CI job's harnesses logged, and decides what the count means.
 #
-#   crates/neo-sdk/count-snapshot-comparisons.sh <log>      run from packages/browseros-agent
+#   crates/neo-sdk/count-snapshot-comparisons.sh <log>      run from agent
 #
 # While both snapshot engines exist (design 2.3, layer 5), the live and spec jobs set the
 # prelude's compare switch (NEO_COMPARE_SNAPSHOTS=1): on the prelude's path every text call is

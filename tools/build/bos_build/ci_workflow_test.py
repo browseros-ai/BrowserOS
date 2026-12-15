@@ -4814,7 +4814,7 @@ class DockerImageWorkflowTest(unittest.TestCase):
         # With no shared build-dir, CARGO_TARGET_DIR holds everything worth caching.
         self.assertEqual(
             cache["with"]["workspaces"],
-            "packages/browseros-agent -> ../../target/neo-docker",
+            "agent -> ../target/neo-docker",
         )
         self.assertEqual(cache["with"]["prefix-key"], "browseros-target-v1")
         self.assertNotIn("cache-directories", cache["with"])
@@ -4939,12 +4939,12 @@ class NeoSdkImageWorkflowTest(unittest.TestCase):
 
     def test_builds_and_tests_on_every_change_to_the_images_inputs(self):
         expected = {
-            "packages/browseros-agent/Cargo.toml",
-            "packages/browseros-agent/Cargo.lock",
-            "packages/browseros-agent/crates/**",
+            "agent/Cargo.toml",
+            "agent/Cargo.lock",
+            "agent/crates/**",
             # The CAPTCHA test bed sits under crates/ but is no build input (Dockerfile.dockerignore).
-            "!packages/browseros-agent/crates/neo-sdk/neo-captcha/testbed/**",
-            "packages/browseros-agent/apps/claw-server/**",
+            "!agent/crates/neo-sdk/neo-captcha/testbed/**",
+            "agent/apps/claw-server/**",
             ".github/workflows/neo-sdk-image.yml",
         }
         self.assertEqual(set(self.on["pull_request"]["paths"]), expected)

@@ -106,7 +106,7 @@ PY
 
 ## 3. Install and verify the independent timer
 
-From the audited `packages/browseros-agent` source directory on the coordinator:
+From the audited `agent` source directory on the coordinator:
 
 ```sh
 sudo install -m 0644 tools/remote-builds/browseros-remote-builds-reaper.service /etc/systemd/system/browseros-remote-builds-reaper.service

@@ -19,7 +19,7 @@ resolves that import to `browser/dist/index.js` here, so the bundle never reads 
 
 No file here is edited by hand. `sync.sh` writes `SHA256SUMS`, and the crate's
 `tests/engine_sources.rs` fails when a file differs from it or is missing from it. The
-repository ignores `dist` directories; `packages/browseros-agent/.gitignore` re-includes this one.
+repository ignores `dist` directories; `agent/.gitignore` re-includes this one.
 
 ## What is here
 

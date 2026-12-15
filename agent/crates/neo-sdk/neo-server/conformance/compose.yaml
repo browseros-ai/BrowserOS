@@ -3,8 +3,8 @@
 services:
   conformance:
     build:
-      context: ../../../../../..
-      dockerfile: packages/browseros-agent/crates/neo-sdk/neo-server/conformance/Dockerfile
+      context: ../../../../..
+      dockerfile: agent/crates/neo-sdk/neo-server/conformance/Dockerfile
       args:
         SOURCE_SHA: ${SOURCE_SHA:?capture the source commit first}
     shm_size: 1gb

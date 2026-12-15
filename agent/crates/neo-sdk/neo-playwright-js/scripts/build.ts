@@ -46,7 +46,7 @@ const vendorRoot = resolve(crateRoot, 'third_party/playwright')
 const yamlRoot = resolve(crateRoot, 'third_party/yaml')
 const yamlEntry = resolve(yamlRoot, 'browser/dist/index.js')
 
-/** One generated file, its path relative to packages/browseros-agent. */
+/** One generated file, its path relative to agent. */
 export type Output = { path: string; text: string }
 
 // The inspector overlay and the window.playwright devtools helper sit in InjectedScript's

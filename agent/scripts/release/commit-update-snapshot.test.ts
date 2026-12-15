@@ -10,7 +10,7 @@ import {
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
-const repoRoot = resolve(import.meta.dir, '../../../..')
+const repoRoot = resolve(import.meta.dir, '../../..')
 const script = resolve(import.meta.dir, 'commit-update-snapshot.sh')
 
 function run(cwd: string, command: string[], env: Record<string, string> = {}) {

@@ -42,7 +42,7 @@ cargo run --release --locked                       # every shape, 9 runs a row
 cargo run --release --locked -- --runs 3 --only thread,delta --out report.md
 ```
 
-On the remote pool, from `packages/browseros-agent`:
+On the remote pool, from `agent`:
 
 ```sh
 bun run remote run -- sh -c 'cd crates/neo-sdk/tools/snapshot-bench && cargo run --release --locked -- --out /tmp/snapshot-bench.md'

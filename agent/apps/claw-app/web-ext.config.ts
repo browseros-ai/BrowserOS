@@ -18,7 +18,7 @@ const configDir = dirname(fileURLToPath(import.meta.url))
  * Result: /tmp/browseros-dev-<label>-<key>
  */
 function defaultChromiumProfile(): string {
-  const worktreeRoot = resolve(configDir, '../../../..')
+  const worktreeRoot = resolve(configDir, '../../..')
   const label = sanitizeProfileLabel(basename(worktreeRoot)) || 'repo'
   const key = createHash('sha256').update(configDir).digest('hex').slice(0, 8)
   return join(tmpdir(), `browseros-dev-${label}-${key}`)

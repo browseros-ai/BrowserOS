@@ -263,11 +263,11 @@ jobs:
         if: inputs.resource-mode == 'source' && inputs.product == 'browseros'
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version-file: packages/browseros-agent/package.json
+          bun-version-file: agent/package.json
 
       - name: Install BrowserOS server dependencies
         if: inputs.resource-mode == 'source' && inputs.product == 'browseros'
-        working-directory: packages/browseros-agent
+        working-directory: agent
         run: bun ci
 
       - name: Setup BrowserOS neo server toolchain

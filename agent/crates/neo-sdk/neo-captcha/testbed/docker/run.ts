@@ -37,7 +37,7 @@ function defaults() {
   return {
     keys: 'placeholder' as Keys,
     image: undefined as string | undefined,
-    out: resolve(root, '../../.llm/captcha-docker-results'),
+    out: resolve(root, '../.llm/captcha-docker-results'),
     paidTaskLimit: undefined as number | undefined,
     keep: false,
     clean: false,

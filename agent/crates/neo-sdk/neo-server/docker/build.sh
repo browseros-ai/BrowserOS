@@ -10,7 +10,7 @@
 #                with zig either way; slimviewer and OpenH264 compile on the target arch.
 #   --tag        default: neo-sdk:<browser version>-<9-char commit>[-dirty]-<arch>. All but the
 #                arch is also the image's org.opencontainers.image.version label. -dirty means
-#                uncommitted changes in packages/browseros-agent, which holds every input.
+#                uncommitted changes in agent, which holds every input.
 #                The arch keeps an amd64 build (cells) and an arm64 one (a Mac) apart.
 #   --*-key-file bake a CAPTCHA provider key into the image (the neo-sdk-keyed target). Off by
 #                default: the image is keyless and reads key files a host puts at the paths in
@@ -39,8 +39,8 @@ if [ -n "${NEO_SDK_SOURCE_ROOT+x}${NEO_SDK_SOURCE_REVISION+x}${NEO_SDK_SOURCE_DI
   : "${NEO_SDK_SOURCE_REVISION:?source metadata requires ROOT, REVISION and DIRTY}"
   : "${NEO_SDK_SOURCE_DIRTY:?source metadata requires ROOT, REVISION and DIRTY}"
   repo=$(cd -- "$NEO_SDK_SOURCE_ROOT" && pwd -P)
-  agent=$(cd -- "$repo/packages/browseros-agent" && pwd -P)
-  [ "$repo/packages/browseros-agent" = "$agent" ] \
+  agent=$(cd -- "$repo/agent" && pwd -P)
+  [ "$repo/agent" = "$agent" ] \
     || { echo 'build.sh: source root must contain the actual build inputs' >&2; exit 2; }
   here=$(cd -- "$agent/crates/neo-sdk/neo-server/docker" && pwd -P)
   [[ "$NEO_SDK_SOURCE_REVISION" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] \

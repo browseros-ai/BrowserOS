@@ -5,7 +5,7 @@
 //! an edit, a matcher four frames deep, and BrowserOS's own takeover bar kept out of selectors
 //! and snapshots.
 //!
-//! Run from `packages/browseros-agent` through the private-browser launcher. This suite includes
+//! Run from `agent` through the private-browser launcher. This suite includes
 //! the actual takeover extension, which the default launcher disables; its test-only override
 //! enables bundled extensions while keeping the browser headless and its home/profile isolated:
 //! ```sh
@@ -609,7 +609,7 @@ async fn tests_that_every_matcher_passes_and_fails_as_scripts_write_it() -> Test
 /// Needs the bundled claw takeover extension, not a headed browser. Run the whole suite with
 /// `NEO_E2E_BROWSER=crates/neo-sdk/neo-playwright/tests/support/neo-with-takeover.sh
 /// bun run test:browser -- cargo test -p neo-playwright --test expect_live -- --ignored`
-/// from `packages/browseros-agent`; absence of the real bar remains a failed prerequisite.
+/// from `agent`; absence of the real bar remains a failed prerequisite.
 #[tokio::test]
 #[ignore = "needs the bundled takeover extension; use the documented test:browser override"]
 async fn tests_that_browseros_own_ui_stays_out_of_selectors_and_snapshots() -> TestResult {

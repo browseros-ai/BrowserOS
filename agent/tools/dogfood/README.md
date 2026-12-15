@@ -30,7 +30,7 @@ High level:
 From the BrowserOS monorepo root:
 
 ```bash
-cd packages/browseros-agent/tools/dogfood
+cd agent/tools/dogfood
 make install
 ```
 

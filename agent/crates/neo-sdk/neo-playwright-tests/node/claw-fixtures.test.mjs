@@ -18,7 +18,7 @@ test('tests that real claw fixtures preserve objects, options, builtins and stor
 }, async () => {
   const root =
     process.env.NEO_NODE_OUTPUT_DIR ||
-    path.resolve(agent, '../../.llm/claw-node-results')
+    path.resolve(agent, '../.llm/claw-node-results')
   fs.mkdirSync(root, { recursive: true })
   const output = fs.realpathSync(
     fs.mkdtempSync(path.join(root, 'claw-fixture-probe-')),

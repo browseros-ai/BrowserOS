@@ -243,8 +243,7 @@ test('CLI writes markdown and parseable one-verdict-per-case JSONL; invalid inpu
 })
 
 test('runner argv without a command renders the runner, and empty argv is the full corpus', () => {
-  const runner =
-    'node packages/browseros-agent/crates/neo-sdk/neo-playwright-tests/node/run.mjs'
+  const runner = 'node agent/crates/neo-sdk/neo-playwright-tests/node/run.mjs'
   assert.equal(runnerCommand([]), runner)
   assert.equal(runnerCommand(['--reference']), `${runner} --reference`)
   assert.equal(runnerCommand(['node', 'x.mjs']), 'node x.mjs')

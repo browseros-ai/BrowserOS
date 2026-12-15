@@ -678,7 +678,7 @@ function renderDetail() {
       { class: 'empty' },
       state.runs.size
         ? 'Pick a run on the left.'
-        : 'No runs yet. Make one from packages/browseros-agent/crates/neo-sdk/neo-server/docker:',
+        : 'No runs yet. Make one from agent/crates/neo-sdk/neo-server/docker:',
       state.runs.size ? null : h('pre', null, MAKE_ONE),
     )
   }

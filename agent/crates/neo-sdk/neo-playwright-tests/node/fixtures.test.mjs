@@ -20,7 +20,7 @@ test('upstream fixtures retain real objects and expose unsupported internals exp
 }, async () => {
   const root =
     process.env.NEO_NODE_OUTPUT_DIR ||
-    path.resolve(agent, '../../.llm/neo-node-results')
+    path.resolve(agent, '../.llm/neo-node-results')
   fs.mkdirSync(root, { recursive: true })
   const output = fs.realpathSync(
     fs.mkdtempSync(path.join(root, 'fixture-probe-')),

@@ -600,7 +600,7 @@ class with the runtime's `code` preserved.
 ## Repository
 
 BrowserOS source and issues live in the
-[BrowserOS repository](https://github.com/browseros-ai/BrowserOS/tree/main/packages/browseros-agent/packages/acpx-ai-provider).
+[BrowserOS repository](https://github.com/browseros-ai/BrowserOS/tree/main/agent/packages/acpx-ai-provider).
 The pinned upstream source lives in
 [`DaniAkash/agent-toolkit`](https://github.com/DaniAkash/agent-toolkit/tree/acpx-ai-provider-v0.0.6/packages/acpx-ai-provider).
 

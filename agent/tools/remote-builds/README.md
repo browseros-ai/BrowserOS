@@ -9,7 +9,7 @@ Existing worktrees can use the lead's published shared launcher with these same 
 without configuration, copying scripts or updating their branch. The administrator supplies
 its installed client/profile; the per-worktree package script below is available after this change lands.
 
-Run from a worktree's `packages/browseros-agent`:
+Run from a worktree's `agent`:
 
 ```sh
 bun run remote gate
@@ -86,7 +86,7 @@ In the Actions tab, choose **Pool run**, then **Run workflow**. Keep **Use workf
 `main`, and put your branch in **ref**. The pool admits only `main`'s copy of the workflow, so
 a run dispatched from another branch fails at once and says so.
 
-| Preset | Runs, from `packages/browseros-agent` |
+| Preset | Runs, from `agent` |
 | --- | --- |
 | `command` | Your command, with `bash -c` |
 | `sdk-gate` | `bash crates/neo-sdk/check.sh` |
@@ -264,7 +264,7 @@ addresses and profiles do not belong in the repository.
 ## Source and result boundaries
 
 `remote.py` asks the pinned Crabbox to enumerate Git-tracked and nonignored working files
-under `packages/browseros-agent` plus `.github/workflows/test.yml` and the root `.gitignore`
+under `agent` plus `.github/workflows/test.yml` and the root `.gitignore`
 policy used by snapshot checks. Images from older checkouts
 also select exactly the five supervisor inputs named in `remote.py:LEGACY_SUPERVISOR` when their
 Dockerfile references that named context. Its `EXCLUDE` constant

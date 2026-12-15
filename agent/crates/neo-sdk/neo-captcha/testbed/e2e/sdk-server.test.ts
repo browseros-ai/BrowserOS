@@ -26,9 +26,7 @@ test('tests that the SDK binary override wins and Cargo target directories are h
   expect(sdkBinary({ CARGO_TARGET_DIR: '/tmp/cargo-test' })).toBe(
     '/tmp/cargo-test/debug/browseros-claw-sdk',
   )
-  expect(sdkBinary({})).toEndWith(
-    '/packages/browseros-agent/target/debug/browseros-claw-sdk',
-  )
+  expect(sdkBinary({})).toEndWith('/agent/target/debug/browseros-claw-sdk')
 })
 
 test('tests that the build compiles neo-server, not claw-server', () => {

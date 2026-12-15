@@ -350,7 +350,7 @@ func TestPathDefault(t *testing.T) {
 
 func TestValidateRepoShape(t *testing.T) {
 	repo := t.TempDir()
-	agentRoot := filepath.Join(repo, "packages/browseros-agent")
+	agentRoot := filepath.Join(repo, "agent")
 	if err := os.MkdirAll(agentRoot, 0755); err != nil {
 		t.Fatal(err)
 	}

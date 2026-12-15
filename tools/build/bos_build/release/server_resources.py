@@ -275,7 +275,7 @@ class ServerResourceBuilder:
         cargo_target_dir: Optional[Path] = None,
     ) -> None:
         self.repo_root = repo_root.resolve()
-        self.agent_root = self.repo_root / "packages/browseros-agent"
+        self.agent_root = self.repo_root / "agent"
         self.browseros_root = self.repo_root / "browser"
         self.host_platform = host_platform or _host_platform()
         self.run = run

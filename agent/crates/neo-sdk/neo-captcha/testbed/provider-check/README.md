@@ -1,6 +1,6 @@
 # CAPTCHA provider check
 
-From `packages/browseros-agent`:
+From `agent`:
 
 ```sh
 bun run captcha:provider-check

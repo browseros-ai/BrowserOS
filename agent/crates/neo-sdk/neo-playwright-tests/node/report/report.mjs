@@ -71,8 +71,7 @@ function groupGaps(rows) {
 }
 
 /** Neo: The runner's `run.json.argv` holds only the arguments after `run.mjs`; empty is the full corpus. */
-const RUNNER =
-  'packages/browseros-agent/crates/neo-sdk/neo-playwright-tests/node/run.mjs'
+const RUNNER = 'agent/crates/neo-sdk/neo-playwright-tests/node/run.mjs'
 
 export function runnerCommand(argv) {
   if (typeof argv === 'string' || argv[0] === 'node') return commandLine(argv)

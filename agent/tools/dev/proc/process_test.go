@@ -71,8 +71,8 @@ func TestBrowserProfilePIDsFromPSSelectsOnlyDevAndTestProfiles(t *testing.T) {
 }
 
 func TestDefaultDevUserDataDirIsWorktreeScoped(t *testing.T) {
-	first := filepath.Join(t.TempDir(), "main-2", "packages", "browseros-agent")
-	second := filepath.Join(t.TempDir(), "feat-new-mcp", "packages", "browseros-agent")
+	first := filepath.Join(t.TempDir(), "main-2", "agent")
+	second := filepath.Join(t.TempDir(), "feat-new-mcp", "agent")
 
 	firstProfile, err := DefaultDevUserDataDir(first)
 	if err != nil {

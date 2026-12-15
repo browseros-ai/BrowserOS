@@ -105,7 +105,7 @@ export interface RustModelsContract {
 /**
  * Regenerates a models-only contract's crate, or with `--check` (run in CI) regenerates into a
  * temporary directory and fails if the committed tree differs by a byte. `root` is
- * `packages/browseros-agent`.
+ * `agent`.
  */
 export function runRustModelsCodegen(
   contract: RustModelsContract,

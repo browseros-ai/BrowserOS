@@ -1,6 +1,6 @@
 name: "Neo SDK image"
 
-# The Neo SDK image (packages/browseros-agent/crates/neo-sdk/neo-server/docker): claw-sdk on the
+# The Neo SDK image (agent/crates/neo-sdk/neo-server/docker): claw-sdk on the
 # neo browser, with its own supervisor. It is NOT production's image: that is the default Neo image,
 # browser/docker/neo with claw-server, released by release-docker.yml as
 # ghcr.io/browseros-ai/neo. This workflow is the only place CI builds the SDK image.
@@ -30,22 +30,22 @@ on:
   pull_request:
     # crates/** covers both the server workspace and the standalone viewer with its page assets.
     paths:
-      - packages/browseros-agent/Cargo.toml
-      - packages/browseros-agent/Cargo.lock
-      - packages/browseros-agent/crates/**
+      - agent/Cargo.toml
+      - agent/Cargo.lock
+      - agent/crates/**
       # The CAPTCHA testbed is not in the image's build context (Dockerfile.dockerignore).
-      - "!packages/browseros-agent/crates/neo-sdk/neo-captcha/testbed/**"
-      - packages/browseros-agent/apps/claw-server/**
+      - "!agent/crates/neo-sdk/neo-captcha/testbed/**"
+      - agent/apps/claw-server/**
       - .github/workflows/neo-sdk-image.yml
   push:
     branches: [main, feat/claw-sdk]
     paths:
-      - packages/browseros-agent/Cargo.toml
-      - packages/browseros-agent/Cargo.lock
-      - packages/browseros-agent/crates/**
+      - agent/Cargo.toml
+      - agent/Cargo.lock
+      - agent/crates/**
       # The CAPTCHA testbed is not in the image's build context (Dockerfile.dockerignore).
-      - "!packages/browseros-agent/crates/neo-sdk/neo-captcha/testbed/**"
-      - packages/browseros-agent/apps/claw-server/**
+      - "!agent/crates/neo-sdk/neo-captcha/testbed/**"
+      - agent/apps/claw-server/**
       - .github/workflows/neo-sdk-image.yml
   workflow_dispatch:
     inputs:
@@ -121,7 +121,7 @@ jobs:
       viewer_changed: ${{ steps.viewer.outputs.changed }}
     defaults:
       run:
-        working-directory: packages/browseros-agent/crates/neo-sdk/neo-server/docker
+        working-directory: agent/crates/neo-sdk/neo-server/docker
     steps:
       - uses: actions/checkout@v7
         with:
@@ -130,7 +130,7 @@ jobs:
       - name: Check whether the PR changes slimviewer or its build
         id: viewer
         if: github.event_name == 'pull_request'
-        working-directory: packages/browseros-agent
+        working-directory: agent
         # HEAD^1 is the test merge's base. The whole viewer crate includes its Dockerfile* inputs.
         run: |
           paths=$(git diff --name-only HEAD^1 HEAD -- crates/neo-sdk/neo-slimviewer \
@@ -160,7 +160,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Test the default, x264 and combined encoders
-        working-directory: packages/browseros-agent/crates/neo-sdk/neo-slimviewer
+        working-directory: agent/crates/neo-sdk/neo-slimviewer
         run: docker buildx build --target slimviewer-check --output type=cacheonly .
 
   image:
@@ -259,7 +259,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/neo-sdk"
           read -ra key_args <<<"${KEY_ARGS:-}"
-          packages/browseros-agent/crates/neo-sdk/neo-server/docker/build.sh --platform "linux/$ARCH" \
+          agent/crates/neo-sdk/neo-server/docker/build.sh --platform "linux/$ARCH" \
             ${key_args[@]+"${key_args[@]}"} 2>&1 | tee "$RUNNER_TEMP/neo-sdk/build.log"
           tag=$(sed -n 's/^TAG=//p' "$RUNNER_TEMP/neo-sdk/build.log" | tail -1)
           [ -n "$tag" ]
@@ -274,7 +274,7 @@ jobs:
         env:
           TAG: ${{ steps.build.outputs.tag }}
         run: |
-          packages/browseros-agent/crates/neo-sdk/neo-server/docker/accept.sh "$TAG" \
+          agent/crates/neo-sdk/neo-server/docker/accept.sh "$TAG" \
             --logs "$RUNNER_TEMP/neo-sdk/containers" 2>&1 | tee "$RUNNER_TEMP/neo-sdk/accept.log"
 
       - name: Log in to GitHub Container Registry

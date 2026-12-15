@@ -317,7 +317,7 @@ func (c *Config) CaptureTarget() {
 }
 
 func (c Config) AgentRoot() string {
-	return filepath.Join(c.RepoPath, "packages/browseros-agent")
+	return filepath.Join(c.RepoPath, "agent")
 }
 
 func (c Config) SourceProfilePath() string {
@@ -382,14 +382,14 @@ func fallbackBrowserAppPath(target Target, exists func(string) bool) string {
 func validateRepo(agentRoot string) error {
 	data, err := os.ReadFile(filepath.Join(agentRoot, "package.json"))
 	if err != nil {
-		return fmt.Errorf("repo_path must contain packages/browseros-agent/package.json: %w", err)
+		return fmt.Errorf("repo_path must contain agent/package.json: %w", err)
 	}
 	var pkg packageJSON
 	if err := json.Unmarshal(data, &pkg); err != nil {
 		return fmt.Errorf("parse package.json: %w", err)
 	}
 	if pkg.Name != "browseros-monorepo" {
-		return fmt.Errorf("unexpected package name %q in packages/browseros-agent/package.json", pkg.Name)
+		return fmt.Errorf("unexpected package name %q in agent/package.json", pkg.Name)
 	}
 	return nil
 }

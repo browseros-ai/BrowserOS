@@ -18,11 +18,11 @@ export interface ImageDeps {
   readonly docker: Docker
   /** Runs `git` in the checkout; `git -C <agentRoot>` in the real one. */
   readonly git: (args: readonly string[]) => Promise<DockerResult>
-  /** `packages/browseros-agent`, which holds build.sh and every input of the image. */
+  /** `agent`, which holds build.sh and every input of the image. */
   readonly agentRoot: string
 }
 
-/** `packages/browseros-agent`, from this file: src/neo → src → neo-evals → tools → it. */
+/** `agent`, from this file: src/neo → src → neo-evals → tools → it. */
 export const AGENT_ROOT = join(import.meta.dir, '..', '..', '..', '..')
 
 /**

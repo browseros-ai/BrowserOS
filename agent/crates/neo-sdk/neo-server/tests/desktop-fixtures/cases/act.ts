@@ -18,7 +18,7 @@ export const actCases = [
     "expectation": {
       "kind": "pass"
     },
-    "source": "packages/browseros-agent/contracts/claw-mcp/tests/cases-act.ts:38-62",
+    "source": "agent/contracts/claw-mcp/tests/cases-act.ts:38-62",
     "sourceSha": "a7e536e152a4835abe9974498b27a5c927dd2e0d"
   },
   {
@@ -36,7 +36,7 @@ export const actCases = [
     "expectation": {
       "kind": "pass"
     },
-    "source": "packages/browseros-agent/contracts/claw-mcp/tests/cases-act.ts:65-90",
+    "source": "agent/contracts/claw-mcp/tests/cases-act.ts:65-90",
     "sourceSha": "a7e536e152a4835abe9974498b27a5c927dd2e0d"
   },
   {
@@ -54,7 +54,7 @@ export const actCases = [
     "expectation": {
       "kind": "pass"
     },
-    "source": "packages/browseros-agent/contracts/claw-mcp/tests/cases-act.ts:93-118",
+    "source": "agent/contracts/claw-mcp/tests/cases-act.ts:93-118",
     "sourceSha": "a7e536e152a4835abe9974498b27a5c927dd2e0d"
   },
   {
@@ -72,7 +72,7 @@ export const actCases = [
     "expectation": {
       "kind": "pass"
     },
-    "source": "packages/browseros-agent/contracts/claw-mcp/tests/cases-act.ts:121-150",
+    "source": "agent/contracts/claw-mcp/tests/cases-act.ts:121-150",
     "sourceSha": "a7e536e152a4835abe9974498b27a5c927dd2e0d"
   },
   {
@@ -90,7 +90,7 @@ export const actCases = [
     "expectation": {
       "kind": "pass"
     },
-    "source": "packages/browseros-agent/contracts/claw-mcp/tests/cases-act.ts:153-180",
+    "source": "agent/contracts/claw-mcp/tests/cases-act.ts:153-180",
     "sourceSha": "a7e536e152a4835abe9974498b27a5c927dd2e0d"
   },
   {
@@ -108,7 +108,7 @@ export const actCases = [
     "expectation": {
       "kind": "pass"
     },
-    "source": "packages/browseros-agent/contracts/claw-mcp/tests/cases-act.ts:183-204",
+    "source": "agent/contracts/claw-mcp/tests/cases-act.ts:183-204",
     "sourceSha": "a7e536e152a4835abe9974498b27a5c927dd2e0d"
   },
   {
@@ -126,7 +126,7 @@ export const actCases = [
     "expectation": {
       "kind": "pass"
     },
-    "source": "packages/browseros-agent/contracts/claw-mcp/tests/cases-act.ts:207-240",
+    "source": "agent/contracts/claw-mcp/tests/cases-act.ts:207-240",
     "sourceSha": "a7e536e152a4835abe9974498b27a5c927dd2e0d"
   },
   {
@@ -144,7 +144,7 @@ export const actCases = [
     "expectation": {
       "kind": "pass"
     },
-    "source": "packages/browseros-agent/contracts/claw-mcp/tests/cases-act.ts:243-279",
+    "source": "agent/contracts/claw-mcp/tests/cases-act.ts:243-279",
     "sourceSha": "a7e536e152a4835abe9974498b27a5c927dd2e0d"
   },
   {
@@ -162,7 +162,7 @@ export const actCases = [
     "expectation": {
       "kind": "pass"
     },
-    "source": "packages/browseros-agent/contracts/claw-mcp/tests/cases-act.ts:337-350",
+    "source": "agent/contracts/claw-mcp/tests/cases-act.ts:337-350",
     "sourceSha": "a7e536e152a4835abe9974498b27a5c927dd2e0d"
   },
   {
@@ -180,7 +180,7 @@ export const actCases = [
     "expectation": {
       "kind": "pass"
     },
-    "source": "packages/browseros-agent/contracts/claw-mcp/tests/cases-act.ts:353-371",
+    "source": "agent/contracts/claw-mcp/tests/cases-act.ts:353-371",
     "sourceSha": "a7e536e152a4835abe9974498b27a5c927dd2e0d"
   },
   {
@@ -198,7 +198,7 @@ export const actCases = [
     "expectation": {
       "kind": "pass"
     },
-    "source": "packages/browseros-agent/contracts/claw-mcp/tests/cases-act.ts:374-396",
+    "source": "agent/contracts/claw-mcp/tests/cases-act.ts:374-396",
     "sourceSha": "a7e536e152a4835abe9974498b27a5c927dd2e0d"
   },
   {
@@ -216,7 +216,7 @@ export const actCases = [
     "expectation": {
       "kind": "pass"
     },
-    "source": "packages/browseros-agent/contracts/claw-mcp/tests/cases-act.ts:416-447",
+    "source": "agent/contracts/claw-mcp/tests/cases-act.ts:416-447",
     "sourceSha": "a7e536e152a4835abe9974498b27a5c927dd2e0d"
   },
   {
@@ -234,7 +234,7 @@ export const actCases = [
     "expectation": {
       "kind": "pass"
     },
-    "source": "packages/browseros-agent/contracts/claw-mcp/tests/cases-act.ts:450-479",
+    "source": "agent/contracts/claw-mcp/tests/cases-act.ts:450-479",
     "sourceSha": "a7e536e152a4835abe9974498b27a5c927dd2e0d"
   },
   {
@@ -252,7 +252,7 @@ export const actCases = [
     "expectation": {
       "kind": "pass"
     },
-    "source": "packages/browseros-agent/contracts/claw-mcp/tests/cases-act.ts:532-556",
+    "source": "agent/contracts/claw-mcp/tests/cases-act.ts:532-556",
     "sourceSha": "a7e536e152a4835abe9974498b27a5c927dd2e0d"
   },
   {
@@ -270,7 +270,7 @@ export const actCases = [
     "expectation": {
       "kind": "pass"
     },
-    "source": "packages/browseros-agent/contracts/claw-mcp/tests/cases-act.ts:559-583",
+    "source": "agent/contracts/claw-mcp/tests/cases-act.ts:559-583",
     "sourceSha": "a7e536e152a4835abe9974498b27a5c927dd2e0d"
   },
   {
@@ -288,7 +288,7 @@ export const actCases = [
     "expectation": {
       "kind": "pass"
     },
-    "source": "packages/browseros-agent/contracts/claw-mcp/tests/cases-act.ts:586-630",
+    "source": "agent/contracts/claw-mcp/tests/cases-act.ts:586-630",
     "sourceSha": "a7e536e152a4835abe9974498b27a5c927dd2e0d"
   },
   {
@@ -306,7 +306,7 @@ export const actCases = [
     "expectation": {
       "kind": "pass"
     },
-    "source": "packages/browseros-agent/contracts/claw-mcp/tests/cases-act.ts:633-661",
+    "source": "agent/contracts/claw-mcp/tests/cases-act.ts:633-661",
     "sourceSha": "a7e536e152a4835abe9974498b27a5c927dd2e0d"
   }
 ] satisfies readonly CaseSpec[]

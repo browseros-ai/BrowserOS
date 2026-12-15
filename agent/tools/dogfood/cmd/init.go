@@ -102,7 +102,7 @@ func printInitNextSteps(out io.Writer, path string, target config.Target) {
 func printRepoPathHelp(out io.Writer) {
 	fmt.Fprintln(out, "Repo path is the root BrowserOS repo clone for alpha dogfood.")
 	fmt.Fprintln(out, "Use a separate clone from your everyday dev checkout if you can.")
-	fmt.Fprintln(out, "Example: /Users/you/code/browseros-alpha, not packages/browseros-agent.")
+	fmt.Fprintln(out, "Example: /Users/you/code/browseros-alpha, not agent.")
 }
 
 func printBranchHelp(out io.Writer) {
@@ -163,6 +163,6 @@ func chooseProfile(out io.Writer, r *bufio.Reader, profiles []profile.BrowserPro
 }
 
 func looksLikeRepo(path string) bool {
-	_, err := os.Stat(filepath.Join(path, "packages/browseros-agent/package.json"))
+	_, err := os.Stat(filepath.Join(path, "agent/package.json"))
 	return err == nil
 }

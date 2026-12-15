@@ -73,7 +73,7 @@ const GAPS: Record<string, Gap> = {
   depth,
 }
 
-/** Where the files go, relative to packages/browseros-agent: beside the crate they judge. */
+/** Where the files go, relative to agent: beside the crate they judge. */
 const FOLDER = 'crates/neo-sdk/neo-snapshot/tests/data/cases'
 
 /**

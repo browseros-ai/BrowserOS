@@ -9,7 +9,7 @@ import (
 
 func TestBuildArgsUsesDevDockIcon(t *testing.T) {
 	args := BuildArgs(ArgsConfig{
-		Root:              "/repo/packages/browseros-agent",
+		Root:              "/repo/agent",
 		Ports:             proc.Ports{CDP: 9005, Server: 9105, Extension: 9305},
 		UserDataDir:       "/tmp/browseros-dev",
 		LoadDevExtensions: true,
@@ -22,7 +22,7 @@ func TestBuildArgsUsesDevDockIcon(t *testing.T) {
 
 func TestBuildArgsUsesProductFlag(t *testing.T) {
 	args := buildArgs(ArgsConfig{
-		Root:              "/repo/packages/browseros-agent",
+		Root:              "/repo/agent",
 		Ports:             proc.Ports{CDP: 9005, Server: 9105, Extension: 9305},
 		UserDataDir:       "/tmp/browseros-dev",
 		LoadDevExtensions: true,

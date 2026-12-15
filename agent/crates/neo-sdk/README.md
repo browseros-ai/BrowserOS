@@ -164,7 +164,7 @@ many in `openedTabsNoted`, and `openedTabsTruncated` is `true` when more opened 
 Then the list is not every tab the owner opened, so treat any tab it does not list as unknown
 (for example, mark every tab no task holds): unknown never reads as absent.
 
-From `packages/browseros-agent`, run the existing SDK gate with private build state:
+From `agent`, run the existing SDK gate with private build state:
 
 ```sh
 CARGO_BUILD_BUILD_DIR="$PWD/target/build-private" crates/neo-sdk/check.sh
@@ -183,7 +183,7 @@ Regenerate the host contract from the agent root with `bun run codegen:neo-sdk-a
 edit `neo-sdk-api/src/generated` by hand.
 
 Run every real-browser SDK suite on Linux with the browser version in
-`neo-server/docker/browser.lock` installed, from `packages/browseros-agent`:
+`neo-server/docker/browser.lock` installed, from `agent`:
 
 ```sh
 CARGO_PROFILE_TEST_OPT_LEVEL=2 CARGO_PROFILE_DEV_OPT_LEVEL=2 \

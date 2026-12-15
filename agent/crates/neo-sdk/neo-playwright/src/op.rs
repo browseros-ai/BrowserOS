@@ -19,7 +19,7 @@
 //!    (`Serialize`, `TS`), then bind it in `route()` with `r.op(...)`. Derive option keys with
 //!    `wire::options!`. Classify the row with `command`, `neo_only` or `replaces`; every
 //!    intentional upstream difference carries its reason on that row.
-//! 4. From `packages/browseros-agent`, run
+//! 4. From `agent`, run
 //!    `cargo test -p neo-playwright --test wire_generated`. It rewrites stale files in
 //!    `neo-playwright-js/src/prelude/generated/` and fails; review those files and rerun it.
 //!    Never edit the generated TypeScript to repair a handler's contract.

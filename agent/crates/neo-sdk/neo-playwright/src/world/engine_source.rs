@@ -52,7 +52,7 @@ mod tests {
     const UPSTREAM: &str = "crates/neo-sdk/neo-playwright/third_party/playwright";
 
     /// The bundler writes one `// <path>` comment per bundled module, relative to
-    /// packages/browseros-agent.
+    /// agent.
     fn bundles_module(path: &str) -> bool {
         ENGINE_JS
             .lines()

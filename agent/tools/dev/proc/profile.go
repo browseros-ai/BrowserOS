@@ -22,8 +22,8 @@ func DefaultDevUserDataDir(root string) (string, error) {
 
 func worktreeLabel(root string) string {
 	worktree := root
-	if filepath.Base(root) == "browseros-agent" && filepath.Base(filepath.Dir(root)) == "packages" {
-		worktree = filepath.Dir(filepath.Dir(root))
+	if filepath.Base(root) == "agent" {
+		worktree = filepath.Dir(root)
 	}
 	label := sanitizeProfileLabel(filepath.Base(worktree))
 	if label == "" {

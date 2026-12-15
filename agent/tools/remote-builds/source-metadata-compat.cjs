@@ -19,7 +19,7 @@ if (!process.versions.bun) {
     throw new Error(
       'Remote spec metadata requires root, full revision and dirty flag',
     )
-  const agent = fs.realpathSync(path.join(root, 'packages/browseros-agent'))
+  const agent = fs.realpathSync(path.join(root, 'agent'))
   const original = child.execFileSync
   child.execFileSync = (...call) => {
     const [file, args, options = {}] = call

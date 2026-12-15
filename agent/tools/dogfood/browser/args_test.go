@@ -10,7 +10,7 @@ import (
 func TestBuildArgs(t *testing.T) {
 	args := BuildArgs(ArgsConfig{
 		Binary:      config.DefaultBrowserOSAppPath,
-		AgentRoot:   "/repo/packages/browseros-agent",
+		AgentRoot:   "/repo/agent",
 		UserDataDir: "/tmp/browseros-dogfood",
 		ProfileDir:  "Default",
 		Ports:       config.Ports{CDP: 9015, Server: 9115, Extension: 9315},
@@ -28,7 +28,7 @@ func TestBuildArgs(t *testing.T) {
 		"--disable-browseros-extensions",
 		"--browseros-dock-icon=alpha",
 		"--enable-logging=stderr",
-		"--load-extension=/repo/packages/browseros-agent/apps/app/dist/chrome-mv3-dev",
+		"--load-extension=/repo/agent/apps/app/dist/chrome-mv3-dev",
 		"chrome://newtab",
 	} {
 		if !strings.Contains(joined, want) {
@@ -43,7 +43,7 @@ func TestBuildArgs(t *testing.T) {
 func TestBuildArgsHeadless(t *testing.T) {
 	args := BuildArgs(ArgsConfig{
 		Binary:      "/bin/browser",
-		AgentRoot:   "/repo/packages/browseros-agent",
+		AgentRoot:   "/repo/agent",
 		UserDataDir: "/tmp/browseros-dogfood",
 		Ports:       config.Ports{CDP: 1, Server: 2, Extension: 3},
 		Headless:    true,

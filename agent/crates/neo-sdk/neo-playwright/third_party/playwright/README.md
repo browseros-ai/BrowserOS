@@ -102,7 +102,7 @@ shape checks. See `src/op.rs`'s module docs for the complete adding-an-op workfl
 4. Run `bun run typecheck` in `crates/neo-sdk/neo-playwright-js`. It names commands whose
    parameters or results changed, unresolved commands, and stale deviation reasons. Update
    the Rust handler types or route rows, then run
-   `cargo test -p neo-playwright --test wire_generated` from `packages/browseros-agent` to
+   `cargo test -p neo-playwright --test wire_generated` from `agent` to
    regenerate (a stale file is rewritten and the test fails; review it and rerun).
 5. Rebuild the assets with `bun run build` in `crates/neo-sdk/neo-playwright-js` (Bun 1.4.2,
    the repo's pinned version), then run `bun run build:check` and the crate's engine guards.

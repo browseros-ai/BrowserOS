@@ -30,7 +30,7 @@ export const readsCases = [
       "sdkBehavior": "A native FileChooser retains a specific input handle and is reusable while that input remains live.",
       "citations": [
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-playwright-js/src/prelude/event-values.ts",
+          "path": "agent/crates/neo-sdk/neo-playwright-js/src/prelude/event-values.ts",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "22-54",
           "claim": "FileChooser owns a retained ElementHandle; setFiles delegates to that handle and resolves void. No consumed page-global request state exists here."
@@ -64,13 +64,13 @@ export const readsCases = [
       "sdkBehavior": "A FileChooser owns its exact ElementHandle even after the input detaches; a new chooser owns the replacement independently.",
       "citations": [
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-playwright-js/src/prelude/event-values.ts",
+          "path": "agent/crates/neo-sdk/neo-playwright-js/src/prelude/event-values.ts",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "22-54",
           "claim": "FileChooser owns a retained ElementHandle; setFiles delegates to that handle and resolves void. No consumed page-global request state exists here."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-playwright-tests/node/filechooser-lifetime.test.mjs",
+          "path": "agent/crates/neo-sdk/neo-playwright-tests/node/filechooser-lifetime.test.mjs",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "60-76",
           "claim": "A detached temporary chooser input survives native browser GC and accepts setFiles; its retained element exposes the selected file name."
@@ -105,25 +105,25 @@ export const readsCases = [
       "sdkBehavior": "download.path() reports the browser-configured destination, whose readable bytes and same-run size are authoritative; directory spelling is host configuration.",
       "citations": [
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-server/tests/desktop-fixtures/browser-adapter.ts",
+          "path": "agent/crates/neo-sdk/neo-server/tests/desktop-fixtures/browser-adapter.ts",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "68-96",
           "claim": "The test launcher creates its private downloads directory and writes Chromium download.default_directory before browser startup."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-server/tests/desktop-fixtures/server.ts",
+          "path": "agent/crates/neo-sdk/neo-server/tests/desktop-fixtures/server.ts",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "34-46",
           "claim": "The source SDK server uses the launcher-owned download folder through CLAW_DOWNLOADS_DIR."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-server/tests/desktop-fixtures/host-checks.ts",
+          "path": "agent/crates/neo-sdk/neo-server/tests/desktop-fixtures/host-checks.ts",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "300-367",
           "claim": "The host matches each returned path to exactly one completed same-run download and compares recorded size, disk bytes and served bytes."
         },
         {
-          "path": "packages/browseros-agent/contracts/claw-mcp/fixtures/server.ts",
+          "path": "agent/contracts/claw-mcp/fixtures/server.ts",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "40-48",
           "claim": "The unmodified fixture endpoint serves exactly fixture report contents\\n with suggested filename report.txt."
@@ -164,25 +164,25 @@ export const readsCases = [
       "sdkBehavior": "An old ref cannot be rebound to a replacement document inside the same retained iframe.",
       "citations": [
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-playwright-js/src/probe/aria-ref.ts",
+          "path": "agent/crates/neo-sdk/neo-playwright-js/src/probe/aria-ref.ts",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "1-14",
           "claim": "Refs are node-bound and never re-find by role/name. A removed element or stale document yields element_detached."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-playwright/src/target.rs",
+          "path": "agent/crates/neo-sdk/neo-playwright/src/target.rs",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "151-177",
           "claim": "Snapshot and minted refs identify the issuing document plus its local element number; a retired document is element_detached."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-playwright/src/resolve/resolver.rs",
+          "path": "agent/crates/neo-sdk/neo-playwright/src/resolve/resolver.rs",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "422-425",
           "claim": "A ref whose element or document is gone reports website/element_detached."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-playwright/src/playwright_error.rs",
+          "path": "agent/crates/neo-sdk/neo-playwright/src/playwright_error.rs",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "117-137",
           "claim": "no_match is script-owned; element_detached and navigation_failed are website-owned; invalid_input is script-owned."
@@ -216,19 +216,19 @@ export const readsCases = [
       "sdkBehavior": "The run realm has no page window; page.evaluate explicitly executes in the page main world.",
       "citations": [
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-playwright-js/src/prelude/page.ts",
+          "path": "agent/crates/neo-sdk/neo-playwright-js/src/prelude/page.ts",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "853-865",
           "claim": "page.evaluate is a supported explicit evaluation API forwarded through the main frame."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-server/README.md",
+          "path": "agent/crates/neo-sdk/neo-server/README.md",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "186-188",
           "claim": "run returns exactly the script result plus console/notes, and page.evaluate is a main-world API."
         },
         {
-          "path": "packages/browseros-agent/contracts/claw-mcp/fixtures/pages/script-isolation.html",
+          "path": "agent/contracts/claw-mcp/fixtures/pages/script-isolation.html",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "23-26",
           "claim": "The committed isolation fixture exposes pageSecret as main-world-only."
@@ -261,31 +261,31 @@ export const readsCases = [
       "sdkBehavior": "SDK goto permits data/javascript, refuses file/browser-specific schemes before sending, and preserves Chromium post-execution ERR_ABORTED for JavaScript URLs.",
       "citations": [
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-server/src/builtins/playwright_ops.rs",
+          "path": "agent/crates/neo-sdk/neo-server/src/builtins/playwright_ops.rs",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "139-142",
           "claim": "goto permits http/https/data/about and additionally JavaScript; browser-specific schemes remain unsupported."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-server/src/builtins/playwright_ops.rs",
+          "path": "agent/crates/neo-sdk/neo-server/src/builtins/playwright_ops.rs",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "359-385",
           "claim": "Navigation scheme validation refuses file and other unsupported schemes before navigation is sent."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-server/src/builtins/playwright_ops.rs",
+          "path": "agent/crates/neo-sdk/neo-server/src/builtins/playwright_ops.rs",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "517-536",
           "claim": "URL refusals are script/invalid_input with delivery not_sent; file refusal recommends page.setContent."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-server/src/builtins/playwright_ops.rs",
+          "path": "agent/crates/neo-sdk/neo-server/src/builtins/playwright_ops.rs",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "111-117",
           "claim": "Chromium executes a javascript URL before reporting net::ERR_ABORTED; data URLs are permitted."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-playwright/src/playwright_error.rs",
+          "path": "agent/crates/neo-sdk/neo-playwright/src/playwright_error.rs",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "117-137",
           "claim": "no_match is script-owned; element_detached and navigation_failed are website-owned; invalid_input is script-owned."
@@ -323,25 +323,25 @@ export const readsCases = [
       "sdkBehavior": "Mutation delta is a line diff of condensed v1 snapshot text; passive listitem roles are flattened into text.",
       "citations": [
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-playwright-js/src/prelude/snapshot-delta.ts",
+          "path": "agent/crates/neo-sdk/neo-playwright-js/src/prelude/snapshot-delta.ts",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "1-23",
           "claim": "Delta compares condensed v1 texts that reached the caller and retains the baseline rendering form."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-playwright-js/src/prelude/snapshot-delta.ts",
+          "path": "agent/crates/neo-sdk/neo-playwright-js/src/prelude/snapshot-delta.ts",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "143-158",
           "claim": "Line-diff output reports added/removed text lines, or a full page if comparison would be too large."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-playwright-js/src/prelude/snapshot-v1.ts",
+          "path": "agent/crates/neo-sdk/neo-playwright-js/src/prelude/snapshot-v1.ts",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "326-348",
           "claim": "Non-kept, non-section, non-heading, nonactionable roles have no row of their own; text and children print at their level."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-playwright-js/src/prelude/frame.ts",
+          "path": "agent/crates/neo-sdk/neo-playwright-js/src/prelude/frame.ts",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "1453-1468",
           "claim": "A baseline commits only after a successful run returns its snapshot text; a snapshot earlier in the same run is not a baseline."
@@ -379,25 +379,25 @@ export const readsCases = [
       "sdkBehavior": "A new main document clears the previous document baseline; its first delta is a whole page with the explicit no-earlier-snapshot notice.",
       "citations": [
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-playwright-js/src/prelude/frame.ts",
+          "path": "agent/crates/neo-sdk/neo-playwright-js/src/prelude/frame.ts",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "1453-1468",
           "claim": "A baseline commits only after a successful run returns its snapshot text; a snapshot earlier in the same run is not a baseline."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-playwright-js/src/prelude/snapshot-delta.ts",
+          "path": "agent/crates/neo-sdk/neo-playwright-js/src/prelude/snapshot-delta.ts",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "39-40",
           "claim": "The no-baseline notice is # whole page: no earlier snapshot of this page."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-playwright-js/src/prelude/snapshot-delta.ts",
+          "path": "agent/crates/neo-sdk/neo-playwright-js/src/prelude/snapshot-delta.ts",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "71-83",
           "claim": "A new document without a stored baseline returns the whole rendered page under the no-baseline notice."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-playwright/src/snapshot/snapshot_baselines.rs",
+          "path": "agent/crates/neo-sdk/neo-playwright/src/snapshot/snapshot_baselines.rs",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "180-189",
           "claim": "A main-document commit changes its generation and clears the document baseline."
@@ -435,19 +435,19 @@ export const readsCases = [
       "sdkBehavior": "A 20000-character page.evaluate string is returned unchanged inside the SDK 256 KiB value budget; text does not auto-spill.",
       "citations": [
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-server/src/runtime/fit_result.rs",
+          "path": "agent/crates/neo-sdk/neo-server/src/runtime/fit_result.rs",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "1-15",
           "claim": "Only branded byte values move to result blobs; text that fits stays untouched and text never spills automatically."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-server/src/config/defaults.rs",
+          "path": "agent/crates/neo-sdk/neo-server/src/config/defaults.rs",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "26-50",
           "claim": "Default timeout is 300000 ms, maximum 900000 ms, return JSON limit 256 KiB, console limit 1000 lines and 1 MiB."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-server/src/mcp/run_tool.rs",
+          "path": "agent/crates/neo-sdk/neo-server/src/mcp/run_tool.rs",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "45-62",
           "claim": "Successful MCP replies carry structuredContent.value, failed replies structuredContent.error, with text emitted separately."
@@ -481,31 +481,31 @@ export const readsCases = [
       "sdkBehavior": "SDK page.click accepts CSS selectors. The original .apply selector is valid but absent from form.html and times out as no_match before any input.",
       "citations": [
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-playwright-js/src/prelude/page.ts",
+          "path": "agent/crates/neo-sdk/neo-playwright-js/src/prelude/page.ts",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "348-354",
           "claim": "page.locator takes selectors and getByRef explicitly translates a ref into aria-ref=. These are different APIs."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-playwright-js/src/prelude/page.ts",
+          "path": "agent/crates/neo-sdk/neo-playwright-js/src/prelude/page.ts",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "391-393",
           "claim": "page.click accepts a string selector and forwards it to the main-frame click."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-playwright-js/src/prelude/frame.ts",
+          "path": "agent/crates/neo-sdk/neo-playwright-js/src/prelude/frame.ts",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "817-833",
           "claim": "The selector string becomes target arguments sent with locator.click, rather than being rejected as a ref-domain violation."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-playwright/src/action/pointer_action.rs",
+          "path": "agent/crates/neo-sdk/neo-playwright/src/action/pointer_action.rs",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "1115-1122",
           "claim": "A pointer-action timeout while nothing ever matched yields no_match."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-playwright/src/playwright_error.rs",
+          "path": "agent/crates/neo-sdk/neo-playwright/src/playwright_error.rs",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "117-137",
           "claim": "no_match is script-owned; element_detached and navigation_failed are website-owned; invalid_input is script-owned."
@@ -538,13 +538,13 @@ export const readsCases = [
       "sdkBehavior": "Native screenshot defaults to PNG at device density; at actual browser DPR2 both default and explicit device captures encode 2x CSS dimensions.",
       "citations": [
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-playwright/src/page/screenshot.rs",
+          "path": "agent/crates/neo-sdk/neo-playwright/src/page/screenshot.rs",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "139-147",
           "claim": "Native screenshot format defaults to PNG."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-playwright/src/page/screenshot_geometry.rs",
+          "path": "agent/crates/neo-sdk/neo-playwright/src/page/screenshot_geometry.rs",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "57-64",
           "claim": "Native screenshot density defaults to device scale; explicit scale: css selects CSS pixels."
@@ -586,31 +586,31 @@ export const readsCases = [
       "sdkBehavior": "SDK uses independent 256 KiB JSON-value and 1 MiB console budgets, has no maxChars argument, and returns these exact payloads inline.",
       "citations": [
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-server/src/mcp/run_args.rs",
+          "path": "agent/crates/neo-sdk/neo-server/src/mcp/run_args.rs",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "10-24",
           "claim": "The run tool accepts exactly code and optional timeout; unknown fields such as maxChars are refused."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-server/src/config/defaults.rs",
+          "path": "agent/crates/neo-sdk/neo-server/src/config/defaults.rs",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "26-50",
           "claim": "Default timeout is 300000 ms, maximum 900000 ms, return JSON limit 256 KiB, console limit 1000 lines and 1 MiB."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-server/src/mcp/run_tool.rs",
+          "path": "agent/crates/neo-sdk/neo-server/src/mcp/run_tool.rs",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "45-62",
           "claim": "Successful MCP replies carry structuredContent.value, failed replies structuredContent.error, with text emitted separately."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-server/src/mcp/run_tool.rs",
+          "path": "agent/crates/neo-sdk/neo-server/src/mcp/run_tool.rs",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "86-102",
           "claim": "The first text line is JSON of the value; console lines follow a standalone console: marker and dropped lines are explicit."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-server/src/runtime/fit_result.rs",
+          "path": "agent/crates/neo-sdk/neo-server/src/runtime/fit_result.rs",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "1-15",
           "claim": "Only branded byte values move to result blobs; text that fits stays untouched and text never spills automatically."
@@ -648,31 +648,31 @@ export const readsCases = [
       "sdkBehavior": "SDK uses independent 256 KiB JSON-value and 1 MiB console budgets, has no maxChars argument, and returns these exact payloads inline.",
       "citations": [
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-server/src/mcp/run_args.rs",
+          "path": "agent/crates/neo-sdk/neo-server/src/mcp/run_args.rs",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "10-24",
           "claim": "The run tool accepts exactly code and optional timeout; unknown fields such as maxChars are refused."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-server/src/config/defaults.rs",
+          "path": "agent/crates/neo-sdk/neo-server/src/config/defaults.rs",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "26-50",
           "claim": "Default timeout is 300000 ms, maximum 900000 ms, return JSON limit 256 KiB, console limit 1000 lines and 1 MiB."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-server/src/mcp/run_tool.rs",
+          "path": "agent/crates/neo-sdk/neo-server/src/mcp/run_tool.rs",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "45-62",
           "claim": "Successful MCP replies carry structuredContent.value, failed replies structuredContent.error, with text emitted separately."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-server/src/mcp/run_tool.rs",
+          "path": "agent/crates/neo-sdk/neo-server/src/mcp/run_tool.rs",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "86-102",
           "claim": "The first text line is JSON of the value; console lines follow a standalone console: marker and dropped lines are explicit."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-server/src/runtime/fit_result.rs",
+          "path": "agent/crates/neo-sdk/neo-server/src/runtime/fit_result.rs",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "1-15",
           "claim": "Only branded byte values move to result blobs; text that fits stays untouched and text never spills automatically."
@@ -710,37 +710,37 @@ export const readsCases = [
       "sdkBehavior": "SDK uses independent 256 KiB JSON-value and 1 MiB console budgets, has no maxChars argument, and returns these exact payloads inline.",
       "citations": [
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-server/src/mcp/run_args.rs",
+          "path": "agent/crates/neo-sdk/neo-server/src/mcp/run_args.rs",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "10-24",
           "claim": "The run tool accepts exactly code and optional timeout; unknown fields such as maxChars are refused."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-server/src/config/defaults.rs",
+          "path": "agent/crates/neo-sdk/neo-server/src/config/defaults.rs",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "26-50",
           "claim": "Default timeout is 300000 ms, maximum 900000 ms, return JSON limit 256 KiB, console limit 1000 lines and 1 MiB."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-server/src/mcp/run_tool.rs",
+          "path": "agent/crates/neo-sdk/neo-server/src/mcp/run_tool.rs",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "45-62",
           "claim": "Successful MCP replies carry structuredContent.value, failed replies structuredContent.error, with text emitted separately."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-server/src/mcp/run_tool.rs",
+          "path": "agent/crates/neo-sdk/neo-server/src/mcp/run_tool.rs",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "86-102",
           "claim": "The first text line is JSON of the value; console lines follow a standalone console: marker and dropped lines are explicit."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-server/src/runtime/fit_result.rs",
+          "path": "agent/crates/neo-sdk/neo-server/src/runtime/fit_result.rs",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "1-15",
           "claim": "Only branded byte values move to result blobs; text that fits stays untouched and text never spills automatically."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-server/tests/desktop-fixtures/host-checks.ts",
+          "path": "agent/crates/neo-sdk/neo-server/tests/desktop-fixtures/host-checks.ts",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "370-419",
           "claim": "Host console checks parse the standalone console section, reject dropped-line notices and compare the exact same-run return value."
@@ -783,37 +783,37 @@ export const readsCases = [
       "sdkBehavior": "SDK uses independent 256 KiB JSON-value and 1 MiB console budgets, has no maxChars argument, and returns these exact payloads inline.",
       "citations": [
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-server/src/mcp/run_args.rs",
+          "path": "agent/crates/neo-sdk/neo-server/src/mcp/run_args.rs",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "10-24",
           "claim": "The run tool accepts exactly code and optional timeout; unknown fields such as maxChars are refused."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-server/src/config/defaults.rs",
+          "path": "agent/crates/neo-sdk/neo-server/src/config/defaults.rs",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "26-50",
           "claim": "Default timeout is 300000 ms, maximum 900000 ms, return JSON limit 256 KiB, console limit 1000 lines and 1 MiB."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-server/src/mcp/run_tool.rs",
+          "path": "agent/crates/neo-sdk/neo-server/src/mcp/run_tool.rs",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "45-62",
           "claim": "Successful MCP replies carry structuredContent.value, failed replies structuredContent.error, with text emitted separately."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-server/src/mcp/run_tool.rs",
+          "path": "agent/crates/neo-sdk/neo-server/src/mcp/run_tool.rs",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "86-102",
           "claim": "The first text line is JSON of the value; console lines follow a standalone console: marker and dropped lines are explicit."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-server/src/runtime/fit_result.rs",
+          "path": "agent/crates/neo-sdk/neo-server/src/runtime/fit_result.rs",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "1-15",
           "claim": "Only branded byte values move to result blobs; text that fits stays untouched and text never spills automatically."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-server/tests/desktop-fixtures/host-checks.ts",
+          "path": "agent/crates/neo-sdk/neo-server/tests/desktop-fixtures/host-checks.ts",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "370-419",
           "claim": "Host console checks parse the standalone console section, reject dropped-line notices and compare the exact same-run return value."
@@ -852,31 +852,31 @@ export const readsCases = [
       "sdkBehavior": "Mixed-frame snapshots stitch content in DOM order and retain each node ref, while reference namespaces are per document rather than a single global counter.",
       "citations": [
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-playwright/src/target.rs",
+          "path": "agent/crates/neo-sdk/neo-playwright/src/target.rs",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "151-177",
           "claim": "Snapshot and minted refs identify the issuing document plus its local element number; a retired document is element_detached."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-playwright/src/target.rs",
+          "path": "agent/crates/neo-sdk/neo-playwright/src/target.rs",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "209-218",
           "claim": "Main document refs print bare; other documents carry f<seq> prefixes. Numeric suffixes are not a global sibling ordering."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-playwright/src/snapshot/snapshot_op.rs",
+          "path": "agent/crates/neo-sdk/neo-playwright/src/snapshot/snapshot_op.rs",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "1-22",
           "claim": "Each frame is read in its own document world, then merged by aria_snapshot::stitch; default mode is upstream and does not traverse iframes."
         },
         {
-          "path": "packages/browseros-agent/contracts/claw-mcp/fixtures/pages/snapshot-frame-tree.html",
+          "path": "agent/contracts/claw-mcp/fixtures/pages/snapshot-frame-tree.html",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "7-23",
           "claim": "The committed fixture reports readiness for parent, frame-a, frame-b and grandchild without any private service."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-playwright-js/src/prelude/frame.ts",
+          "path": "agent/crates/neo-sdk/neo-playwright-js/src/prelude/frame.ts",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "1443-1451,1470-1484",
           "claim": "The normal SDK no-mode text snapshot uses condensed v1 over the ai tree with refs; explicit mode default is the separate upstream YAML path."
@@ -910,37 +910,37 @@ export const readsCases = [
       "sdkBehavior": "context.newPage and goto are explicit operations; a complete mixed-frame snapshot is explicitly obtained and returned by the script.",
       "citations": [
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-playwright-js/src/prelude/context.ts",
+          "path": "agent/crates/neo-sdk/neo-playwright-js/src/prelude/context.ts",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "173-175",
           "claim": "context.newPage resolves to a Page and does not return a snapshot context envelope."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-server/README.md",
+          "path": "agent/crates/neo-sdk/neo-server/README.md",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "165-174",
           "claim": "newPage opens a separate tab in the current task; task ownership and tab enumeration are explicit."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-server/README.md",
+          "path": "agent/crates/neo-sdk/neo-server/README.md",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "186-188",
           "claim": "run returns exactly the script result plus console/notes, and page.evaluate is a main-world API."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-playwright/src/snapshot/snapshot_op.rs",
+          "path": "agent/crates/neo-sdk/neo-playwright/src/snapshot/snapshot_op.rs",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "1-22",
           "claim": "Each frame is read in its own document world, then merged by aria_snapshot::stitch; default mode is upstream and does not traverse iframes."
         },
         {
-          "path": "packages/browseros-agent/contracts/claw-mcp/fixtures/pages/snapshot-frame-tree.html",
+          "path": "agent/contracts/claw-mcp/fixtures/pages/snapshot-frame-tree.html",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "7-23",
           "claim": "The committed fixture reports readiness for parent, frame-a, frame-b and grandchild without any private service."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-playwright-js/src/prelude/frame.ts",
+          "path": "agent/crates/neo-sdk/neo-playwright-js/src/prelude/frame.ts",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "1443-1451,1470-1484",
           "claim": "The normal SDK no-mode text snapshot uses condensed v1 over the ai tree with refs; explicit mode default is the separate upstream YAML path."
@@ -974,19 +974,19 @@ export const readsCases = [
       "sdkBehavior": "SDK newPage returns a Page; the script returns exactly its selected tab id and explicitly requested snapshot context.",
       "citations": [
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-playwright-js/src/prelude/context.ts",
+          "path": "agent/crates/neo-sdk/neo-playwright-js/src/prelude/context.ts",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "173-175",
           "claim": "context.newPage resolves to a Page and does not return a snapshot context envelope."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-server/README.md",
+          "path": "agent/crates/neo-sdk/neo-server/README.md",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "165-174",
           "claim": "newPage opens a separate tab in the current task; task ownership and tab enumeration are explicit."
         },
         {
-          "path": "packages/browseros-agent/crates/neo-sdk/neo-server/README.md",
+          "path": "agent/crates/neo-sdk/neo-server/README.md",
           "commit": "b3cdccffba5e067807c41ab567325b608ce931dd",
           "lines": "186-188",
           "claim": "run returns exactly the script result plus console/notes, and page.evaluate is a main-world API."

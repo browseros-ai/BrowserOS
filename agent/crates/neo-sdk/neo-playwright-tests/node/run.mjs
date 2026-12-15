@@ -20,7 +20,7 @@ if (options.engine === 'neo') {
 }
 const root = path.resolve(
   process.env.NEO_NODE_OUTPUT_DIR ||
-    path.resolve(agent, '../../.llm/neo-node-results'),
+    path.resolve(agent, '../.llm/neo-node-results'),
 )
 fs.mkdirSync(root, { recursive: true })
 const output = fs.realpathSync(

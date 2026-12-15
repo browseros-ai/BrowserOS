@@ -30,7 +30,7 @@ export const frameRefsCases = [
       "Ref frame provenance agrees with root or child document.",
       "Raw structured snapshot entry is retained, including any native frameId."
     ],
-    "source": "packages/browseros-agent/contracts/claw-mcp/tests/cases-frame-refs.ts:243-297",
+    "source": "agent/contracts/claw-mcp/tests/cases-frame-refs.ts:243-297",
     "sourceSha": "a7e536e152a4835abe9974498b27a5c927dd2e0d"
   },
   {
@@ -60,7 +60,7 @@ export const frameRefsCases = [
       "Ref frame provenance agrees with root or child document.",
       "Raw structured snapshot entry is retained, including any native frameId."
     ],
-    "source": "packages/browseros-agent/contracts/claw-mcp/tests/cases-frame-refs.ts:243-297",
+    "source": "agent/contracts/claw-mcp/tests/cases-frame-refs.ts:243-297",
     "sourceSha": "a7e536e152a4835abe9974498b27a5c927dd2e0d"
   },
   {
@@ -90,7 +90,7 @@ export const frameRefsCases = [
       "Ref frame provenance agrees with root or child document.",
       "Raw structured snapshot entry is retained, including any native frameId."
     ],
-    "source": "packages/browseros-agent/contracts/claw-mcp/tests/cases-frame-refs.ts:243-297",
+    "source": "agent/contracts/claw-mcp/tests/cases-frame-refs.ts:243-297",
     "sourceSha": "a7e536e152a4835abe9974498b27a5c927dd2e0d"
   },
   {
@@ -120,7 +120,7 @@ export const frameRefsCases = [
       "Ref frame provenance agrees with root or child document.",
       "Raw structured snapshot entry is retained, including any native frameId."
     ],
-    "source": "packages/browseros-agent/contracts/claw-mcp/tests/cases-frame-refs.ts:243-297",
+    "source": "agent/contracts/claw-mcp/tests/cases-frame-refs.ts:243-297",
     "sourceSha": "a7e536e152a4835abe9974498b27a5c927dd2e0d"
   },
   {
@@ -150,7 +150,7 @@ export const frameRefsCases = [
       "Ref frame provenance agrees with root or child document.",
       "Raw structured snapshot entry is retained, including any native frameId."
     ],
-    "source": "packages/browseros-agent/contracts/claw-mcp/tests/cases-frame-refs.ts:243-297",
+    "source": "agent/contracts/claw-mcp/tests/cases-frame-refs.ts:243-297",
     "sourceSha": "a7e536e152a4835abe9974498b27a5c927dd2e0d"
   },
   {
@@ -180,7 +180,7 @@ export const frameRefsCases = [
       "Ref frame provenance agrees with root or child document.",
       "Raw structured snapshot entry is retained, including any native frameId."
     ],
-    "source": "packages/browseros-agent/contracts/claw-mcp/tests/cases-frame-refs.ts:243-297",
+    "source": "agent/contracts/claw-mcp/tests/cases-frame-refs.ts:243-297",
     "sourceSha": "a7e536e152a4835abe9974498b27a5c927dd2e0d"
   },
   {
@@ -198,7 +198,7 @@ export const frameRefsCases = [
     "expectation": {
       "kind": "pass"
     },
-    "source": "packages/browseros-agent/contracts/claw-mcp/tests/cases-frame-refs.ts:301-323",
+    "source": "agent/contracts/claw-mcp/tests/cases-frame-refs.ts:301-323",
     "sourceSha": "a7e536e152a4835abe9974498b27a5c927dd2e0d"
   },
   {
@@ -216,7 +216,7 @@ export const frameRefsCases = [
     "expectation": {
       "kind": "pass"
     },
-    "source": "packages/browseros-agent/contracts/claw-mcp/tests/cases-frame-refs.ts:301-323",
+    "source": "agent/contracts/claw-mcp/tests/cases-frame-refs.ts:301-323",
     "sourceSha": "a7e536e152a4835abe9974498b27a5c927dd2e0d"
   },
   {
@@ -234,7 +234,7 @@ export const frameRefsCases = [
     "expectation": {
       "kind": "pass"
     },
-    "source": "packages/browseros-agent/contracts/claw-mcp/tests/cases-frame-refs.ts:301-323",
+    "source": "agent/contracts/claw-mcp/tests/cases-frame-refs.ts:301-323",
     "sourceSha": "a7e536e152a4835abe9974498b27a5c927dd2e0d"
   },
   {
@@ -252,7 +252,7 @@ export const frameRefsCases = [
     "expectation": {
       "kind": "pass"
     },
-    "source": "packages/browseros-agent/contracts/claw-mcp/tests/cases-frame-refs.ts:325-343",
+    "source": "agent/contracts/claw-mcp/tests/cases-frame-refs.ts:325-343",
     "sourceSha": "a7e536e152a4835abe9974498b27a5c927dd2e0d"
   },
   {
@@ -270,7 +270,7 @@ export const frameRefsCases = [
     "expectation": {
       "kind": "pass"
     },
-    "source": "packages/browseros-agent/contracts/claw-mcp/tests/cases-frame-refs.ts:345-370",
+    "source": "agent/contracts/claw-mcp/tests/cases-frame-refs.ts:345-370",
     "sourceSha": "a7e536e152a4835abe9974498b27a5c927dd2e0d"
   }
 ] satisfies readonly CaseSpec[]

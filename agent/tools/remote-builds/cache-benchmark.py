@@ -131,7 +131,7 @@ def run() -> int:
             print(f"CACHE_BENCH_PHASE={label} START fresh source and private outputs", flush=True)
             started = time.monotonic()
             with (artifacts / (label + "-gate.log")).open("w") as log:
-                process = subprocess.Popen(["bash", "crates/neo-sdk/check.sh"], cwd=tree / "packages/browseros-agent",
+                process = subprocess.Popen(["bash", "crates/neo-sdk/check.sh"], cwd=tree / "agent",
                                            env=current, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
                 for line in process.stdout:
                     log.write(line)
@@ -142,7 +142,7 @@ def run() -> int:
             phase = {"name": label, "cacheEnabled": enabled, "seconds": seconds, "exit": code,
                      "inputSha256": fingerprint, "stats": stats(),
                      "passedTestBinaries": len(re.findall(r"^test result: ok\.", output, re.M)),
-                     "workspaceDirect": all("direct " + str(tree / "packages/browseros-agent/crates/neo-sdk" / package)
+                     "workspaceDirect": all("direct " + str(tree / "agent/crates/neo-sdk" / package)
                                              in trace.read_text() for package in ("neo-sdk-api", "neo-http", "neo-server", "neo-playwright"))}
             results["phases"].append(phase)
             (artifacts / "cache-benchmark.json").write_text(json.dumps(results, indent=2))

@@ -9,7 +9,7 @@ MCP tool `run`, and `neo.solveCaptcha(page)`.
 - `docker/`: the Neo SDK image in an isolated container ([its README](docker/README.md)).
 - `provider-check/`: provider key and billing diagnostics.
 
-From `packages/browseros-agent`:
+From `agent`:
 
 ```sh
 bun run test:captcha-e2e -- --mcp-url http://127.0.0.1:<port>/mcp --pages all   # a running Neo SDK

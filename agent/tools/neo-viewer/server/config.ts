@@ -48,7 +48,7 @@ export interface LaunchOptions {
   hostApi: HostApiConfig | null
 }
 
-const USAGE = `usage: bun run neo:viewer [-- options]   (from packages/browseros-agent)
+const USAGE = `usage: bun run neo:viewer [-- options]   (from agent)
   Builds this checkout's Neo SDK image if needed, starts it fresh, and serves the viewer.
   --name NAME       this viewer's instance (default: default); its container is neo-viewer-NAME,
                     and a start replaces only an earlier start of the same instance

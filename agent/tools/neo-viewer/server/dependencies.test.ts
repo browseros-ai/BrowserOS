@@ -71,13 +71,13 @@ test('missing or stale packages: any Bun at or above the minimum installs them i
       problems: PROBLEMS,
       bunVersion,
       pinned: '1.4.2',
-      agentDir: '/repo/packages/browseros-agent',
+      agentDir: '/repo/agent',
     })
     expect(plan).toEqual({
       kind: 'install',
       args: ['install', '--frozen-lockfile'],
-      cwd: '/repo/packages/browseros-agent',
-      note: `Installing the viewer's packages with Bun ${bunVersion} (@fontsource/ibm-plex-sans missing, react 19.2.0 (lockfile 19.3.0)): bun install --frozen-lockfile in /repo/packages/browseros-agent`,
+      cwd: '/repo/agent',
+      note: `Installing the viewer's packages with Bun ${bunVersion} (@fontsource/ibm-plex-sans missing, react 19.2.0 (lockfile 19.3.0)): bun install --frozen-lockfile in /repo/agent`,
     })
   }
 })
@@ -88,14 +88,14 @@ test('below the minimum: one line naming the Bun needed and the exact command', 
       problems: PROBLEMS,
       bunVersion,
       pinned: '1.4.2',
-      agentDir: '/repo/packages/browseros-agent',
+      agentDir: '/repo/agent',
     })
     const message = plan.kind === 'stop' ? plan.message : ''
     expect(message).not.toContain('\n')
     expect(message).toContain(`Bun ${bunVersion} cannot install them`)
     expect(message).toContain(`it needs Bun ${MIN_INSTALL_BUN} or newer`)
     expect(message).toEndWith(
-      'Run: cd /repo/packages/browseros-agent && npx -y bun@1.4.2 install --frozen-lockfile',
+      'Run: cd /repo/agent && npx -y bun@1.4.2 install --frozen-lockfile',
     )
   }
   // Nothing missing: nothing to say, whatever the Bun.

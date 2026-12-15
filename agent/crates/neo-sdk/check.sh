@@ -21,12 +21,12 @@
 # on every build.
 #
 # In a Grove worktree, run it with a private build dir, or it waits behind other workers:
-#   CARGO_BUILD_BUILD_DIR="$(git rev-parse --show-toplevel)/packages/browseros-agent/target/build-private" \
+#   CARGO_BUILD_BUILD_DIR="$(git rev-parse --show-toplevel)/agent/target/build-private" \
 #     crates/neo-sdk/check.sh
 set -euo pipefail
 
-AGENT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)" # packages/browseros-agent
-REPO_DIR="$(cd "$AGENT_DIR/../.." && pwd)"
+AGENT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)" # agent
+REPO_DIR="$(cd "$AGENT_DIR/.." && pwd)"
 cd "$AGENT_DIR"
 
 python3 "$AGENT_DIR/crates/neo-sdk/check-public-names.py" "$REPO_DIR"
@@ -209,7 +209,7 @@ PY
     uv run --quiet --directory "$REPO_DIR/tools/build" ruff check "$PWD"
   else
     echo "  ruff not run: no uv here. When a ${DOCKER_DIR}/*.py file changed, run it as CI does:"
-    echo "    cd packages/browseros-agent/${DOCKER_DIR} && uv run --directory ../../../../../../tools/build ruff check \"\$PWD\""
+    echo "    cd agent/${DOCKER_DIR} && uv run --directory ../../../../../tools/build ruff check \"\$PWD\""
   fi
 )
 

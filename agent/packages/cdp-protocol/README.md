@@ -106,4 +106,4 @@ Types are auto-generated from the CDP protocol specification. The generated outp
 
 ## License
 
-[AGPL-3.0-or-later](../../../../LICENSE)
+[AGPL-3.0-or-later](../../../LICENSE)

@@ -282,7 +282,7 @@ contexts, evaluation, synchronous evaluation errors, and bindings remain availab
 
 In `hosted` mode, port 9010 also serves `/v1`, a read-only API for your backend. Its
 OpenAPI spec is
-[`contracts/hosted-api/openapi.yaml`](../../../packages/browseros-agent/contracts/hosted-api/openapi.yaml).
+[`contracts/hosted-api/openapi.yaml`](../../../agent/contracts/hosted-api/openapi.yaml).
 Within `/v1`, fields are only ever added, never renamed or removed.
 
 | Request | Returns |

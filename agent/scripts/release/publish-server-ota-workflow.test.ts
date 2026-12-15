@@ -2,7 +2,7 @@ import { describe, expect, it } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 
-const repoRoot = resolve(import.meta.dir, '../../../..')
+const repoRoot = resolve(import.meta.dir, '../../..')
 const dollar = '$'
 const workflow = readFileSync(
   resolve(repoRoot, '.github/workflows/publish-server-ota.yml'),

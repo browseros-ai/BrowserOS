@@ -69,7 +69,7 @@ mod tests {
         let skill =
             include_str!("../../../../../../../resources/skills/browserclaw/SKILL.playwright.md");
         let expected = format!("\n## CDP recipes\n\n{}\n", instruction_lines());
-        let regenerate = "from the repository root run: python3 packages/browseros-agent/resources/skills/browserclaw/generate-recipes.py";
+        let regenerate = "from the repository root run: python3 agent/resources/skills/browserclaw/generate-recipes.py";
         assert_eq!(
             skill.matches("<!-- recipes:start -->").count(),
             1,

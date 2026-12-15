@@ -2,7 +2,7 @@ import { describe, expect, it } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 
-const repoRoot = resolve(import.meta.dir, '../../../..')
+const repoRoot = resolve(import.meta.dir, '../../..')
 const workflow = readFileSync(
   resolve(repoRoot, '.github/workflows/release-claw-server.yml'),
   'utf8',

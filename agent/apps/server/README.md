@@ -2,7 +2,7 @@
 
 MCP server and AI agent loop powering BrowserOS browser automation. This is the core backend — it connects to Chromium via CDP, exposes 53+ MCP tools, and runs the AI agent that interprets natural language into browser actions.
 
-> **Runtime:** [Bun](https://bun.sh) · **Framework:** [Hono](https://hono.dev) · **AI:** [Vercel AI SDK](https://sdk.vercel.ai) · **License:** [AGPL-3.0](../../../../LICENSE)
+> **Runtime:** [Bun](https://bun.sh) · **Framework:** [Hono](https://hono.dev) · **AI:** [Vercel AI SDK](https://sdk.vercel.ai) · **License:** [AGPL-3.0](../../../LICENSE)
 
 ## Architecture
 
@@ -156,7 +156,7 @@ bun scripts/build/server.ts --target=all --no-upload
 
 Server releases are GitHub Releases for annotated component tags. They do not build or upload server binaries; GitHub provides the source zip and tarball for the tag.
 
-Bump `packages/browseros-agent/apps/server/package.json` and the matching `bun.lock` entry in a PR, merge it, then tag the merged commit:
+Bump `agent/apps/server/package.json` and the matching `bun.lock` entry in a PR, merge it, then tag the merged commit:
 
 ```bash
 git tag -a agent-server/v0.0.123 -m "BrowserOS Server - v0.0.123"

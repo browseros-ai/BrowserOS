@@ -29,7 +29,7 @@ BrowserOS unless given `--hosted-mode`. An initial run has `init.page = null`; `
 all existing tabs, including the launch tab. The lazy default page opens when the SDK needs it.
 
 The isolated N-API crate is `../neo-playwright-tests/node/claw-addon` (its own workspace and
-lockfile, seeded from the agent lock). From `packages/browseros-agent`:
+lockfile, seeded from the agent lock). From `agent`:
 
 ```sh
 cargo build --release --locked --manifest-path crates/neo-sdk/neo-playwright-tests/node/claw-addon/Cargo.toml
@@ -369,10 +369,10 @@ A built-in is a private type in `src/builtins/` that implements `dispatch::Metho
 
 ## Test it
 
-`check.sh` is the gate, and the package's `lint:rust` script. It runs rustfmt with Google's options, the forbidden-dependency check, the SDK image's Python scripts (their tests, an import of each, and ruff where uv is installed), the Bun suites of `neo-playwright-js`, this package's conformance tables and `neo-captcha`'s test bed under the repository's pinned Bun (`BUN=/path/to/bun` names one), a `--locked` resolve of the spec corpus add-on's lock file, clippy with `-D warnings`, and `cargo test`, then clippy and tests again with the `hosted-run` feature, then clippy and `neo-telemetry`'s tests without the `otel` feature, as the add-on builds, all on CI's pinned toolchain. The same rustfmt (with the workspace's defaults), clippy and tests run on every other crate under `crates/neo-sdk` too, such as `neo-takeover` and `neo-trace`; `neo-captcha`'s tests stay out until two flaky ones are fixed (`check.sh` names them). Run it from `packages/browseros-agent`. In a Grove worktree, give it a private build directory, or it waits on the build lock that other worktrees hold:
+`check.sh` is the gate, and the package's `lint:rust` script. It runs rustfmt with Google's options, the forbidden-dependency check, the SDK image's Python scripts (their tests, an import of each, and ruff where uv is installed), the Bun suites of `neo-playwright-js`, this package's conformance tables and `neo-captcha`'s test bed under the repository's pinned Bun (`BUN=/path/to/bun` names one), a `--locked` resolve of the spec corpus add-on's lock file, clippy with `-D warnings`, and `cargo test`, then clippy and tests again with the `hosted-run` feature, then clippy and `neo-telemetry`'s tests without the `otel` feature, as the add-on builds, all on CI's pinned toolchain. The same rustfmt (with the workspace's defaults), clippy and tests run on every other crate under `crates/neo-sdk` too, such as `neo-takeover` and `neo-trace`; `neo-captcha`'s tests stay out until two flaky ones are fixed (`check.sh` names them). Run it from `agent`. In a Grove worktree, give it a private build directory, or it waits on the build lock that other worktrees hold:
 
 ```sh
-CARGO_BUILD_BUILD_DIR="$(git rev-parse --show-toplevel)/packages/browseros-agent/target/build-private" \
+CARGO_BUILD_BUILD_DIR="$(git rev-parse --show-toplevel)/agent/target/build-private" \
   crates/neo-sdk/check.sh
 ```
 

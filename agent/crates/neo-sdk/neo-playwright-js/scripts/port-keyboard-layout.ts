@@ -25,7 +25,7 @@ const agentRoot = resolve(import.meta.dir, '../../../..')
 const crateRoot = resolve(agentRoot, 'crates/neo-sdk/neo-playwright')
 const upstreamServer = 'packages/playwright-core/src/server'
 
-/** One generated file, its path relative to packages/browseros-agent. */
+/** One generated file, its path relative to agent. */
 type Output = { path: string; text: string }
 
 function vendored(path: string): string {

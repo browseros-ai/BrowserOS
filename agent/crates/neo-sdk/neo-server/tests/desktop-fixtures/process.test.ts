@@ -92,10 +92,7 @@ test('CI runs the offline guards and strict typecheck before the source-built br
     'crates/neo-sdk/neo-server/tests/desktop-fixtures/check.ts',
   ]
   for (const path of paths) {
-    const selected = computeAffectedSuites(
-      [],
-      [`packages/browseros-agent/${path}`],
-    )
+    const selected = computeAffectedSuites([], [`agent/${path}`])
     expect(
       selected.some((entry) => entry.suite === 'sdk-desktop-fixtures'),
     ).toBe(true)
@@ -108,7 +105,7 @@ test('CI runs the offline guards and strict typecheck before the source-built br
       },
       { name: '@browseros/neo-server', path: 'crates/neo-sdk/neo-server' },
     ],
-    paths.map((path) => `packages/browseros-agent/${path}`),
+    paths.map((path) => `agent/${path}`),
   )
   expect(
     selected.filter((entry) => entry.suite === 'sdk-desktop-fixtures'),
@@ -118,10 +115,7 @@ test('CI runs the offline guards and strict typecheck before the source-built br
       selected.some((entry) => entry.suite === name),
     ),
   )
-  const full = computeAffectedSuites(
-    [],
-    ['packages/browseros-agent/ci/affected-suites.ts'],
-  )
+  const full = computeAffectedSuites([], ['agent/ci/affected-suites.ts'])
   expect(full).toEqual(Object.values(SUITES))
 })
 

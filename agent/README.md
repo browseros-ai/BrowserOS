@@ -1,13 +1,13 @@
 # BrowserOS Agent
 
-The agent platform behind [BrowserOS neo](../../README.md): `claw-app` plus `claw-server`.
+The agent platform behind [BrowserOS neo](../README.md): `claw-app` plus `claw-server`.
 
 ## Start here instead
 
 Setup, the dev loop, what each project is built with, and where the code lives are all in the contributing guides. This file does not repeat them.
 
 - **[Contributing to BrowserOS neo](CONTRIBUTING.md)**
-- **[Root contributing guide](../../CONTRIBUTING.md)** for the browser build, the CLA and PR conventions
+- **[Root contributing guide](../CONTRIBUTING.md)** for the browser build, the CLA and PR conventions
 
 What follows is reference material for people already set up: how environment configuration works, how the server is configured at startup, and how production artifacts are built.
 
@@ -111,4 +111,4 @@ Both MCP suites skip unless `BROWSEROS_BINARY` points at a browser executable.
 
 ## License
 
-AGPL-3.0, same as the rest of the repo. See [LICENSE](../../LICENSE).
+AGPL-3.0, same as the rest of the repo. See [LICENSE](../LICENSE).

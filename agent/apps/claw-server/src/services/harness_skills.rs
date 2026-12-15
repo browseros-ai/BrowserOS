@@ -288,7 +288,7 @@ mod tests {
     fn the_hand_installed_guide_changes_only_inside_its_ultrafast_section()
     -> Result<(), Box<dyn std::error::Error>> {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../../skills/browseros-neo/SKILL.md");
+            .join("../../../skills/browseros-neo/SKILL.md");
         let content = fs::read_to_string(&path)?;
         let start = content
             .find(ROOT_ULTRAFAST_HEADING)

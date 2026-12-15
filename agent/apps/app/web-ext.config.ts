@@ -16,7 +16,7 @@ const configDir = dirname(fileURLToPath(import.meta.url))
 /** Returns a worktree-scoped Chromium profile for local BrowserOS dev runs. */
 function defaultChromiumProfile(): string {
   const agentRoot = resolve(configDir, '../..')
-  const worktreeRoot = resolve(agentRoot, '../..')
+  const worktreeRoot = resolve(agentRoot, '..')
   const label = sanitizeProfileLabel(basename(worktreeRoot)) || 'repo'
   const key = createHash('sha256').update(agentRoot).digest('hex').slice(0, 8)
   return join(tmpdir(), `browseros-dev-${label}-${key}`)

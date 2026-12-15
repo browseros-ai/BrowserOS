@@ -119,9 +119,7 @@ describe('resolveImage', () => {
   test('a checkout that changes a build input must name its image', async () => {
     const { deps } = machine({
       images: ['neo-sdk:0.53.0.1-d097e1778-arm64'],
-      changedInputs: [
-        'packages/browseros-agent/crates/neo-sdk/neo-server/src/app.rs',
-      ],
+      changedInputs: ['agent/crates/neo-sdk/neo-server/src/app.rs'],
     })
     await expect(resolveImage(undefined, deps)).rejects.toThrow(
       /changes Neo's build inputs .*pass --image/,

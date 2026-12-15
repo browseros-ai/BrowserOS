@@ -17,7 +17,7 @@ matching `bun run build:*` command.
 
 ## Live browser tests
 
-For standalone tests that read `BROWSEROS_CDP_PORT`, run from `packages/browseros-agent`,
+For standalone tests that read `BROWSEROS_CDP_PORT`, run from `agent`,
 keeping the test's own command and flags:
 
 ```sh
@@ -38,7 +38,7 @@ For browser overrides or run artifacts, read [the live-test guide](CONTRIBUTING.
 ## Remote heavy jobs
 
 Heavy jobs can run on a shared Linux pool instead of this machine. With a client profile from
-the pool's administrator, run them from `packages/browseros-agent` in place of the local command:
+the pool's administrator, run them from `agent` in place of the local command:
 
 ```sh
 bun run remote gate            # crates/neo-sdk/check.sh
@@ -48,7 +48,7 @@ bun run remote run -- <cmd>    # any other command
 bun run remote queue           # jobs running and waiting
 ```
 
-It uploads `packages/browseros-agent` as the working tree has it, uncommitted and untracked files
+It uploads `agent` as the working tree has it, uncommitted and untracked files
 included; Git metadata, ignored files, `.env*`, key and credential files, and agent state stay
 behind. Everything else goes verbatim: take out any token written inline in a file first, and
 send only code you trust, since the machines are shared.

@@ -1854,7 +1854,7 @@ class GitHubSuiteBackend:
     def merge_pull_request(self, number: int, expected_head_sha: str) -> str:
         script = (
             self.repo_root
-            / "packages/browseros-agent/scripts/release/merge-release-pr.sh"
+            / "agent/scripts/release/merge-release-pr.sh"
         )
         environment = {**os.environ, "GITHUB_REPOSITORY": self.repo}
         subprocess.run(

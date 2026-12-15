@@ -16,7 +16,7 @@ from types import SimpleNamespace
 
 HERE = Path(__file__).resolve().parent
 AGENT = HERE.parent.parent
-REPO = AGENT.parent.parent
+REPO = AGENT.parent
 spec = importlib.util.spec_from_file_location("remote", HERE / "remote.py")
 remote = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(remote)
@@ -665,16 +665,16 @@ class TransferTests(unittest.TestCase):
         subprocess.run(["git", "init", "--quiet", self.repo], check=True)
         self.write(".gitignore", "node_modules/\ntarget/\n")
         self.write(".github/workflows/test.yml", "toolchain: 1.98.0\n")
-        self.write("packages/browseros-agent/src/target/mod.rs", "// valid Rust source\n")
-        self.write("packages/browseros-agent/src/credentials.rs", "// valid Rust source\n")
+        self.write("agent/src/target/mod.rs", "// valid Rust source\n")
+        self.write("agent/src/credentials.rs", "// valid Rust source\n")
         subprocess.run(["git", "-C", self.repo, "add", "--force", "."], check=True)
         subprocess.run(["git", "-C", self.repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
                         "commit", "--quiet", "-m", "fixture"], check=True)
-        self.write("packages/browseros-agent/src/credentials.rs", "// uncommitted working bytes\n")
+        self.write("agent/src/credentials.rs", "// uncommitted working bytes\n")
         for path in (".env", ".llm/private.txt", ".scratch/private.txt", "secret.key", "credentials.json",
                      ".npmrc", ".netrc", ".ssh/config", ".docker/config.json",
                      "node_modules/dependency.js", "target/debug/output"):
-            self.write("packages/browseros-agent/" + path, "excluded\n")
+            self.write("agent/" + path, "excluded\n")
 
     def write(self, relative, text):
         path = self.repo / relative
@@ -687,7 +687,7 @@ class TransferTests(unittest.TestCase):
         self.assertEqual(4, metadata["files"])
         self.assertEqual("node_modules/\ntarget/\n", (self.frozen / ".gitignore").read_text())
         self.assertEqual("// uncommitted working bytes\n",
-                         (self.frozen / "packages/browseros-agent/src/credentials.rs").read_text())
+                         (self.frozen / "agent/src/credentials.rs").read_text())
         self.assertFalse((self.frozen / ".git").exists())
         remote.index_snapshot(self.frozen)
         files = remote.manifest(CRABBOX, self.frozen, self.config)
@@ -695,33 +695,33 @@ class TransferTests(unittest.TestCase):
 
     def test_workspace_policy_keeps_nested_editor_settings_out_of_transfer(self):
         policy = Path(__file__).resolve().parents[2] / ".gitignore"
-        self.write("packages/browseros-agent/.gitignore", policy.read_text())
-        paths = ["packages/browseros-agent/.vscode/settings.json",
-                 "packages/browseros-agent/crates/example/.vscode/settings.json"]
+        self.write("agent/.gitignore", policy.read_text())
+        paths = ["agent/.vscode/settings.json",
+                 "agent/crates/example/.vscode/settings.json"]
         for path in paths:
             self.write(path, "untracked editor settings\n")
         remote.freeze(CRABBOX, self.repo, self.frozen, self.config)
         for path in paths:
             self.assertFalse((self.frozen / path).exists(), path)
-        self.assertTrue((self.frozen / "packages/browseros-agent/src/target/mod.rs").is_file())
+        self.assertTrue((self.frozen / "agent/src/target/mod.rs").is_file())
 
     def test_selected_symlink_is_rejected(self):
-        path = self.repo / "packages/browseros-agent/leak"
+        path = self.repo / "agent/leak"
         path.symlink_to(self.repo / ".git/config")
         with self.assertRaises(remote.Failure):
             remote.freeze(CRABBOX, self.repo, self.frozen, self.config)
 
     def track_link(self, name, target):
-        path = self.repo / "packages/browseros-agent" / name
+        path = self.repo / "agent" / name
         path.symlink_to(target)
         subprocess.run(["git", "-C", str(self.repo), "add", "--force", "--", str(path)], check=True)
         return path
 
     def test_tracked_relative_link_materializes_only_selected_working_bytes(self):
-        self.write("packages/browseros-agent/CLAUDE.md", "selected dirty instructions\n")
+        self.write("agent/CLAUDE.md", "selected dirty instructions\n")
         self.track_link("AGENTS.md", "CLAUDE.md")
         metadata = remote.freeze(CRABBOX, self.repo, self.frozen, self.config)
-        copied = self.frozen / "packages/browseros-agent/AGENTS.md"
+        copied = self.frozen / "agent/AGENTS.md"
         self.assertFalse(copied.is_symlink())
         self.assertEqual("selected dirty instructions\n", copied.read_text())
         remote.index_snapshot(self.frozen)
@@ -730,15 +730,15 @@ class TransferTests(unittest.TestCase):
         self.assertEqual(metadata["bytes"], sum(row["bytes"] for row in files))
 
     def test_tracked_relative_link_chain_is_materialized(self):
-        self.write("packages/browseros-agent/CLAUDE.md", "approved\n")
+        self.write("agent/CLAUDE.md", "approved\n")
         self.track_link("instructions.md", "CLAUDE.md")
         self.track_link("AGENTS.md", "instructions.md")
         remote.freeze(CRABBOX, self.repo, self.frozen, self.config)
-        self.assertEqual("approved\n", (self.frozen / "packages/browseros-agent/AGENTS.md").read_text())
+        self.assertEqual("approved\n", (self.frozen / "agent/AGENTS.md").read_text())
 
     def test_tracked_absolute_escaping_and_excluded_targets_are_refused(self):
-        for target in (str(self.repo / "packages/browseros-agent/src/credentials.rs"),
-                       "../../.git/config", "../../unselected.txt", ".env"):
+        for target in (str(self.repo / "agent/src/credentials.rs"),
+                       "../.git/config", "../unselected.txt", ".env"):
             with self.subTest(target=target):
                 link = self.track_link("AGENTS.md", target)
                 try:
@@ -748,18 +748,18 @@ class TransferTests(unittest.TestCase):
                     link.unlink()
 
     def test_untracked_internal_link_is_refused(self):
-        (self.repo / "packages/browseros-agent/AGENTS.md").symlink_to("src/credentials.rs")
+        (self.repo / "agent/AGENTS.md").symlink_to("src/credentials.rs")
         with self.assertRaises(remote.Failure):
             remote.freeze(CRABBOX, self.repo, self.frozen, self.config)
 
     def test_retargeting_a_link_during_freeze_is_refused(self):
-        self.write("packages/browseros-agent/CLAUDE.md", "approved instructions\n")
+        self.write("agent/CLAUDE.md", "approved instructions\n")
         link = self.track_link("AGENTS.md", "CLAUDE.md")
         original = Path.read_bytes
 
         def retarget(path):
             data = original(path)
-            if path == self.repo / "packages/browseros-agent/CLAUDE.md":
+            if path == self.repo / "agent/CLAUDE.md":
                 link.unlink(); link.symlink_to("src/credentials.rs")
             return data
 
@@ -768,8 +768,8 @@ class TransferTests(unittest.TestCase):
                 remote.freeze(CRABBOX, self.repo, self.frozen, self.config)
 
     def test_parent_traversal_cannot_hide_a_directory_symlink_or_excluded_hop(self):
-        self.write("packages/browseros-agent/CLAUDE.md", "approved\n")
-        agent = self.repo / "packages/browseros-agent"
+        self.write("agent/CLAUDE.md", "approved\n")
+        agent = self.repo / "agent"
         shutil.rmtree(agent / ".scratch")
         (agent / ".scratch").symlink_to(self.repo / ".git", target_is_directory=True)
         self.track_link("AGENTS.md", ".scratch/../CLAUDE.md")
@@ -777,10 +777,10 @@ class TransferTests(unittest.TestCase):
             remote.freeze(CRABBOX, self.repo, self.frozen, self.config)
 
     def test_relative_parent_link_within_selected_directories_is_allowed(self):
-        self.write("packages/browseros-agent/CLAUDE.md", "approved\n")
+        self.write("agent/CLAUDE.md", "approved\n")
         self.track_link("src/AGENTS.md", "../CLAUDE.md")
         remote.freeze(CRABBOX, self.repo, self.frozen, self.config)
-        self.assertEqual("approved\n", (self.frozen / "packages/browseros-agent/src/AGENTS.md").read_text())
+        self.assertEqual("approved\n", (self.frozen / "agent/src/AGENTS.md").read_text())
 
     def test_legacy_image_manifest_adds_only_its_five_declared_inputs(self):
         for path in remote.LEGACY_SUPERVISOR:
@@ -797,7 +797,7 @@ class TransferTests(unittest.TestCase):
         self.assertFalse(any(path.endswith(("other.txt", ".env")) for path in selected))
 
     def test_private_key_in_ordinary_source_name_is_rejected(self):
-        self.write("packages/browseros-agent/src/ordinary.txt", "-----BEGIN " + "OPENSSH PRIVATE KEY-----\nopaque\n")
+        self.write("agent/src/ordinary.txt", "-----BEGIN " + "OPENSSH PRIVATE KEY-----\nopaque\n")
         with self.assertRaises(remote.Failure):
             remote.freeze(CRABBOX, self.repo, self.frozen, self.config)
 
@@ -806,7 +806,7 @@ class TransferTests(unittest.TestCase):
 
         def edit_after_read(path):
             data = original(path)
-            if path == self.repo / "packages/browseros-agent/src/credentials.rs":
+            if path == self.repo / "agent/src/credentials.rs":
                 path.write_text("// edited while snapshotting\n")
             return data
 
@@ -820,7 +820,7 @@ class MetadataTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
-        self.agent = self.root / "packages/browseros-agent"
+        self.agent = self.root / "agent"
         self.docker = self.agent / "crates/neo-sdk/neo-server/docker"
         self.docker.mkdir(parents=True)
         for name in ("build.sh", "browser.lock"):

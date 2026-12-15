@@ -245,7 +245,7 @@ function isRustPackage(path: string): boolean {
   )
 }
 
-const AGENT = 'packages/browseros-agent/'
+const AGENT = 'agent/'
 
 // SDK browser contracts follow their own inputs, independently of the workspace-wide
 // Rust suites. Core/CDP are linked; MCP is an explicit shared compatibility watch.
@@ -388,7 +388,7 @@ function readAffectedPackages(): AffectedPackage[] {
 function readChangedFiles(base: string): string[] {
   const range = base ? `${base}...HEAD` : 'HEAD'
   // Repo-root-relative paths (no --relative) so `.github/**` harness changes
-  // outside packages/browseros-agent are visible to isHarnessChange.
+  // outside agent are visible to isHarnessChange.
   const raw = execFileSync('git', ['diff', '--name-only', range], {
     encoding: 'utf8',
   })

@@ -2,7 +2,7 @@
  * Whether this tool's packages are installed, and current, checked before the viewer loads any of
  * them or starts any container.
  *
- * A fresh checkout has none until `bun install` runs in `packages/browseros-agent`; a checkout
+ * A fresh checkout has none until `bun install` runs in `agent`; a checkout
  * pulled after the tool gained a package has it missing; one pulled after a version bump has it
  * stale. Each fails late and cryptically otherwise ("Bundle failed"). The check reads the tool's
  * own package.json for what it needs and `bun.lock` for the versions it must have. When something

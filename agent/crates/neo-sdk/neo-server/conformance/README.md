@@ -58,8 +58,8 @@ export PLAYWRIGHT_SRC=/absolute/path/to/playwright
 export CONFORMANCE_OUTPUT=/absolute/private/results
 export CONFORMANCE_DATA=/absolute/private/data
 mkdir -p "$CONFORMANCE_OUTPUT" "$CONFORMANCE_DATA"
-docker compose --project-name <run-prefix> -f packages/browseros-agent/crates/neo-sdk/neo-server/conformance/compose.yaml build
-docker compose --project-name <run-prefix> -f packages/browseros-agent/crates/neo-sdk/neo-server/conformance/compose.yaml run --rm conformance
+docker compose --project-name <run-prefix> -f agent/crates/neo-sdk/neo-server/conformance/compose.yaml build
+docker compose --project-name <run-prefix> -f agent/crates/neo-sdk/neo-server/conformance/compose.yaml run --rm conformance
 ```
 
 No host ports are published. Each run owns its profiles, short Unix socket, bearer token, children

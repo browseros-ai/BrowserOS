@@ -169,7 +169,7 @@ jobs:
 
             # The merged snapshot is the durability barrier. A later R2 failure
             # is retryable; publishing before this returns would recreate drift.
-            packages/browseros-agent/scripts/release/commit-update-snapshot.sh \
+            agent/scripts/release/commit-update-snapshot.sh \
               "$DEFAULT_BRANCH" \
               "chore(release): update extension ${feed_channel} feeds" \
               "${snapshot_paths[@]}"

@@ -5,7 +5,7 @@ passes remain a separate verdict. No tests are translated into SDK calls.
 
 ## Running
 
-From `packages/browseros-agent`:
+From `agent`:
 
 ```sh
 bun run test:neo-spec                          # every spec on Neo (claw engine, 4 workers)
@@ -318,8 +318,8 @@ properties, shadow DOM text and select values through labels. Missing product
 ## Tests and reports
 
 ```sh
-node --test packages/browseros-agent/crates/neo-sdk/neo-playwright-tests/node/*.test.mjs packages/browseros-agent/crates/neo-sdk/neo-playwright-tests/node/report/*.test.mjs
-node packages/browseros-agent/crates/neo-sdk/neo-playwright-tests/node/report/report.mjs --neo <claw-run-dir> --reference <reference-run-dir> --bridge <cases.jsonl> --out .llm/report.md --json .llm/verdicts.jsonl
+node --test agent/crates/neo-sdk/neo-playwright-tests/node/*.test.mjs agent/crates/neo-sdk/neo-playwright-tests/node/report/*.test.mjs
+node agent/crates/neo-sdk/neo-playwright-tests/node/report/report.mjs --neo <claw-run-dir> --reference <reference-run-dir> --bridge <cases.jsonl> --out .llm/report.md --json .llm/verdicts.jsonl
 ```
 
 Real-browser tests require `NEO_E2E_BROWSER`; the Claw fixture test also requires its

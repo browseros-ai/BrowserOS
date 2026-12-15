@@ -70,7 +70,7 @@ class ExtensionSpec:
 EXTENSION_SPECS: Tuple[ExtensionSpec, ...] = (
     ExtensionSpec(
         name="agent",
-        source=InRepoSource(path="packages/browseros-agent"),
+        source=InRepoSource(path="agent"),
         # bun ci (frozen lockfile) for in-repo builds: a release must not
         # resolve fresh deps or mutate the working-tree lockfile.
         pre_build="bun ci",
@@ -119,7 +119,7 @@ EXTENSION_SPECS: Tuple[ExtensionSpec, ...] = (
     ),
     ExtensionSpec(
         name="browserclaw",
-        source=InRepoSource(path="packages/browseros-agent"),
+        source=InRepoSource(path="agent"),
         pre_build="bun ci",
         build="bun run --filter @browseros/claw-app build",
         dist_path="apps/claw-app/dist/chrome-mv3",

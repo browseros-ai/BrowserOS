@@ -12,7 +12,7 @@ import { isAlive, launchBrowser, stopBrowser } from './browser.mjs'
 function output(prefix) {
   const root =
     process.env.NEO_NODE_OUTPUT_DIR ||
-    path.resolve(agent, '../../.llm/neo-node-results')
+    path.resolve(agent, '../.llm/neo-node-results')
   fs.mkdirSync(root, { recursive: true })
   return fs.mkdtempSync(path.join(root, prefix))
 }

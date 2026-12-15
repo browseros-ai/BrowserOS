@@ -1,6 +1,6 @@
 # Contributing to BrowserOS neo
 
-The agent platform for [BrowserOS neo](../../README.md), the browser your agents drive. Start at the [root contributing guide](../../CONTRIBUTING.md) if you have not already, then come back here.
+The agent platform for [BrowserOS neo](../README.md), the browser your agents drive. Start at the [root contributing guide](../CONTRIBUTING.md) if you have not already, then come back here.
 
 ## What you will be working on
 
@@ -31,7 +31,7 @@ The interactive dev supervisor is macOS only today. The live-test launcher below
 ## Setup
 
 ```bash
-cd packages/browseros-agent
+cd agent
 bun install
 cp .env.development.example .env.development
 ```
@@ -338,4 +338,4 @@ tools/dev/               the Go dev supervisor
 
 [Discord](https://discord.gg/YKwjt5vuKr) · [Slack](https://dub.sh/browserOS-slack) · [Discussions](https://github.com/browseros-ai/BrowserOS/discussions)
 
-PR conventions, the CLA, and the browser build all live in the [root contributing guide](../../CONTRIBUTING.md).
+PR conventions, the CLA, and the browser build all live in the [root contributing guide](../CONTRIBUTING.md).

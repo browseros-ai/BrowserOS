@@ -2,7 +2,7 @@ import { describe, expect, it } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 
-const repoRoot = resolve(import.meta.dir, '../../../..')
+const repoRoot = resolve(import.meta.dir, '../../..')
 const workflow = readFileSync(
   resolve(repoRoot, '.github/workflows/release-extensions.yml'),
   'utf8',
@@ -105,9 +105,7 @@ describe('release-extensions workflow', () => {
   it('builds and attaches the immutable CRX before optional finalization', () => {
     const build = section('  build:', '  preflight_alpha:')
     expect(build).toContain('browseros ext release')
-    expect(build).toContain(
-      'bun-version-file: packages/browseros-agent/package.json',
-    )
+    expect(build).toContain('bun-version-file: agent/package.json')
     expect(build).toContain('--source-sha "$RELEASE_SHA"')
     expect(build).toContain('gh release upload')
     expect(build).toContain('needs.prepare.outputs.version')
@@ -248,7 +246,7 @@ describe('release-extensions workflow', () => {
       `              release extensions "\${args[@]}"`,
     ].join('\n')
     const commitCommand = [
-      'packages/browseros-agent/scripts/release/commit-update-snapshot.sh \\',
+      'agent/scripts/release/commit-update-snapshot.sh \\',
       '              "$DEFAULT_BRANCH" \\',
       `              "chore(release): update extension \${feed_channel} feeds" \\`,
       `              "\${snapshot_paths[@]}"`,

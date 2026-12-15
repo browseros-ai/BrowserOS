@@ -27,13 +27,13 @@ crates/neo-sdk/neo-server/docker/build.sh --platform linux/arm64   # a dev Mac
 crates/neo-sdk/neo-server/docker/build.sh --platform linux/amd64   # host containers
 ```
 
-Run either command from `packages/browseros-agent`. Buildx exports the standalone viewer's
+Run either command from `agent`. Buildx exports the standalone viewer's
 release files to a temporary directory and supplies it as the `slimviewer` context for the
 second build. The viewer and OpenH264 compile on the target CPU. The server uses zig to
 cross-compile on the build CPU. Cargo keeps a separate build cache for each target architecture.
 
 The tag is `neo-sdk:<browser>-<commit>-<arch>`, with `-dirty` before the arch when
-`packages/browseros-agent` (which holds every input) has uncommitted changes. `build.sh` prints `TAG=`, `IMAGE_ID=` and the
+`agent` (which holds every input) has uncommitted changes. `build.sh` prints `TAG=`, `IMAGE_ID=` and the
 image's `provenance.json`.
 
 That cache never decides which server an image gets. Cargo judges freshness by file mtimes, so a
@@ -105,7 +105,7 @@ viewer and a trace UI over the host API, and `dev.sh run` to send scripts. `smok
 | `NEO_MCP_REMOTE` | `false` | `false`: the browser's MCP ports refuse every peer but loopback. `true` is needed to publish 9010, and admits every peer that can route to the container. |
 | `NEO_SLIMVIEWER` | `true` | Starts the phone viewer when installed. Set to `0` to disable it. |
 | `BROWSEROS_CAPSOLVER_API_KEY_FILE`, `BROWSEROS_2CAPTCHA_API_KEY_FILE` | `/home/neo/.config/browseros/captcha/capsolver-api-key`, `…/2captcha-api-key` | CAPTCHA provider keys, read if the files exist. The published image carries both; a local or pull request build none ([CAPTCHA keys](#captcha-keys)). |
-| `NEO_SCREEN`, `NEO_SANDBOX`, `NEO_SOFTWARE_GRAPHICS`, `NEO_DISABLE_BROWSEROS_EXTENSIONS`, `NEO_ARGS`, `NEO_DOWNLOAD_DIR`, `TZ` | as the Neo image | The same meaning as in [the Neo image's README](../../../../../../browser/docker/neo/README.md). The browser always runs with `--disable-back-forward-cache`, as Playwright launches Chromium; `NEO_ARGS` adds to it. |
+| `NEO_SCREEN`, `NEO_SANDBOX`, `NEO_SOFTWARE_GRAPHICS`, `NEO_DISABLE_BROWSEROS_EXTENSIONS`, `NEO_ARGS`, `NEO_DOWNLOAD_DIR`, `TZ` | as the Neo image | The same meaning as in [the Neo image's README](../../../../../browser/docker/neo/README.md). The browser always runs with `--disable-back-forward-cache`, as Playwright launches Chromium; `NEO_ARGS` adds to it. |
 | `NEO_CLEAR_SESSIONS` | `false` | `true`: before every start of the browser, the entrypoint removes the profile's saved sessions, `/data/profile/Default/Sessions`, where values typed into pages rest ([Saved sessions](#saved-sessions)). |
 | `BROWSERCLAW_HOSTED_MODE` | `1` | Must stay `1`. It also starts the browser with `--disable-browseros-metrics` ([Product analytics](#product-analytics)). |
 
@@ -332,7 +332,7 @@ cached layer, and a keyless build never mounts a key at all.
 ## Use it from a host
 
 ```sh
-# in a BrowserOS checkout, packages/browseros-agent
+# in a BrowserOS checkout, agent
 crates/neo-sdk/neo-server/docker/build.sh --platform linux/amd64
 # in the host's Dockerfile
 FROM neo-sdk:0.53.0.1-<commit>-amd64

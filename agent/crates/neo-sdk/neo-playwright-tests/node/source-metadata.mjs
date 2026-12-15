@@ -21,9 +21,8 @@ export function sourceMetadata(agent, environment = process.env) {
         'Snapshot metadata requires a root, full revision and true/false dirty flag',
       )
     if (
-      fs.realpathSync(
-        path.join(environment.NEO_SDK_SOURCE_ROOT, 'packages/browseros-agent'),
-      ) !== fs.realpathSync(agent)
+      fs.realpathSync(path.join(environment.NEO_SDK_SOURCE_ROOT, 'agent')) !==
+      fs.realpathSync(agent)
     )
       throw new Error('Snapshot root does not contain the spec runner')
     return {

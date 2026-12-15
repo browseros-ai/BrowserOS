@@ -6,7 +6,7 @@ FROM oven/bun:1.4.2 AS bun
 FROM rust:1.98.0-bookworm AS builder
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
-WORKDIR /repo/packages/browseros-agent
+WORKDIR /repo/agent
 COPY . /repo
 ARG SERVER_PACKAGE=neo-server
 RUN bun install --frozen-lockfile --ignore-scripts
@@ -25,13 +25,13 @@ ENTRYPOINT ["/usr/local/bin/node"]
 FROM rig AS conformance
 # Copy only runtime inputs. Rust intermediates and unrelated app workspaces do not belong in
 # the runner image; retaining them makes artifacts unnecessarily large.
-COPY --from=builder /repo/packages/browseros-agent/node_modules /repo/packages/browseros-agent/node_modules
-COPY --from=builder /repo/packages/browseros-agent/crates/neo-sdk /repo/packages/browseros-agent/crates/neo-sdk
-COPY --from=builder /repo/packages/browseros-agent/target/debug/browseros-claw-sdk /repo/packages/browseros-agent/target/debug/browseros-claw-sdk
-COPY --from=builder /repo/packages/browseros-agent/target/debug/examples/conformance_compile /repo/packages/browseros-agent/target/debug/examples/conformance_compile
-ENV NEO_BINARY=/repo/packages/browseros-agent/target/debug/browseros-claw-sdk \
+COPY --from=builder /repo/agent/node_modules /repo/agent/node_modules
+COPY --from=builder /repo/agent/crates/neo-sdk /repo/agent/crates/neo-sdk
+COPY --from=builder /repo/agent/target/debug/browseros-claw-sdk /repo/agent/target/debug/browseros-claw-sdk
+COPY --from=builder /repo/agent/target/debug/examples/conformance_compile /repo/agent/target/debug/examples/conformance_compile
+ENV NEO_BINARY=/repo/agent/target/debug/browseros-claw-sdk \
     BROWSEROS_APP=/usr/bin/browserclaw PLAYWRIGHT_SRC=/playwright CONFORMANCE_OUTPUT=/results
-WORKDIR /repo/packages/browseros-agent
+WORKDIR /repo/agent
 ARG SOURCE_SHA
 ARG NEO_IMAGE
 ENV NEO_GIT_SHA=${SOURCE_SHA} BROWSEROS_ARTIFACT=${NEO_IMAGE}

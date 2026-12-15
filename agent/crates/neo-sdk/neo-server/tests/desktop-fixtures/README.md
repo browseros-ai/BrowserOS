@@ -2,7 +2,7 @@
 
 This suite executes 256 expanded desktop contracts through the SDK's real MCP `run` tool: the frozen 212-row import plus 44 authored SDK rulings. The current policy expects 251 passes and five strict expected failures; counts follow `cases/requirements.ts` as assigned fixes promote existing failures. `capture-io-017` is a passing iframe download contract. `read-eval-021` passes by verifying the intended script exception.
 
-From `packages/browseros-agent`, run the full suite on the Linux pool:
+From `agent`, run the full suite on the Linux pool:
 
 ```sh
 bun run remote run -- sh -c 'bun ci && bun crates/neo-sdk/neo-server/tests/desktop-fixtures/check.ts --run'

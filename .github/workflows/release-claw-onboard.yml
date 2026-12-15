@@ -172,7 +172,7 @@ jobs:
               echo "No commits since $PREVIOUS_TAG." > "$changelog"
             fi
           fi
-          node packages/browseros-agent/scripts/release/cap-release-changelog.mjs \
+          node agent/scripts/release/cap-release-changelog.mjs \
             --input "$changelog" \
             --output "$notes" \
             --max-entries 15 \
@@ -228,10 +228,10 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version-file: packages/browseros-agent/package.json
+          bun-version-file: agent/package.json
 
       - name: Install browseros-agent dependencies
-        working-directory: packages/browseros-agent
+        working-directory: agent
         run: bun ci
 
       - name: Stamp onboarding artifact version
@@ -239,11 +239,11 @@ jobs:
         run: uv run browseros release component stamp --component claw-onboard --version "$VERSION"
 
       - name: Publish onboarding resources to R2
-        working-directory: packages/browseros-agent
+        working-directory: agent
         run: bun scripts/build/claw-onboard.ts --upload --versioned-only
 
       - name: Attach onboarding zip to GitHub release
-        working-directory: packages/browseros-agent
+        working-directory: agent
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -433,8 +433,8 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
-          package_json="packages/browseros-agent/apps/claw-onboard/package.json"
-          lock="packages/browseros-agent/bun.lock"
+          package_json="agent/apps/claw-onboard/package.json"
+          lock="agent/bun.lock"
           branch="chore-bump-claw-onboard-v${VERSION}"
 
           git fetch origin "$DEFAULT_BRANCH" --no-tags
@@ -458,7 +458,7 @@ jobs:
                 --head "$branch")"
             fi
             head_sha="$(gh pr view "$pr_url" --json headRefOid --jq '.headRefOid')"
-            packages/browseros-agent/scripts/release/merge-release-pr.sh "$pr_url" "$head_sha"
+            agent/scripts/release/merge-release-pr.sh "$pr_url" "$head_sha"
             exit 0
           fi
 
@@ -474,4 +474,4 @@ jobs:
             --body "Reflects the published claw-onboard/v${VERSION} onboarding resources." \
             --base "$DEFAULT_BRANCH" \
             --head "$branch")"
-          packages/browseros-agent/scripts/release/merge-release-pr.sh "$pr_url" "$head_sha"
+          agent/scripts/release/merge-release-pr.sh "$pr_url" "$head_sha"

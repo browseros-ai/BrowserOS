@@ -1,7 +1,7 @@
 # Licences
 
 The slimviewer crate and its web viewer are licensed under AGPL-3.0-or-later.
-The full text is in the repository's [LICENSE](../../../../../../LICENSE).
+The full text is in the repository's [LICENSE](../../../../../LICENSE).
 
 | Encoder | Licence | Build |
 | --- | --- | --- |

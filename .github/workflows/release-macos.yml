@@ -336,7 +336,7 @@ jobs:
 
       - name: Install BrowserOS server dependencies
         if: steps.inputs.outputs.resource_mode == 'source' && steps.inputs.outputs.products == 'browseros'
-        working-directory: ${{ steps.inputs.outputs.browseros_repo }}/packages/browseros-agent
+        working-directory: ${{ steps.inputs.outputs.browseros_repo }}/agent
         run: bun ci
 
       - name: Setup BrowserOS neo server toolchain

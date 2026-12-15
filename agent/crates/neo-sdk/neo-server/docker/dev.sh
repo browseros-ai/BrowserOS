@@ -29,7 +29,7 @@
 #   devkit/examples/check.sh runs the example scripts against the container.
 #
 # Setup, once: Docker, jq, openssl, npx (the gateway runs on Bun 1.4.2), and `bun install` in
-# packages/browseros-agent (the viewer page loads noVNC from the neo-viewer tool's package).
+# agent (the viewer page loads noVNC from the neo-viewer tool's package).
 #
 # Testing a change (for agents): `./dev.sh up`, give the owner the viewer URL, and drive Neo only
 # through `./dev.sh run` (the MCP surface is what ships; Playwright, raw CDP or a headless browser

@@ -9,7 +9,7 @@ import unittest
 
 
 CHECK = Path(__file__).with_name("check-public-names.py")
-REPO = CHECK.resolve().parents[4]
+REPO = CHECK.resolve().parents[3]
 NAMES = (b"zu" + b"zu", b"mirror" + b"d", b"mem" + b"0")
 FILES = (
     b"fill" + b".js", b"login_" + b"fill" + b".js", b"code_" + b"entry" + b".js",
@@ -19,8 +19,8 @@ FILES = (
 PRODUCT_PATHS = (
     "docs/browseros/features/connect-mcps.mdx",
     "docs/browseros/features/use-with-claude-code.mdx",
-    "packages/browseros-agent/apps/app/components/mcp/McpServerIcon.tsx",
-    "packages/browseros-agent/apps/server/src/api/services/klavis/catalog.ts",
+    "agent/apps/app/components/mcp/McpServerIcon.tsx",
+    "agent/apps/server/src/api/services/klavis/catalog.ts",
 )
 
 
@@ -106,7 +106,7 @@ class PublicNamesTest(unittest.TestCase):
         self.write_snapshot()
         env = {**os.environ, "NEO_SDK_SOURCE_ROOT": str(self.root)}
         self.check(0, env)
-        (self.root / "packages/browseros-agent/probe.txt").write_bytes(NAMES[0])
+        (self.root / "agent/probe.txt").write_bytes(NAMES[0])
         self.check(1, env)
         env.pop("NEO_SDK_SOURCE_ROOT")
         self.check(2, env)
@@ -114,7 +114,7 @@ class PublicNamesTest(unittest.TestCase):
     def test_snapshot_skips_dependency_and_cache_directories_from_ignore_files(self):
         (self.root / ".git").rename(self.root / "metadata")
         self.write_snapshot()
-        agent = self.root / "packages/browseros-agent"
+        agent = self.root / "agent"
         (agent / ".gitignore").write_bytes(b"node_modules/\n.cache/\n")
         for relative in ("node_modules/vendor/index.js", "tools/node_modules/vendor/index.js",
                          "tools/.cache/cache.bin"):
@@ -126,7 +126,7 @@ class PublicNamesTest(unittest.TestCase):
     def snapshot_env(self):
         (self.root / ".git").rename(self.root / "metadata")
         self.write_snapshot()
-        for relative in (".gitignore", "packages/browseros-agent/.gitignore"):
+        for relative in (".gitignore", "agent/.gitignore"):
             self.put(relative, (REPO / relative).read_bytes())
         return {**os.environ, "NEO_SDK_SOURCE_ROOT": str(self.root)}
 
@@ -134,7 +134,7 @@ class PublicNamesTest(unittest.TestCase):
         env = self.snapshot_env()
         for relative in ("node_modules/vendor/index.js", "target/debug/output", ".fallow/cache.bin",
                          "tools/.cache/cache.bin", "tools/__pycache__/probe.pyc"):
-            self.put("packages/browseros-agent/" + relative, b"\0" + NAMES[0])
+            self.put("agent/" + relative, b"\0" + NAMES[0])
         self.check(0, env)
 
     def test_snapshot_keeps_authored_directories_and_ignored_individual_files(self):
@@ -143,19 +143,19 @@ class PublicNamesTest(unittest.TestCase):
                          "scripts/env/probe.ts", ".vscode/launch.json", "src/fixture.log", "AGENTS.md",
                          "crates/neo-sdk/neo-playwright/third_party/yaml/browser/dist/probe.js"):
             with self.subTest(relative=relative):
-                path = self.put("packages/browseros-agent/" + relative, NAMES[0])
+                path = self.put("agent/" + relative, NAMES[0])
                 self.check(1, env)
                 path.unlink()
 
     def test_snapshot_scans_source_next_to_ignored_directories_and_honors_nested_anchors(self):
         env = self.snapshot_env()
-        self.put("packages/browseros-agent/apps/server/.gitignore", b"/db/\n")
-        self.put("packages/browseros-agent/apps/server/db/cache.bin", NAMES[0])
-        self.put("packages/browseros-agent/src/.cache/cache.bin", NAMES[0])
+        self.put("agent/apps/server/.gitignore", b"/db/\n")
+        self.put("agent/apps/server/db/cache.bin", NAMES[0])
+        self.put("agent/src/.cache/cache.bin", NAMES[0])
         self.check(0, env)
         for relative in ("src/.cache-reader/probe.py", "src/target.rs", "apps/server/src/lib/db/schema.rs"):
             with self.subTest(relative=relative):
-                path = self.put("packages/browseros-agent/" + relative, NAMES[0])
+                path = self.put("agent/" + relative, NAMES[0])
                 result = self.check(1, env)
                 self.assertIn(relative.encode(), result.stderr)
                 self.assertNotIn(b"cache.bin", result.stderr)
@@ -165,7 +165,7 @@ class PublicNamesTest(unittest.TestCase):
         env = self.snapshot_env()
         excludes = self.put("personal-excludes", b"src/\n")
         config = self.put("personal-config", b"[core]\nexcludesFile = " + os.fsencode(excludes) + b"\n")
-        self.put("packages/browseros-agent/src/probe.py", NAMES[0])
+        self.put("agent/src/probe.py", NAMES[0])
         self.check(1, {**env, "GIT_CONFIG_GLOBAL": str(config), "GIT_CONFIG_COUNT": "1",
                        "GIT_CONFIG_KEY_0": "core.excludesFile", "GIT_CONFIG_VALUE_0": str(excludes)})
 
@@ -175,7 +175,7 @@ class PublicNamesTest(unittest.TestCase):
         self.check(1, env)
 
     def write_snapshot(self):
-        for relative in ("packages/browseros-agent/probe.txt", ".github/workflows/test.yml"):
+        for relative in ("agent/probe.txt", ".github/workflows/test.yml"):
             path = self.root / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"a host")

@@ -721,14 +721,14 @@ class GitHubSuiteBackendTest(unittest.TestCase):
         paths = {
             "browser/BROWSEROS_VERSION",
             "tools/build/bos_build/config/BROWSEROS_BUILD_OFFSET",
-            "packages/browseros-agent/apps/server/package.json",
-            "packages/browseros-agent/apps/app/package.json",
-            "packages/browseros-agent/apps/claw-server/Cargo.toml",
-            "packages/browseros-agent/apps/claw-app/package.json",
-            "packages/browseros-agent/apps/app-onboard/package.json",
-            "packages/browseros-agent/apps/claw-onboard/package.json",
-            "packages/browseros-agent/bun.lock",
-            "packages/browseros-agent/Cargo.lock",
+            "agent/apps/server/package.json",
+            "agent/apps/app/package.json",
+            "agent/apps/claw-server/Cargo.toml",
+            "agent/apps/claw-app/package.json",
+            "agent/apps/app-onboard/package.json",
+            "agent/apps/claw-onboard/package.json",
+            "agent/bun.lock",
+            "agent/Cargo.lock",
             *SUITE_STATE_PATHS,
         }
         for relative in paths:
@@ -769,7 +769,7 @@ class GitHubSuiteBackendTest(unittest.TestCase):
             legacy = replace(
                 current,
                 manifest_path=Path(
-                    "packages/browseros-agent/apps/claw-server-rust/Cargo.toml"
+                    "agent/apps/claw-server-rust/Cargo.toml"
                 ),
                 package_name="claw-server-rust",
             )
@@ -1516,7 +1516,7 @@ class ProductSuiteGitTest(unittest.TestCase):
             # A superficially allowed lockfile path cannot smuggle payload
             # changes into the reservation or its final state.
             self._git(repo, "checkout", "--detach", second.state_sha)
-            lock = repo / "packages/browseros-agent/bun.lock"
+            lock = repo / "agent/bun.lock"
             lock.write_text(lock.read_text() + "\n// unowned payload change\n")
             self._git(repo, "add", ".")
             tree = self._git(repo, "write-tree")

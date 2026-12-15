@@ -8,7 +8,7 @@ the shared human-help tools.
 
 ## Run the tests
 
-From `packages/browseros-agent`, set `BROWSEROS_BINARY` to the BrowserOS executable
+From `agent`, set `BROWSEROS_BINARY` to the BrowserOS executable
 and run both passes:
 
 ```bash
