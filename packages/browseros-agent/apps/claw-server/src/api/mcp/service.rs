@@ -1778,8 +1778,8 @@ impl ServerHandler for ClawMcpService {
 }
 
 impl ClawMcpService {
-    /// Adds the context stamp to a browser tool's result. The tab group is read after the
-    /// call, so a `tabs new` that just created the task's group names it.
+    /// Adds the context stamp to a browser tool's result. A tab group created by grouping that
+    /// finishes after the reply (the first `tabs new`) appears from the next call on.
     async fn stamp_result(
         &self,
         session: &Session,
