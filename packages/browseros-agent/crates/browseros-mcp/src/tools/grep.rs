@@ -201,16 +201,14 @@ fn handler<'a>(
 /// "200 of 200" distinguishable from "200 of 20,000", so a capped sweep is never read as
 /// proof that nothing else matched.
 fn select_matches(haystack: &str, regex: &regex::Regex, limit: usize) -> (Vec<String>, usize) {
-    let matching = haystack
-        .split('\n')
-        .filter(|line| regex.is_match(line))
-        .collect::<Vec<_>>();
-    let total = matching.len();
-    let selected = matching
-        .into_iter()
-        .take(limit)
-        .map(ToString::to_string)
-        .collect();
+    let mut selected = Vec::new();
+    let mut total = 0;
+    for line in haystack.split('\n').filter(|line| regex.is_match(line)) {
+        if selected.len() < limit {
+            selected.push(line.to_string());
+        }
+        total += 1;
+    }
     (selected, total)
 }
 

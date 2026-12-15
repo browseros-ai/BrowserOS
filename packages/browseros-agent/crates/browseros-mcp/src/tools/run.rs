@@ -617,6 +617,9 @@ struct BrowserBridge {
     /// Hooks retain the same view for delayed ownership/grouping work.
     ctx: ToolCtx,
     control: RunControl,
+    /// Lets a tool-backed primitive leave a note in the run's logs when its string
+    /// return cannot carry it, such as a grep capped at its limit.
+    logs: SharedLogs,
 }
 
 enum BrowserCallValue {
@@ -658,7 +661,8 @@ enum JsonValueError<'js> {
 enum ReturnValue {
     Absent,
     Inline(Value, String),
-    Oversized(String),
+    /// The encoded value, kept whole for the saved output, and its display text.
+    Oversized(String, String),
 }
 
 impl RunOutcome {
@@ -666,7 +670,7 @@ impl RunOutcome {
         let (value, return_text, oversized_value) = match returned {
             ReturnValue::Absent => (None, None, None),
             ReturnValue::Inline(value, text) => (Some(value), Some(text), None),
-            ReturnValue::Oversized(encoded) => (None, None, Some(encoded)),
+            ReturnValue::Oversized(encoded, text) => (None, Some(text), Some(encoded)),
         };
         Self {
             ok: true,
@@ -963,6 +967,7 @@ fn install_globals<'js>(
     let bridge = BrowserBridge {
         ctx: tool_ctx,
         control,
+        logs: logs.clone(),
     };
     let call_bridge = {
         let bridge = bridge.clone();
@@ -1641,6 +1646,11 @@ impl BrowserBridge {
         // script wants the markdown from read and the matching lines from grep,
         // not { format, path, contentLength }.
         if matches!(tool_name, "read" | "grep") {
+            // The string is the matching lines only, since scripts split it by line, so a
+            // capped search says so in the run's logs instead of looking complete.
+            if let Some(note) = capped_grep_note(tool_name, result.structured_content.as_ref()) {
+                let _ = push_log(&self.logs, note);
+            }
             return Ok(BrowserCallValue::Json(Value::String(tool_result_text(
                 &result,
             ))));
@@ -1657,6 +1667,19 @@ impl BrowserBridge {
             }
         })
     }
+}
+
+fn capped_grep_note(tool_name: &str, structured: Option<&Value>) -> Option<String> {
+    let structured = structured.filter(|_| tool_name == "grep")?;
+    if structured.get("truncated").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let count = structured.get("count").and_then(Value::as_u64)?;
+    let total = structured.get("totalMatches").and_then(Value::as_u64)?;
+    Some(format!(
+        "grep: showing {count} of {total} matching lines. Raise limit (max {}) or narrow the pattern to see the rest.",
+        crate::constants::GREP_MAX_MATCHES
+    ))
 }
 
 /// Resolves a tool-backed primitive name to its definition. Only the tools that
@@ -1946,9 +1969,6 @@ fn json_safe_value<'js>(
     let Some(encoded) = encoded else {
         return Ok(ReturnValue::Absent);
     };
-    if encoded.len() > MAX_RETURN_VALUE_BYTES {
-        return Ok(ReturnValue::Oversized(encoded));
-    }
     let display: Function<'_> = ctx
         .globals()
         .get("__browserosSafeStringify")
@@ -1958,6 +1978,9 @@ fn json_safe_value<'js>(
         .call((value,))
         .catch(ctx)
         .map_err(JsonValueError::Js)?;
+    if encoded.len() > MAX_RETURN_VALUE_BYTES {
+        return Ok(ReturnValue::Oversized(encoded, return_text));
+    }
     let value = serde_json::from_str(&encoded).map_err(|err| {
         JsonValueError::Js(CaughtError::Error(rquickjs::Error::new_from_js_message(
             "string",
@@ -2348,7 +2371,24 @@ mod tests {
                 deadline: Instant::now() + Duration::from_secs(30),
                 timeout_message: Arc::from("run: timed out"),
             },
+            logs: Arc::new(Mutex::new(CapturedLogs::default())),
         }
+    }
+
+    #[test]
+    fn a_capped_grep_leaves_a_note_and_a_complete_one_does_not() {
+        let capped = json!({ "count": 200, "totalMatches": 12000, "truncated": true });
+        let note = capped_grep_note("grep", Some(&capped));
+        assert_eq!(
+            note.as_deref(),
+            Some(
+                "grep: showing 200 of 12000 matching lines. Raise limit (max 200) or narrow the pattern to see the rest."
+            )
+        );
+        let complete = json!({ "count": 3, "totalMatches": 3, "truncated": false });
+        assert_eq!(capped_grep_note("grep", Some(&complete)), None);
+        assert_eq!(capped_grep_note("read", Some(&capped)), None);
+        assert_eq!(capped_grep_note("grep", None), None);
     }
 
     #[tokio::test]
@@ -3280,6 +3320,25 @@ try {
     }
 
     #[tokio::test]
+    async fn an_oversized_return_previews_like_any_other_return() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut ctx = test_ctx();
+        ctx.output_files =
+            crate::output_store::OutputStore::new(directory.path().join("outputs"), "oversized");
+        let length = MAX_RETURN_VALUE_BYTES + 1;
+        let result = execute_tool(
+            &definition(),
+            json!({ "code": format!("return [{{ a: 'x'.repeat({length}) }}];") }),
+            &ctx,
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        assert!(!result.is_error);
+        assert!(tool_result_text(&result).contains("return: [\n  {\n    \"a\": \"xxx"));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn run_keeps_an_oversized_return_as_a_saved_preview() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
         let mut ctx = test_ctx();
@@ -3295,6 +3354,7 @@ try {
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         assert!(!result.is_error);
         assert!(tool_result_text(&result).contains("Result truncated at 30000 bytes"));
+        assert!(tool_result_text(&result).contains("return: \"xxx"));
         let structured = result
             .structured_content
             .as_ref()
