@@ -137,7 +137,7 @@ pub struct SkillService {
     analytics: Arc<dyn AnalyticsSink>,
     /// Whether this server serves the Playwright run, where a flow written for the old run can
     /// only be replaced whole, never patched.
-    playwright_run: bool,
+    serves_playwright: bool,
 }
 
 impl SkillService {
@@ -150,7 +150,7 @@ impl SkillService {
             mutate: Mutex::new(()),
             flow_writes: Mutex::new(()),
             analytics: Arc::new(NoopAnalyticsSink),
-            playwright_run: false,
+            serves_playwright: false,
         }
     }
 
@@ -162,8 +162,8 @@ impl SkillService {
     }
 
     #[must_use]
-    pub fn with_playwright_run(mut self, playwright_run: bool) -> Self {
-        self.playwright_run = playwright_run;
+    pub fn with_playwright_run(mut self, serves_playwright: bool) -> Self {
+        self.serves_playwright = serves_playwright;
         self
     }
 
@@ -319,7 +319,7 @@ impl SkillService {
                 render_ultrafast_markdown(name, &model.description, &steps, &notes, fast)
             }
             SkillMd::Repair => {
-                let whole_flow = self.playwright_run
+                let whole_flow = self.serves_playwright
                     && crate::services::flow::store::read(&self.skill_dir(name))
                         .ok()
                         .flatten()
