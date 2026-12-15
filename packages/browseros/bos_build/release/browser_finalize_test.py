@@ -214,6 +214,17 @@ class BrowserFinalizationTest(unittest.TestCase):
 
 
 class GitHubDraftBackendTest(unittest.TestCase):
+    def test_historical_receipts_cannot_refresh_a_draft(self) -> None:
+        metadata = _metadata()
+        for receipt in metadata.values():
+            del receipt["patches_sha"]
+        with mock.patch("bos_build.release.browser_finalize.create_github_release") as create:
+            with self.assertRaisesRegex(ValueError, "patches_sha"):
+                GitHubDraftBackend("browseros-ai/BrowserOS").ensure_draft(
+                    _candidate(), metadata
+                )
+        create.assert_not_called()
+
     def test_exact_existing_draft_is_reused_without_asset_transfer(self) -> None:
         expected = sorted(
             filename

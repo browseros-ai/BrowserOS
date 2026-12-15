@@ -281,6 +281,13 @@ class ReleaseContractTest(unittest.TestCase):
         self.assertIn(f"Chromium patches: `{'d' * 40}`", notes)
         self.assertNotIn("## BrowserOS v", notes)
 
+    def test_historical_notes_omit_patch_evidence_but_mixed_receipts_fail(self):
+        del self.metadata["win"]["patches_sha"]
+        notes = generate_release_notes("0.49.0", {"win": self.metadata["win"]})
+        self.assertNotIn("Chromium patches", notes)
+        with self.assertRaisesRegex(ValueError, "patches_sha"):
+            generate_release_notes("0.49.0", self.metadata)
+
 
 # Golden copy of the pre-productization DOWNLOAD_PATH_MAPPING constant —
 # get_download_path_mapping(browseros) must stay byte-identical to it.

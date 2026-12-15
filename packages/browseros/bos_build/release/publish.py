@@ -12,6 +12,7 @@ from .common import (
     PLATFORM_DISPLAY_NAMES,
     fetch_all_release_metadata,
     get_download_path_mapping,
+    require_receipt_patches_sha,
     validate_release_metadata,
 )
 
@@ -50,12 +51,14 @@ class PublishModule(Step):
         workflow_run_id: str = "",
         workflow_run_attempt: str = "",
         linux_arch: Optional[str] = None,
+        patches_sha: Optional[str] = None,
     ):
         self.selected_platforms = platforms or PLATFORMS
         self.allow_missing_platforms = platforms is None
         self.macos_arch = macos_arch
         self.linux_arch = linux_arch
         self.source_sha = source_sha
+        self.patches_sha = patches_sha
         self.workflow_run_id = workflow_run_id
         self.workflow_run_attempt = workflow_run_attempt
 
@@ -100,6 +103,10 @@ class PublishModule(Step):
         loaded_platforms = [
             platform for platform in self.selected_platforms if platform in metadata
         ]
+        if self.patches_sha is not None:
+            require_receipt_patches_sha(
+                {key: metadata[key] for key in loaded_platforms}, self.patches_sha
+            )
         # An explicit architecture binds an exact pair even without provenance
         # flags. None preserves legacy unbound promotion; bound calls default x64.
         if self.linux_arch is not None or any(

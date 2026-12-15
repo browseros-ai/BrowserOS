@@ -358,6 +358,7 @@ def github_create(
             ctx,
             PublishModule(
                 platforms=publish_platforms,
+                patches_sha=ctx.patches_sha,
                 macos_arch=macos_arch,
                 linux_arch=linux_arch,
                 source_sha=source_sha,

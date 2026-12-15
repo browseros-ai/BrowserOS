@@ -340,16 +340,11 @@ def generate_appcast_item(
 </item>"""
 
 
-def generate_release_notes(
-    version: str,
+def require_receipt_patches_sha(
     metadata: Dict[str, Dict],
-    product: Optional[ProductDescriptor] = None,
-    *,
     expected_patches_sha: str | None = None,
 ) -> str:
-    """Render a draft only when its selected receipts prove one patch revision."""
-    # Both draft paths pass only the selected platforms here. Manual drafts
-    # can omit the preflight pin, but still need unanimous receipt evidence.
+    """Require one verified patch revision across the selected platform receipts."""
     revisions = {
         require_patches_sha(release.get("patches_sha")) for release in metadata.values()
     }
@@ -357,7 +352,20 @@ def generate_release_notes(
         revisions.add(require_patches_sha(expected_patches_sha))
     if not metadata or len(revisions) != 1:
         raise ValueError("Release metadata patches_sha mismatch")
-    patches_sha = revisions.pop()
+    return revisions.pop()
+
+
+def generate_release_notes(
+    version: str,
+    metadata: Dict[str, Dict],
+    product: Optional[ProductDescriptor] = None,
+) -> str:
+    """Render notes for current releases or an entirely historical set of receipts."""
+    # This exported renderer also serves readers of pre-split releases. Draft
+    # writers validate evidence separately, before any GitHub operation.
+    patches = ""
+    if any("patches_sha" in receipt for receipt in metadata.values()):
+        patches = f"Chromium patches: `{require_receipt_patches_sha(metadata)}`\n\n"
     product = product or default_product_descriptor()
     chromium_version = "unknown"
     for platform in PLATFORMS:
@@ -369,9 +377,7 @@ def generate_release_notes(
 
 Chromium version: {chromium_version}
 
-Chromium patches: `{patches_sha}`
-
-### Downloads
+{patches}### Downloads
 
 """
     for platform in PLATFORMS:

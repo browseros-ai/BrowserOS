@@ -479,7 +479,7 @@ class LaneManifestCliTest(unittest.TestCase):
         (self.package.patch_root / "series_patches" / "series").write_text("# edit\n")
         result = self._build()
         self.assertEqual(result.exit_code, 1, combined(result))
-        self.assertIn("clean Chromium patches", combined(result))
+        self.assertIn("uncommitted changes", combined(result))
         self.execute.assert_not_called()
 
     def test_upload_rejects_uncommitted_patch_inputs_before_build(self):
@@ -492,7 +492,8 @@ class LaneManifestCliTest(unittest.TestCase):
             "--patch-root", str(self.package.patch_root),
         )
         self.assertEqual(result.exit_code, 1, combined(result))
-        self.assertIn("clean Chromium patches", combined(result))
+        self.assertIn("ignored patch inputs", combined(result))
+        self.assertNotIn("extra.patch", combined(result))
         self.execute.assert_not_called()
 
     def test_lane_rejects_patch_revision_change_during_execution(self):

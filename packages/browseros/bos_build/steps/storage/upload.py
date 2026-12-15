@@ -245,6 +245,8 @@ def merge_release_metadata(existing: Optional[Dict], new: Dict) -> Dict:
         return new
 
     linux = existing.get("platform") == new.get("platform") == "linux"
+    # An older sibling with no patches_sha needs a rebuild. Carrying it into a
+    # new receipt would falsely attribute the new writer's commit to its bytes.
     provenance_fields = (
         "source_sha",
         "patches_sha",

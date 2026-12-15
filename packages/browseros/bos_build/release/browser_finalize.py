@@ -11,7 +11,11 @@ from typing import Mapping, Protocol
 
 from ..core.products import get_product_descriptor
 from .candidate import CandidateRecord
-from .common import generate_release_notes, validate_release_metadata
+from .common import (
+    generate_release_notes,
+    require_receipt_patches_sha,
+    validate_release_metadata,
+)
 from .feeds.render import render_browser_appcast
 from .feeds.spec import browser_feeds_for_product
 from .github import (
@@ -305,6 +309,7 @@ class GitHubDraftBackend:
         product = get_product_descriptor(candidate.product)
         tag = github_release_tag(candidate.browser_version, candidate.product)
         title = f"{product.display_name} v{candidate.browser_version}"
+        require_receipt_patches_sha(metadata)
         notes = generate_release_notes(candidate.browser_version, metadata, product)
         expected_metadata = _expected_asset_metadata(metadata)
         created, result = create_github_release(

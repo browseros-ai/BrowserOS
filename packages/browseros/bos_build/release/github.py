@@ -21,6 +21,7 @@ from .common import (
     generate_release_notes,
     get_repo_from_git,
     check_gh_cli,
+    require_receipt_patches_sha,
     validate_release_metadata,
 )
 
@@ -646,10 +647,11 @@ class GithubModule(Step):
         log_info(f"  Repo: {repo}")
         log_info(f"  Draft: {self.draft}")
 
+        # A chained --publish fetches fresh receipts. Carry the actual draft
+        # revision forward even when a manual invocation omitted the pin.
+        ctx.patches_sha = require_receipt_patches_sha(metadata, self.patches_sha)
         release_title = self.title or f"{ctx.product.display_name} v{tag_version}"
-        notes = generate_release_notes(
-            tag_version, metadata, ctx.product, expected_patches_sha=self.patches_sha
-        )
+        notes = generate_release_notes(tag_version, metadata, ctx.product)
 
         log_info("\nCreating GitHub release...")
         success, result = create_github_release(

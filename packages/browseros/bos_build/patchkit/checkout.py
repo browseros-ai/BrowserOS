@@ -73,18 +73,18 @@ def _require_plain_clone(root: Path) -> None:
         raise ValueError(f"Expected a separate Git clone at {root}")
 
 
-def _pending_work(root: Path) -> str:
+def _pending_work(root: Path, *, include_paths: bool = True) -> str:
     # A normal status may refresh the developer's index even on a refusal.
     changes = _git(
         root, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all"
     )
     if changes:
-        return f"uncommitted changes\n{changes}"
+        return f"uncommitted changes\n{changes}" if include_paths else "uncommitted changes"
     # Status can report a clean tree even with edited files under these flags.
     for entry in git_path_records(root, "ls-files", "-v"):
         if entry[0].islower() or entry[0] == "S":
             flag = "skip-worktree" if entry[0].upper() == "S" else "assume-unchanged"
-            return f"{flag} on {entry[2:]}"
+            return f"{flag} on {entry[2:]}" if include_paths else flag
     return _pending_operation(root / ".git")
 
 
@@ -123,12 +123,18 @@ def release_patches_sha(root: Path) -> str:
     try:
         _require_plain_clone(root)
         head = _git(root, "rev-parse", "--verify", "HEAD^{commit}")
-        # A global ignore rule can hide an extra patch even from status.
-        if _pending_work(root) or git_path_records(
+        # Keep private status lines out of public build logs. Also check for
+        # extra patch inputs hidden from status by global ignore rules.
+        pending = _pending_work(root, include_paths=False)
+        if not pending and git_path_records(
             root, "ls-files", "--others", "--", "CHROMIUM_VERSION", "BASE_COMMIT",
             "chromium_patches", "v8_patches", "series_patches",
         ):
-            raise ValueError("Release evidence requires a clean Chromium patches checkout")
+            pending = "ignored patch inputs"
+        if pending:
+            raise ValueError(
+                f"Release evidence requires a clean Chromium patches checkout ({pending})"
+            )
     except (OSError, RuntimeError) as exc:
         raise ValueError("Cannot verify the Chromium patches checkout") from exc
     return require_patches_sha(head)

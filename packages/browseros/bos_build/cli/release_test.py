@@ -444,6 +444,45 @@ class GithubCreateCliIntegrityTest(unittest.TestCase):
                 self.assertIn("patches_sha", plain_output(result))
                 create.assert_not_called()
 
+    def test_draft_rejects_entirely_legacy_receipts(self):
+        metadata = _github_metadata()
+        del metadata["win"]["patches_sha"]
+        with (
+            self.patches(metadata),
+            mock.patch.object(github_module, "create_github_release") as create,
+        ):
+            result = self.invoke_create()
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertIn("patches_sha", plain_output(result))
+        create.assert_not_called()
+
+    def test_chained_publish_rechecks_the_draft_pin_before_copying(self):
+        changed = _github_metadata()
+        changed["win"]["patches_sha"] = "d" * 40
+        for args in ((), ("--patches-sha", "c" * 40)):
+            with (
+                self.subTest(args=args),
+                self.patches(),
+                mock.patch.object(
+                    github_module, "create_github_release", return_value=(True, "draft")
+                ) as create,
+                mock.patch.object(publish_module, "BOTO3_AVAILABLE", True),
+                mock.patch.object(
+                    publish_module, "fetch_all_release_metadata", return_value=changed
+                ) as refetch,
+                mock.patch.object(publish_module, "get_r2_client") as client,
+                mock.patch.object(publish_module, "copy_to_download_path") as copy,
+            ):
+                result = self.invoke_create(
+                    "--platforms", "windows", "--skip-upload", "--publish", *args
+                )
+                create.assert_called_once()
+                refetch.assert_called_once()
+                self.assertNotEqual(result.exit_code, 0)
+                self.assertIn("patches_sha mismatch", plain_output(result))
+                client.assert_not_called()
+                copy.assert_not_called()
+
     def test_linux_arm64_draft_transfers_only_the_selected_pair(self):
         metadata = _linux_metadata()
         names = [
