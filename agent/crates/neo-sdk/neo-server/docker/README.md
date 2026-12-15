@@ -20,6 +20,37 @@ openbox's settings) is this image's own. It started as the default image's and s
 choosing from the server binary's version marker; a change to it changes this image only.
 `supervisor/entrypoint_test.py` tests it (`python3 supervisor/entrypoint_test.py`).
 
+## Measure agent workflows
+
+Use a dedicated arm64 Linux Docker host with cgroup v2, Python 3.12 or later, and access to
+the daemon's local process IDs. Build the automated keyless image at clean revision
+`8748f36cc8e6f080a7bbda9ce894fbca02baed6d` first. Check that the checkout gives
+`supervisor/openbox-rc.xml` mode 0644. Save the image ID and run the full acceptance suite.
+Run these commands beside `accept.sh` in the checkout with the benchmark.
+
+```sh
+python3 -m unittest efficiency_test
+python3 efficiency.py --baseline "$A" --out /var/tmp/orders-aa
+python3 efficiency.py --baseline "$A" --candidate "$B" --out /var/tmp/orders-ab
+```
+
+Use full `sha256:` image IDs and a new directory each time. The first run measures A against
+itself. The second alternates AB and BA for six pairs. Keep the same benchmark files for both.
+Keep other builds, tests and profilers off the machine during the run. The command holds
+`/var/lock/neo-efficiency.lock` and creates disposable containers labeled `neo.efficiency`.
+
+Each fresh target gets two warmups, then ten five-turn workflows alternating 20 and 500 orders.
+The client checks the form, snapshot delta, tab, frame, scroll, PNG pixels and final inventory.
+Each turn waits for its trace. Read `summary.json` for paired results and `pairs.json` for trials.
+`cpu_s` is the target's active CPU delta in core-seconds per workflow. `peak_mib` is the
+largest active `memory.current` sample, including cache. The 50 ms samples can miss short peaks.
+Inspect `samples.jsonl`, `work.jsonl` and `boot.json` in each trial. Replay a saved trial with
+`python3 -c 'import efficiency_stats as s; print(s.replay("/var/tmp/orders-aa/1-A"))'`.
+
+Treat a failure as an invalid comparison. Inspect `failure.json` and the trial's `client.log`.
+Keep the failed evidence. Investigate primary A/A swings above 10% before comparing builds.
+The practical noise floor for each metric is the larger of 5% and its worst absolute A/A swing.
+
 ## Build it
 
 ```sh
