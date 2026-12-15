@@ -422,12 +422,12 @@ class LaneManifestCliTest(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(scrubbed_env())
         self.package = MockBrowserOSRoot(
-            self.root / "packages" / "browseros", chromium_version="158.0.8127.18"
+            self.root, chromium_version="158.0.8127.18"
         )
         self.enterContext(
-            mock.patch("bos_build.lib.paths.get_package_root", return_value=self.package.root)
+            mock.patch("bos_build.lib.paths.get_browser_root", return_value=self.package.root)
         )
-        (self.root / ".gitignore").write_text("chromium/\n")
+        (self.root / ".gitignore").write_text("/browser/chromium/\n")
         self.candidate = self._commit(self.root, "public")
         self.destination = self.root / "lane.json"
         self.execute = self.enterContext(
