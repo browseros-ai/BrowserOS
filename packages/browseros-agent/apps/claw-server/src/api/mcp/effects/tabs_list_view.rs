@@ -42,7 +42,8 @@ pub fn apply(context: ToolEffectContext<'_>) -> BoxFuture<'_, anyhow::Result<Opt
 }
 
 /// Tags each page with its ownership bucket ("mine" / "user" / "other-agent"),
-/// the owner's agent id, and the owner's label. Shared by the `tabs list`
+/// the owner's agent id (null for a tab left by an earlier task, which has no live
+/// owner after a restart), and the owner's label. Shared by the `tabs list`
 /// effect (`id_field = "page"`) and code-mode `browser.pages.list()`
 /// (`id_field = "pageId"`), so both surfaces classify identically. Prunes
 /// ownership claims for pages no longer live before annotating.
@@ -77,7 +78,7 @@ pub(crate) async fn annotate_pages_with_ownership(
         };
         let page_id = PageId(page_id);
         let mut owner = ownership.owner_of_page(&page_id).await;
-        let mut earlier_task = false;
+        let mut earlier_task = None;
         if owner.is_none()
             && let Some(group) = page.get("groupId").and_then(Value::as_str)
         {
@@ -88,14 +89,21 @@ pub(crate) async fn annotate_pages_with_ownership(
                         .await;
                     owner = ownership.owner_of_page(&page_id).await;
                 }
-                Some(GroupOrigin::OtherTask { .. }) => earlier_task = true,
+                Some(GroupOrigin::OtherTask { stopped }) => earlier_task = Some(stopped),
                 None => {}
             }
         }
         let mut value = annotate_page(page, owner.as_ref(), caller, &labels);
-        if earlier_task && let Value::Object(fields) = &mut value {
+        if let Some(stopped) = earlier_task
+            && let Value::Object(fields) = &mut value
+        {
+            let label = if stopped {
+                STOPPED_TASK_LABEL
+            } else {
+                EARLIER_TASK_LABEL
+            };
             fields.insert("ownership".to_string(), json!("other-agent"));
-            fields.insert("ownerLabel".to_string(), json!(EARLIER_TASK_LABEL));
+            fields.insert("ownerLabel".to_string(), json!(label));
         }
         annotated.push(value);
     }
@@ -108,6 +116,10 @@ pub(crate) async fn annotate_pages_with_ownership(
 /// Its `[group <id>]` in the listing is what the agent passes to take it back.
 pub(crate) const EARLIER_TASK_LABEL: &str =
     "an earlier agent task whose session record is gone, for example after a server restart";
+
+/// A stopped task's group cannot be taken back, so its tabs say so instead of
+/// suggesting the agent reclaim them.
+pub(crate) const STOPPED_TASK_LABEL: &str = "a stopped agent task; its tabs cannot be taken back";
 
 /// A projected response is never proof that hidden pages disappeared. Perform a
 /// fresh global reconcile for this annotation and prune only its complete inventory;
@@ -293,13 +305,17 @@ mod tests {
             .targets
             .remember_group(&crate::ids::SessionId::new("earlier-task"), "G2")
             .await?;
+        let stopped = crate::ids::SessionId::new("stopped-task");
+        call.state.targets.remember_group(&stopped, "G3").await?;
+        call.state.targets.forget(&stopped).await?;
         let result = ToolResult::text(
             "all tabs",
             Some(json!({
                 "pages": [
                     { "page": 9, "url": "https://mine.test", "groupId": "G1" },
                     { "page": 7, "url": "https://earlier.test", "groupId": "G2" },
-                    { "page": 4, "url": "https://user.test", "groupId": "USER" }
+                    { "page": 4, "url": "https://user.test", "groupId": "USER" },
+                    { "page": 5, "url": "https://stopped.test", "groupId": "G3" }
                 ]
             })),
         );
@@ -321,6 +337,8 @@ mod tests {
         assert_eq!(pages[1]["ownership"], "other-agent");
         assert_eq!(pages[1]["ownerLabel"], EARLIER_TASK_LABEL);
         assert_eq!(pages[2]["ownership"], "user");
+        assert_eq!(pages[3]["ownership"], "other-agent");
+        assert_eq!(pages[3]["ownerLabel"], STOPPED_TASK_LABEL);
         assert_eq!(
             call.state
                 .sessions

@@ -133,7 +133,7 @@ pub fn apply(context: ToolEffectContext<'_>) -> BoxFuture<'_, anyhow::Result<Opt
                     )
                 }
             }
-            None => match unclaimed_page_origin(context.call, identity, &page_id).await {
+            None => match closed_or_unclaimed_origin(context.call, identity, &page_id).await {
                 Some((_, GroupOrigin::ThisTask)) => return Ok(None),
                 Some((group, GroupOrigin::OtherTask { stopped })) => {
                     let advice = if stopped {
@@ -165,10 +165,35 @@ pub fn apply(context: ToolEffectContext<'_>) -> BoxFuture<'_, anyhow::Result<Opt
     })
 }
 
+/// A closed page can no longer be looked up, so a close reads the origin dispatch
+/// captured before the tab went away.
+async fn closed_or_unclaimed_origin(
+    call: &crate::api::mcp::dispatch::ToolCall,
+    identity: &crate::api::mcp::dispatch::ToolIdentity,
+    page_id: &PageId,
+) -> Option<(String, GroupOrigin)> {
+    if call.flags.close_page {
+        return call.origin_before_close.clone();
+    }
+    unclaimed_page_origin(call, identity, page_id).await
+}
+
+/// How a `run` script's notice names a page left by an earlier agent task.
+pub(crate) fn earlier_task_owner(group: &str, stopped: bool) -> String {
+    if stopped {
+        format!("a stopped earlier agent task (tab group {group}; it cannot be taken back)")
+    } else {
+        format!(
+            "an earlier agent task whose session record is gone (tab group {group}; pass groupId \
+             {group} on tabs action=\"new\" to take it back if that was you)"
+        )
+    }
+}
+
 /// The agent task behind an unclaimed page, read from the durable record of the tab
 /// group it sits in. Ownership claims are in memory and a server restart drops them;
 /// a page in this task's own group is claimed back here, so silence keeps meaning "yours".
-async fn unclaimed_page_origin(
+pub(crate) async fn unclaimed_page_origin(
     call: &crate::api::mcp::dispatch::ToolCall,
     identity: &crate::api::mcp::dispatch::ToolIdentity,
     page_id: &PageId,
@@ -478,6 +503,32 @@ mod tests {
                 .owner_of_page(&PageId(mine))
                 .await,
             Some(owner)
+        );
+        Ok(())
+    }
+
+    /// A closed page can no longer be looked up, so the notice reads the group origin
+    /// dispatch captured before the close instead of calling it the user's tab.
+    #[tokio::test]
+    async fn closing_an_earlier_tasks_tab_is_not_called_the_users() -> anyhow::Result<()> {
+        let mut call =
+            crate::api::mcp::test_support::tool_call("navigate", json!({ "page": 42 })).await?;
+        call.flags.close_page = true;
+        call.origin_before_close =
+            Some(("G2".to_string(), GroupOrigin::OtherTask { stopped: false }));
+        let ok = ToolResult::text("closed", None);
+        let text = text_of(
+            &run(&call, &ok)
+                .await
+                .unwrap_or_else(|| panic!("expected a notice")),
+        );
+        assert!(!text.contains("user's own"), "{text}");
+        assert!(text.contains("tab group G2"), "{text}");
+
+        call.origin_before_close = Some(("G1".to_string(), GroupOrigin::ThisTask));
+        assert!(
+            run(&call, &ok).await.is_none(),
+            "closing your own tab is silent"
         );
         Ok(())
     }
