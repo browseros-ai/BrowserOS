@@ -4372,12 +4372,15 @@ async fn bound_open_into_a_live_group_keeps_its_tab() -> TestResult {
     Ok(())
 }
 
+/// A tab Chromium is still closing can linger in the group's member list; the join skips it and
+/// lands in the group with its live members. A still-open hidden member is refused instead, see
+/// `bound_creation_into_a_group_with_a_hidden_member_is_refused`.
 #[tokio::test]
-async fn a_group_still_listing_a_closing_tab_is_out_of_scope_not_unsupported() -> TestResult {
+async fn a_group_still_listing_a_closing_tab_joins_its_live_members() -> TestResult {
     let native = Native::new();
     native.lock().groups[0]["tabIds"] = json!([1, 999]);
     let scoped = view(native.clone(), None).await;
-    let result = scoped
+    let opened = scoped
         .open_page(
             "about:blank",
             NewPageOptions {
@@ -4386,11 +4389,16 @@ async fn a_group_still_listing_a_closing_tab_is_out_of_scope_not_unsupported() -
                 ..NewPageOptions::default()
             },
         )
-        .await;
-    assert!(matches!(
-        result,
-        Err(CoreError::Target(TargetError::GroupOutOfScope(_)))
-    ));
-    assert!(native.calls("Browser.createTab").is_empty());
+        .await?;
+    assert_eq!(opened.page.group_id.as_deref(), Some("eng-group"));
+    assert_eq!(native.calls("Browser.createTab").len(), 1);
+    assert_eq!(native.calls("Browser.addTabsToGroup").len(), 1);
+    let members = native.lock().groups[0]["tabIds"].clone();
+    assert!(
+        members.as_array().is_some_and(
+            |ids| ids.contains(&json!(1)) && ids.contains(&json!(opened.page.tab_id.0))
+        ),
+        "{members:?}"
+    );
     Ok(())
 }
