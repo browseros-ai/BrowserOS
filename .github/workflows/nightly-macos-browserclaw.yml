@@ -14,6 +14,12 @@ concurrency:
 
 jobs:
   transaction:
+    # Only protected public main may use the patches token and publish the
+    # reservation that authorizes a build on the persistent signing runner.
+    if: >-
+      github.repository == 'browseros-ai/BrowserOS' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' && github.ref_protected
     name: Freeze and reserve BrowserOS neo transaction
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -27,6 +33,7 @@ jobs:
       cancel-in-progress: false
       queue: max
     outputs:
+      patches_sha: ${{ steps.patches.outputs.sha }}
       state_ref: ${{ steps.transaction.outputs.state_ref }}
       source_sha: ${{ steps.transaction.outputs.source_sha }}
       reservation_sha: ${{ steps.transaction.outputs.reservation_sha }}
@@ -40,12 +47,20 @@ jobs:
           fetch-depth: 0
           ref: ${{ github.sha }}
 
+      - name: Resolve Chromium patches for a new reservation
+        id: candidate
+        if: github.run_attempt == '1'
+        env:
+          GH_TOKEN: ${{ secrets.CHROMIUM_PATCHES_TOKEN }}
+        run: bash .github/scripts/resolve-chromium-patches.sh
+
       - uses: astral-sh/setup-uv@v8.3.2
 
       - name: Reconcile product transaction
         id: transaction
         working-directory: packages/browseros
         env:
+          BROWSEROS_NIGHTLY_PATCHES_SHA: ${{ steps.candidate.outputs.sha }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           GH_TOKEN: ${{ github.token }}
           SOURCE_REF: ${{ github.ref }}
@@ -61,18 +76,35 @@ jobs:
           fi
           source_sha="$(git rev-parse HEAD)"
           test "$source_sha" = "$GITHUB_SHA"
-          uv run browseros release suite reconcile \
-            --mode nightly \
-            --product browserclaw \
-            --source-sha "$source_sha" \
-            --default-branch "$DEFAULT_BRANCH" \
-            --dispatch-ref "$DEFAULT_BRANCH" \
-            --repo "$GITHUB_REPOSITORY" \
+          args=(
+            --mode nightly
+            --product browserclaw
+            --source-sha "$source_sha"
+            --default-branch "$DEFAULT_BRANCH"
+            --dispatch-ref "$DEFAULT_BRANCH"
+            --repo "$GITHUB_REPOSITORY"
             --output "$RUNNER_TEMP/release-suite.json"
-          if [ "$(jq -r '.state' "$RUNNER_TEMP/release-suite.json")" != "open" ]; then
-            echo "::error::Only an open transaction can start builds. Recover post-build publication with Re-run failed jobs on its original workflow run."
+          )
+          # Reconcile may allocate a reservation. Retries can only inspect a
+          # published draft, since private main may have moved after pinning.
+          if [[ "$GITHUB_RUN_ATTEMPT" == 1 ]]; then
+            uv run browseros release suite reconcile "${args[@]}"
+          elif ! uv run browseros release suite inspect "${args[@]}"; then
+            echo "::error::Cannot recover the original nightly reservation. Start a new dispatch if it was never published."
             exit 1
           fi
+          if ! jq -e '.state == "open" and .draft == true' "$RUNNER_TEMP/release-suite.json" >/dev/null; then
+            echo "::error::Only an open transaction can start builds while its PR is a draft. Recover post-build publication with Re-run failed jobs on its original workflow run."
+            exit 1
+          fi
+
+      # Reconciliation can return an existing reservation. Only its recorded
+      # pin can reach the builder, including on a full workflow rerun.
+      - name: Read the reserved Chromium patches commit
+        id: patches
+        env:
+          PATCHES_RESERVATION_SHA: ${{ steps.transaction.outputs.reservation_sha }}
+        run: bash .github/scripts/resolve-chromium-patches.sh
 
   prepare-claw-server:
     name: Prepare exact BrowserOS neo server
@@ -134,6 +166,7 @@ jobs:
     permissions:
       contents: read
     with:
+      patches-ref: ${{ needs.transaction.outputs.patches_sha }}
       product: browserclaw
       state_ref: ${{ needs.transaction.outputs.state_ref }}
       source_sha: ${{ needs.transaction.outputs.source_sha }}
