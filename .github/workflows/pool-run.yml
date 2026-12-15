@@ -7,7 +7,7 @@ name: Pool run
 # The pool's runner group admits only this file on main. Each pool runner's job-started
 # hook also refuses any other workflow or event before a step runs. A pool job is an
 # ordinary pool reservation: it waits behind gates, images and specs, and is cut at the
-# pool's 30-minute wall. See packages/browseros-agent/tools/remote-builds/README.md,
+# pool's 30-minute wall. See agent/tools/remote-builds/README.md,
 # "Run a job from GitHub".
 on:
   workflow_dispatch:
@@ -27,7 +27,7 @@ on:
           - sdk-gate
           - live-suites
       command:
-        description: Shell command for the command preset, run in packages/browseros-agent
+        description: Shell command for the command preset, run in agent
         required: false
         default: ""
         type: string
@@ -58,7 +58,7 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          sparse-checkout: packages/browseros-agent/tools/remote-builds/pool-ref.sh
+          sparse-checkout: agent/tools/remote-builds/pool-ref.sh
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
@@ -69,7 +69,7 @@ jobs:
           POOL_PRESET: ${{ inputs.preset }}
           POOL_COMMAND: ${{ inputs.command }}
           POOL_REMOTE: ${{ github.server_url }}/${{ github.repository }}.git
-        run: bash packages/browseros-agent/tools/remote-builds/pool-ref.sh
+        run: bash agent/tools/remote-builds/pool-ref.sh
 
   run:
     name: Run on the pool
@@ -80,13 +80,13 @@ jobs:
     timeout-minutes: 28
     defaults:
       run:
-        working-directory: packages/browseros-agent
+        working-directory: agent
     env:
       # The job has the whole 16-vCPU machine to itself.
       CARGO_BUILD_JOBS: "16"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
-      CARGO_BUILD_BUILD_DIR: ${{ github.workspace }}/packages/browseros-agent/target/build-private
+      CARGO_BUILD_BUILD_DIR: ${{ github.workspace }}/agent/target/build-private
       PRESET: ${{ inputs.preset }}
       POOL_COMMAND: ${{ inputs.command }}
     steps:
@@ -107,7 +107,7 @@ jobs:
       - name: Set up Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version-file: packages/browseros-agent/package.json
+          bun-version-file: agent/package.json
 
       - name: Prepare the artifact directory
         env:
@@ -179,5 +179,5 @@ jobs:
           if-no-files-found: ignore
           path: |
             ${{ runner.temp }}/pool-artifacts
-            packages/browseros-agent/.llm/test-browser
+            agent/.llm/test-browser
           retention-days: 14

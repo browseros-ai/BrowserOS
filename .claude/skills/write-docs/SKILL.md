@@ -10,7 +10,7 @@ disable-model-invocation: true
 ## Step 1: Verify the feature
 
 1. Identify the product and feature. Ask the user if either is unclear.
-2. Verify the workflow against the relevant UI and server in `packages/browseros-agent/apps/` or the browser tooling in `packages/browseros/`. If the implementation is outside the public tree, confirm the steps in the running product or with the user.
+2. Verify the workflow against the relevant UI and server in `agent/apps/` or the browser tooling in `tools/build/`. If the implementation is outside the public tree, confirm the steps in the running product or with the user.
 3. Identify the problem the feature solves, how to enable it, and its main use cases.
 
 ## Step 2: Gather Screenshots

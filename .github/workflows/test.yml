@@ -2,7 +2,7 @@ name: Tests
 
 # A discover job computes which suites a change touches (via Turbo) and runs
 # only those, so unaffected suites are never spun up. Suites map from affected
-# packages in packages/browseros-agent/ci/affected-suites.ts; a gate job rolls
+# packages in agent/ci/affected-suites.ts; a gate job rolls
 # up pass/skip and the summary job posts the sticky per-suite table.
 on:
   pull_request:
@@ -18,9 +18,9 @@ on:
       - .github/workflows/reusable-build-macos-nightly.yml
       - .github/workflows/publish-server-ota.yml
       - .github/workflows/release-*.yml
-      - packages/browseros-agent/**
+      - agent/**
       # claw-server's tests check every key the shipped behaviour file documents.
-      - packages/browseros/docker/neo/neo.toml
+      - browser/docker/neo/neo.toml
   workflow_dispatch:
 
 permissions:
@@ -39,7 +39,7 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: packages/browseros-agent
+        working-directory: agent
     outputs:
       matrix: ${{ steps.affected.outputs.matrix }}
       has_any: ${{ steps.affected.outputs.has_any }}
@@ -55,7 +55,7 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version-file: packages/browseros-agent/package.json
+          bun-version-file: agent/package.json
 
       - name: Install dependencies
         run: bun ci
@@ -75,7 +75,7 @@ jobs:
     timeout-minutes: ${{ matrix.needs_rust && 45 || 20 }}
     defaults:
       run:
-        working-directory: packages/browseros-agent
+        working-directory: agent
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.discover.outputs.matrix) }}
@@ -87,7 +87,7 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version-file: packages/browseros-agent/package.json
+          bun-version-file: agent/package.json
 
       - name: Setup Rust
         if: matrix.needs_rust == true
@@ -106,7 +106,7 @@ jobs:
           # which cargo no longer reads; an exact hit on one would restore
           # nothing useful and, being a hit, never save a replacement.
           prefix-key: browseros-target-v1
-          workspaces: packages/browseros-agent
+          workspaces: agent
           # Without this the key embeds GITHUB_JOB, so the warm cache produced
           # on main by a differently named job could never be restored here.
           shared-key: browseros-agent
@@ -149,7 +149,7 @@ jobs:
         id: browseros-cache
         uses: actions/cache@v6.1.0
         with:
-          path: packages/browseros-agent/.ci/bin/BrowserOS.AppImage
+          path: agent/.ci/bin/BrowserOS.AppImage
           key: ${{ steps.browseros-cache-key.outputs.key }}
 
       - name: Download BrowserOS
@@ -177,18 +177,18 @@ jobs:
           chmod +x .ci/bin/browseros
 
       - name: Create dev env file
-        working-directory: packages/browseros-agent
+        working-directory: agent
         run: cp .env.development.example .env.development
 
       - name: Run ${{ matrix.suite }} tests
         id: test
         env:
-          BROWSEROS_BINARY: ${{ github.workspace }}/packages/browseros-agent/.ci/bin/browseros
+          BROWSEROS_BINARY: ${{ github.workspace }}/agent/.ci/bin/browseros
           # Keep the suite headless by default. Individual visual cases can
           # request headed rendering; the wrapper starts Xvfb for those launches.
           BROWSEROS_TEST_HEADLESS: "true"
           BROWSEROS_TEST_EXTRA_ARGS: --no-sandbox --disable-dev-shm-usage
-          BROWSEROS_JUNIT_PATH: ${{ github.workspace }}/packages/browseros-agent/${{ matrix.junit_path }}
+          BROWSEROS_JUNIT_PATH: ${{ github.workspace }}/agent/${{ matrix.junit_path }}
         run: |
           set +e
           mkdir -p test-results
@@ -241,7 +241,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: junit-${{ matrix.suite }}
-          path: packages/browseros-agent/${{ matrix.junit_path }}
+          path: agent/${{ matrix.junit_path }}
 
       - name: Summarize suite result
         if: always()

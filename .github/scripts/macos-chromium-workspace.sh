@@ -5,7 +5,7 @@ set -Eeuo pipefail
 # `source ensure; cp` sequence would release the base lock before copying it.
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 repo_root="$(cd "$script_dir/../.." && pwd -P)"
-package_root="$repo_root/packages/browseros"
+package_root="$repo_root/tools/build"
 run_tag="${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}"
 
 if [ -z "${RUNNER_TEMP:-}" ]; then
@@ -21,10 +21,20 @@ case "${1:-}" in
       echo "usage: $0 setup <persistent-chromium-src> [browseros|browserclaw|all]" >&2
       exit 2
     fi
+    # Provisioning logs its Git fetch command. Only a four-part numeric tag
+    # may cross that boundary from the private checkout into the public log.
+    version_file="${BROWSEROS_CHROMIUM_VERSION_FILE:-$repo_root/browser/chromium/CHROMIUM_VERSION}"
+    if ! LC_ALL=C awk -F= '
+      !/^(MAJOR|MINOR|BUILD|PATCH)=[0-9]+$/ || seen[$1]++ { exit 1 }
+      END { if (NR != 4) exit 1 }
+    ' "$version_file" 2>/dev/null; then
+      echo "::error::Invalid Chromium version" >&2
+      exit 1
+    fi
     exec uv run --project "$package_root" browseros source workspace \
       --base-src "${base_src/#\~/$HOME}" \
       --products "$products" \
-      --version-file "${BROWSEROS_CHROMIUM_VERSION_FILE:-$package_root/CHROMIUM_VERSION}" \
+      --version-file "$version_file" \
       --runner-temp "$RUNNER_TEMP" \
       --run-tag "$run_tag"
     ;;
