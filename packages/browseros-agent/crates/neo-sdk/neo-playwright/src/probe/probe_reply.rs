@@ -393,6 +393,8 @@ pub(crate) enum OwnCase {
     Label,
     Wrapper,
     Point,
+    /// The control the target names, drawn over it to take its press (`CoverKind::Control`).
+    Control,
 }
 
 /// A press that lands by itself (covered-click C): what takes it, as the call log names it.
@@ -400,7 +402,7 @@ pub(crate) enum OwnCase {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct OwnPress {
     pub(crate) case: OwnCase,
-    /// The label's or the wrapper's markup, as the call log prints an element.
+    /// The label's, the wrapper's or the control's markup, as the call log prints an element.
     #[serde(default)]
     #[ts(optional)]
     pub(crate) markup: Option<String>,
@@ -561,6 +563,9 @@ pub(crate) enum CoverKind {
     Wrapper,
     /// The control is a label for the control on top, whose ref this is.
     Labels { r#ref: String },
+    /// What is on top is a control named for the target, the one control in the item that holds
+    /// both (an accordion's click area drawn over its title): it takes the target's press.
+    Control { r#ref: String },
     /// What is on top is a far ancestor or the page's root: nothing covers it.
     Nothing,
     /// A parent with `overflow: hidden` or `clip` clips the click point away.
