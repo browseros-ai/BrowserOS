@@ -311,6 +311,7 @@ impl InnerCallHook for ScriptInnerCallHook {
             tabs_list_view::annotate_pages_with_ownership(
                 &self.call.state,
                 &identity.ownership_key,
+                &self.call.session_id,
                 pages,
                 "pageId",
             )

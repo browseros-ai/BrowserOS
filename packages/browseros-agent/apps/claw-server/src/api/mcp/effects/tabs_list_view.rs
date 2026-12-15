@@ -1,4 +1,7 @@
-use crate::api::mcp::dispatch::{ToolEffect, ToolEffectContext};
+use crate::{
+    api::mcp::dispatch::{ToolEffect, ToolEffectContext},
+    services::sessions::GroupOrigin,
+};
 use browseros_core::PageId;
 use browseros_mcp::ToolResult;
 use futures_util::future::BoxFuture;
@@ -24,6 +27,7 @@ pub fn apply(context: ToolEffectContext<'_>) -> BoxFuture<'_, anyhow::Result<Opt
         let annotated = annotate_pages_with_ownership(
             &context.call.state,
             &identity.ownership_key,
+            &context.call.session_id,
             pages,
             "page",
         )
@@ -45,6 +49,7 @@ pub fn apply(context: ToolEffectContext<'_>) -> BoxFuture<'_, anyhow::Result<Opt
 pub(crate) async fn annotate_pages_with_ownership(
     state: &crate::AppState,
     caller: &crate::ids::ConvoId,
+    caller_session: &crate::ids::SessionId,
     pages: &[Value],
     id_field: &str,
 ) -> Vec<Value> {
@@ -66,14 +71,43 @@ pub(crate) async fn annotate_pages_with_ownership(
         .collect::<HashMap<_, _>>();
     let mut annotated = Vec::with_capacity(pages.len());
     for page in pages {
-        let owner = match page_id(page, id_field) {
-            Some(page_id) => ownership.owner_of_page(&PageId(page_id)).await,
-            None => None,
+        let Some(page_id) = page_id(page, id_field) else {
+            annotated.push(annotate_page(page, None, caller, &labels));
+            continue;
         };
-        annotated.push(annotate_page(page, owner.as_ref(), caller, &labels));
+        let page_id = PageId(page_id);
+        let mut owner = ownership.owner_of_page(&page_id).await;
+        let mut earlier_task = false;
+        if owner.is_none()
+            && let Some(group) = page.get("groupId").and_then(Value::as_str)
+        {
+            match state.targets.group_origin(caller_session, group).await {
+                Some(GroupOrigin::ThisTask) => {
+                    ownership
+                        .claim_page_if_unowned(caller.clone(), page_id.clone())
+                        .await;
+                    owner = ownership.owner_of_page(&page_id).await;
+                }
+                Some(GroupOrigin::OtherTask { .. }) => earlier_task = true,
+                None => {}
+            }
+        }
+        let mut value = annotate_page(page, owner.as_ref(), caller, &labels);
+        if earlier_task && let Value::Object(fields) = &mut value {
+            fields.insert("ownership".to_string(), json!("other-agent"));
+            fields.insert("ownerLabel".to_string(), json!(EARLIER_TASK_LABEL));
+        }
+        annotated.push(value);
     }
     annotated
 }
+
+/// Page ownership is kept in memory, so a server restart forgets who opened which tab.
+/// A tab still in an agent task's remembered group is that task's work, not the user's:
+/// listing it as the user's own told a reconnecting agent to leave its own pages alone.
+/// Its `[group <id>]` in the listing is what the agent passes to take it back.
+pub(crate) const EARLIER_TASK_LABEL: &str =
+    "an earlier agent task whose session record is gone, for example after a server restart";
 
 /// A projected response is never proof that hidden pages disappeared. Perform a
 /// fresh global reconcile for this annotation and prune only its complete inventory;
@@ -242,6 +276,85 @@ mod tests {
         Ok(())
     }
 
+    /// After a restart no page has a claim. A tab in this task's remembered group is
+    /// the caller's again, one in another task's group reads as an earlier agent's
+    /// with the group id to take it back, and only ungrouped tabs read as the user's.
+    #[tokio::test]
+    async fn unclaimed_tabs_in_remembered_agent_groups_are_not_listed_as_the_users()
+    -> anyhow::Result<()> {
+        let call =
+            crate::api::mcp::test_support::tool_call("tabs", json!({ "action": "list" })).await?;
+        let identity = call.identity.as_ref().unwrap_or_else(|| unreachable!());
+        call.state
+            .targets
+            .remember_group(&call.session_id, "G1")
+            .await?;
+        call.state
+            .targets
+            .remember_group(&crate::ids::SessionId::new("earlier-task"), "G2")
+            .await?;
+        let result = ToolResult::text(
+            "all tabs",
+            Some(json!({
+                "pages": [
+                    { "page": 9, "url": "https://mine.test", "groupId": "G1" },
+                    { "page": 7, "url": "https://earlier.test", "groupId": "G2" },
+                    { "page": 4, "url": "https://user.test", "groupId": "USER" }
+                ]
+            })),
+        );
+        let annotated = apply(ToolEffectContext {
+            call: &call,
+            result: &result,
+            cancelled: false,
+            duration_ms: 1,
+        })
+        .await
+        .unwrap_or_else(|error| panic!("effect failed: {error}"))
+        .unwrap_or(result);
+        let pages = annotated
+            .structured_content
+            .as_ref()
+            .and_then(|value| value["pages"].as_array().cloned())
+            .unwrap_or_default();
+        assert_eq!(pages[0]["ownership"], "mine");
+        assert_eq!(pages[1]["ownership"], "other-agent");
+        assert_eq!(pages[1]["ownerLabel"], EARLIER_TASK_LABEL);
+        assert_eq!(pages[2]["ownership"], "user");
+        assert_eq!(
+            call.state
+                .sessions
+                .ownership()
+                .owner_of_page(&PageId(9))
+                .await,
+            Some(identity.ownership_key.clone()),
+            "this task's tab is claimed back, so acting on it reads as yours too"
+        );
+        assert_eq!(
+            call.state
+                .sessions
+                .ownership()
+                .owner_of_page(&PageId(7))
+                .await,
+            None,
+            "another task's tab is labelled, never taken"
+        );
+        let rendered = annotated
+            .content
+            .first()
+            .and_then(|block| block.as_text())
+            .map(|text| text.text.clone())
+            .unwrap_or_default();
+        assert!(
+            rendered.contains(
+                "Other agents' tabs:\n[7] https://earlier.test, owned by an earlier agent task"
+            ),
+            "{rendered}"
+        );
+        assert!(rendered.contains("[group G2]"), "{rendered}");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn annotates_all_tabs_in_three_ownership_buckets_and_prunes_stale_claims()
     -> anyhow::Result<()> {
@@ -383,8 +496,14 @@ mod tests {
         ownership.claim_page(caller.clone(), PageId(2)).await;
         ownership.claim_page(caller.clone(), PageId(99)).await;
         let projected = vec![json!({"pageId":1})];
-        let annotated =
-            annotate_pages_with_ownership(&call.state, &caller, &projected, "pageId").await;
+        let annotated = annotate_pages_with_ownership(
+            &call.state,
+            &caller,
+            &call.session_id,
+            &projected,
+            "pageId",
+        )
+        .await;
         assert_eq!(annotated[0]["ownership"], "mine");
         assert_eq!(
             ownership.owner_of_page(&PageId(2)).await,
@@ -398,14 +517,16 @@ mod tests {
             .unwrap_or_else(|p| p.into_inner())
             .retain(|tab| tab["tabId"] != 102);
         transport.fail_inventory.store(true, Ordering::SeqCst);
-        annotate_pages_with_ownership(&call.state, &caller, &projected, "pageId").await;
+        annotate_pages_with_ownership(&call.state, &caller, &call.session_id, &projected, "pageId")
+            .await;
         assert_eq!(
             ownership.owner_of_page(&PageId(2)).await,
             Some(caller.clone()),
             "failed refresh is not proof of disappearance"
         );
         transport.fail_inventory.store(false, Ordering::SeqCst);
-        annotate_pages_with_ownership(&call.state, &caller, &projected, "pageId").await;
+        annotate_pages_with_ownership(&call.state, &caller, &call.session_id, &projected, "pageId")
+            .await;
         assert_eq!(
             ownership.owner_of_page(&PageId(2)).await,
             None,

@@ -28,9 +28,12 @@
 //!
 //! The rule: **ownership answers "whose is this", never "may I".**
 
-use crate::api::mcp::{
-    dispatch::{ToolEffect, ToolEffectContext, extract_page_id},
-    tab_grouping,
+use crate::{
+    api::mcp::{
+        dispatch::{ToolEffect, ToolEffectContext, extract_page_id},
+        tab_grouping,
+    },
+    services::sessions::GroupOrigin,
 };
 use browseros_core::PageId;
 use browseros_mcp::ToolResult;
@@ -130,16 +133,66 @@ pub fn apply(context: ToolEffectContext<'_>) -> BoxFuture<'_, anyhow::Result<Opt
                     )
                 }
             }
-            // No claim at all means the user opened it themselves.
-            None => format!(
-                "Note: page {} is one of the user's own tabs, not opened by an agent. You are \
-                 allowed to use it; leave it as you found it unless the user asked you to change it.",
-                page_id.0
-            ),
+            None => match unclaimed_page_origin(context.call, identity, &page_id).await {
+                Some((_, GroupOrigin::ThisTask)) => return Ok(None),
+                Some((group, GroupOrigin::OtherTask { stopped })) => {
+                    let advice = if stopped {
+                        "That task was stopped, so it cannot be taken back.".to_string()
+                    } else {
+                        format!(
+                            "If that was you and you are continuing that work, pass groupId {group} \
+                             on tabs action=\"new\" to take it back."
+                        )
+                    };
+                    format!(
+                        "Note: page {} is in tab group {group}, which an earlier agent task opened; \
+                         its session record is gone, for example after a server restart. {advice} \
+                         Otherwise you are still allowed to use it: leave it as you found it unless \
+                         the user asked you to change it.",
+                        page_id.0
+                    )
+                }
+                // No claim and no agent group means the user opened it themselves.
+                None => format!(
+                    "Note: page {} is one of the user's own tabs, not opened by an agent. You are \
+                     allowed to use it; leave it as you found it unless the user asked you to change it.",
+                    page_id.0
+                ),
+            },
         };
 
         Ok(Some(append_notice(context.result, notice)))
     })
+}
+
+/// The agent task behind an unclaimed page, read from the durable record of the tab
+/// group it sits in. Ownership claims are in memory and a server restart drops them;
+/// a page in this task's own group is claimed back here, so silence keeps meaning "yours".
+async fn unclaimed_page_origin(
+    call: &crate::api::mcp::dispatch::ToolCall,
+    identity: &crate::api::mcp::dispatch::ToolIdentity,
+    page_id: &PageId,
+) -> Option<(String, GroupOrigin)> {
+    let group = call
+        .view
+        .as_ref()?
+        .page(page_id.clone())
+        .await
+        .ok()?
+        .group_id?;
+    let origin = call
+        .state
+        .targets
+        .group_origin(&call.session_id, &group)
+        .await?;
+    if origin == GroupOrigin::ThisTask {
+        call.state
+            .sessions
+            .ownership()
+            .claim_page_if_unowned(identity.ownership_key.clone(), page_id.clone())
+            .await;
+    }
+    Some((group, origin))
 }
 
 /// Summarises the pages a `run` script touched that were not its own.
@@ -357,6 +410,75 @@ mod tests {
         assert!(!annotated.is_error);
         let text = text_of(&annotated);
         assert!(text.contains("user's own tabs"), "{text}");
+        Ok(())
+    }
+
+    /// A restart drops every claim, so an unclaimed page used to read as the user's own
+    /// even when an agent task opened it. The durable group record still knows better:
+    /// this task's page is claimed back silently, and another task's page names the
+    /// group to take it back instead of calling it the user's.
+    #[tokio::test]
+    async fn an_unclaimed_page_in_an_agent_group_is_not_called_the_users() -> anyhow::Result<()> {
+        use crate::api::mcp::test_support::{ProfileConnection, current_session};
+        use browseros_core::target::BrowserView;
+        let native = ProfileConnection::new();
+        {
+            let mut tabs = native.tabs.lock().unwrap_or_else(|p| p.into_inner());
+            tabs[0]["groupId"] = json!("G1");
+            tabs[2]["groupId"] = json!("G2");
+        }
+        let browser = current_session(native.clone());
+        let pages = browser.pages.list().await?;
+        let in_group = |group: &str| {
+            pages
+                .iter()
+                .find(|page| page.group_id.as_deref() == Some(group))
+                .map(|page| page.page_id.0)
+                .ok_or_else(|| anyhow::anyhow!("no page in {group}"))
+        };
+        let (mine, earlier) = (in_group("G1")?, in_group("G2")?);
+
+        let mut call =
+            crate::api::mcp::test_support::tool_call("navigate", json!({ "page": earlier }))
+                .await?;
+        call.view = Some(BrowserView::unbound(browser.clone(), None));
+        call.state
+            .targets
+            .remember_group(&call.session_id, "G1")
+            .await?;
+        call.state
+            .targets
+            .remember_group(&crate::ids::SessionId::new("earlier-task"), "G2")
+            .await?;
+        let ok = ToolResult::text("navigated", None);
+        let text = text_of(
+            &run(&call, &ok)
+                .await
+                .unwrap_or_else(|| panic!("expected a notice")),
+        );
+        assert!(!text.contains("user's own"), "{text}");
+        assert!(text.contains("tab group G2"), "{text}");
+        assert!(text.contains("pass groupId G2"), "{text}");
+
+        call.raw_args = json!({ "page": mine });
+        assert!(
+            run(&call, &ok).await.is_none(),
+            "this task's page is yours again"
+        );
+        let owner = call
+            .identity
+            .as_ref()
+            .unwrap_or_else(|| panic!("identity"))
+            .ownership_key
+            .clone();
+        assert_eq!(
+            call.state
+                .sessions
+                .ownership()
+                .owner_of_page(&PageId(mine))
+                .await,
+            Some(owner)
+        );
         Ok(())
     }
 
