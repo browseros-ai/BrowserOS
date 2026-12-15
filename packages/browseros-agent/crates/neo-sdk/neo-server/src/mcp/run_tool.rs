@@ -7,7 +7,7 @@ use super::RunArgs;
 use super::run_description::run_description;
 use crate::config::Defaults;
 use crate::dispatch::Registry;
-use crate::run::{OpNote, RUN_META_KEY, ReplyError, RunReply};
+use crate::run::{OpNote, RUN_META_KEY, ReplyError, ReplyStatus, RunReply};
 use crate::runtime::{LogLevel, LogLine};
 
 /// The one tool, built once at startup (the registry is frozen). Protocol translation only:
@@ -91,6 +91,9 @@ fn text(reply: &RunReply) -> String {
         None => reply.value.to_string(),
         Some(error) => error_line(error),
     }];
+    if reply.status == ReplyStatus::Timeout {
+        lines.extend(timeout_lines(reply));
+    }
     if !reply.logs.is_empty() || reply.logs_dropped > 0 {
         lines.push("console:".to_owned());
         lines.extend(reply.logs.iter().map(log_line));
@@ -138,6 +141,42 @@ fn error_line(error: &ReplyError) -> String {
         ),
         _ => line,
     }
+}
+
+/// Where a timed-out run's budget went, and what to do next: the ops still running at the
+/// limit (none means the script's own code or its timers used it), then the run id and whether
+/// repeating the run is safe.
+fn timeout_lines(reply: &RunReply) -> Vec<String> {
+    let mut lines: Vec<String> = reply
+        .at_deadline
+        .iter()
+        .map(|slow| {
+            format!(
+                "[at the time limit] {} had run {} ms.",
+                op_label(&slow.op),
+                slow.ran_ms
+            )
+        })
+        .collect();
+    if lines.is_empty() {
+        lines.push(
+            "[at the time limit] no browser operation was running: the script's own code or its \
+             timers used the budget."
+                .to_owned(),
+        );
+    }
+    let safe = match &reply.error {
+        Some(error) if error.retryable => "It changed nothing, so running it again is safe.",
+        Some(_) | None => {
+            "It may have changed the page, so take a snapshot before running it again."
+        }
+    };
+    lines.push(format!(
+        "[retry] Run {} used its whole time budget. {safe} Give slow pages a run of their own, or \
+         open fewer pages per call.",
+        reply.id
+    ));
+    lines
 }
 
 fn log_line(line: &LogLine) -> String {
@@ -194,6 +233,92 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    fn a_timeout_says_what_was_still_running_and_whether_repeating_is_safe()
+    -> Result<(), Box<dyn Error>> {
+        let id = RunId::new();
+        let reply: RunReply = serde_json::from_value(json!({
+            "id": id,
+            "status": "timeout",
+            "effects": "none",
+            "value": null,
+            "error": {
+                "owner": "neo",
+                "code": "run_timeout",
+                "message": "the run reached its time limit",
+                "retryable": true,
+            },
+            "atDeadline": [{
+                "operationId": OperationId::new(id, 4),
+                "name": "page.goto",
+                "site": "run:3:7",
+                "ranMs": 58210,
+            }],
+        }))?;
+        let rendered = text(&reply);
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(
+            lines[0],
+            "neo / run_timeout: the run reached its time limit"
+        );
+        assert_eq!(
+            lines[1],
+            "[at the time limit] page.goto at run:3:7 (op 4) had run 58210 ms."
+        );
+        assert_eq!(
+            lines[2],
+            format!(
+                "[retry] Run {id} used its whole time budget. It changed nothing, so running it \
+                 again is safe. Give slow pages a run of their own, or open fewer pages per call."
+            )
+        );
+
+        let reply: RunReply = serde_json::from_value(json!({
+            "id": id,
+            "status": "timeout",
+            "effects": "unknown",
+            "value": null,
+            "error": {
+                "owner": "neo",
+                "code": "run_timeout",
+                "message": "the run reached its time limit",
+                "retryable": false,
+            },
+        }))?;
+        let rendered = text(&reply);
+        assert!(
+            rendered.contains("no browser operation was running"),
+            "a script that spent the budget on its own code: {rendered}"
+        );
+        assert!(
+            rendered.contains("take a snapshot before running it again"),
+            "a run that may have changed the page: {rendered}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_timeout_gets_the_time_limit_lines() -> Result<(), Box<dyn Error>> {
+        let id = RunId::new();
+        let reply: RunReply = serde_json::from_value(json!({
+            "id": id,
+            "status": "error",
+            "effects": "none",
+            "value": null,
+            "error": {
+                "owner": "script",
+                "code": "script_error",
+                "message": "TypeError: x is not a function",
+                "retryable": true,
+            },
+        }))?;
+        assert_eq!(
+            text(&reply),
+            "script / script_error: TypeError: x is not a function"
+        );
+        Ok(())
+    }
+
     #[test]
     fn the_delta_tip_is_the_last_line_after_the_console_and_the_notes() -> Result<(), Box<dyn Error>>
     {

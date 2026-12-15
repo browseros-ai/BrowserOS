@@ -257,6 +257,50 @@ async fn a_panicking_method_still_answers_and_is_recorded() -> Result<(), Box<dy
 }
 
 #[tokio::test]
+async fn the_deadline_lists_the_ops_it_cut_short_with_their_running_time()
+-> Result<(), Box<dyn Error>> {
+    let harness = Harness::new().await?;
+    let page = harness.page("https://example.com/").await?;
+    let input = json!({ "page": handle(&page) });
+
+    let (run, _guard) = harness.run()?;
+    let pending = harness.dispatcher.submit(
+        &run,
+        Call::script("test.hang".to_owned(), input.clone(), None),
+    );
+    harness.hung.notified().await;
+    time::sleep(Duration::from_millis(20)).await;
+    run.stop(StopReason::Deadline);
+    let cut = failure(pending.wait().await)?;
+    assert_eq!(
+        owner_and_code(&cut),
+        (ErrorOwner::Neo, ErrorCode::RUN_TIMEOUT)
+    );
+    let report = run.report();
+    let names: Vec<&str> = report
+        .at_deadline
+        .iter()
+        .map(|slow| slow.line.name)
+        .collect();
+    assert_eq!(names, ["test.hang"], "the op still running at the limit");
+    assert!(
+        report.at_deadline[0].ran >= Duration::from_millis(20),
+        "with how long it had run"
+    );
+
+    // Any other stop leaves the list empty: it explains a timeout only.
+    let (run, _guard) = harness.run()?;
+    let pending = harness
+        .dispatcher
+        .submit(&run, Call::script("test.hang".to_owned(), input, None));
+    harness.hung.notified().await;
+    run.stop(StopReason::CallerLeft);
+    let _ = failure(pending.wait().await)?;
+    assert!(run.report().at_deadline.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_stopped_op_is_owned_by_whoever_stopped_the_run() -> Result<(), Box<dyn Error>> {
     let harness = Harness::new().await?;
     let page = harness.page("https://example.com/").await?;
@@ -306,6 +350,7 @@ async fn a_stopped_op_is_owned_by_whoever_stopped_the_run() -> Result<(), Box<dy
         effects,
         unknown,
         not_awaited,
+        ..
     } = run.report();
     assert_eq!(effects, RunEffects::Unknown, "a sent write never confirmed");
     assert_eq!(unknown.len(), 1, "listed as unknown");

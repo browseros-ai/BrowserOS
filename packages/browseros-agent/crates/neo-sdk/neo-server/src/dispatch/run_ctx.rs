@@ -6,6 +6,7 @@ use std::future::Future;
 use std::mem;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Duration;
 
 use browseros_core::{BrowserView, TabId};
 use neo_takeover::LockId;
@@ -141,6 +142,18 @@ pub(crate) struct OpsReport {
     pub(crate) unknown: Vec<OpLine>,
     /// Ops still running when the script returned; they were cut short.
     pub(crate) not_awaited: Vec<OpLine>,
+    /// Ops still running when the run's time budget ran out, with how long each had run: where
+    /// the budget went.
+    pub(crate) at_deadline: Vec<SlowOp>,
+}
+
+/// An op the run's deadline cut short. A plain data bag.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SlowOp {
+    /// The op.
+    pub(crate) line: OpLine,
+    /// How long it had run when the deadline stopped it.
+    pub(crate) ran: Duration,
 }
 
 /// One op, for a line in the run's reply. A plain data bag.
@@ -181,6 +194,7 @@ struct RunLedger {
     wrote: bool,
     unknown: Vec<OpLine>,
     not_awaited: Vec<OpLine>,
+    at_deadline: Vec<SlowOp>,
     /// Pages this run closed, so a later use is the script's mistake, not Neo's.
     closed_by_run: HashSet<TabId>,
     /// Tabs this run's own opens named, for task reach and close permission ([`RunCtx::opened`]).
@@ -467,6 +481,7 @@ impl RunCtx {
             effects,
             unknown: ledger.unknown.clone(),
             not_awaited: ledger.not_awaited.clone(),
+            at_deadline: ledger.at_deadline.clone(),
         }
     }
 
@@ -566,8 +581,14 @@ impl RunCtx {
         }
     }
 
-    /// An op settled: the effects roll-up and the reply's lines.
-    pub(super) fn settled(&self, line: OpLine, spec: &MethodSpec, settled: &Settlement) {
+    /// An op settled after running for `ran`: the effects roll-up and the reply's lines.
+    pub(super) fn settled(
+        &self,
+        line: OpLine,
+        spec: &MethodSpec,
+        settled: &Settlement,
+        ran: Duration,
+    ) {
         let unknown_write = match (spec.effect, settled.delivery) {
             (Effect::Write, Delivery::Unknown) => true,
             (Effect::Write, Delivery::NotSent | Delivery::Done)
@@ -578,14 +599,22 @@ impl RunCtx {
             (Effect::Write, Delivery::NotSent)
             | (Effect::Read, Delivery::NotSent | Delivery::Done | Delivery::Unknown) => false,
         };
-        let cut_short = settled.outcome == Outcome::Cancelled
-            && self.stop_reason() == Some(StopReason::ScriptReturned)
-            && match spec.lifetime {
-                Lifetime::Operation => true,
-                Lifetime::Background => false,
-            };
+        let script_op = match spec.lifetime {
+            Lifetime::Operation => true,
+            Lifetime::Background => false,
+        };
+        let stopped_by = (settled.outcome == Outcome::Cancelled && script_op)
+            .then(|| self.stop_reason())
+            .flatten();
+        let cut_short = stopped_by == Some(StopReason::ScriptReturned);
         let mut ledger = self.lock_ledger();
         ledger.wrote |= sent_write;
+        if stopped_by == Some(StopReason::Deadline) {
+            ledger.at_deadline.push(SlowOp {
+                line: line.clone(),
+                ran,
+            });
+        }
         match (unknown_write, cut_short) {
             (true, true) => {
                 ledger.unknown.push(line.clone());

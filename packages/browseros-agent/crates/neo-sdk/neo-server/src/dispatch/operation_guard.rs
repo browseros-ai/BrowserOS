@@ -394,7 +394,7 @@ fn settle(
         name: spec.name,
         site,
     };
-    run.settled(line, &spec, &settlement);
+    run.settled(line, &spec, &settlement, opened_at.elapsed());
     let Settlement {
         delivery,
         retryable,

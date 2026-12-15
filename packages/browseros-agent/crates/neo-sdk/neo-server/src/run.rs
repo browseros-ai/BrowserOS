@@ -39,7 +39,7 @@ mod tests;
 pub(crate) use request_ledger::RequestLedger;
 pub(crate) use run_handle::{RunHandle, Waiter};
 pub(crate) use run_meta::{HostData, RUN_META_KEY, RunMeta};
-pub(crate) use run_reply::{OpNote, ReplyError, RunReply};
+pub(crate) use run_reply::{OpNote, ReplyError, ReplyStatus, RunReply};
 pub(crate) use run_request::{RunRequest, RunTimeout};
 pub(crate) use run_service::{RunService, RunServiceParts};
 pub(crate) use snapshot_tips::ReplyTip;
