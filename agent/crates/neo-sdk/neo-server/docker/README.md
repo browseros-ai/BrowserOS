@@ -63,6 +63,39 @@ Treat a failure as an invalid comparison. Inspect `failure.json` and the trial's
 Keep the failed evidence. Investigate primary A/A swings above 10% before comparing builds.
 The practical noise floor for each metric is the larger of 5% and its worst absolute A/A swing.
 
+### Attribute costs in separate diagnostic runs
+
+Run on the same dedicated Linux host with permission to read the target's procfs files.
+Keep the scored trials and any builds outside these runs.
+
+```sh
+python3 -m unittest diagnostic_test
+python3 diagnose.py --baseline "$A" --out /var/tmp/features --modes default screenshots-off values-off viewer-off
+python3 diagnose.py --baseline "$A" --out /var/tmp/calls --modes scalar tab 1k 32k 128k
+python3 diagnose.py --baseline "$A" --out /var/tmp/retention --modes fresh reuse four-tabs
+python3 -c 'import diagnostic_stats as s; print(s.replay("/var/tmp/features/1-default"))'
+```
+
+The command reverses the order on alternate rounds. Each of five rounds starts a fresh
+target per mode. Each feature control changes one setting or removes the idle viewer.
+The browser digest checks the original actions, scripts, facts and PNG hashes. The driver
+checks automatic pictures separately. The call controls issue 50 requests after the two
+orders warmups. The tab read includes any automatic pictures it triggers.
+
+The retention modes run five batches of ten workflows. They use fresh tasks, reuse one
+task after closing its tab, or keep four extra tabs open during fresh tasks. Each batch
+adds one inventory read after the last picture drains and before close. The driver closes
+the parked tabs before cooldown. Use `--late-idle 610` to check beyond the replay window.
+
+Each `summary.json` reports **total** core-seconds per phase. Divide active CPU by
+`workflows` or `turns` for the corresponding unit. Compare ticks by PID and start time
+in `resources.jsonl`. The signed CPU remainder includes tick rounding and short-lived
+processes. PSS and private bytes come from successive reads of `smaps_rollup` near
+the phase peak and at the edges. PSS includes mapped files that another cgroup may
+pay for. Its sum can exceed `memory.current`. Check missing reads and scan duration
+before using a breakdown. Diagnostic sampling, synthetic calls and changed capabilities
+never qualify as scores. Keep failed trials and their logs.
+
 ## Build it
 
 ```sh

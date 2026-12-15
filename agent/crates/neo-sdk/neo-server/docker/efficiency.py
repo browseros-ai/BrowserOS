@@ -154,7 +154,7 @@ def pressure(group):
     }
 
 
-def services(flags, target):
+def services(flags, target, viewer=True):
     """A supervisor can replace the browser or server without restarting Docker."""
     result = {}
     for name in (
@@ -165,6 +165,9 @@ def services(flags, target):
         "/usr/lib/browserclaw/BrowserClawServer/default/resources/bin/browseros-claw-server",
     ):
         matches = [line.split()[0] for line in flags.splitlines() if name in line.split()]
+        if not viewer and name == "/usr/local/bin/slimviewer":
+            require(not matches, "viewer still running")
+            continue
         require(len(matches) == 1, f"expected one {name} process")
         ident = identity(int(matches[0]))
         require(group_path(ident).is_relative_to(group_path(target)), f"{name} outside target")
@@ -173,9 +176,11 @@ def services(flags, target):
 
 
 @contextlib.contextmanager
-def trial_containers(path, image, helper):
+def trial_containers(path, image, helper, *, diagnostic=None, probe_mount=()):
     """Use unique names so even a failed docker run can be unwound without touching peers."""
     name = "neo-eff-" + secrets.token_hex(8)
+    viewer = diagnostic != "viewer-off"
+    require(diagnostic or not probe_mount, "profiling is diagnostic only")
     driver, volume, sockets = name + "-client", name + "-data", name + "-socket"
     label = ("--label", "neo.efficiency=" + name)
     with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
@@ -226,6 +231,8 @@ def trial_containers(path, image, helper):
             "CLAW_HOST_TOKEN_FILE=/token",
             "-e",
             "NEO_HOST_GID=2005",
+            *([] if viewer else ["-e", "NEO_SLIMVIEWER=0"]),
+            *probe_mount,
             image,
         ]
         save(path / "command.json", args)
@@ -240,7 +247,8 @@ def trial_containers(path, image, helper):
         scripts = Path(tmp, "scripts")
         scripts.mkdir()
         scripts.chmod(0o755)
-        for file in SCRIPTS:
+        scripts_needed = (*SCRIPTS, "diagnostic_client.py") if diagnostic else SCRIPTS
+        for file in scripts_needed:
             copy = scripts / file
             copy.write_bytes((HERE / file).read_bytes())
             copy.chmod(0o644)
@@ -269,7 +277,7 @@ def trial_containers(path, image, helper):
             "python3",
             helper,
             "-Bu",
-            "/bench/efficiency_client.py",
+            *(["/bench/diagnostic_client.py", diagnostic] if diagnostic else ["/bench/efficiency_client.py"]),
         ]
         save(path / "client-command.json", command)
         proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log)
@@ -295,7 +303,7 @@ def trial_containers(path, image, helper):
             ]
             require(engine == "Chrome/158.0.8127.18", "wrong Chromium engine")
             flags = docker("top", name, "-eo", "pid,args")
-            processes = services(flags, target)
+            processes = services(flags, target, viewer)
             config = json.loads(docker("inspect", name))[0]
             env = {
                 k: v
@@ -317,7 +325,7 @@ def trial_containers(path, image, helper):
             for flag in (
                 "Xvnc",
                 "1600x1000",
-                "slimviewer",
+                *(["slimviewer"] if viewer else []),
                 "--disable-gpu-compositing",
                 "--disable-browseros-metrics",
                 "--browseros-proxy-port=9010",
@@ -352,7 +360,8 @@ def trial_containers(path, image, helper):
             )
             yield proc, target, client
             require(container(name, image) == target and container(driver, helper) == client, "restart")
-            require(services(docker("top", name, "-eo", "pid,args"), target) == processes, "service restart")
+            current = services(docker("top", name, "-eo", "pid,args"), target, viewer)
+            require(current == processes, "service restart")
             proc.stdin.write(b"finish\n")
             proc.stdin.flush()
             require(proc.wait(timeout=5) == 0, "client exit failure")

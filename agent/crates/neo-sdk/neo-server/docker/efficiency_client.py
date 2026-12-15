@@ -119,7 +119,7 @@ class Driver:
     def inventory(self):
         return sorted(t["tabId"] for t in json.loads(self.host("tabs"))["items"])
 
-    def turn(self, task, step, script, *, error=False):
+    def turn(self, task, step, script, *, error=False, no_page=False):
         ids = {"taskId": task, "requestId": uuid.uuid4().hex}
         start = time.monotonic_ns()
         result = call_run(self.client, script, ids, text_limit=None)
@@ -154,7 +154,7 @@ class Driver:
         require(trace["operationCount"] == len(ops), "partial trace")
         if not error:
             require(
-                visible and all(op["outcome"] == "ok" for op in ops if not op["internal"]),
+                bool(visible) != no_page and all(op["outcome"] == "ok" for op in ops if not op["internal"]),
                 f"{step}: failed operation {visible}",
             )
             require(
@@ -184,10 +184,10 @@ class Driver:
             return result["value"]["error"]
         return result["value"]["value"], record, shots
 
-    def workflow(self, index, size, controls=False):
+    def workflow(self, index, size, controls=False, *, task=None):
         first_read = self.host_reads
         before = self.inventory()
-        task, code = uuid.uuid4().hex, f"B731-{index:02}-{size}"
+        task, code = task or uuid.uuid4().hex, f"B731-{index:02}-{size}"
         records = []
         tab = None
 
@@ -263,7 +263,13 @@ class Driver:
             "await page.goto('data:text/html,isolated'); const tabs=context.pages().map(p=>p.tabId); await page.close(); return tabs;",
         )
         require(len(other) == 1 and tab not in other, "other task can see the tab")
-        full = json.loads(self.host("runs/" + record["run"]))
+        return dict(
+            replay_id=replay["meta"]["id"], clicks=clicks, isolated=other,
+            **self.trace_evidence(record["run"], shots, code),
+        )
+
+    def trace_evidence(self, run, shots, code):
+        full = json.loads(self.host("runs/" + run))
         require(
             code in full["code"] and code in json.dumps(full["result"]),
             "trace values absent",
@@ -273,9 +279,7 @@ class Driver:
             jpeg.startswith(b"\xff\xd8\xff") and jpeg.endswith(b"\xff\xd9") and len(jpeg) > 1000,
             "missing recorded JPEG",
         )
-        return dict(
-            jpeg_bytes=len(jpeg), replay_id=replay["meta"]["id"], clicks=clicks, isolated=other, values=True
-        )
+        return dict(jpeg_bytes=len(jpeg), values=True)
 
 
 def main():
