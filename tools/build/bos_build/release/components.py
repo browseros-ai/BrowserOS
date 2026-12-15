@@ -142,14 +142,24 @@ def component_for_source(
     replay the old manifest and lockfile together to retain exact-tree proofs.
     """
     spec = component_by_id(component_id)
-    if component_id != "claw-server-rust":
-        return spec
-    legacy = replace(
-        spec,
-        manifest_path=Path("agent/apps/claw-server-rust/Cargo.toml"),
-        package_name="claw-server-rust",
-    )
-    sources = (spec, legacy)
+    sources = [spec]
+    if component_id == "claw-server-rust":
+        sources.append(replace(
+            spec,
+            manifest_path=Path("agent/apps/claw-server-rust/Cargo.toml"),
+            package_name="claw-server-rust",
+        ))
+    # An immutable reservation can predate either rename. Pair each historical
+    # manifest with its own workspace lockfile, never with the current checkout's.
+    old_workspace = Path("packages") / "browseros-agent"
+    sources += [
+        replace(
+            source,
+            manifest_path=old_workspace / source.manifest_path.relative_to("agent"),
+            lockfile_path=old_workspace / source.lockfile_path.relative_to("agent"),
+        )
+        for source in sources
+    ]
     if ref is None:
         available = {
             source.manifest_path.as_posix()
