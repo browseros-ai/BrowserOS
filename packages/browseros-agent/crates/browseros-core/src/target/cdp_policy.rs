@@ -442,6 +442,8 @@ fn root_parameters(method: &str) -> Option<&'static [&'static str]> {
 #[derive(Default)]
 struct DispatchAdmission {
     tabs: Vec<PageInfo>,
+    /// Members of an admitted group. One that closes before dispatch is dropped, not refused.
+    members: Vec<PageInfo>,
     groups: Vec<Value>,
     windows: Vec<WindowId>,
     group_window: Option<WindowId>,
@@ -463,16 +465,25 @@ impl BrowserView {
             }
         }
         let mut checked = BTreeSet::new();
-        for expected in &admission.tabs {
+        let mut vanished = Vec::new();
+        let requested = admission.tabs.iter().map(|tab| (tab, true));
+        let members = admission.members.iter().map(|tab| (tab, false));
+        for (expected, required) in requested.chain(members) {
             if !checked.insert(expected.page_id.clone()) {
                 continue;
             }
-            let fresh = self
+            let Some(fresh) = self
                 .session
                 .pages
                 .refresh_with_epoch(expected.page_id.clone(), self.epoch_guard()?)
                 .await?
-                .ok_or_else(|| CoreError::UnknownPage(expected.page_id.clone()))?;
+            else {
+                if required {
+                    return Err(CoreError::UnknownPage(expected.page_id.clone()));
+                }
+                vanished.push(expected.tab_id.0);
+                continue;
+            };
             live.scope.admit_page(&fresh, &live.windows)?;
             if admission
                 .group_window
@@ -497,6 +508,11 @@ impl BrowserView {
                 }
             }
         }
+        // A member gone from the page list may only have turned hidden (an extension page),
+        // and a group command would still reach it.
+        if !vanished.is_empty() && self.any_tab_open(&vanished).await? {
+            return Err(unsupported("native_dispatch"));
+        }
         // Group operations can affect every member. Re-read the member set after the final
         // tab handoff, otherwise a concurrent group drag/edit could expand or relocate it.
         if !admission.groups.is_empty() {
@@ -505,11 +521,13 @@ impl BrowserView {
                 .await?;
             for expected in &admission.groups {
                 let id = expected["groupId"].as_str().unwrap_or_default();
+                // Members closing meanwhile only shrink the group; a member joining or the
+                // group moving would widen what the mutation touches, so either still refuses.
                 let unchanged = current["groups"].as_array().is_some_and(|groups| {
                     groups.iter().any(|group| {
                         group["groupId"] == id
                             && group["windowId"] == expected["windowId"]
-                            && group["tabIds"] == expected["tabIds"]
+                            && group_shrank_at_most(group, expected)
                     })
                 });
                 if !unchanged {
@@ -582,6 +600,53 @@ impl BrowserView {
         }
         Ok(admitted)
     }
+    /// The members of `group` still open. Another task can close a member tab while the group
+    /// is read: it can no longer be acted on, so it is skipped rather than failing this
+    /// request (a new tab joining the group used to fail `Unknown page` or
+    /// `target_scope_unsupported` this way). Every member still open is admitted as usual.
+    async fn group_members(&self, method: &str, group: &Value) -> Result<Vec<PageInfo>, CoreError> {
+        let tabs = group["tabIds"]
+            .as_array()
+            .ok_or_else(|| unsupported(method))?;
+        let all = self
+            .session
+            .pages
+            .list_with_epoch(self.epoch_guard()?)
+            .await?;
+        let mut admitted = Vec::new();
+        let mut unlisted = Vec::new();
+        for id in tabs {
+            let id = id.as_i64().ok_or_else(|| unsupported(method))?;
+            let Some(page) = all.iter().find(|page| page.tab_id.0 == id) else {
+                unlisted.push(id);
+                continue;
+            };
+            match self.page(page.page_id.clone()).await {
+                Ok(page) => admitted.push(page),
+                Err(CoreError::UnknownPage(_) | CoreError::UnknownPageShort(_)) => {
+                    unlisted.push(id)
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if !unlisted.is_empty() && self.any_tab_open(&unlisted).await? {
+            return Err(unsupported(method));
+        }
+        Ok(admitted)
+    }
+    /// Whether the unfiltered tab strip still holds any of `ids`. The page list hides tabs no
+    /// tool may act on (extension and devtools pages), so a member missing from it is only
+    /// gone once the strip agrees; a hidden member would otherwise ride along a group command.
+    async fn any_tab_open(&self, ids: &[i64]) -> Result<bool, CoreError> {
+        let strip = self
+            .send_at_capture("Browser.getTabs", json!({}), None)
+            .await?;
+        Ok(strip["tabs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|tab| tab["tabId"].as_i64().is_some_and(|id| ids.contains(&id))))
+    }
     pub(super) async fn validate_group(
         &self,
         id: &str,
@@ -607,17 +672,7 @@ impl BrowserView {
         if self.validate_window(window).await.is_err() {
             return Err(TargetError::GroupOutOfScope(id.into()).into());
         }
-        // A member the registry no longer knows is a tab Chromium is still closing, so the
-        // group is changing under this call rather than unsupported.
-        let tabs = self
-            .validate_tabs("Browser.getTabGroups", &json!({"tabIds":group["tabIds"]}))
-            .await
-            .map_err(|error| match error {
-                CoreError::Target(TargetError::CdpUnsupported { .. }) => {
-                    TargetError::GroupOutOfScope(id.into()).into()
-                }
-                other => other,
-            })?;
+        let tabs = self.group_members("Browser.getTabGroups", &group).await?;
         if tabs.is_empty()
             || tabs
                 .iter()
@@ -765,10 +820,9 @@ impl BrowserView {
                         .as_str()
                         .ok_or_else(|| unsupported(method))?;
                     let group = self.validate_group(id, window).await?;
-                    admission.tabs.extend(
-                        self.validate_tabs(method, &json!({"tabIds":group["tabIds"]}))
-                            .await?,
-                    );
+                    admission
+                        .members
+                        .extend(self.group_members(method, &group).await?);
                     admission.groups.push(group);
                 }
                 if method == "Browser.removeTabsFromGroup" {
@@ -785,10 +839,9 @@ impl BrowserView {
                     .as_str()
                     .ok_or_else(|| unsupported(method))?;
                 let group = self.validate_group(id, None).await?;
-                admission.tabs.extend(
-                    self.validate_tabs(method, &json!({"tabIds":group["tabIds"]}))
-                        .await?,
-                );
+                admission
+                    .members
+                    .extend(self.group_members(method, &group).await?);
                 if method == "Browser.moveTabGroup" {
                     let destination = params
                         .get("windowId")
@@ -1041,4 +1094,15 @@ impl BrowserView {
             .ok_or_else(|| unsupported(METHOD))?;
         Ok(json!({"targetId":id}))
     }
+}
+
+/// Whether `current` holds no tab `expected` did not: members may have closed since, but none
+/// joined.
+fn group_shrank_at_most(current: &Value, expected: &Value) -> bool {
+    let (Some(current), Some(expected)) =
+        (current["tabIds"].as_array(), expected["tabIds"].as_array())
+    else {
+        return false;
+    };
+    current.iter().all(|tab| expected.contains(tab))
 }

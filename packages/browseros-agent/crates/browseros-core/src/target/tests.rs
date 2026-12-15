@@ -37,6 +37,19 @@ struct Fixture {
     context_after_send: Option<String>,
     move_on_window_read: Option<(usize, i64, i64)>,
     move_group_on_tab_read: Option<(usize, i64)>,
+    /// Closes this tab, as another task would, when its info is first read.
+    close_on_tab_read: Option<i64>,
+    /// Closes this tab, as another task would, right after a tab group listing reported it.
+    close_after_group_read: Option<i64>,
+    /// On its n-th info read (counting down), this tab moves to an extension page the page list
+    /// hides and the read fails, as a tab navigating away mid-check would; it is back on its own
+    /// page by the next tab group listing.
+    hide_on_tab_read: Option<(usize, i64)>,
+    /// The tab hidden by `hide_on_tab_read` and the URL it returns to.
+    hidden_until_group_read: Option<(i64, Value)>,
+    /// Adds this tab to `eng-group`, as another task would, just before the n-th tab group
+    /// listing (counting down) is answered.
+    join_before_group_read: Option<(usize, i64)>,
     epoch_after_profiles: bool,
     fail_load: bool,
     /// What `Page.navigate` answers, for a load that fails or downloads.
@@ -130,6 +143,11 @@ impl Native {
                 context_after_send: None,
                 move_on_window_read: None,
                 move_group_on_tab_read: None,
+                close_on_tab_read: None,
+                close_after_group_read: None,
+                join_before_group_read: None,
+                hide_on_tab_read: None,
+                hidden_until_group_read: None,
                 epoch_after_profiles: false,
                 fail_load: false,
                 navigate_reply: None,
@@ -203,6 +221,45 @@ impl Native {
                 }
                 .into(),
             });
+        }
+        if method == "Browser.getTabInfo"
+            && let Some(id) = state.close_on_tab_read
+            && (params.get("tabId").is_some_and(|tab| *tab == id)
+                || params
+                    .get("targetId")
+                    .is_some_and(|target| *target == format!("target-{id}")))
+        {
+            state.close_on_tab_read = None;
+            close_fixture_tab(&mut state, id);
+        }
+        if method == "Browser.getTabInfo"
+            && let Some((remaining, id)) = state.hide_on_tab_read
+            && params.get("tabId").is_some_and(|tab| *tab == id)
+        {
+            state.hide_on_tab_read = (remaining > 1).then(|| (remaining - 1, id));
+            if remaining <= 1 {
+                if let Some(tab) = state.tabs.iter_mut().find(|tab| tab["tabId"] == id) {
+                    let url = tab["url"].clone();
+                    tab["url"] = json!("chrome-extension://hidden/page.html");
+                    state.hidden_until_group_read = Some((id, url));
+                }
+                return Err(CdpError::SessionGone);
+            }
+        }
+        if method == "Browser.getTabGroups"
+            && let Some((id, url)) = state.hidden_until_group_read.take()
+            && let Some(tab) = state.tabs.iter_mut().find(|tab| tab["tabId"] == id)
+        {
+            tab["url"] = url;
+        }
+        if method == "Browser.getTabGroups"
+            && let Some((remaining, id)) = state.join_before_group_read.take()
+        {
+            if remaining > 1 {
+                state.join_before_group_read = Some((remaining - 1, id));
+            } else {
+                join_fixture_group(&mut state, id);
+            }
         }
         let result = match method {
             "Browser.getProfiles" if state.missing_profiles => {
@@ -512,6 +569,11 @@ impl Native {
                 state.move_on_window_read = Some((remaining - 1, tab_id, destination));
             }
         }
+        if method == "Browser.getTabGroups"
+            && let Some(id) = state.close_after_group_read.take()
+        {
+            close_fixture_tab(&mut state, id);
+        }
         if method == "Browser.getTabInfo"
             && let Some((remaining, destination)) = state.move_group_on_tab_read.take()
         {
@@ -748,6 +810,30 @@ impl CdpConnection for Native {
     }
     fn connection_epoch(&self) -> u64 {
         self.epoch.load(Ordering::SeqCst)
+    }
+}
+/// Removes a tab the way Chromium does when it closes: from the strip and from its group, and
+/// a group left without members goes too.
+fn close_fixture_tab(state: &mut Fixture, id: i64) {
+    state.tabs.retain(|tab| tab["tabId"] != id);
+    for group in &mut state.groups {
+        if let Some(tabs) = group["tabIds"].as_array_mut() {
+            tabs.retain(|tab| *tab != id);
+        }
+    }
+    state.groups.retain(|group| {
+        group["tabIds"]
+            .as_array()
+            .is_none_or(|tabs| !tabs.is_empty())
+    });
+}
+/// Opens tab `id` in window 11 inside `eng-group`, as another task dragging a tab in would.
+fn join_fixture_group(state: &mut Fixture, id: i64) {
+    let mut member = tab(id, 11, "eng");
+    member["groupId"] = json!("eng-group");
+    state.tabs.push(member);
+    if let Some(tabs) = state.groups[0]["tabIds"].as_array_mut() {
+        tabs.push(json!(id));
     }
 }
 fn binding(window: Option<WindowSelection>) -> TargetBinding {
@@ -2735,6 +2821,264 @@ async fn bound_creation_origin_rejects_cross_window_default_group_before_create(
     Ok(())
 }
 
+/// Adds tab 6 to `eng-group` in window 11, next to tab 1: the other member a parallel task
+/// closes while this one opens a tab into the group.
+fn second_group_member(native: &Native) {
+    let mut state = native.lock();
+    let mut member = tab(6, 11, "eng");
+    member["groupId"] = json!("eng-group");
+    state.tabs.push(member);
+    state.groups[0]["tabIds"] = json!([1, 6]);
+}
+
+/// #4027: parallel `browser.open` calls into a session's group failed `Unknown page <id>`
+/// when another member of that group closed while the open validated the group.
+#[tokio::test]
+async fn bound_creation_into_a_group_survives_a_member_closing_mid_check() -> TestResult {
+    let native = Native::new();
+    second_group_member(&native);
+    native.lock().close_on_tab_read = Some(6);
+    let scoped = view(native.clone(), None).await;
+    let created = scoped
+        .new_page(
+            "https://member-closed.test",
+            NewPageOptions {
+                window_id: Some(WindowId(11)),
+                tab_group_id: Some("eng-group".into()),
+                ..NewPageOptions::default()
+            },
+        )
+        .await?;
+    assert_eq!(created.group_id.as_deref(), Some("eng-group"));
+    assert_eq!(native.calls("Browser.addTabsToGroup").len(), 1);
+    assert_eq!(
+        native.lock().groups[0]["tabIds"],
+        json!([1, created.tab_id.0])
+    );
+    Ok(())
+}
+
+/// The same race seen from the other side: the member was gone from the tab strip by the time
+/// the group was checked, which failed `target_scope_unsupported: Browser.getTabGroups`.
+#[tokio::test]
+async fn bound_creation_into_a_group_survives_a_member_closing_after_the_group_read() -> TestResult
+{
+    let native = Native::new();
+    second_group_member(&native);
+    native.lock().close_after_group_read = Some(6);
+    let scoped = view(native.clone(), None).await;
+    let created = scoped
+        .new_page(
+            "https://member-gone.test",
+            NewPageOptions {
+                window_id: Some(WindowId(11)),
+                tab_group_id: Some("eng-group".into()),
+                ..NewPageOptions::default()
+            },
+        )
+        .await?;
+    assert_eq!(created.group_id.as_deref(), Some("eng-group"));
+    assert_eq!(native.calls("Browser.addTabsToGroup").len(), 1);
+    Ok(())
+}
+
+/// Tolerating closed members never tolerates a group left with none.
+#[tokio::test]
+async fn bound_creation_into_a_group_whose_members_all_closed_is_out_of_scope() -> TestResult {
+    let native = Native::new();
+    native.lock().close_on_tab_read = Some(1);
+    let scoped = view(native.clone(), None).await;
+    let result = scoped
+        .new_page(
+            "https://group-emptied.test",
+            NewPageOptions {
+                window_id: Some(WindowId(11)),
+                tab_group_id: Some("eng-group".into()),
+                ..NewPageOptions::default()
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(CoreError::Target(TargetError::GroupOutOfScope(_)))
+        ),
+        "{result:?}"
+    );
+    assert!(native.calls("Browser.addTabsToGroup").is_empty());
+    Ok(())
+}
+
+/// A member the page list hides (an extension page) is still open, so the group is refused
+/// rather than treated as having lost that member.
+#[tokio::test]
+async fn bound_creation_into_a_group_with_a_hidden_member_is_refused() -> TestResult {
+    let native = Native::new();
+    second_group_member(&native);
+    native.lock().tabs.last_mut().ok_or("member")?["url"] =
+        json!("chrome-extension://hidden/page.html");
+    let scoped = view(native.clone(), None).await;
+    let result = scoped
+        .new_page(
+            "https://hidden-member.test",
+            NewPageOptions {
+                window_id: Some(WindowId(11)),
+                tab_group_id: Some("eng-group".into()),
+                ..NewPageOptions::default()
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(CoreError::Target(TargetError::CdpUnsupported { .. }))
+        ),
+        "{result:?}"
+    );
+    assert!(native.calls("Browser.addTabsToGroup").is_empty());
+    Ok(())
+}
+
+/// A member that turns unreadable mid-check but is still open is not skipped as closed.
+#[tokio::test]
+async fn bound_creation_into_a_group_refuses_a_member_that_turns_unreadable() -> TestResult {
+    let native = Native::new();
+    second_group_member(&native);
+    native.lock().hide_on_tab_read = Some((1, 6));
+    let scoped = view(native.clone(), None).await;
+    let result = scoped
+        .new_page(
+            "https://member-unreadable.test",
+            NewPageOptions {
+                window_id: Some(WindowId(11)),
+                tab_group_id: Some("eng-group".into()),
+                ..NewPageOptions::default()
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(CoreError::Target(TargetError::CdpUnsupported { .. }))
+        ),
+        "{result:?}"
+    );
+    assert!(native.calls("Browser.addTabsToGroup").is_empty());
+    Ok(())
+}
+
+/// A member that passes the group check and turns hidden before dispatch still refuses it: the
+/// group command would otherwise reach a tab this view cannot act on.
+#[tokio::test]
+async fn bound_creation_into_a_group_refuses_a_member_hidden_before_dispatch() -> TestResult {
+    let native = Native::new();
+    second_group_member(&native);
+    let scoped = view(native.clone(), None).await;
+    let baseline = scoped
+        .new_page(
+            "https://hidden-baseline.test",
+            NewPageOptions {
+                window_id: Some(WindowId(11)),
+                tab_group_id: Some("eng-group".into()),
+                ..NewPageOptions::default()
+            },
+        )
+        .await?;
+    assert_eq!(baseline.group_id.as_deref(), Some("eng-group"));
+    // The last read of the member before the add is the dispatch-time refresh.
+    let reads = {
+        let state = native.lock();
+        let add = state
+            .calls
+            .iter()
+            .position(|call| call.method == "Browser.addTabsToGroup")
+            .ok_or("baseline added no tab to the group")?;
+        state.calls[..add]
+            .iter()
+            .filter(|call| call.method == "Browser.getTabInfo" && call.params["tabId"] == 6)
+            .count()
+    };
+
+    let native = Native::new();
+    second_group_member(&native);
+    native.lock().hide_on_tab_read = Some((reads, 6));
+    let scoped = view(native.clone(), None).await;
+    let result = scoped
+        .new_page(
+            "https://hidden-before-dispatch.test",
+            NewPageOptions {
+                window_id: Some(WindowId(11)),
+                tab_group_id: Some("eng-group".into()),
+                ..NewPageOptions::default()
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(CoreError::Target(TargetError::CdpUnsupported { .. }))
+        ),
+        "{result:?}"
+    );
+    assert!(native.calls("Browser.addTabsToGroup").is_empty());
+    Ok(())
+}
+
+/// A member joining between the group check and dispatch widens what the command would touch,
+/// so the final group read refuses it.
+#[tokio::test]
+async fn bound_creation_into_a_group_refuses_a_member_joining_before_dispatch() -> TestResult {
+    let native = Native::new();
+    let scoped = view(native.clone(), None).await;
+    let baseline = scoped
+        .new_page(
+            "https://group-baseline.test",
+            NewPageOptions {
+                window_id: Some(WindowId(11)),
+                tab_group_id: Some("eng-group".into()),
+                ..NewPageOptions::default()
+            },
+        )
+        .await?;
+    assert_eq!(baseline.group_id.as_deref(), Some("eng-group"));
+    // The last group read before the add is the final check that guards dispatch.
+    let reads = {
+        let state = native.lock();
+        let add = state
+            .calls
+            .iter()
+            .position(|call| call.method == "Browser.addTabsToGroup")
+            .ok_or("baseline added no tab to the group")?;
+        state.calls[..add]
+            .iter()
+            .filter(|call| call.method == "Browser.getTabGroups")
+            .count()
+    };
+
+    let native = Native::new();
+    native.lock().join_before_group_read = Some((reads, 9));
+    let scoped = view(native.clone(), None).await;
+    let result = scoped
+        .new_page(
+            "https://group-joined.test",
+            NewPageOptions {
+                window_id: Some(WindowId(11)),
+                tab_group_id: Some("eng-group".into()),
+                ..NewPageOptions::default()
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(CoreError::Target(TargetError::GroupOutOfScope(_)))
+        ),
+        "{result:?}"
+    );
+    assert!(native.calls("Browser.addTabsToGroup").is_empty());
+    Ok(())
+}
+
 #[tokio::test]
 async fn unbound_creation_origin_refreshes_successful_same_window_group_membership() -> TestResult {
     let native = Native::new();
@@ -4028,12 +4372,15 @@ async fn bound_open_into_a_live_group_keeps_its_tab() -> TestResult {
     Ok(())
 }
 
+/// A tab Chromium is still closing can linger in the group's member list; the join skips it and
+/// lands in the group with its live members. A still-open hidden member is refused instead, see
+/// `bound_creation_into_a_group_with_a_hidden_member_is_refused`.
 #[tokio::test]
-async fn a_group_still_listing_a_closing_tab_is_out_of_scope_not_unsupported() -> TestResult {
+async fn a_group_still_listing_a_closing_tab_joins_its_live_members() -> TestResult {
     let native = Native::new();
     native.lock().groups[0]["tabIds"] = json!([1, 999]);
     let scoped = view(native.clone(), None).await;
-    let result = scoped
+    let opened = scoped
         .open_page(
             "about:blank",
             NewPageOptions {
@@ -4042,11 +4389,16 @@ async fn a_group_still_listing_a_closing_tab_is_out_of_scope_not_unsupported() -
                 ..NewPageOptions::default()
             },
         )
-        .await;
-    assert!(matches!(
-        result,
-        Err(CoreError::Target(TargetError::GroupOutOfScope(_)))
-    ));
-    assert!(native.calls("Browser.createTab").is_empty());
+        .await?;
+    assert_eq!(opened.page.group_id.as_deref(), Some("eng-group"));
+    assert_eq!(native.calls("Browser.createTab").len(), 1);
+    assert_eq!(native.calls("Browser.addTabsToGroup").len(), 1);
+    let members = native.lock().groups[0]["tabIds"].clone();
+    assert!(
+        members.as_array().is_some_and(
+            |ids| ids.contains(&json!(1)) && ids.contains(&json!(opened.page.tab_id.0))
+        ),
+        "{members:?}"
+    );
     Ok(())
 }
