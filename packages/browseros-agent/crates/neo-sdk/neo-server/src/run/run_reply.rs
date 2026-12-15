@@ -47,9 +47,11 @@ pub(crate) struct RunReply {
     /// Ops still running when the script returned; they were cut short.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) not_awaited: Vec<OpNote>,
-    /// Ops still running when the run's time budget ran out, and how long each had run.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) at_deadline: Vec<SlowNote>,
+    /// Ops still running when the run's time budget ran out, and how long each had run. Set
+    /// only on a timeout; `None` on a reply stored before this was recorded, so a replay makes
+    /// no claim about where the budget went.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) at_deadline: Option<Vec<SlowNote>>,
     /// Task recovery information, retained even when the script failed.
     #[serde(default)]
     pub(crate) tasks: Vec<TaskNote>,
@@ -209,7 +211,8 @@ impl RunReply {
             logs_dropped,
             unknown: report.unknown.iter().map(OpNote::from).collect(),
             not_awaited: report.not_awaited.iter().map(OpNote::from).collect(),
-            at_deadline: report.at_deadline.iter().map(SlowNote::from).collect(),
+            at_deadline: (status == ReplyStatus::Timeout)
+                .then(|| report.at_deadline.iter().map(SlowNote::from).collect()),
             tasks: Vec::new(),
             tabs_scope: run.scope().record(),
             access: run.access(),
@@ -316,7 +319,7 @@ impl RunReply {
             logs_dropped: 0,
             unknown: Vec::new(),
             not_awaited: Vec::new(),
-            at_deadline: Vec::new(),
+            at_deadline: None,
             tasks: Vec::new(),
             tabs_scope: RunTabsScope::default(),
             access: None,

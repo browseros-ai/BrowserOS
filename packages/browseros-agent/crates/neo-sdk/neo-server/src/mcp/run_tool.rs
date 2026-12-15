@@ -145,25 +145,24 @@ fn error_line(error: &ReplyError) -> String {
 
 /// Where a timed-out run's budget went, and what to do next: the ops still running at the
 /// limit (none means the script's own code or its timers used it), then the run id and whether
-/// repeating the run is safe.
+/// repeating the run is safe. A reply stored before the limit's ops were recorded says nothing
+/// about where the budget went.
 fn timeout_lines(reply: &RunReply) -> Vec<String> {
-    let mut lines: Vec<String> = reply
-        .at_deadline
-        .iter()
-        .map(|slow| {
+    let mut lines: Vec<String> = Vec::new();
+    match &reply.at_deadline {
+        Some(slow_ops) if slow_ops.is_empty() => lines.push(
+            "[at the time limit] no browser operation was running: the script's own code or its \
+             timers used the budget."
+                .to_owned(),
+        ),
+        Some(slow_ops) => lines.extend(slow_ops.iter().map(|slow| {
             format!(
                 "[at the time limit] {} had run {} ms.",
                 op_label(&slow.op),
                 slow.ran_ms
             )
-        })
-        .collect();
-    if lines.is_empty() {
-        lines.push(
-            "[at the time limit] no browser operation was running: the script's own code or its \
-             timers used the budget."
-                .to_owned(),
-        );
+        })),
+        None => {}
     }
     let safe = match &reply.error {
         Some(error) if error.retryable => "It changed nothing, so running it again is safe.",
@@ -284,6 +283,7 @@ mod tests {
                 "message": "the run reached its time limit",
                 "retryable": false,
             },
+            "atDeadline": [],
         }))?;
         let rendered = text(&reply);
         assert!(
@@ -293,6 +293,29 @@ mod tests {
         assert!(
             rendered.contains("take a snapshot before running it again"),
             "a run that may have changed the page: {rendered}"
+        );
+
+        // A reply stored before the limit's ops were recorded makes no claim about them.
+        let reply: RunReply = serde_json::from_value(json!({
+            "id": id,
+            "status": "timeout",
+            "effects": "none",
+            "value": null,
+            "error": {
+                "owner": "neo",
+                "code": "run_timeout",
+                "message": "the run reached its time limit",
+                "retryable": true,
+            },
+        }))?;
+        let rendered = text(&reply);
+        assert!(
+            !rendered.contains("[at the time limit]"),
+            "no recorded ops, no claim: {rendered}"
+        );
+        assert!(
+            rendered.contains("[retry]"),
+            "the retry hint still applies: {rendered}"
         );
         Ok(())
     }

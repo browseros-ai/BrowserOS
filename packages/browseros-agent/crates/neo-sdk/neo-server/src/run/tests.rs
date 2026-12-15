@@ -533,7 +533,7 @@ async fn run_once(
         logs_dropped: 0,
         unknown: Vec::new(),
         not_awaited: Vec::new(),
-        at_deadline: Vec::new(),
+        at_deadline: None,
         tips: Vec::new(),
         tabs_scope: RunTabsScope::Browser,
         access: None,
