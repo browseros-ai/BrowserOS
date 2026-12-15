@@ -244,7 +244,7 @@ describe('release-extensions workflow', () => {
     expect(channelLoopStart).toBeGreaterThanOrEqual(0)
     const channelLoop = transaction.slice(channelLoopStart)
     const renderCommand = [
-      'uv run --directory packages/browseros browseros \\',
+      'uv run --directory tools/build browseros \\',
       `              release extensions "\${args[@]}"`,
     ].join('\n')
     const commitCommand = [
@@ -254,7 +254,7 @@ describe('release-extensions workflow', () => {
       `              "\${snapshot_paths[@]}"`,
     ].join('\n')
     const publishCommand = [
-      'uv run --directory packages/browseros browseros \\',
+      'uv run --directory tools/build browseros \\',
       '              release feeds publish-local \\',
       `              "\${feed_keys[@]}" \\`,
       `              "\${publish_flags[@]}"`,

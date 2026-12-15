@@ -294,10 +294,10 @@ jobs:
           set -euo pipefail
           # Parse the private version file as data. Only a numeric version can
           # be interpolated into the public cache key and runner output file.
-          version="$(uv run --project packages/browseros python -c '
+          version="$(uv run --project tools/build python -c '
           from pathlib import Path
           from bos_build.lib.versions import load_chromium_version
-          print(load_chromium_version(Path("packages/browseros/chromium"))[0])
+          print(load_chromium_version(Path("browser/chromium"))[0])
           ')"
           [[ "$version" =~ ^[0-9]+(\.[0-9]+){3}$ ]]
 
@@ -338,19 +338,19 @@ jobs:
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
         run: |
           set -euo pipefail
-          uv run --project packages/browseros browseros source cache restore \
+          uv run --project tools/build browseros source cache restore \
             --key "${{ steps.pin.outputs.cache_key }}" \
             --root "$CHROMIUM_ROOT"
 
       - name: Prepare chromium source and dependencies
         run: |
           set -euo pipefail
-          uv run --project packages/browseros browseros source ensure \
+          uv run --project tools/build browseros source ensure \
             --root "$CHROMIUM_ROOT" --reset \
             --repair-cached-depot-tools
 
       - name: Clean cached product outputs and resources
-        working-directory: packages/browseros
+        working-directory: tools/build
         run: |
           set -euo pipefail
           # Output-only cleanup preserves the toolchains restored by sync.
@@ -376,7 +376,7 @@ jobs:
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
         run: |
           set -euo pipefail
-          uv run --project packages/browseros browseros source cache save \
+          uv run --project tools/build browseros source cache save \
             --key "${{ steps.pin.outputs.cache_key }}" \
             --root "$CHROMIUM_ROOT"
 
@@ -421,7 +421,7 @@ jobs:
           "CODE_SIGN_TOOL_PATH=$($tool.Directory.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Build ${{ inputs.product }}
-        working-directory: packages/browseros
+        working-directory: tools/build
         env:
           BROWSEROS_BUILD_SOURCE_SHA: ${{ steps.source.outputs.sha }}
           BROWSEROS_SERVER_RESOURCE_VERSION: ${{ inputs.product == 'browseros' && inputs.server-version || '' }}
@@ -537,8 +537,8 @@ jobs:
           retention-days: 14
           compression-level: 0
           path: |
-            packages/browseros/releases/*/${{ steps.artifact_prefix.outputs.value }}_*.dmg
-            packages/browseros/releases/*/${{ steps.artifact_prefix.outputs.value }}_*.AppImage
-            packages/browseros/releases/*/${{ steps.artifact_prefix.outputs.value }}_*.deb
-            packages/browseros/releases/*/${{ steps.artifact_prefix.outputs.value }}_*_installer.exe
-            packages/browseros/releases/*/${{ steps.artifact_prefix.outputs.value }}_*_installer.zip
+            browser/releases/*/${{ steps.artifact_prefix.outputs.value }}_*.dmg
+            browser/releases/*/${{ steps.artifact_prefix.outputs.value }}_*.AppImage
+            browser/releases/*/${{ steps.artifact_prefix.outputs.value }}_*.deb
+            browser/releases/*/${{ steps.artifact_prefix.outputs.value }}_*_installer.exe
+            browser/releases/*/${{ steps.artifact_prefix.outputs.value }}_*_installer.zip

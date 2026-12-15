@@ -41,6 +41,9 @@ struct NativeFixture {
     /// a screenshot's viewport measurement and its capture without timing-dependent sleeps.
     after_layout_metrics: Option<FixtureChange>,
     after_interception: Option<FixtureChange>,
+    /// Chromium removes a group with its last tab; this drops the named group, and ungroups
+    /// its tabs, as a tab is created, after the group was checked but before the tab joins.
+    drop_group_on_create: Option<String>,
 }
 
 struct FixtureConnection {
@@ -117,6 +120,7 @@ impl FixtureConnection {
                 calls: Vec::new(),
                 after_layout_metrics: None,
                 after_interception: None,
+                drop_group_on_create: None,
             }),
         })
     }
@@ -288,6 +292,18 @@ impl FixtureConnection {
                 let mut created = tab(id, window_id, &profile);
                 created["url"] = params["url"].clone();
                 state.tabs.push(created.clone());
+                if let Some(gone) = state.drop_group_on_create.clone() {
+                    state
+                        .groups
+                        .retain(|group| group["groupId"] != gone.as_str());
+                    for tab in &mut state.tabs {
+                        if tab["groupId"] == gone.as_str()
+                            && let Some(fields) = tab.as_object_mut()
+                        {
+                            fields.remove("groupId");
+                        }
+                    }
+                }
                 Ok(json!({ "tab": created }))
             }
             "Browser.getTabGroups" => Ok(json!({ "groups": state.groups })),
@@ -2651,6 +2667,116 @@ fn an_emitted_event_reaches_its_targeted_subscriber_and_not_the_broadcast() -> a
     assert!(
         broadcast.try_recv().is_err(),
         "a method with a live targeted subscriber must bypass the broadcast"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn inherited_group_gone_mid_open_reopens_ungrouped_and_closes_the_first_tab()
+-> anyhow::Result<()> {
+    let connection = FixtureConnection::new();
+    let session = BrowserSession::new_with_native(
+        connection.clone(),
+        BrowserSessionHooks::default(),
+        crate::tests::current_native(),
+    );
+    let store = Arc::new(StaticTargetStore::new());
+    let mut selected = intent("eng");
+    selected.window = Some(WindowSelection::Working {
+        window_id: WindowId(20),
+    });
+    store.set(selected).await.map_err(anyhow::Error::msg)?;
+    let mut captured = ctx(session, store).await?;
+    captured.defaults.default_tab_group_id = Some("group-eng".to_string());
+    let mut tabs_before = Vec::new();
+    connection.change(|state| {
+        tabs_before = state.tabs.iter().map(|tab| tab["tabId"].clone()).collect();
+    });
+    connection.change(|state| state.drop_group_on_create = Some("group-eng".into()));
+
+    let opened = call(&captured, "tabs", json!({ "action": "new" })).await?;
+    assert!(!opened.is_error, "{}", text(&opened));
+    let calls = connection.calls();
+    let created = calls
+        .iter()
+        .filter(|call| call.method == "Browser.createTab")
+        .count();
+    let closed = calls
+        .iter()
+        .filter(|call| call.method == "Browser.closeTab")
+        .collect::<Vec<_>>();
+    assert_eq!(created, 2, "the ungrouped retry opens the page");
+    assert_eq!(closed.len(), 1, "the tab that could not join is closed");
+    let mut new_tabs = Vec::new();
+    connection.change(|state| {
+        new_tabs = state
+            .tabs
+            .iter()
+            .filter(|tab| !tabs_before.contains(&tab["tabId"]))
+            .cloned()
+            .collect();
+    });
+    assert_eq!(new_tabs.len(), 2);
+    let first = &new_tabs[0];
+    assert!(
+        closed[0].params["targetId"] == first["targetId"]
+            || closed[0].params["tabId"] == first["tabId"],
+        "closed {:?}, expected the first tab {}",
+        closed[0].params,
+        first["tabId"]
+    );
+    // Joining the vanished group would fail the open above; joining any other group would
+    // send a join the fixture records.
+    let joins = calls
+        .iter()
+        .filter(|call| call.method == "Browser.addTabsToGroup")
+        .collect::<Vec<_>>();
+    assert!(joins.is_empty(), "the retry tab joined a group: {joins:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicit_group_gone_mid_open_errors_and_closes_its_tab() -> anyhow::Result<()> {
+    let connection = FixtureConnection::new();
+    let session = BrowserSession::new_with_native(
+        connection.clone(),
+        BrowserSessionHooks::default(),
+        crate::tests::current_native(),
+    );
+    let store = Arc::new(StaticTargetStore::new());
+    let mut selected = intent("eng");
+    selected.window = Some(WindowSelection::Working {
+        window_id: WindowId(20),
+    });
+    store.set(selected).await.map_err(anyhow::Error::msg)?;
+    let captured = ctx(session, store).await?;
+    connection.change(|state| state.drop_group_on_create = Some("group-eng".into()));
+
+    let explicit = call(
+        &captured,
+        "tabs",
+        json!({ "action": "new", "groupId": "group-eng" }),
+    )
+    .await?;
+    assert!(
+        explicit.is_error && text(&explicit).contains("group_out_of_scope"),
+        "{}",
+        text(&explicit)
+    );
+    let calls = connection.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.method == "Browser.createTab")
+            .count(),
+        1
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.method == "Browser.closeTab")
+            .count(),
+        1
     );
     Ok(())
 }

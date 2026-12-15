@@ -5,7 +5,7 @@ set -Eeuo pipefail
 # `source ensure; cp` sequence would release the base lock before copying it.
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 repo_root="$(cd "$script_dir/../.." && pwd -P)"
-package_root="$repo_root/packages/browseros"
+package_root="$repo_root/tools/build"
 run_tag="${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}"
 
 if [ -z "${RUNNER_TEMP:-}" ]; then
@@ -23,7 +23,7 @@ case "${1:-}" in
     fi
     # Provisioning logs its Git fetch command. Only a four-part numeric tag
     # may cross that boundary from the private checkout into the public log.
-    version_file="${BROWSEROS_CHROMIUM_VERSION_FILE:-$package_root/chromium/CHROMIUM_VERSION}"
+    version_file="${BROWSEROS_CHROMIUM_VERSION_FILE:-$repo_root/browser/chromium/CHROMIUM_VERSION}"
     if ! LC_ALL=C awk -F= '
       !/^(MAJOR|MINOR|BUILD|PATCH)=[0-9]+$/ || seen[$1]++ { exit 1 }
       END { if (NR != 4) exit 1 }

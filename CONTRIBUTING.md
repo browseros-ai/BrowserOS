@@ -28,25 +28,25 @@ The BrowserOS neo guide lists what else it needs.
 **Team members** need Python 3.12+, [uv](https://docs.astral.sh/uv/) and Git access to the private `browseros-ai/chromium-patches` repository to build the browser. Fetch the patches and check the build plan before downloading Chromium. Run this from the repo root in each worktree.
 
 ```bash
-cd packages/browseros
+cd tools/build
 uv sync
 uv run browseros patches ensure
 uv run browseros build --preset debug --product browserclaw --show-plan
 ```
 
-The plan prints the patch root (`packages/browseros/chromium/`) and the pinned Chromium version. Keep the Chromium source checkout in a separate directory.
+The plan prints the patch root (`browser/chromium/`) and the pinned Chromium version. Keep the Chromium source checkout in a separate directory.
 
 For a full build, allow roughly 100 GB of disk space and 16 GB of RAM. Install Xcode command line tools on macOS, `build-essential` on Linux, or Visual Studio Build Tools on Windows.
 
 Follow [Chromium: Get the Code](https://www.chromium.org/developers/how-tos/get-the-code/) for your platform to install `depot_tools` and fetch the source.
 
-From the same `packages/browseros` directory, point the debug build at your Chromium source checkout.
+From the same `tools/build` directory, point the debug build at your Chromium source checkout.
 
 ```bash
 uv run browseros build --preset debug --product browserclaw --chromium-src ~/chromium/src
 ```
 
-Builds take one to three hours on modern hardware. `browseros build` produces one binary for one product on one platform; releasing is a separate workflow. For the full picture, read [`packages/browseros/bos_build/README.md`](packages/browseros/bos_build/README.md).
+Builds take one to three hours on modern hardware. `browseros build` produces one binary for one product on one platform; releasing is a separate workflow. For the full picture, read [`tools/build/bos_build/README.md`](tools/build/bos_build/README.md).
 
 ## Opening a pull request
 

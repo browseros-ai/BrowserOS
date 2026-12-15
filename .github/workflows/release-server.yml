@@ -145,7 +145,7 @@ jobs:
 
       - name: Resolve release
         id: release
-        working-directory: packages/browseros
+        working-directory: tools/build
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
           EVENT_NAME: ${{ github.event_name }}
@@ -299,7 +299,7 @@ jobs:
         run: bun ci
 
       - name: Stamp release version for artifacts
-        working-directory: packages/browseros
+        working-directory: tools/build
         run: uv run browseros release component stamp --component server --version "$VERSION"
 
       - name: Build and upload immutable server resources
@@ -602,7 +602,7 @@ jobs:
               exit 0
             fi
           fi
-          uv run --directory packages/browseros browseros release component stamp \
+          uv run --directory tools/build browseros release component stamp \
             --component server \
             --version "$VERSION"
           if git diff --quiet -- "$package_json" "$lock"; then exit 0; fi

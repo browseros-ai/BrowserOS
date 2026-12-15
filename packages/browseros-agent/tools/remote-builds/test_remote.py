@@ -785,8 +785,8 @@ class TransferTests(unittest.TestCase):
     def test_legacy_image_manifest_adds_only_its_five_declared_inputs(self):
         for path in remote.LEGACY_SUPERVISOR:
             self.write(path, "legacy supervisor source\n")
-        self.write("packages/browseros/docker/neo/other.txt", "unselected production input\n")
-        self.write("packages/browseros/docker/neo/.env", "never transfer\n")
+        self.write("browser/docker/neo/other.txt", "unselected production input\n")
+        self.write("browser/docker/neo/.env", "never transfer\n")
         self.config.write_text(json.dumps(remote.source_policy(self.repo / "unused-key",
                                                              remote.INCLUDE + remote.LEGACY_SUPERVISOR)))
         metadata = remote.freeze(CRABBOX, self.repo, self.frozen, self.config)

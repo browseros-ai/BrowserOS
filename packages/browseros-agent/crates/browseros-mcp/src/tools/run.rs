@@ -1231,7 +1231,7 @@ impl BrowserBridge {
                     return Err("pages.newPage: hidden is no longer supported".to_string());
                 }
                 let window_id = optional_i64_field(opts, "windowId")?.map(WindowId);
-                let tab_group_id = self
+                let group = self
                     .control
                     .race(super::page_creation::tab_group_for_creation(
                         &self.ctx,
@@ -1239,20 +1239,30 @@ impl BrowserBridge {
                         window_id,
                     ))
                     .await?;
+                let options = |tab_group_id| NewPageOptions {
+                    // Always a background tab: an agent must never switch
+                    // the user's tab. A `background` option is ignored
+                    // rather than rejected so older scripts keep working.
+                    background: Some(true),
+                    window_id,
+                    tab_group_id,
+                    browser_context_id: None,
+                };
                 let page_id = self
                     .control
-                    .race(self.ctx.browser.new_page(
-                        &url,
-                        NewPageOptions {
-                            // Always a background tab: an agent must never switch
-                            // the user's tab. A `background` option is ignored
-                            // rather than rejected so older scripts keep working.
-                            background: Some(true),
-                            window_id,
-                            tab_group_id,
-                            browser_context_id: None,
-                        },
-                    ))
+                    .race(async {
+                        match self
+                            .ctx
+                            .browser
+                            .new_page(&url, options(group.id.clone()))
+                            .await
+                        {
+                            Err(error) if super::page_creation::retry_ungrouped(&group, &error) => {
+                                self.ctx.browser.new_page(&url, options(None)).await
+                            }
+                            opened => opened,
+                        }
+                    })
                     .await?;
                 Ok(BrowserCallValue::Json(json!(page_id.page_id.0)))
             }
