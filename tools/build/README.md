@@ -6,7 +6,7 @@ Custom Chromium build with AI agent integration, enhanced privacy patches, and n
 
 ## What This Is
 
-This package contains the public build tools and branding for macOS, Windows, and Linux. Building the browser also requires the private patch store in `browseros-ai/chromium-patches`. You can develop [BrowserOS neo](../browseros-agent/CONTRIBUTING.md) without it.
+The build CLI in `tools/build/` reads branding and product data from `browser/` and writes logs and releases there. Building the browser also requires the private patch store in `browseros-ai/chromium-patches`. You can develop [BrowserOS neo](../../packages/browseros-agent/CONTRIBUTING.md) without it.
 
 BrowserOS patches add:
 - Native AI agent sidebar and new tab integration
@@ -31,13 +31,13 @@ BrowserOS patches add:
 With Git access to the private repository, run these commands from the public repo root in each worktree.
 
 ```bash
-cd packages/browseros
+cd tools/build
 uv sync
 uv run browseros patches ensure
 uv run browseros build --preset debug --show-plan
 ```
 
-`patches ensure` clones the patch store into `packages/browseros/chromium/` and prints `patches=<sha>`. Rerun it to update a clean clone to remote `main`. It preserves local changes and unpublished commits.
+`patches ensure` clones the patch store into `browser/chromium/` and prints `patches=<sha>`. Rerun it to update a clean clone to remote `main`. It preserves local changes and unpublished commits.
 
 Check `Chromium patch root:` and `Chromium version:` in the plan before fetching source. The plan needs the patches but no Chromium source checkout.
 
@@ -45,11 +45,18 @@ Check `Chromium patch root:` and `Chromium version:` in the plan before fetching
 
 ```text
 BrowserOS/                           public repository
-└── packages/browseros/
-    ├── bos_build/                   Python build CLI
-    ├── tools/bpatch/                Rust patch CLI
-    ├── chromium_files/              public branding files
-    ├── resources/
+├── tools/
+│   ├── build/bos_build/             Python build CLI
+│   ├── bpatch/                      Rust patch CLI
+│   ├── vendor_uploads/
+│   └── release_secrets/
+└── browser/
+    ├── BROWSEROS_VERSION
+    ├── logo.png
+    ├── products/
+    │   ├── browseros/               branding/ and icons/
+    │   └── browserclaw/             branding/, icons/ and dmg/
+    ├── entitlements/
     ├── docker/
     └── chromium/                    private Git clone, ignored by BrowserOS
         ├── .git/
@@ -71,7 +78,7 @@ BrowserOS/                           public repository
 
 ## Build the browser
 
-Keep the [Chromium source checkout](https://www.chromium.org/developers/how-tos/get-the-code/) separate from the patch clone. From `packages/browseros`, pass the source directory to `--chromium-src`. The default debug preset checks out the pinned version, so use a checkout without local work.
+Keep the [Chromium source checkout](https://www.chromium.org/developers/how-tos/get-the-code/) separate from the patch clone. From `tools/build`, pass the source directory to `--chromium-src`. The default debug preset checks out the pinned version, so use a checkout without local work.
 
 ```bash
 uv run browseros build --preset debug --chromium-src ~/chromium/src
@@ -81,15 +88,15 @@ See the [build guide](bos_build/README.md) for presets and signing. To select a 
 
 ## Change a patch
 
-1. Create a branch in the private clone at `packages/browseros/chromium/`.
-2. Make and test the change in your Chromium source checkout. From `packages/browseros`, use [`bpatch extract`](tools/bpatch/README.md) with `--store "$PWD/chromium/chromium_patches"` and `-C ~/chromium/src` to extract the committed change into this worktree.
+1. Create a branch in the private clone at `browser/chromium/`.
+2. Make and test the change in your Chromium source checkout. From `tools/build`, use [`bpatch extract`](../bpatch/README.md) with `--store "$PWD/../../browser/chromium/chromium_patches"` and `-C ~/chromium/src` to extract the committed change into this worktree.
 3. Review and commit the patch in the private clone. Open a PR there. If the change also needs public app or build code, open a separate BrowserOS PR and merge the patch PR first.
 
 ## Signing (macOS)
 
 macOS builds require code signing for Keychain access, Gatekeeper, and notarization:
 
-- Entitlements are in `resources/entitlements/` (app, helper, GPU, renderer, etc.)
+- Entitlements are in `browser/entitlements/` (app, helper, GPU, renderer, etc.)
 - Designated requirements pin to Team ID for Keychain persistence across updates
 - The signing module is at `bos_build/steps/sign/macos.py`
 
@@ -97,4 +104,4 @@ macOS builds require code signing for Keychain access, Gatekeeper, and notarizat
 
 - [Chromium Build Instructions](https://chromium.googlesource.com/chromium/src/+/main/docs/linux/build_instructions.md)
 - [ungoogled-chromium](https://github.com/ungoogled-software/ungoogled-chromium) — upstream privacy patches
-- [BrowserOS Agent Platform](../browseros-agent/) — the apps and servers that run with the browser
+- [BrowserOS Agent Platform](../../packages/browseros-agent/) — the apps and servers that run with the browser

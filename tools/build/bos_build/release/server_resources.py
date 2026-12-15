@@ -276,7 +276,7 @@ class ServerResourceBuilder:
     ) -> None:
         self.repo_root = repo_root.resolve()
         self.agent_root = self.repo_root / "packages/browseros-agent"
-        self.browseros_root = self.repo_root / "packages/browseros"
+        self.browseros_root = self.repo_root / "browser"
         self.host_platform = host_platform or _host_platform()
         self.run = run
         self.which = which

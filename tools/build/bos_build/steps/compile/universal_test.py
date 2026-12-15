@@ -159,8 +159,8 @@ class ExecuteTest(MergeUniversalTestBase):
             arch1_path=arm64_app,
             arch2_path=x64_app,
             output_path=self.ctx.get_app_path(),
-            universalizer_script=self.ctx.root_dir
-            / "bos_build/steps/package/universalizer_patched.py",
+            universalizer_script=Path(__file__).resolve().parents[1]
+            / "package/universalizer_patched.py",
         )
         self.assertEqual(
             self.ctx.artifact_registry.get("built_app"), self.ctx.get_app_path()

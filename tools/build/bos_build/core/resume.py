@@ -297,7 +297,7 @@ def _chromium_pin_identity(ctx: Context) -> dict[str, Any]:
 
 
 def _browseros_source_identity(ctx: Context) -> dict[str, Any]:
-    repo_root = ctx.root_dir.parent.parent.resolve()
+    repo_root = ctx.root_dir.parent.resolve()
     head = _git_text(["rev-parse", "HEAD"], repo_root)
     if not _is_full_sha(head):
         raise _Unresumable("BrowserOS source checkout HEAD is not a full SHA")

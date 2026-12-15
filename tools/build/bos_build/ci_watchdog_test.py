@@ -224,8 +224,8 @@ class WarpBuildRunbookTest(unittest.TestCase):
     def setUpClass(cls):
         runbook_path = (
             REPO_ROOT
-            / "packages"
-            / "browseros"
+            / "tools"
+            / "build"
             / "bos_build"
             / "docs"
             / "warpbuild-ci.md"

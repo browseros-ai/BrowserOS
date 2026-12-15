@@ -397,9 +397,8 @@ class ExtensionReleaseModule(Step):
             raise ValidationError(str(e))
 
     def execute(self, ctx) -> None:
-        package_root = get_package_root()
-        monorepo_root = self._monorepo_root or package_root.parent.parent
-        work_root = self._work_root or package_root / "build" / "extensions"
+        monorepo_root = self._monorepo_root or get_package_root().parents[1]
+        work_root = self._work_root or monorepo_root / "browser" / "build" / "extensions"
 
         client = self._r2_client
         if client is None:

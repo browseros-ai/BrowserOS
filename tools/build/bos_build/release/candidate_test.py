@@ -239,7 +239,7 @@ class CandidateEnsureTest(unittest.TestCase):
     def test_github_backend_reads_semantic_browser_version(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
-            version_file = root / "packages/browseros/resources/BROWSEROS_VERSION"
+            version_file = root / "browser/BROWSEROS_VERSION"
             version_file.parent.mkdir(parents=True)
             version_file.write_text(
                 "BROWSEROS_MAJOR=0\n"

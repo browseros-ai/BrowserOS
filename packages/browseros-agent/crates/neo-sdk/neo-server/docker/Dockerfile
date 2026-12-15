@@ -4,8 +4,8 @@
 # (browseros-claw-sdk, one MCP tool: `run`), for hosts that build on it or run it alone.
 # README.md beside this file is the host contract. build.sh supplies packages/browseros-agent
 # (filtered by Dockerfile.dockerignore) and the slimviewer build output. The image owns its
-# browser supervisor (supervisor/ beside this file); the default Neo image, packages/browseros/
-# docker/neo with claw-server, is production's and shares nothing with it.
+# browser supervisor (supervisor/ beside this file); the default Neo image,
+# browser/docker/neo with claw-server, is production's and shares nothing with it.
 #
 #   stage server          (build machine's arch)  workspace minus supervisor/ and viewer ─▶ server
 #   context slimviewer    (target arch)          binary, web assets and notices from neo-slimviewer

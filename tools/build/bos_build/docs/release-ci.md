@@ -114,7 +114,7 @@ The dispatch ref must be the repository default branch. Product, component,
 native-lane, and shared Mac concurrency groups use `queue: max`, so up to 100
 pending releases wait instead of a newer dispatch replacing an older one.
 
-The browser version comes from `resources/BROWSEROS_VERSION` at the frozen
+The browser version comes from `browser/BROWSEROS_VERSION` at the frozen
 dispatch SHA. Set that version on main before dispatching when the browser
 itself needs a new version. Server and extension versions are independently
 allocated by their component workflows.
@@ -145,7 +145,7 @@ succeeds.
 Production promotion remains explicit:
 
 ```bash
-cd packages/browseros
+cd tools/build
 uv run browseros ota server promote --product browseros --publish
 uv run browseros ota server promote --product browserclaw --publish
 ```
@@ -191,7 +191,7 @@ without local work. The release preset cleans it. To use published
 resources like the full workflows, run the following commands.
 
 ```bash
-cd packages/browseros
+cd tools/build
 uv run browseros patches ensure
 uv run browseros build \
   --preset release \
@@ -216,7 +216,7 @@ checkout; only the pinned bug reporter is downloaded. It does not publish
 component tags, `latest` aliases, server OTA, or extension feeds.
 
 ```bash
-cd packages/browseros
+cd tools/build
 uv run browseros patches ensure
 SOURCE_SHA="$(git rev-parse HEAD)"
 
@@ -259,7 +259,7 @@ Set the Actions secret `CHROMIUM_PATCHES_TOKEN` with read-only access
 to the contents of `browseros-ai/chromium-patches`. The release workflow
 resolves the patch commit once and passes its SHA to the browser jobs.
 Each job needs the secret to fetch that revision into
-`packages/browseros/chromium/`. Local builds use your Git credentials.
+`browser/chromium/`. Local builds use your Git credentials.
 
 Component publication and browser uploads use the `R2_*` secrets. BrowserOS
 server builds need `BROWSEROS_CONFIG_URL`, `POSTHOG_API_KEY`, and `SENTRY_DSN`;

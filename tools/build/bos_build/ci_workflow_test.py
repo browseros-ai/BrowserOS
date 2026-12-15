@@ -426,7 +426,7 @@ printf '{"state":"open","draft":%s}\n' "$STATE" > "$RUNNER_TEMP/release-suite.js
             self.assertEqual(checkout["env"]["PATCHES_SHA"], "${{ inputs.patches-ref }}")
             pin = next(s for s in prior if s.get("id") == "pin")
             self.assertLess(prior.index(checkout), prior.index(pin))
-            self.assertIn('load_chromium_version(Path("packages/browseros/chromium"))', pin["run"])
+            self.assertIn('load_chromium_version(Path("browser/chromium"))', pin["run"])
         else:
             self.assertEqual(checkout["env"]["PATCHES_SHA"], "${{ steps.patches.outputs.sha }}")
 
@@ -438,7 +438,7 @@ printf '{"state":"open","draft":%s}\n' "$STATE" > "$RUNNER_TEMP/release-suite.js
             if s.get("run") == "bash ../../.github/scripts/macos-chromium-patches.sh"
         ]
         self.assertNotIn("if", ensure)
-        self.assertEqual(ensure["working-directory"], "${{ steps.inputs.outputs.browseros_repo }}/packages/browseros")
+        self.assertEqual(ensure["working-directory"], "${{ steps.inputs.outputs.browseros_repo }}/tools/build")
         self.assertEqual(
             ensure["env"]["PATCHES_SHA"],
             "${{ needs.plan.outputs.patches_sha }}" if workflow == "release-macos.yml"
@@ -446,7 +446,7 @@ printf '{"state":"open","draft":%s}\n' "$STATE" > "$RUNNER_TEMP/release-suite.js
         )
         self.assertEqual(ensure["env"]["CHROMIUM_PATCHES_TOKEN"], "${{ secrets.CHROMIUM_PATCHES_TOKEN }}")
         self.assertIn("git remote get-url origin", prior[sync]["run"])
-        self.assertIn("$package_root/chromium/CHROMIUM_VERSION", MACOS_CHROMIUM_WORKSPACE_HELPER.read_text())
+        self.assertIn("$repo_root/browser/chromium/CHROMIUM_VERSION", MACOS_CHROMIUM_WORKSPACE_HELPER.read_text())
 
     def test_real_patch_proof_requires_both_a_trusted_event_and_a_secret(self):
         workflow = self.workflow("bos-build-tests")
@@ -625,7 +625,7 @@ exec "$REAL_GIT" "$@"
             )):
                 with self.subTest(pin=pin, debug=debug, mismatch=mismatch):
                     workspace = root / str(index)
-                    target = workspace / "packages/browseros/chromium"
+                    target = workspace / "browser/chromium"
                     target.parent.mkdir(parents=True)
                     summary = workspace / "summary"
                     trace = workspace / "trace"
@@ -670,7 +670,9 @@ exec "$REAL_GIT" "$@"
     def test_mac_fetch_scopes_credentials_and_checks_head_before_reporting(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            store = root / "chromium"
+            project = root / "tools/build"
+            project.mkdir(parents=True)
+            store = root / "browser/chromium"
             subprocess.run(["git", "init", "-q", str(store)], check=True)
             subprocess.run(
                 ["git", "-c", "user.name=CI", "-c", "user.email=ci@example.org",
@@ -692,7 +694,7 @@ echo "private Git output"
             for pin in ("0" * 40, sha):
                 result = subprocess.run(
                     ["bash", "-x", str(REPO_ROOT / ".github/scripts/macos-chromium-patches.sh")],
-                    cwd=root,
+                    cwd=project,
                     env={
                         "PATH": tmp + os.pathsep + os.environ["PATH"],
                         "HOME": tmp,
@@ -1497,7 +1499,7 @@ class ChromiumBuildWorkflowTest(unittest.TestCase):
         self.assertEqual(verification_step["shell"], "bash")
         self.assertEqual(
             verification_step["working-directory"],
-            "packages/browseros",
+            "tools/build",
         )
         self.assertEqual(
             verification_step["run"],
@@ -2805,7 +2807,7 @@ class NeoReleaseSelectionTest(unittest.TestCase):
         from bos_build.lib.notify import Notifier
 
         with tempfile.TemporaryDirectory() as temp_dir:
-            package_root = Path(temp_dir) / "packages" / "browseros"
+            package_root = Path(temp_dir) / "tools" / "build"
             package_root.mkdir(parents=True)
             (package_root / ".env").write_text(
                 "SLACK_WEBHOOK_URL=https://hooks.slack.invalid/T000\n",
@@ -3196,7 +3198,7 @@ class DeferredComponentAttachmentTest(unittest.TestCase):
     def run_extension(self, release, *, defer="true", asset=None, json_fails=False):
         step = self.script("release-extensions.yml", "build", "Attach CRX assets")
         self.assertEqual(step["env"]["DEFER_FINALIZE"], "${{ inputs.defer_finalize }}")
-        built = f"packages/browseros/build/extensions/dist/{self.CRX}"
+        built = f"browser/build/extensions/dist/{self.CRX}"
         releases = {}
         if release is not None:
             draft, target = release
@@ -3777,7 +3779,7 @@ class MacOSChromiumWorkspaceHelperTest(unittest.TestCase):
         uv = self.bin_dir / "uv"
         uv.write_text(
             f"#!{sys.executable}\n"
-            f"import sys\nsys.path.insert(0, {str(REPO_ROOT / 'packages/browseros')!r})\n"
+            f"import sys\nsys.path.insert(0, {str(REPO_ROOT / 'tools/build')!r})\n"
             """import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -4560,7 +4562,7 @@ fi
 class ReleaseDocumentationTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        docs = REPO_ROOT / "packages/browseros/bos_build"
+        docs = REPO_ROOT / "tools/build/bos_build"
         cls.readme = (docs / "README.md").read_text(encoding="utf-8")
         cls.release = (docs / "docs/release-ci.md").read_text(encoding="utf-8")
         cls.nightly = (docs / "docs/nightly-macos-ci.md").read_text(encoding="utf-8")
@@ -4671,8 +4673,8 @@ class ChromiumGitRunbookTest(unittest.TestCase):
     def setUpClass(cls):
         runbook_path = (
             REPO_ROOT
-            / "packages"
-            / "browseros"
+            / "tools"
+            / "build"
             / "bos_build"
             / "docs"
             / "warpbuild-ci.md"
@@ -4861,7 +4863,7 @@ class DockerImageWorkflowTest(unittest.TestCase):
         smoke = next(step for step in verify["steps"] if step.get("id") == "smoke")
         self.assertIn("for hosted in 1 0", smoke["run"])
         self.assertIn("for extensions_disabled in false true", smoke["run"])
-        self.assertIn("< packages/browseros/docker/neo/check_extensions.py", smoke["run"])
+        self.assertIn("< browser/docker/neo/check_extensions.py", smoke["run"])
         self.assertIn('captcha_smoke.py "http://127.0.0.1:$port" "$hosted" "$KEYED"', smoke["run"])
         self.assertEqual(self.jobs["publish"]["if"], "inputs.push")
 

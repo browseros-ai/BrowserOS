@@ -126,11 +126,11 @@ shares `macos-build` with full releases. Component allocation retains
 Set the Actions secret `CHROMIUM_PATCHES_TOKEN` with read-only access to
 the contents of `browseros-ai/chromium-patches`. Each nightly records the
 patch SHA for its reservation. After the public checkout syncs, the worker
-uses the secret to fetch that revision into `packages/browseros/chromium/`
+uses the secret to fetch that revision into `browser/chromium/`
 before preparing the Chromium workspace.
 
 The `nightly-macos` profile sets `resource_mode: published`. From
-`packages/browseros`, the worker runs the following command with
+`tools/build`, the worker runs the following command with
 `PRODUCT` set to `browseros` or `browserclaw`.
 
 ```bash

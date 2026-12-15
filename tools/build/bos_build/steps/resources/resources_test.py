@@ -239,7 +239,7 @@ class CopyResourcesTest(unittest.TestCase):
             ("browseros", "browseros"),
             ("browserclaw", "claw"),
         ):
-            icons = self.root.root / "resources" / product_id / "icons"
+            icons = self.root.root / "products" / product_id / "icons"
             (icons / "linux").mkdir(parents=True)
             (icons / "default_100_percent").mkdir(parents=True)
             (icons / "product_logo_16.png").write_text(f"{marker}-root")

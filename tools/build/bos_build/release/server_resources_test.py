@@ -93,7 +93,7 @@ class ServerResourceBuilderTest(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.repo = Path(self.temp.name)
         self.agent = self.repo / "packages/browseros-agent"
-        self.browseros = self.repo / "packages/browseros"
+        self.browseros = self.repo / "browser"
         self.agent.mkdir(parents=True)
         self.browseros.mkdir(parents=True)
         server_manifest = self.agent / "apps/server/package.json"

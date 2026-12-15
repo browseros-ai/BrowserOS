@@ -25,7 +25,7 @@ class DmgAppearance:
 
     Icon positions are the centers Finder shows them at, in the window's
     640x420 point space, and must line up with the arrow drawn into the
-    background art (see resources/<product>/dmg-assets/README.md).
+    background art (see products/<product>/dmg/README.md).
     """
 
     background: Path  # 1x PNG; dmgbuild picks up a sibling <name>@2x.png for Retina
@@ -39,13 +39,13 @@ class DmgAppearance:
 
 def resolve_dmg_appearance(ctx: Context) -> Optional[DmgAppearance]:
     """Return the DMG appearance for this product, or None to use a plain
-    image. A product opts in by shipping a dmg-assets/background.png."""
+    image. A product opts in by shipping a dmg/background.png."""
     background = ctx.get_dmg_assets_dir() / "background.png"
     if not background.exists():
         return None
 
     volume_icon = (
-        ctx.root_dir / "resources" / ctx.product.id / "icons" / "mac" / "app.icns"
+        ctx.root_dir / "products" / ctx.product.id / "icons" / "mac" / "app.icns"
     )
     return DmgAppearance(
         background=background,

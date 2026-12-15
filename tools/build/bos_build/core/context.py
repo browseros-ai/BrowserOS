@@ -61,9 +61,9 @@ class ArtifactRegistry:
 class Context:
     """Resolved build state shared across build steps."""
 
-    root_dir: Path = field(default_factory=paths.get_package_root)
+    root_dir: Path = field(default_factory=paths.get_browser_root)
     # A separate patch package supplies one coherent upstream pin and patch
-    # stack. Resources, product identity, and build recipes stay in root_dir.
+    # stack. Product data stays in root_dir. Build recipes live under tools/build.
     patch_root: Optional[Path] = None
     chromium_src: Path = Path()
     out_dir: str = "out/Default"
@@ -81,7 +81,7 @@ class Context:
     browseros_build_offset: str = ""
     browseros_version_parts: tuple = ()  # (major, minor, build, patch) ints
     browseros_chromium_version: str = ""
-    semantic_version: str = ""  # e.g. "0.31.0" from resources/BROWSEROS_VERSION
+    semantic_version: str = ""  # e.g. "0.31.0" from browser/BROWSEROS_VERSION
     release_version: str = (
         ""  # Explicit version for release operations (overrides semantic_version)
     )
@@ -134,7 +134,9 @@ class Context:
             version_dict = versions_mod.chromium_version_parts(self.chromium_version)
 
         if not self.browseros_build_offset:
-            self.browseros_build_offset = versions_mod.load_build_offset(self.root_dir)
+            self.browseros_build_offset = versions_mod.load_build_offset(
+                paths.get_package_root(self.root_dir.parent)
+            )
 
         if not self.semantic_version:
             self.semantic_version = versions_mod.load_semantic_version(self.root_dir)
@@ -177,7 +179,7 @@ class Context:
     # Path getter methods
     def get_config_dir(self) -> Path:
         """Get build config directory"""
-        return join_paths(self.root_dir, "bos_build", "config")
+        return paths.get_package_root(self.root_dir.parent) / "bos_build" / "config"
 
     def get_gn_config_dir(self) -> Path:
         """Get GN config directory"""
@@ -222,7 +224,7 @@ class Context:
 
     def get_entitlements_dir(self) -> Path:
         """Get entitlements directory"""
-        return join_paths(self.root_dir, "resources", "entitlements")
+        return join_paths(self.root_dir, "entitlements")
 
     def get_pkg_dmg_path(self) -> Path:
         """Get pkg-dmg tool path (macOS only)"""
@@ -230,7 +232,7 @@ class Context:
 
     def get_dmg_assets_dir(self) -> Path:
         """Get product DMG appearance assets (background art), if any."""
-        return join_paths(self.root_dir, "resources", self.product.id, "dmg-assets")
+        return join_paths(self.root_dir, "products", self.product.id, "dmg")
 
     def get_app_path(self) -> Path:
         """Get built app path
@@ -279,7 +281,7 @@ class Context:
         return self.browseros_build_offset
 
     def get_semantic_version(self) -> str:
-        """Get semantic version from resources/BROWSEROS_VERSION"""
+        """Get semantic version from browser/BROWSEROS_VERSION"""
         return self.semantic_version
 
     def get_sparkle_version(self) -> str:
@@ -321,13 +323,13 @@ class Context:
         return paths.get_patches_dir(self.get_patch_root())
 
     def get_chromium_replace_files_dir(self) -> Path:
-        """Get chromium files replacement directory"""
-        return join_paths(self.root_dir, "chromium_files")
+        """Parent of the branding overlays for all products."""
+        return self.root_dir / "products"
 
     def get_chromium_replace_roots(self) -> list[Path]:
         """Return ordered Chromium overlay roots for the active product."""
         base = self.get_chromium_replace_files_dir()
-        return [base / "common", base / "products" / self.product.id]
+        return [base / "common" / "branding", base / self.product.id / "branding"]
 
     @property
     def required_extension_ids(self) -> tuple[tuple[str, str], ...]:

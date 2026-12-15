@@ -52,8 +52,7 @@ class VersionsTest(unittest.TestCase):
         self.assertEqual(versions.load_build_offset(self.root), "80")
 
     def test_semantic_version_patch_only_when_nonzero(self):
-        res = self.root / "resources"
-        res.mkdir()
+        res = self.root
         f = res / "BROWSEROS_VERSION"
 
         f.write_text(
@@ -81,8 +80,7 @@ class VersionsTest(unittest.TestCase):
         self.assertEqual(versions.derive_browseros_chromium_version(parts, ""), "")
 
     def test_browseros_version_parts_parsed_as_ints(self):
-        res = self.root / "resources"
-        res.mkdir(exist_ok=True)
+        res = self.root
         (res / "BROWSEROS_VERSION").write_text(
             "BROWSEROS_MAJOR=0\nBROWSEROS_MINOR=47\nBROWSEROS_BUILD=0\nBROWSEROS_PATCH=2\n"
         )
@@ -108,7 +106,7 @@ class ReleaseChromiumFloorTest(unittest.TestCase):
             Path(tmp.name) / "main", chromium_version="155.0.8059.26"
         )
         self.floor = (
-            self.package.root
+            self.package.package_root
             / "bos_build/config/BROWSEROS_RELEASE_MIN_CHROMIUM_VERSION"
         )
         self.floor.write_text("158.0.8127.18\n")
@@ -135,7 +133,7 @@ class ReleaseChromiumFloorTest(unittest.TestCase):
         self.assertEqual(ctx.chromium_version, "158.0.8127.18")
 
     def test_release_default_pin_meets_floor(self):
-        MockBrowserOSRoot(self.package.root, chromium_version="158.0.8127.18")
+        MockBrowserOSRoot(self.package.root.parent, chromium_version="158.0.8127.18")
         self.assertEqual(
             Context(root_dir=self.package.root, build_type="release").chromium_version,
             "158.0.8127.18",
@@ -186,11 +184,11 @@ class ReleaseChromiumFloorTest(unittest.TestCase):
         (self.package.patch_root / "CHROMIUM_VERSION").write_text("MAJOR=155\n")
         with (
             mock.patch.object(
-                release, "get_package_root", return_value=self.package.root
+                release, "get_browser_root", return_value=self.package.root
             ),
-            mock.patch.object(ext, "get_package_root", return_value=self.package.root),
+            mock.patch.object(ext, "get_browser_root", return_value=self.package.root),
             mock.patch.object(
-                release_feeds, "get_package_root", return_value=self.package.root
+                release_feeds, "get_browser_root", return_value=self.package.root
             ),
             mock.patch.object(
                 ota,
@@ -214,11 +212,11 @@ class ReleaseChromiumFloorTest(unittest.TestCase):
 
     def test_full_version_comparison_is_numeric(self):
         versions.validate_release_chromium_version(
-            self.package.root, "158.0.9000.0", "release"
+            self.package.package_root, "158.0.9000.0", "release"
         )
         with self.assertRaisesRegex(ValueError, "Release builds require"):
             versions.validate_release_chromium_version(
-                self.package.root, "158.0.8127.17", "release"
+                self.package.package_root, "158.0.8127.17", "release"
             )
 
 

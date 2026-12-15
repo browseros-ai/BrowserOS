@@ -200,7 +200,7 @@ def main(
     patch_root: Optional[Path] = typer.Option(
         None,
         "--patch-root",
-        help="Override the Chromium patch store (default: packages/browseros/chromium). "
+        help="Override the Chromium patch store (default: browser/chromium). "
         "Build recipes and product resources stay in this repository.",
     ),
     lock_wait: bool = typer.Option(
@@ -392,7 +392,7 @@ def main(
     log_info("🚀 BrowserOS Build System")
     log_info("=" * 70)
 
-    root_dir = paths.get_package_root()
+    root_dir = paths.get_browser_root()
 
     if has_preset:
         runs = projection.build_runs()
@@ -566,7 +566,7 @@ class _PlanProjection:
 def _patch_source_header(patch_root: Optional[Path], build_type: str) -> List[str]:
     """Validate selected patch inputs without requiring a Chromium checkout."""
     root, version, _ = select_build_patch_source(
-        paths.get_package_root(), patch_root, build_type
+        paths.get_browser_root(), patch_root, build_type
     )
     return [f"Chromium patch root: {root}", f"Chromium version: {version}"]
 
@@ -735,19 +735,19 @@ def _resolve_preset(
                     )
                 common_dir = prepared_resources.resolve() if prepared_resources else None
                 if switches.resource_mode == "source":
-                    package_root = paths.get_package_root()
+                    browser_root = paths.get_browser_root()
                     resolved_source_sha = _resolve_source_sha(
-                        package_root.parent.parent, source_sha
+                        browser_root.parent, source_sha
                     )
                     if common_dir is None:
                         common_dir = (
-                            package_root
+                            browser_root
                             / "resources"
                             / "binaries"
                             / "prepared_common"
                             / switches.product
                             / resolved_source_sha
-                            / load_semantic_version(package_root)
+                            / load_semantic_version(browser_root)
                         )
                 else:
                     resolved_source_sha = ""
@@ -996,8 +996,8 @@ def _resolve_source_sha(repo_root: Path, expected_sha: Optional[str] = None) -> 
     ).stdout.splitlines()
     if changed:
         allowed = {
-            "packages/browseros/resources/BROWSEROS_VERSION",
-            "packages/browseros/bos_build/config/BROWSEROS_BUILD_OFFSET",
+            "browser/BROWSEROS_VERSION",
+            "tools/build/bos_build/config/BROWSEROS_BUILD_OFFSET",
         }
         unexpected = sorted(set(changed) - allowed)
         if expected_sha is None or unexpected:

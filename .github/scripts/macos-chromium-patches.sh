@@ -7,7 +7,7 @@ unset "${!GIT_TRACE@}" GIT_CURL_VERBOSE
 # The persistent build tree lives outside GITHUB_WORKSPACE. Give only this
 # invocation of patches ensure a read credential, without writing it to a
 # remote URL, a config file, or the runner account's normal credential store.
-[[ "$PATCHES_SHA" =~ ^[0-9a-f]{40}$ ]]
+[[ "$PATCHES_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
 : "${CHROMIUM_PATCHES_TOKEN:?Missing read token for Chromium patches}"
 export BROWSEROS_PATCHES_REPO=https://github.com/browseros-ai/chromium-patches.git
 export GIT_TERMINAL_PROMPT=0
@@ -23,5 +23,5 @@ if ! uv run browseros patches ensure --ref "$PATCHES_SHA" >/dev/null 2>&1; then
   echo "::error::Cannot prepare the pinned Chromium patches. Check builder access and local changes."
   exit 1
 fi
-test "$(git -C chromium rev-parse HEAD)" = "$PATCHES_SHA"
+test "$(git -C ../../browser/chromium rev-parse HEAD)" = "$PATCHES_SHA"
 echo "patches=$PATCHES_SHA" | tee -a "$GITHUB_STEP_SUMMARY"

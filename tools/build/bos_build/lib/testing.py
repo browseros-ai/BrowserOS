@@ -3,7 +3,7 @@
 
 MockChromium builds a minimal gclient checkout (a real one is multi-GB; this
 keeps only the marker files build modules actually touch), and
-MockBrowserOSRoot builds a minimal packages/browseros root. Tests compose
+MockBrowserOSRoot builds a minimal browser root. Tests compose
 the pieces they need instead of depending on a real Chromium checkout.
 
 Only for use from *_test.py files.
@@ -160,9 +160,9 @@ class MockChromium:
 
 
 class MockBrowserOSRoot:
-    """Minimal fake of the packages/browseros root (ctx.root_dir).
+    """Build a mock worktree with separate browser data and build configuration.
 
-    Each package has a valid empty patch clone. Individual patch contents,
+    Each browser root has a valid empty patch clone. Individual patch contents,
     replacement files and build configuration are opt-in.
     """
 
@@ -174,10 +174,11 @@ class MockBrowserOSRoot:
         browseros_version: str = "0.31.0.0",
         base_commit: str = "a" * 40,
     ):
-        self.root = root
-        root.mkdir(parents=True, exist_ok=True)
+        self.package_root = root / "tools" / "build"
+        self.root = root / "browser"
+        self.root.mkdir(parents=True, exist_ok=True)
 
-        self.patch_root = default_patch_root(root)
+        self.patch_root = default_patch_root(self.root)
         _write_version_file(self.patch_root / "CHROMIUM_VERSION", chromium_version)
         (self.patch_root / "BASE_COMMIT").write_text(base_commit + "\n")
         self.write_features_yaml({})
@@ -190,12 +191,12 @@ class MockBrowserOSRoot:
         series.parent.mkdir(parents=True, exist_ok=True)
         series.write_text("")
 
-        offset_file = root / "bos_build" / "config" / "BROWSEROS_BUILD_OFFSET"
+        offset_file = self.package_root / "bos_build" / "config" / "BROWSEROS_BUILD_OFFSET"
         offset_file.parent.mkdir(parents=True, exist_ok=True)
         offset_file.write_text(f"{build_offset}\n")
 
         _write_version_file(
-            root / "resources" / "BROWSEROS_VERSION",
+            self.root / "BROWSEROS_VERSION",
             browseros_version,
             prefix="BROWSEROS_",
         )
@@ -225,12 +226,8 @@ class MockBrowserOSRoot:
     def add_replacement_file(
         self, relative_path: str, content: str, product: str = "browseros"
     ) -> Path:
-        """Create a replacement file under chromium_files/ and return its path."""
-        root = (
-            self.root / "chromium_files" / "common"
-            if product == "common"
-            else self.root / "chromium_files" / "products" / product
-        )
+        """Create a replacement file under the product branding directory and return its path."""
+        root = self.root / "products" / product / "branding"
         path = root / relative_path
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content)
@@ -251,7 +248,7 @@ class MockBrowserOSRoot:
 
     def write_copy_config(self, config: Dict) -> Path:
         """Write build/config/copy_resources.yaml with the given mapping."""
-        path = self.root / "bos_build" / "config" / "copy_resources.yaml"
+        path = self.package_root / "bos_build" / "config" / "copy_resources.yaml"
         path.parent.mkdir(parents=True, exist_ok=True)
         with open(path, "w") as f:
             yaml.safe_dump(config, f, sort_keys=False, default_flow_style=False)
@@ -259,7 +256,7 @@ class MockBrowserOSRoot:
 
     def write_download_config(self, config: Dict) -> Path:
         """Write build/config/download_resources.yaml with the given mapping."""
-        path = self.root / "bos_build" / "config" / "download_resources.yaml"
+        path = self.package_root / "bos_build" / "config" / "download_resources.yaml"
         path.parent.mkdir(parents=True, exist_ok=True)
         with open(path, "w") as f:
             yaml.safe_dump(config, f, sort_keys=False, default_flow_style=False)
@@ -267,7 +264,7 @@ class MockBrowserOSRoot:
 
     def write_gn_flags(self, platform: str, build_type: str, content: str) -> Path:
         """Write build/config/gn/flags.{platform}.{build_type}.gn."""
-        path = self.root / "bos_build" / "config" / "gn" / f"flags.{platform}.{build_type}.gn"
+        path = self.package_root / "bos_build" / "config" / "gn" / f"flags.{platform}.{build_type}.gn"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content)
         return path

@@ -33,7 +33,7 @@ def resolve_config(cli_args: Dict[str, Any]) -> List[Context]:
 
     Note:
         root_dir is always computed from package location via
-        get_package_root(), never from config or cwd.
+        get_browser_root(), never from config or cwd.
     """
     env = EnvConfig()
 

@@ -86,7 +86,7 @@ def main(
       browseros dev doctor --against ~/chromium/src --json
 
     Applying and syncing patches is handled by bpatch
-    (packages/browseros/tools/bpatch).
+    (tools/bpatch).
     """
     state.chromium_src = chromium_src
     state.verbose = verbose

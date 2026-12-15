@@ -226,7 +226,7 @@ class MacOSDmgLayoutTest(unittest.TestCase):
     def test_resolve_dmg_appearance_opt_in(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            assets = root / "resources" / "browserclaw" / "dmg-assets"
+            assets = root / "products" / "browserclaw" / "dmg"
             ctx = types.SimpleNamespace(
                 root_dir=root,
                 product=types.SimpleNamespace(id="browserclaw"),
@@ -242,7 +242,7 @@ class MacOSDmgLayoutTest(unittest.TestCase):
             self.assertEqual(appearance.background, assets / "background.png")
             self.assertIsNone(appearance.volume_icon)
 
-            icns = root / "resources" / "browserclaw" / "icons" / "mac" / "app.icns"
+            icns = root / "products" / "browserclaw" / "icons" / "mac" / "app.icns"
             icns.parent.mkdir(parents=True)
             icns.write_bytes(b"icns")
             self.assertEqual(resolve_dmg_appearance(ctx).volume_icon, icns)

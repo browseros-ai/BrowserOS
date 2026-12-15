@@ -1,6 +1,6 @@
 BSD 3-Clause License (only for ungoogled chromium patches)
 
-The following license governs all ungoogled-chromium patches located in packages/browseros/series_patches/windows/ungoogled-chromium and packages/browseros/series_patches/ungoogled-chromium.
+The following license governs all ungoogled-chromium patches located in browser/chromium/series_patches/windows/ungoogled-chromium and browser/chromium/series_patches/ungoogled-chromium.
 
 Copyright (c) 2015-2023, The ungoogled-chromium Authors
 All rights reserved.

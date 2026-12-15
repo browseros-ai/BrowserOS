@@ -55,15 +55,15 @@ class PatchSourceTest(unittest.TestCase):
         self.assertEqual(ctx.browseros_build_offset, "258")
         self.assertEqual(ctx.semantic_version, "0.51.2.6")
         self.assertEqual(
-            ctx.get_gn_config_dir(), self.main.root / "bos_build/config/gn"
+            ctx.get_gn_config_dir(), self.main.package_root / "bos_build/config/gn"
         )
         self.assertEqual(
             ctx.get_copy_resources_config(),
-            self.main.root / "bos_build/config/copy_resources.yaml",
+            self.main.package_root / "bos_build/config/copy_resources.yaml",
         )
         self.assertEqual(
             ctx.get_download_resources_config(),
-            self.main.root / "bos_build/config/download_resources.yaml",
+            self.main.package_root / "bos_build/config/download_resources.yaml",
         )
         self.assertTrue(
             all(
@@ -72,7 +72,7 @@ class PatchSourceTest(unittest.TestCase):
             )
         )
 
-    def test_default_store_is_nested_in_the_build_package(self):
+    def test_default_store_is_nested_in_the_browser_root(self):
         ctx = Context(root_dir=self.main.root)
         self.assertEqual(ctx.get_patch_root(), self.main.root.resolve() / "chromium")
         self.assertEqual(ctx.chromium_version, "155.0.8081.12")

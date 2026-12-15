@@ -24,10 +24,10 @@ class BumpVersionTest(unittest.TestCase):
         self.module = _load_bump_version_module()
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
-        (self.root / "bos_build" / "config").mkdir(parents=True)
-        (self.root / "resources").mkdir()
-        self.offset_file = self.root / "bos_build" / "config" / "BROWSEROS_BUILD_OFFSET"
-        self.version_file = self.root / "resources" / "BROWSEROS_VERSION"
+        (self.root / "tools/build" / "bos_build" / "config").mkdir(parents=True)
+        (self.root / "browser").mkdir()
+        self.offset_file = self.root / "tools/build" / "bos_build" / "config" / "BROWSEROS_BUILD_OFFSET"
+        self.version_file = self.root / "browser" / "BROWSEROS_VERSION"
         self.offset_file.write_text("146\n")
         self.version_file.write_text(
             "\n".join(

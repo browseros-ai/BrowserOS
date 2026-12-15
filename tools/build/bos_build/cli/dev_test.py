@@ -51,7 +51,7 @@ class DoctorCliTest(unittest.TestCase):
         self.package = MockBrowserOSRoot(Path(tmp))
         self.enterContext(
             mock.patch(
-                "bos_build.lib.paths.get_package_root", return_value=self.package.root
+                "bos_build.lib.paths.get_browser_root", return_value=self.package.root
             )
         )
 

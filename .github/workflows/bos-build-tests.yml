@@ -74,7 +74,7 @@ jobs:
 
       # Failed patch assertions can include entire source hunks in the traceback.
       - name: Run bos_build tests with real Chromium patches
-        working-directory: packages/browseros
+        working-directory: tools/build
         run: |
           if ! uv run python -m unittest discover -s bos_build -t . -p "*_test.py" >/dev/null 2>&1; then
             echo "::error::bos_build tests failed with the pinned Chromium patches"
@@ -82,7 +82,7 @@ jobs:
           fi
 
       - name: Check the release plan without a Chromium checkout
-        working-directory: packages/browseros
+        working-directory: tools/build
         shell: bash
         run: |
           set -euo pipefail
@@ -97,7 +97,7 @@ jobs:
       contents: read
     defaults:
       run:
-        working-directory: packages/browseros
+        working-directory: tools/build
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -113,10 +113,10 @@ jobs:
         run: python3 -m unittest discover -s tools/release_secrets -t . -p "*_test.py" -v
 
       - name: Run Docker smoke tests
-        run: uv run python -m unittest discover -s docker/neo -p "*_test.py" -v
+        run: uv run python -m unittest discover -s ../../browser/docker/neo -p "*_test.py" -v
 
       - name: Ruff
-        run: uv run ruff check bos_build docker/neo
+        run: uv run ruff check bos_build ../../browser/docker/neo
 
       - name: CLI smoke
         run: |
@@ -126,7 +126,7 @@ jobs:
           uv run browseros product doctor
 
       - name: Run vendor_uploads tests
-        working-directory: packages/browseros/tools/vendor_uploads
+        working-directory: tools/vendor_uploads
         run: uv run python -m unittest discover -s vendor_uploads -t . -p "*_test.py"
 
   windows-git-bootstrap:
@@ -143,5 +143,5 @@ jobs:
 
       - name: Verify Windows Git bootstrap
         shell: bash
-        working-directory: packages/browseros
+        working-directory: tools/build
         run: uv run python -m unittest bos_build.ci_workflow_test -v

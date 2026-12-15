@@ -309,7 +309,7 @@ jobs:
       - uses: astral-sh/setup-uv@v8.3.2
 
       - name: Ensure pinned Chromium patches in the persistent build repo
-        working-directory: ${{ steps.inputs.outputs.browseros_repo }}/packages/browseros
+        working-directory: ${{ steps.inputs.outputs.browseros_repo }}/tools/build
         shell: bash
         env:
           PATCHES_SHA: ${{ needs.plan.outputs.patches_sha }}
@@ -357,7 +357,7 @@ jobs:
 
       - name: Resolve browser version
         id: version
-        working-directory: ${{ steps.inputs.outputs.browseros_repo }}/packages/browseros
+        working-directory: ${{ steps.inputs.outputs.browseros_repo }}/tools/build
         run: |
           version="$(uv run python bos_build/scripts/bump_version.py --mode none)"
           echo "value=$version" >> "$GITHUB_OUTPUT"
@@ -370,7 +370,7 @@ jobs:
           VERSION: ${{ steps.version.outputs.value }}
         run: |
           set -euo pipefail
-          release_dir="$BROWSEROS_REPO/packages/browseros/releases/$VERSION"
+          release_dir="$BROWSEROS_REPO/browser/releases/$VERSION"
           if [ ! -d "$release_dir" ]; then
             exit 0
           fi
@@ -401,7 +401,7 @@ jobs:
         run: bash .github/scripts/macos-signing-keychain.sh setup
 
       - name: Build selected products
-        working-directory: ${{ steps.inputs.outputs.browseros_repo }}/packages/browseros
+        working-directory: ${{ steps.inputs.outputs.browseros_repo }}/tools/build
         env:
           BROWSEROS_BUILD_SOURCE_SHA: ${{ steps.sync.outputs.source_sha }}
           BROWSEROS_CHROMIUM_SRC: ${{ steps.chromium_workspace.outputs.browseros_chromium_src }}
@@ -515,8 +515,8 @@ jobs:
         with:
           name: BrowserOS_v${{ steps.version.outputs.value }}_${{ steps.inputs.outputs.arch }}
           path: |
-            ${{ steps.inputs.outputs.browseros_repo }}/packages/browseros/releases/${{ steps.version.outputs.value }}/BrowserOS_*.dmg
-            !${{ steps.inputs.outputs.browseros_repo }}/packages/browseros/releases/${{ steps.version.outputs.value }}/BrowserOS_neo_*.dmg
+            ${{ steps.inputs.outputs.browseros_repo }}/browser/releases/${{ steps.version.outputs.value }}/BrowserOS_*.dmg
+            !${{ steps.inputs.outputs.browseros_repo }}/browser/releases/${{ steps.version.outputs.value }}/BrowserOS_neo_*.dmg
           retention-days: 14
           if-no-files-found: warn
           overwrite: true
@@ -528,7 +528,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: BrowserOS_neo_v${{ steps.version.outputs.value }}_${{ steps.inputs.outputs.arch }}
-          path: ${{ steps.inputs.outputs.browseros_repo }}/packages/browseros/releases/${{ steps.version.outputs.value }}/BrowserOS_neo_*.dmg
+          path: ${{ steps.inputs.outputs.browseros_repo }}/browser/releases/${{ steps.version.outputs.value }}/BrowserOS_neo_*.dmg
           retention-days: 14
           if-no-files-found: warn
           overwrite: true

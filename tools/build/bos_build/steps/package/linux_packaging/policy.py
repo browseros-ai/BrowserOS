@@ -169,7 +169,7 @@ def xml_text(value: object, field: str) -> str:
 
 def product_icon_source(ctx: Context) -> Path:
     """Return the required root icon used by both package formats."""
-    source_root = Path(ctx.root_dir) / "resources" / ctx.product.id / "icons"
+    source_root = Path(ctx.root_dir) / "products" / ctx.product.id / "icons"
     for filename in ("product_logo_256.png", "product_logo.png"):
         candidate = source_root / filename
         if candidate.is_file():
@@ -182,7 +182,7 @@ def product_icon_source(ctx: Context) -> Path:
 
 def copy_hicolor_icons(ctx: Context, destination_root: Path) -> None:
     """Install all committed product icon sizes with one deterministic fallback."""
-    source_root = Path(ctx.root_dir) / "resources" / ctx.product.id / "icons"
+    source_root = Path(ctx.root_dir) / "products" / ctx.product.id / "icons"
     icon_name = linux_identifier(ctx.product.linux.icon_name, "icon name")
     copied = False
     for size in _ICON_SIZES:

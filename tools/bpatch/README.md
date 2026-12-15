@@ -8,7 +8,7 @@ The tool is built for three operators: a human doing the daily loop, cron applyi
 
 ## Quick Start
 
-Install `bpatch` with `make install` from `packages/browseros/tools/bpatch`.
+Install `bpatch` with `make install` from `tools/bpatch`.
 Use Git 2.40 or newer. Base upgrades use `git merge-tree --write-tree --merge-base`. Set `PREFIX` to choose the final binary directory, for example `make install PREFIX=/usr/local/bin`.
 
 For a partial clone of the patch store, use Git 2.45 or newer so the stamped revision check stays local. Git 2.40–2.44 can attempt a lazy fetch and report an error when the stamp comes from another repository. A full clone avoids that limitation.
@@ -16,15 +16,15 @@ For a partial clone of the patch store, use Git 2.45 or newer so the stamped rev
 With Git access to `browseros-ai/chromium-patches`, start at the public repo root. Fetch the private clone for this worktree and display the store path without changing your machine config.
 
 ```bash
-cd packages/browseros
+cd tools/build
 uv run browseros patches ensure
-bpatch --store "$PWD/chromium/chromium_patches" ls
+bpatch --store "$PWD/../../browser/chromium/chromium_patches" ls
 ```
 
-The build CLI reads the [whole patch clone](../../README.md#directory-structure). Point `bpatch` one level deeper, at the per-file Chromium patches.
+The build CLI reads the [whole patch clone](../build/README.md#directory-structure). Point `bpatch` one level deeper, at the per-file Chromium patches.
 
 ```text
-packages/browseros/chromium/    private Git clone, ignored by BrowserOS
+browser/chromium/    private Git clone, ignored by BrowserOS
 ├── CHROMIUM_VERSION
 ├── BASE_COMMIT
 ├── chromium_patches/           bpatch --store
@@ -36,14 +36,14 @@ packages/browseros/chromium/    private Git clone, ignored by BrowserOS
 
 Choose how `bpatch` will find the store after you switch to your Chromium source checkout.
 
-- **Per worktree.** From `packages/browseros`, run `export PATCH_STORE="$PWD/chromium/chromium_patches"`. Then add `--store "$PATCH_STORE"` to each command, for example `bpatch --store "$PATCH_STORE" status`. The flag applies to one invocation.
-- **Persistent default.** From `packages/browseros` in a long-lived worktree, run `bpatch init chromium/chromium_patches`. This saves the absolute path in `~/.config/bpatch/config.toml`. The examples below that omit `--store` assume this setup.
+- **Per worktree.** From `tools/build`, run `export PATCH_STORE="$PWD/../../browser/chromium/chromium_patches"`. Then add `--store "$PATCH_STORE"` to each command, for example `bpatch --store "$PATCH_STORE" status`. The flag applies to one invocation.
+- **Persistent default.** From `tools/build` in a long-lived worktree, run `bpatch init ../../browser/chromium/chromium_patches`. This saves the absolute path in `~/.config/bpatch/config.toml`. The examples below that omit `--store` assume this setup.
 
 Checkout aliases are optional and live in the same config file:
 
 ```toml
 # ~/.config/bpatch/config.toml
-store = "/Users/dev/BrowserOS/packages/browseros/chromium/chromium_patches"
+store = "/Users/dev/BrowserOS/browser/chromium/chromium_patches"
 
 [checkouts]
 ch1 = "/Users/dev/ch1-src"
@@ -57,7 +57,7 @@ List the machine-level paths from anywhere:
 ```console
 $ bpatch ls
 config     /Users/dev/.config/bpatch/config.toml
-store      /Users/dev/BrowserOS/packages/browseros/chromium/chromium_patches
+store      /Users/dev/BrowserOS/browser/chromium/chromium_patches
 checkouts
   ch1              /Users/dev/ch1-src
   ch2              /Users/dev/ch2-src
@@ -70,7 +70,7 @@ Daily loop:
 ```console
 $ bpatch status
 base     148.0.7204.1 (9f8e7d6)
-store    ~/BrowserOS/packages/browseros/chromium/chromium_patches @ 8c1f2ab   (2 revs ahead)
+store    ~/BrowserOS/browser/chromium/chromium_patches @ 8c1f2ab   (2 revs ahead)
 applied  store @ 55e0d3c  ·  41 feature commits  ·  last: feat: llmchat
 tree     clean — no drift
 
@@ -180,11 +180,11 @@ rest 2 -> 1 commit "wip: wip-frame-experiments"
 
 Use `--triage --json` when an agent needs the unclaimed-path plan without opening an editor. Annotate commits carry `Bpatch-Base` and `Bpatch-Annotated`; they intentionally do not claim a store revision. After feature commits are reviewed, fold them back with `bpatch extract <rev-range>`.
 
-Start in `packages/browseros` with a clean Chromium source checkout at the pinned base. Create a branch in the private clone before editing it. Run the resource steps, then claim their outputs in this worktree's store. The global `--store` selects the directory to edit. The feature flag `--store=false` marks the files as generated resources.
+Start in `tools/build` with a clean Chromium source checkout at the pinned base. Create a branch in the private clone before editing it. Run the resource steps, then claim their outputs in this worktree's store. The global `--store` selects the directory to edit. The feature flag `--store=false` marks the files as generated resources.
 
 ```console
 $ uv run browseros build --modules download_resources,resources,bundled_extensions,chromium_replace,string_replaces --chromium-src ~/chromium/src
-$ bpatch --store "$PWD/chromium/chromium_patches" -C ~/chromium/src feature add build-resources --store=false --from-dirty
+$ bpatch --store "$PWD/../../browser/chromium/chromium_patches" -C ~/chromium/src feature add build-resources --store=false --from-dirty
 scanned 217 dirty paths · collapsed to 9 dirs + 12 files · 214 new, 3 already claimed
 updated feature "build-resources" in .features.yaml
 next: --commit to commit the store repo
@@ -192,10 +192,10 @@ next: --commit to commit the store repo
 
 ## Troubleshooting
 
-If `status`, `diff`, or `apply` cannot find a Chromium checkout, point `-C` at the upstream source tree containing the base commit. From `packages/browseros`, you can select both paths explicitly.
+If `status`, `diff`, or `apply` cannot find a Chromium checkout, point `-C` at the upstream source tree containing the base commit. From `tools/build`, you can select both paths explicitly.
 
 ```bash
-bpatch --store "$PWD/chromium/chromium_patches" -C ~/chromium/src status
+bpatch --store "$PWD/../../browser/chromium/chromium_patches" -C ~/chromium/src status
 ```
 
 ## Cron Recipe
@@ -213,9 +213,9 @@ lock_dir="$BROWSEROS_ROOT/.bpatch-refresh.lock"
 mkdir "$lock_dir"
 trap 'rmdir "$lock_dir"' EXIT
 
-cd "$BROWSEROS_ROOT/packages/browseros"
+cd "$BROWSEROS_ROOT/tools/build"
 uv run browseros patches ensure --ref main
-result=$(bpatch --store "$PWD/chromium/chromium_patches" -C "$CHROMIUM_SRC" apply --json)
+result=$(bpatch --store "$PWD/../../browser/chromium/chromium_patches" -C "$CHROMIUM_SRC" apply --json)
 printf '%s\n' "$result"
 if jq -e '.files_changed > 0' <<<"$result" >/dev/null; then
   cd "$CHROMIUM_SRC"

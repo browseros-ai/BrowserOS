@@ -16,7 +16,7 @@ SCRIPT_DIR = Path(__file__).parent
 DEFAULT_CONFIG = SCRIPT_DIR / "generate_icons.txt"
 SOURCE_DIR = SCRIPT_DIR / "source"
 STATIC_DIR = SCRIPT_DIR / "static"
-RESOURCE_DIR = SCRIPT_DIR.parent.parent.parent / "resources"
+RESOURCE_DIR = SCRIPT_DIR.resolve().parents[4] / "browser" / "products"
 DEFAULT_PRODUCT = "browseros"
 PRODUCTS = (DEFAULT_PRODUCT, "browserclaw")
 

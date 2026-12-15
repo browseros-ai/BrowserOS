@@ -177,7 +177,7 @@ echo "  ok"
 # CI's "Neo SDK image / scripts" job checks them, so a broken one used to pass this gate and fail
 # only on GitHub. Their tests as that job runs them, then a load of every script, subfolders
 # included, which fails as the image would on a name a script uses before it defines it. That job's ruff is
-# packages/browseros's pinned one, through uv: it runs here when uv is installed; the remote pool
+# tools/build's pinned one, through uv: it runs here when uv is installed; the remote pool
 # has none, so there the gate names the command to run by hand.
 DOCKER_DIR="crates/neo-sdk/neo-server/docker"
 step "image scripts (${DOCKER_DIR})"
@@ -206,7 +206,7 @@ for path in scripts:
 print(f"  {len(scripts)} scripts import")
 PY
   if command -v uv >/dev/null 2>&1; then
-    uv run --quiet --directory "$REPO_DIR/packages/browseros" ruff check "$PWD"
+    uv run --quiet --directory "$REPO_DIR/tools/build" ruff check "$PWD"
   else
     echo "  ruff not run: no uv here. When a ${DOCKER_DIR}/*.py file changed, run it as CI does:"
     echo "    cd packages/browseros-agent/${DOCKER_DIR} && uv run --directory ../../../../../browseros ruff check \"\$PWD\""

@@ -15,7 +15,7 @@ from bos_build.release.docker_image import (
     publish_index,
 )
 
-CONTEXT = Path("/repo/packages/browseros/docker/neo")
+CONTEXT = Path("/repo/browser/docker/neo")
 REVISION = "169e41f5a0eb9a507a5b976c65ee644733cdc900"
 
 

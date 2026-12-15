@@ -43,13 +43,13 @@ def _bump_version_key(version_text: str, key: str) -> str:
     return _replace_int_setting(version_text, key, current + 1)
 
 
-def bump_version(package_root: Path, mode: str) -> str:
+def bump_version(repo_root: Path, mode: str) -> str:
     """Apply the requested CI version bump and return BrowserOS semantic version."""
     if mode not in BUMP_MODES:
         raise ValueError(f"Unsupported bump mode: {mode}")
 
-    offset_file = package_root / "bos_build" / "config" / "BROWSEROS_BUILD_OFFSET"
-    version_file = package_root / "resources" / "BROWSEROS_VERSION"
+    offset_file = repo_root / "tools/build" / "bos_build" / "config" / "BROWSEROS_BUILD_OFFSET"
+    version_file = repo_root / "browser" / "BROWSEROS_VERSION"
     offset = int(offset_file.read_text().strip()) if mode != "none" else None
     version_text = version_file.read_text()
     next_version_text = version_text
@@ -77,8 +77,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--mode", default="offset+build", choices=BUMP_MODES)
     args = parser.parse_args(argv)
 
-    package_root = Path(__file__).resolve().parents[2]
-    print(bump_version(package_root, args.mode))
+    repo_root = Path(__file__).resolve().parents[4]
+    print(bump_version(repo_root, args.mode))
     return 0
 
 

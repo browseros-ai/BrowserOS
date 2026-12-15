@@ -93,7 +93,7 @@ def _write_complete_runtime(ctx: SimpleNamespace) -> None:
 
     icon = (
         Path(ctx.root_dir)
-        / "resources"
+        / "products"
         / ctx.product.id
         / "icons"
         / "product_logo_256.png"

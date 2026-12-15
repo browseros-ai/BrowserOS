@@ -80,7 +80,7 @@ async fn payment_cards_mcp_live_acceptance() -> anyhow::Result<()> {
     )?;
     let client = CdpClient::connect(ConnectOptions::new(port)).await?;
     // This explicit identity is for the source-built fixture. Release packaging
-    // stamps the same first-supported version from resources/BROWSEROS_VERSION.
+    // stamps the same first-supported version from browser/BROWSEROS_VERSION.
     let session = BrowserSession::new_with_native(
         Arc::new(client.clone()),
         BrowserSessionHooks::default(),

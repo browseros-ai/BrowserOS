@@ -6,7 +6,7 @@ Version inputs live in the repo:
 - bos_build/config/BROWSEROS_BUILD_OFFSET: added to chromium BUILD to
   produce the browseros chromium version (keeps our build numbers above
   upstream's for update ordering)
-- resources/BROWSEROS_VERSION: the semantic product version
+- browser/BROWSEROS_VERSION: the semantic product version
 - optional bos_build/config/BROWSEROS_RELEASE_MIN_CHROMIUM_VERSION: the source
   floor required for newly built release artifacts
 """
@@ -87,11 +87,11 @@ def load_build_offset(root_dir: Path) -> str:
 
 
 def load_semantic_version(root_dir: Path) -> str:
-    """Read resources/BROWSEROS_VERSION into e.g. "0.31.0".
+    """Read browser/BROWSEROS_VERSION into e.g. "0.31.0".
 
     PATCH is only included when non-zero; a zero BUILD renders as ".0".
     """
-    version_file = join_paths(root_dir, "resources", "BROWSEROS_VERSION")
+    version_file = join_paths(root_dir, "BROWSEROS_VERSION")
     if not version_file.exists():
         return ""
 
@@ -129,7 +129,7 @@ def derive_browseros_chromium_version(
     )
 
 
-# resources/BROWSEROS_VERSION is the single source of update identity. The
+# browser/BROWSEROS_VERSION is the single source of update identity. The
 # feed version is "10000.MAJOR.MINOR.BUILD.PATCH": carried in the appcast's
 # sparkle:version, stamped into CFBundleVersion before signing (what Sparkle
 # compares), and mirrored by chrome/browser/win/winsparkle_glue.cc for
@@ -148,8 +148,8 @@ UPDATE_FEED_EPOCH = 10000
 
 
 def load_browseros_version_parts(root_dir: Path) -> tuple:
-    """Load (major, minor, build, patch) ints from resources/BROWSEROS_VERSION."""
-    version_file = join_paths(root_dir, "resources", "BROWSEROS_VERSION")
+    """Load (major, minor, build, patch) ints from browser/BROWSEROS_VERSION."""
+    version_file = join_paths(root_dir, "BROWSEROS_VERSION")
     if not version_file.exists():
         return ()
 
@@ -170,7 +170,7 @@ def load_browseros_version_parts(root_dir: Path) -> tuple:
 def update_feed_version(browseros_version_parts: tuple) -> str:
     """Epoch-prefixed feed version compared by Sparkle/WinSparkle."""
     if not browseros_version_parts:
-        raise ValueError("resources/BROWSEROS_VERSION was not loaded")
+        raise ValueError("browser/BROWSEROS_VERSION was not loaded")
 
     major, minor, build, patch = browseros_version_parts
     return f"{UPDATE_FEED_EPOCH}.{major}.{minor}.{build}.{patch}"

@@ -5,7 +5,7 @@ from typing import Optional
 
 import typer
 
-from ..lib.paths import get_package_root
+from ..lib.paths import get_browser_root
 from ..lib.utils import log_error, log_info, log_success
 from ..products import PRODUCTS
 from ..products.doctor import diagnose
@@ -38,7 +38,7 @@ def doctor(
         )
         raise typer.Exit(1)
 
-    findings = diagnose(get_package_root(), product_id)
+    findings = diagnose(get_browser_root(), product_id)
     if findings:
         log_error(f"Product doctor found {len(findings)} problem(s):")
         for finding in findings:

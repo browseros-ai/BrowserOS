@@ -49,7 +49,7 @@ class ResumeCheckpointTest(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.base = Path(self.temp.name)
         self.repo_root = self.base / "repo"
-        self.browseros = MockBrowserOSRoot(self.repo_root / "packages/browseros")
+        self.browseros = MockBrowserOSRoot(self.repo_root)
         (self.browseros.root / ".gitignore").write_text("/chromium/\n")
         self._init_repo(self.repo_root)
         self.chromium = MockChromium(self.base / "chromium").with_git()
@@ -166,7 +166,7 @@ class ResumeCheckpointTest(unittest.TestCase):
 
     def test_source_identity_mismatch_fails(self):
         _ctx, _app = self._write_compile_checkpoint()
-        version = self.browseros.root / "resources" / "BROWSEROS_VERSION"
+        version = self.browseros.root / "BROWSEROS_VERSION"
         version.write_text(version.read_text() + "\n")
         resumed = self._context()
 

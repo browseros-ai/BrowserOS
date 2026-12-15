@@ -9,7 +9,7 @@ import typer
 from ..core.context import Context
 from ..core.products import ProductDescriptor, get_product_descriptor
 from ..lib.notify import slack_subscriber
-from ..lib.paths import get_package_root
+from ..lib.paths import get_browser_root
 from ..core.runner import StepExecutionError, run as run_steps
 from ..lib.utils import log_info, log_error
 from ..products import PRODUCTS
@@ -78,7 +78,7 @@ def create_release_context(
     Anchored on the package root (not cwd) so release commands work from
     any directory; chromium_src is unused by release steps.
     """
-    root = get_package_root()
+    root = get_browser_root()
     ctx = Context(
         root_dir=root,
         chromium_src=root,

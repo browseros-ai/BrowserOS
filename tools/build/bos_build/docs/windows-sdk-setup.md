@@ -8,8 +8,8 @@ Start at the BrowserOS repo root with [Git access to the private patches](../REA
 Fetch the patches for this worktree and check a Chromium checkout already prepared at the same pin.
 
 ```powershell
-uv run --project packages/browseros browseros patches ensure
-uv run --project packages/browseros browseros build --modules windows_sdk `
+uv run --project tools/build browseros patches ensure
+uv run --project tools/build browseros build --modules windows_sdk `
   --chromium-src C:/chromium/src --arch x64 --build-type release
 ```
 
