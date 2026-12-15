@@ -114,6 +114,16 @@ jobs:
           fetch-depth: 0
           ref: ${{ github.event_name == 'push' && (github.event.repository.default_branch || 'main') || (inputs.ref || github.event.repository.default_branch || 'main') }}
 
+      # The checked-out ref may predate the move and cannot supply a new helper.
+      - &agent-workspace
+        name: Locate agent workspace
+        shell: bash
+        run: |
+          dir=agent
+          if [[ ! -f "$dir/package.json" ]]; then dir="packages/browseros-$dir"; fi
+          test -f "$dir/package.json"
+          echo "AGENT_DIR=$dir" >> "$GITHUB_ENV"
+
       - name: Setup uv
         uses: astral-sh/setup-uv@v8.3.2
 
@@ -203,7 +213,7 @@ jobs:
               echo "No commits since $PREVIOUS_TAG." > "$changelog"
             fi
           fi
-          node agent/scripts/release/cap-release-changelog.mjs \
+          node "$AGENT_DIR/scripts/release/cap-release-changelog.mjs" \
             --input "$changelog" \
             --output "$notes" \
             --max-entries 15 \
@@ -263,6 +273,8 @@ jobs:
           lfs: true
           ref: ${{ needs.prepare.outputs.release_sha }}
 
+      - *agent-workspace
+
       - name: Setup uv
         uses: astral-sh/setup-uv@v8.3.2
 
@@ -282,7 +294,7 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version-file: agent/package.json
+          bun-version-file: ${{ env.AGENT_DIR }}/package.json
 
       - name: Install Wine
         run: |
@@ -295,7 +307,7 @@ jobs:
           wine --version
 
       - name: Install browseros-agent dependencies
-        working-directory: agent
+        working-directory: ${{ env.AGENT_DIR }}
         run: bun ci
 
       - name: Stamp release version for artifacts
@@ -303,11 +315,11 @@ jobs:
         run: uv run browseros release component stamp --component server --version "$VERSION"
 
       - name: Build and upload immutable server resources
-        working-directory: agent
+        working-directory: ${{ env.AGENT_DIR }}
         run: bun scripts/build/server.ts --target=all --upload --versioned-only
 
       - name: Attach zips to private draft
-        working-directory: agent
+        working-directory: ${{ env.AGENT_DIR }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

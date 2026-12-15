@@ -105,7 +105,9 @@ describe('release-extensions workflow', () => {
   it('builds and attaches the immutable CRX before optional finalization', () => {
     const build = section('  build:', '  preflight_alpha:')
     expect(build).toContain('browseros ext release')
-    expect(build).toContain('bun-version-file: agent/package.json')
+    expect(build).toContain(
+      'bun-version-file: ${{ env.AGENT_DIR }}/package.json',
+    )
     expect(build).toContain('--source-sha "$RELEASE_SHA"')
     expect(build).toContain('gh release upload')
     expect(build).toContain('needs.prepare.outputs.version')
