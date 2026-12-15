@@ -281,8 +281,8 @@ class ComponentStampingTest(unittest.TestCase):
     def test_json_component_updates_only_its_manifest_and_workspace_entry(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
-            app = root / "packages/browseros-agent/apps/app/package.json"
-            lock = root / "packages/browseros-agent/bun.lock"
+            app = root / "agent/apps/app/package.json"
+            lock = root / "agent/bun.lock"
             app.parent.mkdir(parents=True)
             app.write_text(
                 json.dumps({"name": "@browseros/app", "version": "0.0.100"}, indent=2)
@@ -321,8 +321,8 @@ class ComponentStampingTest(unittest.TestCase):
     def test_chrome_build_component_uses_semver_build_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
-            app = root / "packages/browseros-agent/apps/app/package.json"
-            lock = root / "packages/browseros-agent/bun.lock"
+            app = root / "agent/apps/app/package.json"
+            lock = root / "agent/bun.lock"
             app.parent.mkdir(parents=True)
             app.write_text(json.dumps({"version": "0.0.100"}))
             lock.parent.mkdir(parents=True, exist_ok=True)
@@ -345,8 +345,8 @@ class ComponentStampingTest(unittest.TestCase):
     def test_cargo_component_updates_only_matching_package_entries(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
-            cargo = root / "packages/browseros-agent/apps/claw-server/Cargo.toml"
-            lock = root / "packages/browseros-agent/Cargo.lock"
+            cargo = root / "agent/apps/claw-server/Cargo.toml"
+            lock = root / "agent/Cargo.lock"
             cargo.parent.mkdir(parents=True)
             cargo.write_text(
                 '[package]\nname = "claw-server"\nversion = "0.0.17"\n\n'

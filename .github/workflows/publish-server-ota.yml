@@ -331,6 +331,15 @@ jobs:
           fetch-depth: 0
           ref: ${{ inputs.release_sha }}
 
+      # The checked-out ref may predate the move and cannot supply a new helper.
+      - name: Locate agent workspace
+        shell: bash
+        run: |
+          dir=agent
+          if [[ ! -f "$dir/package.json" ]]; then dir="packages/browseros-$dir"; fi
+          test -f "$dir/package.json"
+          echo "AGENT_DIR=$dir" >> "$GITHUB_ENV"
+
       - uses: actions/download-artifact@v7
         with:
           pattern: server-ota-fragment-${{ inputs.product }}-*
@@ -371,7 +380,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          packages/browseros-agent/scripts/release/commit-update-snapshot.sh \
+          "$AGENT_DIR/scripts/release/commit-update-snapshot.sh" \
             "$DEFAULT_BRANCH" \
             "chore(release): snapshot ${PRODUCT} server alpha v${VERSION}" \
             "$SNAPSHOT_PATH"

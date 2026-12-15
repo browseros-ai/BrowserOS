@@ -61,7 +61,7 @@ class SpecTableTest(unittest.TestCase):
         for name in ("agent", "browserclaw"):
             source = spec_by_name(name).source
             self.assertIsInstance(source, InRepoSource, name)
-            self.assertEqual(source.path, "packages/browseros-agent")
+            self.assertEqual(source.path, "agent")
             self.assertTrue((monorepo_root / source.path).is_dir())
 
     def test_external_extensions_keep_their_repos(self):

@@ -44,7 +44,7 @@ class ServerTargetTest(unittest.TestCase):
         )
 
     def test_browseros_delegates_each_target_to_bun_builder(self) -> None:
-        root = Path("/repo/packages/browseros-agent")
+        root = Path("/repo/agent")
         for target in (
             "linux-x64",
             "windows-x64",
@@ -67,7 +67,7 @@ class ServerTargetTest(unittest.TestCase):
                 self.assertEqual(artifact, root / "dist/prod/server" / target)
 
     def test_browserclaw_maps_targets_to_cargo_triples_and_runtime_names(self) -> None:
-        root = Path("/repo/packages/browseros-agent")
+        root = Path("/repo/agent")
         target_root = root / "target"
         cases = {
             "linux-x64": ("x86_64-unknown-linux-gnu", "browseros-claw-server-rs"),
@@ -92,7 +92,7 @@ class ServerResourceBuilderTest(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.repo = Path(self.temp.name)
-        self.agent = self.repo / "packages/browseros-agent"
+        self.agent = self.repo / "agent"
         self.browseros = self.repo / "browser"
         self.agent.mkdir(parents=True)
         self.browseros.mkdir(parents=True)

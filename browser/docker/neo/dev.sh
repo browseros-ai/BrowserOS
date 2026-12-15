@@ -60,7 +60,7 @@
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-AGENT_DIR=$(cd "$HERE/../../../packages/browseros-agent" && pwd)
+AGENT_DIR=$(cd "$HERE/../../../agent" && pwd)
 PUBLISHED=ghcr.io/browseros-ai/neo
 DEV_IMAGE=neo-dev
 export NEO_VNC_PORT=${NEO_VNC_PORT:-16080}

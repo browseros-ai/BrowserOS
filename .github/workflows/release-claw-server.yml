@@ -125,6 +125,16 @@ jobs:
           fetch-depth: 0
           ref: ${{ github.event_name == 'push' && (github.event.repository.default_branch || 'main') || (inputs.ref || github.event.repository.default_branch || 'main') }}
 
+      # The checked-out ref may predate the move and cannot supply a new helper.
+      - &agent-workspace
+        name: Locate agent workspace
+        shell: bash
+        run: |
+          dir=agent
+          if [[ ! -f "$dir/package.json" ]]; then dir="packages/browseros-$dir"; fi
+          test -f "$dir/package.json"
+          echo "AGENT_DIR=$dir" >> "$GITHUB_ENV"
+
       - name: Setup uv
         uses: astral-sh/setup-uv@v8.3.2
 
@@ -228,7 +238,7 @@ jobs:
             fi
           fi
 
-          node packages/browseros-agent/scripts/release/cap-release-changelog.mjs \
+          node "$AGENT_DIR/scripts/release/cap-release-changelog.mjs" \
             --input "$CHANGELOG_FILE" \
             --output "$NOTES_FILE" \
             --max-entries 15 \
@@ -278,6 +288,8 @@ jobs:
           fetch-depth: 0
           ref: ${{ needs.prepare.outputs.release_sha }}
 
+      - *agent-workspace
+
       - name: Setup Rust
         run: |
           set -euo pipefail
@@ -287,7 +299,7 @@ jobs:
           cargo --version
 
       - name: Run server workspace tests
-        working-directory: packages/browseros-agent
+        working-directory: ${{ env.AGENT_DIR }}
         run: cargo test --workspace --locked
 
   harness-integrations-test:
@@ -309,6 +321,8 @@ jobs:
           fetch-depth: 0
           ref: ${{ needs.prepare.outputs.release_sha }}
 
+      - *agent-workspace
+
       - name: Setup Rust
         shell: bash
         run: |
@@ -320,7 +334,7 @@ jobs:
 
       - name: Test native harness filesystem reconciliation
         shell: bash
-        working-directory: packages/browseros-agent
+        working-directory: ${{ env.AGENT_DIR }}
         run: cargo test --locked -p harness-integrations
 
   build:
@@ -374,6 +388,8 @@ jobs:
         with:
           fetch-depth: 0
           ref: ${{ needs.prepare.outputs.release_sha }}
+
+      - *agent-workspace
 
       - name: Setup uv
         uses: astral-sh/setup-uv@v8.3.2
@@ -438,7 +454,7 @@ jobs:
               if metadata.get(field) != value:
                   raise SystemExit(f"Immutable R2 object binding mismatch for {key}: {field}")
 
-          path = Path("packages/browseros-agent/dist/prod/claw-server") / name
+          path = Path(os.environ["AGENT_DIR"]) / "dist/prod/claw-server" / name
           path.parent.mkdir(parents=True, exist_ok=True)
           path.write_bytes(data)
           with output.open("a") as handle:
@@ -467,7 +483,7 @@ jobs:
       - name: Build BrowserClaw server
         if: ${{ steps.recover.outputs.recovered != 'true' }}
         shell: bash
-        working-directory: packages/browseros-agent
+        working-directory: ${{ env.AGENT_DIR }}
         env:
           CLAW_PLAYWRIGHT_RUN: ${{ inputs.playwright_run && '1' || '0' }}
           CLAW_POSTHOG_KEY: ${{ secrets.CLAW_POSTHOG_KEY }}
@@ -485,7 +501,7 @@ jobs:
           fi
           # The requested source ref can predate the source package rename.
           # Resolve its package identity from that checkout's release descriptor.
-          server_package="$(uv run --directory ../../tools/build python -c 'from bos_build.release.components import component_by_id; print(component_by_id("claw-server-rust").package_name)')"
+          server_package="$(uv run --directory "$GITHUB_WORKSPACE/tools/build" python -c 'from bos_build.release.components import component_by_id; print(component_by_id("claw-server-rust").package_name)')"
           # rustc links macOS binaries for its per-arch default minimum, but the
           # cc crate compiles the C dependencies (aws-lc, ring, SQLite, QuickJS)
           # for the runner's Xcode SDK version when this is unset. Pin it to
@@ -521,7 +537,7 @@ jobs:
       - name: Verify stamped binary version
         if: ${{ steps.recover.outputs.recovered != 'true' }}
         shell: bash
-        working-directory: packages/browseros-agent
+        working-directory: ${{ env.AGENT_DIR }}
         run: |
           set -euo pipefail
           BINARY_PATH="target/$RUST_TARGET/release/browseros-claw-server-rs$BINARY_EXT"
@@ -547,7 +563,7 @@ jobs:
           from pathlib import Path
 
           repo = Path(os.environ["GITHUB_WORKSPACE"])
-          agent = repo / "packages/browseros-agent"
+          agent = repo / os.environ["AGENT_DIR"]
           version = os.environ["VERSION"]
           target = os.environ["BROWSEROS_TARGET"]
           rust_target = os.environ["RUST_TARGET"]
@@ -1149,8 +1165,8 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
-          cargo_toml="packages/browseros-agent/apps/claw-server/Cargo.toml"
-          lock="packages/browseros-agent/Cargo.lock"
+          cargo_toml="agent/apps/claw-server/Cargo.toml"
+          lock="agent/Cargo.lock"
           branch="chore-bump-claw-server-v${VERSION}"
 
           git fetch origin "$DEFAULT_BRANCH" --no-tags
@@ -1179,7 +1195,7 @@ jobs:
                 --head "$branch")"
             fi
             head_sha="$(gh pr view "$pr_url" --json headRefOid --jq '.headRefOid')"
-            packages/browseros-agent/scripts/release/merge-release-pr.sh "$pr_url" "$head_sha"
+            agent/scripts/release/merge-release-pr.sh "$pr_url" "$head_sha"
             exit 0
           fi
 
@@ -1195,4 +1211,4 @@ jobs:
             --body "Reflects the published claw-server/v${VERSION} resources." \
             --base "$DEFAULT_BRANCH" \
             --head "$branch")"
-          packages/browseros-agent/scripts/release/merge-release-pr.sh "$pr_url" "$head_sha"
+          agent/scripts/release/merge-release-pr.sh "$pr_url" "$head_sha"

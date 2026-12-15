@@ -4,7 +4,7 @@ name: Neo spec suite
 # SDK. One job on WarpBuild's 16-vCPU runner runs `bun run test:neo-spec --ci`, the command a
 # person runs locally, which runs the whole corpus and then holds it to the committed list of
 # in-scope tests that do not pass on Linux,
-# packages/browseros-agent/crates/neo-sdk/neo-playwright-tests/node/expected/linux-x64.tsv.
+# agent/crates/neo-sdk/neo-playwright-tests/node/expected/linux-x64.tsv.
 # The job fails on a regression (an expected pass that does not pass, also when rerun alone
 # twice) and on a listed test that now passes, so the list only shrinks. The crate's README,
 # "CI", says how a pull request updates the list.
@@ -18,26 +18,26 @@ on:
       - .github/workflows/neo-spec.yml
       # Everything the claw add-on compiles (crates/neo-sdk and the browseros-cdp and
       # browseros-core crates it links), the prelude, and the spec runner itself.
-      - packages/browseros-agent/crates/**
+      - agent/crates/**
       # The CAPTCHA test bed under neo-captcha is none of those.
-      - "!packages/browseros-agent/crates/neo-sdk/neo-captcha/testbed/**"
-      - packages/browseros-agent/Cargo.toml
-      - packages/browseros-agent/Cargo.lock
+      - "!agent/crates/neo-sdk/neo-captcha/testbed/**"
+      - agent/Cargo.toml
+      - agent/Cargo.lock
       # The test:neo-spec script and the pinned Bun.
-      - packages/browseros-agent/package.json
-      - packages/browseros-agent/tools/browser-process.mjs
-      - packages/browseros-agent/tools/test-browser.mjs
+      - agent/package.json
+      - agent/tools/browser-process.mjs
+      - agent/tools/test-browser.mjs
   push:
     branches: [main]
     paths:
       - .github/workflows/neo-spec.yml
-      - packages/browseros-agent/crates/**
-      - "!packages/browseros-agent/crates/neo-sdk/neo-captcha/testbed/**"
-      - packages/browseros-agent/Cargo.toml
-      - packages/browseros-agent/Cargo.lock
-      - packages/browseros-agent/package.json
-      - packages/browseros-agent/tools/browser-process.mjs
-      - packages/browseros-agent/tools/test-browser.mjs
+      - agent/crates/**
+      - "!agent/crates/neo-sdk/neo-captcha/testbed/**"
+      - agent/Cargo.toml
+      - agent/Cargo.lock
+      - agent/package.json
+      - agent/tools/browser-process.mjs
+      - agent/tools/test-browser.mjs
   workflow_dispatch:
 
 permissions:
@@ -59,7 +59,7 @@ jobs:
     timeout-minutes: 45
     defaults:
       run:
-        working-directory: packages/browseros-agent
+        working-directory: agent
     env:
       # Each worker owns one headless browser and runs whole spec files. The suite's wall time is
       # its longest file (page-screenshot.spec.ts: about 6 min on Linux, most of it tests that
@@ -73,7 +73,7 @@ jobs:
       - name: Set up Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version-file: packages/browseros-agent/package.json
+          bun-version-file: agent/package.json
 
       - name: Set up Node
         # The corpus is run on Node 26 (the crate's README); Playwright Test does not run on Bun.
@@ -91,7 +91,7 @@ jobs:
           cache-provider: warpbuild
           prefix-key: neo-spec-v1
           # The add-on is its own Cargo workspace with its own lockfile, which keys this cache.
-          workspaces: packages/browseros-agent/crates/neo-sdk/neo-playwright-tests/node/claw-addon -> target
+          workspaces: agent/crates/neo-sdk/neo-playwright-tests/node/claw-addon -> target
           shared-key: claw-addon
           # A failing verdict still built the add-on; keep its dependencies for the next run.
           cache-on-failure: true
@@ -103,7 +103,7 @@ jobs:
           # test:neo-spec's cache: the pinned tag, `npm ci` and `npm run build`, stamped and
           # verified on every run. corpus.json pins it and js/prepare.mjs builds it.
           path: ~/.cache/browseros/neo-spec
-          key: neo-spec-playwright-${{ hashFiles('packages/browseros-agent/crates/neo-sdk/neo-playwright-tests/corpus.json', 'packages/browseros-agent/crates/neo-sdk/neo-playwright-tests/js/prepare.mjs') }}-node26
+          key: neo-spec-playwright-${{ hashFiles('agent/crates/neo-sdk/neo-playwright-tests/corpus.json', 'agent/crates/neo-sdk/neo-playwright-tests/js/prepare.mjs') }}-node26
 
       - name: Install BrowserOS neo and the SDK image's fonts
         run: |
@@ -138,7 +138,7 @@ jobs:
         uses: WarpBuilds/cache/save@v1
         with:
           path: ~/.cache/browseros/neo-spec
-          key: neo-spec-playwright-${{ hashFiles('packages/browseros-agent/crates/neo-sdk/neo-playwright-tests/corpus.json', 'packages/browseros-agent/crates/neo-sdk/neo-playwright-tests/js/prepare.mjs') }}-node26
+          key: neo-spec-playwright-${{ hashFiles('agent/crates/neo-sdk/neo-playwright-tests/corpus.json', 'agent/crates/neo-sdk/neo-playwright-tests/js/prepare.mjs') }}-node26
 
       - name: Run the spec suite
         id: spec

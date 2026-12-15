@@ -452,7 +452,7 @@ class LocalPreparationOperations:
         return response.content
 
     def build_onboarding(self, destination: Path, component: str) -> None:
-        agent_root = self.repo_root / "packages/browseros-agent"
+        agent_root = self.repo_root / "agent"
         manifest = agent_root / f"apps/{component}/package.json"
         lockfile = agent_root / "bun.lock"
         before = (manifest.read_bytes(), lockfile.read_bytes())

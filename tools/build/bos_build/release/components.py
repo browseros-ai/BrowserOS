@@ -59,8 +59,8 @@ COMPONENTS: Mapping[str, ComponentSpec] = {
         id="server",
         display_name="BrowserOS server",
         version_scheme="semver",
-        manifest_path=Path("packages/browseros-agent/apps/server/package.json"),
-        lockfile_path=Path("packages/browseros-agent/bun.lock"),
+        manifest_path=Path("agent/apps/server/package.json"),
+        lockfile_path=Path("agent/bun.lock"),
         package_name="@browseros/server",
         workspace_path="apps/server",
         tag_prefix="agent-server/v",
@@ -70,8 +70,8 @@ COMPONENTS: Mapping[str, ComponentSpec] = {
         id="agent",
         display_name="BrowserOS agent extension",
         version_scheme="chrome",
-        manifest_path=Path("packages/browseros-agent/apps/app/package.json"),
-        lockfile_path=Path("packages/browseros-agent/bun.lock"),
+        manifest_path=Path("agent/apps/app/package.json"),
+        lockfile_path=Path("agent/bun.lock"),
         package_name="@browseros/app",
         workspace_path="apps/app",
         tag_prefix="ext-agent/v",
@@ -81,8 +81,8 @@ COMPONENTS: Mapping[str, ComponentSpec] = {
         id="claw-server-rust",
         display_name="BrowserOS neo server",
         version_scheme="semver",
-        manifest_path=Path("packages/browseros-agent/apps/claw-server/Cargo.toml"),
-        lockfile_path=Path("packages/browseros-agent/Cargo.lock"),
+        manifest_path=Path("agent/apps/claw-server/Cargo.toml"),
+        lockfile_path=Path("agent/Cargo.lock"),
         package_name="claw-server",
         tag_prefix="claw-server/v",
     ),
@@ -90,8 +90,8 @@ COMPONENTS: Mapping[str, ComponentSpec] = {
         id="browserclaw",
         display_name="BrowserOS neo extension",
         version_scheme="chrome",
-        manifest_path=Path("packages/browseros-agent/apps/claw-app/package.json"),
-        lockfile_path=Path("packages/browseros-agent/bun.lock"),
+        manifest_path=Path("agent/apps/claw-app/package.json"),
+        lockfile_path=Path("agent/bun.lock"),
         package_name="@browseros/claw-app",
         workspace_path="apps/claw-app",
         tag_prefix="ext-browserclaw/v",
@@ -100,8 +100,8 @@ COMPONENTS: Mapping[str, ComponentSpec] = {
         id="claw-onboard",
         display_name="BrowserOS neo onboarding",
         version_scheme="semver",
-        manifest_path=Path("packages/browseros-agent/apps/claw-onboard/package.json"),
-        lockfile_path=Path("packages/browseros-agent/bun.lock"),
+        manifest_path=Path("agent/apps/claw-onboard/package.json"),
+        lockfile_path=Path("agent/bun.lock"),
         package_name="@browseros/claw-onboard",
         workspace_path="apps/claw-onboard",
         tag_prefix="claw-onboard/v",
@@ -110,8 +110,8 @@ COMPONENTS: Mapping[str, ComponentSpec] = {
         id="app-onboard",
         display_name="BrowserOS onboarding",
         version_scheme="semver",
-        manifest_path=Path("packages/browseros-agent/apps/app-onboard/package.json"),
-        lockfile_path=Path("packages/browseros-agent/bun.lock"),
+        manifest_path=Path("agent/apps/app-onboard/package.json"),
+        lockfile_path=Path("agent/bun.lock"),
         package_name="@browseros/app-onboard",
         workspace_path="apps/app-onboard",
         tag_prefix="app-onboard/v",
@@ -142,14 +142,24 @@ def component_for_source(
     replay the old manifest and lockfile together to retain exact-tree proofs.
     """
     spec = component_by_id(component_id)
-    if component_id != "claw-server-rust":
-        return spec
-    legacy = replace(
-        spec,
-        manifest_path=Path("packages/browseros-agent/apps/claw-server-rust/Cargo.toml"),
-        package_name="claw-server-rust",
-    )
-    sources = (spec, legacy)
+    sources = [spec]
+    if component_id == "claw-server-rust":
+        sources.append(replace(
+            spec,
+            manifest_path=Path("agent/apps/claw-server-rust/Cargo.toml"),
+            package_name="claw-server-rust",
+        ))
+    # An immutable reservation can predate either rename. Pair each historical
+    # manifest with its own workspace lockfile, never with the current checkout's.
+    old_workspace = Path("packages") / "browseros-agent"
+    sources += [
+        replace(
+            source,
+            manifest_path=old_workspace / source.manifest_path.relative_to("agent"),
+            lockfile_path=old_workspace / source.lockfile_path.relative_to("agent"),
+        )
+        for source in sources
+    ]
     if ref is None:
         available = {
             source.manifest_path.as_posix()

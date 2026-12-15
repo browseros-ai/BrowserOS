@@ -8,14 +8,14 @@ You can build and test BrowserOS neo from this public repo. Building the Chromiu
 
 | Path | You would work on | Stack | Cost to set up |
 |---|---|---|---|
-| **[BrowserOS neo](packages/browseros-agent/CONTRIBUTING.md)** | The cockpit new tab, the MCP surface agents connect to, session replay | TypeScript, React, Rust | ~15 minutes |
+| **[BrowserOS neo](agent/CONTRIBUTING.md)** | The cockpit new tab, the MCP surface agents connect to, session replay | TypeScript, React, Rust | ~15 minutes |
 | **[Browser](#browser-development)** | Chromium patches, the build system, platform features | C++, Python | Patch access, ~100 GB disk, hours |
 
-Most contributors start with BrowserOS neo, which lives in `packages/browseros-agent`.
+Most contributors start with BrowserOS neo, which lives in `agent`.
 
 ## Before you start
 
-**Use Bun.** It is the only supported package manager and runtime for the agent monorepo. `packages/browseros-agent/package.json` pins the version and sets every alternative to `please-use-bun`, so npm, yarn and pnpm are rejected outright.
+**Use Bun.** It is the only supported package manager and runtime for the agent monorepo. `agent/package.json` pins the version and sets every alternative to `please-use-bun`, so npm, yarn and pnpm are rejected outright.
 
 Install it by following [the Bun installation guide](https://bun.sh/docs/installation). CI installs the exact pinned version by reading that same `package.json`, so matching it locally keeps you on the same dependency resolution. Check yours with `bun --version`.
 
@@ -23,7 +23,7 @@ The BrowserOS neo guide lists what else it needs.
 
 ## Browser development
 
-**Outside contributors** can work on [BrowserOS neo](packages/browseros-agent/CONTRIBUTING.md) without fetching Chromium or any private patches.
+**Outside contributors** can work on [BrowserOS neo](agent/CONTRIBUTING.md) without fetching Chromium or any private patches.
 
 **Team members** need Python 3.12+, [uv](https://docs.astral.sh/uv/) and Git access to the private `browseros-ai/chromium-patches` repository to build the browser. Fetch the patches and check the build plan before downloading Chromium. Run this from the repo root in each worktree.
 
@@ -58,7 +58,7 @@ Builds take one to three hours on modern hardware. `browseros build` produces on
 Run the checks before you push:
 
 ```bash
-cd packages/browseros-agent
+cd agent
 bun run check     # lint, typecheck and fallow in one pass
 bun test          # the TypeScript suites
 ```

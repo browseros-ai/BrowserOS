@@ -7,7 +7,7 @@ on:
       - epic/app-onboard
     paths:
       - ".github/workflows/code-quality.yml"
-      - "packages/browseros-agent/**"
+      - "agent/**"
 
 jobs:
   biome:
@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: packages/browseros-agent
+        working-directory: agent
     permissions:
       contents: read
     steps:
@@ -27,7 +27,7 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version-file: packages/browseros-agent/package.json
+          bun-version-file: agent/package.json
 
       # A fresh checkout has no local Biome binary. Install the locked dependencies
       # first so bunx uses the repository version rather than downloading latest.
@@ -43,7 +43,7 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: packages/browseros-agent
+        working-directory: agent
     permissions:
       contents: read
     steps:
@@ -58,7 +58,7 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version-file: packages/browseros-agent/package.json
+          bun-version-file: agent/package.json
 
       - name: Start Turbo remote cache (GitHub Actions cache)
         uses: rharkor/caching-for-turbo@74fd4fd6e8e7771af315fea79708a924fa9107f5 # v2.5.4
@@ -85,7 +85,7 @@ jobs:
     timeout-minutes: 15
     defaults:
       run:
-        working-directory: packages/browseros-agent
+        working-directory: agent
     permissions:
       contents: read
     steps:
@@ -97,7 +97,7 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version-file: packages/browseros-agent/package.json
+          bun-version-file: agent/package.json
 
       - name: Setup Biome
         uses: biomejs/setup-biome@v2
@@ -125,7 +125,7 @@ jobs:
     timeout-minutes: 10
     defaults:
       run:
-        working-directory: packages/browseros-agent
+        working-directory: agent
     permissions:
       contents: read
     steps:
@@ -152,7 +152,7 @@ jobs:
     timeout-minutes: 20
     defaults:
       run:
-        working-directory: packages/browseros-agent
+        working-directory: agent
     permissions:
       contents: read
     steps:
@@ -164,7 +164,7 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version-file: packages/browseros-agent/package.json
+          bun-version-file: agent/package.json
 
       - name: Setup Rust
         run: |
@@ -177,8 +177,8 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            packages/browseros-agent/target
-          key: ${{ runner.os }}-claw-api-cargo-${{ hashFiles('packages/browseros-agent/Cargo.lock') }}
+            agent/target
+          key: ${{ runner.os }}-claw-api-cargo-${{ hashFiles('agent/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-claw-api-cargo-
 
@@ -193,7 +193,7 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: packages/browseros-agent
+        working-directory: agent
     permissions:
       contents: read
     steps:
@@ -205,7 +205,7 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version-file: packages/browseros-agent/package.json
+          bun-version-file: agent/package.json
 
       - name: Install dependencies
         run: bun ci

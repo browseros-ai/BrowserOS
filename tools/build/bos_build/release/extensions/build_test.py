@@ -19,7 +19,7 @@ class ExtensionBuildTest(unittest.TestCase):
         spec = spec_by_name("agent")
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
-            source = root / "packages/browseros-agent"
+            source = root / "agent"
             manifest = source / spec.manifest_path
             dist = source / spec.dist_path
             manifest.parent.mkdir(parents=True)
@@ -69,7 +69,7 @@ class ExtensionBuildTest(unittest.TestCase):
         spec = spec_by_name("browserclaw")
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
-            source = root / "packages/browseros-agent"
+            source = root / "agent"
             manifest = source / spec.manifest_path
             dist = source / spec.dist_path
             manifest.parent.mkdir(parents=True)
@@ -114,7 +114,7 @@ class ExtensionBuildTest(unittest.TestCase):
         spec = spec_by_name("agent")
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
-            source = root / "packages/browseros-agent"
+            source = root / "agent"
             manifest = source / spec.manifest_path
             manifest.parent.mkdir(parents=True)
             manifest.write_text(json.dumps({"version": "0.0.100"}))

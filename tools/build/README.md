@@ -6,7 +6,7 @@ Custom Chromium build with AI agent integration, enhanced privacy patches, and n
 
 ## What This Is
 
-The build CLI in `tools/build/` reads branding and product data from `browser/` and writes logs and releases there. Building the browser also requires the private patch store in `browseros-ai/chromium-patches`. You can develop [BrowserOS neo](../../packages/browseros-agent/CONTRIBUTING.md) without it.
+The build CLI in `tools/build/` reads branding and product data from `browser/` and writes logs and releases there. Building the browser also requires the private patch store in `browseros-ai/chromium-patches`. You can develop [BrowserOS neo](../../agent/CONTRIBUTING.md) without it.
 
 BrowserOS patches add:
 - Native AI agent sidebar and new tab integration
@@ -104,4 +104,4 @@ macOS builds require code signing for Keychain access, Gatekeeper, and notarizat
 
 - [Chromium Build Instructions](https://chromium.googlesource.com/chromium/src/+/main/docs/linux/build_instructions.md)
 - [ungoogled-chromium](https://github.com/ungoogled-software/ungoogled-chromium) — upstream privacy patches
-- [BrowserOS Agent Platform](../../packages/browseros-agent/) — the apps and servers that run with the browser
+- [BrowserOS Agent Platform](../../agent/) — the apps and servers that run with the browser

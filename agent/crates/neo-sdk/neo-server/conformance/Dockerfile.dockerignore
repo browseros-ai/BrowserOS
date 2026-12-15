@@ -1,0 +1,6 @@
+.git
+.scratch
+.wt
+**/node_modules
+agent/target
+**/.env*

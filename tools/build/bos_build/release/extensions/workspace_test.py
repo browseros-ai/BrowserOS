@@ -32,7 +32,7 @@ class ResolveSourceTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.monorepo = Path(self.tmp.name) / "monorepo"
-        (self.monorepo / "packages/browseros-agent").mkdir(parents=True)
+        (self.monorepo / "agent").mkdir(parents=True)
         self.work_root = Path(self.tmp.name) / "work"
 
     def test_in_repo_resolves_to_working_tree_without_git(self):
@@ -44,7 +44,7 @@ class ResolveSourceTest(unittest.TestCase):
             branch_override=None,
             run_git=git,
         )
-        self.assertEqual(path, self.monorepo / "packages/browseros-agent")
+        self.assertEqual(path, self.monorepo / "agent")
         self.assertEqual(git.calls, [])
 
     def test_in_repo_missing_path_raises(self):

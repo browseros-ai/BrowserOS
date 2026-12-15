@@ -858,6 +858,121 @@ class ChromiumBuildWorkflowTest(unittest.TestCase):
                     else "x64",
                 )
 
+    @unittest.skipIf(os.name == "nt", "Run the release jobs' Bash snippets on Unix")
+    def test_release_jobs_resolve_the_workspace_in_their_own_checkout(self):
+        # Preparation and artifact builds may check out different revisions.
+        # Exercise the actual steps, including aliases, on both sides of the move.
+        jobs = {
+            "release-server": ("prepare", "build-publish"),
+            "release-app-onboard": ("prepare", "build-publish"),
+            "release-claw-onboard": ("prepare", "build-publish"),
+            "release-claw-server": (
+                "prepare",
+                "cargo-test",
+                "harness-integrations-test",
+                "build",
+            ),
+            "release-extensions": ("prepare", "build"),
+            "publish-server-ota": ("publish",),
+            "build-browseros": ("build",),
+        }
+        old = Path("packages") / "browseros-agent"
+        for workflow, names in jobs.items():
+            definition = self.load_workflow(f"{workflow}.yml")
+            for name in names:
+                steps = definition["jobs"][name]["steps"]
+                locate = next(
+                    i
+                    for i, step in enumerate(steps)
+                    if step.get("name") == "Locate agent workspace"
+                )
+                self.assertTrue(
+                    any(
+                        "actions/checkout@" in s.get("uses", "") for s in steps[:locate]
+                    )
+                )
+                self.assertNotIn("AGENT_DIR", str(steps[:locate]))
+                self.assertIn("AGENT_DIR", str(steps[locate + 1 :]))
+                for workspace in (old, Path("agent")):
+                    with (
+                        self.subTest(workflow=workflow, job=name, workspace=workspace),
+                        tempfile.TemporaryDirectory() as tmp,
+                    ):
+                        manifest = Path(tmp) / workspace / "package.json"
+                        manifest.parent.mkdir(parents=True)
+                        manifest.write_text("{}")
+                        env_file = Path(tmp) / "env"
+                        subprocess.run(
+                            ["bash", "-eo", "pipefail", "-c", steps[locate]["run"]],
+                            cwd=tmp,
+                            env={**os.environ, "GITHUB_ENV": str(env_file)},
+                            check=True,
+                        )
+                        self.assertEqual(
+                            env_file.read_text().strip(), f"AGENT_DIR={workspace}"
+                        )
+
+    def test_macos_agent_caches_move_only_after_verified_checkout(self):
+        for name in ("release-macos.yml", "reusable-build-macos-nightly.yml"):
+            with self.subTest(workflow=name):
+                steps = self.load_workflow(name)["jobs"]["build"]["steps"]
+                sync = next(step for step in steps if step.get("id") == "sync")
+                self.assertIn("git clean -fd -e /packages/", sync["run"])
+                migrate = steps[steps.index(sync) + 1]
+                self.assertEqual(
+                    migrate["working-directory"],
+                    "${{ steps.inputs.outputs.browseros_repo }}",
+                )
+                self.assertEqual(
+                    migrate["run"], "bash .github/scripts/macos-agent-caches.sh"
+                )
+
+    @unittest.skipIf(os.name == "nt", "The signing runner uses macOS Bash and symlinks")
+    def test_macos_agent_caches_preserve_other_files_and_existing_destinations(self):
+        script = REPO_ROOT / ".github/scripts/macos-agent-caches.sh"
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = Path(temporary)
+            old = repo / "packages" / "browseros-agent"
+            new = repo / "agent"
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            (repo / ".gitignore").write_text("node_modules/\ntarget/\n")
+            for package in ("", "apps/app", "apps/linked", "apps/tracked"):
+                (new / package).mkdir(parents=True, exist_ok=True)
+                (new / package / "package.json").write_text("{}")
+            for cache in (
+                "target",
+                "node_modules",
+                "apps/app/node_modules",
+                "apps/tracked/node_modules",
+                "crates/core/src/target",
+            ):
+                (old / cache).mkdir(parents=True)
+                (old / cache / "marker").write_text("old")
+            (new / "target").mkdir()
+            (new / "target/marker").write_text("new")
+            (repo / "other/node_modules").mkdir(parents=True)
+            (old / "apps/linked").symlink_to(repo / "other", target_is_directory=True)
+            (old / ".env").write_text("preserve")
+            subprocess.run(["git", "add", "agent"], cwd=repo, check=True)
+            subprocess.run(
+                ["git", "add", "-f", str(old / "apps/tracked")], cwd=repo, check=True
+            )
+            for _ in range(2):
+                subprocess.run(["bash", str(script)], cwd=repo, check=True)
+                for cache in ("node_modules", "apps/app/node_modules"):
+                    self.assertEqual((new / cache / "marker").read_text(), "old")
+                    self.assertFalse((old / cache).exists())
+                self.assertEqual((new / "target/marker").read_text(), "new")
+                for cache in (
+                    "target",
+                    "apps/tracked/node_modules",
+                    "crates/core/src/target",
+                ):
+                    self.assertEqual((old / cache / "marker").read_text(), "old")
+                self.assertTrue((repo / "other/node_modules").is_dir())
+                self.assertFalse((new / "apps/linked/node_modules").exists())
+                self.assertEqual((old / ".env").read_text(), "preserve")
+
     def test_persistent_macos_lane_uses_one_source_build(self):
         workflow = self.load_workflow("release-macos.yml")
         triggers = workflow.get("on", workflow.get(True))
@@ -4814,7 +4929,7 @@ class DockerImageWorkflowTest(unittest.TestCase):
         # With no shared build-dir, CARGO_TARGET_DIR holds everything worth caching.
         self.assertEqual(
             cache["with"]["workspaces"],
-            "packages/browseros-agent -> ../../target/neo-docker",
+            "agent -> ../target/neo-docker",
         )
         self.assertEqual(cache["with"]["prefix-key"], "browseros-target-v1")
         self.assertNotIn("cache-directories", cache["with"])
@@ -4939,12 +5054,12 @@ class NeoSdkImageWorkflowTest(unittest.TestCase):
 
     def test_builds_and_tests_on_every_change_to_the_images_inputs(self):
         expected = {
-            "packages/browseros-agent/Cargo.toml",
-            "packages/browseros-agent/Cargo.lock",
-            "packages/browseros-agent/crates/**",
+            "agent/Cargo.toml",
+            "agent/Cargo.lock",
+            "agent/crates/**",
             # The CAPTCHA test bed sits under crates/ but is no build input (Dockerfile.dockerignore).
-            "!packages/browseros-agent/crates/neo-sdk/neo-captcha/testbed/**",
-            "packages/browseros-agent/apps/claw-server/**",
+            "!agent/crates/neo-sdk/neo-captcha/testbed/**",
+            "agent/apps/claw-server/**",
             ".github/workflows/neo-sdk-image.yml",
         }
         self.assertEqual(set(self.on["pull_request"]["paths"]), expected)

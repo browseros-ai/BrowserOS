@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@v7
       - name: Read the injected source pin without moving any checkout
         run: |
-          pin=packages/browseros-agent/crates/neo-sdk/neo-playwright/third_party/playwright/VERSION
+          pin=agent/crates/neo-sdk/neo-playwright/third_party/playwright/VERSION
           tag=$(head -1 "$pin")
           git clone --depth=1 --single-branch --no-checkout --branch "$tag" https://github.com/microsoft/playwright.git "$RUNNER_TEMP/playwright"
           test "$(git -C "$RUNNER_TEMP/playwright" rev-parse "$tag^{commit}")" = "$(sed -n '2p' "$pin")"
@@ -34,8 +34,8 @@ jobs:
           CONFORMANCE_OUTPUT: ${{ runner.temp }}/conformance
           CONFORMANCE_DATA: ${{ runner.temp }}/conformance-data
         run: |
-          docker compose --project-name neo-conformance-${{ github.run_id }} -f packages/browseros-agent/crates/neo-sdk/neo-server/conformance/compose.yaml build
-          docker compose --project-name neo-conformance-${{ github.run_id }} -f packages/browseros-agent/crates/neo-sdk/neo-server/conformance/compose.yaml run --rm conformance
+          docker compose --project-name neo-conformance-${{ github.run_id }} -f agent/crates/neo-sdk/neo-server/conformance/compose.yaml build
+          docker compose --project-name neo-conformance-${{ github.run_id }} -f agent/crates/neo-sdk/neo-server/conformance/compose.yaml run --rm conformance
       - uses: actions/upload-artifact@v7
         if: always()
         with:

@@ -142,8 +142,8 @@ class ComponentReleaseCliTest(unittest.TestCase):
     def test_stamp_updates_only_selected_component_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            manifest = root / "packages/browseros-agent/apps/server/package.json"
-            lockfile = root / "packages/browseros-agent/bun.lock"
+            manifest = root / "agent/apps/server/package.json"
+            lockfile = root / "agent/bun.lock"
             manifest.parent.mkdir(parents=True)
             manifest.write_text(
                 json.dumps({"name": "@browseros/server", "version": "0.0.127"})
@@ -182,7 +182,7 @@ class ComponentReleaseCliTest(unittest.TestCase):
     def test_read_decodes_semver_safe_chrome_version(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            manifest = root / "packages/browseros-agent/apps/app/package.json"
+            manifest = root / "agent/apps/app/package.json"
             manifest.parent.mkdir(parents=True)
             manifest.write_text(json.dumps({"version": "0.0.126+7"}))
 

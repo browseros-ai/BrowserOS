@@ -1235,7 +1235,7 @@ class SourceProvenanceTest(unittest.TestCase):
             self.root / "tools/build/bos_build/config/BROWSEROS_BUILD_OFFSET"
         )
         self.component = (
-            self.root / "packages/browseros-agent/apps/server/package.json"
+            self.root / "agent/apps/server/package.json"
         )
         for path, content in (
             (self.version, "BROWSEROS_MAJOR=0\n"),
