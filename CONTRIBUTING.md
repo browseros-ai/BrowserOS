@@ -35,6 +35,7 @@ uv run browseros build --preset debug --product browserclaw --show-plan
 ```
 
 The plan prints the patch root (`browser/chromium/`) and the pinned Chromium version. Keep the Chromium source checkout in a separate directory.
+The private checkout belongs to this public worktree.
 
 For a full build, allow roughly 100 GB of disk space and 16 GB of RAM. Install Xcode command line tools on macOS, `build-essential` on Linux, or Visual Studio Build Tools on Windows.
 
