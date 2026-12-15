@@ -294,13 +294,18 @@ class StandaloneReleaseTest(unittest.TestCase):
 class ComponentAllocationDiscoveryTest(unittest.TestCase):
     def test_read_version_decodes_semver_safe_chrome_identity(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            operations = GitComponentReleaseOperations(
-                Path(tmp), "browseros-ai/BrowserOS"
-            )
-            with mock.patch.object(
-                operations, "_git", return_value='{"version":"0.0.126+7"}'
-            ):
-                version = operations.read_version("agent", "origin/main")
+            # Reading a historical version must resolve the manifest in the
+            # requested Git tree, even when the checkout has already moved.
+            repo = Path(tmp)
+            manifest = repo / "packages" / "browseros-agent" / "apps/app/package.json"
+            manifest.parent.mkdir(parents=True)
+            manifest.write_text('{"version":"0.0.126+7"}')
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            tree = subprocess.check_output(["git", "write-tree"], cwd=repo, text=True).strip()
+            manifest.parents[2].rename(repo / "agent")
+            operations = GitComponentReleaseOperations(repo, "browseros-ai/BrowserOS")
+            version = operations.read_version("agent", tree)
 
         self.assertEqual(version, "0.0.126.7")
 

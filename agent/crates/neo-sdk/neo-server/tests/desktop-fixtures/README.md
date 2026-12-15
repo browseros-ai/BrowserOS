@@ -2,6 +2,11 @@
 
 This suite executes 256 expanded desktop contracts through the SDK's real MCP `run` tool: the frozen 212-row import plus 44 authored SDK rulings. The current policy expects 251 passes and five strict expected failures; counts follow `cases/requirements.ts` as assigned fixes promote existing failures. `capture-io-017` is a passing iframe download contract. `read-eval-021` passes by verifying the intended script exception.
 
+Source locations and ruling citations use the current `agent/` prefix. To check a citation against
+its pinned commit, resolve the suffix from that commit's agent workspace. Before the move,
+the workspace was the `browseros-agent` directory under `packages/`. The commit IDs and line
+ranges are unchanged.
+
 From `agent`, run the full suite on the Linux pool:
 
 ```sh

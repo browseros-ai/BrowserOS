@@ -394,7 +394,12 @@ export function parseManifestCases(
     if (row.postconditions !== undefined)
       selected.postconditions = strings(row.postconditions)
     if (row.source !== undefined) {
-      const source = text(row.source)
+      // Frozen bundles predate the workspace move. Keep commit IDs and line
+      // ranges intact while emitting the same paths as a fresh import.
+      const source = text(row.source).replace(
+        /^packages\/browseros-agent\//,
+        'agent/',
+      )
       requireCondition(
         /^agent\/contracts\/claw-mcp\/tests\/cases-[a-z-]+\.ts:\d+-\d+$/.test(
           source,

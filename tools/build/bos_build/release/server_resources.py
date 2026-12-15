@@ -339,7 +339,7 @@ class ServerResourceBuilder:
             source.server_component, version
         )
         source_version = read_component_version(
-            self.agent_root.parent.parent,
+            self.repo_root,
             source.server_component,
         )
         if source_version != normalized_version:

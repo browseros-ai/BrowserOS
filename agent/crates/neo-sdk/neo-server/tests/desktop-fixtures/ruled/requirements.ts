@@ -80,7 +80,7 @@ export function validateRuledCases(
         `Missing cited claim for ${spec.id}`,
       )
       requireCondition(
-        /^packages\/[a-zA-Z0-9/_.-]+$/.test(citation.path) ||
+        /^agent\/[a-zA-Z0-9/_.-]+$/.test(citation.path) ||
           citation.path.startsWith(
             `https://github.com/microsoft/playwright/blob/${citation.commit}/`,
           ),
