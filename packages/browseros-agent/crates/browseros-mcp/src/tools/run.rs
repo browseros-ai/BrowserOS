@@ -659,7 +659,14 @@ impl RunControl {
                 self.note_limit();
                 Err(self.timeout_message.to_string())
             }
-            result = future => result.map_err(|err| err.to_string()),
+            result = future => {
+                // A call that ends past the deadline, before the timer fired, is noted while
+                // its guard still holds it, or the timeout would say no call was running.
+                if self.past_deadline() {
+                    self.note_limit();
+                }
+                result.map_err(|err| err.to_string())
+            }
         }
     }
 
@@ -2466,6 +2473,30 @@ mod tests {
                 Instant::now() + Duration::from_secs(30),
                 Arc::from("run: timed out"),
             ),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_finishing_past_the_deadline_is_noted_as_still_running() {
+        // The deadline has passed but the timer has not fired when the call's answer lands:
+        // the call is noted while its guard still holds it, not after it drops out.
+        for _ in 0..16 {
+            let control = RunControl::new(
+                CancellationToken::new(),
+                Instant::now(),
+                Arc::from("run exceeded 1ms"),
+            );
+            let tracked = control.track("goto", Some(7));
+            let _ = control
+                .race(async { Ok::<_, browseros_core::CoreError>(()) })
+                .await;
+            drop(tracked);
+            let noted: Vec<(&str, Option<u32>)> = control
+                .note_limit()
+                .iter()
+                .map(|call| (call.method.as_str(), call.page))
+                .collect();
+            assert_eq!(noted, [("goto", Some(7))]);
         }
     }
 
