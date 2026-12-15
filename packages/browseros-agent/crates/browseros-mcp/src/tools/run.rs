@@ -35,6 +35,8 @@ const RUN_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 const RUN_STACK_SIZE_BYTES: usize = 512 * 1024;
 const MAX_LOG_ENTRIES: usize = 1_000;
 const MAX_LOG_BYTES: usize = 1_000_000;
+/// Above this a return value is no longer parsed into the inline result: it is saved whole as
+/// a preview plus output.id, the same as an over-inline result, instead of being dropped.
 const MAX_RETURN_VALUE_BYTES: usize = 2_000_000;
 /// What a run hands back to the model inline: its return value plus its logs, in UTF-8 bytes.
 /// About 10k estimated tokens. The script itself reads pages
@@ -510,6 +512,9 @@ struct RunOutput {
     path: Option<String>,
     #[serde(rename = "contentLength", skip_serializing_if = "Option::is_none")]
     content_length: Option<usize>,
+    /// True when this result is a preview; the complete value and logs are behind output.id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    truncated: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     output: Option<crate::output_store::OutputReference>,
 }
@@ -612,6 +617,9 @@ struct BrowserBridge {
     /// Hooks retain the same view for delayed ownership/grouping work.
     ctx: ToolCtx,
     control: RunControl,
+    /// Lets a tool-backed primitive leave a note in the run's logs when its string
+    /// return cannot carry it, such as a grep capped at its limit.
+    logs: SharedLogs,
 }
 
 enum BrowserCallValue {
@@ -630,6 +638,11 @@ struct RunOutcome {
     ok: bool,
     value: Option<Value>,
     return_text: Option<String>,
+    /// The JSON-encoded return value when it is too large to parse inline.
+    oversized_value: Option<String>,
+    /// Byte length of the oversized value's full display text; `return_text` keeps only a
+    /// bounded preview of it, so the result never formats the whole value.
+    oversized_display_len: Option<usize>,
     logs: Vec<String>,
     error: Option<String>,
 }
@@ -645,15 +658,32 @@ type SharedLogs = Arc<Mutex<CapturedLogs>>;
 
 enum JsonValueError<'js> {
     Js(CaughtError<'js>),
-    Limit(String),
+}
+
+/// A script's return value, JSON-safe and ready for the result.
+enum ReturnValue {
+    Absent,
+    Inline(Value, String),
+    /// The encoded value kept whole for the saved output, a bounded preview of its display
+    /// text, and that display text's full byte length.
+    Oversized(String, String, usize),
 }
 
 impl RunOutcome {
-    fn success(value: Option<Value>, return_text: Option<String>, logs: Vec<String>) -> Self {
+    fn success(returned: ReturnValue, logs: Vec<String>) -> Self {
+        let (value, return_text, oversized_value, oversized_display_len) = match returned {
+            ReturnValue::Absent => (None, None, None, None),
+            ReturnValue::Inline(value, text) => (Some(value), Some(text), None, None),
+            ReturnValue::Oversized(encoded, preview, display_len) => {
+                (None, Some(preview), Some(encoded), Some(display_len))
+            }
+        };
         Self {
             ok: true,
             value,
             return_text,
+            oversized_value,
+            oversized_display_len,
             logs,
             error: None,
         }
@@ -664,6 +694,8 @@ impl RunOutcome {
             ok: false,
             value: None,
             return_text: None,
+            oversized_value: None,
+            oversized_display_len: None,
             logs,
             error: Some(error.into()),
         }
@@ -673,34 +705,50 @@ impl RunOutcome {
     /// cut to a preview and saved whole to a file, so one large return cannot flood the model.
     async fn into_capped_tool_result(self, inline_limit: usize, ctx: &ToolCtx) -> ToolResult {
         let text = format_outcome(&self);
-        if text.len() <= inline_limit {
+        if text.len() <= inline_limit && self.oversized_value.is_none() {
             return self.into_tool_result();
         }
+        // An oversized return is formatted from a bounded preview, so its full length is
+        // the preview's text plus the display bytes the preview left out.
+        let full_length = match (&self.return_text, self.oversized_display_len) {
+            (Some(preview), Some(display_len)) => text.len() - preview.len() + display_len,
+            _ => text.len(),
+        };
         // The saved primary result is typed JSON, independent of the display preview.
         // Trusted callers can recover value/logs without parsing formatted prose.
-        let complete = json!({ "isError": !self.ok, "structuredContent": self.structured_value(), "text": [text] });
+        let complete = match &self.oversized_value {
+            // Spliced in already encoded: parsing a value this large is what the ceiling
+            // avoids, and the preview stands in for the text so it is not stored twice.
+            Some(encoded) => format!(
+                r#"{{"isError":false,"structuredContent":{{"ok":true,"value":{encoded},"logs":{}}},"text":[{}]}}"#,
+                json!(self.logs),
+                json!(safe_prefix(&text, inline_limit))
+            ),
+            None => json!({ "isError": !self.ok, "structuredContent": self.structured_value(), "text": [text] })
+                .to_string(),
+        };
         let saved =
-            write_temp_tool_output_file(&ctx.output_files, "result", "json", &complete.to_string())
-                .await;
+            write_temp_tool_output_file(&ctx.output_files, "result", "json", &complete).await;
         let advice = format!(
             "Return only what you need, or raise maxChars (up to {MAX_INLINE_OVERRIDE_BYTES}) to receive more inline."
         );
         let note = match &saved {
             Ok(path) => format!(
                 "Result truncated at {inline_limit} bytes. Full result ({} bytes) saved to: {}. {advice}",
-                text.len(),
+                full_length,
                 path.display()
             ),
             Err(error) => format!(
                 "Result truncated at {inline_limit} bytes. Full result ({} bytes) could not be saved to a BrowserOS output file: {error}. {advice}",
-                text.len()
+                full_length
             ),
         };
         let mut structured = json!({
             "ok": self.ok,
             "logs": [],
             "writtenToFile": saved.is_ok(),
-            "contentLength": text.len(),
+            "contentLength": full_length,
+            "truncated": true,
         });
         if let Ok(path) = &saved {
             structured["path"] = json!(path.to_string_lossy());
@@ -866,7 +914,7 @@ async fn execute_quickjs(
 
             match promise.into_future::<JsValue<'_>>().await.catch(&ctx) {
                 Ok(value) => match json_safe_value(&ctx, value) {
-                    Ok((value, return_text)) => {
+                    Ok(returned) => {
                         if control.is_cancelled() {
                             return Err(RunError::Cancelled);
                         }
@@ -876,14 +924,7 @@ async fn execute_quickjs(
                                 logs_snapshot(&logs),
                             ));
                         }
-                        Ok(RunOutcome::success(
-                            value,
-                            return_text,
-                            logs_snapshot(&logs),
-                        ))
-                    }
-                    Err(JsonValueError::Limit(message)) => {
-                        Ok(RunOutcome::failure(message, logs_snapshot(&logs)))
+                        Ok(RunOutcome::success(returned, logs_snapshot(&logs)))
                     }
                     Err(JsonValueError::Js(err)) => {
                         Err(RunError::Engine(js_error_message(&ctx, err)))
@@ -940,6 +981,7 @@ fn install_globals<'js>(
     let bridge = BrowserBridge {
         ctx: tool_ctx,
         control,
+        logs: logs.clone(),
     };
     let call_bridge = {
         let bridge = bridge.clone();
@@ -1618,6 +1660,11 @@ impl BrowserBridge {
         // script wants the markdown from read and the matching lines from grep,
         // not { format, path, contentLength }.
         if matches!(tool_name, "read" | "grep") {
+            // The string is the matching lines only, since scripts split it by line, so a
+            // capped search says so in the run's logs instead of looking complete.
+            if let Some(note) = capped_grep_note(tool_name, result.structured_content.as_ref()) {
+                let _ = push_log(&self.logs, note);
+            }
             return Ok(BrowserCallValue::Json(Value::String(tool_result_text(
                 &result,
             ))));
@@ -1634,6 +1681,19 @@ impl BrowserBridge {
             }
         })
     }
+}
+
+fn capped_grep_note(tool_name: &str, structured: Option<&Value>) -> Option<String> {
+    let structured = structured.filter(|_| tool_name == "grep")?;
+    if structured.get("truncated").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let count = structured.get("count").and_then(Value::as_u64)?;
+    let total = structured.get("totalMatches").and_then(Value::as_u64)?;
+    Some(format!(
+        "grep: {}",
+        super::grep::capped_note(count as usize, total as usize)
+    ))
 }
 
 /// Resolves a tool-backed primitive name to its definition. Only the tools that
@@ -1910,7 +1970,7 @@ fn json_to_js<'js>(ctx: &Ctx<'js>, value: Value) -> rquickjs::Result<JsValue<'js
 fn json_safe_value<'js>(
     ctx: &Ctx<'js>,
     value: JsValue<'js>,
-) -> Result<(Option<Value>, Option<String>), JsonValueError<'js>> {
+) -> Result<ReturnValue, JsonValueError<'js>> {
     let encode: Function<'_> = ctx
         .globals()
         .get("__browserosJsonSafeString")
@@ -1921,13 +1981,8 @@ fn json_safe_value<'js>(
         .catch(ctx)
         .map_err(JsonValueError::Js)?;
     let Some(encoded) = encoded else {
-        return Ok((None, None));
+        return Ok(ReturnValue::Absent);
     };
-    if encoded.len() > MAX_RETURN_VALUE_BYTES {
-        return Err(JsonValueError::Limit(format!(
-            "run return value exceeded {MAX_RETURN_VALUE_BYTES} byte limit"
-        )));
-    }
     let display: Function<'_> = ctx
         .globals()
         .get("__browserosSafeStringify")
@@ -1937,6 +1992,10 @@ fn json_safe_value<'js>(
         .call((value,))
         .catch(ctx)
         .map_err(JsonValueError::Js)?;
+    if encoded.len() > MAX_RETURN_VALUE_BYTES {
+        let preview = safe_prefix(&return_text, MAX_INLINE_OVERRIDE_BYTES);
+        return Ok(ReturnValue::Oversized(encoded, preview, return_text.len()));
+    }
     let value = serde_json::from_str(&encoded).map_err(|err| {
         JsonValueError::Js(CaughtError::Error(rquickjs::Error::new_from_js_message(
             "string",
@@ -1944,7 +2003,7 @@ fn json_safe_value<'js>(
             err.to_string(),
         )))
     })?;
-    Ok((Some(value), Some(return_text)))
+    Ok(ReturnValue::Inline(value, return_text))
 }
 
 fn js_error_message<'js>(ctx: &Ctx<'js>, error: CaughtError<'js>) -> String {
@@ -1986,7 +2045,11 @@ fn format_outcome(outcome: &RunOutcome) -> String {
         sections.push(format!("error: {error}"));
     } else {
         sections.push("ok".to_string());
-        if let Some(value) = &outcome.return_text {
+        if let Some(value) = outcome
+            .return_text
+            .as_ref()
+            .or(outcome.oversized_value.as_ref())
+        {
             sections.push(format!("return: {value}"));
         }
     }
@@ -2323,7 +2386,29 @@ mod tests {
                 deadline: Instant::now() + Duration::from_secs(30),
                 timeout_message: Arc::from("run: timed out"),
             },
+            logs: Arc::new(Mutex::new(CapturedLogs::default())),
         }
+    }
+
+    #[test]
+    fn a_capped_grep_leaves_a_note_and_a_complete_one_does_not() {
+        let capped = json!({ "count": 200, "totalMatches": 12000, "truncated": true });
+        let note = capped_grep_note("grep", Some(&capped));
+        assert_eq!(
+            note.as_deref(),
+            Some("grep: Showing 200 of 12000 matching lines. Narrow the pattern to see the rest.")
+        );
+        let below_cap = json!({ "count": 50, "totalMatches": 80, "truncated": true });
+        assert_eq!(
+            capped_grep_note("grep", Some(&below_cap)).as_deref(),
+            Some(
+                "grep: Showing 50 of 80 matching lines. Raise limit (max 200) or narrow the pattern to see the rest."
+            )
+        );
+        let complete = json!({ "count": 3, "totalMatches": 3, "truncated": false });
+        assert_eq!(capped_grep_note("grep", Some(&complete)), None);
+        assert_eq!(capped_grep_note("read", Some(&capped)), None);
+        assert_eq!(capped_grep_note("grep", None), None);
     }
 
     #[tokio::test]
@@ -3255,21 +3340,85 @@ try {
     }
 
     #[tokio::test]
-    async fn run_rejects_excessive_return_output_as_structured_error() -> anyhow::Result<()> {
-        let result = run_tool(
-            &format!("return 'x'.repeat({});", MAX_RETURN_VALUE_BYTES + 1),
-            None,
+    async fn an_oversized_return_previews_like_any_other_return() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut ctx = test_ctx();
+        ctx.output_files =
+            crate::output_store::OutputStore::new(directory.path().join("outputs"), "oversized");
+        let length = MAX_RETURN_VALUE_BYTES + 1;
+        let result = execute_tool(
+            &definition(),
+            json!({ "code": format!("return [{{ a: 'x'.repeat({length}) }}];") }),
+            &ctx,
         )
-        .await?;
-        assert!(result.is_error);
-        assert_eq!(
-            result.structured_content,
-            Some(json!({
-                "ok": false,
-                "logs": [],
-                "error": format!("run return value exceeded {MAX_RETURN_VALUE_BYTES} byte limit")
-            }))
+        .await
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        assert!(!result.is_error);
+        assert!(tool_result_text(&result).contains("return: [\n  {\n    \"a\": \"xxx"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn run_keeps_an_oversized_return_as_a_saved_preview() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut ctx = test_ctx();
+        ctx.output_files =
+            crate::output_store::OutputStore::new(directory.path().join("outputs"), "oversized");
+        let length = MAX_RETURN_VALUE_BYTES + 1;
+        let result = execute_tool(
+            &definition(),
+            json!({ "code": format!("console.log('kept'); return 'x'.repeat({length});") }),
+            &ctx,
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        assert!(!result.is_error);
+        assert!(tool_result_text(&result).contains("Result truncated at 30000 bytes"));
+        assert!(tool_result_text(&result).contains("return: \"xxx"));
+        let structured = result
+            .structured_content
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing structured content"))?;
+        assert_eq!(structured["ok"], json!(true));
+        assert_eq!(structured["truncated"], json!(true));
+        assert_eq!(structured["writtenToFile"], json!(true));
+        // Reported from the full display length, not the bounded preview.
+        assert!(
+            structured["contentLength"]
+                .as_u64()
+                .is_some_and(|len| len > length as u64)
         );
+        let id = structured
+            .pointer("/output/id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("an oversized return must stay retrievable"))?;
+        let mut bytes = Vec::new();
+        let mut offset = 0;
+        loop {
+            let chunk = ctx
+                .output_files
+                .read(id, "result.json", offset, 64 * 1024)
+                .await?;
+            bytes.extend(chunk.bytes);
+            match chunk.next_offset {
+                Some(next) => offset = next,
+                None => break,
+            }
+        }
+        let saved: Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(
+            saved
+                .pointer("/structuredContent/value")
+                .and_then(Value::as_str)
+                .map(str::len),
+            Some(length)
+        );
+        assert_eq!(
+            saved.pointer("/structuredContent/logs"),
+            Some(&json!(["kept"]))
+        );
+        // The value is stored once; the text part is only the preview.
+        assert!(bytes.len() < 2 * length, "{}", bytes.len());
         Ok(())
     }
 

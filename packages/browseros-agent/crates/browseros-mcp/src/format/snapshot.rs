@@ -63,6 +63,7 @@ async fn format_snapshot_text(snapshot: &str, origin: &str, ctx: &ToolCtx) -> Fo
                         "path": path.to_string_lossy(),
                         "contentLength": content_length,
                         "tokenEstimate": token_estimate,
+                        "truncated": true,
                         "writtenToFile": true
                     }),
                 };
@@ -83,6 +84,7 @@ async fn format_snapshot_text(snapshot: &str, origin: &str, ctx: &ToolCtx) -> Fo
                     structured: json!({
                         "contentLength": content_length,
                         "tokenEstimate": token_estimate,
+                        "truncated": true,
                         "writtenToFile": false,
                         "outputWriteFailed": true,
                         "error": save_error
@@ -97,6 +99,7 @@ async fn format_snapshot_text(snapshot: &str, origin: &str, ctx: &ToolCtx) -> Fo
         structured: json!({
             "contentLength": content_length,
             "tokenEstimate": token_estimate,
+            "truncated": false,
             "writtenToFile": false
         }),
     }

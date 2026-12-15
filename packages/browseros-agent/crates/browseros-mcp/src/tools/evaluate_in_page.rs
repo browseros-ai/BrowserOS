@@ -10,6 +10,7 @@ use crate::{
         pending_dialog_result, text_result,
     },
     output_file::write_temp_tool_output_file,
+    truncation,
     trust_boundary::wrap_untrusted,
 };
 use browseros_core::{CoreError, PageId, PageJs, settle, timeouts};
@@ -197,6 +198,7 @@ async fn evaluate_in_page(raw: Value, ctx: &ToolCtx) -> ToolExecResult<Option<To
                             "changed": moved,
                             "settled": settled,
                             "contentLength": content_length,
+                            "truncated": true,
                             "writtenToFile": true,
                             "path": path.to_string_lossy()
                         })),
@@ -221,6 +223,7 @@ async fn evaluate_in_page(raw: Value, ctx: &ToolCtx) -> ToolExecResult<Option<To
                             "changed": moved,
                             "settled": settled,
                             "contentLength": content_length,
+                            "truncated": true,
                             "writtenToFile": false,
                             "outputWriteFailed": true,
                             "error": save_error
@@ -230,6 +233,7 @@ async fn evaluate_in_page(raw: Value, ctx: &ToolCtx) -> ToolExecResult<Option<To
         }
     }
     let mut structured = json!({ "page": args.page, "changed": moved, "settled": settled });
+    truncation::mark(&mut structured, text.len(), false);
     if let (Value::Object(object), Some(value)) = (&mut structured, value) {
         object.insert("value".to_string(), value);
     }

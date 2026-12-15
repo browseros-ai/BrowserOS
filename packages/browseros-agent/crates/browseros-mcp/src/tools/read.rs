@@ -5,6 +5,7 @@ use crate::{
         text_result,
     },
     output_file::write_temp_tool_output_file,
+    truncation,
     trust_boundary::wrap_untrusted,
 };
 use browseros_core::{
@@ -117,14 +118,15 @@ fn handler<'a>(
             .or(result.description)
             .unwrap_or_default();
         if ctx.within_script || text.len() <= INLINE_PAGE_CONTENT_MAX_CHARS {
+            let mut structured = json!({
+                "page": args.page,
+                "format": format_name(&args.format),
+                "writtenToFile": false
+            });
+            truncation::mark(&mut structured, text.len(), false);
             return Ok(Some(text_result(
                 wrap_untrusted(if text.is_empty() { "(empty)" } else { &text }, &origin),
-                Some(json!({
-                    "page": args.page,
-                    "format": format_name(&args.format),
-                    "contentLength": text.len(),
-                    "writtenToFile": false
-                })),
+                Some(structured),
             )));
         }
         let path = write_temp_tool_output_file(
@@ -139,23 +141,24 @@ fn handler<'a>(
         )
         .await?;
         let truncated = safe_prefix(&text, INLINE_PAGE_CONTENT_MAX_CHARS);
+        let mut structured = json!({
+            "page": args.page,
+            "format": format_name(&args.format),
+            "path": path.to_string_lossy(),
+            "writtenToFile": true
+        });
+        truncation::mark(&mut structured, text.len(), true);
         Ok(Some(text_result(
             [
                 wrap_untrusted(&truncated, &origin),
                 format!(
-                    "Content truncated at {INLINE_PAGE_CONTENT_MAX_CHARS} chars. Full content ({} chars) saved to: {}",
+                    "Content truncated at {INLINE_PAGE_CONTENT_MAX_CHARS} bytes. Full content ({} bytes) saved to: {}",
                     text.len(),
                     path.display()
                 ),
             ]
             .join("\n\n"),
-            Some(json!({
-                "page": args.page,
-                "format": format_name(&args.format),
-                "path": path.to_string_lossy(),
-                "contentLength": text.len(),
-                "writtenToFile": true
-            })),
+            Some(structured),
         )))
     })
 }
