@@ -135,6 +135,9 @@ pub struct SkillService {
     /// instead of overwriting a repair saved while that run was going.
     flow_writes: Mutex<()>,
     analytics: Arc<dyn AnalyticsSink>,
+    /// Whether this server serves the Playwright run, where a flow written for the old run can
+    /// only be replaced whole, never patched.
+    playwright_run: bool,
 }
 
 impl SkillService {
@@ -147,6 +150,7 @@ impl SkillService {
             mutate: Mutex::new(()),
             flow_writes: Mutex::new(()),
             analytics: Arc::new(NoopAnalyticsSink),
+            playwright_run: false,
         }
     }
 
@@ -154,6 +158,12 @@ impl SkillService {
     #[must_use]
     pub fn with_analytics(mut self, analytics: Arc<dyn AnalyticsSink>) -> Self {
         self.analytics = analytics;
+        self
+    }
+
+    #[must_use]
+    pub fn with_playwright_run(mut self, playwright_run: bool) -> Self {
+        self.playwright_run = playwright_run;
         self
     }
 
@@ -309,8 +319,15 @@ impl SkillService {
                 render_ultrafast_markdown(name, &model.description, &steps, &notes, fast)
             }
             SkillMd::Repair => {
+                let whole_flow = self.playwright_run
+                    && crate::services::flow::store::read(&self.skill_dir(name))
+                        .ok()
+                        .flatten()
+                        .is_some_and(|doc| {
+                            doc.meta.engine == crate::services::flow::store::Engine::Catalog
+                        });
                 let mut content = render_skill_markdown(name, &model.description, &steps, &notes);
-                content.push_str(&repair_section(name));
+                content.push_str(&repair_section(name, whole_flow));
                 content
             }
             SkillMd::Plain => render_skill_markdown(name, &model.description, &steps, &notes),
@@ -1087,9 +1104,18 @@ pub enum SkillMd<'a> {
     Plain,
 }
 
-fn repair_section(name: &str) -> String {
+fn repair_section(name: &str, whole_flow: bool) -> String {
+    let repair = if whole_flow {
+        format!(
+            "it is written for the old run, which this browser no longer patches, so call the save_skill tool with name: {name} and a whole flow written for the Playwright run (flow, inputs, output, effects and examples). The mark_skill_run reply lists the old step sources to start from."
+        )
+    } else {
+        format!(
+            "the mark_skill_run reply lists its current step sources, so call the save_skill tool with name: {name} and patch [{{ step, fn }}, ...] holding every step that needs the change."
+        )
+    };
     format!(
-        "\n## Make it fast again\nThis skill's ultrafast flow is paused because the site changed. Do the task with the steps above and report the result first. Then repair the flow: the mark_skill_run reply lists its current step sources, so call the save_skill tool with name: {name} and patch [{{ step, fn }}, ...] holding every step that needs the change.\n"
+        "\n## Make it fast again\nThis skill's ultrafast flow is paused because the site changed. Do the task with the steps above and report the result first. Then repair the flow: {repair}\n"
     )
 }
 
@@ -1361,6 +1387,70 @@ mod tests {
             origin,
             source_session_id: None,
         }
+    }
+
+    #[tokio::test]
+    async fn a_paused_old_run_flow_asks_for_a_whole_playwright_flow_where_that_run_is_served()
+    -> anyhow::Result<()> {
+        use crate::db::{DATABASE_FILENAME, Database, SkillsRepository};
+        use crate::services::flow::store::{self, Effects, Engine, FlowDoc, FlowMeta, FlowStep};
+        use std::sync::Arc;
+
+        let flow = |engine: Engine| FlowDoc {
+            meta: FlowMeta {
+                name: "neo-shop".to_string(),
+                flow_version: 1,
+                engine,
+                effects: Effects::Read,
+                hosts: vec![],
+                inputs: Default::default(),
+                output: Default::default(),
+                examples: vec![],
+                source_session: None,
+                prose_hash: None,
+            },
+            steps: vec![FlowStep {
+                n: 1,
+                commit: false,
+                src: "async () => 1".to_string(),
+            }],
+        };
+        let mut seen = Vec::new();
+        for (playwright_run, engine) in [
+            (true, Engine::Catalog),
+            (true, Engine::Playwright),
+            (false, Engine::Catalog),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let db = Database::open(dir.path().join(DATABASE_FILENAME)).await?;
+            let harness = Arc::new(crate::services::harness::HarnessService::new(
+                dir.path().join("workspace"),
+                dir.path().join("home"),
+            ));
+            let service = super::SkillService::new(
+                SkillsRepository::new(db),
+                harness,
+                dir.path().join("skills"),
+            )
+            .with_playwright_run(playwright_run);
+            service
+                .create(create("neo-shop", 2, super::SkillOrigin::Agent))
+                .await?;
+            store::write(&service.skill_dir("neo-shop"), &flow(engine))?;
+            service.rerender("neo-shop", super::SkillMd::Repair).await?;
+            let body = service.get("neo-shop").await?.body;
+            assert!(body.contains("## Make it fast again"), "{body}");
+            seen.push((
+                body.contains("a whole flow written for the Playwright run"),
+                body.contains("patch [{ step, fn }"),
+            ));
+        }
+        assert_eq!(
+            seen,
+            [(true, false), (false, true), (false, true)],
+            "only an old-run flow on a Playwright server needs a whole new flow"
+        );
+        Ok(())
     }
 
     #[tokio::test]

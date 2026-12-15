@@ -229,7 +229,8 @@ impl AppState {
                 harness.clone(),
                 config.browserclaw_dir.join("skills"),
             )
-            .with_analytics(analytics_sink.clone()),
+            .with_analytics(analytics_sink.clone())
+            .with_playwright_run(config.serves_playwright_run()),
         );
         let skill_runs = Arc::new(SkillRunService::new_with_analytics(
             SkillsRepository::new(database.clone()),

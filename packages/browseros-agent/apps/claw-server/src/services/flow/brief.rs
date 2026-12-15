@@ -75,7 +75,7 @@ Each fn is async ({ context, inputs, state, handBack, firstOf }) => { ... } and 
 - Waits throw on timeout and the flow hands back for you; handBack(kind, data) stops it cleanly on purpose: use not_found or parse_failed.\n\
 - firstOf(a, b, ...) tries strategies in order and returns the first non-empty result.\n\
 - The last step's return value is the output.\n\
-Rules: find elements by role, label or text inside the flow, never a literal ref; no sleep or waitForTimeout above 1000 ms; no generated CSS class names; no evaluate, keyboard, mouse or neo.cdp in the commit step; reach pages by URL when the site has one.\n\
+Rules: find elements by role, label or text inside the flow, never a literal ref; no sleep or waitForTimeout above 1000 ms; no generated CSS class names; no evaluate, waitForFunction or other page code, keyboard, mouse or neo.cdp in the commit step; reach pages by URL when the site has one.\n\
 inputs and output map names to \"string\", \"number\" or \"boolean\". effects is \"read\" or \"write\".\n\
 examples: at least 3 input objects. The first is this session's own input; add 2 more realistic ones that change every input (another product and its own search text, another name) so the flow is checked on other pages, not just the one it was written from. Writes are never performed while verifying: the commit step's click is rehearsed with Playwright's trial option.";
 
