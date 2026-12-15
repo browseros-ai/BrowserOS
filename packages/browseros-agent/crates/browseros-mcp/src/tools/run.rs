@@ -640,6 +640,9 @@ struct RunOutcome {
     return_text: Option<String>,
     /// The JSON-encoded return value when it is too large to parse inline.
     oversized_value: Option<String>,
+    /// Byte length of the oversized value's full display text; `return_text` keeps only a
+    /// bounded preview of it, so the result never formats the whole value.
+    oversized_display_len: Option<usize>,
     logs: Vec<String>,
     error: Option<String>,
 }
@@ -661,22 +664,26 @@ enum JsonValueError<'js> {
 enum ReturnValue {
     Absent,
     Inline(Value, String),
-    /// The encoded value, kept whole for the saved output, and its display text.
-    Oversized(String, String),
+    /// The encoded value kept whole for the saved output, a bounded preview of its display
+    /// text, and that display text's full byte length.
+    Oversized(String, String, usize),
 }
 
 impl RunOutcome {
     fn success(returned: ReturnValue, logs: Vec<String>) -> Self {
-        let (value, return_text, oversized_value) = match returned {
-            ReturnValue::Absent => (None, None, None),
-            ReturnValue::Inline(value, text) => (Some(value), Some(text), None),
-            ReturnValue::Oversized(encoded, text) => (None, Some(text), Some(encoded)),
+        let (value, return_text, oversized_value, oversized_display_len) = match returned {
+            ReturnValue::Absent => (None, None, None, None),
+            ReturnValue::Inline(value, text) => (Some(value), Some(text), None, None),
+            ReturnValue::Oversized(encoded, preview, display_len) => {
+                (None, Some(preview), Some(encoded), Some(display_len))
+            }
         };
         Self {
             ok: true,
             value,
             return_text,
             oversized_value,
+            oversized_display_len,
             logs,
             error: None,
         }
@@ -688,6 +695,7 @@ impl RunOutcome {
             value: None,
             return_text: None,
             oversized_value: None,
+            oversized_display_len: None,
             logs,
             error: Some(error.into()),
         }
@@ -697,9 +705,15 @@ impl RunOutcome {
     /// cut to a preview and saved whole to a file, so one large return cannot flood the model.
     async fn into_capped_tool_result(self, inline_limit: usize, ctx: &ToolCtx) -> ToolResult {
         let text = format_outcome(&self);
-        if text.len() <= inline_limit {
+        if text.len() <= inline_limit && self.oversized_value.is_none() {
             return self.into_tool_result();
         }
+        // An oversized return is formatted from a bounded preview, so its full length is
+        // the preview's text plus the display bytes the preview left out.
+        let full_length = match (&self.return_text, self.oversized_display_len) {
+            (Some(preview), Some(display_len)) => text.len() - preview.len() + display_len,
+            _ => text.len(),
+        };
         // The saved primary result is typed JSON, independent of the display preview.
         // Trusted callers can recover value/logs without parsing formatted prose.
         let complete = match &self.oversized_value {
@@ -721,19 +735,19 @@ impl RunOutcome {
         let note = match &saved {
             Ok(path) => format!(
                 "Result truncated at {inline_limit} bytes. Full result ({} bytes) saved to: {}. {advice}",
-                text.len(),
+                full_length,
                 path.display()
             ),
             Err(error) => format!(
                 "Result truncated at {inline_limit} bytes. Full result ({} bytes) could not be saved to a BrowserOS output file: {error}. {advice}",
-                text.len()
+                full_length
             ),
         };
         let mut structured = json!({
             "ok": self.ok,
             "logs": [],
             "writtenToFile": saved.is_ok(),
-            "contentLength": text.len(),
+            "contentLength": full_length,
             "truncated": true,
         });
         if let Ok(path) = &saved {
@@ -1979,7 +1993,8 @@ fn json_safe_value<'js>(
         .catch(ctx)
         .map_err(JsonValueError::Js)?;
     if encoded.len() > MAX_RETURN_VALUE_BYTES {
-        return Ok(ReturnValue::Oversized(encoded, return_text));
+        let preview = safe_prefix(&return_text, MAX_INLINE_OVERRIDE_BYTES);
+        return Ok(ReturnValue::Oversized(encoded, preview, return_text.len()));
     }
     let value = serde_json::from_str(&encoded).map_err(|err| {
         JsonValueError::Js(CaughtError::Error(rquickjs::Error::new_from_js_message(
@@ -3362,6 +3377,12 @@ try {
         assert_eq!(structured["ok"], json!(true));
         assert_eq!(structured["truncated"], json!(true));
         assert_eq!(structured["writtenToFile"], json!(true));
+        // Reported from the full display length, not the bounded preview.
+        assert!(
+            structured["contentLength"]
+                .as_u64()
+                .is_some_and(|len| len > length as u64)
+        );
         let id = structured
             .pointer("/output/id")
             .and_then(Value::as_str)
