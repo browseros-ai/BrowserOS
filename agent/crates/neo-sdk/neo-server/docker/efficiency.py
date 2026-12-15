@@ -17,14 +17,13 @@ import tempfile
 import time
 from pathlib import Path
 
-from efficiency_orders import MIX, SIZES, STEPS, pages, require, sha
+from efficiency_orders import MIX, SIZES, pages, require, sha
+from efficiency_stats import DELIVERY, EXPECTED, PAIRS, compare, noise, replay
 
 HERE = Path(__file__).resolve().parent
 SCRIPTS = ("efficiency_client.py", "efficiency_orders.py", "accept_client.py", "smoke.py")
 CAPS = ("SETUID", "SETGID", "CHOWN", "FOWNER", "DAC_OVERRIDE", "KILL")
 PIN = "8748f36cc8e6f080a7bbda9ce894fbca02baed6d"
-# The pilot's ordered scripts, visible work, browser facts, snapshot deltas and PNGs.
-EXPECTED = "c1dfcf9967ad66f474f5b0356dfa3bc7b1d8d10486770324785787699b45f8e6"
 PERIOD = 0.05
 
 
@@ -370,6 +369,10 @@ def trial_containers(path, image, helper):
 
 
 def measure(path, image, helper):
+    """The sampler owns both edges. Allow one workflow in flight so each reply
+    closes exactly one interval. Request the audit after post-idle to keep its
+    host reads out of both the active and retained-memory measurements.
+    """
     path.mkdir()
     with (
         trial_containers(path, image, helper) as (proc, target, client),
@@ -414,14 +417,11 @@ def measure(path, image, helper):
         proc.stdin.flush()
         require(select.select([proc.stdout], [], [], 25)[0], "missing post-run audit")
         audit = json.loads(proc.stdout.readline())
-        save(path / "audit.json", audit)
-        require(audit["crashes"] == 0, "renderer crashed")
-        require(audit["distinct_runs"] == len(STEPS) * len(SIZES + MIX) + 3, "control run count")
+    # Publish the audit only after the live process checks and teardown succeeded.
+    save(path / "audit.json", audit)
 
 
 def benchmark(baseline, candidate, out):
-    from efficiency_stats import PAIRS, compare, noise, replay
-
     require(
         platform.system() == "Linux"
         and platform.machine() == "aarch64"
@@ -437,6 +437,7 @@ def benchmark(baseline, candidate, out):
     }
     manifest = dict(
         images=proofs,
+        pilot=dict(signature=EXPECTED, delivery=DELIVERY),
         files=inputs,
         fixtures={k: sha(v) for k, v in pages().items()},
         kernel=platform.release(),
@@ -464,7 +465,6 @@ def benchmark(baseline, candidate, out):
             try:
                 measure(path, images[side], baseline)
                 data = replay(path)
-                require(data["signature"] == EXPECTED, f"workflow differs from pilot in {path}")
             except (Exception, KeyboardInterrupt) as error:
                 if path.is_dir():
                     save(path / "failure.json", dict(errors=1, reason=repr(error), time=time.time()))

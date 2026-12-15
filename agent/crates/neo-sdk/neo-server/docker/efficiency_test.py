@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import efficiency
+import efficiency_stats as stats
 from efficiency_client import verify
 from efficiency_orders import MIX, OPERATIONS, PICTURES, SIZES, pixels
 from efficiency_stats import MIB, compare, noise, replay, summarize, window
@@ -63,26 +64,42 @@ def recording():
                     text_bytes=25,
                     trace_bytes=140,
                     result_bytes=40,
+                    host_reads=2 if step in ("open", "close") else 1,
                     pictures=len(PICTURES[step]),
                     pictured=PICTURES[step],
                     script_sha="script",
                     facts={},
-                    png_bytes=120,
-                    png_sha="pixels",
                 )
             )
+        turns[3].update(png_bytes=120, png_sha="pixels", blob=False)
         work.append(dict(index=index, size=size, turns=turns))
+    first = work[0]["turns"]
+    first[1]["controls"] = dict(
+        clicks=1, replay_id=first[1]["run"], values=True, jpeg_bytes=2000, isolated=[99]
+    )
+    first[2]["stale"] = "element_detached"
     sample(10603, "post", "start")
     sample(20603, "post", "end", 200)
     return samples, work
 
 
-class MeasurementTests(unittest.TestCase):
+class ReplayTests(unittest.TestCase):
+    def setUp(self):
+        self.path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "trial"
+        self.path.mkdir()
+        self.samples, self.work = recording()
+        self.enterContext(patch.object(stats, "EXPECTED", stats.work_signature(self.work)))
+        self.enterContext(patch.object(stats, "DELIVERY", stats.delivery_signature(self.work)))
+        self.audit = self.path / "audit.json"
+        self.audit.write_text(json.dumps(dict(crashes=0, distinct_runs=63)))
+        self.save()
+
+    def save(self):
+        for name, rows in (("samples", self.samples), ("work", self.work)):
+            (self.path / f"{name}.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+
     def test_replay_charges_only_active_cpu_and_absolute_peak(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            for name, rows in zip(("samples", "work"), recording(), strict=True):
-                (Path(tmp) / f"{name}.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
-            result = replay(tmp)
+        result = replay(self.path)
         self.assertAlmostEqual(result["cpu_s"], 0.075)
         self.assertEqual(result["peak_mib"], 300)
         self.assertEqual(result["retained_mib"], 200)
@@ -93,6 +110,94 @@ class MeasurementTests(unittest.TestCase):
         self.assertEqual(len(result["by_size"][20]), 5)
         self.assertEqual(result["by_size"][500][2]["peak_mib"], 300)
 
+    def test_interrupted_after_post_idle_has_no_score(self):
+        self.audit.unlink()
+        with self.assertRaises(FileNotFoundError):
+            replay(self.path)
+
+    def test_failed_audit_or_recorded_failure_has_no_score(self):
+        for audit in (
+            dict(crashes=1, distinct_runs=63),
+            dict(crashes=0, distinct_runs=62),
+            {},
+        ):
+            self.audit.write_text(json.dumps(audit))
+            with self.assertRaises(ValueError):
+                replay(self.path)
+        self.audit.write_text(json.dumps(dict(crashes=0, distinct_runs=63)))
+        for path in (self.path, self.path.parent):
+            failure = path / "failure.json"
+            failure.write_text('{"reason":"interrupted"}')
+            with self.assertRaisesRegex(ValueError, "recorded failure"):
+                replay(self.path)
+            failure.unlink()
+
+    def test_requires_warmup_controls_and_pilot(self):
+        for change in (
+            lambda t: t[1].pop("controls"),
+            lambda t: t[1]["controls"].update(clicks=2),
+            lambda t: t[1]["controls"].update(isolated=[t[1]["tab"]]),
+            lambda t: t[1]["controls"].update(values=False),
+            lambda t: t[1]["controls"].update(replay_id="other"),
+            lambda t: t[1]["controls"].update(jpeg_bytes=0),
+            lambda t: t[2].pop("stale"),
+            lambda t: t[3].update(png_sha="other"),
+        ):
+            self.samples, self.work = recording()
+            change(self.work[0]["turns"])
+            self.save()
+            with self.assertRaises(ValueError):
+                replay(self.path)
+
+    def test_same_pixels_by_blob_are_diagnostic_only(self):
+        inline = replay(self.path)
+        for w in self.work[2:]:
+            w["turns"][3].update(blob=True, host_reads=2, text_bytes=10, result_bytes=20)
+        self.save()
+        blob = summarize(self.samples, self.work)
+        self.assertEqual(inline["signature"], blob["signature"])
+        self.assertEqual(blob["host_reads"], 80)
+        with self.assertRaisesRegex(ValueError, "mismatched work"):
+            compare([dict(A=inline, B=blob)] * 6)
+        with self.assertRaisesRegex(ValueError, "unverified"):
+            compare([dict(A=blob, B=blob)] * 6)
+        with self.assertRaisesRegex(ValueError, "transport"):
+            replay(self.path)
+
+    def test_normalizes_ids_but_preserves_per_turn_delivery(self):
+        for t in self.work[2]["turns"]:
+            t.update(tab=1234, text_bytes=27, result_bytes=42)
+        self.save()
+        self.assertEqual(replay(self.path)["errors"], 0)
+        for key in ("host_reads", "result_bytes", "text_bytes"):
+            self.samples, self.work = recording()
+            turns = self.work[2]["turns"]
+            turns[0][key] -= 1
+            turns[1][key] += 1
+            self.save()
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "payload"):
+                replay(self.path)
+        for change in (dict(png_bytes=121), dict(blob=True)):
+            self.samples, self.work = recording()
+            self.work[2]["turns"][3].update(change)
+            self.save()
+            with self.assertRaisesRegex(ValueError, "transport"):
+                replay(self.path)
+
+    def test_only_the_original_client_can_imply_reads_from_the_route(self):
+        for w in self.work:
+            for t in w["turns"]:
+                del t["host_reads"]
+        self.save()
+        manifest = self.path.parent / "manifest.json"
+        manifest.write_text(json.dumps({"files": {"efficiency_client.py": "new"}}))
+        with self.assertRaisesRegex(ValueError, "missing host read"):
+            replay(self.path)
+        manifest.write_text(json.dumps({"files": {"efficiency_client.py": stats.ORIGINAL_CLIENT}}))
+        self.assertEqual(replay(self.path)["host_reads"], 70)
+
+
+class MeasurementTests(unittest.TestCase):
     def test_rejects_incomplete_or_invalid_samples(self):
         for change in (
             lambda s: s.pop(),
@@ -135,7 +240,7 @@ class MeasurementTests(unittest.TestCase):
             summarize(samples, work[:-1])
 
     def test_noise_and_regression_are_signed_and_paired(self):
-        a = summarize(*recording())
+        a = dict(summarize(*recording()), errors=0)
         pairs = [{"A": a, "B": dict(a, peak_mib=n)} for n in [309, 297, 300, 315, 321, 330]]
         metrics = compare(pairs)
         self.assertAlmostEqual(noise(metrics)["peak_mib"], 10)
@@ -145,7 +250,13 @@ class MeasurementTests(unittest.TestCase):
         self.assertEqual(metrics["peak_mib"]["excess"], 282)
         with self.assertRaises(ValueError):
             compare(pairs[:-1])
-        for bad in ({"signature": "different"}, {"cpu_s": 0}, {"p95_ms": float("nan")}):
+        for bad in (
+            {"signature": "different"},
+            {"host_reads": 80},
+            {"errors": 1},
+            {"cpu_s": 0},
+            {"p95_ms": float("nan")},
+        ):
             broken = copy.deepcopy(pairs)
             broken[-1]["B"].update(bad)
             with self.assertRaises(ValueError):

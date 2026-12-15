@@ -44,8 +44,20 @@ The client checks the form, snapshot delta, tab, frame, scroll, PNG pixels and f
 Each turn waits for its trace. Read `summary.json` for paired results and `pairs.json` for trials.
 `cpu_s` is the target's active CPU delta in core-seconds per workflow. `peak_mib` is the
 largest active `memory.current` sample, including cache. The 50 ms samples can miss short peaks.
-Inspect `samples.jsonl`, `work.jsonl` and `boot.json` in each trial. Replay a saved trial with
+Inspect `samples.jsonl`, `work.jsonl` and `boot.json` in each trial. Verify a saved trial with
 `python3 -c 'import efficiency_stats as s; print(s.replay("/var/tmp/orders-aa/1-A"))'`.
+
+Replay checks the recorded warmup controls, visible work, delivery and final `audit.json`.
+It requires zero crashes, 63 distinct runs and no trial or run `failure.json`. Only the live
+driver checks processes and browser state. The pilot fixes inline PNGs, 2/1/1/1/2 host reads
+by turn and text, structured result and PNG lengths after excluding generated tab and task IDs.
+The original client recorded the route, so replay derives its read counts from that client's
+known behavior. Later recordings must include counts. Trace lengths and internal operation
+counts are diagnostic. Only visible operation outcomes enter the check.
+
+For transport experiments, `efficiency_stats.summarize(samples, work)` accepts decoded JSONL
+rows and leaves `errors` unknown. A blob GET changes the work even if the PNG pixels match.
+Only verified trials can enter `compare`.
 
 Treat a failure as an invalid comparison. Inspect `failure.json` and the trial's `client.log`.
 Keep the failed evidence. Investigate primary A/A swings above 10% before comparing builds.

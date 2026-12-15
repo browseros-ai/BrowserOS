@@ -1,4 +1,4 @@
-"""Analyze saved samples only. A live run and an offline replay use the same checks."""
+"""Score saved trials against the pilot. Only the live driver can check browser state and processes."""
 
 import json
 import math
@@ -11,6 +11,10 @@ from efficiency_orders import MIX, OPERATIONS, PICTURES, SIZES, STEPS, require, 
 MIB = 1024**2
 PAIRS = 6
 METRICS = ("cpu_s", "peak_mib", "p50_ms", "p95_ms", "retained_mib")
+# The pilot fixes both the browser work and how the client received and verified it.
+EXPECTED = "c1dfcf9967ad66f474f5b0356dfa3bc7b1d8d10486770324785787699b45f8e6"
+DELIVERY = "41002036efeb5476e2ca81dae367dbd063a439b3bcb16d2b8d651eabaeab6beb"
+ORIGINAL_CLIENT = "433f69928756b77843ac6927fd4ff727dab31b656ece6de15e24afaa45e39f60"
 
 
 def p95(data):
@@ -47,7 +51,8 @@ def work_signature(work):
         turns = workflow["turns"]
         require(workflow["index"] == index and [t["step"] for t in turns] == list(STEPS), "partial workflow")
         task, tab = turns[0]["task"], turns[0]["tab"]
-        require(task and tab and task not in unique, "reused task")
+        require(isinstance(task, str) and task.isascii() and task and task not in unique, "invalid or reused task")
+        require(type(tab) is int and tab > 0, "invalid tab")
         unique.add(task)
         for t in turns:
             require((task, tab) == (t["task"], t["tab"]), "changed task or tab")
@@ -78,7 +83,36 @@ def work_signature(work):
     return sha(json.dumps(stable, sort_keys=True).encode())
 
 
+def host_reads(turn):
+    # The original driver recorded the route. It read one trace per turn, the
+    # inventory at each end of a workflow and one extra GET for each blob.
+    if "host_reads" in turn:
+        return turn["host_reads"]
+    return 1 + (turn["step"] in ("open", "close")) + bool(turn.get("blob"))
+
+
+def delivery_signature(work):
+    stable = []
+    for workflow in work:
+        for t in workflow["turns"]:
+            # Each reply includes one decimal tab ID and one ASCII task ID.
+            # Trace lengths vary with timing and internal event subscriptions.
+            ids = len(str(t["tab"])) + len(t["task"])
+            stable.append(
+                [
+                    t["step"],
+                    t.get("blob"),
+                    host_reads(t),
+                    t["text_bytes"] - ids,
+                    t["result_bytes"] - ids,
+                    t.get("png_bytes"),
+                ]
+            )
+    return sha(json.dumps(stable).encode())
+
+
 def summarize(samples, work):
+    """Compute diagnostic counters. The error count stays unknown until replay verifies the trial."""
     signature = work_signature(work)
     for a, b in pairwise(samples):
         require(
@@ -143,6 +177,7 @@ def summarize(samples, work):
     return dict(
         **result,
         signature=signature,
+        delivery=delivery_signature(work),
         by_size=by_size,
         max_gap_ms=gap / 1e6,
         p50_ms=statistics.median(latency),
@@ -160,11 +195,11 @@ def summarize(samples, work):
         automatic_by_turn=[t["pictures"] for t in turns[: len(STEPS)]],
         workflows=len(measured),
         turns=len(turns),
-        errors=0,
+        errors=None,
         explicit=len(measured),
         operations=sum(len(t["ops"]) for t in turns),
         pictures=sum(t["pictures"] for t in turns),
-        host_reads=len(turns) + 2 * len(measured) + sum(bool(t.get("blob")) for t in turns),
+        host_reads=sum(map(host_reads, turns)),
         **{
             k: sum(t.get(k, 0) for t in turns)
             for k in ("trace_bytes", "text_bytes", "result_bytes", "png_bytes")
@@ -173,15 +208,67 @@ def summarize(samples, work):
 
 
 def replay(directory):
-    def rows(name):
-        return [json.loads(line) for line in (Path(directory) / name).read_text().splitlines()]
+    """Require the recorded warmup controls, final audit and both pilot signatures before scoring."""
+    path = Path(directory)
 
-    return summarize(rows("samples.jsonl"), rows("work.jsonl"))
+    def rows(name):
+        return [json.loads(line) for line in (path / name).read_text().splitlines()]
+
+    require(
+        not any((p / "failure.json").exists() for p in (path, path.parent)),
+        "recorded failure",
+    )
+    audit = json.loads((path / "audit.json").read_text())
+    require(audit.get("crashes") == 0, "renderer crash or missing crash counter")
+    # The warmup adds a click readback, an isolation run and a stale ref.
+    # Replaying the submit request must reuse its existing run.
+    require(
+        audit.get("distinct_runs") == len(STEPS) * len(SIZES + MIX) + 3,
+        "control run count",
+    )
+    work = rows("work.jsonl")
+    result = summarize(rows("samples.jsonl"), work)
+    require(result["signature"] == EXPECTED, "workflow differs from pilot")
+    if any("host_reads" not in t for w in work for t in w["turns"]):
+        manifest = json.loads((path.parent / "manifest.json").read_text())
+        require(
+            manifest["files"]["efficiency_client.py"] == ORIGINAL_CLIENT,
+            "missing host read counts",
+        )
+    require(
+        result["delivery"] == DELIVERY,
+        "transport, verification reads or payload differs from pilot",
+    )
+    _, submit, detail, _, _ = work[0]["turns"]
+    controls = submit.get("controls", {})
+    isolated = controls.get("isolated", [])
+    require(
+        controls.get("clicks") == 1
+        and controls.get("replay_id") == submit["run"]
+        and controls.get("values") is True
+        and controls.get("jpeg_bytes", 0) > 1000
+        and isinstance(isolated, list)
+        and len(isolated) == 1
+        and type(isolated[0]) is int
+        and isolated[0] > 0
+        and isolated[0] != submit["tab"]
+        and detail.get("stale") == "element_detached",
+        "missing or failed warmup controls",
+    )
+    return dict(result, errors=0)
 
 
 def compare(pairs):
-    require(len(pairs) == PAIRS and all(set(p) == {"A", "B"} for p in pairs), "incomplete pairs")
-    require(len({s["signature"] for p in pairs for s in p.values()}) == 1, "mismatched work")
+    require(
+        len(pairs) == PAIRS and all(set(p) == {"A", "B"} for p in pairs),
+        "incomplete pairs",
+    )
+    trials = [s for pair in pairs for s in pair.values()]
+    require(
+        len({(s["signature"], s["delivery"], s["host_reads"]) for s in trials}) == 1,
+        "mismatched work",
+    )
+    require(all(s.get("errors") == 0 for s in trials), "unverified trial")
     result = {}
     for metric in METRICS:
         a, b = ([p[side][metric] for p in pairs] for side in "AB")

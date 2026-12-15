@@ -51,10 +51,6 @@ def read(path):
     return reply[2]
 
 
-def inventory():
-    return sorted(t["tabId"] for t in json.loads(read("tabs"))["items"])
-
-
 def ref(snapshot, label):
     match = re.search(re.escape(label) + r".*?\[ref=(e\d+)\]", snapshot)
     require(match, f"missing {label} ref: {snapshot[:220]}")
@@ -67,8 +63,7 @@ def verify(step, value, size, code):
         require(
             value["title"] == f"Orders {size}" and value["path"] == f"/orders/{size}", "wrong orders title"
         )
-        ref(value["snapshot"], 'textbox "Order code"')
-        ref(value["snapshot"], 'button "Submit order"')
+        return ref(value["snapshot"], 'textbox "Order code"'), ref(value["snapshot"], 'button "Submit order"')
     elif step == "submit":
         require(
             value["input"] == value["submitted"] == code
@@ -110,10 +105,19 @@ def emit(**data):
 class Driver:
     """One MCP session. Only the out-of-band replay may reuse a request or run."""
 
+    host_reads = 0
+
     def __init__(self):
         self.client = connect(ORIGIN + "/mcp")
         require([t["name"] for t in self.client.tools()] == ["run"], "expected only run")
         self.seen = set()
+
+    def host(self, path):
+        self.host_reads += 1
+        return read(path)
+
+    def inventory(self):
+        return sorted(t["tabId"] for t in json.loads(self.host("tabs"))["items"])
 
     def turn(self, task, step, script, *, error=False):
         ids = {"taskId": task, "requestId": uuid.uuid4().hex}
@@ -125,7 +129,7 @@ class Driver:
         require(run and run not in self.seen, "reused run")
         self.seen.add(run)
         # host_raw's 20 s socket timeout also fails a stalled long poll. Never retry a turn.
-        raw = read(f"runs/{run}?wait=60&fields=summary")
+        raw = self.host(f"runs/{run}?wait=60&fields=summary")
         drained = time.monotonic_ns()
         trace = json.loads(raw)
         require(
@@ -181,40 +185,48 @@ class Driver:
         return result["value"]["value"], record, shots
 
     def workflow(self, index, size, controls=False):
-        before = inventory()
+        first_read = self.host_reads
+        before = self.inventory()
         task, code = uuid.uuid4().hex, f"B731-{index:02}-{size}"
         records = []
         tab = None
 
         def run(step, script):
             nonlocal tab
+            # Charge the two inventory reads to open and close. Warmup controls
+            # run between turns, outside these per-turn verification counts.
+            start_reads = first_read if step == "open" else self.host_reads
             script = script.replace("ROWS", str(size))
             value, record, shots = self.turn(task, step, script)
             if tab is None:
                 tab = value["tab"]
                 require(tab and tab not in before, "expected a new tab")
-            require(value.pop("tab") == tab and value.pop("task") == task, "task or tab changed")
-            verify(step, value, size, code)
+            require(
+                value.pop("tab") == tab and value.pop("task") == task,
+                "task or tab changed",
+            )
+            refs = verify(step, value, size, code)
             if step == "picture":
                 marker = value.pop("png")
                 if marker["$neo"] == "blob":
-                    png = read(f"runs/{record['run']}/blobs/{marker['id']}")
+                    png = self.host(f"runs/{record['run']}/blobs/{marker['id']}")
                     require(len(png) == marker["size"], "wrong blob length")
                 else:
                     require(marker["$neo"] == "bytes", "expected PNG bytes")
                     png = base64.b64decode(marker["base64"], validate=True)
                 pixels(png, size, *value["viewport"])
                 record.update(png_bytes=len(png), png_sha=sha(png), blob=marker["$neo"] == "blob")
+            if step == "close":
+                require(self.inventory() == before, "tab inventory changed")
+            record["host_reads"] = self.host_reads - start_reads
             record["tab"] = tab
             record["facts"] = {
                 k: sha(v.encode()) if k in ("snapshot", "delta") else v for k, v in value.items()
             }
             records.append(record)
-            return value, shots
+            return refs, shots
 
-        opened, shots = run("open", OPEN)
-        field = ref(opened["snapshot"], 'textbox "Order code"')
-        button = ref(opened["snapshot"], 'button "Submit order"')
+        (field, button), shots = run("open", OPEN)
         submit = SUBMIT.replace("FIELD", field).replace("BUTTON", button).replace("CODE", code)
         run("submit", submit)
         if controls:
@@ -231,7 +243,6 @@ class Driver:
             records[-1]["stale"] = stale["code"]
         run("picture", PICTURE)
         run("close", CLOSE)
-        require(inventory() == before, "tab inventory changed")
         return records
 
     def controls(self, task, tab, script, record, shots, code):
@@ -252,9 +263,12 @@ class Driver:
             "await page.goto('data:text/html,isolated'); const tabs=context.pages().map(p=>p.tabId); await page.close(); return tabs;",
         )
         require(len(other) == 1 and tab not in other, "other task can see the tab")
-        full = json.loads(read("runs/" + record["run"]))
-        require(code in full["code"] and code in json.dumps(full["result"]), "trace values absent")
-        jpeg = read("operations/" + shots[0] + "/screenshot")
+        full = json.loads(self.host("runs/" + record["run"]))
+        require(
+            code in full["code"] and code in json.dumps(full["result"]),
+            "trace values absent",
+        )
+        jpeg = self.host("operations/" + shots[0] + "/screenshot")
         require(
             jpeg.startswith(b"\xff\xd8\xff") and jpeg.endswith(b"\xff\xd9") and len(jpeg) > 1000,
             "missing recorded JPEG",
