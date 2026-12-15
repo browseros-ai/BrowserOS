@@ -1681,8 +1681,8 @@ impl ServerHandler for ClawMcpService {
             } else {
                 None
             };
-            // Every eligible browser tool is stamped; a missing or unreadable scope only drops
-            // the profile and window from the line.
+            // Every eligible browser tool is stamped; a missing or unreadable scope drops the
+            // profile, window and tab group from the line, since the call ran without them.
             let stamp_scope = (!self.mode().is_hosted()
                 && self.catalog[tool_index].requires_browser()
                 && !self.catalog[tool_index].metadata.manages_target)

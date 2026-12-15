@@ -382,6 +382,8 @@ async fn browser_target_http_roundtrip_preserves_window_revision_and_native_stat
             "windows":[11,12], "placementWindowId":11, "error":null})
         );
         assert_eq!(task_handle(&result)?, handle);
+        // browser_target reports the binding itself, so its successful result has no stamp.
+        assert!(!result.to_string().contains("[neo context:"), "{result}");
     }
 
     let tools = peer.request("tools/list", json!({})).await?;
@@ -398,6 +400,9 @@ async fn browser_target_http_roundtrip_preserves_window_revision_and_native_stat
     // Without an outputSchema the result stays in content: clients that prefer
     // structuredContent would otherwise show the model metadata instead of the text.
     assert!(tabs.get("structuredContent").is_none(), "{tabs}");
+    // The same bound task's browser tool result does carry the stamp, so the check above
+    // can tell the two apart.
+    assert!(tabs.to_string().contains("[neo context: profile"), "{tabs}");
     assert_eq!(tabs["content"][0]["text"], "(no open pages)", "{tabs}");
     assert_eq!(task_handle(&tabs)?, handle);
 

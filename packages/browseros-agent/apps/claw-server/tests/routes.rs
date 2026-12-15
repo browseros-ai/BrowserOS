@@ -1538,22 +1538,8 @@ async fn browser_tool_results_carry_a_context_stamp() -> anyhow::Result<()> {
     assert!(body["result"].get("_meta").is_none());
     assert!(body["result"].get("structuredContent").is_none());
 
-    let target_get = json!({
-        "jsonrpc": "2.0",
-        "id": 11,
-        "method": "tools/call",
-        "params": { "name": "browser_target", "arguments": { "action": "get" } }
-    });
-    let (status, _headers, target) = request_json_with_headers(
-        &app.router,
-        "POST",
-        "/mcp",
-        Some(target_get),
-        &[("mcp-session-id", &session_id)],
-    )
-    .await?;
-    assert_eq!(status, StatusCode::OK);
-    assert!(!target.to_string().contains("[neo context:"), "{target}");
+    // That browser_target results carry no stamp is checked in browser_target_wire, where
+    // the native supports profile targeting and the call succeeds.
     Ok(())
 }
 
