@@ -95,12 +95,7 @@ fn handler<'a>(
                 "truncated": truncated
             })
         };
-        let limit_note = limited.then(|| {
-            format!(
-                "Showing {} of {total_matches} matching lines. Raise limit (max {GREP_MAX_MATCHES}) or narrow the pattern to see the rest.",
-                matches.len()
-            )
-        });
+        let limit_note = limited.then(|| capped_note(matches.len(), total_matches));
         if matches.is_empty() {
             return Ok(Some(text_result(
                 limit_note.unwrap_or_else(|| "no matches".to_string()),
@@ -197,6 +192,17 @@ fn handler<'a>(
     })
 }
 
+/// Says a search was capped. Raising the limit is only offered while it can still go up.
+pub(crate) fn capped_note(shown: usize, total: usize) -> String {
+    if shown >= GREP_MAX_MATCHES {
+        format!("Showing {shown} of {total} matching lines. Narrow the pattern to see the rest.")
+    } else {
+        format!(
+            "Showing {shown} of {total} matching lines. Raise limit (max {GREP_MAX_MATCHES}) or narrow the pattern to see the rest."
+        )
+    }
+}
+
 /// The first `limit` matching lines and the count of all of them. The full count makes
 /// "200 of 200" distinguishable from "200 of 20,000", so a capped sweep is never read as
 /// proof that nothing else matched.
@@ -243,7 +249,16 @@ fn over_name(over: &GrepOver) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::select_matches;
+    use super::{capped_note, select_matches};
+
+    #[test]
+    fn only_offers_a_higher_limit_while_one_exists() {
+        assert_eq!(
+            capped_note(200, 900),
+            "Showing 200 of 900 matching lines. Narrow the pattern to see the rest."
+        );
+        assert!(capped_note(50, 900).contains("Raise limit (max 200)"));
+    }
 
     #[test]
     fn counts_every_match_even_past_the_limit() -> anyhow::Result<()> {

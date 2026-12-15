@@ -1691,8 +1691,8 @@ fn capped_grep_note(tool_name: &str, structured: Option<&Value>) -> Option<Strin
     let count = structured.get("count").and_then(Value::as_u64)?;
     let total = structured.get("totalMatches").and_then(Value::as_u64)?;
     Some(format!(
-        "grep: showing {count} of {total} matching lines. Raise limit (max {}) or narrow the pattern to see the rest.",
-        crate::constants::GREP_MAX_MATCHES
+        "grep: {}",
+        super::grep::capped_note(count as usize, total as usize)
     ))
 }
 
@@ -2396,8 +2396,13 @@ mod tests {
         let note = capped_grep_note("grep", Some(&capped));
         assert_eq!(
             note.as_deref(),
+            Some("grep: Showing 200 of 12000 matching lines. Narrow the pattern to see the rest.")
+        );
+        let below_cap = json!({ "count": 50, "totalMatches": 80, "truncated": true });
+        assert_eq!(
+            capped_grep_note("grep", Some(&below_cap)).as_deref(),
             Some(
-                "grep: showing 200 of 12000 matching lines. Raise limit (max 200) or narrow the pattern to see the rest."
+                "grep: Showing 50 of 80 matching lines. Raise limit (max 200) or narrow the pattern to see the rest."
             )
         );
         let complete = json!({ "count": 3, "totalMatches": 3, "truncated": false });
