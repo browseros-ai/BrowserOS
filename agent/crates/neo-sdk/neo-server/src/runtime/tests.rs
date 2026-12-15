@@ -128,7 +128,7 @@ fn scripts_cannot_import_the_playwright_prelude() -> Result<(), TestError> {
         let rig = TestRig::new().await?;
         let code = r"
             const errors = [];
-            for (const name of ['playwright_prelude.js', '././playwright_prelude.js', 'other']) {
+            for (const name of ['playwright_prelude.js', '././playwright_prelude.js', '\ud800']) {
                 try { await import(name); }
                 catch (error) { errors.push([error.name, error.message]); }
             }
@@ -144,7 +144,7 @@ fn scripts_cannot_import_the_playwright_prelude() -> Result<(), TestError> {
                     "ReferenceError",
                     "could not load module 'playwright_prelude.js'"
                 ],
-                ["ReferenceError", "could not load module 'other'"]
+                ["ReferenceError", "could not load module '\u{fffd}'"]
             ])
         );
         Ok(())

@@ -384,7 +384,12 @@ fn escaped_results_keep_both_mcp_forms_and_replay_beyond_the_trace_limit() -> Te
         let client = neo.modern_client().await?;
         let prefix = "🍀é\n\"\\";
         let overhead = serde_json::to_string(prefix)?.len();
-        for (task, bytes) in [("small-result", 1026), ("large-result", 256 * 1024)] {
+        let trace_limit = 1024 + 2;
+        for (task, bytes) in [
+            ("at-limit", trace_limit),
+            ("over-limit", trace_limit + 1),
+            ("large-result", 256 * 1024),
+        ] {
             let padding = bytes - overhead;
             let code = format!(r#"return '🍀é\n"\\' + 'x'.repeat({padding});"#);
             let args = json!({ "code": code });
@@ -409,13 +414,13 @@ fn escaped_results_keep_both_mcp_forms_and_replay_beyond_the_trace_limit() -> Te
                 .as_ref()
                 .and_then(Value::as_str)
                 .ok_or("missing text")?;
-            if bytes == 1026 {
+            if bytes == trace_limit {
                 assert_eq!(saved, value);
                 assert!(!trace.result_truncated);
             } else {
                 assert!(trace.result_truncated);
                 assert!(saved.starts_with(prefix) && saved.ends_with(" bytes]"));
-                assert!(serde_json::to_string(saved)?.len() <= 1026);
+                assert!(serde_json::to_string(saved)?.len() <= trace_limit);
             }
             let replay = run(&client, args, Some(meta)).await?;
             assert_eq!(serde_json::to_value(replay)?, wire);
