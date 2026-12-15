@@ -221,9 +221,15 @@ impl Native {
             }
             "Browser.getTabGroups" => json!({"groups":state.groups}),
             "Browser.getTabInfo" => {
+                if state.tab_reads_failing {
+                    return Err(CdpError::SessionGone);
+                }
                 json!({"tab":state.tabs.iter().find(|tab|params.get("tabId").is_some_and(|id|*id == tab["tabId"]) || params.get("targetId").is_some_and(|id|*id == tab["targetId"])).ok_or(CdpError::SessionGone)?})
             }
             "Browser.getActiveTab" => {
+                if state.tab_reads_failing {
+                    return Err(CdpError::SessionGone);
+                }
                 json!({"tab":state.tabs.iter().find(|tab|params.get("windowId").is_none_or(|id|*id == tab["windowId"]))})
             }
             "Browser.loadProfile" if state.fail_load => {
@@ -327,6 +333,13 @@ impl Native {
                     state
                         .groups
                         .retain(|group| group["groupId"] != gone.as_str());
+                    for tab in &mut state.tabs {
+                        if tab["groupId"] == gone.as_str()
+                            && let Some(fields) = tab.as_object_mut()
+                        {
+                            fields.remove("groupId");
+                        }
+                    }
                 }
                 if state.fail_tab_reads_after_create {
                     state.tab_reads_failing = true;
@@ -3918,11 +3931,19 @@ async fn bound_open_closes_the_created_tab_when_its_group_vanishes_before_joinin
         .iter()
         .map(|tab| tab["targetId"].clone())
         .collect();
+    let closed_target = &closed[0].params["targetId"];
+    assert!(closed_target.is_string(), "{:?}", closed[0].params);
     assert!(
-        !original_targets.contains(&closed[0].params["targetId"]),
+        !original_targets.contains(closed_target),
         "closed a tab that existed before the open"
     );
-    assert_eq!(native.lock().tabs, tabs_before);
+    let targets_after: Vec<Value> = native
+        .lock()
+        .tabs
+        .iter()
+        .map(|tab| tab["targetId"].clone())
+        .collect();
+    assert_eq!(targets_after, original_targets);
     assert!(
         native
             .lock()
@@ -3977,7 +3998,10 @@ async fn bound_open_closes_a_created_tab_whose_reply_cannot_be_checked() -> Test
             },
         )
         .await;
-    assert!(result.is_err(), "{result:?}");
+    assert!(
+        matches!(result, Err(CoreError::Cdp(CdpError::SessionGone))),
+        "{result:?}"
+    );
     assert_eq!(native.calls("Browser.createTab").len(), 1);
     let closed = native.calls("Browser.closeTab");
     assert_eq!(closed.len(), 1);
