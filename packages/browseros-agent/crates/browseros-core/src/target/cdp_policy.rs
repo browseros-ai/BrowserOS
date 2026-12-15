@@ -607,9 +607,11 @@ impl BrowserView {
             .list_with_epoch(self.epoch_guard()?)
             .await?;
         let mut admitted = Vec::new();
+        let mut unlisted = Vec::new();
         for id in tabs {
             let id = id.as_i64().ok_or_else(|| unsupported(method))?;
             let Some(page) = all.iter().find(|page| page.tab_id.0 == id) else {
+                unlisted.push(id);
                 continue;
             };
             match self.page(page.page_id.clone()).await {
@@ -618,7 +620,23 @@ impl BrowserView {
                 Err(error) => return Err(error),
             }
         }
+        if !unlisted.is_empty() && self.any_tab_open(&unlisted).await? {
+            return Err(unsupported(method));
+        }
         Ok(admitted)
+    }
+    /// Whether the unfiltered tab strip still holds any of `ids`. The page list hides tabs no
+    /// tool may act on (extension and devtools pages), so a member missing from it is only
+    /// gone once the strip agrees; a hidden member would otherwise ride along a group command.
+    async fn any_tab_open(&self, ids: &[i64]) -> Result<bool, CoreError> {
+        let strip = self
+            .send_at_capture("Browser.getTabs", json!({}), None)
+            .await?;
+        Ok(strip["tabs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|tab| tab["tabId"].as_i64().is_some_and(|id| ids.contains(&id))))
     }
     pub(super) async fn validate_group(
         &self,

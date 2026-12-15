@@ -41,6 +41,9 @@ struct Fixture {
     close_on_tab_read: Option<i64>,
     /// Closes this tab, as another task would, right after a tab group listing reported it.
     close_after_group_read: Option<i64>,
+    /// Adds this tab to `eng-group`, as another task would, just before the n-th tab group
+    /// listing (counting down) is answered.
+    join_before_group_read: Option<(usize, i64)>,
     epoch_after_profiles: bool,
     fail_load: bool,
     /// What `Page.navigate` answers, for a load that fails or downloads.
@@ -127,6 +130,7 @@ impl Native {
                 move_group_on_tab_read: None,
                 close_on_tab_read: None,
                 close_after_group_read: None,
+                join_before_group_read: None,
                 epoch_after_profiles: false,
                 fail_load: false,
                 navigate_reply: None,
@@ -199,10 +203,22 @@ impl Native {
         }
         if method == "Browser.getTabInfo"
             && let Some(id) = state.close_on_tab_read
-            && params.get("tabId").is_some_and(|tab| *tab == id)
+            && (params.get("tabId").is_some_and(|tab| *tab == id)
+                || params
+                    .get("targetId")
+                    .is_some_and(|target| *target == format!("target-{id}")))
         {
             state.close_on_tab_read = None;
             close_fixture_tab(&mut state, id);
+        }
+        if method == "Browser.getTabGroups"
+            && let Some((remaining, id)) = state.join_before_group_read.take()
+        {
+            if remaining > 1 {
+                state.join_before_group_read = Some((remaining - 1, id));
+            } else {
+                join_fixture_group(&mut state, id);
+            }
         }
         let result = match method {
             "Browser.getProfiles" if state.missing_profiles => {
@@ -722,13 +738,28 @@ impl CdpConnection for Native {
         self.epoch.load(Ordering::SeqCst)
     }
 }
-/// Removes a tab the way Chromium does when it closes: from the strip and from its group.
+/// Removes a tab the way Chromium does when it closes: from the strip and from its group, and
+/// a group left without members goes too.
 fn close_fixture_tab(state: &mut Fixture, id: i64) {
     state.tabs.retain(|tab| tab["tabId"] != id);
     for group in &mut state.groups {
         if let Some(tabs) = group["tabIds"].as_array_mut() {
             tabs.retain(|tab| *tab != id);
         }
+    }
+    state.groups.retain(|group| {
+        group["tabIds"]
+            .as_array()
+            .is_none_or(|tabs| !tabs.is_empty())
+    });
+}
+/// Opens tab `id` in window 11 inside `eng-group`, as another task dragging a tab in would.
+fn join_fixture_group(state: &mut Fixture, id: i64) {
+    let mut member = tab(id, 11, "eng");
+    member["groupId"] = json!("eng-group");
+    state.tabs.push(member);
+    if let Some(tabs) = state.groups[0]["tabIds"].as_array_mut() {
+        tabs.push(json!(id));
     }
 }
 fn binding(window: Option<WindowSelection>) -> TargetBinding {
@@ -2786,6 +2817,91 @@ async fn bound_creation_into_a_group_whose_members_all_closed_is_out_of_scope() 
     let result = scoped
         .new_page(
             "https://group-emptied.test",
+            NewPageOptions {
+                window_id: Some(WindowId(11)),
+                tab_group_id: Some("eng-group".into()),
+                ..NewPageOptions::default()
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(CoreError::Target(TargetError::GroupOutOfScope(_)))
+        ),
+        "{result:?}"
+    );
+    assert!(native.calls("Browser.addTabsToGroup").is_empty());
+    Ok(())
+}
+
+/// A member the page list hides (an extension page) is still open, so the group is refused
+/// rather than treated as having lost that member.
+#[tokio::test]
+async fn bound_creation_into_a_group_with_a_hidden_member_is_refused() -> TestResult {
+    let native = Native::new();
+    second_group_member(&native);
+    native.lock().tabs.last_mut().ok_or("member")?["url"] =
+        json!("chrome-extension://hidden/page.html");
+    let scoped = view(native.clone(), None).await;
+    let result = scoped
+        .new_page(
+            "https://hidden-member.test",
+            NewPageOptions {
+                window_id: Some(WindowId(11)),
+                tab_group_id: Some("eng-group".into()),
+                ..NewPageOptions::default()
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(CoreError::Target(TargetError::CdpUnsupported { .. }))
+        ),
+        "{result:?}"
+    );
+    assert!(native.calls("Browser.addTabsToGroup").is_empty());
+    Ok(())
+}
+
+/// A member joining between the group check and dispatch widens what the command would touch,
+/// so the final group read refuses it.
+#[tokio::test]
+async fn bound_creation_into_a_group_refuses_a_member_joining_before_dispatch() -> TestResult {
+    let native = Native::new();
+    let scoped = view(native.clone(), None).await;
+    let baseline = scoped
+        .new_page(
+            "https://group-baseline.test",
+            NewPageOptions {
+                window_id: Some(WindowId(11)),
+                tab_group_id: Some("eng-group".into()),
+                ..NewPageOptions::default()
+            },
+        )
+        .await?;
+    assert_eq!(baseline.group_id.as_deref(), Some("eng-group"));
+    // The last group read before the add is the final check that guards dispatch.
+    let reads = {
+        let state = native.lock();
+        let add = state
+            .calls
+            .iter()
+            .position(|call| call.method == "Browser.addTabsToGroup")
+            .ok_or("baseline added no tab to the group")?;
+        state.calls[..add]
+            .iter()
+            .filter(|call| call.method == "Browser.getTabGroups")
+            .count()
+    };
+
+    let native = Native::new();
+    native.lock().join_before_group_read = Some((reads, 9));
+    let scoped = view(native.clone(), None).await;
+    let result = scoped
+        .new_page(
+            "https://group-joined.test",
             NewPageOptions {
                 window_id: Some(WindowId(11)),
                 tab_group_id: Some("eng-group".into()),
