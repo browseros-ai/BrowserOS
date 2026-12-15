@@ -616,7 +616,9 @@ impl BrowserView {
             };
             match self.page(page.page_id.clone()).await {
                 Ok(page) => admitted.push(page),
-                Err(CoreError::UnknownPage(_) | CoreError::UnknownPageShort(_)) => {}
+                Err(CoreError::UnknownPage(_) | CoreError::UnknownPageShort(_)) => {
+                    unlisted.push(id)
+                }
                 Err(error) => return Err(error),
             }
         }
