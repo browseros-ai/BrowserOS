@@ -68,6 +68,9 @@ pub struct ToolCall {
     pub page_snapshot: Option<PageInfo>,
     /// Closing a page removes its ownership claim before the notice effect runs.
     pub(super) owner_before_close: Option<ConvoId>,
+    /// The remembered tab group origin of an unclaimed page about to close, for the
+    /// ownership notice after the page is gone.
+    pub(super) origin_before_close: Option<(String, crate::services::sessions::GroupOrigin)>,
     pub started_at_ms: i64,
     /// Linked token passed into browser execution; session cancellation becomes a
     /// protocol error that skips effects.
@@ -169,6 +172,7 @@ impl ToolCall {
             target_store,
             page_snapshot: None,
             owner_before_close: None,
+            origin_before_close: None,
             started_at_ms: crate::clock::now_epoch_ms(),
             cancel,
             client_cancel,
@@ -378,7 +382,17 @@ async fn dispatch_tool_call_with(
             call.owner_before_close = call.state.sessions.owner_of_page(&page_id).await;
         }
         if let Some(browser) = &call.browser_session {
-            call.page_snapshot = browser.pages.get_info(page_id).await;
+            call.page_snapshot = browser.pages.get_info(page_id.clone()).await;
+        }
+        if call.flags.close_page
+            && call.owner_before_close.is_none()
+            && let Some(identity) = &call.identity
+        {
+            call.origin_before_close =
+                super::effects::page_ownership_notice::unclaimed_page_origin(
+                    &call, identity, &page_id,
+                )
+                .await;
         }
     }
 

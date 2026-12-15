@@ -1,10 +1,10 @@
 use crate::{
     api::mcp::dispatch::{ToolCall, ToolIdentity},
-    api::mcp::effects::{ownership_claims, tab_groups, tabs_list_view},
+    api::mcp::effects::{ownership_claims, page_ownership_notice, tab_groups, tabs_list_view},
     clock::now_epoch_ms,
     db::audit_log::{RecordToolDispatchInput, redacted_script_args, result_meta},
     ids::DispatchId,
-    services::helpers,
+    services::{helpers, sessions::GroupOrigin},
 };
 use browseros_core::PageId;
 use browseros_mcp::{
@@ -106,7 +106,23 @@ impl InnerCallHook for ScriptInnerCallHook {
                             |session| format!("another agent ({})", session.agent().label()),
                         ),
                 ),
-                None => Some("the user".to_string()),
+                None => match page_ownership_notice::unclaimed_page_origin(
+                    &self.call,
+                    identity,
+                    &PageId(page),
+                )
+                .await
+                {
+                    Some((_, GroupOrigin::ThisTask)) => None,
+                    Some((group, GroupOrigin::OtherTask { stopped })) => {
+                        Some(page_ownership_notice::earlier_task_owner(
+                            &group,
+                            stopped,
+                            self.call.state.config.behavior.tab_grouping.is_automatic(),
+                        ))
+                    }
+                    None => Some("the user".to_string()),
+                },
             };
             if let Some(description) = describe
                 && let Ok(mut pages) = self.call.foreign_pages.lock()
@@ -311,6 +327,7 @@ impl InnerCallHook for ScriptInnerCallHook {
             tabs_list_view::annotate_pages_with_ownership(
                 &self.call.state,
                 &identity.ownership_key,
+                &self.call.session_id,
                 pages,
                 "pageId",
             )
@@ -825,6 +842,64 @@ mod tests {
             Some("another agent (other)")
         );
         assert_eq!(recorded.get(&9).map(String::as_str), Some("the user"));
+        Ok(())
+    }
+
+    /// After a restart ownership claims are gone, but a script acting on a tab in a
+    /// remembered agent group must not be told the tab is the user's.
+    #[tokio::test]
+    async fn authorize_names_earlier_task_tabs_from_their_remembered_group() -> anyhow::Result<()> {
+        use crate::api::mcp::test_support::{ProfileConnection, current_session};
+        use browseros_core::target::BrowserView;
+        let native = ProfileConnection::new();
+        {
+            let mut tabs = native.tabs.lock().unwrap_or_else(|p| p.into_inner());
+            tabs[0]["groupId"] = json!("G1");
+            tabs[2]["groupId"] = json!("G2");
+        }
+        let browser = current_session(native.clone());
+        let pages = browser.pages.list().await?;
+        let in_group = |group: &str| {
+            pages
+                .iter()
+                .find(|page| page.group_id.as_deref() == Some(group))
+                .map(|page| page.page_id.0)
+                .ok_or_else(|| anyhow::anyhow!("no page in {group}"))
+        };
+        let (mine, earlier) = (in_group("G1")?, in_group("G2")?);
+
+        let mut call = tool_call("run", json!({ "code": "return 1" })).await?;
+        call.view = Some(BrowserView::unbound(browser.clone(), None));
+        call.browser_session = Some(browser.clone());
+        call.state
+            .targets
+            .remember_group(&call.session_id, "G1")
+            .await?;
+        call.state
+            .targets
+            .remember_group(&crate::ids::SessionId::new("earlier-task"), "G2")
+            .await?;
+        let hook = hook_for(&call);
+        hook.authorize(Some(mine)).await.ok();
+        hook.authorize(Some(earlier)).await.ok();
+
+        let recorded = call
+            .foreign_pages
+            .lock()
+            .map_err(|_| anyhow::anyhow!("foreign_pages poisoned"))?
+            .clone();
+        assert!(
+            !recorded.contains_key(&mine),
+            "this task's tab is yours again"
+        );
+        let earlier_owner = recorded
+            .get(&earlier)
+            .ok_or_else(|| anyhow::anyhow!("earlier task tab not recorded"))?;
+        assert!(
+            earlier_owner.contains("earlier agent task"),
+            "{earlier_owner}"
+        );
+        assert!(earlier_owner.contains("pass groupId G2"), "{earlier_owner}");
         Ok(())
     }
 

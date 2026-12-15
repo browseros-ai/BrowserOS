@@ -90,6 +90,16 @@ impl Records {
     }
 }
 
+/// Whose work a remembered agent tab group holds, relative to the asking session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GroupOrigin {
+    ThisTask,
+    /// A stopped task's group cannot be taken back with `groupId`.
+    OtherTask {
+        stopped: bool,
+    },
+}
+
 /// Atomic host adapter for saved task intent and canonical successor correlation.
 /// Records are deliberately small and retained indefinitely: age must never turn a
 /// previously targeted or stopped handle into an unknown task that has lost its saved
@@ -276,6 +286,23 @@ impl TargetBindings {
         Ok(())
     }
 
+    /// Which task an agent tab group was opened for, from the durable record. Page
+    /// ownership lives in memory, so after a server restart this is the only trace
+    /// left that a grouped tab was an agent's work and not one of the user's tabs.
+    pub(crate) async fn group_origin(
+        &self,
+        session: &SessionId,
+        group: &str,
+    ) -> Option<GroupOrigin> {
+        let records = self.records.lock().await;
+        let task = records.groups.get(group)?;
+        if task == records.canonical(session) {
+            return Some(GroupOrigin::ThisTask);
+        }
+        let stopped = records.tasks.get(task).is_some_and(|record| record.stopped);
+        Some(GroupOrigin::OtherTask { stopped })
+    }
+
     pub(crate) async fn owns_group(&self, session: &SessionId, group: &str) -> bool {
         let records = self.records.lock().await;
         records
@@ -400,6 +427,41 @@ mod tests {
         assert!(!restarted.reserve_handle(&original).await?);
         assert!(!restarted.reserve_handle(&successor).await?);
         assert!(restarted.is_stopped(&original).await);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn group_origin_survives_restart_and_follows_reclaim() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = JsonStore::new(dir.path().to_path_buf());
+        let targets = TargetBindings::load(store.clone()).await?;
+        let original = SessionId::new("old-transport");
+        targets.remember_group(&original, "G1").await?;
+        let stopped = SessionId::new("stopped-task");
+        targets.remember_group(&stopped, "G2").await?;
+        targets.forget(&stopped).await?;
+
+        let restarted = TargetBindings::load(store).await?;
+        let reconnect = SessionId::new("new-transport");
+        assert_eq!(
+            restarted.group_origin(&original, "G1").await,
+            Some(GroupOrigin::ThisTask)
+        );
+        assert_eq!(
+            restarted.group_origin(&reconnect, "G1").await,
+            Some(GroupOrigin::OtherTask { stopped: false })
+        );
+        assert_eq!(
+            restarted.group_origin(&reconnect, "G2").await,
+            Some(GroupOrigin::OtherTask { stopped: true })
+        );
+        assert_eq!(restarted.group_origin(&reconnect, "user-group").await, None);
+
+        restarted.correlate_group(&reconnect, "G1").await?;
+        assert_eq!(
+            restarted.group_origin(&reconnect, "G1").await,
+            Some(GroupOrigin::ThisTask)
+        );
         Ok(())
     }
 
