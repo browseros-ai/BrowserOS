@@ -1471,6 +1471,39 @@ impl BrowserView {
                 None,
             )
             .await?;
+        let created_target = created["tab"]["targetId"].as_str().map(str::to_owned);
+        let opened = self
+            .finish_created_page(created, opts.tab_group_id, url)
+            .await;
+        if opened.is_err()
+            && let Some(target) = created_target
+        {
+            // The tab exists but the open failed, so nothing will ever own or close it.
+            self.discard_failed_open(&target).await;
+        }
+        opened
+    }
+
+    /// Closes a tab a failed open created and drops what the registry kept for it.
+    async fn discard_failed_open(&self, target: &str) {
+        let _ = self
+            .cdp("Browser.closeTab", json!({"targetId": target}), None)
+            .await;
+        if let Ok(mut receipts) = self.creation_receipts.write() {
+            receipts.retain(|_, creation| creation.original.target_id.as_str() != target);
+        }
+        if let Ok(guard) = self.epoch_guard() {
+            let _ = self.session.pages.list_with_epoch(guard).await;
+        }
+    }
+
+    /// Registers a tab `open_page` just created, groups it and loads `url` into it.
+    async fn finish_created_page(
+        &self,
+        created: Value,
+        tab_group_id: Option<String>,
+        url: &str,
+    ) -> Result<OpenedPage, CoreError> {
         let guard = self
             .epoch_guard()?
             .ok_or_else(|| CoreError::Message("missing bound page epoch".into()))?;
@@ -1484,15 +1517,23 @@ impl BrowserView {
         // page_access(PageId) here would adopt a replacement reconciled during that await.
         let creating_view = self.with_expected_created_page(&creation.original)?;
         let access = PageAccess::new(creating_view.clone(), creation.original);
-        if let Some(group) = opts.tab_group_id {
+        if let Some(group) = tab_group_id {
             let fresh = access.fresh().await?;
-            creating_view
+            let joined = creating_view
                 .cdp(
                     "Browser.addTabsToGroup",
                     json!({"groupId":group,"tabIds":[fresh.tab_id.0]}),
                     None,
                 )
-                .await?;
+                .await;
+            if let Err(error) = joined {
+                // Chromium can drop the group between the admission check and the join, and
+                // then answers with a plain CDP error. Report that as the group being gone.
+                return Err(match self.validate_group(&group, None).await {
+                    Err(gone @ CoreError::Target(TargetError::GroupOutOfScope(_))) => gone,
+                    _ => error,
+                });
+            }
         }
         let settled = access.fresh().await?;
         self.load_opened(settled, Arc::new(access), url).await

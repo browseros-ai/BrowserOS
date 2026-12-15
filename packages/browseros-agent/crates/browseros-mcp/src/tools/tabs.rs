@@ -160,24 +160,24 @@ fn handler<'a>(
                 )
             }
             TabsAction::New => {
-                let tab_group_id =
+                let group =
                     super::page_creation::tab_group_for_creation(ctx, args.group_id.clone(), None)
                         .await?;
                 let url = args.url.as_deref().unwrap_or("about:blank");
-                let opened = ctx
-                    .browser
-                    .open_page(
-                        url,
-                        NewPageOptions {
-                            // Never foreground: focus decisions belong to the user
-                            // (cockpit Watch), not to the agent.
-                            background: Some(true),
-                            window_id: None,
-                            browser_context_id: None,
-                            tab_group_id,
-                        },
-                    )
-                    .await?;
+                let options = |tab_group_id| NewPageOptions {
+                    // Never foreground: focus decisions belong to the user
+                    // (cockpit Watch), not to the agent.
+                    background: Some(true),
+                    window_id: None,
+                    browser_context_id: None,
+                    tab_group_id,
+                };
+                let opened = match ctx.browser.open_page(url, options(group.id.clone())).await {
+                    Err(error) if super::page_creation::retry_ungrouped(&group, &error) => {
+                        ctx.browser.open_page(url, options(None)).await?
+                    }
+                    opened => opened?,
+                };
                 let page = opened.page;
                 // A mistyped or half-remembered group id used to be silently
                 // ignored, which produced the very outcome the group argument
