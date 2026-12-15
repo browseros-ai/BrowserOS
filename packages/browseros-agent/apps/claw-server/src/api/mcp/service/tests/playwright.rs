@@ -172,6 +172,14 @@ async fn desktop_run_strips_host_fields_before_the_sdk_wire() -> anyhow::Result<
     // The SDK's run declares no outputSchema; its value already leads the text content.
     assert!(result.get("structuredContent").is_none(), "{result}");
     assert_eq!(result["content"][0]["text"], "42", "{result}");
+    assert!(
+        result["content"]
+            .as_array()
+            .is_some_and(|blocks| blocks.iter().any(|block| block["text"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("[neo context: ")))),
+        "desktop run results carry the context stamp: {result}"
+    );
     let forwarded = received
         .recv()
         .await

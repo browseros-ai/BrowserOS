@@ -1604,13 +1604,20 @@ impl ServerHandler for ClawMcpService {
         let tool_name = request.name.to_string();
 
         let result = if playwright_run {
-            Ok(playwright::run::call(
+            let result = Ok(playwright::run::call(
                 &self.state,
                 &started,
                 raw_args.as_object().cloned().unwrap_or_default(),
                 context.ct.clone(),
             )
-            .await)
+            .await);
+            if self.mode().is_hosted() {
+                result
+            } else {
+                let scope = self.run_scope(&started).await;
+                self.stamp_result(started.session.as_ref(), scope.as_ref(), result)
+                    .await
+            }
         } else if is_name_session {
             Ok(self.call_name_session(&started, &raw_args).await)
         } else if is_save_skill {
@@ -1670,13 +1677,15 @@ impl ServerHandler for ClawMcpService {
             } else {
                 None
             };
+            // Every eligible browser tool is stamped; a missing or unreadable scope only drops
+            // the profile and window from the line.
             let stamp_scope = (!self.mode().is_hosted()
+                && self.catalog[tool_index].requires_browser()
                 && !self.catalog[tool_index].metadata.manages_target)
                 .then(|| match view.as_ref().map(BrowserView::scope) {
-                    Some(Ok(scope)) => Some(scope.cloned()),
+                    Some(Ok(scope)) => scope.cloned(),
                     _ => None,
-                })
-                .flatten();
+                });
             let target_store: Arc<dyn TargetStore> = Arc::new(ClawTargetStore {
                 bindings: self.state.targets.clone(),
                 session: started.session.id().clone(),
@@ -1778,6 +1787,23 @@ impl ServerHandler for ClawMcpService {
 }
 
 impl ClawMcpService {
+    /// The scope that served a desktop Playwright run, read from the session's binding after
+    /// the run; `None` when the browser or binding can't be read.
+    async fn run_scope(
+        &self,
+        started: &StartedSession,
+    ) -> Option<browseros_core::target::CapturedScope> {
+        let browser = self.state.browser.session().await?;
+        let binding = self
+            .state
+            .targets
+            .binding_for_execution(started.session.id())
+            .await
+            .ok()?;
+        let view = capture_view(&self.state, browser, binding, false).await;
+        view.scope().ok().flatten().cloned()
+    }
+
     /// Adds the context stamp to a browser tool's result. A tab group created by grouping that
     /// finishes after the reply (the first `tabs new`) appears from the next call on.
     async fn stamp_result(
@@ -2437,6 +2463,25 @@ mod tests {
             Ok(_) => anyhow::bail!("unexpected task response"),
             Err(error) => Err(error),
         })
+    }
+
+    #[tokio::test]
+    async fn a_browser_tool_without_a_readable_scope_is_still_stamped() -> anyhow::Result<()> {
+        let call = crate::api::mcp::test_support::tool_call("tabs", json!({})).await?;
+        let service = ClawMcpService::new(call.state);
+        let result = match call_tool_value(service, "tabs", json!({"action": "list"})).await? {
+            Ok(result) => result,
+            Err(error) => anyhow::bail!("tabs call failed at the protocol level: {error:?}"),
+        };
+        let stamped = result["content"].as_array().is_some_and(|blocks| {
+            blocks.iter().any(|block| {
+                block["text"]
+                    .as_str()
+                    .is_some_and(|text| text.starts_with("[neo context: session \""))
+            })
+        });
+        assert!(stamped, "{result}");
+        Ok(())
     }
 
     fn profile_tools_listed(service: &ClawMcpService) -> Vec<String> {
