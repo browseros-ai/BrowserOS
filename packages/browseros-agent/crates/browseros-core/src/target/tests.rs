@@ -44,9 +44,15 @@ struct Fixture {
     /// Reconciles the newest tab onto this target as soon as something attaches to it: the
     /// window between creating a tab and navigating it.
     replace_newest_on_attach: Option<String>,
-    /// Chromium removes a group with its last tab; this drops every group as a tab is
+    /// Chromium removes a group with its last tab; this drops the named group as a tab is
     /// created, after the group was checked but before the new tab joins it.
-    drop_groups_on_create: bool,
+    drop_group_on_create: Option<String>,
+    /// Drops the named group as `Browser.addTabsToGroup` arrives, after its admission check,
+    /// so the join fails with Chromium's plain error.
+    drop_group_on_join: Option<String>,
+    /// Fails every tab read once a tab is created, so the creation reply cannot be checked.
+    fail_tab_reads_after_create: bool,
+    tab_reads_failing: bool,
 }
 struct Native {
     state: Mutex<Fixture>,
@@ -128,7 +134,10 @@ impl Native {
                 fail_load: false,
                 navigate_reply: None,
                 replace_newest_on_attach: None,
-                drop_groups_on_create: false,
+                drop_group_on_create: None,
+                drop_group_on_join: None,
+                fail_tab_reads_after_create: false,
+                tab_reads_failing: false,
             }),
         })
     }
@@ -205,6 +214,9 @@ impl Native {
             "Browser.getProfiles" => json!({"profiles":state.profiles}),
             "Browser.getWindows" => json!({"windows":state.windows}),
             "Browser.getTabs" => {
+                if state.tab_reads_failing {
+                    return Err(CdpError::SessionGone);
+                }
                 json!({"tabs":state.tabs.iter().filter(|tab|params.get("windowId").is_none_or(|id|*id == tab["windowId"])).collect::<Vec<_>>()})
             }
             "Browser.getTabGroups" => json!({"groups":state.groups}),
@@ -311,8 +323,13 @@ impl Native {
                     .cloned()
                     .unwrap_or_else(|| json!("about:blank"));
                 state.tabs.push(created.clone());
-                if state.drop_groups_on_create {
-                    state.groups.clear();
+                if let Some(gone) = state.drop_group_on_create.clone() {
+                    state
+                        .groups
+                        .retain(|group| group["groupId"] != gone.as_str());
+                }
+                if state.fail_tab_reads_after_create {
+                    state.tab_reads_failing = true;
                 }
                 json!({"tab":created})
             }
@@ -343,6 +360,15 @@ impl Native {
                 json!({})
             }
             "Browser.addTabsToGroup" => {
+                if let Some(gone) = state.drop_group_on_join.clone() {
+                    state
+                        .groups
+                        .retain(|group| group["groupId"] != gone.as_str());
+                    return Err(CdpError::Protocol {
+                        code: -32000,
+                        message: "Tab group not found".into(),
+                    });
+                }
                 let index = state
                     .groups
                     .iter()
@@ -3864,9 +3890,13 @@ async fn profile_choice_keeps_default_only_routing_for_a_single_other_profile() 
 #[tokio::test]
 async fn bound_open_closes_the_created_tab_when_its_group_vanishes_before_joining() -> TestResult {
     let native = Native::new();
-    native.lock().drop_groups_on_create = true;
-    let tabs_before = native.lock().tabs.len();
+    native.lock().drop_group_on_create = Some("eng-group".into());
+    native.lock().groups.push(json!({"groupId":"other-group","windowId":12,"title":"other","color":"red","collapsed":false,"tabIds":[2]}));
+    let tabs_before: Vec<Value> = native.lock().tabs.clone();
     let scoped = view(native.clone(), None).await;
+    scoped.list_pages().await?;
+    let pages_before = scoped.known_page_ids().await;
+    assert!(!pages_before.is_empty());
     let result = scoped
         .open_page(
             "https://group-gone.test",
@@ -3882,8 +3912,76 @@ async fn bound_open_closes_the_created_tab_when_its_group_vanishes_before_joinin
         Err(CoreError::Target(TargetError::GroupOutOfScope(_)))
     ));
     assert_eq!(native.calls("Browser.createTab").len(), 1);
+    let closed = native.calls("Browser.closeTab");
+    assert_eq!(closed.len(), 1);
+    let original_targets: Vec<Value> = tabs_before
+        .iter()
+        .map(|tab| tab["targetId"].clone())
+        .collect();
+    assert!(
+        !original_targets.contains(&closed[0].params["targetId"]),
+        "closed a tab that existed before the open"
+    );
+    assert_eq!(native.lock().tabs, tabs_before);
+    assert!(
+        native
+            .lock()
+            .groups
+            .iter()
+            .any(|group| group["groupId"] == "other-group")
+    );
+    assert_eq!(scoped.known_page_ids().await, pages_before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn bound_open_reports_a_group_that_vanishes_during_the_join_as_gone() -> TestResult {
+    let native = Native::new();
+    native.lock().drop_group_on_join = Some("eng-group".into());
+    let tabs_before: Vec<Value> = native.lock().tabs.clone();
+    let scoped = view(native.clone(), None).await;
+    let result = scoped
+        .open_page(
+            "https://group-gone.test",
+            NewPageOptions {
+                window_id: Some(WindowId(11)),
+                tab_group_id: Some("eng-group".into()),
+                ..NewPageOptions::default()
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(CoreError::Target(TargetError::GroupOutOfScope(_)))
+        ),
+        "{result:?}"
+    );
     assert_eq!(native.calls("Browser.closeTab").len(), 1);
-    assert_eq!(native.lock().tabs.len(), tabs_before);
+    assert_eq!(native.lock().tabs, tabs_before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn bound_open_closes_a_created_tab_whose_reply_cannot_be_checked() -> TestResult {
+    let native = Native::new();
+    native.lock().fail_tab_reads_after_create = true;
+    let tabs_before: Vec<Value> = native.lock().tabs.clone();
+    let scoped = view(native.clone(), None).await;
+    let result = scoped
+        .open_page(
+            "https://unchecked.test",
+            NewPageOptions {
+                window_id: Some(WindowId(11)),
+                ..NewPageOptions::default()
+            },
+        )
+        .await;
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(native.calls("Browser.createTab").len(), 1);
+    let closed = native.calls("Browser.closeTab");
+    assert_eq!(closed.len(), 1);
+    assert_eq!(native.lock().tabs, tabs_before);
     Ok(())
 }
 

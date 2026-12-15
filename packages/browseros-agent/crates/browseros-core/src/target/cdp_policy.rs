@@ -821,6 +821,22 @@ impl BrowserView {
         // receives genuine context + window IDs; native move guards run before any detachment.
         self.admit_dispatch(&admission).await?;
         let result = self.send_at_capture(method, params, None).await?;
+        let created = (method == "Browser.createTab")
+            .then(|| result["tab"]["targetId"].as_str().map(str::to_owned))
+            .flatten();
+        let projected = self.finish_root_reply(method, result).await;
+        if projected.is_err()
+            && let Some(target) = created
+        {
+            // The tab already exists, and the caller never receives its id to clean it up.
+            let _ = self
+                .send_at_capture("Browser.closeTab", json!({"targetId": target}), None)
+                .await;
+        }
+        projected
+    }
+
+    async fn finish_root_reply(&self, method: &str, result: Value) -> Result<Value, CoreError> {
         // Closing one's own strict pin is allowed, but all later calls must fail closed.
         if method != "Browser.closeWindow"
             && method != "Browser.closeTab"
