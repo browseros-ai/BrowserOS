@@ -3,6 +3,7 @@
 .auctor.json
 .gcs_entries
 **/dmg
+!/browser/products/*/dmg/
 **/env
 **/logs
 **/old-scripts
@@ -32,11 +33,16 @@ gclient.json
 .env
 .env.production
 .grove/
+# Older checkouts may still contain private files here.
+/.internal-docs/
 AGENTS.md
 **/resources/binaries/
 
-packages/browseros/build/tools/
-packages/browseros/build/extensions/
+# Per-worktree private Chromium patch clone
+browser/chromium/
+
+browser/build/
+tools/build/.venv/
 
 # AI SDK DevTools traces
 .devtools/

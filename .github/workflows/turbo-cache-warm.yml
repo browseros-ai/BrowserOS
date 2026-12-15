@@ -11,7 +11,7 @@ on:
     paths:
       - .github/workflows/turbo-cache-warm.yml
       - .cargo/config.toml
-      - packages/browseros-agent/**
+      - agent/**
   schedule:
     # Weekly full warm to backstop GitHub's 7-day unused-cache eviction for
     # packages that rarely change (a cache read counts as access, so frequently
@@ -28,7 +28,7 @@ concurrency:
 
 defaults:
   run:
-    working-directory: packages/browseros-agent
+    working-directory: agent
 
 jobs:
   warm:
@@ -45,10 +45,10 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version-file: packages/browseros-agent/package.json
+          bun-version-file: agent/package.json
 
       - name: Start Turbo remote cache (GitHub Actions cache)
-        uses: rharkor/caching-for-turbo@2238fae6eb9a9936f92356f54cb3660200d105e7 # v2.5.1
+        uses: rharkor/caching-for-turbo@74fd4fd6e8e7771af315fea79708a924fa9107f5 # v2.5.4
 
       - name: Install dependencies
         run: bun ci
@@ -87,7 +87,7 @@ jobs:
           # Must match the Tests workflow exactly; see the note there on why
           # the namespace changed when the shared Cargo build-dir was removed.
           prefix-key: browseros-target-v1
-          workspaces: packages/browseros-agent
+          workspaces: agent
           # Must match the Tests workflow exactly. Without it the key embeds
           # GITHUB_JOB and this cache would be unreadable there.
           shared-key: browseros-agent

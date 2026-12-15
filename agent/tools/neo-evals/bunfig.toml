@@ -1,0 +1,3 @@
+[test]
+# Real-Neo tests start a container and wait out Neo's start-up and 5 s SSE keep-alive.
+timeout = 120000

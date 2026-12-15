@@ -1,41 +1,95 @@
 name: Build System Tests
 
 on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  # Cover all PRs, including docs-only changes. Public Ubuntu and Windows
+  # checks share these events. Only patch-access can admit the private job.
   pull_request:
-    branches:
-      - main
-    paths:
-      - "packages/browseros/bos_build/**"
-      - "packages/browseros/docker/neo/**"
-      - "packages/browseros/tools/vendor_uploads/**"
-      - "packages/browseros/chromium_files/products/**"
-      - "packages/browseros/pyproject.toml"
-      - "packages/browseros/uv.lock"
-      - "tools/release_secrets/**"
-      - ".github/scripts/macos-chromium-workspace.sh"
-      - ".github/scripts/macos-signing-keychain.sh"
-      - ".github/workflows/bos-build-tests.yml"
-      - ".github/workflows/build-browseros.yml"
-      - ".github/workflows/nightly-macos-browseros.yml"
-      - ".github/workflows/nightly-macos-browserclaw.yml"
-      - ".github/workflows/neo-sdk-image.yml"
-      - ".github/workflows/reusable-build-macos-nightly.yml"
-      - ".github/workflows/publish-server-ota.yml"
-      - ".github/workflows/repair-update-feed.yml"
-      - ".github/workflows/release-app-onboard.yml"
-      - ".github/workflows/release-browseros.yml"
-      - ".github/workflows/release-browserclaw.yml"
-      - ".github/workflows/release-claw-onboard.yml"
-      - ".github/workflows/release-claw-server.yml"
-      - ".github/workflows/release-docker.yml"
-      - ".github/workflows/release-extension-feeds.yml"
-      - ".github/workflows/release-extensions.yml"
-      - ".github/workflows/release-linux.yml"
-      - ".github/workflows/release-macos.yml"
-      - ".github/workflows/release-server.yml"
-      - ".github/workflows/release-windows.yml"
 
 jobs:
+  # Job conditions cannot read secrets. This probe runs no checked-out code,
+  # but pull_request uses the PR's workflow definition. Repository writers
+  # who can change and run that definition must be trusted with the secret.
+  patch-access:
+    if: >-
+      github.repository == 'browseros-ai/BrowserOS' &&
+      github.actor != 'dependabot[bot]' && github.triggering_actor != 'dependabot[bot]' &&
+      (((github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+        github.ref == 'refs/heads/main' && github.ref_protected) ||
+       (github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        github.event.pull_request.user.login != 'dependabot[bot]'))
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      available: ${{ steps.token.outputs.available }}
+    steps:
+      - id: token
+        env:
+          AVAILABLE: ${{ secrets.CHROMIUM_PATCHES_TOKEN != '' }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # A PR's author association does not establish current push access.
+          # The public repository token can read permissions without any checkout.
+          if [[ "$AVAILABLE" == true && "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            permission="$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$PR_AUTHOR/permission" --jq .permission)"
+            case "$permission" in
+              admin|write) ;;
+              *) AVAILABLE=false ;;
+            esac
+          fi
+          echo "available=$AVAILABLE" >> "$GITHUB_OUTPUT"
+
+  real-patches:
+    name: bos_build / real Chromium patches
+    needs: patch-access
+    if: needs.patch-access.outputs.available == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Pin Chromium patches for the real-input check
+        id: patches
+        env:
+          GH_TOKEN: ${{ secrets.CHROMIUM_PATCHES_TOKEN }}
+        run: bash .github/scripts/resolve-chromium-patches.sh
+
+      # The checkout action can log private commit metadata in debug mode.
+      - name: Fetch and verify pinned Chromium patches
+        shell: bash
+        env:
+          PATCHES_SHA: ${{ steps.patches.outputs.sha }}
+          CHROMIUM_PATCHES_TOKEN: ${{ secrets.CHROMIUM_PATCHES_TOKEN }}
+        run: bash .github/scripts/checkout-chromium-patches.sh
+
+      - uses: astral-sh/setup-uv@v8.3.2
+
+      # Failed patch assertions can include entire source hunks in the traceback.
+      - name: Run bos_build tests with real Chromium patches
+        working-directory: tools/build
+        run: |
+          if ! uv run python -m unittest discover -s bos_build -t . -p "*_test.py" >/dev/null 2>&1; then
+            echo "::error::bos_build tests failed with the pinned Chromium patches"
+            exit 1
+          fi
+
+      - name: Check the release plan without a Chromium checkout
+        working-directory: tools/build
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The release preset owns the build type. Only publish the numeric pin.
+          uv run browseros build --preset release --show-plan 2>/dev/null |
+            grep -E '^Chromium version: [0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'
+
   tests:
     name: bos_build / unittest + ruff
     runs-on: ubuntu-latest
@@ -43,7 +97,7 @@ jobs:
       contents: read
     defaults:
       run:
-        working-directory: packages/browseros
+        working-directory: tools/build
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -59,23 +113,20 @@ jobs:
         run: python3 -m unittest discover -s tools/release_secrets -t . -p "*_test.py" -v
 
       - name: Run Docker smoke tests
-        run: uv run python -m unittest discover -s docker/neo -p "*_test.py" -v
+        run: uv run python -m unittest discover -s ../../browser/docker/neo -p "*_test.py" -v
 
       - name: Ruff
-        run: uv run ruff check bos_build docker/neo
+        run: uv run ruff check bos_build ../../browser/docker/neo
 
       - name: CLI smoke
         run: |
           uv run browseros build --list > /dev/null
-          # Runner has no chromium checkout — this smoke IS the
-          # no-checkout regression test for --show-plan.
-          # The public package retains its older pin for local debug builds.
-          # Release-floor acceptance/rejection is covered by build_test.py.
-          uv run browseros build --preset debug --show-plan
+          # Exercise plan validation without a private clone or a Chromium checkout.
+          uv run browseros build --preset debug --show-plan --patch-root bos_build/testdata/patch_root
           uv run browseros product doctor
 
       - name: Run vendor_uploads tests
-        working-directory: packages/browseros/tools/vendor_uploads
+        working-directory: tools/vendor_uploads
         run: uv run python -m unittest discover -s vendor_uploads -t . -p "*_test.py"
 
   windows-git-bootstrap:
@@ -92,5 +143,5 @@ jobs:
 
       - name: Verify Windows Git bootstrap
         shell: bash
-        working-directory: packages/browseros
+        working-directory: tools/build
         run: uv run python -m unittest bos_build.ci_workflow_test -v

@@ -2,20 +2,20 @@
 
 Thanks for being here. Whether you are fixing a bug, building a feature, improving docs, or just poking around, we are glad to have you.
 
-BrowserOS neo ships from this one repo, and there are two places you can work. Pick the one that matches what you want to change.
+You can build and test BrowserOS neo from this public repo. Building the Chromium browser also requires access to the private patch store.
 
 ## Pick your path
 
 | Path | You would work on | Stack | Cost to set up |
 |---|---|---|---|
-| **[BrowserOS neo](packages/browseros-agent/CONTRIBUTING.md)** | The cockpit new tab, the MCP surface agents connect to, session replay | TypeScript, React, Rust | ~15 minutes |
-| **Browser** | Chromium patches, the build system, platform features | C++, Python | ~100GB disk, hours |
+| **[BrowserOS neo](agent/CONTRIBUTING.md)** | The cockpit new tab, the MCP surface agents connect to, session replay | TypeScript, React, Rust | ~15 minutes |
+| **[Browser](#browser-development)** | Chromium patches, the build system, platform features | C++, Python | Patch access, ~100 GB disk, hours |
 
-Most contributors start with BrowserOS neo, which lives in `packages/browseros-agent`.
+Most contributors start with BrowserOS neo, which lives in `agent`.
 
 ## Before you start
 
-**Use Bun.** It is the only supported package manager and runtime for the agent monorepo. `packages/browseros-agent/package.json` pins the version and sets every alternative to `please-use-bun`, so npm, yarn and pnpm are rejected outright.
+**Use Bun.** It is the only supported package manager and runtime for the agent monorepo. `agent/package.json` pins the version and sets every alternative to `please-use-bun`, so npm, yarn and pnpm are rejected outright.
 
 Install it by following [the Bun installation guide](https://bun.sh/docs/installation). CI installs the exact pinned version by reading that same `package.json`, so matching it locally keeps you on the same dependency resolution. Check yours with `bun --version`.
 
@@ -23,27 +23,30 @@ The BrowserOS neo guide lists what else it needs.
 
 ## Browser development
 
-Building the Chromium fork is a different kind of work from the agent platform. Only go here if you are changing the browser itself rather than what runs inside it.
+**Outside contributors** can work on [BrowserOS neo](agent/CONTRIBUTING.md) without fetching Chromium or any private patches.
 
-**You will need** roughly 100GB of free disk for the Chromium source, 16GB or more of RAM, Python 3.12+ with [uv](https://docs.astral.sh/uv/), and your platform's toolchain: Xcode command line tools on macOS, `build-essential` on Linux, or Visual Studio Build Tools on Windows.
-
-**Get the Chromium source first.** Follow [Chromium: Get the Code](https://www.chromium.org/developers/how-tos/get-the-code/) for your platform. It sets up `depot_tools` and fetches the tree, which usually takes a few hours.
-
-**Then build:**
+**Team members** need Python 3.12+, [uv](https://docs.astral.sh/uv/) and Git access to the private `browseros-ai/chromium-patches` repository to build the browser. Fetch the patches and check the build plan before downloading Chromium. Run this from the repo root in each worktree.
 
 ```bash
-cd packages/browseros
-uv sync                                   # once
-cp .env.example .env                      # once, then fill in what you need
-
-# a debug build of BrowserOS neo
-uv run browseros build --preset debug --product browserclaw --chromium-src /path/to/chromium/src
-
-# see exactly what a build would run, without running it
-uv run browseros build --preset release --show-plan
+cd tools/build
+uv sync
+uv run browseros patches ensure
+uv run browseros build --preset debug --product browserclaw --show-plan
 ```
 
-Builds take one to three hours on modern hardware. `browseros build` produces one binary for one product on one platform; releasing is a separate workflow. For the full picture, read [`packages/browseros/bos_build/README.md`](packages/browseros/bos_build/README.md).
+The plan prints the patch root (`browser/chromium/`) and the pinned Chromium version. Keep the Chromium source checkout in a separate directory.
+
+For a full build, allow roughly 100 GB of disk space and 16 GB of RAM. Install Xcode command line tools on macOS, `build-essential` on Linux, or Visual Studio Build Tools on Windows.
+
+Follow [Chromium: Get the Code](https://www.chromium.org/developers/how-tos/get-the-code/) for your platform to install `depot_tools` and fetch the source.
+
+From the same `tools/build` directory, point the debug build at your Chromium source checkout.
+
+```bash
+uv run browseros build --preset debug --product browserclaw --chromium-src ~/chromium/src
+```
+
+Builds take one to three hours on modern hardware. `browseros build` produces one binary for one product on one platform; releasing is a separate workflow. For the full picture, read [`tools/build/bos_build/README.md`](tools/build/bos_build/README.md).
 
 ## Opening a pull request
 
@@ -55,7 +58,7 @@ Builds take one to three hours on modern hardware. `browseros build` produces on
 Run the checks before you push:
 
 ```bash
-cd packages/browseros-agent
+cd agent
 bun run check     # lint, typecheck and fallow in one pass
 bun test          # the TypeScript suites
 ```

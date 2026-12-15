@@ -1,0 +1,394 @@
+openapi: 3.0.3
+info:
+  title: BrowserClaw API
+  version: 1.0.0
+  description: Implementation-neutral REST contract shared by BrowserClaw clients and servers.
+servers:
+  - url: http://127.0.0.1:9200
+paths:
+  /system/diagnostics:
+    $ref: ./paths/system.yaml#/diagnostics
+  /system/health:
+    $ref: ./paths/system.yaml#/health
+  /system/ready:
+    $ref: ./paths/system.yaml#/ready
+  /system/shutdown:
+    $ref: ./paths/system.yaml#/shutdown
+  /api/v1/extension/update-ready:
+    $ref: ./paths/system.yaml#/extensionUpdateReady
+  /api/v1/system:
+    $ref: ./paths/system.yaml#/info
+  /api/v1/cockpit/stats:
+    $ref: ./paths/cockpit.yaml#/stats
+  /api/v1/feedback/invitation:
+    $ref: ./paths/feedback.yaml#/invitation
+  /api/v1/settings/telemetry:
+    $ref: ./paths/settings.yaml#/telemetry
+  /api/v1/settings/agent:
+    $ref: ./paths/settings.yaml#/agent
+  /api/v1/help/events:
+    $ref: ./paths/sessions.yaml#/helpEvents
+  /api/v1/sessions:
+    $ref: ./paths/sessions.yaml#/collection
+  /api/v1/sessions/{sessionId}:
+    $ref: ./paths/sessions.yaml#/detail
+  /api/v1/sessions/{sessionId}/cancel:
+    $ref: ./paths/sessions.yaml#/cancel
+  /api/v1/sessions/{sessionId}/help/resolve:
+    $ref: ./paths/sessions.yaml#/resolveHelp
+  /api/v1/sessions/{sessionId}/skill-draft:
+    $ref: ./paths/sessions.yaml#/skillDraft
+  /api/v1/sessions/{sessionId}/recording:
+    $ref: ./paths/recordings.yaml#/metadata
+  /api/v1/sessions/{sessionId}/recording/events:
+    $ref: ./paths/recordings.yaml#/events
+  /api/v1/recordings/events:
+    $ref: ./paths/recordings.yaml#/ingest
+  /api/v1/sessions/{sessionId}/preview:
+    $ref: ./paths/sessions.yaml#/preview
+  /api/v1/sessions/{sessionId}/screenshots:
+    $ref: ./paths/sessions.yaml#/screenshots
+  /api/v1/sessions/{sessionId}/screenshots/{screenshotId}:
+    $ref: ./paths/sessions.yaml#/screenshot
+  /api/v1/connections:
+    $ref: ./paths/connections.yaml#/collection
+  /api/v1/connections/{harness}:
+    $ref: ./paths/connections.yaml#/harness
+  /api/v1/claude-desktop/extension:
+    $ref: ./paths/claude_desktop.yaml#/extension
+  /api/v1/claude-desktop/extension/install:
+    $ref: ./paths/claude_desktop.yaml#/install
+  /api/v1/audit/storage:
+    $ref: ./paths/audit.yaml#/storage
+  /api/v1/audit/retention:
+    $ref: ./paths/audit.yaml#/retention
+  /api/v1/audit/cleanup:
+    $ref: ./paths/audit.yaml#/cleanup
+  /api/v1/audit/agents:
+    $ref: ./paths/audit.yaml#/agents
+  /api/v1/skills:
+    $ref: ./paths/skills.yaml#/collection
+  /api/v1/skills/{name}:
+    $ref: ./paths/skills.yaml#/item
+  /api/v1/skills/{name}/runs:
+    $ref: ./paths/skills.yaml#/runs
+  /api/v1/skills/{name}/flow:
+    $ref: ./paths/skills.yaml#/flow
+  /api/v1/skills/{name}/ultrafast/approve-write:
+    $ref: ./paths/skills.yaml#/approveWrite
+  /api/v1/directory:
+    $ref: ./paths/skills.yaml#/directory
+  /api/v1/directory/{name}:
+    $ref: ./paths/skills.yaml#/directoryItem
+  /api/v1/directory/{name}/add:
+    $ref: ./paths/skills.yaml#/directoryAdd
+  /api/v1/plan:
+    $ref: ./paths/plan.yaml#/plan
+  /api/v1/plan/pricing:
+    $ref: ./paths/plan.yaml#/pricing
+  /api/v1/plan/checkout:
+    $ref: ./paths/plan.yaml#/checkout
+  /api/v1/plan/checkout/{checkoutId}:
+    $ref: ./paths/plan.yaml#/checkoutStatus
+  /api/v1/plan/key:
+    $ref: ./paths/plan.yaml#/key
+  /api/v1/plan/key/activate:
+    $ref: ./paths/plan.yaml#/activateKey
+  /api/v1/plan/key/computers/{installId}/remove:
+    $ref: ./paths/plan.yaml#/removeComputer
+  /api/v1/plan/key/computers/{installId}/rename:
+    $ref: ./paths/plan.yaml#/renameComputer
+  /api/v1/plan/key/reset:
+    $ref: ./paths/plan.yaml#/resetKey
+  /api/v1/plan/cancel:
+    $ref: ./paths/plan.yaml#/cancel
+  /api/v1/plan/resume:
+    $ref: ./paths/plan.yaml#/resume
+  /api/v1/plan/portal:
+    $ref: ./paths/plan.yaml#/portal
+  /api/v1/plan/refresh:
+    $ref: ./paths/plan.yaml#/refresh
+  /api/v1/plan/dev:
+    $ref: ./paths/plan.yaml#/devTools
+  /api/v1/plan/dev/forget-this-computer:
+    $ref: ./paths/plan.yaml#/forgetThisComputer
+  /api/v1/plan/savings:
+    $ref: ./paths/plan.yaml#/savings
+components:
+  parameters:
+    SessionId:
+      $ref: ./parameters.yaml#/SessionId
+    ScreenshotId:
+      $ref: ./parameters.yaml#/ScreenshotId
+    Harness:
+      $ref: ./parameters.yaml#/Harness
+    SkillName:
+      $ref: ./parameters.yaml#/SkillName
+    RecordingTabId:
+      $ref: ./parameters.yaml#/RecordingTabId
+    RecordingDocumentId:
+      $ref: ./parameters.yaml#/RecordingDocumentId
+    RecordingBatchId:
+      $ref: ./parameters.yaml#/RecordingBatchId
+    RecordingGap:
+      $ref: ./parameters.yaml#/RecordingGap
+    CheckoutId:
+      $ref: ./parameters.yaml#/CheckoutId
+    InstallId:
+      $ref: ./parameters.yaml#/InstallId
+  responses:
+    BadRequest:
+      $ref: ./responses.yaml#/BadRequest
+    NotFound:
+      $ref: ./responses.yaml#/NotFound
+    Conflict:
+      $ref: ./responses.yaml#/Conflict
+    Gone:
+      $ref: ./responses.yaml#/Gone
+    PayloadTooLarge:
+      $ref: ./responses.yaml#/PayloadTooLarge
+    InternalError:
+      $ref: ./responses.yaml#/InternalError
+    PlanForbidden:
+      $ref: ./responses.yaml#/PlanForbidden
+    PlanNotFound:
+      $ref: ./responses.yaml#/PlanNotFound
+    PlanRateLimited:
+      $ref: ./responses.yaml#/PlanRateLimited
+    BillingUnreachable:
+      $ref: ./responses.yaml#/BillingUnreachable
+  schemas:
+    ApiError:
+      $ref: ./schemas/common.yaml#/ApiError
+    HealthResponse:
+      $ref: ./schemas/system.yaml#/HealthResponse
+    BrowserLink:
+      $ref: ./schemas/system.yaml#/BrowserLink
+    ShutdownResponse:
+      $ref: ./schemas/system.yaml#/ShutdownResponse
+    SystemDiagnostics:
+      $ref: ./schemas/system.yaml#/SystemDiagnostics
+    SystemInfo:
+      $ref: ./schemas/system.yaml#/SystemInfo
+    SystemCapabilities:
+      $ref: ./schemas/system.yaml#/SystemCapabilities
+    SchemaStatus:
+      $ref: ./schemas/system.yaml#/SchemaStatus
+    ScreencastWatch:
+      $ref: ./schemas/screencasts.yaml#/ScreencastWatch
+    ScreencastWatchMessage:
+      $ref: ./schemas/screencasts.yaml#/ScreencastWatchMessage
+    ScreencastFrameHeader:
+      $ref: ./schemas/screencasts.yaml#/ScreencastFrameHeader
+    CockpitStats:
+      $ref: ./schemas/cockpit.yaml#/CockpitStats
+    CockpitStatsWindow:
+      $ref: ./schemas/cockpit.yaml#/CockpitStatsWindow
+    FeedbackInviteOutcome:
+      $ref: ./schemas/feedback.yaml#/FeedbackInviteOutcome
+    FeedbackInvitation:
+      $ref: ./schemas/feedback.yaml#/FeedbackInvitation
+    RecordFeedbackInviteRequest:
+      $ref: ./schemas/feedback.yaml#/RecordFeedbackInviteRequest
+    TelemetryState:
+      $ref: ./schemas/settings.yaml#/TelemetryState
+    UpdateTelemetryRequest:
+      $ref: ./schemas/settings.yaml#/UpdateTelemetryRequest
+    AgentSettings:
+      $ref: ./schemas/settings.yaml#/AgentSettings
+    UpdateAgentSettingsRequest:
+      $ref: ./schemas/settings.yaml#/UpdateAgentSettingsRequest
+    SessionStatus:
+      $ref: ./schemas/sessions.yaml#/SessionStatus
+    SessionStopReason:
+      $ref: ./schemas/sessions.yaml#/SessionStopReason
+    SessionBrowserProfile:
+      $ref: ./schemas/sessions.yaml#/SessionBrowserProfile
+    LiveSessionActivityState:
+      $ref: ./schemas/sessions.yaml#/LiveSessionActivityState
+    LiveSessionState:
+      $ref: ./schemas/sessions.yaml#/LiveSessionState
+    SessionBrowserTab:
+      $ref: ./schemas/sessions.yaml#/SessionBrowserTab
+    SessionTokenUsage:
+      $ref: ./schemas/sessions.yaml#/SessionTokenUsage
+    SessionUltrafastRun:
+      $ref: ./schemas/sessions.yaml#/SessionUltrafastRun
+    SessionPursueStep:
+      $ref: ./schemas/sessions.yaml#/SessionPursueStep
+    SessionPursueRun:
+      $ref: ./schemas/sessions.yaml#/SessionPursueRun
+    SessionSummary:
+      $ref: ./schemas/sessions.yaml#/SessionSummary
+    SessionList:
+      $ref: ./schemas/sessions.yaml#/SessionList
+    SessionDetail:
+      $ref: ./schemas/sessions.yaml#/SessionDetail
+    SessionScreenshot:
+      $ref: ./schemas/sessions.yaml#/SessionScreenshot
+    SessionScreenshotList:
+      $ref: ./schemas/sessions.yaml#/SessionScreenshotList
+    Dispatch:
+      $ref: ./schemas/dispatches.yaml#/Dispatch
+    CancelSessionResponse:
+      $ref: ./schemas/sessions.yaml#/CancelSessionResponse
+    HelpRequestKind:
+      $ref: ./schemas/sessions.yaml#/HelpRequestKind
+    HelpRequest:
+      $ref: ./schemas/sessions.yaml#/HelpRequest
+    ResolveHelpRequest:
+      $ref: ./schemas/sessions.yaml#/ResolveHelpRequest
+    ResolveHelpResponse:
+      $ref: ./schemas/sessions.yaml#/ResolveHelpResponse
+    RecordingMetadata:
+      $ref: ./schemas/recordings.yaml#/RecordingMetadata
+    RecordingTabMetadata:
+      $ref: ./schemas/recordings.yaml#/RecordingTabMetadata
+    RecordingSegmentMetadata:
+      $ref: ./schemas/recordings.yaml#/RecordingSegmentMetadata
+    AppendRecordingEventsResponse:
+      $ref: ./schemas/recordings.yaml#/AppendRecordingEventsResponse
+    ToolEvent:
+      $ref: ./schemas/sessions.yaml#/ToolEvent
+    Harness:
+      $ref: ./schemas/connections.yaml#/Harness
+    Connection:
+      $ref: ./schemas/connections.yaml#/Connection
+    ConnectionList:
+      $ref: ./schemas/connections.yaml#/ConnectionList
+    ClaudeDesktopExtension:
+      $ref: ./schemas/claude_desktop.yaml#/ClaudeDesktopExtension
+    ClaudeDesktopInstallStatus:
+      $ref: ./schemas/claude_desktop.yaml#/ClaudeDesktopInstallStatus
+    ClaudeDesktopInstallResult:
+      $ref: ./schemas/claude_desktop.yaml#/ClaudeDesktopInstallResult
+    AuditRetentionMode:
+      $ref: ./schemas/audit.yaml#/AuditRetentionMode
+    AuditRetention:
+      $ref: ./schemas/audit.yaml#/AuditRetention
+    AuditStorageUsage:
+      $ref: ./schemas/audit.yaml#/AuditStorageUsage
+    AuditStorageState:
+      $ref: ./schemas/audit.yaml#/AuditStorageState
+    SetAuditRetentionRequest:
+      $ref: ./schemas/audit.yaml#/SetAuditRetentionRequest
+    AuditCleanupResult:
+      $ref: ./schemas/audit.yaml#/AuditCleanupResult
+    AuditAgent:
+      $ref: ./schemas/audit.yaml#/AuditAgent
+    AuditAgentList:
+      $ref: ./schemas/audit.yaml#/AuditAgentList
+    SkillOrigin:
+      $ref: ./schemas/skills.yaml#/SkillOrigin
+    Skill:
+      $ref: ./schemas/skills.yaml#/Skill
+    SkillList:
+      $ref: ./schemas/skills.yaml#/SkillList
+    SkillRun:
+      $ref: ./schemas/skills.yaml#/SkillRun
+    SkillRunList:
+      $ref: ./schemas/skills.yaml#/SkillRunList
+    SkillDetail:
+      $ref: ./schemas/skills.yaml#/SkillDetail
+    SkillTokenSavings:
+      $ref: ./schemas/skills.yaml#/SkillTokenSavings
+    SkillUltrafastStatus:
+      $ref: ./schemas/skills.yaml#/SkillUltrafastStatus
+    SkillUltrafast:
+      $ref: ./schemas/skills.yaml#/SkillUltrafast
+    SkillUltrafastRunsMode:
+      $ref: ./schemas/skills.yaml#/SkillUltrafastRunsMode
+    SkillUltrafastAlwaysWith:
+      $ref: ./schemas/skills.yaml#/SkillUltrafastAlwaysWith
+    SkillUltrafastChoiceVia:
+      $ref: ./schemas/skills.yaml#/SkillUltrafastChoiceVia
+    SkillUltrafastRuns:
+      $ref: ./schemas/skills.yaml#/SkillUltrafastRuns
+    SkillFlowSource:
+      $ref: ./schemas/skills.yaml#/SkillFlowSource
+    SkillRunMode:
+      $ref: ./schemas/skills.yaml#/SkillRunMode
+    SkillCreate:
+      $ref: ./schemas/skills.yaml#/SkillCreate
+    SkillUpdate:
+      $ref: ./schemas/skills.yaml#/SkillUpdate
+    SkillDraftEffects:
+      $ref: ./schemas/skills.yaml#/SkillDraftEffects
+    SkillDraftConfidence:
+      $ref: ./schemas/skills.yaml#/SkillDraftConfidence
+    SkillDraftInputKind:
+      $ref: ./schemas/skills.yaml#/SkillDraftInputKind
+    SkillDraftInput:
+      $ref: ./schemas/skills.yaml#/SkillDraftInput
+    SkillDraft:
+      $ref: ./schemas/skills.yaml#/SkillDraft
+    SkillDraftState:
+      $ref: ./schemas/skills.yaml#/SkillDraftState
+    SkillDraftFailureCode:
+      $ref: ./schemas/skills.yaml#/SkillDraftFailureCode
+    SkillDraftLimitScope:
+      $ref: ./schemas/skills.yaml#/SkillDraftLimitScope
+    SkillDraftFailure:
+      $ref: ./schemas/skills.yaml#/SkillDraftFailure
+    SkillDraftStatus:
+      $ref: ./schemas/skills.yaml#/SkillDraftStatus
+    DirectorySkill:
+      $ref: ./schemas/skills.yaml#/DirectorySkill
+    DirectorySkillList:
+      $ref: ./schemas/skills.yaml#/DirectorySkillList
+    DirectorySkillDetail:
+      $ref: ./schemas/skills.yaml#/DirectorySkillDetail
+    PlanStatus:
+      $ref: ./schemas/plan.yaml#/PlanStatus
+    Plan:
+      $ref: ./schemas/plan.yaml#/Plan
+    PlanTrialKind:
+      $ref: ./schemas/plan.yaml#/PlanTrialKind
+    PriceInterval:
+      $ref: ./schemas/plan.yaml#/PriceInterval
+    PlanPrice:
+      $ref: ./schemas/plan.yaml#/PlanPrice
+    PricedPlan:
+      $ref: ./schemas/plan.yaml#/PricedPlan
+    PlanPricing:
+      $ref: ./schemas/plan.yaml#/PlanPricing
+    StartPlanCheckoutRequest:
+      $ref: ./schemas/plan.yaml#/StartPlanCheckoutRequest
+    PlanCheckout:
+      $ref: ./schemas/plan.yaml#/PlanCheckout
+    PlanCheckoutPhase:
+      $ref: ./schemas/plan.yaml#/PlanCheckoutPhase
+    PlanCheckoutStatus:
+      $ref: ./schemas/plan.yaml#/PlanCheckoutStatus
+    PlanComputer:
+      $ref: ./schemas/plan.yaml#/PlanComputer
+    PlanKey:
+      $ref: ./schemas/plan.yaml#/PlanKey
+    ActivatePlanKeyRequest:
+      $ref: ./schemas/plan.yaml#/ActivatePlanKeyRequest
+    RenamePlanComputerRequest:
+      $ref: ./schemas/plan.yaml#/RenamePlanComputerRequest
+    PlanKeyChange:
+      $ref: ./schemas/plan.yaml#/PlanKeyChange
+    PlanKeyFullError:
+      $ref: ./schemas/plan.yaml#/PlanKeyFullError
+    PlanRateLimitedError:
+      $ref: ./schemas/plan.yaml#/PlanRateLimitedError
+    CancelPlanRequest:
+      $ref: ./schemas/plan.yaml#/CancelPlanRequest
+    PlanPortalFlow:
+      $ref: ./schemas/plan.yaml#/PlanPortalFlow
+    PlanPortalRequest:
+      $ref: ./schemas/plan.yaml#/PlanPortalRequest
+    PlanPortal:
+      $ref: ./schemas/plan.yaml#/PlanPortal
+    PlanSavings:
+      $ref: ./schemas/plan.yaml#/PlanSavings
+    PlanSavingsMeter:
+      $ref: ./schemas/plan.yaml#/PlanSavingsMeter
+    PlanSavingsPeriod:
+      $ref: ./schemas/plan.yaml#/PlanSavingsPeriod
+    PlanSavingsPeriods:
+      $ref: ./schemas/plan.yaml#/PlanSavingsPeriods
+    PlanSavingsSite:
+      $ref: ./schemas/plan.yaml#/PlanSavingsSite

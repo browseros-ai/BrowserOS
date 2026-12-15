@@ -73,7 +73,6 @@
               "browseros/features/smart-nudges",
               "browseros/features/use-with-claude-code",
               "browseros/features/sync-to-cloud",
-              "browseros/features/ad-blocking",
               "browseros/features/vertical-tabs"
             ]
           },
@@ -105,7 +104,11 @@
     },
     {
       "source": "/features/ad-blocking",
-      "destination": "/browseros/features/ad-blocking"
+      "destination": "/browseros/onboarding"
+    },
+    {
+      "source": "/browseros/features/ad-blocking",
+      "destination": "/browseros/onboarding"
     },
     {
       "source": "/features/bring-your-own-llm",

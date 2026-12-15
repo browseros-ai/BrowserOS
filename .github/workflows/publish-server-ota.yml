@@ -254,7 +254,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          uv run --project packages/browseros browseros ota server release \
+          uv run --project tools/build browseros ota server release \
             --version "$VERSION" \
             --release-sha "$RELEASE_SHA" \
             --channel alpha \
@@ -276,7 +276,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          uv run --project packages/browseros browseros ota server release \
+          uv run --project tools/build browseros ota server release \
             --version "$VERSION" \
             --release-sha "$RELEASE_SHA" \
             --channel alpha \
@@ -294,7 +294,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          uv run --project packages/browseros browseros ota server release \
+          uv run --project tools/build browseros ota server release \
             --version "$VERSION" \
             --release-sha "$RELEASE_SHA" \
             --channel alpha \
@@ -331,6 +331,15 @@ jobs:
           fetch-depth: 0
           ref: ${{ inputs.release_sha }}
 
+      # The checked-out ref may predate the move and cannot supply a new helper.
+      - name: Locate agent workspace
+        shell: bash
+        run: |
+          dir=agent
+          if [[ ! -f "$dir/package.json" ]]; then dir="packages/browseros-$dir"; fi
+          test -f "$dir/package.json"
+          echo "AGENT_DIR=$dir" >> "$GITHUB_ENV"
+
       - uses: actions/download-artifact@v7
         with:
           pattern: server-ota-fragment-${{ inputs.product }}-*
@@ -358,7 +367,7 @@ jobs:
             fi
             fragments+=(--fragment "$platform=$fragment")
           done
-          uv run --project packages/browseros browseros ota server assemble-appcast \
+          uv run --project tools/build browseros ota server assemble-appcast \
             --version "$VERSION" \
             --channel alpha \
             --product "$PRODUCT" \
@@ -371,14 +380,14 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          packages/browseros-agent/scripts/release/commit-update-snapshot.sh \
+          "$AGENT_DIR/scripts/release/commit-update-snapshot.sh" \
             "$DEFAULT_BRANCH" \
             "chore(release): snapshot ${PRODUCT} server alpha v${VERSION}" \
             "$SNAPSHOT_PATH"
 
       - name: Publish committed alpha appcast
         if: inputs.state_owner != 'suite'
-        working-directory: packages/browseros
+        working-directory: tools/build
         env:
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
