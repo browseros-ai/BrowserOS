@@ -446,7 +446,6 @@ def _find_generic_app_entitlements(
         entitlements_dirs.extend(
             [
                 join_paths(root_dir, "entitlements"),
-                join_paths(root_dir, "entitlements"),
                 join_paths(app_path.parent.parent.parent, "chrome", "app"),
             ]
         )
