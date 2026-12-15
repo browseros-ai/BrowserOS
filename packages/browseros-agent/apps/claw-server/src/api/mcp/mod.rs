@@ -1,4 +1,5 @@
 pub mod captcha;
+mod context_stamp;
 pub mod dispatch;
 pub mod distill;
 pub mod effects;

@@ -1670,6 +1670,13 @@ impl ServerHandler for ClawMcpService {
             } else {
                 None
             };
+            let stamp_scope = (!self.mode().is_hosted()
+                && !self.catalog[tool_index].metadata.manages_target)
+                .then(|| match view.as_ref().map(BrowserView::scope) {
+                    Some(Ok(scope)) => Some(scope.cloned()),
+                    _ => None,
+                })
+                .flatten();
             let target_store: Arc<dyn TargetStore> = Arc::new(ClawTargetStore {
                 bindings: self.state.targets.clone(),
                 session: started.session.id().clone(),
@@ -1717,7 +1724,14 @@ impl ServerHandler for ClawMcpService {
                 self.state.clone(),
                 self.output_files.clone(),
             );
-            dispatch_tool_call(call).await
+            let result = dispatch_tool_call(call).await;
+            match stamp_scope {
+                Some(scope) => {
+                    self.stamp_result(started.session.as_ref(), scope.as_ref(), result)
+                        .await
+                }
+                None => result,
+            }
         };
 
         let finished = finish_tool_call(
@@ -1760,6 +1774,50 @@ impl ServerHandler for ClawMcpService {
             ));
         }
         Ok(result.into())
+    }
+}
+
+impl ClawMcpService {
+    /// Adds the context stamp to a browser tool's result. The tab group is read after the
+    /// call, so a `tabs new` that just created the task's group names it.
+    async fn stamp_result(
+        &self,
+        session: &Session,
+        scope: Option<&browseros_core::target::CapturedScope>,
+        result: Result<CallToolResult, McpError>,
+    ) -> Result<CallToolResult, McpError> {
+        let Ok(mut call_result) = result else {
+            return result;
+        };
+        let ownership_key = session.convo_id().clone();
+        let ownership = self.state.sessions.ownership();
+        let tab_group = match scope {
+            Some(scope) => ownership
+                .group_for_capture(
+                    &ownership_key,
+                    &scope.binding.intent.browser_profile_id,
+                    scope.placement_window,
+                    scope.binding.revision,
+                )
+                .await
+                .and_then(|group| group.group_ref),
+            None => ownership.tab_group_ref(&ownership_key).await,
+        };
+        let stamp = super::context_stamp::Stamp {
+            profile: scope.map(|scope| super::context_stamp::StampProfile {
+                name: scope.profile.name.clone(),
+                directory: scope.profile.directory.clone(),
+                bound: scope.source == browseros_core::target::TargetSource::Explicit,
+            }),
+            session: session.label().await,
+            tab_group,
+            window: scope
+                .and_then(|scope| scope.placement_window)
+                .map(|window| window.to_string()),
+            observed_at: time::OffsetDateTime::now_utc(),
+        };
+        super::context_stamp::insert(&mut call_result, super::context_stamp::line(&stamp));
+        Ok(call_result)
     }
 }
 
