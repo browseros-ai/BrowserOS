@@ -209,7 +209,7 @@ PY
     uv run --quiet --directory "$REPO_DIR/tools/build" ruff check "$PWD"
   else
     echo "  ruff not run: no uv here. When a ${DOCKER_DIR}/*.py file changed, run it as CI does:"
-    echo "    cd packages/browseros-agent/${DOCKER_DIR} && uv run --directory ../../../../../browseros ruff check \"\$PWD\""
+    echo "    cd packages/browseros-agent/${DOCKER_DIR} && uv run --directory ../../../../../../tools/build ruff check \"\$PWD\""
   fi
 )
 
