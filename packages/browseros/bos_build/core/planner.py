@@ -10,7 +10,7 @@ The step orders produced are golden-tested against the old YAMLs.
 
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import yaml
 
@@ -143,6 +143,51 @@ def plan_runs(
             for arch, steps in _plan_universal_runs(switches, platform)
         ]
     return [(arch, plan(switches, arch, platform)) for arch in switches.architectures]
+
+
+def validate_package_inputs(plans: Sequence[tuple[str, Sequence[str]]]) -> None:
+    """Check the complete timeline, including steps a strict resume must prove."""
+    # Only the universal planner shares one prepared tree across architectures.
+    # No other run inherits preparation, compiled output or an installer.
+    universal = tuple(arch for arch, _ in plans) == ("arm64", "x64", "universal")
+    compiled = set()
+    for arch, steps in plans:
+        shared = universal and arch == "x64" and "arm64" in compiled
+        merge = universal and arch == "universal" and compiled == {"arm64", "x64"}
+        if _check_package_run(steps, shared=shared, merge=merge):
+            compiled.add(arch)
+
+
+def _check_package_run(steps: Sequence[str], *, shared: bool, merge: bool) -> bool:
+    """A release pin covers both patch sets and the actual binary being packaged."""
+    series = prepared = shared
+    built = installer = False
+    for step in steps:
+        if step in ("clean", "git_setup", "source_checkout", "source_sync"):
+            series = prepared = built = installer = False
+        elif step == "series_patches":
+            series, prepared = True, False
+        elif step == "patches":
+            prepared = series
+        elif step == "compile":
+            if not prepared:
+                raise ValueError(
+                    "Release evidence requires series_patches and patches before compile"
+                )
+            # chrome and chromedriver are compile targets. An installer left
+            # by an earlier compile cannot supply either Windows package.
+            built, installer = True, False
+        elif step == "merge_universal":
+            built, installer = merge, False
+        elif step in ("sign_windows", "mini_installer"):
+            installer = built
+        elif step.startswith("package_") and not built:
+            raise ValueError("Release packaging requires a compile or verified resume")
+        elif step == "package_windows" and not installer:
+            raise ValueError(
+                "Run sign_windows or mini_installer after compile before package_windows"
+            )
+    return built
 
 
 def _plan_universal_runs(

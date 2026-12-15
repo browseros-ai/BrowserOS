@@ -481,6 +481,24 @@ class LaneManifestCliTest(unittest.TestCase):
         self.assertIn("separate Git clone", combined(result))
         self.execute.assert_not_called()
 
+    def test_partial_local_builds_do_not_issue_evidence(self):
+        self._commit(self.package.patch_root, "patches")
+        for product in ("browseros", "browserclaw"):
+            args = (
+                "--preset", "release", "--product", product, "--arch", "x64",
+                "--chromium-src", str(self.root), "--patch-root", str(self.package.patch_root),
+                "--skip", "series_patches,patches",
+            )
+            local = invoke(*args, "--no-upload")
+            self.assertEqual(local.exit_code, 0, combined(local))
+            runs = self.execute.call_args.args[0]
+            self.assertEqual(runs[0][0].patches_sha, "")
+            self.execute.reset_mock()
+            release = invoke(*args, "--upload")
+            self.assertEqual(release.exit_code, 1, combined(release))
+            self.assertIn("before compile", combined(release))
+            self.execute.assert_not_called()
+
     def test_upload_only_rechecks_the_clean_no_upload_build_in_a_new_context(self):
         first = self._commit(self.package.patch_root, "build")
 

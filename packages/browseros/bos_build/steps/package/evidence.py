@@ -28,6 +28,8 @@ class PackageEvidence:
     filename: str
     size: int
     sha256: str
+    # Older local records could be issued without patch or installer production.
+    schema: str = "browseros-package-build-v2"
 
 
 def published_source_sha() -> str:

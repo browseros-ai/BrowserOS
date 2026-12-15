@@ -29,7 +29,7 @@ class MiniInstallerModule(Step):
     step that package_windows requires.
     """
 
-    produces = []
+    produces = ["mini_installer"]
     requires = []
     description = "Build unsigned mini_installer.exe (CI builds without signing)"
 
@@ -46,6 +46,10 @@ class MiniInstallerModule(Step):
     def execute(self, context: Context) -> None:
         if not build_mini_installer(context):
             raise RuntimeError("Failed to build mini_installer")
+        # Resume hashes registered outputs. Unsigned builds need the same
+        # installer-byte check as the signed_installer from sign_windows.
+        installer = join_paths(context.chromium_src, context.out_dir, "mini_installer.exe")
+        context.artifact_registry.add("mini_installer", installer)
 
 
 @step("package_windows", phase="package", platforms=("windows",))
@@ -64,6 +68,15 @@ class WindowsPackageModule(Step):
 
         if not mini_installer_path.exists():
             raise ValidationError(f"mini_installer.exe not found: {mini_installer_path}")
+        if context.patches_sha and (
+            mini_installer_path.is_symlink()
+            or not mini_installer_path.is_file()
+            or not any(
+                context.artifact_registry.get(name) == mini_installer_path
+                for name in ("signed_installer", "mini_installer")
+            )
+        ):
+            raise ValidationError("Release packaging requires a verified Windows installer")
         if not winsparkle_path.exists():
             raise ValidationError(
                 f"WinSparkle.dll not found: {winsparkle_path}. "

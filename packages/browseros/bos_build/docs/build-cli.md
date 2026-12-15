@@ -152,8 +152,16 @@ output. Keep both files for upload retries, including after a clean
 source SHA, patch commit, size and SHA-256 of every selected file before
 writing a receipt or uploading anything. If evidence is missing or stale,
 rebuild with the intended inputs. Packaging alone cannot establish the
-origin of an existing binary. A preset resumed with `--from` checks the
-original patch commit in the earlier steps' checkpoints.
+origin of an existing binary.
+
+To produce release evidence, run `series_patches` and `patches` in that
+order before `compile`. Universal macOS builds prepare the shared tree
+once before compiling both architectures. On Windows, `sign_windows`
+or `mini_installer` must produce the installer after compilation. A preset
+resumed with `--from` verifies the skipped steps' original patch commit,
+prepared tree and output digests, including the Windows installer. Use
+`--no-upload` without a lane manifest for local experiments that skip
+these inputs. Such packages cannot be uploaded later.
 
 Source-mode lane manifests record the public `candidate_sha` and the private
 `patches_sha`. The latter identifies the Chromium pin and all patch sets.

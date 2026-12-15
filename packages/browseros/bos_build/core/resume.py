@@ -11,7 +11,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 import yaml
 
@@ -116,17 +116,33 @@ def validate_resume_before_execution(
         state.full_arch_plans, state.resume_from
     ):
         ctx = contexts.get(arch) or _context_for_arch(base_ctx, arch)
-        latest_mutation = _latest_mutation_step(completed_steps)
-        for step_name in completed_steps:
-            checkpoint = _validated_checkpoint(
-                ctx,
-                step_name,
-                state,
-                validate_chromium_mutation=step_name == latest_mutation
-                or step_name not in _CHROMIUM_MUTATION_STEPS,
-            )
-            if arch in contexts:
+        checkpoints = _validated_history(ctx, state, completed_steps)
+        if arch in contexts:
+            for checkpoint in checkpoints:
                 _restore_registry(contexts[arch], checkpoint)
+
+
+def _validated_history(
+    ctx: Context, state: ResumeState, steps: Sequence[str]
+) -> Iterator[Mapping[str, Any]]:
+    # Signing rewrites the compiled app in place. Verify the signed bytes
+    # first, then supersede only that exact path's pre-signing digest. Restore
+    # the registry in execution order so downstream outputs still win.
+    latest = _latest_mutation_step(steps)
+    signed_app = None
+    history = []
+    for name in reversed(steps):
+        checkpoint = _validated_checkpoint(
+            ctx, name, state, signed_app=signed_app,
+            validate_chromium_mutation=(
+                name == latest or name not in _CHROMIUM_MUTATION_STEPS
+            ),
+        )
+        if ctx.patches_sha and name in ("sign_windows", "sign_macos"):
+            key = "built_app" if name == "sign_windows" else "signed_app"
+            signed_app = _require_attested_path(checkpoint, key, ctx.architecture, name)
+        history.append(checkpoint)
+    return reversed(history)
 
 
 def validate_universal_inputs(ctx: Context, architectures: Sequence[str]) -> None:
@@ -378,7 +394,8 @@ def _resource_identity(ctx: Context) -> dict[str, Any]:
 def _registry_entries(ctx: Context, step: Step) -> list[dict[str, Any]]:
     names = set(step.produces)
     step_name = step.name or step.__class__.__name__
-    if step_name == "package_windows":
+    if step_name in ("sign_windows", "package_windows"):
+        # sign_windows changes chrome.exe in place, before building the installer.
         names.add("built_app")
     if step_name == "bundled_extensions":
         names.add("common_manifest_digest")
@@ -487,6 +504,7 @@ def _validated_checkpoint(
     step_name: str,
     state: ResumeState,
     *,
+    signed_app: Path | None = None,
     validate_chromium_mutation: bool = True,
 ) -> Mapping[str, Any]:
     path = checkpoint_path(ctx, step_name)
@@ -511,7 +529,17 @@ def _validated_checkpoint(
     _validate_checkpoint_identity(ctx, step_name, state, document)
     _validate_chromium_checkout(ctx, step_name, document)
     for entry in document.get("registry", []):
+        if (
+            signed_app is not None
+            and step_name in ("compile", "merge_universal")
+            and isinstance(entry, dict)
+            and entry.get("name") == "built_app"
+            and entry.get("path") == str(signed_app)
+        ):
+            continue
         _validate_registry_entry(ctx.architecture, step_name, entry)
+    if ctx.patches_sha:
+        _require_release_inputs(ctx, step_name, document)
     for snapshot in document.get("snapshots", []):
         _validate_snapshot(
             ctx.architecture,
@@ -520,6 +548,25 @@ def _validated_checkpoint(
             validate_chromium_mutation=validate_chromium_mutation,
         )
     return document
+
+
+def _require_release_inputs(ctx: Context, name: str, checkpoint: Mapping[str, Any]) -> None:
+    """Older checkpoints may name a step without proving its output bytes."""
+    if name in ("series_patches", "patches") and not any(
+        isinstance(snapshot, dict)
+        and snapshot.get("kind") == "chromium_mutation"
+        and snapshot.get("root") == str(ctx.chromium_src)
+        for snapshot in checkpoint.get("snapshots", [])
+    ):
+        raise _mismatch(ctx.architecture, name, "missing prepared Chromium tree")
+    if name in ("compile", "merge_universal"):
+        _require_attested_path(checkpoint, "built_app", ctx.architecture, name)
+    if name in ("sign_windows", "mini_installer"):
+        key = "signed_installer" if name == "sign_windows" else "mini_installer"
+        path = _require_attested_path(checkpoint, key, ctx.architecture, name)
+        expected = ctx.chromium_src / ctx.out_dir / "mini_installer.exe"
+        if path != expected or path.is_symlink() or not path.is_file():
+            raise _mismatch(ctx.architecture, name, "installer path mismatch")
 
 
 def _validate_checkpoint_identity(
@@ -665,15 +712,15 @@ def _require_attested_path(
     artifact_name: str,
     arch: str,
     step_name: str,
-) -> None:
+) -> Path:
+    """Retrieve a required path after _validated_checkpoint checked its digest."""
     for entry in checkpoint.get("registry", []):
         if (
             isinstance(entry, dict)
             and entry.get("name") == artifact_name
             and entry.get("kind") == "path"
         ):
-            _validate_registry_entry(arch, step_name, entry)
-            return
+            return Path(str(entry["path"]))
     raise _mismatch(arch, step_name, f"missing attested {artifact_name}")
 
 

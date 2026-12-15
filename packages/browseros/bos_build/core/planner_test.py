@@ -15,6 +15,7 @@ from bos_build.core.planner import (
     required_env,
     slice_from,
     slice_runs_from,
+    validate_package_inputs,
 )
 
 RELEASE = Switches(preset="release")
@@ -358,6 +359,50 @@ class SwitchesTest(unittest.TestCase):
             ["arm64", "x64"],
         )
         self.assertEqual(runs[2][1][0], "merge_universal")
+
+
+class PackageInputPlanTest(unittest.TestCase):
+    def plans(self, product, platform, arch="x64", **kwargs):
+        switches = Switches(
+            product=product, architectures=(arch,), clean=False, provision="none",
+            upload=True, **kwargs,
+        )
+        return plan_runs(switches, platform)
+
+    def test_each_windows_flavor_requires_its_installer_producer(self):
+        for product in ("browseros", "browserclaw"):
+            for sign, producer in ((True, "sign_windows"), (False, "mini_installer")):
+                with self.subTest(product=product, producer=producer):
+                    validate_package_inputs(self.plans(product, "windows", sign=sign))
+                    skipped = self.plans(product, "windows", sign=sign, skip=(producer,))
+                    with self.assertRaisesRegex(ValueError, "sign_windows or mini_installer"):
+                        validate_package_inputs(skipped)
+
+    def test_both_patch_steps_precede_compile_including_shared_universal_prep(self):
+        targets = (("windows", "x64"), ("linux", "x64"), ("macos", "universal"))
+        for product in ("browseros", "browserclaw"):
+            for platform, arch in targets:
+                for mode in ("source", "published"):
+                    with self.subTest(product=product, arch=arch, platform=platform, mode=mode):
+                        plans = self.plans(product, platform, arch, resource_mode=mode)
+                        validate_package_inputs(plans)
+                        for step in ("series_patches", "patches"):
+                            skipped = self.plans(
+                                product, platform, arch, resource_mode=mode, skip=(step,)
+                            )
+                            with self.assertRaisesRegex(ValueError, "before compile"):
+                                validate_package_inputs(skipped)
+
+    def test_direct_module_order_cannot_reuse_old_preparation_or_installer(self):
+        for steps in (
+            "compile series_patches patches sign_windows",
+            "series_patches patches clean compile mini_installer",
+            "series_patches patches sign_windows compile",
+            "series_patches patches compile mini_installer compile",
+            "series_patches patches compile",
+        ):
+            with self.subTest(steps=steps), self.assertRaises(ValueError):
+                validate_package_inputs([("x64", [*steps.split(), "package_windows"])])
 
 
 class SkipTest(unittest.TestCase):

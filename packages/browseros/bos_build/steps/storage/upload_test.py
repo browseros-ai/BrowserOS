@@ -68,6 +68,23 @@ def _upload_ctx(
 
 
 class UploadMetadataTest(unittest.TestCase):
+    def test_unverified_repackage_cannot_inherit_an_earlier_record(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.dict("os.environ", {"BROWSEROS_DEFER_R2_UPLOAD": "1"}),
+            mock.patch("bos_build.steps.storage.upload.IS_MACOS", return_value=True),
+        ):
+            root = Path(tmp)
+            ctx = _upload_ctx(root)
+            package = root / "BrowserOS_v1.2.3_arm64.dmg"
+            package.write_bytes(b"same bytes")
+            record_package_evidence(ctx, package)
+            ctx.patches_sha = ""
+            record_package_evidence(ctx, package)
+            with self.assertRaisesRegex(ValueError, "Missing or invalid build evidence"):
+                upload_release_artifacts(_upload_ctx(root))
+            self.assertFalse((root / "release.json").exists())
+
     def test_retry_requires_the_original_build_pin_and_bytes_before_any_upload(self):
         for product, prefix in (("browseros", "BrowserOS"), ("browserclaw", "BrowserOS_neo")):
             with (

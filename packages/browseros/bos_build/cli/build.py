@@ -6,7 +6,7 @@ import re
 import subprocess
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Callable, List, Optional, Sequence, Tuple
+from typing import Callable, List, Optional, Tuple
 
 import typer
 
@@ -26,6 +26,7 @@ from ..core.planner import (
     preflight,
     required_env,
     slice_runs_from,
+    validate_package_inputs,
 )
 from ..core.resume import (
     ResumeValidationError,
@@ -429,15 +430,6 @@ def main(
         raise typer.Exit(1)
 
 
-def _check_package_plan(steps: Sequence[str], *, preset: bool) -> None:
-    """Only a compile or a checkpoint-verified universal merge can supply binaries."""
-    for name in steps:
-        if name == "compile" or (preset and name == "merge_universal"):
-            return
-        if name.startswith("package_"):
-            raise ValueError("Release packaging requires a compile or verified resume")
-
-
 def _pin_build_inputs(runs: List[Tuple[Context, List[str]]], writing_lane: bool) -> None:
     """Freeze one patch revision before any architecture starts producing bytes."""
     required = writing_lane or any("upload" in steps for _, steps in runs)
@@ -451,9 +443,10 @@ def _pin_build_inputs(runs: List[Tuple[Context, List[str]]], writing_lane: bool)
             # Repackaging an arbitrary binary from disk cannot establish its
             # origin. A sliced preset proves skipped steps via resume checkpoints.
             state = first.resume_state
-            plans = state.full_arch_plans if state else runs
-            for _, steps in plans:
-                _check_package_plan(steps, preset=state is not None)
+            plans = state.full_arch_plans if state else [
+                (ctx.architecture, steps) for ctx, steps in runs
+            ]
+            validate_package_inputs(plans)
         patches_sha = release_patches_sha(first.get_patch_root())
     except ValueError:
         if required:
