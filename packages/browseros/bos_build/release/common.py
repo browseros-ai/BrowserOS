@@ -10,6 +10,7 @@ from ..lib.env import EnvConfig
 from ..lib.utils import log_warning
 from ..core.products import ProductDescriptor, default_product_descriptor
 from ..lib.r2 import get_release_json, get_r2_client, BOTO3_AVAILABLE
+from ..patchkit.checkout import require_patches_sha
 
 PLATFORMS = ["macos", "win", "linux"]
 PLATFORM_DISPLAY_NAMES = {"macos": "macOS", "win": "Windows", "linux": "Linux"}
@@ -339,12 +340,32 @@ def generate_appcast_item(
 </item>"""
 
 
+def require_receipt_patches_sha(
+    metadata: Dict[str, Dict],
+    expected_patches_sha: str | None = None,
+) -> str:
+    """Require one verified patch revision across the selected platform receipts."""
+    revisions = {
+        require_patches_sha(release.get("patches_sha")) for release in metadata.values()
+    }
+    if expected_patches_sha is not None:
+        revisions.add(require_patches_sha(expected_patches_sha))
+    if not metadata or len(revisions) != 1:
+        raise ValueError("Release metadata patches_sha mismatch")
+    return revisions.pop()
+
+
 def generate_release_notes(
     version: str,
     metadata: Dict[str, Dict],
     product: Optional[ProductDescriptor] = None,
 ) -> str:
-    """Generate markdown release notes from metadata"""
+    """Render notes for current releases or an entirely historical set of receipts."""
+    # This exported renderer also serves readers of pre-split releases. Draft
+    # writers validate evidence separately, before any GitHub operation.
+    patches = ""
+    if any("patches_sha" in receipt for receipt in metadata.values()):
+        patches = f"Chromium patches: `{require_receipt_patches_sha(metadata)}`\n\n"
     product = product or default_product_descriptor()
     chromium_version = "unknown"
     for platform in PLATFORMS:
@@ -356,7 +377,7 @@ def generate_release_notes(
 
 Chromium version: {chromium_version}
 
-### Downloads
+{patches}### Downloads
 
 """
     for platform in PLATFORMS:

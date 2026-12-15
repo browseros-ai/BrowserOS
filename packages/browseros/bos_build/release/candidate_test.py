@@ -583,11 +583,12 @@ class CandidateMergeTest(unittest.TestCase):
         self.backend = FakeBackend()
         self.record = candidate_record()
         self.gate = {
-            "schema": "browseros-release-gate-v1",
+            "schema": "browseros-release-gate-v2",
             "passed": True,
             "product": self.record.product,
             "parent_sha": self.record.parent_sha,
             "candidate_sha": self.record.candidate_sha,
+            "patches_sha": "a" * 40,
             "browser_version": self.record.browser_version,
             "component_versions": dict(self.record.component_versions),
             "common_manifest_digest": "4" * 64,

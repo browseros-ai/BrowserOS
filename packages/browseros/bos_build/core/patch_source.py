@@ -34,13 +34,7 @@ def load_external_patch_version(root: Path) -> tuple[str, dict[str, str]]:
     try:
         # Local overrides may resolve a link. Links inside the package would
         # let mutable bytes escape the directory fingerprint used for resume.
-        for name in (
-            "CHROMIUM_VERSION",
-            "BASE_COMMIT",
-            "chromium_patches",
-            "v8_patches",
-            "series_patches",
-        ):
+        for name in paths.PATCH_INPUTS:
             path = root / name
             _reject_symlink(path)
             if path.is_dir():

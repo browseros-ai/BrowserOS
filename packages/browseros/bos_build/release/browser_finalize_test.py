@@ -19,6 +19,7 @@ from bos_build.release.lane import ArtifactAttestation, LaneGate
 
 PARENT_SHA = "1" * 40
 CANDIDATE_SHA = "2" * 40
+PATCHES_SHA = "a" * 40
 MERGE_SHA = "3" * 40
 COMPONENTS = {
     "server": "0.0.128",
@@ -67,6 +68,7 @@ def _gate() -> LaneGate:
         product="browseros",
         parent_sha=PARENT_SHA,
         candidate_sha=CANDIDATE_SHA,
+        patches_sha=PATCHES_SHA,
         browser_version="0.31.0",
         component_versions=COMPONENTS,
         common_manifest_digest="4" * 64,
@@ -106,6 +108,7 @@ def _metadata() -> dict[str, dict]:
             "platform": platform,
             "version": "0.31.0",
             "source_sha": CANDIDATE_SHA,
+            "patches_sha": PATCHES_SHA,
             "parent_sha": PARENT_SHA,
             "component_versions": COMPONENTS,
             "common_manifest_digest": "4" * 64,
@@ -164,6 +167,8 @@ class BrowserFinalizationTest(unittest.TestCase):
             {"appcast.xml", "appcast-x86_64.xml", "appcast-win.xml"},
         )
         self.assertEqual(record.draft.target_sha, CANDIDATE_SHA)
+        self.assertEqual(record.patches_sha, PATCHES_SHA)
+        self.assertIn(PATCHES_SHA, record.summary())
         self.assertEqual(record.merge_sha, MERGE_SHA)
         self.assertEqual(len(backend.calls), 1)
         self.assertIn("publish separately", record.summary())
@@ -188,6 +193,8 @@ class BrowserFinalizationTest(unittest.TestCase):
             ("sha256", "9" * 64, "evidence"),
             ("sparkle_signature", "substituted", "evidence"),
             ("source_sha", "9" * 40, "source_sha"),
+            ("patches_sha", "9" * 40, "patches_sha"),
+            ("patches_sha", None, "patches_sha"),
         )
         for field, value, message in mutations:
             with self.subTest(field=field), tempfile.TemporaryDirectory() as tmp:
@@ -207,6 +214,17 @@ class BrowserFinalizationTest(unittest.TestCase):
 
 
 class GitHubDraftBackendTest(unittest.TestCase):
+    def test_historical_receipts_cannot_refresh_a_draft(self) -> None:
+        metadata = _metadata()
+        for receipt in metadata.values():
+            del receipt["patches_sha"]
+        with mock.patch("bos_build.release.browser_finalize.create_github_release") as create:
+            with self.assertRaisesRegex(ValueError, "patches_sha"):
+                GitHubDraftBackend("browseros-ai/BrowserOS").ensure_draft(
+                    _candidate(), metadata
+                )
+        create.assert_not_called()
+
     def test_exact_existing_draft_is_reused_without_asset_transfer(self) -> None:
         expected = sorted(
             filename
@@ -237,7 +255,7 @@ class GitHubDraftBackendTest(unittest.TestCase):
             mock.patch(
                 "bos_build.release.browser_finalize.verify_github_release_target"
             ),
-            mock.patch("bos_build.release.browser_finalize.edit_github_release"),
+            mock.patch("bos_build.release.browser_finalize.edit_github_release") as edit,
             mock.patch(
                 "bos_build.release.browser_finalize.download_file"
             ) as download,
@@ -250,6 +268,7 @@ class GitHubDraftBackendTest(unittest.TestCase):
             ).ensure_draft(_candidate(), _metadata())
 
         self.assertEqual(state.action, "reused")
+        self.assertIn(f"Chromium patches: `{PATCHES_SHA}`", edit.call_args.args[3])
         self.assertEqual(list(state.assets), expected)
         download.assert_not_called()
         upload.assert_not_called()

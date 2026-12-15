@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 
 from ..lib.git import git_output as _git
 from ..lib.git import git_path_records
+from ..lib.paths import PATCH_INPUTS
 
 DEFAULT_REPO = "https://github.com/browseros-ai/chromium-patches.git"
 
@@ -73,18 +74,18 @@ def _require_plain_clone(root: Path) -> None:
         raise ValueError(f"Expected a separate Git clone at {root}")
 
 
-def _pending_work(root: Path) -> str:
+def _pending_work(root: Path, *, include_paths: bool = True) -> str:
     # A normal status may refresh the developer's index even on a refusal.
     changes = _git(
         root, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all"
     )
     if changes:
-        return f"uncommitted changes\n{changes}"
+        return f"uncommitted changes\n{changes}" if include_paths else "uncommitted changes"
     # Status can report a clean tree even with edited files under these flags.
     for entry in git_path_records(root, "ls-files", "-v"):
         if entry[0].islower() or entry[0] == "S":
             flag = "skip-worktree" if entry[0].upper() == "S" else "assume-unchanged"
-            return f"{flag} on {entry[2:]}"
+            return f"{flag} on {entry[2:]}" if include_paths else flag
     return _pending_operation(root / ".git")
 
 
@@ -103,6 +104,40 @@ def _pending_operation(git_dir: Path) -> str:
         if (git_dir / marker).exists():
             return f"git {operation} in progress"
     return ""
+
+
+def require_patches_sha(value: object) -> str:
+    """Validate the canonical Git object ID shared by build and release evidence."""
+    if (
+        not isinstance(value, str)
+        or not re.fullmatch(r"[0-9a-f]{40}", value)
+        or value == "0" * 40
+    ):
+        raise ValueError("patches_sha must be a full Chromium patches commit SHA")
+    return value
+
+
+def release_patches_sha(root: Path) -> str:
+    """Read the commit covering the Chromium pin and patch inputs without fetching."""
+    # Git would otherwise walk up to the public checkout for a copied store.
+    # A hosted runner can have a detached shallow checkout with no origin.
+    try:
+        _require_plain_clone(root)
+        head = _git(root, "rev-parse", "--verify", "HEAD^{commit}")
+        # Keep private status lines out of public build logs. Also check for
+        # extra patch inputs hidden from status by global ignore rules.
+        pending = _pending_work(root, include_paths=False)
+        if not pending and git_path_records(
+            root, "ls-files", "--others", "--", *PATCH_INPUTS,
+        ):
+            pending = "ignored patch inputs"
+        if pending:
+            raise ValueError(
+                f"Release evidence requires a clean Chromium patches checkout ({pending})"
+            )
+    except (OSError, RuntimeError) as exc:
+        raise ValueError("Cannot verify the Chromium patches checkout") from exc
+    return require_patches_sha(head)
 
 
 def _tips(root: Path, namespace: str) -> list[str]:

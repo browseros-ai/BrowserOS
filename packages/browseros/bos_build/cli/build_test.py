@@ -5,6 +5,7 @@ Every invocation scrubs CHROMIUM_SRC/ARCH from the environment, so a
 passing projection test proves the path never needs a chromium checkout.
 """
 
+import json
 import multiprocessing
 import os
 import re
@@ -20,7 +21,6 @@ from typer.testing import CliRunner
 
 from bos_build.browseros import app
 from bos_build.cli.build import (
-    _PlanProjection,
     _execute_runs,
     _parse_toolchain_ids,
     _resolve_preset,
@@ -29,8 +29,14 @@ from bos_build.cli.build import (
 from bos_build.core.checkout_lock import ChromiumCheckoutLock
 from bos_build.core.planner import Switches, plan
 from bos_build.core.resume import ResumeState
+from bos_build.lib.git import git_output
 from bos_build.lib.testing import TEST_PATCH_ROOT, MockBrowserOSRoot, MockChromium
 from bos_build.lib.utils import get_platform, get_platform_arch
+from bos_build.release.lane import LaneManifest
+from bos_build.release.prepared_resources import PreparedResourcesManifest
+from bos_build.steps.package.evidence import record_package_evidence
+from bos_build.steps.package.macos import MacOSPackageModule
+from bos_build.steps.storage.upload import UploadModule
 
 runner = CliRunner()
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
@@ -399,8 +405,6 @@ class ModeGuardTest(_PinnedSourceTest):
         self.assertNotEqual(result.exit_code, 0)
         self.assertIn("lane-manifest", combined(result))
 
-
-class LaneManifestCliTest(_PinnedSourceTest):
     def test_toolchain_identity_parser_rejects_duplicates_and_empty_values(self):
         self.assertEqual(
             _parse_toolchain_ids(["runner=warp", "image=macos-15"]),
@@ -410,36 +414,173 @@ class LaneManifestCliTest(_PinnedSourceTest):
             with self.subTest(values=values), self.assertRaises(ValueError):
                 _parse_toolchain_ids(values)
 
+
+class LaneManifestCliTest(unittest.TestCase):
+    """Run real source planning and evidence writing around a stubbed native build."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(scrubbed_env())
+        self.package = MockBrowserOSRoot(
+            self.root / "packages" / "browseros", chromium_version="158.0.8127.18"
+        )
+        self.enterContext(
+            mock.patch("bos_build.lib.paths.get_package_root", return_value=self.package.root)
+        )
+        (self.root / ".gitignore").write_text("chromium/\n")
+        self.candidate = self._commit(self.root, "public")
+        self.destination = self.root / "lane.json"
+        self.execute = self.enterContext(
+            mock.patch("bos_build.cli.build._execute_runs_with_checkout_lock")
+        )
+
+    def _commit(self, repo, message):
+        git_output(repo, "init", "-q")
+        git_output(repo, "add", "-A")
+        git_output(
+            repo, "-c", "user.name=Test", "-c", "user.email=test@example.org",
+            "commit", "--no-gpg-sign", "--allow-empty", "-qm", message,
+        )
+        return git_output(repo, "rev-parse", "HEAD")
+
+    def _build(self):
+        return invoke(
+            "--preset", "release", "--resource-mode", "source",
+            "--prepared-resources", str(self.root),
+            "--chromium-src", str(self.root), "--lane-manifest", str(self.destination),
+            "--toolchain-id", "runner=warp", "--no-upload",
+        )
+
     def test_successful_source_build_writes_lane_manifest(self):
-        context = SimpleNamespace(resource_mode="source")
-        projection = _PlanProjection(
-            header=[],
-            arch_plans=[("x64", ["compile"])],
-            build_runs=lambda: [(context, ["compile"])],
+        patches_sha = self._commit(self.package.patch_root, "patches")
+        common = PreparedResourcesManifest(
+            product="browseros", parent_sha="1" * 40, source_sha=self.candidate,
+            browser_version="0.31.0", component_versions={"server": "0.0.128"}, files={},
+        )
+        (self.root / "prepared-resources.json").write_text(common.to_json())
+        installer = self.root / "BrowserOS_v0.31.0_x64_installer.exe"
+        installer.write_bytes(b"fixture")
+        self.execute.side_effect = lambda runs, **_: record_package_evidence(
+            runs[-1][0], installer
         )
         with (
-            tempfile.TemporaryDirectory() as tmp,
-            scrubbed_env(),
-            mock.patch("bos_build.cli.build._resolve_preset", return_value=projection),
-            mock.patch("bos_build.cli.build._execute_runs_with_checkout_lock"),
-            mock.patch("bos_build.cli.build.write_lane_manifest") as write_lane,
+            mock.patch("bos_build.release.lane.get_platform", return_value="windows"),
+            mock.patch("bos_build.release.lane.detect_artifacts", return_value=[installer]),
         ):
-            destination = Path(tmp) / "lane.json"
-            result = invoke(
-                "--preset",
-                "release",
-                "--resource-mode",
-                "source",
-                "--lane-manifest",
-                str(destination),
-                "--toolchain-id",
-                "runner=warp",
-            )
+            result = self._build()
 
         self.assertEqual(result.exit_code, 0, combined(result))
-        write_lane.assert_called_once_with(
-            [context], destination, {"runner": "warp"}
+        lane = LaneManifest.from_path(self.destination)
+        self.assertEqual(lane.candidate_sha, self.candidate)
+        self.assertEqual(lane.patches_sha, patches_sha)
+        self.assertEqual(lane.toolchain["runner"], "warp")
+
+    def test_plain_folder_cannot_inherit_the_public_commit(self):
+        result = self._build()
+        self.assertEqual(result.exit_code, 1, combined(result))
+        self.assertIn("separate Git clone", combined(result))
+        self.execute.assert_not_called()
+
+    def test_partial_local_builds_do_not_issue_evidence(self):
+        self._commit(self.package.patch_root, "patches")
+        for product in ("browseros", "browserclaw"):
+            args = (
+                "--preset", "release", "--product", product, "--arch", "x64",
+                "--chromium-src", str(self.root), "--patch-root", str(self.package.patch_root),
+                "--skip", "series_patches,patches",
+            )
+            local = invoke(*args, "--no-upload")
+            self.assertEqual(local.exit_code, 0, combined(local))
+            runs = self.execute.call_args.args[0]
+            self.assertEqual(runs[0][0].patches_sha, "")
+            self.execute.reset_mock()
+            release = invoke(*args, "--upload")
+            self.assertEqual(release.exit_code, 1, combined(release))
+            self.assertIn("before compile", combined(release))
+            self.execute.assert_not_called()
+
+    def test_upload_only_rechecks_the_clean_no_upload_build_in_a_new_context(self):
+        first = self._commit(self.package.patch_root, "build")
+
+        def run_fixture(runs, **_):
+            ctx, steps = runs[0]
+            ctx.get_dist_dir = lambda: self.root
+            if steps == ["upload"]:
+                UploadModule().execute(ctx)
+                return
+            # Preserve the real packaging handoff. Only the native DMG
+            # creator is replaced with inert bytes in this temporary root.
+            with mock.patch.object(
+                MacOSPackageModule, "_create_dmg",
+                side_effect=lambda app, path, *_: path.write_bytes(b"fixture"),
+            ):
+                MacOSPackageModule().execute(ctx)
+
+        self.execute.side_effect = run_fixture
+        args = (
+            "--chromium-src", str(self.root), "--arch", "x64",
+            "--patch-root", str(self.package.patch_root),
         )
+        receipt = self.root / "release.json"
+        with (
+            mock.patch.dict(os.environ, {"BROWSEROS_DEFER_R2_UPLOAD": "1"}),
+            mock.patch("bos_build.steps.storage.upload.IS_MACOS", return_value=True),
+            mock.patch("bos_build.steps.storage.upload.get_r2_client") as client,
+        ):
+            for product in ("browseros", "browserclaw"):
+                product_args = (*args, "--product", product)
+                built = invoke("--preset", "release", "--no-upload", *product_args)
+                self.assertEqual(built.exit_code, 0, combined(built))
+                self.assertFalse(receipt.exists())
+                retry = invoke("--modules", "upload", *product_args)
+                self.assertEqual(retry.exit_code, 0, combined(retry))
+                self.assertEqual(json.loads(receipt.read_text())["patches_sha"], first)
+                receipt.unlink()
+
+            self._commit(self.package.patch_root, "different commit, identical tree")
+            for product in ("browseros", "browserclaw"):
+                product_args = (*args, "--product", product)
+                retry = invoke("--modules", "upload", *product_args)
+                self.assertEqual(retry.exit_code, 1, combined(retry))
+                self.assertIn("Build evidence mismatch", combined(retry))
+                self.assertFalse(receipt.exists())
+                for steps in ("package_macos,upload", "package_macos,compile,upload"):
+                    repack = invoke("--modules", steps, *product_args)
+                    self.assertEqual(repack.exit_code, 1, combined(repack))
+                    self.assertIn("compile or verified resume", combined(repack))
+            client.assert_not_called()
+
+    def test_lane_rejects_uncommitted_changes_before_execution(self):
+        self._commit(self.package.patch_root, "patches")
+        (self.package.patch_root / "series_patches" / "series").write_text("# edit\n")
+        result = self._build()
+        self.assertEqual(result.exit_code, 1, combined(result))
+        self.assertIn("uncommitted changes", combined(result))
+        self.execute.assert_not_called()
+
+    def test_upload_rejects_uncommitted_patch_inputs_before_build(self):
+        (self.package.patch_root / ".gitignore").write_text("*.patch\n")
+        self._commit(self.package.patch_root, "patches")
+        self.package.add_patch("extra.patch", "local edit")
+        self.assertEqual(git_output(self.package.patch_root, "status", "--porcelain"), "")
+        result = invoke(
+            "--preset", "release", "--upload", "--chromium-src", str(self.root),
+            "--patch-root", str(self.package.patch_root),
+        )
+        self.assertEqual(result.exit_code, 1, combined(result))
+        self.assertIn("ignored patch inputs", combined(result))
+        self.assertNotIn("extra.patch", combined(result))
+        self.execute.assert_not_called()
+
+    def test_lane_rejects_patch_revision_change_during_execution(self):
+        self._commit(self.package.patch_root, "patches")
+        self.execute.side_effect = lambda *args, **kwargs: self._commit(
+            self.package.patch_root, "moved"
+        )
+        result = self._build()
+        self.assertEqual(result.exit_code, 1, combined(result))
+        self.assertIn("changed during the build", combined(result))
+        self.assertFalse(self.destination.exists())
 
 
 class CheckoutLockCliTest(_PinnedSourceTest):

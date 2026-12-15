@@ -10,14 +10,18 @@ from pathlib import Path
 from unittest import mock
 
 from .context import Context
+from .planner import validate_package_inputs
+from .products import get_product_descriptor
 from .resume import (
     ResumeValidationError,
+    _context_for_arch,
     checkpoint_path,
     make_resume_state,
     validate_resume_before_execution,
+    validate_universal_inputs,
     write_step_checkpoint,
 )
-from .step import Step
+from .step import Step, get_step
 from ..lib.testing import MockBrowserOSRoot, MockChromium
 
 
@@ -57,6 +61,7 @@ class ResumeCheckpointTest(unittest.TestCase):
             os.environ,
             {
                 "BROWSEROS_SERVER_RESOURCE_VERSION": "0.0.138",
+                "BROWSERCLAW_SERVER_RESOURCE_VERSION": "0.0.138",
                 "BUNDLED_PRODUCT_EXTENSION_VERSION": "0.0.132.0",
                 "ONBOARDING_RESOURCE_VERSION": "0.0.36",
             },
@@ -91,6 +96,7 @@ class ResumeCheckpointTest(unittest.TestCase):
         resume_from: str = "sign_macos",
         plan: tuple[tuple[str, tuple[str, ...]], ...] | None = None,
         patch_root: Path | None = None,
+        product: str = "browseros",
     ) -> Context:
         ctx = Context(
             root_dir=self.browseros.root,
@@ -99,6 +105,7 @@ class ResumeCheckpointTest(unittest.TestCase):
             architecture="x64",
             plan_architectures=("x64",),
             build_type="release",
+            product=get_product_descriptor(product),
         )
         ctx.resume_state = make_resume_state(
             ctx,
@@ -125,6 +132,19 @@ class ResumeCheckpointTest(unittest.TestCase):
 
         self.assertEqual(resumed.artifact_registry.get("built_app"), app)
 
+    def test_release_resume_requires_the_original_patch_commit_even_for_equal_trees(self):
+        ctx, _ = self._write_compile_checkpoint()
+        resumed = self._context()
+        resumed.patches_sha = "b" * 40
+        with self.assertRaisesRegex(ResumeValidationError, "patches_sha mismatch"):
+            validate_resume_before_execution([(resumed, ("sign_macos",))])
+        ctx.patches_sha = "a" * 40
+        write_step_checkpoint(ctx, _CompileStep(), self.plan[0][1])
+        with self.assertRaisesRegex(ResumeValidationError, "patches_sha mismatch"):
+            validate_resume_before_execution([(resumed, ("sign_macos",))])
+        resumed.patches_sha = ctx.patches_sha
+        validate_resume_before_execution([(resumed, ("sign_macos",))])
+
     def test_published_checkpoint_records_product_owned_onboarding_pin(self):
         ctx = self._context()
 
@@ -136,6 +156,107 @@ class ResumeCheckpointTest(unittest.TestCase):
                 "app-onboard": "0.0.36",
             },
         )
+
+    def _release_context(self, product, plan, resume_from):
+        ctx = self._context(resume_from, plan, product=product)
+        ctx.patches_sha = "b" * 40
+        return ctx
+
+    def _record_windows_inputs(self, ctx, steps):
+        out = ctx.chromium_src / ctx.out_dir
+        out.mkdir(parents=True, exist_ok=True)
+        installer = out / "mini_installer.exe"
+        chrome = out / "chrome.exe"
+        for step in steps:
+            if step == "compile":
+                chrome.write_bytes(b"compiled")
+                ctx.artifact_registry.add("built_app", chrome)
+            if step in ("sign_windows", "mini_installer"):
+                installer.write_bytes(b"installer-B")
+                key = "signed_installer" if step == "sign_windows" else "mini_installer"
+                ctx.artifact_registry.add(key, installer)
+                if step == "sign_windows":
+                    chrome.write_bytes(b"signed")
+            write_step_checkpoint(ctx, get_step(step)(), steps)
+        return installer
+
+    def test_release_resume_checks_signed_and_unsigned_installer_bytes(self):
+        for product in ("browseros", "browserclaw"):
+            for producer in ("sign_windows", "mini_installer"):
+                with self.subTest(product=product, producer=producer):
+                    steps = ("series_patches", "patches", "compile", producer, "package_windows")
+                    plan = (("x64", steps),)
+                    validate_package_inputs(plan)
+                    ctx = self._release_context(product, plan, "package_windows")
+                    installer = self._record_windows_inputs(ctx, steps[:-1])
+                    resumed = self._release_context(product, plan, "package_windows")
+                    runs = [(resumed, steps[-1:])]
+                    validate_resume_before_execution(runs)
+                    key = "signed_installer" if producer == "sign_windows" else "mini_installer"
+                    self.assertEqual(resumed.artifact_registry.get(key), installer)
+                    installer.write_bytes(b"installer-A")
+                    with self.assertRaisesRegex(ResumeValidationError, "checksum mismatch"):
+                        validate_resume_before_execution(runs)
+
+    def test_old_unsigned_checkpoint_without_installer_evidence_is_rejected(self):
+        steps = ("series_patches", "patches", "compile", "mini_installer", "package_windows")
+        ctx = self._release_context("browseros", (("x64", steps),), "package_windows")
+        self._record_windows_inputs(ctx, steps[:-1])
+        path = checkpoint_path(ctx, "mini_installer")
+        checkpoint = json.loads(path.read_text())
+        checkpoint["registry"] = []
+        path.write_text(json.dumps(checkpoint))
+        with self.assertRaisesRegex(ResumeValidationError, "missing attested mini_installer"):
+            validate_resume_before_execution([(ctx, steps[-1:])])
+
+    def test_release_resume_needs_a_verified_prepared_tree(self):
+        steps = ("series_patches", "patches", "compile", "mini_installer", "package_windows")
+        ctx = self._release_context("browseros", (("x64", steps),), "compile")
+        self._record_windows_inputs(ctx, steps[:2])
+        runs = [(ctx, steps[2:])]
+        validate_resume_before_execution(runs)
+        changed = self.chromium.add_file("unexpected.cc", "changed tree")
+        with self.assertRaisesRegex(ResumeValidationError, "Chromium mutation digest"):
+            validate_resume_before_execution(runs)
+        changed.unlink()
+        path = checkpoint_path(ctx, "patches")
+        checkpoint = json.loads(path.read_text())
+        checkpoint["snapshots"] = []
+        path.write_text(json.dumps(checkpoint))
+        with self.assertRaisesRegex(ResumeValidationError, "missing prepared Chromium tree"):
+            validate_resume_before_execution(runs)
+
+    def test_universal_resume_checks_shared_prep_and_signed_apps(self):
+        plan = (
+            ("arm64", ("series_patches", "patches", "compile", "sign_macos")),
+            ("x64", ("compile", "sign_macos")),
+            ("universal", ("merge_universal", "sign_macos", "package_macos")),
+        )
+        validate_package_inputs(plan)
+        for product in ("browseros", "browserclaw"):
+            base = self._release_context(product, plan, "merge_universal")
+            for arch, steps in plan[:-1]:
+                ctx = _context_for_arch(base, arch)
+                self._record_mac_inputs(ctx, steps)
+            merge = _context_for_arch(base, "universal")
+            runs = [(merge, plan[-1][1])]
+            validate_resume_before_execution(runs)
+            validate_universal_inputs(merge, ("arm64", "x64"))
+            ctx.get_app_path().write_bytes(b"replaced")
+            with self.assertRaisesRegex(ResumeValidationError, "signed_app checksum"):
+                validate_resume_before_execution(runs)
+
+    def _record_mac_inputs(self, ctx, steps):
+        app = ctx.get_app_path()
+        app.parent.mkdir(parents=True, exist_ok=True)
+        for step in steps:
+            if step == "compile":
+                app.write_bytes(b"compiled")
+                ctx.artifact_registry.add("built_app", app)
+            if step == "sign_macos":
+                app.write_bytes(b"signed")
+                ctx.artifact_registry.add("signed_app", app)
+            write_step_checkpoint(ctx, get_step(step)(), steps)
 
     def test_modified_artifact_fails_before_resume(self):
         _ctx, app = self._write_compile_checkpoint()

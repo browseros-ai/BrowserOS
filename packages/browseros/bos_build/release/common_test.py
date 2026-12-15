@@ -66,6 +66,7 @@ def _release_metadata(
         "version": version,
         "platform": platform,
         "source_sha": source_sha,
+        "patches_sha": "d" * 40,
         "workflow_run_id": run_id,
         "workflow_run_attempt": run_attempt,
         "artifacts": {
@@ -277,7 +278,15 @@ class ReleaseContractTest(unittest.TestCase):
         )
 
         self.assertIn("## BrowserOS neo v0.49.0", notes)
+        self.assertIn(f"Chromium patches: `{'d' * 40}`", notes)
         self.assertNotIn("## BrowserOS v", notes)
+
+    def test_historical_notes_omit_patch_evidence_but_mixed_receipts_fail(self):
+        del self.metadata["win"]["patches_sha"]
+        notes = generate_release_notes("0.49.0", {"win": self.metadata["win"]})
+        self.assertNotIn("Chromium patches", notes)
+        with self.assertRaisesRegex(ValueError, "patches_sha"):
+            generate_release_notes("0.49.0", self.metadata)
 
 
 # Golden copy of the pre-productization DOWNLOAD_PATH_MAPPING constant —

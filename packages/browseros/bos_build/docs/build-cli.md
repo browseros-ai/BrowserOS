@@ -139,6 +139,35 @@ Changes to the pins or patch contents invalidate resume checkpoints.
 omit `--patch-root` or pass `--patch-root ./chromium`. An external clone
 or a symlink at `chromium/` fails this check.
 
+Builds that write a lane manifest or run the upload step require a clean
+Git clone for the patch store. The CLI reads its commit before running any
+architecture and verifies it again when writing release evidence. A copied
+directory, uncommitted patch or changed checkout stops the build. Plan
+previews can still use the fixture, and local builds without release
+evidence can still use uncommitted patches.
+
+Each packager saves a hidden `.<filename>.build.json` beside its finished
+output. Keep both files for upload retries, including after a clean
+`--no-upload` build. The retry checks the product, version, resource mode,
+source SHA, patch commit, size and SHA-256 of every selected file before
+writing a receipt or uploading anything. If evidence is missing or stale,
+rebuild with the intended inputs. Packaging alone cannot establish the
+origin of an existing binary.
+
+To produce release evidence, run `series_patches` and `patches` in that
+order before `compile`. Universal macOS builds prepare the shared tree
+once before compiling both architectures. On Windows, `sign_windows`
+or `mini_installer` must produce the installer after compilation. A preset
+resumed with `--from` verifies the skipped steps' original patch commit,
+prepared tree and output digests, including the Windows installer. Use
+`--no-upload` without a lane manifest for local experiments that skip
+these inputs. Such packages cannot be uploaded later.
+
+Source-mode lane manifests record the public `candidate_sha` and the private
+`patches_sha`. The latter identifies the Chromium pin and all patch sets.
+The [release gate and draft checks](release-ci.md#chromium-patch-evidence)
+require that commit across platforms.
+
 ## Modules profiles — "you own this list now"
 
 For the rare run that genuinely wants an arbitrary sequence, a profile may carry

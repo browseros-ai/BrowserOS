@@ -51,6 +51,7 @@ class BuildMiniInstallerTest(unittest.TestCase):
                     SimpleNamespace(
                         chromium_src=Path(tmp),
                         out_dir="out/Default",
+                        artifact_registry=ArtifactRegistry(),
                         get_app_path=lambda: product_path,
                     ),
                 )
@@ -60,6 +61,10 @@ class BuildMiniInstallerTest(unittest.TestCase):
                 ):
                     windows.MiniInstallerModule().execute(ctx)
 
+                self.assertEqual(
+                    ctx.artifact_registry.get("mini_installer"),
+                    build_output_dir / "mini_installer.exe",
+                )
                 self.assertEqual(chrome_path.read_bytes(), b"chrome")
                 self.assertFalse(product_path.exists())
 
@@ -109,9 +114,11 @@ class WindowsExecutableFinalizationTest(unittest.TestCase):
                     mock.patch.object(
                         module, "_create_portable_zip", side_effect=create_zip
                     ),
+                    mock.patch.object(windows, "record_package_evidence") as record,
                 ):
                     module.execute(ctx)
 
+                record.assert_called_once_with(ctx, installer_path, zip_path)
                 self.assertEqual(order, ["installer", "zip"])
                 self.assertEqual(chrome_path.read_bytes(), b"signed chrome")
                 self.assertEqual(product_path.read_bytes(), b"signed chrome")
@@ -130,7 +137,10 @@ class WindowsPackageModuleValidateTest(unittest.TestCase):
         self.build_output_dir.mkdir(parents=True)
         self.ctx = cast(
             Context,
-            SimpleNamespace(chromium_src=self.chromium_src, out_dir=self.out_dir),
+            SimpleNamespace(
+                chromium_src=self.chromium_src, out_dir=self.out_dir,
+                patches_sha="", artifact_registry=ArtifactRegistry(),
+            ),
         )
 
     def _touch_output(self, name: str) -> Path:
@@ -156,6 +166,16 @@ class WindowsPackageModuleValidateTest(unittest.TestCase):
         self._touch_output("WinSparkle.dll")
 
         with mock.patch.object(windows, "IS_WINDOWS", return_value=True):
+            windows.WindowsPackageModule().validate(self.ctx)
+
+    def test_release_rejects_an_unregistered_installer_on_disk(self):
+        self._touch_output("mini_installer.exe")
+        self._touch_output("WinSparkle.dll")
+        self.ctx.patches_sha = "b" * 40
+        with (
+            mock.patch.object(windows, "IS_WINDOWS", return_value=True),
+            self.assertRaisesRegex(ValidationError, "verified Windows installer"),
+        ):
             windows.WindowsPackageModule().validate(self.ctx)
 
     def test_validate_raises_when_mini_installer_missing(self):

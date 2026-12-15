@@ -348,6 +348,7 @@ jobs:
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          PATCHES_SHA: ${{ needs.preflight.outputs.patches_sha }}
           SOURCE_SHA: ${{ needs.preflight.outputs.source_sha }}
           VERSION: ${{ needs.preflight.outputs.version }}
         run: |
@@ -359,5 +360,6 @@ jobs:
             --macos-arch "$MACOS_ARCH" \
             --linux-arch "$LINUX_ARCH" \
             --source-sha "$SOURCE_SHA" \
+            --patches-sha "$PATCHES_SHA" \
             --workflow-run-id "$GITHUB_RUN_ID" \
             --target "$SOURCE_SHA"
