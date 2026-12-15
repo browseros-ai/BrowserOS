@@ -41,6 +41,9 @@ struct NativeFixture {
     /// a screenshot's viewport measurement and its capture without timing-dependent sleeps.
     after_layout_metrics: Option<FixtureChange>,
     after_interception: Option<FixtureChange>,
+    /// Chromium removes a group with its last tab; this drops every group as a tab is
+    /// created, after the group was checked but before the new tab joins it.
+    drop_groups_on_create: bool,
 }
 
 struct FixtureConnection {
@@ -117,6 +120,7 @@ impl FixtureConnection {
                 calls: Vec::new(),
                 after_layout_metrics: None,
                 after_interception: None,
+                drop_groups_on_create: false,
             }),
         })
     }
@@ -288,6 +292,9 @@ impl FixtureConnection {
                 let mut created = tab(id, window_id, &profile);
                 created["url"] = params["url"].clone();
                 state.tabs.push(created.clone());
+                if state.drop_groups_on_create {
+                    state.groups.clear();
+                }
                 Ok(json!({ "tab": created }))
             }
             "Browser.getTabGroups" => Ok(json!({ "groups": state.groups })),
@@ -2651,6 +2658,87 @@ fn an_emitted_event_reaches_its_targeted_subscriber_and_not_the_broadcast() -> a
     assert!(
         broadcast.try_recv().is_err(),
         "a method with a live targeted subscriber must bypass the broadcast"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn inherited_group_gone_mid_open_reopens_ungrouped_and_closes_the_first_tab()
+-> anyhow::Result<()> {
+    let connection = FixtureConnection::new();
+    let session = BrowserSession::new_with_native(
+        connection.clone(),
+        BrowserSessionHooks::default(),
+        crate::tests::current_native(),
+    );
+    let store = Arc::new(StaticTargetStore::new());
+    let mut selected = intent("eng");
+    selected.window = Some(WindowSelection::Working {
+        window_id: WindowId(20),
+    });
+    store.set(selected).await.map_err(anyhow::Error::msg)?;
+    let mut captured = ctx(session, store).await?;
+    captured.defaults.default_tab_group_id = Some("group-eng".to_string());
+    connection.change(|state| state.drop_groups_on_create = true);
+
+    let opened = call(&captured, "tabs", json!({ "action": "new" })).await?;
+    assert!(!opened.is_error, "{}", text(&opened));
+    let calls = connection.calls();
+    let created = calls
+        .iter()
+        .filter(|call| call.method == "Browser.createTab")
+        .count();
+    let closed = calls
+        .iter()
+        .filter(|call| call.method == "Browser.closeTab")
+        .collect::<Vec<_>>();
+    assert_eq!(created, 2, "the ungrouped retry opens the page");
+    assert_eq!(closed.len(), 1, "the tab that could not join is closed");
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicit_group_gone_mid_open_errors_and_closes_its_tab() -> anyhow::Result<()> {
+    let connection = FixtureConnection::new();
+    let session = BrowserSession::new_with_native(
+        connection.clone(),
+        BrowserSessionHooks::default(),
+        crate::tests::current_native(),
+    );
+    let store = Arc::new(StaticTargetStore::new());
+    let mut selected = intent("eng");
+    selected.window = Some(WindowSelection::Working {
+        window_id: WindowId(20),
+    });
+    store.set(selected).await.map_err(anyhow::Error::msg)?;
+    let captured = ctx(session, store).await?;
+    connection.change(|state| state.drop_groups_on_create = true);
+
+    let explicit = call(
+        &captured,
+        "tabs",
+        json!({ "action": "new", "groupId": "group-eng" }),
+    )
+    .await?;
+    assert!(
+        explicit.is_error && text(&explicit).contains("group_out_of_scope"),
+        "{}",
+        text(&explicit)
+    );
+    let calls = connection.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.method == "Browser.createTab")
+            .count(),
+        1
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.method == "Browser.closeTab")
+            .count(),
+        1
     );
     Ok(())
 }

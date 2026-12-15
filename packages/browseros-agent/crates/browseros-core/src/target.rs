@@ -1471,6 +1471,28 @@ impl BrowserView {
                 None,
             )
             .await?;
+        let created_target = created["tab"]["targetId"].as_str().map(str::to_owned);
+        let opened = self
+            .finish_created_page(created, opts.tab_group_id, url)
+            .await;
+        if opened.is_err()
+            && let Some(target) = created_target
+        {
+            // The tab exists but the open failed, so nothing will ever own or close it.
+            let _ = self
+                .cdp("Browser.closeTab", json!({"targetId": target}), None)
+                .await;
+        }
+        opened
+    }
+
+    /// Registers a tab `open_page` just created, groups it and loads `url` into it.
+    async fn finish_created_page(
+        &self,
+        created: Value,
+        tab_group_id: Option<String>,
+        url: &str,
+    ) -> Result<OpenedPage, CoreError> {
         let guard = self
             .epoch_guard()?
             .ok_or_else(|| CoreError::Message("missing bound page epoch".into()))?;
@@ -1484,7 +1506,7 @@ impl BrowserView {
         // page_access(PageId) here would adopt a replacement reconciled during that await.
         let creating_view = self.with_expected_created_page(&creation.original)?;
         let access = PageAccess::new(creating_view.clone(), creation.original);
-        if let Some(group) = opts.tab_group_id {
+        if let Some(group) = tab_group_id {
             let fresh = access.fresh().await?;
             creating_view
                 .cdp(

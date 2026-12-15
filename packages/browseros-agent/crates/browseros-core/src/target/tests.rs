@@ -44,6 +44,9 @@ struct Fixture {
     /// Reconciles the newest tab onto this target as soon as something attaches to it: the
     /// window between creating a tab and navigating it.
     replace_newest_on_attach: Option<String>,
+    /// Chromium removes a group with its last tab; this drops every group as a tab is
+    /// created, after the group was checked but before the new tab joins it.
+    drop_groups_on_create: bool,
 }
 struct Native {
     state: Mutex<Fixture>,
@@ -125,6 +128,7 @@ impl Native {
                 fail_load: false,
                 navigate_reply: None,
                 replace_newest_on_attach: None,
+                drop_groups_on_create: false,
             }),
         })
     }
@@ -307,6 +311,9 @@ impl Native {
                     .cloned()
                     .unwrap_or_else(|| json!("about:blank"));
                 state.tabs.push(created.clone());
+                if state.drop_groups_on_create {
+                    state.groups.clear();
+                }
                 json!({"tab":created})
             }
             "Browser.moveTab" => {
@@ -3851,5 +3858,73 @@ async fn profile_choice_keeps_default_only_routing_for_a_single_other_profile() 
         error.starts_with("default_profile_unavailable: no profile with directory \"Default\" exists; saved profiles: \"Personal\" (Profile 2)"),
         "{error}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn bound_open_closes_the_created_tab_when_its_group_vanishes_before_joining() -> TestResult {
+    let native = Native::new();
+    native.lock().drop_groups_on_create = true;
+    let tabs_before = native.lock().tabs.len();
+    let scoped = view(native.clone(), None).await;
+    let result = scoped
+        .open_page(
+            "https://group-gone.test",
+            NewPageOptions {
+                window_id: Some(WindowId(11)),
+                tab_group_id: Some("eng-group".into()),
+                ..NewPageOptions::default()
+            },
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Err(CoreError::Target(TargetError::GroupOutOfScope(_)))
+    ));
+    assert_eq!(native.calls("Browser.createTab").len(), 1);
+    assert_eq!(native.calls("Browser.closeTab").len(), 1);
+    assert_eq!(native.lock().tabs.len(), tabs_before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn bound_open_into_a_live_group_keeps_its_tab() -> TestResult {
+    let native = Native::new();
+    let scoped = view(native.clone(), None).await;
+    let opened = scoped
+        .open_page(
+            "about:blank",
+            NewPageOptions {
+                window_id: Some(WindowId(11)),
+                tab_group_id: Some("eng-group".into()),
+                ..NewPageOptions::default()
+            },
+        )
+        .await?;
+    assert_eq!(opened.page.group_id.as_deref(), Some("eng-group"));
+    assert!(native.calls("Browser.closeTab").is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_group_still_listing_a_closing_tab_is_out_of_scope_not_unsupported() -> TestResult {
+    let native = Native::new();
+    native.lock().groups[0]["tabIds"] = json!([1, 999]);
+    let scoped = view(native.clone(), None).await;
+    let result = scoped
+        .open_page(
+            "about:blank",
+            NewPageOptions {
+                window_id: Some(WindowId(11)),
+                tab_group_id: Some("eng-group".into()),
+                ..NewPageOptions::default()
+            },
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Err(CoreError::Target(TargetError::GroupOutOfScope(_)))
+    ));
+    assert!(native.calls("Browser.createTab").is_empty());
     Ok(())
 }

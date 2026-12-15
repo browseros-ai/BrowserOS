@@ -607,9 +607,17 @@ impl BrowserView {
         if self.validate_window(window).await.is_err() {
             return Err(TargetError::GroupOutOfScope(id.into()).into());
         }
+        // A member the registry no longer knows is a tab Chromium is still closing, so the
+        // group is changing under this call rather than unsupported.
         let tabs = self
             .validate_tabs("Browser.getTabGroups", &json!({"tabIds":group["tabIds"]}))
-            .await?;
+            .await
+            .map_err(|error| match error {
+                CoreError::Target(TargetError::CdpUnsupported { .. }) => {
+                    TargetError::GroupOutOfScope(id.into()).into()
+                }
+                other => other,
+            })?;
         if tabs.is_empty()
             || tabs
                 .iter()
