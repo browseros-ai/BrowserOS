@@ -235,6 +235,16 @@ impl OperationGuard {
             }
             StartTab::Lazy => Some(opened),
         };
+        let opened_at = Instant::now();
+        run.op_opened(
+            OpLine {
+                operation: state.id(),
+                name: spec.name,
+                site,
+            },
+            &spec,
+            opened_at,
+        );
         Self {
             open: Some(Open {
                 state,
@@ -248,7 +258,7 @@ impl OperationGuard {
                 run: Arc::clone(run),
                 trace: trace.clone(),
                 reply,
-                opened_at: Instant::now(),
+                opened_at,
                 raw_name,
             }),
         }

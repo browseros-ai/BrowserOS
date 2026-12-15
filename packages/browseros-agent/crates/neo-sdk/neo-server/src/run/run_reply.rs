@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::dispatch::{
-    ErrorCode, OpFailure, OpLine, OperationError, RunCtx, RunEnd, StopReason, TaskNote,
+    ErrorCode, OpFailure, OpLine, OperationError, RunCtx, RunEnd, SlowOp, StopReason, TaskNote,
 };
 use crate::runtime::{LogLine, ScriptEnd, ScriptOutcome};
 
@@ -47,6 +47,11 @@ pub(crate) struct RunReply {
     /// Ops still running when the script returned; they were cut short.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) not_awaited: Vec<OpNote>,
+    /// Ops still running when the run's time budget ran out, and how long each had run. Set
+    /// only on a timeout; `None` on a reply stored before this was recorded, so a replay makes
+    /// no claim about where the budget went.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) at_deadline: Option<Vec<SlowNote>>,
     /// Task recovery information, retained even when the script failed.
     #[serde(default)]
     pub(crate) tasks: Vec<TaskNote>,
@@ -131,6 +136,17 @@ pub(crate) struct ReplyError {
     pub(crate) delivery: Option<ReplyDelivery>,
 }
 
+/// An op the run's deadline cut short, in the reply's lines. A plain data bag.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SlowNote {
+    /// The op.
+    #[serde(flatten)]
+    pub(crate) op: OpNote,
+    /// How long it had run, in milliseconds.
+    pub(crate) ran_ms: u64,
+}
+
 /// One op in the reply's lines. A plain data bag.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -195,6 +211,8 @@ impl RunReply {
             logs_dropped,
             unknown: report.unknown.iter().map(OpNote::from).collect(),
             not_awaited: report.not_awaited.iter().map(OpNote::from).collect(),
+            at_deadline: (status == ReplyStatus::Timeout)
+                .then(|| report.at_deadline.iter().map(SlowNote::from).collect()),
             tasks: Vec::new(),
             tabs_scope: run.scope().record(),
             access: run.access(),
@@ -301,6 +319,7 @@ impl RunReply {
             logs_dropped: 0,
             unknown: Vec::new(),
             not_awaited: Vec::new(),
+            at_deadline: None,
             tasks: Vec::new(),
             tabs_scope: RunTabsScope::default(),
             access: None,
@@ -400,6 +419,15 @@ impl ReplyError {
             retryable: self.retryable,
             operation_id: self.operation_id,
             cover: None,
+        }
+    }
+}
+
+impl From<&SlowOp> for SlowNote {
+    fn from(slow: &SlowOp) -> Self {
+        Self {
+            op: OpNote::from(&slow.line),
+            ran_ms: u64::try_from(slow.ran.as_millis()).unwrap_or(u64::MAX),
         }
     }
 }

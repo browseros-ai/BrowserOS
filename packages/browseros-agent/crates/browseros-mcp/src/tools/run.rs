@@ -25,8 +25,9 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::{
+    collections::BTreeMap,
     future::Future,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 use tokio::time::{Instant, sleep, sleep_until};
@@ -582,27 +583,174 @@ struct RunControl {
     cancel: tokio_util::sync::CancellationToken,
     deadline: Instant,
     timeout_message: Arc<str>,
+    /// Names this run in a timeout's message and the server log, so the two can be matched.
+    run_id: Arc<str>,
+    /// Browser calls the script is waiting on, so a timeout can say where the budget went.
+    in_flight: Arc<Mutex<InFlight>>,
+    /// The calls still running when the deadline passed, taken once at the first moment it did.
+    at_limit: Arc<OnceLock<Vec<StillRunning>>>,
+}
+
+/// The run's browser calls in flight, by call order.
+#[derive(Default)]
+struct InFlight {
+    next: u64,
+    calls: BTreeMap<u64, (String, Option<u32>, Instant)>,
+}
+
+/// A browser call that was still running when the run's deadline passed. A plain data bag.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StillRunning {
+    method: String,
+    page: Option<u32>,
+    ran: Duration,
+}
+
+/// Removes its call from the run's in-flight set when the call ends, however it ends.
+struct Tracked {
+    in_flight: Arc<Mutex<InFlight>>,
+    id: u64,
+}
+
+impl Tracked {
+    /// Names the call by what it does once that is known (`cdp:Page.navigate` for raw CDP).
+    fn describe(&self, method: &str, page: Option<u32>) {
+        if let Ok(mut in_flight) = self.in_flight.lock()
+            && let Some(call) = in_flight.calls.get_mut(&self.id)
+        {
+            call.0 = method.to_string();
+            call.1 = page;
+        }
+    }
+}
+
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        if let Ok(mut in_flight) = self.in_flight.lock() {
+            in_flight.calls.remove(&self.id);
+        }
+    }
 }
 
 impl RunControl {
+    fn new(
+        cancel: tokio_util::sync::CancellationToken,
+        deadline: Instant,
+        timeout_message: Arc<str>,
+    ) -> Self {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        Self {
+            cancel,
+            deadline,
+            timeout_message,
+            run_id: Arc::from(&id[..8]),
+            in_flight: Arc::default(),
+            at_limit: Arc::default(),
+        }
+    }
+
     async fn race<F, T>(&self, future: F) -> Result<T, String>
     where
         F: Future<Output = Result<T, browseros_core::CoreError>>,
     {
         tokio::select! {
             () = self.cancel.cancelled() => Err("cancelled".to_string()),
-            () = sleep_until(self.deadline) => Err(self.timeout_message.to_string()),
-            result = future => result.map_err(|err| err.to_string()),
+            () = sleep_until(self.deadline) => {
+                self.note_limit();
+                Err(self.timeout_message.to_string())
+            }
+            result = future => {
+                // A call that ends past the deadline, before the timer fired, is noted while
+                // its guard still holds it, or the timeout would say no call was running.
+                if self.past_deadline() {
+                    self.note_limit();
+                }
+                result.map_err(|err| err.to_string())
+            }
         }
+    }
+
+    /// Marks `method` (on `page`) as running until the returned guard drops.
+    fn track(&self, method: &str, page: Option<u32>) -> Tracked {
+        let mut in_flight = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = in_flight.next;
+        in_flight.next += 1;
+        in_flight
+            .calls
+            .insert(id, (method.to_string(), page, Instant::now()));
+        Tracked {
+            in_flight: Arc::clone(&self.in_flight),
+            id,
+        }
+    }
+
+    /// Takes the calls still running as the deadline passes. Only the first take counts, so
+    /// calls the deadline cuts short do not vanish from it as they unwind.
+    fn note_limit(&self) -> &[StillRunning] {
+        self.at_limit.get_or_init(|| {
+            let now = Instant::now();
+            let in_flight = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            in_flight
+                .calls
+                .values()
+                .map(|(method, page, started)| StillRunning {
+                    method: method.clone(),
+                    page: *page,
+                    ran: now.saturating_duration_since(*started),
+                })
+                .collect()
+        })
+    }
+
+    /// The run's timeout, with where its budget went and what to do next.
+    fn timed_out(&self, logs: Vec<String>) -> RunOutcome {
+        let still_running = self.note_limit();
+        tracing::warn!(
+            run_id = %self.run_id,
+            still_running = ?still_running,
+            "run exceeded its time budget"
+        );
+        let mut outcome = RunOutcome::failure(self.timeout_message.to_string(), logs);
+        outcome.timeout_detail = Some(timeout_detail(&self.run_id, still_running));
+        outcome
     }
 
     fn is_cancelled(&self) -> bool {
         self.cancel.is_cancelled()
     }
 
-    fn timed_out(&self) -> bool {
+    fn past_deadline(&self) -> bool {
         Instant::now() >= self.deadline
     }
+}
+
+/// `run a1b2c3d4: still running at the limit: goto on page 7 (11.9 s).` and a next step.
+fn timeout_detail(run_id: &str, still_running: &[StillRunning]) -> String {
+    let running = if still_running.is_empty() {
+        "no browser call was running, so the script's own code or its timers used the budget"
+            .to_string()
+    } else {
+        still_running
+            .iter()
+            .map(|call| {
+                let on = call
+                    .page
+                    .map(|page| format!(" on page {page}"))
+                    .unwrap_or_default();
+                format!("{}{on} ({:.1} s)", call.method, call.ran.as_secs_f64())
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!(
+        "run {run_id}: still running at the limit: {running}.\nnext: give slow pages a run of their own, open fewer pages per call, or pass a smaller timeout to waits. The run's earlier steps may have changed pages, so check before repeating it."
+    )
 }
 
 #[derive(Clone)]
@@ -632,6 +780,9 @@ struct RunOutcome {
     return_text: Option<String>,
     logs: Vec<String>,
     error: Option<String>,
+    /// For a timeout: where the budget went and what to do next. Text only, so the structured
+    /// `error` stays the stable `run exceeded <ms>ms`.
+    timeout_detail: Option<String>,
 }
 
 #[derive(Default)]
@@ -656,6 +807,7 @@ impl RunOutcome {
             return_text,
             logs,
             error: None,
+            timeout_detail: None,
         }
     }
 
@@ -666,6 +818,7 @@ impl RunOutcome {
             return_text: None,
             logs,
             error: Some(error.into()),
+            timeout_detail: None,
         }
     }
 
@@ -753,11 +906,7 @@ async fn execute_run(args: RunArgs, ctx: &ToolCtx) -> Result<RunOutcome, RunErro
     let timeout_ms = duration.as_millis();
     let deadline = Instant::now() + duration;
     let timeout_message: Arc<str> = Arc::from(format!("run exceeded {timeout_ms}ms"));
-    let control = RunControl {
-        cancel: ctx.cancel.clone(),
-        deadline,
-        timeout_message: timeout_message.clone(),
-    };
+    let control = RunControl::new(ctx.cancel.clone(), deadline, timeout_message);
     let mut script_ctx = ctx.clone();
     script_ctx.within_script = true;
     let run = execute_quickjs(
@@ -769,7 +918,12 @@ async fn execute_run(args: RunArgs, ctx: &ToolCtx) -> Result<RunOutcome, RunErro
     );
     tokio::select! {
         () = ctx.cancel.cancelled() => Err(RunError::Cancelled),
-        () = sleep_until(deadline) => Ok(RunOutcome::failure(timeout_message.to_string(), logs_snapshot(&logs))),
+        // The limit is noted inside the branch: select drops the script's future, and with it
+        // the calls it is waiting on, before the branch's handler runs.
+        () = async {
+            sleep_until(deadline).await;
+            control.note_limit();
+        } => Ok(control.timed_out(logs_snapshot(&logs))),
         result = run => result,
     }
 }
@@ -851,11 +1005,8 @@ async fn execute_quickjs(
                     if control.is_cancelled() {
                         return Err(RunError::Cancelled);
                     }
-                    if control.timed_out() {
-                        return Ok(RunOutcome::failure(
-                            control.timeout_message.to_string(),
-                            logs_snapshot(&logs),
-                        ));
+                    if control.past_deadline() {
+                        return Ok(control.timed_out(logs_snapshot(&logs)));
                     }
                     return Ok(RunOutcome::failure(
                         js_error_message(&ctx, err),
@@ -870,11 +1021,8 @@ async fn execute_quickjs(
                         if control.is_cancelled() {
                             return Err(RunError::Cancelled);
                         }
-                        if control.timed_out() {
-                            return Ok(RunOutcome::failure(
-                                control.timeout_message.to_string(),
-                                logs_snapshot(&logs),
-                            ));
+                        if control.past_deadline() {
+                            return Ok(control.timed_out(logs_snapshot(&logs)));
                         }
                         Ok(RunOutcome::success(
                             value,
@@ -892,11 +1040,8 @@ async fn execute_quickjs(
                 Err(err) => {
                     if control.is_cancelled() {
                         Err(RunError::Cancelled)
-                    } else if control.timed_out() {
-                        Ok(RunOutcome::failure(
-                            control.timeout_message.to_string(),
-                            logs_snapshot(&logs),
-                        ))
+                    } else if control.past_deadline() {
+                        Ok(control.timed_out(logs_snapshot(&logs)))
                     } else {
                         Ok(RunOutcome::failure(
                             js_error_message(&ctx, err),
@@ -1062,6 +1207,7 @@ impl BrowserBridge {
     ) -> Result<BrowserCallValue, String> {
         let args = parse_bridge_args(args_json)?;
         let page = target_page(method, &args);
+        let tracked = self.control.track(method, page);
         // Mark before host authorization/native gating: even a rejected call may
         // have a password or card literal in its parent script or serialized CDP input.
         let sensitive_input = crate::tools::sensitive::is_sensitive_primitive(method, &args);
@@ -1088,6 +1234,7 @@ impl BrowserBridge {
             _ => None,
         };
         let (work_page, work_method) = self.page_work(method, &args, page).await;
+        tracked.describe(&work_method, work_page.or(page));
         let working_page = match (work_page, &self.ctx.inner_call_hook) {
             (Some(page), Some(hook)) => {
                 hook.begin_page_work(&work_method, page).await?;
@@ -1984,6 +2131,9 @@ fn format_outcome(outcome: &RunOutcome) -> String {
     let mut sections = Vec::new();
     if let Some(error) = &outcome.error {
         sections.push(format!("error: {error}"));
+        if let Some(detail) = &outcome.timeout_detail {
+            sections.push(detail.clone());
+        }
     } else {
         sections.push("ok".to_string());
         if let Some(value) = &outcome.return_text {
@@ -2318,11 +2468,35 @@ mod tests {
     fn test_bridge(ctx: ToolCtx) -> BrowserBridge {
         BrowserBridge {
             ctx,
-            control: RunControl {
-                cancel: CancellationToken::new(),
-                deadline: Instant::now() + Duration::from_secs(30),
-                timeout_message: Arc::from("run: timed out"),
-            },
+            control: RunControl::new(
+                CancellationToken::new(),
+                Instant::now() + Duration::from_secs(30),
+                Arc::from("run: timed out"),
+            ),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_finishing_past_the_deadline_is_noted_as_still_running() {
+        // The deadline has passed but the timer has not fired when the call's answer lands:
+        // the call is noted while its guard still holds it, not after it drops out.
+        for _ in 0..16 {
+            let control = RunControl::new(
+                CancellationToken::new(),
+                Instant::now(),
+                Arc::from("run exceeded 1ms"),
+            );
+            let tracked = control.track("goto", Some(7));
+            let _ = control
+                .race(async { Ok::<_, browseros_core::CoreError>(()) })
+                .await;
+            drop(tracked);
+            let noted: Vec<(&str, Option<u32>)> = control
+                .note_limit()
+                .iter()
+                .map(|call| (call.method.as_str(), call.page))
+                .collect();
+            assert_eq!(noted, [("goto", Some(7))]);
         }
     }
 
@@ -3080,6 +3254,74 @@ while (true) {}
             }))
         );
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_timeout_names_the_browser_call_still_running_and_the_run() -> anyhow::Result<()> {
+        let result = run_tool(
+            "await browser.cdp('Browser.hang'); return 'late';",
+            Some(50.0),
+        )
+        .await?;
+        assert!(result.is_error);
+        assert_eq!(
+            result.structured_content,
+            Some(json!({ "ok": false, "logs": [], "error": "run exceeded 50ms" })),
+            "the structured error stays the stable message"
+        );
+        let text = result_text(&result)?;
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some("error: run exceeded 50ms"));
+        let detail = lines.next().unwrap_or_default();
+        assert!(detail.starts_with("run "), "names the run: {text}");
+        assert!(
+            detail.contains(": still running at the limit: cdp:Browser.hang ("),
+            "names the call the budget went to: {text}"
+        );
+        assert!(
+            lines
+                .next()
+                .unwrap_or_default()
+                .starts_with("next: give slow pages a run of their own"),
+            "says what to do next: {text}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_timeout_with_no_browser_call_running_blames_the_script() -> anyhow::Result<()> {
+        let result = run_tool("while (true) {}", Some(10.0)).await?;
+        let text = result_text(&result)?;
+        assert!(
+            text.contains("no browser call was running, so the script's own code or its timers used the budget"),
+            "{text}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_timeout_detail_lists_each_call_with_its_page_and_time() {
+        let detail = timeout_detail(
+            "a1b2c3d4",
+            &[
+                StillRunning {
+                    method: "goto".to_string(),
+                    page: Some(7),
+                    ran: Duration::from_millis(11_900),
+                },
+                StillRunning {
+                    method: "pages.newPage".to_string(),
+                    page: None,
+                    ran: Duration::from_millis(400),
+                },
+            ],
+        );
+        assert_eq!(
+            detail.lines().next(),
+            Some(
+                "run a1b2c3d4: still running at the limit: goto on page 7 (11.9 s), pages.newPage (0.4 s)."
+            )
+        );
     }
 
     #[tokio::test]

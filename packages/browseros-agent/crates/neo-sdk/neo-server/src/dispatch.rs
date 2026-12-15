@@ -65,7 +65,9 @@ pub(crate) use operation_error::{
 pub(crate) use page_target::PageTarget;
 pub(crate) use policy::{Policy, PolicyCheck};
 pub(crate) use registry::{Registry, RegistryBuilder, RegistryError};
-pub(crate) use run_ctx::{OpLine, OpsReport, RunCtx, RunEnd, RunGuard, RunStart, StopReason};
+pub(crate) use run_ctx::{
+    OpLine, OpsReport, RunCtx, RunEnd, RunGuard, RunStart, SlowOp, StopReason,
+};
 
 pub(crate) use run_tasks::{TabNote, TaskKind, TaskNote};
 pub(crate) use tabs_named::tabs_named;
