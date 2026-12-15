@@ -59,6 +59,11 @@ pub(super) async fn list(
 ) -> Result<Json<SessionList>, CanonicalError> {
     let query = parse_query(&request_id, &raw)?;
     if query.status == Some(TaskStatus::Live) {
+        let unfiltered = query.profile_id.is_none()
+            && query.site.is_none()
+            && query.search.is_none()
+            && query.since.is_none();
+        let slug = query.slug.clone();
         let mut items = state
             .cockpit
             .list(&LiveSessionFilters {
@@ -95,6 +100,12 @@ pub(super) async fn list(
                     .await
                     .map(Box::new);
             }
+        }
+        if unfiltered {
+            let orphans = orphaned_help_sessions(&state, &items, slug.as_deref())
+                .await
+                .map_err(|source| internal(&request_id, source))?;
+            items.extend(orphans);
         }
         return Ok(Json(SessionList::new(items)));
     }
@@ -498,6 +509,48 @@ pub(super) async fn resolve_help(
         .filter(|note| !note.is_empty());
     let resolved = state.help.resolve(&session_id, note).await;
     Json(ResolveHelpResponse::new(resolved))
+}
+
+/// A request stays waiting after the agent that opened it disconnects, so another session can
+/// pick it up by id. The cockpit only lists connected sessions, so without these rows the person
+/// would have no card, banner or takeover bar to hand the request back from.
+async fn orphaned_help_sessions(
+    state: &AppState,
+    listed: &[SessionSummary],
+    slug: Option<&str>,
+) -> AppResult<Vec<SessionSummary>> {
+    let mut orphans = Vec::new();
+    for owner in state.help.waiting_owners().await {
+        if listed.iter().any(|item| item.session_id == owner.as_str()) {
+            continue;
+        }
+        let Some(help) = state.help.snapshot(&owner, None, None, None).await else {
+            continue;
+        };
+        let Some(task) = state.audit_log.get_task_summary(owner.as_str()).await? else {
+            continue;
+        };
+        if slug.is_some_and(|slug| slug != task.slug) {
+            continue;
+        }
+        let mut summary = contract_live_projection(LiveSessionProjection {
+            label: task.agent_label.clone(),
+            name: task.title.clone(),
+            profile_id: None,
+            harness: None,
+            color: crate::services::browser::hex_for_slug(&task.slug).to_string(),
+            task,
+            live: LiveStateProjection {
+                state: LiveActivityState::Idle,
+                browser_tabs: Vec::new(),
+            },
+        });
+        if let Some(live) = summary.live.as_deref_mut() {
+            live.help_request = Some(Box::new(help));
+        }
+        orphans.push(summary);
+    }
+    Ok(orphans)
 }
 
 async fn live_sessions(state: &AppState) -> HashMap<String, Arc<Session>> {

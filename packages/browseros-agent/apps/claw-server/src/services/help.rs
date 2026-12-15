@@ -8,7 +8,7 @@ use crate::{
 use claw_api::models::{HelpRequest, HelpRequestKind};
 use serde_json::json;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -94,6 +94,10 @@ impl HelpEntry {
 
     pub fn request_id(&self) -> &str {
         &self.request_id
+    }
+
+    fn is_waiting(&self, max_wait: Duration) -> bool {
+        self.outcome.borrow().is_none() && self.created.elapsed() < max_wait
     }
 
     fn is_stale(&self) -> bool {
@@ -245,6 +249,22 @@ impl HelpRegistry {
             .filter(|e| &e.owner == session)
             .max_by_key(|e| (&e.created, &e.request_id))
             .cloned()
+    }
+
+    /// Sessions that still have a request waiting on a human, connected or not. The cockpit uses
+    /// it to keep a request reachable after the agent that opened it has disconnected.
+    pub async fn waiting_owners(&self) -> Vec<SessionId> {
+        let mut entries = self.entries.lock().await;
+        prune(&mut entries);
+        let mut seen = HashSet::new();
+        let mut owners: Vec<_> = entries
+            .values()
+            .filter(|entry| entry.is_waiting(self.max_wait))
+            .filter(|entry| seen.insert(entry.owner.clone()))
+            .map(|entry| entry.owner.clone())
+            .collect();
+        owners.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        owners
     }
 
     pub async fn list(&self, native: bool, page: Option<i64>) -> Vec<serde_json::Value> {
@@ -615,6 +635,17 @@ mod tests {
         assert_eq!(registry.list(false, None).await[0]["status"], "timed_out");
         tokio::time::sleep(FINISHED_RETENTION).await;
         assert!(registry.list(false, None).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn waiting_owners_names_only_sessions_still_waiting() {
+        let registry = HelpRegistry::new(Duration::from_secs(60));
+        let waiting = SessionId::new("waiting");
+        let done = SessionId::new("done");
+        registry.open(&waiting, params("w")).await;
+        registry.open(&done, params("d")).await;
+        assert!(registry.resolve(&done, None).await);
+        assert_eq!(registry.waiting_owners().await, vec![waiting]);
     }
 
     #[tokio::test(start_paused = true)]

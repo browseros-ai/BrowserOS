@@ -2831,6 +2831,62 @@ fn test_session(session_id: SessionId, agent_id: &str, slug: &str) -> Arc<Sessio
     )
 }
 
+/// A request outlives the agent that opened it, so the live list keeps showing it after that
+/// session disconnects; otherwise the person has nothing to hand the request back from.
+#[tokio::test]
+async fn a_help_request_stays_listed_after_its_session_disconnects() -> anyhow::Result<()> {
+    let app = test_app().await?;
+    let session_id = initialize_mcp(&app).await?;
+    let id = SessionId::new(session_id.clone());
+    let session = live_session(&app, &id).await?;
+    record_session_with_dispatch(&app, &session).await?;
+    app.state
+        .help
+        .open(
+            &id,
+            claw_server::services::help::HelpOpenParams {
+                request_id: "help-orphan".into(),
+                reason: "Enter the code".into(),
+                details: None,
+                resume_hint: None,
+                kind: None,
+                browser_tab_id: Some(7),
+                url: Some("https://example.com/login".into()),
+                title: Some("Sign in".into()),
+            },
+        )
+        .await;
+    complete_task(&app, &session).await?;
+
+    let (status, body) =
+        request_json(&app.router, "GET", "/api/v1/sessions?status=live", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let item = body["items"]
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["sessionId"] == session_id))
+        .ok_or_else(|| anyhow::anyhow!("the orphaned request is not listed: {body}"))?;
+    assert_eq!(item["live"]["helpRequest"]["requestId"], "help-orphan");
+    assert_eq!(item["live"]["helpRequest"]["browserTabId"], 7);
+
+    let (status, body) = request_json(
+        &app.router,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/help/resolve"),
+        Some(json!({ "note": "signed in" })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["resolved"], true);
+
+    let (_, body) = request_json(&app.router, "GET", "/api/v1/sessions?status=live", None).await?;
+    assert!(
+        body["items"]
+            .as_array()
+            .is_some_and(|items| items.iter().all(|item| item["sessionId"] != session_id))
+    );
+    Ok(())
+}
+
 async fn record_session_with_dispatch(app: &TestApp, session: &Session) -> anyhow::Result<()> {
     app.state
         .audit_log
