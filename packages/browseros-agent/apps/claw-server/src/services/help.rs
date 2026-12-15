@@ -9,13 +9,17 @@ use claw_api::models::{HelpRequest, HelpRequestKind};
 use serde_json::json;
 use std::{
     collections::HashMap,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     sync::{Mutex, watch},
     time::Instant,
 };
+
+/// How long a finished request waits for a waiter to collect its result before it is dropped.
+/// Without this, a request nobody waits on again would stay in memory for the server's lifetime.
+pub const FINISHED_RETENTION: Duration = Duration::from_secs(10 * 60);
 
 /// What the agent said when it opened the request, plus the tab it was blocked on, captured at
 /// request time so takeover targets the exact page even if the agent has several tabs open.
@@ -61,6 +65,7 @@ pub struct HelpEntry {
     owner: SessionId,
     page: Option<i64>,
     outcome: watch::Sender<Option<HelpWaitOutcome>>,
+    finished_at: OnceLock<Instant>,
     audit: Option<(Arc<AuditWorker>, RecordToolDispatchInput)>,
 }
 
@@ -89,6 +94,12 @@ impl HelpEntry {
 
     pub fn request_id(&self) -> &str {
         &self.request_id
+    }
+
+    fn is_stale(&self) -> bool {
+        self.finished_at
+            .get()
+            .is_some_and(|at| at.elapsed() >= FINISHED_RETENTION)
     }
 
     /// The original native tab stays available after resolution so an MCP wait
@@ -145,6 +156,7 @@ impl HelpRegistry {
         audit: Option<(Arc<AuditWorker>, RecordToolDispatchInput)>,
     ) -> Arc<HelpEntry> {
         let mut entries = self.entries.lock().await;
+        prune(&mut entries);
         if let Some(existing) = entries.values().find(|e| {
             &e.owner == session
                 && e.outcome.borrow().is_none()
@@ -167,6 +179,7 @@ impl HelpRegistry {
             page,
             audit,
             outcome: watch::channel(None).0,
+            finished_at: OnceLock::new(),
         });
         entries.insert(entry.request_id.clone(), entry.clone());
         drop(entries);
@@ -206,6 +219,7 @@ impl HelpRegistry {
         }) {
             return false;
         }
+        let _ = entry.finished_at.set(Instant::now());
         changes.send_modify(|v| *v = v.wrapping_add(1));
         entry.record(event).await;
         true
@@ -218,13 +232,15 @@ impl HelpRegistry {
     }
 
     pub async fn by_id(&self, id: &str) -> Option<Arc<HelpEntry>> {
-        self.entries.lock().await.get(id).cloned()
+        let mut entries = self.entries.lock().await;
+        prune(&mut entries);
+        entries.get(id).cloned()
     }
 
     pub async fn get(&self, session: &SessionId) -> Option<Arc<HelpEntry>> {
-        self.entries
-            .lock()
-            .await
+        let mut entries = self.entries.lock().await;
+        prune(&mut entries);
+        entries
             .values()
             .filter(|e| &e.owner == session)
             .max_by_key(|e| (&e.created, &e.request_id))
@@ -232,14 +248,14 @@ impl HelpRegistry {
     }
 
     pub async fn list(&self, native: bool, page: Option<i64>) -> Vec<serde_json::Value> {
-        let mut entries: Vec<_> = self
-            .entries
-            .lock()
-            .await
+        let mut locked = self.entries.lock().await;
+        prune(&mut locked);
+        let mut entries: Vec<_> = locked
             .values()
             .filter(|e| page.is_none() || e.page(native) == page)
             .cloned()
             .collect();
+        drop(locked);
         entries.sort_by_key(|e| e.request_id.clone());
         let mut rows = Vec::new();
         for entry in entries {
@@ -346,6 +362,12 @@ impl HelpRegistry {
         wire.title = entry.title.clone().or(fallback_title);
         Some(wire)
     }
+}
+
+/// Drops requests that finished more than `FINISHED_RETENTION` ago without a waiter collecting
+/// them. Runs on every registry read, so the map stays bounded while anything uses it.
+fn prune(entries: &mut HashMap<String, Arc<HelpEntry>>) {
+    entries.retain(|_, entry| !entry.is_stale());
 }
 
 fn now_ms() -> i64 {
@@ -574,6 +596,25 @@ mod tests {
             wait(&registry, &entry, Duration::ZERO).await,
             HelpWaitOutcome::Cancelled
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_finished_request_nobody_collects_is_dropped_after_retention() {
+        let registry = HelpRegistry::new(Duration::from_secs(60));
+        let owner = SessionId::new("owner");
+        registry.open(&owner, params("resolved")).await;
+        assert!(registry.resolve(&owner, Some("done".into())).await);
+        tokio::time::sleep(FINISHED_RETENTION - Duration::from_secs(1)).await;
+        assert!(registry.by_id("resolved").await.is_some());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(registry.by_id("resolved").await.is_none());
+
+        // An expired request nobody waits on is dropped the same way.
+        registry.open(&owner, params("expired")).await;
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        assert_eq!(registry.list(false, None).await[0]["status"], "timed_out");
+        tokio::time::sleep(FINISHED_RETENTION).await;
+        assert!(registry.list(false, None).await.is_empty());
     }
 
     #[tokio::test(start_paused = true)]
