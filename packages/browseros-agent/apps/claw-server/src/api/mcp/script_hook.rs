@@ -115,7 +115,11 @@ impl InnerCallHook for ScriptInnerCallHook {
                 {
                     Some((_, GroupOrigin::ThisTask)) => None,
                     Some((group, GroupOrigin::OtherTask { stopped })) => {
-                        Some(page_ownership_notice::earlier_task_owner(&group, stopped))
+                        Some(page_ownership_notice::earlier_task_owner(
+                            &group,
+                            stopped,
+                            self.call.state.config.behavior.tab_grouping.is_automatic(),
+                        ))
                     }
                     None => Some("the user".to_string()),
                 },
@@ -866,6 +870,7 @@ mod tests {
 
         let mut call = tool_call("run", json!({ "code": "return 1" })).await?;
         call.view = Some(BrowserView::unbound(browser.clone(), None));
+        call.browser_session = Some(browser.clone());
         call.state
             .targets
             .remember_group(&call.session_id, "G1")

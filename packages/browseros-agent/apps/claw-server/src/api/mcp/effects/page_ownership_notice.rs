@@ -136,21 +136,30 @@ pub fn apply(context: ToolEffectContext<'_>) -> BoxFuture<'_, anyhow::Result<Opt
             None => match closed_or_unclaimed_origin(context.call, identity, &page_id).await {
                 Some((_, GroupOrigin::ThisTask)) => return Ok(None),
                 Some((group, GroupOrigin::OtherTask { stopped })) => {
-                    let advice = if stopped {
-                        "That task was stopped, so it cannot be taken back.".to_string()
-                    } else {
+                    let automatic = context
+                        .call
+                        .state
+                        .config
+                        .behavior
+                        .tab_grouping
+                        .is_automatic();
+                    if context.call.flags.close_page {
                         format!(
-                            "If that was you and you are continuing that work, pass groupId {group} \
-                             on tabs action=\"new\" to take it back."
+                            "Note: page {}, which you closed, was in tab group {group}, which an \
+                             earlier agent task opened; its session record is gone, for example after \
+                             a server restart.",
+                            page_id.0
                         )
-                    };
-                    format!(
-                        "Note: page {} is in tab group {group}, which an earlier agent task opened; \
-                         its session record is gone, for example after a server restart. {advice} \
-                         Otherwise you are still allowed to use it: leave it as you found it unless \
-                         the user asked you to change it.",
-                        page_id.0
-                    )
+                    } else {
+                        let advice = reclaim_advice(&group, stopped, automatic);
+                        format!(
+                            "Note: page {} is in tab group {group}, which an earlier agent task opened; \
+                             its session record is gone, for example after a server restart. {advice} \
+                             Otherwise you are still allowed to use it: leave it as you found it unless \
+                             the user asked you to change it.",
+                            page_id.0
+                        )
+                    }
                 }
                 // No claim and no agent group means the user opened it themselves.
                 None => format!(
@@ -178,16 +187,27 @@ async fn closed_or_unclaimed_origin(
     unclaimed_page_origin(call, identity, page_id).await
 }
 
-/// How a `run` script's notice names a page left by an earlier agent task.
-pub(crate) fn earlier_task_owner(group: &str, stopped: bool) -> String {
+/// What an agent can do about a page an earlier task left in `group`. Under explicit
+/// grouping the server never adopts a group for the agent, so it keeps using the page.
+fn reclaim_advice(group: &str, stopped: bool, automatic: bool) -> String {
     if stopped {
-        format!("a stopped earlier agent task (tab group {group}; it cannot be taken back)")
-    } else {
+        "That task was stopped, so it cannot be taken back.".to_string()
+    } else if automatic {
         format!(
-            "an earlier agent task whose session record is gone (tab group {group}; pass groupId \
-             {group} on tabs action=\"new\" to take it back if that was you)"
+            "If that was you and you are continuing that work, pass groupId {group} on tabs \
+             action=\"new\" to take it back."
         )
+    } else {
+        "If that was you, carry on in it.".to_string()
     }
+}
+
+/// How a `run` script's notice names a page left by an earlier agent task.
+pub(crate) fn earlier_task_owner(group: &str, stopped: bool, automatic: bool) -> String {
+    format!(
+        "an earlier agent task whose session record is gone (tab group {group}; {})",
+        reclaim_advice(group, stopped, automatic)
+    )
 }
 
 /// The agent task behind an unclaimed page, read from the durable record of the tab
@@ -198,13 +218,17 @@ pub(crate) async fn unclaimed_page_origin(
     identity: &crate::api::mcp::dispatch::ToolIdentity,
     page_id: &PageId,
 ) -> Option<(String, GroupOrigin)> {
-    let group = call
-        .view
-        .as_ref()?
-        .page(page_id.clone())
-        .await
-        .ok()?
-        .group_id?;
+    // Read the group from what dispatch already knows: the pre-execution snapshot, or the
+    // in-memory page cache. A browser round trip on every unclaimed tab would tax the
+    // common user-tab case for a rare restart.
+    let cached = match &call.page_snapshot {
+        Some(snapshot) if &snapshot.page_id == page_id => Some(snapshot.clone()),
+        _ => match &call.browser_session {
+            Some(browser) => browser.pages.get_info(page_id.clone()).await,
+            None => None,
+        },
+    };
+    let group = cached?.group_id?;
     let origin = call
         .state
         .targets
@@ -467,6 +491,7 @@ mod tests {
             crate::api::mcp::test_support::tool_call("navigate", json!({ "page": earlier }))
                 .await?;
         call.view = Some(BrowserView::unbound(browser.clone(), None));
+        call.browser_session = Some(browser.clone());
         call.state
             .targets
             .remember_group(&call.session_id, "G1")
@@ -523,7 +548,11 @@ mod tests {
                 .unwrap_or_else(|| panic!("expected a notice")),
         );
         assert!(!text.contains("user's own"), "{text}");
-        assert!(text.contains("tab group G2"), "{text}");
+        assert!(
+            text.contains("which you closed, was in tab group G2"),
+            "{text}"
+        );
+        assert!(!text.contains("take it back"), "{text}");
 
         call.origin_before_close = Some(("G1".to_string(), GroupOrigin::ThisTask));
         assert!(
@@ -531,6 +560,17 @@ mod tests {
             "closing your own tab is silent"
         );
         Ok(())
+    }
+
+    /// Under explicit grouping the server never adopts a group for the agent, so the
+    /// note must not tell it to pass groupId to take a page back.
+    #[test]
+    fn explicit_grouping_does_not_offer_group_reclaim() {
+        assert!(reclaim_advice("G2", false, true).contains("pass groupId G2"));
+        let explicit = reclaim_advice("G2", false, false);
+        assert!(!explicit.contains("groupId"), "{explicit}");
+        assert!(reclaim_advice("G2", true, false).contains("cannot be taken back"));
+        assert!(!earlier_task_owner("G2", false, false).contains("groupId"));
     }
 
     /// The common case stays quiet. Silence means the page is yours.

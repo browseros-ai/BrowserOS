@@ -380,18 +380,19 @@ async fn dispatch_tool_call_with(
         let page_id = PageId(page_id);
         if call.flags.close_page {
             call.owner_before_close = call.state.sessions.owner_of_page(&page_id).await;
-            if call.owner_before_close.is_none()
-                && let Some(identity) = &call.identity
-            {
-                call.origin_before_close =
-                    super::effects::page_ownership_notice::unclaimed_page_origin(
-                        &call, identity, &page_id,
-                    )
-                    .await;
-            }
         }
         if let Some(browser) = &call.browser_session {
-            call.page_snapshot = browser.pages.get_info(page_id).await;
+            call.page_snapshot = browser.pages.get_info(page_id.clone()).await;
+        }
+        if call.flags.close_page
+            && call.owner_before_close.is_none()
+            && let Some(identity) = &call.identity
+        {
+            call.origin_before_close =
+                super::effects::page_ownership_notice::unclaimed_page_origin(
+                    &call, identity, &page_id,
+                )
+                .await;
         }
     }
 
