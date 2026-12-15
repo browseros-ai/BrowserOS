@@ -125,7 +125,7 @@ pub fn build(task: &TaskDetail) -> Option<DraftRequest> {
         goal,
         outcome: "done",
         agent: agent_kind(&summary.slug),
-        steps: steps(&rows),
+        steps: steps(&rows, &every_row),
         neo: neo_part(&task.dispatches),
         pages: pages(&every_row),
         fields: fields(&every_row),
@@ -175,17 +175,38 @@ const BEHIND_THE_SCENES: [&str; 20] = [
 ];
 
 /// What happened, one plain past-tense sentence per call, the same way the task page tells it.
-fn steps(rows: &[&ToolDispatchRow]) -> Vec<String> {
+/// A script is told by the steps it took, so a task done in scripts reads like one done call by
+/// call; a script with no step to tell is "Ran a script".
+fn steps(rows: &[&ToolDispatchRow], every_row: &[&ToolDispatchRow]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for row in rows {
-        let Some(sentence) = sentence(row) else {
-            continue;
+        let told: Vec<String> = if row.tool_name == "run" {
+            let inside: Vec<String> = row
+                .dispatch_id
+                .as_deref()
+                .map(|id| {
+                    every_row
+                        .iter()
+                        .filter(|child| child.parent_dispatch_id.as_deref() == Some(id))
+                        .filter_map(|child| sentence(child))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if inside.is_empty() {
+                sentence(row).into_iter().collect()
+            } else {
+                inside
+            }
+        } else {
+            sentence(row).into_iter().collect()
         };
-        let sentence = scrub_text(&sentence, MAX_STEP_CHARS);
-        if sentence.is_empty() || out.last() == Some(&sentence) {
-            continue;
+        for sentence in told {
+            let sentence = scrub_text(&sentence, MAX_STEP_CHARS);
+            if sentence.is_empty() || out.last() == Some(&sentence) {
+                continue;
+            }
+            out.push(sentence);
         }
-        out.push(sentence);
     }
     trim_middle(&mut out, MAX_STEPS);
     out
@@ -222,6 +243,11 @@ fn sentence(row: &ToolDispatchRow) -> Option<String> {
         },
         "input.click" => format!("Clicked on {page}"),
         "input.fill" | "input.type" | "input.insertText" => format!("Typed into {page}"),
+        "input.press" => format!("Pressed a key on {page}"),
+        "input.hover" => format!("Moved to an item on {page}"),
+        "nav.back" => format!("Went back to {page}"),
+        "nav.forward" => format!("Went forward to {page}"),
+        "nav.reload" => format!("Reloaded {page}"),
         "input.selectOption" => format!("Picked an option on {page}"),
         "input.scroll" => format!("Scrolled {page}"),
         "snapshot" | "read" | "grep" | "diff" | "observe.snapshot" | "observe.diff" | "pdf" => {
@@ -665,8 +691,69 @@ mod tests {
                 .and_then(|field| field.value.as_deref()),
             Some("phones under 30000")
         );
-        assert_eq!(digest.steps, vec!["Ran a script on Flipkart".to_string()]);
+        assert_eq!(digest.steps, vec!["Opened Mobiles".to_string()]);
         assert!(!serde_json::to_string(&digest)?.contains("hunter2"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_task_done_in_playwright_scripts_lists_the_steps_they_took() -> anyhow::Result<()> {
+        let mut script = row(
+            1,
+            "run",
+            "",
+            "",
+            serde_json::json!({ "code": "[redacted]" }),
+        );
+        script.url = None;
+        script.title = None;
+        script.dispatch_id = Some("run-1".into());
+        let shop = "https://shop.example.com/";
+        let inner = [
+            row(2, "pages.newPage", shop, "Shop", serde_json::json!({})),
+            row(3, "nav.goto", shop, "Shop", serde_json::json!({})),
+            row(4, "input.fill", shop, "Shop", serde_json::json!({})),
+            row(5, "input.press", shop, "Shop", serde_json::json!({})),
+            row(6, "sdk.operation", shop, "Shop", serde_json::json!({})),
+            row(7, "input.hover", shop, "Results", serde_json::json!({})),
+            row(8, "input.click", shop, "Results", serde_json::json!({})),
+            row(9, "nav.back", shop, "Shop", serde_json::json!({})),
+            row(10, "nav.forward", shop, "Results", serde_json::json!({})),
+            row(11, "nav.reload", shop, "Results", serde_json::json!({})),
+            row(12, "screenshot", shop, "Results", serde_json::json!({})),
+            row(13, "pages.close", shop, "Results", serde_json::json!({})),
+        ];
+        let mut dispatches = vec![script];
+        for mut child in inner {
+            child.parent_dispatch_id = Some("run-1".into());
+            dispatches.push(child);
+        }
+        let mut quiet = row(
+            14,
+            "run",
+            shop,
+            "Results",
+            serde_json::json!({ "code": "[redacted]" }),
+        );
+        quiet.dispatch_id = Some("run-2".into());
+        dispatches.push(quiet);
+        let mut detail = task(dispatches);
+        detail.summary.site = Some("shop.example.com".into());
+        let digest = build(&detail).ok_or_else(|| anyhow::anyhow!("no digest"))?;
+        assert_eq!(
+            digest.steps,
+            [
+                "Opened Shop",
+                "Typed into Shop",
+                "Pressed a key on Shop",
+                "Moved to an item on Results",
+                "Clicked on Results",
+                "Went back to Shop",
+                "Went forward to Results",
+                "Reloaded Results",
+                "Ran a script on Results",
+            ]
+        );
         Ok(())
     }
 }
