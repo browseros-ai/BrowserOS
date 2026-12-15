@@ -228,6 +228,7 @@ async fn evaluate(
         script.observed.as_ref(),
         &frames,
     )
+    .with_jev(bridge.jev_enabled())
     .to_json();
     let code = script.code;
     let natives = Arc::clone(bridge);

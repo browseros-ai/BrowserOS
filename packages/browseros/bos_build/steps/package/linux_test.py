@@ -51,13 +51,17 @@ class LinuxPackageStepTest(unittest.TestCase):
             architecture="x64",
             get_browseros_chromium_version=lambda: "136.0.0.0.1",
         )
-        with mock.patch(
-            "bos_build.steps.package.linux.build_linux_artifacts",
-            return_value=pair,
-        ) as build:
+        with (
+            mock.patch(
+                "bos_build.steps.package.linux.build_linux_artifacts",
+                return_value=pair,
+            ) as build,
+            mock.patch("bos_build.steps.package.linux.record_package_evidence") as record,
+        ):
             LinuxPackageModule().execute(ctx)
 
         build.assert_called_once_with(ctx)
+        record.assert_called_once_with(ctx, pair.appimage, pair.deb)
         self.assertEqual(LinuxPackageModule.produces, ["appimage", "deb"])
 
 

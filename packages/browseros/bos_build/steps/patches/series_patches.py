@@ -2,10 +2,10 @@
 """Series-based patch module for BrowserOS build system (GNU Quilt format)"""
 
 import shutil
-import subprocess
 from pathlib import Path
 
 from ...core.patch_source import parse_series
+from ...patchkit.git_apply import apply_patch_file as apply_single_patch
 from ...core.step import Step, ValidationError, step
 from ...core.context import Context
 from ...lib.utils import log_info, log_success, log_error, get_platform
@@ -65,54 +65,6 @@ def get_series_files(series_dir: Path) -> list[Path]:
     return files
 
 
-def apply_single_patch(patch_path: Path, chromium_src: Path) -> tuple[bool, str]:
-    """
-    Apply a single patch using git apply.
-
-    Returns:
-        (success, error_message)
-    """
-    cmd = [
-        "git", "apply",
-        "--ignore-whitespace",
-        "--whitespace=nowarn",
-        "-p1",
-        str(patch_path)
-    ]
-
-    result = subprocess.run(
-        cmd,
-        cwd=chromium_src,
-        capture_output=True,
-        text=True
-    )
-
-    if result.returncode == 0:
-        return True, ""
-
-    # Fallback to 3-way merge
-    cmd_3way = [
-        "git", "apply",
-        "--3way",
-        "--ignore-whitespace",
-        "--whitespace=nowarn",
-        "-p1",
-        str(patch_path)
-    ]
-
-    result = subprocess.run(
-        cmd_3way,
-        cwd=chromium_src,
-        capture_output=True,
-        text=True
-    )
-
-    if result.returncode == 0:
-        return True, ""
-
-    return False, result.stderr or result.stdout
-
-
 def apply_series_patches_impl(
     ctx: Context,
     dry_run: bool = False
@@ -160,35 +112,13 @@ def apply_series_patches_impl(
             failed.append(patch_path)
             continue
 
-        if dry_run:
-            cmd = [
-                "git", "apply",
-                "--check",
-                "--ignore-whitespace",
-                "-p1",
-                str(patch_path)
-            ]
-            result = subprocess.run(
-                cmd,
-                cwd=chromium_src,
-                capture_output=True,
-                text=True
-            )
-            if result.returncode == 0:
-                log_info(f"  [{i}/{total}] ✓ Would apply: {relative_path}")
-                applied.append(patch_path)
-            else:
-                log_error(f"  [{i}/{total}] ✗ Would fail: {relative_path}")
-                failed.append(patch_path)
+        success, error = apply_single_patch(patch_path, chromium_src, dry_run=dry_run)
+        if success:
+            action = "Would apply" if dry_run else "Applied"
+            log_info(f"  [{i}/{total}] ✓ {action}: {relative_path}")
+            applied.append(patch_path)
         else:
-            success, error = apply_single_patch(patch_path, chromium_src)
-            if success:
-                log_info(f"  [{i}/{total}] ✓ Applied: {relative_path}")
-                applied.append(patch_path)
-            else:
-                log_error(f"  [{i}/{total}] ✗ Failed: {relative_path}")
-                if error:
-                    log_error(f"      {error.strip()}")
-                failed.append(patch_path)
+            log_error(f"  [{i}/{total}] ✗ {relative_path}: {error}")
+            failed.append(patch_path)
 
     return applied, failed

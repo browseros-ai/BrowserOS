@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -14,7 +15,7 @@ use super::{HostedError, HostedOptions, HostedRun};
 use crate::App;
 use crate::browser::{BrowserLink, TabRegistry};
 use crate::builtins::{self, BuiltinDeps, CaptchaClaims, PlaywrightFacade, TabJanitor};
-use crate::config::{Defaults, HostedMode};
+use crate::config::{AppConfig, Defaults, HostedMode};
 use crate::dispatch::{Dispatcher, Observer, RegistryBuilder};
 use crate::host::{AgentFront, HostHolds, TakeoverLock};
 use crate::run::{RunService, RunServiceParts};
@@ -36,16 +37,35 @@ pub(super) struct HostedStack {
 }
 
 impl HostedStack {
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the embedding's composition root: one top-to-bottom startup order, which split helpers would hide"
-    )]
     pub(super) async fn start(
         options: HostedOptions,
         link: impl FnOnce(NativeCapabilities, Arc<TabRegistry>) -> Arc<BrowserLink>,
     ) -> Result<Arc<Self>, HostedError> {
         let read_dirs = options.read_dirs.clone();
         let config = options.config()?;
+        Self::start_with_config(read_dirs, config, link).await
+    }
+
+    #[cfg(test)]
+    pub(super) async fn start_with_env(
+        options: HostedOptions,
+        process_env: &dyn Fn(&str) -> Option<String>,
+        link: impl FnOnce(NativeCapabilities, Arc<TabRegistry>) -> Arc<BrowserLink>,
+    ) -> Result<Arc<Self>, HostedError> {
+        let read_dirs = options.read_dirs.clone();
+        let config = options.config_over(process_env)?;
+        Self::start_with_config(read_dirs, config, link).await
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the embedding's composition root: one top-to-bottom startup order, which split helpers would hide"
+    )]
+    async fn start_with_config(
+        read_dirs: Option<Vec<PathBuf>>,
+        config: AppConfig,
+        link: impl FnOnce(NativeCapabilities, Arc<TabRegistry>) -> Arc<BrowserLink>,
+    ) -> Result<Arc<Self>, HostedError> {
         // No host API in the embedding. Its explicit roots replace the application default,
         // and the same setting rule validates them before a facade can start.
         let defaults = match read_dirs {
@@ -82,6 +102,7 @@ impl HostedStack {
             file_access,
             None,
         );
+        let jev = config.jev_client();
         let solver = CaptchaSolver::new(config.captcha).map(Arc::new);
         let claims = Arc::new(CaptchaClaims::default());
         let mut methods = RegistryBuilder::default();
@@ -90,6 +111,7 @@ impl HostedStack {
             BuiltinDeps {
                 script_cdp: config.launch.script_cdp,
                 solver,
+                jev,
                 claims: Arc::clone(&claims),
                 settings: settings.clone(),
                 playwright: Arc::clone(&playwright),

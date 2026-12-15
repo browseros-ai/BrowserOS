@@ -1,10 +1,8 @@
 use std::env;
 use std::path::PathBuf;
 
-use neo_captcha::config::CaptchaConfig;
-
 use super::HostedError;
-use crate::config::{AppConfig, EnvConfig, LaunchConfig, NeoHome};
+use crate::config::{AppConfig, LaunchConfig, NeoHome};
 
 /// The host's launch facts. No process environment is changed.
 #[derive(Clone, Debug, Default)]
@@ -33,7 +31,7 @@ impl HostedOptions {
 
     /// [`HostedOptions::config`] over `process_env`, Node's environment in production and a
     /// test's map otherwise.
-    fn config_over(
+    pub(super) fn config_over(
         self,
         process_env: &dyn Fn(&str) -> Option<String>,
     ) -> Result<AppConfig, HostedError> {
@@ -53,12 +51,6 @@ impl HostedOptions {
             name if name.starts_with("OTEL_") || name.starts_with("CLAW_TELEMETRY_") => None,
             _ => process_env(name),
         };
-        let mut env =
-            EnvConfig::from_lookup(&lookup, &env::home_dir).map_err(HostedError::from_error)?;
-        env.state_dir = self.state_dir;
-        // The host launched the browser under its own home, which may hold the files it hands
-        // a script (the spec suite writes its results there); it is not Neo's to protect.
-        env.neo_home = NeoHome::NotNeos;
         let launch = LaunchConfig {
             script_cdp: false,
             server_port: 0,
@@ -67,11 +59,13 @@ impl HostedOptions {
             execution_dir: self.execution_dir,
             browseros_version: self.browseros_version,
         };
-        Ok(AppConfig {
-            captcha: CaptchaConfig::from_lookup(lookup),
-            env,
-            launch,
-        })
+        let mut config = AppConfig::from_lookup(launch, &lookup, &env::home_dir)
+            .map_err(HostedError::from_error)?;
+        config.env.state_dir = self.state_dir;
+        // The host launched the browser under its own home, which may hold the files it hands
+        // a script (the spec suite writes its results there); it is not Neo's to protect.
+        config.env.neo_home = NeoHome::NotNeos;
+        Ok(config)
     }
 }
 
@@ -123,6 +117,64 @@ mod tests {
                 "hosted_mode {hosted_mode}: the host's home holds what it hands a script"
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hosted_config_shares_jev_gating_and_key_protection_with_normal_startup()
+    -> Result<(), Box<dyn Error>> {
+        use std::fs;
+
+        use neo_http::{Settings, SettingsDefaults};
+        use neo_playwright::FileAccessError;
+
+        let dir = tempfile::tempdir()?;
+        let key_file = dir.path().join("jev.key");
+        fs::write(&key_file, "hosted-secret-bearer\n")?;
+        let key_str = key_file.to_string_lossy().into_owned();
+        let state_dir = dir.path().join("state");
+        let settings = Settings::defaults(SettingsDefaults::new(vec![dir.path().to_owned()])?);
+
+        // Flag off with key file present -> Jev off, key file still protected.
+        let off = HostedOptions {
+            state_dir: state_dir.clone(),
+            ..HostedOptions::default()
+        }
+        .config_over(&|name| (name == "NEO_JEV_KEY_FILE").then(|| key_str.clone()))?;
+        assert!(off.jev.is_none());
+        assert_eq!(
+            off.file_access(settings.clone())
+                .read(&key_file)
+                .await
+                .err(),
+            Some(FileAccessError::OwnFiles)
+        );
+
+        // Flag on without usable key -> Jev off.
+        let no_key = HostedOptions {
+            state_dir: state_dir.clone(),
+            ..HostedOptions::default()
+        }
+        .config_over(&|name| (name == "NEO_JEV_ENABLED").then(|| "1".to_owned()))?;
+        assert!(no_key.jev.is_none());
+
+        // Flag on with readable key + endpoint -> Jev enabled, Debug redacts secret, key protected.
+        let on = HostedOptions {
+            state_dir,
+            ..HostedOptions::default()
+        }
+        .config_over(&|name| match name {
+            "NEO_JEV_ENABLED" => Some("1".to_owned()),
+            "NEO_JEV_KEY_FILE" => Some(key_str.clone()),
+            "NEO_JEV_URL" => Some("http://127.0.0.1:9999/systemone".to_owned()),
+            _ => None,
+        })?;
+        assert!(on.jev.is_some());
+        assert!(!format!("{on:?}").contains("hosted-secret-bearer"));
+        assert_eq!(
+            on.file_access(settings).read(&key_file).await.err(),
+            Some(FileAccessError::OwnFiles)
+        );
         Ok(())
     }
 }

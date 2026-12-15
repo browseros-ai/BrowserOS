@@ -11,14 +11,20 @@ from typing import Mapping, Protocol
 
 from ..core.products import get_product_descriptor
 from .candidate import CandidateRecord
-from .common import generate_release_notes, validate_release_metadata
+from .common import (
+    generate_release_notes,
+    require_receipt_patches_sha,
+    validate_release_metadata,
+)
 from .feeds.render import render_browser_appcast
 from .feeds.spec import browser_feeds_for_product
 from .github import (
+    asset_metadata_matches,
     create_github_release,
     delete_github_release_asset,
     download_file,
     edit_github_release,
+    expected_asset_metadata,
     github_release_tag,
     inspect_github_release,
     upload_to_github_release,
@@ -36,34 +42,6 @@ def _sha256(path: Path) -> str:
         while chunk := stream.read(1024 * 1024):
             digest.update(chunk)
     return digest.hexdigest()
-
-
-def _expected_asset_metadata(
-    metadata: Mapping[str, Mapping[str, object]],
-) -> dict[str, dict[str, object]]:
-    result = {}
-    for release in metadata.values():
-        artifacts = release.get("artifacts")
-        if not isinstance(artifacts, dict):
-            raise ValueError("Release metadata artifacts must be an object")
-        for artifact in artifacts.values():
-            if not isinstance(artifact, dict):
-                raise ValueError("Release metadata artifact must be an object")
-            result[str(artifact["filename"])] = {
-                "sha256": str(artifact["sha256"]).lower(),
-                "size": artifact["size"],
-            }
-    return result
-
-
-def _asset_metadata_matches(
-    release: Mapping[str, object],
-    expected: Mapping[str, Mapping[str, object]],
-) -> bool:
-    current = release.get("asset_metadata")
-    if not isinstance(current, dict) or set(current) != set(expected):
-        return False
-    return all(current[name] == identity for name, identity in expected.items())
 
 
 @dataclass(frozen=True)
@@ -90,6 +68,7 @@ class FinalizationRecord:
     product: str
     parent_sha: str
     candidate_sha: str
+    patches_sha: str
     merge_sha: str
     browser_version: str
     component_versions: Mapping[str, str]
@@ -134,6 +113,7 @@ class FinalizationRecord:
             f"- Product: `{self.product}`\n"
             f"- Parent: `{self.parent_sha}`\n"
             f"- Candidate: `{self.candidate_sha}`\n"
+            f"- Chromium patches: `{self.patches_sha}`\n"
             f"- Candidate PR: [#{self.pull_request_number}]({self.pull_request_url})\n"
             f"- Merge commit: `{self.merge_sha}`\n"
             f"- Browser version: `{self.browser_version}`\n"
@@ -187,6 +167,7 @@ def _validate_metadata(
     for platform, release in selected.items():
         identity = {
             "parent_sha": candidate.parent_sha,
+            "patches_sha": gate.patches_sha,
             "component_versions": dict(candidate.component_versions),
             "common_manifest_digest": gate.common_manifest_digest,
         }
@@ -274,6 +255,7 @@ def finalize_browser_release(
         product=candidate.product,
         parent_sha=candidate.parent_sha,
         candidate_sha=candidate.candidate_sha,
+        patches_sha=gate.patches_sha,
         merge_sha=candidate.merge_sha,
         browser_version=candidate.browser_version,
         component_versions=dict(candidate.component_versions),
@@ -301,8 +283,9 @@ class GitHubDraftBackend:
         product = get_product_descriptor(candidate.product)
         tag = github_release_tag(candidate.browser_version, candidate.product)
         title = f"{product.display_name} v{candidate.browser_version}"
+        require_receipt_patches_sha(metadata)
         notes = generate_release_notes(candidate.browser_version, metadata, product)
-        expected_metadata = _expected_asset_metadata(metadata)
+        expected_metadata = expected_asset_metadata(metadata)
         created, result = create_github_release(
             tag,
             self.repo,
@@ -328,7 +311,7 @@ class GitHubDraftBackend:
             edit_github_release(tag, self.repo, title, notes)
             action = (
                 "reused"
-                if _asset_metadata_matches(release, expected_metadata)
+                if asset_metadata_matches(release, expected_metadata)
                 else "refreshed"
             )
 
@@ -362,7 +345,7 @@ class GitHubDraftBackend:
                 tag, self.repo, candidate.candidate_sha, release=final
             )
             current_assets = set(final.get("assets", []))
-            if not _asset_metadata_matches(final, expected_metadata):
+            if not asset_metadata_matches(final, expected_metadata):
                 raise RuntimeError(
                     f"Draft release {tag} asset identity does not match the gate"
                 )

@@ -94,3 +94,34 @@ pub fn default_profile(profiles: &[BrowserProfileInfo]) -> Option<&BrowserProfil
         .iter()
         .find(|profile| profile.directory == DEFAULT_PROFILE_DIRECTORY)
 }
+
+/// The profile an unbound task uses. When the plan withholds profile choice, a browser whose
+/// only saved profile is not in the `Default` directory still has one account to act in, and
+/// using it chooses nothing; with several profiles the Default-only rule stands.
+#[must_use]
+pub fn unbound_profile(
+    profiles: &[BrowserProfileInfo],
+    choice_withheld: bool,
+) -> Option<&BrowserProfileInfo> {
+    default_profile(profiles).or(match profiles {
+        [only] if choice_withheld => Some(only),
+        _ => None,
+    })
+}
+
+/// Why no unbound profile resolved, naming what the browser has so the user can see it.
+#[must_use]
+pub fn unbound_profile_missing(profiles: &[BrowserProfileInfo]) -> String {
+    let found = profiles
+        .iter()
+        .map(|profile| format!("\"{}\" ({})", profile.name, profile.directory))
+        .collect::<Vec<_>>();
+    let found = if found.is_empty() {
+        "none".to_string()
+    } else {
+        found.join(", ")
+    };
+    format!(
+        "no profile with directory \"{DEFAULT_PROFILE_DIRECTORY}\" exists; saved profiles: {found}"
+    )
+}

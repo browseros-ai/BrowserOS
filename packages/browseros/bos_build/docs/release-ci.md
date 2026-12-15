@@ -54,6 +54,36 @@ pins come from that checkout's bundled manifest.
 This prevents another release from changing mutable `latest` or feed aliases
 while a native browser lane waits for a runner.
 
+## Chromium patch evidence
+
+Preflight resolves one private commit. Each native build records the full
+commit from its clean patch checkout as `patches_sha` in `release.json`.
+Linux retains a sibling architecture on retry only when its patch revision
+also matches. Both products pass the preflight commit to
+`release github create --patches-sha`. Every selected receipt must match,
+including on a single-platform refresh. Manual drafts without that option
+still require one valid revision across the selected receipts. The draft
+notes show the commit next to the Chromium version. If an operator chains
+`--publish`, the second read of the selected receipts must match the draft
+commit before any download alias is updated.
+
+With `--skip-upload`, refreshing an existing draft requires GitHub to
+confirm exactly the filenames, sizes and SHA-256 digests in the selected
+receipts. A missing digest or an extra asset stops the edit. To replace
+stale files, refresh the full intended platform set with uploads enabled.
+
+For source-mode builds, `release browser gate` requires v2 lane manifests
+with the same `candidate_sha` and `patches_sha`. The v2 gate carries both
+through candidate merge and finalization. Finalization checks the uploaded
+receipts against the gate before creating or refreshing a draft.
+
+Existing artifacts remain available for inspection and download. Standalone
+notes rendering for an entirely historical receipt set omits the patch line.
+A v1 lane manifest or gate cannot authorize a new release. A receipt without
+`patches_sha` cannot create or refresh a draft. Rebuild affected lanes from
+the same patch commit. The finalizer never fills in missing evidence from
+another lane or the current tip of the patches repository.
+
 ## Dispatch
 
 A dispatch without inputs is a full release: it publishes the product's server
@@ -185,11 +215,14 @@ different rerun attempts are valid because GitHub keeps the run ID stable.
 
 ## Local published-resource build
 
-The full workflows use the standard published-resource path. The equivalent
-local build is:
+Both local builds below require [private patch access](../README.md#fetch-the-chromium-patches).
+Start at the BrowserOS repo root and use a separate Chromium checkout
+without local work. The release preset cleans it. To use published
+resources like the full workflows, run the following commands.
 
 ```bash
-cd /path/to/BrowserOS/packages/browseros
+cd packages/browseros
+uv run browseros patches ensure
 uv run browseros build \
   --preset release \
   --product browseros \
@@ -197,7 +230,7 @@ uv run browseros build \
   --resource-mode published \
   --no-sign \
   --no-upload \
-  --chromium-src /path/to/chromium/src
+  --chromium-src ~/chromium/src
 ```
 
 Use `--product browserclaw` for BrowserOS neo. Published mode resolves mutable
@@ -206,13 +239,15 @@ the browser build.
 
 ## Local source build
 
-Source mode remains available for local development. It builds
+Start at the repo root with the same [patch access](../README.md#fetch-the-chromium-patches)
+and a clean Chromium checkout. Source mode builds
 the product extension, onboarding bundle, and active host's server from the
 checkout; only the pinned bug reporter is downloaded. It does not publish
 component tags, `latest` aliases, server OTA, or extension feeds.
 
 ```bash
-cd /path/to/BrowserOS/packages/browseros
+cd packages/browseros
+uv run browseros patches ensure
 SOURCE_SHA="$(git rev-parse HEAD)"
 
 uv run browseros build \
@@ -223,7 +258,7 @@ uv run browseros build \
   --source-sha "$SOURCE_SHA" \
   --no-sign \
   --no-upload \
-  --chromium-src /path/to/chromium/src
+  --chromium-src ~/chromium/src
 ```
 
 Chrome, Bun, and the product's build-time secrets must be available. BrowserOS
@@ -250,6 +285,12 @@ browser appcast. Inspect the browser draft before promotion.
 
 ## Required configuration
 
+Set the Actions secret `CHROMIUM_PATCHES_TOKEN` with read-only access
+to the contents of `browseros-ai/chromium-patches`. The release workflow
+resolves the patch commit once and passes its SHA to the browser jobs.
+Each job needs the secret to fetch that revision into
+`packages/browseros/chromium/`. Local builds use your Git credentials.
+
 Component publication and browser uploads use the `R2_*` secrets. BrowserOS
 server builds need `BROWSEROS_CONFIG_URL`, `POSTHOG_API_KEY`, and `SENTRY_DSN`;
 BrowserOS neo server builds need `CLAW_POSTHOG_KEY`. Extension builds need the
@@ -273,6 +314,13 @@ wrong, or malformed profile is a hard release error.
 `BROWSEROS_CHROMIUM_SRC` is a dedicated, CI-owned APFS clone base. Setup keeps
 its pinned Chromium identity strict but repairs local Git changes and
 BrowserOS-owned output directories before the release runs against a disposable
-copy-on-write workspace. The workspace is cleaned under `if: always()`. Runner
-labels, cache behavior, and queue recovery are documented in `warpbuild-ci.md`;
-persistent macOS setup is in `nightly-macos-ci.md`.
+copy-on-write workspace.
+
+On macOS, workspace and signing-keychain cleanup use
+`if: always() && steps.sync.outcome == 'success'`. After the build repo
+syncs, cleanup runs even if the build fails or is cancelled. A failed sync
+can leave scripts from an earlier checkout, so the runner skips cleanup
+in that case.
+
+See `warpbuild-ci.md` for runner labels, caches and queue recovery, and
+`nightly-macos-ci.md` for persistent macOS setup.

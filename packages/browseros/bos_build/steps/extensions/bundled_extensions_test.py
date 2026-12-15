@@ -16,6 +16,7 @@ from bos_build.core.products import (
     BROWSERCLAW_EXTENSION_ID,
     get_product_descriptor,
 )
+from bos_build.lib.testing import MockBrowserOSRoot
 from bos_build.release.prepared_resources import (
     PreparedFile,
     PreparedResourcesManifest,
@@ -337,8 +338,10 @@ class BundledExtensionsTest(unittest.TestCase):
         resource_mode: str = "published",
         prepared_resources: Path | None = None,
     ) -> Context:
+        temp = self.enterContext(tempfile.TemporaryDirectory())
+        package = MockBrowserOSRoot(Path(temp), chromium_version="1.0.0.0")
         return Context(
-            root_dir=Path("/repo/packages/browseros"),
+            root_dir=package.root,
             chromium_src=chromium_src,
             architecture="arm64",
             build_type="release",

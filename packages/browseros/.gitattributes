@@ -7,5 +7,3 @@ resources/binaries/browseros_server/ filter=lfs diff=lfs merge=lfs -text
 # git autocrlf otherwise converts them at checkout and chromium's strict
 # parsers reject the \r (e.g. json_schema_compiler on browser_os.idl).
 chromium_files/** -text
-chromium_patches/** -text
-series_patches/** -text

@@ -110,6 +110,17 @@ impl Registry {
         self.methods.keys().copied()
     }
 
+    /// Whether `name` is registered and listed (not [`Listing::Hidden`]).
+    #[must_use]
+    pub(crate) fn is_listed(&self, name: &str) -> bool {
+        self.methods.get(name).is_some_and(|registered| {
+            matches!(
+                registered.spec.listing,
+                Listing::Own(_) | Listing::Grouped(_)
+            )
+        })
+    }
+
     /// The method a call names. Private to the door: nothing else can reach a run step.
     pub(super) fn get(&self, name: &str) -> Option<&Registered> {
         self.methods.get(name)

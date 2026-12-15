@@ -25,6 +25,8 @@ if (env.VITE_PUBLIC_SENTRY_DSN) {
     sendDefaultPii: true,
     environment: env.PROD ? 'production' : 'development',
     release: chrome.runtime.getManifest().version,
+    // Maintenance mode: a 10% sample still shows regressions without spending the shared quota.
+    sampleRate: 0.1,
 
     beforeSend(event) {
       const message = event.exception?.values?.[0]?.value ?? ''

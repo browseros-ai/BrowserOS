@@ -26,6 +26,11 @@ pub(crate) struct RunInit<'a> {
     #[serde(skip_serializing_if = "<[FrameVersion]>::is_empty")]
     #[ts(optional = nullable)]
     frames: &'a [FrameVersion],
+    /// Whether this server has Jev helpers enabled (`NEO_JEV_ENABLED=1` and a usable key file).
+    /// Absent when disabled so ordinary run init bytes stay identical.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    jev: Option<bool>,
 }
 
 impl<'a> RunInit<'a> {
@@ -42,7 +47,16 @@ impl<'a> RunInit<'a> {
             pages,
             observed,
             frames,
+            jev: None,
         }
+    }
+
+    /// Advertises Jev availability to `neo_prelude.js` so disabled calls fail fast without
+    /// opening a lazy tab or taking a snapshot.
+    #[must_use]
+    pub(crate) fn with_jev(mut self, enabled: bool) -> Self {
+        self.jev = enabled.then_some(true);
+        self
     }
 
     /// The init as JSON text. It goes through a `Value`, whose maps order every object's keys,

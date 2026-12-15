@@ -6,6 +6,7 @@ use neo_http::{Settings, SettingsDefaults};
 use neo_playwright::{FileAccess, ProtectedPath};
 
 use neo_captcha::config::CaptchaConfig;
+use neo_jev::{Jev, JevConfig};
 
 use super::{EnvConfig, LaunchConfig, NeoHome};
 
@@ -19,6 +20,10 @@ pub struct AppConfig {
     /// neighbors). The key files are read here, once, so the solver never touches the
     /// environment or the disk on a run. Its `Debug` redacts the keys.
     pub(crate) captcha: CaptchaConfig,
+    /// Jev client configuration, enabled only when `NEO_JEV_ENABLED=1` and `NEO_JEV_KEY_FILE`
+    /// holds a readable non-blank bearer. Preserves `key_file` so the `neo-jev` crate re-reads a
+    /// rotated bearer once after a 401. Its `Debug` redacts the bearer.
+    pub(crate) jev: Option<JevConfig>,
 }
 
 /// A config Neo cannot start with. `main` prints it on one line and exits 1, never 2, which
@@ -56,14 +61,35 @@ impl AppConfig {
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let lookup = |name: &str| env::var(name).ok();
         let launch = LaunchConfig::read(path)?;
-        let env = EnvConfig::from_lookup(&lookup, &env::home_dir)?;
+        Self::from_lookup(launch, &lookup, &env::home_dir)
+    }
+
+    /// The single configuration path shared by normal sidecar startup and hosted startup.
+    ///
+    /// Parses environment variables, CAPTCHA keys, and Jev config (`NEO_JEV_ENABLED=1` plus a
+    /// usable `NEO_JEV_KEY_FILE`) once through the same lookup so normal and hosted modes agree
+    /// on gating, key rotation and file-access protection.
+    pub(crate) fn from_lookup(
+        launch: LaunchConfig,
+        lookup: &dyn Fn(&str) -> Option<String>,
+        users_home: &dyn Fn() -> Option<PathBuf>,
+    ) -> Result<Self, ConfigError> {
+        let env = EnvConfig::from_lookup(lookup, users_home)?;
+        let jev = resolve_jev(env.jev_enabled, lookup);
         Ok(Self {
             launch,
             env,
             // A key file that cannot be read leaves its provider off, as the crate decides;
             // app.rs logs the outcome once logging is up.
             captcha: CaptchaConfig::from_lookup(lookup),
+            jev,
         })
+    }
+
+    /// Builds the process's single Jev client when Jev is enabled with usable credentials.
+    #[must_use]
+    pub(crate) fn jev_client(&self) -> Option<Arc<Jev>> {
+        self.jev.clone().map(|config| Arc::new(Jev::new(config)))
     }
 
     /// Reads the process environment as [`AppConfig::load`] does, with no launch file: the
@@ -123,6 +149,13 @@ impl AppConfig {
                 .cloned()
                 .map(ProtectedPath::File),
         );
+        own.extend(
+            self.env
+                .jev_key_file
+                .iter()
+                .cloned()
+                .map(ProtectedPath::File),
+        );
         // The home is protected as a whole, except where the host lets a script work: the
         // downloads folder and the read roots, when they lie in it (`ProtectedPath::Home`).
         match &self.env.neo_home {
@@ -147,6 +180,17 @@ impl AppConfig {
             .as_deref()
             .or(self.launch.browseros_version.as_deref())
     }
+}
+
+/// Resolves Jev startup configuration from `lookup`.
+///
+/// Requires `NEO_JEV_ENABLED=1` AND a readable, non-blank `NEO_JEV_KEY_FILE`. Delegates directly
+/// to `JevConfig::from_lookup` so the key file path is preserved for 401 key rotation.
+fn resolve_jev(enabled: bool, lookup: &dyn Fn(&str) -> Option<String>) -> Option<JevConfig> {
+    if !enabled {
+        return None;
+    }
+    JevConfig::from_lookup(lookup)
 }
 
 #[cfg(test)]
@@ -177,6 +221,8 @@ mod tests {
                 profile_dir: None,
                 neo_home: NeoHome::NotNeos,
                 captcha_key_files: Vec::new(),
+                jev_enabled: false,
+                jev_key_file: None,
                 log_filter: "info".to_owned(),
                 hosted_mode: HostedMode::On,
                 native_version: env_version.map(str::to_owned),
@@ -191,6 +237,7 @@ mod tests {
                 telemetry: TelemetryConfig::default(),
             },
             captcha: CaptchaConfig::default(),
+            jev: None,
         }
     }
 
@@ -289,6 +336,121 @@ mod tests {
                 .await
                 .is_ok(),
             "outside hosted mode the home is not Neo's"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn jev_requires_flag_and_usable_key_file_and_always_protects_and_redacts_secret()
+    -> Result<(), Box<dyn Error>> {
+        use std::collections::HashMap;
+        use std::fs;
+
+        use neo_http::{Settings, SettingsDefaults};
+        use neo_playwright::FileAccessError;
+
+        const SECRET: &str = "jev-secret-bearer-token-999";
+
+        let dir = tempfile::tempdir()?;
+        let key_file = dir.path().join("jev.key");
+        fs::write(&key_file, format!("  {SECRET}\n"))?;
+        let blank_file = dir.path().join("blank.key");
+        fs::write(&blank_file, "   \n\t ")?;
+        let missing_file = dir.path().join("missing.key");
+        let launch = config(None, None).launch;
+
+        let build = |vars: &[(&str, &str)]| -> Result<AppConfig, Box<dyn Error>> {
+            let mut map: HashMap<&str, String> = HashMap::from([(
+                "BROWSERCLAW_DIR",
+                dir.path().join("state").to_string_lossy().into_owned(),
+            )]);
+            for (k, v) in vars {
+                map.insert(*k, (*v).to_owned());
+            }
+            Ok(AppConfig::from_lookup(
+                launch.clone(),
+                &|name| map.get(name).cloned(),
+                &|| None,
+            )?)
+        };
+
+        let key_str = key_file.to_string_lossy().into_owned();
+        let blank_str = blank_file.to_string_lossy().into_owned();
+        let missing_str = missing_file.to_string_lossy().into_owned();
+        let settings = Settings::defaults(SettingsDefaults::new(vec![dir.path().to_owned()])?);
+
+        // 1. Flag off (default or non-"1") with valid key -> Jev stays off, key still protected.
+        for flag in [None, Some("0"), Some("true"), Some(" 1")] {
+            let mut vars = vec![("NEO_JEV_KEY_FILE", key_str.as_str())];
+            if let Some(value) = flag {
+                vars.push(("NEO_JEV_ENABLED", value));
+            }
+            let cfg = build(&vars)?;
+            assert!(
+                cfg.jev.is_none() && cfg.jev_client().is_none(),
+                "flag {flag:?} must leave Jev disabled even with a valid key file"
+            );
+            let policy = cfg.file_access(settings.clone());
+            assert_eq!(
+                policy.read(&key_file).await.err(),
+                Some(FileAccessError::OwnFiles)
+            );
+            assert_eq!(
+                policy.write(&key_file).await.err(),
+                Some(FileAccessError::OwnFiles)
+            );
+        }
+
+        // 2. Flag on without usable credentials (missing, blank, unset) -> Jev stays off, missing
+        //    configured path stays protected.
+        for vars in [
+            vec![("NEO_JEV_ENABLED", "1")],
+            vec![
+                ("NEO_JEV_ENABLED", "1"),
+                ("NEO_JEV_KEY_FILE", missing_str.as_str()),
+            ],
+            vec![
+                ("NEO_JEV_ENABLED", "1"),
+                ("NEO_JEV_KEY_FILE", blank_str.as_str()),
+            ],
+        ] {
+            let cfg = build(&vars)?;
+            assert!(
+                cfg.jev.is_none() && cfg.jev_client().is_none(),
+                "{vars:?} must leave Jev disabled without usable credentials"
+            );
+        }
+        let missing_cfg = build(&[
+            ("NEO_JEV_ENABLED", "1"),
+            ("NEO_JEV_KEY_FILE", missing_str.as_str()),
+        ])?;
+        assert_eq!(
+            missing_cfg
+                .file_access(settings.clone())
+                .read(&missing_file)
+                .await
+                .err(),
+            Some(FileAccessError::OwnFiles),
+            "even a missing NEO_JEV_KEY_FILE is protected before it exists"
+        );
+
+        // 3. Flag on + readable key + custom endpoint -> enabled, Debug redacts secret, file protected.
+        let enabled = build(&[
+            ("NEO_JEV_ENABLED", "1"),
+            ("NEO_JEV_KEY_FILE", key_str.as_str()),
+            ("NEO_JEV_URL", "http://127.0.0.1:9999/systemone"),
+            ("NEO_JEV_MODEL", "jev-test"),
+        ])?;
+        assert!(enabled.jev.is_some());
+        assert!(enabled.jev_client().is_some());
+        let printed = format!("{enabled:?}");
+        assert!(
+            !printed.contains(SECRET),
+            "AppConfig Debug must redact the Jev bearer: {printed}"
+        );
+        assert_eq!(
+            enabled.file_access(settings).read(&key_file).await.err(),
+            Some(FileAccessError::OwnFiles)
         );
         Ok(())
     }

@@ -169,6 +169,7 @@ impl Harness {
         let deps = BuiltinDeps {
             script_cdp: SCRIPT_CDP,
             solver,
+            jev: None,
             claims: Arc::clone(&claims),
             settings: settings.clone(),
             playwright: Arc::clone(&playwright),

@@ -342,15 +342,20 @@ def _github_metadata(product: str = "browserclaw"):
             "platform": "win",
             "chromium_version": "140.0.0.0",
             "source_sha": "a" * 40,
+            "patches_sha": "c" * 40,
             "workflow_run_id": "123",
             "workflow_run_attempt": "1",
             "artifacts": {
                 "x64_installer": {
                     "filename": filename,
+                    "size": 42,
+                    "sha256": "1" * 64,
                     "url": f"https://cdn.browseros.com/{filename}",
                 },
                 "x64_zip": {
                     "filename": zip_filename,
+                    "size": 43,
+                    "sha256": "2" * 64,
                     "url": f"https://cdn.browseros.com/{zip_filename}",
                 },
             },
@@ -373,14 +378,14 @@ def _linux_metadata():
 
 
 class GithubCreateCliIntegrityTest(unittest.TestCase):
-    def invoke_create(self, *extra: str):
+    def invoke_create(self, *extra: str, product: str = "browserclaw"):
         return invoke(
             "github",
             "create",
             "--version",
             "0.49.0",
             "--product",
-            "browserclaw",
+            product,
             "--repo",
             "browseros-ai/BrowserOS",
             *extra,
@@ -421,16 +426,83 @@ class GithubCreateCliIntegrityTest(unittest.TestCase):
         self.assertNotEqual(result.exit_code, 0)
         self.assertIn("No release metadata", plain_output(result))
 
+    def test_draft_rejects_missing_mixed_and_wrong_preflight_patch_evidence(self):
+        for value, args in (
+            (None, ()),
+            ("short", ()),
+            ("d" * 40, ()),
+            ("c" * 40, ("--platforms", "windows", "--patches-sha", "d" * 40)),
+        ):
+            metadata = {**_github_metadata(), **_linux_metadata()}
+            if value is None:
+                del metadata["win"]["patches_sha"]
+            else:
+                metadata["win"]["patches_sha"] = value
+            with (
+                self.subTest(value=value, args=args),
+                self.patches(metadata),
+                mock.patch.object(github_module, "create_github_release") as create,
+            ):
+                result = self.invoke_create(*args)
+                self.assertNotEqual(result.exit_code, 0)
+                self.assertIn("patches_sha", plain_output(result))
+                create.assert_not_called()
+
+    def test_draft_rejects_entirely_legacy_receipts(self):
+        metadata = _github_metadata()
+        del metadata["win"]["patches_sha"]
+        with (
+            self.patches(metadata),
+            mock.patch.object(github_module, "create_github_release") as create,
+        ):
+            result = self.invoke_create()
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertIn("patches_sha", plain_output(result))
+        create.assert_not_called()
+
+    def test_chained_publish_rechecks_the_draft_pin_before_copying(self):
+        changed = _github_metadata()
+        changed["win"]["patches_sha"] = "d" * 40
+        for args in ((), ("--patches-sha", "c" * 40)):
+            with (
+                self.subTest(args=args),
+                self.patches(),
+                mock.patch.object(
+                    github_module, "inspect_github_release",
+                    side_effect=subprocess.CalledProcessError(
+                        1, "gh", stderr="release not found\n"
+                    ),
+                ),
+                mock.patch.object(
+                    github_module, "create_github_release", return_value=(True, "draft")
+                ) as create,
+                mock.patch.object(publish_module, "BOTO3_AVAILABLE", True),
+                mock.patch.object(
+                    publish_module, "fetch_all_release_metadata", return_value=changed
+                ) as refetch,
+                mock.patch.object(publish_module, "get_r2_client") as client,
+                mock.patch.object(publish_module, "copy_to_download_path") as copy,
+            ):
+                result = self.invoke_create(
+                    "--platforms", "windows", "--skip-upload", "--publish", *args
+                )
+                create.assert_called_once()
+                refetch.assert_called_once()
+                self.assertNotEqual(result.exit_code, 0)
+                self.assertIn("patches_sha mismatch", plain_output(result))
+                client.assert_not_called()
+                copy.assert_not_called()
+
     def test_linux_arm64_draft_transfers_only_the_selected_pair(self):
         metadata = _linux_metadata()
         names = [
             artifact["filename"] for artifact in metadata["linux"]["artifacts"].values()
         ]
         with (
-            self.patches(metadata),
+            self.patches({**metadata, "win": {"patches_sha": "d" * 40}}),
             mock.patch.object(
                 github_module, "create_github_release", return_value=(True, "draft")
-            ),
+            ) as create,
             mock.patch.object(
                 github_module,
                 "download_and_upload_artifacts",
@@ -449,11 +521,14 @@ class GithubCreateCliIntegrityTest(unittest.TestCase):
                 "arm64",
                 "--source-sha",
                 "a" * 40,
+                "--patches-sha",
+                "c" * 40,
                 "--workflow-run-id",
                 "123",
             )
         self.assertEqual(result.exit_code, 0, plain_output(result))
         self.assertEqual(transfer.call_args.args[2], metadata)
+        self.assertIn(f"Chromium patches: `{'c' * 40}`", create.call_args.args[3])
 
     def test_linux_arm64_draft_rejects_a_stale_x64_receipt_before_creation(self):
         metadata = _linux_metadata()
@@ -709,44 +784,64 @@ class GithubCreateCliIntegrityTest(unittest.TestCase):
         edit.assert_not_called()
         upload.assert_not_called()
 
-    def test_skip_upload_preserves_existing_draft_assets(self):
-        with (
-            self.patches(),
-            mock.patch.object(
-                github_module,
-                "create_github_release",
-                return_value=(False, "Release browserclaw/v0.49.0 already exists"),
-            ),
-            mock.patch.object(
-                github_module,
-                "inspect_github_release",
-                return_value={"isDraft": True, "assets": ["keep.exe", "keep.zip"]},
-            ),
-            mock.patch.object(
-                github_module,
-                "delete_github_release_asset",
-            ) as delete,
-            mock.patch.object(github_module, "edit_github_release"),
-            mock.patch.object(
-                github_module,
-                "download_and_upload_artifacts",
-            ) as upload,
-        ):
-            result = self.invoke_create(
-                "--platforms",
-                "windows",
-                "--source-sha",
-                "a" * 40,
-                "--workflow-run-id",
-                "123",
-                "--workflow-run-attempt",
-                "1",
-                "--skip-upload",
-            )
-
-        self.assertEqual(result.exit_code, 0, plain_output(result))
-        delete.assert_not_called()
-        upload.assert_not_called()
+    def test_skip_upload_refresh_requires_exact_draft_assets(self):
+        for product in ("browseros", "browserclaw"):
+            for case in (
+                "match", "old asset", "wrong digest", "missing digest",
+                "missing receipt digest", "wrong size", "partial", "extra", "API error",
+            ):
+                metadata = _github_metadata(product)
+                artifacts = metadata["win"]["artifacts"]
+                current = {
+                    item["filename"]: {"size": item["size"], "sha256": item["sha256"]}
+                    for item in artifacts.values()
+                }
+                installer = artifacts["x64_installer"]["filename"]
+                if case == "old asset":
+                    current = {"old-A.dmg": {"size": 42, "sha256": "a" * 64}}
+                elif case == "wrong digest":
+                    current[installer]["sha256"] = "a" * 64
+                elif case == "missing digest":
+                    current[installer]["sha256"] = ""
+                elif case == "missing receipt digest":
+                    del artifacts["x64_installer"]["sha256"]
+                elif case == "wrong size":
+                    current[installer]["size"] += 1
+                elif case == "partial":
+                    del current[installer]
+                elif case == "extra":
+                    current["extra.dmg"] = current[installer]
+                draft = {"isDraft": True, "assets": list(current), "asset_metadata": current}
+                with (
+                    self.subTest(product=product, case=case),
+                    self.patches(metadata),
+                    mock.patch.object(
+                        github_module, "inspect_github_release", return_value=draft
+                    ) as inspect,
+                    mock.patch.object(github_module, "create_github_release") as create,
+                    mock.patch.object(github_module, "edit_github_release") as edit,
+                    mock.patch.object(github_module, "delete_github_release_asset") as delete,
+                    mock.patch.object(github_module, "download_and_upload_artifacts") as upload,
+                ):
+                    if case == "API error":
+                        inspect.side_effect = subprocess.CalledProcessError(
+                            1, "gh", stderr="API unavailable"
+                        )
+                    result = self.invoke_create(
+                        "--platforms", "windows", "--patches-sha", "c" * 40,
+                        "--skip-upload", product=product,
+                    )
+                    inspect.assert_called_once()
+                    create.assert_not_called()
+                    delete.assert_not_called()
+                    upload.assert_not_called()
+                    if case == "match":
+                        self.assertEqual(result.exit_code, 0, plain_output(result))
+                        edit.assert_called_once()
+                        self.assertIn("c" * 40, edit.call_args.args[-1])
+                    else:
+                        self.assertNotEqual(result.exit_code, 0, plain_output(result))
+                        edit.assert_not_called()
 
     def test_tag_resolver_treats_only_missing_ref_422_as_absent(self):
         tag = "browserclaw/v0.49.0"

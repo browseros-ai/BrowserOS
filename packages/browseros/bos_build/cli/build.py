@@ -11,15 +11,11 @@ from typing import Callable, List, Optional, Tuple
 import typer
 
 from ..core.context import Context
-from ..core.patch_source import load_external_patch_version
+from ..core.patch_source import select_build_patch_source
 from ..core.checkout_lock import CheckoutLockError, ChromiumCheckoutLock
 from ..core.products import get_product_descriptor
-from ..lib.paths import get_package_root
-from ..lib.versions import (
-    load_chromium_version,
-    load_semantic_version,
-    validate_release_chromium_version,
-)
+from ..lib import paths
+from ..lib.versions import load_semantic_version
 from ..core.pipeline import validate_pipeline, show_available_modules
 from ..core.planner import (
     Profile,
@@ -30,6 +26,7 @@ from ..core.planner import (
     preflight,
     required_env,
     slice_runs_from,
+    validate_package_inputs,
 )
 from ..core.resume import (
     ResumeValidationError,
@@ -38,6 +35,7 @@ from ..core.resume import (
 )
 from ..core.resolver import resolve_config, resolve_pipeline
 from ..lib.notify import slack_subscriber
+from ..patchkit.checkout import release_patches_sha
 from ..release.lane import write_lane_manifest
 from ..core.runner import StepExecutionError, run as run_pipeline
 from ..core.step import (
@@ -204,7 +202,7 @@ def main(
     patch_root: Optional[Path] = typer.Option(
         None,
         "--patch-root",
-        help="BrowserOS package containing the Chromium pin, patches, and series. "
+        help="Override the Chromium patch store (default: packages/browseros/chromium). "
         "Build recipes and product resources stay in this repository.",
     ),
     lock_wait: bool = typer.Option(
@@ -311,15 +309,12 @@ def main(
     if lane_manifest is not None and not has_preset:
         log_error("--lane-manifest requires preset/profile mode")
         raise typer.Exit(1)
-    if (
-        lane_manifest is not None
-        and patch_root is not None
-        and patch_root.expanduser().resolve() != get_package_root().resolve()
-    ):
-        # Release-lane evidence currently identifies one source repository.
-        # Mixed-source local builds must not emit that single-source claim.
-        log_error("--lane-manifest does not support an external --patch-root")
-        raise typer.Exit(1)
+    if lane_manifest is not None:
+        try:
+            patch_root = paths.require_lane_patch_root(patch_root)
+        except ValueError as exc:
+            log_error(str(exc))
+            raise typer.Exit(1)
     if toolchain and lane_manifest is None:
         log_error("--toolchain-id requires --lane-manifest")
         raise typer.Exit(1)
@@ -399,7 +394,7 @@ def main(
     log_info("🚀 BrowserOS Build System")
     log_info("=" * 70)
 
-    root_dir = get_package_root()
+    root_dir = paths.get_package_root()
 
     if has_preset:
         runs = projection.build_runs()
@@ -418,6 +413,7 @@ def main(
         raise typer.Exit(1)
 
     try:
+        _pin_build_inputs(runs, lane_manifest is not None)
         _execute_runs_with_checkout_lock(
             runs,
             lock_wait=lock_wait,
@@ -432,6 +428,34 @@ def main(
     except (CheckoutLockError, ValueError) as e:
         log_error(str(e))
         raise typer.Exit(1)
+
+
+def _pin_build_inputs(runs: List[Tuple[Context, List[str]]], writing_lane: bool) -> None:
+    """Freeze one patch revision before any architecture starts producing bytes."""
+    required = writing_lane or any("upload" in steps for _, steps in runs)
+    packaging = any(name.startswith("package_") for _, steps in runs for name in steps)
+    if not runs or not (required or packaging):
+        return
+
+    first = runs[0][0]
+    try:
+        if packaging:
+            # Repackaging an arbitrary binary from disk cannot establish its
+            # origin. A sliced preset proves skipped steps via resume checkpoints.
+            state = first.resume_state
+            plans = state.full_arch_plans if state else [
+                (ctx.architecture, steps) for ctx, steps in runs
+            ]
+            validate_package_inputs(plans)
+        patches_sha = release_patches_sha(first.get_patch_root())
+    except ValueError:
+        if required:
+            raise
+        # Local builds may use uncommitted patches. Clean --no-upload builds
+        # still save evidence so the upload can run in a separate process.
+        patches_sha = ""
+    for ctx, _ in runs:
+        ctx.patches_sha = patches_sha
 
 
 def _execute_runs_with_checkout_lock(
@@ -572,14 +596,9 @@ class _PlanProjection:
 
 def _patch_source_header(patch_root: Optional[Path], build_type: str) -> List[str]:
     """Validate selected patch inputs without requiring a Chromium checkout."""
-    root = (patch_root or get_package_root()).expanduser().resolve()
-    if root != get_package_root().resolve():
-        version, _ = load_external_patch_version(root)
-    else:
-        version, _ = load_chromium_version(root)
-    validate_release_chromium_version(get_package_root(), version, build_type)
-    if patch_root is None:
-        return []
+    root, version, _ = select_build_patch_source(
+        paths.get_package_root(), patch_root, build_type
+    )
     return [f"Chromium patch root: {root}", f"Chromium version: {version}"]
 
 
@@ -747,7 +766,7 @@ def _resolve_preset(
                     )
                 common_dir = prepared_resources.resolve() if prepared_resources else None
                 if switches.resource_mode == "source":
-                    package_root = get_package_root()
+                    package_root = paths.get_package_root()
                     resolved_source_sha = _resolve_source_sha(
                         package_root.parent.parent, source_sha
                     )
@@ -954,7 +973,9 @@ def _resolve_profile_path(profile: Path) -> Path:
     """Accept a bare profile name (nightly-ci) or a path to a yaml file."""
     if profile.exists():
         return profile
-    candidate = get_package_root() / "bos_build" / "profiles" / f"{profile.name}.yaml"
+    candidate = (
+        paths.get_package_root() / "bos_build" / "profiles" / f"{profile.name}.yaml"
+    )
     if candidate.exists():
         return candidate
     raise ValueError(f"Profile not found: {profile} (also tried {candidate})")

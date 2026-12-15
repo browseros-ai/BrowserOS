@@ -23,7 +23,6 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand};
 use serde::Deserialize;
 use serde_json::json;
-use thiserror::Error;
 
 use crate::engine::apply::ApplyOptions;
 use crate::engine::extract::{ExtractContext, ExtractSpec, FeatureDecisionPolicy};
@@ -109,7 +108,7 @@ pub enum Command {
     Status(CheckoutArgs),
     /// Show what apply would touch.
     #[command(
-        long_about = "Show what apply would touch, grouped by feature, with a rebuild-scope hint.",
+        long_about = "Preview file changes by feature, rebuild scope, pending store stamps, preserved checkout paths and drift that would block apply.",
         after_long_help = r#"EXAMPLE:
   bpatch diff
   bpatch diff ch1
@@ -706,25 +705,16 @@ fn needs_checkout_store_guard(command: &Command) -> bool {
     )
 }
 
-#[derive(Debug, Error)]
-#[error("{reason}")]
-struct CliFailure {
-    reason: String,
-    exit: i32,
-}
-
 fn refusal(reason: impl Into<String>) -> anyhow::Error {
-    CliFailure {
-        reason: reason.into(),
-        exit: 3,
-    }
-    .into()
+    crate::engine::Refusal(reason.into()).into()
 }
 
 fn error_exit(err: &anyhow::Error) -> i32 {
-    err.downcast_ref::<CliFailure>()
-        .map(|failure| failure.exit)
-        .unwrap_or(1)
+    if err.is::<crate::engine::Refusal>() {
+        3
+    } else {
+        1
+    }
 }
 
 fn discover_checkout(cwd: &Path) -> Result<PathBuf> {

@@ -21,6 +21,7 @@ from bos_build.release.lane import (
 
 PARENT_SHA = "1" * 40
 CANDIDATE_SHA = "2" * 40
+PATCHES_SHA = "a" * 40
 COMPONENTS = {
     "server": "0.0.128",
     "agent": "0.0.101.0",
@@ -50,6 +51,7 @@ def _lane(
         product="browseros",
         parent_sha=PARENT_SHA,
         candidate_sha=CANDIDATE_SHA,
+        patches_sha=PATCHES_SHA,
         browser_version="0.31.0",
         component_versions=COMPONENTS,
         common_manifest_digest="4" * 64,
@@ -151,10 +153,13 @@ class BrowserReleaseCliTest(unittest.TestCase):
             )
             self.assertIn("Result: passed", summary.read_text())
             self.assertIn(f"candidate_sha={CANDIDATE_SHA}", github_output.read_text())
+            self.assertIn(f"patches_sha={PATCHES_SHA}", github_output.read_text())
+            self.assertIn(PATCHES_SHA, summary.read_text())
 
     def test_finalize_fetches_metadata_and_writes_result(self) -> None:
         final = SimpleNamespace(
             candidate_sha=CANDIDATE_SHA,
+            patches_sha=PATCHES_SHA,
             merge_sha="3" * 40,
             draft=SimpleNamespace(tag="v0.31.0", url="https://release"),
             to_json=lambda: '{"schema":"final"}\n',

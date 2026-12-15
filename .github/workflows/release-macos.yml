@@ -3,6 +3,10 @@ name: "Release: macOS Browser (signed, self-hosted)"
 on:
   workflow_dispatch:
     inputs:
+      patches-ref:
+        description: "Full Chromium patches SHA (empty pins main once)"
+        type: string
+        default: ""
       products:
         description: "Product set to build"
         type: choice
@@ -23,7 +27,7 @@ on:
         type: boolean
         default: true
       ref:
-        description: "Published-mode checkout ref"
+        description: "Use main or its dispatch SHA"
         type: string
         default: ""
       notify:
@@ -32,6 +36,10 @@ on:
         default: true
   workflow_call:
     inputs:
+      patches-ref:
+        description: "Chromium patches commit frozen by the caller"
+        required: true
+        type: string
       products:
         description: "Product set to build: browseros, browserclaw, or all"
         required: false
@@ -63,7 +71,7 @@ on:
         type: string
         default: ""
       ref:
-        description: "Published-mode checkout ref"
+        description: "Use main or its dispatch SHA"
         required: false
         type: string
         default: ""
@@ -90,6 +98,8 @@ on:
         type: boolean
         default: true
     secrets:
+      CHROMIUM_PATCHES_TOKEN:
+        required: true
       R2_ACCOUNT_ID:
         required: false
       R2_ACCESS_KEY_ID:
@@ -133,7 +143,41 @@ permissions:
   contents: read
 
 jobs:
+  plan:
+    # A direct dispatch can read private patches. Require protected public
+    # main here too so it cannot bypass the product preflight's trust check.
+    if: >-
+      github.repository == 'browseros-ai/BrowserOS' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: ubuntu-latest
+    outputs:
+      patches_sha: ${{ steps.patches.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts/resolve-chromium-patches.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Validate the caller's pin or resolve a standalone dispatch
+        id: patches
+        env:
+          PATCHES_REF: ${{ inputs.patches-ref }}
+          # Only a standalone run may look up main. An empty parent output must fail.
+          GH_TOKEN: ${{ github.workflow_ref == 'browseros-ai/BrowserOS/.github/workflows/release-macos.yml@refs/heads/main' && secrets.CHROMIUM_PATCHES_TOKEN || '' }}
+        run: bash .github/scripts/resolve-chromium-patches.sh
+
   build:
+    # Only the protected dispatch SHA may supply scripts to the persistent
+    # signing runner. Sync resolves the main alias to that same commit.
+    if: >-
+      github.repository == 'browseros-ai/BrowserOS' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' && github.ref_protected &&
+      (inputs.ref == '' || inputs.ref == 'main' || inputs.ref == github.sha) &&
+      (inputs.candidate_sha == '' || inputs.candidate_sha == github.sha)
+    needs: plan
     runs-on: [self-hosted, macOS, ARM64, browseros-builder]
     concurrency:
       group: macos-build
@@ -149,10 +193,8 @@ jobs:
         env:
           ARCH: ${{ inputs.arch }}
           CANDIDATE_SHA: ${{ inputs.candidate_sha }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           PREPARED_ARTIFACT: ${{ inputs.prepared_resources_artifact }}
           PRODUCTS: ${{ inputs.products }}
-          REF: ${{ inputs.ref }}
           RESOURCE_MODE: ${{ inputs.resource_mode }}
           SERVER_VERSION: ${{ inputs.server_version }}
           EXTENSION_VERSION: ${{ inputs.extension_version }}
@@ -166,7 +208,9 @@ jobs:
           arch="${ARCH:-universal}"
           resource_mode="${RESOURCE_MODE:-published}"
           upload_to_r2="${UPLOAD_TO_R2:-true}"
-          target_ref="${REF:-$DEFAULT_BRANCH}"
+          # The job guard admits only the dispatch revision. Never follow a
+          # moving branch or a user-supplied ref on this persistent runner.
+          target_ref="$GITHUB_SHA"
 
           if [ ! -d "$repo/.git" ]; then
             echo "::error::BROWSEROS_REPO_PATH does not point to a git checkout: $repo"
@@ -243,35 +287,34 @@ jobs:
       - name: Sync build repo to exact ref
         id: sync
         env:
-          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
-          RESOURCE_MODE: ${{ steps.inputs.outputs.resource_mode }}
           TARGET_REF: ${{ steps.inputs.outputs.target_ref }}
         working-directory: ${{ steps.inputs.outputs.browseros_repo }}
         run: |
           set -euo pipefail
-          git fetch origin --tags --prune --prune-tags --force \
-            '+refs/heads/*:refs/remotes/origin/*'
+          # Never reset a mirror or a developer checkout configured for a different repository.
+          origin="$(git remote get-url origin)"
+          case "${origin%.git}" in
+            "https://github.com/$GITHUB_REPOSITORY"|"git@github.com:$GITHUB_REPOSITORY"|"ssh://git@github.com/$GITHUB_REPOSITORY") ;;
+            *) echo "::error::BROWSEROS_REPO_PATH must track the public repository"; exit 1 ;;
+          esac
+          git fetch origin --prune '+refs/heads/main:refs/remotes/origin/main'
+          test "$TARGET_REF" = "$GITHUB_SHA"
+          git merge-base --is-ancestor "$TARGET_REF" origin/main
           git reset --hard
           git clean -fd
-          if [ "$RESOURCE_MODE" = "source" ]; then
-            git cat-file -e "$CANDIDATE_SHA^{commit}"
-            git checkout --detach "$CANDIDATE_SHA"
-            git reset --hard "$CANDIDATE_SHA"
-            test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
-          elif [[ "$TARGET_REF" =~ ^[0-9a-fA-F]{40}$ ]]; then
-            git cat-file -e "$TARGET_REF^{commit}"
-            git checkout --detach "$TARGET_REF"
-          elif git show-ref --verify --quiet "refs/remotes/origin/$TARGET_REF"; then
-            git checkout -B "$TARGET_REF" "origin/$TARGET_REF"
-            git reset --hard "origin/$TARGET_REF"
-          else
-            git fetch origin "$TARGET_REF"
-            git checkout --detach FETCH_HEAD
-          fi
-          test "$(git rev-parse HEAD)" = "$(git rev-parse "$TARGET_REF^{commit}")"
+          git checkout --detach "$TARGET_REF"
+          test "$(git rev-parse HEAD)" = "$TARGET_REF"
           echo "source_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - uses: astral-sh/setup-uv@v8.3.2
+
+      - name: Ensure pinned Chromium patches in the persistent build repo
+        working-directory: ${{ steps.inputs.outputs.browseros_repo }}/packages/browseros
+        shell: bash
+        env:
+          PATCHES_SHA: ${{ needs.plan.outputs.patches_sha }}
+          CHROMIUM_PATCHES_TOKEN: ${{ secrets.CHROMIUM_PATCHES_TOKEN }}
+        run: bash ../../.github/scripts/macos-chromium-patches.sh
 
       - name: Setup disposable Chromium workspace
         id: chromium_workspace
@@ -320,6 +363,7 @@ jobs:
           echo "value=$version" >> "$GITHUB_OUTPUT"
 
       - name: Remove stale selected-product DMGs
+        id: clear_dmgs
         env:
           BROWSEROS_REPO: ${{ steps.inputs.outputs.browseros_repo }}
           PRODUCT_IDS: ${{ steps.inputs.outputs.product_ids }}
@@ -426,8 +470,10 @@ jobs:
             uv run browseros build "${args[@]}"
           done
 
+      # Clean up even on cancellation after sync. A failed sync can leave
+      # scripts from a previous checkout in the persistent build tree.
       - name: Clean up disposable Chromium workspace
-        if: always()
+        if: always() && steps.sync.outcome == 'success'
         shell: bash
         run: |
           set -euo pipefail
@@ -437,7 +483,7 @@ jobs:
           fi
 
       - name: Clean up macOS signing keychain
-        if: always()
+        if: always() && steps.sync.outcome == 'success'
         env:
           MACOS_SIGNING_STATE_PATH: ${{ steps.macos_signing.outputs.state_path }}
         shell: bash
@@ -458,8 +504,13 @@ jobs:
           overwrite: true
           retention-days: 30
 
+      # Sync validates the checkout but preserves ignored releases. Require
+      # stale DMG removal before either upload, then keep completed artifacts
+      # even if another product or a later step fails.
       - name: Upload BrowserOS DMG artifact
-        if: always() && (steps.inputs.outputs.products == 'browseros' || steps.inputs.outputs.products == 'all')
+        if: >-
+          always() && steps.sync.outcome == 'success' && steps.clear_dmgs.outcome == 'success' &&
+          (steps.inputs.outputs.products == 'browseros' || steps.inputs.outputs.products == 'all')
         uses: actions/upload-artifact@v7
         with:
           name: BrowserOS_v${{ steps.version.outputs.value }}_${{ steps.inputs.outputs.arch }}
@@ -471,7 +522,9 @@ jobs:
           overwrite: true
 
       - name: Upload BrowserOS neo DMG artifact
-        if: always() && (steps.inputs.outputs.products == 'browserclaw' || steps.inputs.outputs.products == 'all')
+        if: >-
+          always() && steps.sync.outcome == 'success' && steps.clear_dmgs.outcome == 'success' &&
+          (steps.inputs.outputs.products == 'browserclaw' || steps.inputs.outputs.products == 'all')
         uses: actions/upload-artifact@v7
         with:
           name: BrowserOS_neo_v${{ steps.version.outputs.value }}_${{ steps.inputs.outputs.arch }}

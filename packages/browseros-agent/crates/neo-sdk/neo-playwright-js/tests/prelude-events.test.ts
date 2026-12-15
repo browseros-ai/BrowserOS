@@ -1621,3 +1621,91 @@ describe('dialogs on the context, dialog waits, crashes', () => {
     })
   })
 })
+
+/**
+ * Jev's `neo.stop(page, why)` hands the script the tab to carry on in: after a click opened a
+ * popup, the popup. The stop is synchronous, so it can name the popup only if Neo's own popup
+ * listener on the page heard the `popup` event before the click resolved, even when no Jev
+ * helper ran on that page yet. The fake host acts as Rust does: it delivers `popup` only to a
+ * page with a popup listener on, and only then holds the click's reply for that pump reply.
+ */
+describe('neo.stop after a click opened a popup', () => {
+  const POPUP_URL = 'https://pay.example/login'
+
+  /** A run that clicks, a popup opens, and the script stops at once: how the run ended. */
+  async function stopAfterPopup(lazy: boolean) {
+    const opener = lazy ? 12 : 7
+    const opened = opener + 1
+    const isOpener = (page: unknown) =>
+      (page as { tab?: unknown } | null)?.tab === 1000 + opener
+    let listening = false
+    let clicked = () => {}
+    const click = new Promise<void>((resolve) => {
+      clicked = resolve
+    })
+    let pumps = 0
+    const runtime = loadPrelude({
+      withNeo: true,
+      seed: lazy ? { page: null, jev: true } : { ...SEED, jev: true },
+      answer: async (call) => {
+        if (call.name === 'events.listen') {
+          if (isOpener(call.input.page) && call.input.event === 'popup')
+            listening = call.input.enabled === true
+          return null
+        }
+        if (call.name === 'events.next') {
+          if (++pumps > 1) return never
+          // The popup is recorded during the click, and the pump's reply comes after the
+          // click's own, as the host can settle them.
+          await click
+          await sleep(20)
+          return {
+            ok: { events: [popup(3, opened, POPUP_URL, opener)], lost: 0 },
+            pumped: 1,
+          }
+        }
+        // The door opens a lazy run page's tab for the page's first op.
+        if (call.name === 'page.goto')
+          return {
+            ok: null,
+            defaultPage: { tab: 1000 + opener },
+            pages: [{ tab: 1000 + opener, url: 'https://shop.example/cart' }],
+          }
+        if (call.name === 'locator.click') {
+          clicked()
+          return {
+            ok: null,
+            pages: [{ tab: 1000 + opened, url: POPUP_URL, title: 'Sign in' }],
+            ...(listening ? { pumped: 1 } : {}),
+          }
+        }
+        return null
+      },
+    })
+    const settled = await runtime.settle(`
+      ${lazy ? "await page.goto('https://shop.example/cart')" : ''}
+      await page.getByRef('e5').click()
+      neo.stop(page, 'signing in needs a human')
+    `)
+    return { settled: json(settled), opened: 1000 + opened }
+  }
+
+  for (const lazy of [false, true])
+    it(`tests that the stop names the popup, not its opener, on a run page ${lazy ? 'whose tab a goto opened' : 'with a tab from the start'}`, async () => {
+      const { settled, opened } = await stopAfterPopup(lazy)
+      expect(settled).toMatchObject({
+        ok: {
+          stopped: {
+            call: 'neo.stop',
+            why: 'script',
+            ask: 'signing in needs a human',
+            tab: opened,
+            url: POPUP_URL,
+          },
+        },
+      })
+      const { next } = (settled as { ok: { stopped: { next: string } } }).ok
+        .stopped
+      expect(next).toContain(`p.tabId === ${opened})`)
+    })
+})

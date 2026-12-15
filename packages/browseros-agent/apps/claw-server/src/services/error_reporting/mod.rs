@@ -18,6 +18,16 @@ use std::{
 mod startup;
 pub use startup::StartupReporter;
 
+/// Share of `run` failures kept for Sentry. Nearly all of them are the agent's own script throwing,
+/// so a small sample still shows every recurring class without spending the shared quota. Startup
+/// failures, general errors and panics are never sampled.
+pub const RUN_FAILURE_SAMPLE_RATE: f64 = 0.01;
+
+/// Keeps a report when a uniform draw in `[0, 1)` falls under `rate`.
+fn sampled_in(rate: f64, draw: f64) -> bool {
+    draw < rate
+}
+
 pub(crate) const BUILD_SENTRY_DSN: Option<&str> = option_env!("CLAW_SENTRY_DSN");
 
 /// Resolves the DSN from the environment, then the build-time value, treating blank as unset. A
@@ -285,6 +295,8 @@ pub struct ErrorReporter {
     budget: RunErrorBudgetRepository,
     install_id: String,
     cap: i64,
+    run_failure_sample_rate: f64,
+    draw: fn() -> f64,
 }
 
 impl ErrorReporter {
@@ -308,6 +320,12 @@ impl ErrorReporter {
             }
             sink
         });
+        // Only Sentry is sampled; the local file keeps every failure for the developer reading it.
+        let run_failure_sample_rate = if sentry.is_some() {
+            RUN_FAILURE_SAMPLE_RATE
+        } else {
+            1.0
+        };
         let sink = match sentry {
             Some(sentry) => Some(Box::new(sentry) as Box<dyn ErrorSink>),
             None => {
@@ -324,6 +342,8 @@ impl ErrorReporter {
             budget,
             install_id,
             cap: DAILY_RUN_ERROR_CAP,
+            run_failure_sample_rate,
+            draw: rand::random::<f64>,
         }
     }
 
@@ -339,7 +359,17 @@ impl ErrorReporter {
             budget,
             install_id,
             cap,
+            run_failure_sample_rate: 1.0,
+            draw: rand::random::<f64>,
         }
+    }
+
+    /// Samples run failures at `rate`, drawing from `draw`. Injected so tests choose the outcome.
+    #[must_use]
+    pub fn with_run_failure_sampling(mut self, rate: f64, draw: fn() -> f64) -> Self {
+        self.run_failure_sample_rate = rate;
+        self.draw = draw;
+        self
     }
 
     /// True when a report could be sent at all. Checked before any payload is built.
@@ -369,6 +399,11 @@ impl ErrorReporter {
         let Some(sink) = self.sink.as_ref() else {
             return false;
         };
+        // Sample before claiming, so a dropped failure never spends the daily budget that the
+        // general errors on this machine share.
+        if !sampled_in(self.run_failure_sample_rate, (self.draw)()) {
+            return false;
+        }
         let delivery = match self.budget.claim(now_ms, self.cap).await {
             Ok(BudgetDecision::Allowed { .. }) => Delivery::Sent,
             Ok(BudgetDecision::Suppressed { .. }) => Delivery::SuppressedByBudget,
@@ -531,6 +566,8 @@ mod tests {
             budget: RunErrorBudgetRepository::new(db),
             install_id: "id".to_string(),
             cap: 10,
+            run_failure_sample_rate: 1.0,
+            draw: rand::random::<f64>,
         };
         assert!(!reporter.is_configured());
         assert!(
@@ -539,6 +576,69 @@ mod tests {
                 .await
         );
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_run_failure_sampled_out_is_dropped_without_spending_the_budget() -> anyhow::Result<()>
+    {
+        let dir = tempdir()?;
+        let (reporter, sink) = reporter(dir.path(), 1).await?;
+        let reporter = reporter.with_run_failure_sampling(RUN_FAILURE_SAMPLE_RATE, || 0.5);
+        assert!(
+            !reporter
+                .report_run_failure(true, "const a = 1;", "boom", 10, NOW)
+                .await
+        );
+        assert!(sink.delivered().is_empty());
+        assert_eq!(
+            sink.suppressed(),
+            0,
+            "a sampled-out failure never reaches a sink"
+        );
+        assert!(
+            reporter
+                .report_error(true, "startup", "database_ahead".to_string(), None, NOW)
+                .await,
+            "the one-slot budget must still be unspent"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_run_failure_sampled_in_is_delivered() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let (reporter, sink) = reporter(dir.path(), 10).await?;
+        let reporter = reporter.with_run_failure_sampling(RUN_FAILURE_SAMPLE_RATE, || 0.001);
+        assert!(
+            reporter
+                .report_run_failure(true, "const a = 1;", "boom", 10, NOW)
+                .await
+        );
+        assert_eq!(sink.delivered().len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn general_errors_are_never_sampled() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let (reporter, sink) = reporter(dir.path(), 10).await?;
+        let reporter = reporter.with_run_failure_sampling(0.0, || 0.0);
+        assert!(
+            reporter
+                .report_error(true, "startup", "database_ahead".to_string(), None, NOW)
+                .await
+        );
+        assert_eq!(sink.delivered_errors().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn sampling_keeps_draws_under_the_rate() {
+        assert!(sampled_in(0.01, 0.0));
+        assert!(sampled_in(0.01, 0.009));
+        assert!(!sampled_in(0.01, 0.01));
+        assert!(!sampled_in(0.0, 0.0));
+        assert!(sampled_in(1.0, 0.999_999));
     }
 
     #[tokio::test]

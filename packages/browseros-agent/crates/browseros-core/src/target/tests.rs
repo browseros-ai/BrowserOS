@@ -3781,3 +3781,75 @@ async fn withheld_profile_choice_admits_a_task_bound_to_default() -> TestResult 
     assert_eq!(view.admission_error(), None);
     Ok(())
 }
+
+/// A browser whose only saved profile lives outside the `Default` directory (`Profile 2`).
+fn single_profile_native() -> Arc<Native> {
+    let native = Native::new();
+    {
+        let mut state = native.lock();
+        state.profiles = vec![json!({"browserProfileId":"solo","name":"Personal",
+            "directory":"Profile 2","loaded":true,"browserContextId":"live-solo"})];
+        state.windows = vec![window(40, "solo", "normal", true)];
+        state.tabs = vec![tab(41, 40, "solo")];
+        state.groups.clear();
+    }
+    native
+}
+
+/// Without profile choice, the only saved profile is the one account there is: an unbound task
+/// runs there whatever its directory, rather than failing for want of `Default`.
+#[tokio::test]
+async fn withheld_profile_choice_uses_the_only_profile_outside_default() -> TestResult {
+    let view = withheld_view(single_profile_native(), None).await;
+    assert_eq!(view.admission_error(), None);
+    assert_eq!(view.target_source(), Some(TargetSource::Default));
+    let effective = view.binding().ok_or("effective binding missing")?;
+    assert_eq!(effective.intent.directory, "Profile 2");
+    assert_eq!(effective.intent.name, "Personal");
+    let opened = view
+        .new_page("https://new.test/", NewPageOptions::default())
+        .await?;
+    assert_eq!(opened.window_id, Some(WindowId(40)));
+    Ok(())
+}
+
+/// Several profiles keep the Default-only rule without profile choice.
+#[tokio::test]
+async fn withheld_profile_choice_with_several_profiles_still_uses_default() -> TestResult {
+    let view = withheld_view(default_native(true, true), None).await;
+    assert_eq!(view.admission_error(), None);
+    let effective = view.binding().ok_or("effective binding missing")?;
+    assert_eq!(effective.intent.directory, crate::DEFAULT_PROFILE_DIRECTORY);
+    Ok(())
+}
+
+/// Several profiles and no `Default`: nothing is picked, and the error names what exists.
+#[tokio::test]
+async fn withheld_profile_choice_without_default_names_the_saved_profiles() -> TestResult {
+    let view = withheld_view(Native::new(), None).await;
+    let error = view
+        .admission_error()
+        .ok_or("an unbound task was admitted with no Default profile")?
+        .to_string();
+    assert!(
+        error.starts_with("default_profile_unavailable: no profile with directory \"Default\" exists; saved profiles: \"eng\" (directory-eng), \"sales\" (directory-sales), \"closed\" (directory-closed)"),
+        "{error}"
+    );
+    assert_eq!(view.binding(), None);
+    Ok(())
+}
+
+/// With profile choice available the user can pick, so the unbound default stays `Default` only.
+#[tokio::test]
+async fn profile_choice_keeps_default_only_routing_for_a_single_other_profile() -> TestResult {
+    let view = default_view(single_profile_native()).await;
+    let error = view
+        .admission_error()
+        .ok_or("an unbound task left Default while profile choice was on")?
+        .to_string();
+    assert!(
+        error.starts_with("default_profile_unavailable: no profile with directory \"Default\" exists; saved profiles: \"Personal\" (Profile 2)"),
+        "{error}"
+    );
+    Ok(())
+}

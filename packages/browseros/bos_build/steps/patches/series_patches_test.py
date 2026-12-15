@@ -1,11 +1,15 @@
 """Series execution validates its complete input list before applying patches."""
 
+import io
+import subprocess
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from types import SimpleNamespace
 from unittest import mock
 
+from ...core.context import Context
+from ...lib.testing import MockBrowserOSRoot
 from .series_patches import apply_series_patches_impl
 
 
@@ -14,12 +18,9 @@ class SeriesInputTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        self.series = self.root / "series_patches"
-        self.series.mkdir()
-        self.ctx = SimpleNamespace(
-            get_series_patches_dir=lambda: self.series,
-            chromium_src=self.root / "src",
-        )
+        package = MockBrowserOSRoot(self.root / "package")
+        self.ctx = Context(root_dir=package.root, chromium_src=self.root / "src")
+        self.series = self.ctx.get_series_patches_dir()
         (self.series / "first.patch").write_text("first")
         (self.series / "second.patch").write_text("second")
         (self.series / "series").write_text("# common\nfirst.patch # inline note\n")
@@ -42,6 +43,25 @@ class SeriesInputTest(unittest.TestCase):
         )
         self.assertEqual(failed, [])
         self.assertEqual([call.args[0] for call in apply.call_args_list], applied)
+
+    def test_series_failure_identifies_patch_and_stage_without_git_output(self):
+        src = self.ctx.chromium_src
+        src.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=src, check=True)
+        patch = self.series / "first.patch"
+        patch.write_text(
+            "--- a/synthetic-marker\n+++ b/synthetic-marker\n"
+            "@@ -1 +1 @@\n-old\n+new\n"
+        )
+        for dry_run, stage in ((True, "--check"), (False, "--3way")):
+            with self.subTest(dry_run=dry_run):
+                output = io.StringIO()
+                with redirect_stderr(output), redirect_stdout(output):
+                    result = apply_series_patches_impl(self.ctx, dry_run=dry_run)
+                self.assertEqual(result, ([], [patch]))
+                self.assertNotIn("synthetic-marker", output.getvalue())
+                self.assertIn("first.patch", output.getvalue())
+                self.assertIn(stage, output.getvalue())
 
     def test_outside_platform_entry_stops_before_valid_common_patch(self):
         (self.root / "outside.patch").write_text("outside")

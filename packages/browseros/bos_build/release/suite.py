@@ -1343,6 +1343,21 @@ class GitHubSuiteBackend:
                 )
                 if staged != set(relative):
                     raise ValueError("Suite reservation contains unexpected files")
+                # Record the nightly pin and run ID in the reservation commit.
+                # A retry can recover its pin only from a published draft PR.
+                # If the branch push succeeded but PR creation was interrupted,
+                # a new dispatch must reconcile the branch.
+                message = f"chore(release): reserve {request.mode} {request.product or 'family'} transaction"
+                if request.mode == "nightly" and "BROWSEROS_NIGHTLY_PATCHES_SHA" in os.environ:
+                    patches_sha = os.environ["BROWSEROS_NIGHTLY_PATCHES_SHA"]
+                    _validate_sha(patches_sha, "Chromium patches SHA")
+                    # Transaction IDs span dispatches of the same public SHA.
+                    # A retry must distinguish its pin from a later run's.
+                    run_id = os.environ.get("GITHUB_RUN_ID", "")
+                    if not re.fullmatch(r"[0-9]+", run_id):
+                        raise ValueError("Missing or invalid nightly run ID")
+                    message += f"\n\nChromium-Patches: {patches_sha}"
+                    message += f"\nChromium-Patches-Run: {run_id}"
                 self._git(
                     "-c",
                     "user.name=BrowserOS CI",
@@ -1350,7 +1365,7 @@ class GitHubSuiteBackend:
                     "user.email=ci@browseros.com",
                     "commit",
                     "-m",
-                    f"chore(release): reserve {request.mode} {request.product or 'family'} transaction",
+                    message,
                     cwd=worktree,
                 )
                 local_sha = self._git("rev-parse", "HEAD", cwd=worktree)

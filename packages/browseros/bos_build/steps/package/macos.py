@@ -17,6 +17,7 @@ from ...lib.utils import (
     log_warning,
     IS_MACOS,
 )
+from .evidence import record_package_evidence
 
 
 @dataclass(frozen=True)
@@ -88,6 +89,7 @@ class MacOSPackageModule(Step):
         else:
             self._create_dmg(app_path, dmg_path, pkg_dmg_path, ctx, appearance)
 
+        record_package_evidence(ctx, dmg_path)
         ctx.artifact_registry.add("dmg", dmg_path)
         log_success(f"DMG created: {dmg_name}")
 

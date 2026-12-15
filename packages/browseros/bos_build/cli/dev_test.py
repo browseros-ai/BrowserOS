@@ -5,12 +5,13 @@ import json
 import re
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
-import yaml
 from typer.testing import CliRunner
 
 from bos_build.browseros import app
+from bos_build.lib.testing import MockBrowserOSRoot
 from bos_build.patchkit.doctor import ApplyFailure, ApplyReport, Finding
 
 runner = CliRunner()
@@ -45,6 +46,23 @@ class DevHelpTest(unittest.TestCase):
 
 
 class DoctorCliTest(unittest.TestCase):
+    def setUp(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.package = MockBrowserOSRoot(Path(tmp))
+        self.enterContext(
+            mock.patch(
+                "bos_build.lib.paths.get_package_root", return_value=self.package.root
+            )
+        )
+
+    def test_missing_clone_is_not_a_healthy_empty_store(self):
+        self.package.patch_root.rename(self.package.root / "other")
+        result = invoke("doctor")
+        self.assertEqual(result.exit_code, 2)
+        self.assertEqual(len(result.output.splitlines()), 1)
+        self.assertIn(str(self.package.patch_root), result.output)
+        self.assertIn("browseros patches ensure", result.output)
+
     def test_help_documents_flags_and_read_only_guarantee(self):
         result = invoke("doctor", "--help")
 
@@ -58,6 +76,7 @@ class DoctorCliTest(unittest.TestCase):
         result = invoke("doctor", "--json")
 
         report = json.loads(result.output)
+        self.assertEqual(report["root"], str(self.package.patch_root))
         self.assertEqual(
             set(report), {"root", "feature", "repo", "apply", "healthy"}
         )
@@ -76,14 +95,15 @@ class DoctorCliTest(unittest.TestCase):
         self.assertIn("unknown feature", combined(result))
 
     def test_broken_features_yaml_is_a_clean_usage_error(self):
-        with mock.patch(
-            "bos_build.patchkit.doctor.load_features",
-            side_effect=yaml.YAMLError("features.yaml is broken"),
-        ):
-            result = invoke("doctor")
+        path = self.package.patch_root / "chromium_patches/.features.yaml"
+        path.write_text("features:\n  key: ] # synthetic-marker\n")
+        result = invoke("doctor")
 
         self.assertEqual(result.exit_code, 2, combined(result))
-        self.assertIn("features.yaml is broken", combined(result))
+        self.assertNotIn("synthetic-marker", combined(result))
+        self.assertIn(str(path), result.output)
+        self.assertIn("line 2, column 8", result.output)
+        self.assertEqual(len(result.output.splitlines()), 1)
 
     def test_findings_render_and_exit_1(self):
         finding = Finding(

@@ -98,6 +98,37 @@ declare global {
   /** Playwright 1.64's Page plus `tabId` and `taskId`. */
   type Page = pw.Page
 
+  /** One candidate element reported in a Jev stop hand-back (`stopped.lookalikes`). */
+  interface NeoLookalike {
+    ref: string
+    is: string
+    p: number
+  }
+
+  /** Hand-back payload returned as `{ stopped: NeoStop }` when a Jev helper or `neo.stop` halts. */
+  interface NeoStop {
+    ask: string
+    at: string
+    call:
+      | 'neo.jevFind'
+      | 'neo.jevFindAll'
+      | 'neo.jevCheck'
+      | 'neo.jevChoose'
+      | 'neo.stop'
+    log: string[]
+    lookalikes: NeoLookalike[]
+    next: string
+    tab: number | null
+    url: string
+    why:
+      | 'not_found'
+      | 'ambiguous'
+      | 'unsure'
+      | 'script'
+      | 'jev_down'
+      | 'too_big'
+  }
+
   interface Neo {
     /** Send one CDP request. Works only when the host launch file sets flags.script_cdp to true.
      * With page, use its tab session. Bypasses Neo's page model; prefer Playwright when possible. */
@@ -125,6 +156,38 @@ declare global {
       /** The last provider that charged for this solve, including a failed task. Free solves return null. */
       provider: 'capsolver' | '2captcha' | null
     }>
+    /** Find the one element described by `ask` on `page` (or a popup opened from it in this run).
+     * With `optional: true`, returns `null` on `not_found` or `ambiguous` instead of stopping. Requires Jev. */
+    jevFind(
+      page: Page,
+      ask: string,
+      options?: { role?: string; timeout?: number; optional?: false },
+    ): Promise<pw.Locator>
+    jevFind(
+      page: Page,
+      ask: string,
+      options: { role?: string; timeout?: number; optional: true },
+    ): Promise<pw.Locator | null>
+    /** Find every element matching `ask` in page order on `page` (or a popup opened from it in this run). Requires Jev. */
+    jevFindAll(
+      page: Page,
+      ask: string,
+      options?: { role?: string },
+    ): Promise<pw.Locator[]>
+    /** Check whether `claim` holds on `page` (or a popup opened from it in this run); polls until true when `timeout` > 0. Requires Jev. */
+    jevCheck(
+      page: Page,
+      claim: string,
+      options?: { timeout?: number },
+    ): Promise<boolean>
+    /** Pick one string from `options` answering `question` for `page` (or a popup opened from it in this run). Requires Jev. */
+    jevChoose<T extends string>(
+      page: Page,
+      question: string,
+      options: readonly T[],
+    ): Promise<T>
+    /** Synchronously stop the script and return `{ stopped }` with the current tab, URL and log. */
+    stop(page: Page, why: string): never
   }
 
   const neo: Neo
@@ -162,6 +225,8 @@ declare global {
      */
     retryable?: boolean
     operationId?: string
+    /** Present when `code === 'stopped'` (thrown by a Jev helper or `neo.stop`). */
+    stop?: NeoStop
     /**
      * With `code: 'covered'`: what took the pointer at the element's point until the timeout
      * ran out. The message shows it, its controls and what to do; `ref` works with `getByRef`.

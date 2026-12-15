@@ -14,7 +14,7 @@ from unittest import mock
 import yaml
 
 from ...core.context import Context
-from ...lib.testing import MockBrowserOSRoot
+from ...lib.testing import TEST_PATCH_ROOT
 from ...core.products import get_product_descriptor
 from ...lib.notarization import NOTARYTOOL_WAIT_TIMEOUT
 from . import macos as macos_module
@@ -309,11 +309,8 @@ class SignModuleGuardWiringTest(unittest.TestCase):
             )
             _write_exec(source_root / "bin" / "third_party" / "rg")
 
-            package = MockBrowserOSRoot(
-                Path(tmp) / "patches", chromium_version="158.0.8127.18"
-            ).with_patch_store()
             ctx = Context(
-                patch_root=package.root,
+                patch_root=TEST_PATCH_ROOT,
                 chromium_src=chromium_src,
                 architecture="arm64",
                 build_type="release",
@@ -347,11 +344,8 @@ class SignModuleGuardWiringTest(unittest.TestCase):
             _write_exec(source_root / "bin" / "third_party" / "rg")
             _write_exec(bundle_root / "bin" / "third_party" / "rg")
 
-            package = MockBrowserOSRoot(
-                Path(tmp) / "patches", chromium_version="158.0.8127.18"
-            ).with_patch_store()
             ctx = Context(
-                patch_root=package.root,
+                patch_root=TEST_PATCH_ROOT,
                 chromium_src=chromium_src,
                 architecture="arm64",
                 build_type="release",
@@ -1056,6 +1050,7 @@ class HelperEntitlementsSigningTest(unittest.TestCase):
     def test_each_helper_is_signed_with_its_entitlements(self):
         with tempfile.TemporaryDirectory() as tmp:
             ctx = Context(
+                patch_root=TEST_PATCH_ROOT,
                 chromium_src=Path(tmp) / "src",
                 architecture="arm64",
                 build_type="debug",

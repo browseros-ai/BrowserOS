@@ -66,6 +66,7 @@ def gate(
             {
                 "product": evidence.product,
                 "candidate_sha": evidence.candidate_sha,
+                "patches_sha": evidence.patches_sha,
                 "browser_version": evidence.browser_version,
                 "gate": str(output),
             },
@@ -111,6 +112,7 @@ def finalize(
                 "release_tag": record.draft.tag,
                 "release_url": record.draft.url,
                 "candidate_sha": record.candidate_sha,
+                "patches_sha": record.patches_sha,
                 "merge_sha": record.merge_sha,
                 "finalization": str(output),
             },

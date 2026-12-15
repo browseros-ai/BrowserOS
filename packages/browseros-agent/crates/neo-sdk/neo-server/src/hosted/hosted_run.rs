@@ -114,7 +114,9 @@ impl HostedRun {
     pub(super) async fn initialize(&mut self, service: &RunService) {
         let facts = service.hosted_open_pages(&self.context).await;
         let frames = service.frame_versions_of(&self.context, &facts.pages);
-        self.init = RunInit::new(None, &facts.pages, facts.observed.as_ref(), &frames).to_json();
+        self.init = RunInit::new(None, &facts.pages, facts.observed.as_ref(), &frames)
+            .with_jev(self.bridge.jev_enabled())
+            .to_json();
     }
 
     /// The run's trace identity.

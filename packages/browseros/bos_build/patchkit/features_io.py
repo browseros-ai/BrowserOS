@@ -5,14 +5,15 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from ..core.context import Context
+from ..lib.patch_metadata import load_feature_registry
 from ..lib.paths import get_feature_registry_path
 from ..lib.utils import log_info, log_success, log_warning
 from .validation import validate_feature_name, validate_description, VALID_PREFIXES
 
 
-def canonical_features_path(root_dir: Path) -> Path:
-    """Return the canonical feature registry path for a BrowserOS package root."""
-    return get_feature_registry_path(root_dir)
+def canonical_features_path(patch_root: Path) -> Path:
+    """Return the canonical feature registry path for the selected patch store."""
+    return get_feature_registry_path(patch_root)
 
 
 def is_patch_backed_feature(spec: object) -> bool:
@@ -32,11 +33,7 @@ def load_features_yaml(features_file: Path) -> Dict:
     if not features_file.exists():
         return {"version": "1.0", "features": {}}
 
-    with open(features_file, "r", encoding="utf-8") as f:
-        content = yaml.safe_load(f)
-        if not content:
-            return {"version": "1.0", "features": {}}
-        return content
+    return load_feature_registry(features_file)
 
 
 def save_features_yaml(features_file: Path, data: Dict) -> None:
@@ -219,9 +216,6 @@ def add_files_to_feature(
     """
     features_file = ctx.get_features_yaml_path()
     data = load_features_yaml(features_file)
-
-    if "features" not in data:
-        data["features"] = {}
 
     features = data["features"]
 

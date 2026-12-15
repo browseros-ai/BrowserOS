@@ -148,6 +148,7 @@ impl TestRig {
             &mut registry,
             builtins::BuiltinDeps {
                 solver: None,
+                jev: None,
                 claims: Arc::default(),
                 settings: self.settings.clone(),
                 playwright: Arc::clone(&playwright),

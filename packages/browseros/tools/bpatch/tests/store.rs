@@ -222,11 +222,20 @@ fn feature_store_false_defaults_and_appends_preserve_yaml() -> Result<()> {
     Ok(())
 }
 
+// Public checkouts exercise the same metadata contract with an empty store.
+// A partially installed private clone must fail instead of falling back.
+fn canonical_store_dir() -> PathBuf {
+    let package = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    if package.join("chromium").exists() {
+        package.join("chromium/chromium_patches")
+    } else {
+        package.join("bos_build/testdata/patch_root/chromium_patches")
+    }
+}
+
 #[test]
 fn canonical_store_loads_build_resources_as_unstored() -> Result<()> {
-    let store_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join("chromium_patches");
+    let store_dir = canonical_store_dir();
     let store = Store::load(&store_dir)?;
     let feature = store
         .features()
@@ -406,12 +415,8 @@ fn feature_matching_exact_prefix_and_nearest_suggestions() -> Result<()> {
 }
 
 #[test]
-fn real_store_loads_when_seeded() -> Result<()> {
-    let store_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../chromium_patches");
-    if !store_dir.join(".store.yaml").exists() || !store_dir.join(".features.yaml").exists() {
-        return Ok(());
-    }
-
+fn canonical_store_loads_all_patches_and_metadata() -> Result<()> {
+    let store_dir = canonical_store_dir();
     let store = Store::load(&store_dir)?;
     assert_eq!(store.patches().len(), count_store_patch_files(&store_dir)?);
     assert!(!store.metadata().base_commit.is_empty());

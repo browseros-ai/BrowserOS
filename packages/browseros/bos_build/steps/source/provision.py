@@ -17,6 +17,7 @@ from ...core.context import Context
 from ...core.patch_source import validate_v8_gitlink
 from ...core.step import Step, ValidationError, step
 from ...lib.utils import log_info, log_success
+from ...lib.versions import read_chromium_pin
 
 CHROMIUM_SRC_URL = "https://chromium.googlesource.com/chromium/src.git"
 DEPOT_TOOLS_URL = "https://chromium.googlesource.com/chromium/tools/depot_tools.git"
@@ -51,12 +52,9 @@ def run(cmd, cwd: Path, env: Optional[dict] = None) -> None:
 
 
 def read_pinned_version(version_file: Path) -> str:
-    """Parse MAJOR=/MINOR=/BUILD=/PATCH= lines into a version string."""
-    parts = {}
-    for line in version_file.read_text().strip().splitlines():
-        key, value = line.split("=")
-        parts[key.strip()] = value.strip()
-    return f"{parts['MAJOR']}.{parts['MINOR']}.{parts['BUILD']}.{parts['PATCH']}"
+    """Provisioning also accepts a standalone pin outside a patch package."""
+    version, _ = read_chromium_pin(version_file)
+    return version
 
 
 def append_github_file(env_var: str, line: str) -> None:

@@ -258,7 +258,12 @@ observed: Observation | null,
  * (`Envelope::Ok` `frames`): the trees the prelude reads at the start are read at these, so
  * the run's first reply does not take them for changes. Absent before any change.
  */
-frames?: Array<FrameVersion>, };
+frames?: Array<FrameVersion>, 
+/**
+ * Whether this server has Jev helpers enabled (`NEO_JEV_ENABLED=1` and a usable key file).
+ * Absent when disabled so ordinary run init bytes stay identical.
+ */
+jev?: boolean, };
 
 /**
  * A width and height, as a page's viewport size is reported. neo-server's run envelope carries
