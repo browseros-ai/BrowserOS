@@ -486,6 +486,63 @@ async fn a_run_waits_for_every_answer_while_one_capture_is_retried() -> TestResu
 }
 
 #[tokio::test]
+async fn closing_or_rebinding_a_background_tab_discards_its_in_flight_jpeg() -> TestResult {
+    for close in [false, true] {
+        let ClockedHarness {
+            harness: h,
+            clock: _clock,
+        } = harness_with_manual_clock().await?;
+        h.browser.open_tab(3);
+        h.browser.open_tab(4);
+        h.browser.bring_to_front(4);
+        h.browser.hold_captures();
+        let (run, op) = write_run(&h, 3);
+        h.browser.captures_started(1).await?;
+        if close {
+            h.browser.close_tab(3);
+        } else {
+            h.browser.set_target(3, "replacement");
+        }
+        h.browser.release_captures();
+
+        let body = complete(&h, run).await?;
+        assert_eq!(body["operations"][0]["hasScreenshot"], false, "{body}");
+        assert!(!file_of(&h, op).exists());
+        h.get(&format!("/v1/operations/{op}/screenshot"))
+            .await?
+            .assert_error(StatusCode::NOT_FOUND, "not_found");
+
+        let (next, shot) = write_run(&h, if close { 4 } else { 3 });
+        complete(&h, next).await?;
+        assert_eq!(served(&h, shot).await?, Some(browser::jpeg(2)));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_known_tab_is_not_pictured_while_it_shows_an_extension_page() -> TestResult {
+    let h = harness_with_camera().await?;
+    h.browser.open_tab(3);
+    let (first, before) = write_run(&h, 3);
+    complete(&h, first).await?;
+    assert_eq!(served(&h, before).await?, Some(browser::jpeg(1)));
+
+    h.browser.set_url(3, "chrome-extension://test/panel.html");
+    let (run, op) = write_run(&h, 3);
+    let body = complete(&h, run).await?;
+    assert_eq!(body["operations"][0]["hasScreenshot"], false, "{body}");
+    assert_eq!(h.browser.captures(), 1);
+    assert!(!file_of(&h, op).exists());
+    assert!(served(&h, op).await?.is_none());
+
+    h.browser.set_url(3, "https://example.test/returned");
+    let (last, after) = write_run(&h, 3);
+    complete(&h, last).await?;
+    assert_eq!(served(&h, after).await?, Some(browser::jpeg(2)));
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_closed_tab_is_dropped_and_an_operation_without_a_screenshot_is_a_404() -> TestResult {
     let h = harness_with_camera().await?;
     let (run, op) = write_run(&h, 3);
