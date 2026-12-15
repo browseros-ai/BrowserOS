@@ -31,6 +31,7 @@ The BrowserOS neo guide lists what else it needs.
 cd packages/browseros
 uv sync
 uv run browseros patches ensure
+# Check the Chromium version without starting a build.
 uv run browseros build --preset debug --product browserclaw --show-plan
 ```
 
