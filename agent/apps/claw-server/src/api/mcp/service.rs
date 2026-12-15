@@ -877,11 +877,19 @@ impl ClawMcpService {
                 if started.session.operator_stop_requested() {
                     self.state.help.cancel(started.session.id()).await;
                 }
-                HelpWaitOutcome::Interrupted
+                Some(HelpWaitOutcome::Interrupted)
             }
             result = self.state.help.wait_request(entry, chunk, &request_ct) => result,
         };
-        let result = help_wait_result(entry.request_id(), outcome);
+        let result = outcome.map_or_else(
+            || {
+                ToolResult::text(
+                    "Another waiter already received the hand-back result.",
+                    Some(json!({ "status": "timed_out", "reason": "no_open_request" })),
+                )
+            },
+            |outcome| help_wait_result(entry.request_id(), outcome),
+        );
         let mut result = finish_local_dispatch(started.session.as_ref(), &dispatch_id, result)
             .await
             .into_call_tool_result();
@@ -2204,10 +2212,6 @@ fn help_wait_result(request_id: &str, outcome: HelpWaitOutcome) -> ToolResult {
                 "Wait interrupted. Call await_human_help with requestId {request_id} and leave the page alone."
             ),
             Some(json!({ "status": "waiting", "requestId": request_id, "interrupted":true })),
-        ),
-        HelpWaitOutcome::AlreadyConsumed => ToolResult::text(
-            "Another waiter already received the hand-back result.",
-            Some(json!({ "status": "timed_out", "reason": "no_open_request" })),
         ),
         HelpWaitOutcome::TimedOut => ToolResult::text(
             "No human responded in time. Decide whether to ask again with request_human_help or stop.",

@@ -141,12 +141,19 @@ describe('createHelpWatcher', () => {
       if (help.requestId === 'req-b') throw new Error('alert failed')
       await show(help)
     }
-    const watcher = createHelpWatcher({ alerts, store })
+    let time = 0
+    const watcher = createHelpWatcher({ alerts, store, now: () => time })
     const sessions = [session('a', {}), session('b', {})]
     await watcher.sync(sessions)
     alerts.show = show
     await watcher.sync(sessions)
     expect(calls.filter((call) => call.startsWith('show'))).toEqual([
+      'show req-a',
+    ])
+    time = 120_000
+    await watcher.sync(sessions)
+    expect(calls.filter((call) => call.startsWith('show'))).toEqual([
+      'show req-a',
       'show req-a',
       'show req-b',
     ])

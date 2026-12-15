@@ -56,11 +56,9 @@ export function createHelpWatcher(options: HelpWatcherOptions): HelpWatcher {
       const { requestId, sessionId, browserTabId } = help
       const lastAttempt = previous.get(requestId)?.lastAttempt
       const due = lastAttempt === undefined || time - lastAttempt >= REMINDER_MS
-      let attemptedAt = lastAttempt
       if (due) {
         try {
           await alerts.show(help)
-          attemptedAt = time
         } catch (error) {
           console.warn('Could not announce human help', requestId, error)
         }
@@ -69,7 +67,7 @@ export function createHelpWatcher(options: HelpWatcherOptions): HelpWatcher {
         requestId,
         sessionId,
         browserTabId,
-        lastAttempt: attemptedAt,
+        lastAttempt: due ? time : lastAttempt,
       })
     }
     for (const requestId of ended) {

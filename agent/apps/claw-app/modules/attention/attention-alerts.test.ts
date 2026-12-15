@@ -90,6 +90,32 @@ describe('createAttentionAlerts', () => {
     }
   })
 
+  it('keeps dock attention until the last request is cleared', async () => {
+    const calls = stubChrome(true)
+    const alerts = createAttentionAlerts()
+    await alerts.show(help)
+    await alerts.show({ ...help, requestId: 'req-2' })
+    await alerts.clear('req-2', help.browserTabId)
+    expect(calls.filter((call) => call === 'dock bounce stop')).toEqual([])
+    await alerts.clear(help.requestId, help.browserTabId)
+    expect(calls.filter((call) => call === 'dock bounce stop')).toEqual([
+      'dock bounce stop',
+    ])
+  })
+
+  it('clears dock attention after an in-flight show', async () => {
+    const calls = stubChrome(true)
+    const alerts = createAttentionAlerts()
+    await Promise.all([
+      alerts.show(help),
+      alerts.clear(help.requestId, help.browserTabId),
+    ])
+    expect(calls.filter((call) => call.startsWith('dock bounce'))).toEqual([
+      'dock bounce critical=true',
+      'dock bounce stop',
+    ])
+  })
+
   it('keeps the dock bouncing and badged through BrowserOS when it can', async () => {
     const calls = stubChrome(true)
     const alerts = createAttentionAlerts()

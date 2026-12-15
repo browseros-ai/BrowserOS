@@ -49,7 +49,6 @@ pub enum HelpWaitOutcome {
     /// is preserved so the agent's next wait call reattaches instead of losing the request.
     Interrupted,
     TimedOut,
-    AlreadyConsumed,
 }
 
 pub struct HelpEntry {
@@ -355,9 +354,9 @@ impl HelpRegistry {
                 }
                 self.expire(entry).await;
                 Self::finish(entry, HelpWaitOutcome::Cancelled, &self.changes).await;
-                self.wait_request(entry, Duration::ZERO, call_cancel).await
+                self.wait_request(entry, Duration::ZERO, call_cancel).await.unwrap_or(HelpWaitOutcome::TimedOut)
             }
-            result = self.wait_request(entry, chunk, call_cancel) => result,
+            result = self.wait_request(entry, chunk, call_cancel) => result.unwrap_or(HelpWaitOutcome::TimedOut),
         }
     }
 
@@ -366,31 +365,29 @@ impl HelpRegistry {
         entry: &Arc<HelpEntry>,
         chunk: Duration,
         call_cancel: &tokio_util::sync::CancellationToken,
-    ) -> HelpWaitOutcome {
+    ) -> Option<HelpWaitOutcome> {
         let mut outcome = entry.outcome.subscribe();
         self.expire(entry).await;
         if outcome.borrow_and_update().is_none() && !chunk.is_zero() {
             tokio::select! {
                 biased;
                 _ = outcome.changed() => {}
-                () = call_cancel.cancelled() => return HelpWaitOutcome::Interrupted,
+                () = call_cancel.cancelled() => return Some(HelpWaitOutcome::Interrupted),
                 () = tokio::time::sleep(chunk) => {}
             }
         }
         self.expire(entry).await;
         let result = outcome.borrow().clone();
         if let Some(result) = result {
-            // Waiters can share an Arc before resolution. Only the one that
-            // removes the registry entry may act on the terminal outcome.
-            return if self.remove_if_current(entry).await {
-                result
-            } else {
-                HelpWaitOutcome::AlreadyConsumed
-            };
+            let consumed = self.remove_if_current(entry).await;
+            // Only a successful hand-back authorizes resuming. Stop and expiry
+            // are shared outcomes for everyone already waiting on this entry.
+            return (consumed || !matches!(result, HelpWaitOutcome::Resolved { .. }))
+                .then_some(result);
         }
-        HelpWaitOutcome::Waiting {
+        Some(HelpWaitOutcome::Waiting {
             elapsed_seconds: entry.created.elapsed().as_secs() as i64,
-        }
+        })
     }
 
     /// Build the cockpit wire view for a session, or None when there is nothing to show. A pure
@@ -451,20 +448,30 @@ mod tests {
         let owner = SessionId::new("owner");
         let entry = registry.open(&owner, params("single")).await;
         assert!(registry.resolve(&owner, Some("done".into())).await);
+        let token = CancellationToken::new();
+        let (first, second) = tokio::join!(
+            registry.wait_request(&entry, Duration::ZERO, &token),
+            registry.wait_request(&entry, Duration::ZERO, &token),
+        );
+        assert!(matches!(
+            (first, second),
+            (Some(HelpWaitOutcome::Resolved { .. }), None)
+                | (None, Some(HelpWaitOutcome::Resolved { .. }))
+        ));
+    }
+
+    #[tokio::test]
+    async fn stop_reaches_every_waiter_with_the_entry() {
+        let registry = HelpRegistry::new(Duration::from_secs(60));
+        let owner = SessionId::new("owner");
+        let entry = registry.open(&owner, params("stopped")).await;
+        assert!(registry.cancel(&owner).await);
         let (first, second) = tokio::join!(
             wait(&registry, &entry, Duration::ZERO),
             wait(&registry, &entry, Duration::ZERO),
         );
-        assert!(matches!(
-            (first, second),
-            (
-                HelpWaitOutcome::Resolved { .. },
-                HelpWaitOutcome::AlreadyConsumed
-            ) | (
-                HelpWaitOutcome::AlreadyConsumed,
-                HelpWaitOutcome::Resolved { .. }
-            )
-        ));
+        assert_eq!(first, HelpWaitOutcome::Cancelled);
+        assert_eq!(second, HelpWaitOutcome::Cancelled);
     }
 
     #[tokio::test]
@@ -519,6 +526,7 @@ mod tests {
         registry
             .wait_request(entry, chunk, &CancellationToken::new())
             .await
+            .unwrap_or(HelpWaitOutcome::TimedOut)
     }
 
     #[tokio::test]
@@ -582,7 +590,7 @@ mod tests {
         let outcome = registry
             .wait_request(&entry, Duration::from_secs(1), &call)
             .await;
-        assert_eq!(outcome, HelpWaitOutcome::Interrupted);
+        assert_eq!(outcome, Some(HelpWaitOutcome::Interrupted));
         // The request survives so the agent's next call reattaches.
         assert!(registry.get(&session).await.is_some());
     }

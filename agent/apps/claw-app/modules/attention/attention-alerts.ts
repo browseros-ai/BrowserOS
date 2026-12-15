@@ -74,8 +74,14 @@ async function drawAttention(browserTabId: number, on: boolean): Promise<void> {
 }
 
 export function createAttentionAlerts(): AttentionAlerts {
-  let bouncingRequest: string | undefined
-  return {
+  const bouncingRequests = new Set<string>()
+  let queue = Promise.resolve()
+  const serialize = (operation: () => Promise<void>) => {
+    const result = queue.then(operation)
+    queue = result.catch(() => {})
+    return result
+  }
+  const alerts: AttentionAlerts = {
     async show(help) {
       try {
         await chrome.notifications.create(help.requestId, {
@@ -102,7 +108,7 @@ export function createAttentionAlerts(): AttentionAlerts {
             native.requestAttention({ critical: true }, done),
           )
         : false
-      if (requested) bouncingRequest = help.requestId
+      if (requested) bouncingRequests.add(help.requestId)
       else await drawAttention(help.browserTabId, true)
     },
     async clear(requestId, browserTabId) {
@@ -115,10 +121,9 @@ export function createAttentionAlerts(): AttentionAlerts {
           error,
         )
       }
-      if (bouncingRequest === requestId) {
+      if (bouncingRequests.delete(requestId) && bouncingRequests.size === 0) {
         const native = nativeAttention()
         if (native) await callNative((done) => native.cancelAttention(done))
-        bouncingRequest = undefined
       }
       await drawAttention(browserTabId, false)
     },
@@ -128,8 +133,10 @@ export function createAttentionAlerts(): AttentionAlerts {
         await callNative<boolean>((done) =>
           native.setDockBadge(badgeText(count), done),
         )
-        if (count === 0)
+        if (count === 0) {
+          bouncingRequests.clear()
           await callNative((done) => native.cancelAttention(done))
+        }
       }
       try {
         await chrome.action.setBadgeBackgroundColor({ color: BADGE_COLOR })
@@ -143,6 +150,11 @@ export function createAttentionAlerts(): AttentionAlerts {
         })
       } catch {}
     },
+  }
+  return {
+    show: (help) => serialize(() => alerts.show(help)),
+    clear: (id, tab) => serialize(() => alerts.clear(id, tab)),
+    setCount: (count) => serialize(() => alerts.setCount(count)),
   }
 }
 
