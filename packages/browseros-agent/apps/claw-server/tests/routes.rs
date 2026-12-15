@@ -1513,6 +1513,37 @@ async fn mcp_session_naming_appends_five_tips_without_elicitation() -> anyhow::R
 }
 
 #[tokio::test]
+async fn browser_tool_results_carry_a_context_stamp() -> anyhow::Result<()> {
+    let mock = MockCdp::start().await?;
+    let app = mock_native_app(&mock).await?;
+    app.state.browser.connect_once_for_testing().await?;
+    wait_for_cdp_connected(&app).await?;
+    let session_id = initialize_mcp(&app).await?;
+
+    let (status, _headers, body) = request_json_with_headers(
+        &app.router,
+        "POST",
+        "/mcp",
+        Some(tabs_new_request(10)),
+        &[("mcp-session-id", &session_id)],
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    // The mock native has no profile targeting, so the stamp names the session and time.
+    let stamp = body["result"]["content"][1]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(stamp.starts_with("[neo context: session \""), "{body}");
+    assert!(stamp.contains(" · observed 20"), "{body}");
+    assert!(body["result"].get("_meta").is_none());
+    assert!(body["result"].get("structuredContent").is_none());
+
+    // That browser_target results carry no stamp is checked in browser_target_wire, where
+    // the native supports profile targeting and the call succeeds.
+    Ok(())
+}
+
+#[tokio::test]
 async fn mcp_tabs_new_roundtrips_through_mock_cdp() -> anyhow::Result<()> {
     let mock = MockCdp::start().await?;
     let app = mock_native_app(&mock).await?;

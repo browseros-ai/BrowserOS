@@ -1604,13 +1604,24 @@ impl ServerHandler for ClawMcpService {
         let tool_name = request.name.to_string();
 
         let result = if playwright_run {
-            Ok(playwright::run::call(
+            let result = Ok(playwright::run::call(
                 &self.state,
                 &started,
                 raw_args.as_object().cloned().unwrap_or_default(),
                 context.ct.clone(),
             )
-            .await)
+            .await);
+            if self.mode().is_hosted() {
+                result
+            } else {
+                self.stamp_result(
+                    started.session.as_ref(),
+                    StampScope::SdkRun,
+                    result,
+                    StampPlace::End,
+                )
+                .await
+            }
         } else if is_name_session {
             Ok(self.call_name_session(&started, &raw_args).await)
         } else if is_save_skill {
@@ -1670,6 +1681,15 @@ impl ServerHandler for ClawMcpService {
             } else {
                 None
             };
+            // Every eligible browser tool is stamped; a missing or unreadable scope drops the
+            // profile, window and tab group from the line, since the call ran without them.
+            let stamp_scope = (!self.mode().is_hosted()
+                && self.catalog[tool_index].requires_browser()
+                && !self.catalog[tool_index].metadata.manages_target)
+                .then(|| match view.as_ref().map(BrowserView::scope) {
+                    Some(Ok(scope)) => Some(scope.cloned()),
+                    _ => None,
+                });
             let target_store: Arc<dyn TargetStore> = Arc::new(ClawTargetStore {
                 bindings: self.state.targets.clone(),
                 session: started.session.id().clone(),
@@ -1717,7 +1737,23 @@ impl ServerHandler for ClawMcpService {
                 self.state.clone(),
                 self.output_files.clone(),
             );
-            dispatch_tool_call(call).await
+            let result = dispatch_tool_call(call).await;
+            match stamp_scope {
+                Some(captured) => {
+                    let scope = match &captured {
+                        Some(scope) => StampScope::Captured(scope.as_ref()),
+                        None => StampScope::Unreadable,
+                    };
+                    self.stamp_result(
+                        started.session.as_ref(),
+                        scope,
+                        result,
+                        StampPlace::AfterLead,
+                    )
+                    .await
+                }
+                None => result,
+            }
         };
 
         let finished = finish_tool_call(
@@ -1761,6 +1797,102 @@ impl ServerHandler for ClawMcpService {
         }
         Ok(result.into())
     }
+}
+
+impl ClawMcpService {
+    /// Adds the context stamp to a browser tool's result. A tab group created by grouping that
+    /// finishes after the reply (the first `tabs new`) appears from the next call on.
+    async fn stamp_result(
+        &self,
+        session: &Session,
+        scope: StampScope<'_>,
+        result: Result<CallToolResult, McpError>,
+        place: StampPlace,
+    ) -> Result<CallToolResult, McpError> {
+        let Ok(mut call_result) = result else {
+            return result;
+        };
+        let ownership_key = session.convo_id().clone();
+        let ownership = self.state.sessions.ownership();
+        let tab_group = match scope.group_source() {
+            GroupSource::Capture(scope) => ownership
+                .group_for_capture(
+                    &ownership_key,
+                    &scope.binding.intent.browser_profile_id,
+                    scope.placement_window,
+                    scope.binding.revision,
+                )
+                .await
+                .and_then(|group| group.group_ref),
+            GroupSource::Session => ownership.tab_group_ref(&ownership_key).await,
+            GroupSource::Unknown => None,
+        };
+        let scope = scope.captured();
+        let stamp = super::context_stamp::Stamp {
+            profile: scope.map(|scope| super::context_stamp::StampProfile {
+                name: scope.profile.name.clone(),
+                directory: scope.profile.directory.clone(),
+                bound: scope.source == browseros_core::target::TargetSource::Explicit,
+            }),
+            session: session.label().await,
+            tab_group,
+            window: scope
+                .and_then(|scope| scope.placement_window)
+                .map(|window| window.to_string()),
+            observed_at: time::OffsetDateTime::now_utc(),
+        };
+        let line = super::context_stamp::line(&stamp);
+        match place {
+            StampPlace::AfterLead => super::context_stamp::insert(&mut call_result, line),
+            StampPlace::End => super::context_stamp::push(&mut call_result, line),
+        }
+        Ok(call_result)
+    }
+}
+
+/// What the server knows about the context that served a browser tool call.
+#[derive(Clone, Copy)]
+enum StampScope<'a> {
+    /// The scope captured for the call; `None` on a browser without profile targeting.
+    Captured(Option<&'a browseros_core::target::CapturedScope>),
+    /// The scope could not be read, so the call ran without a known profile, window or group.
+    Unreadable,
+    /// A desktop run, where the SDK picks the window and profile; only its session group is known.
+    SdkRun,
+}
+
+/// Where the stamp's tab group comes from.
+#[derive(Debug, PartialEq)]
+enum GroupSource<'a> {
+    Capture(&'a browseros_core::target::CapturedScope),
+    Session,
+    Unknown,
+}
+
+impl<'a> StampScope<'a> {
+    fn group_source(self) -> GroupSource<'a> {
+        match self {
+            Self::Captured(Some(scope)) => GroupSource::Capture(scope),
+            Self::Captured(None) | Self::SdkRun => GroupSource::Session,
+            Self::Unreadable => GroupSource::Unknown,
+        }
+    }
+
+    fn captured(self) -> Option<&'a browseros_core::target::CapturedScope> {
+        match self {
+            Self::Captured(scope) => scope,
+            Self::Unreadable | Self::SdkRun => None,
+        }
+    }
+}
+
+/// Where the context stamp goes in a result's content.
+#[derive(Clone, Copy)]
+enum StampPlace {
+    /// After the first block, so it reads next to the tool's own text.
+    AfterLead,
+    /// Last, so positions the reply already refers to stay valid.
+    End,
 }
 
 async fn finish_tool_call(
@@ -2379,6 +2511,36 @@ mod tests {
             Ok(_) => anyhow::bail!("unexpected task response"),
             Err(error) => Err(error),
         })
+    }
+
+    #[test]
+    fn an_unreadable_scope_never_borrows_the_session_group() {
+        assert_eq!(StampScope::Unreadable.group_source(), GroupSource::Unknown);
+        assert_eq!(
+            StampScope::Captured(None).group_source(),
+            GroupSource::Session
+        );
+        assert_eq!(StampScope::SdkRun.group_source(), GroupSource::Session);
+        assert!(StampScope::SdkRun.captured().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_browser_tool_without_a_readable_scope_is_still_stamped() -> anyhow::Result<()> {
+        let call = crate::api::mcp::test_support::tool_call("tabs", json!({})).await?;
+        let service = ClawMcpService::new(call.state);
+        let result = match call_tool_value(service, "tabs", json!({"action": "list"})).await? {
+            Ok(result) => result,
+            Err(error) => anyhow::bail!("tabs call failed at the protocol level: {error:?}"),
+        };
+        let stamped = result["content"].as_array().is_some_and(|blocks| {
+            blocks.iter().any(|block| {
+                block["text"]
+                    .as_str()
+                    .is_some_and(|text| text.starts_with("[neo context: session \""))
+            })
+        });
+        assert!(stamped, "{result}");
+        Ok(())
     }
 
     fn profile_tools_listed(service: &ClawMcpService) -> Vec<String> {

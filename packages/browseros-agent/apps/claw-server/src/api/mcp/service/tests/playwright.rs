@@ -164,6 +164,12 @@ async fn desktop_run_strips_host_fields_before_the_sdk_wire() -> anyhow::Result<
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
     let mut call = desktop_playwright_call("tabs", json!({})).await?;
     call.state.neo = NeoEngine::for_test_endpoint(port)?;
+    call.state
+        .browser
+        .set_session_for_testing(test_support::current_session(
+            test_support::ProfileConnection::new().with_default_profile(),
+        ))
+        .await;
     let service = ClawMcpService::new(call.state);
     let result = call_tool_value(service, "run", json!({
             "code":"return 42", "timeout":1000, "session":"old-handle", "agentName":"test-agent", "taskName":"test task"
@@ -172,6 +178,24 @@ async fn desktop_run_strips_host_fields_before_the_sdk_wire() -> anyhow::Result<
     // The SDK's run declares no outputSchema; its value already leads the text content.
     assert!(result.get("structuredContent").is_none(), "{result}");
     assert_eq!(result["content"][0]["text"], "42", "{result}");
+    // The stamp follows the SDK reply's blocks so content positions it names stay valid.
+    let stamp_at = result["content"].as_array().and_then(|blocks| {
+        blocks.iter().position(|block| {
+            block["text"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("[neo context: "))
+        })
+    });
+    assert!(
+        stamp_at.is_some_and(|at| at > 0),
+        "desktop run results carry the context stamp after the SDK reply: {result}"
+    );
+    // The SDK picks the run's profile and window, so the stamp claims neither.
+    let stamp = stamp_at
+        .and_then(|at| result["content"][at]["text"].as_str())
+        .unwrap_or_default();
+    assert!(!stamp.contains("profile"), "{stamp}");
+    assert!(!stamp.contains("window"), "{stamp}");
     let forwarded = received
         .recv()
         .await
