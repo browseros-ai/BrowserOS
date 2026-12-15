@@ -4,10 +4,10 @@ The build and release system for BrowserOS and BrowserClaw. One Python CLI
 (`browseros`) turns a Chromium checkout into signed, packaged browsers, then
 ships them.
 
-Run everything from `packages/browseros`:
+Run everything from `tools/build`:
 
 ```bash
-cd packages/browseros
+cd tools/build
 uv sync                 # once
 uv run browseros --help
 ```
@@ -18,7 +18,7 @@ prefix if you have the venv activated.
 ## Fetch the Chromium patches
 
 Use Git credentials with read access to the private
-`browseros-ai/chromium-patches` repository. From `packages/browseros` in each
+`browseros-ai/chromium-patches` repository. From `tools/build` in each
 public worktree, fetch the patches before preparing Chromium source.
 
 ```bash
@@ -31,9 +31,9 @@ patch root and Chromium version without compiling. See the complete
 [package layout](../README.md#directory-structure).
 
 ```text
-packages/browseros/
-├── bos_build/            public build recipes
-├── chromium_files/       public branding
+tools/build/bos_build/   public build recipes
+browser/
+├── products/             product branding, icons and disk image artwork
 └── chromium/             ignored clone, one per worktree
     ├── CHROMIUM_VERSION
     ├── BASE_COMMIT
@@ -221,7 +221,7 @@ A publish backs up the live feed to `feeds-history/` first and refuses a version
 downgrade (`--allow-downgrade` overrides).
 
 ```bash
-cd packages/browseros
+cd tools/build
 
 # 1. See what CI staged.
 browseros release list --version <version> --product browseros
@@ -376,23 +376,23 @@ or environment error.
 
 Interactive patch work — `apply`, `extract`, repinning the store to a new
 Chromium base — lives in the Rust tool `bpatch`
-([`tools/bpatch/README.md`](../tools/bpatch/README.md)). `patchkit/` keeps the
+([`tools/bpatch/README.md`](../../bpatch/README.md)). `patchkit/` keeps the
 non-interactive Python surface the build steps depend on.
 
 ## Where the truth lives
 
 | Thing | Source |
 | --- | --- |
-| Browser version | `packages/browseros/resources/BROWSEROS_VERSION` |
-| Chromium pin | `packages/browseros/chromium/CHROMIUM_VERSION` and `packages/browseros/chromium/BASE_COMMIT` |
+| Browser version | `browser/BROWSEROS_VERSION` |
+| Chromium pin | `browser/chromium/CHROMIUM_VERSION` and `browser/chromium/BASE_COMMIT` |
 | Pipeline shape | `bos_build/core/planner.py` |
 | Steps and their required env | `bos_build/steps/`, printed by `--show-plan` |
 | Product identity | `bos_build/products/<id>/product.py` |
-| Patch stack map | `packages/browseros/chromium/chromium_patches/.features.yaml` |
+| Patch stack map | `browser/chromium/chromium_patches/.features.yaml` |
 | Which source resources ship | `products/resource_sources.py`, `release/server_resources.py`, `config/copy_resources.yaml` |
 | Published-resource compatibility | `config/download_resources.yaml` |
 | Family release transaction identity and state | `release/suite.py` |
-| Local secrets | `packages/browseros/.env` (copy `.env.example`) |
+| Local secrets | `tools/build/.env` (copy `.env.example`) |
 | Repo secrets | synced by `tools/release_secrets/sync.py` |
 
 ## Deeper docs

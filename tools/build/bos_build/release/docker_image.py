@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build and publish the BrowserOS neo Docker image from released Linux packages.
 
-The image source lives in packages/browseros/docker/neo. Its Dockerfile picks
+The image source lives in browser/docker/neo. Its Dockerfile picks
 the .deb for each architecture from the version's public release.json, so it
 builds without this module. What a release adds around it lives here: the
 preflight that every requested architecture was actually published, the tag
@@ -35,7 +35,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import ContextManager, Iterator, Optional, Protocol
 
-from ..lib.paths import get_package_root
+from ..lib.paths import get_browser_root
 
 DEFAULT_REPOSITORY = "ghcr.io/browseros-ai/neo"
 # GitHub links a ghcr package to its repository from this annotation on the
@@ -368,7 +368,7 @@ def _built_from(config: Optional[dict], revision: str) -> bool:
 
 def image_context() -> Path:
     """The Docker build context shipped in this repository."""
-    return get_package_root() / "docker" / "neo"
+    return get_browser_root() / "docker" / "neo"
 
 
 class DockerOperations:

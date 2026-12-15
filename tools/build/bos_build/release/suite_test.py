@@ -719,8 +719,8 @@ class GitHubSuiteBackendTest(unittest.TestCase):
 
         source_root = Path(__file__).resolve().parents[4]
         paths = {
-            "packages/browseros/resources/BROWSEROS_VERSION",
-            "packages/browseros/bos_build/config/BROWSEROS_BUILD_OFFSET",
+            "browser/BROWSEROS_VERSION",
+            "tools/build/bos_build/config/BROWSEROS_BUILD_OFFSET",
             "packages/browseros-agent/apps/server/package.json",
             "packages/browseros-agent/apps/app/package.json",
             "packages/browseros-agent/apps/claw-server/Cargo.toml",
@@ -1104,7 +1104,7 @@ class GitHubSuiteBackendTest(unittest.TestCase):
                 repo, "worktree", "add", "--detach", str(attack), reconciled.state_sha
             )
             try:
-                injected = attack / "packages/browseros/INJECTED.txt"
+                injected = attack / "browser/INJECTED.txt"
                 injected.write_text("not frozen source\n", encoding="utf-8")
                 self._git(attack, "add", injected.relative_to(attack).as_posix())
                 self._git(attack, "commit", "-m", "inject code")

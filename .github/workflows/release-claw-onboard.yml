@@ -114,7 +114,7 @@ jobs:
 
       - name: Resolve release
         id: release
-        working-directory: packages/browseros
+        working-directory: tools/build
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
           EVENT_NAME: ${{ github.event_name }}
@@ -235,7 +235,7 @@ jobs:
         run: bun ci
 
       - name: Stamp onboarding artifact version
-        working-directory: packages/browseros
+        working-directory: tools/build
         run: uv run browseros release component stamp --component claw-onboard --version "$VERSION"
 
       - name: Publish onboarding resources to R2
@@ -439,7 +439,7 @@ jobs:
 
           git fetch origin "$DEFAULT_BRANCH" --no-tags
           git checkout -B "$DEFAULT_BRANCH" "origin/$DEFAULT_BRANCH"
-          uv run --directory packages/browseros browseros release component stamp \
+          uv run --directory tools/build browseros release component stamp \
             --component claw-onboard \
             --version "$VERSION"
 

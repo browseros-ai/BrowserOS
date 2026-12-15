@@ -23,7 +23,7 @@ MACOS_SERVER_BINARIES = {
 }
 WINDOWS_SERVER_BINARIES = list(BROWSEROS_SERVER_BUNDLE.windows_binaries)
 
-ENTITLEMENTS_DIR = Path(__file__).resolve().parents[2] / "resources" / "entitlements"
+ENTITLEMENTS_DIR = Path(__file__).resolve().parents[4] / "browser" / "entitlements"
 
 
 class MacosServerBinariesTest(unittest.TestCase):

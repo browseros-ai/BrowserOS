@@ -105,7 +105,7 @@ only matters until then.
 
 Images built with a CapSolver or 2Captcha key also offer `solve_captcha` in hosted
 mode. Keyless builds omit that tool. Provider keys are embedded files: anyone who
-can pull such an image can extract them. See the [build and release guide](../../bos_build/docs/docker-image.md)
+can pull such an image can extract them. See the [build and release guide](../../../tools/build/bos_build/docs/docker-image.md)
 for key configuration and rotation.
 
 ### Behaviour file
@@ -282,7 +282,7 @@ contexts, evaluation, synchronous evaluation errors, and bindings remain availab
 
 In `hosted` mode, port 9010 also serves `/v1`, a read-only API for your backend. Its
 OpenAPI spec is
-[`contracts/hosted-api/openapi.yaml`](../../../browseros-agent/contracts/hosted-api/openapi.yaml).
+[`contracts/hosted-api/openapi.yaml`](../../../packages/browseros-agent/contracts/hosted-api/openapi.yaml).
 Within `/v1`, fields are only ever added, never renamed or removed.
 
 | Request | Returns |
@@ -462,7 +462,7 @@ To run this checkout's claw-server in the image while developing it, use
 19010, and its header explains how to test it through Neo's MCP tools.
 
 Maintainers build and publish the image with `browseros release docker`; see
-[`bos_build/docs/docker-image.md`](../../bos_build/docs/docker-image.md).
+[`tools/build/bos_build/docs/docker-image.md`](../../../tools/build/bos_build/docs/docker-image.md).
 
 ## Troubleshooting
 

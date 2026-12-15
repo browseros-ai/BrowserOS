@@ -163,7 +163,7 @@ jobs:
 
       - name: Resolve release source and version
         id: release
-        working-directory: packages/browseros
+        working-directory: tools/build
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           DISPATCH_REF: ${{ github.ref }}
@@ -338,7 +338,7 @@ jobs:
       # The finalizer selects only receipts for the chosen platforms and
       # macOS artifact set, bound to this source SHA and run ID.
       - name: Create or refresh browser draft
-        working-directory: packages/browseros
+        working-directory: tools/build
         env:
           GH_TOKEN: ${{ github.token }}
           MACOS_ARCH: ${{ needs.preflight.outputs.macos_arch }}

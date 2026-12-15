@@ -445,7 +445,7 @@ def _find_generic_app_entitlements(
     else:
         entitlements_dirs.extend(
             [
-                join_paths(root_dir, "resources", "entitlements"),
+                join_paths(root_dir, "entitlements"),
                 join_paths(root_dir, "entitlements"),
                 join_paths(app_path.parent.parent.parent, "chrome", "app"),
             ]
@@ -504,9 +504,9 @@ def _product_release_team_id(ctx: Context) -> str:
     """Read the team Chromium will compile from the release branding overlay."""
     branding = (
         ctx.root_dir
-        / "chromium_files"
         / "products"
         / ctx.product.id
+        / "branding"
         / "chrome"
         / "app"
         / "theme"

@@ -141,7 +141,7 @@ jobs:
               echo "browseros release extensions ${args[*]}"
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
-            uv run --directory packages/browseros browseros \
+            uv run --directory tools/build browseros \
               release extensions "${args[@]}"
 
             if [ "$feed_channel" = "alpha" ]; then
@@ -178,7 +178,7 @@ jobs:
             if [ "$ALLOW_DOWNGRADE" = "true" ]; then
               publish_flags+=(--allow-downgrade)
             fi
-            uv run --directory packages/browseros browseros \
+            uv run --directory tools/build browseros \
               release feeds publish-local \
               "${feed_keys[@]}" \
               "${publish_flags[@]}"

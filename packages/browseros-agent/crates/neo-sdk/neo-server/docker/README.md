@@ -4,7 +4,7 @@ A Linux image of the BrowserOS neo browser and this commit's SDK server, `browse
 one MCP tool, `run` (Playwright JavaScript against the browser), and the host gets the `/v1` host API on a
 Unix socket. A host can build on it with `FROM neo-sdk:<tag>` or run it on its own.
 Production uses the default Neo image
-(`packages/browseros/docker/neo`, claw-server), which this one shares no file with. CI builds and tests
+(`browser/docker/neo`, claw-server), which this one shares no file with. CI builds and tests
 it in `.github/workflows/neo-sdk-image.yml`, which publishes it only when asked (Publish below).
 
 ```

@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from bos_build.lib.paths import get_package_root
+from bos_build.lib.paths import get_browser_root
 from bos_build.core.products import ProductDescriptor
 from bos_build.products import PRODUCTS
 from bos_build.products.doctor import (
@@ -20,7 +20,7 @@ def _mock_root(product_ids) -> Path:
     tmp = tempfile.mkdtemp()
     root = Path(tmp)
     for pid in product_ids:
-        overlay = root / "chromium_files" / "products" / pid
+        overlay = root / "products" / pid / "branding"
         for rel in REQUIRED_OVERLAY_FILES:
             path = overlay / rel
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -44,9 +44,9 @@ class CheckProductTest(unittest.TestCase):
         root = _mock_root(["browseros"])
         (
             root
-            / "chromium_files"
             / "products"
             / "browseros"
+            / "branding"
             / "chrome"
             / "updater"
             / "branding.gni"
@@ -71,7 +71,7 @@ class CheckProductTest(unittest.TestCase):
 
     def test_repo_products_pass_against_real_tree(self):
         # The shipped products must stay healthy against the actual repo.
-        self.assertEqual(diagnose(get_package_root()), [])
+        self.assertEqual(diagnose(get_browser_root()), [])
 
 
 class UniquenessTest(unittest.TestCase):

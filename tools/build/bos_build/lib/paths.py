@@ -21,19 +21,23 @@ PATCH_INPUTS = (
 )
 
 
-@lru_cache(maxsize=1)
-def get_package_root() -> Path:
-    """Find browseros package root by walking up looking for pyproject.toml.
+@lru_cache
+def get_package_root(repo_root: Path | None = None) -> Path:
+    """Find tools/build in the executing checkout or a specified worktree.
 
     Walks up from this file's location looking for a pyproject.toml that
     contains the browseros package definition.
 
     Returns:
-        Path to the browseros package root (e.g., packages/browseros/)
+        Path to the browseros package root (e.g., tools/build/)
 
     Raises:
         RuntimeError: If package root cannot be found
     """
+    # A release can prepare versions in a second worktree. Its config and
+    # browser data must come from the same checkout, even when the CLI does not.
+    if repo_root is not None:
+        return repo_root / "tools" / "build"
     current = Path(__file__).resolve().parent
 
     while current != current.parent:
@@ -52,9 +56,14 @@ def get_package_root() -> Path:
     )
 
 
-def default_patch_root(package_root: Path | None = None) -> Path:
+def get_browser_root() -> Path:
+    """Browser inputs and runtime outputs live beside tools/ in this worktree."""
+    return get_package_root().parents[1] / "browser"
+
+
+def default_patch_root(browser_root: Path | None = None) -> Path:
     """Locate the per-worktree patch clone, even before patches ensure creates it."""
-    return (package_root or get_package_root()) / "chromium"
+    return (browser_root or get_browser_root()) / "chromium"
 
 
 def require_patch_root(root: Path) -> Path:

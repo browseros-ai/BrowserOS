@@ -46,7 +46,7 @@ def check_product(product: ProductDescriptor, root_dir: Path) -> List[str]:
     """Per-product findings (empty list = healthy)."""
     findings: List[str] = []
 
-    overlay = root_dir / "chromium_files" / "products" / product.id
+    overlay = root_dir / "products" / product.id / "branding"
     if not overlay.is_dir():
         findings.append(f"{product.id}: chromium overlay dir missing: {overlay}")
     else:
@@ -54,7 +54,7 @@ def check_product(product: ProductDescriptor, root_dir: Path) -> List[str]:
             if not (overlay / rel).is_file():
                 findings.append(
                     f"{product.id}: overlay branding file missing: "
-                    f"chromium_files/products/{product.id}/{rel}"
+                    f"products/{product.id}/branding/{rel}"
                 )
 
     for ext_id, name in product.required_extension_ids:

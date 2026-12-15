@@ -121,7 +121,7 @@ Team members need Git read access to the private `browseros-ai/chromium-patches`
 Start at the repo root in each BrowserOS worktree. Check the patch root and Chromium version in the plan before downloading Chromium.
 
 ```bash
-cd packages/browseros
+cd tools/build
 uv sync
 uv run browseros patches ensure
 uv run browseros build --preset debug --show-plan
@@ -133,7 +133,7 @@ Follow [Chromium: Get the Code](https://www.chromium.org/developers/how-tos/get-
 
 **3. Build a debug version**
 
-From `packages/browseros`, replace `~/chromium/src` with your source directory.
+From `tools/build`, replace `~/chromium/src` with your source directory.
 
 ```bash
 uv run browseros build --preset debug --chromium-src ~/chromium/src

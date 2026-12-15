@@ -7,7 +7,7 @@
 //! before it is advertised to agents or sent.
 //!
 //! The key is the **native BrowserOS version**: the browser's compiled-in
-//! `version_info::GetBrowserOSVersionNumber()` (from `resources/BROWSEROS_VERSION`), which
+//! `version_info::GetBrowserOSVersionNumber()` (from `browser/BROWSEROS_VERSION`), which
 //! the browser writes into the server's launch `config.json` as
 //! `instance.browseros_version`. It is deliberately not the OTA server version
 //! (`CARGO_PKG_VERSION`), the Chromium version (two BrowserOS releases can share one

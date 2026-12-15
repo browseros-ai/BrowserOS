@@ -4,18 +4,18 @@
 noVNC, and exposes Neo's MCP server. One tag covers `linux/amd64` and `linux/arm64`.
 The release workflow installs this commit's claw-server and optional provider keys
 into that same image.
-The user guide is [`docker/neo/README.md`](../../docker/neo/README.md); this page is
+The user guide is [`browser/docker/neo/README.md`](../../../../browser/docker/neo/README.md); this page is
 for building and publishing it.
 
 ## Where things live
 
 | Path | Role |
 |---|---|
-| `docker/neo/Dockerfile` | The image. Picks the `.deb` for each architecture from the version's public `release.json` and checks its sha256, so it builds without `bos_build` |
-| `docker/neo/entrypoint.sh` | Container supervisor: Xvnc, openbox, websockify, Neo restart loop, profile setup, clean shutdown |
-| `docker/neo/smoke.py` | End-to-end check from the host: viewer, MCP from outside the container, hosted tool set, an agent tab |
-| `docker/neo/captcha_smoke.py` | Checks CAPTCHA tool availability with hosted mode on/off, including keyless builds |
-| `docker/neo/check_zoom.py` | In the container: a pinch and the zoom keys, sent through the VNC server like the viewer's, must not zoom the page |
+| `browser/docker/neo/Dockerfile` | The image. Picks the `.deb` for each architecture from the version's public `release.json` and checks its sha256, so it builds without `bos_build` |
+| `browser/docker/neo/entrypoint.sh` | Container supervisor: Xvnc, openbox, websockify, Neo restart loop, profile setup, clean shutdown |
+| `browser/docker/neo/smoke.py` | End-to-end check from the host: viewer, MCP from outside the container, hosted tool set, an agent tab |
+| `browser/docker/neo/captcha_smoke.py` | Checks CAPTCHA tool availability with hosted mode on/off, including keyless builds |
+| `browser/docker/neo/check_zoom.py` | In the container: a pinch and the zoom keys, sent through the VNC server like the viewer's, must not zoom the page |
 | `bos_build/release/docker_image.py` | `build_image`: preflight that each architecture was published, tag and label policy, buildx invocation |
 | `bos_build/cli/release_docker.py` | `browseros release docker`, a thin wrapper |
 | `.github/workflows/release-docker.yml` | Build servers on WarpBuild, verify both native images and push each by digest, then tag one multi-architecture index |
@@ -33,7 +33,7 @@ The image installs released packages. A version can be published only when its
 
 ## Build locally
 
-From `packages/browseros`:
+From `tools/build`:
 
 ```bash
 # This machine's architecture, loaded into local Docker (arm64 on Apple silicon).
@@ -43,7 +43,7 @@ uv run browseros release docker --version 0.52.0.1
 uv run browseros release docker --deb ~/Downloads/BrowserOS_neo_v0.52.0.1_arm64.deb
 
 # Then run and check it.
-cd docker/neo
+cd ../../browser/docker/neo
 NEO_VERSION=0.52.0.1 docker compose up -d --wait
 python3 smoke.py
 docker compose down

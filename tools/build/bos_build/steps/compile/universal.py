@@ -23,8 +23,8 @@ from ..storage.download import ARTIFACT_METADATA_NAME
 UNIVERSAL_ARCHITECTURES = ("arm64", "x64")
 
 
-def _universalizer_script(ctx: Context) -> Path:
-    return ctx.root_dir / "bos_build/steps/package/universalizer_patched.py"
+def _universalizer_script() -> Path:
+    return Path(__file__).resolve().parents[1] / "package/universalizer_patched.py"
 
 
 def _read_artifact_metadata(path: Path) -> Optional[dict]:
@@ -95,7 +95,7 @@ class MergeUniversalModule(Step):
     description = "Merge arm64 + x64 release builds into a universal app"
 
     def preflight(self, ctx: Context) -> None:
-        script = _universalizer_script(ctx)
+        script = _universalizer_script()
         if not script.exists():
             raise ValidationError(f"Universalizer script not found: {script}")
 
@@ -125,7 +125,7 @@ class MergeUniversalModule(Step):
             arch1_path=arm64_app,
             arch2_path=x64_app,
             output_path=output,
-            universalizer_script=_universalizer_script(ctx),
+            universalizer_script=_universalizer_script(),
         ):
             raise RuntimeError("Failed to merge architectures into universal app")
         ctx.artifact_registry.add("built_app", output)

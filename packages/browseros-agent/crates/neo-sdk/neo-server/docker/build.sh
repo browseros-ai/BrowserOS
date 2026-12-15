@@ -121,7 +121,7 @@ fi
 # remote.py:LEGACY_SUPERVISOR once every supported image-source worktree owns
 # supervisor/ and support for pre-split snapshots is retired (remote-builds README).
 if [ -f "$here/Dockerfile" ] && grep -q -- '--from=neo-docker' "$here/Dockerfile"; then
-  neo_docker="$repo/packages/browseros/docker/neo"
+  neo_docker="$repo/browser/docker/neo"
   for file in neo-server-info.sh openbox-rc.xml entrypoint.sh healthcheck.sh neo-quit.py; do
     [ -f "$neo_docker/$file" ] || { echo "build.sh: missing legacy supervisor input $file" >&2; exit 2; }
   done

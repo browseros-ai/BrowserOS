@@ -409,7 +409,7 @@ class GitHubCandidateBackend:
                         raise ValueError(
                             f"Candidate {component} version does not match its metadata"
                         )
-                browser_version = load_semantic_version(worktree / "packages/browseros")
+                browser_version = load_semantic_version(worktree / "browser")
                 if browser_version != record.browser_version:
                     raise ValueError(
                         "Candidate browser version does not match its metadata"
@@ -681,10 +681,10 @@ class GitHubCandidateBackend:
         return versions
 
     def read_browser_version(self) -> str:
-        package_root = self.repo_root / "packages/browseros"
-        version = load_semantic_version(package_root)
+        browser_root = self.repo_root / "browser"
+        version = load_semantic_version(browser_root)
         if not version:
-            raise ValueError(f"Browser version is empty: {package_root}")
+            raise ValueError(f"Browser version is empty: {browser_root}")
         return version
 
     def create_candidate(

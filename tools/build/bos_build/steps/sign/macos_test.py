@@ -762,9 +762,9 @@ class BrowserPasskeySigningTest(unittest.TestCase):
             )
             branding = (
                 ctx.root_dir
-                / "chromium_files"
                 / "products"
                 / "browseros"
+                / "branding"
                 / "chrome"
                 / "app"
                 / "theme"
@@ -826,9 +826,9 @@ class BrowserPasskeySigningTest(unittest.TestCase):
                     ctx.env.macos_notarization_team_id = PASSKEY_TEAM_ID
                     branding = (
                         ctx.root_dir
-                        / "chromium_files"
                         / "products"
                         / product_id
+                        / "branding"
                         / "chrome"
                         / "app"
                         / "theme"
@@ -1096,8 +1096,8 @@ class HelperEntitlementsSigningTest(unittest.TestCase):
 
     def test_base_helper_entitlements_only_disable_library_validation(self):
         entitlements_path = (
-            Path(__file__).resolve().parents[3]
-            / "resources"
+            Path(__file__).resolve().parents[5]
+            / "browser"
             / "entitlements"
             / "helper-entitlements.plist"
         )

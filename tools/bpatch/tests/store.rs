@@ -225,11 +225,11 @@ fn feature_store_false_defaults_and_appends_preserve_yaml() -> Result<()> {
 // Public checkouts exercise the same metadata contract with an empty store.
 // A partially installed private clone must fail instead of falling back.
 fn canonical_store_dir() -> PathBuf {
-    let package = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    if package.join("chromium").exists() {
-        package.join("chromium/chromium_patches")
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    if repo.join("browser/chromium").exists() {
+        repo.join("browser/chromium/chromium_patches")
     } else {
-        package.join("bos_build/testdata/patch_root/chromium_patches")
+        repo.join("tools/build/bos_build/testdata/patch_root/chromium_patches")
     }
 }
 

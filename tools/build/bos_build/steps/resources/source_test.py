@@ -25,7 +25,7 @@ class SourceResourcesStepTest(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.package = MockBrowserOSRoot(
-            self.root / "packages/browseros", chromium_version="128.0.0.0"
+            self.root, chromium_version="128.0.0.0"
         )
         self.chromium = self.root / "chromium"
         self.chromium.mkdir()
@@ -103,7 +103,7 @@ class SourceResourcesStepTest(unittest.TestCase):
             request.output_dir,
             (
                 self.root
-                / "packages/browseros/resources/binaries/prepared_common/browseros"
+                / "browser/resources/binaries/prepared_common/browseros"
                 / SOURCE_SHA
                 / "0.31.0"
             ).resolve(),

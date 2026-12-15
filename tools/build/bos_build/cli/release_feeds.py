@@ -9,7 +9,7 @@ import typer
 from ..core.context import Context
 from ..lib.env import EnvConfig
 from ..lib.notify import slack_subscriber
-from ..lib.paths import get_package_root
+from ..lib.paths import get_browser_root
 from ..core.runner import StepExecutionError, run as run_steps
 from ..lib.utils import log_error
 from ..release.appcast import AppcastModule
@@ -24,7 +24,7 @@ feeds_app = typer.Typer(
 
 
 def _create_context(version: str = "", product: str = "browseros") -> Context:
-    root = get_package_root()
+    root = get_browser_root()
     try:
         ctx = Context(
             root_dir=root,

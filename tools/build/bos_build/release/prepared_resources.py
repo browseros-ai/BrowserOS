@@ -436,7 +436,7 @@ class LocalPreparationOperations:
             version=request.component_versions[source.extension_component],
             output_path=destination,
             monorepo_root=self.repo_root,
-            work_root=self.repo_root / "packages/browseros/build/prepared_extensions",
+            work_root=self.repo_root / "browser/build/prepared_extensions",
             chrome_binary=chrome,
             stamp_version=False,
         )

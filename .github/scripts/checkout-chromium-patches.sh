@@ -8,9 +8,10 @@ trap 'rc=$?; if (( rc )); then printf "::error::Chromium patches checkout failed
 unset "${!GIT_TRACE@}" GIT_CURL_VERBOSE
 
 repo=https://github.com/browseros-ai/chromium-patches.git
-target=packages/browseros/chromium
-[[ "${PATCHES_SHA:-}" =~ ^[0-9a-f]{40}$ && -n "${CHROMIUM_PATCHES_TOKEN:-}" ]]
-[[ -n "${GITHUB_STEP_SUMMARY:-}" && ! -e "$target" && ! -L "$target" ]]
+target=browser/chromium
+# macOS Bash 3.2 does not honor errexit on a failed [[ ... ]] command.
+[[ "${PATCHES_SHA:-}" =~ ^[0-9a-f]{40}$ && -n "${CHROMIUM_PATCHES_TOKEN:-}" ]] || exit 1
+[[ -n "${GITHUB_STEP_SUMMARY:-}" && ! -e "$target" && ! -L "$target" ]] || exit 1
 git init --quiet --template= "$target" >/dev/null
 cd "$target"
 
@@ -27,7 +28,7 @@ cd "$target"
 unset CHROMIUM_PATCHES_TOKEN
 git checkout --quiet --detach FETCH_HEAD >/dev/null
 head="$(git rev-parse --verify HEAD)"
-[[ "$head" == "$PATCHES_SHA" ]]
+[[ "$head" == "$PATCHES_SHA" ]] || exit 1
 
 # Count NUL-delimited entries so unusual filenames never become log lines.
 files="$(git ls-files -z | {

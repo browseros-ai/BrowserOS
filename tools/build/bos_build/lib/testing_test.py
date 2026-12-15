@@ -127,12 +127,12 @@ class MockBrowserOSRootTest(unittest.TestCase):
             pin = r.root / "chromium/CHROMIUM_VERSION"
             self.assertIn("MAJOR=137", pin.read_text())
             self.assertEqual(
-                (r.root / "bos_build" / "config" / "BROWSEROS_BUILD_OFFSET")
+                (r.package_root / "bos_build" / "config" / "BROWSEROS_BUILD_OFFSET")
                 .read_text()
                 .strip(),
                 "80",
             )
-            browseros_version = (r.root / "resources" / "BROWSEROS_VERSION").read_text()
+            browseros_version = (r.root / "BROWSEROS_VERSION").read_text()
             self.assertIn("BROWSEROS_MAJOR=0", browseros_version)
             self.assertIn("BROWSEROS_MINOR=31", browseros_version)
 
@@ -148,9 +148,9 @@ class MockBrowserOSRootTest(unittest.TestCase):
             self.assertEqual(
                 repl,
                 r.root
-                / "chromium_files"
                 / "products"
                 / "browseros"
+                / "branding"
                 / "chrome"
                 / "bar.h",
             )
@@ -175,7 +175,7 @@ class MockBrowserOSRootTest(unittest.TestCase):
             r = MockBrowserOSRoot(Path(tmp))
             path = r.write_copy_config({"copy_operations": []})
             self.assertEqual(
-                path, r.root / "bos_build" / "config" / "copy_resources.yaml"
+                path, r.package_root / "bos_build" / "config" / "copy_resources.yaml"
             )
             self.assertEqual(yaml.safe_load(path.read_text()), {"copy_operations": []})
 
@@ -185,7 +185,7 @@ class MockBrowserOSRootTest(unittest.TestCase):
             path = r.write_gn_flags("macos", "release", "is_debug = false\n")
             self.assertEqual(
                 path,
-                r.root / "bos_build" / "config" / "gn" / "flags.macos.release.gn",
+                r.package_root / "bos_build" / "config" / "gn" / "flags.macos.release.gn",
             )
             self.assertEqual(path.read_text(), "is_debug = false\n")
 

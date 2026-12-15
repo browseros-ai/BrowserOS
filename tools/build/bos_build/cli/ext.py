@@ -11,7 +11,7 @@ import typer
 from ..core.context import Context
 from ..core.runner import StepExecutionError, run as run_steps
 from ..lib.notify import slack_subscriber
-from ..lib.paths import get_package_root
+from ..lib.paths import get_browser_root
 from ..lib.r2 import get_r2_client
 from ..lib.utils import log_error
 from ..release.extensions.release import (
@@ -32,7 +32,7 @@ _NAMES = ", ".join(spec.name for spec in EXTENSION_SPECS)
 
 
 def _create_context(version: str) -> Context:
-    root = get_package_root()
+    root = get_browser_root()
     try:
         ctx = Context(
             root_dir=root,

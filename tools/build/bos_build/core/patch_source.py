@@ -1,7 +1,7 @@
 """Validate an external Chromium patch package before build steps can use it.
 
 The upstream pin, canonical store, ownership map, and platform series are one
-input. Product resources and build configuration belong to the build package.
+input. The public checkout owns product resources and build configuration.
 """
 
 from collections.abc import Iterator
@@ -15,16 +15,18 @@ from ..lib.versions import load_chromium_version, validate_release_chromium_vers
 
 
 def select_build_patch_source(
-    package_root: Path, override: Path | None, build_type: str
+    browser_root: Path, override: Path | None, build_type: str
 ) -> tuple[Path, str, dict[str, str]]:
     """Apply the same source policy to plan projection and build execution.
 
     Projection runs before Context construction and needs no Chromium source tree.
     The public package owns the release floor even with a local patch override.
     """
-    root = (override or paths.default_patch_root(package_root)).expanduser().resolve()
+    root = (override or paths.default_patch_root(browser_root)).expanduser().resolve()
     version, parts = load_external_patch_version(root)
-    validate_release_chromium_version(package_root, version, build_type)
+    validate_release_chromium_version(
+        paths.get_package_root(browser_root.parent), version, build_type
+    )
     return root, version, parts
 
 

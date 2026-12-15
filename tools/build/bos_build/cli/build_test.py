@@ -908,7 +908,7 @@ class PatchRootCliTest(_ProfileMixin):
         )
 
     def test_missing_default_reports_recovery_before_checkout(self):
-        with mock.patch("bos_build.lib.paths.get_package_root", return_value=self.base):
+        with mock.patch("bos_build.lib.paths.get_browser_root", return_value=self.base):
             result = invoke("--preset", "debug", "--show-plan")
         self.assertEqual(result.exit_code, 1)
         self.assertEqual(len(result.output.splitlines()), 1)
@@ -917,7 +917,7 @@ class PatchRootCliTest(_ProfileMixin):
 
     def test_lane_manifest_accepts_the_default_folder_and_plan_names_it(self):
         with mock.patch(
-            "bos_build.lib.paths.get_package_root", return_value=self.external.root
+            "bos_build.lib.paths.get_browser_root", return_value=self.external.root
         ):
             for args in ((), ("--patch-root", str(self.external.patch_root))):
                 with self.subTest(args=args):
@@ -941,7 +941,7 @@ class PatchRootCliTest(_ProfileMixin):
     def test_lane_rejects_a_linked_managed_folder_even_without_an_override(self):
         managed = self.base / "chromium"
         managed.symlink_to(self.external.patch_root, target_is_directory=True)
-        with mock.patch("bos_build.lib.paths.get_package_root", return_value=self.base):
+        with mock.patch("bos_build.lib.paths.get_browser_root", return_value=self.base):
             for root in (None, managed, self.external.patch_root):
                 with self.subTest(root=root):
                     args = ("--patch-root", str(root)) if root else ()
@@ -979,7 +979,7 @@ class PatchRootCliTest(_ProfileMixin):
         registry_path = self.external.patch_root / "chromium_patches/.features.yaml"
         registry_path.write_text(registry)
         with mock.patch(
-            "bos_build.lib.paths.get_package_root", return_value=self.external.root
+            "bos_build.lib.paths.get_browser_root", return_value=self.external.root
         ):
             plan = invoke("--preset", "debug", "--show-plan")
             self.assertEqual(plan.exit_code, 0, combined(plan))
@@ -993,7 +993,7 @@ class PatchRootCliTest(_ProfileMixin):
     def test_plan_and_doctor_agree_on_optional_registry_fields(self):
         path = self.external.patch_root / "chromium_patches/.features.yaml"
         with mock.patch(
-            "bos_build.lib.paths.get_package_root", return_value=self.external.root
+            "bos_build.lib.paths.get_browser_root", return_value=self.external.root
         ):
             for registry in (
                 "",
@@ -1015,7 +1015,7 @@ class PatchRootCliTest(_ProfileMixin):
     def test_plan_and_doctor_reject_invalid_registry_shapes(self):
         path = self.external.patch_root / "chromium_patches/.features.yaml"
         with mock.patch(
-            "bos_build.lib.paths.get_package_root", return_value=self.external.root
+            "bos_build.lib.paths.get_browser_root", return_value=self.external.root
         ):
             for registry in (
                 "null",
@@ -1043,7 +1043,7 @@ class PatchRootCliTest(_ProfileMixin):
     def test_default_plan_reports_metadata_location_without_yaml_excerpts(self):
         self.external.with_v8_store()
         with mock.patch(
-            "bos_build.lib.paths.get_package_root", return_value=self.external.root
+            "bos_build.lib.paths.get_browser_root", return_value=self.external.root
         ):
             for store in ("chromium_patches", "v8_patches"):
                 for filename in (".store.yaml", ".features.yaml"):
@@ -1160,10 +1160,10 @@ class ReleaseFloorCliTest(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         package = MockBrowserOSRoot(Path(temp.name), chromium_version="155.0.8059.26")
         (
-            package.root / "bos_build/config/BROWSEROS_RELEASE_MIN_CHROMIUM_VERSION"
+            package.package_root / "bos_build/config/BROWSEROS_RELEASE_MIN_CHROMIUM_VERSION"
         ).write_text("158.0.8127.18\n")
         root = mock.patch(
-            "bos_build.lib.paths.get_package_root", return_value=package.root
+            "bos_build.lib.paths.get_browser_root", return_value=package.root
         )
         root.start()
         self.addCleanup(root.stop)
@@ -1230,9 +1230,9 @@ class SourceProvenanceTest(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        self.version = self.root / "packages/browseros/resources/BROWSEROS_VERSION"
+        self.version = self.root / "browser/BROWSEROS_VERSION"
         self.offset = (
-            self.root / "packages/browseros/bos_build/config/BROWSEROS_BUILD_OFFSET"
+            self.root / "tools/build/bos_build/config/BROWSEROS_BUILD_OFFSET"
         )
         self.component = (
             self.root / "packages/browseros-agent/apps/server/package.json"

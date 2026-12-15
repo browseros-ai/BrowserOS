@@ -25,7 +25,7 @@ class ChromiumReplaceModule(Step):
 
 
 def replace_chromium_files_impl(ctx: Context, replacements=None) -> bool:
-    """Replace files in chromium source with custom files from chromium_files directory"""
+    """Replace files in chromium source with the active product’s branding"""
     log_info("\n🔄 Replacing chromium files...")
     log_info(f"  Build type: {ctx.build_type}")
     log_info(f"  Product: {ctx.product.id}")
@@ -45,7 +45,7 @@ def replace_chromium_files_impl(ctx: Context, replacements=None) -> bool:
 
     if not found_overlay:
         log_info(
-            f"⚠️  No chromium_files overlays found under: {ctx.get_chromium_replace_files_dir()}"
+            f"⚠️  No branding overlays found under: {ctx.get_chromium_replace_files_dir()}"
         )
         return True
 
@@ -137,7 +137,7 @@ def add_file_to_replacements(
         # Copy the file
         shutil.copy2(file_path, dest_file)
 
-        log_success(f"✓ File added to chromium_files replacements: {relative_path}")
+        log_success(f"✓ File added to branding replacements: {relative_path}")
         log_info(
             "  This file will be replaced during builds with --chromium-replace flag"
         )

@@ -1114,7 +1114,7 @@ class GitHubSuiteBackend:
 
         offset_text = self._git(
             "show",
-            f"{reservation_sha}:packages/browseros/bos_build/config/BROWSEROS_BUILD_OFFSET",
+            f"{reservation_sha}:tools/build/bos_build/config/BROWSEROS_BUILD_OFFSET",
         )
         if not offset_text.isdigit():
             raise ValueError("Suite reservation build offset is invalid")
@@ -1179,11 +1179,11 @@ class GitHubSuiteBackend:
         }
 
     def read_browser_version(self) -> str:
-        version = load_semantic_version(self.repo_root / "packages/browseros")
+        version = load_semantic_version(self.repo_root / "browser")
         return _normalize_browser_version(version)
 
     def read_build_offset(self) -> int:
-        value = load_build_offset(self.repo_root / "packages/browseros")
+        value = load_build_offset(self.repo_root / "tools/build")
         if not value.isdigit():
             raise ValueError("Browser build offset must be a non-negative integer")
         return int(value)
@@ -1236,11 +1236,10 @@ class GitHubSuiteBackend:
         build_offset: int,
     ) -> tuple[str, ...]:
         """Apply the deterministic source overlay owned by the reservation."""
-        package_root = worktree / "packages/browseros"
-        current = load_semantic_version(package_root)
-        current_offset = int(load_build_offset(package_root))
+        current = load_semantic_version(worktree / "browser")
+        current_offset = int(load_build_offset(worktree / "tools/build"))
         while _browser_version_key(current) < _browser_version_key(browser_version):
-            current = bump_version(package_root, "offset+build")
+            current = bump_version(worktree, "offset+build")
             current_offset += 1
         if current != browser_version or current_offset != build_offset:
             raise ValueError(
@@ -1248,8 +1247,8 @@ class GitHubSuiteBackend:
             )
 
         changed = {
-            Path("packages/browseros/resources/BROWSEROS_VERSION"),
-            Path("packages/browseros/bos_build/config/BROWSEROS_BUILD_OFFSET"),
+            Path("browser/BROWSEROS_VERSION"),
+            Path("tools/build/bos_build/config/BROWSEROS_BUILD_OFFSET"),
         }
         for component in SUITE_RELEASE_COMPONENTS:
             if component not in component_versions:
@@ -1273,8 +1272,8 @@ class GitHubSuiteBackend:
             )
 
         expected_paths = {
-            "packages/browseros/resources/BROWSEROS_VERSION",
-            "packages/browseros/bos_build/config/BROWSEROS_BUILD_OFFSET",
+            "browser/BROWSEROS_VERSION",
+            "tools/build/bos_build/config/BROWSEROS_BUILD_OFFSET",
             *(
                 path.as_posix()
                 for component in record.release_components
@@ -1443,8 +1442,8 @@ class GitHubSuiteBackend:
             sorted(
                 {
                     *record.state_paths,
-                    "packages/browseros/resources/BROWSEROS_VERSION",
-                    "packages/browseros/bos_build/config/BROWSEROS_BUILD_OFFSET",
+                    "browser/BROWSEROS_VERSION",
+                    "tools/build/bos_build/config/BROWSEROS_BUILD_OFFSET",
                     *(
                         path.as_posix()
                         for component in record.release_components
@@ -1492,14 +1491,13 @@ class GitHubSuiteBackend:
         # Both products share Chromium's version/offset files. A slower product
         # can finish with an older reservation; publishing it must not rewind the
         # allocation watermark left by the faster sibling.
-        package_root = worktree / "packages/browseros"
-        current = load_semantic_version(package_root)
-        offset = int(load_build_offset(package_root))
+        current = load_semantic_version(worktree / "browser")
+        offset = int(load_build_offset(worktree / "tools/build"))
         if _browser_version_key(current) < _browser_version_key(record.browser_version):
             while _browser_version_key(current) < _browser_version_key(
                 record.browser_version
             ):
-                current = bump_version(package_root, "offset+build")
+                current = bump_version(worktree, "offset+build")
                 offset += 1
             if offset != record.build_offset:
                 raise ValueError(
@@ -1793,7 +1791,7 @@ class GitHubSuiteBackend:
 
     def _browser_version_at_ref(self, ref: str) -> str:
         text = self._git(
-            "show", f"{ref}:packages/browseros/resources/BROWSEROS_VERSION"
+            "show", f"{ref}:browser/BROWSEROS_VERSION"
         )
         values = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
         parts = [

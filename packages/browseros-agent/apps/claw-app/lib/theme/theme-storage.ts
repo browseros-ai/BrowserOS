@@ -18,7 +18,7 @@ export const BROWSER_SCHEME_STORAGE_KEY = 'claw:browser-scheme'
  * chrome://settings Appearance -> Mode, i.e. ThemeService::BrowserColorScheme
  * (kSystem 0 / kLight 1 / kDark 2). BrowserOS patches the registered default
  * from kSystem to kLight in
- * packages/browseros/chromium_patches/chrome/browser/themes/theme_service.cc,
+ * browser/chromium/chromium_patches/chrome/browser/themes/theme_service.cc,
  * so the browser's scheme and the OS scheme are two independent switches:
  * a user on a dark OS still gets light chrome until they change this.
  * "System" in the cockpit therefore means the browser, not the OS.

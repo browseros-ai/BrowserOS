@@ -46,7 +46,7 @@ POOL_NO_REPLY = (
 HELPER = "/usr/local/lib/browseros-remote-builds/"
 # The snapshot naming guard needs the root ignore policy as well as nested policies.
 INCLUDE = ["packages/browseros-agent", ".github/workflows/test.yml", ".gitignore"]
-LEGACY_SUPERVISOR = ["packages/browseros/docker/neo/" + name for name in
+LEGACY_SUPERVISOR = ["browser/docker/neo/" + name for name in
                      ("neo-server-info.sh", "openbox-rc.xml", "entrypoint.sh", "healthcheck.sh", "neo-quit.py")]
 JOB_KINDS = {"gate", "image", "viewer-image", "spec", "detector", "run"}
 EXCLUDE = [".git", ".internal-docs", ".llm", ".scratch", ".grove", ".agents", ".claude", ".auctor", ".crabbox",

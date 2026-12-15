@@ -1,7 +1,7 @@
 # Build CLI Reference
 
 Everything `browseros build` can do beyond the common invocations in
-[`../README.md`](../README.md). Run these from `packages/browseros` with the virtual
+[`../README.md`](../README.md). Run these from `tools/build` with the virtual
 environment active, or prefix each `browseros` command with `uv run`.
 [Fetch the patches](#chromium-patch-root) before planning a browser build.
 To run a build that omits `--chromium-src`, set `CHROMIUM_SRC` to the
@@ -79,13 +79,13 @@ previous invocation wrote there.
 
 ## Chromium patch root
 
-The default `--patch-root` is `packages/browseros/chromium/`. Run
+The default `--patch-root` is `browser/chromium/`. Run
 `browseros patches ensure` in each worktree to clone the private
 `browseros-ai/chromium-patches` repository there. Git uses your credentials.
 The public repo ignores this clone. See the [full layout](../../README.md#directory-structure).
 
 ```text
-packages/browseros/chromium/    --patch-root
+browser/chromium/    --patch-root
 ├── CHROMIUM_VERSION
 ├── BASE_COMMIT
 ├── chromium_patches/           bpatch --store
@@ -114,7 +114,7 @@ the upstream source tree. Use `--chromium-src` for that separate tree.
 
 ```bash
 # Select the default clone explicitly.
-browseros build --preset debug --patch-root ./chromium --show-plan
+browseros build --preset debug --patch-root ../../browser/chromium --show-plan
 
 # Preview a plan without private access using the public test fixture.
 browseros build --preset debug --patch-root bos_build/testdata/patch_root --show-plan
@@ -125,7 +125,7 @@ contain the pin files, Chromium patches and ordered series. The pin files
 must agree with `chromium_patches/.store.yaml`. If present, V8 patches run
 before Chromium patches and must match the Chromium base's V8 gitlink.
 Local builds can follow a symlink to the root. Links inside patch inputs
-are rejected. Keep `chromium/` as a plain Git clone with its own `.git/`
+are rejected. Keep `browser/chromium/` as a plain Git clone with its own `.git/`
 directory for `patches ensure`.
 
 `--patch-root` works with presets, profiles, modules and phase flags. It
@@ -136,8 +136,8 @@ branding, resources, product version and build offset stay in the public repo.
 
 Changes to the pins or patch contents invalidate resume checkpoints.
 `--lane-manifest` requires the default patch directory itself. You can
-omit `--patch-root` or pass `--patch-root ./chromium`. An external clone
-or a symlink at `chromium/` fails this check.
+omit `--patch-root` or pass `--patch-root ../../browser/chromium`. An external clone
+or a symlink at `browser/chromium/` fails this check.
 
 Builds that write a lane manifest or run the upload step require a clean
 Git clone for the patch store. The CLI reads its commit before running any

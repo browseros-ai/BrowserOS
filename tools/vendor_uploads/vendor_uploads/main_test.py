@@ -394,9 +394,10 @@ class BuildManifestTest(unittest.TestCase):
 
 class ServerResourceManifestContractTest(unittest.TestCase):
     def test_server_resource_manifest_does_not_package_codex(self) -> None:
-        # packages/browseros/tools/vendor_uploads/vendor_uploads/ -> packages/
+        # Resolve the agent manifest from the repository root.
         manifest_path = (
-            Path(__file__).resolve().parents[4]
+            Path(__file__).resolve().parents[3]
+            / "packages"
             / "browseros-agent"
             / "scripts"
             / "build"

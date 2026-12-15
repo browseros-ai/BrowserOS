@@ -2,7 +2,7 @@ name: "Neo SDK image"
 
 # The Neo SDK image (packages/browseros-agent/crates/neo-sdk/neo-server/docker): claw-sdk on the
 # neo browser, with its own supervisor. It is NOT production's image: that is the default Neo image,
-# packages/browseros/docker/neo with claw-server, released by release-docker.yml as
+# browser/docker/neo with claw-server, released by release-docker.yml as
 # ghcr.io/browseros-ai/neo. This workflow is the only place CI builds the SDK image.
 #
 #   preflight  decides whether this run publishes (below), before anything is built
@@ -142,8 +142,8 @@ jobs:
       - name: Script tests
         run: python3 -m unittest discover -s . -p "*_test.py" -v
       - name: Ruff
-        # packages/browseros's pinned ruff, the one bos-build-tests runs on the default image's folder.
-        run: uv run --directory "$GITHUB_WORKSPACE/packages/browseros" ruff check "$PWD"
+        # tools/build's pinned ruff, the one bos-build-tests runs on the default image's folder.
+        run: uv run --directory "$GITHUB_WORKSPACE/tools/build" ruff check "$PWD"
 
   slimviewer-check:
     name: Neo SDK image / slimviewer checks (${{ matrix.runner }})

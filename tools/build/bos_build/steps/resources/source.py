@@ -28,7 +28,7 @@ from ...release.server_resources import (
 
 
 def _repo_root(ctx: Context) -> Path:
-    return ctx.root_dir.parent.parent.resolve()
+    return ctx.root_dir.parent.resolve()
 
 
 def _require_source_context(ctx: Context) -> None:

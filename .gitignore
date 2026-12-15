@@ -3,6 +3,7 @@
 .auctor.json
 .gcs_entries
 **/dmg
+!/browser/products/*/dmg/
 **/env
 **/logs
 **/old-scripts
@@ -38,10 +39,10 @@ AGENTS.md
 **/resources/binaries/
 
 # Per-worktree private Chromium patch clone
-packages/browseros/chromium/
+browser/chromium/
 
-packages/browseros/build/tools/
-packages/browseros/build/extensions/
+browser/build/
+tools/build/.venv/
 
 # AI SDK DevTools traces
 .devtools/
