@@ -1,7 +1,8 @@
 # BrowserOS Icon Generation
 
 This directory contains the unified icon generation system for BrowserOS products. Browser
-icons for Windows, macOS, Linux, and ChromeOS are generated from one source image per product.
+icons for Windows, macOS, Linux, and ChromeOS are generated from one source image per product. The generator writes to
+`browser/products/<product>/icons/` in the public checkout.
 
 ## Quick Start
 
