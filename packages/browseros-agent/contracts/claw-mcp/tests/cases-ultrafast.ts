@@ -33,8 +33,8 @@ type Structured = Record<string, unknown> & {
   runs?: string
 }
 
-async function api(
-  ctx: CaseContext,
+export async function api(
+  ctx: Pick<CaseContext, 'server'>,
   method: string,
   path: string,
 ): Promise<{ status: number; body: Record<string, unknown> }> {
@@ -43,7 +43,7 @@ async function api(
   return { status: response.status, body: text ? JSON.parse(text) : {} }
 }
 
-async function structured(
+export async function structured(
   session: McpSession,
   tool: string,
   args: Record<string, unknown>,
@@ -62,8 +62,8 @@ async function closeMyPages(session: McpSession): Promise<void> {
 }
 
 /** Saves the shop add-to-cart skill as an ultrafast skill and answers "without you" for its click. */
-async function savedShopSkill(
-  ctx: CaseContext,
+export async function savedShopSkill(
+  ctx: Pick<CaseContext, 'server'>,
   session: McpSession,
   shop: UltrafastShop,
   name: string,
