@@ -465,6 +465,7 @@ impl BrowserView {
             }
         }
         let mut checked = BTreeSet::new();
+        let mut vanished = Vec::new();
         let requested = admission.tabs.iter().map(|tab| (tab, true));
         let members = admission.members.iter().map(|tab| (tab, false));
         for (expected, required) in requested.chain(members) {
@@ -480,6 +481,7 @@ impl BrowserView {
                 if required {
                     return Err(CoreError::UnknownPage(expected.page_id.clone()));
                 }
+                vanished.push(expected.tab_id.0);
                 continue;
             };
             live.scope.admit_page(&fresh, &live.windows)?;
@@ -505,6 +507,11 @@ impl BrowserView {
                     .into());
                 }
             }
+        }
+        // A member gone from the page list may only have turned hidden (an extension page),
+        // and a group command would still reach it.
+        if !vanished.is_empty() && self.any_tab_open(&vanished).await? {
+            return Err(unsupported("native_dispatch"));
         }
         // Group operations can affect every member. Re-read the member set after the final
         // tab handoff, otherwise a concurrent group drag/edit could expand or relocate it.

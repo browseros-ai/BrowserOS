@@ -41,10 +41,10 @@ struct Fixture {
     close_on_tab_read: Option<i64>,
     /// Closes this tab, as another task would, right after a tab group listing reported it.
     close_after_group_read: Option<i64>,
-    /// On its first info read, this tab moves to an extension page the page list hides and the
-    /// read fails, as a tab navigating away mid-check would; it is back on its own page by the
-    /// next tab group listing.
-    hide_on_tab_read: Option<i64>,
+    /// On its n-th info read (counting down), this tab moves to an extension page the page list
+    /// hides and the read fails, as a tab navigating away mid-check would; it is back on its own
+    /// page by the next tab group listing.
+    hide_on_tab_read: Option<(usize, i64)>,
     /// The tab hidden by `hide_on_tab_read` and the URL it returns to.
     hidden_until_group_read: Option<(i64, Value)>,
     /// Adds this tab to `eng-group`, as another task would, just before the n-th tab group
@@ -220,16 +220,18 @@ impl Native {
             close_fixture_tab(&mut state, id);
         }
         if method == "Browser.getTabInfo"
-            && let Some(id) = state.hide_on_tab_read
+            && let Some((remaining, id)) = state.hide_on_tab_read
             && params.get("tabId").is_some_and(|tab| *tab == id)
         {
-            state.hide_on_tab_read = None;
-            if let Some(tab) = state.tabs.iter_mut().find(|tab| tab["tabId"] == id) {
-                let url = tab["url"].clone();
-                tab["url"] = json!("chrome-extension://hidden/page.html");
-                state.hidden_until_group_read = Some((id, url));
+            state.hide_on_tab_read = (remaining > 1).then(|| (remaining - 1, id));
+            if remaining <= 1 {
+                if let Some(tab) = state.tabs.iter_mut().find(|tab| tab["tabId"] == id) {
+                    let url = tab["url"].clone();
+                    tab["url"] = json!("chrome-extension://hidden/page.html");
+                    state.hidden_until_group_read = Some((id, url));
+                }
+                return Err(CdpError::SessionGone);
             }
-            return Err(CdpError::SessionGone);
         }
         if method == "Browser.getTabGroups"
             && let Some((id, url)) = state.hidden_until_group_read.take()
@@ -2896,11 +2898,68 @@ async fn bound_creation_into_a_group_with_a_hidden_member_is_refused() -> TestRe
 async fn bound_creation_into_a_group_refuses_a_member_that_turns_unreadable() -> TestResult {
     let native = Native::new();
     second_group_member(&native);
-    native.lock().hide_on_tab_read = Some(6);
+    native.lock().hide_on_tab_read = Some((1, 6));
     let scoped = view(native.clone(), None).await;
     let result = scoped
         .new_page(
             "https://member-unreadable.test",
+            NewPageOptions {
+                window_id: Some(WindowId(11)),
+                tab_group_id: Some("eng-group".into()),
+                ..NewPageOptions::default()
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(CoreError::Target(TargetError::CdpUnsupported { .. }))
+        ),
+        "{result:?}"
+    );
+    assert!(native.calls("Browser.addTabsToGroup").is_empty());
+    Ok(())
+}
+
+/// A member that passes the group check and turns hidden before dispatch still refuses it: the
+/// group command would otherwise reach a tab this view cannot act on.
+#[tokio::test]
+async fn bound_creation_into_a_group_refuses_a_member_hidden_before_dispatch() -> TestResult {
+    let native = Native::new();
+    second_group_member(&native);
+    let scoped = view(native.clone(), None).await;
+    let baseline = scoped
+        .new_page(
+            "https://hidden-baseline.test",
+            NewPageOptions {
+                window_id: Some(WindowId(11)),
+                tab_group_id: Some("eng-group".into()),
+                ..NewPageOptions::default()
+            },
+        )
+        .await?;
+    assert_eq!(baseline.group_id.as_deref(), Some("eng-group"));
+    // The last read of the member before the add is the dispatch-time refresh.
+    let reads = {
+        let state = native.lock();
+        let add = state
+            .calls
+            .iter()
+            .position(|call| call.method == "Browser.addTabsToGroup")
+            .ok_or("baseline added no tab to the group")?;
+        state.calls[..add]
+            .iter()
+            .filter(|call| call.method == "Browser.getTabInfo" && call.params["tabId"] == 6)
+            .count()
+    };
+
+    let native = Native::new();
+    second_group_member(&native);
+    native.lock().hide_on_tab_read = Some((reads, 6));
+    let scoped = view(native.clone(), None).await;
+    let result = scoped
+        .new_page(
+            "https://hidden-before-dispatch.test",
             NewPageOptions {
                 window_id: Some(WindowId(11)),
                 tab_group_id: Some("eng-group".into()),
