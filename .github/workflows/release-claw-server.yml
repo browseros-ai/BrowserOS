@@ -162,7 +162,7 @@ jobs:
 
       - name: Resolve release
         id: release
-        working-directory: packages/browseros
+        working-directory: tools/build
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
           EVENT_NAME: ${{ github.event_name }}
@@ -461,7 +461,7 @@ jobs:
       - name: Stamp release version
         if: ${{ steps.recover.outputs.recovered != 'true' }}
         shell: bash
-        working-directory: packages/browseros
+        working-directory: tools/build
         run: uv run browseros release component stamp --component claw-server-rust --version "$VERSION"
 
       - name: Build BrowserClaw server
@@ -485,7 +485,7 @@ jobs:
           fi
           # The requested source ref can predate the source package rename.
           # Resolve its package identity from that checkout's release descriptor.
-          server_package="$(uv run --directory ../browseros python -c 'from bos_build.release.components import component_by_id; print(component_by_id("claw-server-rust").package_name)')"
+          server_package="$(uv run --directory ../../tools/build python -c 'from bos_build.release.components import component_by_id; print(component_by_id("claw-server-rust").package_name)')"
           # rustc links macOS binaries for its per-arch default minimum, but the
           # cc crate compiles the C dependencies (aws-lc, ring, SQLite, QuickJS)
           # for the runner's Xcode SDK version when this is unset. Pin it to
@@ -617,7 +617,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          uv run --project packages/browseros python <<'PY'
+          uv run --project tools/build python <<'PY'
           import os
           import tempfile
           from pathlib import Path
@@ -1164,7 +1164,7 @@ jobs:
               exit 0
             fi
           fi
-          uv run --directory packages/browseros browseros release component stamp \
+          uv run --directory tools/build browseros release component stamp \
             --component claw-server-rust \
             --version "$VERSION"
           if git diff --quiet -- "$cargo_toml" "$lock"; then exit 0; fi

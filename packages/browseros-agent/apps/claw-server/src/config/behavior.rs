@@ -424,7 +424,7 @@ mod tests {
     fn tests_that_the_shipped_docker_file_documents_every_knob_and_each_applies()
     -> Result<(), Box<dyn std::error::Error>> {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../browseros/docker/neo/neo.toml");
+            .join("../../../../browser/docker/neo/neo.toml");
         let shipped = std::fs::read_to_string(&path)?;
         let uncommented = shipped
             .lines()

@@ -193,7 +193,7 @@ jobs:
       - uses: astral-sh/setup-uv@v8.3.2
 
       - name: Ensure pinned Chromium patches in the persistent build repo
-        working-directory: ${{ steps.inputs.outputs.browseros_repo }}/packages/browseros
+        working-directory: ${{ steps.inputs.outputs.browseros_repo }}/tools/build
         shell: bash
         env:
           PATCHES_SHA: ${{ inputs.patches-ref }}
@@ -212,7 +212,7 @@ jobs:
           EXPECTED_VERSION: ${{ inputs.browser_version }}
         run: |
           set -euo pipefail
-          cd "$BROWSEROS_REPO/packages/browseros"
+          cd "$BROWSEROS_REPO/tools/build"
           version="$(uv run python bos_build/scripts/bump_version.py --mode none)"
           test "$version" = "$EXPECTED_VERSION"
 
@@ -222,7 +222,7 @@ jobs:
           VERSION: ${{ inputs.browser_version }}
         run: |
           set -euo pipefail
-          release_dir="$BROWSEROS_REPO/packages/browseros/releases/$VERSION"
+          release_dir="$BROWSEROS_REPO/browser/releases/$VERSION"
           if [ -d "$release_dir" ]; then
             find "$release_dir" -maxdepth 1 -type f -name 'BrowserOS_*.dmg' -delete
           fi
@@ -268,7 +268,7 @@ jobs:
           SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
         run: |
           set -euo pipefail
-          cd "$BROWSEROS_REPO/packages/browseros"
+          cd "$BROWSEROS_REPO/tools/build"
           # Resource caches live outside Chromium. Prune those leftovers while
           # retaining the synchronized source and its hook-managed toolchains.
           uv run browseros source clean-outputs \
@@ -307,8 +307,8 @@ jobs:
         with:
           name: ${{ steps.inputs.outputs.artifact_name }}
           path: |
-            ${{ steps.inputs.outputs.browseros_repo }}/packages/browseros/releases/${{ inputs.browser_version }}/${{ steps.inputs.outputs.artifact_glob }}
-            ${{ steps.inputs.outputs.browseros_repo }}/packages/browseros/releases/${{ inputs.browser_version }}/release.json
+            ${{ steps.inputs.outputs.browseros_repo }}/browser/releases/${{ inputs.browser_version }}/${{ steps.inputs.outputs.artifact_glob }}
+            ${{ steps.inputs.outputs.browseros_repo }}/browser/releases/${{ inputs.browser_version }}/release.json
           retention-days: 14
           if-no-files-found: error
           overwrite: true

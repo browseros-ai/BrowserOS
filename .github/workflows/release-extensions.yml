@@ -214,7 +214,7 @@ jobs:
 
       - name: Resolve extension release
         id: release
-        working-directory: packages/browseros
+        working-directory: tools/build
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
           EVENT_NAME: ${{ github.event_name }}
@@ -395,14 +395,14 @@ jobs:
 
       - name: Stamp in-repository extension version
         if: ${{ inputs.extension == 'agent' || inputs.extension == 'browserclaw' }}
-        working-directory: packages/browseros
+        working-directory: tools/build
         run: uv run browseros release component stamp --component "$EXTENSION" --version "$VERSION"
 
       - name: Verify Chrome is available
         run: google-chrome --version
 
       - name: Build and upload immutable extension CRX
-        working-directory: packages/browseros
+        working-directory: tools/build
         env:
           BRANCH: ${{ inputs.branch || '' }}
           GH_TOKEN: ${{ secrets.GH_TOKEN }}
@@ -446,7 +446,7 @@ jobs:
           for NAME in $NAMES; do
             TAG="ext-${NAME}/v${VERSION}"
             asset="${NAME}-${VERSION}.crx"
-            path="packages/browseros/build/extensions/dist/${asset}"
+            path="browser/build/extensions/dist/${asset}"
             if [ ! -f "$path" ]; then
               echo "::error::Missing built extension artifact $path"
               exit 1
@@ -490,7 +490,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: extension-release-${{ inputs.extension }}-${{ needs.prepare.outputs.version }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: packages/browseros/build/extensions/dist/*.crx
+          path: browser/build/extensions/dist/*.crx
           if-no-files-found: error
           retention-days: 30
 
@@ -521,7 +521,7 @@ jobs:
 
       - name: Preflight alpha feed update
         id: render
-        working-directory: packages/browseros
+        working-directory: tools/build
         env:
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -576,7 +576,7 @@ jobs:
         uses: astral-sh/setup-uv@v8.3.2
 
       - name: Verify prepared extension release
-        working-directory: packages/browseros
+        working-directory: tools/build
         env:
           GH_TOKEN: ${{ github.token }}
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
@@ -703,7 +703,7 @@ jobs:
         uses: astral-sh/setup-uv@v8.3.2
 
       - name: Render alpha feeds from current committed and live state
-        working-directory: packages/browseros
+        working-directory: tools/build
         env:
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -736,7 +736,7 @@ jobs:
             "${paths[@]}"
 
       - name: Publish committed alpha feeds
-        working-directory: packages/browseros
+        working-directory: tools/build
         env:
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -790,7 +790,7 @@ jobs:
       - uses: astral-sh/setup-uv@v8.3.2
 
       - name: Reflect released extension versions on main
-        working-directory: packages/browseros
+        working-directory: tools/build
         env:
           DEFAULT_BRANCH: ${{ steps.source.outputs.default_branch }}
           GH_TOKEN: ${{ secrets.RELEASE_REFLECT_TOKEN || github.token }}

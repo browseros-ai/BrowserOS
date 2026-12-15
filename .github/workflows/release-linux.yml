@@ -219,7 +219,7 @@ jobs:
   # (org runner-group policy, bad label, account issue) the build jobs sit
   # queued until GitHub discards them 24h later, holding the release-linux
   # concurrency group all day. Fail fast instead - see the troubleshooting
-  # section of packages/browseros/bos_build/docs/warpbuild-ci.md.
+  # section of tools/build/bos_build/docs/warpbuild-ci.md.
   queue-watchdog:
     needs: plan
     runs-on: ubuntu-latest
@@ -264,7 +264,7 @@ jobs:
               exit 0
             fi
             if [ "$(date +%s)" -ge "$deadline" ]; then
-              doc="packages/browseros/bos_build/docs/warpbuild-ci.md"
+              doc="tools/build/bos_build/docs/warpbuild-ci.md"
               if [ "$total" -eq 0 ]; then
                 echo "::error::queue-watchdog matched no build jobs - did the lane's runner label change? Fix the filter; not cancelling."
                 exit 1
