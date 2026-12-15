@@ -107,6 +107,51 @@ fn a_fresh_realm_adds_only_the_bridge_bootstrap_and_web_interfaces() -> Result<(
 }
 
 #[test]
+fn each_run_gets_fresh_playwright_objects_and_globals() -> Result<(), TestError> {
+    on_neo_runtime(async {
+        let rig = TestRig::new().await?;
+        let code = r"
+            const objects = [globalThis, context, browser, Object.getPrototypeOf(page), Buffer.prototype];
+            const clean = objects.every(object => !('previousRun' in object));
+            for (const object of objects) object.previousRun = true;
+            return [clean, objects.every(object => object.previousRun), context.pages().length];";
+        for _ in 0..2 {
+            assert_eq!(returned(script(&rig, code).await?)?, json!([true, true, 0]));
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn scripts_cannot_import_the_playwright_prelude() -> Result<(), TestError> {
+    on_neo_runtime(async {
+        let rig = TestRig::new().await?;
+        let code = r"
+            const errors = [];
+            for (const name of ['playwright_prelude.js', '././playwright_prelude.js', 'other']) {
+                try { await import(name); }
+                catch (error) { errors.push([error.name, error.message]); }
+            }
+            return errors;";
+        assert_eq!(
+            returned(script(&rig, code).await?)?,
+            json!([
+                [
+                    "ReferenceError",
+                    "could not load module 'playwright_prelude.js'"
+                ],
+                [
+                    "ReferenceError",
+                    "could not load module 'playwright_prelude.js'"
+                ],
+                ["ReferenceError", "could not load module 'other'"]
+            ])
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn a_neo_error_carries_its_operations_fields() -> Result<(), TestError> {
     on_neo_runtime(async {
         let rig = TestRig::new().await?;
