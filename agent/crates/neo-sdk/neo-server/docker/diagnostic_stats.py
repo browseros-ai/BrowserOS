@@ -4,7 +4,7 @@ import json
 from itertools import groupby, pairwise
 from pathlib import Path
 
-from diagnostic_client import BATCHES, CALLS, FEATURES, MEMORY, MICRO
+from diagnostic_client import BATCHES, CALLS, FEATURES, MEMORY, MICRO, check_micro_turn
 from diagnostic_process import account, snapshot_memory
 from efficiency_orders import MIX, OPERATIONS, PICTURES, SIZES, STEPS, require, sha
 from efficiency_stats import DELIVERY, MIB, delivery_signature, usage, window
@@ -159,18 +159,9 @@ def replay(directory):
         ids = {t[key] for t in all_turns}
         require(all(ids) and len(ids) == len(all_turns), "replayed turn")
     if mode in MICRO:
-        require(
-            len(measured) == 1
-            and len(turns) == CALLS
-            and all(
-                t["step"] == mode
-                and t["ops"] == (["page.title"] if mode == "tab" else [])
-                and t["pictures"] == int(mode == "tab")
-                and t["host_reads"] == 1
-                for t in turns
-            ),
-            "incomplete micro control",
-        )
+        require(len(measured) == 1 and len(turns) == CALLS, "incomplete micro control")
+        for turn in turns:
+            check_micro_turn(mode, turn)
         if mode.endswith("k"):
             size = int(mode[:-1]) * 1024
             require(
@@ -212,19 +203,15 @@ def replay(directory):
     start, end = active[0], active[-1]
     if result["instrumented"]:
         result["counters"] = probe_deltas(start, end, mode, turns)
-    require(
-        [s["edge"] for s in active if "edge" in s and s["edge"] != "drained"]
-        == ["start", *range(len(measured))],
-        "missing active measurements",
-    )
+    edges = [s for s in active if "edge" in s and s["edge"] != "drained"]
+    require([s["edge"] for s in edges] == ["start", *range(len(measured))], "missing active measurements")
     if mode in MEMORY:
         drained = [s for s in active if s.get("edge") == "drained"]
         require(
             len(drained) == BATCHES and all(len(s["tabs"]) == 1 + len(setup["tabs"]) for s in drained),
             "wrong pre-close markers",
         )
-    edges = [s["ns"] for s in active if "edge" in s and s["edge"] != "drained"]
-    for row, (previous, finish) in zip(measured, pairwise(edges), strict=True):
+    for row, (previous, finish) in zip(measured, pairwise(s["ns"] for s in edges), strict=True):
         for t in row["turns"]:
             require(
                 t["start_ns"] >= previous and 0 < t["mcp_ns"] < 60e9 and t["drain_ns"] > 0, "invalid turn"

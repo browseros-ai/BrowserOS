@@ -4,8 +4,19 @@ import os
 import time
 from collections import Counter
 from pathlib import Path
+from typing import NamedTuple
 
 from efficiency_orders import require
+
+
+class RollupKiB(NamedTuple):
+    """Field order matches the per-process arrays in saved smaps samples."""
+
+    pss: int
+    private: int
+    anon: int
+    file: int
+    shmem: int
 
 
 def classify(exe, cmdline, sdk):
@@ -56,13 +67,13 @@ def scan(group, sdk, hz, memory):
                         line.split(":")[0]: int(line.split()[1])
                         for line in (proc / "smaps_rollup").read_text().splitlines()[1:]
                     }
-                    rollup = [
-                        values["Pss"],
-                        values["Private_Clean"] + values["Private_Dirty"],
-                        values["Pss_Anon"],
-                        values["Pss_File"],
-                        values["Pss_Shmem"],
-                    ]
+                    rollup = RollupKiB(
+                        pss=values["Pss"],
+                        private=values["Private_Clean"] + values["Private_Dirty"],
+                        anon=values["Pss_Anon"],
+                        file=values["Pss_File"],
+                        shmem=values["Pss_Shmem"],
+                    )
                 except (OSError, KeyError):
                     result["smaps_missed"].append(pid)
             if parse_stat((proc / "stat").read_text())[0] != born:
@@ -106,11 +117,12 @@ def snapshot_memory(sample):
     pss, private, anon, file, shmem = (Counter() for _ in range(5))
     for pid, _, group, _ in sample["processes"]:
         if (row := sample["smaps"].get(str(pid))) is not None:
-            pss[group] += row[0]
-            private[group] += row[1]
-            anon[group] += row[2]
-            file[group] += row[3]
-            shmem[group] += row[4]
+            rollup = RollupKiB(*row)
+            pss[group] += rollup.pss
+            private[group] += rollup.private
+            anon[group] += rollup.anon
+            file[group] += rollup.file
+            shmem[group] += rollup.shmem
     return dict(
         pss_kib=dict(pss),
         private_kib=dict(private),

@@ -66,7 +66,9 @@ class Accounting(unittest.TestCase):
         self.assertEqual(report["listed"], 3)
         self.assertEqual(report["pss_kib"], {"sdk": 70})
         self.assertEqual(report["private_kib"], {"sdk": 55})
+        self.assertEqual(report["anon_kib"], {"sdk": 30})
         self.assertEqual(report["file_kib"], {"sdk": 38})
+        self.assertEqual(report["shmem_kib"], {"sdk": 2})
         self.assertEqual(report["remainder_kib"], 30)
 
 
@@ -107,6 +109,16 @@ class Modes(unittest.TestCase):
 
 
 class Validation(unittest.TestCase):
+    def test_synthetic_reads_reject_completed_writes(self):
+        from diagnostic_client import check_micro_turn
+
+        for mode, ops in (("scalar", []), ("tab", ["page.title"])):
+            with self.subTest(mode=mode):
+                turn = dict(step=mode, effects="none", ops=ops, pictures=len(ops), host_reads=1)
+                check_micro_turn(mode, turn)
+                with self.assertRaises(ValueError):
+                    check_micro_turn(mode, turn | {"effects": "done"})
+
     def test_disabled_screenshots_cannot_hide_a_missing_action_or_explicit_png(self):
         from diagnostic_stats import check_batch
         from efficiency_test import recording

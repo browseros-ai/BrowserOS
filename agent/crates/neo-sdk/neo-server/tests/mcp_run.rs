@@ -419,7 +419,10 @@ fn escaped_results_keep_both_mcp_forms_and_replay_beyond_the_trace_limit() -> Te
                 assert!(!trace.result_truncated);
             } else {
                 assert!(trace.result_truncated);
-                assert!(saved.starts_with(prefix) && saved.ends_with(" bytes]"));
+                let (kept, marker) = saved.split_once('…').ok_or("missing truncation marker")?;
+                assert!(kept.starts_with(prefix) && value.starts_with(kept));
+                let omitted = value.len() - kept.len();
+                assert_eq!(marker, format!("[+{omitted} bytes]"));
                 assert!(serde_json::to_string(saved)?.len() <= trace_limit);
             }
             let replay = run(&client, args, Some(meta)).await?;

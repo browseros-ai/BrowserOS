@@ -36,14 +36,31 @@ def configure(mode):
     return before
 
 
+def check_micro_turn(mode, turn):
+    require(
+        turn["step"] == mode
+        and turn["effects"] == "none"
+        and turn["ops"] == (["page.title"] if mode == "tab" else [])
+        and turn["pictures"] == int(mode == "tab")
+        and turn["host_reads"] == 1,
+        "unexpected work in read-only control",
+    )
+
+
 class DiagnosticDriver(Driver):
+    """Run unscored controls and pause before each memory batch closes its last tab.
+
+    After the picture trace drains, the sampler measures memory with the tab still open.
+    The extra inventory read belongs to that close turn.
+    """
+
     def __init__(self, mode):
         super().__init__()
         self.mode = mode
-        self.boundary = False
+        self.pause_before_final_close = False
 
     def turn(self, task, step, script, **kwargs):
-        if self.boundary and step == "close":
+        if self.pause_before_final_close and step == "close":
             emit(drained=True, tabs=self.inventory())
             require(input() == "continue", "lost pre-close marker")
         return super().turn(task, step, script, **kwargs)
@@ -95,10 +112,8 @@ class DiagnosticDriver(Driver):
             before = self.host_reads
             result, record, _ = self.turn(task, self.mode, script, no_page=self.mode != "tab")
             record["host_reads"] = self.host_reads - before
-            require(
-                result == expected and record["ops"] == (["page.title"] if self.mode == "tab" else []),
-                "wrong micro result or browser work",
-            )
+            require(result == expected, "wrong micro result")
+            check_micro_turn(self.mode, record)
             records.append(record)
         return records
 
@@ -128,7 +143,7 @@ def drive(mode):
         for batch in range(BATCHES if mode in MEMORY else 1):
             for i, size in enumerate(MIX, len(SIZES)):
                 require(input() == "start", "missing workflow handshake")
-                driver.boundary = mode in MEMORY and i == len(SIZES) + len(MIX) - 1
+                driver.pause_before_final_close = mode in MEMORY and i == len(SIZES) + len(MIX) - 1
                 turns = driver.workflow(i, size, task=fixed)
                 measured.extend(turns)
                 emit(batch=batch, index=i, size=size, turns=turns)
