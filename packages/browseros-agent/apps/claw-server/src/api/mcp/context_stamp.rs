@@ -56,6 +56,12 @@ pub(super) fn insert(result: &mut CallToolResult, line: String) {
     result.content.insert(at, ContentBlock::text(line));
 }
 
+/// Appends the stamp for replies whose structured content names content positions, such as
+/// a desktop run that returns `[image at content[N]]`.
+pub(super) fn push(result: &mut CallToolResult, line: String) {
+    result.content.push(ContentBlock::text(line));
+}
+
 fn rfc3339_seconds(at: OffsetDateTime) -> String {
     let at = at.replace_nanosecond(0).unwrap_or(at);
     at.format(&Rfc3339)

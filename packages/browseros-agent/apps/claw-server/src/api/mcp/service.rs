@@ -1615,8 +1615,13 @@ impl ServerHandler for ClawMcpService {
                 result
             } else {
                 let scope = self.run_scope(&started).await;
-                self.stamp_result(started.session.as_ref(), scope.as_ref(), result)
-                    .await
+                self.stamp_result(
+                    started.session.as_ref(),
+                    scope.as_ref(),
+                    result,
+                    StampPlace::End,
+                )
+                .await
             }
         } else if is_name_session {
             Ok(self.call_name_session(&started, &raw_args).await)
@@ -1736,8 +1741,13 @@ impl ServerHandler for ClawMcpService {
             let result = dispatch_tool_call(call).await;
             match stamp_scope {
                 Some(scope) => {
-                    self.stamp_result(started.session.as_ref(), scope.as_ref(), result)
-                        .await
+                    self.stamp_result(
+                        started.session.as_ref(),
+                        scope.as_ref(),
+                        result,
+                        StampPlace::AfterLead,
+                    )
+                    .await
                 }
                 None => result,
             }
@@ -1811,6 +1821,7 @@ impl ClawMcpService {
         session: &Session,
         scope: Option<&browseros_core::target::CapturedScope>,
         result: Result<CallToolResult, McpError>,
+        place: StampPlace,
     ) -> Result<CallToolResult, McpError> {
         let Ok(mut call_result) = result else {
             return result;
@@ -1842,9 +1853,22 @@ impl ClawMcpService {
                 .map(|window| window.to_string()),
             observed_at: time::OffsetDateTime::now_utc(),
         };
-        super::context_stamp::insert(&mut call_result, super::context_stamp::line(&stamp));
+        let line = super::context_stamp::line(&stamp);
+        match place {
+            StampPlace::AfterLead => super::context_stamp::insert(&mut call_result, line),
+            StampPlace::End => super::context_stamp::push(&mut call_result, line),
+        }
         Ok(call_result)
     }
+}
+
+/// Where the context stamp goes in a result's content.
+#[derive(Clone, Copy)]
+enum StampPlace {
+    /// After the first block, so it reads next to the tool's own text.
+    AfterLead,
+    /// Last, so positions the reply already refers to stay valid.
+    End,
 }
 
 async fn finish_tool_call(
