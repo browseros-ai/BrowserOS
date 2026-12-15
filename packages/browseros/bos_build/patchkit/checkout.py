@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 
 from ..lib.git import git_output as _git
 from ..lib.git import git_path_records
+from ..lib.paths import PATCH_INPUTS
 
 DEFAULT_REPO = "https://github.com/browseros-ai/chromium-patches.git"
 
@@ -127,8 +128,7 @@ def release_patches_sha(root: Path) -> str:
         # extra patch inputs hidden from status by global ignore rules.
         pending = _pending_work(root, include_paths=False)
         if not pending and git_path_records(
-            root, "ls-files", "--others", "--", "CHROMIUM_VERSION", "BASE_COMMIT",
-            "chromium_patches", "v8_patches", "series_patches",
+            root, "ls-files", "--others", "--", *PATCH_INPUTS,
         ):
             pending = "ignored patch inputs"
         if pending:

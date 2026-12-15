@@ -125,6 +125,19 @@ class ResumeCheckpointTest(unittest.TestCase):
 
         self.assertEqual(resumed.artifact_registry.get("built_app"), app)
 
+    def test_release_resume_requires_the_original_patch_commit_even_for_equal_trees(self):
+        ctx, _ = self._write_compile_checkpoint()
+        resumed = self._context()
+        resumed.patches_sha = "b" * 40
+        with self.assertRaisesRegex(ResumeValidationError, "patches_sha mismatch"):
+            validate_resume_before_execution([(resumed, ("sign_macos",))])
+        ctx.patches_sha = "a" * 40
+        write_step_checkpoint(ctx, _CompileStep(), self.plan[0][1])
+        with self.assertRaisesRegex(ResumeValidationError, "patches_sha mismatch"):
+            validate_resume_before_execution([(resumed, ("sign_macos",))])
+        resumed.patches_sha = ctx.patches_sha
+        validate_resume_before_execution([(resumed, ("sign_macos",))])
+
     def test_published_checkpoint_records_product_owned_onboarding_pin(self):
         ctx = self._context()
 

@@ -19,6 +19,7 @@ from bos_build.release.lane import (
     gate_lane_manifests,
 )
 from bos_build.release.prepared_resources import PreparedResourcesManifest
+from bos_build.steps.package.evidence import record_package_evidence
 
 
 CANDIDATE_SHA = "2" * 40
@@ -132,6 +133,9 @@ class LaneManifestTest(unittest.TestCase):
             context = SimpleNamespace(
                 resource_mode="source",
                 source_sha=CANDIDATE_SHA,
+                product=SimpleNamespace(id=common.product),
+                get_semantic_version=lambda: common.browser_version,
+                patches_sha=PATCHES_SHA,
                 verified_patches_sha=lambda: PATCHES_SHA,
                 prepared_resources=root,
                 artifact_registry=registry,
@@ -141,6 +145,7 @@ class LaneManifestTest(unittest.TestCase):
                     appimage.name if kind == "appimage" else deb.name
                 ),
             )
+            record_package_evidence(context, appimage, deb)
             with (
                 mock.patch("bos_build.release.lane.get_platform", return_value="linux"),
                 mock.patch(
@@ -192,10 +197,14 @@ class LaneManifestTest(unittest.TestCase):
             context = SimpleNamespace(
                 resource_mode="source",
                 source_sha=CANDIDATE_SHA,
+                product=SimpleNamespace(id=common.product),
+                get_semantic_version=lambda: common.browser_version,
+                patches_sha=PATCHES_SHA,
                 verified_patches_sha=lambda: PATCHES_SHA,
                 prepared_resources=root,
                 artifact_registry=registry,
             )
+            record_package_evidence(context, *paths)
             with (
                 mock.patch("bos_build.release.lane.get_platform", return_value="macos"),
                 mock.patch("bos_build.release.lane.detect_artifacts", return_value=paths),
@@ -206,6 +215,9 @@ class LaneManifestTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "architectures disagree"):
                     build_lane_manifest([context, other])
                 lane = build_lane_manifest([context], {"runner": "warp"})
+                paths[-1].write_bytes(b"different")
+                with self.assertRaisesRegex(ValueError, "Build evidence mismatch"):
+                    build_lane_manifest([context])
 
         self.assertEqual(lane.lane_id, "macos-universal")
         self.assertEqual(lane.toolchain["runner"], "warp")

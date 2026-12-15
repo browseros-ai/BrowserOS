@@ -67,6 +67,11 @@ notes show the commit next to the Chromium version. If an operator chains
 `--publish`, the second read of the selected receipts must match the draft
 commit before any download alias is updated.
 
+With `--skip-upload`, refreshing an existing draft requires GitHub to
+confirm exactly the filenames, sizes and SHA-256 digests in the selected
+receipts. A missing digest or an extra asset stops the edit. To replace
+stale files, refresh the full intended platform set with uploads enabled.
+
 For source-mode builds, `release browser gate` requires v2 lane manifests
 with the same `candidate_sha` and `patches_sha`. The v2 gate carries both
 through candidate merge and finalization. Finalization checks the uploaded

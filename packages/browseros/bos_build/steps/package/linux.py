@@ -11,6 +11,7 @@ from pathlib import Path
 from ...core.context import Context
 from ...core.step import Step, ValidationError, step
 from ...lib.utils import IS_LINUX, log_info, log_success
+from .evidence import record_package_evidence
 from .linux_packaging import build_linux_artifacts
 from .linux_packaging.architecture import target_architecture
 
@@ -49,6 +50,7 @@ class LinuxPackageModule(Step):
             f"({ctx.architecture})"
         )
         pair = build_linux_artifacts(ctx)
+        record_package_evidence(ctx, *pair.paths)
         log_success("Linux packaging complete")
         log_info(f"   AppImage: {pair.appimage}")
         log_info(f"   Debian:   {pair.deb}")

@@ -2,7 +2,6 @@
 """Upload module for BrowserOS build artifacts to Cloudflare R2"""
 
 import json
-import hashlib
 import os
 from datetime import datetime, timezone
 from pathlib import Path
@@ -32,15 +31,8 @@ from ...release.prepared_resources import (
 )
 from ...release.components import normalize_component_version
 from ...products.resource_sources import source_resources_for_product
+from ..package.evidence import published_source_sha, verified_package
 from ..package.linux_packaging import require_linux_artifacts
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as stream:
-        while chunk := stream.read(1024 * 1024):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _source_manifest(ctx: Context) -> PreparedResourcesManifest:
@@ -62,11 +54,7 @@ def _source_manifest(ctx: Context) -> PreparedResourcesManifest:
 
 
 def _release_provenance(ctx: Context) -> dict[str, object]:
-    provenance: dict[str, object] = {
-        "source_sha": os.environ.get(
-            "BROWSEROS_BUILD_SOURCE_SHA", os.environ.get("GITHUB_SHA", "")
-        ),
-    }
+    provenance: dict[str, object] = {"source_sha": published_source_sha()}
     if getattr(ctx, "resource_mode", "published") == "published":
         source = source_resources_for_product(ctx.product.id)
         server_version = (
@@ -419,16 +407,18 @@ def upload_release_artifacts(
     for artifact in artifacts:
         log_info(f"  - {artifact.name}")
 
+    # Verify the whole set before writing even the first object. An upload-only
+    # retry has a fresh Context and may discover packages from another build.
+    patches_sha = ctx.verified_patches_sha()
     artifact_metadata = []
     for index, artifact_path in enumerate(artifacts):
+        size, checksum = verified_package(ctx, artifact_path, patches_sha)
         metadata = {
+            **(extra_metadata or {}).get(artifact_path.name, {}),
             "filename": artifact_path.name,
-            "size": artifact_path.stat().st_size,
-            "sha256": _sha256(artifact_path),
+            "size": size,
+            "sha256": checksum,
         }
-
-        if extra_metadata and artifact_path.name in extra_metadata:
-            metadata.update(extra_metadata[artifact_path.name])
 
         if platform == "linux":
             # `detect_artifacts` returns LinuxArtifactPair.paths in this fixed

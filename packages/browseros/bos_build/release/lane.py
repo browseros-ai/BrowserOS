@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Browser lane attestations and complete release gating."""
 
-import hashlib
 import json
 import platform
 import re
@@ -12,6 +11,7 @@ from typing import Mapping, Sequence
 from ..core.context import Context
 from ..lib.utils import get_platform
 from ..patchkit.checkout import require_patches_sha
+from ..steps.package.evidence import verified_package
 from ..steps.storage.upload import detect_artifacts
 from .prepared_resources import load_prepared_resources
 
@@ -41,14 +41,6 @@ LANE_REQUIREMENTS = {
     ),
 }
 REQUIRED_LANES = frozenset(LANE_REQUIREMENTS)
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as stream:
-        while chunk := stream.read(1024 * 1024):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _require_digest(value: str, name: str, length: int = 64) -> None:
@@ -568,6 +560,7 @@ def build_lane_manifest(
                     signatures_by_name[str(name)] = value[0]
     evidence = {}
     for path in paths:
+        size, checksum = verified_package(first, path, patches_sha)
         metadata = release_artifacts.get(path.name, {})
         signature = metadata.get("sparkle_signature", "") or signatures_by_name.get(
             path.name, ""
@@ -576,8 +569,8 @@ def build_lane_manifest(
             signed_names.add(path.name)
         evidence[path.name] = ArtifactAttestation(
             filename=path.name,
-            size=path.stat().st_size,
-            sha256=_sha256(path),
+            size=size,
+            sha256=checksum,
             url=str(metadata.get("url", "")),
             sparkle_signature=str(signature),
         )

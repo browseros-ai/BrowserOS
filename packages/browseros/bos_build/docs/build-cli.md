@@ -146,6 +146,15 @@ directory, uncommitted patch or changed checkout stops the build. Plan
 previews can still use the fixture, and local builds without release
 evidence can still use uncommitted patches.
 
+Each packager saves a hidden `.<filename>.build.json` beside its finished
+output. Keep both files for upload retries, including after a clean
+`--no-upload` build. The retry checks the product, version, resource mode,
+source SHA, patch commit, size and SHA-256 of every selected file before
+writing a receipt or uploading anything. If evidence is missing or stale,
+rebuild with the intended inputs. Packaging alone cannot establish the
+origin of an existing binary. A preset resumed with `--from` checks the
+original patch commit in the earlier steps' checkpoints.
+
 Source-mode lane manifests record the public `candidate_sha` and the private
 `patches_sha`. The latter identifies the Chromium pin and all patch sets.
 The [release gate and draft checks](release-ci.md#chromium-patch-evidence)

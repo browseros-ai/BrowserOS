@@ -16,6 +16,7 @@ from ...lib.utils import (
     IS_WINDOWS,
 )
 from ..compile.standard import autoninja_command
+from .evidence import record_package_evidence
 
 
 @step("mini_installer", phase="sign", platforms=("windows",), optional=True)
@@ -76,6 +77,7 @@ class WindowsPackageModule(Step):
         zip_path = self._create_portable_zip(context)
         product_executable_path = self._copy_product_executable(context)
 
+        record_package_evidence(context, installer_path, zip_path)
         context.artifact_registry.add("installer", installer_path)
         context.artifact_registry.add("installer_zip", zip_path)
         context.artifact_registry.add("built_app", product_executable_path)

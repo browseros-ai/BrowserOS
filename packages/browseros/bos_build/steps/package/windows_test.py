@@ -109,9 +109,11 @@ class WindowsExecutableFinalizationTest(unittest.TestCase):
                     mock.patch.object(
                         module, "_create_portable_zip", side_effect=create_zip
                     ),
+                    mock.patch.object(windows, "record_package_evidence") as record,
                 ):
                     module.execute(ctx)
 
+                record.assert_called_once_with(ctx, installer_path, zip_path)
                 self.assertEqual(order, ["installer", "zip"])
                 self.assertEqual(chrome_path.read_bytes(), b"signed chrome")
                 self.assertEqual(product_path.read_bytes(), b"signed chrome")

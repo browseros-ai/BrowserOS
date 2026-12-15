@@ -6,7 +6,7 @@ import re
 import subprocess
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, List, Optional, Sequence, Tuple
 
 import typer
 
@@ -412,15 +412,7 @@ def main(
         raise typer.Exit(1)
 
     try:
-        # Universal builds share one patch checkout across all architectures.
-        # Freeze its identity before the first run, including published-resource
-        # builds whose only evidence is the upload step's release.json.
-        if runs and (
-            lane_manifest is not None or any("upload" in steps for _, steps in runs)
-        ):
-            patches_sha = release_patches_sha(runs[0][0].get_patch_root())
-            for ctx, _ in runs:
-                ctx.patches_sha = patches_sha
+        _pin_build_inputs(runs, lane_manifest is not None)
         _execute_runs_with_checkout_lock(
             runs,
             lock_wait=lock_wait,
@@ -435,6 +427,42 @@ def main(
     except (CheckoutLockError, ValueError) as e:
         log_error(str(e))
         raise typer.Exit(1)
+
+
+def _check_package_plan(steps: Sequence[str], *, preset: bool) -> None:
+    """Only a compile or a checkpoint-verified universal merge can supply binaries."""
+    for name in steps:
+        if name == "compile" or (preset and name == "merge_universal"):
+            return
+        if name.startswith("package_"):
+            raise ValueError("Release packaging requires a compile or verified resume")
+
+
+def _pin_build_inputs(runs: List[Tuple[Context, List[str]]], writing_lane: bool) -> None:
+    """Freeze one patch revision before any architecture starts producing bytes."""
+    required = writing_lane or any("upload" in steps for _, steps in runs)
+    packaging = any(name.startswith("package_") for _, steps in runs for name in steps)
+    if not runs or not (required or packaging):
+        return
+
+    first = runs[0][0]
+    try:
+        if packaging:
+            # Repackaging an arbitrary binary from disk cannot establish its
+            # origin. A sliced preset proves skipped steps via resume checkpoints.
+            state = first.resume_state
+            plans = state.full_arch_plans if state else runs
+            for _, steps in plans:
+                _check_package_plan(steps, preset=state is not None)
+        patches_sha = release_patches_sha(first.get_patch_root())
+    except ValueError:
+        if required:
+            raise
+        # Local builds may use uncommitted patches. Clean --no-upload builds
+        # still save evidence so the upload can run in a separate process.
+        patches_sha = ""
+    for ctx, _ in runs:
+        ctx.patches_sha = patches_sha
 
 
 def _execute_runs_with_checkout_lock(

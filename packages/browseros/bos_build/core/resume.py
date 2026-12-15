@@ -198,6 +198,7 @@ def write_step_checkpoint(
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "candidate_digest": state.candidate_digest,
         "candidate": state.candidate,
+        "patches_sha": ctx.patches_sha,
         "product": ctx.product.id,
         "architecture": ctx.architecture,
         "build_type": ctx.build_type,
@@ -537,6 +538,10 @@ def _validate_checkpoint_identity(
         "platform": get_platform(),
         "step": step_name,
     }
+    # Two Git commits can contain identical patch files. A resumed package
+    # must retain the exact revision that produced the compiled input.
+    if ctx.patches_sha:
+        expected["patches_sha"] = ctx.patches_sha
     for field, value in expected.items():
         if document.get(field) != value:
             raise _mismatch(
@@ -717,6 +722,7 @@ def _context_for_arch(ctx: Context, architecture: str) -> Context:
         prepared_resources=ctx.prepared_resources,
         prepared_resources_supplied=ctx.prepared_resources_supplied,
         source_sha=ctx.source_sha,
+        patches_sha=ctx.patches_sha,
     )
     sibling.resume_state = ctx.resume_state
     return sibling

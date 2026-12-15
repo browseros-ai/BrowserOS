@@ -349,6 +349,51 @@ def github_release_tag(version: str, product_id: str) -> str:
     return f"{product_id}/v{normalized}"
 
 
+def expected_asset_metadata(
+    metadata: Mapping[str, Mapping[str, object]],
+) -> dict[str, dict[str, object]]:
+    """Build the exact file identities a draft may reuse from selected receipts."""
+    result = {}
+    for release in metadata.values():
+        artifacts = release.get("artifacts")
+        if not isinstance(artifacts, dict):
+            raise ValueError("Release metadata artifacts must be an object")
+        for artifact in artifacts.values():
+            if not isinstance(artifact, dict):
+                raise ValueError("Release metadata artifact must be an object")
+            name = artifact.get("filename")
+            digest = artifact.get("sha256")
+            size = artifact.get("size")
+            if not isinstance(name, str) or not name or name in result:
+                raise ValueError("Missing or duplicate release artifact name")
+            if (
+                not isinstance(digest, str)
+                or not re.fullmatch(r"[0-9a-fA-F]{64}", digest)
+                or type(size) is not int
+                or size <= 0
+            ):
+                raise ValueError(f"Unverifiable release artifact: {name}")
+            result[name] = {"sha256": digest.lower(), "size": size}
+    if not result:
+        raise ValueError("No release artifacts to verify")
+    return result
+
+
+def asset_metadata_matches(
+    release: Mapping[str, object],
+    expected: Mapping[str, Mapping[str, object]],
+) -> bool:
+    """GitHub must confirm every retained byte, including the full filename set."""
+    current = release.get("asset_metadata")
+    names = release.get("assets")
+    return (
+        isinstance(names, list)
+        and len(names) == len(expected)
+        and set(names) == set(expected)
+        and current == expected
+    )
+
+
 def inspect_github_release(tag: str, repo: str) -> Dict:
     """Read a release or raise; callers must never treat API failure as absence."""
     document = json.loads(
@@ -370,8 +415,13 @@ def inspect_github_release(tag: str, repo: str) -> Dict:
         raise RuntimeError("GitHub release response must be an object")
     assets = {}
     for asset in document.get("assets", []):
-        if not isinstance(asset, dict) or not asset.get("name"):
-            continue
+        if (
+            not isinstance(asset, dict)
+            or not isinstance(asset.get("name"), str)
+            or not asset["name"]
+            or asset["name"] in assets
+        ):
+            raise RuntimeError("GitHub release has an unnamed or duplicate asset")
         digest = asset.get("digest")
         sha256 = ""
         if isinstance(digest, str) and digest.startswith("sha256:"):
@@ -653,26 +703,39 @@ class GithubModule(Step):
         release_title = self.title or f"{ctx.product.display_name} v{tag_version}"
         notes = generate_release_notes(tag_version, metadata, ctx.product)
 
-        log_info("\nCreating GitHub release...")
-        success, result = create_github_release(
-            tag,
-            repo,
-            release_title,
-            notes,
-            self.draft,
-            self.target,
-        )
-
-        if success:
-            log_success(f"Release created: {result}")
+        # A notes-only refresh must prove retained assets before any write,
+        # including an attempted create. Only an explicit absence permits create.
+        existing = None
+        if self.skip_upload:
             try:
-                verify_github_release_target(tag, repo, self.target)
-            except Exception as exc:
-                raise RuntimeError(
-                    f"Could not verify release target for {tag}: {exc}"
-                ) from exc
-        else:
-            if "already exists" in result:
+                existing = inspect_github_release(tag, repo)
+            except subprocess.CalledProcessError as exc:
+                if (exc.stderr or "").strip() != "release not found":
+                    raise RuntimeError(
+                        f"Could not inspect existing release {tag}"
+                    ) from exc
+
+        if existing is None:
+            log_info("\nCreating GitHub release...")
+            success, result = create_github_release(
+                tag,
+                repo,
+                release_title,
+                notes,
+                self.draft,
+                self.target,
+            )
+
+            if success:
+                log_success(f"Release created: {result}")
+                try:
+                    verify_github_release_target(tag, repo, self.target)
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"Could not verify release target for {tag}: {exc}"
+                    ) from exc
+            elif "already exists" in result:
+                # A draft may also have appeared after the preflight read.
                 log_warning(result)
                 try:
                     existing = inspect_github_release(tag, repo)
@@ -680,48 +743,58 @@ class GithubModule(Step):
                     raise RuntimeError(
                         f"Could not inspect existing release {tag}: {exc}"
                     ) from exc
-                if existing.get("isDraft") is not True:
-                    raise RuntimeError(
-                        f"Release {tag} already exists and is not a draft; "
-                        "refusing to modify live release assets"
-                    )
-                try:
-                    verify_github_release_target(
-                        tag,
-                        repo,
-                        self.target,
-                        release=existing,
-                    )
-                except Exception as exc:
-                    raise RuntimeError(
-                        f"Could not verify release target for {tag}: {exc}"
-                    ) from exc
-                if expected_assets is not None and not self.skip_upload:
-                    existing_assets = set(existing.get("assets", []))
-                    unexpected_assets = existing_assets - expected_assets
-                    if self.release_platforms != "all" and unexpected_assets:
-                        raise RuntimeError(
-                            f"Draft release {tag} contains assets outside the "
-                            f"selected {self.release_platforms} contract: "
-                            f"{sorted(unexpected_assets)}. Refusing a partial "
-                            "refresh that would delete other platforms; rerun "
-                            "with --platforms all or use a new version."
-                        )
-                    for asset in sorted(existing_assets):
-                        try:
-                            delete_github_release_asset(tag, repo, asset)
-                        except Exception as exc:
-                            raise RuntimeError(
-                                f"Failed to delete stale draft asset {asset}: {exc}"
-                            ) from exc
-                try:
-                    edit_github_release(tag, repo, release_title, notes)
-                except Exception as exc:
-                    raise RuntimeError(
-                        f"Failed to refresh draft release {tag}: {exc}"
-                    ) from exc
             else:
                 raise RuntimeError(f"Failed to create release: {result}")
+
+        if existing is not None:
+            if existing.get("isDraft") is not True:
+                raise RuntimeError(
+                    f"Release {tag} already exists and is not a draft; "
+                    "refusing to modify live release assets"
+                )
+            try:
+                verify_github_release_target(
+                    tag,
+                    repo,
+                    self.target,
+                    release=existing,
+                )
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Could not verify release target for {tag}: {exc}"
+                ) from exc
+            if self.skip_upload:
+                if not asset_metadata_matches(
+                    existing, expected_asset_metadata(metadata)
+                ):
+                    raise RuntimeError(
+                        f"Draft release {tag} assets do not match selected receipts. "
+                        "Refusing to refresh notes with --skip-upload."
+                    )
+            elif expected_assets is not None:
+                existing_assets = set(existing.get("assets", []))
+                unexpected_assets = existing_assets - expected_assets
+                if self.release_platforms != "all" and unexpected_assets:
+                    raise RuntimeError(
+                        f"Draft release {tag} contains assets outside the "
+                        f"selected {self.release_platforms} contract: "
+                        f"{sorted(unexpected_assets)}. Refusing a partial "
+                        "refresh that would delete other platforms; rerun "
+                        "with --platforms all or use a new version."
+                    )
+                for asset in sorted(existing_assets):
+                    try:
+                        delete_github_release_asset(tag, repo, asset)
+                    except Exception as exc:
+                        raise RuntimeError(
+                            f"Failed to delete stale draft asset {asset}: {exc}"
+                        ) from exc
+            try:
+                edit_github_release(tag, repo, release_title, notes)
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Failed to refresh draft release {tag}: {exc}"
+                ) from exc
 
         if not self.skip_upload:
             log_info("\nUploading artifacts to GitHub release...")

@@ -5,6 +5,7 @@ Every invocation scrubs CHROMIUM_SRC/ARCH from the environment, so a
 passing projection test proves the path never needs a chromium checkout.
 """
 
+import json
 import multiprocessing
 import os
 import re
@@ -33,6 +34,9 @@ from bos_build.lib.testing import TEST_PATCH_ROOT, MockBrowserOSRoot, MockChromi
 from bos_build.lib.utils import get_platform, get_platform_arch
 from bos_build.release.lane import LaneManifest
 from bos_build.release.prepared_resources import PreparedResourcesManifest
+from bos_build.steps.package.evidence import record_package_evidence
+from bos_build.steps.package.macos import MacOSPackageModule
+from bos_build.steps.storage.upload import UploadModule
 
 runner = CliRunner()
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
@@ -456,6 +460,9 @@ class LaneManifestCliTest(unittest.TestCase):
         (self.root / "prepared-resources.json").write_text(common.to_json())
         installer = self.root / "BrowserOS_v0.31.0_x64_installer.exe"
         installer.write_bytes(b"fixture")
+        self.execute.side_effect = lambda runs, **_: record_package_evidence(
+            runs[-1][0], installer
+        )
         with (
             mock.patch("bos_build.release.lane.get_platform", return_value="windows"),
             mock.patch("bos_build.release.lane.detect_artifacts", return_value=[installer]),
@@ -473,6 +480,57 @@ class LaneManifestCliTest(unittest.TestCase):
         self.assertEqual(result.exit_code, 1, combined(result))
         self.assertIn("separate Git clone", combined(result))
         self.execute.assert_not_called()
+
+    def test_upload_only_rechecks_the_clean_no_upload_build_in_a_new_context(self):
+        first = self._commit(self.package.patch_root, "build")
+
+        def run_fixture(runs, **_):
+            ctx, steps = runs[0]
+            ctx.get_dist_dir = lambda: self.root
+            if steps == ["upload"]:
+                UploadModule().execute(ctx)
+                return
+            # Preserve the real packaging handoff. Only the native DMG
+            # creator is replaced with inert bytes in this temporary root.
+            with mock.patch.object(
+                MacOSPackageModule, "_create_dmg",
+                side_effect=lambda app, path, *_: path.write_bytes(b"fixture"),
+            ):
+                MacOSPackageModule().execute(ctx)
+
+        self.execute.side_effect = run_fixture
+        args = (
+            "--chromium-src", str(self.root), "--arch", "x64",
+            "--patch-root", str(self.package.patch_root),
+        )
+        receipt = self.root / "release.json"
+        with (
+            mock.patch.dict(os.environ, {"BROWSEROS_DEFER_R2_UPLOAD": "1"}),
+            mock.patch("bos_build.steps.storage.upload.IS_MACOS", return_value=True),
+            mock.patch("bos_build.steps.storage.upload.get_r2_client") as client,
+        ):
+            for product in ("browseros", "browserclaw"):
+                product_args = (*args, "--product", product)
+                built = invoke("--preset", "release", "--no-upload", *product_args)
+                self.assertEqual(built.exit_code, 0, combined(built))
+                self.assertFalse(receipt.exists())
+                retry = invoke("--modules", "upload", *product_args)
+                self.assertEqual(retry.exit_code, 0, combined(retry))
+                self.assertEqual(json.loads(receipt.read_text())["patches_sha"], first)
+                receipt.unlink()
+
+            self._commit(self.package.patch_root, "different commit, identical tree")
+            for product in ("browseros", "browserclaw"):
+                product_args = (*args, "--product", product)
+                retry = invoke("--modules", "upload", *product_args)
+                self.assertEqual(retry.exit_code, 1, combined(retry))
+                self.assertIn("Build evidence mismatch", combined(retry))
+                self.assertFalse(receipt.exists())
+                for steps in ("package_macos,upload", "package_macos,compile,upload"):
+                    repack = invoke("--modules", steps, *product_args)
+                    self.assertEqual(repack.exit_code, 1, combined(repack))
+                    self.assertIn("compile or verified resume", combined(repack))
+            client.assert_not_called()
 
     def test_lane_rejects_uncommitted_changes_before_execution(self):
         self._commit(self.package.patch_root, "patches")

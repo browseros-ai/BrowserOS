@@ -11,6 +11,16 @@ from functools import lru_cache
 from pathlib import Path
 
 
+# Symlink validation and the Git cleanliness check must cover the same inputs.
+PATCH_INPUTS = (
+    "CHROMIUM_VERSION",
+    "BASE_COMMIT",
+    "chromium_patches",
+    "v8_patches",
+    "series_patches",
+)
+
+
 @lru_cache(maxsize=1)
 def get_package_root() -> Path:
     """Find browseros package root by walking up looking for pyproject.toml.
