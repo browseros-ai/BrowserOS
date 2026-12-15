@@ -28,7 +28,8 @@ globalThis.__ultrafast = (() => {
     'focus',
     'blur',
   ])
-  // Calls a verified commit step may make as they are: they build locators, wait or read.
+  // Calls a verified commit step may make as they are: they build locators, wait or read. A
+  // call that runs code in the page (waitForFunction, evaluate and its kin) is not one.
   const READS = new Set([
     'locator',
     'getByRole',
@@ -78,7 +79,6 @@ globalThis.__ultrafast = (() => {
     'waitForURL',
     'waitForLoadState',
     'waitForTimeout',
-    'waitForFunction',
     'toString',
     'valueOf',
     'toJSON',
@@ -95,6 +95,8 @@ globalThis.__ultrafast = (() => {
     'inputValue',
   ])
 
+  const RAW_NATIVES = ['__neo', '__neo_invoke', '__neo_log', '__neo_sleep']
+
   function HandBack(kind, data) {
     this.kind = kind
     this.data = data || {}
@@ -105,12 +107,15 @@ globalThis.__ultrafast = (() => {
       try {
         return {
           ...step,
+          // The SDK's raw natives are realm globals that skip every guard, so each step gets
+          // its own empty bindings in their place.
           fn: new AsyncFunction(
             'ctx',
             'page',
             'context',
             'browser',
             'neo',
+            ...RAW_NATIVES,
             `return (${step.src})(ctx);`,
           ),
         }

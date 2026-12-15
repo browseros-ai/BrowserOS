@@ -36,7 +36,14 @@ class Locator {
   async fill(value) { calls.push(['fill', this.#sel, value]) }
   async press(key) { calls.push(['press', this.#sel, key]) }
   async evaluate() { calls.push(['evaluate', this.#sel]) }
+  async dispatchEvent(type) { calls.push(['dispatchEvent', this.#sel, type]) }
   async innerText() { return 'twelve chars' }
+}
+class Frame {
+  #page
+  constructor(page) { this.#page = page }
+  locator(sel) { return new Locator(sel) }
+  async evaluate() { calls.push(['frame.evaluate', this.#page.tabId]) }
 }
 class Keyboard {
   #page
@@ -56,6 +63,13 @@ class Page {
   async click(sel, options) { calls.push(['page.click', sel, options ?? null]) }
   async ariaSnapshot() { return '- button "Add to cart"' }
   async close() { this.#closed = true; calls.push(['close', this.#id]) }
+  mainFrame() { return new Frame(this) }
+  async waitForFunction(fn) { calls.push(['waitForFunction', String(fn)]); return true }
+  async evaluate() { calls.push(['page.evaluate']) }
+  async exposeFunction(name) { calls.push(['exposeFunction', name]) }
+  async addInitScript() { calls.push(['addInitScript']) }
+  async route(url) { calls.push(['route', url]) }
+  async setContent(html) { calls.push(['setContent', html]) }
 }
 class Context {
   #pages = []
@@ -63,6 +77,8 @@ class Context {
   pages() { return [...this.#pages] }
 }
 class Neo { async cdp(method) { calls.push(['cdp', method]) } }
+globalThis.__neo_invoke = async (...args) => { calls.push(['raw', ...args]) }
+globalThis.__neo = { invoke: async (...args) => { calls.push(['raw', ...args]) } }
 const globals = { page: new Page(99), context: new Context(), browser: {}, neo: new Neo() }
 async function drive(o) {
   let out = null
@@ -112,13 +128,14 @@ async fn realm_eval(cases: &str) -> anyhow::Result<Value> {
     Ok(serde_json::from_str(&report)?)
 }
 
-/// Every write the fake saw while verifying was a rehearsal.
+/// Every call the fake saw while verifying was opening the page, closing it, or a rehearsed
+/// click: anything else could have changed the page.
 fn only_trials(calls: &Value) -> bool {
     calls.as_array().is_some_and(|calls| {
         calls.iter().all(|call| match call[0].as_str() {
             Some("click" | "page.click") => call[2]["trial"] == json!(true),
-            Some("fill" | "press" | "evaluate" | "keyboard.press" | "cdp") => false,
-            _ => true,
+            Some("goto" | "close") => true,
+            _ => false,
         })
     })
 }
@@ -166,6 +183,88 @@ async fn a_commit_that_can_only_act_hands_back_unsafe() -> anyhow::Result<()> {
     for case in ["evaluate", "keyboard", "cdp"] {
         assert_eq!(report[case]["out"]["status"], "needs_agent", "{case}");
         assert_eq!(report[case]["out"]["kind"], "unsafe_commit", "{case}");
+        assert!(only_trials(&report[case]["calls"]), "{case}: {report}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_commit_that_runs_page_code_hands_back_unsafe() -> anyhow::Result<()> {
+    let report = realm_eval(
+        r##"return JSON.stringify({
+  waitForFunction: await verify('async ({ state }) => { await state.page.waitForFunction(() => { document.forms[0].submit(); return true }) }'),
+  pageEvaluate: await verify('async ({ state }) => { await state.page.evaluate(() => 1) }'),
+  frameEvaluate: await verify('async ({ state }) => { await state.page.mainFrame().evaluate(() => 1) }'),
+  dispatchEvent: await verify('async ({ state }) => { await state.page.locator("#buy").dispatchEvent("click") }'),
+  exposeFunction: await verify('async ({ state }) => { await state.page.exposeFunction("go", () => 1) }'),
+  addInitScript: await verify('async ({ state }) => { await state.page.addInitScript(() => 1) }'),
+  route: await verify('async ({ state }) => { await state.page.route("**/cart", () => 1) }'),
+  setContent: await verify('async ({ state }) => { await state.page.setContent("<p>done</p>") }'),
+})"##,
+    )
+    .await?;
+    for case in [
+        "waitForFunction",
+        "pageEvaluate",
+        "frameEvaluate",
+        "dispatchEvent",
+        "exposeFunction",
+        "addInitScript",
+        "route",
+        "setContent",
+    ] {
+        assert_eq!(
+            report[case]["out"]["status"], "needs_agent",
+            "{case}: {report}"
+        );
+        assert_eq!(
+            report[case]["out"]["kind"], "unsafe_commit",
+            "{case}: {report}"
+        );
+        assert!(only_trials(&report[case]["calls"]), "{case}: {report}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn no_step_reaches_the_sdk_natives_past_the_guard() -> anyhow::Result<()> {
+    let report = realm_eval(
+        r##"
+calls.length = 0
+const live = await drive({
+  mode: 'live', deadlineMs: 5000, viewBytes: 10, inputs: {},
+  steps: [
+    { n: 1, src: open },
+    { n: 2, src: 'async () => ({ invoke: typeof __neo_invoke, neo: typeof __neo, log: typeof __neo_log, sleep: typeof __neo_sleep })' },
+    { n: 3, src: 'async ({ state }) => state.page.waitForFunction(() => true)' },
+  ],
+})
+const liveCalls = [...calls]
+return JSON.stringify({
+  live,
+  liveCalls,
+  invoke: await verify('async ({ state }) => { await state.page.locator("#a").first(); await __neo_invoke("locator.click", "{}", "") }'),
+  neo: await verify('async ({ state }) => { await state.page.locator("#a").first(); await __neo.invoke("locator.click", {}) }'),
+})"##,
+    )
+    .await?;
+    assert_eq!(report["live"]["status"], "done", "{report}");
+    assert_eq!(
+        report["live"]["output"],
+        json!(true),
+        "outside the commit step a flow may still wait on page code: {report}"
+    );
+    assert!(
+        report["liveCalls"]
+            .as_array()
+            .is_some_and(|calls| !calls.iter().any(|call| call[0] == "raw")),
+        "{report}"
+    );
+    for case in ["invoke", "neo"] {
+        assert_eq!(
+            report[case]["out"]["status"], "needs_agent",
+            "{case}: {report}"
+        );
         assert!(only_trials(&report[case]["calls"]), "{case}: {report}");
     }
     Ok(())

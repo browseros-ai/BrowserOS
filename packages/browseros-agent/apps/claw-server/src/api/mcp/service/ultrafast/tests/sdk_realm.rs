@@ -32,12 +32,14 @@ fn playwright_doc(steps: Vec<FlowStep>) -> FlowDoc {
 /// fake browser, through the same engine wire the host uses. It proves the SDK realm compiles
 /// steps with the AsyncFunction constructor, that the guard drives the SDK's own Page, Locator
 /// and BrowserContext objects (private fields and all), and that a flow at the size limits
-/// (every example's worth of 16 KiB steps) fits one run.
+/// (every example's worth of 16 KiB steps) fits one run. It also proves a commit step that runs
+/// page code is refused while verifying, before the SDK sends anything to the browser.
 #[test]
 fn a_composed_flow_runs_in_the_sdk_realm() -> anyhow::Result<()> {
     neo_server::App::runtime()?.block_on(async {
         let dir = tempfile::tempdir()?;
         let fake = neo_server::test_support::FakeCdp::new();
+        let browser = fake.clone();
         let app = neo_server::App::start_with_fake_browser(
             neo_server::test_support::test_config(dir.path()),
             fake,
@@ -127,6 +129,47 @@ fn a_composed_flow_runs_in_the_sdk_realm() -> anyhow::Result<()> {
             .clone()
             .unwrap_or_default();
         assert_eq!(value["value"], json!({ "status": "parsed", "steps": 8 }), "{value}");
+
+        // Verifying a commit step that runs page code hands back before the SDK sends any of
+        // it to the browser.
+        let marker = "ultrafast-commit-marker";
+        let unsafe_commit = playwright_doc(vec![
+            FlowStep {
+                n: 1,
+                commit: false,
+                src: "async ({ context, state }) => { state.page = await context.newPage() }"
+                    .to_string(),
+            },
+            FlowStep {
+                n: 2,
+                commit: true,
+                src: format!(
+                    "async ({{ state }}) => {{ await state.page.waitForFunction(() => {{ window['{marker}'] = 1; return true }}) }}"
+                ),
+            },
+        ]);
+        let script = compose(
+            &unsafe_commit,
+            &serde_json::Map::new(),
+            Mode::Verify,
+            None,
+            browseros_mcp::RunPolicy::default(),
+        );
+        let outcome = run(script).await?;
+        let value = outcome
+            .reply
+            .structured_content
+            .clone()
+            .unwrap_or_default();
+        assert_eq!(value["value"]["status"], "needs_agent", "{value}");
+        assert_eq!(value["value"]["kind"], "unsafe_commit", "{value}");
+        assert!(
+            !browser
+                .calls()
+                .iter()
+                .any(|call| call.params.to_string().contains(marker)),
+            "the predicate never reached the browser"
+        );
         Ok(())
     })
 }

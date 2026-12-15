@@ -49,10 +49,12 @@ static PLAYWRIGHT_PAUSE: LazyLock<Option<Regex>> = LazyLock::new(|| {
 const PLAYWRIGHT_WRITES: &str = "click|dblclick|fill|selectOption|check|uncheck|setChecked|press|pressSequentially|type|tap|dragTo|setInputFiles|clear";
 static PLAYWRIGHT_WRITE_CALL: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(&format!(r"\.\s*(?:{PLAYWRIGHT_WRITES})\s*\(")).ok());
-/// Playwright calls that act with no rehearsal, so a commit step being verified must not make them.
+/// Playwright calls that act with no rehearsal, so a commit step being verified must not make
+/// them: input devices, anything that runs code in the page or rewrites its requests, and the
+/// SDK's raw natives.
 static PLAYWRIGHT_UNTESTABLE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(
-        r"\.\s*(evaluate|evaluateAll|evaluateHandle|dispatchEvent|\$eval|\$\$eval)\s*\(|\.\s*(keyboard|mouse|touchscreen)\b|\b(neo\s*\.\s*cdp|globalThis)\b",
+        r"\.\s*(evaluate|evaluateAll|evaluateHandle|waitForFunction|dispatchEvent|exposeFunction|exposeBinding|addInitScript|addScriptTag|addStyleTag|setContent|route|routeFromHAR|routeWebSocket|\$eval|\$\$eval)\s*\(|\.\s*(keyboard|mouse|touchscreen)\b|\b(neo\s*\.\s*cdp|globalThis|eval|Function|__neo\w*)\b",
     )
     .ok()
 });
@@ -989,6 +991,60 @@ mod tests {
             "async ({ state }) => { await neo.cdp('Input.dispatchMouseEvent', {}) }",
             true,
             "neo.cdp",
+        );
+        for (src, needle) in [
+            (
+                "async ({ state }) => { await state.page.waitForFunction(() => { document.forms[0].submit(); return true }) }",
+                "waitForFunction",
+            ),
+            (
+                "async ({ state }) => { await state.page.mainFrame().evaluate(() => 1) }",
+                "evaluate",
+            ),
+            (
+                "async ({ state }) => { await state.page.exposeFunction('go', () => 1) }",
+                "exposeFunction",
+            ),
+            (
+                "async ({ state }) => { await state.page.addInitScript(() => 1) }",
+                "addInitScript",
+            ),
+            (
+                "async ({ state }) => { await state.page.route('**/cart', (r) => r.abort()) }",
+                "route",
+            ),
+            (
+                "async ({ state }) => { await state.page.setContent('<p>done</p>') }",
+                "setContent",
+            ),
+            (
+                "async ({ state }) => { await __neo_invoke('locator.click', '{}', '') }",
+                "__neo_invoke",
+            ),
+            ("async ({ state }) => { await (0, eval)('1') }", "eval"),
+            (
+                "async ({ state }) => { await Function('return 1')() }",
+                "Function",
+            ),
+        ] {
+            fails(src, true, needle);
+        }
+        let waits_on_page_code = static_message(
+            &playwright(
+                Effects::Read,
+                vec![
+                    (PW_OPEN, false),
+                    (
+                        "async ({ state }) => { await state.page.waitForFunction(() => document.readyState === 'complete') }",
+                        false,
+                    ),
+                ],
+            ),
+            2,
+        );
+        assert_eq!(
+            waits_on_page_code, "",
+            "only the commit step is held to rehearsable calls"
         );
         fails(
             "async ({ state }) => { await page.getByRole('button').click() }",
