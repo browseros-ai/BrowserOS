@@ -76,15 +76,16 @@ If pursue says `completed`, read the page with one `run` to confirm. If it says 
 If `pursue` is not in your tool list, skip this section.
 
 ";
-/// The guide's run time limit, stated as the run tool actually applies it.
-const SKILL_RUN_LIMIT: [(&str, &str); 2] = [
+/// A signed resource can still carry the old timeout advice. Correct it before
+/// deriving either guide, since both use the same configured run budget.
+const LEGACY_RUN_GUIDANCE: [(&str, &str); 2] = [
     (
         "A run is hard-capped at 30 seconds and cannot be extended.",
-        "A run is capped by the run tool's `timeout`, 60 seconds by default, and cannot run past it.",
+        "Check the `run` tool's `timeout` schema for this server's default and maximum in milliseconds. The budget includes browser operations and waits. A value above the maximum is rejected before the script starts.",
     ),
     (
-        "a run that died at about thirty seconds hit the wall-clock cap",
-        "a run that died at its `timeout` (60 seconds by default) hit the wall-clock cap",
+        "A failed `run` comes back with the error and the captured logs. Read those first: they name the cause, and guessing from anything else sends you after the wrong one. Elapsed time adds a single thing the message may not make obvious: a run that died at about thirty seconds hit the wall-clock cap, so split the work rather than raising the timeout, which is clamped.",
+        "On a `run` failure, read the error and captured logs. Elapsed time alone cannot tell you which operation timed out. If the run exhausted its budget, check which actions took effect before continuing in smaller chunks.",
     ),
 ];
 /// Added to the guide's description while ultrafast is on, so an agent that only reads the
@@ -104,7 +105,12 @@ pub fn load_browserclaw_skill(
     resources_dir: &Path,
     tab_grouping: TabGrouping,
 ) -> AppResult<SkillSpec> {
-    let adapt = |content| with_tab_grouping(content, tab_grouping);
+    let adapt = |mut content: String| {
+        for (old, current) in LEGACY_RUN_GUIDANCE {
+            content = content.replacen(old, current, 1);
+        }
+        with_tab_grouping(content, tab_grouping)
+    };
     let path = resources_dir.join("skills/browserclaw/SKILL.md");
     match fs::read_to_string(&path) {
         Ok(content) => match parse_browserclaw_skill(adapt(content)) {
@@ -142,9 +148,6 @@ fn with_tab_grouping(content: String, tab_grouping: TabGrouping) -> String {
 pub fn with_ultrafast(spec: &SkillSpec) -> AppResult<SkillSpec> {
     let (run_first, pursue_first) = SKILL_RUN_FIRST;
     let mut content = spec.content().replacen(run_first, pursue_first, 1);
-    for (stated, actual) in SKILL_RUN_LIMIT {
-        content = content.replacen(stated, actual, 1);
-    }
     content = with_pursue_description(&content);
     content = match content.find(SKILL_PURSUE_ANCHOR) {
         Some(at) => format!("{}{SKILL_PURSUE_SECTION}{}", &content[..at], &content[at..]),
@@ -220,8 +223,8 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        SKILL_GROUP_PROMISES, SKILL_PURSUE_ANCHOR, SKILL_PURSUE_DESCRIPTION, SKILL_RUN_FIRST,
-        SKILL_RUN_LIMIT, TabGrouping, embedded_browserclaw_skill, load_browserclaw_skill,
+        LEGACY_RUN_GUIDANCE, SKILL_GROUP_PROMISES, SKILL_PURSUE_ANCHOR, SKILL_PURSUE_DESCRIPTION,
+        SKILL_RUN_FIRST, TabGrouping, embedded_browserclaw_skill, load_browserclaw_skill,
         with_ultrafast,
     };
 
@@ -261,10 +264,38 @@ mod tests {
         let content = embedded_browserclaw_skill();
         assert_eq!(content.matches(SKILL_RUN_FIRST.0).count(), 1);
         assert_eq!(content.matches(SKILL_PURSUE_ANCHOR).count(), 1);
-        for (stated, _) in SKILL_RUN_LIMIT {
-            assert_eq!(content.matches(stated).count(), 1, "{stated}");
-        }
         assert_eq!(content.matches("\ndescription: ").count(), 1);
+    }
+
+    #[test]
+    fn legacy_run_advice_is_corrected_for_both_plans() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempdir()?;
+        let dir = root.path().join("skills/browserclaw");
+        fs::create_dir_all(&dir)?;
+        let mut legacy = embedded_browserclaw_skill().to_string();
+        for (old, current) in LEGACY_RUN_GUIDANCE {
+            assert!(!legacy.contains(old));
+            assert_eq!(legacy.matches(current).count(), 1);
+            legacy = legacy.replacen(current, old, 1);
+        }
+        legacy.push_str("\nRuntime marker\n");
+        fs::write(dir.join("SKILL.md"), legacy)?;
+
+        for grouping in [TabGrouping::Automatic, TabGrouping::Explicit] {
+            let plain = load_browserclaw_skill(root.path(), grouping)?;
+            let ultrafast = with_ultrafast(&plain)?;
+            for guide in [plain, ultrafast] {
+                let content = guide.content();
+                assert!(content.contains("Runtime marker"));
+                assert!(content.contains("`timeout` schema"));
+                assert!(!content.contains("clamped"));
+                for (old, current) in LEGACY_RUN_GUIDANCE {
+                    assert!(!content.contains(old));
+                    assert_eq!(content.matches(current).count(), 1);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The guide installed without ultrafast stays as it was before pursue steering, for both
@@ -290,6 +321,10 @@ mod tests {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../skills/browseros-neo/SKILL.md");
         let content = fs::read_to_string(&path)?;
+        for (old, current) in LEGACY_RUN_GUIDANCE {
+            assert!(!content.contains(old));
+            assert_eq!(content.matches(current).count(), 1);
+        }
         let start = content
             .find(ROOT_ULTRAFAST_HEADING)
             .ok_or("no ultrafast section")?;
@@ -334,10 +369,6 @@ mod tests {
             );
             assert!(content.contains("even if you only want to read what is at the end"));
             assert!(content.contains("do not call pursue again for that task"));
-            for (stated, actual) in SKILL_RUN_LIMIT {
-                assert!(!content.contains(stated), "{stated}");
-                assert!(content.contains(actual), "{actual}");
-            }
             let description = content
                 .lines()
                 .find(|line| line.starts_with("description: "))
@@ -355,7 +386,7 @@ mod tests {
     fn harness_skills_embedded_resource_is_a_self_contained_operating_guide()
     -> Result<(), Box<dyn std::error::Error>> {
         let content = embedded_browserclaw_skill();
-        assert!(content.starts_with("---\nname: browseros-neo\n"));
+        assert!(content.lines().take(2).eq(["---", "name: browseros-neo"]));
         assert!(content.contains("description:"));
         assert!(content.contains("use BrowserOS neo's tools"));
         assert!(content.contains("prefer it over other browser surfaces"));
