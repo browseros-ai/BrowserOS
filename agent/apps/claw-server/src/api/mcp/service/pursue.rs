@@ -9,6 +9,7 @@ use crate::{
         observers::audit::{LocalToolDispatch, record_local_tool_dispatch},
         pursue::{PageDriver, PageReads},
     },
+    error::AppResult,
     ids::DispatchId,
     services::sessions::ClawTargetStore,
 };
@@ -186,7 +187,7 @@ impl ClawMcpService {
         let started_at = StdInstant::now();
         let result = self
             .page_actions()
-            .pursue(started, raw_args, client_cancel)
+            .pursue(started, raw_args, client_cancel, || Ok(()))
             .await;
         if let Err(error) = record_local_tool_dispatch(
             &self.state,
@@ -216,6 +217,7 @@ impl super::PageActions {
         started: &StartedSession,
         raw_args: &Value,
         client_cancel: CancellationToken,
+        before_write: impl FnOnce() -> AppResult<()>,
     ) -> ToolResult {
         let naming = self.naming;
         let Some(page) = naming.pursue_page(raw_args) else {
@@ -338,6 +340,9 @@ impl super::PageActions {
             max_seconds: MAX_SECONDS,
         };
         let run = Run::new(goal, budget).offering(offered);
+        if let Err(error) = before_write() {
+            return ToolResult::error(error.to_string());
+        }
         let outcome = advance_writing(&oracle, &driver, writer.as_ref(), run).await;
         let told = tell(&outcome);
         let ending = Ending::of(&outcome.status);

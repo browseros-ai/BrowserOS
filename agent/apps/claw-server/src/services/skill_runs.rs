@@ -54,6 +54,15 @@ impl SkillRunService {
     /// Rejects a name that does not resolve to a saved skill so a typo or stale
     /// name never records a run for a skill that does not exist.
     pub async fn mark(&self, session_id: &str, skill_name: &str) -> AppResult<()> {
+        self.mark_checked(session_id, skill_name, || Ok(())).await
+    }
+
+    pub(crate) async fn mark_checked(
+        &self,
+        session_id: &str,
+        skill_name: &str,
+        before_write: impl FnOnce() -> AppResult<()>,
+    ) -> AppResult<()> {
         if self.repo.get(skill_name).await?.is_none() {
             return Err(AppError::not_found("skill not found"));
         }
@@ -65,6 +74,7 @@ impl SkillRunService {
         {
             return Ok(());
         }
+        before_write()?;
         self.repo
             .upsert_mark(session_id, skill_name, now_ms())
             .await

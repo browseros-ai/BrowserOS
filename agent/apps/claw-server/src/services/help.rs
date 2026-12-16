@@ -9,7 +9,10 @@
 //! false resume. Orphans left by a crashed or disconnected agent are swept the next time any
 //! session opens a request, bounding stale memory without a background task.
 
-use crate::ids::SessionId;
+use crate::{
+    error::{AppError, AppResult},
+    ids::SessionId,
+};
 use browseros_core::TabId;
 use claw_api::models::{HelpRequest, HelpRequestKind};
 use neo_server::hosted::{EmbeddedEngine, HostLock};
@@ -165,11 +168,26 @@ impl HelpRegistry {
         cancelled: &tokio_util::sync::CancellationToken,
         params: HelpOpenParams,
     ) -> Option<Arc<HelpEntry>> {
+        self.open_live_checked(session, cancelled, params, || Ok(()))
+            .await
+            .ok()
+    }
+
+    /// Check delivery while holding the registry lock. A cancelled session must
+    /// never publish a help request or report that it was sent.
+    pub(crate) async fn open_live_checked(
+        &self,
+        session: &SessionId,
+        cancelled: &tokio_util::sync::CancellationToken,
+        params: HelpOpenParams,
+        before_write: impl FnOnce() -> AppResult<()>,
+    ) -> AppResult<Arc<HelpEntry>> {
         let mut entries = self.entries.lock().await;
         if cancelled.is_cancelled() {
-            return None;
+            return Err(AppError::gone("BrowserOS neo session is no longer live"));
         }
-        Some(self.insert(&mut entries, session, params))
+        before_write()?;
+        Ok(self.insert(&mut entries, session, params))
     }
 
     pub async fn open(&self, session: &SessionId, params: HelpOpenParams) -> Arc<HelpEntry> {

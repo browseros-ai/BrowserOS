@@ -147,12 +147,15 @@ pub(in crate::api::mcp::service::playwright) async fn prepare(
                 // Preserve that shape without storing the script's values.
                 args_json: json!(["[redacted]"]).to_string(),
                 result_meta: operation.host_meta.clone().unwrap_or_else(|| {
-                    json!({
+                    let mut meta = json!({
                         "isError": matches!(operation.outcome, Some(OperationOutcome::Error)),
                         "cancelled": matches!(operation.outcome, Some(OperationOutcome::Cancelled)),
                         "siteHost": site_host,
-                    })
-                    .to_string()
+                    });
+                    if let Some(tokens) = operation.page_tokens {
+                        meta["pageTokens"] = json!(tokens);
+                    }
+                    meta.to_string()
                 }),
                 duration_ms: operation.duration_ms.unwrap_or(0).max(0),
                 created_at: Some(operation.started_at),
@@ -284,6 +287,82 @@ async fn foreign_write_notice(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn live_flow_reads_save_only_their_token_estimates() -> anyhow::Result<()> {
+        use super::super::super::host::{FlowRun, RunHost};
+        use crate::{
+            api::mcp::{service::ClawMcpService, test_support::tool_call},
+            services::flow::compose::Mode,
+        };
+        use neo_server::hosted::HostHandler;
+        use neo_trace::{OperationId, RunId};
+
+        let call = tool_call("run", json!({})).await?;
+        let service = ClawMcpService::new(call.state);
+        let started = service.ensure_session_started(call.session_id).await?;
+        let host = |mode| {
+            RunHost::new(
+                service.page_actions(),
+                &started,
+                started.session.child_token(),
+                Some(FlowRun::new(mode, Default::default())),
+            )
+        };
+        for mode in [Mode::Verify, Mode::Triage, Mode::Parse] {
+            assert!(
+                !host(mode).measures_read("page.title"),
+                "no savings for {mode:?}"
+            );
+        }
+        let live = host(Mode::Live);
+        assert!(live.measures_read("page.title"));
+        assert!(live.measures_read("locator.count"));
+        assert!(!live.measures_read("locator.fill"));
+        assert!(!live.measures_read("page.screenshot"));
+        let run = RunId::new();
+        let title = OperationId::new(run, 1);
+        let count = OperationId::new(run, 2);
+        let mut operations = vec![
+            operation(&title.to_string(), None, "page.title")?,
+            operation(&count.to_string(), None, "locator.count")?,
+        ];
+        // Concurrent reads can finish in reverse order. Only their sizes cross the bridge.
+        live.read_completed(count, 1);
+        live.read_completed(title, 13);
+        live.collect(&mut operations);
+        let state = &service.state;
+        let parent = call.dispatch_id;
+        prepare(state, &started, None, &operations, &parent)
+            .await
+            .record(state, started.session.id().as_str())
+            .await;
+        let rows = state
+            .audit_log
+            .dispatches_with_parent(parent.as_str())
+            .await?;
+        assert_eq!(rows.len(), 2, "each SDK read gets one audit row");
+        for (row, tokens) in rows.iter().zip([5, 1]) {
+            assert_eq!(row.tool_name, "read");
+            assert_eq!(
+                row.tool_input_token_estimate, 0,
+                "internal read has no MCP request"
+            );
+            assert_eq!(
+                row.tool_output_token_estimate, 0,
+                "internal read has no MCP reply"
+            );
+            assert_eq!(row.args_json.as_deref(), Some(r#"["[redacted]"]"#));
+            let meta: serde_json::Value =
+                serde_json::from_str(row.result_meta.as_deref().unwrap_or_default())?;
+            assert_eq!(
+                meta,
+                json!({"isError":false, "cancelled":false, "siteHost":null, "pageTokens":tokens}),
+                "the audit must retain only the estimate and existing metadata"
+            );
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn replay_publishes_before_capture_and_checks_session_ownership() -> anyhow::Result<()> {

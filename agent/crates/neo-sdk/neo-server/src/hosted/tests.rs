@@ -13,7 +13,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
 use axum::{Json, Router};
 use browseros_cdp::CdpError;
-use browseros_core::{TabId, WithheldFeatures};
+use browseros_core::{CoreError, TabId, WithheldFeatures};
 use futures_util::future::BoxFuture;
 use neo_telemetry::Telemetry;
 use neo_trace::{Delivery, OperationId, OperationKind, RunId, RunStatus, TaskId, TraceStore};
@@ -814,7 +814,12 @@ impl HostHandler for HostFixture {
                     reservation
                         .send(method, params)
                         .await?
-                        .map_err(|error| HostError::from(error.to_string()))
+                        .map_err(|error| match error {
+                            CoreError::Cdp(CdpError::Transport(_)) => HostError::ambiguous(
+                                format!("The browser could not confirm {name}."),
+                            ),
+                            other => HostError::from(other.to_string()),
+                        })
                 }
                 ("neo.control" | "neo.batch" | "neo.append" | "neo.detach" | "neo.visit", _) => {
                     if input["hold"] == true {
@@ -1290,19 +1295,34 @@ async fn embedded_indirect_members_are_reserved_and_rechecked_at_send() -> Resul
 
 #[tokio::test]
 async fn embedded_lost_replies_report_unknown_delivery() -> Result<(), Box<dyn Error>> {
+    struct Case {
+        error: CdpError,
+        owner: &'static str,
+        code: &'static str,
+    }
     let command = "Browser.updateTabGroup";
-    for (error, code) in [
-        (
-            CdpError::Timeout {
+    for case in [
+        Case {
+            error: CdpError::Timeout {
                 method: command.to_owned(),
             },
-            "cdp_timeout",
-        ),
-        (CdpError::ConnectionLost, "browser_disconnected"),
+            owner: "neo",
+            code: "cdp_timeout",
+        },
+        Case {
+            error: CdpError::ConnectionLost,
+            owner: "neo",
+            code: "browser_disconnected",
+        },
+        Case {
+            error: CdpError::Transport(command.to_owned()),
+            owner: "host",
+            code: "host_error",
+        },
     ] {
         let dir = tempfile::tempdir()?;
         let fake = FakeCdp::new();
-        fake.fail(command, error);
+        fake.fail(command, case.error);
         let engine = callbacks_with(&dir, Arc::clone(&fake), EmbeddedOptions::default()).await?;
         let host = Arc::new(HostFixture {
             root: "alice",
@@ -1314,12 +1334,28 @@ async fn embedded_lost_replies_report_unknown_delivery() -> Result<(), Box<dyn E
             host,
             r"
             try { await neo.change() }
-            catch (e) { return [e.owner, e.code, e.delivery, e.message.includes('Browser.')] }
+            catch ({ owner, code, delivery, retryable, message }) {
+                return { owner, code, delivery, retryable, leakedCommand: message.includes('Browser.') }
+            }
             ",
         )
         .await?;
-        assert_eq!(result, json!(["neo", code, "unknown", false]));
-        assert_eq!(fake.count(command), 1);
+        assert_eq!(
+            result,
+            json!({
+                "owner": case.owner,
+                "code": case.code,
+                "delivery": "unknown",
+                "retryable": false,
+                "leakedCommand": false,
+            }),
+            "the layer reporting the lost reply owns the error and the write may have landed"
+        );
+        assert_eq!(
+            fake.count(command),
+            1,
+            "a lost reply must not repeat a write"
+        );
         engine.close().await?;
     }
     Ok(())

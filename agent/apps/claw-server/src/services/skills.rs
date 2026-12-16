@@ -809,6 +809,7 @@ impl SkillService {
                 steps: true,
                 learned_notes: true,
             },
+            || Ok(()),
         )
         .await
     }
@@ -817,6 +818,7 @@ impl SkillService {
         &self,
         input: CreateSkill,
         supplied: SuppliedSections,
+        before_write: impl FnOnce() -> AppResult<()>,
     ) -> AppResult<SkillView> {
         let _guard = self.mutate.lock().await;
         let name = normalized_skill_name(&input.name)?;
@@ -845,6 +847,7 @@ impl SkillService {
         );
         // Reserve atomically; if the name is already taken (this run lost the
         // insert or the skill pre-existed), fall through to an in-place update.
+        before_write()?;
         match self
             .try_install_new(&name, &content, model, steps.len())
             .await?

@@ -386,6 +386,13 @@ async function waitForTabs(mcp: McpSession, expected: number[]) {
   }, 'only the original tabs to remain after replay')
 }
 
+function runUntilTakeover(query: string) {
+  return `try { return await neo.runSkill({ name: '${name}', inputs: { query: ${JSON.stringify(query)} } }) }
+    catch (error) {
+      return { control: error.message.includes('control'), delivery: error.delivery, retryable: error.retryable }
+    }`
+}
+
 async function takeOverFlow(
   ctx: CaseContext,
   books: ReturnType<typeof library>,
@@ -399,11 +406,7 @@ async function takeOverFlow(
   const before = await tabIds(mcp)
   const query = phase === 'live' ? 'Persuasion' : 'Middlemarch'
   books.pauseSearch(phase === 'live' ? query : 'Emma')
-  const pending = runValue(
-    ctx,
-    `try { return await neo.runSkill({ name: '${name}', inputs: { query: '${query}' } }) }
-     catch (error) { return error.message.includes('control') }`,
-  )
+  const pending = runValue(ctx, runUntilTakeover(query))
   // The nested click waits for the library to expose the result link.
   await waitUntil(books.searching, `${phase} to start searching`)
   const opened = [...books.opened]
@@ -416,7 +419,11 @@ async function takeOverFlow(
     const tab = phase === 'triage' ? added[0] : live
     await person.press('Escape', 27)
     await waitForTakeover(ctx, mcp, tab)
-    expect(await pending).toBe(true)
+    expect(await pending).toEqual({
+      control: true,
+      delivery: 'unknown',
+      retryable: false,
+    })
     books.showLink()
     await waitUntil(
       () => person.read<boolean>("!document.querySelector('a').hidden"),
@@ -570,22 +577,21 @@ export async function runSkill(ctx: CaseContext, example: string) {
     await checkHostChild(server, mcp, 'run_skill', ['Dune', name], 'ok')
     const savings = await apiGet(server, '/api/v1/plan/savings')
     assert(savings.ok)
-    expect(await savings.json()).toMatchObject({
-      latest: expect.arrayContaining([
-        expect.objectContaining({
-          sessionId: mcp.sessionId,
-          ultrafast: expect.objectContaining({
-            durationMs: expect.any(Number),
-          }),
-        }),
-      ]),
-    })
-
-    const held = runValue(
-      { mcp },
-      `try { return await neo.runSkill({ name: '${name}', inputs: { query: 'Orlando' } }) }
-       catch (error) { return error.message.includes('control') }`,
+    const payload: unknown = await savings.json()
+    assert(
+      payload &&
+        typeof payload === 'object' &&
+        'latest' in payload &&
+        Array.isArray(payload.latest),
     )
+    const replay = payload.latest.find(
+      (task) => task.sessionId === mcp.sessionId,
+    )?.ultrafast
+    expect(replay?.durationMs).toEqual(expect.any(Number))
+    expect(replay?.pagesRead).toBeGreaterThan(0)
+    expect(replay?.tokensSaved).toBeGreaterThan(0)
+
+    const held = runValue({ mcp }, runUntilTakeover('Orlando'))
     await waitUntil(
       () => books.opened.includes('Orlando'),
       'flow before takeover',
@@ -595,7 +601,22 @@ export async function runSkill(ctx: CaseContext, example: string) {
       "return await neo.requestHelp({ page, reason: 'Check this book' })",
     )
     try {
-      expect(await held).toBe(true)
+      const interrupted = await held
+      const refused = await runValue({ mcp }, runUntilTakeover('Emma'))
+      // A flow already dispatched may have written. A second call while the
+      // person owns the page must stop before even opening another book.
+      expect(interrupted).toEqual({
+        control: true,
+        delivery: 'unknown',
+        retryable: false,
+      })
+      expect(refused).toEqual({
+        control: true,
+        delivery: 'not_sent',
+        retryable: true,
+      })
+      expect(books.opened.at(-1)).toBe('Orlando')
+    } finally {
       books.handBack()
       const response = await fetch(
         `${server.baseUrl}/api/v1/sessions/${mcp.sessionId}/help/resolve`,
@@ -607,8 +628,6 @@ export async function runSkill(ctx: CaseContext, example: string) {
       )
       assert(response.ok)
       expect(await help).toMatchObject({ status: 'resolved' })
-    } finally {
-      books.handBack()
     }
 
     await takeOverFlow({ ...ctx, mcp, server }, books, 'live')

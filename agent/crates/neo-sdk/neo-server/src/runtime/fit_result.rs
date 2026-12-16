@@ -161,7 +161,7 @@ fn walk_mut(root: &mut Value, mut visit: impl FnMut(usize, &mut Value) -> bool) 
 }
 
 /// How long `value` is as JSON, counted without building the text.
-fn json_len(value: &Value) -> usize {
+pub(super) fn json_len(value: &Value) -> usize {
     let mut counter = Counter(0);
     // Writing a `Value` cannot fail, and the counter never does.
     let _counted = serde_json::to_writer(&mut counter, value);

@@ -40,6 +40,14 @@ pub trait HostHandler: Send + Sync + 'static {
         None
     }
 
+    /// Opt into measuring selected script reads for this invocation.
+    fn measures_read(&self, _method: &str) -> bool {
+        false
+    }
+
+    /// The size of a successful read's compact JSON, without the page content.
+    fn read_completed(&self, _operation: OperationId, _bytes: usize) {}
+
     /// Restrict the registered methods available to this script, for example a nested run.
     fn allows_method(&self, _name: &'static str) -> bool {
         true
@@ -71,6 +79,14 @@ pub(crate) struct HostBinding {
 }
 
 impl HostBinding {
+    pub(crate) fn read_meter(run: &RunCtx, method: &str) -> Option<Arc<dyn HostHandler>> {
+        let binding = run.slot::<OnceLock<Self>>();
+        let host = binding.get()?;
+        host.handler
+            .measures_read(method)
+            .then(|| Arc::clone(&host.handler))
+    }
+
     pub(crate) fn tab_opened(run: &RunCtx, tab: TabId) {
         if let Some(host) = run.slot::<OnceLock<Self>>().get() {
             host.handler.tab_opened(tab);
@@ -406,8 +422,8 @@ impl HostError {
     /// A transport failure left the operation without a definitive answer.
     #[must_use]
     pub fn ambiguous(message: String) -> Self {
-        Self(LeafError::ambiguous(OperationError::neo(
-            ErrorCode::INTERNAL_ERROR,
+        Self(LeafError::ambiguous(OperationError::host(
+            ErrorCode::HOST_ERROR,
             message,
         )))
     }

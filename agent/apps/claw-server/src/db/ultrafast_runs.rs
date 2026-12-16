@@ -3,6 +3,8 @@
 //! dispatched internally, and the primitives that script recorded as its children. For ultrafast
 //! browsing: each `pursue` dispatch, which keeps the pages it read and their token estimate.
 
+use std::collections::BTreeSet;
+
 use crate::db::{audit_log::ToolDispatchRow, pursue_runs::pursue_outcome};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -30,36 +32,47 @@ pub fn ultrafast_run_stats(dispatches: &[ToolDispatchRow]) -> Option<UltrafastRu
         entry.pages_read = entry.pages_read.saturating_add(pages);
         entry.tokens_saved = entry.tokens_saved.saturating_add(tokens);
     }
+    // A script can start inside overlapping skill intervals. Count its reads once.
+    let mut scripts = BTreeSet::new();
     for skill in dispatches
         .iter()
         .filter(|row| row.tool_name == "run_skill" && finished_without_agent(row))
     {
         let duration = skill.duration_ms.unwrap_or(0).max(0);
         let span_end = skill.created_at.saturating_add(duration);
-        let scripts = dispatches
-            .iter()
-            .filter(|row| {
-                row.tool_name == "run"
-                    && row.parent_dispatch_id.is_none()
-                    && row.created_at >= skill.created_at
-                    && row.created_at <= span_end
-            })
-            .filter_map(|row| row.dispatch_id.as_deref())
-            .collect::<Vec<_>>();
+        scripts.extend(
+            dispatches
+                .iter()
+                .filter(|row| {
+                    row.tool_name == "run"
+                        && row.parent_dispatch_id.is_none()
+                        && row.created_at >= skill.created_at
+                        && row.created_at <= span_end
+                })
+                .filter_map(|row| row.dispatch_id.as_deref()),
+        );
+        let entry = stats.get_or_insert_with(UltrafastRunStats::default);
+        entry.duration_ms = entry.duration_ms.saturating_add(duration);
+    }
+    if let Some(entry) = &mut stats {
         let reads = dispatches.iter().filter(|row| {
             row.tool_name == "read"
                 && row
                     .parent_dispatch_id
                     .as_deref()
-                    .is_some_and(|parent| scripts.contains(&parent))
+                    .is_some_and(|parent| scripts.contains(parent))
         });
-        let entry = stats.get_or_insert_with(UltrafastRunStats::default);
-        entry.duration_ms = entry.duration_ms.saturating_add(duration);
         for read in reads {
+            // SDK reads never crossed MCP. Their saved tokens live only in metadata.
+            // Catalog reads already carry the same estimate on the dispatch.
+            let tokens = read
+                .result_meta
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                .and_then(|meta| meta.get("pageTokens")?.as_i64())
+                .unwrap_or(read.tool_output_token_estimate);
             entry.pages_read += 1;
-            entry.tokens_saved = entry
-                .tokens_saved
-                .saturating_add(read.tool_output_token_estimate.max(0));
+            entry.tokens_saved = entry.tokens_saved.saturating_add(tokens.max(0));
         }
     }
     stats
@@ -253,6 +266,55 @@ mod tests {
                 pages_read: 9,
                 tokens_saved: 61_942,
             })
+        );
+    }
+
+    #[test]
+    fn sdk_read_savings_are_separate_from_mcp_traffic() {
+        let mut rows = phone_deals_run(DONE);
+        rows.retain(|row| row.tool_name != "read");
+        rows.push(row(&Spec {
+            id: 500,
+            at: 1_100,
+            tool: "read",
+            key: "sdk-read",
+            parent: Some("script"),
+            duration_ms: 20,
+            output_tokens: 0,
+            meta: r#"{"isError":false,"cancelled":false,"pageTokens":57}"#,
+        }));
+        assert_eq!(
+            ultrafast_run_stats(&rows),
+            Some(UltrafastRunStats {
+                duration_ms: 15_354,
+                pages_read: 1,
+                tokens_saved: 57,
+            }),
+            "the flow read the page internally without a separate MCP reply"
+        );
+    }
+
+    #[test]
+    fn overlapping_skill_calls_count_a_script_only_once() {
+        let mut rows = phone_deals_run(DONE);
+        rows.push(row(&Spec {
+            id: 501,
+            at: 1_001,
+            tool: "run_skill",
+            key: "concurrent",
+            parent: None,
+            duration_ms: 1_000,
+            output_tokens: 0,
+            meta: DONE,
+        }));
+        assert_eq!(
+            ultrafast_run_stats(&rows),
+            Some(UltrafastRunStats {
+                duration_ms: 16_354,
+                pages_read: 9,
+                tokens_saved: 61_942,
+            }),
+            "both skill intervals include the script, but the session only read nine pages"
         );
     }
 

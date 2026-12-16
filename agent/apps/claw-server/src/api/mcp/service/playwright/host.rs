@@ -17,18 +17,24 @@ use super::super::{
     HELP_WAIT_CHUNK, HUMAN_HELP_OFF_MESSAGE, HostGates, PageActions, StartedSession,
     mark_skill_run, pursue, save_skill, skill_run_reply,
 };
-use crate::services::{
-    flow::compose::Mode,
-    help::HelpWaitOutcome,
-    neo::{
-        RunCall, RunOperation, RunStatus, TaskKey,
-        methods::{self, Gate, Handler, Method},
+use crate::{
+    error::{AppError, AppResult},
+    services::{
+        flow::compose::Mode,
+        help::HelpWaitOutcome,
+        neo::{
+            RunCall, RunOperation, RunStatus, TaskKey,
+            methods::{self, Gate, Handler, Method},
+        },
     },
 };
 
 pub(super) struct FlowRun {
     barrier: Arc<WriteBarrier>,
     replay: Option<OnceLock<TabId>>,
+    // Only a live replay saves the agent a page read. Join concurrent results
+    // to redacted SDK rows by operation ID, independent of completion order.
+    reads: Option<Mutex<BTreeMap<String, usize>>>,
 }
 
 impl FlowRun {
@@ -36,6 +42,7 @@ impl FlowRun {
         Self {
             barrier,
             replay: (mode == Mode::Triage).then(OnceLock::new),
+            reads: (mode == Mode::Live).then(Mutex::default),
         }
     }
 }
@@ -72,6 +79,7 @@ impl RunHost {
         mut input: Value,
         tabs: &[TabId],
         task: Option<TaskKey>,
+        before_write: impl FnOnce() -> AppResult<()>,
     ) -> Result<Value, String> {
         let tab = tabs.first().copied();
         let for_task = || PageActions {
@@ -110,7 +118,12 @@ impl RunHost {
             Handler::Browser(_) => return Err("Expected a handoff method".into()),
             Handler::RunSkill => {
                 let result = for_task()
-                    .run_skill(&self.started, &input, self.cancel.child_token())
+                    .run_skill(
+                        &self.started,
+                        &input,
+                        self.cancel.child_token(),
+                        before_write,
+                    )
                     .await;
                 return match result.structured_content {
                     Some(value) => Ok(value),
@@ -119,7 +132,12 @@ impl RunHost {
             }
             Handler::SaveSkill if state.ultrafast_enabled() => {
                 let result = for_task()
-                    .save_skill_ultrafast(&self.started, &input, self.cancel.child_token())
+                    .save_skill_ultrafast(
+                        &self.started,
+                        &input,
+                        self.cancel.child_token(),
+                        before_write,
+                    )
                     .await;
                 let text = skill_text(&result);
                 return if result.is_error {
@@ -129,12 +147,12 @@ impl RunHost {
                 };
             }
             Handler::SaveSkill => {
-                return save_skill(state, session.id(), &input)
+                return save_skill(state, session.id(), &input, before_write)
                     .await
                     .map(Value::String);
             }
             Handler::MarkSkillRun => {
-                let name = mark_skill_run(state, session.id(), &input).await?;
+                let name = mark_skill_run(state, session.id(), &input, before_write).await?;
                 let resave = state
                     .skills
                     .needs_playwright_resave(&name)
@@ -159,7 +177,10 @@ impl RunHost {
                 // The SDK drops the callback on timeout or interruption. Cancel any page
                 // dispatch still in flight, even if the parent session remains live.
                 let _guard = cancel.clone().drop_guard();
-                let result = self.actions.pursue(&self.started, &input, cancel).await;
+                let result = self
+                    .actions
+                    .pursue(&self.started, &input, cancel, before_write)
+                    .await;
                 return result.structured_content.ok_or_else(|| {
                     result
                         .content
@@ -170,7 +191,7 @@ impl RunHost {
             }
             Handler::RequestHelp => self
                 .actions
-                .open_help(&self.started, &input)
+                .open_help(&self.started, &input, before_write)
                 .await
                 .map_err(|error| error.replace("request_human_help", method.name))?,
             Handler::AwaitHelp => {
@@ -211,6 +232,10 @@ impl RunHost {
         Ok(reply)
     }
 
+    fn reads(&self) -> Option<&Mutex<BTreeMap<String, usize>>> {
+        self.flow.as_ref()?.reads.as_ref()
+    }
+
     /// A stopped run may never return an SDK trace id. Keep every entered callback,
     /// joining it to the normal trace by operation id when the trace is available.
     pub(super) fn collect(&self, operations: &mut Vec<RunOperation>) {
@@ -220,7 +245,15 @@ impl RunHost {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
+        let mut reads = self.reads().map(|reads| {
+            reads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
         for operation in operations.iter_mut() {
+            if let Some(reads) = &mut reads {
+                operation.page_tokens = reads.remove(&operation.id);
+            }
             if let Some(step) = steps.remove(&operation.id) {
                 operation.host_meta = step.host_meta;
             }
@@ -289,6 +322,20 @@ impl Drop for RunHost {
 }
 
 impl HostHandler for RunHost {
+    fn measures_read(&self, method: &str) -> bool {
+        self.reads().is_some() && RunOperation::is_page_read(method)
+    }
+
+    fn read_completed(&self, operation: neo_trace::OperationId, bytes: usize) {
+        if let Some(reads) = self.reads() {
+            let tokens = browseros_mcp::token_estimate::estimate_text_tokens_from_bytes(bytes);
+            reads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(operation.to_string(), tokens);
+        }
+    }
+
     fn tab_opened(&self, tab: TabId) {
         // The triage prelude opens exactly one scratch page before any step
         // executes. Never close a later tab opened by a step or supplied by JS.
@@ -350,19 +397,29 @@ impl HostHandler for RunHost {
                 _ => {
                     let task = operation.task().map(TaskKey::from);
                     let reserved = operation.reserve(&[])?;
-                    reserved.mark_sent()?;
+                    // Shared handlers return text or ToolResult. Preserve the SDK's
+                    // typed refusal if revalidation fails at the first write.
+                    let mut refusal = None;
+                    let before_write = || {
+                        reserved.mark_sent().map_err(|error| {
+                            let denied = AppError::forbidden(error.to_string());
+                            refusal = Some(error);
+                            denied
+                        })
+                    };
                     // Stop or takeover wins even when a nested reply is ready.
                     // Dropping the SDK waiter prevents triage or the next example.
                     let runs_flow = matches!(method.handler, Handler::RunSkill)
                         || matches!(method.handler, Handler::SaveSkill)
                             && (input.get("flow").is_some() || input.get("patch").is_some());
-                    tokio::select! {
+                    let reply = tokio::select! {
                         biased;
-                        () = self.cancel.cancelled() => Err("Run cancelled".into()),
+                        () = self.cancel.cancelled() => Err(HostError::ambiguous("Run cancelled".into())),
                         () = self.actions.state.help.wait_for_takeover(self.started.session.id()), if runs_flow =>
-                            Err("A person has control. Wait for hand-back before continuing. Check the page before repeating any write.".into()),
-                        reply = self.handoff(method, input, &tabs, task) => reply.map_err(HostError::from),
-                    }
+                            Err(HostError::ambiguous("A person has control. Wait for hand-back before continuing. Check the page before repeating any write.".into())),
+                        reply = self.handoff(method, input, &tabs, task, before_write) => reply.map_err(HostError::from),
+                    };
+                    refusal.map_or(reply, Err)
                 }
             };
             if let Some(step) = self
@@ -498,10 +555,34 @@ mod tests {
         first.task_created();
         assert!(!started.session.pursue_handed_back());
         let input = json!({"reason":"sign in", "session":"other-session"});
+        let stopped = || Err(AppError::forbidden("control changed"));
+        assert_eq!(
+            first
+                .handoff(
+                    method("neo.requestHelp")?,
+                    input.clone(),
+                    &[TabId(104)],
+                    None,
+                    stopped
+                )
+                .await,
+            Err("control changed".to_string()),
+            "the last ownership check must reach the caller"
+        );
+        assert!(
+            service.state.help.get(started.session.id()).await.is_none(),
+            "a failed ownership check must leave no request open"
+        );
         tokio::time::pause();
         let before = tokio::time::Instant::now();
         let reply = first
-            .handoff(method("neo.requestHelp")?, input, &[TabId(104)], None)
+            .handoff(
+                method("neo.requestHelp")?,
+                input,
+                &[TabId(104)],
+                None,
+                || Ok(()),
+            )
             .await
             .map_err(anyhow::Error::msg)?;
         assert!(before.elapsed() >= HELP_WAIT_CHUNK);
@@ -530,9 +611,10 @@ mod tests {
         ] {
             assert_eq!(
                 second
-                    .handoff(method(name)?, Value::Null, &page, None)
+                    .handoff(method(name)?, Value::Null, &page, None, stopped)
                     .await,
-                Err(HUMAN_HELP_OFF_MESSAGE.to_string())
+                Err(HUMAN_HELP_OFF_MESSAGE.to_string()),
+                "disabled help must refuse before delivery"
             );
         }
         service
@@ -549,12 +631,18 @@ mod tests {
         );
         assert!(
             second
-                .handoff(method("neo.awaitHelp")?, json!("stale-id"), &[], None)
+                .handoff(
+                    method("neo.awaitHelp")?,
+                    json!("stale-id"),
+                    &[],
+                    None,
+                    stopped
+                )
                 .await
                 .is_err()
         );
         let resolved = second
-            .handoff(method("neo.awaitHelp")?, Value::Null, &[], None)
+            .handoff(method("neo.awaitHelp")?, Value::Null, &[], None, stopped)
             .await
             .map_err(anyhow::Error::msg)?;
         assert_eq!(resolved["requestId"], reply["requestId"]);

@@ -13,6 +13,8 @@ pub struct RunOperation {
     pub id: String,
     #[serde(skip)]
     pub(crate) host_meta: Option<String>,
+    #[serde(skip)]
+    pub(crate) page_tokens: Option<usize>,
     pub parent_id: Option<String>,
     pub name: OperationName,
     pub tab_id: Option<i64>,
@@ -49,12 +51,19 @@ enum OperationDelivery {
 }
 
 impl RunOperation {
+    /// Use the same read vocabulary for measuring a flow and projecting its audit rows.
+    pub(crate) fn is_page_read(method: &str) -> bool {
+        let name = serde::de::value::StrDeserializer::<serde::de::value::Error>::new(method);
+        matches!(OperationName::deserialize(name), Ok(OperationName::Read))
+    }
+
     /// A dropped callback has no result. Default to cancelled until it returns.
     pub(crate) fn host(id: String, method: &Method, tab: Option<browseros_core::TabId>) -> Self {
         Self {
             id,
             name: OperationName::host(method),
             host_meta: None,
+            page_tokens: None,
             tab_id: tab.map(|tab| tab.0),
             parent_id: None,
             page: None,
@@ -298,6 +307,7 @@ impl From<neo_trace::OperationRow> for RunOperation {
             id: row.id.to_string(),
             parent_id: row.parent.map(|id| id.to_string()),
             host_meta: None,
+            page_tokens: None,
             name: match super::methods::by_name(&row.name) {
                 Some(method) => OperationName::host(method),
                 None => OperationName::deserialize(serde_json::Value::String(row.name))

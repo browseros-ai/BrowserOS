@@ -67,6 +67,9 @@ export async function requestHelp(ctx: CaseContext, example: string) {
   const marker = crypto.randomUUID()
   const note = `${marker}\n"quoted" \\ \`throw new Error()\``
   const help = await request(note)
+  expect(help.reply).toMatchObject({
+    _meta: { 'com.browseros.neo/run': { effects: 'done' } },
+  })
   expect(help.request).toMatchObject({
     reason: 'Sign in to continue',
     kind: 'login',
@@ -108,6 +111,9 @@ export async function awaitHelp(ctx: CaseContext, example: string) {
       timeout: 3000,
     })
     expect(expectError(reply)).toContain('run_timeout')
+    expect(reply).toMatchObject({
+      _meta: { 'com.browseros.neo/run': { effects: 'unknown' } },
+    })
     const help = await openRequest(ctx.server, mcp)
     assert(help)
     expect(help.request).toMatchObject({
@@ -244,8 +250,9 @@ export const helpCases: ContractCase[] = [
       try {
         await setHelp(mcp, false)
         await checkDescription(false)
+        const unsent = { owner: 'host', delivery: 'not_sent', retryable: true }
         const refusal = {
-          owner: 'host',
+          ...unsent,
           message:
             'Human help is turned off in BrowserOS neo settings. Do not wait for a human here: stop and tell the user in your chat what you need.',
         }
@@ -255,22 +262,29 @@ export const helpCases: ContractCase[] = [
             `
           const attempt = async f => {
             try { return await f() }
-            catch (e) { return { owner: e.owner, message: e.message } }
+            catch ({ owner, message, delivery, retryable }) {
+              return { owner, message, delivery, retryable }
+            }
           }
           return [
             await attempt(() => neo.requestHelp({ page, reason: 'no one' })),
             await attempt(() => neo.awaitHelp()),
             await attempt(() => neo.pursue({ page, goal: 'Open the form page' })),
+            await attempt(() => neo.runSkill({ name: 'disabled-skill' })),
           ]`,
           ),
         ).toEqual([
           refusal,
           refusal,
           {
-            owner: 'host',
+            ...unsent,
             message: expect.stringContaining(
               'fast browsing is not on this plan',
             ),
+          },
+          {
+            ...unsent,
+            message: expect.stringContaining('Ultrafast skills are off'),
           },
         ])
         expect(await openRequest(ctx.server, mcp)).toBeUndefined()
@@ -278,6 +292,22 @@ export const helpCases: ContractCase[] = [
         await setHelp(mcp, true)
       }
       await checkDescription(true)
+      expect(
+        await runValue(
+          { mcp },
+          `const attempt = async f => {
+             try { return await f() }
+             catch (e) { return [e.delivery, e.retryable] }
+           }
+           return [
+             await attempt(() => neo.requestHelp({ page, reason: ' ' })),
+             await attempt(() => neo.markSkillRun({ name: 'never-saved' })),
+             await attempt(() => neo.saveSkill({ name: 'missing-description' })),
+             await attempt(() => neo.saveSkill({ name: '/', description: 'Invalid name' })),
+           ]`,
+        ),
+      ).toEqual(Array(4).fill(['not_sent', true]))
+      expect(await openRequest(ctx.server, mcp)).toBeUndefined()
       expect(await runValue({ mcp }, 'return page.tabId')).toBe(tab)
     },
   },

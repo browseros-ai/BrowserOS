@@ -6,7 +6,7 @@ use super::{
     WRITES_ALLOWED_BY_DEFAULT,
     store::{Dialect, Effects, FlowDoc},
 };
-use crate::db::entities::skill_flows;
+use crate::{db::entities::skill_flows, error::AppResult};
 use std::{collections::HashMap, sync::Mutex};
 
 /// How long the user has to answer before the agent must ask again.
@@ -266,13 +266,25 @@ impl ConsentTokens {
     }
 
     /// Uses the token up, whatever comes next, and returns what it was for if it is still live.
-    pub fn take(&self, token: &str, now: i64) -> Option<Pending> {
-        let pending = self
+    pub fn take(
+        &self,
+        token: &str,
+        now: i64,
+        before_write: impl FnOnce() -> AppResult<()>,
+    ) -> AppResult<Option<Pending>> {
+        let mut map = self
             .pending
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(token)?;
-        (pending.expires_at > now).then_some(pending)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(pending) = map.get(token) else {
+            return Ok(None);
+        };
+        if pending.expires_at <= now {
+            map.remove(token);
+            return Ok(None);
+        }
+        before_write()?;
+        Ok(map.remove(token))
     }
 }
 
@@ -498,7 +510,7 @@ mod tests {
     }
 
     #[test]
-    fn tokens_work_once_and_expire() {
+    fn tokens_work_once_and_expire() -> anyhow::Result<()> {
         let tokens = ConsentTokens::default();
         let pending = Pending {
             session: "s".to_string(),
@@ -508,10 +520,23 @@ mod tests {
             expires_at: 1_000,
         };
         let token = tokens.mint(pending.clone(), 0);
-        assert_eq!(tokens.take(&token, 10), Some(pending.clone()));
-        assert_eq!(tokens.take(&token, 10), None, "single use");
+        assert!(
+            tokens
+                .take(&token, 10, || Err(crate::error::AppError::forbidden(
+                    "stopped"
+                )))
+                .is_err(),
+            "a stop before consumption must abort the write"
+        );
+        assert_eq!(
+            tokens.take(&token, 10, || Ok(()))?,
+            Some(pending.clone()),
+            "an unsent answer leaves its token usable"
+        );
+        assert_eq!(tokens.take(&token, 10, || Ok(()))?, None, "single use");
         let late = tokens.mint(pending, 0);
-        assert_eq!(tokens.take(&late, 1_000), None, "expired");
+        assert_eq!(tokens.take(&late, 1_000, || Ok(()))?, None, "expired");
+        Ok(())
     }
 
     #[test]

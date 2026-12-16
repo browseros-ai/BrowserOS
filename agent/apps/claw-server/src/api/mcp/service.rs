@@ -14,6 +14,7 @@ use crate::{
         session_handle, tab_grouping,
     },
     config::{ServerMode, TabGrouping},
+    error::AppResult,
     identity::{ClientIdentity, ClientInfo, ProfileView},
     ids::{DispatchId, SessionId},
     services::{
@@ -254,6 +255,7 @@ impl PageActions {
         &self,
         started: &StartedSession,
         raw_args: &Value,
+        before_write: impl FnOnce() -> AppResult<()>,
     ) -> Result<Arc<HelpEntry>, String> {
         let Some(reason) = raw_args
             .get("reason")
@@ -291,9 +293,14 @@ impl PageActions {
         let entry = self
             .state
             .help
-            .open_live(started.session.id(), &started.session.child_token(), params)
+            .open_live_checked(
+                started.session.id(),
+                &started.session.child_token(),
+                params,
+                before_write,
+            )
             .await
-            .ok_or("BrowserOS neo session is no longer live")?;
+            .map_err(|error| error.to_string())?;
         // The extension's takeover bar owns the page while the person helps.
         self.state.page_hold.quiet(&named.page).await;
         Ok(entry)
@@ -632,10 +639,10 @@ impl ClawMcpService {
         let started_at = StdInstant::now();
         let result = if self.ultrafast() {
             self.page_actions()
-                .save_skill_ultrafast(started, raw_args, client_cancel)
+                .save_skill_ultrafast(started, raw_args, client_cancel, || Ok(()))
                 .await
         } else {
-            match save_skill(&self.state, started.session.id(), raw_args).await {
+            match save_skill(&self.state, started.session.id(), raw_args, || Ok(())).await {
                 Ok(text) => ToolResult::text(text, None),
                 Err(message) => ToolResult::error(message),
             }
@@ -678,13 +685,14 @@ impl ClawMcpService {
             )]);
         }
         let started_at = StdInstant::now();
-        let result = match mark_skill_run(&self.state, started.session.id(), raw_args).await {
-            Ok(name) => {
-                let nudge = self.page_actions().upgrade_nudge(&name).await;
-                ToolResult::text(skill_run_reply(&name, nudge.as_deref()), None)
-            }
-            Err(message) => ToolResult::error(message),
-        };
+        let result =
+            match mark_skill_run(&self.state, started.session.id(), raw_args, || Ok(())).await {
+                Ok(name) => {
+                    let nudge = self.page_actions().upgrade_nudge(&name).await;
+                    ToolResult::text(skill_run_reply(&name, nudge.as_deref()), None)
+                }
+                Err(message) => ToolResult::error(message),
+            };
         if let Err(error) = record_local_tool_dispatch(
             &self.state,
             LocalToolDispatch {
@@ -724,7 +732,11 @@ impl ClawMcpService {
                 HUMAN_HELP_OFF_MESSAGE,
             )]);
         }
-        let entry = match self.page_actions().open_help(started, raw_args).await {
+        let entry = match self
+            .page_actions()
+            .open_help(started, raw_args, || Ok(()))
+            .await
+        {
             Ok(entry) => entry,
             Err(message) => {
                 return CallToolResult::error(vec![rmcp::model::ContentBlock::text(message)]);
@@ -2082,12 +2094,17 @@ fn help_wait_result(request_id: &str, outcome: HelpWaitOutcome) -> ToolResult {
     }
 }
 
-async fn save_skill(state: &AppState, session: &SessionId, args: &Value) -> Result<String, String> {
+async fn save_skill(
+    state: &AppState,
+    session: &SessionId,
+    args: &Value,
+    before_write: impl FnOnce() -> AppResult<()>,
+) -> Result<String, String> {
     let input = parse_save_skill(args, session.as_str().to_owned())?;
     let supplied = supplied_sections(args);
     let view = state
         .skills
-        .upsert_sections(input, supplied)
+        .upsert_sections(input, supplied, before_write)
         .await
         .map_err(|error| error.to_string())?;
     Ok(format!("saved skill /{}", view.model.name))
@@ -2104,11 +2121,12 @@ async fn mark_skill_run(
     state: &AppState,
     session: &SessionId,
     args: &Value,
+    before_write: impl FnOnce() -> AppResult<()>,
 ) -> Result<String, String> {
     let name = crate::services::skills::neo_prefixed(parse_skill_name(args)?);
     state
         .skill_runs
-        .mark(session.as_str(), &name)
+        .mark_checked(session.as_str(), &name, before_write)
         .await
         .map_err(|error| error.to_string())?;
     Ok(name)

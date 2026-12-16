@@ -15,7 +15,13 @@ pub const TOKEN_ESTIMATOR_VERSION: i64 = 1;
 
 #[must_use]
 pub fn estimate_text_tokens(text: &str) -> usize {
-    text.len().div_ceil(APPROX_CHARS_PER_TOKEN)
+    estimate_text_tokens_from_bytes(text.len())
+}
+
+/// Apply the same estimate when a private JSON result has already been discarded.
+#[must_use]
+pub fn estimate_text_tokens_from_bytes(bytes: usize) -> usize {
+    bytes.div_ceil(APPROX_CHARS_PER_TOKEN)
 }
 
 #[must_use]

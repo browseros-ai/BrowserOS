@@ -12,6 +12,7 @@ use crate::{
     },
     clock::now_epoch_ms,
     db::skills::RunMode,
+    error::AppResult,
     ids::DispatchId,
     services::{
         flow::{
@@ -380,7 +381,7 @@ impl ClawMcpService {
         let started_at = StdInstant::now();
         let result = self
             .page_actions()
-            .run_skill(started, raw_args, client_cancel)
+            .run_skill(started, raw_args, client_cancel, || Ok(()))
             .await;
         if let Err(error) = record_local_tool_dispatch(
             &self.state,
@@ -410,8 +411,11 @@ impl PageActions {
         started: &StartedSession,
         raw_args: &Value,
         client_cancel: CancellationToken,
+        before_write: impl FnOnce() -> AppResult<()>,
     ) -> ToolResult {
-        let result = self.run_flow(started, raw_args, client_cancel).await;
+        let result = self
+            .run_flow(started, raw_args, client_cancel, before_write)
+            .await;
         if let Some(reason) = refusal_reason(&result) {
             self.report_refused(started, reason);
         }
@@ -423,6 +427,7 @@ impl PageActions {
         started: &StartedSession,
         raw_args: &Value,
         client_cancel: CancellationToken,
+        before_write: impl FnOnce() -> AppResult<()>,
     ) -> ToolResult {
         if !self.state.ultrafast_enabled() {
             self.report_refused(started, "ultrafast_off");
@@ -521,6 +526,10 @@ impl PageActions {
                 );
             }
             Decision::Undecided => {
+                // A consent question mints a single-use token even though the flow won't run.
+                if let Err(error) = before_write() {
+                    return ToolResult::error(error.to_string());
+                }
                 let question = self.ask_consent(
                     started,
                     &name,
@@ -551,6 +560,9 @@ impl PageActions {
             cancel: client_cancel,
         };
         let session_id = started.session.id().as_str().to_string();
+        if let Err(error) = before_write() {
+            return ToolResult::error(error.to_string());
+        }
         match exec.exec(&doc, &inputs, Mode::Live, None).await {
             Outcome::Done {
                 output,
@@ -897,7 +909,12 @@ impl PageActions {
 
     /// The user's answer, relayed by the agent: run without the agent (`allow: true`), or with
     /// it. `{ allow: false }` with no token takes an earlier "without" back.
-    async fn record_consent(&self, started: &StartedSession, raw_args: &Value) -> ToolResult {
+    async fn record_consent(
+        &self,
+        started: &StartedSession,
+        raw_args: &Value,
+        before_write: impl FnOnce() -> AppResult<()>,
+    ) -> ToolResult {
         let Some(name) = raw_args
             .get("name")
             .and_then(Value::as_str)
@@ -956,12 +973,21 @@ impl PageActions {
                     "running without you needs the user's answer to the question: call {run} with name {name} to get it, ask them, then send their answer with that token"
                 ));
             }
-            None => {}
+            None => {
+                if let Err(error) = before_write() {
+                    return ToolResult::error(error.to_string());
+                }
+            }
             Some(token) => {
-                let Some(pending) = self.state.consent_tokens.take(token, now) else {
-                    return ToolResult::error(format!(
-                        "that token is used up or has expired. Call {run} with name {name} to get a new question, and ask the user again."
-                    ));
+                // Taking a live token consumes it even if the answer fails validation.
+                let pending = match self.state.consent_tokens.take(token, now, before_write) {
+                    Err(error) => return ToolResult::error(error.to_string()),
+                    Ok(Some(pending)) => pending,
+                    Ok(None) => {
+                        return ToolResult::error(format!(
+                            "that token is used up or has expired. Call {run} with name {name} to get a new question, and ask the user again."
+                        ));
+                    }
                 };
                 let session_id = started.session.id().as_str();
                 if pending.session != session_id
@@ -1025,6 +1051,7 @@ impl PageActions {
         started: &StartedSession,
         raw_args: &Value,
         client_cancel: CancellationToken,
+        before_write: impl FnOnce() -> AppResult<()>,
     ) -> ToolResult {
         if let Some(name) = raw_args
             .get("name")
@@ -1043,18 +1070,26 @@ impl PageActions {
             && raw_args.get("flow").is_none()
             && raw_args.get("patch").is_none()
         {
-            return self.record_consent(started, raw_args).await;
+            return self.record_consent(started, raw_args, before_write).await;
         }
         if raw_args.get("ultrafast").and_then(Value::as_str) == Some("skip") {
-            return self.skip_ultrafast(raw_args).await;
+            return self.skip_ultrafast(raw_args, before_write).await;
         }
         if raw_args.get("flow").is_some() || raw_args.get("patch").is_some() {
-            return self.compile_flow(started, raw_args, client_cancel).await;
+            return self
+                .compile_flow(started, raw_args, client_cancel, before_write)
+                .await;
         }
-        self.save_prose_and_brief(started, raw_args).await
+        self.save_prose_and_brief(started, raw_args, before_write)
+            .await
     }
 
-    async fn save_prose_and_brief(&self, started: &StartedSession, raw_args: &Value) -> ToolResult {
+    async fn save_prose_and_brief(
+        &self,
+        started: &StartedSession,
+        raw_args: &Value,
+        before_write: impl FnOnce() -> AppResult<()>,
+    ) -> ToolResult {
         let session_id = started.session.id().as_str().to_string();
         let input = match super::parse_save_skill(raw_args, session_id.clone()) {
             Ok(input) => input,
@@ -1064,7 +1099,7 @@ impl PageActions {
         let view = match self
             .state
             .skills
-            .upsert_sections(input, super::supplied_sections(raw_args))
+            .upsert_sections(input, super::supplied_sections(raw_args), before_write)
             .await
         {
             Ok(view) => view,
@@ -1143,7 +1178,11 @@ impl PageActions {
         }
     }
 
-    async fn skip_ultrafast(&self, raw_args: &Value) -> ToolResult {
+    async fn skip_ultrafast(
+        &self,
+        raw_args: &Value,
+        before_write: impl FnOnce() -> AppResult<()>,
+    ) -> ToolResult {
         let Some(name) = raw_args
             .get("name")
             .and_then(Value::as_str)
@@ -1168,6 +1207,9 @@ impl PageActions {
         row.status = FlowStatus::Off.as_str().to_string();
         row.status_reason = Some(format!("skipped: {reason}"));
         row.updated_at = now_epoch_ms();
+        if let Err(error) = before_write() {
+            return ToolResult::error(error.to_string());
+        }
         if let Err(error) = self.state.skills.put_flow_row(row).await {
             return ToolResult::error(error.to_string());
         }
@@ -1185,6 +1227,7 @@ impl PageActions {
         started: &StartedSession,
         raw_args: &Value,
         client_cancel: CancellationToken,
+        before_write: impl FnOnce() -> AppResult<()>,
     ) -> ToolResult {
         let Some(name) = raw_args
             .get("name")
@@ -1239,6 +1282,9 @@ impl PageActions {
             started,
             cancel: client_cancel,
         };
+        if let Err(error) = before_write() {
+            return ToolResult::error(error.to_string());
+        }
         let verdict = verify::verify(&exec, &doc, &labels).await;
         if exec.cancel.is_cancelled() {
             return ToolResult::error(
