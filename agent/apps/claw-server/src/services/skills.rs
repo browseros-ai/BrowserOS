@@ -1740,6 +1740,51 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn legacy_notes_can_be_replaced_and_cleared_when_indented() {
+        let prefix = "## Steps\r\n1. Read the page.  \r\n\r\n";
+        let suffix = " ## Personal\r\nKeep this.  \r\n";
+        let body = format!("{prefix}  ## Learned from past runs  \r\n- Old.\r\n{suffix}");
+        let saved = super::sync_learned_notes(&body, &["New.".into()]);
+        assert_eq!(learned_notes(&saved), ["New."]);
+        assert_eq!(saved.matches("## Learned from past runs").count(), 1);
+        assert_eq!(
+            super::sync_learned_notes(&saved, &[]),
+            format!("{prefix}{suffix}")
+        );
+        assert_eq!(
+            super::sync_learned_notes(&body, &[]),
+            format!("{prefix}{suffix}")
+        );
+    }
+
+    #[test]
+    fn legacy_notes_end_before_indented_steps_even_after_a_bullet() {
+        for indent in [" ", "  ", "   "] {
+            let steps =
+                format!("{indent}## Steps\r\n1. Old call.  \r\n   More.\r\n## Personal\r\nCafé");
+            let body = format!("## Learned from past runs\r\n- Old.\r\n{steps}");
+            assert_eq!(super::sync_learned_notes(&body, &[]), steps);
+            let saved = super::sync_learned_notes(&body, &["New.".into()]);
+            assert!(saved.ends_with(&steps));
+            assert_eq!(prose_steps(&saved), ["Old call."]);
+        }
+    }
+
+    #[test]
+    fn legacy_notes_leave_example_headings_alone() {
+        let examples = concat!(
+            "## Examples\n\n",
+            "~~~md\n## Learned from past runs\n- Sample.\n~~~\n\n",
+            "    ## Learned from past runs\n    - Sample.\n\n",
+            "> ## Learned from past runs\n\n",
+            "- Item\n  ## Learned from past runs\n  - Sample.\n\n",
+        );
+        assert_eq!(super::sync_learned_notes(examples, &[]), examples);
+        let body = format!("{examples}## Learned from past runs\n- Old.\n");
+        assert_eq!(super::sync_learned_notes(&body, &[]), examples);
+    }
+
     #[tokio::test]
     async fn only_replacement_steps_switch_an_old_skill_to_playwright() -> anyhow::Result<()> {
         use crate::services::flow::{FlowStatus, new_row};
