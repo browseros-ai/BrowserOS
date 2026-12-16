@@ -43,7 +43,9 @@ pub(super) async fn start(launch: EngineLaunch) -> anyhow::Result<EmbeddedEngine
         script_cdp: true,
         profile_dir: env::var("CLAW_PROFILE_DIR")
             .ok()
-            .filter(|path| !path.trim().is_empty())
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
             .map(Into::into),
         downloads_dir: env::home_dir().map(|home| home.join("Downloads")),
         providers,

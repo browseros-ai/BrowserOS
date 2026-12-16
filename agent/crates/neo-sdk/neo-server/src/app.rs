@@ -192,10 +192,27 @@ impl App {
     /// The tokio runtime Neo runs on: multi-thread, with `Defaults::WORKER_STACK_BYTES` worker
     /// stacks, because a run nests QuickJS and the SDK call chain on one worker.
     pub fn runtime() -> io::Result<Runtime> {
-        Builder::new_multi_thread()
+        Self::runtime_builder().build()
+    }
+
+    fn runtime_builder() -> Builder {
+        let mut builder = Builder::new_multi_thread();
+        builder
             .enable_all()
-            .thread_stack_size(Defaults::WORKER_STACK_BYTES)
-            .build()
+            .thread_stack_size(Defaults::WORKER_STACK_BYTES);
+        builder
+    }
+
+    #[cfg(feature = "hosted-run")]
+    pub(crate) fn embedded_runtime() -> io::Result<Runtime> {
+        use std::thread;
+
+        // A synchronous QuickJS loop can occupy a worker. Keep another available for
+        // other sessions even when the host sets TOKIO_WORKER_THREADS to one.
+        let workers = thread::available_parallelism()
+            .map_or(2, usize::from)
+            .max(2);
+        Self::runtime_builder().worker_threads(workers).build()
     }
 
     /// Starts Neo against Chromium's CDP port (`ports.cdp`).

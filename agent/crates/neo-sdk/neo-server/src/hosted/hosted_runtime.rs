@@ -1,7 +1,7 @@
-use std::fmt;
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+use std::{fmt, io};
 
 use browseros_core::NativeCapabilities;
 use tokio::runtime::{Handle, Runtime};
@@ -27,8 +27,8 @@ struct Executor {
 }
 
 impl Executor {
-    fn new() -> Result<Self, HostedError> {
-        let runtime = App::runtime().map_err(HostedError::from_error)?;
+    fn new(build_runtime: fn() -> io::Result<Runtime>) -> Result<Self, HostedError> {
+        let runtime = build_runtime().map_err(HostedError::from_error)?;
         Ok(Self {
             handle: runtime.handle().clone(),
             runtime: Mutex::new(Some(runtime)),
@@ -69,13 +69,15 @@ impl HostedRuntime {
         options: HostedOptions,
         link: impl FnOnce(NativeCapabilities, Arc<TabRegistry>) -> Arc<BrowserLink> + Send + 'static,
     ) -> Result<Self, HostedError> {
-        Self::launch(HostedStack::start(options, link)).await
+        Self::launch(App::runtime, HostedStack::start(options, link)).await
     }
 
     pub(super) async fn launch(
+        build_runtime: fn() -> io::Result<Runtime>,
         start: impl Future<Output = Result<Arc<HostedStack>, HostedError>> + Send + 'static,
     ) -> Result<Self, HostedError> {
-        let executor = Executor::new()?;
+        // Build inside the guard so cancellation never drops a bare runtime in an async task.
+        let executor = Executor::new(build_runtime)?;
         let stack = executor
             .handle
             .spawn(start)

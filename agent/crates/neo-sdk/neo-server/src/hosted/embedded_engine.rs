@@ -10,6 +10,7 @@ use tokio_util::task::AbortOnDropHandle;
 
 use super::hosted_stack::{Host, HostedStack};
 use super::{EmbeddedOptions, HostedError, HostedRuntime};
+use crate::App;
 use crate::browser::{BrowserLink, TabRegistry};
 use crate::mcp::{self, RunTool};
 use crate::run::RunMeta;
@@ -35,7 +36,7 @@ impl EmbeddedEngine {
         options: EmbeddedOptions,
         link: impl FnOnce(NativeCapabilities, Arc<TabRegistry>) -> Arc<BrowserLink> + Send + 'static,
     ) -> Result<Self, HostedError> {
-        let runtime = HostedRuntime::launch(async move {
+        let runtime = HostedRuntime::launch(App::embedded_runtime, async move {
             let policy = match &options.settings {
                 Value::Null => b"{}".to_vec(),
                 settings => serde_json::to_vec(settings).map_err(HostedError::from_error)?,
