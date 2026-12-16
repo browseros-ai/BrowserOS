@@ -143,7 +143,7 @@ pub fn solve_captcha_tool() -> Tool {
             "status":{"type":"string","enum":["solved","token_applied","already_clear","unsupported","failed","cancelled","needs_human"]},
             "type":{"type":["string","null"],"enum":["recaptcha_v2","recaptcha_v3","turnstile","cloudflare_challenge","hcaptcha","geetest","aws_waf","arkose","unknown",null]},
             "method":{"type":"string","enum":["none","auto_pass","checkbox","tiles","token"]},
-            "reason":{"type":"string","enum":["auto_passed","checkbox_passed","tiles_accepted","token_accepted","awaiting_submit","no_captcha","already_passed","not_blocking","unsupported_type","scan_incomplete","acceptance_unconfirmed","provider_error","browser_error","deadline_exceeded","caller_cancelled","tab_closed","navigated","no_provider","provider_unavailable","tiles_exhausted","challenge_not_passed","spend_limit_reached"]},
+            "reason":{"type":"string","enum":["auto_passed","checkbox_passed","tiles_accepted","token_accepted","awaiting_submit","no_captcha","already_passed","not_blocking","unsupported_type","scan_incomplete","acceptance_unconfirmed","widget_gone_before_request","widget_gone_before_apply","no_response_field","token_left_form","callback_not_run","provider_error","browser_error","deadline_exceeded","caller_cancelled","tab_closed","navigated","no_provider","provider_unavailable","tiles_exhausted","challenge_not_passed","spend_limit_reached"]},
             "requestId":{"type":"string","pattern":"^cap_[0-9A-HJKMNP-TV-Z]{26}$"},
             "page":{"type":"integer","minimum":1},
             "durationMs":{"type":"integer","minimum":0},

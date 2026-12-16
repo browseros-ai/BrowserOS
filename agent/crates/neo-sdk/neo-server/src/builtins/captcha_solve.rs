@@ -66,6 +66,11 @@ const fn reason(reason: SolveReason) -> CaptchaReason {
         SolveReason::UnsupportedType => CaptchaReason::UnsupportedType,
         SolveReason::ScanIncomplete => CaptchaReason::ScanIncomplete,
         SolveReason::AcceptanceUnconfirmed => CaptchaReason::AcceptanceUnconfirmed,
+        SolveReason::WidgetGoneBeforeRequest => CaptchaReason::WidgetGoneBeforeRequest,
+        SolveReason::WidgetGoneBeforeApply => CaptchaReason::WidgetGoneBeforeApply,
+        SolveReason::NoResponseField => CaptchaReason::NoResponseField,
+        SolveReason::TokenLeftForm => CaptchaReason::TokenLeftForm,
+        SolveReason::CallbackNotRun => CaptchaReason::CallbackNotRun,
         SolveReason::ProviderError => CaptchaReason::ProviderError,
         SolveReason::BrowserError => CaptchaReason::BrowserError,
         SolveReason::DeadlineExceeded => CaptchaReason::DeadlineExceeded,
@@ -127,7 +132,7 @@ mod tests {
         SolveStatus::NeedsHuman,
     ];
 
-    const REASONS: [SolveReason; 22] = [
+    const REASONS: [SolveReason; 27] = [
         SolveReason::AutoPassed,
         SolveReason::CheckboxPassed,
         SolveReason::TilesAccepted,
@@ -139,6 +144,11 @@ mod tests {
         SolveReason::UnsupportedType,
         SolveReason::ScanIncomplete,
         SolveReason::AcceptanceUnconfirmed,
+        SolveReason::WidgetGoneBeforeRequest,
+        SolveReason::WidgetGoneBeforeApply,
+        SolveReason::NoResponseField,
+        SolveReason::TokenLeftForm,
+        SolveReason::CallbackNotRun,
         SolveReason::ProviderError,
         SolveReason::BrowserError,
         SolveReason::DeadlineExceeded,
@@ -309,7 +319,7 @@ mod tests {
             11 * 7,
             "families x verdicts, `none` and `perimeterx` included"
         );
-        assert_eq!(scrape.lines_of(&["neo_captcha_reasons_total"]).len(), 22);
+        assert_eq!(scrape.lines_of(&["neo_captcha_reasons_total"]).len(), 27);
         assert_eq!(
             scrape.lines_of(&["neo_captcha_spend_total"]),
             [r#"neo_captcha_spend_total{neo_captcha_provider="capsolver"} 0.0025"#]
