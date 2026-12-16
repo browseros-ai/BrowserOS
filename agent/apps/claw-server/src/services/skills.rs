@@ -1125,10 +1125,23 @@ fn merge_playwright_save(
     if legacy {
         // A generated heading can land inside a fenced preamble when sections move.
         checked_sections(&saved, true)?;
-        let steps = input.steps.iter().filter(|step| !step.trim().is_empty());
-        if !prose_steps(&saved).iter().eq(steps) {
+        // The reader numbers the first line of a step. Indented continuations
+        // must survive in the file without introducing another step or section.
+        let titles = input
+            .steps
+            .iter()
+            .filter(|step| !step.trim().is_empty())
+            .filter_map(|step| step.lines().next());
+        let continuations_kept = input.steps.iter().enumerate().all(|(i, step)| {
+            !step.contains('\n')
+                || step.trim().is_empty()
+                || (step.lines().skip(1).all(|line| {
+                    line.starts_with([' ', '\t']) && !line.trim_start().starts_with("## ")
+                }) && saved.contains(&format!("\n{}. {step}\n", i + 1)))
+        });
+        if !continuations_kept || !prose_steps(&saved).iter().map(String::as_str).eq(titles) {
             return Err(AppError::conflict(
-                "The save is ambiguous. Check ## Steps in SKILL.md. Reword each step to fit on one line.",
+                "The save is ambiguous. Check ## Steps in SKILL.md. Reword each step on one line or indent its continuation.",
             ));
         }
         let expected = if supplied.learned_notes {
@@ -1169,7 +1182,8 @@ fn keep_hand_written(name: &str, generated: &str, existing: &str) -> String {
         .iter()
         .position(|line| line.trim_start().starts_with("## "))
         .unwrap_or(rest.len());
-    let preamble = rest[..first_section].join("\n").trim().to_string();
+    let preamble = rest[..first_section].join("\n");
+    let preamble = preamble.trim_matches('\n');
     let mut extra_sections = Vec::new();
     let mut keep_section = false;
     for line in &rest[first_section..] {
@@ -1191,15 +1205,15 @@ fn keep_hand_written(name: &str, generated: &str, existing: &str) -> String {
     }
     out.push_str("---\n\n");
     if !preamble.is_empty() {
-        out.push_str(&preamble);
+        out.push_str(preamble);
         out.push_str("\n\n");
     }
-    out.push_str(generated_rest.join("\n").trim());
+    out.push_str(generated_rest.join("\n").trim_matches('\n'));
     out.push('\n');
     let sections = extra_sections.join("\n");
     if !sections.trim().is_empty() {
         out.push('\n');
-        out.push_str(sections.trim_end());
+        out.push_str(sections.trim_end_matches('\n'));
         out.push('\n');
     }
     out
@@ -1563,6 +1577,7 @@ fn checked_sections(body: &str, converting: bool) -> AppResult<std::ops::Range<u
 
     let mut headings = HashMap::new();
     let mut examples = BTreeSet::new();
+    let mut item_starts = BTreeSet::new();
     let mut unfinished = false;
     let mut in_steps = false;
     let mut steps_list = 0..0;
@@ -1576,6 +1591,9 @@ fn checked_sections(body: &str, converting: bool) -> AppResult<std::ops::Range<u
         block_end = block_end.max(range.end);
         let start = body[..range.start].rfind('\n').map_or(0, |i| i + 1);
         match tag {
+            Tag::Item => {
+                item_starts.insert(start);
+            }
             Tag::List(Some(_)) if top_level && in_steps => steps_list = range,
             Tag::List(_) | Tag::BlockQuote(_) => {
                 nested_end = nested_end.max(range.end);
@@ -1649,10 +1667,22 @@ fn checked_sections(body: &str, converting: bool) -> AppResult<std::ops::Range<u
             }
             replacing = owned.then_some(title);
         }
-        if replacing.is_some()
-            && (examples.contains(&start) || (converting && heading.is_some() && !owned))
-        {
-            unsafe_section = replacing;
+        if let Some(section) = replacing {
+            // Markdown can start a separate list before the reader sees another heading.
+            let unowned_item = item_starts.contains(&start)
+                && match section {
+                    NOTES_HEADING => !title.starts_with("- "),
+                    _ => !line
+                        .trim_start()
+                        .split_once(". ")
+                        .is_some_and(|(n, _)| n.parse::<u32>().is_ok()),
+                };
+            if unowned_item
+                || examples.contains(&start)
+                || (converting && heading.is_some() && !owned)
+            {
+                unsafe_section = Some(section);
+            }
         }
         if owned && !seen.insert(title) {
             return Err(AppError::conflict(format!(
