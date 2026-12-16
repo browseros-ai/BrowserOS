@@ -12,8 +12,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::super::{
     ClawMcpService, HELP_WAIT_CHUNK, HUMAN_HELP_OFF_MESSAGE, HostGates, PageActions,
-    StartedSession, help_wait_result, pursue,
+    StartedSession, pursue,
 };
+use crate::services::help::HelpWaitOutcome;
 use crate::services::neo::{
     RunOperation, TaskKey,
     methods::{self, Gate, Handler, Method},
@@ -115,10 +116,17 @@ impl RunHost {
                 &self.cancel,
             )
             .await;
-        let body = help_wait_result(entry.request_id(), outcome)
-            .structured_content
-            .ok_or("Missing help status")?;
-        Ok(json!({"requestId": entry.request_id(), "status": body["status"]}))
+        let (status, note) = match outcome {
+            HelpWaitOutcome::Resolved { note } => ("resolved", note),
+            HelpWaitOutcome::Waiting { .. } | HelpWaitOutcome::Interrupted => ("waiting", None),
+            HelpWaitOutcome::Cancelled => ("cancelled", None),
+            HelpWaitOutcome::TimedOut => ("timed_out", None),
+        };
+        let mut reply = json!({"requestId": entry.request_id(), "status": status});
+        if let Some(note) = note {
+            reply["note"] = Value::String(note);
+        }
+        Ok(reply)
     }
 
     /// A stopped run may never return an SDK trace id. Keep every entered callback,

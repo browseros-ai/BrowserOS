@@ -31,7 +31,7 @@ pub(crate) struct Method {
 pub(crate) const METHODS: &[Method] = &[
     Method {
         name: "neo.requestHelp",
-        description: "({ page, reason, details?, resumeHint?, kind? }) → { requestId, status }. Ask a person to take over this Page for login, captcha, approval or other help. If waiting, leave the page alone and continue the wait in another run.",
+        description: "({ page, reason, details?, resumeHint?, kind? }) → { requestId, status, note?: string }. Ask a person to take over this Page for login, captcha, approval or other help. If waiting, leave the page alone and continue the wait in another run. Only resolved replies can include the person's note.",
         tool: REQUEST_HELP_TOOL_NAME,
         gate: Gate::HumanHelp,
         handler: Handler::RequestHelp,
@@ -40,7 +40,7 @@ pub(crate) const METHODS: &[Method] = &[
     },
     Method {
         name: "neo.awaitHelp",
-        description: "(requestId?) → { requestId, status }. Wait again for this session's request. Resume only on resolved. Stop on cancelled or timed_out.",
+        description: "(requestId?) → { requestId, status, note?: string }. Wait again for this session's request. Resume only on resolved, which can include the person's note. Stop on cancelled or timed_out.",
         tool: AWAIT_HELP_TOOL_NAME,
         gate: Gate::HumanHelp,
         handler: Handler::AwaitHelp,
