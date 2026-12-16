@@ -402,6 +402,9 @@ impl<'a> PointerRunner<'a> {
         self.subject.log_waiting();
         let backoff = Backoff::outer(self.scope.timeout());
         for attempt in 0.. {
+            if let Some(input) = drag.as_deref_mut().and_then(|drag| drag.input.as_mut()) {
+                input.restore_overlay().await;
+            }
             let prechecks = action.prechecks(drag.as_deref_mut());
             let Some(located) = self
                 .next_location(backoff, attempt, action, prechecks)
@@ -626,6 +629,9 @@ impl<'a> PointerRunner<'a> {
                     attempt.log(format!("  waiting {}ms", wait.as_millis()));
                 }
             }
+            if let Some(input) = drag.as_deref_mut().and_then(|drag| drag.input.as_mut()) {
+                input.restore_overlay().await;
+            }
             if self.scope.sleep(wait).await.is_err() {
                 return Err(self.timed_out());
             }
@@ -735,6 +741,7 @@ impl<'a> PointerRunner<'a> {
                 },
                 None => own.insert(input::hold(self.scope, self.page).await?),
             };
+            input.yield_overlay(self.scope).await?;
             let (mut page_point, browser_mapped, mut own_point) =
                 match self.place(located, pin, measured, action).await? {
                     Placed::At {
@@ -917,6 +924,7 @@ impl<'a> PointerRunner<'a> {
                         Err(_expired) => return Err(self.timed_out()),
                     }
                 }
+                input.restore_overlay().await;
                 drop(own);
                 self.cursor.glide(self.scope, &root, page_point).await?;
                 glide_rechecks += 1;
@@ -1240,6 +1248,7 @@ impl<'a> PointerRunner<'a> {
     /// A burst that could not go out whole.
     fn burst_failed(&self, failure: BurstFailure, dialogs_from: u64) -> PlaywrightError {
         match failure {
+            BurstFailure::Refused(error) => error,
             BurstFailure::Expired => self.input_timed_out(dialogs_from),
             BurstFailure::Cdp(error) => self.scope.core_error(&error).after_input(),
         }

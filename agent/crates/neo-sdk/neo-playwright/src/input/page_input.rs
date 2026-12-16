@@ -27,6 +27,8 @@ use std::sync::Arc;
 use std::{fmt, mem};
 
 use browseros_core::{CoreError, ProtocolSession, overlay};
+use futures_util::FutureExt;
+use futures_util::future::{BoxFuture, Shared};
 use neo_trace::ErrorOwner;
 use serde_json::Value;
 use tokio::runtime::Handle;
@@ -38,6 +40,13 @@ use super::mouse::MouseButton;
 use crate::op_scope::{OpScope, Sent};
 use crate::{ErrorCode, PlaywrightError, Refusal};
 
+/// The tab retains the in-flight reply so cancellation during a yield still
+/// lets the next lock holder restore that exact yield before sending input.
+struct OverlayYield {
+    session: ProtocolSession,
+    reply: Shared<BoxFuture<'static, overlay::Yield>>,
+}
+
 /// One tab's input state behind its input lock.
 pub(crate) struct TabInput {
     devices: InputDevices,
@@ -45,7 +54,7 @@ pub(crate) struct TabInput {
     /// the session its burst went out on: a key-up carries its key, so one owed by a burst into a
     /// cross-site frame (the private entry's) must never reach the page around that frame.
     owed: Vec<(ProtocolSession, InputEvent)>,
-    pending_overlay_resume: Option<(ProtocolSession, u64)>,
+    pending_overlay_resume: Option<OverlayYield>,
 }
 
 /// Events can carry typed text, which never prints (STYLE P4); the count is enough.
@@ -79,8 +88,14 @@ impl TabInput {
         for (session, event) in mem::take(&mut self.owed) {
             let _released = dispatch(&session, pointer_scale, &event).await;
         }
-        if let Some((session, id)) = &self.pending_overlay_resume {
-            overlay::resume_input(session, *id).await;
+        self.restore_overlay().await;
+    }
+
+    async fn restore_overlay(&mut self) {
+        if let Some(pending) = &self.pending_overlay_resume {
+            if let overlay::Yield::Yielded(id) = pending.reply.clone().await {
+                overlay::resume_input(&pending.session, id).await;
+            }
             self.pending_overlay_resume = None;
         }
     }
@@ -114,6 +129,7 @@ pub(crate) struct PageInput {
 pub(crate) enum BurstFailure {
     /// The op's own Playwright timeout passed.
     Expired,
+    Refused(PlaywrightError),
     Cdp(CoreError),
 }
 
@@ -139,36 +155,42 @@ impl PageInput {
         }
     }
 
-    /// Lower the shield only while holding the tab's input, including pointer hit tests.
-    /// The task owns the lock until the page replies. If the caller is cancelled in that
-    /// interval, dropping the task's result still restores the shield by its exact id.
+    /// Pointer placement and its hit tests must see the page below the shield.
     pub(crate) async fn yield_overlay(
-        mut self,
+        &mut self,
         scope: &OpScope<'_>,
-    ) -> Result<Self, PlaywrightError> {
-        let Some(session) = scope.overlay_session().cloned() else {
-            return Ok(self);
+    ) -> Result<(), PlaywrightError> {
+        let Some(session) = scope.overlay_session() else {
+            return Ok(());
         };
-        tokio::spawn(async move {
-            match overlay::yield_input(&session).await {
-                overlay::Yield::Absent => {}
-                overlay::Yield::Yielded(id) => {
-                    self.tab.pending_overlay_resume = Some((session, id));
+        if self.tab.pending_overlay_resume.is_none() {
+            let drawing = session.clone();
+            let reply = async move { overlay::yield_input(&drawing).await }
+                .boxed()
+                .shared();
+            self.tab.pending_overlay_resume = Some(OverlayYield {
+                session: session.clone(),
+                reply: reply.clone(),
+            });
+            let answer = scope
+                .within(reply)
+                .await
+                .map_err(|_expired| scope.timed_out(ErrorCode::NotActionable))?;
+            if answer == overlay::Yield::Person {
+                return Err(Refusal {
+                    owner: ErrorOwner::Host,
+                    code: "owner_has_control".to_owned(),
+                    message: CoreError::PersonControl.to_string(),
+                    host_code: None,
                 }
-                overlay::Yield::Person => {
-                    return Err(Refusal {
-                        owner: ErrorOwner::Host,
-                        code: "owner_has_control".to_owned(),
-                        message: CoreError::PersonControl.to_string(),
-                        host_code: None,
-                    }
-                    .into());
-                }
+                .into());
             }
-            Ok(self)
-        })
-        .await
-        .map_err(|error| scope.fail(ErrorCode::Internal, &error.to_string()))?
+        }
+        scope.recheck()
+    }
+
+    pub(crate) async fn restore_overlay(&mut self) {
+        self.tab.restore_overlay().await;
     }
 
     /// A copy of the tab's keyboard and mouse to build a burst on. The tab keeps its own state
@@ -326,6 +348,9 @@ impl PageInput {
         _sent: &Sent<'_>,
         scope: &OpScope<'_>,
     ) -> Result<(), BurstFailure> {
+        self.yield_overlay(scope)
+            .await
+            .map_err(BurstFailure::Refused)?;
         let Some(event) = self.last.as_ref().filter(|event| event.is_mouse_move()) else {
             return Ok(());
         };
@@ -340,19 +365,30 @@ impl PageInput {
                 crash.record(&error);
                 BurstFailure::Cdp(error)
             })?;
+        self.restore_overlay().await;
         Ok(())
     }
 
     async fn drain(&mut self, scope: &OpScope<'_>, count: usize) -> Result<(), BurstFailure> {
         for _ in 0..count {
+            // Recheck before popping: a refused release still belongs to owed().
+            if matches!(self.rest.front(), Some(InputStep::Dispatch(_))) {
+                self.yield_overlay(scope)
+                    .await
+                    .map_err(BurstFailure::Refused)?;
+            }
             let Some(step) = self.rest.pop_front() else {
                 break;
             };
             match step {
-                InputStep::Wait(wait) => scope
-                    .sleep(wait)
-                    .await
-                    .map_err(|_expired| BurstFailure::Expired)?,
+                InputStep::Wait(wait) => {
+                    self.restore_overlay().await;
+                    scope
+                        .sleep(wait)
+                        .await
+                        .map_err(|_expired| BurstFailure::Expired)?;
+                    scope.recheck().map_err(BurstFailure::Refused)?;
+                }
                 InputStep::Dispatch(event) => {
                     // Counted before the reply: the event is on the wire once sent.
                     self.note(&event);
@@ -367,6 +403,7 @@ impl PageInput {
                             crash.record(&error);
                             BurstFailure::Cdp(error)
                         })?;
+                    self.restore_overlay().await;
                 }
             }
         }
