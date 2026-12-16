@@ -829,12 +829,8 @@ impl SkillService {
             &input.learned_notes,
             self.playwright_guidance,
         );
-        // A legacy notes edit can be rejected without attempting a write. Validate the
-        // existing body under the mutation lock before dispatching its update.
-        let existing = if self.playwright_guidance
-            && supplied.learned_notes
-            && input.steps.iter().all(|step| step.trim().is_empty())
-        {
+        // Validate notes edits and conversions against the locked file before dispatch.
+        let existing = if self.playwright_guidance && (supplied.learned_notes || supplied.steps) {
             self.repo.get(&name).await?
         } else {
             None
@@ -1053,7 +1049,9 @@ fn with_task_sections(generated: &str, summary: Option<&str>, inputs: &[SkillInp
 
 /// The sections and frontmatter keys SKILL.md rendering writes. Anything else in the file was
 /// written by hand and survives a re-render.
-const GENERATED_SECTIONS: [&str; 2] = ["## Steps", "## Learned from past runs"];
+const STEPS_HEADING: &str = "## Steps";
+const NOTES_HEADING: &str = "## Learned from past runs";
+const GENERATED_SECTIONS: [&str; 2] = [STEPS_HEADING, NOTES_HEADING];
 const GENERATED_KEYS: [&str; 5] = ["name", "description", "tools", "ultrafast", "browseros-run"];
 
 /// Splits a SKILL.md into its frontmatter lines (between the `---` fences) and the rest.
@@ -1083,11 +1081,12 @@ fn merge_playwright_save(
     input: &CreateSkill,
     supplied: SuppliedSections,
 ) -> AppResult<String> {
-    use flow::prose::section_lines;
+    use flow::prose::{learned_notes, prose_steps, section_lines};
 
     // Only an explicit save with a nonblank step converts a legacy skill. Patch the
     // metadata in place so even its recording line, continuations and line endings survive.
-    if input.steps.iter().all(|step| step.trim().is_empty()) && !has_playwright_marker(existing) {
+    let legacy = !has_playwright_marker(existing);
+    if legacy && input.steps.iter().all(|step| step.trim().is_empty()) {
         let body = sync_frontmatter_description(name, existing, &input.description);
         return if supplied.learned_notes {
             sync_learned_notes(&body, &input.learned_notes)
@@ -1095,8 +1094,11 @@ fn merge_playwright_save(
             Ok(body)
         };
     }
+    if legacy {
+        checked_sections(existing, true)?;
+    }
     if !supplied.steps {
-        let mut lines = section_lines(existing, "## Steps").peekable();
+        let mut lines = section_lines(existing, STEPS_HEADING).peekable();
         if let Some(&first) = lines.peek()
             && (is_run_instruction(name, first) || first == catalog_mark_step(name))
         {
@@ -1112,14 +1114,31 @@ fn merge_playwright_save(
         }
     }
     if !supplied.learned_notes {
-        let notes = section_lines(existing, "## Learned from past runs")
+        let notes = section_lines(existing, NOTES_HEADING)
             .collect::<Vec<_>>()
             .join("\n");
         if !notes.is_empty() {
             generated.push_str(&format!("\n## Learned from past runs\n{notes}\n"));
         }
     }
-    Ok(keep_hand_written(name, &generated, existing))
+    let saved = keep_hand_written(name, &generated, existing);
+    if legacy {
+        // A generated heading can land inside a fenced preamble when sections move.
+        checked_sections(&saved, true)?;
+        let steps = input.steps.iter().filter(|step| !step.trim().is_empty());
+        if !prose_steps(&saved).iter().eq(steps) {
+            return Err(AppError::conflict(
+                "The save is ambiguous. Check ## Steps in SKILL.md. Reword each step to fit on one line.",
+            ));
+        }
+        let expected = if supplied.learned_notes {
+            &input.learned_notes
+        } else {
+            &learned_notes(existing)
+        };
+        verify_notes(&saved, expected)?;
+    }
+    Ok(saved)
 }
 
 /// Carries what a person added to `existing` into a freshly `generated` SKILL.md: frontmatter
@@ -1537,17 +1556,17 @@ fn sync_frontmatter_description(name: &str, body: &str, description: &str) -> St
     lines.concat()
 }
 
-const NOTES_HEADING: &str = "## Learned from past runs";
-
-fn learned_notes_section(body: &str) -> AppResult<std::ops::Range<usize>> {
+// The reader treats any matching line as a heading. Only replace sections where
+// Markdown agrees, and return the byte range for an in-place notes edit.
+fn checked_sections(body: &str, converting: bool) -> AppResult<std::ops::Range<usize>> {
     use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
-    use std::ops::Range;
 
-    // Markdown supplies the spans to ignore and boundaries the line reader misses.
     let mut headings = HashMap::new();
-    let mut excluded = Vec::new();
-    let mut containers = Vec::new();
+    let mut examples = BTreeSet::new();
+    let mut unfinished = false;
     let mut in_steps = false;
+    let mut steps_list = 0..0;
+    let mut nested_end = 0;
     let mut block_end = 0;
     let parser = Parser::new_ext(body, Options::ENABLE_YAML_STYLE_METADATA_BLOCKS);
     let mut events = parser.into_offset_iter();
@@ -1555,13 +1574,17 @@ fn learned_notes_section(body: &str) -> AppResult<std::ops::Range<usize>> {
         let Event::Start(tag) = event else { continue };
         let top_level = range.start >= block_end;
         block_end = block_end.max(range.end);
+        let start = body[..range.start].rfind('\n').map_or(0, |i| i + 1);
         match tag {
-            Tag::MetadataBlock(_) => excluded.push((range, true)),
-            // A flush-left bullet ends the numbered Steps list. In an example
-            // it may instead belong to the surrounding list.
-            Tag::List(Some(_)) if top_level && in_steps => {}
-            Tag::List(_) | Tag::CodeBlock(CodeBlockKind::Indented) => containers.push(range),
+            Tag::List(Some(_)) if top_level && in_steps => steps_list = range,
+            Tag::List(_) | Tag::BlockQuote(_) => {
+                nested_end = nested_end.max(range.end);
+                if !top_level || !matches!(tag, Tag::List(None)) {
+                    examples.insert(start);
+                }
+            }
             Tag::CodeBlock(CodeBlockKind::Fenced(_)) => {
+                examples.insert(start);
                 // With no closer the final text event consumes the entire block.
                 let last = events
                     .by_ref()
@@ -1571,87 +1594,99 @@ fn learned_notes_section(body: &str) -> AppResult<std::ops::Range<usize>> {
                     Some((_, text)) => text.end < range.end,
                     None => body[range.clone()].trim_end().contains('\n'),
                 };
-                excluded.push((range, closed));
+                unfinished |= !closed && range.end == body.len();
             }
             Tag::Heading {
                 level: HeadingLevel::H1 | HeadingLevel::H2,
                 ..
-            } => {
-                if top_level {
-                    in_steps = body[range.clone()].trim() == "## Steps";
+            }
+            | Tag::CodeBlock(CodeBlockKind::Indented) => {
+                let title = body[range.clone()].trim();
+                // A flush-left bullet ends the numbered Steps list. It does not
+                // disambiguate a heading inside a nested list or multiline code.
+                let after_step = steps_list.contains(&start)
+                    && start >= nested_end
+                    && title == NOTES_HEADING
+                    && body[range.end..]
+                        .lines()
+                        .find(|line| !line.trim().is_empty())
+                        .is_some_and(|line| line.starts_with("- "));
+                if matches!(tag, Tag::CodeBlock(_)) && !after_step {
+                    examples.insert(start);
+                    continue;
                 }
-                let start = body[..range.start].rfind('\n').map_or(0, |i| i + 1);
+                if top_level {
+                    in_steps = title == STEPS_HEADING;
+                }
                 if body[start..range.start].trim().is_empty() {
-                    headings.insert(start, top_level);
+                    headings.insert(start, top_level || after_step);
                 }
             }
+            Tag::Heading { .. } if top_level => in_steps = false,
             _ => {}
         }
     }
 
-    let mut excluded = excluded.into_iter().peekable();
-    let mut section: Option<Range<usize>> = None;
+    let mut notes: Option<std::ops::Range<usize>> = None;
+    let mut seen = BTreeSet::new();
+    let mut replacing = None;
+    let mut unsafe_section = None;
     let mut offset = 0;
     for line in body.split_inclusive('\n') {
         let start = offset;
         offset += line.len();
-        if let Some((range, closed)) = excluded.peek()
-            && range.start < offset
-        {
-            if !closed
-                && section
-                    .as_ref()
-                    .map_or(range.end == body.len(), |s| s.end == body.len())
-            {
-                return Err(AppError::conflict(
-                    "The notes edit is ambiguous. Close the unfinished code fence in SKILL.md first.",
-                ));
-            }
-            if range.end <= offset {
-                excluded.next();
-            }
-            continue;
-        }
-
+        let title = line.trim();
         let heading = headings.get(&start);
-        // End at the reader's boundary at any indentation, or a Markdown peer or parent.
-        if heading.is_none() && !line.trim_start().starts_with("## ") {
-            continue;
+        let owned = title == NOTES_HEADING || (converting && title == STEPS_HEADING);
+        if owned && heading != Some(&true) {
+            return Err(AppError::conflict(format!(
+                "The save is ambiguous. {title} is inside an example. Reword or remove that line in SKILL.md. Indenting it does not help."
+            )));
         }
-        if let Some(notes) = &mut section {
-            notes.end = notes.end.min(start);
-        }
-        if line.trim() != NOTES_HEADING {
-            continue;
-        }
-        if heading != Some(&true) {
-            let next = body[offset..]
-                .lines()
-                .find(|line| !line.trim().is_empty())
-                .unwrap_or_default();
-            let unindented_bullet = next.starts_with("- ");
-            if !unindented_bullet && next.trim_start().starts_with("- ") {
-                continue;
+        if line.trim_start().starts_with("## ") || (!converting && heading.is_some()) {
+            if let Some(section) = &mut notes {
+                section.end = section.end.min(start);
             }
-            // Indented code starts after its first line's indentation, so only later
-            // line starts fall inside the code range.
-            if !unindented_bullet || containers.iter().any(|range| range.contains(&start)) {
-                return Err(AppError::conflict(
-                    "The notes edit is ambiguous. Unindent the learned notes heading in SKILL.md first.",
-                ));
-            }
+            replacing = owned.then_some(title);
         }
-        if section.replace(start..body.len()).is_some() {
-            return Err(AppError::conflict(
-                "The notes edit is ambiguous. Merge the duplicate learned notes sections in SKILL.md first.",
-            ));
+        if replacing.is_some()
+            && (examples.contains(&start) || (converting && heading.is_some() && !owned))
+        {
+            unsafe_section = replacing;
+        }
+        if owned && !seen.insert(title) {
+            return Err(AppError::conflict(format!(
+                "The save is ambiguous. Reword or remove the duplicate {title} heading in SKILL.md."
+            )));
+        }
+        if title == NOTES_HEADING {
+            notes = Some(start..body.len());
         }
     }
-    Ok(section.unwrap_or(body.len()..body.len()))
+    if unfinished && (converting || notes.as_ref().is_none_or(|s| s.end == body.len())) {
+        return Err(AppError::conflict(
+            "The save is ambiguous. Close the unfinished code fence in SKILL.md first.",
+        ));
+    }
+    if let Some(section) = unsafe_section {
+        return Err(AppError::conflict(format!(
+            "The save is ambiguous. Reword or remove the example or heading inside {section} in SKILL.md first."
+        )));
+    }
+    Ok(notes.unwrap_or(body.len()..body.len()))
+}
+
+fn verify_notes(body: &str, expected: &[String]) -> AppResult<()> {
+    if flow::prose::learned_notes(body) != expected {
+        return Err(AppError::conflict(
+            "The save is ambiguous. Check ## Learned from past runs in SKILL.md. Reword each note to fit on one line.",
+        ));
+    }
+    Ok(())
 }
 
 fn sync_learned_notes(body: &str, notes: &[String]) -> AppResult<String> {
-    let section = learned_notes_section(body)?;
+    let section = checked_sections(body, false)?;
     let mut out = body[..section.start].to_owned();
     if !notes.is_empty() {
         let newline = if body.contains("\r\n") { "\r\n" } else { "\n" };
@@ -1665,6 +1700,7 @@ fn sync_learned_notes(body: &str, notes: &[String]) -> AppResult<String> {
         }
     }
     out.push_str(&body[section.end..]);
+    verify_notes(&out, notes)?;
     Ok(out)
 }
 
