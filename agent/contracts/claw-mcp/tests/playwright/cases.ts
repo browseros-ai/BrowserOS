@@ -44,12 +44,14 @@ import { helpCases } from './cases-help'
 import { neoRunCases } from './cases-neo-run'
 import { playwrightRunCases } from './cases-playwright-run'
 import { recipeCases } from './cases-recipes'
+import { skillCases } from './cases-skills'
 import { transportCases } from './cases-transport'
 
 export const contractCases: ContractCase[] = [
   ...recipeCases,
   ...transportCases,
   ...helpCases,
+  ...skillCases,
   ...neoRunCases,
   ...embeddedCases,
   ...playwrightRunCases,

@@ -73,12 +73,11 @@ mod pursue;
 mod ultrafast;
 
 pub(super) use crate::services::neo::methods::{
-    AWAIT_HELP_TOOL_NAME, PURSUE_TOOL_NAME, REQUEST_HELP_TOOL_NAME,
+    AWAIT_HELP_TOOL_NAME, MARK_SKILL_RUN_TOOL_NAME, PURSUE_TOOL_NAME, REQUEST_HELP_TOOL_NAME,
+    SAVE_SKILL_TOOL_NAME,
 };
 pub(super) use ultrafast::RUN_SKILL_TOOL_NAME;
-pub(super) const SAVE_SKILL_TOOL_NAME: &str = "save_skill";
 const SAVE_SKILL_DESCRIPTION: &str = "When you finish a repeatable browser task the user is likely to run again, save it as a BrowserOS neo skill so it can be re-run by name later; save genuinely repeatable, user-valuable tasks, not one-offs. Give a lowercase-hyphen name, a one-line description, the ordered steps, and any shortcuts learned this run. In the steps, name the exact browser SDK calls you actually used this session (e.g. browser.wait, browser.read, browser.pages.newPage) so a later run reuses them verbatim; never invent, rename, or guess a method that is not in the run tool's SDK (there is no browser.waitFor, for example). The skill is saved and linked into your agents under a neo- prefix (neo-<name>) so it never clobbers your own skills and you can list them all by typing /neo; a name given without the prefix is namespaced automatically. Call again with the same name to update it in place.";
-pub(super) const MARK_SKILL_RUN_TOOL_NAME: &str = "mark_skill_run";
 const MARK_SKILL_RUN_DESCRIPTION: &str = "Mark this browser session as a run of a saved skill so BrowserOS neo records the run and its cost once the session ends. Call this once, at the start, when you are running a skill, with the skill's name.";
 const REQUEST_HELP_DESCRIPTION: &str = "Ask a human to take over a page when you hit something only a person can do: a sign-in, a one-time code, a captcha, an account choice, or an approval you should not make yourself. Pass `page` (the id of the page that needs the person, the same number you use with snapshot and act) and a short `reason` (what you need); optionally `details` (what the human should know), a `resumeHint` (what you will do after, so the human knows the task continues), and a `kind` (login, captcha, approval, other). This blocks for a short while and returns a status. If the status is \"waiting\", call await_human_help to keep waiting; do nothing else on the page until the status is \"resolved\". The cockpit shows your request so a human can take over that tab and hand control back.";
 const AWAIT_HELP_DESCRIPTION: &str = "Keep waiting on an open human-help request. Call this repeatedly after request_human_help until the status is \"resolved\" (the human handed control back), \"cancelled\" (the run was stopped), or \"timed_out\" (no human responded in time). Do nothing else on the page while waiting.";
@@ -620,16 +619,12 @@ impl ClawMcpService {
             )]);
         }
         let started_at = StdInstant::now();
-        let session_id = started.session.id().as_str().to_string();
         let result = if self.ultrafast() {
             self.save_skill_ultrafast(started, raw_args, client_cancel)
                 .await
         } else {
-            match parse_save_skill(raw_args, session_id) {
-                Ok(input) => match self.state.skills.upsert(input).await {
-                    Ok(view) => ToolResult::text(format!("saved skill /{}", view.model.name), None),
-                    Err(error) => ToolResult::error(error.to_string()),
-                },
+            match save_skill(&self.state, started.session.id(), raw_args).await {
+                Ok(text) => ToolResult::text(text, None),
                 Err(message) => ToolResult::error(message),
             }
         };
@@ -671,23 +666,10 @@ impl ClawMcpService {
             )]);
         }
         let started_at = StdInstant::now();
-        let session_id = started.session.id().as_str().to_string();
-        let result = match parse_skill_name(raw_args) {
+        let result = match mark_skill_run(&self.state, started.session.id(), raw_args).await {
             Ok(name) => {
-                // Skills are namespaced under neo-; accept a bare name too so a
-                // run is still recorded if the agent drops the prefix.
-                let name = crate::services::skills::neo_prefixed(&name);
-                match self.state.skill_runs.mark(&session_id, &name).await {
-                    Ok(()) => {
-                        let mut text = format!("recording this run of /{name}");
-                        if let Some(nudge) = self.upgrade_nudge(&name).await {
-                            text.push_str(". ");
-                            text.push_str(&nudge);
-                        }
-                        ToolResult::text(text, None)
-                    }
-                    Err(error) => ToolResult::error(error.to_string()),
-                }
+                let nudge = self.upgrade_nudge(&name).await;
+                ToolResult::text(skill_run_reply(&name, nudge.as_deref()), None)
             }
             Err(message) => ToolResult::error(message),
         };
@@ -2088,24 +2070,50 @@ fn help_wait_result(request_id: &str, outcome: HelpWaitOutcome) -> ToolResult {
     }
 }
 
-fn parse_skill_name(raw_args: &Value) -> Result<String, String> {
+async fn save_skill(state: &AppState, session: &SessionId, args: &Value) -> Result<String, String> {
+    let input = parse_save_skill(args, session.as_str().to_owned())?;
+    let view = state
+        .skills
+        .upsert(input)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(format!("saved skill /{}", view.model.name))
+}
+
+async fn mark_skill_run(
+    state: &AppState,
+    session: &SessionId,
+    args: &Value,
+) -> Result<String, String> {
+    let name = crate::services::skills::neo_prefixed(parse_skill_name(args)?);
+    state
+        .skill_runs
+        .mark(session.as_str(), &name)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(name)
+}
+
+fn skill_run_reply(name: &str, nudge: Option<&str>) -> String {
+    let mut text = format!("recording this run of /{name}");
+    if let Some(nudge) = nudge {
+        text.push_str(". ");
+        text.push_str(nudge);
+    }
+    text
+}
+
+fn parse_skill_name(raw_args: &Value) -> Result<&str, String> {
     raw_args
         .get("name")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(str::to_string)
         .ok_or_else(|| "name must be a non-empty string".to_string())
 }
 
 fn parse_save_skill(raw_args: &Value, session_id: String) -> Result<CreateSkill, String> {
-    let name = raw_args
-        .get("name")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or("name must be a non-empty string")?
-        .to_string();
+    let name = parse_skill_name(raw_args)?.to_owned();
     let description = raw_args
         .get("description")
         .and_then(Value::as_str)

@@ -36,6 +36,7 @@ const MAX_RUN_LIMIT: u64 = 100;
 
 /// Where the agent gets told to drive the browser from a skill's frontmatter.
 const SKILL_TOOLS: &str = "browseros-neo";
+const PLAYWRIGHT_MARKER: &str = "browseros-run: playwright";
 
 /// Skill creation surface, independent of transport. The MCP tool and the REST
 /// handler both build this.
@@ -127,6 +128,7 @@ pub struct SkillService {
     repo: SkillsRepository,
     harness: Arc<HarnessService>,
     skills_dir: PathBuf,
+    playwright_guidance: bool,
     /// Serializes mutations so the disk, the harness, and the row stay
     /// consistent, and so a get-then-create decision cannot race a
     /// concurrent create of the same new name.
@@ -144,10 +146,17 @@ impl SkillService {
             repo,
             harness,
             skills_dir,
+            playwright_guidance: false,
             mutate: Mutex::new(()),
             flow_writes: Mutex::new(()),
             analytics: Arc::new(NoopAnalyticsSink),
         }
+    }
+
+    #[must_use]
+    pub(crate) fn with_playwright_run(mut self, enabled: bool) -> Self {
+        self.playwright_guidance = enabled;
+        self
     }
 
     /// Reports every newly saved skill to `analytics`.
@@ -253,6 +262,11 @@ impl SkillService {
     /// skill has a flow that runs, without it otherwise. Sections and frontmatter keys it does
     /// not generate are kept, and a hand-written body with no numbered steps is left alone.
     pub async fn rerender(&self, name: &str, mode: SkillMd<'_>) -> AppResult<()> {
+        // Flow sync runs at startup and on plan changes. Its catalog templates must
+        // neither rewrite an old skill nor replace an explicit Playwright save.
+        if self.playwright_guidance {
+            return Ok(());
+        }
         let _guard = self.mutate.lock().await;
         let model = self.require(name).await?;
         let body = self.read_body(&model.body_path).await;
@@ -266,11 +280,14 @@ impl SkillService {
                 render_ultrafast_markdown(name, &model.description, &steps, &notes, fast)
             }
             SkillMd::Repair => {
-                let mut content = render_skill_markdown(name, &model.description, &steps, &notes);
+                let mut content =
+                    render_skill_markdown(name, &model.description, &steps, &notes, false);
                 content.push_str(&repair_section(name));
                 content
             }
-            SkillMd::Plain => render_skill_markdown(name, &model.description, &steps, &notes),
+            SkillMd::Plain => {
+                render_skill_markdown(name, &model.description, &steps, &notes, false)
+            }
         };
         let content = keep_hand_written(&content, &body);
         if content == body {
@@ -390,6 +407,15 @@ impl SkillService {
         self.skills_dir.join(name)
     }
 
+    #[cfg(any(unix, test))]
+    pub(crate) async fn needs_playwright_resave(&self, name: &str) -> AppResult<bool> {
+        let _guard = self.mutate.lock().await;
+        let model = self.require(name).await?;
+        let body = self.read_body(&model.body_path).await;
+        let (front, _) = split_frontmatter(&body);
+        Ok(!front.contains(&PLAYWRIGHT_MARKER))
+    }
+
     pub async fn get(&self, name: &str) -> AppResult<SkillDetailView> {
         let model = self.require(name).await?;
         let body = self.read_body(&model.body_path).await;
@@ -440,7 +466,13 @@ impl SkillService {
             origin,
             source_session_id,
         } = input;
-        let content = render_skill_markdown(&name, &description, &steps, &learned_notes);
+        let content = render_skill_markdown(
+            &name,
+            &description,
+            &steps,
+            &learned_notes,
+            self.playwright_guidance,
+        );
         let model = self.new_skill_model(&name, description, site, origin, source_session_id);
         self.try_install_new(&name, &content, model, steps.len())
             .await?
@@ -478,7 +510,13 @@ impl SkillService {
         // rename one, so a taken name moves on to the next free `-2`, `-3` form.
         for name in name_candidates(&base) {
             let content = with_task_sections(
-                &render_skill_markdown(&name, &description, &steps, &learned_notes),
+                &render_skill_markdown(
+                    &name,
+                    &description,
+                    &steps,
+                    &learned_notes,
+                    self.playwright_guidance,
+                ),
                 from.summary.as_deref(),
                 &from.inputs,
             );
@@ -677,6 +715,7 @@ impl SkillService {
                 &effective_description,
                 &steps.unwrap_or_default(),
                 &learned_notes.unwrap_or_default(),
+                self.playwright_guidance,
             );
             let current = self.read_body(&body_path).await;
             Some(keep_hand_written(&generated, &current))
@@ -742,7 +781,13 @@ impl SkillService {
             origin,
             source_session_id,
         } = input;
-        let content = render_skill_markdown(&name, &description, &steps, &learned_notes);
+        let content = render_skill_markdown(
+            &name,
+            &description,
+            &steps,
+            &learned_notes,
+            self.playwright_guidance,
+        );
         let model = self.new_skill_model(
             &name,
             description.clone(),
@@ -944,7 +989,7 @@ const GENERATED_SECTIONS: [&str; 4] = [
     "## Learned from past runs",
     "## Make it fast again",
 ];
-const GENERATED_KEYS: [&str; 4] = ["name", "description", "tools", "ultrafast"];
+const GENERATED_KEYS: [&str; 5] = ["name", "description", "tools", "ultrafast", "browseros-run"];
 
 /// Splits a SKILL.md into its frontmatter lines (between the `---` fences) and the rest.
 fn split_frontmatter(body: &str) -> (Vec<&str>, Vec<&str>) {
@@ -1100,21 +1145,28 @@ fn render_skill_markdown(
     description: &str,
     steps: &[String],
     learned_notes: &[String],
+    playwright_guidance: bool,
 ) -> String {
     // JSON is a subset of YAML, so a JSON-encoded string is a valid, correctly
     // escaped YAML scalar. This keeps descriptions with newlines, colons, or
     // other YAML-sensitive characters from corrupting the frontmatter. The name
     // is already constrained to `[a-z0-9-]`, so it stays a plain scalar.
     let description = serde_json::to_string(description).unwrap_or_else(|_| "\"\"".to_string());
-    let mut out = format!(
-        "---\nname: {name}\ndescription: {description}\ntools: {SKILL_TOOLS}\n---\n\n## Steps\n"
-    );
-    // Every run marks itself so BrowserOS neo records the run and its cost.
-    out.push_str(&format!(
-        "1. Call the mark_skill_run tool with name: {name} so this run is recorded.\n"
-    ));
+    let mut out = format!("---\nname: {name}\ndescription: {description}\ntools: {SKILL_TOOLS}\n");
+    let first = if playwright_guidance {
+        // Only numbered items become editable task steps in the cockpit.
+        out.push_str(&format!(
+            "{PLAYWRIGHT_MARKER}\n---\n\n## Steps\nTo record this run, send `return await neo.markSkillRun({{ name: '{name}' }})` to `run`. To update the skill, call `neo.saveSkill` with the same name, a description and the steps you used.\n\n"
+        ));
+        1
+    } else {
+        out.push_str(&format!(
+            "---\n\n## Steps\n1. Call the mark_skill_run tool with name: {name} so this run is recorded.\n"
+        ));
+        2
+    };
     for (index, step) in steps.iter().enumerate() {
-        out.push_str(&format!("{}. {}\n", index + 2, step));
+        out.push_str(&format!("{}. {}\n", index + first, step));
     }
     if !learned_notes.is_empty() {
         out.push_str("\n## Learned from past runs\n");
@@ -1187,7 +1239,7 @@ mod tests {
         let steps = vec!["Open the search.".to_string(), "Add it.".to_string()];
         let notes = vec!["The grid fills late.".to_string()];
         assert_eq!(
-            render_skill_markdown("neo-shop", "Add to cart", &steps, &notes),
+            render_skill_markdown("neo-shop", "Add to cart", &steps, &notes, false),
             "---\nname: neo-shop\ndescription: \"Add to cart\"\ntools: browseros-neo\n---\n\n## Steps\n1. Call the mark_skill_run tool with name: neo-shop so this run is recorded.\n2. Open the search.\n3. Add it.\n\n## Learned from past runs\n- The grid fills late.\n"
         );
     }
@@ -1237,7 +1289,7 @@ mod tests {
 
         // Dropping back to plain prose removes only what rendering owns, and is stable.
         let plain = keep_hand_written(
-            &render_skill_markdown("neo-shop", "Add to cart", &steps, &notes),
+            &render_skill_markdown("neo-shop", "Add to cart", &steps, &notes, false),
             &body,
         );
         assert!(!plain.contains("ultrafast:"), "{plain}");
@@ -1248,21 +1300,22 @@ mod tests {
             "{plain}"
         );
         let again = keep_hand_written(
-            &render_skill_markdown("neo-shop", "Add to cart", &steps, &notes),
+            &render_skill_markdown("neo-shop", "Add to cart", &steps, &notes, false),
             &plain,
         );
         assert_eq!(again, plain);
 
-        let untouched = render_skill_markdown("neo-shop", "Add to cart", &steps, &notes);
+        let untouched = render_skill_markdown("neo-shop", "Add to cart", &steps, &notes, false);
         assert_eq!(keep_hand_written(&generated, &untouched), generated);
 
-        let quoted = "---\nname: neo-shop\ndescription: \"Add to cart\"\ntools: browseros-neo\n\"license\": MIT\n'version': 2\n\"tools\": other\n---\n\n## Steps\n1. Open the search.\n";
+        let quoted = "---\nname: neo-shop\ndescription: \"Add to cart\"\ntools: browseros-neo\n\"license\": MIT\n'version': 2\n\"tools\": other\nbrowseros-run: playwright\n---\n\n## Steps\n1. Open the search.\n";
         let body = keep_hand_written(&untouched, quoted);
         assert!(
             body.contains("\"license\": MIT\n'version': 2\n---"),
             "{body}"
         );
         assert!(!body.contains("\"tools\": other"), "{body}");
+        assert!(!body.contains("browseros-run:"), "{body}");
     }
 
     #[test]
@@ -1320,24 +1373,66 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn each_new_skill_is_reported_once_and_updates_are_not() -> anyhow::Result<()> {
+    async fn skill_service(root: &std::path::Path) -> anyhow::Result<super::SkillService> {
         use crate::db::{DATABASE_FILENAME, Database, SkillsRepository};
         use std::sync::Arc;
 
-        let dir = tempfile::tempdir()?;
-        let db = Database::open(dir.path().join(DATABASE_FILENAME)).await?;
+        let db = Database::open(root.join(DATABASE_FILENAME)).await?;
         let harness = Arc::new(crate::services::harness::HarnessService::new(
-            dir.path().join("workspace"),
-            dir.path().join("home"),
+            root.join("workspace"),
+            root.join("home"),
         ));
-        let analytics = Arc::new(RecordingAnalytics::default());
-        let service = super::SkillService::new(
+        Ok(super::SkillService::new(
             SkillsRepository::new(db),
             harness,
-            dir.path().join("skills"),
-        )
-        .with_analytics(analytics.clone());
+            root.join("skills"),
+        ))
+    }
+
+    #[tokio::test]
+    async fn only_an_explicit_save_switches_a_skill_to_playwright() -> anyhow::Result<()> {
+        use crate::services::flow::{FlowStatus, new_row};
+
+        let dir = tempfile::tempdir()?;
+        let name = "neo-shop";
+        let service = skill_service(dir.path()).await?;
+        let mut skill = create(name, 1, super::SkillOrigin::Agent);
+        skill.steps =
+            vec!["Call browser.read.\n   Keep both lines.\nbrowseros-run: playwright".into()];
+        service.upsert(skill).await?;
+        service
+            .put_flow_row(new_row(name, FlowStatus::Broken))
+            .await?;
+        let original = service.get(name).await?.body;
+        let service = service.with_playwright_run(true);
+        service.sync_skill_md(true).await?;
+        assert!(service.needs_playwright_resave(name).await?);
+        assert_eq!(service.get(name).await?.body, original);
+
+        let mut updated = create(name, 1, super::SkillOrigin::Agent);
+        updated.steps = vec!["Read the page with page.ariaSnapshot().".into()];
+        service.upsert(updated).await?;
+        service.sync_skill_md(false).await?;
+        let saved = service.get(name).await?.body;
+        assert!(saved.contains("await neo.markSkillRun({ name: 'neo-shop' })"));
+        assert!(saved.contains("neo.saveSkill"));
+        assert_eq!(
+            prose_steps(&saved),
+            ["Read the page with page.ariaSnapshot()."]
+        );
+        assert!(!service.needs_playwright_resave(name).await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn each_new_skill_is_reported_once_and_updates_are_not() -> anyhow::Result<()> {
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir()?;
+        let analytics = Arc::new(RecordingAnalytics::default());
+        let service = skill_service(dir.path())
+            .await?
+            .with_analytics(analytics.clone());
 
         service
             .create(create("neo-by-hand", 2, super::SkillOrigin::Manual))
