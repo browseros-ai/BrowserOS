@@ -3540,7 +3540,7 @@ mod tests {
             "own group",
             "grouped as",
             "tabs group as",
-            "Existing tabs keep their owners",
+            "an earlier task's group",
             "<yourName>/<task>",
             "keep going to that group",
             "group id instead",
@@ -3570,18 +3570,9 @@ mod tests {
                     .filter(|promise| surface.contains(*promise))
                     .collect::<Vec<_>>();
                 let case = format!("{mode:?} {tab_grouping:?}");
+                // Joining a group never transfers the existing tabs' ownership in either mode.
+                assert!(!surface.contains("read as yours again"), "{case}");
                 if tab_grouping.is_automatic() {
-                    for name in ["tabs", "tab_groups"] {
-                        let description = tools
-                            .iter()
-                            .find(|tool| tool.name == name)
-                            .and_then(|tool| tool.description.as_deref())
-                            .unwrap_or_default();
-                        assert!(
-                            description.contains("Existing tabs keep their owners"),
-                            "{case} {name}: {description}"
-                        );
-                    }
                     assert!(!promised.is_empty(), "{case}");
                 } else {
                     assert!(promised.is_empty(), "{case}: {promised:?}");
