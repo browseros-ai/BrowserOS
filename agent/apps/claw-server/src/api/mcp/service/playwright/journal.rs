@@ -41,34 +41,30 @@ fn safe_source(code: &str) -> bool {
     if is_flow_script(code) || browseros_mcp::tools::sensitive::source_may_hold_secrets(code) {
         return false;
     }
-    static PRIVATE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-        Regex::new(r"(?ix)
-            \d{5,} | [a-f0-9]{8}-[a-f0-9]{4}- | [a-z0-9_-]{32,} |
-            \b(?: fromCharCode | fromCodePoint | atob | fill | type | press | pressSequentially |
-                 insertText | selectOption | setInputFiles | keyboard | inputValue | evaluate\w* |
-                 console | neo | secret | token | authorization | cookie | password | passcode | otp )\b
-        ").ok()
-    });
-    static ARGUMENT: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    // The journal stores the entire source, including code that never ran.
+    // Admit only complete calls whose only possible literals are fixed ARIA roles.
+    static CALL: LazyLock<Option<Regex>> = LazyLock::new(|| {
         Regex::new(
-            r#"(?x)
-            \.(?:
-                (?:getByRole|getByLabel|getByText|getByTestId|locator)\(\s*['"][\w\x20.\x23-]+['"]
-                    (?:\s*,\s*\{\s*name:\s*['"][\w\x20.-]+['"]\s*\})?
-                | goto\(\s*['"]https?://[\w.:-]+(?:/[\w./-]*)?['"]
-            )\s*\)
+            r#"(?x-u)
+            \A (?:return[\x20\t]+)? (?:await\s+)? page \s* \. \s*
+            (?:
+                title | ariaSnapshot
+                | getByRole \s* \( \s*
+                    (?: 'link' | "link" | 'button' | "button" | 'checkbox' | "checkbox" )
+                  \s* \) \s* \. \s* (?: click | count | isVisible )
+            ) \s* \( \s* \) \z
         "#,
         )
         .ok()
     });
-    let (Some(argument), Some(private)) = (ARGUMENT.as_ref(), PRIVATE.as_ref()) else {
+    let Some(call) = CALL.as_ref() else {
         return false;
     };
-    // Inspect literal contents before allowing the surrounding selector or URL syntax.
-    !private.is_match(code)
-        && !argument
-            .replace_all(code, "")
-            .contains(['\'', '"', '\x60', '/', '\\'])
+    let code = code.trim_ascii();
+    code.strip_suffix(';')
+        .unwrap_or(code)
+        .split(';')
+        .all(|statement| call.is_match(statement.trim_ascii()))
 }
 
 #[cfg(test)]
@@ -76,8 +72,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn free_text_and_unclassified_input_are_never_journaled() {
+    fn only_known_reads_and_role_actions_are_journaled() {
         for code in [
+            "return await page.title()",
+            "return await page.ariaSnapshot()",
+            "await page.getByRole('link').click()",
+            "await page.getByRole(\"button\").click();\nreturn page.title();",
+            "  return await page.getByRole( 'checkbox' ).isVisible( );\n",
+            "await page.getByRole('button').count()",
+        ] {
+            let saved = entry(&[], &DispatchId::new(), 1, code, false);
+            assert_eq!(saved.as_ref().map(|row| row.code.as_str()), Some(code));
+        }
+    }
+
+    #[test]
+    fn private_literals_or_unknown_syntax_anywhere_exclude_the_whole_script() {
+        for code in [
+            "",
+            "return 1234",
+            "return 0",
+            "return value",
+            "return await page.unknown()",
+            "await page.title(); return 1234",
+            "return await page.title(); const value = 1",
+            "const value = 1; return await page.title()",
+            "return await page.getByText('Example').count()",
+            "return await page.getByRole('Example').count()",
+            "await page.getByRole('button', { name: 'Save' }).click()",
+            "await page.getByRole('link').click({ timeout: 50 })",
+            "await page.getByRole(role).click()",
+            "await page.getByRole('link\").click()",
+            "return await page.getByTestId('item').count()",
+            "return await page.locator('#item').count()",
+            "return await page.ariaSnapshot({ mode: 'full' })",
+            "await page.goto('https://example.test/'); return await page.ariaSnapshot()",
+            "await page.goto('https://example.test/a2b')",
+            "return await page.title() /* note */",
             "await page.locator('#field').fill(value)",
             "return await page.getByLabel('Password').inputValue()",
             "await page.keyboard.insertText(value)",
@@ -93,14 +124,17 @@ mod tests {
             "return String.fromCharCode(97,98,99)",
             "return await page.evaluate(() => document.cookie)",
         ] {
-            assert!(!safe_source(code));
+            assert!(entry(&[], &DispatchId::new(), 1, code, false).is_none());
         }
-        for code in [
-            "return await page.title()",
-            "await page.goto('https://example.test/'); return await page.ariaSnapshot()",
-            "await page.getByRole('button', { name: 'Save' }).click()",
-        ] {
-            assert!(safe_source(code));
-        }
+    }
+
+    #[test]
+    fn a_disallowed_operation_vetoes_otherwise_safe_source() -> serde_json::Result<()> {
+        let fill = serde_json::from_value(serde_json::json!({
+            "id": "op", "name": "locator.fill", "effect": "write", "startedAt": 0
+        }))?;
+        let code = "return await page.title()";
+        assert!(entry(&[fill], &DispatchId::new(), 1, code, false).is_none());
+        Ok(())
     }
 }

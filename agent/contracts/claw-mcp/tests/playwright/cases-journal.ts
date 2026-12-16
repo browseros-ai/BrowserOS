@@ -10,7 +10,7 @@ const safe = 'return await page.title()'
 async function privacy(ctx: CaseContext, enabled: boolean) {
   const root = await mkdtemp(join(ctx.scratchDir, 'journal-'))
   const visit = skillServer(ctx, root, enabled)
-  const markers = Array.from({ length: 5 }, () => crypto.randomUUID())
+  const markers: string[] = Array.from({ length: 5 }, () => crypto.randomUUID())
   const [typed, runtime, returned, details, note] = markers
   const pin = 1000 + Math.floor(Math.random() * 9000)
   const text = `Shelf${crypto.randomUUID().slice(0, 4)}`
