@@ -46,11 +46,13 @@ try { push(window.turnstile?.getResponse()); } catch {}
 let live = false;
 try {
     const ref = widget ?? undefined;
-    // A lone container found as the fallback may carry another sitekey: it names nothing then.
+    // A container under another sitekey may hold the passed token getResponse() reads: then
+    // nothing names ours.
     const named = !!widget && widget.getAttribute('data-sitekey') === args.sitekey;
     const ours = named
         ? widgets.filter(e => e.getAttribute('data-sitekey') === args.sitekey).length === 1
-        : document.querySelectorAll('input[name="cf-turnstile-response"]').length <= 1;
+        : !widgets.some(e => (e.getAttribute('data-sitekey') ?? args.sitekey) !== args.sitekey)
+            && document.querySelectorAll('input[name="cf-turnstile-response"]').length <= 1;
     const own = window.turnstile.getResponse(ref)?.trim();
     live = ours && !!own && tokens.every(token => token === own) && window.turnstile.isExpired(ref) === false;
 } catch {}
@@ -1961,6 +1963,16 @@ mod tests {
             (vec!["own"], "own", false, vec!["test-key"], true),
             // A passed container under another sitekey, beside the challenge's explicit widget.
             (vec!["", "own"], "own", false, vec!["other-key"], false),
+            // The challenge's widget holds no field and a passed widget under another sitekey does.
+            (vec!["own"], "own", false, vec!["other-key"], false),
+            (vec![], "own", false, vec!["other-key"], false),
+            (
+                vec!["own"],
+                "own",
+                false,
+                vec!["test-key", "other-key"],
+                true,
+            ),
             // Two containers share the sitekey, so the one found may not be the challenge's.
             (
                 vec!["", "own"],
