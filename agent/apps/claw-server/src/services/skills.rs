@@ -1081,7 +1081,7 @@ fn merge_playwright_save(
     input: &CreateSkill,
     supplied: SuppliedSections,
 ) -> AppResult<String> {
-    use flow::prose::{learned_notes, prose_steps, section_lines};
+    use flow::prose::{learned_notes, section_lines};
 
     // Only an explicit save with a nonblank step converts a legacy skill. Patch the
     // metadata in place so even its recording line, continuations and line endings survive.
@@ -1095,17 +1095,16 @@ fn merge_playwright_save(
         };
     }
     if legacy {
-        checked_sections(existing, true)?;
+        checked_sections(existing, SectionEdit::Convert)?;
     }
     if !supplied.steps {
-        let mut lines = section_lines(existing, STEPS_HEADING).peekable();
-        if let Some(&first) = lines.peek()
-            && (is_run_instruction(name, first) || first == catalog_mark_step(name))
-        {
-            lines.next();
-        }
-        let steps = lines.collect::<Vec<_>>().join("\n");
-        let steps = steps.trim_matches('\n');
+        let mut lines = step_lines(existing).peekable();
+        lines.next_if(|line| {
+            let first = line.trim_end_matches(['\r', '\n']);
+            is_run_instruction(name, first) || first == catalog_mark_step(name)
+        });
+        let steps = lines.collect::<String>();
+        let steps = steps.trim_matches(['\r', '\n']);
         if !steps.is_empty() {
             let end = generated
                 .find("\n## Learned from past runs\n")
@@ -1123,27 +1122,8 @@ fn merge_playwright_save(
     }
     let saved = keep_hand_written(name, &generated, existing);
     if legacy {
-        // A generated heading can land inside a fenced preamble when sections move.
-        checked_sections(&saved, true)?;
-        // The reader numbers the first line of a step. Indented continuations
-        // must survive in the file without introducing another step or section.
-        let titles = input
-            .steps
-            .iter()
-            .filter(|step| !step.trim().is_empty())
-            .filter_map(|step| step.lines().next());
-        let continuations_kept = input.steps.iter().enumerate().all(|(i, step)| {
-            !step.contains('\n')
-                || step.trim().is_empty()
-                || (step.lines().skip(1).all(|line| {
-                    line.starts_with([' ', '\t']) && !line.trim_start().starts_with("## ")
-                }) && saved.contains(&format!("\n{}. {step}\n", i + 1)))
-        });
-        if !continuations_kept || !prose_steps(&saved).iter().map(String::as_str).eq(titles) {
-            return Err(AppError::conflict(
-                "The save is ambiguous. Check ## Steps in SKILL.md. Reword each step on one line or indent its continuation.",
-            ));
-        }
+        verify_conversion_steps(name, &saved, &input.steps)?;
+        checked_sections(&saved, SectionEdit::Rendered)?;
         let expected = if supplied.learned_notes {
             &input.learned_notes
         } else {
@@ -1154,12 +1134,90 @@ fn merge_playwright_save(
     Ok(saved)
 }
 
+fn step_lines(body: &str) -> impl Iterator<Item = &str> {
+    body.split_inclusive('\n')
+        .skip_while(|line| line.trim() != STEPS_HEADING)
+        .skip(1)
+        .take_while(|line| !line.trim_start().starts_with("## "))
+}
+
+// The reader returns trimmed titles. Compare the numbered bytes separately so
+// an identical example in another section cannot mask a missing continuation.
+fn verify_conversion_steps(name: &str, body: &str, steps: &[String]) -> AppResult<()> {
+    use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag};
+
+    let invalid = |number| {
+        AppError::conflict(format!(
+            "Step {number} is ambiguous. Put it on one line or indent each continuation. Avoid blank lines, numbered entries, headings and unclosed code fences."
+        ))
+    };
+    let mut section = step_lines(body);
+    let instruction = skill_run_instruction(name, true);
+    if section.next().map(str::trim_end) != Some(instruction.as_str())
+        || section.next().is_none_or(|line| !line.trim().is_empty())
+    {
+        return Err(invalid(1));
+    }
+    let content = section.collect::<String>();
+    let mut remaining = content.as_str();
+    let mut titles = flow::prose::prose_steps(body).into_iter();
+    for (i, step) in steps.iter().enumerate() {
+        let number = i + 1;
+        let item = format!("{number}. {step}");
+        remaining = remaining
+            .strip_prefix(&item)
+            .and_then(|rest| {
+                rest.strip_prefix("\r\n")
+                    .or_else(|| rest.strip_prefix('\n'))
+            })
+            .ok_or_else(|| invalid(number))?;
+        if step.trim().is_empty() {
+            continue;
+        }
+        let mut lines = step.split('\n');
+        if titles.next().as_deref() != lines.next().map(str::trim)
+            || lines.any(|line| {
+                let text = line.trim_start();
+                !line.starts_with([' ', '\t'])
+                    || text.is_empty()
+                    || text.starts_with("## ")
+                    || text
+                        .split_once(". ")
+                        .is_some_and(|(n, _)| n.parse::<u32>().is_ok())
+            })
+        {
+            return Err(invalid(number));
+        }
+        // A closed fence ends before its line break. An implicit end consumes it.
+        if item.contains("```") || item.contains("~~~") {
+            let rendered = format!("{item}\n");
+            if Parser::new(&rendered)
+                .into_offset_iter()
+                .any(|(event, range)| {
+                    matches!(
+                        event,
+                        Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_)))
+                    ) && rendered[range].ends_with('\n')
+                })
+            {
+                return Err(invalid(number));
+            }
+        }
+    }
+    if !remaining.trim_matches(['\r', '\n']).is_empty() || titles.next().is_some() {
+        return Err(invalid(steps.len()));
+    }
+    Ok(())
+}
+
 /// Carries what a person added to `existing` into a freshly `generated` SKILL.md: frontmatter
 /// keys go before the closing fence, text above the first section stays on top, and sections
 /// rendering does not own follow the generated ones.
 fn keep_hand_written(name: &str, generated: &str, existing: &str) -> String {
     let (front, rest) = split_frontmatter(existing);
     let rest = without_flow_guidance(name, &rest);
+    let (generated_front, generated_rest) = split_frontmatter(generated);
+    let playwright = generated_front.contains(&PLAYWRIGHT_MARKER);
     let mut extra_keys = Vec::new();
     let mut keep_key = false;
     for line in front {
@@ -1174,7 +1232,7 @@ fn keep_hand_written(name: &str, generated: &str, existing: &str) -> String {
                 .trim_matches(['"', '\'']);
             keep_key = !GENERATED_KEYS.contains(&key);
         }
-        if keep_key {
+        if keep_key || (playwright && line.trim_start().starts_with('#')) {
             extra_keys.push(line);
         }
     }
@@ -1197,7 +1255,6 @@ fn keep_hand_written(name: &str, generated: &str, existing: &str) -> String {
     if extra_keys.is_empty() && preamble.is_empty() && extra_sections.is_empty() {
         return generated.to_string();
     }
-    let (generated_front, generated_rest) = split_frontmatter(generated);
     let mut out = String::from("---\n");
     for line in generated_front.iter().chain(&extra_keys) {
         out.push_str(line);
@@ -1208,13 +1265,23 @@ fn keep_hand_written(name: &str, generated: &str, existing: &str) -> String {
         out.push_str(preamble);
         out.push_str("\n\n");
     }
-    out.push_str(generated_rest.join("\n").trim_matches('\n'));
+    let crlf = playwright && existing.contains("\r\n");
+    if crlf {
+        out = out.replace('\n', "\r\n");
+    }
+    // Generated steps can have different line endings from the old examples.
+    if playwright && let Some((_, body)) = generated.split_once("\n---\n") {
+        out.push_str(body.trim_matches('\n'));
+    } else {
+        out.push_str(generated_rest.join("\n").trim_matches('\n'));
+    }
     out.push('\n');
-    let sections = extra_sections.join("\n");
+    let newline = if crlf { "\r\n" } else { "\n" };
+    let sections = extra_sections.join(newline);
     if !sections.trim().is_empty() {
         out.push('\n');
-        out.push_str(sections.trim_end_matches('\n'));
-        out.push('\n');
+        out.push_str(sections.trim_end_matches(['\r', '\n']));
+        out.push_str(newline);
     }
     out
 }
@@ -1570,11 +1637,19 @@ fn sync_frontmatter_description(name: &str, body: &str, description: &str) -> St
     lines.concat()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SectionEdit {
+    Notes,
+    Convert,
+    Rendered,
+}
+
 // The reader treats any matching line as a heading. Only replace sections where
 // Markdown agrees, and return the byte range for an in-place notes edit.
-fn checked_sections(body: &str, converting: bool) -> AppResult<std::ops::Range<usize>> {
+fn checked_sections(body: &str, edit: SectionEdit) -> AppResult<std::ops::Range<usize>> {
     use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
+    let converting = edit != SectionEdit::Notes;
     let mut headings = HashMap::new();
     let mut examples = BTreeSet::new();
     let mut item_starts = BTreeSet::new();
@@ -1656,18 +1731,22 @@ fn checked_sections(body: &str, converting: bool) -> AppResult<std::ops::Range<u
         let title = line.trim();
         let heading = headings.get(&start);
         let owned = title == NOTES_HEADING || (converting && title == STEPS_HEADING);
-        if owned && heading != Some(&true) {
+        // Conversion also splits the preamble at the first section boundary.
+        let boundary = line.trim_start().starts_with("## ");
+        if (owned || (converting && boundary)) && heading != Some(&true) {
             return Err(AppError::conflict(format!(
                 "The save is ambiguous. {title} is inside an example. Reword or remove that line in SKILL.md. Indenting it does not help."
             )));
         }
-        if line.trim_start().starts_with("## ") || (!converting && heading.is_some()) {
+        if boundary || (!converting && heading.is_some()) {
             if let Some(section) = &mut notes {
                 section.end = section.end.min(start);
             }
             replacing = owned.then_some(title);
         }
-        if let Some(section) = replacing {
+        if let Some(section) = replacing
+            && !(edit == SectionEdit::Rendered && section == STEPS_HEADING)
+        {
             // Markdown can start a separate list before the reader sees another heading.
             let unowned_item = item_starts.contains(&start)
                 && match section {
@@ -1716,7 +1795,7 @@ fn verify_notes(body: &str, expected: &[String]) -> AppResult<()> {
 }
 
 fn sync_learned_notes(body: &str, notes: &[String]) -> AppResult<String> {
-    let section = checked_sections(body, false)?;
+    let section = checked_sections(body, SectionEdit::Notes)?;
     let mut out = body[..section.start].to_owned();
     if !notes.is_empty() {
         let newline = if body.contains("\r\n") { "\r\n" } else { "\n" };
