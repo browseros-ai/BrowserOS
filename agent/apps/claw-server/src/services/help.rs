@@ -257,6 +257,23 @@ impl HelpRegistry {
             .map(|request| request.entry.clone())
     }
 
+    /// Subscribe before checking for an existing request so a flow cannot miss
+    /// a takeover between checking the session and waiting for change.
+    pub(crate) async fn wait_for_takeover(&self, session: &SessionId) {
+        let mut changes = self.subscribe();
+        loop {
+            if let Some(entry) = self.get(session).await
+                && !entry.resolved.load(Ordering::Acquire)
+                && entry.created.elapsed() < self.max_wait
+            {
+                return;
+            }
+            if changes.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
     /// Hand control back to a waiting agent. Returns true when a pending request was found.
     pub async fn resolve(&self, session: &SessionId, note: Option<String>) -> bool {
         let mut entries = self.entries.lock().await;

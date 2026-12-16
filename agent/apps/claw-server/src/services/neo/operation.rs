@@ -31,6 +31,7 @@ struct OperationPage {
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum OperationEffect {
+    Read,
     Write,
     #[serde(other)]
     Other,
@@ -76,6 +77,24 @@ impl RunOperation {
             result.unwrap_or(&serde_json::Value::Null),
             1,
         ));
+    }
+
+    /// A field's protection and its runtime value are never part of this
+    /// projection. Only admit known navigation, pointer actions and SDK reads.
+    pub(crate) fn permits_journal(&self) -> bool {
+        use OperationName as Op;
+        match self.name {
+            Op::Navigate
+            | Op::NewPage
+            | Op::Back
+            | Op::Forward
+            | Op::Reload
+            | Op::Click
+            | Op::Hover
+            | Op::Close => true,
+            Op::Read | Op::Screenshot | Op::Other => matches!(self.effect, OperationEffect::Read),
+            Op::Host(_) | Op::Fill | Op::Press | Op::Select => false,
+        }
     }
 
     /// An opener has no input tab. Its successful result page is creation proof.
@@ -220,7 +239,7 @@ impl From<neo_trace::OperationRow> for RunOperation {
             }),
             effect: match row.effect {
                 Effect::Write => OperationEffect::Write,
-                Effect::Read => OperationEffect::Other,
+                Effect::Read => OperationEffect::Read,
             },
             delivery: row.delivery.map(|delivery| match delivery {
                 Delivery::Done => OperationDelivery::Done,

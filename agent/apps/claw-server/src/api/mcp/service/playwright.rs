@@ -6,6 +6,7 @@ mod browser;
 mod coverage;
 mod dialect;
 mod host;
+mod journal;
 mod prompt;
 pub(super) mod run;
 #[cfg(test)]

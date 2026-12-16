@@ -46,20 +46,28 @@ pub fn apply(context: ToolObserverContext<'_>) -> BoxFuture<'_, anyhow::Result<(
             context.result.is_error,
         );
         let session = call.session_id.as_str().to_string();
-        let now = now_epoch_ms();
-        let sweep = now - LAST_SWEEP_MS.load(Ordering::Relaxed) > SWEEP_EVERY_MS;
-        if sweep {
-            LAST_SWEEP_MS.store(now, Ordering::Relaxed);
-        }
-        tokio::task::spawn_blocking(move || {
-            if sweep {
-                run_journal::sweep(&dir, RETENTION);
-            }
-            run_journal::append(&dir, &session, &entry)
-        })
-        .await??;
-        Ok(())
+        append(dir, session, entry).await
     })
+}
+
+pub(crate) async fn append(
+    dir: std::path::PathBuf,
+    session: String,
+    entry: JournalEntry,
+) -> anyhow::Result<()> {
+    let now = now_epoch_ms();
+    let sweep = now - LAST_SWEEP_MS.load(Ordering::Relaxed) > SWEEP_EVERY_MS;
+    if sweep {
+        LAST_SWEEP_MS.store(now, Ordering::Relaxed);
+    }
+    tokio::task::spawn_blocking(move || {
+        if sweep {
+            run_journal::sweep(&dir, RETENTION);
+        }
+        run_journal::append(&dir, &session, &entry)
+    })
+    .await??;
+    Ok(())
 }
 
 #[cfg(test)]

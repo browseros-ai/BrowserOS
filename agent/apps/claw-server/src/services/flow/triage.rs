@@ -43,7 +43,7 @@ fn hit_a_wall(handover: &Handover) -> bool {
 }
 
 pub async fn cause(exec: &dyn FlowExec, doc: &FlowDoc, handover: &Handover) -> Cause {
-    if handover.kind == "time_cap" || hit_a_wall(handover) {
+    if matches!(handover.kind.as_str(), "time_cap" | "owner_has_control") || hit_a_wall(handover) {
         return Cause::Transient;
     }
     let failed = handover.step.unwrap_or(1);
@@ -68,7 +68,10 @@ pub async fn cause(exec: &dyn FlowExec, doc: &FlowDoc, handover: &Handover) -> C
         Outcome::Reached | Outcome::VerifiedToCommit { .. } | Outcome::Done { .. } => {
             Cause::InputOnly
         }
-        Outcome::NeedsAgent(replay) if replay.kind == "time_cap" || hit_a_wall(&replay) => {
+        Outcome::NeedsAgent(replay)
+            if matches!(replay.kind.as_str(), "time_cap" | "owner_has_control")
+                || hit_a_wall(&replay) =>
+        {
             Cause::Transient
         }
         Outcome::NeedsAgent(_) => Cause::SiteChanged,
@@ -127,6 +130,7 @@ mod tests {
     fn doc() -> FlowDoc {
         FlowDoc {
             meta: FlowMeta {
+                dialect: Default::default(),
                 name: "neo-x".into(),
                 flow_version: 1,
                 effects: Effects::Write,

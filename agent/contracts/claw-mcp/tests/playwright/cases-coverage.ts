@@ -11,6 +11,7 @@ import { browserScenarios } from './cases-browser'
 import { awaitHelp, requestHelp } from './cases-help'
 import { pursue } from './cases-pursue'
 import { markSkillRun, saveSkill } from './cases-skills'
+import { runSkill } from './cases-ultrafast'
 import { runValue } from './sdk-helpers'
 
 /** Setup binds variables for the ledger example. The observation can read
@@ -309,6 +310,7 @@ const hostScenarios = new Map([
   ['pursue', pursue],
   ['save_skill', saveSkill],
   ['mark_skill_run', markSkillRun],
+  ['run_skill', runSkill],
 ])
 
 for (const [tool, rows] of Object.entries(ledger)) {

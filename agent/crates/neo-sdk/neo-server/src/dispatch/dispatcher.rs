@@ -537,6 +537,8 @@ impl Dispatcher {
         // refusal therefore opens no lazy page, links no tab in the trace and sends nothing.
         // Child calls take this same path: composition must never bypass host permission.
         let decoded = decoded.and_then(|decoded| {
+            #[cfg(feature = "hosted-run")]
+            run.check_write_barrier(&spec)?;
             if run.access().is_some() {
                 read_only_admission(run, &spec, &input, decoded.target().as_ref(), &self.tabs)?;
             }
@@ -903,6 +905,8 @@ impl Dispatcher {
         run: &RunCtx,
         check: &PolicyCheck<'_>,
     ) -> Result<(), OperationError> {
+        #[cfg(feature = "hosted-run")]
+        run.check_write_barrier(check.method)?;
         if let Some(tab) = check.tab {
             sees(run, tab)?;
         }

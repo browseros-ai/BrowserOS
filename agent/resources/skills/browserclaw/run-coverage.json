@@ -511,8 +511,10 @@
   "run_skill": [
     {
       "action": "run_skill",
-      "status": "planned",
-      "method": "neo.runSkill"
+      "status": "host-method",
+      "method": "neo.runSkill",
+      "snippet": "run_skill",
+      "example": "return await neo.runSkill({ name: 'save-book', inputs: { query: 'Dune' } })"
     }
   ],
   "browser_target": [
