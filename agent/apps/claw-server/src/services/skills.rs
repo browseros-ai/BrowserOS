@@ -2128,6 +2128,116 @@ mod tests {
         Ok(())
     }
 
+    fn convert_legacy(
+        original: &str,
+        steps: &[&str],
+        rendered: &[&str],
+    ) -> crate::error::AppResult<String> {
+        let name = "neo-shop";
+        let mut edit = create(name, 0, super::SkillOrigin::Agent);
+        edit.steps = steps.iter().map(|s| s.to_string()).collect();
+        let body = render_skill_markdown(
+            name,
+            &edit.description,
+            &rendered.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            &[],
+            true,
+        );
+        super::merge_playwright_save(
+            name,
+            body,
+            original,
+            &edit,
+            super::SuppliedSections {
+                steps: true,
+                learned_notes: false,
+            },
+        )
+    }
+
+    #[test]
+    fn legacy_notes_conversion_keeps_examples_together_or_refuses() {
+        for sample in [
+            "    # Template\n    ## Example\n    Keep this.",
+            "- Template\n  ## Example\n  Keep this.",
+            "~~~md\n## Another title\nKeep this.\n~~~",
+        ] {
+            let original = format!("{sample}\n\n## Steps\n1. Old.\n");
+            let steps = ["Read the page."];
+            match convert_legacy(&original, &steps, &steps) {
+                Ok(saved) => assert!(saved.contains(sample), "{saved}"),
+                Err(error) => assert!(error.to_string().contains("SKILL.md")),
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_notes_conversion_keeps_standalone_comments() -> anyhow::Result<()> {
+        for eol in ["\n", "\r\n"] {
+            let original = "---\n# First.\nname: neo-shop\n# Second.\ndescription: old\n  # Third.\ntools: browseros-neo\n# Last.\nlicense: MIT\n---\n\n## Steps\n1. Old.\n\n## Personal\nKeep this.  \n".replace('\n',eol);
+            let steps = ["Read the page."];
+            let saved = convert_legacy(&original, &steps, &steps)?;
+            let (front, _) = super::split_frontmatter(&saved);
+            let comments = front
+                .into_iter()
+                .filter(|s| s.trim_start().starts_with('#'))
+                .collect::<Vec<_>>();
+            assert_eq!(comments, ["# First.", "# Second.", "  # Third.", "# Last."]);
+            assert!(saved.ends_with(&format!("## Personal{eol}Keep this.  {eol}")));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_notes_conversion_preserves_numbered_bytes_with_trimmed_titles() -> anyhow::Result<()>
+    {
+        let original = "## Steps\n1. Old.\n";
+        let steps = [" Read.  \n   Continue.  ", "Finish.  "];
+        let saved = convert_legacy(original, &steps, &steps)?;
+        assert_eq!(prose_steps(&saved), ["Read.", "Finish."]);
+        assert!(saved.ends_with("1.  Read.  \n   Continue.  \n2. Finish.  \n"));
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_notes_conversion_checks_only_the_rendered_steps() {
+        let original = "## Steps\n1. Old.\n\n## Example\n~~~\n1. Read.\n   Continue.\n~~~\n";
+        let steps = ["Read.\n   Continue."];
+        for rendered in [
+            "Read.",
+            "Read.\n   Changed.",
+            "Read.\n   Continue.\n   Extra.",
+        ] {
+            assert!(convert_legacy(original, &steps, &[rendered]).is_err());
+        }
+    }
+
+    #[test]
+    fn legacy_notes_conversion_identifies_the_bad_input_step() {
+        for step in [
+            "Read.\n   3. New.",
+            "Read.\n   ## Steps",
+            "Read.\n   ## Example",
+            "Read.\n   ~~~md",
+            "Read.\n   ```\n   Text.",
+            "Read.\nLeft margin.",
+            "Read.\n   \n   Continue.",
+        ] {
+            let steps = ["Open.", step, "Finish."];
+            let Err(error) = convert_legacy("## Steps\n1. Old.\n", &steps, &steps) else {
+                panic!("accepted {step:?}");
+            };
+            let message = error.to_string();
+            assert!(
+                message.contains("Step 2")
+                    && message.contains("one line")
+                    && message.contains("indent")
+                    && !message.contains("SKILL.md"),
+                "{message}"
+            );
+        }
+    }
+
     #[test]
     fn legacy_notes_verify_the_result_with_the_reader() -> anyhow::Result<()> {
         let name = "neo-shop";
