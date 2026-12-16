@@ -2816,6 +2816,55 @@ async fn tests_that_a_failed_agent_settings_save_is_a_500_and_changes_nothing() 
 }
 
 #[tokio::test]
+async fn audit_cleanup_deletes_replay_pictures_with_their_session() -> anyhow::Result<()> {
+    use claw_server::services::screenshots::StepPicture;
+    use tokio::sync::oneshot;
+
+    let app = test_app().await?;
+    let session = "aged-replay";
+    let step = ultrafast_dispatch(
+        "input.click",
+        1_000,
+        5,
+        &json!({}),
+        DispatchId::new(),
+        Some(DispatchId::new()),
+        0,
+    );
+    let id = app
+        .state
+        .audit_log
+        .record_tool_dispatch(in_session(session, step))
+        .await?;
+    let (insert, row) = oneshot::channel();
+    let (camera, jpeg) = oneshot::channel();
+    app.state
+        .screenshots
+        .attach_steps(session.to_owned(), vec![StepPicture { row, jpeg }]);
+    assert!(insert.send(id).is_ok());
+    assert!(camera.send(vec![255, 216, 255]).is_ok());
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !app
+            .state
+            .audit_log
+            .session_owns_screenshot(session, id)
+            .await?
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        anyhow::Ok(())
+    })
+    .await??;
+
+    let path = app.state.screenshots.path_for(session, id);
+    assert!(path.exists());
+    assert_eq!(sweep_history(&app).await?, 1);
+    assert!(!path.exists());
+    assert!(app.state.screenshots.read(session, id).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
 async fn audit_cleanup_runs_and_returns_usage() -> anyhow::Result<()> {
     let app = test_app().await?;
     let (status, _, bytes) = request(

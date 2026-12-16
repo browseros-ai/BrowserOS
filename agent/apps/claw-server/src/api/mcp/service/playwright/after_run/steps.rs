@@ -290,11 +290,8 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn replay_publishes_before_capture_and_expires_with_the_session() -> anyhow::Result<()> {
-        use crate::{
-            api::{http::audit::sweep_audit_retention, mcp::test_support::tool_call},
-            services::audit::tests::event,
-        };
+    async fn replay_publishes_before_capture_and_checks_session_ownership() -> anyhow::Result<()> {
+        use crate::{api::mcp::test_support::tool_call, services::audit::tests::event};
         use tokio::time::{Duration, Instant, timeout};
 
         let state = tool_call("run", json!({})).await?.state;
@@ -331,12 +328,6 @@ mod tests {
         .await??;
         assert_eq!(state.screenshots.read("s1", id).await?, bytes);
         assert!(state.screenshots.read("other", id).await.is_err());
-
-        let future = crate::clock::now_epoch_ms() + 8 * 86_400_000;
-        let swept = sweep_audit_retention(&state, future).await?;
-        assert_eq!(swept.screenshots_deleted, 1);
-        assert!(!state.screenshots.path_for("s1", id).exists());
-        assert!(state.screenshots.read("s1", id).await.is_err());
         Ok(())
     }
 

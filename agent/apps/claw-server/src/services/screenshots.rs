@@ -125,15 +125,16 @@ mod tests {
     use super::safe_session_key;
 
     #[tokio::test]
-    async fn a_picture_arriving_after_session_deletion_leaves_no_file() -> anyhow::Result<()> {
-        let state = crate::api::mcp::test_support::tool_call("run", serde_json::json!({}))
-            .await?
-            .state;
-        let event = crate::services::audit::tests::event("s1", "input.fill");
-        let id = state.audit_log.record_tool_dispatch(event.input).await?;
-        state.audit_log.delete_sessions(&["s1".to_owned()]).await?;
-        state.screenshots.attach("s1", id, &[1, 2, 3]).await?;
-        assert!(!state.screenshots.path_for("s1", id).exists());
+    async fn a_picture_without_a_live_dispatch_leaves_no_file() -> anyhow::Result<()> {
+        use crate::db::{AuditLog, Database};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir()?;
+        let db = Database::open(dir.path().join("audit.db")).await?;
+        let service =
+            super::ScreenshotService::new(dir.path().join("shots"), Arc::new(AuditLog::new(db)));
+        service.attach("expired", 1, &[1, 2, 3]).await?;
+        assert!(!service.path_for("expired", 1).exists());
         Ok(())
     }
 
