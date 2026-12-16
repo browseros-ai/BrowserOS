@@ -506,8 +506,7 @@ impl<'a> EntryRun<'a> {
         let burst = input
             .send_planned_on(sent, self.scope, planned, steps, session)
             .await;
-        // On the wire once sent, whatever its reply.
-        self.set_typed(at, text.char_count());
+        self.record_typed(input, at, text.char_count());
         burst.map_err(|failure| self.burst_stop(&failure))
     }
 
@@ -561,7 +560,7 @@ impl<'a> EntryRun<'a> {
             let burst = input
                 .send_planned_on(sent, self.scope, planned, steps, session)
                 .await;
-            self.set_typed(at, index + 1);
+            self.record_typed(input, at, index + 1);
             burst.map_err(|failure| self.burst_stop(&failure))?;
         }
         Ok(seen)
@@ -711,8 +710,11 @@ impl<'a> EntryRun<'a> {
             .map_err(|failure| self.burst_stop(&failure))
     }
 
-    fn set_typed(&mut self, at: usize, count: usize) {
-        if let Some(typed) = self.typed.get_mut(at) {
+    /// The first event carries the text. A refusal before key-up still counts the key-down.
+    fn record_typed(&mut self, input: &PageInput, at: usize, count: usize) {
+        if input.private_burst_dispatched()
+            && let Some(typed) = self.typed.get_mut(at)
+        {
             *typed = count;
         }
     }

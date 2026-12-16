@@ -120,7 +120,7 @@ pub(crate) struct PageInput {
     /// What the current burst pressed and has not released, and its unsent rest.
     held: Vec<Held>,
     rest: VecDeque<InputStep>,
-    /// The last event sent, for [`PageInput::repeat_move`].
+    /// The last event sent, for [`Self::repeat_move`] and [`Self::private_burst_dispatched`].
     last: Option<InputEvent>,
     /// Whether the current burst put a mouse button down on the wire, for a caller that must
     /// tell a burst that stopped before its press from one that stopped after it.
@@ -285,6 +285,7 @@ impl PageInput {
         steps: Vec<InputStep>,
         session: &ProtocolSession,
     ) -> Result<(), BurstFailure> {
+        self.last = None;
         let root = mem::replace(&mut self.session, session.clone());
         let burst = self.send_planned(sent, scope, planned, steps).await;
         // A burst that stopped part-way owes its releases on `session`, never on the root
@@ -298,6 +299,11 @@ impl PageInput {
         }
         self.session = root;
         burst
+    }
+
+    /// After [`Self::send_planned_on`], whether it dispatched an event even if the reply failed.
+    pub(crate) fn private_burst_dispatched(&self) -> bool {
+        self.last.is_some()
     }
 
     /// [`PageInput::send_planned`] with the mouse events on `session`, an out-of-process frame's

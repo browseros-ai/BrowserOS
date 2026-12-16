@@ -3162,6 +3162,99 @@ async fn tests_that_a_lock_before_keyup_counts_the_digit_already_sent() -> TestR
     bench.close(opened).await
 }
 
+/// The host has marked the entry sent, but a lock at the first dispatch stops the text.
+async fn check_lock_before_first_dispatch(keys: bool) -> TestResult {
+    let bench = Bench::start().await?;
+    let opened = bench
+        .open("/private/moved.html?mode=stay", Place::Front)
+        .await?;
+    let box_ref = bench.r#ref(&opened, "textbox", "Verification code").await?;
+    // Ask 3 guards insertText. With keys it precedes the focus check and ask 4 guards keydown.
+    let env = bench.host(&opened).locked_at(if keys { 4 } else { 3 });
+    let field = Field::new(&box_ref, &bench.page_origin);
+    let field = if keys { field.keys() } else { field };
+    bench.recording.take();
+    let entry = bench.enter(&env, &opened, vec![field.with(CODE)?]).await;
+    let calls = bench.recording.take();
+    assert!(calls.is_empty(), "unexpected input calls: {}", calls.len());
+    assert!(bench.value(&opened, &box_ref).await?.is_empty());
+    assert_eq!(entry.typed, vec![0], "no input sent and the box is empty");
+    assert_eq!(entry.outcome, EntryOutcome::Refused);
+    assert_eq!(code(&entry), Some("owner_has_control"));
+    let error = entry.error.as_ref().ok_or("missing host refusal")?;
+    assert_eq!(error.owner, ErrorOwner::Host);
+    assert!(!error.retryable);
+    assert!(env.was_sent());
+    assert_eq!(entry.delivery, Delivery::Done);
+    bench.close(opened).await
+}
+
+#[tokio::test]
+#[ignore = "needs BrowserOS with CDP on BROWSEROS_CDP_PORT"]
+async fn tests_that_a_lock_before_keydown_counts_no_characters() -> TestResult {
+    check_lock_before_first_dispatch(true).await
+}
+
+#[tokio::test]
+#[ignore = "needs BrowserOS with CDP on BROWSEROS_CDP_PORT"]
+async fn tests_that_a_lock_before_insert_text_counts_no_characters() -> TestResult {
+    check_lock_before_first_dispatch(false).await
+}
+
+#[tokio::test]
+#[ignore = "needs BrowserOS with CDP on BROWSEROS_CDP_PORT"]
+async fn tests_that_a_lock_before_second_keydown_counts_only_the_first_digit() -> TestResult {
+    let bench = Bench::start().await?;
+    let opened = bench
+        .open("/private/moved.html?mode=stay", Place::Front)
+        .await?;
+    let box_ref = bench.r#ref(&opened, "textbox", "Verification code").await?;
+    let env = bench.host(&opened).locked_at(7);
+    let field = Field::new(&box_ref, &bench.page_origin).keys().with(CODE)?;
+    bench.recording.take();
+    let entry = bench.enter(&env, &opened, vec![field]).await;
+    let calls = bench.recording.take();
+    let events: Vec<_> = calls.iter().map(|call| call.kind.as_deref()).collect();
+    assert_eq!(events, [Some("keyDown"), Some("keyUp")]);
+    let value = bench.value(&opened, &box_ref).await?;
+    assert!(value.chars().eq(CODE.chars().take(1)));
+    assert_eq!(entry.typed, vec![1]);
+    assert_eq!(entry.outcome, EntryOutcome::Uncertain);
+    assert_eq!(code(&entry), Some("owner_has_control"));
+    assert_eq!(entry.delivery, Delivery::Done);
+    bench.close(opened).await
+}
+
+/// A missing protocol reply cannot tell us whether the text landed.
+#[tokio::test]
+#[ignore = "needs BrowserOS with CDP on BROWSEROS_CDP_PORT"]
+async fn tests_that_a_missing_insert_reply_counts_the_dispatched_text() -> TestResult {
+    let bench = Bench::start().await?;
+    let opened = bench
+        .open("/private/moved.html?mode=stay", Place::Front)
+        .await?;
+    let box_ref = bench.r#ref(&opened, "textbox", "Verification code").await?;
+    let env = bench.host(&opened);
+    let field = Field::new(&box_ref, &bench.page_origin).with(CODE)?;
+    bench.recording.take();
+    bench.recording.fail("Input.insertText", Failing::Hang);
+    let request = EntryRequest {
+        tab: opened.page.tab,
+        url: None,
+        fields: vec![field],
+        deadline: Instant::now() + Duration::from_secs(3),
+    };
+    let entry = bench.live.playwright.enter_privately(&env, request).await;
+    let calls = bench.recording.take();
+    assert!(matches!(calls.as_slice(), [call] if call.method == "Input.insertText"));
+    assert_eq!(entry.typed, vec![CODE.chars().count()]);
+    assert_eq!(code(&entry), Some("run_timeout"));
+    assert_eq!(entry.outcome, EntryOutcome::Uncertain);
+    assert_eq!(entry.delivery, Delivery::Unknown);
+    assert_eq!(entry.error.map(|error| error.retryable), Some(false));
+    bench.close(opened).await
+}
+
 /// The entry ends by its own deadline and still answers.
 #[tokio::test]
 #[ignore = "needs BrowserOS with CDP on BROWSEROS_CDP_PORT"]
