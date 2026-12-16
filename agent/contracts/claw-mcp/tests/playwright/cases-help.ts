@@ -1,6 +1,9 @@
 /** Drive help through the MCP script and the same HTTP routes the cockpit uses. */
 import { expect } from 'bun:test'
 import assert from 'node:assert/strict'
+import { readdir, readFile } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { apiGet, expectError, waitUntil } from '../helpers'
 import type { McpSession } from '../mcp-client'
 import type { ContractServer } from '../rust-server'
@@ -29,13 +32,13 @@ async function openRequest(server: ContractServer, mcp: McpSession) {
   return { id: request.requestId, request }
 }
 
-async function handBack(mcp: McpSession) {
+async function handBack(mcp: McpSession, note?: string) {
   const response = await fetch(
     `${mcp.baseUrl}/api/v1/sessions/${mcp.sessionId}/help/resolve`,
     {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ note: 'private handback note' }),
+      body: JSON.stringify({ note }),
       signal: AbortSignal.timeout(10_000),
     },
   )
@@ -43,31 +46,61 @@ async function handBack(mcp: McpSession) {
   expect(await response.json()).toEqual({ resolved: true })
 }
 
+async function checkTrace(server: ContractServer, ...markers: string[]) {
+  const dir = resolve(server.homeDir, '../browserclaw/claw-sdk')
+  const files = (await readdir(dir)).filter((file) =>
+    file.startsWith('trace.db'),
+  )
+  assert(files.includes('trace.db'))
+  for (const file of files) {
+    const bytes = await readFile(join(dir, file))
+    for (const marker of markers) {
+      assert(!bytes.includes(marker), `hand-back note persisted in ${file}`)
+    }
+  }
+}
+
 export async function requestHelp(ctx: CaseContext, example: string) {
   const mcp = await ctx.openSession('help-live')
   expect((await mcp.listTools())[0].description).toContain('neo.requestHelp')
   const tab = await openHostPage(mcp, ctx.fixture('/form.html'))
-  const pending = mcp.callTool('run', { code: example })
-  await waitUntil(
-    async () => !!(await openRequest(ctx.server, mcp)),
-    'cockpit request',
-  )
-  const help = await openRequest(ctx.server, mcp)
-  assert(help)
+  const request = async (note?: string) => {
+    const pending = mcp.callTool('run', { code: example })
+    await waitUntil(
+      async () => !!(await openRequest(ctx.server, mcp)),
+      'cockpit request',
+    )
+    const help = await openRequest(ctx.server, mcp)
+    assert(help)
+    await handBack(mcp, note)
+    return { ...help, reply: await pending }
+  }
+  const marker = crypto.randomUUID()
+  const note = `${marker}\n"quoted" \\ \`throw new Error()\``
+  const help = await request(note)
   expect(help.request).toMatchObject({
     reason: 'Sign in to continue',
     kind: 'login',
     browserTabId: tab,
   })
-  await handBack(mcp)
-  expect(await pending).toMatchObject({
-    structuredContent: { value: { requestId: help.id, status: 'resolved' } },
-  })
+  const expected = { requestId: help.id, status: 'resolved', note }
+  assert(
+    isDeepStrictEqual(help.reply.structuredContent?.value, expected),
+    'neo.requestHelp must return the matching note as data',
+  )
+  assert(help.reply.content[0]?.text?.includes(JSON.stringify(note)))
   await checkHostChild(ctx.server, mcp, 'request_human_help', [
     'Sign in to continue',
     help.id,
-    'private handback note',
+    marker,
   ])
+  const next = await request()
+  expect(next.id).not.toBe(help.id)
+  expect(next.reply.structuredContent?.value).toEqual({
+    requestId: next.id,
+    status: 'resolved',
+  })
+  await checkTrace(ctx.server, marker)
 }
 
 // The help request stays open when a run times out. Both scripts name the other
@@ -107,24 +140,37 @@ export async function awaitHelp(ctx: CaseContext, example: string) {
     interrupted(second, first),
   ])
   expect(a).not.toBe(b)
+  const note = crypto.randomUUID()
   const resumed = runValue({ mcp: first }, example)
-  await handBack(first)
-  expect(await resumed).toEqual({ requestId: a, status: 'resolved' })
+  await handBack(first, note)
+  assert(
+    isDeepStrictEqual(await resumed, {
+      requestId: a,
+      status: 'resolved',
+      note,
+    }),
+    'neo.awaitHelp must return the matching note in a later run',
+  )
   expect((await openRequest(ctx.server, second))?.id).toBe(b)
-  await handBack(second)
-  expect(
-    await runValue(
-      { mcp: second },
-      `return await neo.awaitHelp(${JSON.stringify(b)})`,
-    ),
-  ).toEqual({ requestId: b, status: 'resolved' })
-  for (const mcp of [first, second]) {
-    await checkHostChild(ctx.server, mcp, 'await_human_help', [
-      a,
-      b,
-      'private handback note',
-    ])
-  }
+  const otherNote = crypto.randomUUID()
+  const secrets = [a, b, note, otherNote]
+  await checkHostChild(ctx.server, first, 'await_human_help', secrets)
+  await handBack(second, otherNote)
+  const byId = `return await neo.awaitHelp(${JSON.stringify(b)})`
+  expect(await runValue({ mcp: first }, byId)).toEqual({
+    requestId: b,
+    status: 'timed_out',
+  })
+  assert(
+    isDeepStrictEqual(await runValue({ mcp: second }, byId), {
+      requestId: b,
+      status: 'resolved',
+      note: otherNote,
+    }),
+    'only the owning session can consume the note by requestId',
+  )
+  await checkHostChild(ctx.server, second, 'await_human_help', secrets)
+  await checkTrace(ctx.server, note, otherNote)
 }
 
 async function setHelp(mcp: McpSession, enabled: boolean) {

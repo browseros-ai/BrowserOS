@@ -190,6 +190,11 @@ mod tests {
 
     #[tokio::test]
     async fn one_chunk_then_a_later_run_waits_only_for_its_session() -> anyhow::Result<()> {
+        wait_across_runs(None).await?;
+        wait_across_runs(Some("use the second tab")).await
+    }
+
+    async fn wait_across_runs(note: Option<&str>) -> anyhow::Result<()> {
         let call = test_support::tool_call_with_behavior(
             "run",
             json!({}),
@@ -226,6 +231,7 @@ mod tests {
         assert!(before.elapsed() >= HELP_WAIT_CHUNK);
         tokio::time::resume();
         assert_eq!(reply["status"], "waiting");
+        assert!(reply.get("note").is_none());
         assert!(reply["requestId"].is_string());
         assert!(
             service
@@ -256,15 +262,26 @@ mod tests {
             .agent_settings
             .set_human_help(HumanHelp::On)
             .await?;
-        assert!(service.state.help.resolve(started.session.id(), None).await);
+        assert!(
+            service
+                .state
+                .help
+                .resolve(started.session.id(), note.map(str::to_owned))
+                .await
+        );
+        assert!(
+            second
+                .call("neo.awaitHelp", json!("stale-id"), None, operation())
+                .await
+                .is_err()
+        );
         let resolved = second
             .call("neo.awaitHelp", Value::Null, None, operation())
             .await
             .map_err(anyhow::Error::msg)?;
-        assert_eq!(
-            resolved,
-            json!({"requestId": reply["requestId"], "status":"resolved"})
-        );
+        assert_eq!(resolved["requestId"], reply["requestId"]);
+        assert_eq!(resolved["status"], "resolved");
+        assert!(resolved.get("note") == note.map(|text| json!(text)).as_ref());
         assert!(service.state.help.get(started.session.id()).await.is_none());
         assert_eq!(started.session.active_dispatch_count().await, 0);
         Ok(())
