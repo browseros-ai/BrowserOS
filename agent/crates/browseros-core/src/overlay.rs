@@ -208,13 +208,36 @@ async fn call<T: serde::de::DeserializeOwned>(
     .ok()?
 }
 
+/// The one dispatch the desktop host is about to send. Physical key codes
+/// identify key events without passing typed text to the overlay.
+#[derive(Clone, Copy, Serialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum Dispatch {
+    Pointer,
+    KeyDown { code: &'static str },
+    KeyUp { code: &'static str },
+    BeforeInput,
+}
+
+/// Keep the other input devices held during a Playwright dispatch.
+pub async fn yield_dispatch(session: &ProtocolSession, dispatch: Dispatch) -> Yield {
+    start_yield(session, Some(dispatch)).await
+}
+
 /// Lowers the shield for neo's next input. A page that does not answer reads as no overlay,
 /// so neo is never blocked by a shield it cannot lower; the page's own safety timer raises
 /// it again.
 pub async fn yield_input(session: &ProtocolSession) -> Yield {
+    start_yield(session, None).await
+}
+
+async fn start_yield(session: &ProtocolSession, dispatch: Option<Dispatch>) -> Yield {
     let expiry = timeouts::OVERLAY_YIELD_EXPIRY.as_millis();
+    let permit = dispatch
+        .map(|input| format!(",{}", json!(input)))
+        .unwrap_or_default();
     let expression = format!(
-        "(()=>{{try{{const o={API};return o?o.yieldInput({expiry}):'absent';}}catch(_){{return 'absent';}}}})()"
+        "(()=>{{try{{const o={API};return o?o.yieldInput({expiry}{permit}):'absent';}}catch(_){{return 'absent';}}}})()"
     );
     match call::<Value>(session, &expression).await {
         Some(Value::Number(id)) => id.as_u64().map_or(Yield::Absent, Yield::Yielded),

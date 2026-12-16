@@ -185,11 +185,23 @@ export const overlayCases: ContractCase[] = [
           } else {
             expectOk(await pending)
             expect(await person.read(value)).toBe('abcdefghij')
+            expect(await person.read('window.shieldedKeys')).toBe(10)
+            expectOk(
+              await owner.callTool('run', {
+                code: `const p = ${target(tab)};
+                await p.keyboard.press('ArrowLeft');
+                await p.keyboard.insertText('é');
+                await p.keyboard.press('Escape');`,
+              }),
+            )
+            expect(
+              await person.read(`[window.arrowKeys, ${value}, !!${overlay}]`),
+            ).toEqual([1, 'abcdefghiéj', true])
           }
         } finally {
           person.close()
           await owner.close()
-          await pending
+          await Promise.allSettled([pending])
         }
       },
     }),

@@ -741,7 +741,7 @@ impl<'a> PointerRunner<'a> {
                 },
                 None => own.insert(input::hold(self.scope, self.page).await?),
             };
-            input.yield_overlay(self.scope).await?;
+            input.yield_pointer(self.scope).await?;
             let (mut page_point, browser_mapped, mut own_point) =
                 match self.place(located, pin, measured, action).await? {
                     Placed::At {

@@ -156,16 +156,27 @@ impl PageInput {
     }
 
     /// Pointer placement and its hit tests must see the page below the shield.
-    pub(crate) async fn yield_overlay(
+    pub(crate) async fn yield_pointer(
         &mut self,
         scope: &OpScope<'_>,
+    ) -> Result<(), PlaywrightError> {
+        self.yield_overlay(scope, overlay::Dispatch::Pointer).await
+    }
+
+    async fn yield_overlay(
+        &mut self,
+        scope: &OpScope<'_>,
+        dispatch: overlay::Dispatch,
     ) -> Result<(), PlaywrightError> {
         let Some(session) = scope.overlay_session() else {
             return Ok(());
         };
+        if !matches!(dispatch, overlay::Dispatch::Pointer) {
+            self.restore_overlay().await;
+        }
         if self.tab.pending_overlay_resume.is_none() {
             let drawing = session.clone();
-            let reply = async move { overlay::yield_input(&drawing).await }
+            let reply = async move { overlay::yield_dispatch(&drawing, dispatch).await }
                 .boxed()
                 .shared();
             self.tab.pending_overlay_resume = Some(OverlayYield {
@@ -348,7 +359,7 @@ impl PageInput {
         _sent: &Sent<'_>,
         scope: &OpScope<'_>,
     ) -> Result<(), BurstFailure> {
-        self.yield_overlay(scope)
+        self.yield_pointer(scope)
             .await
             .map_err(BurstFailure::Refused)?;
         let Some(event) = self.last.as_ref().filter(|event| event.is_mouse_move()) else {
@@ -372,8 +383,16 @@ impl PageInput {
     async fn drain(&mut self, scope: &OpScope<'_>, count: usize) -> Result<(), BurstFailure> {
         for _ in 0..count {
             // Recheck before popping: a refused release still belongs to owed().
-            if matches!(self.rest.front(), Some(InputStep::Dispatch(_))) {
-                self.yield_overlay(scope)
+            if let Some(InputStep::Dispatch(event)) = self.rest.front() {
+                let permit = match event.hold() {
+                    Some(Hold::Press(Held::Key(code))) => overlay::Dispatch::KeyDown { code },
+                    Some(Hold::Release(Held::Key(code))) => overlay::Dispatch::KeyUp { code },
+                    _ if matches!(event, InputEvent::InsertText(_)) => {
+                        overlay::Dispatch::BeforeInput
+                    }
+                    _ => overlay::Dispatch::Pointer,
+                };
+                self.yield_overlay(scope, permit)
                     .await
                     .map_err(BurstFailure::Refused)?;
             }
