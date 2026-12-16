@@ -701,7 +701,11 @@ return await page.title()`,
         )
         assert.deepEqual(
           displayed.steps.map((step) => step.sentence),
-          ['Opened a new page', 'Typed into the page', 'Read the page'],
+          [
+            'Navigated in the current tab',
+            'Typed into the page',
+            'Read the page',
+          ],
         )
         return true
       }, 'one run parent and three redacted child steps in the cockpit session')
