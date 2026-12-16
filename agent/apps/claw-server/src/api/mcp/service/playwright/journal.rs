@@ -41,7 +41,7 @@ fn safe_source(code: &str) -> bool {
     if is_flow_script(code) || browseros_mcp::tools::sensitive::source_may_hold_secrets(code) {
         return false;
     }
-    // The journal stores the entire source, including code that never ran.
+    // Source can include code that never ran. Check it before truncation.
     // Admit only complete calls whose only possible literals are fixed ARIA roles.
     static CALL: LazyLock<Option<Regex>> = LazyLock::new(|| {
         Regex::new(
