@@ -263,9 +263,10 @@ const guide = Bun.file(
 )
 
 function protocolName(text: string) {
+  // Check all matches so a file upload's Buffer.from cannot mask a later command.
   const protocol =
-    /\b(?:neo\.cdp|(?:Browser|History|Target|Page|Runtime|Network|DOM|Input|Storage|Emulation)\.[a-z]\w*)\b/g
-  return text.match(protocol)?.[0]
+    /\b(?:neo\.cdp|(?:Browser|History|Target)\.\w+|[A-Z]\w*\.[a-z]\w*)\b/g
+  return text.match(protocol)?.find((name) => name !== 'Buffer.from')
 }
 
 export const coverageCases: ContractCase[] = [

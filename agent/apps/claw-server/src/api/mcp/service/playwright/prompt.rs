@@ -49,6 +49,10 @@ impl Playwright {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
+
+    use regex::Regex;
+
     use super::super::surface::removed_tool_reference;
     use super::*;
 
@@ -63,17 +67,26 @@ mod tests {
         for text in [
             SKILL,
             include_str!("../../../../../../../resources/skills/browserclaw/run-coverage.json"),
+            include_str!("../../../../../tests/fixtures/free_path/playwright-tools.txt"),
+            include_str!(
+                "../../../../../tests/fixtures/free_path/playwright-tools-ultrafast-without-pursue.txt"
+            ),
         ] {
             assert_no_protocol_names(text);
         }
     }
 
     fn protocol_name(text: &str) -> Option<&str> {
-        static PROTOCOL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-            regex::Regex::new(r"\b(?:neo\.cdp|(?:Browser|History|Target|Page|Runtime|DOM|Network|Input|Storage|Fetch|Emulation)\.[a-z]\w*)\b")
+        // Keep the retired namespaces out of guidance and catch Domain.command
+        // in new domains too. The file upload example uses Node's Buffer.from.
+        static PROTOCOL: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"\b(?:neo\.cdp|(?:Browser|History|Target)\.\w+|[A-Z]\w*\.[a-z]\w*)\b")
                 .unwrap_or_else(|error| panic!("invalid protocol matcher: {error}"))
         });
-        PROTOCOL.find(text).map(|hit| hit.as_str())
+        PROTOCOL
+            .find_iter(text)
+            .map(|hit| hit.as_str())
+            .find(|name| *name != "Buffer.from")
     }
 
     fn assert_no_protocol_names(text: &str) {
