@@ -1,6 +1,6 @@
 use super::{PageHoldService, labels};
 use crate::ids::{DispatchId, SessionId};
-use browseros_core::{BrowserSession, PageId, ProtocolSession, TabId};
+use browseros_core::{BrowserSession, PageId, ProtocolSession, TabId, overlay};
 use futures_util::future::BoxFuture;
 use neo_server::hosted::{OverlayGuard, OverlayOp, WorkingOverlay};
 use serde_json::Value;
@@ -31,6 +31,19 @@ struct DrawingSession {
 impl OverlayGuard for DrawingSession {
     fn session(&self) -> &ProtocolSession {
         &self.session
+    }
+}
+
+impl PageHoldService {
+    /// Escape can still be queued in the page when a Pursue decision returns.
+    pub(crate) async fn drain_overlay_events(&self, browser: &BrowserSession, page: &PageId) {
+        if !self.enabled() || !self.holds.lock().await.contains_key(page) {
+            return;
+        }
+        if let Ok(session) = browser.pages.get_session(page.clone()).await {
+            self.handle_reply(page, overlay::beat(&session.session).await)
+                .await;
+        }
     }
 }
 
