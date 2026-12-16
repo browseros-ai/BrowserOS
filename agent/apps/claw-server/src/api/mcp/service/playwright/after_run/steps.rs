@@ -17,15 +17,19 @@ use crate::{
 use browseros_core::TabId;
 use browseros_mcp::token_estimate::TOKEN_ESTIMATOR_VERSION;
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
-/// A run's reply notes and deferred child rows share one deadline. The caller
-/// records the parent first, then publishes these children through the audit actor.
+const ENRICHMENT_TIMEOUT: Duration = Duration::from_secs(3);
+const PUBLICATION_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// The caller adds the notes to the reply and submits the parent before
+/// publishing these child rows. Slow tab lookups must leave time for publication.
 pub(in crate::api::mcp::service::playwright) struct PendingSteps {
     pub notes: Vec<String>,
     events: Vec<AuditEvent>,
-    began: std::time::Instant,
-    deadline: tokio::time::Instant,
 }
 
 impl PendingSteps {
@@ -36,6 +40,7 @@ impl PendingSteps {
         state: &AppState,
         session_id: &str,
     ) {
+        let began = std::time::Instant::now();
         let publish = async {
             state.audit_worker.flush_session(session_id).await?;
             if self.events.is_empty() {
@@ -47,13 +52,13 @@ impl PendingSteps {
             // The actor updates the session's site after appending its steps.
             state.audit_worker.flush_session(session_id).await
         };
-        match tokio::time::timeout_at(self.deadline, publish).await {
+        match tokio::time::timeout(PUBLICATION_TIMEOUT, publish).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => tracing::warn!(%error, "SDK child audit publication skipped"),
             Err(_) => tracing::warn!("SDK child audit publication timed out"),
         }
         tracing::debug!(
-            elapsed_us = u64::try_from(self.began.elapsed().as_micros()).unwrap_or(u64::MAX),
+            elapsed_us = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX),
             "SDK run steps publication completed"
         );
     }
@@ -66,7 +71,6 @@ pub(in crate::api::mcp::service::playwright) async fn prepare(
     parent: &DispatchId,
 ) -> PendingSteps {
     let began = std::time::Instant::now();
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
     let cancel = started.session.child_token();
     // A stopped run can no longer refresh the browser. Preserve its audit rows even
     // when cancellation or a slow link cuts the optional page metadata short.
@@ -95,7 +99,7 @@ pub(in crate::api::mcp::service::playwright) async fn prepare(
     let (notes, pages) = tokio::select! {
         biased;
         () = cancel.cancelled() => Default::default(),
-        result = tokio::time::timeout_at(deadline, enrichment) => result.unwrap_or_default(),
+        result = tokio::time::timeout(ENRICHMENT_TIMEOUT, enrichment) => result.unwrap_or_default(),
     };
     let events = projected_operations(operations)
         .map(|operation| {
@@ -139,12 +143,7 @@ pub(in crate::api::mcp::service::playwright) async fn prepare(
         elapsed_us = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX),
         "SDK run steps projection completed"
     );
-    PendingSteps {
-        notes,
-        events,
-        began,
-        deadline,
-    }
+    PendingSteps { notes, events }
 }
 
 fn site_host(raw: &str) -> Option<String> {
