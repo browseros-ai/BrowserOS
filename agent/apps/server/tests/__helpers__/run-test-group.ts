@@ -4,7 +4,6 @@ import { dirname, resolve } from 'node:path'
 
 const projectRoot = resolve(import.meta.dir, '..', '..')
 const testsRoot = resolve(projectRoot, 'tests')
-const cleanupScript = resolve(testsRoot, '__helpers__/cleanup.sh')
 const testPreloadPath = './tests/__helpers__/test-env.ts'
 const preferredDirectoryGroups = ['agent', 'api', 'tools', 'browser']
 const ignoredDirectories = new Set(['__fixtures__', '__helpers__', '_helpers'])
@@ -137,7 +136,6 @@ function runAtomicGroup(group: string): number {
       `Unknown test group "${group}". Available groups: ${listAvailableGroupNames().join(', ')}`,
     )
   }
-  runCommand(['bash', cleanupScript], `Cleaning up test resources for ${group}`)
   const junitPath = process.env.BROWSEROS_JUNIT_PATH?.trim()
   const cmd = buildTestCommand(targets, junitPath)
   return runCommand(cmd, `Running ${group} tests`)
