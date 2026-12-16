@@ -1,8 +1,12 @@
 use std::{
-    collections::{HashMap, hash_map::Entry},
+    collections::{HashMap, hash_map::DefaultHasher, hash_map::Entry},
+    hash::{Hash, Hasher},
     sync::{Arc, Mutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
+
+/// How long Turnstile keeps a token valid.
+const TOKEN_LIFE: Duration = Duration::from_secs(300);
 
 use super::types::{CaptchaKind, SolveStep};
 
@@ -18,6 +22,8 @@ pub struct ActiveSolve {
 #[derive(Default)]
 pub struct TabReservations {
     active: Mutex<HashMap<u32, ActiveSolve>>,
+    /// Live tokens already passed as solved, by hash, for their life.
+    passed: Mutex<HashMap<u64, Instant>>,
 }
 
 impl TabReservations {
@@ -119,6 +125,20 @@ impl SolveLease {
             active.kind = kind;
             active.step = step;
         }
+    }
+    /// True the first time a live token is passed as solved. Seen live again, the page still
+    /// asks after it, so the site may have used or refused it and the caller solves fresh.
+    pub(crate) fn first_pass(&self, token: &str) -> bool {
+        let mut hasher = DefaultHasher::new();
+        token.hash(&mut hasher);
+        let now = Instant::now();
+        let mut passed = self
+            .reservations
+            .passed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        passed.retain(|_, at| now.duration_since(*at) < TOKEN_LIFE);
+        passed.insert(hasher.finish(), now).is_none()
     }
     pub fn page(&self) -> u32 {
         self.page

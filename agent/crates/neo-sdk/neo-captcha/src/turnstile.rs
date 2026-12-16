@@ -396,7 +396,10 @@ async fn run<P: CaptchaPage, B: CaptchaBackend>(
     }
     // The widget passed before this call: the page needs nothing more, and a paid token would only
     // replace a good one.
-    if !prior.is_empty() && flag(&initial, "live") {
+    if flag(&initial, "live")
+        && let Some(own) = prior.0.iter().next()
+        && ctx.lease.first_pass(own)
+    {
         attempt(ctx, result, SolveMethod::AutoPass, SolveStep::AutoPass, 1);
         return Ok(passed(result));
     }
@@ -1008,7 +1011,25 @@ mod tests {
         budget: Duration,
         forced_method: Option<super::super::config::ForcedMethod>,
     ) -> anyhow::Result<(FlowResult, Vec<super::super::types::CaptchaEvent>)> {
-        let reservations = Arc::<TabReservations>::default();
+        run_on(
+            &Arc::default(),
+            page,
+            backend,
+            cancel,
+            budget,
+            forced_method,
+        )
+        .await
+    }
+
+    async fn run_on(
+        reservations: &Arc<TabReservations>,
+        page: &FakePage,
+        backend: &FakeBackend,
+        cancel: &CancellationToken,
+        budget: Duration,
+        forced_method: Option<super::super::config::ForcedMethod>,
+    ) -> anyhow::Result<(FlowResult, Vec<super::super::types::CaptchaEvent>)> {
         let lease = reservations
             .try_reserve(42, "cap_test")
             .map_err(|_| anyhow::anyhow!("unexpected busy page"))?;
@@ -1891,6 +1912,28 @@ mod tests {
         assert_eq!(result.paid_tasks, 0);
         assert!(page.state().applied_tokens.is_empty());
         assert!(page.state().clicks.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tests_that_a_live_token_asked_about_again_is_solved_fresh() -> anyhow::Result<()> {
+        let page = FakePage::default();
+        {
+            let mut state = page.state();
+            state.tokens = vec!["used-token".into()];
+            state.live = true;
+        }
+        let backend = FakeBackend::tokens(&["minted-fresh-token"]);
+        let reservations = Arc::<TabReservations>::default();
+        let cancel = CancellationToken::new();
+        let budget = Duration::from_secs(120);
+        let (first, _) = run_on(&reservations, &page, &backend, &cancel, budget, None).await?;
+        assert_eq!(first.reason, SolveReason::AutoPassed);
+        // The site used or refused it but the page still holds it: a second call buys fresh.
+        let (second, _) = run_on(&reservations, &page, &backend, &cancel, budget, None).await?;
+        assert_eq!(second.method, SolveMethod::Token);
+        assert_eq!(backend.tasks().len(), 1);
+        assert_eq!(page.state().applied_tokens, vec!["minted-fresh-token"]);
         Ok(())
     }
 
