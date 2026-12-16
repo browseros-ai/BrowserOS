@@ -28,7 +28,6 @@ enum Replacement {
     #[serde(rename = "playwright", alias = "built-in", alias = "host-method")]
     Reachable {
         example: String,
-        #[cfg(test)]
         method: String,
         #[cfg(test)]
         snippet: String,
@@ -85,6 +84,15 @@ pub(super) fn refusal(name: &str, args: Option<&JsonObject>) -> String {
     match &row.replacement {
         Replacement::Reachable { example, .. } => {
             let mut hint = format!("Use run: `{example}`");
+            if requested.is_none() {
+                for other in rows.iter().skip(1) {
+                    if let Replacement::Reachable { method, .. } = &other.replacement
+                        && method.starts_with("neo.")
+                    {
+                        hint.push_str(&format!(" or `{method}(...)`"));
+                    }
+                }
+            }
             for row in rows {
                 if let Replacement::Dropped { reason } = &row.replacement {
                     hint.push(' ');

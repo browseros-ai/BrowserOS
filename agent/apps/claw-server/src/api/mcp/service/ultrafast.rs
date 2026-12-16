@@ -1616,6 +1616,10 @@ impl PageActions {
         if !self.state.ultrafast_enabled() {
             return None;
         }
+        let row = self.state.skills.flow_row(name).await.ok().flatten();
+        let status = row
+            .as_ref()
+            .map_or(FlowStatus::None, |row| FlowStatus::parse(&row.status));
         let existing = store::read(&self.state.skills.skill_dir(name))
             .ok()
             .flatten();
@@ -1623,12 +1627,13 @@ impl PageActions {
             .as_ref()
             .is_some_and(|doc| doc.meta.dialect != self.dialect())
         {
+            // Saving Playwright steps returns the writing brief and marks the
+            // flow pending. The old file stays until its replacement verifies.
+            if self.dialect() == Dialect::Playwright && status == FlowStatus::Pending {
+                return None;
+            }
             return Some(rewrite_guidance(self.dialect(), name));
         }
-        let row = self.state.skills.flow_row(name).await.ok().flatten();
-        let status = row
-            .as_ref()
-            .map_or(FlowStatus::None, |row| FlowStatus::parse(&row.status));
         let skipped = row
             .as_ref()
             .and_then(|row| row.status_reason.as_deref())

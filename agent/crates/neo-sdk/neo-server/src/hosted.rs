@@ -19,11 +19,14 @@ mod hosted_stack;
 mod tests;
 
 pub use crate::dispatch::WriteBarrier;
+pub use crate::runtime::HostArgs;
 pub use embedded_engine::EmbeddedEngine;
 pub use embedded_options::EmbeddedOptions;
 pub(crate) use host_method::HostBinding;
-pub use host_method::{HostHandler, HostMethod};
+pub use host_method::{HostError, HostHandler, HostMethod, HostOperation, HostReservation};
 pub use hosted_error::HostedError;
 pub use hosted_options::HostedOptions;
 pub use hosted_run::HostedRun;
 pub use hosted_runtime::HostedRuntime;
+pub use neo_playwright::{OverlayGuard, OverlayOp, WorkingOverlay};
+pub use neo_takeover::HostLock;

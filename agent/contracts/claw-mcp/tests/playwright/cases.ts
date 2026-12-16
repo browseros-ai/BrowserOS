@@ -38,24 +38,30 @@ export interface ContractCase {
   run(ctx: CaseContext): Promise<void>
 }
 
+import { browserCases } from './cases-browser'
+import { browserTakeover } from './cases-browser-takeover'
 import { coverageCases } from './cases-coverage'
 import { embeddedCases } from './cases-embedded'
 import { helpCases } from './cases-help'
 import { journalCases } from './cases-journal'
 import { neoRunCases } from './cases-neo-run'
+import { overlayCases } from './cases-overlay'
 import { playwrightRunCases } from './cases-playwright-run'
-import { recipeCases } from './cases-recipes'
 import { skillCases } from './cases-skills'
 import { transportCases } from './cases-transport'
+import { savedProseRollback } from './cases-ultrafast'
 
 export const contractCases: ContractCase[] = [
-  ...recipeCases,
+  ...browserCases,
   ...transportCases,
   ...helpCases,
   ...journalCases,
   ...skillCases,
+  savedProseRollback,
   ...neoRunCases,
   ...embeddedCases,
+  ...overlayCases,
+  browserTakeover,
   ...playwrightRunCases,
   ...coverageCases,
 ]

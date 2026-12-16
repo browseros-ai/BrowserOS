@@ -6,7 +6,9 @@ import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { apiGet, expectError, expectOk, waitUntil } from '../helpers'
 import { McpSession } from '../mcp-client'
-import type { CaseContext } from './cases'
+import { Person } from '../person'
+import type { CaseContext, ContractCase } from './cases'
+import { waitForTakeover } from './cases-overlay'
 import { skillServer } from './cases-skills'
 import { checkHostChild, runValue } from './sdk-helpers'
 
@@ -34,6 +36,17 @@ function library() {
   const saved: string[] = []
   const release = Promise.withResolvers<void>()
   const handBack = Promise.withResolvers<void>()
+  let paused:
+    | {
+        title: string
+        searching: boolean
+        link: PromiseWithResolvers<void>
+      }
+    | undefined
+  const showLink = () => {
+    paused?.link.resolve()
+    paused = undefined
+  }
   let button = 'Save'
   const html = (body: string) =>
     new Response(body, {
@@ -52,8 +65,17 @@ function library() {
             document.querySelector('input').oninput = function () {
               result.textContent = this.value
               result.href = '/book?title=' + encodeURIComponent(this.value)
+              if (this.value === ${JSON.stringify(paused?.title ?? null)}) {
+                result.hidden = true
+                fetch('/search').then(() => { result.hidden = false })
+              }
             }
           </script>`)
+      }
+      if (pathname === '/search' && paused) {
+        paused.searching = true
+        await paused.link.promise
+        return new Response(null)
       }
       if (pathname === '/wait') {
         await handBack.promise
@@ -72,7 +94,7 @@ function library() {
         return html(`<form method="post"><button>Save</button></form>
           <script>fetch('/wait').then(() => document.body.append(document.createElement('h1')))</script>`)
       return html(`<h1>${Bun.escapeHTML(title)}</h1>
-        <form method="post"><button>${button}</button></form>`)
+        <form method="post"><button ${title === 'Middlemarch' ? 'disabled' : ''}>${button}</button></form>`)
     },
   })
   return {
@@ -81,12 +103,18 @@ function library() {
     saved,
     release: release.resolve,
     handBack: handBack.resolve,
+    pauseSearch(title: string) {
+      paused = { title, searching: false, link: Promise.withResolvers<void>() }
+    },
+    searching: () => paused?.searching === true,
+    showLink,
     renameButton() {
       button = 'Bookmark'
     },
     async [Symbol.asyncDispose]() {
       release.resolve()
       handBack.resolve()
+      showLink()
       await server.stop(true)
     },
   }
@@ -206,7 +234,14 @@ async function rewrite(
           if (!await page.getByRole('button', { name: 'Save' }).isVisible()) handBack('not_found')
         }`,
       },
-      { step: 3, commit: true, fn: `async ({ page }) => { ${click} }` },
+      {
+        step: 3,
+        commit: true,
+        fn: `async ({ page, handBack }) => {
+          if (await page.locator('button:disabled').count()) handBack('unavailable')
+          ${click}
+        }`,
+      },
       { step: 4, fn: `async ({ page }) => { ${confirm} }` },
     ],
   })
@@ -279,6 +314,142 @@ async function verifyRead(mcp: McpSession, origin: string) {
        return await neo.runSkill({ name: '${name}', inputs: { query: 'Task' } })`,
     ),
   ).toMatchObject({ status: 'done', output: { title: 'Task: Rebecca' } })
+}
+
+export const savedProseRollback: ContractCase = {
+  name: 'skills: rollback between saving Playwright steps and replacing an old flow',
+  async run(ctx) {
+    await using books = library()
+    const root = await mkdtemp(join(ctx.scratchDir, 'pending-flow-'))
+    const visit = skillServer(ctx, root, true)
+    const dir = join(root, 'skills', `neo-${name}`)
+    const skill = () => readFile(join(dir, 'SKILL.md'), 'utf8')
+    const path = join(dir, 'flow.md')
+    const mark = `return await neo.markSkillRun({ name: '${name}' })`
+    await visit('catalog', (mcp) => saveCatalogFlow(mcp, books.origin))
+    const old = (await readFile(path, 'utf8')).replace(/^dialect: .*\n/m, '')
+    await writeFile(path, old)
+    await visit('playwright', async (mcp) => {
+      expect(await runValue({ mcp }, mark)).toContain('neo.saveSkill')
+      expectGuidance(
+        await save(mcp, {
+          ...prose,
+          steps: [
+            'Search with page.goto(url).',
+            "Save with page.getByRole('button').click().",
+          ],
+        }),
+      )
+    })
+    const saved = await skill()
+    expect(saved).toContain('browseros-run: playwright')
+    expect(saved).toContain('neo.markSkillRun')
+    expect(saved).toContain('neo.saveSkill')
+    expect(saved).not.toMatch(
+      /\b(run_skill|mark_skill_run|save_skill)\b|Make it fast again/,
+    )
+    await visit('catalog', async (_mcp, server) => {
+      const response = await apiGet(server, `/api/v1/skills/neo-${name}/flow`)
+      expect(response.ok).toBe(true)
+    })
+    const rollback = await skill()
+    expect(rollback).toContain('browseros-run: playwright')
+    expect(rollback).toContain('mark_skill_run')
+    expect(rollback).toContain('save_skill')
+    expect(rollback).not.toMatch(/neo\.(markSkillRun|saveSkill|runSkill)/)
+    await visit('playwright', async (mcp) => {
+      expect(await skill()).toBe(saved)
+      expect(await runValue({ mcp }, mark)).toBe(
+        `recording this run of /neo-${name}`,
+      )
+    })
+    expect(await readFile(path, 'utf8')).toBe(old)
+  },
+}
+
+async function tabIds(mcp: McpSession): Promise<number[]> {
+  const ids = await runValue(
+    { mcp },
+    'return context.pages().map(p => p.tabId).sort()',
+  )
+  assert(Array.isArray(ids) && ids.length && ids.every(Number.isInteger))
+  return ids
+}
+
+async function waitForTabs(mcp: McpSession, expected: number[]) {
+  await waitUntil(async () => {
+    const current = await tabIds(mcp)
+    return (
+      current.length === expected.length &&
+      current.every((id, i) => id === expected[i])
+    )
+  }, 'only the original tabs to remain after replay')
+}
+
+async function takeOverFlow(
+  ctx: CaseContext,
+  books: ReturnType<typeof library>,
+  phase: 'live' | 'triage',
+) {
+  const { mcp } = ctx
+  const focus =
+    'await neo.focusTab(page); return (await neo.activeTab()).tab.tabId'
+  const live = await runValue(ctx, focus)
+  assert(typeof live === 'number')
+  const before = await tabIds(mcp)
+  const query = phase === 'live' ? 'Persuasion' : 'Middlemarch'
+  books.pauseSearch(phase === 'live' ? query : 'Emma')
+  const pending = runValue(
+    ctx,
+    `try { return await neo.runSkill({ name: '${name}', inputs: { query: '${query}' } }) }
+     catch (error) { return error.message.includes('control') }`,
+  )
+  // The nested click waits for the library to expose the result link.
+  await waitUntil(books.searching, `${phase} to start searching`)
+  const opened = [...books.opened]
+  const person = await Person.on(ctx, `${books.origin}/`)
+  let response: Response
+  try {
+    const during = await tabIds(mcp)
+    const added = during.filter((id) => !before.includes(id))
+    expect(added).toHaveLength(phase === 'triage' ? 1 : 0)
+    const tab = phase === 'triage' ? added[0] : live
+    await person.press('Escape', 27)
+    await waitForTakeover(ctx, mcp, tab)
+    expect(await pending).toBe(true)
+    books.showLink()
+    await waitUntil(
+      () => person.read<boolean>("!document.querySelector('a').hidden"),
+      'the result link to appear under takeover',
+    )
+    const refused = await mcp.callTool('run', {
+      code: `await neo.focusTab(context.pages().find(p => p.tabId === ${tab}))`,
+    })
+    expect(refused.structuredContent?.error).toMatchObject({
+      owner: 'host',
+      code: 'owner_has_control',
+      delivery: 'not_sent',
+    })
+    expect(await tabIds(mcp)).toEqual(during)
+    expect(books.opened).toEqual(opened)
+    expect(books.saved).toEqual(['Dune'])
+  } finally {
+    person.close()
+    books.showLink()
+    response = await fetch(
+      `${mcp.baseUrl}/api/v1/sessions/${mcp.sessionId}/help/resolve`,
+      { method: 'POST' },
+    )
+  }
+  expect(await response.json()).toMatchObject({ resolved: true })
+  await waitForTabs(mcp, before)
+  expect(await runValue(ctx, focus)).toBe(live)
+  if (phase === 'triage') {
+    expect(
+      await runValue(ctx, "return await page.locator('h1').innerText()"),
+    ).toBe(query)
+  }
+  expect(books.opened).toEqual(opened)
 }
 
 const custom = '\n## Personal instructions\nPrefer the library edition.\n'
@@ -440,6 +611,24 @@ export async function runSkill(ctx: CaseContext, example: string) {
       books.handBack()
     }
 
+    await takeOverFlow({ ...ctx, mcp, server }, books, 'live')
+    const before = await tabIds(mcp)
+    // Only this title is unavailable. Replay of the original reaches commit.
+    expect(
+      await runValue(
+        { mcp },
+        `return await neo.runSkill({ name: '${name}', inputs: { query: 'Middlemarch' } })`,
+      ),
+    ).toMatchObject({
+      status: 'needs_agent',
+      cause: 'input_only',
+      failed: { step: 3 },
+    })
+    expect(books.opened.slice(-2)).toEqual(['Middlemarch', 'Emma'])
+    expect(books.saved).toEqual(['Dune'])
+    await waitForTabs(mcp, before)
+    await takeOverFlow({ ...ctx, mcp, server }, books, 'triage')
+
     books.renameButton()
     expect(await runValue({ mcp }, example)).toMatchObject({
       status: 'needs_agent',
@@ -451,6 +640,7 @@ export async function runSkill(ctx: CaseContext, example: string) {
     })
     // Triage replays the original input, leaving the live result for the agent.
     expect(books.opened.slice(-2)).toEqual(['Dune', 'Emma'])
+    await waitForTabs(mcp, before)
     expect(
       await runValue({ mcp }, "return await page.locator('h1').innerText()"),
     ).toBe('Dune')

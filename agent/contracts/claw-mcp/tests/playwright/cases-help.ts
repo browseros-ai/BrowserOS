@@ -7,7 +7,7 @@ import type { ContractServer } from '../rust-server'
 import type { CaseContext, ContractCase } from './cases'
 import { checkHostChild, openHostPage, runValue } from './sdk-helpers'
 
-async function openRequest(server: ContractServer, mcp: McpSession) {
+export async function openRequest(server: ContractServer, mcp: McpSession) {
   const response = await apiGet(server, '/api/v1/sessions?status=live')
   assert(response.ok)
   const body: unknown = await response.json()

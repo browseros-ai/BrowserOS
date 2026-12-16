@@ -378,6 +378,13 @@ async fn ensure_captured_tab_group(
     else {
         return;
     };
+    if identity
+        .session
+        .explicitly_placed(captured.page.tab_id)
+        .await
+    {
+        return;
+    }
     // Use one creation-time capability throughout this flow, including title and
     // expansion helpers. An entry-only comparison cannot protect later awaits, and
     // MCP must not re-resolve a replacement through the original unrestricted view.

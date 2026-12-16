@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use super::{HostMethod, HostedError};
 use crate::config::{AppConfig, LaunchConfig};
@@ -21,6 +22,8 @@ pub struct EmbeddedOptions {
     pub execution_dir: Option<PathBuf>,
     /// Native version used for capability checks.
     pub browseros_version: Option<String>,
+    /// Draw and yield a working overlay for page input. Disabled by default.
+    pub working_overlay: Option<Arc<dyn super::WorkingOverlay>>,
     /// Allow the script CDP method.
     pub script_cdp: bool,
     /// Default file read root.

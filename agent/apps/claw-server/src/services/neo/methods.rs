@@ -16,7 +16,27 @@ pub(crate) enum Gate {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) enum BrowserAction {
+    ListTabGroups,
+    CreateTabGroup,
+    UpdateTabGroup,
+    AddToTabGroup,
+    RemoveFromTabGroup,
+    CloseTabGroup,
+    ListWindows,
+    OpenWindow,
+    CloseWindow,
+    OpenTabInWindow,
+    ListProfiles,
+    LoadProfile,
+    RecentHistory,
+    FocusTab,
+    ActiveTab,
+}
+
+#[derive(Clone, Copy)]
 pub(crate) enum Handler {
+    Browser(BrowserAction),
     RunSkill,
     RequestHelp,
     AwaitHelp,
@@ -32,7 +52,6 @@ pub(crate) struct Method {
     pub gate: Option<Gate>,
     pub handler: Handler,
     pub writes: bool,
-    pub page_field: Option<&'static str>,
 }
 
 #[cfg(unix)]
@@ -46,7 +65,6 @@ pub(crate) const METHODS: &[Method] = &[
         gate: Some(Gate::HumanHelp),
         handler: Handler::RequestHelp,
         writes: true,
-        page_field: Some("page"),
     },
     Method {
         name: "neo.awaitHelp",
@@ -55,7 +73,6 @@ pub(crate) const METHODS: &[Method] = &[
         gate: Some(Gate::HumanHelp),
         handler: Handler::AwaitHelp,
         writes: false,
-        page_field: None,
     },
     Method {
         name: "neo.pursue",
@@ -64,7 +81,126 @@ pub(crate) const METHODS: &[Method] = &[
         gate: Some(Gate::Pursue),
         handler: Handler::Pursue,
         writes: true,
-        page_field: Some("page"),
+    },
+    Method {
+        name: "neo.listTabGroups",
+        description: "() → { groups }. Each group has groupId, windowId and tabIds. Match tab ids to page.tabId.",
+        tool: "tab_groups",
+        gate: None,
+        handler: Handler::Browser(BrowserAction::ListTabGroups),
+        writes: false,
+    },
+    Method {
+        name: "neo.createTabGroup",
+        description: "({ pages, title }) → { group }. Pass an array of your Pages. Keep group.groupId for later changes.",
+        tool: "tab_groups",
+        gate: None,
+        handler: Handler::Browser(BrowserAction::CreateTabGroup),
+        writes: true,
+    },
+    Method {
+        name: "neo.updateTabGroup",
+        description: "(groupId, { title?, color?, collapsed? }) updates only the supplied fields.",
+        tool: "tab_groups",
+        gate: None,
+        handler: Handler::Browser(BrowserAction::UpdateTabGroup),
+        writes: true,
+    },
+    Method {
+        name: "neo.addToTabGroup",
+        description: "(groupId, pages) adds an array of your Pages to a group.",
+        tool: "tab_groups",
+        gate: None,
+        handler: Handler::Browser(BrowserAction::AddToTabGroup),
+        writes: true,
+    },
+    Method {
+        name: "neo.removeFromTabGroup",
+        description: "(pages) ungroups your Pages and leaves them open.",
+        tool: "tab_groups",
+        gate: None,
+        handler: Handler::Browser(BrowserAction::RemoveFromTabGroup),
+        writes: true,
+    },
+    Method {
+        name: "neo.closeTabGroup",
+        description: "(groupId) closes every tab in the group. Inspect its tabIds first.",
+        tool: "tab_groups",
+        gate: None,
+        handler: Handler::Browser(BrowserAction::CloseTabGroup),
+        writes: true,
+    },
+    Method {
+        name: "neo.listWindows",
+        description: "() → { windows }. Use windowId to choose a window.",
+        tool: "windows",
+        gate: None,
+        handler: Handler::Browser(BrowserAction::ListWindows),
+        writes: false,
+    },
+    Method {
+        name: "neo.openWindow",
+        description: "() → { window }. Keep window.windowId.",
+        tool: "windows",
+        gate: None,
+        handler: Handler::Browser(BrowserAction::OpenWindow),
+        writes: true,
+    },
+    Method {
+        name: "neo.closeWindow",
+        description: "(windowId) closes the window and all its tabs. Leave Neo's reserved blank tab and window open.",
+        tool: "windows",
+        gate: None,
+        handler: Handler::Browser(BrowserAction::CloseWindow),
+        writes: true,
+    },
+    Method {
+        name: "neo.openTabInWindow",
+        description: "(windowId, url) → { tabId }. Find the new background tab by page.tabId in context.pages() on the next run.",
+        tool: "windows",
+        gate: None,
+        handler: Handler::Browser(BrowserAction::OpenTabInWindow),
+        writes: true,
+    },
+    Method {
+        name: "neo.listProfiles",
+        description: "() → { profiles }. Use browserProfileId for a saved profile and browserContextId for a loaded profile.",
+        tool: "browser_profiles",
+        gate: None,
+        handler: Handler::Browser(BrowserAction::ListProfiles),
+        writes: false,
+    },
+    Method {
+        name: "neo.loadProfile",
+        description: "(browserProfileId) → { profile }. The loaded profile.browserContextId expires on restart.",
+        tool: "browser_profiles",
+        gate: None,
+        handler: Handler::Browser(BrowserAction::LoadProfile),
+        writes: true,
+    },
+    Method {
+        name: "neo.recentHistory",
+        description: "({ maxResults? }) → { entries }. Read recent browsing history.",
+        tool: "history",
+        gate: None,
+        handler: Handler::Browser(BrowserAction::RecentHistory),
+        writes: false,
+    },
+    Method {
+        name: "neo.focusTab",
+        description: "(page) selects your Page in its window.",
+        tool: "tabs",
+        gate: None,
+        handler: Handler::Browser(BrowserAction::FocusTab),
+        writes: true,
+    },
+    Method {
+        name: "neo.activeTab",
+        description: "() → { tab }. Match tab.tabId to page.tabId.",
+        tool: "tabs",
+        gate: None,
+        handler: Handler::Browser(BrowserAction::ActiveTab),
+        writes: false,
     },
     Method {
         name: "neo.saveSkill",
@@ -73,7 +209,6 @@ pub(crate) const METHODS: &[Method] = &[
         gate: None,
         handler: Handler::SaveSkill,
         writes: true,
-        page_field: None,
     },
     Method {
         name: "neo.runSkill",
@@ -82,7 +217,6 @@ pub(crate) const METHODS: &[Method] = &[
         gate: Some(Gate::Ultrafast),
         handler: Handler::RunSkill,
         writes: true,
-        page_field: None,
     },
     Method {
         name: "neo.markSkillRun",
@@ -91,10 +225,32 @@ pub(crate) const METHODS: &[Method] = &[
         gate: None,
         handler: Handler::MarkSkillRun,
         writes: true,
-        page_field: None,
     },
 ];
 
 pub(crate) fn by_name(name: &str) -> Option<&'static Method> {
     METHODS.iter().find(|method| method.name == name)
+}
+
+#[cfg(unix)]
+impl Handler {
+    pub(super) fn args(self) -> neo_server::hosted::HostArgs {
+        use BrowserAction::*;
+        use neo_server::hosted::HostArgs;
+        match self {
+            Self::RequestHelp | Self::Pursue => HostArgs::PageField("page"),
+            Self::AwaitHelp | Self::SaveSkill | Self::MarkSkillRun | Self::RunSkill => {
+                HostArgs::Value
+            }
+            Self::Browser(action) => match action {
+                FocusTab => HostArgs::Page,
+                CreateTabGroup => HostArgs::PagesField("pages"),
+                RemoveFromTabGroup => HostArgs::Pages,
+                AddToTabGroup => HostArgs::ValuePages,
+                UpdateTabGroup | OpenTabInWindow => HostArgs::Pair,
+                ListTabGroups | CloseTabGroup | ListWindows | OpenWindow | CloseWindow
+                | ListProfiles | LoadProfile | RecentHistory | ActiveTab => HostArgs::Value,
+            },
+        }
+    }
 }

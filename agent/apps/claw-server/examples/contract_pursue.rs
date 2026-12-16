@@ -53,8 +53,7 @@ async fn main() -> anyhow::Result<()> {
     state.sync_ultrafast_with_plan().await;
     state.browser.connect_once_for_testing().await?;
     state
-        .neo
-        .start(EngineLaunch::from_config(&config, &fixture.config))
+        .start_neo(EngineLaunch::from_config(&config, &fixture.config))
         .await;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", config.server_port)).await?;
     axum::serve(listener, build_router(state)).await?;

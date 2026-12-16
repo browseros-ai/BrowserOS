@@ -321,7 +321,7 @@ mod tests {
         }
         let early = playwright(Mode::Triage, Some(1), commit).await?;
         assert_eq!(early["result"]["status"], "reached");
-        assert_eq!(early["events"], json!([[2, "http://shop/"], ["close", 2]]));
+        assert_eq!(early["events"], json!([[2, "http://shop/"]]));
         for invalid in [
             "async () => {}",
             "async () => { throw { code: 'read_only_run', delivery: 'done' } }",

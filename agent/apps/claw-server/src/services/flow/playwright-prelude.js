@@ -83,7 +83,8 @@ async function _runPlaywrightFlow(
   }
 
   async function run() {
-    // A replay must not navigate away from the page handed back to the agent.
+    // Open the replay tab before any step. The host tracks this first open
+    // and closes it after the run, including on cancellation or a write refusal.
     step = options.steps[0]
     workingPage = options.mode === 'triage' ? await context.newPage() : page
     const ctx = {
@@ -180,8 +181,5 @@ async function _runPlaywrightFlow(
     return await run()
   } catch (error) {
     return await handOver(error)
-  } finally {
-    if (options.mode === 'triage' && workingPage && !held && !readOnly)
-      await workingPage.close()
   }
 }

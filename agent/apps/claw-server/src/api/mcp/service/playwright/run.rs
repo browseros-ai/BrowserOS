@@ -68,7 +68,7 @@ async fn execute(
     args: JsonObject,
     cancel: CancellationToken,
     dispatch_id: DispatchId,
-    #[cfg(unix)] barrier: Option<std::sync::Arc<neo_server::hosted::WriteBarrier>>,
+    #[cfg(unix)] flow: Option<super::host::FlowRun>,
 ) -> CallToolResult {
     let state = &actions.state;
     #[cfg(unix)]
@@ -76,7 +76,7 @@ async fn execute(
         actions.clone(),
         started,
         cancel.clone(),
-        barrier,
+        flow,
     ));
     let journal_enabled = state.ultrafast_enabled();
     let began = Instant::now();
@@ -263,7 +263,7 @@ pub(in crate::api::mcp::service) async fn flow(
         args,
         cancel,
         DispatchId::new(),
-        Some(Arc::clone(&barrier)),
+        Some(super::host::FlowRun::new(mode, Arc::clone(&barrier))),
     )
     .await;
     if reply.is_error == Some(true) {

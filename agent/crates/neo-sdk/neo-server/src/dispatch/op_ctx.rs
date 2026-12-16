@@ -162,6 +162,20 @@ impl<M> OpCtx<M> {
         self.core.dispatcher.tabs()
     }
 
+    /// Resolve a member of a multi-page input against the same browser cache as the
+    /// primary page. Callers check all members together at the send boundary.
+    #[cfg(feature = "hosted-run")]
+    pub(crate) async fn resolve_member(
+        &self,
+        target: &super::PageTarget,
+    ) -> Result<TabId, LeafError> {
+        self.core
+            .dispatcher
+            .resolve_member(self.run(), target, self.page()?.tab)
+            .await
+            .map_err(LeafError::definite)
+    }
+
     /// The target, resolved and checked by the door. A method that declared no target gets
     /// `neo / internal_error`: that is a bug in the method, not in the script.
     pub(crate) fn page(&self) -> Result<&PageRef, LeafError> {

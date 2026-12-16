@@ -427,7 +427,7 @@ impl Dispatcher {
         &self.browser
     }
 
-    pub(super) fn tabs(&self) -> &Arc<TabRegistry> {
+    pub(crate) fn tabs(&self) -> &Arc<TabRegistry> {
         &self.tabs
     }
 
@@ -853,6 +853,25 @@ impl Dispatcher {
                     target: Some(target),
                 })
             }
+        }
+    }
+
+    /// A method with several pages declares the lazy page as its primary target
+    /// whenever it appears. Every remaining target is already a concrete handle.
+    #[cfg(feature = "hosted-run")]
+    pub(super) async fn resolve_member(
+        &self,
+        run: &RunCtx,
+        target: &PageTarget,
+        primary: TabId,
+    ) -> Result<TabId, OperationError> {
+        match target.0 {
+            TargetHandle::RunDefault => Ok(primary),
+            TargetHandle::Page { tab } if tab == primary => Ok(primary),
+            TargetHandle::Page { tab } => self
+                .resolve(run, tab)
+                .await
+                .map(|resolved| resolved.page.tab),
         }
     }
 

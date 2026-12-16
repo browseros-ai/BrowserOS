@@ -1,0 +1,263 @@
+//! A group operation can also change the groups that its Pages leave. Resolve
+//! those and the destination from native inventory, never from script data.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use browseros_cdp::browser::{GetTabGroupsResult, GetTabsResult, GetWindowsResult, TabInfo};
+use browseros_core::{BrowserView, TabId};
+use neo_server::hosted::HostError;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+use crate::services::neo::methods::BrowserAction;
+
+/// Include placement and target identity in the comparison. The same IDs
+/// can move between groups, or point at a replaced target, while we wait.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Membership(BTreeMap<TabId, Placement>);
+
+#[derive(Debug, PartialEq, Eq)]
+struct Placement {
+    target: String,
+    window: i64,
+    group: Option<String>,
+}
+
+fn incomplete() -> HostError {
+    HostError::unavailable(
+        "Could not verify every affected tab. Refresh the list and retry.".into(),
+    )
+}
+
+async fn inventory<T: DeserializeOwned>(
+    view: &BrowserView,
+    method: &'static str,
+) -> Result<T, HostError> {
+    let value = view
+        .cdp(method, json!({}), None)
+        .await
+        .map_err(|_| incomplete())?;
+    serde_json::from_value(value).map_err(|_| incomplete())
+}
+
+impl Membership {
+    pub(super) async fn read(
+        view: &BrowserView,
+        action: BrowserAction,
+        params: &Value,
+        direct: &[TabId],
+    ) -> Result<Self, HostError> {
+        if action.changes_group() {
+            let groups = inventory(view, "Browser.getTabGroups").await?;
+            let tabs = inventory(view, "Browser.getTabs").await?;
+            Self::groups(tabs, groups, direct, params["groupId"].as_str())
+        } else if matches!(
+            action,
+            BrowserAction::CloseWindow | BrowserAction::OpenTabInWindow
+        ) {
+            let id = params["windowId"].as_i64().ok_or_else(incomplete)?;
+            let windows = inventory(view, "Browser.getWindows").await?;
+            let tabs = inventory(view, "Browser.getTabs").await?;
+            Self::window(tabs, windows, id)
+        } else {
+            // The SDK already resolves and rechecks direct Page arguments.
+            Ok(Self::default())
+        }
+    }
+
+    pub(super) async fn revalidate(
+        &self,
+        view: &BrowserView,
+        action: BrowserAction,
+        params: &Value,
+        direct: &[TabId],
+    ) -> Result<(), HostError> {
+        if *self != Self::read(view, action, params, direct).await? {
+            return Err(HostError::unavailable(
+                "Tab membership changed. Refresh the list and retry.".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn tabs(&self) -> Vec<TabId> {
+        self.0.keys().copied().collect()
+    }
+
+    fn collect(tabs: impl Iterator<Item = TabInfo>) -> Result<Self, HostError> {
+        let mut members = BTreeMap::new();
+        for tab in tabs {
+            let placement = Placement {
+                target: tab.target_id,
+                window: tab.window_id.ok_or_else(incomplete)?,
+                group: tab.group_id,
+            };
+            if placement.target.is_empty() || members.insert(TabId(tab.tab_id), placement).is_some()
+            {
+                return Err(incomplete());
+            }
+        }
+        if members.is_empty() {
+            return Err(incomplete());
+        }
+        Ok(Self(members))
+    }
+
+    fn window(tabs: GetTabsResult, windows: GetWindowsResult, id: i64) -> Result<Self, HostError> {
+        let mut matches = windows.windows.iter().filter(|w| w.window_id == id);
+        let window = matches.next().ok_or_else(incomplete)?;
+        let members = Self::collect(tabs.tabs.into_iter().filter(|t| t.window_id == Some(id)))?;
+        if matches.next().is_some()
+            || usize::try_from(window.tab_count).ok() != Some(members.0.len())
+            || window
+                .active_tab_id
+                .is_some_and(|id| !members.0.contains_key(&TabId(id)))
+        {
+            return Err(incomplete());
+        }
+        Ok(members)
+    }
+
+    fn groups(
+        tabs: GetTabsResult,
+        groups: GetTabGroupsResult,
+        direct: &[TabId],
+        destination: Option<&str>,
+    ) -> Result<Self, HostError> {
+        let mut affected: BTreeSet<_> = destination.into_iter().collect();
+        for tab in &tabs.tabs {
+            if direct.contains(&TabId(tab.tab_id))
+                && let Some(id) = &tab.group_id
+            {
+                affected.insert(id.as_str());
+            }
+        }
+        // Cross-check in both directions. A missing groupId on a tab must
+        // not let a move skip its old siblings in the group inventory.
+        for group in &groups.groups {
+            if group.tab_ids.iter().any(|id| direct.contains(&TabId(*id))) {
+                affected.insert(&group.group_id);
+            }
+        }
+        let mut expected = BTreeSet::new();
+        let mut found = BTreeSet::new();
+        for group in &groups.groups {
+            if !affected.contains(group.group_id.as_str()) {
+                continue;
+            }
+            if !found.insert(group.group_id.as_str()) || group.tab_ids.is_empty() {
+                return Err(incomplete());
+            }
+            for id in &group.tab_ids {
+                if !expected.insert((TabId(*id), group.window_id, group.group_id.as_str())) {
+                    return Err(incomplete());
+                }
+            }
+        }
+        if found != affected {
+            return Err(incomplete());
+        }
+        let members = Self::collect(tabs.tabs.into_iter().filter(|t| {
+            direct.contains(&TabId(t.tab_id))
+                || t.group_id.as_deref().is_some_and(|id| found.contains(id))
+        }))?;
+        if !direct.iter().all(|id| members.0.contains_key(id)) {
+            return Err(incomplete());
+        }
+        for (tab, placement) in &members.0 {
+            if let Some(group) = &placement.group
+                && !expected.remove(&(*tab, placement.window, group.as_str()))
+            {
+                return Err(incomplete());
+            }
+        }
+        if !expected.is_empty() {
+            return Err(incomplete());
+        }
+        Ok(members)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{PoisonError, atomic::Ordering};
+
+    use super::*;
+    use crate::api::mcp::test_support::{ProfileConnection, current_session};
+
+    fn group(tabs: &[i64]) -> Value {
+        json!({"groupId":"G", "windowId":1, "tabIds":tabs, "title":"test",
+               "color":"blue", "collapsed":false})
+    }
+
+    #[tokio::test]
+    async fn incomplete_or_disagreeing_inventory_is_not_authority() -> anyhow::Result<()> {
+        let peer = ProfileConnection::new();
+        let view = BrowserView::unbound(current_session(peer.clone()), None);
+        let action = BrowserAction::CloseTabGroup;
+        let params = json!({"groupId":"G"});
+        let read = || Membership::read(&view, action, &params, &[]);
+        assert!(read().await.is_err());
+        peer.groups
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(group(&[101]));
+        assert!(read().await.is_err());
+        peer.tabs.lock().unwrap_or_else(PoisonError::into_inner)[0]["groupId"] = json!("G");
+        assert_eq!(read().await?.tabs(), vec![TabId(101)]);
+        peer.groups.lock().unwrap_or_else(PoisonError::into_inner)[0] = group(&[101, 104]);
+        assert!(read().await.is_err());
+        peer.groups
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        assert!(
+            Membership::read(
+                &view,
+                BrowserAction::RemoveFromTabGroup,
+                &json!({}),
+                &[TabId(101)]
+            )
+            .await
+            .is_err()
+        );
+
+        let params = json!({"windowId":1});
+        let window = || Membership::read(&view, BrowserAction::CloseWindow, &params, &[]);
+        assert_eq!(window().await?.tabs(), vec![TabId(101)]);
+        peer.windows.lock().unwrap_or_else(PoisonError::into_inner)[0]["tabCount"] = json!(2);
+        assert!(window().await.is_err());
+        peer.fail_inventory.store(true, Ordering::SeqCst);
+        assert!(window().await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_destination_changed_while_waiting_invalidates_the_reservation() -> anyhow::Result<()>
+    {
+        let peer = ProfileConnection::new();
+        let view = BrowserView::unbound(current_session(peer.clone()), None);
+        let action = BrowserAction::AddToTabGroup;
+        let params = json!({"groupId":"G"});
+        let pages = [TabId(103)];
+        peer.groups
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(group(&[101]));
+        peer.tabs.lock().unwrap_or_else(PoisonError::into_inner)[0]["groupId"] = json!("G");
+        let members = Membership::read(&view, action, &params, &pages).await?;
+        assert_eq!(members.tabs(), vec![TabId(101), TabId(103)]);
+        peer.pause_group_lookup.store(true, Ordering::SeqCst);
+        let change = async {
+            peer.group_lookup_entered.notified().await;
+            peer.groups.lock().unwrap_or_else(PoisonError::into_inner)[0] = group(&[101, 102]);
+            let mut tabs = peer.tabs.lock().unwrap_or_else(PoisonError::into_inner);
+            tabs[1]["windowId"] = json!(1);
+            tabs[1]["groupId"] = json!("G");
+            peer.group_lookup_release.notify_one();
+        };
+        let (result, ()) = tokio::join!(members.revalidate(&view, action, &params, &pages), change);
+        assert!(result.is_err_and(|error| error.to_string().contains("membership changed")));
+        Ok(())
+    }
+}

@@ -39,6 +39,7 @@ use crate::browser::{PageRef, RunScope, RunView, Sight, TabRegistry, TabsScope, 
 /// The run service, the bridge's host futures and every op task hold an `Arc` to it.
 pub(crate) struct RunCtx {
     id: RunId,
+    pub(crate) host_data: Option<Value>,
     task_id: Option<TaskId>,
     /// The family of the host's task, read once at the run's start ([`RunCtx::family`]).
     family: Option<TaskId>,
@@ -99,7 +100,6 @@ pub(crate) struct RunStart {
     pub(crate) request_id: Option<RequestId>,
     /// The host's task; it picks the `page` default and groups runs in the trace.
     pub(crate) task_id: Option<TaskId>,
-    /// The host's own data, stored and never read.
     pub(crate) host_data: Option<Value>,
     /// The browser as this run sees it.
     pub(crate) view: RunView,
@@ -253,13 +253,14 @@ impl RunCtx {
             code,
             request_id,
             task_id: task_id.clone(),
-            host_data,
+            host_data: host_data.clone(),
             tabs_scope: scope.record(),
             access,
             at: EpochMillis::now(),
         });
         let run = Arc::new(Self {
             id,
+            host_data,
             task_id,
             family,
             scope,

@@ -3,13 +3,13 @@
 
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
+    time::Duration,
 };
 
 use browseros_core::TabId;
 use futures_util::future::BoxFuture;
-use neo_server::hosted::{HostHandler, WriteBarrier};
-use neo_trace::{OperationId, TaskId};
+use neo_server::hosted::{HostError, HostHandler, HostOperation, WriteBarrier};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -17,10 +17,27 @@ use super::super::{
     HELP_WAIT_CHUNK, HUMAN_HELP_OFF_MESSAGE, HostGates, PageActions, StartedSession,
     help_wait_result, mark_skill_run, pursue, save_skill, skill_run_reply,
 };
-use crate::services::neo::{
-    RunOperation, TaskKey,
-    methods::{self, Gate, Handler, Method},
+use crate::services::{
+    flow::compose::Mode,
+    neo::{
+        RunCall, RunOperation, RunStatus, TaskKey,
+        methods::{self, Gate, Handler, Method},
+    },
 };
+
+pub(super) struct FlowRun {
+    barrier: Arc<WriteBarrier>,
+    replay: Option<OnceLock<TabId>>,
+}
+
+impl FlowRun {
+    pub(super) fn new(mode: Mode, barrier: Arc<WriteBarrier>) -> Self {
+        Self {
+            barrier,
+            replay: (mode == Mode::Triage).then(OnceLock::new),
+        }
+    }
+}
 
 pub(super) struct RunHost {
     actions: PageActions,
@@ -28,7 +45,7 @@ pub(super) struct RunHost {
     family: TaskKey,
     cancel: CancellationToken,
     steps: Mutex<BTreeMap<String, RunOperation>>,
-    barrier: Option<Arc<WriteBarrier>>,
+    flow: Option<FlowRun>,
 }
 
 impl RunHost {
@@ -36,7 +53,7 @@ impl RunHost {
         actions: PageActions,
         started: &StartedSession,
         cancel: CancellationToken,
-        barrier: Option<Arc<WriteBarrier>>,
+        flow: Option<FlowRun>,
     ) -> Self {
         Self {
             actions,
@@ -44,19 +61,20 @@ impl RunHost {
             family: TaskKey::for_session(started.session.convo_id()),
             cancel,
             steps: Mutex::default(),
-            barrier,
+            flow,
         }
     }
 
-    async fn invoke(
+    async fn handoff(
         &self,
         method: &Method,
         mut input: Value,
-        tab: Option<TabId>,
-        task: Option<TaskId>,
+        tabs: &[TabId],
+        task: Option<TaskKey>,
     ) -> Result<Value, String> {
+        let tab = tabs.first().copied();
         let for_task = || PageActions {
-            sdk_task: task.map(TaskKey::from),
+            sdk_task: task,
             ..self.actions.clone()
         };
         let state = &self.actions.state;
@@ -88,6 +106,7 @@ impl RunHost {
                 .insert("page".into(), json!(id));
         }
         let entry = match method.handler {
+            Handler::Browser(_) => return Err("Expected a handoff method".into()),
             Handler::RunSkill => {
                 let result = for_task()
                     .run_skill(&self.started, &input, self.cancel.child_token())
@@ -203,15 +222,74 @@ fn skill_text(result: &browseros_mcp::ToolResult) -> String {
         .map_or_else(|| "No skill reply".to_string(), |text| text.text.clone())
 }
 
+impl Drop for RunHost {
+    fn drop(&mut self) {
+        let Some(tab) = self.flow.take().and_then(|flow| flow.replay?.into_inner()) else {
+            return;
+        };
+        let state = &self.actions.state;
+        let neo = state.neo.clone();
+        let mut changes = state.help.subscribe();
+        let task = self
+            .actions
+            .sdk_task
+            .clone()
+            .unwrap_or_else(|| neo.current_task(self.started.session.convo_id()));
+        // A cancelled script cannot run finally, and a read-only one cannot close
+        // a tab. Use a fresh SDK call after this run releases its operations.
+        // The dispatcher checks ownership again if a new hold races the close.
+        tokio::spawn(async move {
+            while neo.owner_has_control(tab) {
+                // An expiring SDK lease can end without a help notification.
+                if let Ok(Err(_)) =
+                    tokio::time::timeout(Duration::from_secs(1), changes.changed()).await
+                {
+                    return;
+                }
+            }
+            let code = format!(
+                "const p = context.pages().find(p => p.tabId === {} && p.taskId === {}); if (p) await p.close()",
+                tab.0,
+                json!(task),
+            );
+            let result = neo
+                .run(RunCall {
+                    host: None,
+                    args: [
+                        ("code".into(), Value::String(code)),
+                        ("timeout".into(), json!(4000)),
+                    ]
+                    .into_iter()
+                    .collect(),
+                    task: Some(task),
+                    host_data: Value::Null,
+                    withheld: browseros_core::WithheldFeatures::none(),
+                })
+                .await;
+            if !result.is_ok_and(|outcome| outcome.status == RunStatus::Ok) {
+                tracing::warn!("Could not close the temporary flow replay tab");
+            }
+        });
+    }
+}
+
 impl HostHandler for RunHost {
+    fn tab_opened(&self, tab: TabId) {
+        // The triage prelude opens exactly one scratch page before any step
+        // executes. Never close a later tab opened by a step or supplied by JS.
+        if let Some(replay) = self.flow.as_ref().and_then(|flow| flow.replay.as_ref()) {
+            let _ = replay.set(tab);
+        }
+    }
+
     fn write_barrier(&self) -> Option<Arc<WriteBarrier>> {
-        self.barrier.clone()
+        self.flow.as_ref().map(|flow| flow.barrier.clone())
     }
 
     fn allows_method(&self, name: &'static str) -> bool {
         // Flows get the SDK built-ins and the single transition. They cannot
         // recursively invoke or publish another skill through the desktop host.
-        self.barrier.is_some() == (name == methods::BEGIN_READ_ONLY)
+        self.flow.is_some() == (name == methods::BEGIN_READ_ONLY)
     }
 
     fn task_created(&self) {
@@ -222,38 +300,55 @@ impl HostHandler for RunHost {
         self.family.as_str()
     }
 
-    fn call(
-        &self,
+    fn call<'a>(
+        &'a self,
         name: &'static str,
         input: Value,
-        tab: Option<TabId>,
-        operation_id: OperationId,
-        task: Option<TaskId>,
-    ) -> BoxFuture<'_, Result<Value, String>> {
+        tabs: Vec<TabId>,
+        operation: HostOperation<'a>,
+    ) -> BoxFuture<'a, Result<Value, HostError>> {
         Box::pin(async move {
-            if let Some(barrier) = &self.barrier {
-                barrier.close();
+            if let Some(flow) = &self.flow {
+                flow.barrier.close();
                 return Ok(Value::Null);
             }
             let method = methods::by_name(name).ok_or("Unknown host method")?;
-            let id = operation_id.to_string();
-            let step = RunOperation::host(id.clone(), method.tool, tab);
+            let id = operation.id().to_string();
+            let step = RunOperation::host(id.clone(), method.tool, tabs.first().copied());
             self.steps
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(id.clone(), step);
-            // Only replay and verification drive a nested script. Stop and takeover
-            // must win even if its reply is ready. Dropping the invocation cancels
-            // the SDK waiter before the flow can start triage or another example.
-            let runs_flow = matches!(method.handler, Handler::RunSkill)
-                || matches!(method.handler, Handler::SaveSkill)
-                    && (input.get("flow").is_some() || input.get("patch").is_some());
-            let result = tokio::select! {
-                biased;
-                () = self.cancel.cancelled() => Err("Run cancelled".into()),
-                () = self.actions.state.help.wait_for_takeover(self.started.session.id()), if runs_flow =>
-                    Err("A person has control. Wait for hand-back before continuing. Check the page before repeating any write.".into()),
-                reply = self.invoke(method, input, tab, task) => reply,
+            let result = match method.handler {
+                Handler::Browser(action) => {
+                    super::browser::invoke(
+                        &self.actions.state,
+                        &self.started.session,
+                        method,
+                        action,
+                        input,
+                        &tabs,
+                        operation,
+                    )
+                    .await
+                }
+                _ => {
+                    let task = operation.task().map(TaskKey::from);
+                    let reserved = operation.reserve(&[])?;
+                    reserved.mark_sent()?;
+                    // Stop or takeover wins even when a nested reply is ready.
+                    // Dropping the SDK waiter prevents triage or the next example.
+                    let runs_flow = matches!(method.handler, Handler::RunSkill)
+                        || matches!(method.handler, Handler::SaveSkill)
+                            && (input.get("flow").is_some() || input.get("patch").is_some());
+                    tokio::select! {
+                        biased;
+                        () = self.cancel.cancelled() => Err("Run cancelled".into()),
+                        () = self.actions.state.help.wait_for_takeover(self.started.session.id()), if runs_flow =>
+                            Err("A person has control. Wait for hand-back before continuing. Check the page before repeating any write.".into()),
+                        reply = self.handoff(method, input, &tabs, task) => reply.map_err(HostError::from),
+                    }
+                }
             };
             if let Some(step) = self
                 .steps
@@ -270,6 +365,7 @@ impl HostHandler for RunHost {
 
 #[cfg(test)]
 mod tests {
+    use super::super::browser;
     use super::*;
     use crate::{
         api::mcp::test_support::{self, ProfileConnection, current_session},
@@ -277,7 +373,75 @@ mod tests {
         ids::SessionId,
         services::agent_settings::HumanHelp,
     };
-    use neo_trace::RunId;
+    use browseros_core::BrowserView;
+
+    fn method(name: &str) -> anyhow::Result<&'static Method> {
+        methods::by_name(name).ok_or_else(|| anyhow::anyhow!("unknown host method {name}"))
+    }
+
+    #[tokio::test]
+    async fn browser_calls_keep_the_plan_gate_and_reject_extra_native_arguments()
+    -> anyhow::Result<()> {
+        let call = test_support::tool_call("run", json!({})).await?;
+        let peer = ProfileConnection::new();
+        let view = || {
+            BrowserView::unbound(current_session(peer.clone()), None)
+                .withholding(call.state.withheld_features())
+        };
+        let prepare = |name, input, tabs: &[TabId]| -> anyhow::Result<_> {
+            let Handler::Browser(action) = method(name)?.handler else {
+                anyhow::bail!("expected browser method");
+            };
+            Ok(browser::prepare(&view(), name, action, input, tabs)?)
+        };
+        call.state.ultrafast.set(false);
+        let refusal = prepare("neo.listProfiles", Value::Null, &[]);
+        assert!(refusal.is_err_and(|error| error.to_string().contains("plan_feature_unavailable")));
+        call.state.ultrafast.set(true);
+        let (command, params) = prepare("neo.listProfiles", Value::Null, &[])?;
+        let reply = view().cdp(command, params, None).await?;
+        assert_eq!(reply["profiles"][0]["browserProfileId"], "eng");
+
+        for (name, input, tabs) in [
+            (
+                "neo.createTabGroup",
+                json!({"title":"test","tabIds":[102]}),
+                vec![TabId(101)],
+            ),
+            (
+                "neo.updateTabGroup",
+                json!(["group", {"groupId":"override"}]),
+                vec![],
+            ),
+            (
+                "neo.recentHistory",
+                json!({"browserContextId":"other"}),
+                vec![],
+            ),
+        ] {
+            let error = prepare(name, input, &tabs);
+            assert!(
+                error.is_err_and(|message| message.to_string().contains("Invalid arguments")),
+                "{name}"
+            );
+        }
+        let calls = peer
+            .calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|(method, _)| method == "Browser.getProfiles")
+                .count(),
+            1
+        );
+        assert!(!calls.iter().any(|(method, _)| matches!(
+            method.as_str(),
+            "Browser.createTabGroup" | "Browser.updateTabGroup" | "History.getRecent"
+        )));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn one_chunk_then_a_later_run_waits_only_for_its_session() -> anyhow::Result<()> {
@@ -313,18 +477,11 @@ mod tests {
         started.session.mark_pursue_handed_back();
         first.task_created();
         assert!(!started.session.pursue_handed_back());
-        let operation = || OperationId::new(RunId::new(), 1);
         let input = json!({"reason":"sign in", "session":"other-session"});
         tokio::time::pause();
         let before = tokio::time::Instant::now();
         let reply = first
-            .call(
-                "neo.requestHelp",
-                input,
-                Some(TabId(104)),
-                operation(),
-                None,
-            )
+            .handoff(method("neo.requestHelp")?, input, &[TabId(104)], None)
             .await
             .map_err(anyhow::Error::msg)?;
         assert!(before.elapsed() >= HELP_WAIT_CHUNK);
@@ -347,12 +504,12 @@ mod tests {
             .set_human_help(HumanHelp::Off)
             .await?;
         for (name, page) in [
-            ("neo.requestHelp", Some(TabId(104))),
-            ("neo.awaitHelp", None),
+            ("neo.requestHelp", vec![TabId(104)]),
+            ("neo.awaitHelp", vec![]),
         ] {
             assert_eq!(
                 second
-                    .call(name, Value::Null, page, operation(), None)
+                    .handoff(method(name)?, Value::Null, &page, None)
                     .await,
                 Err(HUMAN_HELP_OFF_MESSAGE.to_string())
             );
@@ -364,7 +521,7 @@ mod tests {
             .await?;
         assert!(service.state.help.resolve(started.session.id(), None).await);
         let resolved = second
-            .call("neo.awaitHelp", Value::Null, None, operation(), None)
+            .handoff(method("neo.awaitHelp")?, Value::Null, &[], None)
             .await
             .map_err(anyhow::Error::msg)?;
         assert_eq!(
