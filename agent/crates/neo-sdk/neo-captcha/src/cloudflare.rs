@@ -1,4 +1,6 @@
-//! Observes Cloudflare's own full-page check and hands a persistent wall to a person.
+//! Waits on Cloudflare's own full-page check, clicks its checkbox when it asks for one, and hands a
+//! persistent wall to a person. A vendor token cannot clear this wall: its clearance cookie is
+//! bound to this browser and its exit, so only this browser's own click can pass it.
 
 use std::time::Duration;
 
@@ -11,18 +13,22 @@ use crate::{
     page::CaptchaPage,
     page_failure,
     providers::CaptchaBackend,
-    terminal,
+    terminal, turnstile,
     types::{
-        CaptchaEventName, CaptchaKind, DocumentId, FlowResult, PageError, SolveMethod, SolveReason,
-        SolveStatus, SolveStep,
+        CaptchaEventName, CaptchaKind, Challenge, DocumentId, FlowResult, PageError, SolveMethod,
+        SolveReason, SolveStatus, SolveStep,
     },
 };
 
 const WAIT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(500);
+/// How long Cloudflare gets to clear the page after each checkbox click, as for embedded Turnstile.
+const VERIFY: Duration = Duration::from_secs(8);
+const CLICKS: u32 = 2;
 
 enum PageState {
-    Wall,
+    /// The wall, in the document it was read from.
+    Wall(DocumentId),
     Cleared,
     Unconfirmed,
 }
@@ -38,7 +44,7 @@ async fn page_state(
     }
     let observed = async {
         match detect::cloudflare_wall(page).await? {
-            Some(true) => return Ok(PageState::Wall),
+            Some(true) => return Ok(PageState::Wall(current.clone())),
             Some(false) if current != *original => {}
             _ => return Ok(PageState::Unconfirmed),
         }
@@ -59,6 +65,7 @@ async fn page_state(
 
 pub(super) async fn observe<P: CaptchaPage, B: CaptchaBackend>(
     ctx: &SolveCtx<'_, P, B>,
+    challenge: &Challenge,
 ) -> FlowResult {
     let kind = CaptchaKind::CloudflareChallenge;
     ctx.lease.set_progress(Some(kind), SolveStep::AutoPass);
@@ -71,7 +78,9 @@ pub(super) async fn observe<P: CaptchaPage, B: CaptchaBackend>(
         return page_failure(PageError::Browser("Invalid challenge URL".into()));
     };
     let origin = url.origin();
-    let until = Instant::now() + WAIT;
+    let mut until = Instant::now() + WAIT;
+    let mut clicks = 0;
+    let mut next_click = Instant::now();
     let mut state = PageState::Unconfirmed;
     while Instant::now() < until {
         state = match time::timeout_at(until, page_state(ctx.page, &ctx.document, &origin)).await {
@@ -80,15 +89,45 @@ pub(super) async fn observe<P: CaptchaPage, B: CaptchaBackend>(
             Ok(Err(error)) => return page_failure(error),
         };
         if matches!(state, PageState::Cleared) {
-            return terminal(
-                SolveStatus::Solved,
-                SolveReason::AutoPassed,
-                "Cloudflare cleared the page. Continue the task.",
-            );
+            let mut result = if clicks > 0 {
+                terminal(
+                    SolveStatus::Solved,
+                    SolveReason::CheckboxPassed,
+                    "Cloudflare cleared the page after its checkbox. Continue the task.",
+                )
+            } else {
+                terminal(
+                    SolveStatus::Solved,
+                    SolveReason::AutoPassed,
+                    "Cloudflare cleared the page. Continue the task.",
+                )
+            };
+            if clicks > 0 {
+                result.method = SolveMethod::Checkbox;
+                result.attempts.checkbox = clicks;
+            }
+            return result;
+        }
+        // Cloudflare shows its checkbox only when it wants a person's click; one from this browser
+        // on this exit is what earns the clearance cookie. Each click gets VERIFY to clear.
+        if let PageState::Wall(wall) = &state
+            && clicks < CLICKS
+            && Instant::now() >= next_click
+        {
+            match time::timeout_at(until, click_checkbox(ctx, challenge, wall, clicks + 1)).await {
+                Ok(Ok(true)) => {
+                    clicks += 1;
+                    next_click = Instant::now() + VERIFY;
+                    until = until.max(next_click + POLL);
+                }
+                Ok(Ok(false) | Err(PageError::Navigated)) | Err(_) => {}
+                Ok(Err(PageError::Timeout)) if Instant::now() < ctx.deadline => {}
+                Ok(Err(error)) => return page_failure(error),
+            }
         }
         time::sleep_until(until.min(Instant::now() + POLL)).await;
     }
-    if matches!(state, PageState::Wall) {
+    if matches!(state, PageState::Wall(_)) {
         terminal(
             SolveStatus::NeedsHuman,
             SolveReason::ChallengeNotPassed,
@@ -103,8 +142,43 @@ pub(super) async fn observe<P: CaptchaPage, B: CaptchaBackend>(
     }
 }
 
+/// Clicks the checkbox on the wall document `wall`, if Cloudflare shows one; true once clicked.
+async fn click_checkbox<P: CaptchaPage, B: CaptchaBackend>(
+    ctx: &SolveCtx<'_, P, B>,
+    challenge: &Challenge,
+    wall: &DocumentId,
+    attempt: u32,
+) -> Result<bool, PageError> {
+    // Every read and the click check the wall's own document, as page_state just saw it (its
+    // address may have changed in place): never a click on the site.
+    let ctx = &SolveCtx {
+        document: wall.clone(),
+        page_url: ctx.page_url.clone(),
+        user_agent: ctx.user_agent.clone(),
+        ..*ctx
+    };
+    let Some((x, y)) = turnstile::checkbox(ctx, challenge)
+        .await?
+        .and_then(turnstile::checkbox_click_point)
+    else {
+        return Ok(false);
+    };
+    let kind = CaptchaKind::CloudflareChallenge;
+    ctx.lease.set_progress(Some(kind), SolveStep::Checkbox);
+    ctx.events.emit(
+        CaptchaEventName::Solving,
+        json!({"type": kind, "method": SolveMethod::Checkbox, "attempt": attempt}),
+    );
+    match turnstile::checked(ctx, ctx.page.click_at(x, y)).await {
+        Ok(()) | Err(PageError::Navigated) => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use browseros_core::PageId;
     use serde_json::Value;
     use tokio_util::sync::CancellationToken;
@@ -129,6 +203,8 @@ mod tests {
         url: &'static str,
         contents: Contents,
         clearance: bool,
+        /// Cloudflare's interactive checkbox is on screen, in its challenge frame.
+        checkbox: bool,
     }
 
     const WALL: Screen = Screen {
@@ -136,6 +212,11 @@ mod tests {
         url: "https://fixture.test/shop",
         contents: Contents::Wall,
         clearance: false,
+        checkbox: false,
+    };
+    const ASKING: Screen = Screen {
+        checkbox: true,
+        ..WALL
     };
     const CLEARED: Screen = Screen {
         loader: "replacement",
@@ -149,6 +230,11 @@ mod tests {
         changes: Vec<(u64, Screen)>,
         cookie_delay: Duration,
         error_on_change: bool,
+        /// What the page shows from 1.5 s after the first click on the checkbox.
+        after_click: Option<Screen>,
+        clicks: Mutex<Vec<Instant>>,
+        /// The checkbox lookup in Cloudflare's frame never answers.
+        lookup_hangs: bool,
     }
 
     impl Page {
@@ -158,9 +244,28 @@ mod tests {
                 changes,
                 cookie_delay: Duration::ZERO,
                 error_on_change: false,
+                after_click: None,
+                clicks: Mutex::new(vec![]),
+                lookup_hangs: false,
             }
         }
+        fn clicks(&self) -> usize {
+            self.clicks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len()
+        }
         fn current(&self) -> Screen {
+            if let (Some(screen), Some(first)) = (
+                self.after_click,
+                self.clicks
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .first(),
+            ) && first.elapsed() >= Duration::from_millis(1500)
+            {
+                return screen;
+            }
             self.changes
                 .iter()
                 .rev()
@@ -187,12 +292,29 @@ mod tests {
             Ok(json!({"complete":true}))
         }
         async fn frames(&self) -> Result<Vec<FrameRef>, PageError> {
-            Ok(vec![])
+            Ok(if self.current().checkbox {
+                vec![FrameRef {
+                    frame_id: "cf".into(),
+                    url: "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/g/turnstile/if/ov2/av0/rcv/id/0x4AAAAAAA/light/normal".into(),
+                    rect: Some(Rect { x: 200.0, y: 300.0, width: 300.0, height: 65.0 }),
+                }]
+            } else {
+                vec![]
+            })
         }
         async fn eval_in_frame(&self, _: &FrameRef, _: &str) -> Result<Value, PageError> {
-            unreachable!("no frames")
+            Ok(json!({}))
         }
-        async fn scan_dom(&self, _: Option<&FrameRef>, function: &str) -> Result<Value, PageError> {
+        async fn scan_dom(
+            &self,
+            frame: Option<&FrameRef>,
+            function: &str,
+        ) -> Result<Value, PageError> {
+            if frame.is_some() {
+                return Ok(
+                    json!({"widgets":[], "frames":[], "expired":false, "complete":true, "top":false}),
+                );
+            }
             let current = self.current();
             if function.contains("captcha:cloudflare-wall") {
                 return Ok(json!(matches!(current.contents, Contents::Wall)));
@@ -228,15 +350,39 @@ mod tests {
                 vec![]
             })
         }
-        async fn click_at(&self, _: f64, _: f64) -> Result<(), PageError> {
-            unreachable!("observing a page must not click it")
+        async fn click_at(&self, x: f64, y: f64) -> Result<(), PageError> {
+            assert!(
+                self.current().checkbox,
+                "a click with no checkbox on screen"
+            );
+            assert!(
+                (215.0..=245.0).contains(&x) && (317.0..=347.0).contains(&y),
+                "click off the checkbox: {x},{y}"
+            );
+            self.clicks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(Instant::now());
+            Ok(())
         }
         async fn query_rect_in_frame(
             &self,
-            _: &FrameRef,
-            _: &str,
+            frame: &FrameRef,
+            selector: &str,
         ) -> Result<Option<Rect>, PageError> {
-            unreachable!("no frames")
+            assert_eq!(
+                (frame.frame_id.as_str(), selector),
+                ("cf", "input[type=checkbox]")
+            );
+            if self.lookup_hangs {
+                std::future::pending::<()>().await;
+            }
+            Ok(self.current().checkbox.then_some(Rect {
+                x: 222.0,
+                y: 324.0,
+                width: 16.0,
+                height: 16.0,
+            }))
         }
         async fn screenshot_clip(&self, _: Rect) -> Result<String, PageError> {
             unreachable!("observing a page needs no screenshot")
@@ -365,6 +511,82 @@ mod tests {
         );
         assert_eq!(outcome.method, SolveMethod::None);
         assert_eq!(outcome.duration_ms, 0);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn clicks_the_checkbox_cloudflare_asks_for_and_passes_once_it_clears()
+    -> anyhow::Result<()> {
+        let mut page = Page::new(vec![(2000, ASKING)]);
+        page.after_click = Some(CLEARED);
+        let outcome = page.solve().await?;
+        assert_eq!(
+            (outcome.status, outcome.reason, outcome.method),
+            (
+                SolveStatus::Solved,
+                SolveReason::CheckboxPassed,
+                SolveMethod::Checkbox
+            )
+        );
+        assert_eq!(outcome.kind, Some(CaptchaKind::CloudflareChallenge));
+        assert_eq!((page.clicks(), outcome.attempts.checkbox), (1, 1));
+        assert_eq!(outcome.paid_tasks, 0);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wall_that_stays_after_two_clicks_goes_to_a_person() -> anyhow::Result<()> {
+        // The checkbox shows at once or a few seconds in: either way it gets its second click.
+        for shows in [0, 2000, 9000] {
+            let page = Page::new(vec![(shows, ASKING)]);
+            let outcome = page.solve().await?;
+            assert_eq!(
+                (outcome.status, outcome.reason),
+                (SolveStatus::NeedsHuman, SolveReason::ChallengeNotPassed)
+            );
+            assert_eq!(page.clicks(), 2, "checkbox at {shows} ms");
+            assert_eq!(outcome.paid_tasks, 0);
+            assert!(outcome.duration_ms <= 30_000, "{}", outcome.duration_ms);
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn clicks_a_wall_whose_address_changed_in_place() -> anyhow::Result<()> {
+        // Cloudflare rewrites the wall's address in the same document before it shows its checkbox.
+        let moved = Screen {
+            url: "https://fixture.test/shop?__cf_chl_rt_tk=token",
+            ..WALL
+        };
+        let mut page = Page::new(vec![
+            (1500, moved),
+            (
+                2000,
+                Screen {
+                    checkbox: true,
+                    ..moved
+                },
+            ),
+        ]);
+        page.after_click = Some(CLEARED);
+        let outcome = page.solve().await?;
+        assert_eq!(
+            (outcome.status, outcome.reason, page.clicks()),
+            (SolveStatus::Solved, SolveReason::CheckboxPassed, 1)
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_checkbox_lookup_that_hangs_still_hands_off_on_time() -> anyhow::Result<()> {
+        let mut page = Page::new(vec![(0, ASKING)]);
+        page.lookup_hangs = true;
+        let outcome = page.solve().await?;
+        assert_eq!(
+            (outcome.status, outcome.reason, page.clicks()),
+            (SolveStatus::NeedsHuman, SolveReason::ChallengeNotPassed, 0)
+        );
+        assert_eq!(outcome.duration_ms, 10_000);
         Ok(())
     }
 }
