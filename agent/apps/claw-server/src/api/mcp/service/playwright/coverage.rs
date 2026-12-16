@@ -101,6 +101,19 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
+    fn read_defaults_to_markdown_only_when_given_a_page() {
+        let mut args = JsonObject::new();
+        let general = refusal("read", Some(&args));
+        assert!(general.contains("locator.innerText()"));
+        args.insert("page".into(), Value::from(7));
+        let default = refusal("read", Some(&args));
+        args.insert("format".into(), Value::from("markdown"));
+        assert_eq!(default, refusal("read", Some(&args)));
+        assert!(default.contains("Markdown"));
+        assert_ne!(default, general);
+    }
+
+    #[test]
     fn covers_the_frozen_desktop_catalog() -> anyhow::Result<()> {
         let frozen: BTreeMap<String, Vec<String>> = serde_json::from_str(include_str!(
             "../../../../../tests/fixtures/desktop-actions.json"
