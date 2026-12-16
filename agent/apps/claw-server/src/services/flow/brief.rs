@@ -76,6 +76,7 @@ Use stable locators like page.getByRole() and wait for the element. Avoid genera
 Call handBack(kind, data) to stop at a missing result or failed check. Use not_found, wait_timeout or parse_failed. firstOf(fn1, fn2) tries strategies in order until one returns a value.
 Map input and output names to "string", "number" or "boolean" in inputs and output. Give examples as an array of at least three input objects. Start with this task's input, then change every input in two realistic examples. Keep secrets out of code and examples.
 Set effects to "read" or "write". For a write, mark exactly one step commit: true. Check the target before the commit. Put the irreversible action in the commit step and await it. Steps before it run for real during verification. The engine blocks writes starting at the commit step. Let the refusal propagate. It proves only that the flow reached the write.
+The flow is saved when the reply says verified. When it says failing, fix what it names and save again.
 Run a verified flow with return await neo.runSkill({ name, inputs }). When you do the task yourself, record it with await neo.markSkillRun({ name })."#;
 
 static LITERAL_REF: LazyLock<Option<Regex>> =

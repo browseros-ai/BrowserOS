@@ -141,10 +141,13 @@ impl RunHost {
                     .await
                     .map_err(|error| error.to_string())?;
                 if resave {
+                    // The ask says what done looks like, so an agent can check its own
+                    // rewrite. Steps come before any flow: a flow saved first can verify and
+                    // still leave the old steps, and this ask, in place.
                     let instruction = if state.ultrafast_enabled() {
-                        "Follow the intent of the old steps with Playwright and tell the user the result. Then save this skill again with neo.saveSkill using the same name, a description and steps that include the calls you actually used. Write the flow from the brief that save returns."
+                        "This skill was saved for the earlier tools and needs one rewrite. Follow the intent of the old steps with Playwright and tell the user the result. Then save this skill again with neo.saveSkill using the same name, a description and steps that include the calls you actually used; the steps are rewritten when that reply starts \"saved skill\". Steps come first: write the flow second, from the brief that save returns."
                     } else {
-                        "Follow the intent of the old steps with Playwright. Then save this skill again with neo.saveSkill using the same name and the calls you actually used."
+                        "This skill was saved for the earlier tools and needs one rewrite. Follow the intent of the old steps with Playwright. Then save this skill again with neo.saveSkill using the same name and the calls you actually used. The rewrite is done when that reply starts \"saved skill\"."
                     };
                     return Ok(Value::String(skill_run_reply(&name, Some(instruction))));
                 }

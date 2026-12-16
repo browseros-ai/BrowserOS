@@ -63,8 +63,11 @@ pub(in crate::api::mcp::service::playwright) async fn apply(
         return Vec::new();
     };
     let title = session_group_title(&started.session, &label);
+    // The tip arrives after work began, when the session's page already belongs to its
+    // unnamed task. A task created now does not adopt that page: the next run's `page` would
+    // be a new blank tab. So the tip shows the form that opens the task's own tab, and says so.
     vec![format!(
-        "Tip: this session is \"{title}\". Start a run script with neo.createTask('<2-3 word task label>') to name your work."
+        "Tip: this session is \"{title}\". To name your work, start a run with const task = await neo.createTask('<2-3 word task label>'); const page = await task.newPage(). The named task opens its own tab, so open your address in it."
     )]
 }
 

@@ -118,7 +118,7 @@ fn refused(dialect: Dialect, reason: Refusal, name: &str, detail: &str) -> ToolR
 fn rewrite_guidance(dialect: Dialect, name: &str) -> String {
     match dialect {
         Dialect::Playwright => format!(
-            "Call neo.markSkillRun with name {name}. Do the task with the steps using Playwright and report the result first. Then call neo.saveSkill with the same name and the steps you used. Write the flow again from its brief."
+            "Call neo.markSkillRun with name {name}. Do the task with the steps using Playwright and report the result first. Then call neo.saveSkill with the same name and the steps you used; that reply starts \"saved skill\" and carries a brief. Write the flow again from the brief and save it under the same name. The flow is rewritten when that reply says verified."
         ),
         Dialect::Catalog => format!(
             "Call mark_skill_run with name {name} and follow the steps with your agent. Keep the Playwright flow for when Playwright is enabled again."

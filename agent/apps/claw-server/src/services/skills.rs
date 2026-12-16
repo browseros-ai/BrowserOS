@@ -1190,7 +1190,7 @@ impl SkillMd<'_> {
                 fast_section(name, &inputs, playwright)
             }
             Self::Rewrite => format!(
-                "## Make it fast again\nThe old flow cannot run with Playwright. Follow the intent of the steps below with `run` and report the result first. Then call `neo.saveSkill` with name `{name}`, a description and the steps you used. Include your Playwright calls. Follow the returned brief and call `neo.saveSkill` again with the same name and a new Playwright flow."
+                "## Make it fast again\nThe old flow cannot run with Playwright. Follow the intent of the steps below with `run` and report the result first. Then call `neo.saveSkill` with name `{name}`, a description and the steps you used. Include your Playwright calls. Follow the returned brief and call `neo.saveSkill` again with the same name and a new Playwright flow.\nThe rewrite is done when that second reply says `verified`."
             ),
             Self::Repair if playwright => format!(
                 "## Make it fast again\nThis skill's flow is paused because the site changed. Follow the steps below and report the result first. Use the step sources in the `neo.markSkillRun` reply to repair the flow. Call `neo.saveSkill` with name `{name}` and `patch: [{{ step, fn }}, ...]` for all changed steps."

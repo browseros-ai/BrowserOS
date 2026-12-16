@@ -225,7 +225,7 @@ async fn initialize_info_uses_browseros_neo_identity_and_prompt() -> anyhow::Res
     assert_eq!(info.server_info.version, VERSION);
     assert_eq!(info.server_info.title.as_deref(), Some(SERVER_TITLE));
     let instructions = info.instructions.unwrap_or_default();
-    assert!(instructions.contains("Playwright API"));
+    assert!(instructions.contains("The run description is the manual"));
     assert!(instructions.contains("page.tabId"));
     Ok(())
 }
@@ -315,7 +315,15 @@ async fn desktop_lists_only_run_and_describes_available_methods() -> anyhow::Res
                         (RUN_SKILL_TOOL_NAME, "neo.runSkill", fast),
                     ] {
                         assert!(service.get_tool(tool).is_none());
-                        assert_eq!(description.matches(method).count(), usize::from(offered));
+                        // An offered method has one line of its own. Another listed method's
+                        // line may name it, but nothing names a method that is not offered.
+                        let own_line = format!("\n- {method}(");
+                        assert_eq!(
+                            description.matches(&own_line).count(),
+                            usize::from(offered),
+                            "{method}"
+                        );
+                        assert_eq!(description.contains(method), offered, "{method}");
                     }
                 }
             }
