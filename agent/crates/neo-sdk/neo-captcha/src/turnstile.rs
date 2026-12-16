@@ -39,12 +39,20 @@ for (const input of document.querySelectorAll('input[name="cf-turnstile-response
     push(input.value);
 }
 try { push(window.turnstile?.getResponse()); } catch {}
+// Live: Turnstile itself holds the page's token and says it has not expired, so the widget passed
+// on its own. A token Neo or anything else wrote into the field differs from Turnstile's own.
+let live = false;
+try {
+    const ref = widget ?? undefined;
+    const own = window.turnstile.getResponse(ref)?.trim();
+    live = !!own && tokens.every(token => token === own) && window.turnstile.isExpired(ref) === false;
+} catch {}
 const sitekey = widget?.getAttribute('data-sitekey') ?? args.sitekey;
 return { tokens, sitekey,
     action: widget?.getAttribute('data-action') ?? args.action,
     cdata: widget?.getAttribute('data-cdata') ?? args.cdata,
     callback: widget?.getAttribute('data-callback') ?? args.callback,
-    failed: !!widget?.querySelector('[data-error-code], [aria-invalid="true"]') };
+    failed: !!widget?.querySelector('[data-error-code], [aria-invalid="true"]'), live };
 "#;
 
 const APPLY: &str = r#"
@@ -386,6 +394,12 @@ async fn run<P: CaptchaPage, B: CaptchaBackend>(
     if ctx.forced_method == Some(ForcedMethod::Token) {
         return token(ctx, challenge, &prior, Some(initial), result).await;
     }
+    // The widget passed before this call: the page needs nothing more, and a paid token would only
+    // replace a good one.
+    if !prior.is_empty() && flag(&initial, "live") {
+        attempt(ctx, result, SolveMethod::AutoPass, SolveStep::AutoPass, 1);
+        return Ok(passed(result));
+    }
 
     if prior.is_empty() {
         attempt(ctx, result, SolveMethod::AutoPass, SolveStep::AutoPass, 1);
@@ -654,6 +668,8 @@ mod tests {
         poll_token: String,
         pass_on_click: bool,
         click_token: String,
+        /// Turnstile's own API holds the page's token and says it has not expired.
+        live: bool,
         rect: Option<Rect>,
         secondary_rect: Option<Rect>,
         selected_frame: bool,
@@ -682,6 +698,7 @@ mod tests {
                 poll_token: "native-poll-token".into(),
                 pass_on_click: false,
                 click_token: "native-click-token".into(),
+                live: false,
                 rect: None,
                 secondary_rect: None,
                 selected_frame: false,
@@ -777,6 +794,7 @@ mod tests {
                 "tokens": tokens,
                 "sitekey": "fresh-key", "action": "fresh-action", "cdata": "fresh-data",
                 "callback": if state.callback_declared { Some("onAccepted") } else { None }, "failed": state.failed,
+                "live": state.live,
             }))
         }
 
@@ -1837,6 +1855,88 @@ mod tests {
                 .ok_or_else(|| anyhow::anyhow!("missing script result"))?;
             assert_eq!(output["ok"], true, "{api_mode}: {output}");
             assert_eq!(output["value"]["tokens"], json!(expected), "{api_mode}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tests_that_a_widget_that_passed_before_the_call_passes_at_once_unpaid()
+    -> anyhow::Result<()> {
+        let page = FakePage::default();
+        {
+            let mut state = page.state();
+            state.tokens = vec!["own-token".into()];
+            state.live = true;
+        }
+        let backend = FakeBackend::tokens(&["minted-fresh-token"]);
+        let started = Instant::now();
+        let (result, _) = run_with_method(
+            &page,
+            &backend,
+            &CancellationToken::new(),
+            Duration::from_secs(120),
+            None,
+        )
+        .await?;
+        assert_eq!(
+            (result.status, result.method, result.reason),
+            (
+                SolveStatus::Solved,
+                SolveMethod::AutoPass,
+                SolveReason::AutoPassed
+            )
+        );
+        assert!(started.elapsed() < Duration::from_secs(1), "no added wait");
+        assert!(backend.tasks().is_empty());
+        assert_eq!(result.paid_tasks, 0);
+        assert!(page.state().applied_tokens.is_empty());
+        assert!(page.state().clicks.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tests_that_read_script_calls_a_token_live_only_when_turnstile_holds_it_unexpired()
+    -> anyhow::Result<()> {
+        use browseros_mcp::framework::execute_tool;
+        let ctx = script_context().await;
+        // (input values, what turnstile.getResponse returns, isExpired, live)
+        for (inputs, response, expired, live) in [
+            (vec!["own"], "own", false, true),
+            (vec!["own"], "own", true, false),
+            (vec!["written-by-neo"], "own", false, false),
+            (vec!["own"], "", false, false),
+            (vec![], "own", false, true),
+        ] {
+            let code = format!(
+                r#"
+                const inputs = {}.map(value => ({{ value }}));
+                const document = {{
+                    querySelectorAll: selector => selector === 'input[name="cf-turnstile-response"]' ? inputs : [],
+                }};
+                const window = {{ turnstile: {{ getResponse: () => {}, isExpired: () => {} }} }};
+                return await {};
+                "#,
+                json!(inputs),
+                json!(response),
+                json!(expired),
+                script(READ, &json!({"sitekey": "test-key"})),
+            );
+            let result = execute_tool(
+                &browseros_mcp::tools::run::definition(),
+                json!({"code": code}),
+                &ctx,
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+            let output = result
+                .structured_content
+                .ok_or_else(|| anyhow::anyhow!("missing script result"))?;
+            assert_eq!(output["ok"], true, "{inputs:?}: {output}");
+            assert_eq!(
+                output["value"]["live"],
+                json!(live),
+                "{inputs:?} {response} {expired}"
+            );
         }
         Ok(())
     }
