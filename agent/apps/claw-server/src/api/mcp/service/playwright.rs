@@ -2,12 +2,13 @@
 
 mod after_run;
 mod before_run;
+#[cfg(unix)]
+mod browser;
 mod coverage;
 mod dialect;
 #[cfg(unix)]
 mod host;
 mod prompt;
-mod recipes;
 pub(super) mod run;
 #[cfg(test)]
 pub(super) mod surface;

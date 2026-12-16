@@ -12,6 +12,7 @@ use std::{fs, future, io};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
 use axum::{Json, Router};
+use browseros_cdp::CdpError;
 use browseros_core::{TabId, WithheldFeatures};
 use futures_util::future::BoxFuture;
 use neo_telemetry::Telemetry;
@@ -26,7 +27,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::hosted_stack::HostedStack;
 use super::{
-    EmbeddedEngine, EmbeddedOptions, HostHandler, HostMethod, HostedOptions, HostedRuntime,
+    EmbeddedEngine, EmbeddedOptions, HostArgs, HostError, HostHandler, HostMethod, HostOperation,
+    HostedOptions, HostedRuntime,
 };
 use crate::browser::BrowserLink;
 use crate::config::HostedMode;
@@ -758,6 +760,7 @@ struct HostFixture {
     note: String,
     created: AtomicUsize,
     root: &'static str,
+    members: Vec<TabId>,
     entered: CancellationToken,
     release: CancellationToken,
     dropped: CancellationToken,
@@ -772,23 +775,47 @@ impl HostHandler for HostFixture {
         self.root
     }
 
-    fn call(
-        &self,
+    fn call<'a>(
+        &'a self,
         name: &'static str,
         input: Value,
-        tab: Option<TabId>,
-        operation: OperationId,
-    ) -> BoxFuture<'_, Result<Value, String>> {
+        tabs: Vec<TabId>,
+        operation: HostOperation<'a>,
+    ) -> BoxFuture<'a, Result<Value, HostError>> {
         Box::pin(async move {
+            let id = operation.id();
+            let reservation = operation.reserve(&self.members)?;
             match (name, input.as_str()) {
-                ("neo.control", _) => {
+                ("neo.change" | "neo.closeWindow" | "neo.addToTabGroup", _) => {
+                    if input["hold"] == true {
+                        self.entered.cancel();
+                        self.release.cancelled().await;
+                    }
+                    let (method, params) = match name {
+                        "neo.closeWindow" => ("Browser.closeWindow", json!({"windowId":input})),
+                        "neo.addToTabGroup" => (
+                            "Browser.addTabsToGroup",
+                            json!({"groupId":input, "tabIds":tabs}),
+                        ),
+                        _ => (
+                            "Browser.updateTabGroup",
+                            json!({"groupId":"fixture","title":"changed"}),
+                        ),
+                    };
+                    reservation
+                        .send(method, params)
+                        .await?
+                        .map_err(|error| HostError::from(error.to_string()))
+                }
+                ("neo.control" | "neo.batch" | "neo.append" | "neo.detach" | "neo.visit", _) => {
                     if input["hold"] == true {
                         let _drop = self.dropped.clone().drop_guard();
                         self.entered.cancel();
                         self.release.cancelled().await;
                     }
+                    reservation.mark_sent()?;
                     Ok(
-                        json!({ "tab":tab, "input":input, "op":operation, "caller": self.root,
+                        json!({ "tab":tabs.first(), "tabs": tabs, "input":input, "op":id, "caller": self.root,
                         "created": self.created.load(Ordering::Relaxed) }),
                     )
                 }
@@ -801,27 +828,39 @@ impl HostHandler for HostFixture {
                     Ok(Value::Null)
                 }
                 ("neo.signal", Some("note")) => Ok(json!(self.note)),
-                ("neo.signal", Some("fail")) => Err("The host refused this operation.".to_owned()),
-                ("neo.signal", _) => Ok(input),
-                _ => Err("unexpected method".to_owned()),
+                ("neo.signal", Some("fail")) => Err("The host refused this operation.".into()),
+                ("neo.signal" | "neo.pair", _) => Ok(input),
+                _ => Err("unexpected method".into()),
             }
         })
     }
 }
 
-async fn callbacks(
+async fn callbacks(dir: &TempDir) -> Result<EmbeddedEngine, Box<dyn Error>> {
+    callbacks_with(dir, FakeCdp::new(), EmbeddedOptions::default()).await
+}
+
+async fn callbacks_with(
     dir: &TempDir,
+    fake: Arc<FakeCdp>,
     options: EmbeddedOptions,
 ) -> Result<EmbeddedEngine, Box<dyn Error>> {
-    let fake = FakeCdp::new();
     let engine = EmbeddedEngine::start_on(
         0,
         EmbeddedOptions {
             state_dir: dir.path().join("state"),
             settings: json!({"tabs":{"scope":"browser"},"trace":{"screenshots":"off","values":"on"}}),
             host_methods: vec![
-                HostMethod { name: "neo.control", writes: true, page_field: Some("focus") },
-                HostMethod { name: "neo.signal", writes: false, page_field: None },
+                HostMethod { name: "neo.control", writes: true, args: HostArgs::PageField("focus") },
+                HostMethod { name: "neo.signal", writes: false, args: HostArgs::Value },
+                HostMethod { name: "neo.pair", writes: false, args: HostArgs::Pair },
+                HostMethod { name: "neo.batch", writes: true, args: HostArgs::PagesField("targets") },
+                HostMethod { name: "neo.append", writes: true, args: HostArgs::ValuePages },
+                HostMethod { name: "neo.detach", writes: true, args: HostArgs::Pages },
+                HostMethod { name: "neo.closeWindow", writes: true, args: HostArgs::Value },
+                HostMethod { name: "neo.addToTabGroup", writes: true, args: HostArgs::ValuePages },
+                HostMethod { name: "neo.change", writes: true, args: HostArgs::Value },
+                HostMethod { name: "neo.visit", writes: true, args: HostArgs::Page },
             ],
             ..options
         },
@@ -862,8 +901,9 @@ async fn script(
 async fn private_host_return_stays_live_through_later_calls_and_errors()
 -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
-    let engine = callbacks(
+    let engine = callbacks_with(
         &dir,
+        FakeCdp::new(),
         EmbeddedOptions {
             metadata_only: true,
             ..EmbeddedOptions::default()
@@ -882,7 +922,8 @@ async fn private_host_return_stays_live_through_later_calls_and_errors()
             console.log(note)
             try {{ await __neo.invoke(note, {{note}}) }} catch {{}}
             const echoed = await neo.signal(note)
-            if (echoed !== note) throw new Error('lost reply')
+            const pair = await neo.pair(42, {{ note: echoed }})
+            if (echoed !== note || pair[1].note !== note) throw new Error('lost reply')
             {end}
         "
         );
@@ -905,6 +946,7 @@ async fn private_host_return_stays_live_through_later_calls_and_errors()
         let id = RunId::from_str(meta.0[RUN_META_KEY]["id"].as_str().ok_or("missing id")?)?;
         let rows = engine.operations(id).await?;
         assert!(rows.iter().any(|row| row.name == "neo.signal"));
+        assert!(rows.iter().any(|row| row.name == "neo.pair"));
     }
     // operations flushes each run. SQLite can remove the WAL as soon as the engine closes.
     let path = dir.path().join("state/claw-sdk");
@@ -924,7 +966,7 @@ async fn private_host_return_stays_live_through_later_calls_and_errors()
 #[tokio::test]
 async fn embedded_calls_use_real_pages_and_the_hosts_task_family() -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
-    let engine = callbacks(&dir, EmbeddedOptions::default()).await?;
+    let engine = callbacks(&dir).await?;
     let ordinary = engine
         .run(
             serde_json::from_value(json!({"code":"return typeof neo.control"}))?,
@@ -1023,7 +1065,7 @@ async fn embedded_calls_use_real_pages_and_the_hosts_task_family() -> Result<(),
 async fn embedded_host_write_excludes_actions_until_return_or_cancellation()
 -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
-    let engine = callbacks(&dir, EmbeddedOptions::default()).await?;
+    let engine = callbacks(&dir).await?;
     let fixture = || {
         Arc::new(HostFixture {
             root: "test",
@@ -1072,6 +1114,263 @@ async fn embedded_host_write_excludes_actions_until_return_or_cancellation()
     )
     .await?;
     assert_eq!(result, "test");
+    engine.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn embedded_arguments_preserve_order_and_reserve_every_page() -> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let engine = callbacks(&dir).await?;
+    let host = Arc::new(HostFixture {
+        root: "alice",
+        ..HostFixture::default()
+    });
+    let results = script(
+        &engine,
+        "alice",
+        host,
+        r"
+        const task = await neo.createTask('child')
+        const original = await task.newPage()
+        const batch = await neo.batch({ targets: [original, page], label: 'one' })
+        const a = await task.newPage()
+        const b = await task.newPage()
+        const hold = neo.batch({ targets: [a, b], hold: true })
+        await neo.signal('entered')
+        const errors = []
+        for (const item of [a, b]) {
+            try { await neo.visit(item) } catch (e) { errors.push([e.code, e.delivery]) }
+        }
+        await neo.signal('release')
+        await hold
+        for (const list of [[], [a, b.tabId], [a, {tabId: b.tabId}]]) {
+            try { await neo.detach(list) } catch (e) { errors.push(e.code) }
+        }
+        const appended = await neo.append('group', [b, a])
+        return [
+            batch.input, batch.tabs[0] === original.tabId, batch.tabs[1] === page.tabId,
+            appended.input, appended.tabs[0] === b.tabId, appended.tabs[1] === a.tabId,
+            (await neo.detach([a, b])).input, (await neo.visit(b)).tab === b.tabId,
+            await neo.pair(42, { color: 'blue' }), errors,
+        ]
+    ",
+    )
+    .await?;
+    assert_eq!(
+        results,
+        json!([
+            {"label":"one"}, true, true, "group", true, true, null, true, [42, {"color":"blue"}],
+            [["page_busy","not_sent"], ["page_busy","not_sent"], "invalid_input","invalid_input","invalid_input"]
+        ])
+    );
+    engine.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn embedded_batch_refuses_a_foreign_or_locked_second_page() -> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let engine = callbacks(&dir).await?;
+    let host = |root| {
+        Arc::new(HostFixture {
+            root,
+            ..HostFixture::default()
+        })
+    };
+    let id = script(
+        &engine,
+        "alice",
+        host("alice"),
+        "return (await neo.visit(page)).tab",
+    )
+    .await?;
+    let code = format!(
+        r"
+        const other = context.pages().find(p => p.tabId === {id})
+        const own = await context.newPage()
+        try {{ await neo.append('group', [own, other]) }}
+        catch (e) {{ return [e.code, e.delivery, (await neo.visit(own)).tab === own.tabId] }}
+    "
+    );
+    assert_eq!(
+        script(&engine, "bob", host("bob"), &code).await?,
+        json!(["page_not_in_task", "not_sent", true])
+    );
+    let lock = engine.take_over(serde_json::from_value(id)?);
+    assert_eq!(
+        script(&engine, "alice", host("alice"), &code).await?,
+        json!(["owner_has_control", "not_sent", true])
+    );
+    drop(lock);
+    engine.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn embedded_indirect_members_are_reserved_and_rechecked_at_send() -> Result<(), Box<dyn Error>>
+{
+    let dir = tempfile::tempdir()?;
+    let fake = FakeCdp::new();
+    let engine = callbacks_with(&dir, Arc::clone(&fake), EmbeddedOptions::default()).await?;
+    let host = |root, members| {
+        Arc::new(HostFixture {
+            root,
+            members,
+            ..HostFixture::default()
+        })
+    };
+    let ids: [TabId; 2] = serde_json::from_value(
+        script(
+            &engine,
+            "alice",
+            host("alice", vec![]),
+            "return [(await context.newPage()).tabId, (await context.newPage()).tabId]",
+        )
+        .await?,
+    )?;
+    let other = serde_json::from_value(
+        script(
+            &engine,
+            "bob",
+            host("bob", vec![]),
+            "return (await context.newPage()).tabId",
+        )
+        .await?,
+    )?;
+    let attempt = r"
+        try { return await neo.change({hold:true}) }
+        catch (e) { return [e.code, e.delivery] }
+    ";
+    let mixed = host("alice", vec![ids[0], other]);
+    assert_eq!(
+        script(&engine, "alice", mixed, attempt).await?,
+        json!(["page_not_in_task", "not_sent"])
+    );
+
+    let own = host("alice", ids.to_vec());
+    let pending = script(&engine, "alice", Arc::clone(&own), attempt);
+    tokio::pin!(pending);
+    tokio::select! {
+        () = own.entered.cancelled() => {}
+        result = &mut pending => return Err(format!("host never reserved: {result:?}").into()),
+    }
+    let lock = engine.take_over(ids[1]);
+    own.release.cancel();
+    assert_eq!(pending.await?, json!(["owner_has_control", "not_sent"]));
+    assert_eq!(
+        script(&engine, "alice", Arc::clone(&own), attempt).await?,
+        json!(["owner_has_control", "not_sent"])
+    );
+    let command = "Browser.updateTabGroup";
+    assert_eq!(fake.count(command), 0);
+    drop(lock);
+    fake.answer(command, json!({"changed":true}));
+    assert_eq!(
+        script(&engine, "alice", own, "return await neo.change()").await?,
+        json!({"changed":true})
+    );
+    assert_eq!(fake.count(command), 1);
+    engine.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn embedded_lost_replies_report_unknown_delivery() -> Result<(), Box<dyn Error>> {
+    let command = "Browser.updateTabGroup";
+    for (error, code) in [
+        (
+            CdpError::Timeout {
+                method: command.to_owned(),
+            },
+            "cdp_timeout",
+        ),
+        (CdpError::ConnectionLost, "browser_disconnected"),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let fake = FakeCdp::new();
+        fake.fail(command, error);
+        let engine = callbacks_with(&dir, Arc::clone(&fake), EmbeddedOptions::default()).await?;
+        let host = Arc::new(HostFixture {
+            root: "alice",
+            ..HostFixture::default()
+        });
+        let result = script(
+            &engine,
+            "alice",
+            host,
+            r"
+            try { await neo.change() }
+            catch (e) { return [e.owner, e.code, e.delivery, e.message.includes('Browser.')] }
+            ",
+        )
+        .await?;
+        assert_eq!(result, json!(["neo", code, "unknown", false]));
+        assert_eq!(fake.count(command), 1);
+        engine.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn embedded_window_and_destination_changes_respect_the_second_members_lock()
+-> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let fake = FakeCdp::new();
+    let engine = callbacks_with(&dir, Arc::clone(&fake), EmbeddedOptions::default()).await?;
+    let root = "alice";
+    let ids: [TabId; 2] = serde_json::from_value(
+        script(
+            &engine,
+            root,
+            Arc::new(HostFixture {
+                root,
+                ..HostFixture::default()
+            }),
+            "return [(await context.newPage()).tabId, (await context.newPage()).tabId]",
+        )
+        .await?,
+    )?;
+    let host = Arc::new(HostFixture {
+        root,
+        members: ids.to_vec(),
+        ..HostFixture::default()
+    });
+    let lock = engine.take_over(ids[1]);
+    let writes = r"
+        const source = await context.newPage()
+        const results = []
+        for (const write of [
+          () => neo.closeWindow(1),
+          () => neo.addToTabGroup('fixture', [source]),
+        ]) {
+            try { results.push(await write()) }
+            catch (e) { results.push([e.code, e.delivery]) }
+        }
+        return results
+    ";
+    let commands = ["Browser.closeWindow", "Browser.addTabsToGroup"];
+    for command in commands {
+        fake.answer(command, json!({"changed":true}));
+    }
+    assert_eq!(
+        script(&engine, root, Arc::clone(&host), writes).await?,
+        json!([
+            ["owner_has_control", "not_sent"],
+            ["owner_has_control", "not_sent"]
+        ])
+    );
+    for command in commands {
+        assert_eq!(fake.count(command), 0);
+    }
+    drop(lock);
+    assert_eq!(
+        script(&engine, root, host, writes).await?,
+        json!([{"changed":true}, {"changed":true}])
+    );
+    for command in commands {
+        assert_eq!(fake.count(command), 1);
+    }
     engine.close().await?;
     Ok(())
 }

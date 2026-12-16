@@ -2,7 +2,7 @@
 //! owns API details; this text adds desktop task continuity and host-only handoffs.
 
 use super::super::ClawMcpService;
-use super::{Playwright, recipes};
+use super::Playwright;
 use crate::api::mcp::tab_grouping;
 use crate::config::TabGrouping;
 use crate::services::agent_settings::HumanHelp;
@@ -25,14 +25,9 @@ fn instructions(human_help: HumanHelp, pursue_listed: bool, tab_grouping: TabGro
         HumanHelp::On => HUMAN_HELP_GUIDANCE,
         HumanHelp::Off => ASK_IN_CHAT_GUIDANCE,
     };
-    let recipe_lines = recipes::instruction_lines();
     let mut paragraphs = vec![BROWSER_GUIDANCE, DESKTOP_GUIDANCE];
     if tab_grouping.is_automatic() {
         paragraphs.push(GROUP_GUIDANCE);
-    }
-    if !recipe_lines.is_empty() {
-        paragraphs.push("For what Playwright lacks, use these recipes inside run. Set named inputs from live results first.\nFor neo.cdp, browser protocol errors are script / cdp_error; fix the method or parameters. Any neo.cdp call returns host / owner_has_control while a human takeover lock is held; wait for hand-back and do not bypass it.\nProtected tab/window closes return script / unsupported; leave Neo's reserved blank tab and window open.");
-        paragraphs.push(&recipe_lines);
     }
     paragraphs.extend([help, SKILL_GUIDANCE, PAGE_CONTENT_GUARD]);
     let text = tab_grouping::text(&paragraphs.join("\n\n"), tab_grouping).into_owned();
@@ -55,6 +50,10 @@ impl Playwright {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
+
+    use regex::Regex;
+
     use super::super::surface::removed_tool_reference;
     use super::*;
 
@@ -63,11 +62,69 @@ mod tests {
     const PICTURE_GUIDANCE: &str = "To see a page, use `return await page.screenshot()` in run so its Buffer comes back as an image you can see. Do not convert it to base64 text.";
 
     #[test]
-    fn embedded_guide_and_recipes_match_the_tool_list() {
+    fn embedded_guide_and_ledger_match_the_tool_list() {
         assert!(SKILL.contains(PICTURE_GUIDANCE));
-        for text in [SKILL, &recipes::instruction_lines()] {
-            assert_eq!(removed_tool_reference(text), None, "{text}");
+        assert_eq!(removed_tool_reference(SKILL), None);
+        for text in [
+            SKILL,
+            include_str!("../../../../../../../resources/skills/browserclaw/run-coverage.json"),
+            include_str!("../../../../../tests/fixtures/free_path/playwright-tools.txt"),
+            include_str!(
+                "../../../../../tests/fixtures/free_path/playwright-tools-ultrafast-without-pursue.txt"
+            ),
+        ] {
+            assert_no_protocol_names(text);
         }
+    }
+
+    fn protocol_name(text: &str) -> Option<&str> {
+        // Keep the retired namespaces out of guidance and catch Domain.command
+        // in new domains too. The file upload example uses Node's Buffer.from.
+        static PROTOCOL: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"\b(?:neo\.cdp|(?:Browser|History|Target)\.\w+|[A-Z]\w*\.[a-z]\w*)\b")
+                .unwrap_or_else(|error| panic!("invalid protocol matcher: {error}"))
+        });
+        PROTOCOL
+            .find_iter(text)
+            .map(|hit| hit.as_str())
+            .find(|name| *name != "Buffer.from")
+    }
+
+    fn assert_no_protocol_names(text: &str) {
+        assert_eq!(protocol_name(text), None, "{text}");
+    }
+
+    #[test]
+    fn discovery_rejects_every_native_command_but_allows_named_methods() -> anyhow::Result<()> {
+        #[derive(serde::Deserialize)]
+        struct Protocol {
+            domains: Vec<Domain>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Domain {
+            domain: String,
+            commands: Vec<Command>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Command {
+            name: String,
+        }
+
+        let protocol: Protocol = serde_json::from_str(include_str!(
+            "../../../../../../../crates/browseros-cdp/protocol/protocol.json"
+        ))?;
+        assert_no_protocol_names(
+            "neo.createTabGroup({ pages: [page] }); neo.activeTab(); Buffer.from('ok')",
+        );
+        assert_eq!(protocol_name("await neo.cdp()"), Some("neo.cdp"));
+        for domain in protocol.domains {
+            for command in domain.commands {
+                let name = format!("{}.{}", domain.domain, command.name);
+                let text = format!("Buffer.from('ok'); use `{name}`");
+                assert_eq!(protocol_name(&text), Some(name.as_str()));
+            }
+        }
+        Ok(())
     }
 
     #[cfg(unix)]
@@ -94,6 +151,7 @@ mod tests {
             let ManagedSkills { plain, ultrafast } = managed_skills(&config.resources_dir, config)?;
             for spec in [plain, ultrafast] {
                 assert!(spec.content().contains(PICTURE_GUIDANCE));
+                assert_no_protocol_names(spec.content());
                 assert!(spec.content().contains("neo.saveSkill"));
                 assert!(spec.content().contains("neo.markSkillRun"));
                 assert_eq!(
@@ -108,18 +166,16 @@ mod tests {
     }
 
     #[test]
-    fn instructions_teach_only_the_offered_features_and_include_the_recipes() {
+    fn instructions_teach_only_the_offered_features() {
         for help in [HumanHelp::On, HumanHelp::Off] {
             for pursue in [false, true] {
                 for grouping in [TabGrouping::Automatic, TabGrouping::Explicit] {
                     let text = instructions(help, pursue, grouping);
                     assert_eq!(removed_tool_reference(&text), None, "{text}");
                     assert!(text.contains(PICTURE_GUIDANCE));
+                    assert_no_protocol_names(&text);
                     assert!(text.contains("neo.saveSkill"));
                     assert!(text.contains("neo.markSkillRun"));
-                    for recipe in recipes::all() {
-                        assert!(text.contains(&recipe.title), "{}", recipe.title);
-                    }
                     assert!(text.ends_with(PAGE_CONTENT_GUARD));
                     assert_eq!(text.contains(GROUP_GUIDANCE), grouping.is_automatic());
                     assert_eq!(text.contains("neo.requestHelp"), help == HumanHelp::On);
