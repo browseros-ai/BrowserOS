@@ -65,6 +65,11 @@ async function cdpRelay(browserPort: number) {
   }
 }
 
+function assertToolName(row: unknown): asserts row is { toolName: string } {
+  assert(row !== null && typeof row === 'object')
+  assert('toolName' in row && typeof row.toolName === 'string')
+}
+
 function processExists(pid: number): boolean {
   const result = Bun.spawnSync({ cmd: ['ps', '-p', String(pid), '-o', 'pid='] })
   return result.exitCode === 0 && result.stdout.toString().trim() !== ''
@@ -639,9 +644,8 @@ return await page.title()`,
         )
         assert('dispatches' in detail && Array.isArray(detail.dispatches))
         const rows = detail.dispatches.map((row: unknown) => {
-          assert(row !== null && typeof row === 'object')
+          assertToolName(row)
           assert('dispatchKey' in row && typeof row.dispatchKey === 'string')
-          assert('toolName' in row && typeof row.toolName === 'string')
           return row
         })
         // Match this run explicitly while waiting for async audit persistence.
@@ -1552,8 +1556,7 @@ return p.tabId;`,
         assert(detail !== null && typeof detail === 'object')
         assert('dispatches' in detail && Array.isArray(detail.dispatches))
         const toolNames = detail.dispatches.map((row: unknown) => {
-          assert(row !== null && typeof row === 'object')
-          assert('toolName' in row && typeof row.toolName === 'string')
+          assertToolName(row)
           return row.toolName
         })
         if (toolNames.filter((name) => name === 'read').length < 2) return false
