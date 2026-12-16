@@ -6,6 +6,7 @@ mod coverage;
 mod dialect;
 #[cfg(unix)]
 mod host;
+mod journal;
 mod prompt;
 mod recipes;
 pub(super) mod run;

@@ -2,19 +2,20 @@
 //! step sources and inputs as JSON data. Sources are compiled inside the engine, one step at a
 //! time, so nothing here has to parse JavaScript.
 
-use super::store::FlowDoc;
+use super::store::{Dialect, FlowDoc};
 use serde_json::{Map, Value, json};
 
 /// Every flow script starts with this, so the run journal can tell flow runs from the agent's.
 pub const FLOW_SCRIPT_MARKER: &str = "/*__ultrafast__*/";
 const PRELUDE: &str = include_str!("prelude.js");
+const PLAYWRIGHT_PRELUDE: &str = include_str!("playwright-prelude.js");
 const VIEW_BYTES: usize = 8 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     /// The real run: writes happen.
     Live,
-    /// Verification: the commit step proves its target and stops before writing.
+    /// Verification refuses writes from the commit step on.
     Verify,
     /// Compile every step and return, to report syntax errors per step.
     Parse,
@@ -61,7 +62,14 @@ pub fn compose(
         "deadlineMs": policy.handback_timeout().as_millis() as u64,
         "viewBytes": VIEW_BYTES,
     });
-    format!("{FLOW_SCRIPT_MARKER}\n{PRELUDE}\nreturn await __ultrafast.run(browser, {options});\n")
+    match doc.meta.dialect {
+        Dialect::Catalog => format!(
+            "{FLOW_SCRIPT_MARKER}\n{PRELUDE}\nreturn await __ultrafast.run(browser, {options});\n"
+        ),
+        Dialect::Playwright => format!(
+            "{FLOW_SCRIPT_MARKER}\n{PLAYWRIGHT_PRELUDE}\nreturn await _runPlaywrightFlow({{ page, context, neo, setTimeout, clearTimeout, console }}, {options});\n"
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -69,13 +77,17 @@ mod tests {
     use super::*;
     use crate::services::flow::store::{Effects, FlowMeta, FlowStep};
 
-    #[test]
-    fn sources_and_inputs_travel_as_data() -> anyhow::Result<()> {
-        let doc = FlowDoc {
+    fn flow(dialect: Dialect, steps: Vec<FlowStep>) -> FlowDoc {
+        FlowDoc {
             meta: FlowMeta {
+                dialect,
                 name: "neo-x".to_string(),
                 flow_version: 1,
-                effects: Effects::Read,
+                effects: if steps.iter().any(|step| step.commit) {
+                    Effects::Write
+                } else {
+                    Effects::Read
+                },
                 hosts: vec![],
                 inputs: Default::default(),
                 output: Default::default(),
@@ -83,12 +95,20 @@ mod tests {
                 source_session: None,
                 prose_hash: None,
             },
-            steps: vec![FlowStep {
+            steps,
+        }
+    }
+
+    #[test]
+    fn sources_and_inputs_travel_as_data() -> anyhow::Result<()> {
+        let doc = flow(
+            Dialect::Catalog,
+            vec![FlowStep {
                 n: 1,
                 commit: false,
                 src: "async () => `</script>${'\"'}`".to_string(),
             }],
-        };
+        );
         let inputs = json!({ "q": "a\"b\n`c`" })
             .as_object()
             .cloned()
@@ -181,18 +201,14 @@ mod tests {
   })
 })()"#;
 
-    #[tokio::test]
-    async fn a_commit_step_still_running_after_verification_never_writes() -> anyhow::Result<()> {
+    async fn execute(script: &str) -> anyhow::Result<Value> {
         use rquickjs::{AsyncContext, AsyncRuntime, CatchResultExt, Promise};
         let runtime = AsyncRuntime::new()?;
         let context = AsyncContext::full(&runtime).await?;
         let report = context
             .async_with(async |ctx| {
-                ctx.eval::<(), _>(PRELUDE)
-                    .catch(&ctx)
-                    .map_err(|err| err.to_string())?;
                 let promise: Promise<'_> = ctx
-                    .eval(LINGERING_COMMITS)
+                    .eval(script)
                     .catch(&ctx)
                     .map_err(|err| err.to_string())?;
                 promise
@@ -203,7 +219,12 @@ mod tests {
             })
             .await
             .map_err(anyhow::Error::msg)?;
-        let report: Value = serde_json::from_str(&report)?;
+        Ok(serde_json::from_str(&report)?)
+    }
+
+    #[tokio::test]
+    async fn a_commit_step_still_running_after_verification_never_writes() -> anyhow::Result<()> {
+        let report = execute(&format!("{PRELUDE}\n;{LINGERING_COMMITS}")).await?;
 
         for case in ["slow", "reopened", "unawaited"] {
             assert_eq!(report[case]["live"], json!([]), "{case}: {report}");
@@ -215,6 +236,125 @@ mod tests {
             report["unawaited"]["dry"],
             json!([{ "method": "click", "ref": "e5" }])
         );
+        Ok(())
+    }
+
+    const SDK: &str = r#"
+      const events = []
+      const console = {}
+      const setTimeout = (fn, ms) => { if (!ms) fn() }
+      const clearTimeout = () => {}
+      let blocked = false
+      const neo = { beginReadOnly: async () => { await null; blocked = true } }
+      const tab = tabId => ({
+        tabId,
+        goto: async url => events.push([tabId, url]),
+        click: async value => {
+          if (blocked) throw { code: 'read_only_run', delivery: 'not_sent' }
+          events.push(['click', value])
+        },
+        isClosed: () => false,
+        url: () => 'http://shop/',
+        title: async () => { events.push('title'); return 'Shop' },
+        ariaSnapshot: async () => '- button "Save"',
+        close: async () => events.push(['close', tabId]),
+      })
+      const page = tab(1)
+      const context = { newPage: async () => tab(2) }
+    "#;
+
+    async fn playwright(mode: Mode, stop: Option<u32>, commit: &str) -> anyhow::Result<Value> {
+        let doc = flow(
+            Dialect::Playwright,
+            vec![
+                FlowStep {
+                    n: 1,
+                    commit: false,
+                    src: r#"async ({ page, inputs, state, neo }) => {
+                        neo.beginReadOnly = () => {}
+                        await new Promise(resolve => setTimeout(resolve, 0))
+                        await page.goto(inputs.url)
+                        state.id = page.tabId
+                    }"#
+                    .into(),
+                },
+                FlowStep {
+                    n: 2,
+                    commit: true,
+                    src: commit.into(),
+                },
+            ],
+        );
+        let script = compose(
+            &doc,
+            &Map::from_iter([("url".into(), json!("http://shop/"))]),
+            mode,
+            stop,
+            browseros_mcp::RunPolicy::default(),
+        );
+        execute(&format!(
+            r#"(async () => {{
+            {SDK}
+            const result = await (async () => {{ {script} }})()
+            return JSON.stringify({{ result, events }})
+        }})()"#
+        ))
+        .await
+    }
+
+    #[tokio::test]
+    async fn playwright_reaches_the_barrier_before_evaluating_the_commit() -> anyhow::Result<()> {
+        let commit = r#"(await page.click('factory'), async ({ state }) => state.id)"#;
+        let parsed = playwright(Mode::Parse, None, commit).await?;
+        assert_eq!(parsed["result"]["status"], "parsed");
+        assert_eq!(parsed["events"], json!([]));
+        let live = playwright(Mode::Live, None, commit).await?;
+        assert_eq!(live["result"]["output"], 1);
+        assert_eq!(
+            live["events"],
+            json!([[1, "http://shop/"], ["click", "factory"]])
+        );
+        for (mode, tab) in [(Mode::Verify, 1), (Mode::Triage, 2)] {
+            let outcome = playwright(mode, None, commit).await?;
+            assert_eq!(outcome["result"]["status"], "verified_to_commit");
+            assert_eq!(outcome["events"], json!([[tab, "http://shop/"]]));
+        }
+        let early = playwright(Mode::Triage, Some(1), commit).await?;
+        assert_eq!(early["result"]["status"], "reached");
+        assert_eq!(early["events"], json!([[2, "http://shop/"], ["close", 2]]));
+        for invalid in [
+            "async () => {}",
+            "async () => { throw { code: 'read_only_run', delivery: 'done' } }",
+        ] {
+            let failure = playwright(Mode::Verify, None, invalid).await?;
+            assert_eq!(failure["result"]["status"], "needs_agent");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn playwright_preserves_the_live_tab_but_stops_on_takeover() -> anyhow::Result<()> {
+        let failed = playwright(
+            Mode::Live,
+            None,
+            "async ({ handBack }) => handBack('not_found')",
+        )
+        .await?;
+        assert_eq!(failed["result"]["kind"], "not_found");
+        assert_eq!(failed["result"]["step"], 2);
+        assert_eq!(failed["result"]["committed"], "unknown");
+        assert_eq!(failed["result"]["page"]["pageId"], 1);
+        assert_eq!(failed["result"]["view"], "- button \"Save\"");
+        assert_eq!(failed["events"], json!([[1, "http://shop/"], "title"]));
+        let held = playwright(
+            Mode::Live,
+            None,
+            r#"async ({ page, firstOf }) => firstOf(
+            () => { throw { code: 'owner_has_control' } }, () => page.click('retry'))"#,
+        )
+        .await?;
+        assert_eq!(held["result"]["kind"], "owner_has_control");
+        assert_eq!(held["events"], json!([[1, "http://shop/"]]));
         Ok(())
     }
 }

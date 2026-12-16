@@ -1,8 +1,8 @@
-//! The trace brief `save_skill` hands back on its first call: what the session actually ran,
+//! The trace brief handed back when a skill is saved: what the session actually ran,
 //! which runs led to the result, where time was lost, and how to write the flow. It does the
 //! mechanical analysis so the agent only makes the judgement calls.
 
-use crate::services::flow::journal::JournalEntry;
+use super::{journal::JournalEntry, store::Dialect};
 use regex::Regex;
 use serde_json::{Value, json};
 use std::sync::LazyLock;
@@ -67,6 +67,16 @@ Each fn is async ({ browser, inputs, state, handBack, firstOf }) => { ... }:\n\
 Rules: refs come from a snapshot taken inside the flow, never a literal like \"e12\"; check matched on every waitForSelector or waitForText and handBack when it is false; no sleep or waitForTime above 1000 ms; no generated CSS class names; reach pages by URL when the site has one.\n\
 inputs and output map names to \"string\", \"number\" or \"boolean\". effects is \"read\" or \"write\".\n\
 examples: at least 3 input objects. The first is this session's own input; add 2 more realistic ones that change every input (another product and its own search text, another name) so the flow is checked on other pages, not just the one it was written from. Writes are never performed while verifying.";
+
+const PLAYWRIGHT_TEMPLATE: &str = r#"In run, submit the flow with return await neo.saveSkill({ name, flow, inputs, output, effects, examples }).
+Use the saved skill's name. Give flow one { step: N, fn: "<function source>" } per numbered step.
+Write each fn as an async function string, e.g. "async ({ page, context, neo, inputs, state, handBack, firstOf }) => { await page.goto(inputs.url) }".
+Use the supplied Playwright page. Share values across steps in state. Close any extra tabs you open. Return the output object in the last step.
+Use stable locators like page.getByRole() and wait for the element. Avoid generated CSS classes, literal refs and fixed pauses over 1000 ms.
+Call handBack(kind, data) to stop at a missing result or failed check. Use not_found, wait_timeout or parse_failed. firstOf(fn1, fn2) tries strategies in order until one returns a value.
+Map input and output names to "string", "number" or "boolean" in inputs and output. Give examples as an array of at least three input objects. Start with this task's input, then change every input in two realistic examples. Keep secrets out of code and examples.
+Set effects to "read" or "write". For a write, mark exactly one step commit: true. Check the target before the commit. Put the irreversible action in the commit step and await it. Steps before it run for real during verification. The engine blocks writes starting at the commit step. Let the refusal propagate. It proves only that the flow reached the write.
+Run a verified flow with return await neo.runSkill({ name, inputs }). When you do the task yourself, record it with await neo.markSkillRun({ name })."#;
 
 static LITERAL_REF: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r#"['"`](e\d+)['"`]"#).ok());
@@ -188,7 +198,29 @@ fn cut(text: &str, max: usize) -> String {
 /// Builds the brief. `goal` is the session's name when it has one.
 #[must_use]
 pub fn build(goal: Option<&str>, steps: &[String], runs: &[RunTrace]) -> Value {
-    let golden = golden_runs(runs);
+    render(goal, steps, runs, Dialect::Catalog)
+}
+
+#[must_use]
+pub fn build_playwright(goal: Option<&str>, steps: &[String], runs: &[RunTrace]) -> Value {
+    render(goal, steps, runs, Dialect::Playwright)
+}
+
+fn render(goal: Option<&str>, steps: &[String], runs: &[RunTrace], dialect: Dialect) -> Value {
+    let (template, golden, hints) = match dialect {
+        Dialect::Catalog => {
+            let golden = golden_runs(runs);
+            let hints = hints(runs, &golden);
+            (TEMPLATE, golden, hints)
+        }
+        // SDK journals omit results. Retain successful scripts, including
+        // pure reads, without trying to infer dependencies from return values.
+        Dialect::Playwright => (
+            PLAYWRIGHT_TEMPLATE,
+            runs.iter().map(|run| run.entry.ok).collect(),
+            vec![],
+        ),
+    };
     let mut run_values: Vec<Value> = runs
         .iter()
         .zip(&golden)
@@ -208,11 +240,15 @@ pub fn build(goal: Option<&str>, steps: &[String], runs: &[RunTrace]) -> Value {
             });
             if *is_golden {
                 value["code"] = json!(cut(&run.entry.code, MAX_GOLDEN_CODE_BYTES));
-                if let Some(returned) = &run.entry.value {
-                    value["returned"] = json!(cut(returned, 1024));
+            }
+            if dialect == Dialect::Catalog {
+                if *is_golden {
+                    if let Some(returned) = &run.entry.value {
+                        value["returned"] = json!(cut(returned, 1024));
+                    }
+                } else if let Some(error) = &run.entry.error {
+                    value["error"] = json!(cut(error, 300));
                 }
-            } else if let Some(error) = &run.entry.error {
-                value["error"] = json!(cut(error, 300));
             }
             value
         })
@@ -227,8 +263,8 @@ pub fn build(goal: Option<&str>, steps: &[String], runs: &[RunTrace]) -> Value {
         "steps": numbered,
         "journal": if runs.is_empty() { "missing" } else { "ok" },
         "runs": run_values,
-        "hints": hints(runs, &golden),
-        "template": TEMPLATE,
+        "hints": hints,
+        "template": template,
     });
     // Keep under the cap by dropping explore runs first, oldest first.
     while brief.to_string().len() > MAX_BRIEF_BYTES {
@@ -252,6 +288,7 @@ mod tests {
     fn run(code: &str, value: Option<&str>, calls: Vec<CallTrace>) -> RunTrace {
         RunTrace {
             entry: JournalEntry {
+                dialect: None,
                 dispatch_id: "d".into(),
                 at: 0,
                 duration_ms: 100,
@@ -313,6 +350,38 @@ mod tests {
                 .as_str()
                 .is_some_and(|t| t.contains("commit: true"))
         );
+    }
+
+    #[test]
+    fn playwright_teaches_the_flow_with_script_source_alone() {
+        let code = "return await page.title()";
+        let mut prior = run("return await page.ariaSnapshot()", Some("private"), vec![]);
+        prior.entry.logs = Some("private".into());
+        let mut failed = run("throw Error()", None, vec![]);
+        failed.entry.ok = false;
+        failed.entry.error = Some("private".into());
+        let brief = build_playwright(
+            None,
+            &["Read the page".into()],
+            &[prior, failed, run(code, None, vec![])],
+        );
+        assert_eq!(brief["runs"][2]["code"], code);
+        assert_eq!(brief["journal"], "ok");
+        let text = brief.to_string();
+        for required in [
+            "page, context, neo",
+            "neo.runSkill",
+            "neo.saveSkill",
+            "neo.markSkillRun",
+            "commit: true",
+        ] {
+            assert!(text.contains(required));
+        }
+        for excluded in ["private", "save_skill", "run_skill", "browser.open"] {
+            assert!(!text.contains(excluded));
+        }
+        let many = vec![run(&"a".repeat(MAX_GOLDEN_CODE_BYTES), None, vec![]); 10];
+        assert!(build_playwright(None, &[], &many).to_string().len() <= MAX_BRIEF_BYTES);
     }
 
     #[test]

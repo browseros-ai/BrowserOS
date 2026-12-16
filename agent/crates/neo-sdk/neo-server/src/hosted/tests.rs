@@ -732,6 +732,7 @@ impl HostHandler for HostFixture {
         input: Value,
         tab: Option<TabId>,
         operation: OperationId,
+        _task: Option<TaskId>,
     ) -> BoxFuture<'_, Result<Value, String>> {
         Box::pin(async move {
             match (name, input.as_str()) {

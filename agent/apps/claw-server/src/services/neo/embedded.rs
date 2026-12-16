@@ -48,6 +48,11 @@ pub(super) async fn start(launch: EngineLaunch) -> anyhow::Result<EmbeddedEngine
                 writes: method.writes,
                 page_field: method.page_field,
             })
+            .chain([neo_server::hosted::HostMethod {
+                name: super::methods::BEGIN_READ_ONLY,
+                writes: false,
+                page_field: None,
+            }])
             .collect(),
         profile_dir: env::var("CLAW_PROFILE_DIR")
             .ok()

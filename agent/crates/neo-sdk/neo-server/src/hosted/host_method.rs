@@ -4,7 +4,7 @@ use std::sync::{Arc, OnceLock};
 
 use browseros_core::TabId;
 use futures_util::future::BoxFuture;
-use neo_trace::{Effect, OperationId, OperationKind};
+use neo_trace::{Effect, OperationId, OperationKind, TaskId};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -48,12 +48,14 @@ pub trait HostHandler: Send + Sync + 'static {
 
     /// Receives the registered name, the JSON argument without its page, the resolved tab and
     /// the operation id for audit correlation. An omitted argument arrives as null.
+    /// A nested run needs the task selected now, before the outer run reports its touches.
     fn call(
         &self,
         name: &'static str,
         input: Value,
         tab: Option<TabId>,
         operation_id: OperationId,
+        task: Option<TaskId>,
     ) -> BoxFuture<'_, Result<Value, String>>;
 }
 
@@ -196,7 +198,13 @@ impl Method for Callback {
             None
         };
         host.handler
-            .call(self.method.name, arg.input, tab, op.id())
+            .call(
+                self.method.name,
+                arg.input,
+                tab,
+                op.id(),
+                op.run().current_task(),
+            )
             .await
             .map_err(|message| {
                 LeafError::definite(OperationError::host(ErrorCode::HOST_ERROR, message))

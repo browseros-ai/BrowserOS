@@ -215,6 +215,7 @@ pub(in crate::api::mcp) async fn capture_view(
 
 /// Both help lines in a tools/list response must see the same setting.
 struct HostGates {
+    ultrafast: bool,
     help: bool,
     pursue: bool,
 }
@@ -222,6 +223,7 @@ struct HostGates {
 impl HostGates {
     fn read(state: &AppState) -> Self {
         Self {
+            ultrafast: state.ultrafast_enabled(),
             help: state.agent_settings.human_help().is_enabled(),
             pursue: state.ultrafast_enabled() && state.decisions.url().is_some(),
         }
@@ -229,6 +231,7 @@ impl HostGates {
 
     fn enabled(&self, gate: Gate) -> bool {
         match gate {
+            Gate::Ultrafast => self.ultrafast,
             Gate::HumanHelp => self.help,
             Gate::Pursue => self.pursue,
         }
@@ -237,7 +240,9 @@ impl HostGates {
 
 /// The page actions shared by the catalog and SDK. A run can hold these resources
 /// without retaining the MCP connection, its lifecycle or its session resolver.
+#[derive(Clone)]
 struct PageActions {
+    sdk_task: Option<crate::services::neo::TaskKey>,
     state: AppState,
     catalog: Arc<Vec<ToolDef>>,
     output_files: OutputFileAccess,
@@ -380,6 +385,7 @@ impl ClawMcpService {
 
     fn page_actions(&self) -> PageActions {
         PageActions {
+            sdk_task: None,
             state: self.state.clone(),
             catalog: self.catalog.clone(),
             output_files: self.output_files.clone(),
@@ -620,7 +626,8 @@ impl ClawMcpService {
         }
         let started_at = StdInstant::now();
         let result = if self.ultrafast() {
-            self.save_skill_ultrafast(started, raw_args, client_cancel)
+            self.page_actions()
+                .save_skill_ultrafast(started, raw_args, client_cancel)
                 .await
         } else {
             match save_skill(&self.state, started.session.id(), raw_args).await {
@@ -668,7 +675,7 @@ impl ClawMcpService {
         let started_at = StdInstant::now();
         let result = match mark_skill_run(&self.state, started.session.id(), raw_args).await {
             Ok(name) => {
-                let nudge = self.upgrade_nudge(&name).await;
+                let nudge = self.page_actions().upgrade_nudge(&name).await;
                 ToolResult::text(skill_run_reply(&name, nudge.as_deref()), None)
             }
             Err(message) => ToolResult::error(message),
@@ -2072,16 +2079,20 @@ fn help_wait_result(request_id: &str, outcome: HelpWaitOutcome) -> ToolResult {
 
 async fn save_skill(state: &AppState, session: &SessionId, args: &Value) -> Result<String, String> {
     let input = parse_save_skill(args, session.as_str().to_owned())?;
-    let supplied = SuppliedSections {
-        steps: args.get("steps").is_some_and(Value::is_array),
-        learned_notes: args.get("learnedNotes").is_some_and(Value::is_array),
-    };
+    let supplied = supplied_sections(args);
     let view = state
         .skills
         .upsert_sections(input, supplied)
         .await
         .map_err(|error| error.to_string())?;
     Ok(format!("saved skill /{}", view.model.name))
+}
+
+fn supplied_sections(args: &Value) -> SuppliedSections {
+    SuppliedSections {
+        steps: args.get("steps").is_some_and(Value::is_array),
+        learned_notes: args.get("learnedNotes").is_some_and(Value::is_array),
+    }
 }
 
 async fn mark_skill_run(
@@ -4619,19 +4630,43 @@ mod tests {
         };
 
         // Saved with no flow: the first run asks for one, like any skill without a flow.
-        assert!(service.upgrade_nudge("neo-from-task").await.is_some());
+        assert!(
+            service
+                .page_actions()
+                .upgrade_nudge("neo-from-task")
+                .await
+                .is_some()
+        );
 
         // Left pending by a verify that failed: a task skill is asked again, others are not.
         state.skills.put_flow_row(pending("neo-from-task")).await?;
         state.skills.put_flow_row(pending("neo-by-agent")).await?;
-        assert!(service.upgrade_nudge("neo-from-task").await.is_some());
-        assert!(service.upgrade_nudge("neo-by-agent").await.is_none());
+        assert!(
+            service
+                .page_actions()
+                .upgrade_nudge("neo-from-task")
+                .await
+                .is_some()
+        );
+        assert!(
+            service
+                .page_actions()
+                .upgrade_nudge("neo-by-agent")
+                .await
+                .is_none()
+        );
 
         // Once it has verified, a pending row (a repair under way) is left alone.
         let mut verified_once = pending("neo-from-task");
         verified_once.verified_at = Some(1);
         state.skills.put_flow_row(verified_once).await?;
-        assert!(service.upgrade_nudge("neo-from-task").await.is_none());
+        assert!(
+            service
+                .page_actions()
+                .upgrade_nudge("neo-from-task")
+                .await
+                .is_none()
+        );
         Ok(())
     }
 
