@@ -18,6 +18,7 @@ run is unavailable: the Playwright engine has not been started.
 - neo.focusTab(page) selects your Page in its window.
 - neo.activeTab() → { tab }. Match tab.tabId to page.tabId.
 - neo.saveSkill({ name, description, steps?, learnedNotes?, site? }) → string. Save or update a repeatable task. Use lowercase letters, digits and hyphens in the name. List the calls you used in steps. Both steps and learnedNotes are arrays of strings.
+- neo.runSkill({ name, inputs? }) → { status, ... }. Run a verified Ultrafast flow. Report output on done. On needs_agent continue from the hand-back without repeating committed writes. On refused follow next. For needs_consent ask the user first. To create a flow, follow the save brief and save again with { name, flow, inputs, output, effects, examples }.
 - neo.markSkillRun({ name }) → string. Record this session as a run of a saved skill. Return the reply to see whether to save the skill again.
 {"additionalProperties":false,"properties":{"code":{"type":"string"},"session":{"description":"Opaque logical task handle. When a client has no transport session, the server returns it in every result. Pass it as session on later calls to keep the same SDK task. Find its pages with context.pages() and page.taskId. Omit it on the first call or to start a separate task after Stop; a stopped handle stays stopped.","type":"string"},"timeout":{"maximum":900000,"minimum":1,"type":"integer"}},"required":["code"],"type":"object"}
 

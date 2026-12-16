@@ -4,7 +4,7 @@ import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { apiGet, expectOk, waitUntil } from '../helpers'
 import { McpSession } from '../mcp-client'
-import { startRustServer } from '../rust-server'
+import { type ContractServer, startRustServer } from '../rust-server'
 import type { CaseContext, ContractCase } from './cases'
 import { checkHostChild, runValue } from './sdk-helpers'
 
@@ -134,24 +134,26 @@ tools: browseros-neo
   )
 }
 
-async function switchSurface(ctx: CaseContext, personal: boolean) {
-  const root = await mkdtemp(join(ctx.scratchDir, 'skill-switch-'))
-  const path = join(root, 'skills/neo-forecast/SKILL.md')
-  const read = () => readFile(path, 'utf8')
-  const visit = async (
-    playwright: boolean,
-    use: (mcp: McpSession) => Promise<void>,
+/** Restart against the same skills directory and audit history on each visit. */
+export function skillServer(
+  ctx: CaseContext,
+  root: string,
+  ultrafast: boolean,
+) {
+  return async (
+    surface: 'playwright' | 'catalog',
+    use: (mcp: McpSession, server: ContractServer) => Promise<void>,
   ) => {
     const server = await startRustServer(ctx.browser.cdpPort, {
       env: {
         BROWSERCLAW_DIR: root,
-        CLAW_PLAYWRIGHT_RUN: playwright ? '1' : '0',
-        CLAW_SERVER_ULTRAFAST: undefined,
+        CLAW_PLAYWRIGHT_RUN: surface === 'playwright' ? '1' : '0',
+        CLAW_SERVER_ULTRAFAST: ultrafast ? '1' : undefined,
         CLAW_DECISIONS_URL: 'disabled',
       },
     })
     try {
-      if (playwright) {
+      if (surface === 'playwright') {
         await waitUntil(
           async () => (await apiGet(server, '/system/ready')).ok,
           'skill SDK',
@@ -159,7 +161,14 @@ async function switchSurface(ctx: CaseContext, personal: boolean) {
       }
       const mcp = await McpSession.connect(server.baseUrl, 'skill-switch')
       try {
-        await use(mcp)
+        if (surface === 'catalog' && ultrafast) {
+          await waitUntil(
+            async () =>
+              !(await mcp.callTool('tabs', { action: 'list' })).isError,
+            'catalog to attach',
+          )
+        }
+        await use(mcp, server)
       } finally {
         await mcp.close()
       }
@@ -167,10 +176,16 @@ async function switchSurface(ctx: CaseContext, personal: boolean) {
       await server.stop()
     }
   }
+}
 
+async function switchSurface(ctx: CaseContext, personal: boolean) {
+  const root = await mkdtemp(join(ctx.scratchDir, 'skill-switch-'))
+  const path = join(root, 'skills/neo-forecast/SKILL.md')
+  const read = () => readFile(path, 'utf8')
+  const visit = skillServer(ctx, root, false)
   const name = 'forecast'
   const mark = "return await neo.markSkillRun({ name: 'forecast' })"
-  await visit(false, async (mcp) => {
+  await visit('catalog', async (mcp) => {
     expectOk(
       await mcp.callTool('save_skill', {
         name,
@@ -190,7 +205,7 @@ async function switchSurface(ctx: CaseContext, personal: boolean) {
     await writeFile(path, original + custom)
   }
   const old = await read()
-  await visit(true, async (mcp) => {
+  await visit('playwright', async (mcp) => {
     expect(await read()).toBe(old)
     expect(await runValue({ mcp }, mark)).toContain('neo.saveSkill')
     expect(await read()).toBe(old)
@@ -217,7 +232,7 @@ async function switchSurface(ctx: CaseContext, personal: boolean) {
   expect(saved).toContain('neo.markSkillRun')
   expect(saved).toContain('neo.saveSkill')
   expect(saved).not.toMatch(/browser\.read|mark_skill_run|save_skill/)
-  await visit(false, async (mcp) => {
+  await visit('catalog', async (mcp) => {
     const catalog = await read()
     expect(catalog).toContain('mark_skill_run')
     expect(catalog).toContain('save_skill')
@@ -227,7 +242,7 @@ async function switchSurface(ctx: CaseContext, personal: boolean) {
     expectOk(await mcp.callTool('mark_skill_run', { name }))
     expect(await read()).toBe(catalog)
   })
-  await visit(true, async (mcp) => {
+  await visit('playwright', async (mcp) => {
     expect(await read()).toBe(saved)
     expect(await runValue({ mcp }, mark)).toBe(
       'recording this run of /neo-forecast',

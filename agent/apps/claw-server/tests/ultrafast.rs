@@ -223,6 +223,7 @@ fn two_step_flow() -> flow::store::FlowDoc {
     use flow::store::{Effects, FlowDoc, FlowMeta, FlowStep};
     FlowDoc {
         meta: FlowMeta {
+            dialect: Default::default(),
             name: "neo-shop-add".to_string(),
             flow_version: 1,
             effects: Effects::Read,

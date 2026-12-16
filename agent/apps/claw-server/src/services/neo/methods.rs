@@ -4,11 +4,13 @@
 pub(crate) const REQUEST_HELP_TOOL_NAME: &str = "request_human_help";
 pub(crate) const AWAIT_HELP_TOOL_NAME: &str = "await_human_help";
 pub(crate) const PURSUE_TOOL_NAME: &str = "pursue";
+pub(crate) const RUN_SKILL_TOOL_NAME: &str = "run_skill";
 pub(crate) const SAVE_SKILL_TOOL_NAME: &str = "save_skill";
 pub(crate) const MARK_SKILL_RUN_TOOL_NAME: &str = "mark_skill_run";
 
 #[derive(Clone, Copy)]
 pub(crate) enum Gate {
+    Ultrafast,
     HumanHelp,
     Pursue,
 }
@@ -35,6 +37,7 @@ pub(crate) enum BrowserAction {
 #[derive(Clone, Copy)]
 pub(crate) enum Handler {
     Browser(BrowserAction),
+    RunSkill,
     RequestHelp,
     AwaitHelp,
     Pursue,
@@ -50,6 +53,9 @@ pub(crate) struct Method {
     pub handler: Handler,
     pub writes: bool,
 }
+
+#[cfg(unix)]
+pub(crate) const BEGIN_READ_ONLY: &str = "neo.beginReadOnly";
 
 pub(crate) const METHODS: &[Method] = &[
     Method {
@@ -205,6 +211,14 @@ pub(crate) const METHODS: &[Method] = &[
         writes: true,
     },
     Method {
+        name: "neo.runSkill",
+        description: "({ name, inputs? }) → { status, ... }. Run a verified Ultrafast flow. Report output on done. On needs_agent continue from the hand-back without repeating committed writes. On refused follow next. For needs_consent ask the user first. To create a flow, follow the save brief and save again with { name, flow, inputs, output, effects, examples }.",
+        tool: RUN_SKILL_TOOL_NAME,
+        gate: Some(Gate::Ultrafast),
+        handler: Handler::RunSkill,
+        writes: true,
+    },
+    Method {
         name: "neo.markSkillRun",
         description: "({ name }) → string. Record this session as a run of a saved skill. Return the reply to see whether to save the skill again.",
         tool: MARK_SKILL_RUN_TOOL_NAME,
@@ -225,7 +239,9 @@ impl Handler {
         use neo_server::hosted::HostArgs;
         match self {
             Self::RequestHelp | Self::Pursue => HostArgs::PageField("page"),
-            Self::AwaitHelp | Self::SaveSkill | Self::MarkSkillRun => HostArgs::Value,
+            Self::AwaitHelp | Self::SaveSkill | Self::MarkSkillRun | Self::RunSkill => {
+                HostArgs::Value
+            }
             Self::Browser(action) => match action {
                 FocusTab => HostArgs::Page,
                 CreateTabGroup => HostArgs::PagesField("pages"),

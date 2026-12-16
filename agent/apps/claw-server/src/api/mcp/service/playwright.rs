@@ -8,6 +8,7 @@ mod coverage;
 mod dialect;
 #[cfg(unix)]
 mod host;
+mod journal;
 mod prompt;
 pub(super) mod run;
 #[cfg(test)]

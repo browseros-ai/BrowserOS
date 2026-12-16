@@ -18,6 +18,7 @@ mod hosted_stack;
 #[cfg(test)]
 mod tests;
 
+pub use crate::dispatch::WriteBarrier;
 pub use crate::runtime::HostArgs;
 pub use embedded_engine::{EmbeddedEngine, EmbeddedReply};
 pub use embedded_options::EmbeddedOptions;

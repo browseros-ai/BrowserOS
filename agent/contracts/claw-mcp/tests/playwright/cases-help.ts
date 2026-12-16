@@ -35,7 +35,7 @@ export async function openRequest(server: ContractServer, mcp: McpSession) {
   return { id: request.requestId, request }
 }
 
-async function handBack(mcp: McpSession, note?: string) {
+export async function handBack(mcp: McpSession, note?: string) {
   const response = await fetch(
     `${mcp.baseUrl}/api/v1/sessions/${mcp.sessionId}/help/resolve`,
     {
