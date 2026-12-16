@@ -829,46 +829,65 @@ impl SkillService {
             &input.learned_notes,
             self.playwright_guidance,
         );
-        let model = self.new_skill_model(
-            &name,
-            input.description.clone(),
-            input.site.clone(),
-            input.origin,
-            input.source_session_id.clone(),
-        );
-        // Reserve atomically; if the name is already taken (this run lost the
-        // insert or the skill pre-existed), fall through to an in-place update.
-        before_write()?;
-        match self
-            .try_install_new(&name, &content, model, input.steps.len())
-            .await?
+        // A legacy notes edit can be rejected without attempting a write. Validate the
+        // existing body under the mutation lock before dispatching its update.
+        let existing = if self.playwright_guidance
+            && supplied.learned_notes
+            && input.steps.iter().all(|step| step.trim().is_empty())
         {
-            Some(view) => Ok(SkillDetailView {
-                view,
-                body: content,
-                runs: Vec::new(),
-            }),
-            None => {
-                let content = if self.playwright_guidance {
-                    let path = self.require(&name).await?.body_path;
-                    let current = tokio::fs::read_to_string(&path).await.with_path(&path)?;
-                    merge_playwright_save(&name, content, &current, &input, supplied)?
-                } else {
-                    content
-                };
-                self.update_locked(
-                    &name,
-                    UpdateSkill {
-                        description: Some(input.description),
-                        site: input.site,
-                        steps: None,
-                        learned_notes: None,
-                        body: Some(content),
-                    },
-                )
-                .await
+            self.repo.get(&name).await?
+        } else {
+            None
+        };
+        let (path, before_update) = if let Some(existing) = existing {
+            (Some(existing.body_path), Some(before_write))
+        } else {
+            let model = self.new_skill_model(
+                &name,
+                input.description.clone(),
+                input.site.clone(),
+                input.origin,
+                input.source_session_id.clone(),
+            );
+            // Creation still races other processes. A losing insert has already been sent.
+            before_write()?;
+            if let Some(view) = self
+                .try_install_new(&name, &content, model, input.steps.len())
+                .await?
+            {
+                return Ok(SkillDetailView {
+                    view,
+                    body: content,
+                    runs: Vec::new(),
+                });
             }
+            let path = if self.playwright_guidance {
+                Some(self.require(&name).await?.body_path)
+            } else {
+                None
+            };
+            (path, None)
+        };
+        let content = if let Some(path) = path {
+            let current = tokio::fs::read_to_string(&path).await.with_path(&path)?;
+            merge_playwright_save(&name, content, &current, &input, supplied)?
+        } else {
+            content
+        };
+        if let Some(dispatch) = before_update {
+            dispatch()?;
         }
+        self.update_locked(
+            &name,
+            UpdateSkill {
+                description: Some(input.description),
+                site: input.site,
+                steps: None,
+                learned_notes: None,
+                body: Some(content),
+            },
+        )
+        .await
     }
 
     pub async fn delete(&self, name: &str) -> AppResult<()> {
@@ -1520,103 +1539,105 @@ fn sync_frontmatter_description(name: &str, body: &str, description: &str) -> St
 
 const NOTES_HEADING: &str = "## Learned from past runs";
 
-fn reader_section_end(body: &str, range: std::ops::Range<usize>) -> usize {
-    // Mirror flow::prose::section_lines even when Markdown treats the heading as code.
-    range.start
-        + body[range]
-            .split_inclusive('\n')
-            .take_while(|line| !line.trim_start().starts_with("## "))
-            .map(str::len)
-            .sum::<usize>()
-}
-
 fn learned_notes_section(body: &str) -> AppResult<std::ops::Range<usize>> {
     use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+    use std::ops::Range;
 
-    let mut notes_start = None;
-    let mut scan_from = 0;
-    let mut end = body.len();
+    // Markdown supplies the spans to ignore and boundaries the line reader misses.
+    let mut headings = HashMap::new();
+    let mut excluded = Vec::new();
     let mut block_end = 0;
-    let mut in_steps = false;
-    let mut step_list = false;
     let parser = Parser::new_ext(body, Options::ENABLE_YAML_STYLE_METADATA_BLOCKS);
     let mut events = parser.into_offset_iter();
     while let Some((event, range)) = events.next() {
         let Event::Start(tag) = event else { continue };
         let top_level = range.start >= block_end;
-        if top_level {
-            block_end = range.end;
-            step_list = in_steps && matches!(tag, Tag::List(Some(_)));
-        }
-        if matches!(tag, Tag::CodeBlock(CodeBlockKind::Fenced(_))) && end == body.len() {
-            if notes_start.is_some() {
-                let stop = reader_section_end(body, scan_from..range.start);
-                if stop < range.start {
-                    end = stop;
-                    continue;
-                }
-                scan_from = range.end;
-            }
-            // A fence can run to EOF or the end of its container without a closer.
-            // Its last text event then consumes the rest of the block.
-            if notes_start.is_some() || range.end == body.len() {
+        block_end = block_end.max(range.end);
+        match tag {
+            Tag::MetadataBlock(_) => excluded.push((range, true)),
+            Tag::CodeBlock(CodeBlockKind::Fenced(_)) => {
+                // With no closer the final text event consumes the entire block.
                 let last = events
                     .by_ref()
                     .take_while(|(event, _)| !matches!(event, Event::End(TagEnd::CodeBlock)))
                     .last();
                 let closed = match last {
                     Some((_, text)) => text.end < range.end,
-                    None => body[range].trim_end().contains('\n'),
+                    None => body[range.clone()].trim_end().contains('\n'),
                 };
-                if !closed {
-                    return Err(AppError::conflict(
-                        "The notes edit is ambiguous. Close the unfinished code fence in SKILL.md first.",
-                    ));
+                excluded.push((range, closed));
+            }
+            Tag::Heading {
+                level: HeadingLevel::H1 | HeadingLevel::H2,
+                ..
+            } => {
+                let start = body[..range.start].rfind('\n').map_or(0, |i| i + 1);
+                if body[start..range.start].trim().is_empty() {
+                    headings.insert(start, top_level);
                 }
             }
-            continue;
-        }
-        let Tag::Heading { level, .. } = tag else {
-            continue;
-        };
-        if !matches!(level, HeadingLevel::H1 | HeadingLevel::H2) {
-            continue;
-        }
-        let start = body[..range.start].rfind('\n').map_or(0, |i| i + 1);
-        // Keep a standalone H1 or H2 even when Markdown attaches it to the preceding bullet.
-        if notes_start.is_some() && body[start..range.start].trim().is_empty() {
-            end = end.min(start);
-        }
-        let line = &body[start..range.end];
-        if top_level {
-            in_steps = line.trim() == "## Steps";
-        }
-        if level != HeadingLevel::H2
-            || range.start - start > 3
-            || !line.trim_start().starts_with("## ")
-        {
-            continue;
-        }
-        // Three spaces can attach the heading to the last step, but its bullets are outside.
-        let after_steps = step_list
-            && range.end == block_end
-            && body[range.end..]
-                .trim_start_matches(['\r', '\n'])
-                .starts_with("- ");
-        if line.trim() == NOTES_HEADING && (top_level || after_steps) {
-            if notes_start.is_some() {
-                return Err(AppError::conflict(
-                    "The notes edit is ambiguous. Merge the duplicate learned notes sections in SKILL.md first.",
-                ));
-            }
-            notes_start = Some(start);
-            scan_from = range.end;
+            _ => {}
         }
     }
-    let Some(start) = notes_start else {
-        return Ok(body.len()..body.len());
-    };
-    Ok(start..reader_section_end(body, scan_from..end))
+
+    let mut excluded = excluded.into_iter().peekable();
+    let mut section: Option<Range<usize>> = None;
+    let mut offset = 0;
+    for line in body.split_inclusive('\n') {
+        let start = offset;
+        offset += line.len();
+        if let Some((range, closed)) = excluded.peek()
+            && range.start < offset
+        {
+            if !closed
+                && section
+                    .as_ref()
+                    .map_or(range.end == body.len(), |s| s.end == body.len())
+            {
+                return Err(AppError::conflict(
+                    "The notes edit is ambiguous. Close the unfinished code fence in SKILL.md first.",
+                ));
+            }
+            if range.end <= offset {
+                excluded.next();
+            }
+            continue;
+        }
+
+        let heading = headings.get(&start);
+        // End at the reader's boundary at any indentation, or a Markdown peer or parent.
+        if heading.is_none() && !line.trim_start().starts_with("## ") {
+            continue;
+        }
+        if let Some(notes) = &mut section {
+            notes.end = notes.end.min(start);
+        }
+        if line.trim() != NOTES_HEADING {
+            continue;
+        }
+        if heading != Some(&true) {
+            // Markdown may attach a title to a step or classify it as code. A bullet
+            // at column one belongs to the section. Nested bullets belong to the example.
+            let next = body[offset..]
+                .lines()
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or_default();
+            if !next.starts_with("- ") {
+                if next.trim_start().starts_with("- ") {
+                    continue;
+                }
+                return Err(AppError::conflict(
+                    "The notes edit is ambiguous. Unindent the learned notes heading in SKILL.md first.",
+                ));
+            }
+        }
+        if section.replace(start..body.len()).is_some() {
+            return Err(AppError::conflict(
+                "The notes edit is ambiguous. Merge the duplicate learned notes sections in SKILL.md first.",
+            ));
+        }
+    }
+    Ok(section.unwrap_or(body.len()..body.len()))
 }
 
 fn sync_learned_notes(body: &str, notes: &[String]) -> AppResult<String> {
@@ -1978,6 +1999,8 @@ mod tests {
         for tail in [
             "## Learned from past runs\n- A\n## Custom\nKeep.\n## Learned from past runs\n- B\n",
             "## Learned from past runs\n- A\n~~~md\n## Steps\n1. Keep.\n",
+            "    ## Learned from past runs\n\n## Personal\nKeep.\n",
+            "    ## Learned from past runs\nFree text.\n- Old.\n",
         ] {
             let body = format!("{original}\n{tail}");
             tokio::fs::write(path, &body).await?;
