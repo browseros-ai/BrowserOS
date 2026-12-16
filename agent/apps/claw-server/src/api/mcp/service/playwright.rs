@@ -14,12 +14,9 @@ pub(super) mod surface;
 
 use super::{
     AGENT_NAME_ARG, AGENT_NAME_ARG_DESCRIPTION, AGENT_NAME_TASK_SENTENCE, ClawMcpService,
-    TOOL_LIST_WATCH_LIVENESS, session_handle, tab_grouping,
+    HostGates, TOOL_LIST_WATCH_LIVENESS, session_handle, tab_grouping,
 };
-use crate::services::{
-    agent_settings::HumanHelp,
-    neo::methods::{Gates, METHODS},
-};
+use crate::services::{agent_settings::HumanHelp, neo::methods::METHODS};
 use crate::{
     AppState,
     services::neo::{EngineState, NeoEngine, RunTool},
@@ -71,7 +68,7 @@ impl Playwright {
 
     fn run_tool(&self, host: &ClawMcpService) -> Tool {
         let mut snapshot = host.state.neo.tool_snapshot();
-        let gates = Gates::read(&host.state);
+        let gates = HostGates::read(&host.state);
         for method in METHODS.iter().filter(|method| gates.enabled(method.gate)) {
             snapshot.description.push_str("\n- ");
             snapshot.description.push_str(method.name);

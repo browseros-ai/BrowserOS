@@ -164,7 +164,7 @@ impl ClawMcpService {
     /// tells agents their tool list changed, and there is a decisions worker to reach. A call
     /// checks the plan again before anything is asked.
     pub(super) fn pursue_offered(&self) -> bool {
-        crate::services::neo::methods::Gates::read(&self.state).pursue
+        super::HostGates::read(&self.state).pursue
     }
 
     pub(super) async fn call_pursue(

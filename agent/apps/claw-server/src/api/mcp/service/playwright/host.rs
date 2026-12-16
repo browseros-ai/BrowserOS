@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::super::{
-    ClawMcpService, HELP_WAIT_CHUNK, HUMAN_HELP_OFF_MESSAGE, PageActions, StartedSession,
-    help_wait_result, pursue,
+    ClawMcpService, HELP_WAIT_CHUNK, HUMAN_HELP_OFF_MESSAGE, HostGates, PageActions,
+    StartedSession, help_wait_result, pursue,
 };
 use crate::services::neo::{
     RunOperation, TaskKey,
@@ -50,7 +50,7 @@ impl RunHost {
     ) -> Result<Value, String> {
         let state = &self.actions.state;
         let session = &self.started.session;
-        if !methods::Gates::read(state).enabled(method.gate) {
+        if !HostGates::read(state).enabled(method.gate) {
             return Err(match method.gate {
                 Gate::HumanHelp => HUMAN_HELP_OFF_MESSAGE.to_owned(),
                 Gate::Pursue => {

@@ -19,6 +19,7 @@ use crate::{
     services::{
         agent_settings::HumanHelp,
         help::{HelpEntry, HelpOpenParams, HelpWaitOutcome},
+        neo::methods::Gate,
         sessions::{ClawTargetStore, RetirementCause, Session},
         skills::{CreateSkill, SkillOrigin},
     },
@@ -211,6 +212,28 @@ pub(in crate::api::mcp) async fn capture_view(
         state.withheld_features(),
     )
     .await
+}
+
+/// Both help lines in a tools/list response must see the same setting.
+struct HostGates {
+    help: bool,
+    pursue: bool,
+}
+
+impl HostGates {
+    fn read(state: &AppState) -> Self {
+        Self {
+            help: state.agent_settings.human_help().is_enabled(),
+            pursue: state.ultrafast_enabled() && state.decisions.url().is_some(),
+        }
+    }
+
+    fn enabled(&self, gate: Gate) -> bool {
+        match gate {
+            Gate::HumanHelp => self.help,
+            Gate::Pursue => self.pursue,
+        }
+    }
 }
 
 /// The page actions shared by the catalog and SDK. A run can hold these resources

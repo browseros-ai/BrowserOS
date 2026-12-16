@@ -1,8 +1,6 @@
 //! Desktop extensions to the SDK registry. Registration is fixed at launch.
 //! Discovery and dispatch both read the current gate, including for cached scripts.
 
-use crate::AppState;
-
 pub(crate) const REQUEST_HELP_TOOL_NAME: &str = "request_human_help";
 pub(crate) const AWAIT_HELP_TOOL_NAME: &str = "await_human_help";
 pub(crate) const PURSUE_TOOL_NAME: &str = "pursue";
@@ -11,28 +9,6 @@ pub(crate) const PURSUE_TOOL_NAME: &str = "pursue";
 pub(crate) enum Gate {
     HumanHelp,
     Pursue,
-}
-
-/// Both help lines in a tools/list response must see the same setting.
-pub(crate) struct Gates {
-    help: bool,
-    pub pursue: bool,
-}
-
-impl Gates {
-    pub(crate) fn read(state: &AppState) -> Self {
-        Self {
-            help: state.agent_settings.human_help().is_enabled(),
-            pursue: state.ultrafast_enabled() && state.decisions.url().is_some(),
-        }
-    }
-
-    pub(crate) fn enabled(&self, gate: Gate) -> bool {
-        match gate {
-            Gate::HumanHelp => self.help,
-            Gate::Pursue => self.pursue,
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
