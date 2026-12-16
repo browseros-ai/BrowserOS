@@ -30,6 +30,8 @@ async fn main() -> anyhow::Result<()> {
         .parent()
         .ok_or_else(|| anyhow::anyhow!("missing contract root"))?;
     let config = Arc::new(Config::load(&fixture.config)?);
+    browseros_core::page_js::set_isolated_world_enabled(config.behavior.isolated_world);
+    browseros_core::overlay::set_enabled(config.behavior.working_overlay);
     anyhow::ensure!(config.serves_playwright_run());
     anyhow::ensure!(config.browserclaw_dir == root.join("browserclaw"));
     // Refuse to open any existing state, even when invoked outside the suite.

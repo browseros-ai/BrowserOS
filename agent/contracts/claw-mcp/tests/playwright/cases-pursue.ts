@@ -5,7 +5,7 @@ import { apiGet, expectError, waitUntil } from '../helpers'
 import { McpSession } from '../mcp-client'
 import { Person } from '../person'
 import { startPursueServer } from '../rust-server'
-import type { CaseContext } from './cases'
+import type { CaseContext, ContractCase } from './cases'
 import { openRequest } from './cases-help'
 import { checkHostChild, openHostPage, runValue } from './sdk-helpers'
 
@@ -22,9 +22,7 @@ function record(value: unknown): asserts value is Record<string, unknown> {
   assert(value && typeof value === 'object' && !Array.isArray(value))
 }
 
-// Pick the reference the live snapshot assigned. Seeing the form confirms
-// that the click reached its destination.
-function decide(body: unknown) {
+function decide(body: unknown, fillName: boolean) {
   record(body)
   const { state, questions } = body
   record(state)
@@ -33,24 +31,29 @@ function decide(body: unknown) {
   if (questions.worth_acting_on) {
     return { worth_acting_on: { type: 'noul', noul: 1 } }
   }
-  if (state.page.title === 'Form fixture') return { operation: choice('DONE') }
+  if (!fillName && state.page.title === 'Form fixture') {
+    return { operation: choice('DONE') }
+  }
+  const control = fillName ? 'textbox "Name"' : 'link "Form page"'
   record(questions.target)
   record(questions.target.criteria)
-  const link = Object.entries(questions.target.criteria).find(
+  const target = Object.entries(questions.target.criteria).find(
     ([, description]) => {
       record(description)
-      return description.control === 'link "Form page"'
+      return description.control === control
     },
   )
-  assert(link, 'worker was not offered the fixture link')
+  assert(target, `worker was not offered ${control}`)
   return {
     operation: choice('ACT'),
-    act_how: choice('CLICK'),
-    target: choice(link[0]),
+    act_how: choice(fillName ? 'FILL' : 'CLICK'),
+    target: choice(target[0]),
+    ...(fillName ? { fill_value: choice('name') } : {}),
   }
 }
 
-function decisions() {
+function decisions(start: 'links' | 'form' = 'links') {
+  let fillName = start === 'form'
   // A second tab synchronizes the busy probe with an in-flight decision.
   // The cancellation probe instead waits for the HTTP client to disconnect.
   let asked = Promise.withResolvers<void>()
@@ -73,7 +76,8 @@ function decisions() {
       }
       if (path !== '/v1/jev/systemone')
         return new Response(null, { status: 404 })
-      const answers = decide(await request.json())
+      const answers = decide(await request.json(), fillName)
+      if ('operation' in answers) fillName = false
       if (mode === 'busy') {
         asked.resolve()
         await resume.promise
@@ -113,6 +117,78 @@ function decisions() {
     },
   }
 }
+
+async function runPursueInput(
+  ctx: CaseContext,
+  start: 'links' | 'form',
+  code: string,
+) {
+  await using worker = decisions(start)
+  const server = await startPursueServer(ctx.browser.cdpPort, worker.port)
+  try {
+    await waitUntil(
+      async () => (await apiGet(server, '/system/ready')).ok,
+      'Pursue SDK startup',
+    )
+    const mcp = await McpSession.connect(server.baseUrl, 'pursue-input')
+    try {
+      await openHostPage(mcp, ctx.fixture(`/${start}.html`))
+      return await runValue({ mcp }, code)
+    } finally {
+      await mcp.close()
+    }
+  } finally {
+    await server.stop()
+  }
+}
+
+export const pursueInputCases: ContractCase[] = [
+  {
+    name: 'pursue: fills an uncovered field with the supplied value',
+    async run(ctx) {
+      const result = await runPursueInput(
+        ctx,
+        'form',
+        `
+        const reply = await neo.pursue({ page, goal: 'Fill in Name', values: { name: 'Ada' } })
+        return { reply, value: await page.locator('#name').inputValue() }`,
+      )
+      expect(result).toMatchObject({
+        value: 'Ada',
+        reply: {
+          outcome: 'completed',
+          actions: 1,
+          story: ['typed "Ada" into Name', 'said the goal was met'],
+        },
+      })
+    },
+  },
+  {
+    name: 'pursue: delivers a pointer click to the chosen link',
+    async run(ctx) {
+      const result = await runPursueInput(
+        ctx,
+        'links',
+        `
+        await page.evaluate(() => {
+          const link = document.querySelector('a[href="/form.html"]')
+          sessionStorage.pointerEvents = ''
+          for (const type of ['pointerdown', 'pointerup', 'click']) {
+            link.addEventListener(type, event => {
+              if (event.isTrusted && event.pointerType === 'mouse') sessionStorage.pointerEvents += event.type + ' '
+            })
+          }
+        })
+        const reply = await neo.pursue({ page, goal: 'Open the form page' })
+        return { reply, events: await page.evaluate(() => sessionStorage.pointerEvents.trim()) }`,
+      )
+      expect(result).toMatchObject({
+        events: 'pointerdown pointerup click',
+        reply: { outcome: 'completed', actions: 1 },
+      })
+    },
+  },
+]
 
 export async function pursue(ctx: CaseContext, example: string) {
   await using worker = decisions()
