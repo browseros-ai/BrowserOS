@@ -625,7 +625,12 @@ async fn scan(
                         // A frame outside every CAPTCHA host that answers too slowly (an ad, a
                         // chat widget on a slow exit) leaves the scan complete: each vendor frame
                         // nested in it is a frame of its own, scanned and judged by its own host.
-                        Err(PageError::Timeout) if frame_kind(&frame.url).is_none() => {
+                        // A frame with no web address yet (about:blank) may still become one.
+                        Err(PageError::Timeout)
+                            if (frame.url.starts_with("https://")
+                                || frame.url.starts_with("http://"))
+                                && frame_kind(&frame.url).is_none() =>
+                        {
                             Ok((index, None, true))
                         }
                         Err(_) => Ok((index, None, false)),
@@ -4203,7 +4208,7 @@ roots.push(el('div', {{id: 'box'}}, [
     }
 
     #[tokio::test(start_paused = true)]
-    async fn tests_that_a_slow_frame_on_any_captcha_host_leaves_the_scan_incomplete()
+    async fn tests_that_a_slow_frame_on_a_captcha_host_or_with_no_address_leaves_the_scan_incomplete()
     -> Result<(), PageError> {
         for url in [
             "https://www.google.com/recaptcha/api2/anchor?k=key",
@@ -4213,6 +4218,9 @@ roots.push(el('div', {{id: 'box'}}, [
             "https://static.geetest.com/v4/index.html",
             "https://key.token.awswaf.com/captcha",
             "https://client-api.arkoselabs.com/fc/gc/",
+            // Not committed yet: the frame may still load a CAPTCHA.
+            "about:blank",
+            "",
         ] {
             let mut page = FakePage::new(json!([widget("recaptcha_v3", "widget_only")]));
             let vendor = frame("vendor", url);
