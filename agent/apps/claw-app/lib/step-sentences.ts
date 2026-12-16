@@ -166,7 +166,7 @@ function normalizeCall(dispatch: RecordedCall): Call {
     case 'pages.newPage':
       return { tool: 'navigate', args: { url: raw[0] } }
     case 'nav.goto':
-      return { tool: 'navigate', args: { url: raw[1] } }
+      return { tool, args: { url: raw[1] } }
     case 'observe.snapshot':
       return { tool: 'snapshot', args: {} }
     case 'observe.diff':
@@ -354,9 +354,21 @@ function describeAct(args: Args, onPage: string): string {
 }
 
 function describeFileSelection(args: Args, onPage: string): string {
-  return Array.isArray(args.files) && args.files.length === 0
+  if (!Array.isArray(args.files)) return 'Changed the file selection'
+  return args.files.length === 0
     ? `Cleared file selection on ${onPage}`
     : `Selected files on ${onPage}`
+}
+
+function describeNavigation(tool: string, args: Args, page?: string): string {
+  if (tool === 'tabs' && args.action === 'close') {
+    return page ? `Closed ${page}` : 'Closed a page'
+  }
+  const target = page ?? hostOf(stringArg(args, 'url'))
+  if (tool === 'nav.goto') {
+    return target ? `Navigated to ${target}` : 'Navigated in the current tab'
+  }
+  return target ? `Opened ${target}` : 'Opened a new page'
 }
 
 /** One recorded call as a past-tense sentence. */
@@ -388,15 +400,11 @@ export function describeStep(dispatch: ToolDispatchRow): string {
   }
 
   switch (tool) {
+    case 'nav.goto':
     case 'tabs':
     case 'navigate':
-    case 'windows': {
-      if (tool === 'tabs' && args.action === 'close') {
-        return page ? `Closed ${page}` : 'Closed a page'
-      }
-      const target = page ?? hostOf(stringArg(args, 'url'))
-      return target ? `Opened ${target}` : 'Opened a new page'
-    }
+    case 'windows':
+      return describeNavigation(tool, args, page)
     case 'nav.back':
       return `Went back to ${onPage}`
     case 'nav.forward':

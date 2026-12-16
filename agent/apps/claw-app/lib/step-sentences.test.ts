@@ -277,7 +277,7 @@ describe('calls made inside a run script', () => {
     ).toBe('Opened amazon.in')
     expect(
       describeStep(call('nav.goto', { args: [3, CART.url], ...CART })),
-    ).toBe('Opened Amazon.in Shopping Cart')
+    ).toBe('Navigated to Amazon.in Shopping Cart')
     expect(
       describeStep(call('input.fill', { args: [3, 'e12', 'secret'] })),
     ).toBe('Typed into the page')
@@ -469,8 +469,9 @@ describe('SDK run audit rows', () => {
   })
 
   it.each([
-    ['nav.goto', 'Opened a new page'],
+    ['nav.goto', 'Navigated in the current tab'],
     ['pages.newPage', 'Opened a new page'],
+    ['upload', 'Changed the file selection'],
     ['nav.back', 'Went back to the page'],
     ['nav.forward', 'Went forward to the page'],
     ['nav.reload', 'Reloaded the page'],

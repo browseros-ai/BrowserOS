@@ -604,6 +604,57 @@ export const browserCases: ContractCase[] = [
   membershipCase('foreign'),
   membershipCase('mixed'),
   {
+    name: 'browser: replay keeps file selection and clearing private and distinguishes same-tab navigation',
+    async run(ctx) {
+      const mcp = await ctx.openSession('file-replay')
+      const name = 'private-fixture.txt'
+      const contents = 'private-buffer-contents'
+      const result = await runValue(
+        { mcp },
+        `await page.goto(${JSON.stringify(ctx.fixture('/upload.html'))})
+        const tab = page.tabId
+        const input = page.locator('#single')
+        await input.setInputFiles({ name: '${name}', mimeType: 'text/plain', buffer: Buffer.from('${contents}') })
+        const selected = Boolean(await input.inputValue())
+        await input.setInputFiles([])
+        const cleared = (await input.inputValue()) === ''
+        await page.goto(${JSON.stringify(ctx.fixture('/form.html'))})
+        return { selected, cleared, sameTab: tab === page.tabId }`,
+      )
+      expect(result).toEqual({ selected: true, cleared: true, sameTab: true })
+      const { dispatches } = await checkHostChild(
+        ctx.server,
+        mcp,
+        'pages.newPage',
+        [],
+      )
+      assert(Array.isArray(dispatches))
+      const audit = JSON.stringify(dispatches)
+      for (const value of [
+        name,
+        contents,
+        'fakepath',
+        Buffer.from(contents).toString('base64'),
+      ]) {
+        assert(!audit.includes(value))
+      }
+      for (const row of dispatches.filter((row) => row.toolName === 'upload')) {
+        expect(JSON.parse(row.argsJson)).toEqual(['[redacted]'])
+      }
+      const captions = (tool: string) =>
+        dispatches.filter((row) => row.toolName === tool).map(describeStep)
+      expect(captions('upload')).toEqual([
+        'Changed the file selection',
+        'Changed the file selection',
+      ])
+      expect(captions('pages.newPage')).toEqual(['Opened a new page'])
+      expect(captions('nav.goto')).toEqual([
+        'Navigated in the current tab',
+        'Navigated in the current tab',
+      ])
+    },
+  },
+  {
     name: 'browser: cockpit records redacted children under the old tool names',
     async run(ctx) {
       const mcp = await ctx.openSession('browser-audit')
