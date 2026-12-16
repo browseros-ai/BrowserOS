@@ -11,7 +11,7 @@
 //! errand.
 
 use crate::gate::Handback;
-use crate::pursue::{Outcome, Status, Stuck};
+use crate::pursue::{Decided, Outcome, Status, Stuck};
 use crate::view::PageView;
 
 /// One control, as a caller needs it to compose a better goal.
@@ -120,13 +120,9 @@ pub struct Told {
     /// failed first attempt into a better second goal, which is the whole
     /// reason a caller reads any of the rest.
     pub try_next: Option<String>,
-    /// The run, in order, as sentences a person can read.
-    ///
-    /// `decided` is a flat array of eleven fields a decision and leaves the
-    /// reading to the caller. This is the same information as prose, which is
-    /// what a caller deciding how to word its next goal actually reads.
+    /// Decisions in order, distinguishing confirmed, unsent and unconfirmed actions.
     pub story: Vec<String>,
-    /// Every decision the run paid for, and what the gate made of each.
+    /// Every decision, including its gate verdict or action outcome.
     ///
     /// The one thing a caller could not see. A run reported twelve scalars and
     /// a page, so three live failures in a row had to be diagnosed by reading
@@ -145,9 +141,11 @@ pub fn tell(outcome: &Outcome) -> Told {
         .count();
 
     let try_next = try_next(outcome);
+    let mut decided = outcome.decided.clone();
+    let story = story(outcome, &mut decided);
     Told {
         status: outcome.status.as_str().to_string(),
-        said: said(outcome, actions, changed, try_next.as_deref()),
+        said: said(outcome, &decided, changed, try_next.as_deref()),
         actions,
         changed,
         decisions: outcome.decisions,
@@ -165,8 +163,8 @@ pub fn tell(outcome: &Outcome) -> Told {
             .as_ref()
             .map(|view| seen(view, outcome.omitted)),
         try_next,
-        story: story(outcome),
-        decided: outcome.decided.clone(),
+        story,
+        decided,
     }
 }
 
@@ -238,7 +236,7 @@ fn try_next(outcome: &Outcome) -> Option<String> {
             "The page never settled. Try again, or give it a destination to load directly."
         }
         Status::Stalled(Stuck::BrowserKeptFailing) => {
-            "The browser kept refusing. Check the tab is still the one you meant."
+            "Check that this is the right tab and read the page before trying again."
         }
         Status::Blocked(_) => "Nothing on this page can do that. It may need a different page.",
         Status::BudgetSpent => "Raise maxSteps, or split the goal in two.",
@@ -259,28 +257,93 @@ fn try_next(outcome: &Outcome) -> Option<String> {
     Some(advice)
 }
 
-/// The run as sentences, built from what was already recorded.
-///
-/// A pure function of the outcome, so the whole thing is testable without a
-/// browser or a model. Walks the decisions and the steps together: a decision
-/// that ran has a step beside it, and a decision that was refused does not.
-fn story(outcome: &Outcome) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut steps = outcome.trail.iter();
+/// Only a confirmed browser action belongs under "Done so far" on a hand back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoryKind {
+    Done,
+    NotDone,
+    Uncertain,
+    Decision,
+}
 
-    for decided in &outcome.decided {
-        if decided.verdict != "ran" {
-            lines.push(refused(decided, outcome));
-            continue;
+impl Decided {
+    #[must_use]
+    fn story_kind(&self) -> StoryKind {
+        match self.verdict {
+            "ran" if !matches!(self.operation, "DONE" | "BLOCKED") => StoryKind::Done,
+            "not_done" => StoryKind::NotDone,
+            "uncertain" => StoryKind::Uncertain,
+            _ => StoryKind::Decision,
         }
-        let step = steps.next();
-        lines.push(ran(decided, step));
+    }
+}
+
+fn story(outcome: &Outcome, decisions: &mut [Decided]) -> Vec<String> {
+    let mut steps = outcome.trail.iter();
+    let mut lines = Vec::with_capacity(decisions.len());
+    for decided in decisions {
+        let line = match decided.story_kind() {
+            StoryKind::Done => match steps.next() {
+                Some(step) => ran(decided, step),
+                None => {
+                    decided.verdict = "uncertain";
+                    unconfirmed(decided)
+                }
+            },
+            StoryKind::NotDone => format!(
+                "chose to {}, but did not because {}",
+                choice(decided),
+                decided.why.as_deref().unwrap_or("the action was not sent")
+            ),
+            StoryKind::Uncertain => unconfirmed(decided),
+            StoryKind::Decision => match decided.operation {
+                "DONE" => "said the goal was met".into(),
+                "BLOCKED" => "said nothing on this page could do it".into(),
+                _ => refused(decided, outcome),
+            },
+        };
+        lines.push(line);
     }
     lines
 }
 
+fn unconfirmed(decided: &Decided) -> String {
+    format!(
+        "tried to {}, but the browser did not confirm it. It may or may not have happened. \
+         Read the page before trying again",
+        choice(decided)
+    )
+}
+
+fn choice(decided: &Decided) -> String {
+    let verb = match (decided.operation, decided.how) {
+        ("ACT", Some("CLICK")) => "click",
+        ("ACT", Some("FILL")) => "type into",
+        ("ACT", Some("SUBMIT")) => return "submit it".into(),
+        ("ACT", Some("SCROLL")) => return "scroll the page".into(),
+        ("ACT", Some("CHECK")) => "tick",
+        ("ACT", Some("UNCHECK")) => "untick",
+        ("ACT", Some("HOVER")) => "hover over",
+        ("ACT", Some("SELECT")) => "set",
+        ("ACT", Some("PRESS")) => "press a key on",
+        ("NAVIGATE", _) => "navigate to",
+        ("BACK", _) => return "go back".into(),
+        ("RELOAD", _) => return "reload the page".into(),
+        ("TABS", _) => "switch to tab",
+        ("WAIT", _) => return "wait for the page".into(),
+        _ => "act on",
+    };
+    let target = decided
+        .target_name
+        .as_deref()
+        .filter(|name| !name.trim().is_empty())
+        .or(decided.target.as_deref())
+        .unwrap_or("the page");
+    format!("{verb} {target}")
+}
+
 /// What a refused decision says about itself.
-fn refused(decided: &crate::pursue::Decided, outcome: &Outcome) -> String {
+fn refused(decided: &Decided, outcome: &Outcome) -> String {
     let what = decided.operation.to_lowercase();
     match (decided.verdict, decided.weakest) {
         ("handed_back", _) => format!(
@@ -300,21 +363,20 @@ fn refused(decided: &crate::pursue::Decided, outcome: &Outcome) -> String {
 }
 
 /// What a decision that ran says about itself, with what it moved.
-fn ran(decided: &crate::pursue::Decided, step: Option<&crate::pursue::Step>) -> String {
+fn ran(decided: &Decided, step: &crate::pursue::Step) -> String {
     let on = decided
         .target_name
         .as_deref()
         .filter(|name| !name.trim().is_empty());
-    let moved = step.map_or(String::new(), |step| {
-        step.moved
-            .iter()
-            .map(|moved| format!(", and {:?} became {:?}", moved.was, moved.now))
-            .collect::<Vec<_>>()
-            .join("")
-    });
+    let moved = step
+        .moved
+        .iter()
+        .map(|moved| format!(", and {:?} became {:?}", moved.was, moved.now))
+        .collect::<Vec<_>>()
+        .join("");
 
     let did = match (decided.operation, decided.how) {
-        ("ACT", Some("FILL")) => match (&step.and_then(|step| step.value.clone()), on) {
+        ("ACT", Some("FILL")) => match (&step.value, on) {
             (Some(text), Some(name)) => format!("typed {text:?} into {name}"),
             (Some(text), None) => format!("typed {text:?}"),
             (None, Some(name)) => format!("typed into {name}"),
@@ -343,23 +405,35 @@ fn ran(decided: &crate::pursue::Decided, step: Option<&crate::pursue::Step>) -> 
             Some(name) => format!("went to {name}"),
             None => "went to another page".to_string(),
         },
-        ("DONE", _) => "said the goal was met".to_string(),
-        ("BLOCKED", _) => "said nothing on this page could do it".to_string(),
         (operation, _) => operation.to_lowercase(),
     };
 
-    let arrived = step
-        .map(|step| step.url_after.as_str())
-        .filter(|url| !url.is_empty())
-        .filter(|_| decided.how == Some("SUBMIT") || decided.operation == "NAVIGATE")
-        .map_or(String::new(), |url| format!(", and the page became {url}"));
+    let arrived = if !step.url_after.is_empty()
+        && (decided.how == Some("SUBMIT") || decided.operation == "NAVIGATE")
+    {
+        format!(", and the page became {}", step.url_after)
+    } else {
+        String::new()
+    };
 
     format!("{did}{arrived}{moved}")
 }
 
 /// One sentence, which has to be true of what happened.
-fn said(outcome: &Outcome, actions: usize, changed: usize, try_next: Option<&str>) -> String {
+fn said(
+    outcome: &Outcome,
+    decisions: &[Decided],
+    changed: usize,
+    try_next: Option<&str>,
+) -> String {
+    let actions = outcome.trail.len();
+    let attempts = decisions
+        .iter()
+        .filter(|decision| decision.story_kind() == StoryKind::Uncertain)
+        .map(choice)
+        .collect::<Vec<_>>();
     let did = match actions {
+        0 if !attempts.is_empty() => String::new(),
         0 => "It took no action".to_string(),
         1 => "It took one action".to_string(),
         many => format!("It took {many} actions"),
@@ -371,6 +445,17 @@ fn said(outcome: &Outcome, actions: usize, changed: usize, try_next: Option<&str
         (_, c) => format!(", {c} of which changed the page"),
     };
 
+    let mut did = format!("{did}{moved}");
+    if !attempts.is_empty() {
+        if actions > 0 {
+            did.push_str(". ");
+        }
+        did.push_str(&format!(
+            "It tried to {}, but the browser did not confirm the result",
+            attempts.join(" and to ")
+        ));
+    }
+
     let ended = if outcome.url_after.is_empty() {
         String::new()
     } else {
@@ -378,26 +463,32 @@ fn said(outcome: &Outcome, actions: usize, changed: usize, try_next: Option<&str
     };
     let next = try_next.map_or(String::new(), |line| format!(" {line}"));
     let sentence = match &outcome.status {
-        Status::Satisfied => format!(
-            "{did}{moved}, and then said every requirement of the goal was visible on the page."
-        ),
-        Status::Blocked(why) => format!("{did}{moved}, then stopped: {why}."),
-        Status::Stalled(stuck) => format!(
-            "{did}{moved}, then stopped making progress ({}).",
-            stuck.as_str()
-        ),
-        Status::NeedsInput(_, why) => format!("{did}{moved}, then came back to you: {why}."),
-        Status::BudgetSpent => {
-            format!("{did}{moved}, and ran out of steps before the goal was met.")
+        Status::Satisfied => {
+            format!("{did}, and then said every requirement of the goal was visible on the page.")
         }
-        Status::Cancelled => format!(
-            "{did}{moved}, then something outside the run stopped it before the goal was met."
-        ),
+        Status::Blocked(why) => format!("{did}, then stopped: {why}."),
+        Status::Stalled(stuck) => {
+            format!("{did}, then stopped making progress ({}).", stuck.as_str())
+        }
+        Status::NeedsInput(_, why) => format!("{did}, then came back to you: {why}."),
+        Status::BudgetSpent => {
+            format!("{did}, and ran out of steps before the goal was met.")
+        }
+        Status::Cancelled => {
+            format!("{did}, then something outside the run stopped it before the goal was met.")
+        }
     };
     format!("{sentence}{ended}{next}")
 }
 
 impl Told {
+    pub fn story_lines(&self) -> impl Iterator<Item = (StoryKind, &str)> {
+        self.decided
+            .iter()
+            .map(Decided::story_kind)
+            .zip(self.story.iter().map(String::as_str))
+    }
+
     /// Whether the caller still has something to do.
     #[must_use]
     pub fn wants_the_caller(&self) -> bool {
@@ -869,6 +960,86 @@ mod tests {
     fn a_run_that_finished_is_given_no_advice() {
         assert!(tell(&outcome(Status::Satisfied, vec![])).try_next.is_none());
         assert!(tell(&outcome(Status::Cancelled, vec![])).try_next.is_none());
+    }
+
+    #[test]
+    fn every_ending_counts_only_the_lines_with_their_own_confirmed_effects() {
+        let mut endings = vec![
+            Status::Satisfied,
+            Status::Cancelled,
+            Status::BudgetSpent,
+            Status::Blocked("no move".into()),
+        ];
+        endings.extend(
+            [
+                Stuck::NotConfident,
+                Stuck::GoingInCircles,
+                Stuck::NothingChanged,
+                Stuck::OnlyWaiting,
+                Stuck::BrowserKeptFailing,
+            ]
+            .map(Status::Stalled),
+        );
+        endings.extend(
+            [
+                Handback::TooRiskyToGuess,
+                Handback::NothingOffered,
+                Handback::NoFieldNamed,
+                Handback::AskedTooOften,
+                Handback::Unverifiable,
+            ]
+            .map(|why| Status::NeedsInput(why, "help".into())),
+        );
+
+        for ending in endings {
+            let mut got = outcome(
+                ending,
+                vec![
+                    filled("orchids", "https://example.test/"),
+                    submitted("https://example.test/results"),
+                    clicked_and_moved("Cart 0", "Cart 1"),
+                ],
+            );
+            got.decided = vec![
+                Decided {
+                    verdict: "not_done",
+                    why: Some("the control was set aside".into()),
+                    ..decision_that_ran("ACT", Some("FILL"), Some("First field"))
+                },
+                decision_that_ran("ACT", Some("FILL"), Some("Search")),
+                Decided {
+                    verdict: "uncertain",
+                    ..decision_that_ran("ACT", Some("CLICK"), Some("Filter"))
+                },
+                decision_that_ran("ACT", Some("SUBMIT"), None),
+                refused_on("which move to make", None, "explored"),
+                decision_that_ran("ACT", Some("CLICK"), Some("Add")),
+            ];
+            let told = tell(&got);
+            let done: Vec<_> = told
+                .story_lines()
+                .filter_map(|(kind, line)| (kind == StoryKind::Done).then_some(line))
+                .collect();
+            assert_eq!(done.len(), told.actions, "{}", told.status);
+            assert_eq!(
+                done,
+                [
+                    "typed \"orchids\" into Search",
+                    "submitted it, and the page became https://example.test/results",
+                    "clicked Add, and \"Cart 0\" became \"Cart 1\"",
+                ]
+            );
+            assert!(told.said.starts_with("It took 3 actions"));
+            assert!(told.said.contains("tried to click Filter"));
+            assert_eq!(
+                told.story[0],
+                "chose to type into First field, but did not because the control was set aside"
+            );
+            assert_eq!(
+                told.story[2],
+                "tried to click Filter, but the browser did not confirm it. It may or may not have happened. Read the page before trying again"
+            );
+        }
     }
 
     /// The amazon case as the caller would read it back: what it typed, that

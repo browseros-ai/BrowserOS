@@ -76,7 +76,7 @@ pub(crate) const METHODS: &[Method] = &[
     },
     Method {
         name: "neo.pursue",
-        description: "({ page, goal, values?, destinations?, maxSteps? }) → { outcome, ... }. Give a whole goal on this Page. Await it before using the page again, then take a fresh snapshot. Verify completed, continue from handed_back or stop on cancelled.",
+        description: "({ page, goal, values?, destinations?, maxSteps? }) → { outcome, ... }. Give a whole goal on this Page. Await it before using the page again, then take a fresh snapshot. Verify completed, continue from handed_back or stop on cancelled. The story distinguishes done, not done and unconfirmed actions. Skip only done steps. Read the page before retrying an unconfirmed action.",
         tool: PURSUE_TOOL_NAME,
         gate: Some(Gate::Pursue),
         handler: Handler::Pursue,

@@ -37,10 +37,10 @@ const SKILL_PURSUE_SECTION: &str = "## Tool choice with ultrafast: pick by the p
 
 When `run` lists `neo.pursue`, pass it your Playwright Page and a goal inside the script.
 
-1. **Data behind a click-through flow** (search, filters, pickers, modals, booking, checkout): use `neo.pursue` to get there, even if you only want to read what is at the end. Open or find the page, then give pursue the whole outcome as a destination or an action, not a question: \"open the seat map for tonight's 7 pm show\", not \"are any corner seats free?\". Put text you already know in `values`. neo decides each step and does it.
+1. **Data behind a click-through flow** (search, filters, pickers, modals, booking, checkout): use `neo.pursue` to get there, even if you only want to read what is at the end. Open or find the page, then give pursue the whole outcome as a destination or an action, not a question: \"open the seat map for tonight's 7 pm show\", not \"are any corner seats free?\". Put text you already know in `values`. neo chooses each step and reports what happened.
 2. **You already have a url that shows the data**, or you are extracting across many known pages: use `run` straight away.
 
-If pursue says `completed`, read the page with one `run` to confirm. If it says `handed_back`, carry on with one `run` script from the page and url it names. Skip the steps it lists as done, and do not call neo.pursue again for that task. If the page draws what you need on a canvas, read it with a screenshot.
+If pursue says `completed`, read the page with one `run` to confirm. If it says `handed_back`, carry on with one `run` script from the page and url it names. Skip only confirmed steps in `story`. Check which steps marked as not done are still needed. Read the page before retrying an unconfirmed action, and do not call neo.pursue again for that task. If the page draws what you need on a canvas, read it with a screenshot.
 
 If the method is missing from the `run` description, skip this section.
 

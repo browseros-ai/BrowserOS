@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use crate::client::{Jev, JevError, Question};
-use crate::drive::{Driver, Journey, Move};
+use crate::drive::{ActError, Driver, Journey, Move};
 use crate::gate::{self, Decision, Handback, Verdict};
 use crate::kind::Kind;
 use crate::offer::Destination;
@@ -125,16 +125,7 @@ impl Status {
     }
 }
 
-/// One decision, as the caller needs to see it.
-///
-/// Separate from [`Step`] because a step is something that ran and a decision
-/// is something that was paid for. A declined decision produces no step, which
-/// is why a run could report three decisions and no actions and leave no trace
-/// of what it tried three times.
-///
-/// The gate already computes every field here. Until now it composed the one
-/// sentence that explains a decline and the loop discarded it, so three live
-/// failures in a row had to be diagnosed by reading source.
+/// One decision, including the gate's judgement and whether the browser confirmed the action.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Decided {
     pub operation: &'static str,
@@ -142,7 +133,7 @@ pub struct Decided {
     pub target: Option<String>,
     /// What the chosen control is called, which is what a caller can act on.
     pub target_name: Option<String>,
-    /// `ran`, `explored` or `handed_back`.
+    /// `ran`, `not_done`, `uncertain`, `explored` or `handed_back`.
     pub verdict: &'static str,
     /// Which judgement was weakest, in the gate's own words.
     pub weakest: Option<&'static str>,
@@ -156,11 +147,23 @@ pub struct Decided {
     /// and fifty four, which is why the gate reads the margin instead.
     pub needed: Option<f64>,
     pub share: Option<f64>,
-    /// The gate's sentence, where it had one.
+    /// Why the gate declined or the chosen action was not sent.
     pub why: Option<String>,
     /// Which part of the page this decision was asked about, counting from one.
     pub batch: usize,
     pub input_tokens: u64,
+}
+
+impl Decided {
+    fn confirm(&mut self, trail: &mut Vec<Step>, step: Step) {
+        trail.push(step);
+        self.verdict = "ran";
+    }
+
+    fn not_done(&mut self, why: &'static str) {
+        self.verdict = "not_done";
+        self.why = Some(why.to_string());
+    }
 }
 
 /// One thing the run did.
@@ -497,8 +500,7 @@ pub async fn advance_writing<O: Oracle, D: Driver, W: Writer>(
             supplied.as_deref(),
             worth,
         );
-        // Recorded before it is acted on, so a decision that ends the run is in
-        // the record that travels back with the ending.
+        let chosen = run.decided.len();
         run.judged(decided_of(
             &decision,
             target_name.as_deref(),
@@ -631,7 +633,12 @@ pub async fn advance_writing<O: Oracle, D: Driver, W: Writer>(
         }
         run.declined = 0;
 
+        if driver.stopped() {
+            run.decided[chosen].not_done("the run was stopped");
+            return end(&run, Status::Cancelled, Some(view), &space, trail, goal_met);
+        }
         let Some(next) = resolve(&decision, &run, &supplied) else {
+            run.decided[chosen].not_done("the move could not be built");
             // A move that cannot be built is not a reason to end the run while
             // the page still holds other controls. Found live: a flight search
             // whose form was already complete aimed at the departure date,
@@ -660,6 +667,7 @@ pub async fn advance_writing<O: Oracle, D: Driver, W: Writer>(
         if matches!(next, Move::Travel(_)) {
             run.navigations += 1;
             if run.navigations > NAVIGATION_LIMIT {
+                run.decided[chosen].not_done("the run reached its navigation limit");
                 return end(
                     &run,
                     Status::Blocked(
@@ -675,6 +683,7 @@ pub async fn advance_writing<O: Oracle, D: Driver, W: Writer>(
         if matches!(next, Move::Settle) {
             run.waits += 1;
             if run.waits > WAIT_LIMIT {
+                run.decided[chosen].not_done("the run reached its wait limit");
                 return end(
                     &run,
                     Status::Stalled(Stuck::OnlyWaiting),
@@ -710,6 +719,7 @@ pub async fn advance_writing<O: Oracle, D: Driver, W: Writer>(
                 last_still_there,
             )
         {
+            run.decided[chosen].not_done("the control was chosen twice and set aside");
             // Spends a step even though nothing was run. The decision was paid
             // for, and without this the guard is unbounded: a run whose control
             // is already retired would set it aside again forever.
@@ -739,8 +749,23 @@ pub async fn advance_writing<O: Oracle, D: Driver, W: Writer>(
         // is decided by looking again, which is authoritative and needs no
         // agreement with another component about how it words a result.
         match driver.perform(&next).await {
+            Ok(_) if driver.stopped() => {
+                return end(&run, Status::Cancelled, Some(view), &space, trail, goal_met);
+            }
             Ok(_) => {}
             Err(error) => {
+                match &error {
+                    ActError::NotSent(why) => run.decided[chosen].not_done(why),
+                    ActError::NotOffered(_) => {
+                        run.decided[chosen].not_done("the browser does not offer that action");
+                    }
+                    ActError::GoneOrCovered(_)
+                    | ActError::Refused(_)
+                    | ActError::Unreachable(_) => {}
+                }
+                if driver.stopped() {
+                    return end(&run, Status::Cancelled, Some(view), &space, trail, goal_met);
+                }
                 run.remember(format!("tried to act and the browser refused: {error}"));
                 run.retire_last();
                 if run.spent >= run.budget.max_steps {
@@ -778,13 +803,16 @@ pub async fn advance_writing<O: Oracle, D: Driver, W: Writer>(
             view.what_moved(now, &run.goal, MOVED_REPORTED)
         });
         run.remember(said(&decision, changed, target_name.as_deref(), &moved));
-        trail.push(step_of(
-            &decision,
-            changed,
-            after.as_ref().map_or(&view.url, |view| &view.url),
-            moved,
-            supplied.as_deref(),
-        ));
+        run.decided[chosen].confirm(
+            &mut trail,
+            step_of(
+                &decision,
+                changed,
+                after.as_ref().map_or(&view.url, |view| &view.url),
+                moved,
+                supplied.as_deref(),
+            ),
+        );
 
         if changed {
             run.unchanged = 0;
@@ -1239,7 +1267,8 @@ fn decided_of(
     let consequence = decision.operation.consequence(decision.how, target_name);
     let short = decision.short_of(consequence);
     let (verdict, why) = match judged {
-        Verdict::Execute => ("ran", None),
+        Verdict::Execute if decision.operation.is_ending() => ("ran", None),
+        Verdict::Execute => ("uncertain", None),
         Verdict::Explore(said) => ("explored", Some(said.clone())),
         Verdict::HandBack(_, said) => ("handed_back", Some(said.clone())),
     };

@@ -205,6 +205,7 @@ struct Fake {
     page: RefCell<PageView>,
     stopped: Cell<bool>,
     refusal: Cell<Option<ActError>>,
+    stop_during_action: bool,
     ran: RefCell<Vec<Move>>,
     /// How many times the loop read the page.
     observed: RefCell<usize>,
@@ -230,6 +231,7 @@ impl Fake {
             page: RefCell::new(page),
             stopped: Cell::new(false),
             refusal: Cell::new(None),
+            stop_during_action: false,
             ran: RefCell::new(Vec::new()),
             observed: RefCell::new(0),
             pending: RefCell::new(None),
@@ -318,6 +320,9 @@ impl Driver for Fake {
             return Err(error);
         }
         self.ran.borrow_mut().push(act.clone());
+        if self.stop_during_action {
+            self.stopped.set(true);
+        }
         match act {
             Move::Act(decision) => {
                 let aimed = decision.target.clone().unwrap_or_default();
@@ -460,6 +465,142 @@ async fn story_of_a_refused_fill_followed_by_a_successful_fill() {
             "typed \"orchids\" into Second field",
             "said the goal was met",
         ]
+    );
+}
+
+#[tokio::test]
+async fn a_stop_keeps_earlier_steps_and_only_marks_the_pending_step_unsent() {
+    let driver = Fake::new(page(
+        "https://example.test/",
+        1,
+        vec![
+            control("e1", "button", "Start"),
+            control("e2", "button", "Review"),
+            control("e3", "button", "Save"),
+        ],
+    ));
+    let oracle = StopOnLastChoice {
+        oracle: Scripted::new(vec![click("e1"), click("e2"), click("e3")]),
+        driver: &driver,
+    };
+    let told = tell(&advance(&oracle, &driver, run_for("save changes")).await);
+    assert_eq!(driver.targets_acted_on(), ["e1", "e2"]);
+    assert_eq!(told.actions, 2);
+    assert_eq!(
+        told.story,
+        [
+            "clicked Start",
+            "clicked Review",
+            "chose to click Save, but did not because the run was stopped",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_stop_in_flight_or_an_error_after_dispatch_leaves_the_click_unconfirmed() {
+    for error in [
+        None,
+        Some(ActError::Refused("synthetic private detail".into())),
+        Some(ActError::GoneOrCovered("synthetic private detail".into())),
+        Some(ActError::Unreachable("synthetic private detail".into())),
+    ] {
+        let mut driver = Fake::new(page(
+            "https://example.test/",
+            1,
+            vec![control("e1", "button", "Save")],
+        ));
+        driver.stop_during_action = error.is_none();
+        driver.refusal.set(error);
+        let oracle = Scripted::new(vec![click("e1")]);
+        let mut run = run_for("save changes");
+        run.budget.max_steps = 1;
+        let told = tell(&advance(&oracle, &driver, run).await);
+        if driver.stop_during_action {
+            assert_eq!(told.status, "cancelled");
+            assert_eq!(driver.targets_acted_on(), ["e1"]);
+        }
+        assert_eq!(told.actions, 0);
+        assert!(told.said.contains("tried to click Save"), "{}", told.said);
+        assert!(!told.said.contains("no action"));
+        assert!(!told.said.contains("synthetic private detail"));
+        assert_eq!(
+            told.story,
+            [
+                "tried to click Save, but the browser did not confirm it. It may or may not have happened. Read the page before trying again",
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_held_page_and_a_repeated_target_each_explain_why_nothing_was_sent() {
+    let driver = Fake::new(page(
+        "https://example.test/",
+        1,
+        vec![
+            control("e1", "button", "Start"),
+            control("e2", "button", "Save"),
+        ],
+    ));
+    driver
+        .refusal
+        .set(Some(ActError::NotSent("a person took over the page")));
+    let oracle = Scripted::new(vec![click("e1"), click("e2"), click("e2")]);
+    let mut run = run_for("save changes");
+    run.budget.max_steps = 3;
+    let told = tell(&advance(&oracle, &driver, run).await);
+    assert_eq!(driver.targets_acted_on(), ["e2"]);
+    assert_eq!(told.actions, 1);
+    assert_eq!(
+        told.story,
+        [
+            "chose to click Start, but did not because a person took over the page",
+            "clicked Save",
+            "chose to click Save, but did not because the control was chosen twice and set aside",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_move_that_cannot_be_built_leaves_the_field_alone() {
+    let driver = Fake::new(page(
+        "https://example.test/",
+        1,
+        vec![control("e1", "textbox", "Search")],
+    ));
+    let oracle = Scripted::new(vec![
+        vec![
+            ("operation", choice("ACT", 0.95)),
+            ("act_how", choice("FILL", 0.95)),
+            ("target", choice("e1", 0.95)),
+            ("fill_value", choice("unknown", 0.95)),
+        ],
+        vec![("operation", choice("BLOCKED", 0.95))],
+    ]);
+    let told = tell(&advance(&oracle, &driver, run_for("find the form")).await);
+    assert!(driver.ran().is_empty());
+    assert_eq!(told.actions, 0);
+    assert_eq!(
+        told.story,
+        [
+            "chose to type into Search, but did not because the move could not be built",
+            "said nothing on this page could do it",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_wait_past_the_limit_is_not_an_action() {
+    let driver = Fake::new(page("https://example.test/", 1, vec![]));
+    let mut run = run_for("wait for the form");
+    run.waits = browseros_decide::run::WAIT_LIMIT;
+    let oracle = Scripted::new(vec![vec![("operation", choice("WAIT", 0.95))]]);
+    let told = tell(&advance(&oracle, &driver, run).await);
+    assert!(driver.ran().is_empty());
+    assert_eq!(told.actions, 0);
+    assert_eq!(
+        told.story,
+        ["chose to wait for the page, but did not because the run reached its wait limit"]
     );
 }
 
@@ -981,6 +1122,12 @@ async fn a_run_stops_moving_between_pages_after_its_limit() {
 
     let outcome = advance(&oracle, &driver, run).await;
 
+    let told = tell(&outcome);
+    assert_eq!(told.actions, 3);
+    assert_eq!(
+        told.story[3],
+        "chose to navigate to the_other_page, but did not because the run reached its navigation limit"
+    );
     assert!(
         matches!(outcome.status, Status::Blocked(_)),
         "ended as {:?}",

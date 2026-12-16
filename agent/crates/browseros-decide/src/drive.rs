@@ -67,6 +67,9 @@ pub enum Performed {
 /// Why a move could not be run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActError {
+    /// The driver knows the chosen action never left the host. Only fixed
+    /// reasons can reach the caller, since tool errors can include page data.
+    NotSent(&'static str),
     /// The control is no longer on the page, or something covers it.
     ///
     /// Gone and covered are the same case on purpose: a retry cannot clear
@@ -87,6 +90,7 @@ pub enum ActError {
 impl std::fmt::Display for ActError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::NotSent(why) => formatter.write_str(why),
             Self::GoneOrCovered(what) => write!(formatter, "{what}"),
             Self::Refused(what) => write!(formatter, "{what}"),
             Self::Unreachable(what) => write!(formatter, "could not reach the browser: {what}"),
