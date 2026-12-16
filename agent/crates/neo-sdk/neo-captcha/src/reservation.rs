@@ -22,7 +22,7 @@ pub struct ActiveSolve {
 #[derive(Default)]
 pub struct TabReservations {
     active: Mutex<HashMap<u32, ActiveSolve>>,
-    /// Live tokens already passed as solved, by hash of document and token, for their life.
+    /// Live tokens already passed as solved, by hash of document loader and token, for their life.
     passed: Mutex<HashMap<u64, Instant>>,
 }
 
@@ -130,7 +130,8 @@ impl SolveLease {
     /// again with it means the site may have used or refused it, so the caller solves fresh.
     pub(crate) fn first_pass(&self, document: &DocumentId, token: &str) -> bool {
         let mut hasher = DefaultHasher::new();
-        (document, token).hash(&mut hasher);
+        // The loader, not the URL: a site may pushState after refusing the token.
+        (&document.loader_id, token).hash(&mut hasher);
         let now = Instant::now();
         let mut passed = self
             .reservations
@@ -174,14 +175,20 @@ mod tests {
         let lease = reservations
             .try_reserve(42, "cap_live")
             .map_err(|_| anyhow::anyhow!("busy"))?;
-        let document = |loader: &str| DocumentId {
-            url: "https://example.com/form".into(),
+        let document = |url: &str, loader: &str| DocumentId {
+            url: url.into(),
             loader_id: loader.into(),
         };
-        assert!(lease.first_pass(&document("one"), "token"));
-        assert!(!lease.first_pass(&document("one"), "token"));
+        let form = "https://example.com/form";
+        assert!(lease.first_pass(&document(form, "one"), "token"));
+        assert!(!lease.first_pass(&document(form, "one"), "token"));
+        // The site refused it and pushState'd to a new URL in the same document.
+        assert!(!lease.first_pass(
+            &document("https://example.com/form?error=captcha", "one"),
+            "token"
+        ));
         // A new document, e.g. a reload or another tab, is a new widget.
-        assert!(lease.first_pass(&document("two"), "token"));
+        assert!(lease.first_pass(&document(form, "two"), "token"));
         Ok(())
     }
 
