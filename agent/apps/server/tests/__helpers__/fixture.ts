@@ -16,63 +16,107 @@ interface Launch {
   command(directory: string): string[]
 }
 
-async function stopChild(child: Bun.Subprocess): Promise<void> {
-  // Linux AppImage launchers can run the browser in a child of the launcher.
-  // Only signal the private group while its original leader is still running.
-  function signal(name: NodeJS.Signals) {
-    if (child.exitCode !== null || child.signalCode !== null) return
-    if (process.platform === 'win32') {
-      child.kill(name)
-      return
-    }
-    try {
-      process.kill(-child.pid, name)
-    } catch (error) {
-      if (error.code !== 'ESRCH') throw error
+function spawnFixture(command: string[], directory: string, debug: boolean) {
+  const env = {
+    ...process.env,
+    HOME: directory,
+    CFFIXED_USER_HOME: directory,
+    BROWSEROS_DIR: join(directory, '.browseros'),
+    NODE_ENV: 'test',
+    BROWSEROS_USE_MOCK_LLM: 'true',
+  }
+  const stdout = join(directory, 'stdout.log')
+  const stderr = debug ? 'inherit' : Bun.file(join(directory, 'stderr.log'))
+  if (process.platform === 'win32') {
+    const child = Bun.spawn(command, {
+      env,
+      stdout: debug ? 'inherit' : Bun.file(stdout),
+      stderr,
+    })
+    return {
+      exited: child.exited,
+      isRunning: () => child.exitCode === null && child.signalCode === null,
+      failure: () => `Process exited (${child.signalCode ?? child.exitCode})`,
+      async stop() {
+        if (child.exitCode !== null || child.signalCode !== null) return
+        child.kill('SIGTERM')
+        const timeout = setTimeout(() => child.kill('SIGKILL'), 1500)
+        try {
+          await child.exited
+        } finally {
+          clearTimeout(timeout)
+        }
+      },
     }
   }
 
-  signal('SIGTERM')
-  const timeout = setTimeout(() => signal('SIGKILL'), 1500)
-  try {
-    await child.exited
-  } finally {
-    clearTimeout(timeout)
+  let failure: string | undefined
+  const supervisor = Bun.spawn(
+    [
+      process.execPath,
+      join(import.meta.dir, 'fixture-supervisor.ts'),
+      ...command,
+    ],
+    {
+      env,
+      detached: true,
+      stdin: 'ignore',
+      stdout: 'pipe',
+      stderr,
+      ipc(message) {
+        failure = String(message)
+      },
+    },
+  )
+  // The launcher and its descendants inherit this pipe. Wait for the last
+  // writer to close it as well as the group leader to exit before deleting files.
+  const drained = Bun.write(debug ? Bun.stdout : stdout, supervisor.stdout)
+  return {
+    exited: supervisor.exited,
+    isRunning: () =>
+      !failure &&
+      supervisor.exitCode === null &&
+      supervisor.signalCode === null,
+    failure: () => failure ?? 'Fixture supervisor exited',
+    async stop() {
+      if (supervisor.exitCode === null && supervisor.signalCode === null) {
+        supervisor.disconnect()
+      }
+      await Promise.all([supervisor.exited, drained])
+    },
   }
+}
+
+async function readLogs(directory: string): Promise<string> {
+  const logs = await Promise.all(
+    ['stdout.log', 'stderr.log'].map(async (name) => {
+      const file = Bun.file(join(directory, name))
+      return await file
+        .slice(-4096)
+        .text()
+        .catch(() => '')
+    }),
+  )
+  return logs.join('\n').trim()
 }
 
 /** Own the directory and the child together, including the interval before readiness. */
 export async function startFixture(launch: Launch): Promise<Fixture> {
   await checkPort(launch.port)
   const directory = mkdtempSync(join(tmpdir(), launch.prefix))
-  let child: Bun.Subprocess | undefined
+  let child: ReturnType<typeof spawnFixture> | undefined
   let stopping: Promise<void> | undefined
 
   async function dispose() {
-    if (child) await stopChild(child)
+    await child?.stop()
     rmSync(directory, { recursive: true, force: true, maxRetries: 3 })
   }
 
   const debug =
     process.env.CI === 'true' || process.env.BROWSEROS_TEST_DEBUG === 'true'
-  const stderr = Bun.file(join(directory, 'stderr.log'))
-  const stdout = Bun.file(join(directory, 'stdout.log'))
   try {
-    child = Bun.spawn(launch.command(directory), {
-      detached: process.platform !== 'win32',
-      stdout: debug ? 'inherit' : stdout,
-      stderr: debug ? 'inherit' : stderr,
-      env: {
-        ...process.env,
-        HOME: directory,
-        CFFIXED_USER_HOME: directory,
-        BROWSEROS_DIR: join(directory, '.browseros'),
-        NODE_ENV: 'test',
-        BROWSEROS_USE_MOCK_LLM: 'true',
-      },
-    })
-    const isRunning = () =>
-      child?.exitCode === null && child.signalCode === null
+    child = spawnFixture(launch.command(directory), directory, debug)
+    const { isRunning } = child
     const url = `http://127.0.0.1:${launch.port}${launch.endpoint}`
     const deadline = Date.now() + launch.timeoutMs
     while (isRunning() && Date.now() < deadline) {
@@ -86,16 +130,10 @@ export async function startFixture(launch: Launch): Promise<Fixture> {
       await Promise.race([child.exited, Bun.sleep(250)])
     }
 
-    const reason = isRunning()
-      ? 'Timed out'
-      : `Process exited (${child.signalCode ?? child.exitCode})`
-    const logs = debug
-      ? ''
-      : await Promise.all(
-          [stdout, stderr].map(async (file) =>
-            (await file.slice(-4096).text()).trim(),
-          ),
-        ).then((lines) => lines.join('\n').trim())
+    const reason = isRunning() ? 'Timed out' : child.failure()
+    await child.stop()
+    child = undefined
+    const logs = debug ? '' : await readLogs(directory)
     throw new Error(`${reason} waiting for ${url}\n${logs}`)
   } catch (error) {
     await dispose()
