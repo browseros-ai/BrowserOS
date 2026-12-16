@@ -41,11 +41,16 @@ for (const input of document.querySelectorAll('input[name="cf-turnstile-response
 try { push(window.turnstile?.getResponse()); } catch {}
 // Live: Turnstile itself holds the page's token and says it has not expired, so the widget passed
 // on its own. A token Neo or anything else wrote into the field differs from Turnstile's own.
+// Only when that token can be this challenge's: with two widgets and no container naming ours,
+// getResponse() answers for whichever rendered last.
 let live = false;
 try {
     const ref = widget ?? undefined;
+    const ours = widget
+        ? widgets.filter(e => e.getAttribute('data-sitekey') === widget.getAttribute('data-sitekey')).length === 1
+        : document.querySelectorAll('input[name="cf-turnstile-response"]').length <= 1;
     const own = window.turnstile.getResponse(ref)?.trim();
-    live = !!own && tokens.every(token => token === own) && window.turnstile.isExpired(ref) === false;
+    live = ours && !!own && tokens.every(token => token === own) && window.turnstile.isExpired(ref) === false;
 } catch {}
 const sitekey = widget?.getAttribute('data-sitekey') ?? args.sitekey;
 return { tokens, sitekey,
@@ -1942,24 +1947,41 @@ mod tests {
     -> anyhow::Result<()> {
         use browseros_mcp::framework::execute_tool;
         let ctx = script_context().await;
-        // (input values, what turnstile.getResponse returns, isExpired, live)
-        for (inputs, response, expired, live) in [
-            (vec!["own"], "own", false, true),
-            (vec!["own"], "own", true, false),
-            (vec!["written-by-neo"], "own", false, false),
-            (vec!["own"], "", false, false),
-            (vec![], "own", false, true),
+        // (input values, what turnstile.getResponse returns, isExpired, .cf-turnstile sitekeys, live)
+        for (inputs, response, expired, containers, live) in [
+            (vec!["own"], "own", false, vec![], true),
+            (vec!["own"], "own", true, vec![], false),
+            (vec!["written-by-neo"], "own", false, vec![], false),
+            (vec!["own"], "", false, vec![], false),
+            (vec![], "own", false, vec![], true),
+            // Two widgets, no container to name ours: getResponse() answers for the last one.
+            (vec!["", "own"], "own", false, vec![], false),
+            (vec!["own"], "own", false, vec!["test-key"], true),
+            // Two containers share the sitekey, so the one found may not be the challenge's.
+            (
+                vec!["", "own"],
+                "own",
+                false,
+                vec!["test-key", "test-key"],
+                false,
+            ),
         ] {
             let code = format!(
                 r#"
                 const inputs = {}.map(value => ({{ value }}));
+                const containers = {}.map(key => ({{
+                    getAttribute: name => name === 'data-sitekey' ? key : null,
+                    querySelector: () => null,
+                }}));
                 const document = {{
-                    querySelectorAll: selector => selector === 'input[name="cf-turnstile-response"]' ? inputs : [],
+                    querySelectorAll: selector => selector === 'input[name="cf-turnstile-response"]' ? inputs
+                        : selector === '.cf-turnstile' ? containers : [],
                 }};
                 const window = {{ turnstile: {{ getResponse: () => {}, isExpired: () => {} }} }};
                 return await {};
                 "#,
                 json!(inputs),
+                json!(containers),
                 json!(response),
                 json!(expired),
                 script(READ, &json!({"sitekey": "test-key"})),
