@@ -1518,25 +1518,70 @@ fn sync_frontmatter_description(name: &str, body: &str, description: &str) -> St
     lines.concat()
 }
 
+const NOTES_HEADING: &str = "## Learned from past runs";
+
+fn learned_notes_section(body: &str) -> std::ops::Range<usize> {
+    use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag};
+
+    let mut notes_start = None;
+    let mut block_end = 0;
+    let mut in_steps = false;
+    let mut step_list = false;
+    let parser = Parser::new_ext(body, Options::ENABLE_YAML_STYLE_METADATA_BLOCKS);
+    for (event, range) in parser.into_offset_iter() {
+        let Event::Start(tag) = event else { continue };
+        let top_level = range.start >= block_end;
+        if top_level {
+            block_end = range.end;
+            step_list = in_steps && matches!(tag, Tag::List(Some(_)));
+        }
+        let Tag::Heading {
+            level: HeadingLevel::H2,
+            ..
+        } = tag
+        else {
+            continue;
+        };
+        let start = body[..range.start].rfind('\n').map_or(0, |i| i + 1);
+        let line = &body[start..range.end];
+        if range.start - start > 3 || !line.trim_start().starts_with("## ") {
+            continue;
+        }
+        // The reader ends notes even where Markdown nests the next section under a bullet.
+        if let Some(opening) = notes_start {
+            return opening..start;
+        }
+        if top_level {
+            in_steps = line.trim() == "## Steps";
+        }
+        // Three spaces can attach the heading to the last step, but its bullets are outside.
+        let after_steps = step_list
+            && range.end == block_end
+            && body[range.end..]
+                .trim_start_matches(['\r', '\n'])
+                .starts_with("- ");
+        if line.trim() == NOTES_HEADING && (top_level || after_steps) {
+            notes_start = Some(start);
+        }
+    }
+    notes_start.unwrap_or(body.len())..body.len()
+}
+
 fn sync_learned_notes(body: &str, notes: &[String]) -> String {
-    let heading = "## Learned from past runs";
-    let mut lines = body.split_inclusive('\n');
-    let mut out: String = lines
-        .by_ref()
-        .take_while(|line| line.trim_end() != heading)
-        .collect();
+    let section = learned_notes_section(body);
+    let mut out = body[..section.start].to_owned();
     if !notes.is_empty() {
         let newline = if body.contains("\r\n") { "\r\n" } else { "\n" };
-        if !out.ends_with('\n') {
+        if !out.is_empty() && !out.ends_with('\n') {
             out.push_str(newline);
         }
-        out.push_str(heading);
+        out.push_str(NOTES_HEADING);
         out.push_str(newline);
         for note in notes {
             out.push_str(&format!("- {note}{newline}"));
         }
     }
-    out.extend(lines.skip_while(|line| !line.starts_with("## ")));
+    out.push_str(&body[section.end..]);
     out
 }
 
@@ -1756,6 +1801,16 @@ mod tests {
             super::sync_learned_notes(&body, &[]),
             format!("{prefix}{suffix}")
         );
+    }
+
+    #[test]
+    fn legacy_notes_after_steps_distinguish_a_nested_example() {
+        let steps = "## Steps\n1. Read the page.\n\n";
+        let header = "   ## Learned from past runs\n";
+        let example = format!("{steps}{header}   - Example.\n");
+        assert_eq!(super::sync_learned_notes(&example, &[]), example);
+        let body = format!("{steps}{header}- Old.\n");
+        assert_eq!(super::sync_learned_notes(&body, &[]), steps);
     }
 
     #[test]
