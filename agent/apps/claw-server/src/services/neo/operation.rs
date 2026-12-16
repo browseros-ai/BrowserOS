@@ -9,6 +9,8 @@ use serde::Deserialize;
 pub struct RunOperation {
     /// SDK identities preserve operation ancestry when the host flattens its audit rows.
     pub id: String,
+    #[serde(skip)]
+    pub(crate) host_meta: Option<String>,
     pub parent_id: Option<String>,
     pub name: OperationName,
     pub tab_id: Option<i64>,
@@ -44,6 +46,40 @@ enum OperationDelivery {
 }
 
 impl RunOperation {
+    /// A dropped callback has no result. Default to cancelled until it returns.
+    #[cfg(unix)]
+    pub(crate) fn host(id: String, tool: &'static str, tab: Option<browseros_core::TabId>) -> Self {
+        Self {
+            id,
+            name: OperationName::Host(tool.to_owned()),
+            host_meta: None,
+            tab_id: tab.map(|tab| tab.0),
+            parent_id: None,
+            page: None,
+            started_at: crate::clock::now_epoch_ms(),
+            duration_ms: None,
+            outcome: Some(OperationOutcome::Cancelled),
+            effect: OperationEffect::Other,
+            delivery: None,
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn finish_host(&mut self, result: Option<&serde_json::Value>) {
+        self.duration_ms = Some(crate::clock::now_epoch_ms().saturating_sub(self.started_at));
+        self.outcome = Some(if result.is_some() {
+            OperationOutcome::Ok
+        } else {
+            OperationOutcome::Error
+        });
+        self.host_meta = Some(crate::db::audit_log::result_meta(
+            result.is_none(),
+            false,
+            result.unwrap_or(&serde_json::Value::Null),
+            1,
+        ));
+    }
+
     /// An opener has no input tab. Its successful result page is creation proof.
     /// Other operations can report an existing page and must not backdate ownership.
     #[must_use]
@@ -73,6 +109,8 @@ impl RunOperation {
 /// names can be supplied by scripts to a failed dispatch, so never persist them.
 #[derive(Deserialize)]
 pub enum OperationName {
+    #[serde(skip)]
+    Host(String),
     #[serde(rename = "page.goto", alias = "frame.goto")]
     Navigate,
     #[serde(rename = "context.newPage", alias = "task.newPage")]
@@ -124,8 +162,9 @@ pub enum OperationName {
 
 impl OperationName {
     #[must_use]
-    pub fn audit_name(&self) -> &'static str {
+    pub fn audit_name(&self) -> &str {
         match self {
+            Self::Host(tool) => tool,
             Self::Navigate => "nav.goto",
             Self::NewPage => "pages.newPage",
             Self::Back => "nav.back",
@@ -163,8 +202,12 @@ impl From<neo_trace::OperationRow> for RunOperation {
         Self {
             id: row.id.to_string(),
             parent_id: row.parent.map(|id| id.to_string()),
-            name: OperationName::deserialize(serde_json::Value::String(row.name))
-                .unwrap_or(OperationName::Other),
+            host_meta: None,
+            name: match super::methods::by_name(&row.name) {
+                Some(method) => OperationName::Host(method.tool.to_owned()),
+                None => OperationName::deserialize(serde_json::Value::String(row.name))
+                    .unwrap_or(OperationName::Other),
+            },
             tab_id: row.tab.map(|tab| tab.0),
             page: row.page.tab_id.map(|tab| OperationPage {
                 tab_id: Some(tab.0),

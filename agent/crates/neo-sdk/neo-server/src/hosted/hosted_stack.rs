@@ -5,6 +5,7 @@ use std::time::Duration;
 use browseros_core::NativeCapabilities;
 use neo_captcha::CaptchaSolver;
 use neo_http::{Settings, SettingsDefaults};
+use neo_takeover::Locks;
 use neo_telemetry::Telemetry;
 use neo_trace::{
     RedactionLimits, Redactor, ReplayPictures, Screenshots, TraceSink, TraceStore, WriterConfig,
@@ -13,10 +14,10 @@ use tokio::time;
 use tokio_util::sync::CancellationToken;
 
 use super::hosted_run::Completion;
-use super::{HostedError, HostedOptions, HostedRun};
+use super::{HostMethod, HostedError, HostedOptions, HostedRun, WorkingOverlay};
 use crate::browser::{BrowserLink, OpenFor, TabRegistry};
 use crate::builtins::{
-    self, BuiltinDeps, CaptchaClaims, PicturePrivacy, PlaywrightFacade, TabJanitor,
+    self, BuiltinDeps, PageClaims, PicturePrivacy, PlaywrightFacade, TabJanitor,
 };
 use crate::config::{AppConfig, Defaults, HostedMode};
 use crate::dispatch::{Dispatcher, Observer, RegistryBuilder};
@@ -28,7 +29,11 @@ use crate::{App, app};
 /// persistent task book and serves discovery while the browser reconnects.
 pub(super) enum Host {
     Node(Option<Vec<PathBuf>>),
-    Embedded(Vec<u8>),
+    Embedded {
+        policy: Vec<u8>,
+        methods: Arc<[HostMethod]>,
+        overlay: Option<Arc<dyn WorkingOverlay>>,
+    },
 }
 
 /// The SDK stack without listeners. Only the embedded script host requests pictures.
@@ -36,6 +41,7 @@ pub(super) struct HostedStack {
     pub(super) dispatcher: Arc<Dispatcher>,
     pub(super) service: Arc<RunService>,
     pub(super) browser: Arc<BrowserLink>,
+    pub(super) locks: Arc<Locks>,
     pub(super) trace: TraceSink,
     pub(super) store: TraceStore,
     pub(super) pictures: ReplayPictures,
@@ -78,17 +84,17 @@ impl HostedStack {
         config: AppConfig,
         link: impl FnOnce(NativeCapabilities, Arc<TabRegistry>) -> Arc<BrowserLink>,
     ) -> Result<Arc<Self>, HostedError> {
-        let embedded = matches!(host, Host::Embedded(_));
-        let settings = match host {
-            Host::Embedded(policy) => Settings::snapshot(
+        let embedded = matches!(host, Host::Embedded { .. });
+        let settings = match &host {
+            Host::Embedded { policy, .. } => Settings::snapshot(
                 &config.env.settings_file(),
                 config.settings_defaults(),
-                &policy,
+                policy,
             )
             .await
             .map_err(HostedError)?,
             Host::Node(Some(dirs)) => {
-                Settings::defaults(SettingsDefaults::new(dirs).map_err(HostedError)?)
+                Settings::defaults(SettingsDefaults::new(dirs.clone()).map_err(HostedError)?)
             }
             Host::Node(None) => Settings::defaults(config.settings_defaults()),
         };
@@ -150,7 +156,7 @@ impl HostedStack {
         }
         let jev = config.jev_client();
         let solver = CaptchaSolver::new(config.captcha).map(Arc::new);
-        let claims = Arc::new(CaptchaClaims::default());
+        let claims = Arc::new(PageClaims::default());
         let mut methods = RegistryBuilder::default();
         builtins::builtin_set(
             &mut methods,
@@ -164,8 +170,27 @@ impl HostedStack {
             },
         )
         .map_err(HostedError::from_error)?;
+        if let Host::Embedded {
+            methods: registered,
+            overlay,
+            ..
+        } = host
+        {
+            if let Some(overlay) = overlay {
+                let _ = playwright.overlay.set(overlay);
+            }
+            for method in registered.iter() {
+                method.register(&mut methods, &claims)?;
+            }
+        }
         let takeover = Arc::new(TakeoverLock::default());
-        // No host API here, so no locks or fits.
+        let locks = Locks::new(store.clone(), trace.clone());
+        let holds = Arc::new(HostHolds::default());
+        if embedded {
+            takeover.arm(Arc::clone(&locks));
+            let claims = Arc::clone(&locks);
+            holds.arm(move |tab| claims.hold(tab));
+        }
         let dispatcher = Arc::new(Dispatcher::new(
             methods.build(),
             builtins::door_rules(&takeover, &claims),
@@ -209,7 +234,7 @@ impl HostedStack {
                 Arc::clone(&dispatcher),
                 Arc::clone(&browser),
                 Arc::clone(&tabs),
-                Arc::new(HostHolds::default()),
+                holds,
                 settings.clone(),
             ),
             trace.clone(),
@@ -232,6 +257,7 @@ impl HostedStack {
             pictures,
             holders: feed,
             browser,
+            locks,
             trace,
             settings,
             shutdown,

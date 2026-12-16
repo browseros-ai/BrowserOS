@@ -36,7 +36,7 @@ use tokio_util::sync::CancellationToken;
 use super::event_release::EventRelease;
 use super::op_marks::{Hold, OpMarks};
 use super::playwright_ops::{self, FILE_PAGES, OpCtxEnv, leaf_error};
-use super::{BuiltinDeps, CaptchaClaims, PicturePrivacy, PlaywrightFacade, TabJanitor};
+use super::{BuiltinDeps, PageClaims, PicturePrivacy, PlaywrightFacade, TabJanitor};
 use crate::browser::{Adopt, BrowserLink, NeoTab, OpenFor, PageRef, TabRegistry, TabsScope};
 use crate::config::Defaults;
 use crate::dispatch::{
@@ -67,7 +67,7 @@ struct Harness {
     locks: Arc<Locks>,
     takeover: Arc<TakeoverLock>,
     /// The same claims the dispatcher checks, also available without a paid provider.
-    claims: Arc<CaptchaClaims>,
+    claims: Arc<PageClaims>,
     /// The host's claims as the janitor reads them: `locks`, and the fits a test puts in
     /// `fits` (a fit needs Neo's screen, which the fake browser has not).
     holds: Arc<HostHolds>,
@@ -157,7 +157,7 @@ impl Harness {
                 TabHold::latest_of(locks.hold(tab), fit)
             }
         });
-        let claims = Arc::new(CaptchaClaims::default());
+        let claims = Arc::new(PageClaims::default());
         let settings = Settings::defaults(SettingsDefaults {
             read_dirs: vec!["/".into()],
         });
@@ -1077,7 +1077,7 @@ async fn answer_after_a_takeover(
         running: Arc::clone(&running),
         answer: Arc::clone(&answer),
     };
-    let claims = Arc::new(CaptchaClaims::default());
+    let claims = Arc::new(PageClaims::default());
     let door = harness
         .dispatcher_with(super::door_rules(&harness.takeover, &claims), |registry| {
             registry.define(write)
@@ -4097,7 +4097,7 @@ async fn a_reply_carries_frame_versions_only_of_the_runs_readable_listed_tabs()
         .ok_or("Neo's tab opened")?;
     let mut registry = RegistryBuilder::default();
     registry.define(Peek)?;
-    let claims = Arc::new(CaptchaClaims::default());
+    let claims = Arc::new(PageClaims::default());
     let door = Arc::new(Dispatcher::new(
         registry.build(),
         super::door_rules(&harness.takeover, &claims),
@@ -5136,7 +5136,7 @@ async fn a_late_read_lock_withholds_the_close_and_its_binding_fact() -> Result<(
         let EventTabs { page, target, .. } = prepare_event_tabs(&harness, &run).await?;
         let copied = Arc::new(Notify::new());
         let resume = Arc::new(Notify::new());
-        let claims = Arc::new(CaptchaClaims::default());
+        let claims = Arc::new(PageClaims::default());
         let door =
             harness.dispatcher_with(super::door_rules(&harness.takeover, &claims), |registry| {
                 registry.define(InFlightClose {

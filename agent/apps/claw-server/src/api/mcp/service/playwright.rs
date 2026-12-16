@@ -4,16 +4,19 @@ mod after_run;
 mod before_run;
 mod coverage;
 mod dialect;
+#[cfg(unix)]
+mod host;
 mod prompt;
 mod recipes;
 pub(super) mod run;
+#[cfg(test)]
 pub(super) mod surface;
 
 use super::{
-    AGENT_NAME_ARG, AGENT_NAME_ARG_DESCRIPTION, AGENT_NAME_TASK_SENTENCE, AWAIT_HELP_TOOL_NAME,
-    ClawMcpService, PURSUE_TOOL_NAME, REQUEST_HELP_TOOL_NAME, TOOL_LIST_WATCH_LIVENESS,
-    await_help_tool, pursue, request_help_tool, session_handle, tab_grouping,
+    AGENT_NAME_ARG, AGENT_NAME_ARG_DESCRIPTION, AGENT_NAME_TASK_SENTENCE, ClawMcpService,
+    HostGates, TOOL_LIST_WATCH_LIVENESS, session_handle, tab_grouping,
 };
+use crate::services::{agent_settings::HumanHelp, neo::methods::METHODS};
 use crate::{
     AppState,
     services::neo::{EngineState, NeoEngine, RunTool},
@@ -22,51 +25,19 @@ use rmcp::{
     model::{CallToolRequestParams, CallToolResult, ContentBlock, Tool},
     service::{Peer, RoleServer},
 };
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{future::pending, sync::Arc};
-use surface::{Admission, Surface};
 use tokio::sync::watch;
 
 const SESSION_DESCRIPTION: &str = "Opaque logical task handle. When a client has no transport session, the server returns it in every result. Pass it as session on later calls to keep the same SDK task. Find its pages with context.pages() and page.taskId. Omit it on the first call or to start a separate task after Stop; a stopped handle stays stopped.";
-pub(in crate::api::mcp::service) const REQUEST_HELP_DESCRIPTION: &str = "Ask a human to take over a tab for sign-in, a one-time code, a captcha, an account choice, or an approval. Pass page.tabId from a run script as page, a short reason, and optionally details, resumeHint and kind. This waits briefly and returns the same tab id as page. If status is waiting, call await_human_help until resolved, cancelled or timed_out. Do nothing else on that tab while waiting.";
 const AGENT_NAME_TASK_SENTENCE_PLAYWRIGHT: &str =
     "Name your task with neo.createTask(name) in run.";
 
-const TOOLS: [&str; 4] = [
-    "run",
-    REQUEST_HELP_TOOL_NAME,
-    AWAIT_HELP_TOOL_NAME,
-    PURSUE_TOOL_NAME,
-];
-
-/// Offers the SDK run and the host tools that understand native tab ids.
-pub(super) struct Playwright {
-    request_help_tool: Tool,
-    await_help_tool: Tool,
-}
-
-/// Admission runs before session resolution so a refusal creates no task.
-pub(super) enum Admitted {
-    Reply(CallToolResult),
-    Run,
-    Shared,
-}
+pub(super) struct Playwright;
 
 impl Playwright {
     pub(super) fn for_state(state: &AppState) -> Option<Self> {
-        state.config.serves_playwright_run().then(|| {
-            let mut request_help_tool = request_help_tool();
-            request_help_tool.description = Some(REQUEST_HELP_DESCRIPTION.into());
-            Arc::make_mut(&mut request_help_tool.input_schema)["properties"]["page"]["description"] =
-                json!("The native tab id from page.tabId in a run script. The cockpit brings exactly this tab to the front.");
-            let mut await_help_tool = await_help_tool();
-            Arc::make_mut(&mut await_help_tool.input_schema)["properties"]["requestId"]["description"] =
-                json!("The requestId returned by request_human_help. Optional; the server correlates this request by session.");
-            Self {
-                request_help_tool,
-                await_help_tool,
-            }
-        })
+        state.config.serves_playwright_run().then_some(Self)
     }
 
     /// Discovery can wait briefly for the definition while initialize stays independent of startup.
@@ -79,70 +50,41 @@ impl Playwright {
         host: &ClawMcpService,
         declare_agent_name: bool,
     ) -> Vec<Tool> {
-        self.listed_tools_for(host, declare_agent_name, Surface::for_host(host))
-    }
-
-    pub(in crate::api::mcp::service) fn listed_tools_for(
-        &self,
-        host: &ClawMcpService,
-        declare_agent_name: bool,
-        surface: Surface,
-    ) -> Vec<Tool> {
-        TOOLS
-            .into_iter()
-            .filter_map(|name| self.offered_tool(host, &surface, name))
-            .map(|mut tool| {
-                if declare_agent_name {
-                    let description = AGENT_NAME_ARG_DESCRIPTION.replace(
-                        AGENT_NAME_TASK_SENTENCE,
-                        AGENT_NAME_TASK_SENTENCE_PLAYWRIGHT,
-                    );
-                    Arc::make_mut(&mut tool.input_schema)["properties"][AGENT_NAME_ARG] =
-                        json!({ "type": "string", "description": description });
-                }
-                tab_grouping::tool(tool, host.tab_grouping())
-            })
-            .collect()
+        let mut tool = self.run_tool(host);
+        if declare_agent_name {
+            let description = AGENT_NAME_ARG_DESCRIPTION.replace(
+                AGENT_NAME_TASK_SENTENCE,
+                AGENT_NAME_TASK_SENTENCE_PLAYWRIGHT,
+            );
+            Arc::make_mut(&mut tool.input_schema)["properties"][AGENT_NAME_ARG] =
+                json!({ "type": "string", "description": description });
+        }
+        vec![tab_grouping::tool(tool, host.tab_grouping())]
     }
 
     pub(super) fn get_tool(&self, host: &ClawMcpService, name: &str) -> Option<Tool> {
-        self.offered_tool(host, &Surface::for_host(host), name)
+        (name == "run").then(|| self.run_tool(host))
     }
 
-    fn offered_tool(&self, host: &ClawMcpService, surface: &Surface, name: &str) -> Option<Tool> {
-        if !surface.listed(name) {
+    fn run_tool(&self, host: &ClawMcpService) -> Tool {
+        let mut snapshot = host.state.neo.tool_snapshot();
+        let gates = HostGates::read(&host.state);
+        for method in METHODS.iter().filter(|method| gates.enabled(method.gate)) {
+            snapshot.description.push_str("\n- ");
+            snapshot.description.push_str(method.name);
+            snapshot.description.push_str(method.description);
+        }
+        let run = Tool::new("run", snapshot.description, snapshot.input_schema);
+        session_handle::offer_described(run, SESSION_DESCRIPTION)
+    }
+
+    /// Cached callers must learn the replacement before resolving any session or task.
+    pub(super) fn refusal(&self, request: &CallToolRequestParams) -> Option<CallToolResult> {
+        if request.name == "run" {
             return None;
         }
-        let tool = match name {
-            "run" => {
-                let snapshot = host.state.neo.tool_snapshot();
-                let run = Tool::new("run", snapshot.description, snapshot.input_schema);
-                if surface.listed(PURSUE_TOOL_NAME) {
-                    pursue::with_pursue_first(run)
-                } else {
-                    run
-                }
-            }
-            REQUEST_HELP_TOOL_NAME => self.request_help_tool.clone(),
-            AWAIT_HELP_TOOL_NAME => self.await_help_tool.clone(),
-            PURSUE_TOOL_NAME => playwright_pursue_tool(),
-            _ => return None,
-        };
-        Some(session_handle::offer_described(tool, SESSION_DESCRIPTION))
-    }
-
-    pub(super) fn admit(&self, host: &ClawMcpService, request: &CallToolRequestParams) -> Admitted {
-        match Surface::for_host(host).admission(&request.name, request.arguments.as_ref()) {
-            Admission::Call if request.name == "run" => Admitted::Run,
-            Admission::Call => Admitted::Shared,
-            Admission::Refuse(message) => {
-                Admitted::Reply(CallToolResult::error(vec![ContentBlock::text(message)]))
-            }
-            Admission::PursueHandback => {
-                let args = Value::Object(request.arguments.clone().unwrap_or_default());
-                Admitted::Reply(surface::gate_off(&args).into_call_tool_result())
-            }
-        }
+        let hint = coverage::refusal(&request.name, request.arguments.as_ref());
+        Some(CallToolResult::error(vec![ContentBlock::text(hint)]))
     }
 
     pub(super) fn watch_run(&self, state: &AppState, peer: Peer<RoleServer>) {
@@ -171,18 +113,6 @@ impl Playwright {
     }
 }
 
-fn playwright_pursue_tool() -> Tool {
-    let mut tool = pursue::pursue_tool();
-    Arc::make_mut(&mut tool.input_schema)["properties"]["page"]["description"] = json!(
-        "The native tab id from page.tabId in a run script. The returned page uses this same id."
-    );
-    if let Some(schema) = &mut tool.output_schema {
-        Arc::make_mut(schema)["properties"]["pagesRead"]["description"] =
-            json!("Page states inspected by neo without sending their contents to you.");
-    }
-    tool
-}
-
 /// Advertise definition changes on both MCP transports. Readiness changes alone need no notice.
 pub(super) struct RunDefinition(Option<WatchedDefinition>);
 
@@ -190,6 +120,7 @@ struct WatchedDefinition {
     engine: NeoEngine,
     state: watch::Receiver<EngineState>,
     tool: RunTool,
+    help: watch::Receiver<HumanHelp>,
 }
 
 impl RunDefinition {
@@ -198,6 +129,7 @@ impl RunDefinition {
             engine: state.neo.clone(),
             state: state.neo.watch(),
             tool: state.neo.tool_snapshot(),
+            help: state.agent_settings.watch_human_help(),
         }))
     }
 
@@ -207,7 +139,10 @@ impl RunDefinition {
             return pending().await;
         };
         loop {
-            watched.state.changed().await?;
+            tokio::select! {
+                changed = watched.help.changed() => return changed,
+                changed = watched.state.changed() => changed?,
+            }
             let current = watched.engine.tool_snapshot();
             if current.description != watched.tool.description
                 || current.input_schema != watched.tool.input_schema

@@ -19,6 +19,7 @@ use crate::{
     services::{
         agent_settings::HumanHelp,
         help::{HelpEntry, HelpOpenParams, HelpWaitOutcome},
+        neo::methods::Gate,
         sessions::{ClawTargetStore, RetirementCause, Session},
         skills::{CreateSkill, SkillOrigin},
     },
@@ -71,15 +72,15 @@ mod playwright;
 mod pursue;
 mod ultrafast;
 
-pub(super) use pursue::PURSUE_TOOL_NAME;
+pub(super) use crate::services::neo::methods::{
+    AWAIT_HELP_TOOL_NAME, PURSUE_TOOL_NAME, REQUEST_HELP_TOOL_NAME,
+};
 pub(super) use ultrafast::RUN_SKILL_TOOL_NAME;
 pub(super) const SAVE_SKILL_TOOL_NAME: &str = "save_skill";
 const SAVE_SKILL_DESCRIPTION: &str = "When you finish a repeatable browser task the user is likely to run again, save it as a BrowserOS neo skill so it can be re-run by name later; save genuinely repeatable, user-valuable tasks, not one-offs. Give a lowercase-hyphen name, a one-line description, the ordered steps, and any shortcuts learned this run. In the steps, name the exact browser SDK calls you actually used this session (e.g. browser.wait, browser.read, browser.pages.newPage) so a later run reuses them verbatim; never invent, rename, or guess a method that is not in the run tool's SDK (there is no browser.waitFor, for example). The skill is saved and linked into your agents under a neo- prefix (neo-<name>) so it never clobbers your own skills and you can list them all by typing /neo; a name given without the prefix is namespaced automatically. Call again with the same name to update it in place.";
 pub(super) const MARK_SKILL_RUN_TOOL_NAME: &str = "mark_skill_run";
 const MARK_SKILL_RUN_DESCRIPTION: &str = "Mark this browser session as a run of a saved skill so BrowserOS neo records the run and its cost once the session ends. Call this once, at the start, when you are running a skill, with the skill's name.";
-pub(super) const REQUEST_HELP_TOOL_NAME: &str = "request_human_help";
 const REQUEST_HELP_DESCRIPTION: &str = "Ask a human to take over a page when you hit something only a person can do: a sign-in, a one-time code, a captcha, an account choice, or an approval you should not make yourself. Pass `page` (the id of the page that needs the person, the same number you use with snapshot and act) and a short `reason` (what you need); optionally `details` (what the human should know), a `resumeHint` (what you will do after, so the human knows the task continues), and a `kind` (login, captcha, approval, other). This blocks for a short while and returns a status. If the status is \"waiting\", call await_human_help to keep waiting; do nothing else on the page until the status is \"resolved\". The cockpit shows your request so a human can take over that tab and hand control back.";
-pub(super) const AWAIT_HELP_TOOL_NAME: &str = "await_human_help";
 const AWAIT_HELP_DESCRIPTION: &str = "Keep waiting on an open human-help request. Call this repeatedly after request_human_help until the status is \"resolved\" (the human handed control back), \"cancelled\" (the run was stopped), or \"timed_out\" (no human responded in time). Do nothing else on the page while waiting.";
 /// For an agent whose cached tool list still offers request_human_help after the user turned
 /// human help off.
@@ -213,6 +214,119 @@ pub(in crate::api::mcp) async fn capture_view(
     .await
 }
 
+/// Both help lines in a tools/list response must see the same setting.
+struct HostGates {
+    help: bool,
+    pursue: bool,
+}
+
+impl HostGates {
+    fn read(state: &AppState) -> Self {
+        Self {
+            help: state.agent_settings.human_help().is_enabled(),
+            pursue: state.ultrafast_enabled() && state.decisions.url().is_some(),
+        }
+    }
+
+    fn enabled(&self, gate: Gate) -> bool {
+        match gate {
+            Gate::HumanHelp => self.help,
+            Gate::Pursue => self.pursue,
+        }
+    }
+}
+
+/// The page actions shared by the catalog and SDK. A run can hold these resources
+/// without retaining the MCP connection, its lifecycle or its session resolver.
+struct PageActions {
+    state: AppState,
+    catalog: Arc<Vec<ToolDef>>,
+    output_files: OutputFileAccess,
+    naming: PageNaming,
+}
+
+impl PageActions {
+    async fn open_help(
+        &self,
+        started: &StartedSession,
+        raw_args: &Value,
+    ) -> Result<Arc<HelpEntry>, String> {
+        let Some(reason) = raw_args
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return Err(
+                "request_human_help: \"reason\" is required (a short line saying what you need a human to do).".to_string());
+        };
+        let string_arg = |key: &str| {
+            raw_args
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        };
+        let named = self.naming.help_page(&self.state, raw_args).await?;
+        let (browser_tab_id, url, title) =
+            self.resolve_help_page(started.session.id(), &named).await?;
+        let params = HelpOpenParams {
+            request_id: format!("help-{}", Ulid::new()),
+            reason: reason.to_string(),
+            details: string_arg("details"),
+            resume_hint: string_arg("resumeHint"),
+            kind: raw_args
+                .get("kind")
+                .and_then(Value::as_str)
+                .and_then(help_kind_from_str),
+            browser_tab_id: Some(browser_tab_id),
+            url: Some(url),
+            title: Some(title),
+        };
+        let entry = self
+            .state
+            .help
+            .open_live(started.session.id(), &started.session.child_token(), params)
+            .await
+            .ok_or("BrowserOS neo session is no longer live")?;
+        // The extension's takeover bar owns the page while the person helps.
+        self.state.page_hold.quiet(&named.page).await;
+        Ok(entry)
+    }
+
+    /// The tab, url and title of the page the agent named for its help request, so takeover brings the
+    /// exact page the agent is blocked on to the front rather than whatever tab was touched most
+    /// recently. Errors when the page cannot be resolved (browser not connected, page already gone):
+    /// the caller refuses the request rather than opening it with empty fields the cockpit would fill
+    /// from an unrelated tab.
+    async fn resolve_help_page(
+        &self,
+        session_id: &SessionId,
+        named: &NamedPage,
+    ) -> Result<(i64, String, String), String> {
+        let page_id = named.said;
+        let Some(browser) = self.state.browser.session().await else {
+            return Err(format!(
+                "request_human_help: the browser is not connected, so page {page_id} could not be brought to the front. Start BrowserOS neo, then ask again."
+            ));
+        };
+        let binding = self
+            .state
+            .targets
+            .binding_for_execution(session_id)
+            .await
+            .map_err(|error| {
+                format!("request_human_help: could not resolve page {page_id}: {error}")
+            })?;
+        let view = capture_view(&self.state, browser, binding, false).await;
+        match view.page(named.page.clone()).await {
+            Ok(info) => Ok((info.tab_id.0, info.url, info.title)),
+            Err(_) => Err(self.naming.help_page_not_yours(page_id)),
+        }
+    }
+}
+
 impl ClawMcpService {
     #[must_use]
     pub fn new(state: AppState) -> Self {
@@ -267,6 +381,15 @@ impl ClawMcpService {
             PageNaming::NativeTab
         } else {
             PageNaming::HostPage
+        }
+    }
+
+    fn page_actions(&self) -> PageActions {
+        PageActions {
+            state: self.state.clone(),
+            catalog: self.catalog.clone(),
+            output_files: self.output_files.clone(),
+            naming: self.page_naming(),
         }
     }
 
@@ -599,9 +722,6 @@ impl ClawMcpService {
         lifecycle.client_info = Some(client_info_from_implementation(&request.client_info));
     }
 
-    /// Looks up an existing store session for `session_id` or mints one under it.
-    /// Does not touch `self.lifecycle`, so a caller that must stay out of the
-    /// transport-close cleanup can start a session without arming that teardown.
     async fn call_request_human_help(
         &self,
         started: &StartedSession,
@@ -615,92 +735,13 @@ impl ClawMcpService {
                 HUMAN_HELP_OFF_MESSAGE,
             )]);
         }
-        let Some(reason) = raw_args
-            .get("reason")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        else {
-            return CallToolResult::error(vec![rmcp::model::ContentBlock::text(
-                "request_human_help: \"reason\" is required (a short line saying what you need a human to do).",
-            )]);
-        };
-        let string_arg = |key: &str| {
-            raw_args
-                .get(key)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string)
-        };
-        let naming = self.page_naming();
-        let named = match naming.help_page(&self.state, raw_args).await {
-            Ok(named) => named,
+        let entry = match self.page_actions().open_help(started, raw_args).await {
+            Ok(entry) => entry,
             Err(message) => {
                 return CallToolResult::error(vec![rmcp::model::ContentBlock::text(message)]);
             }
         };
-        // Resolve the named page now and refuse the request if it cannot be: an unresolved page would
-        // leave the tab, url and title empty, and the cockpit fills empty fields from the session's
-        // most-recently-active tab, which would point the banner and takeover at an unrelated page.
-        let (browser_tab_id, url, title) = match self
-            .resolve_help_page(started.session.id(), &named, naming)
-            .await
-        {
-            Ok((browser_tab_id, url, title)) => (Some(browser_tab_id), Some(url), Some(title)),
-            Err(message) => {
-                return CallToolResult::error(vec![rmcp::model::ContentBlock::text(message)]);
-            }
-        };
-        let params = HelpOpenParams {
-            request_id: format!("help-{}", Ulid::new()),
-            reason: reason.to_string(),
-            details: string_arg("details"),
-            resume_hint: string_arg("resumeHint"),
-            kind: raw_args
-                .get("kind")
-                .and_then(Value::as_str)
-                .and_then(help_kind_from_str),
-            browser_tab_id,
-            url,
-            title,
-        };
-        let entry = self.state.help.open(started.session.id(), params).await;
-        // The extension's takeover bar owns the page while the person helps.
-        self.state.page_hold.quiet(&named.page).await;
         self.run_help_wait(started, &entry, request_ct).await
-    }
-
-    /// The tab, url and title of the page the agent named for its help request, so takeover brings the
-    /// exact page the agent is blocked on to the front rather than whatever tab was touched most
-    /// recently. Errors when the page cannot be resolved (browser not connected, page already gone):
-    /// the caller refuses the request rather than opening it with empty fields the cockpit would fill
-    /// from an unrelated tab.
-    async fn resolve_help_page(
-        &self,
-        session_id: &SessionId,
-        named: &NamedPage,
-        naming: PageNaming,
-    ) -> Result<(i64, String, String), String> {
-        let page_id = named.said;
-        let Some(browser) = self.state.browser.session().await else {
-            return Err(format!(
-                "request_human_help: the browser is not connected, so page {page_id} could not be brought to the front. Start BrowserOS neo, then ask again."
-            ));
-        };
-        let binding = self
-            .state
-            .targets
-            .binding_for_execution(session_id)
-            .await
-            .map_err(|error| {
-                format!("request_human_help: could not resolve page {page_id}: {error}")
-            })?;
-        let view = capture_view(&self.state, browser, binding, false).await;
-        match view.page(named.page.clone()).await {
-            Ok(info) => Ok((info.tab_id.0, info.url, info.title)),
-            Err(_) => Err(naming.help_page_not_yours(page_id)),
-        }
     }
 
     async fn call_await_human_help(
@@ -1412,7 +1453,7 @@ impl ServerHandler for ClawMcpService {
     }
 
     // Ultrafast can change the available tools while a 2026-07-28 stream is open.
-    // Playwright clients also need a notice when the child publishes a different run definition.
+    // Playwright clients also need a notice when help or the SDK definition changes.
     async fn listen(&self, context: SubscriptionContext) -> Result<(), McpError> {
         if context.accepted().tools_list_changed != Some(true) {
             context.cancelled().await;
@@ -1481,14 +1522,12 @@ impl ServerHandler for ClawMcpService {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
         // Refused before a session is resolved, so a tool the mode does not offer starts nothing.
-        let playwright_run = match &self.playwright {
-            Some(playwright) => match playwright.admit(self, &request) {
-                playwright::Admitted::Reply(reply) => return Ok(reply.into()),
-                playwright::Admitted::Run => true,
-                playwright::Admitted::Shared => false,
-            },
-            None => false,
-        };
+        let playwright_run = self.playwright.is_some();
+        if let Some(playwright) = &self.playwright
+            && let Some(reply) = playwright.refusal(&request)
+        {
+            return Ok(reply.into());
+        }
         if let Some(message) = hosted::refusal(self.mode(), &request.name) {
             return Ok(
                 CallToolResult::error(vec![rmcp::model::ContentBlock::text(message)]).into(),
@@ -1504,7 +1543,7 @@ impl ServerHandler for ClawMcpService {
         // caller is handed back to run rather than told the tool does not exist.
         let is_pursue = request.name == PURSUE_TOOL_NAME
             && !self.mode().is_hosted()
-            && (self.playwright.is_some() || self.state.decisions.url().is_some());
+            && self.state.decisions.url().is_some();
         let is_solve_captcha = request.name == "solve_captcha" && self.state.captcha.is_some();
         let tool_index = self.find_tool_index(&request.name);
         if !playwright_run
@@ -1605,7 +1644,7 @@ impl ServerHandler for ClawMcpService {
 
         let result = if playwright_run {
             Ok(playwright::run::call(
-                &self.state,
+                self,
                 &started,
                 raw_args.as_object().cloned().unwrap_or_default(),
                 context.ct.clone(),
@@ -4894,7 +4933,7 @@ mod tests {
         let engine_states = state.neo.watch();
         let launch = EngineLaunch::from_config(&state.config, std::path::Path::new("unused.json"));
         assert!(launch.is_none());
-        state.neo.start(launch).await;
+        state.start_neo(launch).await;
         assert!(matches!(state.neo.state(), EngineState::Disabled(_)));
         state.neo.shutdown().await;
         assert!(matches!(state.neo.state(), EngineState::Disabled(_)));

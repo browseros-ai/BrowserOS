@@ -31,15 +31,8 @@ pub(in crate::api::mcp::service::playwright) async fn apply(
     started: &StartedSession,
     outcome: &RunOutcome,
 ) -> Vec<String> {
-    if outcome
-        .tasks
-        .iter()
-        .any(|task| task.kind == TaskTouchKind::Created)
-    {
-        started.session.reset_pursue_handoff();
-    }
     if let Some(name) = created_task_name(outcome) {
-        started.session.rename(name.clone()).await;
+        started.session.apply_sdk_label(name.clone()).await;
         // Keep search metadata bounded to the same local label as the cockpit.
         // The script and its return value remain redacted in the run's audit row.
         if let Err(error) = state
@@ -142,7 +135,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_created_task_with_the_same_name_resets_pursue() -> anyhow::Result<()> {
+    async fn applying_the_task_label_keeps_a_handoff_from_the_same_script() -> anyhow::Result<()> {
         let (state, started) = fixture(TabGrouping::Automatic).await?;
         started
             .session
@@ -154,11 +147,11 @@ mod tests {
             &started,
             &outcome(
                 RunStatus::Ok,
-                vec![task(TaskTouchKind::Created, Some("invoice processing"))?],
+                vec![task(TaskTouchKind::Created, Some("fresh errand"))?],
             ),
         )
         .await;
-        assert!(!started.session.pursue_handed_back());
+        assert!(started.session.pursue_handed_back());
         Ok(())
     }
 

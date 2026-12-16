@@ -16,6 +16,8 @@ use rmcp::{ErrorData, ServerHandler};
 
 use super::{RunArgs, RunTool};
 use crate::dispatch::{OperationError, Registry};
+#[cfg(feature = "hosted-run")]
+use crate::hosted::HostBinding;
 use crate::run::{RUN_META_KEY, RunMeta, RunReply, RunRequest, RunService, RunTimeout};
 
 /// The server's name in `initialize` and `server/discover`.
@@ -163,7 +165,7 @@ impl ServerHandler for McpServer {
         let meta = context.meta.get(RUN_META_KEY);
         let meta = RunMeta::parse(meta, headers.as_ref().map(TraceHeaders::pair));
         let reply = tokio::select! {
-            reply = run_tool(&self.runs, request.arguments, meta, None) => reply,
+            reply = run_tool(&self.runs, request.arguments, meta, #[cfg(feature = "hosted-run")] None) => reply,
             // Dropping the waiter stops an anonymous run. A request id allows a retry
             // to join during the orphan grace period.
             () = context.ct.cancelled() => {
@@ -179,13 +181,16 @@ pub(crate) async fn run_tool(
     runs: &Arc<RunService>,
     arguments: Option<JsonObject>,
     meta: Result<RunMeta, OperationError>,
-    reserved: Option<neo_trace::RunId>,
+    #[cfg(feature = "hosted-run")] embedded: Option<(neo_trace::RunId, Option<HostBinding>)>,
 ) -> Arc<RunReply> {
     match parse(arguments, meta) {
-        Ok(request) => match reserved {
-            Some(id) => runs.run_as(id, request).await,
-            None => runs.run(request).await,
-        },
+        Ok(request) => {
+            #[cfg(feature = "hosted-run")]
+            if let Some((id, host)) = embedded {
+                return runs.run_as(id, RunRequest { host, ..request }).await;
+            }
+            runs.run(request).await
+        }
         Err(refused) => {
             let Refused { code, meta, error } = *refused;
             runs.refuse(code, meta, &error)
@@ -224,6 +229,8 @@ fn parse(
     };
     match RunTimeout::from_millis(args.timeout) {
         Ok(timeout) => Ok(RunRequest {
+            #[cfg(feature = "hosted-run")]
+            host: None,
             code: args.code,
             timeout,
             meta,

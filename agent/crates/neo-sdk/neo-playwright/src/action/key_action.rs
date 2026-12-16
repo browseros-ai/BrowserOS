@@ -184,7 +184,7 @@ impl<'a> KeyRunner<'a> {
         if steps.iter().any(InputStep::may_edit) {
             self.page
                 .protect_replay(ReplayTarget::Pinned(located.world(), pin))
-                .await;
+                .await?;
         }
         let sent = self.scope.send_effect()?;
         let navigations = keys.waits_after().then(|| {

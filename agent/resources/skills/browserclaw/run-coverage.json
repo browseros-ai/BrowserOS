@@ -436,22 +436,28 @@
   "request_human_help": [
     {
       "action": "request_human_help",
-      "status": "planned",
-      "method": "neo.requestHelp"
+      "status": "host-method",
+      "method": "neo.requestHelp",
+      "snippet": "request_human_help",
+      "example": "return await neo.requestHelp({ page, reason: 'Sign in to continue', kind: 'login' })"
     }
   ],
   "await_human_help": [
     {
       "action": "await_human_help",
-      "status": "planned",
-      "method": "neo.awaitHelp"
+      "status": "host-method",
+      "method": "neo.awaitHelp",
+      "snippet": "await_human_help",
+      "example": "return await neo.awaitHelp()"
     }
   ],
   "pursue": [
     {
       "action": "pursue",
-      "status": "planned",
-      "method": "neo.pursue"
+      "status": "host-method",
+      "method": "neo.pursue",
+      "snippet": "pursue",
+      "example": "return await neo.pursue({ page, goal: 'Open the form page' })"
     }
   ],
   "save_skill": [

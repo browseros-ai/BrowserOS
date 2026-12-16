@@ -1,11 +1,10 @@
 //! Desktop Playwright runs bypass the old script dispatcher. The SDK owns execution;
 //! this boundary owns session correlation, cancellation and a redacted host audit row.
 
-use super::super::StartedSession;
+use super::super::{ClawMcpService, StartedSession};
 use super::{after_run, before_run, dialect};
 use crate::api::mcp::{dispatch::linked_cancel_token, observers::run_failure};
 use crate::{
-    AppState,
     db::audit_log::{RecordToolDispatchInput, SDK_RUN_ID_KEY},
     ids::DispatchId,
     services::{
@@ -25,11 +24,12 @@ use tokio_util::sync::CancellationToken;
 /// Persist the parent before publishing children so every visible child has its run.
 /// Dropping the engine future cancels the SDK waiter on its private runtime.
 pub(in crate::api::mcp::service) async fn call(
-    state: &AppState,
+    service: &ClawMcpService,
     started: &StartedSession,
     args: JsonObject,
     ct: CancellationToken,
 ) -> CallToolResult {
+    let state = &service.state;
     let dispatch_id = DispatchId::new();
     let dispatch_cancel = CancellationToken::new();
     let cancel = linked_cancel_token(
@@ -51,7 +51,11 @@ pub(in crate::api::mcp::service) async fn call(
     let created_at = crate::clock::now_epoch_ms();
     let input = Value::Object(args.clone());
     let input_tokens = estimate_tool_input_tokens("run", &input);
+    #[cfg(unix)]
+    let host = std::sync::Arc::new(super::host::RunHost::new(service, started, cancel.clone()));
     let call = RunCall {
+        #[cfg(unix)]
+        host: Some(host.clone()),
         args,
         task: Some(state.neo.current_task(started.session.convo_id())),
         host_data: json!({
@@ -74,37 +78,38 @@ pub(in crate::api::mcp::service) async fn call(
         Some(Ok(outcome)) => Some(outcome.status),
         Some(Err(_)) => None,
     };
-    let mut pending_steps = None;
-    let mut sdk_run_id = None;
-    let mut task_name = None;
+    let run = outcome.as_ref().and_then(|result| result.as_ref().ok());
+    let task_name = run.and_then(after_run::naming::created_task_name);
+    let sdk_run_id = run.map(|run| run.run_id.clone());
+    let mut operations = Vec::new();
+    let mut notes = Vec::new();
+    if let Some(outcome) = run {
+        state
+            .neo
+            .observe_tasks(started.session.convo_id(), &outcome.tasks);
+        // Ownership and audit projection share one bounded SDK snapshot.
+        // Resolve it before claim admission so a created tab's checkpoint
+        // remains inside its ownership window without reading page contents.
+        operations = tokio::select! {
+            biased;
+            () = cancel.cancelled() => Vec::new(),
+            result = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                state.neo.operations(&outcome.run_id),
+            ) => result.unwrap_or_else(|_| {
+                tracing::warn!("SDK run metadata read timed out");
+                Vec::new()
+            }),
+        };
+        notes = after_run::tabs::apply(state, started, &operations, created_at).await;
+        notes.extend(after_run::naming::apply(state, started, outcome).await);
+    }
+    #[cfg(unix)]
+    host.collect(&mut operations);
+    let mut pending_steps =
+        after_run::steps::prepare(state, started, run, &operations, &dispatch_id).await;
     let mut result = match outcome {
         Some(Ok(outcome)) => {
-            task_name = after_run::naming::created_task_name(&outcome);
-            state
-                .neo
-                .observe_tasks(started.session.convo_id(), &outcome.tasks);
-            // Ownership and audit projection share one bounded SDK snapshot.
-            // Resolve it before claim admission so a created tab's checkpoint
-            // remains inside its ownership window without reading page contents.
-            let operations = tokio::select! {
-                biased;
-                () = cancel.cancelled() => Vec::new(),
-                result = tokio::time::timeout(
-                    std::time::Duration::from_secs(3),
-                    state.neo.operations(&outcome.run_id),
-                ) => result.unwrap_or_else(|_| {
-                    tracing::warn!("SDK run metadata read timed out");
-                    Vec::new()
-                }),
-            };
-            let mut notes = after_run::tabs::apply(state, started, &operations, created_at).await;
-            notes.extend(after_run::naming::apply(state, started, &outcome).await);
-            let mut steps =
-                after_run::steps::prepare(state, started, &outcome, &operations, &dispatch_id)
-                    .await;
-            notes.append(&mut steps.notes);
-            pending_steps = Some(steps);
-            sdk_run_id = Some(outcome.run_id.clone());
             let mut reply = outcome.reply;
             if outcome.status == RunStatus::Error
                 && let Some(code) = input["code"].as_str()
@@ -119,6 +124,9 @@ pub(in crate::api::mcp::service) async fn call(
         Some(Err(error)) => CallToolResult::error(vec![ContentBlock::text(error.to_string())]),
         None => CallToolResult::error(vec![ContentBlock::text("run was cancelled")]),
     };
+    result
+        .content
+        .extend(pending_steps.notes.drain(..).map(ContentBlock::text));
     result.content.extend(window_note.map(ContentBlock::text));
     let duration_ms = i64::try_from(began.elapsed().as_millis()).unwrap_or(i64::MAX);
     // A script and its return value can both contain secrets. Persist only outcome
@@ -154,9 +162,9 @@ pub(in crate::api::mcp::service) async fn call(
     });
     match state.audit_worker.submit(event).await {
         Ok(()) => {
-            if let Some(steps) = pending_steps {
-                steps.record(state, started.session.id().as_str()).await;
-            }
+            pending_steps
+                .record(state, started.session.id().as_str())
+                .await;
         }
         Err(error) => tracing::warn!(%error, "Playwright run audit admission failed"),
     }

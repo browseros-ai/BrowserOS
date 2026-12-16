@@ -383,6 +383,8 @@ fn meta(request: Option<&str>, task: Option<&str>) -> Result<RunMeta, TestError>
 
 fn request(code: &str, meta: RunMeta) -> Result<RunRequest, TestError> {
     Ok(RunRequest {
+        #[cfg(feature = "hosted-run")]
+        host: None,
         code: code.to_owned(),
         timeout: RunTimeout::from_millis(None)?,
         meta,
@@ -1902,6 +1904,8 @@ fn neos_own_reads_of_other_tabs_leave_a_task_on_its_own_tab() -> Result<(), Test
 
         let looped = service
             .run(RunRequest {
+                #[cfg(feature = "hosted-run")]
+                host: None,
                 code: NEO_READS_UNTIL_THE_DEADLINE.to_owned(),
                 timeout: RunTimeout::from_millis(Some(300))?,
                 meta: meta(None, Some("task-mine"))?,

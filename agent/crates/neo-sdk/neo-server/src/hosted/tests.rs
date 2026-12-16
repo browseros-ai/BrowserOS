@@ -12,18 +12,22 @@ use std::{fs, future, io};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
 use axum::{Json, Router};
-use browseros_core::WithheldFeatures;
+use browseros_core::{TabId, WithheldFeatures};
+use futures_util::future::BoxFuture;
 use neo_telemetry::Telemetry;
-use neo_trace::{RunId, RunStatus, TaskId, TraceStore};
+use neo_trace::{Delivery, OperationId, OperationKind, RunId, RunStatus, TaskId, TraceStore};
 use rmcp::model::JsonObject;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio::time;
+use tokio_util::sync::CancellationToken;
 
 use super::hosted_stack::HostedStack;
-use super::{EmbeddedEngine, EmbeddedOptions, HostedOptions, HostedRuntime};
+use super::{
+    EmbeddedEngine, EmbeddedOptions, HostHandler, HostMethod, HostedOptions, HostedRuntime,
+};
 use crate::browser::BrowserLink;
 use crate::config::HostedMode;
 use crate::run::RUN_META_KEY;
@@ -78,6 +82,61 @@ async fn embedded_closes_before_the_first_connection() -> Result<(), Box<dyn Err
 }
 
 #[tokio::test]
+async fn embedded_takeover_refuses_writes_until_the_last_holder_leaves()
+-> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let fake = FakeCdp::new();
+    let tab = fake.open_tab("https://example.test/", "owner");
+    let other = fake.open_tab("https://other.test/", "agent");
+    let engine = embed(&dir, fake).await?;
+    time::timeout(Duration::from_secs(10), async {
+        while engine.ready().is_err() {
+            time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    let close = async |tab: TabId| -> Result<Value, Box<dyn Error>> {
+        let code = format!(
+            "try {{ await context.pages().find(p => p.tabId === {}).close(); return 'closed' }} \
+             catch (e) {{ return [e.owner, e.code] }}",
+            tab.0
+        );
+        let reply = engine
+            .run(
+                serde_json::from_value(json!({"code":code}))?,
+                None,
+                Value::Null,
+                WithheldFeatures::none(),
+            )
+            .await?;
+        Ok(reply.structured_content.ok_or("missing reply")?)
+    };
+    let first = engine.take_over(tab);
+    let second = engine.take_over(tab);
+    let blocked = json!({"value":["host","owner_has_control"]});
+    assert_eq!(close(tab).await?, blocked);
+    drop(first);
+    assert!(
+        engine.owner_has_control(tab),
+        "the second holder still blocks host actions"
+    );
+    assert!(
+        !engine.owner_has_control(other),
+        "the host may act on an unrelated tab"
+    );
+    assert_eq!(close(tab).await?, blocked);
+    assert_eq!(close(other).await?, json!({"value":"closed"}));
+    drop(second);
+    assert!(
+        !engine.owner_has_control(tab),
+        "hand-back releases host actions too"
+    );
+    assert_eq!(close(tab).await?, json!({"value":"closed"}));
+    engine.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn embedded_discovers_offline_and_preserves_host_metadata() -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
     let fake = FakeCdp::new();
@@ -95,7 +154,10 @@ async fn embedded_discovers_offline_and_preserves_host_metadata() -> Result<(), 
             WithheldFeatures::none(),
         )
     };
-    assert!(call().await.is_err());
+    let offline = call().await?;
+    assert_eq!(offline.is_error, Some(true));
+    let content = offline.structured_content.ok_or("missing offline error")?;
+    assert_eq!(content["error"]["code"], "browser_unavailable");
     fake.set_reachable(true);
     time::timeout(Duration::from_secs(10), async {
         while engine.ready().is_err() {
@@ -112,6 +174,7 @@ async fn embedded_discovers_offline_and_preserves_host_metadata() -> Result<(), 
     first?;
     second?;
     assert!(engine.ready().is_err());
+    assert!(call().await.is_err());
     let store = TraceStore::open(&dir.path().join("state/claw-sdk/trace.db")).await?;
     let record = store.run(id).await?.ok_or("missing trace")?;
     assert_eq!(
@@ -687,5 +750,260 @@ async fn hosted_composition_enables_jev_and_rotates_key_on_401() -> Result<(), B
     on_run.finish().await?;
     on_stack.close().await?;
     stub.task.abort();
+    Ok(())
+}
+
+#[derive(Default)]
+struct HostFixture {
+    created: AtomicUsize,
+    root: &'static str,
+    entered: CancellationToken,
+    release: CancellationToken,
+    dropped: CancellationToken,
+}
+
+impl HostHandler for HostFixture {
+    fn task_created(&self) {
+        self.created.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn task_family(&self) -> &str {
+        self.root
+    }
+
+    fn call(
+        &self,
+        name: &'static str,
+        input: Value,
+        tab: Option<TabId>,
+        operation: OperationId,
+    ) -> BoxFuture<'_, Result<Value, String>> {
+        Box::pin(async move {
+            match (name, input.as_str()) {
+                ("neo.control", _) => {
+                    if input["hold"] == true {
+                        let _drop = self.dropped.clone().drop_guard();
+                        self.entered.cancel();
+                        self.release.cancelled().await;
+                    }
+                    Ok(
+                        json!({ "tab":tab, "input":input, "op":operation, "caller": self.root,
+                        "created": self.created.load(Ordering::Relaxed) }),
+                    )
+                }
+                ("neo.signal", Some("entered")) => {
+                    self.entered.cancelled().await;
+                    Ok(Value::Null)
+                }
+                ("neo.signal", Some("release")) => {
+                    self.release.cancel();
+                    Ok(Value::Null)
+                }
+                ("neo.signal", Some("fail")) => Err("The host refused this operation.".to_owned()),
+                ("neo.signal", _) => Ok(input),
+                _ => Err("unexpected method".to_owned()),
+            }
+        })
+    }
+}
+
+async fn callbacks(dir: &TempDir) -> Result<EmbeddedEngine, Box<dyn Error>> {
+    let fake = FakeCdp::new();
+    let engine = EmbeddedEngine::start_on(
+        0,
+        EmbeddedOptions {
+            state_dir: dir.path().join("state"),
+            settings: json!({"tabs":{"scope":"browser"},"trace":{"screenshots":"off","values":"on"}}),
+            host_methods: vec![
+                HostMethod { name: "neo.control", writes: true, page_field: Some("focus") },
+                HostMethod { name: "neo.signal", writes: false, page_field: None },
+            ],
+            ..EmbeddedOptions::default()
+        },
+        move |native, tabs| {
+            BrowserLink::start_with(native, tabs, move || future::ready(fake.connect()))
+        },
+    ).await?;
+    time::timeout(Duration::from_secs(10), async {
+        while engine.ready().is_err() {
+            time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    Ok(engine)
+}
+
+async fn script(
+    engine: &EmbeddedEngine,
+    task: &str,
+    host: Arc<HostFixture>,
+    code: &str,
+) -> Result<Value, Box<dyn Error>> {
+    let result = engine
+        .run_with_host(
+            serde_json::from_value(json!({"code":code, "timeout":10000}))?,
+            Some(task),
+            Value::Null,
+            WithheldFeatures::none(),
+            host,
+        )
+        .await?;
+    let reply = result.structured_content.ok_or("no reply")?;
+    assert!(reply.get("value").is_some(), "{reply}");
+    Ok(reply["value"].clone())
+}
+
+#[tokio::test]
+async fn embedded_calls_use_real_pages_and_the_hosts_task_family() -> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let engine = callbacks(&dir).await?;
+    let ordinary = engine
+        .run(
+            serde_json::from_value(json!({"code":"return typeof neo.control"}))?,
+            Some("alice"),
+            Value::Null,
+            WithheldFeatures::none(),
+        )
+        .await?;
+    assert_eq!(
+        ordinary.structured_content,
+        Some(json!({"value": "undefined"}))
+    );
+    let alice = Arc::new(HostFixture {
+        root: "alice",
+        ..HostFixture::default()
+    });
+    let bob = Arc::new(HostFixture {
+        root: "bob",
+        ..HostFixture::default()
+    });
+    let first = script(
+        &engine,
+        "alice",
+        Arc::clone(&alice),
+        r"
+        return await neo.control({ focus: page, session: 'bob', secret: 'abc' })
+    ",
+    )
+    .await?;
+    assert_eq!(first["caller"], "alice");
+    assert_eq!(first["created"], 0);
+    assert_eq!(first["input"], json!({"session":"bob","secret":"abc"}));
+    assert!(first["tab"].is_number());
+    let op = serde_json::from_value::<OperationId>(first["op"].clone())?;
+    let rows = engine.operations(op.run).await?;
+    let row = rows
+        .iter()
+        .find(|row| row.id == op)
+        .ok_or("missing callback trace")?;
+    assert_eq!(row.name, "neo.control");
+    assert_eq!(row.kind, OperationKind::HostCall);
+    assert_eq!(json!(row.tab), first["tab"]);
+    assert_eq!(row.delivery, Some(Delivery::Done));
+    let foreign = script(
+        &engine,
+        "alice",
+        bob,
+        r"
+        try { await neo.control({focus: page}) } catch (e) { return [e.code, e.delivery] }
+    ",
+    )
+    .await?;
+    assert_eq!(foreign, json!(["page_not_in_task", "not_sent"]));
+    let result = script(
+        &engine,
+        "alice",
+        alice,
+        r"
+        const child = await neo.createTask('child')
+        const tab = await child.newPage()
+        const { caller, created } = await neo.control({focus: tab})
+        const results = [caller, created, await neo.signal(), await neo.signal('ok')]
+        try { await neo.signal('fail') } catch (e) { results.push(e.name, e.owner, e.message) }
+        try { await neo.control({focus: page.tabId}) } catch (e) { results.push(e.code) }
+        return results
+    ",
+    )
+    .await?;
+    assert_eq!(
+        result,
+        json!([
+            "alice",
+            1,
+            null,
+            "ok",
+            "NeoError",
+            "host",
+            "The host refused this operation.",
+            "invalid_input"
+        ])
+    );
+    engine.close().await?;
+    let store = TraceStore::open(&dir.path().join("state/claw-sdk/trace.db")).await?;
+    let row = store
+        .operation(op)
+        .await?
+        .ok_or("missing stored callback")?;
+    assert_eq!(row.page.url, None);
+    assert_eq!(row.page.title, None);
+    assert!(row.args.is_none_or(|args| args.is_null()));
+    assert_eq!(row.result, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn embedded_host_write_excludes_actions_until_return_or_cancellation()
+-> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let engine = callbacks(&dir).await?;
+    let fixture = || {
+        Arc::new(HostFixture {
+            root: "test",
+            ..HostFixture::default()
+        })
+    };
+    let results = script(&engine, "test", fixture(), r"
+        const hold = neo.control({focus: page, hold: true})
+        await neo.signal('entered')
+        const errors = []
+        for (const action of [() => page.title(), () => page.close(), () => neo.control({focus: page})]) {
+            try { await action() } catch (e) { errors.push([e.code, e.delivery]) }
+        }
+        await neo.signal('release')
+        await hold
+        await neo.control({focus: page})
+        return errors
+    ").await?;
+    assert_eq!(
+        results,
+        json!([
+            ["page_busy", "not_sent"],
+            ["page_busy", "not_sent"],
+            ["page_busy", "not_sent"]
+        ])
+    );
+    let host = fixture();
+    {
+        let pending = script(
+            &engine,
+            "test",
+            Arc::clone(&host),
+            "return await neo.control({focus:page, hold:true})",
+        );
+        tokio::select! {
+            () = host.entered.cancelled() => {}
+            result = pending => return Err(format!("host never entered: {result:?}").into()),
+        }
+    }
+    time::timeout(Duration::from_secs(3), host.dropped.cancelled()).await?;
+    let result = script(
+        &engine,
+        "test",
+        fixture(),
+        "return (await neo.control({focus:page})).caller",
+    )
+    .await?;
+    assert_eq!(result, "test");
+    engine.close().await?;
     Ok(())
 }

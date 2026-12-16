@@ -27,7 +27,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::browser::{BrowserLink, NeoTab, OpenFor, OpenIntent, TabEvent, TabRegistry};
 use crate::builtins::{
-    self, BuiltinDeps, CaptchaClaims, PicturePrivacy, PlaywrightFacade, TabJanitor,
+    self, BuiltinDeps, PageClaims, PicturePrivacy, PlaywrightFacade, TabJanitor,
 };
 use crate::config::{AppConfig, Defaults, HostedMode, JEV_ENABLED_ENV, JEV_KEY_FILE_ENV};
 use crate::dispatch::{Dispatcher, ErrorCode, Observer, RegistryBuilder};
@@ -321,7 +321,7 @@ impl App {
             Some(PicturePrivacy::PrivateFills(Arc::clone(&filled))),
         );
 
-        let claims = Arc::new(CaptchaClaims::default());
+        let claims = Arc::new(PageClaims::default());
         let mut methods = RegistryBuilder::default();
         // One solver for the process: its paid-task budget and page reservations are its own.
         let deps = BuiltinDeps {

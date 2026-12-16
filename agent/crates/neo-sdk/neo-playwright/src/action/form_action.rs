@@ -427,7 +427,7 @@ impl<'a> FormRunner<'a> {
         // Dates and other direct-set fields can fire input inside the edit.
         self.page
             .protect_replay(ReplayTarget::Pinned(located.world(), pin))
-            .await;
+            .await?;
         let sent = self.scope.send_effect()?;
         let edit = Edit::Fill {
             value: value.clone(),

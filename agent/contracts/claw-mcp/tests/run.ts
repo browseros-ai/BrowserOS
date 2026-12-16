@@ -46,7 +46,7 @@ if (!process.env.BROWSEROS_BINARY) {
   process.exit(0)
 }
 
-buildRustServer()
+buildRustServer(passes.includes('playwright'))
 
 const junitPath = process.env.BROWSEROS_JUNIT_PATH?.trim()
 const reportsDir = junitPath

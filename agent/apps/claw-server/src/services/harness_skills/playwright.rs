@@ -28,26 +28,26 @@ const SKILL_GROUP_PROMISES: [(&str, &str); 2] = [
 /// The guide's run-first line, and what it says while ultrafast lists pursue.
 const SKILL_RUN_FIRST: (&str, &str) = (
     "Use `run` for browser work.",
-    "With ultrafast, start with `pursue` whenever getting to what you need means clicking through a site (see the section above); reach for `run` to read what pursue lands on, for a page you already have, and for what pursue hands back.",
+    "With ultrafast, start with `neo.pursue` whenever getting to what you need means clicking through a site (see the section above); reach for `run` to read what pursue lands on, for a page you already have, and for what pursue hands back.",
 );
 /// Where the pursue section goes in the guide while ultrafast is on: first, so it is the
 /// first thing an agent reads before the step-by-step loop.
 const SKILL_PURSUE_ANCHOR: &str = "## Tasks and shared tabs";
 const SKILL_PURSUE_SECTION: &str = "## Tool choice with ultrafast: pick by the path, not the goal
 
-With the ultrafast plan, `pursue` is in your tool list. Choose the tool by how you reach the data, not by what you want from it:
+When `run` lists `neo.pursue`, pass it your Playwright Page and a goal inside the script.
 
-1. **Data behind a click-through flow** (search, filters, pickers, modals, booking, checkout): use `pursue` to get there, even if you only want to read what is at the end. Open or find the page, then give pursue the whole outcome as a destination or an action, not a question: \"open the seat map for tonight's 7 pm show\", not \"are any corner seats free?\". Put text you already know in `values`. neo decides each step and does it.
+1. **Data behind a click-through flow** (search, filters, pickers, modals, booking, checkout): use `neo.pursue` to get there, even if you only want to read what is at the end. Open or find the page, then give pursue the whole outcome as a destination or an action, not a question: \"open the seat map for tonight's 7 pm show\", not \"are any corner seats free?\". Put text you already know in `values`. neo decides each step and does it.
 2. **You already have a url that shows the data**, or you are extracting across many known pages: use `run` straight away.
 
-If pursue says `completed`, read the page with one `run` to confirm. If it says `handed_back`, carry on with one `run` script from the page and url it names. Skip the steps it lists as done, and do not call pursue again for that task. If the page draws what you need on a canvas, read it with a screenshot.
+If pursue says `completed`, read the page with one `run` to confirm. If it says `handed_back`, carry on with one `run` script from the page and url it names. Skip the steps it lists as done, and do not call neo.pursue again for that task. If the page draws what you need on a canvas, read it with a screenshot.
 
-If `pursue` is not in your tool list, skip this section.
+If the method is missing from the `run` description, skip this section.
 
 ";
 /// Added to the guide's description while ultrafast is on, so an agent that only reads the
 /// skill listing still hears it.
-const SKILL_PURSUE_DESCRIPTION: &str = " Start any task that clicks through a site (search, booking, checkout, forms) with `pursue`, even when the goal is only to read the result.";
+const SKILL_PURSUE_DESCRIPTION: &str = " Start any task that clicks through a site (search, booking, checkout, forms) with `neo.pursue`, even when the goal is only to read the result.";
 
 pub(super) fn skills(tab_grouping: TabGrouping) -> AppResult<ManagedSkills> {
     let plain = load_skill(tab_grouping)?;
@@ -187,13 +187,13 @@ mod tests {
                 .ok_or("no section after the ultrafast one")?;
         let section = &content[start..end];
         assert!(
-            section.contains("If your BrowserOS neo lists a tool named `pursue`"),
+            section.contains("If the `run` description lists `neo.pursue`"),
             "{section}"
         );
         assert!(
             section
                 .trim_end()
-                .ends_with("Without `pursue` in your tool list, skip this section."),
+                .ends_with("Without `neo.pursue` in the `run` description, skip this section."),
             "{section}"
         );
         let outside = format!("{}{}", &content[..start], &content[end..]);
@@ -208,7 +208,7 @@ mod tests {
             assert!(!plain.content().contains(SKILL_PURSUE_SECTION));
             assert!(plain.content().contains(SKILL_RUN_FIRST.0));
             let content = ultrafast.content();
-            assert!(content.contains("With ultrafast, start with `pursue` whenever"));
+            assert!(content.contains("With ultrafast, start with `neo.pursue` whenever"));
             assert!(!content.contains(SKILL_RUN_FIRST.0));
             let section = content
                 .find("## Tool choice with ultrafast: pick by the path, not the goal")
@@ -222,7 +222,7 @@ mod tests {
                 "pursue is the first section"
             );
             assert!(content.contains("even if you only want to read what is at the end"));
-            assert!(content.contains("do not call pursue again for that task"));
+            assert!(content.contains("do not call neo.pursue again for that task"));
             let description = content
                 .lines()
                 .find(|line| line.starts_with("description: "))

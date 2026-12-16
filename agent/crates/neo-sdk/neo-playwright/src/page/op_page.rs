@@ -9,7 +9,7 @@ use crate::page::PageState;
 use crate::probe::{self, ProbeFailure};
 use crate::target::PageRef;
 use crate::world::{Endpoint, FrameWorlds, Installer, IsolatedWorld, Place};
-use crate::{Playwright, PlaywrightError};
+use crate::{ErrorCode, Playwright, PlaywrightError};
 
 /// The page an op acts on. Admission (the run view's profile and window check) happens once,
 /// in [`OpPage::admit`]; every call after it goes to a raw `ProtocolSession` for the same
@@ -131,13 +131,24 @@ impl<'op> OpPage<'op> {
         self.pw.private_tabs().took(self.tab())
     }
 
-    pub(crate) async fn protect_replay(&self, target: probe::ReplayTarget<'_>) {
+    pub(crate) async fn protect_replay(
+        &self,
+        target: probe::ReplayTarget<'_>,
+    ) -> Result<(), PlaywrightError> {
         if !self.pw.protects_replay() || self.state.withholds_replay() {
-            return;
+            return Ok(());
         }
         let check = probe::allows_input_replay(self.scope, self, target);
-        if !matches!(self.scope.within(check).await, Ok(Ok(true))) {
-            self.state.withhold_replay();
+        match self.scope.within(check).await {
+            Ok(Ok(true)) => Ok(()),
+            Ok(Ok(false) | Err(_)) => {
+                self.state.withhold_replay();
+                Ok(())
+            }
+            Err(_expired) => {
+                self.state.withhold_replay();
+                Err(self.scope.timed_out(ErrorCode::NotActionable))
+            }
         }
     }
 

@@ -279,7 +279,9 @@ error_codes! {
     /// The page did not load: a network error, a refused connection, a dialog in the way, or
     /// no answer within core's navigation timeout.
     NAVIGATION_FAILED = "navigation_failed";
-    /// A `neo.solveCaptcha` holds the page: another solve, or a write while one runs.
+    /// The embedding application refused a method or failed to complete it.
+    HOST_ERROR = "host_error";
+    /// An operation drives the page outside the dispatcher and holds it busy.
     PAGE_BUSY = "page_busy";
     /// This Neo has no CAPTCHA provider key, so `neo.solveCaptcha` is off. The deployment adds
     /// one; the script cannot.

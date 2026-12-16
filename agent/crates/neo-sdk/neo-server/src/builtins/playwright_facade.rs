@@ -5,9 +5,8 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use browseros_core::{TabId, TargetId};
-
 use futures_util::future::BoxFuture;
-use neo_playwright::{EventFence, EventScope, FileAccess, Playwright};
+use neo_playwright::{EventFence, EventScope, FileAccess, Playwright, WorkingOverlay};
 use tokio::sync::{OnceCell, SetOnce};
 use tokio::time;
 
@@ -31,6 +30,7 @@ pub(crate) enum PicturePrivacy {
 /// miss an event that came between the script's call and the first op of the process. An op
 /// that comes first builds it itself, through the same cell, so there is still exactly one.
 pub(crate) struct PlaywrightFacade {
+    pub(crate) overlay: SetOnce<Arc<dyn WorkingOverlay>>,
     link: Arc<BrowserLink>,
     /// Frozen startup mode, passed through each op's environment. Only hosted BrowserOS
     /// suppresses console/page-error events; ordinary desktop connections keep their waits.
@@ -60,6 +60,7 @@ impl PlaywrightFacade {
         privacy: Option<PicturePrivacy>,
     ) -> Arc<Self> {
         let facade = Arc::new(Self {
+            overlay: SetOnce::new(),
             link,
             hosted,
             front,

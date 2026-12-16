@@ -143,13 +143,15 @@ button:focus-visible { outline: 2px solid #7fb4ff; outline-offset: 2px; }
       // The person took the page over: the overlay is gone and neo's input stays out until the
       // server has heard it and draws the overlay again with resume.
       let taken = false;
-      // Every input action neo has in flight, each with its own expiry, so concurrent actions
-      // each hold the shield down and one that is never resumed cannot keep it down for others.
+      // Catalog actions yield both devices. A Playwright key never lowers the pointer shield.
       const yields = new Map();
       let yieldSeq = 0;
-      const syncYields = () => { yielded = yields.size > 0; sync(); };
+      const syncYields = () => {
+        yielded = Array.from(yields.values()).some(({ permit }) => !permit || permit.type === 'pointer');
+        sync();
+      };
       const clearYields = () => {
-        for (const timer of yields.values()) clearTimeout(timer);
+        for (const { timer } of yields.values()) clearTimeout(timer);
         yields.clear();
         yielded = false;
       };
@@ -260,8 +262,21 @@ button:focus-visible { outline: 2px solid #7fb4ff; outline-offset: 2px; }
           el.island.dataset.nudge = 'on';
         }
       };
+      const permitsKey = (event) => {
+        for (const { permit } of yields.values()) {
+          if (!permit) return true;
+          // One dispatchKeyEvent can also produce keypress and beforeinput.
+          if (permit.used && permit.type === 'keydown' &&
+              (event.type === 'keypress' || event.type === 'beforeinput')) return true;
+          if (!permit.used && permit.type === event.type && permit.code === event.code) {
+            permit.used = true;
+            return true;
+          }
+        }
+        return false;
+      };
       const onKey = (event) => {
-        if (!event.isTrusted || !held()) return;
+        if (!event.isTrusted || !layer || !HELD.has(state) || permitsKey(event)) return;
         if (event.type === 'keydown' && event.key === 'Escape') {
           event.preventDefault();
           event.stopImmediatePropagation();
@@ -360,19 +375,20 @@ button:focus-visible { outline: 2px solid #7fb4ff; outline-offset: 2px; }
           arm(expiryMs);
           return { status: state, events: drain() };
         },
-        yieldInput(expiryMs) {
+        yieldInput(expiryMs, permit) {
           if (taken) return 'person';
           if (!layer) return 'absent';
           const id = ++yieldSeq;
           // A yield that is never resumed (its action was cancelled) must not leave the page
           // unheld: it lapses on its own, long enough for neo to type into a slow page.
-          yields.set(id, setTimeout(() => { yields.delete(id); syncYields(); }, expiryMs || 30000));
+          const timer = setTimeout(() => { yields.delete(id); syncYields(); }, expiryMs || 30000);
+          yields.set(id, { timer, permit });
           syncYields();
           return id;
         },
         resumeInput(id) {
           if (!layer) return false;
-          clearTimeout(yields.get(id));
+          clearTimeout(yields.get(id)?.timer);
           yields.delete(id);
           syncYields();
           // True once the shield is back up; false while another action still holds it down.

@@ -289,6 +289,8 @@ mod tests {
             let service = rig.run_service(Duration::from_secs(30));
             let request = |code: String, id: &str| -> Result<RunRequest, TestError> {
                 Ok(RunRequest {
+                    #[cfg(feature = "hosted-run")]
+                    host: None,
                     code,
                     timeout: RunTimeout::from_millis(None)?,
                     meta: RunMeta {

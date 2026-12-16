@@ -1,4 +1,4 @@
-//! Which tabs a CAPTCHA solve holds, and the rule that keeps other writes off them.
+//! A shared page reservation for operations that drive a tab outside the dispatcher.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -9,45 +9,64 @@ use neo_trace::{Effect, OperationId};
 
 use crate::dispatch::{ErrorCode, Listing, OperationError, Policy, PolicyCheck};
 
-/// The tabs `neo.solveCaptcha` ops hold, and the CAPTCHA busy rule (design D7 rule 4).
-///
-/// The solver drives the page itself, through core and not through the door, so while it works
-/// the door must keep the script's other writes off that tab. The crate reserves the page too,
-/// but only inside `CaptchaSolver::solve`, after a CDP round trip: a rule that read those
-/// reservations would let two solves in one `Promise.all` both pass, and the loser would be
-/// refused only after it was marked sent. A claim here is taken synchronously before anything
-/// is sent and released when the solve's op ends, so it covers the crate's reservation in time,
-/// and it is the one record of "busy" claw-sdk reads. Every solve in the process goes through
-/// `neo.solveCaptcha`, so nothing reserves a page behind its back.
-///
-/// Reads pass: the solver tolerates them, as claw-server's busy guard does.
+/// A solve tolerates reads while it drives a tab. A host write has exclusive control.
+/// Both reserve before sending anything, so competing operations fail as unsent.
 #[derive(Default)]
-pub(crate) struct CaptchaClaims {
+pub(crate) struct PageClaims {
     /// Keyed by tab, like every rule's input (`PolicyCheck::tab`).
-    held: Mutex<HashMap<TabId, OperationId>>,
+    held: Mutex<HashMap<TabId, Holder>>,
 }
 
-/// One solve's hold on a tab. Dropping it releases the tab, also when the op is cut short by
+#[derive(Clone, Copy)]
+struct Holder {
+    operation: OperationId,
+    /// Absent for a CAPTCHA solve.
+    host_method: Option<&'static str>,
+}
+
+/// One operation's hold on a tab. Dropping it releases the tab, also when the op is cut short by
 /// the run's stop or its task is aborted, because the op's future owns it.
 #[must_use]
-pub(crate) struct CaptchaClaim {
-    claims: Arc<CaptchaClaims>,
+pub(crate) struct PageClaim {
+    claims: Arc<PageClaims>,
     tab: TabId,
     holder: OperationId,
 }
 
-impl CaptchaClaims {
+impl PageClaims {
     /// Claims `tab` for the solve `holder`, or names the op that already holds it.
     pub(crate) fn try_claim(
         self: &Arc<Self>,
         tab: TabId,
         holder: OperationId,
-    ) -> Result<CaptchaClaim, OperationId> {
+    ) -> Result<PageClaim, OperationError> {
+        self.reserve(tab, holder, None)
+    }
+
+    #[cfg(feature = "hosted-run")]
+    pub(crate) fn claim_host(
+        self: &Arc<Self>,
+        tab: TabId,
+        holder: OperationId,
+        method: &'static str,
+    ) -> Result<PageClaim, OperationError> {
+        self.reserve(tab, holder, Some(method))
+    }
+
+    fn reserve(
+        self: &Arc<Self>,
+        tab: TabId,
+        holder: OperationId,
+        host_method: Option<&'static str>,
+    ) -> Result<PageClaim, OperationError> {
         match self.lock().entry(tab) {
-            Entry::Occupied(held) => Err(*held.get()),
+            Entry::Occupied(held) => Err(busy(*held.get())),
             Entry::Vacant(slot) => {
-                slot.insert(holder);
-                Ok(CaptchaClaim {
+                slot.insert(Holder {
+                    operation: holder,
+                    host_method,
+                });
+                Ok(PageClaim {
                     claims: Arc::clone(self),
                     tab,
                     holder,
@@ -56,13 +75,13 @@ impl CaptchaClaims {
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<TabId, OperationId>> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<TabId, Holder>> {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
-impl Policy for CaptchaClaims {
-    /// Refuses writes that can reach another solve's tab, including raw CDP.
+impl Policy for PageClaims {
+    /// Refuses competing operations, including raw CDP writes across tabs.
     fn check(&self, check: &PolicyCheck<'_>) -> Result<(), OperationError> {
         // Browser and Target commands can reach every tab even on another page's session.
         // Hidden CDP is disabled and must reach its own cdp_unavailable refusal.
@@ -74,38 +93,43 @@ impl Policy for CaptchaClaims {
             return self
                 .lock()
                 .values()
-                .find(|holder| **holder != check.operation)
+                .find(|holder| holder.operation != check.operation)
                 .map_or(Ok(()), |holder| Err(busy(*holder)));
         }
-        let tab = match (check.method.effect, check.tab) {
-            (Effect::Write, Some(tab)) => tab,
-            (Effect::Read, _) | (Effect::Write, None) => return Ok(()),
-        };
+        let Some(tab) = check.tab else { return Ok(()) };
         match self.lock().get(&tab) {
-            Some(holder) if *holder != check.operation => Err(busy(*holder)),
+            Some(holder)
+                if holder.operation != check.operation
+                    && (holder.host_method.is_some() || check.method.effect == Effect::Write) =>
+            {
+                Err(busy(*holder))
+            }
             Some(_) | None => Ok(()),
         }
     }
 }
 
-impl Drop for CaptchaClaim {
+impl Drop for PageClaim {
     fn drop(&mut self) {
         let mut held = self.claims.lock();
         // Only its own hold: the entry is replaced by nothing else while it lives, but a claim
         // never removes a hold it does not own.
-        if held.get(&self.tab) == Some(&self.holder) {
+        if held
+            .get(&self.tab)
+            .is_some_and(|entry| entry.operation == self.holder)
+        {
             held.remove(&self.tab);
         }
     }
 }
 
-/// `script / page_busy`: the script overlapped a write with a solve on the same page. Nothing
-/// was sent; awaiting the solve first is the fix.
-pub(super) fn busy(holder: OperationId) -> OperationError {
+fn busy(holder: Holder) -> OperationError {
+    let method = holder.host_method.unwrap_or("neo.solveCaptcha");
+    let holder = holder.operation;
     OperationError::script(
         ErrorCode::PAGE_BUSY,
         format_args!(
-            "neo.solveCaptcha (operation {holder}) is working on this page; await it, then look at the page again"
+            "{method} (operation {holder}) is working on this page; await it, then look at the page again"
         ),
     )
 }
@@ -118,11 +142,11 @@ mod tests {
     use browseros_core::TabId;
     use neo_trace::{Effect, OperationId, RunId};
 
-    use super::CaptchaClaims;
+    use super::PageClaims;
     use crate::dispatch::{Caller, ErrorCode, Listing, MethodSpec, Policy, PolicyCheck};
 
     fn check(
-        claims: &CaptchaClaims,
+        claims: &PageClaims,
         effect: Effect,
         tab: Option<TabId>,
         operation: OperationId,
@@ -141,15 +165,15 @@ mod tests {
 
     #[test]
     fn a_claimed_tab_refuses_other_writes_until_the_claim_drops() {
-        let claims = Arc::new(CaptchaClaims::default());
+        let claims = Arc::new(PageClaims::default());
         let run = RunId::new();
         let (solve, click) = (OperationId::new(run, 1), OperationId::new(run, 2));
         let tab = TabId(7);
         let claim = claims.try_claim(tab, solve);
         assert!(claim.is_ok(), "a free tab is claimed");
         assert_eq!(
-            claims.try_claim(tab, click).err(),
-            Some(solve),
+            claims.try_claim(tab, click).err().map(|e| e.code()),
+            Some(ErrorCode::PAGE_BUSY),
             "a second solve learns which op holds the tab"
         );
         assert_eq!(
@@ -181,7 +205,7 @@ mod tests {
 
     #[test]
     fn enabled_cdp_respects_every_other_claim_and_their_release() -> Result<(), Box<dyn Error>> {
-        let claims = Arc::new(CaptchaClaims::default());
+        let claims = Arc::new(PageClaims::default());
         let run = RunId::new();
         let (solve, other) = (OperationId::new(run, 1), OperationId::new(run, 2));
         let own = claims

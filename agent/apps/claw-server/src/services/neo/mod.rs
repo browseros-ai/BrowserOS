@@ -3,6 +3,7 @@
 
 #[cfg(unix)]
 mod embedded;
+pub(crate) mod methods;
 mod operation;
 #[cfg(any(unix, test))]
 mod outcome;
@@ -37,7 +38,7 @@ pub struct NeoEngine {
 struct Inner {
     state: watch::Sender<EngineState>,
     #[cfg(unix)]
-    sdk: std::sync::OnceLock<EmbeddedEngine>,
+    sdk: std::sync::OnceLock<Arc<EmbeddedEngine>>,
     sessions: Mutex<session_tasks::SessionTasks>,
 }
 
@@ -111,6 +112,9 @@ impl RunTool {
 /// Arguments pass through unchanged for the SDK to validate. A host census has
 /// no task; an agent call seeds the session's current SDK task.
 pub struct RunCall {
+    /// Bound by the MCP host for a single agent run. Internal tab censuses have no handler.
+    #[cfg(unix)]
+    pub host: Option<Arc<dyn neo_server::hosted::HostHandler>>,
     pub args: JsonObject,
     pub task: Option<TaskKey>,
     pub host_data: Value,
@@ -210,7 +214,12 @@ impl NeoEngine {
         }
     }
 
-    pub async fn start(&self, launch: Option<EngineLaunch>) {
+    pub async fn start(
+        &self,
+        launch: Option<EngineLaunch>,
+        #[cfg(unix)] overlay: Arc<dyn neo_server::hosted::WorkingOverlay>,
+        #[cfg(unix)] attach: impl AsyncFnOnce(&Arc<EmbeddedEngine>),
+    ) {
         #[cfg(unix)]
         if let Some(launch) = launch {
             if !self.inner.state.send_if_modified(|state| {
@@ -222,7 +231,10 @@ impl NeoEngine {
             }) {
                 return;
             }
-            let result = embedded::start(launch).await;
+            let result = embedded::start(launch, overlay).await.map(Arc::new);
+            if let Ok(sdk) = &result {
+                attach(sdk).await;
+            }
             // Shutdown may have won while the trace store opened. In that case dropping
             // the unpublished engine releases its executor without advertising it.
             self.inner.state.send_if_modified(|state| {
@@ -246,7 +258,9 @@ impl NeoEngine {
             });
         }
         #[cfg(not(unix))]
-        debug_assert!(launch.is_none(), "this platform has no Playwright engine");
+        {
+            debug_assert!(launch.is_none(), "this platform has no Playwright engine");
+        }
     }
 
     /// Browser connectivity can change without changing the tool definition.
@@ -310,6 +324,14 @@ impl NeoEngine {
         tool
     }
 
+    #[cfg(unix)]
+    pub(crate) fn owner_has_control(&self, tab: browseros_core::TabId) -> bool {
+        self.inner
+            .sdk
+            .get()
+            .is_some_and(|sdk| sdk.owner_has_control(tab))
+    }
+
     pub async fn run(&self, call: RunCall) -> Result<RunOutcome, EngineUnavailable> {
         #[cfg(unix)]
         if let Some(sdk) = self.inner.sdk.get() {
@@ -319,6 +341,7 @@ impl NeoEngine {
                     call.task.as_ref().map(TaskKey::as_str),
                     call.host_data,
                     call.withheld,
+                    call.host,
                 )
                 .await
                 .map_err(|error| EngineUnavailable::new(error.to_string()))?;
