@@ -2,7 +2,7 @@
 
 import { Database } from 'bun:sqlite'
 import assert from 'node:assert/strict'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { apiGet, expectError, expectOk, waitUntil } from '../helpers'
 import { McpSession, readRpcResponse } from '../mcp-client'
@@ -103,6 +103,36 @@ async function concurrentSessions(ctx: EmbeddedContext) {
 }
 
 export const embeddedCases: ContractCase[] = [
+  {
+    name: 'embedded: one redacted report for a script failure',
+    async run(ctx) {
+      // Force the local file sink even if the binary has a Sentry DSN.
+      await withServer(ctx, { CLAW_SENTRY_DSN: 'disabled' }, async (host) => {
+        const session = await host.openSession('reports')
+        expectOk(await session.callTool('run', { code: 'return 42' }))
+        const reply = await session.callTool('run', {
+          code: `await page.goto(${JSON.stringify(ctx.fixture('/form.html'))});
+            await page.locator('#name').fill('synthetic-typed-value');
+            console.log('synthetic-console');
+            throw new TypeError('synthetic-message: ' + await page.title())`,
+        })
+        assert.match(expectError(reply), /synthetic-message: Form fixture/)
+        const logs = resolve(host.server.homeDir, '../browserclaw/logs')
+        const files = (await readdir(logs)).filter((name) =>
+          name.startsWith('run-failures.log'),
+        )
+        const reports = (
+          await Promise.all(
+            files.map((name) => readFile(join(logs, name), 'utf8')),
+          )
+        ).join('')
+        assert.equal(reports.match(/script_fingerprint:/g)?.length, 1)
+        assert(reports.includes('error_label: engine:TypeError'))
+        assert(reports.includes('fill(<str>)'))
+        assert(!/synthetic-|Form fixture|form\.html|#name/.test(reports))
+      })
+    },
+  },
   {
     name: 'embedded: another session and the cockpit respond during a JS loop',
     run: concurrentSessions,

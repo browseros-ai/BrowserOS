@@ -3,7 +3,7 @@
 
 use super::super::StartedSession;
 use super::{after_run, before_run, dialect};
-use crate::api::mcp::dispatch::linked_cancel_token;
+use crate::api::mcp::{dispatch::linked_cancel_token, observers::run_failure};
 use crate::{
     AppState,
     db::audit_log::{RecordToolDispatchInput, SDK_RUN_ID_KEY},
@@ -32,11 +32,15 @@ pub(in crate::api::mcp::service) async fn call(
 ) -> CallToolResult {
     let dispatch_id = DispatchId::new();
     let dispatch_cancel = CancellationToken::new();
-    let cancel = linked_cancel_token(started.session.child_token(), ct, dispatch_cancel.clone());
+    let cancel = linked_cancel_token(
+        started.session.child_token(),
+        ct.clone(),
+        dispatch_cancel.clone(),
+    );
     let _cancel_on_drop = cancel.clone().drop_guard();
     if !started
         .session
-        .try_register_dispatch(dispatch_id.clone(), dispatch_cancel)
+        .try_register_dispatch(dispatch_id.clone(), dispatch_cancel.clone())
         .await
     {
         return CallToolResult::error(vec![ContentBlock::text(
@@ -65,10 +69,10 @@ pub(in crate::api::mcp::service) async fn call(
             state.neo.run(call).await
         } => Some(outcome),
     };
-    let cancelled = match &outcome {
-        None => true,
-        Some(Ok(outcome)) => outcome.status == RunStatus::Cancelled,
-        Some(Err(_)) => false,
+    let status = match &outcome {
+        None => Some(RunStatus::Cancelled),
+        Some(Ok(outcome)) => Some(outcome.status),
+        Some(Err(_)) => None,
     };
     let mut pending_steps = None;
     let mut sdk_run_id = None;
@@ -134,7 +138,7 @@ pub(in crate::api::mcp::service) async fn call(
         args_json: json!({"code": "[redacted]"}).to_string(),
         result_meta: json!({
             "isError": result.is_error.unwrap_or(false),
-            "cancelled": cancelled,
+            "cancelled": status == Some(RunStatus::Cancelled),
             (SDK_RUN_ID_KEY): sdk_run_id,
             "taskName": task_name,
             "contentSummary": format!("{} block(s)", result.content.len()),
@@ -156,10 +160,19 @@ pub(in crate::api::mcp::service) async fn call(
         }
         Err(error) => tracing::warn!(%error, "Playwright run audit admission failed"),
     }
-    if !started.session.finish_dispatch(&dispatch_id).await
-        && started.session.operator_stop_requested()
+    // Stop can still win during audit publication. The linked token forwards
+    // request and takeover cancellation on separate tasks, so check the sources.
+    let completed = started.session.finish_dispatch(&dispatch_id).await;
+    if !completed && started.session.operator_stop_requested() {
+        return CallToolResult::error(vec![ContentBlock::text("Operation cancelled by the User")]);
+    }
+    if completed
+        && !ct.is_cancelled()
+        && !dispatch_cancel.is_cancelled()
+        && !cancel.is_cancelled()
+        && let Some(status) = status
     {
-        result = CallToolResult::error(vec![ContentBlock::text("Operation cancelled by the User")]);
+        run_failure::apply_playwright(state, status, &input, &result, duration_ms).await;
     }
     result
 }

@@ -724,9 +724,13 @@ pub fn page_id(call: &ToolCall, result: &ToolResult) -> Option<PageId> {
         .map(PageId)
 }
 
+pub(super) fn bounded_error_text(message: &str) -> String {
+    message.chars().take(DISPATCH_ERROR_TEXT_MAX).collect()
+}
+
 pub(crate) fn dispatch_error_text(result: &ToolResult) -> Option<String> {
     result.content.iter().find_map(|block| match block {
-        ContentBlock::Text(text) => Some(text.text.chars().take(DISPATCH_ERROR_TEXT_MAX).collect()),
+        ContentBlock::Text(text) => Some(bounded_error_text(&text.text)),
         _ => None,
     })
 }
