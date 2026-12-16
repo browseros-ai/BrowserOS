@@ -754,19 +754,22 @@ pub async fn advance_writing<O: Oracle, D: Driver, W: Writer>(
             }
             Ok(_) => {}
             Err(error) => {
-                match &error {
-                    ActError::NotSent(why) => run.decided[chosen].not_done(why),
-                    ActError::NotOffered(_) => {
-                        run.decided[chosen].not_done("the browser does not offer that action");
-                    }
+                let unsent = match &error {
+                    ActError::NotSent(why) => Some(*why),
+                    ActError::NotOffered(_) => Some("the browser does not offer that action"),
                     ActError::GoneOrCovered(_)
                     | ActError::Refused(_)
-                    | ActError::Unreachable(_) => {}
+                    | ActError::Unreachable(_) => None,
+                };
+                if let Some(why) = unsent {
+                    run.decided[chosen].not_done(why);
+                    run.remember(format!("tried to act and the browser refused: {error}"));
+                } else {
+                    run.remember("Last action unconfirmed. Check the page before trying it again.");
                 }
                 if driver.stopped() {
                     return end(&run, Status::Cancelled, Some(view), &space, trail, goal_met);
                 }
-                run.remember(format!("tried to act and the browser refused: {error}"));
                 run.retire_last();
                 if run.spent >= run.budget.max_steps {
                     return end(
@@ -778,7 +781,7 @@ pub async fn advance_writing<O: Oracle, D: Driver, W: Writer>(
                         goal_met,
                     );
                 }
-                last = Some(view);
+                last = unsent.map(|_| view);
                 continue;
             }
         };
