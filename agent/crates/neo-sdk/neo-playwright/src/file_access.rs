@@ -472,25 +472,42 @@ async fn windows_file_rules_protect_keys_profiles_and_streams() -> Result<(), Bo
     );
     let ordinary = temp.path().join("public.txt");
     fs::write(&ordinary, "ok").await?;
-    assert_eq!(policy.read(&ordinary).await?.original(), ordinary);
-    assert!(policy.write(&ordinary).await.is_ok());
+    assert_eq!(
+        policy.read(&ordinary).await?.original(),
+        ordinary,
+        "an upload inside the allowed root keeps the caller's path {ordinary:?}"
+    );
+    assert!(
+        policy.write(&ordinary).await.is_ok(),
+        "{ordinary:?} is outside the protected key and profile"
+    );
     for name in ["FUTURE.KEY", "PROFILE/new.png"] {
         let path = temp.path().join(name);
         assert_eq!(
             policy.write(&path).await.err(),
-            Some(FileAccessError::OwnFiles)
+            Some(FileAccessError::OwnFiles),
+            "changing case to {name:?} cannot permit overwriting the key or profile"
         );
         assert_eq!(
             policy.read(&path).await.err(),
-            Some(FileAccessError::OwnFiles)
+            Some(FileAccessError::OwnFiles),
+            "changing case to {name:?} cannot permit uploading the key or profile"
         );
     }
     let stream = temp.path().join("public.txt:stream");
-    assert!(policy.write(&stream).await.is_err());
-    assert!(policy.read(&stream).await.is_err());
+    assert!(
+        policy.write(&stream).await.is_err(),
+        "saving to {stream:?} would write an alternate data stream"
+    );
+    assert!(
+        policy.read(&stream).await.is_err(),
+        "uploading {stream:?} would read an alternate data stream"
+    );
     assert_eq!(
         policy.read(temp.path()).await.err(),
-        Some(FileAccessError::OwnFiles)
+        Some(FileAccessError::OwnFiles),
+        "uploading the entire root {:?} would include the protected profile",
+        temp.path()
     );
     Ok(())
 }

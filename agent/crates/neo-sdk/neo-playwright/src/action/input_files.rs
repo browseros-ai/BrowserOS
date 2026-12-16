@@ -694,7 +694,9 @@ fn resolve_like_node(cwd: &str, path: &str) -> String {
 /// Node's error for a failed file system call: libuv's code and text for the errno, the
 /// syscall, and the path as it was passed (`ENOENT: no such file or directory, stat 'a.txt'`).
 fn node_error(error: &io::Error, syscall: &str, path: &str) -> String {
-    let (code, text) = errno_of(error)
+    #[cfg(unix)]
+    let (code, text) = error
+        .raw_os_error()
         .and_then(|errno| {
             ERRNO_TEXT
                 .iter()
@@ -702,11 +704,30 @@ fn node_error(error: &io::Error, syscall: &str, path: &str) -> String {
                 .map(|&(_, code, text)| (code, text))
         })
         .unwrap_or(("UNKNOWN", "unknown error"));
+    // libuv's uv_translate_sys_error uses Win32 codes here. Looking them up as POSIX
+    // errnos would turn access denied (5) into an I/O error and lose path not found (3).
+    #[cfg(windows)]
+    let (code, text) = match error.raw_os_error() {
+        Some(2 | 3 | 15 | 123 | 161 | 267 | 4392) => ("ENOENT", "no such file or directory"),
+        Some(4) => ("EMFILE", "too many open files"),
+        Some(5 | 1314) => ("EPERM", "operation not permitted"),
+        Some(6) => ("EBADF", "bad file descriptor"),
+        Some(8 | 14) => ("ENOMEM", "not enough memory"),
+        Some(13 | 87 | 122) => ("EINVAL", "invalid argument"),
+        Some(23 | 31 | 110 | 1117 | 1393) => ("EIO", "i/o error"),
+        Some(32 | 33) => ("EBUSY", "resource busy or locked"),
+        Some(111 | 206) => ("ENAMETOOLONG", "name too long"),
+        Some(121) => ("ETIMEDOUT", "connection timed out"),
+        Some(740 | 1920) => ("EACCES", "permission denied"),
+        Some(1921) => ("ELOOP", "too many symbolic links encountered"),
+        _ => ("UNKNOWN", "unknown error"),
+    };
     format!("{code}: {text}, {syscall} '{path}'")
 }
 
 /// libuv's name and text (uv.h `UV_ERRNO_MAP`) for each errno `stat` and `access` can return,
 /// by this platform's number: the words Node puts in its file system errors.
+#[cfg(unix)]
 const ERRNO_TEXT: &[(i32, &str, &str)] = &[
     (1, "EPERM", "operation not permitted"),
     (2, "ENOENT", "no such file or directory"),
@@ -741,23 +762,12 @@ mod errno {
     pub(super) const ETIMEDOUT: i32 = 110;
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
 mod errno {
     pub(super) const ELOOP: i32 = 62;
     pub(super) const ENAMETOOLONG: i32 = 63;
     pub(super) const EOVERFLOW: i32 = 84;
     pub(super) const ETIMEDOUT: i32 = 60;
-}
-
-/// The POSIX errno behind a failed call; none elsewhere, where Node reports `UNKNOWN` here.
-#[cfg(unix)]
-fn errno_of(error: &io::Error) -> Option<i32> {
-    error.raw_os_error()
-}
-
-#[cfg(not(unix))]
-fn errno_of(_error: &io::Error) -> Option<i32> {
-    None
 }
 
 /// Node's `util.inspect` of a string, as its argument errors quote one: single quotes unless

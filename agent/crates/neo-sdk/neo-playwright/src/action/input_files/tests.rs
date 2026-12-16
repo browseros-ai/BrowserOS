@@ -388,6 +388,32 @@ async fn tests_that_the_recheck_reads_a_path_gone_by_now_as_upstreams_access_err
 }
 
 #[cfg(windows)]
+#[test]
+fn windows_upload_failures_keep_libuvs_code_and_the_callers_path() {
+    use std::io;
+
+    let path = r"C:\upload\sample.txt";
+    for (win32, message) in [
+        (2, "ENOENT: no such file or directory"),
+        (3, "ENOENT: no such file or directory"),
+        (5, "EPERM: operation not permitted"),
+        (32, "EBUSY: resource busy or locked"),
+        (87, "EINVAL: invalid argument"),
+        (206, "ENAMETOOLONG: name too long"),
+        (1921, "ELOOP: too many symbolic links encountered"),
+    ] {
+        let error = io::Error::from_raw_os_error(win32);
+        for syscall in ["stat", "access"] {
+            assert_eq!(
+                super::node_error(&error, syscall, path),
+                format!("{message}, {syscall} '{path}'"),
+                "Node must report Win32 error {win32} from {syscall} on {path}"
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
 #[tokio::test]
 async fn windows_upload_preserves_the_drive_and_normalizes_the_chromium_path() -> TestResult {
     let dir = tempfile::tempdir()?;
@@ -400,7 +426,11 @@ async fn windows_upload_preserves_the_drive_and_normalizes_the_chromium_path() -
     let [HostPath(sent)] = paths.as_slice() else {
         return Err("expected one upload".into());
     };
-    assert_eq!(PathBuf::from(sent), file);
+    assert_eq!(
+        PathBuf::from(sent),
+        file,
+        "Chromium needs the absolute path with the drive preserved and .. resolved in {spelling:?}"
+    );
     Ok(())
 }
 
@@ -472,10 +502,14 @@ async fn native_upload_checks_both_os_and_node_spellings_and_rechecks_live_roots
 
 #[tokio::test]
 async fn allowed_missing_files_keep_upstreams_client_error() -> TestResult {
-    let env = TestEnv::new().with_file_access(FileAccess::new(|| vec!["/".into()], Vec::new()));
+    let dir = tempfile::tempdir()?;
+    let missing = dir.path().join("does-not-exist.txt");
+    let env = TestEnv::new().with_file_access(FileAccess::new(
+        move || vec![dir.path().to_owned()],
+        Vec::new(),
+    ));
     let op = Op::from_name("locator.setInputFiles").ok_or("upload op")?;
     let scope = OpScope::new(&env, op, CallHeader::default());
-    let missing = tempfile::tempdir()?.path().join("does-not-exist.txt");
     let path = missing.to_string_lossy().into_owned();
     let error = InputFiles::classify(&scope, FilesInput::Paths(vec![path.clone()]))
         .await
@@ -483,7 +517,8 @@ async fn allowed_missing_files_keep_upstreams_client_error() -> TestResult {
         .ok_or("missing file must fail")?;
     assert_eq!(
         error.message(),
-        format!("ENOENT: no such file or directory, stat '{path}'")
+        format!("ENOENT: no such file or directory, stat '{path}'"),
+        "the host allows {path}, so only the client's stat should refuse it"
     );
     Ok(())
 }
