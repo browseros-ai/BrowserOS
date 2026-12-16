@@ -26,7 +26,8 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::{fmt, mem};
 
-use browseros_core::{CoreError, ProtocolSession};
+use browseros_core::{CoreError, ProtocolSession, overlay};
+use neo_trace::ErrorOwner;
 use serde_json::Value;
 use tokio::runtime::Handle;
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -35,6 +36,7 @@ use super::input_devices::{Held, Hold, InputDevices, InputEvent, InputStep};
 use super::keyboard::Platform;
 use super::mouse::MouseButton;
 use crate::op_scope::{OpScope, Sent};
+use crate::{ErrorCode, PlaywrightError, Refusal};
 
 /// One tab's input state behind its input lock.
 pub(crate) struct TabInput {
@@ -43,6 +45,7 @@ pub(crate) struct TabInput {
     /// the session its burst went out on: a key-up carries its key, so one owed by a burst into a
     /// cross-site frame (the private entry's) must never reach the page around that frame.
     owed: Vec<(ProtocolSession, InputEvent)>,
+    pending_overlay_resume: Option<(ProtocolSession, u64)>,
 }
 
 /// Events can carry typed text, which never prints (STYLE P4); the count is enough.
@@ -51,6 +54,10 @@ impl fmt::Debug for TabInput {
         f.debug_struct("TabInput")
             .field("devices", &self.devices)
             .field("owed", &self.owed.len())
+            .field(
+                "pending_overlay_resume",
+                &self.pending_overlay_resume.is_some(),
+            )
             .finish()
     }
 }
@@ -61,6 +68,7 @@ impl TabInput {
         Self {
             devices: InputDevices::new(platform),
             owed: Vec::new(),
+            pending_overlay_resume: None,
         }
     }
 
@@ -70,6 +78,10 @@ impl TabInput {
     pub(crate) async fn flush_owed(&mut self, pointer_scale: f64) {
         for (session, event) in mem::take(&mut self.owed) {
             let _released = dispatch(&session, pointer_scale, &event).await;
+        }
+        if let Some((session, id)) = &self.pending_overlay_resume {
+            overlay::resume_input(session, *id).await;
+            self.pending_overlay_resume = None;
         }
     }
 }
@@ -125,6 +137,38 @@ impl PageInput {
             last: None,
             pressed: false,
         }
+    }
+
+    /// Lower the shield only while holding the tab's input, including pointer hit tests.
+    /// The task owns the lock until the page replies. If the caller is cancelled in that
+    /// interval, dropping the task's result still restores the shield by its exact id.
+    pub(crate) async fn yield_overlay(
+        mut self,
+        scope: &OpScope<'_>,
+    ) -> Result<Self, PlaywrightError> {
+        let Some(session) = scope.overlay_session().cloned() else {
+            return Ok(self);
+        };
+        tokio::spawn(async move {
+            match overlay::yield_input(&session).await {
+                overlay::Yield::Absent => {}
+                overlay::Yield::Yielded(id) => {
+                    self.tab.pending_overlay_resume = Some((session, id));
+                }
+                overlay::Yield::Person => {
+                    return Err(Refusal {
+                        owner: ErrorOwner::Host,
+                        code: "owner_has_control".to_owned(),
+                        message: CoreError::PersonControl.to_string(),
+                        host_code: None,
+                    }
+                    .into());
+                }
+            }
+            Ok(self)
+        })
+        .await
+        .map_err(|error| scope.fail(ErrorCode::Internal, &error.to_string()))?
     }
 
     /// A copy of the tab's keyboard and mouse to build a burst on. The tab keeps its own state
@@ -370,7 +414,7 @@ impl Drop for PageInput {
             let session = self.session_for(&event).clone();
             self.tab.owed.push((session, event));
         }
-        if self.tab.owed.is_empty() {
+        if self.tab.owed.is_empty() && self.tab.pending_overlay_resume.is_none() {
             return;
         }
         let Ok(runtime) = Handle::try_current() else {

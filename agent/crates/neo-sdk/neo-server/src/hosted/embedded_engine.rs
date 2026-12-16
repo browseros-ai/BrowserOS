@@ -2,14 +2,14 @@
 
 use std::sync::Arc;
 
-use browseros_core::{NativeCapabilities, WithheldFeatures};
+use browseros_core::{NativeCapabilities, TabId, WithheldFeatures};
 use neo_trace::{BlobId, KeptFile, OperationFilter, OperationRow, RunId};
 use rmcp::model::{CallToolResult, JsonObject, Tool};
 use serde_json::Value;
 use tokio_util::task::AbortOnDropHandle;
 
 use super::hosted_stack::{Host, HostedStack};
-use super::{EmbeddedOptions, HostedError, HostedRuntime};
+use super::{EmbeddedOptions, HostLock, HostedError, HostedRuntime};
 use crate::App;
 use crate::browser::{BrowserLink, TabRegistry};
 use crate::mcp::{self, RunTool};
@@ -41,8 +41,10 @@ impl EmbeddedEngine {
                 Value::Null => b"{}".to_vec(),
                 settings => serde_json::to_vec(settings).map_err(HostedError::from_error)?,
             };
+            let mut options = options;
+            let host = Host::Embedded(policy, options.working_overlay.take());
             let config = options.config(cdp_port)?;
-            HostedStack::start_with_config(Host::Embedded(policy), config, link).await
+            HostedStack::start_with_config(host, config, link).await
         })
         .await?;
         let tool = RunTool::new(runtime.stack.dispatcher.registry()).tool();
@@ -68,6 +70,13 @@ impl EmbeddedEngine {
             return Err(HostedError(format!("browser is not connected: {reason}")));
         }
         Ok(())
+    }
+
+    /// Keep scripts off this tab until the host drops the guard or the 20-minute
+    /// takeover limit expires. A write already in flight may still finish.
+    pub fn take_over(&self, tab: TabId) -> HostLock {
+        let _runtime = self.runtime.handle().enter();
+        self.runtime.stack.locks.lock_host(tab)
     }
 
     /// Dropping the call requests cancellation without a replay grace period.

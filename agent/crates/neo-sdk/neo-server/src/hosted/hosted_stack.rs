@@ -5,6 +5,7 @@ use std::time::Duration;
 use browseros_core::NativeCapabilities;
 use neo_captcha::CaptchaSolver;
 use neo_http::{Settings, SettingsDefaults};
+use neo_takeover::Locks;
 use neo_telemetry::Telemetry;
 use neo_trace::{RedactionLimits, Redactor, TraceSink, TraceStore, WriterConfig};
 use tokio::time;
@@ -24,7 +25,7 @@ use crate::{App, app};
 /// persistent task book and serves discovery while the browser reconnects.
 pub(super) enum Host {
     Node(Option<Vec<PathBuf>>),
-    Embedded(Vec<u8>),
+    Embedded(Vec<u8>, Option<Arc<dyn super::WorkingOverlay>>),
 }
 
 /// The SDK stack without listeners or a screenshot camera.
@@ -32,6 +33,7 @@ pub(super) struct HostedStack {
     pub(super) dispatcher: Arc<Dispatcher>,
     pub(super) service: Arc<RunService>,
     pub(super) browser: Arc<BrowserLink>,
+    pub(super) locks: Arc<Locks>,
     pub(super) trace: TraceSink,
     pub(super) store: TraceStore,
     holders: Option<Arc<HolderFeed>>,
@@ -73,19 +75,23 @@ impl HostedStack {
         config: AppConfig,
         link: impl FnOnce(NativeCapabilities, Arc<TabRegistry>) -> Arc<BrowserLink>,
     ) -> Result<Arc<Self>, HostedError> {
-        let embedded = matches!(host, Host::Embedded(_));
-        let settings = match host {
-            Host::Embedded(policy) => Settings::snapshot(
-                &config.env.settings_file(),
-                config.settings_defaults(),
-                &policy,
-            )
-            .await
-            .map_err(HostedError)?,
-            Host::Node(Some(dirs)) => {
-                Settings::defaults(SettingsDefaults::new(dirs).map_err(HostedError)?)
-            }
-            Host::Node(None) => Settings::defaults(config.settings_defaults()),
+        let embedded = matches!(host, Host::Embedded(..));
+        let (settings, overlay) = match host {
+            Host::Embedded(policy, overlay) => (
+                Settings::snapshot(
+                    &config.env.settings_file(),
+                    config.settings_defaults(),
+                    &policy,
+                )
+                .await
+                .map_err(HostedError)?,
+                overlay,
+            ),
+            Host::Node(Some(dirs)) => (
+                Settings::defaults(SettingsDefaults::new(dirs).map_err(HostedError)?),
+                None,
+            ),
+            Host::Node(None) => (Settings::defaults(config.settings_defaults()), None),
         };
         let file_access = config.file_access(settings.clone());
         let store = App::hosted_trace(&config.env.trace_dir())
@@ -119,6 +125,9 @@ impl HostedStack {
             file_access,
             None,
         );
+        if let Some(overlay) = overlay {
+            let _ = playwright.overlay.set(overlay);
+        }
         let jev = config.jev_client();
         let solver = CaptchaSolver::new(config.captcha).map(Arc::new);
         let claims = Arc::new(CaptchaClaims::default());
@@ -136,7 +145,13 @@ impl HostedStack {
         )
         .map_err(HostedError::from_error)?;
         let takeover = Arc::new(TakeoverLock::default());
-        // No host API here, so no locks or fits.
+        let locks = Locks::new(store.clone(), trace.clone());
+        let holds = Arc::new(HostHolds::default());
+        if embedded {
+            takeover.arm(Arc::clone(&locks));
+            let claims = Arc::clone(&locks);
+            holds.arm(move |tab| claims.hold(tab));
+        }
         let dispatcher = Arc::new(Dispatcher::new(
             methods.build(),
             builtins::door_rules(&takeover, &claims),
@@ -180,7 +195,7 @@ impl HostedStack {
                 Arc::clone(&dispatcher),
                 Arc::clone(&browser),
                 Arc::clone(&tabs),
-                Arc::new(HostHolds::default()),
+                holds,
                 settings.clone(),
             ),
             trace.clone(),
@@ -202,6 +217,7 @@ impl HostedStack {
             store,
             holders: feed,
             browser,
+            locks,
             trace,
             settings,
             shutdown,

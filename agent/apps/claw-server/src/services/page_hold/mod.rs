@@ -12,14 +12,15 @@
 //! session ends: Working/Between -> Finished (the page fades it)
 //! ```
 //!
-//! A take over removes the overlay and ends the hold. The calls acting on the page are
-//! interrupted, and every other session on it is refused its next page-changing call there once,
-//! so neo stops and checks with the user instead of taking the page straight back.
+//! Taking over removes the overlay. In Playwright mode the help request holds the tab
+//! until hand-back. The catalog interrupts active calls and refuses the next write once.
 //!
 //! The overlay itself keeps no server state alive: a beat every [`BEAT_EVERY`] keeps it drawn,
 //! re-draws it after the page navigates, and drains the events it queued in case a binding call
 //! was lost. A server that stops beating leaves pages that clear themselves.
 
+#[cfg(unix)]
+mod embedded;
 pub mod labels;
 
 use crate::{
@@ -116,6 +117,7 @@ pub const INTERRUPTED_MESSAGE: &str = "Interrupted: the person took over this pa
 pub struct PageHoldService {
     /// The server's rollout switch (`[pages] working_overlay`).
     switch: bool,
+    pub(crate) takeovers: Option<Arc<crate::services::help::HelpRegistry>>,
     agent_settings: Arc<AgentSettingsStore>,
     sessions: Arc<Sessions>,
     browser: Arc<BrowserService>,
@@ -135,6 +137,7 @@ impl PageHoldService {
     #[must_use]
     pub fn new(
         switch: bool,
+        takeovers: Option<Arc<crate::services::help::HelpRegistry>>,
         agent_settings: Arc<AgentSettingsStore>,
         sessions: Arc<Sessions>,
         browser: Arc<BrowserService>,
@@ -142,6 +145,7 @@ impl PageHoldService {
     ) -> Arc<Self> {
         Arc::new(Self {
             switch,
+            takeovers,
             agent_settings,
             sessions,
             browser,
@@ -494,6 +498,39 @@ impl PageHoldService {
         let Some(hold) = self.holds.lock().await.remove(page) else {
             return;
         };
+        if let Some(help) = &self.takeovers {
+            if let Some(owner) = self.sessions.lookup(&hold.owner).await
+                && let Some(browser) = self.browser.session().await
+                && let Some(info) = browser.pages.get_info(page.clone()).await
+            {
+                help.open_live(
+                    &owner,
+                    crate::services::help::HelpOpenParams {
+                        request_id: format!("help-{}", ulid::Ulid::new()),
+                        reason: "You took over this page. Hand it back when you’re done."
+                            .to_owned(),
+                        details: None,
+                        resume_hint: None,
+                        kind: None,
+                        browser_tab_id: Some(info.tab_id.0),
+                        url: Some(info.url),
+                        title: Some(info.title),
+                    },
+                )
+                .await;
+            }
+        } else {
+            self.interrupt_catalog(page, &hold).await;
+        }
+        let via = match via {
+            Via::Button => "button",
+            Via::Esc => "esc",
+        };
+        self.capture(events::PAGE_TAKEN_OVER, &hold.owner, json!({ "via": via }))
+            .await;
+    }
+
+    async fn interrupt_catalog(&self, page: &PageId, hold: &Hold) {
         // An interrupted call tells its own session.
         if !hold
             .in_flight
@@ -516,12 +553,6 @@ impl PageHoldService {
                 }
             }
         }
-        let via = match via {
-            Via::Button => "button",
-            Via::Esc => "esc",
-        };
-        self.capture(events::PAGE_TAKEN_OVER, &hold.owner, json!({ "via": via }))
-            .await;
     }
 
     async fn report_started(&self, owner: &SessionId, page: &PageId) {

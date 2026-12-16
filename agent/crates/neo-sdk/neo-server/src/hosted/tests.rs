@@ -78,6 +78,49 @@ async fn embedded_closes_before_the_first_connection() -> Result<(), Box<dyn Err
 }
 
 #[tokio::test]
+async fn embedded_takeover_refuses_writes_until_the_last_holder_leaves()
+-> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let fake = FakeCdp::new();
+    let tab = fake.open_tab("https://example.test/", "owner");
+    let other = fake.open_tab("https://other.test/", "agent");
+    let engine = embed(&dir, fake).await?;
+    time::timeout(Duration::from_secs(10), async {
+        while engine.ready().is_err() {
+            time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    let close = async |tab: browseros_core::TabId| -> Result<Value, Box<dyn Error>> {
+        let code = format!(
+            "try {{ await context.pages().find(p => p.tabId === {}).close(); return 'closed' }} \
+             catch (e) {{ return [e.owner, e.code] }}",
+            tab.0
+        );
+        let reply = engine
+            .run(
+                serde_json::from_value(json!({"code":code}))?,
+                None,
+                Value::Null,
+                WithheldFeatures::none(),
+            )
+            .await?;
+        Ok(reply.structured_content.ok_or("missing reply")?)
+    };
+    let first = engine.take_over(tab);
+    let second = engine.take_over(tab);
+    let blocked = json!({"value":["host","owner_has_control"]});
+    assert_eq!(close(tab).await?, blocked);
+    drop(first);
+    assert_eq!(close(tab).await?, blocked);
+    assert_eq!(close(other).await?, json!({"value":"closed"}));
+    drop(second);
+    assert_eq!(close(tab).await?, json!({"value":"closed"}));
+    engine.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn embedded_discovers_offline_and_preserves_host_metadata() -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
     let fake = FakeCdp::new();

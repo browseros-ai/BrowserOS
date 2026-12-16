@@ -18,7 +18,7 @@
 use std::future;
 use std::sync::Arc;
 
-use browseros_core::{BrowserView, TabId, TargetId};
+use browseros_core::{BrowserView, ProtocolSession, TabId, TargetId};
 use futures_util::future::BoxFuture;
 use neo_trace::ErrorOwner;
 use serde_json::Value;
@@ -80,6 +80,12 @@ pub trait OpEnv: Send + Sync {
     /// Whether this click should draw the agent cursor on the live page.
     fn draws_cursor(&self) -> bool {
         false
+    }
+
+    /// The top-level session where the host draws this tab's working overlay. Input
+    /// and screenshots must reach that same isolated world, even for a frame action.
+    fn overlay_session(&self) -> Option<&ProtocolSession> {
+        None
     }
 
     /// Host filesystem policy, consulted at the actual IO gateways. SDK hosts always supply

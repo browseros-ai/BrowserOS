@@ -426,11 +426,15 @@ pub(crate) async fn hold(
 ) -> Result<PageInput, PlaywrightError> {
     scope.bring_forward(page.tab()).await;
     let scale = scope.view().pointer_scale(page.core_page());
-    let held = PageInput::hold(Arc::clone(page.state().input()), page.root_session(), scale);
+    let held = async {
+        let input =
+            PageInput::hold(Arc::clone(page.state().input()), page.root_session(), scale).await;
+        input.yield_overlay(scope).await
+    };
     scope
         .within(held)
         .await
-        .map_err(|_expired| scope.timed_out(ErrorCode::NotActionable))
+        .map_err(|_expired| scope.timed_out(ErrorCode::NotActionable))?
 }
 
 /// A burst that could not go out whole; what it sent may have landed.

@@ -731,9 +731,9 @@ impl<'a> PointerRunner<'a> {
             let input = match drag.as_deref_mut() {
                 Some(drag) => match drag.input {
                     Some(ref mut input) => input,
-                    None => drag.input.insert(self.hold().await?),
+                    None => drag.input.insert(input::hold(self.scope, self.page).await?),
                 },
-                None => own.insert(self.hold().await?),
+                None => own.insert(input::hold(self.scope, self.page).await?),
             };
             let (mut page_point, browser_mapped, mut own_point) =
                 match self.place(located, pin, measured, action).await? {
@@ -1144,19 +1144,6 @@ impl<'a> PointerRunner<'a> {
             return Ok(Inner::Done);
         }
         Err(self.timed_out())
-    }
-
-    /// The tab's input lock, in arrival order, within the op's timeout, with the tab brought
-    /// forward first: a mouse move is acked at the tab's next frame.
-    async fn hold(&self) -> Result<PageInput, PlaywrightError> {
-        self.scope.bring_forward(self.page.tab()).await;
-        let scale = self.scope.view().pointer_scale(self.page.core_page());
-        let input = Arc::clone(self.page.state().input());
-        let held = PageInput::hold(input, self.page.root_session(), scale);
-        self.scope
-            .within(held)
-            .await
-            .map_err(|_expired| self.timed_out())
     }
 
     /// Where this element's burst goes when it lives in an out-of-process frame, or a frame

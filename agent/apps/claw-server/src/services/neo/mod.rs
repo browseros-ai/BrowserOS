@@ -36,7 +36,7 @@ pub struct NeoEngine {
 struct Inner {
     state: watch::Sender<EngineState>,
     #[cfg(unix)]
-    sdk: std::sync::OnceLock<EmbeddedEngine>,
+    sdk: std::sync::OnceLock<Arc<EmbeddedEngine>>,
     sessions: Mutex<session_tasks::SessionTasks>,
 }
 
@@ -193,7 +193,11 @@ impl NeoEngine {
         }
     }
 
-    pub async fn start(&self, launch: Option<EngineLaunch>) {
+    pub async fn start(
+        &self,
+        launch: Option<EngineLaunch>,
+        holds: &Arc<crate::services::page_hold::PageHoldService>,
+    ) {
         #[cfg(unix)]
         if let Some(launch) = launch {
             if !self.inner.state.send_if_modified(|state| {
@@ -205,7 +209,12 @@ impl NeoEngine {
             }) {
                 return;
             }
-            let result = embedded::start(launch).await;
+            let result = embedded::start(launch, holds).await.map(Arc::new);
+            if let Ok(sdk) = &result
+                && let Some(help) = &holds.takeovers
+            {
+                help.attach_engine(sdk).await;
+            }
             // Shutdown may have won while the trace store opened. In that case dropping
             // the unpublished engine releases its executor without advertising it.
             self.inner.state.send_if_modified(|state| {
@@ -229,7 +238,10 @@ impl NeoEngine {
             });
         }
         #[cfg(not(unix))]
-        debug_assert!(launch.is_none(), "this platform has no Playwright engine");
+        {
+            let _ = holds;
+            debug_assert!(launch.is_none(), "this platform has no Playwright engine");
+        }
     }
 
     /// Browser connectivity can change without changing the tool definition.

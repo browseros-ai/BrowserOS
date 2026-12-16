@@ -56,6 +56,8 @@ pub(crate) use host_fill::{
 pub(crate) use host_fill::{EntryParts, PrivateEntry, register as register_host_fill};
 pub(crate) use keep_downloads::keep_downloads;
 pub(crate) use playwright_facade::PlaywrightFacade;
+#[cfg(feature = "hosted-run")]
+pub use playwright_facade::{OverlayGuard, WorkingOverlay};
 pub(crate) use playwright_ops::{PLAYWRIGHT_PRELUDE, remove_init_scripts};
 pub(crate) use tab_janitor::TabJanitor;
 

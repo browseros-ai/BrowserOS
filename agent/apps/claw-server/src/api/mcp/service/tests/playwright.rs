@@ -515,6 +515,37 @@ async fn await_human_help_reports_the_hand_back_note_and_clears_it() -> anyhow::
 }
 
 #[tokio::test]
+async fn session_end_releases_unattended_help_and_rejects_late_takeover() -> anyhow::Result<()> {
+    let call = desktop_playwright_call("run", json!({})).await?;
+    let service = ClawMcpService::new(call.state.clone());
+    let started = service
+        .ensure_session_started(SessionId::new("help-end"))
+        .await?;
+    let session = &started.session;
+    let params = || HelpOpenParams {
+        request_id: "help-end".to_string(),
+        reason: "Sign in".to_string(),
+        details: None,
+        resume_hint: None,
+        kind: None,
+        browser_tab_id: Some(104),
+        url: None,
+        title: None,
+    };
+    let help = &call.state.help;
+    assert!(help.open_live(session, params()).await.is_some());
+    assert!(
+        call.state
+            .sessions
+            .remove(session.id(), "closed", None)
+            .await?
+    );
+    assert!(help.get(session.id()).await.is_none());
+    assert!(help.open_live(session, params()).await.is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn operator_stop_keeps_the_original_native_help_tab() -> anyhow::Result<()> {
     let call = desktop_playwright_call("run", json!({})).await?;
     let service = ClawMcpService::new(call.state.clone());

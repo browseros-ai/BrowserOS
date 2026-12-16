@@ -5,6 +5,7 @@ use crate::{
     error::{AppError, AppResult},
     identity::{ClientIdentity, ClientInfo, ConversationIdentity, generate_fun_name},
     ids::{ConvoId, SessionId},
+    services::help::HelpRegistry,
 };
 use futures_util::future::BoxFuture;
 use serde_json::json;
@@ -152,6 +153,7 @@ pub struct Sessions {
     retained_group_hook: OnceLock<RetainedGroupHook>,
     audit_flush_hook: OnceLock<SessionAuditFlushHook>,
     completion_hook: OnceLock<SessionCompletionHook>,
+    takeovers: OnceLock<Arc<HelpRegistry>>,
     target_bindings: OnceLock<Arc<TargetBindings>>,
     transports: TransportLog,
     idle_after: Duration,
@@ -207,6 +209,7 @@ impl Sessions {
             retained_group_hook: OnceLock::new(),
             audit_flush_hook: OnceLock::new(),
             completion_hook: OnceLock::new(),
+            takeovers: OnceLock::new(),
             target_bindings: OnceLock::new(),
             transports: TransportLog::default(),
             idle_after,
@@ -235,6 +238,10 @@ impl Sessions {
     /// Installs the non-blocking notification that follows durable session completion.
     pub fn set_completion_hook(&self, hook: SessionCompletionHook) {
         let _ = self.completion_hook.set(hook);
+    }
+
+    pub(crate) fn set_takeovers(&self, help: Arc<HelpRegistry>) {
+        let _ = self.takeovers.set(help);
     }
 
     pub fn set_audit_flush_hook(&self, hook: SessionAuditFlushHook) {
@@ -734,6 +741,9 @@ impl Sessions {
             (kind, reason)
         };
         let cancelled_dispatches = session.stop_dispatches().await;
+        if let Some(help) = self.takeovers.get() {
+            help.finish_session(session.id()).await;
+        }
         session.wait_for_dispatches().await;
         if let Some(hook) = self.audit_flush_hook.get() {
             hook(session.id().as_str().to_string()).await?;

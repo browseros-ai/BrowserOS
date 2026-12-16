@@ -312,10 +312,13 @@ impl AppState {
         ));
         let captcha = crate::services::captcha::CaptchaService::from_env(config.mode);
         let help = Arc::new(crate::services::help::HelpRegistry::new(HELP_MAX_WAIT));
-        // SDK input cannot yield the catalog's overlay shield. A pursue handback must
-        // leave the tab ready for the next Playwright run.
+        let takeovers = config.serves_playwright_run().then(|| help.clone());
+        if let Some(registry) = &takeovers {
+            sessions.set_takeovers(registry.clone());
+        }
         let page_hold = PageHoldService::new(
-            config.behavior.working_overlay && !config.serves_playwright_run(),
+            config.behavior.working_overlay,
+            takeovers,
             agent_settings.clone(),
             sessions.clone(),
             browser.clone(),

@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use browseros_core::{TabId, TargetId};
+use browseros_core::{ProtocolSession, TabId, TargetId};
 
 use futures_util::future::BoxFuture;
 use neo_playwright::{EventFence, EventScope, FileAccess, Playwright};
@@ -15,6 +15,25 @@ use crate::browser::{BrowserLink, NeoTab};
 use crate::dispatch::{EventLog, WorkerFact};
 use crate::host::{AgentFront, FilledTabs, LiveTab};
 
+/// A host's working overlay, entered by the SDK on the resolved native tab.
+/// A capture borrows the session without starting a hold. The opaque data is
+/// supplied by the host when it starts the run.
+pub trait WorkingOverlay: Send + Sync {
+    /// Dropping the returned guard ends this action, including on cancellation.
+    fn enter(
+        self: Arc<Self>,
+        tab: TabId,
+        host_data: &serde_json::Value,
+        action: neo_playwright::OverlayOp,
+    ) -> BoxFuture<'static, Option<Box<dyn OverlayGuard>>>;
+}
+
+/// The top document's isolated world, where the host mounted the shield.
+pub trait OverlayGuard: Send + Sync {
+    /// Use the drawing session for hit tests, input yields and capture hiding.
+    fn session(&self) -> &ProtocolSession;
+}
+
 /// neo-playwright's `Playwright` for this process. The crate wants one per browser
 /// connection, and Neo has exactly one: the link's session, which exists from the first
 /// connect on and follows every reconnect.
@@ -24,6 +43,7 @@ use crate::host::{AgentFront, FilledTabs, LiveTab};
 /// miss an event that came between the script's call and the first op of the process. An op
 /// that comes first builds it itself, through the same cell, so there is still exactly one.
 pub(crate) struct PlaywrightFacade {
+    pub(crate) overlay: SetOnce<Arc<dyn WorkingOverlay>>,
     link: Arc<BrowserLink>,
     /// Frozen startup mode, passed through each op's environment. Only hosted BrowserOS
     /// suppresses console/page-error events; ordinary desktop connections keep their waits.
@@ -56,6 +76,7 @@ impl PlaywrightFacade {
         filled: Option<Arc<FilledTabs>>,
     ) -> Arc<Self> {
         let facade = Arc::new(Self {
+            overlay: SetOnce::new(),
             link,
             hosted,
             front,
