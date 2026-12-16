@@ -3,6 +3,7 @@
 
 #[cfg(unix)]
 mod embedded;
+pub(crate) mod methods;
 mod operation;
 #[cfg(any(unix, test))]
 mod outcome;
@@ -110,6 +111,9 @@ impl RunTool {
 /// Arguments pass through unchanged for the SDK to validate. A host census has
 /// no task; an agent call seeds the session's current SDK task.
 pub struct RunCall {
+    /// Bound by the MCP host for a single agent run. Internal tab censuses have no handler.
+    #[cfg(unix)]
+    pub host: Option<Arc<dyn neo_server::hosted::HostHandler>>,
     pub args: JsonObject,
     pub task: Option<TaskKey>,
     pub host_data: Value,
@@ -303,18 +307,29 @@ impl NeoEngine {
         tool
     }
 
+    #[cfg(unix)]
+    pub(crate) fn owner_has_control(&self, tab: browseros_core::TabId) -> bool {
+        self.inner
+            .sdk
+            .get()
+            .is_some_and(|sdk| sdk.owner_has_control(tab))
+    }
+
     pub async fn run(&self, call: RunCall) -> Result<RunOutcome, EngineUnavailable> {
         #[cfg(unix)]
         if let Some(sdk) = self.inner.sdk.get() {
-            let result = sdk
-                .run(
-                    call.args,
-                    call.task.as_ref().map(TaskKey::as_str),
-                    call.host_data,
-                    call.withheld,
-                )
-                .await
-                .map_err(|error| EngineUnavailable::new(error.to_string()))?;
+            let task = call.task.as_ref().map(TaskKey::as_str);
+            let result = match call.host {
+                Some(host) => {
+                    sdk.run_with_host(call.args, task, call.host_data, call.withheld, host)
+                        .await
+                }
+                None => {
+                    sdk.run(call.args, task, call.host_data, call.withheld)
+                        .await
+                }
+            }
+            .map_err(|error| EngineUnavailable::new(error.to_string()))?;
             let mut outcome = outcome::outcome(reply::shape(result))?;
             embedded::hydrate(sdk, &mut outcome).await;
             return Ok(outcome);

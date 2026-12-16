@@ -22,7 +22,7 @@ async fn desktop_targeting_tools_are_unlisted_and_refused_without_starting_a_tas
         .iter()
         .filter_map(|tool| tool["name"].as_str())
         .collect::<Vec<_>>();
-    assert_eq!(names, ["run", "request_human_help", "await_human_help"]);
+    assert_eq!(names, ["run"]);
     for name in ["browser_profiles", "browser_target"] {
         let refusal = peer
             .request_with_tool_errors(

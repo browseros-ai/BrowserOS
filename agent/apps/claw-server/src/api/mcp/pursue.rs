@@ -240,9 +240,34 @@ impl PageDriver {
         let Some(index) = index else {
             return Err(ActError::NotOffered(what));
         };
-        let result = dispatch_tool_call(self.call_to(index, args))
-            .await
-            .map_err(|error| ActError::Unreachable(error.to_string()))?;
+        // The SDK admits Pursue once. A person can take over while the
+        // decisions worker is answering, or between focusing and clicking.
+        #[cfg(unix)]
+        if self.state.config.serves_playwright_run() {
+            let tab = self
+                .session
+                .pages
+                .get_tab_id(PageId(self.page))
+                .await
+                .ok_or_else(|| ActError::Refused("The page is no longer open".into()))?;
+            if self.state.neo.owner_has_control(tab) {
+                self.cancel.cancel();
+                return Err(ActError::Refused(
+                    crate::services::page_hold::person_control_message(),
+                ));
+            }
+        }
+        let call = self.call_to(index, args);
+        // The SDK can drop its handler mid-action. Let the cancelled dispatch finish
+        // its observers and release the session registration even after that drop.
+        let result = if self.state.config.serves_playwright_run() {
+            tokio::spawn(dispatch_tool_call(call))
+                .await
+                .map_err(|error| ActError::Unreachable(error.to_string()))?
+        } else {
+            dispatch_tool_call(call).await
+        }
+        .map_err(|error| ActError::Unreachable(error.to_string()))?;
         let text = first_text(&result);
         if result.is_error.unwrap_or(false) {
             return Err(if covered_or_gone(&text) {

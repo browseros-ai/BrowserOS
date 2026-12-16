@@ -8,6 +8,9 @@ import { runValue } from './sdk-helpers'
 
 const overlay = "document.querySelector('browseros-agent-overlay')"
 const target = (tab: number) => `context.pages().find(p => p.tabId === ${tab})`
+const requestHelp = (tab: number) => ({
+  code: `return await neo.requestHelp({ page: ${target(tab)}, reason: 'Choose an item' })`,
+})
 const click = (tab: number) => `await ${target(tab)}.locator('#cart').click()`
 
 async function waitForTakeover(
@@ -94,12 +97,18 @@ export const overlayCases: ContractCase[] = [
     }),
   ),
   {
-    name: 'playwright overlay: shared help survives an interrupted MCP wait',
+    name: 'playwright overlay: help and takeover survive an interrupted run callback',
     async run(ctx) {
       const owner = await ctx.openSession('interrupted-help')
       const sessionId = owner.sessionId
       assert(sessionId)
       const tab = await ctx.openPage(ctx.fixture('/overlay-hold.html'), owner)
+      const url = ctx.fixture(
+        `/overlay-hold.html?takeover=${crypto.randomUUID()}`,
+      )
+      const second = await ctx.openPage(url, owner)
+      expectOk(await owner.callTool('run', { code: click(second) }))
+      const person = await Person.on(ctx, url)
       const post = (message: object) =>
         fetch(`${owner.baseUrl}/mcp`, {
           method: 'POST',
@@ -116,13 +125,19 @@ export const overlayCases: ContractCase[] = [
         id,
         method: 'tools/call',
         params: {
-          name: 'request_human_help',
-          arguments: { page: tab, reason: 'Choose an item' },
+          name: 'run',
+          arguments: requestHelp(tab),
         },
       })
       try {
         await waitForTakeover(ctx, owner, tab)
         expectRefusal(await navigate(ctx, ctx.mcp, tab))
+        await person.press('Escape', 27)
+        await waitUntil(
+          () => person.read<boolean>(`!${overlay}`),
+          'second takeover',
+        )
+        expectRefusal(await navigate(ctx, ctx.mcp, second))
         assert(
           (
             await post({
@@ -136,7 +151,9 @@ export const overlayCases: ContractCase[] = [
         await response.text()
         await waitForTakeover(ctx, owner, tab)
         expectRefusal(await navigate(ctx, ctx.mcp, tab))
+        expectRefusal(await navigate(ctx, ctx.mcp, second))
       } finally {
+        person.close()
         const result = await fetch(
           `${owner.baseUrl}/api/v1/sessions/${sessionId}/help/resolve`,
           { method: 'POST' },
@@ -144,6 +161,7 @@ export const overlayCases: ContractCase[] = [
         assert(result.ok)
       }
       expectOk(await navigate(ctx, ctx.mcp, tab))
+      expectOk(await navigate(ctx, ctx.mcp, second))
     },
   },
   ...([false, true] as const).map(
@@ -349,10 +367,7 @@ export const overlayCases: ContractCase[] = [
       const owner = await ctx.openSession('help-owner')
       const tab = await ctx.openPage(ctx.fixture('/overlay-hold.html'), owner)
       const other = await ctx.openSession('help-other')
-      const helping = owner.callTool('request_human_help', {
-        page: tab,
-        reason: 'Choose an item',
-      })
+      const helping = owner.callTool('run', requestHelp(tab))
       try {
         await waitForTakeover(ctx, owner, tab)
         expectRefusal(await other.callTool('run', { code: click(tab) }))

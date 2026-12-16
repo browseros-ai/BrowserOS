@@ -13,6 +13,8 @@ use crate::dispatch::{
     ErrorCode, LeafError, Listing, Method, MethodSpec, OpCtx, OpFailure, OperationError,
     PageChange, PageTarget, RegistryBuilder, RegistryError, TaskKind,
 };
+#[cfg(feature = "hosted-run")]
+use crate::hosted::HostBinding;
 
 /// Registers task ownership alongside the browser operations it composes.
 pub(crate) fn neo_tasks(builder: &mut RegistryBuilder) -> Result<(), RegistryError> {
@@ -96,6 +98,8 @@ impl Method for CreateTask {
             created
                 .map(|task| {
                     op.run().picked_task(&task, TaskKind::Created);
+                    #[cfg(feature = "hosted-run")]
+                    HostBinding::task_created(op.run());
                     TaskPages {
                         id: task.id,
                         pages: Vec::new(),

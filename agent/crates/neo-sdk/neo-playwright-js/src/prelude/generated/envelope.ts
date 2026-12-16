@@ -263,7 +263,7 @@ frames?: Array<FrameVersion>,
  * Whether this server has Jev helpers enabled (`NEO_JEV_ENABLED=1` and a usable key file).
  * Absent when disabled so ordinary run init bytes stay identical.
  */
-jev?: boolean, };
+jev?: boolean, hostMethods?: Array<[string, string | null]>, };
 
 /**
  * A width and height, as a page's viewport size is reported. neo-server's run envelope carries

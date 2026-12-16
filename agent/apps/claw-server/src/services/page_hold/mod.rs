@@ -243,7 +243,9 @@ impl PageHoldService {
             let hold = holds
                 .entry(page.clone())
                 .or_insert_with(|| Hold::new(owner));
-            hold.owner = owner.clone();
+            if self.takeover.is_none() {
+                hold.owner = owner.clone();
+            }
             hold.phase = HoldPhase::Working;
             hold.label.clone_from(&label);
             hold.since = Instant::now();
@@ -262,7 +264,15 @@ impl PageHoldService {
             },
         )
         .await;
+        // A queued takeover belongs to the session that drew the previous
+        // shield, even when a different session's write drains the event.
         self.handle_reply(&page, reply).await;
+        if self.takeover.is_some()
+            && let Some(hold) = self.holds.lock().await.get_mut(&page)
+            && hold.in_flight.contains_key(dispatch)
+        {
+            hold.owner = owner.clone();
+        }
         // The page answered with a take over the server had not heard yet, which interrupted
         // this very call.
         if self.interrupted.lock().await.remove(dispatch) {

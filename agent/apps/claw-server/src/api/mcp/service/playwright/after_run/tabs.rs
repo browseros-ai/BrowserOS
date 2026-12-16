@@ -252,6 +252,8 @@ async fn census(state: &AppState) -> Result<Vec<CensusTab>, ()> {
     let outcome = state
         .neo
         .run(RunCall {
+            #[cfg(unix)]
+            host: None,
             args: json!({"code": CENSUS_CODE, "timeout": 4_000})
                 .as_object()
                 .cloned()

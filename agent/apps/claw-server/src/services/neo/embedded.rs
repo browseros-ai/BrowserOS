@@ -45,6 +45,14 @@ pub(super) async fn start(
         browseros_version: launch.browseros_version,
         working_overlay: Some(overlay),
         script_cdp: true,
+        host_methods: super::methods::METHODS
+            .iter()
+            .map(|method| neo_server::hosted::HostMethod {
+                name: method.name,
+                writes: method.writes,
+                page_field: method.page_field,
+            })
+            .collect(),
         profile_dir: env::var("CLAW_PROFILE_DIR")
             .ok()
             .as_deref()

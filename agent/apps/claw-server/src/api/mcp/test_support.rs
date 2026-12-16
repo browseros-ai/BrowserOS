@@ -137,6 +137,7 @@ pub(crate) struct ProfileConnection {
     // Epoch selection and recorded publication share this lock with reconnect.
     dispatch_epoch: std::sync::Mutex<u64>,
     pub fail_inventory: std::sync::atomic::AtomicBool,
+    pub stall_tab_listing: std::sync::atomic::AtomicBool,
     pub group_created: tokio::sync::Notify,
     next_group_id: std::sync::atomic::AtomicU64,
     /// Pause a native group lookup after the callback has admitted the original
@@ -180,6 +181,7 @@ impl ProfileConnection {
             calls: std::sync::Mutex::new(Vec::new()),
             dispatch_epoch: std::sync::Mutex::new(1),
             fail_inventory: std::sync::atomic::AtomicBool::new(false),
+            stall_tab_listing: std::sync::atomic::AtomicBool::new(false),
             group_created: tokio::sync::Notify::new(),
             next_group_id: std::sync::atomic::AtomicU64::new(1),
             pause_group_lookup: std::sync::atomic::AtomicBool::new(false),
@@ -262,6 +264,9 @@ impl ProfileConnection {
                     json!({"windows":self.windows.lock().unwrap_or_else(|p| p.into_inner()).clone()}),
                 ),
                 "Browser.getTabs" => {
+                    if self.stall_tab_listing.load(Ordering::SeqCst) {
+                        return std::future::pending().await;
+                    }
                     if self.fail_inventory.load(Ordering::SeqCst) {
                         return Err(error("inventory unavailable"));
                     }

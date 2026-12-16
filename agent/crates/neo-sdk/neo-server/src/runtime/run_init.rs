@@ -5,7 +5,11 @@ use serde_json::Value;
 use ts_rs::TS;
 
 use crate::browser::PageRef;
+#[cfg(feature = "hosted-run")]
+use crate::dispatch::RunCtx;
 use crate::dispatch::{FrameVersion, Observation, PageFact};
+#[cfg(feature = "hosted-run")]
+use crate::hosted::HostBinding;
 
 /// The run's init: the bootstrap's `__neo.run` hands it to each parameter's build
 /// (`__neo.provide`), which the prelude's bridge.ts `provide` reads. `run_script` and the hosted
@@ -31,6 +35,10 @@ pub(crate) struct RunInit<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     jev: Option<bool>,
+    // Embedded method names and the optional Page field to separate from the JSON input.
+    #[serde(rename = "hostMethods", skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    host_methods: Option<Vec<(&'static str, Option<&'static str>)>>,
 }
 
 impl<'a> RunInit<'a> {
@@ -48,6 +56,7 @@ impl<'a> RunInit<'a> {
             observed,
             frames,
             jev: None,
+            host_methods: None,
         }
     }
 
@@ -56,6 +65,12 @@ impl<'a> RunInit<'a> {
     #[must_use]
     pub(crate) fn with_jev(mut self, enabled: bool) -> Self {
         self.jev = enabled.then_some(true);
+        self
+    }
+
+    #[cfg(feature = "hosted-run")]
+    pub(crate) fn with_host(mut self, run: &RunCtx) -> Self {
+        self.host_methods = HostBinding::methods(run);
         self
     }
 

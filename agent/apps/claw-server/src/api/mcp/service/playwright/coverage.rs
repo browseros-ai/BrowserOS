@@ -106,6 +106,14 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
+    fn retired_host_tools_point_to_their_registered_methods() {
+        for method in crate::services::neo::methods::METHODS {
+            let hint = refusal(method.tool, None);
+            assert!(hint.contains(&format!("{}(", method.name)), "{hint}");
+        }
+    }
+
+    #[test]
     fn read_defaults_to_markdown_only_when_given_a_page() {
         let mut args = JsonObject::new();
         let general = refusal("read", Some(&args));

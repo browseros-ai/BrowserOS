@@ -12,9 +12,9 @@ use tokio::time;
 use tokio_util::sync::CancellationToken;
 
 use super::hosted_run::Completion;
-use super::{HostedError, HostedOptions, HostedRun};
+use super::{HostMethod, HostedError, HostedOptions, HostedRun, WorkingOverlay};
 use crate::browser::{BrowserLink, OpenFor, TabRegistry};
-use crate::builtins::{self, BuiltinDeps, CaptchaClaims, PlaywrightFacade, TabJanitor};
+use crate::builtins::{self, BuiltinDeps, PageClaims, PlaywrightFacade, TabJanitor};
 use crate::config::{AppConfig, Defaults, HostedMode};
 use crate::dispatch::{Dispatcher, Observer, RegistryBuilder};
 use crate::host::{AgentFront, HolderFeed, HostHolds, TakeoverLock};
@@ -25,7 +25,11 @@ use crate::{App, app};
 /// persistent task book and serves discovery while the browser reconnects.
 pub(super) enum Host {
     Node(Option<Vec<PathBuf>>),
-    Embedded(Vec<u8>, Option<Arc<dyn super::WorkingOverlay>>),
+    Embedded {
+        policy: Vec<u8>,
+        methods: Arc<[HostMethod]>,
+        overlay: Option<Arc<dyn WorkingOverlay>>,
+    },
 }
 
 /// The SDK stack without listeners or a screenshot camera.
@@ -75,23 +79,19 @@ impl HostedStack {
         config: AppConfig,
         link: impl FnOnce(NativeCapabilities, Arc<TabRegistry>) -> Arc<BrowserLink>,
     ) -> Result<Arc<Self>, HostedError> {
-        let embedded = matches!(host, Host::Embedded(..));
-        let (settings, overlay) = match host {
-            Host::Embedded(policy, overlay) => (
-                Settings::snapshot(
-                    &config.env.settings_file(),
-                    config.settings_defaults(),
-                    &policy,
-                )
-                .await
-                .map_err(HostedError)?,
-                overlay,
-            ),
-            Host::Node(Some(dirs)) => (
-                Settings::defaults(SettingsDefaults::new(dirs).map_err(HostedError)?),
-                None,
-            ),
-            Host::Node(None) => (Settings::defaults(config.settings_defaults()), None),
+        let embedded = matches!(host, Host::Embedded { .. });
+        let settings = match &host {
+            Host::Embedded { policy, .. } => Settings::snapshot(
+                &config.env.settings_file(),
+                config.settings_defaults(),
+                policy,
+            )
+            .await
+            .map_err(HostedError)?,
+            Host::Node(Some(dirs)) => {
+                Settings::defaults(SettingsDefaults::new(dirs.clone()).map_err(HostedError)?)
+            }
+            Host::Node(None) => Settings::defaults(config.settings_defaults()),
         };
         let file_access = config.file_access(settings.clone());
         let store = App::hosted_trace(&config.env.trace_dir())
@@ -125,12 +125,9 @@ impl HostedStack {
             file_access,
             None,
         );
-        if let Some(overlay) = overlay {
-            let _ = playwright.overlay.set(overlay);
-        }
         let jev = config.jev_client();
         let solver = CaptchaSolver::new(config.captcha).map(Arc::new);
-        let claims = Arc::new(CaptchaClaims::default());
+        let claims = Arc::new(PageClaims::default());
         let mut methods = RegistryBuilder::default();
         builtins::builtin_set(
             &mut methods,
@@ -144,6 +141,19 @@ impl HostedStack {
             },
         )
         .map_err(HostedError::from_error)?;
+        if let Host::Embedded {
+            methods: registered,
+            overlay,
+            ..
+        } = host
+        {
+            if let Some(overlay) = overlay {
+                let _ = playwright.overlay.set(overlay);
+            }
+            for method in registered.iter() {
+                method.register(&mut methods, &claims)?;
+            }
+        }
         let takeover = Arc::new(TakeoverLock::default());
         let locks = Locks::new(store.clone(), trace.clone());
         let holds = Arc::new(HostHolds::default());

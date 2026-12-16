@@ -37,14 +37,14 @@ The realm is QuickJS, with no Node imports, fetch, or DOM globals. `page.evaluat
 
 ## Optional page delegation
 
-If your BrowserOS neo lists a tool named `pursue`, pick the tool by the path, not the goal. If getting to what you need means clicking through a site (search, filters, pickers, modals, booking or checkout), open or find the page in `run`, then give pursue the whole outcome, even when you only want to read the result. Pass its numeric tab id from `page.tabId`. Phrase the outcome as a destination or an action, and put text you already know in `values`.
-If pursue says `completed`, verify in `run`. If it says `handed_back`, continue from its page and skip finished steps; do not call pursue again for that task.
-Use `run` directly when you already have a url showing the data, for work across known pages, or when the user asks for a script. Read canvas content with a screenshot. Without `pursue` in your tool list, skip this section.
+If the `run` description lists `neo.pursue`, use it for tasks that need several clicks, such as a search with filters or a booking. Open or find your Playwright Page, then call `await neo.pursue({ page, goal, values })` with the whole goal and any known text.
+Take a fresh snapshot to verify `completed`. On `handed_back`, continue from the current page and skip finished steps. Stop on `cancelled`.
+Use Playwright directly to read known pages. Without `neo.pursue` in the `run` description, skip this section.
 
 ## Human help
 
-If `request_human_help` is listed, use it for a sign-in, one-time code, captcha, account choice, or human approval. Pass `page.tabId` as page and a short reason.
-While the status is `waiting`, call `await_human_help` and leave the page alone. Resume only on `resolved`; stop on `cancelled` or `timed_out`.
+If the `run` description lists `neo.requestHelp`, use `return await neo.requestHelp({ page, reason })` for a sign-in, one-time code, captcha, account choice or human approval. Pass your Playwright Page and a short reason.
+While the status is `waiting`, call `return await neo.awaitHelp()` in another run and leave the page alone. Resume only on `resolved`. Stop on `cancelled` or `timed_out`.
 If human help is unavailable, ask in chat and stop work on that page.
 
 ## Recipes and connection failures
