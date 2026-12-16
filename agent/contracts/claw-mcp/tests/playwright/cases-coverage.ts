@@ -9,6 +9,8 @@ import { startRustServer } from '../rust-server'
 import type { CaseContext, ContractCase } from './cases'
 import { runValue } from './sdk-helpers'
 
+/** Setup binds variables for the ledger example. The observation can read
+ * those bindings and the example's return value as `result`. */
 interface Scenario {
   fixture?: string
   prepare?: string
@@ -21,6 +23,10 @@ const point = `
   const x = box.x + box.width / 2, y = box.y + box.height / 2`
 const nameField = "const locator = page.locator('#name')"
 const checkbox = "const locator = page.locator('#subscribe')"
+const typedValue = {
+  observe: 'return await locator.inputValue()',
+  expected: 'Ada',
+}
 const hover = {
   fixture: '/scroll.html',
   prepare: "const locator = page.locator('#hover-target')",
@@ -85,18 +91,15 @@ const scenarios: Record<string, Scenario> = {
   },
   'act-type': {
     prepare: `${nameField}; await locator.focus()`,
-    observe: 'return await locator.inputValue()',
-    expected: 'Ada',
+    ...typedValue,
   },
   'act-type_at': {
     prepare: `${nameField};${point}`,
-    observe: 'return await locator.inputValue()',
-    expected: 'Ada',
+    ...typedValue,
   },
   'act-fill': {
     prepare: nameField,
-    observe: 'return await locator.inputValue()',
-    expected: 'Ada',
+    ...typedValue,
   },
   'act-press': {
     prepare: "await page.locator('#apply').focus()",

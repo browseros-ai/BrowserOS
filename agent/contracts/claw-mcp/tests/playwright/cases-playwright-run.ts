@@ -18,6 +18,7 @@ export const playwrightRunCases: ContractCase[] = [
         'return await browser.pages.list()',
         'const pages = browser.pages; return await pages.list()',
         'const tabs = browser.pages;\nawait tabs.list()',
+        'const tabs = browser.pages\nreturn tabs.list()',
         'try { browser.pages.list() } catch {} return browser.pages.list()',
       ]) {
         const reply = await ctx.mcp.callTool('run', { code })
@@ -48,6 +49,7 @@ export const playwrightRunCases: ContractCase[] = [
         "const note = 'browser.open()'; return note.missing()",
         'const pages = browser.pages; return ({}).missing.other',
         'const pages = browser.pages; return ({}).missing.list',
+        'let pages = browser.pages; pages = ({}).missing; return pages.list()',
         'try { browser.pages.list() } catch {} return ({}).missing.list',
         'const tabs = browser.pages; try { tabs.list() } catch {} return ({}).missing.list',
         'try { browser.open() } catch {} return ({}).missing()',
@@ -55,6 +57,11 @@ export const playwrightRunCases: ContractCase[] = [
         const other = await ctx.mcp.callTool('run', { code })
         const text = expectError(other)
         expect(text).not.toContain('Playwright')
+        expect(other).toMatchObject({
+          _meta: {
+            'com.browseros.neo/run': { error: other.structuredContent?.error },
+          },
+        })
         if (code.endsWith('.list')) {
           expect(text).toContain(
             "TypeError: cannot read property 'list' of undefined",

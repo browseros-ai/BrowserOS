@@ -20,6 +20,8 @@ struct Row {
     replacement: Replacement,
 }
 
+/// Reachable statuses all give the tested example. Dropped and temporarily
+/// disabled actions give a reason. Only planned actions name a future method.
 #[derive(Deserialize)]
 #[serde(tag = "status", rename_all = "kebab-case")]
 enum Replacement {
@@ -52,6 +54,9 @@ fn action<'a>(name: &str, args: &'a JsonObject) -> Option<&'a str> {
         "act" => "kind",
         "wait" => "for",
         "snapshot" => "mode",
+        "read" if args.contains_key("page") && !args.contains_key("format") => {
+            return Some("markdown");
+        }
         "read" => "format",
         "grep" => "over",
         "read_output" => "encoding",
