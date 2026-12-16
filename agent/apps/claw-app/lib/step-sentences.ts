@@ -353,11 +353,13 @@ function describeAct(args: Args, onPage: string): string {
   }
 }
 
-function describeFileSelection(args: Args, onPage: string): string {
-  if (!Array.isArray(args.files)) return 'Changed the file selection'
-  return args.files.length === 0
-    ? `Cleared file selection on ${onPage}`
-    : `Selected files on ${onPage}`
+function describeFileSelection({ file, files }: Args, onPage: string): string {
+  if (Array.isArray(files)) {
+    if (files.length === 0) return `Cleared file selection on ${onPage}`
+  } else if (typeof file !== 'string') {
+    return 'Changed the file selection'
+  }
+  return `Selected files on ${onPage}`
 }
 
 function describeNavigation(tool: string, args: Args, page?: string): string {

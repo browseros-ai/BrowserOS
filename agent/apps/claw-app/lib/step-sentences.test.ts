@@ -94,6 +94,9 @@ describe('describeStep', () => {
       ),
     ).toBe('Selected files on San Francisco to New York | Google Flights')
     expect(
+      describeStep(call('upload', { args: { file: '/vm/report.pdf' } })),
+    ).toBe('Selected files on the page')
+    expect(
       describeStep(call('upload', { args: { files: [] }, ...FLIGHTS })),
     ).toBe(
       'Cleared file selection on San Francisco to New York | Google Flights',
