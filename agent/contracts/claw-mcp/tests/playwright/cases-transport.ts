@@ -37,6 +37,8 @@ const retired = [
   ['windows', 'neo.listWindows', {}],
   ['browser_profiles', 'neo.listProfiles', {}],
   ['history', 'neo.recentHistory', {}],
+  ['save_skill', 'neo.saveSkill', { name: 'test', description: 'Test' }],
+  ['mark_skill_run', 'neo.markSkillRun', { name: 'test' }],
 ] as const
 
 async function checkDiscovery(
@@ -80,6 +82,8 @@ async function checkDiscovery(
   expect(description.includes('neo.pursue(')).toBe(
     gates.ultrafast && gates.worker,
   )
+  expect(description).toContain('neo.saveSkill(')
+  expect(description).toContain('neo.markSkillRun(')
 
   for (const [name, method, args] of retired) {
     const reply = await request({ name, arguments: args })

@@ -4,6 +4,8 @@
 pub(crate) const REQUEST_HELP_TOOL_NAME: &str = "request_human_help";
 pub(crate) const AWAIT_HELP_TOOL_NAME: &str = "await_human_help";
 pub(crate) const PURSUE_TOOL_NAME: &str = "pursue";
+pub(crate) const SAVE_SKILL_TOOL_NAME: &str = "save_skill";
+pub(crate) const MARK_SKILL_RUN_TOOL_NAME: &str = "mark_skill_run";
 
 #[derive(Clone, Copy)]
 pub(crate) enum Gate {
@@ -36,6 +38,8 @@ pub(crate) enum Handler {
     RequestHelp,
     AwaitHelp,
     Pursue,
+    SaveSkill,
+    MarkSkillRun,
 }
 
 pub(crate) struct Method {
@@ -192,6 +196,22 @@ pub(crate) const METHODS: &[Method] = &[
         handler: Handler::Browser(BrowserAction::ActiveTab),
         writes: false,
     },
+    Method {
+        name: "neo.saveSkill",
+        description: "({ name, description, steps?, learnedNotes?, site? }) → string. Save or update a repeatable task. Use lowercase letters, digits and hyphens in the name. List the calls you used in steps. Both steps and learnedNotes are arrays of strings.",
+        tool: SAVE_SKILL_TOOL_NAME,
+        gate: None,
+        handler: Handler::SaveSkill,
+        writes: true,
+    },
+    Method {
+        name: "neo.markSkillRun",
+        description: "({ name }) → string. Record this session as a run of a saved skill. Return the reply to see whether to save the skill again.",
+        tool: MARK_SKILL_RUN_TOOL_NAME,
+        gate: None,
+        handler: Handler::MarkSkillRun,
+        writes: true,
+    },
 ];
 
 pub(crate) fn by_name(name: &str) -> Option<&'static Method> {
@@ -205,7 +225,7 @@ impl Handler {
         use neo_server::hosted::HostArgs;
         match self {
             Self::RequestHelp | Self::Pursue => HostArgs::PageField("page"),
-            Self::AwaitHelp => HostArgs::Value,
+            Self::AwaitHelp | Self::SaveSkill | Self::MarkSkillRun => HostArgs::Value,
             Self::Browser(action) => match action {
                 FocusTab => HostArgs::Page,
                 CreateTabGroup => HostArgs::PagesField("pages"),

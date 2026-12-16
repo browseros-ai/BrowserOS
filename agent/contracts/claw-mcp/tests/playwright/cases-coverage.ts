@@ -10,6 +10,7 @@ import type { CaseContext, ContractCase } from './cases'
 import { browserScenarios } from './cases-browser'
 import { awaitHelp, requestHelp } from './cases-help'
 import { pursue } from './cases-pursue'
+import { markSkillRun, saveSkill } from './cases-skills'
 import { runValue } from './sdk-helpers'
 
 /** Setup binds variables for the ledger example. The observation can read
@@ -306,6 +307,8 @@ const hostScenarios = new Map([
   ['request_human_help', requestHelp],
   ['await_human_help', awaitHelp],
   ['pursue', pursue],
+  ['save_skill', saveSkill],
+  ['mark_skill_run', markSkillRun],
 ])
 
 for (const [tool, rows] of Object.entries(ledger)) {
