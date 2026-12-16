@@ -99,7 +99,10 @@ async fn embedded_discovers_offline_and_preserves_host_metadata() -> Result<(), 
             WithheldFeatures::none(),
         )
     };
-    assert!(call().await.is_err());
+    let offline = call().await?;
+    assert_eq!(offline.is_error, Some(true));
+    let content = offline.structured_content.ok_or("missing offline error")?;
+    assert_eq!(content["error"]["code"], "browser_unavailable");
     fake.set_reachable(true);
     time::timeout(Duration::from_secs(10), async {
         while engine.ready().is_err() {
@@ -116,6 +119,7 @@ async fn embedded_discovers_offline_and_preserves_host_metadata() -> Result<(), 
     first?;
     second?;
     assert!(engine.ready().is_err());
+    assert!(call().await.is_err());
     let store = TraceStore::open(&dir.path().join("state/claw-sdk/trace.db")).await?;
     let record = store.run(id).await?.ok_or("missing trace")?;
     assert_eq!(
