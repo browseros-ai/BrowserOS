@@ -13,6 +13,7 @@ use browseros_decide::drive::{ActError, Driver, Move, Performed};
 use browseros_decide::gate::Handback;
 use browseros_decide::offer::{Destination, NamedValue};
 use browseros_decide::pursue::{Oracle, Status, Stuck, advance, advance_writing};
+use browseros_decide::report::tell;
 use browseros_decide::run::{Budget, Offered, Run};
 use browseros_decide::view::{Control, ControlState, PageView};
 use browseros_decide::vocabulary::{How, Operation};
@@ -202,6 +203,8 @@ fn page(url: &str, fingerprint: u64, controls: Vec<Control>) -> PageView {
 /// A browser that does what it is told, and records it.
 struct Fake {
     page: RefCell<PageView>,
+    stopped: Cell<bool>,
+    refusal: Cell<Option<ActError>>,
     ran: RefCell<Vec<Move>>,
     /// How many times the loop read the page.
     observed: RefCell<usize>,
@@ -225,6 +228,8 @@ impl Fake {
     fn new(page: PageView) -> Self {
         Self {
             page: RefCell::new(page),
+            stopped: Cell::new(false),
+            refusal: Cell::new(None),
             ran: RefCell::new(Vec::new()),
             observed: RefCell::new(0),
             pending: RefCell::new(None),
@@ -285,7 +290,7 @@ impl Fake {
 
 impl Driver for Fake {
     fn stopped(&self) -> bool {
-        false
+        self.stopped.get()
     }
 
     async fn observe(&self) -> Result<PageView, String> {
@@ -306,6 +311,12 @@ impl Driver for Fake {
     }
 
     async fn perform(&self, act: &Move) -> Result<Performed, ActError> {
+        if self.stopped() {
+            return Err(ActError::Unreachable("cancelled".into()));
+        }
+        if let Some(error) = self.refusal.take() {
+            return Err(error);
+        }
         self.ran.borrow_mut().push(act.clone());
         match act {
             Move::Act(decision) => {
@@ -356,6 +367,100 @@ impl Driver for Fake {
 
 fn run_for(goal: &str) -> Run {
     Run::new(goal, Budget::default())
+}
+
+struct StopOnLastChoice<'a> {
+    oracle: Scripted,
+    driver: &'a Fake,
+}
+
+impl Oracle for StopOnLastChoice<'_> {
+    async fn ask_within(
+        &self,
+        state: &serde_json::Value,
+        questions: &BTreeMap<String, Question>,
+        budget: Duration,
+    ) -> Result<Response, JevError> {
+        let response = self.oracle.ask_within(state, questions, budget).await?;
+        if self.oracle.turns.borrow().is_empty() {
+            self.driver.stopped.set(true);
+        }
+        Ok(response)
+    }
+}
+
+fn click(reference: &str) -> Vec<(&'static str, RawAnswer)> {
+    vec![
+        ("operation", choice("ACT", 0.95)),
+        ("act_how", choice("CLICK", 0.95)),
+        ("target", choice(reference, 0.95)),
+    ]
+}
+
+#[tokio::test]
+async fn story_of_a_click_cancelled_before_dispatch() {
+    let driver = Fake::new(page(
+        "https://example.test/",
+        1,
+        vec![control("e1", "link", "Next page")],
+    ));
+    let oracle = StopOnLastChoice {
+        oracle: Scripted::new(vec![click("e1")]),
+        driver: &driver,
+    };
+    let outcome = advance(&oracle, &driver, run_for("open the next page")).await;
+    let told = tell(&outcome);
+    assert!(driver.ran().is_empty());
+    assert_eq!(outcome.status, Status::Cancelled);
+    assert_eq!(told.actions, 0);
+    assert!(told.said.starts_with("It took no action"));
+    assert_eq!(
+        told.story,
+        ["chose to click Next page, but did not because the run was stopped"]
+    );
+}
+
+#[tokio::test]
+async fn story_of_a_refused_fill_followed_by_a_successful_fill() {
+    let driver = Fake::new(page(
+        "https://example.test/",
+        1,
+        vec![
+            control("e1", "textbox", "First field"),
+            control("e2", "textbox", "Second field"),
+        ],
+    ));
+    driver
+        .refusal
+        .set(Some(ActError::NotOffered(Operation::Act)));
+    let fill = |reference| {
+        vec![
+            ("operation", choice("ACT", 0.95)),
+            ("act_how", choice("FILL", 0.95)),
+            ("target", choice(reference, 0.95)),
+            ("fill_value", choice("term", 0.95)),
+        ]
+    };
+    let oracle = Scripted::new(vec![
+        fill("e1"),
+        fill("e2"),
+        vec![("operation", choice("DONE", 0.95))],
+    ]);
+    let run = run_for("fill the form").offering(Offered {
+        values: vec![NamedValue::new("term", "orchids")],
+        ..Offered::default()
+    });
+    let told = tell(&advance(&oracle, &driver, run).await);
+    assert_eq!(driver.targets_acted_on(), ["e2"]);
+    assert_eq!(told.actions, 1);
+    assert_eq!(
+        told.story,
+        [
+            "chose to type into First field, but did not because the browser does not offer that action",
+            "typed \"orchids\" into Second field",
+            "said the goal was met",
+        ]
+    );
 }
 
 /// The Wikipedia case. The highest ranked link sat inside an image caption
