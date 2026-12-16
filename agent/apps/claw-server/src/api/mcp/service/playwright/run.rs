@@ -52,7 +52,6 @@ pub(in crate::api::mcp::service) async fn call(
         args,
         &cancel,
         dispatch_id.clone(),
-        #[cfg(unix)]
         None,
     )
     .await;
@@ -95,10 +94,9 @@ async fn execute(
     args: JsonObject,
     cancel: &CancellationToken,
     dispatch_id: DispatchId,
-    #[cfg(unix)] flow: Option<super::host::FlowRun>,
+    flow: Option<super::host::FlowRun>,
 ) -> ExecutedRun {
     let state = &actions.state;
-    #[cfg(unix)]
     let host = std::sync::Arc::new(super::host::RunHost::new(
         actions.clone(),
         started,
@@ -111,7 +109,6 @@ async fn execute(
     let input = Value::Object(args.clone());
     let input_tokens = estimate_tool_input_tokens("run", &input);
     let call = RunCall {
-        #[cfg(unix)]
         host: Some(host.clone()),
         args,
         task: Some(
@@ -167,7 +164,6 @@ async fn execute(
         notes = after_run::tabs::apply(state, started, &operations, created_at).await;
         notes.extend(after_run::naming::apply(state, started, outcome).await);
     }
-    #[cfg(unix)]
     host.collect(&mut operations);
     let mut pending_steps =
         after_run::steps::prepare(state, started, run, &operations, &dispatch_id).await;
@@ -262,7 +258,6 @@ async fn execute(
     }
 }
 
-#[cfg(unix)]
 pub(in crate::api::mcp::service) async fn flow(
     actions: &super::super::PageActions,
     started: &StartedSession,

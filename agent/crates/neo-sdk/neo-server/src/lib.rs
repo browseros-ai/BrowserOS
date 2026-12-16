@@ -5,9 +5,12 @@
 //!
 //! The optional `hosted-run` feature exposes the same bridge, dispatcher and trace without
 //! listeners. The host can use QuickJS or supply its own JavaScript engine. Each connection
-//! owns a runtime built by [`App::runtime`]. Closing it drains runs and releases browser tasks.
+//! owns a runtime with the same worker stack size as the sidecar. Closing it drains runs and
+//! releases browser tasks. Only the Unix sidecar binds listeners and handles process signals.
 
+#[cfg(unix)]
 mod app;
+mod app_runtime;
 mod browser;
 mod builtins;
 mod config;
@@ -24,6 +27,7 @@ mod dispatch;
 mod host;
 #[cfg(feature = "hosted-run")]
 pub mod hosted;
+#[cfg(unix)]
 mod http;
 mod logging;
 mod mcp;
@@ -41,6 +45,8 @@ mod test_rig;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 
-pub use app::{App, StartError};
+#[cfg(unix)]
+pub use app::App;
+pub use app_runtime::StartError;
 pub use config::{AppConfig, ConfigError};
 pub use logging::Logging;

@@ -17,7 +17,6 @@ use crate::ids::ConvoId;
 #[serde(transparent)]
 pub struct TaskKey(String);
 
-#[cfg(unix)]
 impl From<&neo_trace::TaskId> for TaskKey {
     fn from(task: &neo_trace::TaskId) -> Self {
         Self(task.as_str().to_owned())

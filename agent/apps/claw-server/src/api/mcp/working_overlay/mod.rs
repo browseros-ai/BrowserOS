@@ -54,7 +54,6 @@ pub(super) async fn begin(call: &ToolCall) -> Result<(), String> {
         )
         .await?;
     // Drawing the shield can deliver a takeover that arrived during setup.
-    #[cfg(unix)]
     if embedded {
         let info = call
             .page_snapshot

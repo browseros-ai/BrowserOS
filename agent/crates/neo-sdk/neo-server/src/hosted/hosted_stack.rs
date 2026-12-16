@@ -1,8 +1,14 @@
+#[cfg(windows)]
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+#[cfg(windows)]
+use std::{fs, io};
 
 use browseros_core::NativeCapabilities;
+#[cfg(windows)]
+use clack_private_fs::PrivateDirectory;
 use neo_captcha::CaptchaSolver;
 use neo_http::{Settings, SettingsDefaults};
 use neo_takeover::Locks;
@@ -10,11 +16,14 @@ use neo_telemetry::Telemetry;
 use neo_trace::{
     RedactionLimits, Redactor, ReplayPictures, Screenshots, TraceSink, TraceStore, WriterConfig,
 };
+#[cfg(windows)]
+use tokio::task;
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 
 use super::hosted_run::Completion;
 use super::{HostMethod, HostedError, HostedOptions, HostedRun, WorkingOverlay};
+use crate::app_runtime::{self, HolderTracking};
 use crate::browser::{BrowserLink, OpenFor, TabRegistry};
 use crate::builtins::{
     self, BuiltinDeps, PageClaims, PicturePrivacy, PlaywrightFacade, TabJanitor,
@@ -23,7 +32,6 @@ use crate::config::{AppConfig, Defaults, HostedMode};
 use crate::dispatch::{Dispatcher, Observer, RegistryBuilder};
 use crate::host::{AgentFront, HolderFeed, HostHolds, TakeoverLock};
 use crate::run::{RunService, RunServiceParts};
-use crate::{App, app};
 
 /// Node owns its browser and waits for a connection. A linked script host keeps a
 /// persistent task book and serves discovery while the browser reconnects.
@@ -53,6 +61,9 @@ pub(super) struct HostedStack {
     /// Off: the embedding has no host API to scrape and no startup environment to configure
     /// push, so its runs, ops and tabs record nothing, and it binds no vocabulary.
     telemetry: Telemetry,
+    // Keep the verified directories pinned while SQLite and the holder log are open.
+    #[cfg(windows)]
+    _trace_dirs: [PrivateDirectory; 3],
 }
 
 impl HostedStack {
@@ -85,6 +96,14 @@ impl HostedStack {
         config: AppConfig,
         link: impl FnOnce(NativeCapabilities, Arc<TabRegistry>) -> Arc<BrowserLink>,
     ) -> Result<Arc<Self>, HostedError> {
+        #[cfg(windows)]
+        let trace_dirs = {
+            let directory = config.env.trace_dir();
+            task::spawn_blocking(move || private_trace_dirs(&directory))
+                .await
+                .map_err(HostedError::from_error)?
+                .map_err(HostedError::from_error)?
+        };
         let embedded = matches!(host, Host::Embedded { .. });
         let settings = match &host {
             Host::Embedded { policy, .. } => Settings::snapshot(
@@ -100,7 +119,7 @@ impl HostedStack {
             Host::Node(None) => Settings::defaults(config.settings_defaults()),
         };
         let file_access = config.file_access(settings.clone());
-        let store = App::hosted_trace(&config.env.trace_dir())
+        let store = app_runtime::open_trace(&config.env.trace_dir())
             .await
             .map_err(HostedError::from_error)?;
         let redactor = Redactor::new(RedactionLimits::default());
@@ -209,9 +228,9 @@ impl HostedStack {
         ));
         let shutdown = CancellationToken::new();
         let (blank_tab, holders, feed) = if let Some(attach) = attach {
-            let (holders, feed) =
-                app::track_holders(&config.env.trace_dir(), &browser, &tabs).await;
-            let blank = app::keep_blank_tab(
+            let HolderTracking { holders, feed } =
+                app_runtime::track_holders(&config.env.trace_dir(), &browser, &tabs).await;
+            let blank = app_runtime::keep_blank_tab(
                 &browser,
                 &tabs,
                 &store,
@@ -237,7 +256,7 @@ impl HostedStack {
             holders,
             telemetry: telemetry.clone(),
         });
-        tokio::spawn(App::hosted_housekeeping(
+        tokio::spawn(app_runtime::housekeeping(
             TabJanitor::new(
                 Arc::clone(&dispatcher),
                 Arc::clone(&browser),
@@ -269,6 +288,8 @@ impl HostedStack {
             trace,
             settings,
             shutdown,
+            #[cfg(windows)]
+            _trace_dirs: trace_dirs,
             completions: Mutex::default(),
             telemetry,
         }))
@@ -353,4 +374,26 @@ impl HostedStack {
             .map_err(HostedError::from_error)?
             .map_err(HostedError::from_error)
     }
+}
+
+/// SQLite creates its own journals. Establish inheritable, current-user-only access before
+/// opening the store. An existing file can have its own ACL, independent of its parent.
+#[cfg(windows)]
+fn private_trace_dirs(directory: &Path) -> io::Result<[PrivateDirectory; 3]> {
+    let secure = |path: &Path| {
+        clack_private_fs::create_dir_all(path)?;
+        clack_private_fs::require_private_directory(path)
+    };
+    let root = secure(directory)?;
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            clack_private_fs::require_private_file(&entry.path())?;
+        }
+    }
+    Ok([
+        root,
+        secure(&directory.join("outputs"))?,
+        secure(&directory.join("screenshots"))?,
+    ])
 }

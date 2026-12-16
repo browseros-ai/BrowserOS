@@ -9,6 +9,7 @@ use crate::wire::{Nothing, options};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::Deserialize;
+#[cfg(unix)]
 use tokio::fs;
 use ts_rs::TS;
 
@@ -56,7 +57,7 @@ pub(crate) async fn save(
     // Tokio's filesystem work can finish after its future is cancelled. Mark the effect
     // before mkdir/write so a deadline reports unknown delivery rather than claiming no write.
     scope
-        .within(write_to(&sent, target, &bytes))
+        .within(write_to(&sent, target, bytes))
         .await
         .map_err(|_expired| scope.timed_out(ErrorCode::WaitTimeout))?
         .map_err(|error| {
@@ -71,7 +72,15 @@ pub(crate) async fn save(
     Ok(())
 }
 
-async fn write_to(_sent: &Sent<'_>, target: &Path, bytes: &[u8]) -> io::Result<()> {
+#[cfg(windows)]
+async fn write_to(_sent: &Sent<'_>, target: &Path, bytes: Vec<u8>) -> io::Result<()> {
+    use std::io::Write;
+
+    file_save::replace_private(target, move |file| file.write_all(&bytes)).await
+}
+
+#[cfg(unix)]
+async fn write_to(_sent: &Sent<'_>, target: &Path, bytes: Vec<u8>) -> io::Result<()> {
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent).await?;
     }
@@ -202,6 +211,7 @@ mod tests {
         assert!(error.message().contains("cannot save screenshot"));
         Ok(())
     }
+    #[cfg(unix)]
     #[tokio::test]
     async fn protected_screenshot_saves_leave_no_directories_and_never_mark_sent()
     -> Result<(), Box<dyn Error>> {

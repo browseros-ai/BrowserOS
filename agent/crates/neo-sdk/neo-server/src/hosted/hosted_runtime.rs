@@ -9,7 +9,7 @@ use tokio::sync::OnceCell;
 
 use super::hosted_stack::HostedStack;
 use super::{HostedError, HostedOptions, HostedRun};
-use crate::App;
+use crate::app_runtime;
 use crate::browser::{BrowserLink, TabRegistry};
 
 /// A browser connection, its real server stack, and its private executor. Explicitly `close`
@@ -69,7 +69,7 @@ impl HostedRuntime {
         options: HostedOptions,
         link: impl FnOnce(NativeCapabilities, Arc<TabRegistry>) -> Arc<BrowserLink> + Send + 'static,
     ) -> Result<Self, HostedError> {
-        Self::launch(App::runtime, HostedStack::start(options, link)).await
+        Self::launch(app_runtime::app_runtime, HostedStack::start(options, link)).await
     }
 
     pub(super) async fn launch(

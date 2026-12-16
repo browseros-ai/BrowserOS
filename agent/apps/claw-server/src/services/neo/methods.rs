@@ -54,7 +54,6 @@ pub(crate) struct Method {
     pub writes: bool,
 }
 
-#[cfg(unix)]
 pub(crate) const BEGIN_READ_ONLY: &str = "neo.beginReadOnly";
 
 pub(crate) const METHODS: &[Method] = &[
@@ -232,7 +231,6 @@ pub(crate) fn by_name(name: &str) -> Option<&'static Method> {
     METHODS.iter().find(|method| method.name == name)
 }
 
-#[cfg(unix)]
 impl Handler {
     pub(super) fn args(self) -> neo_server::hosted::HostArgs {
         use BrowserAction::*;

@@ -10,10 +10,8 @@
 //! session opens a request, bounding stale memory without a background task.
 
 use crate::ids::SessionId;
-#[cfg(unix)]
 use browseros_core::TabId;
 use claw_api::models::{HelpRequest, HelpRequestKind};
-#[cfg(unix)]
 use neo_server::hosted::{EmbeddedEngine, HostLock};
 use std::{
     collections::HashMap,
@@ -98,7 +96,6 @@ impl HelpEntry {
 
 struct RegisteredHelp {
     entry: Arc<HelpEntry>,
-    #[cfg(unix)]
     // A session has one cockpit hand-back, even if the person took several tabs.
     claims: HashMap<TabId, Option<HostLock>>,
 }
@@ -106,7 +103,6 @@ struct RegisteredHelp {
 pub struct HelpRegistry {
     max_wait: Duration,
     entries: Arc<Mutex<HashMap<SessionId, RegisteredHelp>>>,
-    #[cfg(unix)]
     engine: std::sync::OnceLock<std::sync::Weak<EmbeddedEngine>>,
     /// Bumped whenever what the cockpit would show changes, so a listener can re-read instead of
     /// polling: a request opened, resolved, removed, or reaching its cap.
@@ -119,7 +115,6 @@ impl HelpRegistry {
         Self {
             max_wait,
             entries: Arc::default(),
-            #[cfg(unix)]
             engine: std::sync::OnceLock::new(),
             changes: Arc::new(watch::Sender::new(0)),
         }
@@ -141,7 +136,6 @@ impl HelpRegistry {
         self.max_wait
     }
 
-    #[cfg(unix)]
     pub(crate) async fn attach_engine(&self, engine: &Arc<EmbeddedEngine>) {
         let mut entries = self.entries.lock().await;
         let _ = self.engine.set(Arc::downgrade(engine));
@@ -155,7 +149,6 @@ impl HelpRegistry {
         }
     }
 
-    #[cfg(unix)]
     fn claim(&self, tab: TabId) -> Option<HostLock> {
         Some(self.engine.get()?.upgrade()?.take_over(tab))
     }
@@ -198,7 +191,6 @@ impl HelpRegistry {
         if let Some(existing) = entries.get_mut(session)
             && !existing.entry.resolved.load(Ordering::Acquire)
         {
-            #[cfg(unix)]
             if let Some(tab) = params.browser_tab_id.map(TabId) {
                 existing
                     .claims
@@ -226,7 +218,6 @@ impl HelpRegistry {
             session.clone(),
             RegisteredHelp {
                 entry: entry.clone(),
-                #[cfg(unix)]
                 claims: entry
                     .browser_tab_id
                     .map(TabId)
@@ -239,7 +230,6 @@ impl HelpRegistry {
         // An expired request disappears from the snapshot without any call, so say so when the
         // cap passes; a listener re-reads and drops it.
         let changes = self.changes.clone();
-        #[cfg(unix)]
         let (registry, owner, expiring) = (
             Arc::downgrade(&self.entries),
             session.clone(),
@@ -248,7 +238,6 @@ impl HelpRegistry {
         tokio::spawn(async move {
             tokio::time::sleep(max_wait).await;
             // A later tab's own SDK TTL can extend beyond this shared request.
-            #[cfg(unix)]
             if let (Some(entries), Some(entry)) = (registry.upgrade(), expiring.upgrade())
                 && let Some(request) = entries.lock().await.get_mut(&owner)
                 && Arc::ptr_eq(&request.entry, &entry)
@@ -270,7 +259,6 @@ impl HelpRegistry {
 
     /// Subscribe before checking for an existing request so a flow cannot miss
     /// a takeover between checking the session and waiting for change.
-    #[cfg(unix)]
     pub(crate) async fn wait_for_takeover(&self, session: &SessionId) {
         let mut changes = self.subscribe();
         loop {
@@ -291,7 +279,6 @@ impl HelpRegistry {
         let mut entries = self.entries.lock().await;
         match entries.get_mut(session) {
             Some(request) => {
-                #[cfg(unix)]
                 request.claims.clear();
                 request.entry.mark_resolved(note);
                 self.announce_change();

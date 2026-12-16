@@ -41,6 +41,10 @@ url.workspace = true
 # The random epoch and seq base a `Playwright` boots worlds with; core already builds it.
 uuid.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+clack-private-fs.workspace = true
+tempfile.workspace = true
+
 [dev-dependencies]
 # Runner N (tests/support/js_runner.rs) runs the real prelude in the engine claw-sdk ships it
 # in, at the workspace pin claw-sdk's runtime uses. Dev-only: the crate itself never runs JS.

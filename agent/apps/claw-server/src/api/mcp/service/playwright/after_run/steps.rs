@@ -342,7 +342,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn stalled_tab_listing_still_publishes_all_host_children() -> anyhow::Result<()> {
         use crate::{

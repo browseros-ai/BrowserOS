@@ -31,6 +31,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 use tokio::fs;
+#[cfg(unix)]
 use tokio::io::AsyncWriteExt;
 
 /// The settings the host set, by name. A setting absent here is at its default.
@@ -491,6 +492,7 @@ fn saved_fallbacks(name: &str, set: &mut SetValues) -> bool {
     applied
 }
 
+#[cfg(unix)]
 /// Writes `set` to a temporary file and renames it over `file`, so the file is never half
 /// written: a crash leaves the old one or the new one. Mode 0600 keeps it private to Neo.
 async fn save(file: &Path, set: &SetValues) -> io::Result<()> {
@@ -520,6 +522,11 @@ async fn save(file: &Path, set: &SetValues) -> io::Result<()> {
         let _ = fs::remove_file(&temp).await;
     }
     written
+}
+
+#[cfg(not(unix))]
+async fn save(_file: &Path, _set: &SetValues) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// One line per change, with every setting whose value changed, from and to. No setting is a
