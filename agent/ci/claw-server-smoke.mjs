@@ -143,17 +143,14 @@ async function checkTools(flag, url) {
     const { tools } = await request('tools/list', {})
     const names = tools.map((tool) => tool.name)
     console.log(`CLAW_PLAYWRIGHT_RUN=${flag} tools/list`, names)
-    assert(names.includes('run'))
     if (flag === '0') {
+      assert(names.includes('run'))
       assert(names.includes('navigate') && names.includes('snapshot'))
       return
     }
-    const allowed = ['run', 'request_human_help', 'await_human_help', 'pursue']
-    assert(names.every((name) => allowed.includes(name)))
-    assert.match(
-      tools.find((tool) => tool.name === 'run').description,
-      /Playwright/,
-    )
+    assert.deepEqual(names, ['run'])
+    assert.match(tools[0].description, /Playwright/)
+    assert.match(tools[0].description, /neo\.awaitHelp\(/)
     const code = `await page.goto(${JSON.stringify(url)}); return await page.title()`
     for (let attempt = 0; attempt < 100; attempt++) {
       const result = await request('tools/call', {
@@ -171,6 +168,16 @@ async function checkTools(flag, url) {
       assert(!result.isError, text)
       assert.equal(JSON.parse(text.split('\n')[0]), title)
       console.log('run returned', title)
+      const help = await request('tools/call', {
+        name: 'run',
+        arguments: { code: "return await neo.awaitHelp('no-open-request')" },
+      })
+      assert(!help.isError, JSON.stringify(help.content))
+      assert.deepEqual(JSON.parse(help.content[0].text.split('\n')[0]), {
+        requestId: 'no-open-request',
+        status: 'timed_out',
+      })
+      console.log('neo.awaitHelp confirmed there was no open request')
       await checkFiles(request)
       return
     }
