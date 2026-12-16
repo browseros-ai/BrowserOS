@@ -182,10 +182,8 @@ const PURSUE_BINARY = join(DEBUG_DIR, 'examples/contract_pursue')
  * Cargo build.
  */
 export function buildRustServer(withPursue = false): void {
-  // The build and runtime use the same flag. Bake the default into the shared
-  // binary even when the caller's shell enabled Playwright.
-  const env = { ...process.env }
-  delete env.CLAW_PLAYWRIGHT_RUN
+  const buildEnv = { ...process.env }
+  delete buildEnv.CLAW_PLAYWRIGHT_RUN
   const build = Bun.spawnSync({
     cmd: [
       'cargo',
@@ -198,7 +196,7 @@ export function buildRustServer(withPursue = false): void {
       ...(withPursue ? ['--example', 'contract_pursue'] : []),
     ],
     cwd: MONOREPO_ROOT,
-    env,
+    env: buildEnv,
     stdout: 'inherit',
     stderr: 'inherit',
   })

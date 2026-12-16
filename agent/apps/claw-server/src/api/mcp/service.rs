@@ -3617,6 +3617,7 @@ mod tests {
                     mode,
                     Behavior {
                         tab_grouping,
+                        playwright_run: false,
                         ..Behavior::default()
                     },
                 )
@@ -3670,6 +3671,7 @@ mod tests {
                 mode,
                 Behavior {
                     tab_grouping: TabGrouping::Automatic,
+                    playwright_run: false,
                     ..Behavior::default()
                 },
             )

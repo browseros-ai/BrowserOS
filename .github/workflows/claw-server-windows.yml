@@ -6,6 +6,7 @@ on:
       - .github/workflows/claw-server-windows.yml
       - agent/ci/claw-server-smoke.mjs
       - agent/apps/claw-server/**
+      - agent/resources/skills/browserclaw/**
       - agent/crates/**
       - agent/Cargo.toml
       - agent/Cargo.lock
@@ -42,7 +43,7 @@ jobs:
           tests_that_the_recheck_reads_a_path_gone_by_now_as_upstreams_access_error
           allowed_missing_files_keep_upstreams_client_error
 
-      - name: Check desktop discovery over HTTP and stdio
+      - name: Check default run-only discovery and retired calls over HTTP and stdio
         working-directory: agent
         run: cargo test --release --locked --target x86_64-pc-windows-msvc -p claw-server --test routes playwright::discovery
 
@@ -62,6 +63,6 @@ jobs:
           if ($LASTEXITCODE) { throw 'Cannot unpack the browser archive' }
           7z x -y chrome.7z
 
-      - name: Check both catalogs, navigation, host calls and private files
+      - name: Check the default binary, kill switch, navigation, host calls and private files
         working-directory: agent
         run: node ci/claw-server-smoke.mjs target/x86_64-pc-windows-msvc/release/browseros-claw-server-rs.exe "$env:RUNNER_TEMP\Chrome-bin\chrome.exe"

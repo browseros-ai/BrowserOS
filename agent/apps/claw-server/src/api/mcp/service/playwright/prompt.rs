@@ -57,9 +57,27 @@ mod tests {
     use super::super::surface::removed_tool_reference;
     use super::*;
 
-    const SKILL: &str =
-        include_str!("../../../../../../../resources/skills/browserclaw/SKILL.playwright.md");
+    const SKILL: &str = include_str!("../../../../../../../resources/skills/browserclaw/SKILL.md");
     const PICTURE_GUIDANCE: &str = "To see a page, use `return await page.screenshot()` in run so its Buffer comes back as an image you can see. Do not convert it to base64 text.";
+
+    #[test]
+    fn published_skill_recognizes_run_and_shares_the_desktop_guide() -> anyhow::Result<()> {
+        let published = include_str!("../../../../../../../../skills/browseros-neo/SKILL.md");
+        let (intro, rest) = published
+            .split_once("## Connecting")
+            .ok_or_else(|| anyhow::anyhow!("missing connection check"))?;
+        let (connection, guide) = rest
+            .split_once("## Tasks and shared tabs")
+            .ok_or_else(|| anyhow::anyhow!("missing guide"))?;
+        assert!(
+            connection.contains(
+                "If BrowserOS neo offers you the `run` tool over MCP, you are connected."
+            )
+        );
+        assert_eq!(format!("{intro}## Tasks and shared tabs{guide}"), SKILL);
+        assert_eq!(removed_tool_reference(published), None);
+        Ok(())
+    }
 
     #[test]
     fn embedded_guide_and_ledger_match_the_tool_list() {
@@ -135,7 +153,6 @@ mod tests {
 
         for grouping in [TabGrouping::Automatic, TabGrouping::Explicit] {
             let behavior = Behavior {
-                playwright_run: true,
                 tab_grouping: grouping,
                 ..Behavior::defaults(ServerMode::Desktop)
             };

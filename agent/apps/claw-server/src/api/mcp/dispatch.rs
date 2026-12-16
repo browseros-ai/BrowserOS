@@ -858,6 +858,7 @@ mod tests {
                         mode,
                         Behavior {
                             tab_grouping,
+                            playwright_run: false,
                             ..Behavior::default()
                         },
                     )
@@ -889,6 +890,7 @@ mod tests {
         };
         let explicit = Behavior {
             tab_grouping: TabGrouping::Explicit,
+            playwright_run: false,
             ..Behavior::default()
         };
         let native = ProfileConnection::new().with_default_profile();

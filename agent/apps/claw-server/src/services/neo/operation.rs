@@ -1,7 +1,9 @@
 //! Only the tab identities and operation metadata used by claims and cockpit rows.
 //! Keep script data, page content and error text out of the host audit log.
 
+use super::methods::{Handler, Method};
 use serde::Deserialize;
+use serde_json::json;
 
 /// SDK metadata shared by replay ownership claims and redacted cockpit child rows.
 #[derive(Deserialize)]
@@ -48,10 +50,10 @@ enum OperationDelivery {
 
 impl RunOperation {
     /// A dropped callback has no result. Default to cancelled until it returns.
-    pub(crate) fn host(id: String, tool: &'static str, tab: Option<browseros_core::TabId>) -> Self {
+    pub(crate) fn host(id: String, method: &Method, tab: Option<browseros_core::TabId>) -> Self {
         Self {
             id,
-            name: OperationName::Host(tool.to_owned()),
+            name: OperationName::host(method),
             host_meta: None,
             tab_id: tab.map(|tab| tab.0),
             parent_id: None,
@@ -71,12 +73,21 @@ impl RunOperation {
         } else {
             OperationOutcome::Error
         });
-        self.host_meta = Some(crate::db::audit_log::result_meta(
-            result.is_none(),
-            false,
-            result.unwrap_or(&serde_json::Value::Null),
-            1,
-        ));
+        self.host_meta = Some(match &self.name {
+            OperationName::Host {
+                browser_method: Some(name),
+                ..
+            } => json!({
+                "isError": result.is_none(), "cancelled": false, "browserMethod": name,
+            })
+            .to_string(),
+            _ => crate::db::audit_log::result_meta(
+                result.is_none(),
+                false,
+                result.unwrap_or(&serde_json::Value::Null),
+                1,
+            ),
+        });
     }
 
     /// A field's protection and its runtime value are never part of this
@@ -93,7 +104,7 @@ impl RunOperation {
             | Op::Hover
             | Op::Close => true,
             Op::Read | Op::Screenshot | Op::Other => matches!(self.effect, OperationEffect::Read),
-            Op::Host(_) | Op::Fill | Op::Press | Op::Select => false,
+            _ => false,
         }
     }
 
@@ -127,7 +138,10 @@ impl RunOperation {
 #[derive(Deserialize)]
 pub enum OperationName {
     #[serde(skip)]
-    Host(String),
+    Host {
+        tool: String,
+        browser_method: Option<String>,
+    },
     #[serde(rename = "page.goto", alias = "frame.goto")]
     Navigate,
     #[serde(rename = "context.newPage", alias = "task.newPage")]
@@ -144,15 +158,43 @@ pub enum OperationName {
         alias = "page.mouse.click"
     )]
     Click,
+    #[serde(rename = "mouse.click")]
+    MouseClick,
+    #[serde(rename = "mouse.wheel", alias = "locator.scrollIntoViewIfNeeded")]
+    Scroll,
+    #[serde(rename = "locator.dragTo")]
+    Drag,
+    #[serde(rename = "locator.check")]
+    Check,
+    #[serde(rename = "locator.uncheck")]
+    Uncheck,
+    #[serde(rename = "dialog.accept")]
+    DialogAccept,
+    #[serde(rename = "dialog.dismiss")]
+    DialogDismiss,
+    #[serde(rename = "locator.setInputFiles")]
+    Upload,
+    #[serde(rename = "page.pdf")]
+    Pdf,
+    #[serde(rename = "download.saveAs")]
+    Download,
+    #[serde(rename = "neo.solveCaptcha")]
+    Captcha,
     #[serde(
         rename = "locator.fill",
         alias = "locator.type",
         alias = "locator.pressSequentially",
+        alias = "keyboard.type",
+        alias = "keyboard.insertText",
         alias = "page.keyboard.type",
         alias = "page.keyboard.insertText"
     )]
     Fill,
-    #[serde(rename = "locator.press", alias = "page.keyboard.press")]
+    #[serde(
+        rename = "locator.press",
+        alias = "page.keyboard.press",
+        alias = "keyboard.press"
+    )]
     Press,
     #[serde(rename = "locator.hover", alias = "locator.focus")]
     Hover,
@@ -162,6 +204,21 @@ pub enum OperationName {
         rename = "page.title",
         alias = "page.content",
         alias = "page.snapshot",
+        alias = "page.ariaSnapshot",
+        alias = "page.ariaSnapshotJSON",
+        alias = "locator.ariaSnapshot",
+        alias = "locator.ariaSnapshotJSON",
+        alias = "locator.allInnerTexts",
+        alias = "locator.allTextContents",
+        alias = "locator.getAttribute",
+        alias = "locator.innerHTML",
+        alias = "locator.inputValue",
+        alias = "locator.isVisible",
+        alias = "locator.isHidden",
+        alias = "locator.isChecked",
+        alias = "locator.isEditable",
+        alias = "locator.isEnabled",
+        alias = "locator.isDisabled",
         alias = "locator.innerText",
         alias = "locator.textContent",
         alias = "locator.count",
@@ -169,7 +226,11 @@ pub enum OperationName {
         alias = "locator.evaluate"
     )]
     Read,
-    #[serde(rename = "page.screenshot", alias = "locator.screenshot")]
+    #[serde(
+        rename = "page.screenshot",
+        alias = "locator.screenshot",
+        alias = "page.saveScreenshot"
+    )]
     Screenshot,
     #[serde(rename = "page.close")]
     Close,
@@ -178,16 +239,34 @@ pub enum OperationName {
 }
 
 impl OperationName {
+    fn host(method: &Method) -> Self {
+        Self::Host {
+            tool: method.tool.to_owned(),
+            browser_method: matches!(method.handler, Handler::Browser(_))
+                .then(|| method.name.to_owned()),
+        }
+    }
+
     #[must_use]
     pub fn audit_name(&self) -> &str {
         match self {
-            Self::Host(tool) => tool,
+            Self::Host { tool, .. } => tool,
             Self::Navigate => "nav.goto",
             Self::NewPage => "pages.newPage",
             Self::Back => "nav.back",
             Self::Forward => "nav.forward",
             Self::Reload => "nav.reload",
-            Self::Click => "input.click",
+            Self::Click | Self::MouseClick => "input.click",
+            Self::Scroll => "input.scroll",
+            Self::Drag => "input.drag",
+            Self::Check => "input.check",
+            Self::Uncheck => "input.uncheck",
+            Self::DialogAccept => "dialog.accept",
+            Self::DialogDismiss => "dialog.dismiss",
+            Self::Upload => "upload",
+            Self::Pdf => "pdf",
+            Self::Download => "download",
+            Self::Captcha => "solve_captcha",
             Self::Fill => "input.fill",
             Self::Press => "input.press",
             Self::Hover => "input.hover",
@@ -220,7 +299,7 @@ impl From<neo_trace::OperationRow> for RunOperation {
             parent_id: row.parent.map(|id| id.to_string()),
             host_meta: None,
             name: match super::methods::by_name(&row.name) {
-                Some(method) => OperationName::Host(method.tool.to_owned()),
+                Some(method) => OperationName::host(method),
                 None => OperationName::deserialize(serde_json::Value::String(row.name))
                     .unwrap_or(OperationName::Other),
             },

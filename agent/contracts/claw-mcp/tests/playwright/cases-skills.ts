@@ -147,7 +147,7 @@ export function skillServer(
     const server = await startRustServer(ctx.browser.cdpPort, {
       env: {
         BROWSERCLAW_DIR: root,
-        CLAW_PLAYWRIGHT_RUN: surface === 'playwright' ? '1' : '0',
+        CLAW_PLAYWRIGHT_RUN: surface === 'catalog' ? '0' : undefined,
         CLAW_SERVER_ULTRAFAST: ultrafast ? '1' : undefined,
         CLAW_DECISIONS_URL: 'disabled',
       },

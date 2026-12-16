@@ -48,7 +48,10 @@ async fn test_app_with(ultrafast: bool) -> anyhow::Result<TestApp> {
         dev_mode: false,
         native: Default::default(),
         mode: Default::default(),
-        behavior: Default::default(),
+        behavior: claw_server::config::Behavior {
+            playwright_run: false,
+            ..Default::default()
+        },
         behavior_ignored: Vec::new(),
     });
     let state = AppState::new_with_home(config, dir.path().join("home")).await?;

@@ -20,8 +20,6 @@ struct Row {
     replacement: Replacement,
 }
 
-/// Reachable statuses all give the tested example. Dropped and temporarily
-/// disabled actions give a reason. Only planned actions name a future method.
 #[derive(Deserialize)]
 #[serde(tag = "status", rename_all = "kebab-case")]
 enum Replacement {
@@ -32,13 +30,8 @@ enum Replacement {
         #[cfg(test)]
         snippet: String,
     },
-    Planned {
-        method: String,
-    },
     #[serde(alias = "off-for-now")]
-    Dropped {
-        reason: String,
-    },
+    Dropped { reason: String },
 }
 
 #[cfg(test)]
@@ -101,9 +94,6 @@ pub(super) fn refusal(name: &str, args: Option<&JsonObject>) -> String {
             }
             hint
         }
-        Replacement::Planned { method } => {
-            format!("{method} is planned for run and is not available yet.")
-        }
         Replacement::Dropped { reason } => reason.clone(),
     }
 }
@@ -163,9 +153,6 @@ mod tests {
                             !example.contains('\n') && !snippet.trim().is_empty(),
                             "{tool}"
                         );
-                    }
-                    Replacement::Planned { method } => {
-                        assert!(method.starts_with("neo.") && method.len() > 4, "{tool}")
                     }
                     Replacement::Dropped { reason } => {
                         assert!(!reason.trim().is_empty(), "{tool}");

@@ -322,7 +322,7 @@ impl HostHandler for RunHost {
             }
             let method = methods::by_name(name).ok_or("Unknown host method")?;
             let id = operation.id().to_string();
-            let step = RunOperation::host(id.clone(), method.tool, tabs.first().copied());
+            let step = RunOperation::host(id.clone(), method, tabs.first().copied());
             self.steps
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)

@@ -82,12 +82,12 @@ function findEntry(pages: readonly CaptchaPage[], raw: string) {
 
 /**
  * A local MCP endpoint with the server's tool surface and canned answers, so the runner can be
- * proven without a browser. `sdk` answers `run` scripts by their step tag; `claw-server` answers
+ * proven without a browser. The SDK and desktop answer `run` by step tag. Hosted claw-server answers
  * `tabs`, `evaluate_in_page` and `solve_captcha` by their probe tags.
  */
 export async function startStubMcp(options: {
   scenario: Scenario
-  server?: Server
+  server?: Server | 'desktop'
   pages?: readonly CaptchaPage[]
   bodyText?: string
 }) {
@@ -275,11 +275,11 @@ export async function startStubMcp(options: {
   }
 
   const tools =
-    server === 'sdk'
+    server !== 'claw-server'
       ? [
           {
             name: 'run',
-            description: `Runs Playwright JavaScript.\n\nSDK methods:\n- neo.createTask(name) → Task${missing ? '' : `\n- ${SDK_SOLVE_DESCRIPTION}`}`,
+            description: `Runs Playwright JavaScript.\n\nSDK methods:\n- neo.createTask(name) → Task${server === 'desktop' ? '\n- neo.saveSkill(input)' : ''}${missing ? '' : `\n- ${SDK_SOLVE_DESCRIPTION}`}`,
             inputSchema: { type: 'object' },
           },
         ]
@@ -335,7 +335,7 @@ export async function startStubMcp(options: {
         return reply({ code: -32601 })
       const { name, arguments: args } = rpc.params
       return reply(
-        server === 'sdk'
+        server !== 'claw-server'
           ? sdkCall(session, name, args)
           : clawCall(session, name, args),
       )

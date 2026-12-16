@@ -67,7 +67,10 @@ async fn app(clocks: Clocks) -> anyhow::Result<App> {
             asserted: false,
         },
         mode: ServerMode::Desktop,
-        behavior: Behavior::defaults(ServerMode::Desktop),
+        behavior: Behavior {
+            playwright_run: false,
+            ..Behavior::default()
+        },
         behavior_ignored: Vec::new(),
     });
     let state = AppState::new_with_home(config, dir.path().join("home")).await?;

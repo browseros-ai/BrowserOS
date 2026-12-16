@@ -45,7 +45,7 @@ impl Stdio {
         Ok(peer)
     }
 
-    async fn list(&mut self, request: &Value) -> anyhow::Result<Value> {
+    async fn request(&mut self, request: &Value) -> anyhow::Result<Value> {
         self.client
             .write_all(format!("{request}\n").as_bytes())
             .await?;
@@ -67,7 +67,7 @@ async fn desktop(native: NativeCapabilities, worker: bool) -> anyhow::Result<Tes
     Ok(app)
 }
 
-fn assert_only_run(reply: &Value, help: bool, pursue: bool) -> anyhow::Result<()> {
+fn assert_only_run(reply: &Value, help: bool, ultrafast: bool, pursue: bool) -> anyhow::Result<()> {
     let tools = reply["result"]["tools"]
         .as_array()
         .ok_or_else(|| anyhow::anyhow!("tools missing: {reply}"))?;
@@ -80,6 +80,7 @@ fn assert_only_run(reply: &Value, help: bool, pursue: bool) -> anyhow::Result<()
         ("neo.requestHelp(", help),
         ("neo.awaitHelp(", help),
         ("neo.pursue(", pursue),
+        ("neo.runSkill(", ultrafast),
     ] {
         assert_eq!(
             description.contains(method),
@@ -91,7 +92,11 @@ fn assert_only_run(reply: &Value, help: bool, pursue: bool) -> anyhow::Result<()
 }
 
 #[tokio::test]
-async fn list_and_admission_agree_for_every_desktop_gate_combination() -> anyhow::Result<()> {
+async fn default_desktop_lists_only_run_and_refuses_cached_calls_at_every_gate()
+-> anyhow::Result<()> {
+    let ledger: std::collections::BTreeMap<String, Vec<Value>> = serde_json::from_str(
+        include_str!("../../../../resources/skills/browserclaw/run-coverage.json"),
+    )?;
     for native in [
         NativeCapabilities::default(),
         NativeCapabilities::from_browseros_version(Some("0.51.1.2")),
@@ -110,7 +115,7 @@ async fn list_and_admission_agree_for_every_desktop_gate_combination() -> anyhow
                 let pursue = ultrafast && worker;
                 let modern =
                     stateless_mcp_request(&app.router, "tools/list", json!({}), None).await?;
-                assert_only_run(&modern, help, pursue)?;
+                assert_only_run(&modern, help, ultrafast, pursue)?;
 
                 let list = json!({ "jsonrpc": "2.0", "id": index+2, "method": "tools/list", "params": {} });
                 let (status, _, legacy) = request_json_with_headers(
@@ -122,32 +127,58 @@ async fn list_and_admission_agree_for_every_desktop_gate_combination() -> anyhow
                 )
                 .await?;
                 assert_eq!(status, StatusCode::OK, "{legacy}");
-                assert_only_run(&legacy, help, pursue)?;
+                assert_only_run(&legacy, help, ultrafast, pursue)?;
 
                 let mut stdio = Stdio::open(&app).await?;
-                assert_only_run(&stdio.list(&list).await?, help, pursue)?;
+                assert_only_run(&stdio.request(&list).await?, help, ultrafast, pursue)?;
                 assert!(stdio.server.service().get_tool("run").is_some());
-                for (tool, arguments, method) in retired_host_calls() {
+                for name in ["setViewport", "unknown"] {
+                    assert!(stdio.server.service().get_tool(name).is_none());
+                }
+                for (offset, (tool, rows)) in
+                    ledger.iter().filter(|(name, _)| *name != "run").enumerate()
+                {
                     assert!(stdio.server.service().get_tool(tool).is_none(), "{tool}");
-                    let refusal = stateless_mcp_request(
+                    let hint = rows[0]["example"]
+                        .as_str()
+                        .or_else(|| rows[0]["reason"].as_str())
+                        .context("missing replacement or reason")?;
+                    let params = json!({"name":tool, "arguments":{}});
+                    let call = json!({"jsonrpc":"2.0", "id":100*(index+1)+offset, "method":"tools/call", "params":params});
+                    let modern =
+                        stateless_mcp_request(&app.router, "tools/call", params, None).await?;
+                    let (status, _, legacy) = request_json_with_headers(
                         &app.router,
-                        "tools/call",
-                        json!({"name":tool, "arguments":arguments}),
-                        None,
+                        "POST",
+                        "/mcp",
+                        Some(call.clone()),
+                        &[("mcp-session-id", &session)],
                     )
                     .await?;
-                    assert_eq!(refusal["result"]["isError"], true, "{refusal}");
-                    assert!(
-                        refusal["result"]["content"][0]["text"]
-                            .as_str()
-                            .is_some_and(|text| text.contains(method)),
-                        "{refusal}"
-                    );
-                    assert!(
-                        refusal["result"]["_meta"]["com.browseros.neo/session"].is_null(),
-                        "{refusal}"
-                    );
+                    assert_eq!(status, StatusCode::OK, "{legacy}");
+                    for refusal in [modern, legacy, stdio.request(&call).await?] {
+                        let result = &refusal["result"];
+                        assert_eq!(result["isError"], true, "{refusal}");
+                        assert!(
+                            result["content"][0]["text"]
+                                .as_str()
+                                .is_some_and(|text| text.contains(hint)),
+                            "{tool}: {refusal}"
+                        );
+                        assert!(
+                            result["_meta"]["com.browseros.neo/session"].is_null(),
+                            "{refusal}"
+                        );
+                    }
                 }
+                assert!(
+                    app.state
+                        .audit_log
+                        .list_tasks(Default::default())
+                        .await?
+                        .tasks
+                        .is_empty()
+                );
                 // Only the old HTTP handshake registers a session. Listing tools and
                 // refusing calls must leave that session untouched and create no new one.
                 assert_eq!(app.state.sessions.count().await, 1);
@@ -229,7 +260,7 @@ async fn connected_clients_hear_each_gate_change_without_reconnecting() -> anyho
             LIST_CHANGED
         );
         let list = json!({ "jsonrpc":"2.0", "id": index+2, "method":"tools/list", "params":{} });
-        assert_only_run(&stdio.list(&list).await?, help, ultrafast)?;
+        assert_only_run(&stdio.request(&list).await?, help, ultrafast, ultrafast)?;
     }
     stdio.server.cancel().await?;
     Ok(())

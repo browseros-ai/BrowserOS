@@ -369,21 +369,25 @@ mod tests {
             .set_session_for_testing(current_session(connection))
             .await;
 
-        let tools = [
-            "request_human_help",
-            "await_human_help",
-            "pursue",
-            "save_skill",
-            "mark_skill_run",
+        let methods = [
+            ("neo.requestHelp", "request_human_help"),
+            ("neo.awaitHelp", "await_human_help"),
+            ("neo.pursue", "pursue"),
+            ("neo.saveSkill", "save_skill"),
+            ("neo.markSkillRun", "mark_skill_run"),
+            ("neo.openWindow", "windows"),
         ];
-        let operations = tools.map(|name| {
-            let tab = matches!(name, "request_human_help" | "pursue").then_some(TabId(101));
-            let mut op = RunOperation::host(name.into(), name, tab);
+        let mut operations = Vec::new();
+        for (name, _) in methods {
+            let method = crate::services::neo::methods::by_name(name)
+                .ok_or_else(|| anyhow::anyhow!("unregistered method {name}"))?;
+            let tab = matches!(name, "neo.requestHelp" | "neo.pursue").then_some(TabId(101));
+            let mut op = RunOperation::host(name.into(), method, tab);
             op.finish_host(Some(
                 &json!({"requestId":"private-id", "note":"private-note"}),
             ));
-            op
-        });
+            operations.push(op);
+        }
         let parent = call.dispatch_id;
         tokio::time::pause();
         let before = tokio::time::Instant::now();
@@ -426,13 +430,18 @@ mod tests {
         assert_eq!(run.dispatch_id.as_deref(), Some(parent.as_str()));
         assert_eq!(
             rows.len(),
-            tools.len(),
+            methods.len(),
             "all host calls must survive a browser timeout"
         );
-        for (row, tool) in rows.iter().rev().zip(tools) {
+        for (row, (_, tool)) in rows.iter().rev().zip(methods) {
             assert_eq!(row.tool_name, tool);
             assert_eq!(row.parent_dispatch_id.as_deref(), Some(parent.as_str()));
             assert_eq!(row.args_json.as_deref(), Some(r#"["[redacted]"]"#));
+            if tool == "windows" {
+                let meta: serde_json::Value =
+                    serde_json::from_str(row.result_meta.as_deref().unwrap_or_default())?;
+                assert_eq!(meta["browserMethod"], "neo.openWindow");
+            }
             assert!(
                 !row.result_meta
                     .as_deref()
@@ -471,6 +480,32 @@ mod tests {
         for url in ["about:blank", "file:///private/doc.txt", "not a URL"] {
             assert_eq!(site_host(url), None);
         }
+    }
+
+    #[test]
+    fn replay_uses_registered_sdk_wire_names_and_redacts_unknown_calls() -> anyhow::Result<()> {
+        for (wire, tool) in [
+            ("page.ariaSnapshot", "read"),
+            ("locator.ariaSnapshot", "read"),
+            ("mouse.click", "input.click"),
+            ("mouse.wheel", "input.scroll"),
+            ("keyboard.press", "input.press"),
+            ("keyboard.type", "input.fill"),
+            ("keyboard.insertText", "input.fill"),
+            ("locator.check", "input.check"),
+            ("locator.uncheck", "input.uncheck"),
+            ("locator.dragTo", "input.drag"),
+            ("locator.setInputFiles", "upload"),
+            ("page.pdf", "pdf"),
+            ("dialog.accept", "dialog.accept"),
+            ("dialog.dismiss", "dialog.dismiss"),
+            ("private-script-method", "sdk.operation"),
+        ] {
+            let op = operation("op", None, wire)?;
+            assert_eq!(op.name.audit_name(), tool, "{wire}");
+            assert!(!op.permits_journal(), "do not admit new writes: {wire}");
+        }
+        Ok(())
     }
 
     #[test]

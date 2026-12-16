@@ -94,7 +94,10 @@ fn config_for(dir: &Path) -> Arc<Config> {
         dev_mode: false,
         native: Default::default(),
         mode: Default::default(),
-        behavior: Default::default(),
+        behavior: claw_server::config::Behavior {
+            playwright_run: false,
+            ..Default::default()
+        },
         behavior_ignored: Vec::new(),
     })
 }

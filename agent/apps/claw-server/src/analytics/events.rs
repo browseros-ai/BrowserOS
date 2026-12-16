@@ -1241,7 +1241,14 @@ mod tests {
             }))
         );
 
-        for tool_name in SERVER_TOOL_NAMES {
+        for tool_name in SERVER_TOOL_NAMES.into_iter().chain([
+            "run",
+            "tab_groups",
+            "windows",
+            "tabs",
+            "browser_profiles",
+            "history",
+        ]) {
             assert_eq!(
                 AGENT_SESSION_TOOL_USAGE.sanitize(&json!({
                     "client_name": "Codex",
@@ -1261,7 +1268,13 @@ mod tests {
             );
         }
 
-        for tool_name in ["unknown", "https://private.example", "user@example.com"] {
+        for tool_name in [
+            "unknown",
+            "neo.pursue",
+            "input.fill",
+            "https://private.example",
+            "user@example.com",
+        ] {
             assert_eq!(
                 AGENT_SESSION_TOOL_USAGE.sanitize(&json!({
                     "client_name": "Codex",
@@ -1468,24 +1481,24 @@ mod tests {
     }
 
     #[test]
-    fn daily_tool_calls_keep_pursue_named_and_unknown_tools_bucketed() {
+    fn daily_tool_calls_keep_run_and_pursue_named_and_unknown_tools_bucketed() {
         let sanitized = TOOL_CALLS_DAILY.sanitize(&json!({
             "day": "2026-11-10",
-            "total_calls": 3,
+            "total_calls": 4,
             "error_calls": 0,
-            "distinct_tools": 2,
-            "by_tool": { "pursue": 2, "unknown_tool": 1 },
-            "by_client": { "Codex": 3 }
+            "distinct_tools": 3,
+            "by_tool": { "run": 1, "pursue": 2, "unknown_tool": 1 },
+            "by_client": { "Codex": 4 }
         }));
         assert_eq!(
             sanitized,
             Some(json!({
                 "day": "2026-11-10",
-                "total_calls": 3,
+                "total_calls": 4,
                 "error_calls": 0,
-                "distinct_tools": 2,
-                "by_tool": { "pursue": 2, "other": 1 },
-                "by_client": { "codex": 3 }
+                "distinct_tools": 3,
+                "by_tool": { "run": 1, "pursue": 2, "other": 1 },
+                "by_client": { "codex": 4 }
             }))
         );
     }

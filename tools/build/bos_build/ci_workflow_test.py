@@ -1646,7 +1646,7 @@ class ReleaseIntegrityWorkflowTest(unittest.TestCase):
         "macos_arch": ("choice", ["universal", "arm64"], "universal"),
         "linux_arch": ("choice", ["all", "x64", "arm64"], "all"),
         "publication": ("choice", ["alpha", "draft-only"], "alpha"),
-        "playwright_run": ("boolean", None, False),
+        "playwright_run": ("boolean", None, True),
     }
     NEO_ALPHA = "${{ needs.preflight.outputs.publication == 'alpha' }}"
     NEO_DRAFT_ONLY = "${{ needs.preflight.outputs.publication == 'draft-only' }}"
@@ -2028,15 +2028,17 @@ class ReleaseIntegrityWorkflowTest(unittest.TestCase):
                 self.assertIn("component|suite", validate["run"])
                 self.assertIn("inputs.state_owner != 'suite'", reflect["if"])
 
-    def test_claw_server_builds_default_to_playwright_off(self):
+    def test_claw_server_builds_default_to_playwright(self):
         workflow = self.load_workflow("release-claw-server.yml")
         triggers = workflow.get("on", workflow.get(True))
         for trigger in ("workflow_dispatch", "workflow_call"):
             with self.subTest(trigger=trigger):
                 spec = triggers[trigger]["inputs"]["playwright_run"]
                 self.assertEqual(spec["type"], "boolean")
-                self.assertIs(spec["default"], False)
+                self.assertIs(spec["default"], True)
 
+        nightly = self.load_workflow("nightly-macos-browserclaw.yml")
+        self.assertIs(nightly["jobs"]["prepare-claw-server"]["with"]["playwright_run"], True)
         for job, name in (
             ("build", "Build BrowserClaw server"),
             ("publish-versioned", "Upload immutable BrowserClaw server resources"),
@@ -2045,10 +2047,10 @@ class ReleaseIntegrityWorkflowTest(unittest.TestCase):
                 step = self.named_step(workflow, job, name)
                 self.assertEqual(
                     step["env"]["CLAW_PLAYWRIGHT_RUN"],
-                    "${{ inputs.playwright_run && '1' || '0' }}",
+                    "${{ (github.event_name == 'push' || inputs.playwright_run) && '1' || '0' }}",
                 )
 
-    def test_claw_server_preflight_rejects_playwright_with_ota(self):
+    def test_claw_server_preflight_requires_playwright_with_ota(self):
         workflow = self.load_workflow("release-claw-server.yml")
         step = self.named_step(workflow, "prepare", "Validate lifecycle inputs")
         self.assertEqual(step["env"]["PLAYWRIGHT_RUN"], "${{ inputs.playwright_run }}")
@@ -2079,24 +2081,24 @@ class ReleaseIntegrityWorkflowTest(unittest.TestCase):
                     capture_output=True,
                     text=True,
                 )
-                if playwright_run == publish_ota == "true":
+                if playwright_run == "false" and publish_ota == "true":
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn(
-                        "playwright_run cannot be combined with publish_ota", result.stdout
+                        "publish_ota requires playwright_run", result.stdout
                     )
                     self.assertFalse(output.exists())
                 else:
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertEqual(output.read_text(encoding="utf-8"), "mode=build\n")
 
-    def test_claw_server_playwright_build_cannot_finalize_in_the_same_run(self):
+    def test_claw_server_catalog_build_cannot_finalize_in_the_same_run(self):
         jobs = self.load_workflow("release-claw-server.yml")["jobs"]
         self.assertEqual(
             " ".join(jobs["finalize"]["if"].split()),
             "${{ always() && needs.prepare.result == 'success' "
             "&& (needs.prepare.outputs.mode == 'finalize' "
             "|| (needs.prepare.outputs.mode == 'build' && inputs.defer_finalize != true "
-            "&& inputs.playwright_run != true && needs.publish-versioned.result == 'success')) }}",
+            "&& (github.event_name == 'push' || inputs.playwright_run) && needs.publish-versioned.result == 'success')) }}",
         )
 
     def test_claw_server_recovery_requires_the_requested_playwright_mode(self):
@@ -2720,7 +2722,7 @@ class NeoReleaseSelectionTest(unittest.TestCase):
                 "macos_arch": "universal",
                 "linux_arch": "all",
                 "platforms": "all",
-                "playwright_run": "false",
+                "playwright_run": "true",
                 "publication": "alpha",
             },
         )
@@ -2738,7 +2740,7 @@ class NeoReleaseSelectionTest(unittest.TestCase):
                 "macos_arch": "arm64",
                 "linux_arch": "all",
                 "platforms": "macos",
-                "playwright_run": "false",
+                "playwright_run": "true",
                 "publication": "draft-only",
             },
         )
@@ -2792,13 +2794,13 @@ class NeoReleaseSelectionTest(unittest.TestCase):
                 self.assertIn("::error::", result.stdout)
                 self.assertEqual(outputs, {})
 
-    def test_preflight_forwards_playwright_opt_in_to_the_server(self):
+    def test_preflight_forwards_draft_catalog_opt_out_to_the_server(self):
         result, outputs = self.run_selection(
-            "macos", "arm64", "draft-only", playwright_run=True
+            "macos", "arm64", "draft-only", playwright_run=False
         )
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(outputs["playwright_run"], "true")
+        self.assertEqual(outputs["playwright_run"], "false")
         jobs = self.neo["jobs"]
         self.assertEqual(
             jobs["preflight"]["outputs"]["playwright_run"],
@@ -2809,13 +2811,13 @@ class NeoReleaseSelectionTest(unittest.TestCase):
             "${{ needs.preflight.outputs.playwright_run == 'true' }}",
         )
 
-    def test_preflight_rejects_playwright_for_alpha_publication(self):
+    def test_preflight_requires_playwright_for_alpha_publication(self):
         result, outputs = self.run_selection(
-            "macos", "arm64", "alpha", playwright_run=True
+            "macos", "arm64", "alpha", playwright_run=False
         )
 
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("playwright_run requires publication=draft-only", result.stdout)
+        self.assertIn("publication=alpha requires playwright_run", result.stdout)
         self.assertEqual(outputs, {})
 
     def finalize_runs(
@@ -3146,7 +3148,7 @@ class DeferredComponentAttachmentTest(unittest.TestCase):
         drop=None,
         alter=None,
         json_fails=False,
-        playwright_run="false",
+        playwright_run="true",
     ):
         step = self.script(
             "release-claw-server.yml", "publish-versioned", "Attach zips to private draft"
@@ -3257,16 +3259,16 @@ class DeferredComponentAttachmentTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual([call["command"] for call in calls], ["upload"])
 
-    def test_playwright_server_cannot_attach_to_a_public_release(self):
+    def test_catalog_server_cannot_attach_to_a_public_release(self):
         result, calls = self.run_server(
-            (False, self.SOURCE), defer="false", reservation="tag", playwright_run="true"
+            (False, self.SOURCE), defer="false", reservation="tag", playwright_run="false"
         )
 
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Cannot attach Playwright builds to a public release", result.stdout)
+        self.assertIn("Cannot attach catalog builds to a public release", result.stdout)
         self.assertEqual(calls, [])
 
-    def test_claw_server_finalize_rejects_playwright_enabled_zips(self):
+    def test_claw_server_finalize_requires_run_only_zips(self):
         workflow = yaml.safe_load(
             (WORKFLOW_DIR / "release-claw-server.yml").read_text(encoding="utf-8")
         )
@@ -3306,10 +3308,10 @@ class DeferredComponentAttachmentTest(unittest.TestCase):
                         "VERSION": "1.2.3",
                     },
                 )
-                if mode == "1":
+                if mode != "1":
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn(
-                        "cannot finalize a Playwright-enabled BrowserClaw server", result.stderr
+                        "only a run-only BrowserClaw server can be finalized", result.stderr
                     )
                 else:
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

@@ -2,6 +2,10 @@
  * suite's private browser, including changes visible only on the next run. */
 import { expect } from 'bun:test'
 import assert from 'node:assert/strict'
+import {
+  describeStep,
+  isBehindTheScenes,
+} from '../../../../apps/claw-app/lib/step-sentences'
 import { expectError, expectOk, waitUntil } from '../helpers'
 import { McpSession } from '../mcp-client'
 import { startRustServer } from '../rust-server'
@@ -614,8 +618,20 @@ export const browserCases: ContractCase[] = [
         await neo.recentHistory()
         return true`
       expect(await runValue({ mcp }, code)).toBe(true)
-      for (const tool of ['tab_groups', 'tabs', 'windows', 'history']) {
-        await checkHostChild(ctx.server, mcp, tool, [title, url])
+      for (const [tool, sentence, hidden] of [
+        ['tab_groups', 'Created a tab group', false],
+        ['tabs', 'Switched tabs', false],
+        ['windows', 'Checked the open windows', true],
+        ['history', 'Looked through your browsing history', false],
+      ] as const) {
+        const { dispatches } = await checkHostChild(ctx.server, mcp, tool, [
+          title,
+          url,
+        ])
+        assert(Array.isArray(dispatches))
+        const child = dispatches.find((row) => row.toolName === tool)
+        expect(describeStep(child)).toBe(sentence)
+        expect(isBehindTheScenes(child)).toBe(hidden)
       }
     },
   },

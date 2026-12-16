@@ -8,10 +8,8 @@ use crate::{
 };
 use harness_integrations::SkillSpec;
 
-// The signed resource path belongs to the catalog guide. Playwright always uses the
-// copy embedded in the same binary that serves its tools.
-const EMBEDDED_SKILL: &str =
-    include_str!("../../../../../resources/skills/browserclaw/SKILL.playwright.md");
+const EMBEDDED_PLAYWRIGHT_GUIDE: &str =
+    include_str!("../../../../../resources/skills/browserclaw/SKILL.md");
 
 /// The guide's promises of server-made tab groups, and what explicit grouping says instead.
 ///
@@ -56,7 +54,7 @@ pub(super) fn skills(tab_grouping: TabGrouping) -> AppResult<ManagedSkills> {
 }
 
 fn load_skill(tab_grouping: TabGrouping) -> AppResult<SkillSpec> {
-    let content = with_tab_grouping(EMBEDDED_SKILL.to_string(), tab_grouping);
+    let content = with_tab_grouping(EMBEDDED_PLAYWRIGHT_GUIDE.to_string(), tab_grouping);
     parse_browserclaw_skill(content).map_err(|error| {
         AppError::Internal(format!(
             "embedded Playwright skill failed validation: {error}"
@@ -125,7 +123,7 @@ mod tests {
     /// would silently keep it in the explicit-grouping install.
     #[test]
     fn the_guide_still_contains_each_group_promise_that_gets_removed() {
-        let content = EMBEDDED_SKILL;
+        let content = EMBEDDED_PLAYWRIGHT_GUIDE;
         for (promise, _) in SKILL_GROUP_PROMISES {
             assert_eq!(content.matches(promise).count(), 1, "{promise}");
         }
@@ -144,14 +142,14 @@ mod tests {
         assert!(content.contains("neo.createTask"));
         assert!(content.contains("Preserve useful pages when the task ends."));
         let automatic = load_skill(TabGrouping::Automatic)?;
-        assert_eq!(automatic.content(), EMBEDDED_SKILL);
+        assert_eq!(automatic.content(), EMBEDDED_PLAYWRIGHT_GUIDE);
         Ok(())
     }
 
     /// Both edits match the shipped guide exactly, so a reword would silently drop pursue.
     #[test]
     fn the_guide_still_holds_what_ultrafast_rewrites() {
-        let content = EMBEDDED_SKILL;
+        let content = EMBEDDED_PLAYWRIGHT_GUIDE;
         assert_eq!(content.matches(SKILL_RUN_FIRST.0).count(), 1);
         assert_eq!(content.matches(SKILL_PURSUE_ANCHOR).count(), 1);
         assert_eq!(content.matches("\ndescription: ").count(), 1);
@@ -176,7 +174,7 @@ mod tests {
     #[test]
     fn the_guide_outside_its_optional_delegation_section_stays_as_it_was()
     -> Result<(), Box<dyn std::error::Error>> {
-        let content = EMBEDDED_SKILL;
+        let content = EMBEDDED_PLAYWRIGHT_GUIDE;
         let start = content
             .find(ROOT_ULTRAFAST_HEADING)
             .ok_or("no ultrafast section")?;
@@ -238,7 +236,7 @@ mod tests {
     #[test]
     fn harness_skills_embedded_resource_is_a_self_contained_operating_guide()
     -> Result<(), Box<dyn std::error::Error>> {
-        let content = EMBEDDED_SKILL;
+        let content = EMBEDDED_PLAYWRIGHT_GUIDE;
         assert!(content.starts_with("---\nname: browseros-neo\n"));
         assert!(content.contains("description:"));
         assert!(content.contains("Use BrowserOS neo for work on websites"));

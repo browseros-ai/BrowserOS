@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 fn behavior_with_overlay() -> Behavior {
     Behavior {
         working_overlay: true,
+        playwright_run: false,
         ..Behavior::defaults(ServerMode::Desktop)
     }
 }

@@ -240,7 +240,7 @@ export async function validateCompiledBinary(
     )
   }
   const value = playwrightRun ?? ''
-  const expectedPlaywrightRun = /^\p{White_Space}*$/u.test(value) ? '0' : value
+  const expectedPlaywrightRun = /^\p{White_Space}*$/u.test(value) ? '1' : value
   if (expectedPlaywrightRun !== '0' && expectedPlaywrightRun !== '1') {
     throw new Error('CLAW_PLAYWRIGHT_RUN must be 0, 1, or unset')
   }

@@ -53,7 +53,14 @@ const ULTRAFAST_DESKTOP: Setup = Setup {
 };
 
 async fn test_app(setup: Setup) -> anyhow::Result<TestApp> {
-    test_app_with_behavior(setup, Behavior::defaults(setup.mode)).await
+    test_app_with_behavior(
+        setup,
+        Behavior {
+            playwright_run: false,
+            ..Behavior::defaults(setup.mode)
+        },
+    )
+    .await
 }
 
 async fn test_app_with_behavior(setup: Setup, behavior: Behavior) -> anyhow::Result<TestApp> {

@@ -126,11 +126,14 @@ error.
 
 ## claw-server
 
-The production Neo image still runs claw-server, whose release check (`release-docker.yml`) passes
-`--server claw-server --mcp-url <url>`. That driver uses claw-server's `tabs`, `evaluate_in_page` and
-`solve_captcha`; the catalog and rules are the same, claw-server's `status` is kept beside the test
-bed's local `verdict` classification (`STATUS_VERDICT`), and `attempted` is `null` (so
-`expectAttempted` is ignored). The runner only ever launches the SDK.
+Pass `--server claw-server --mcp-url <url>` to test an existing server.
+Desktop exposes only `run`. The runner uses the same scripts and
+`neo.solveCaptcha(page)` checks as the standalone SDK.
+
+The hosted image used by `release-docker.yml` still lists `tabs`. For that
+catalog the runner keeps the existing driver and records the server's
+`status` alongside the local verdict. Hosted replies omit `attempted`.
+The runner only launches the standalone SDK.
 
 For a local proof, `bun crates/neo-sdk/neo-captcha/testbed/e2e/stub-mcp.ts --scenario contract`
 prints a stub URL; pass it with `--mcp-url` and `--fixture-origin http://fixtures.invalid`.

@@ -1,15 +1,14 @@
 # Claw MCP contract suite
 
 The suite drives the production Rust server over MCP with a private BrowserOS
-profile and deterministic fixtures. The catalog pass runs with
-`CLAW_PLAYWRIGHT_RUN=0` and exercises the desktop tool catalog. The Playwright
-pass runs with `CLAW_PLAYWRIGHT_RUN=1` and exercises the Neo SDK's `run` and
-the shared human-help tools.
+profile and deterministic fixtures. By default it exercises Playwright and
+the named `neo.*` methods through the single `run` tool. The runner leaves
+`CLAW_PLAYWRIGHT_RUN` unset for both the build and the default test process.
 
 ## Run the tests
 
 From `agent`, set `BROWSEROS_BINARY` to the BrowserOS executable
-and run both passes:
+and run the full suite or its smoke cases.
 
 ```bash
 export BROWSEROS_BINARY='/Applications/BrowserOS neo.app/Contents/MacOS/BrowserOS neo'
@@ -17,26 +16,25 @@ bun run test:claw-mcp-contract
 bun run test:claw-mcp-smoke
 ```
 
-Run just the pass you are working on:
+Set the one-release kill switch to exercise the old catalog. An explicit
+`--surface` takes precedence over the environment.
 
 ```bash
-bun run test:claw-mcp-contract --surface=catalog
+CLAW_PLAYWRIGHT_RUN=0 bun run test:claw-mcp-contract
 bun run test:claw-mcp-contract --surface=playwright
-bun run test:claw-mcp-smoke --surface=playwright
+bun run test:claw-mcp-smoke --surface=catalog
 ```
 
-Without `BROWSEROS_BINARY`, the suite skips. The runner builds the Rust server
-once with the flag unset, then starts a new test process with the flag set for
-each pass. Cases within a pass run sequentially. Cases with different browser
-arguments or a different headless setting restart their private browser and
-server. CI receives one JUnit report containing the results from both passes.
+Without `BROWSEROS_BINARY`, the suite skips. Cases run sequentially. Cases
+with different browser arguments or a different headless setting restart
+their private browser and server.
 
 | Variable | Effect |
 | --- | --- |
 | `BROWSEROS_BINARY` | BrowserOS executable to test |
 | `CLAW_MCP_SMOKE=1` | Run only cases marked as smoke. The smoke command sets this through `--smoke`. |
-| `CLAW_MCP_ONLY=<text>` | Run cases whose names contain the text in each selected pass. |
-| `BROWSEROS_JUNIT_PATH` | Write the combined JUnit report to this path. |
+| `CLAW_MCP_ONLY=<text>` | Run cases whose names contain the text in the selected pass. |
+| `BROWSEROS_JUNIT_PATH` | Write the JUnit report to this path. |
 | `BROWSEROS_TEST_HEADLESS=false` | Run headed. |
 | `BROWSEROS_TEST_EXTRA_ARGS` | Add browser process arguments. |
 | `BROWSEROS_TEST_DEBUG=true` | Stream browser output. |
@@ -67,7 +65,7 @@ profile to close tabs, including those left behind by a failed script.
 ### Add a replacement for a retired tool
 
 Update the action in `resources/skills/browserclaw/run-coverage.json` when its
-`neo.*` method ships. Change `planned` to `host-method`, add a one-line
+`neo.*` method ships. Set the status to `host-method`, add a one-line
 `example` and give it a `snippet` id. Use that id in
 `tests/playwright/cases-coverage.ts` to set up the fixture and check the result.
 The Playwright pass runs the example verbatim and checks that the method appears

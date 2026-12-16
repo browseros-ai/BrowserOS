@@ -258,10 +258,7 @@ async function withTestKey(
 }
 
 const guide = Bun.file(
-  join(
-    import.meta.dir,
-    '../../../../resources/skills/browserclaw/SKILL.playwright.md',
-  ),
+  join(import.meta.dir, '../../../../resources/skills/browserclaw/SKILL.md'),
 )
 
 function protocolName(text: string) {
@@ -315,7 +312,7 @@ const hostScenarios = new Map([
 
 for (const [tool, rows] of Object.entries(ledger)) {
   for (const row of rows) {
-    if (!['playwright', 'built-in', 'host-method'].includes(row.status)) {
+    if (['dropped', 'off-for-now'].includes(row.status)) {
       if ('snippet' in row) {
         throw new Error(`Unreachable snippet for ${tool}.${row.action}`)
       }

@@ -1,4 +1,3 @@
-//! MCP transport coverage for desktop servers that opt into the Playwright run.
 //! The shared route fixtures leave the SDK disabled so initialization and refusal
 //! assertions do not depend on a live browser.
 
@@ -19,10 +18,7 @@ async fn playwright_app_with_native(native: NativeCapabilities) -> anyhow::Resul
         false,
         native,
         ServerMode::Desktop,
-        Behavior {
-            playwright_run: true,
-            ..Behavior::defaults(ServerMode::Desktop)
-        },
+        Behavior::default(),
     )
     .await
 }
@@ -718,31 +714,6 @@ fn retired_host_calls() -> [(&'static str, Value, &'static str); 3] {
 async fn desktop_cached_tools_are_refused_before_a_stateless_session_starts() -> anyhow::Result<()>
 {
     let app = playwright_app().await?;
-    let catalog: std::collections::BTreeMap<String, Vec<String>> =
-        serde_json::from_str(include_str!("../fixtures/desktop-actions.json"))?;
-    for name in catalog.keys() {
-        if name == "run" {
-            continue;
-        }
-        let body = stateless_mcp_request(
-            &app.router,
-            "tools/call",
-            json!({"name":name,"arguments":{}}),
-            Some("Codex"),
-        )
-        .await?;
-        assert_eq!(body["result"]["isError"], true, "{body}");
-        assert!(
-            body["result"]["content"][0]["text"]
-                .as_str()
-                .is_some_and(|text| text.contains("run")),
-            "{body}"
-        );
-        assert!(
-            body["result"]["_meta"]["com.browseros.neo/session"].is_null(),
-            "{body}"
-        );
-    }
     for (name, arguments, hint) in [
         ("tabs", json!({}), "context.pages()"),
         ("tabs", json!({"action":"new"}), "context.newPage()"),

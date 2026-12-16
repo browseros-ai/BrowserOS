@@ -36,7 +36,16 @@ pub async fn tool_call_in_mode(
     raw_args: Value,
     mode: ServerMode,
 ) -> anyhow::Result<ToolCall> {
-    tool_call_with_behavior(tool_name, raw_args, mode, Behavior::defaults(mode)).await
+    tool_call_with_behavior(
+        tool_name,
+        raw_args,
+        mode,
+        Behavior {
+            playwright_run: false,
+            ..Behavior::defaults(mode)
+        },
+    )
+    .await
 }
 
 /// A tool call whose server runs `mode` with `behavior` instead of that mode's defaults, as a

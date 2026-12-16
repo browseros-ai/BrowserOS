@@ -288,7 +288,7 @@ function registerCases<Context extends SharedCaseContext>(
   })
 }
 
-if (process.env.CLAW_PLAYWRIGHT_RUN === '1') {
+if (process.env.CLAW_PLAYWRIGHT_RUN !== '0') {
   registerCases(playwrightRunner)
 } else {
   registerCases(catalogRunner)

@@ -539,6 +539,7 @@ mod tests {
             ServerMode::Desktop,
             Behavior {
                 working_overlay: true,
+                playwright_run: false,
                 ..Behavior::defaults(ServerMode::Desktop)
             },
         )

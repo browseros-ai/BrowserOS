@@ -75,6 +75,25 @@ const ALWAYS_HIDDEN = new Set([
 const LISTING_TOOLS = new Set(['tabs', 'windows', 'tab_groups'])
 const LISTING_ACTIONS = new Set(['list', 'get', 'active'])
 
+const BROWSER_CHANGES = new Map([
+  ['neo.createTabGroup', 'Created a tab group'],
+  ['neo.updateTabGroup', 'Updated a tab group'],
+  ['neo.addToTabGroup', 'Added tabs to a group'],
+  ['neo.removeFromTabGroup', 'Removed tabs from a group'],
+  ['neo.closeTabGroup', 'Closed a tab group'],
+  ['neo.openWindow', 'Opened a window'],
+  ['neo.closeWindow', 'Closed a window'],
+  ['neo.openTabInWindow', 'Opened a tab in a window'],
+  ['neo.loadProfile', 'Loaded a browser profile'],
+  ['neo.focusTab', 'Switched tabs'],
+])
+const BROWSER_CHECKS = new Map([
+  ['neo.listWindows', 'Checked the open windows'],
+  ['neo.listTabGroups', 'Checked the tab groups'],
+  ['neo.activeTab', 'Checked the active tab'],
+  ['neo.listProfiles', 'Checked the browser profiles'],
+])
+
 const MAX_PAGE_LABEL = 60
 
 type Args = Record<string, unknown>
@@ -107,6 +126,11 @@ const INPUT_KINDS: Record<string, string> = {
   'input.hover': 'hover',
   'input.selectOption': 'select',
   'input.scroll': 'scroll',
+  'input.drag': 'drag',
+  'input.check': 'check',
+  'input.uncheck': 'uncheck',
+  'dialog.accept': 'dialog_accept',
+  'dialog.dismiss': 'dialog_dismiss',
 }
 
 interface Call {
@@ -114,17 +138,24 @@ interface Call {
   args: Args
 }
 
+type RecordedCall = Pick<
+  ToolDispatchRow,
+  'toolName' | 'argsJson' | 'resultMeta'
+>
+
 /**
  * A call as the sentence rules see it. Calls made inside a `run` script are
  * recorded under their wire names with positional args, usually
  * `[pageId, ...]`; each maps onto the tool it mirrors.
  */
-function normalizeCall(
-  dispatch: Pick<ToolDispatchRow, 'toolName' | 'argsJson'>,
-): Call {
+function normalizeCall(dispatch: RecordedCall): Call {
   const tool = dispatch.toolName
   const raw = parseJson(dispatch.argsJson)
   if (!Array.isArray(raw)) return { tool, args: isArgs(raw) ? raw : {} }
+  const method = stringArg(parseMeta(dispatch.resultMeta), 'browserMethod')
+  if (method && (BROWSER_CHANGES.has(method) || BROWSER_CHECKS.has(method))) {
+    return { tool: method, args: {} }
+  }
   const kind = Object.hasOwn(INPUT_KINDS, tool) ? INPUT_KINDS[tool] : undefined
   if (kind === 'press') return { tool: 'act', args: { kind, key: raw[1] } }
   if (kind === 'scroll') {
@@ -191,6 +222,16 @@ function describeSkillSave(args: Args): string {
   return 'Saved this as a skill'
 }
 
+function describeSkillRun(args: Args, meta: Args): string {
+  const keys = meta.structuredKeys
+  if (Array.isArray(keys)) {
+    if (keys.includes('reason')) return 'The skill did not run'
+    if (keys.includes('failed')) return 'Handed the skill back to the agent'
+  }
+  const name = stringArg(args, 'name')
+  return name ? `Ran ${name} the fast way` : 'Ran a skill the fast way'
+}
+
 /** neo's fast browsing working the page toward the agent's goal. */
 function describePursue(args: Args): string {
   const goal = stringArg(args, 'goal')
@@ -246,11 +287,9 @@ function pageLabel(
   return hostOf(url)
 }
 
-export function isBehindTheScenes(
-  dispatch: Pick<ToolDispatchRow, 'toolName' | 'argsJson'>,
-): boolean {
+export function isBehindTheScenes(dispatch: RecordedCall): boolean {
   const { tool, args } = normalizeCall(dispatch)
-  if (ALWAYS_HIDDEN.has(tool)) return true
+  if (ALWAYS_HIDDEN.has(tool) || BROWSER_CHECKS.has(tool)) return true
   if (LISTING_TOOLS.has(tool)) {
     const action = stringArg(args, 'action') ?? 'list'
     return LISTING_ACTIONS.has(action)
@@ -259,10 +298,9 @@ export function isBehindTheScenes(
 }
 
 /** The icon family for one call, matching what its sentence says it did. */
-export function verbForCall(
-  dispatch: Pick<ToolDispatchRow, 'toolName' | 'argsJson'>,
-): ReplayVerb {
+export function verbForCall(dispatch: RecordedCall): ReplayVerb {
   const { tool, args } = normalizeCall(dispatch)
+  if (BROWSER_CHANGES.has(tool)) return 'navigate'
   if (tool === 'act') {
     const kind = stringArg(args, 'kind')
     return kind && ['type', 'type_at', 'fill', 'press'].includes(kind)
@@ -289,7 +327,8 @@ function describeAct(args: Args, onPage: string): string {
       return key ? `Pressed ${key} on ${onPage}` : `Pressed a key on ${onPage}`
     }
     case 'scroll': {
-      const direction = stringArg(args, 'direction') ?? 'down'
+      const direction = stringArg(args, 'direction')
+      if (!direction) return `Scrolled on ${onPage}`
       return `Scrolled ${direction} on ${onPage}`
     }
     case 'hover':
@@ -327,12 +366,15 @@ export function describeStep(dispatch: ToolDispatchRow): string {
   if (meta.cancellationKind === 'cockpit.operator-cancelled') {
     return 'You stopped the task'
   }
+  if (meta.cancelled === true) return 'The step was cancelled'
   if (meta.isError === true) {
     const where = hostOf(dispatch.url) ?? page
     return where ? `Something went wrong on ${where}` : 'Something went wrong'
   }
 
   const { tool, args } = normalizeCall(dispatch)
+  const browserStep = BROWSER_CHANGES.get(tool) ?? BROWSER_CHECKS.get(tool)
+  if (browserStep) return browserStep
   const onPage = page ?? 'the page'
   // Chooser interception completes the click, but file selection is a later call.
   // Keep the history from claiming a file was attached before that call succeeds.
@@ -346,14 +388,12 @@ export function describeStep(dispatch: ToolDispatchRow): string {
   }
 
   switch (tool) {
-    case 'tabs': {
-      const action = stringArg(args, 'action') ?? 'list'
-      if (action === 'close') return page ? `Closed ${page}` : 'Closed a page'
-      const target = page ?? hostOf(stringArg(args, 'url'))
-      return target ? `Opened ${target}` : 'Opened a new page'
-    }
+    case 'tabs':
     case 'navigate':
     case 'windows': {
+      if (tool === 'tabs' && args.action === 'close') {
+        return page ? `Closed ${page}` : 'Closed a page'
+      }
       const target = page ?? hostOf(stringArg(args, 'url'))
       return target ? `Opened ${target}` : 'Opened a new page'
     }
@@ -414,14 +454,16 @@ export function describeStep(dispatch: ToolDispatchRow): string {
       return 'Waited for you'
     case 'save_skill':
       return describeSkillSave(args)
+    case 'mark_skill_run':
+      return 'Recorded a skill run'
+    case 'solve_captcha':
+      return `Checked for a CAPTCHA on ${onPage}`
     case 'pursue':
       return describePursue(args)
     case 'run':
       return describeRun(dispatch, meta, args, page)
-    case 'run_skill': {
-      const name = stringArg(args, 'name')
-      return name ? `Ran ${name} the fast way` : 'Ran a skill the fast way'
-    }
+    case 'run_skill':
+      return describeSkillRun(args, meta)
     case 'credentials':
       return `Used a saved sign-in on ${onPage}`
     default:
@@ -578,7 +620,9 @@ export function describeSteps(
   for (const [index, dispatch] of dispatches.entries()) {
     const meta = parseMeta(dispatch.resultMeta)
     const isError = meta.isError === true
-    const cancelled = meta.cancellationKind === 'cockpit.operator-cancelled'
+    const cancelled =
+      meta.cancelled === true ||
+      meta.cancellationKind === 'cockpit.operator-cancelled'
     const runKey = sdkRunKey(dispatch, sdkParents)
     const next = dispatches[index + 1]
     // The SDK parent carries the failure even when all its operations succeeded.

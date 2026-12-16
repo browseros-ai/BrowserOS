@@ -147,7 +147,7 @@ function waitForExit(child, exit, timeout) {
 async function checkTools(flag, url) {
   const child = spawn(server, ['--stdio', '--config', config], {
     cwd: root,
-    env: { ...env, CLAW_PLAYWRIGHT_RUN: flag },
+    env: flag === undefined ? env : { ...env, CLAW_PLAYWRIGHT_RUN: flag },
     stdio: ['pipe', 'pipe', 'inherit'],
     timeout: 90_000,
     killSignal: 'SIGKILL',
@@ -306,7 +306,11 @@ try {
       )
     }
     await checkTools('0', url)
-    await checkTools('1', url)
+    await assert.rejects(
+      access(join(env.BROWSERCLAW_DIR, 'claw-sdk', 'trace.db')),
+      { code: 'ENOENT' },
+    )
+    await checkTools(undefined, url)
   } finally {
     if (endpoint && child.exitCode === null) {
       const socket = new WebSocket(endpoint)

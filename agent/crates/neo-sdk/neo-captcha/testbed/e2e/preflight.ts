@@ -3,7 +3,7 @@ import {
   type McpToolInfo,
 } from '../../../../../contracts/claw-mcp/tests/mcp-client'
 
-/** `sdk`: neo-server's browseros-claw-sdk (MCP `run`). `claw-server`: the desktop server. */
+/** `sdk`: neo-server's browseros-claw-sdk (MCP `run`). `claw-server`: desktop or hosted. */
 export type Server = 'sdk' | 'claw-server'
 
 export interface Preflight {
@@ -96,31 +96,33 @@ export async function checkPreflight(
     }
     const tools = await dependencies.tools()
     result.tools = tools.map((tool) => tool.name)
-    const named = (name: string) => result.tools.includes(name)
-    if (options.server === 'sdk' && (!named('run') || named('tabs'))) {
-      result.blocker = named('tabs')
-        ? `the endpoint is claw-server (tools: ${result.tools.join(', ')}), not the Neo SDK; pass --server claw-server to test claw-server`
-        : `the endpoint has no run tool (tools: ${result.tools.join(', ') || 'none'})`
+    const catalog = result.tools.includes('tabs')
+    const run = tools.find((tool) => tool.name === 'run')
+    const description = run?.description ?? ''
+    const desktopRun =
+      tools.length === 1 && description.includes('neo.saveSkill(')
+    if (options.server === 'sdk' && (catalog || desktopRun)) {
+      result.blocker = `the endpoint is claw-server (tools: ${result.tools.join(', ')}), not the Neo SDK; pass --server claw-server to test claw-server`
       return result
     }
-    if (options.server === 'claw-server' && !named('tabs')) {
-      result.blocker = named('run')
-        ? 'the endpoint is the Neo SDK (one tool: run); drop --server claw-server'
-        : `the endpoint has no tabs tool (tools: ${result.tools.join(', ') || 'none'})`
+    if (!catalog && (!run || tools.length !== 1)) {
+      result.blocker = `expected only run (tools: ${result.tools.join(', ') || 'none'})`
       return result
     }
-    result.solverListed =
-      options.server === 'sdk'
-        ? (
-            tools.find((tool) => tool.name === 'run')?.description ?? ''
-          ).includes(SDK_SOLVER)
-        : named('solve_captcha')
+    if (options.server === 'claw-server' && !catalog && !desktopRun) {
+      result.blocker =
+        'the endpoint is the Neo SDK (one tool: run); drop --server claw-server'
+      return result
+    }
+    result.solverListed = catalog
+      ? result.tools.includes('solve_captcha')
+      : description.includes(SDK_SOLVER)
     if (!result.solverListed && !options.expectToolMissing) {
-      result.blocker = NO_KEY[options.server]
+      result.blocker = NO_KEY[catalog ? 'claw-server' : 'sdk']
       return result
     }
     if (result.solverListed && options.expectToolMissing) {
-      result.error = `${options.server === 'sdk' ? 'neo.solveCaptcha' : 'solve_captcha'} is offered but --expect-tool-missing was set`
+      result.error = `${catalog ? 'solve_captcha' : 'neo.solveCaptcha'} is offered but --expect-tool-missing was set`
       return result
     }
     result.ok = true

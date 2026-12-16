@@ -28,13 +28,8 @@ pub(crate) fn managed_skills(
     Ok(ManagedSkills { plain, ultrafast })
 }
 
-// This skill ships twice. This copy is installed automatically for the harnesses on
-// the connect board; `skills/browseros-neo/SKILL.md` at the repo root is the copy every
-// other agent installs by hand through the skills CLI. Editing one means editing both.
-// MCP 2026-07-28 removed `initialize`, so keep the installed skill self-contained for
-// hosts that do not call `server/discover` or expose its instructions.
-const EMBEDDED_BROWSERCLAW_SKILL: &str =
-    include_str!("../../../../resources/skills/browserclaw/SKILL.md");
+const EMBEDDED_CATALOG_GUIDE: &str =
+    include_str!("../../../../resources/skills/browserclaw/SKILL.catalog.md");
 const SKILL_FRONTMATTER_NAME: &str = "browseros-neo";
 /// On-disk directory name for the managed skill; matches the SKILL.md frontmatter
 /// `name` so agents that require `name == parent directory` accept it.
@@ -105,7 +100,7 @@ pub fn load_browserclaw_skill(
     tab_grouping: TabGrouping,
 ) -> AppResult<SkillSpec> {
     let adapt = |content| with_tab_grouping(content, tab_grouping);
-    let path = resources_dir.join("skills/browserclaw/SKILL.md");
+    let path = resources_dir.join("skills/browserclaw/SKILL.catalog.md");
     match fs::read_to_string(&path) {
         Ok(content) => match parse_browserclaw_skill(adapt(content)) {
             Ok(spec) => return Ok(spec),
@@ -113,11 +108,12 @@ pub fn load_browserclaw_skill(
                 tracing::warn!(path = %path.display(), %error, "invalid BrowserClaw skill resource; using embedded fallback");
             }
         },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
             tracing::warn!(path = %path.display(), %error, "BrowserClaw skill resource unavailable; using embedded fallback");
         }
     }
-    parse_browserclaw_skill(adapt(EMBEDDED_BROWSERCLAW_SKILL.to_string())).map_err(|error| {
+    parse_browserclaw_skill(adapt(EMBEDDED_CATALOG_GUIDE.to_string())).map_err(|error| {
         AppError::Internal(format!(
             "embedded BrowserClaw skill failed validation: {error}"
         ))
@@ -210,7 +206,7 @@ fn parse_browserclaw_skill(content: String) -> Result<SkillSpec, String> {
 
 #[cfg(test)]
 fn embedded_browserclaw_skill() -> &'static str {
-    EMBEDDED_BROWSERCLAW_SKILL
+    EMBEDDED_CATALOG_GUIDE
 }
 
 #[cfg(test)]
@@ -224,9 +220,6 @@ mod tests {
         SKILL_RUN_LIMIT, TabGrouping, embedded_browserclaw_skill, load_browserclaw_skill,
         with_ultrafast,
     };
-
-    const ROOT_ULTRAFAST_HEADING: &str = "## With ultrafast: start with pursue";
-    const ROOT_AFTER_ULTRAFAST_HEADING: &str = "## Writing a `run` script";
 
     /// Each promise is removed by an exact string replace, so a reword of the shipped guide
     /// would silently keep it in the explicit-grouping install.
@@ -280,36 +273,6 @@ mod tests {
             crate::free_path::assert_unchanged(name, plain.content())?;
         }
         Ok(())
-    }
-
-    /// The copy agents install by hand serves everyone, so pursue steering lives only in its
-    /// ultrafast section, which tells an agent without pursue to skip it.
-    #[test]
-    fn the_hand_installed_guide_changes_only_inside_its_ultrafast_section()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../skills/browseros-neo/SKILL.md");
-        let content = fs::read_to_string(&path)?;
-        let start = content
-            .find(ROOT_ULTRAFAST_HEADING)
-            .ok_or("no ultrafast section")?;
-        let end = start
-            + content[start..]
-                .find(ROOT_AFTER_ULTRAFAST_HEADING)
-                .ok_or("no section after the ultrafast one")?;
-        let section = &content[start..end];
-        assert!(
-            section.contains("If your BrowserOS neo lists a tool named `pursue`"),
-            "{section}"
-        );
-        assert!(
-            section
-                .trim_end()
-                .ends_with("Without `pursue` in your tool list, skip this section."),
-            "{section}"
-        );
-        let outside = format!("{}{}", &content[..start], &content[end..]);
-        crate::free_path::assert_unchanged("root-skill-outside-ultrafast.md", &outside)
     }
 
     #[test]
@@ -378,7 +341,7 @@ mod tests {
         let skill_dir = root.path().join("skills/browserclaw");
         fs::create_dir_all(&skill_dir)?;
         let runtime = "---\nname: browseros-neo\ndescription: Runtime copy\n---\nruntime\n";
-        fs::write(skill_dir.join("SKILL.md"), runtime)?;
+        fs::write(skill_dir.join("SKILL.catalog.md"), runtime)?;
 
         let loaded = load_browserclaw_skill(root.path(), TabGrouping::Automatic)?;
 
@@ -392,12 +355,18 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let root = tempdir()?;
         let expected = embedded_browserclaw_skill();
+        let shipped = root.path().join("skills/browserclaw");
+        fs::create_dir_all(&shipped)?;
+        fs::write(
+            shipped.join("SKILL.md"),
+            include_str!("../../../../resources/skills/browserclaw/SKILL.md"),
+        )?;
         assert_eq!(
             load_browserclaw_skill(root.path(), TabGrouping::Automatic)?.content(),
             expected
         );
 
-        let path = root.path().join("skills/browserclaw/SKILL.md");
+        let path = root.path().join("skills/browserclaw/SKILL.catalog.md");
         fs::create_dir_all(&path)?;
         assert_eq!(
             load_browserclaw_skill(root.path(), TabGrouping::Automatic)?.content(),

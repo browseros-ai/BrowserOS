@@ -60,7 +60,7 @@ const tokenLengthExpression = () => '0'
 async function run(
   scenario: Parameters<typeof startStubMcp>[0]['scenario'],
   options: {
-    server?: Server
+    server?: Server | 'desktop'
     pages?: CaptchaPage[]
     stubPages?: CaptchaPage[]
     bodyText?: string
@@ -78,7 +78,10 @@ async function run(
   try {
     const records = await runCaptchaE2E({
       mcpUrl: `${stub.url}/mcp`,
-      server: options.server ?? 'sdk',
+      server:
+        options.server === 'desktop'
+          ? 'claw-server'
+          : (options.server ?? 'sdk'),
       fixtureOrigin: 'http://fixtures.invalid',
       pages,
       tokenLengthExpression,
@@ -521,31 +524,34 @@ for (const server of ['sdk', 'claw-server'] as const) {
   })
 }
 
-test('tests that SDK scripts run in a task per page and never call claw-server tools', async () => {
-  const { calls } = await run('contract', {
-    pages: [FIXTURE_PAGES[0] as CaptchaPage],
+for (const server of ['sdk', 'desktop'] as const) {
+  test(`${server} runs a task per page with only run`, async () => {
+    const { calls } = await run('contract', {
+      server,
+      pages: [FIXTURE_PAGES[0] as CaptchaPage],
+    })
+    expect(calls.every((call) => call.name === 'run')).toBe(true)
+    expect(calls.map((call) => call.step)).toEqual([
+      'open',
+      'goto',
+      'ready',
+      'solve',
+      'observe',
+      'submit',
+      'site',
+      'close',
+    ])
+    const solveCall = calls.find((call) => call.step === 'solve')
+    expect(String(solveCall?.args.code)).toContain(
+      'return await neo.solveCaptcha(page);',
+    )
+    expect(solveCall?.args.timeout).toBe(150_000)
+    expect(parseStepTag(String(solveCall?.args.code))?.args).toMatchObject({
+      task: 'stub-task-1',
+      tab: 1,
+    })
   })
-  expect(calls.every((call) => call.name === 'run')).toBe(true)
-  expect(calls.map((call) => call.step)).toEqual([
-    'open',
-    'goto',
-    'ready',
-    'solve',
-    'observe',
-    'submit',
-    'site',
-    'close',
-  ])
-  const solveCall = calls.find((call) => call.step === 'solve')
-  expect(String(solveCall?.args.code)).toContain(
-    'return await neo.solveCaptcha(page);',
-  )
-  expect(solveCall?.args.timeout).toBe(150_000)
-  expect(parseStepTag(String(solveCall?.args.code))?.args).toMatchObject({
-    task: 'stub-task-1',
-    tab: 1,
-  })
-})
+}
 
 test('tests that solved with a rejected site verdict fails as a false positive', async () => {
   const { records } = await run('false-positive', { pages: [solvePage] })

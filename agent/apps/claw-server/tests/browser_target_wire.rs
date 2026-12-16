@@ -213,7 +213,10 @@ impl HttpPeer {
                 asserted: false,
             },
             mode: Default::default(),
-            behavior: Default::default(),
+            behavior: claw_server::config::Behavior {
+                playwright_run: false,
+                ..Default::default()
+            },
             behavior_ignored: Vec::new(),
         });
         let mut config = config;
