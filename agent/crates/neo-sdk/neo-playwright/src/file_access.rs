@@ -2,10 +2,14 @@
 //! supplies live read roots and fixed locations that scripts must never read or overwrite.
 
 use std::collections::VecDeque;
+#[cfg(unix)]
+use std::env;
 use std::error::Error;
+#[cfg(windows)]
+use std::path;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::{env, fmt, io};
+use std::{fmt, io};
 
 use tokio::fs;
 
@@ -308,6 +312,15 @@ fn check_own(
         });
         // Chromium receives a whole directory upload and cannot omit ordinary protected
         // descendants. Writes check containment/equality only, including prospective parents.
+        // A future key or profile has no canonical spelling yet. Fold case for denials
+        // only, never to grant access to another read root on a case-sensitive volume.
+        #[cfg(windows)]
+        let (candidate, path) = (
+            PathBuf::from(candidate.to_string_lossy().to_uppercase()),
+            PathBuf::from(path.to_string_lossy().to_uppercase()),
+        );
+        #[cfg(windows)]
+        let (candidate, path) = (candidate.as_path(), path.as_path());
         let tree_hit = tree && candidate.starts_with(path) && !lifted;
         if tree_hit || candidate == path || (directory && path.starts_with(candidate)) {
             return Err(FileAccessError::OwnFiles);
@@ -362,6 +375,17 @@ fn with_tail(prefix: &Path, pending: &VecDeque<PathBuf>) -> PathBuf {
 /// recorded before they can be cancelled, and each later component is probed again. This
 /// catches an existing symlink reached after `missing/..` and protects mkdir's transient tail.
 async fn resolve(path: &Path, mode: ResolveMode) -> Result<Resolution, FileAccessError> {
+    // Windows resolves drive-relative names and parent segments before following links.
+    // Reject device paths and alternate streams, which do not name independent files.
+    #[cfg(windows)]
+    let absolute = {
+        if matches!(mode, ResolveMode::Candidate) {
+            clack_private_fs::validate_file_path(path)
+                .map_err(|_error| FileAccessError::Unresolvable)?;
+        }
+        path::absolute(path).map_err(|_error| FileAccessError::Unresolvable)?
+    };
+    #[cfg(unix)]
     let absolute = if path.is_absolute() {
         path.to_owned()
     } else {
@@ -434,7 +458,44 @@ async fn resolve(path: &Path, mode: ResolveMode) -> Result<Resolution, FileAcces
     Ok(resolution)
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
+#[tokio::test]
+async fn windows_file_rules_protect_keys_profiles_and_streams() -> Result<(), Box<dyn Error>> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().to_owned();
+    let profile = temp.path().join("profile");
+    fs::create_dir(&profile).await?;
+    let key = temp.path().join("future.key");
+    let policy = FileAccess::new(
+        move || vec![root.clone()],
+        vec![ProtectedPath::File(key), ProtectedPath::Directory(profile)],
+    );
+    let ordinary = temp.path().join("public.txt");
+    fs::write(&ordinary, "ok").await?;
+    assert_eq!(policy.read(&ordinary).await?.original(), ordinary);
+    assert!(policy.write(&ordinary).await.is_ok());
+    for name in ["FUTURE.KEY", "PROFILE/new.png"] {
+        let path = temp.path().join(name);
+        assert_eq!(
+            policy.write(&path).await.err(),
+            Some(FileAccessError::OwnFiles)
+        );
+        assert_eq!(
+            policy.read(&path).await.err(),
+            Some(FileAccessError::OwnFiles)
+        );
+    }
+    let stream = temp.path().join("public.txt:stream");
+    assert!(policy.write(&stream).await.is_err());
+    assert!(policy.read(&stream).await.is_err());
+    assert_eq!(
+        policy.read(temp.path()).await.err(),
+        Some(FileAccessError::OwnFiles)
+    );
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use std::error::Error;
     use std::os::unix::fs::symlink;

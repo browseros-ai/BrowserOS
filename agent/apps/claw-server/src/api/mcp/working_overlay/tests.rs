@@ -369,7 +369,6 @@ async fn a_finishing_agent_leaves_a_page_another_agent_is_acting_on() -> anyhow:
     Ok(())
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn sdk_input_leaves_the_overlay_and_hold_off() -> anyhow::Result<()> {
     let call = tool_call_with_behavior(

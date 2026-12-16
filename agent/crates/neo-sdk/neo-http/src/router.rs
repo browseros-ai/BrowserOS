@@ -7,6 +7,7 @@
 //! be exposed by forgetting the wrapper.
 
 use crate::api_error::ApiError;
+#[cfg(unix)]
 use crate::host_service::Authenticated;
 use crate::service::ServiceState;
 use crate::{
@@ -18,6 +19,8 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Router, middleware};
+#[cfg(not(unix))]
+use std::convert::Infallible as Authenticated;
 use std::sync::Arc;
 
 pub(crate) fn router(state: Arc<ServiceState>) -> Router {

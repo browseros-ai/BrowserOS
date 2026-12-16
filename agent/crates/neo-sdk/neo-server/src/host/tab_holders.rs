@@ -619,6 +619,7 @@ impl TabHolders {
             // The rename replaced the file the appender held: the next append opens afresh, or
             // it would write to a file no longer in the folder.
             state.file = None;
+            #[cfg(unix)]
             if let Err(error) = sync_folder(&path) {
                 tracing::warn!(%error, "the compacted file of which task holds which tab is in place, but its folder was not synced");
             }
@@ -742,6 +743,7 @@ fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
 }
 
 /// Syncs the folder that holds `path`, so a file renamed there survives a power cut.
+#[cfg(unix)]
 fn sync_folder(path: &Path) -> io::Result<()> {
     match path.parent() {
         Some(folder) => File::open(folder)?.sync_all(),

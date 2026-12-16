@@ -155,7 +155,6 @@ pub enum OperationOutcome {
     Unknown,
 }
 
-#[cfg(unix)]
 impl From<neo_trace::OperationRow> for RunOperation {
     fn from(row: neo_trace::OperationRow) -> Self {
         use neo_trace::{Delivery, Effect, Outcome};

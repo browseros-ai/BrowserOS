@@ -28,10 +28,14 @@
 //! and stat'ed here first. Core's `FileTransfers::upload_node` is not used: its rules for those
 //! cases, and for `[]`, are MCP's, not Playwright's.
 
+#[cfg(unix)]
+use std::env;
 use std::fmt::Write as _;
+#[cfg(windows)]
+use std::path;
 use std::path::Path;
 use std::time::Duration;
-use std::{env, io, slice};
+use std::{io, slice};
 
 use browseros_cdp::CdpError;
 use browseros_core::CoreError;
@@ -290,12 +294,20 @@ impl InputFiles {
             FilesInput::Payloads(payloads) => return Ok(Self::Payloads(payloads)),
             FilesInput::Paths(paths) => paths,
         };
+        #[cfg(unix)]
         let mut cwd = None;
         let mut found = Vec::new();
         let mut directory = None;
         for path in paths {
             refuse_nul(&path)?;
             // Node's `path.resolve` reads the working directory only for a relative path.
+            #[cfg(windows)]
+            let resolved = path::absolute(&path)
+                .map_err(|error| client_error(node_error(&error, "stat", &path)))?
+                .into_os_string()
+                .into_string()
+                .map_err(|_raw| client_error("The upload path is not UTF-8".to_owned()))?;
+            #[cfg(unix)]
             let resolved = if path.starts_with('/') {
                 resolve_like_node("/", &path)
             } else {
@@ -636,6 +648,7 @@ fn refuse_nul(path: &str) -> Result<(), PlaywrightError> {
 }
 
 /// Neo's working directory, which Node's `process.cwd()` gives the client's `path.resolve`.
+#[cfg(unix)]
 fn working_directory() -> Result<String, PlaywrightError> {
     let cwd = env::current_dir().map_err(|error| {
         PlaywrightError::new(
@@ -658,6 +671,7 @@ fn working_directory() -> Result<String, PlaywrightError> {
 /// unless it is absolute itself, then normalized without reading the disk. Empty and `.`
 /// segments go, `..` takes the segment before it off and never goes past `/`, and no trailing
 /// slash is left. A symlink is not followed, as Node does not follow one.
+#[cfg(unix)]
 fn resolve_like_node(cwd: &str, path: &str) -> String {
     let joined = if path.starts_with('/') {
         path.to_owned()

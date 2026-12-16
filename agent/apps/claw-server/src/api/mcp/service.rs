@@ -4908,6 +4908,5 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
     mod playwright;
 }

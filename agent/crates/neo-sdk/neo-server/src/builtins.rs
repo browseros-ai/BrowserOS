@@ -47,6 +47,7 @@ mod tests;
 
 pub(crate) use builtin_set::{BuiltinDeps, builtin_set, door_rules};
 pub(crate) use captcha_claims::CaptchaClaims;
+#[cfg(unix)]
 pub(crate) use host_fill::{
     CHECK as HOST_FILL_CHECK, CHECK_CODE as HOST_FILL_CHECK_CODE, CheckCompared, CheckValues,
     ENTRY_BACKSTOP, FILL as HOST_FILL, FILL_CODE as HOST_FILL_CODE, FillProgress, FillValues,

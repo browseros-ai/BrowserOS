@@ -475,6 +475,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "clack-private-fs"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2fcca21d8096fca7f1c3a22c3109e38927c9b587007c9c7a13b327e5a955baba"
+dependencies = [
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "clap"
 version = "4.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2044,6 +2053,7 @@ dependencies = [
  "base64 0.22.1",
  "browseros-cdp",
  "browseros-core",
+ "clack-private-fs",
  "futures-util",
  "neo-snapshot",
  "neo-trace",
@@ -2093,6 +2103,7 @@ dependencies = [
  "base64 0.22.1",
  "browseros-cdp",
  "browseros-core",
+ "clack-private-fs",
  "clap",
  "flate2",
  "futures-util",

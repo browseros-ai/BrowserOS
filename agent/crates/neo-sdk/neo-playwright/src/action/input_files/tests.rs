@@ -8,12 +8,12 @@ use serde_json::{Value, json};
 
 use super::{
     FilesInput, FilesSet, HostPath, InputFiles, SetInputFilesInput, Threw, client_stat, inspect,
-    recheck, resolve_like_node, set_input_files,
+    recheck, set_input_files,
 };
 use crate::op_scope::OpScope;
 use crate::target::CallHeader;
 use crate::test_env::{TestEnv, offline_session};
-use crate::{ErrorCode, FileAccess, Op, Playwright, PlaywrightError, ProtectedPath};
+use crate::{ErrorCode, FileAccess, Op, Playwright, PlaywrightError};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -99,6 +99,7 @@ fn cwd() -> Result<String, Box<dyn Error>> {
         .to_owned())
 }
 
+#[cfg(unix)]
 /// Each case is Node 26's `path.resolve` (measured), with `/w/d` as the working directory.
 #[test]
 fn tests_that_paths_resolve_as_nodes_path_resolve() {
@@ -119,7 +120,7 @@ fn tests_that_paths_resolve_as_nodes_path_resolve() {
         ("space name.txt", "/w/d/space name.txt"),
     ] {
         assert_eq!(
-            resolve_like_node("/w/d", path),
+            super::resolve_like_node("/w/d", path),
             resolved,
             "path.resolve({path:?})"
         );
@@ -386,8 +387,27 @@ async fn tests_that_the_recheck_reads_a_path_gone_by_now_as_upstreams_access_err
     Ok(())
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_upload_preserves_the_drive_and_normalizes_the_chromium_path() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("a b.txt");
+    fs::write(&file, "payload")?;
+    let spelling = dir.path().join("sub/../a b.txt");
+    let InputFiles::Paths(paths) = classified(&[spelling.to_str().ok_or("UTF-8")?]).await? else {
+        return Err("expected upload paths".into());
+    };
+    let [HostPath(sent)] = paths.as_slice() else {
+        return Err("expected one upload".into());
+    };
+    assert_eq!(PathBuf::from(sent), file);
+    Ok(())
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn native_upload_checks_both_os_and_node_spellings_and_rechecks_live_roots() -> TestResult {
+    use crate::ProtectedPath;
     use std::os::unix::fs::symlink;
     use std::sync::{Arc, PoisonError, RwLock};
 

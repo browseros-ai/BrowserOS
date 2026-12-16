@@ -71,7 +71,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn installed_guide_variants_match_the_playwright_tool_list() -> anyhow::Result<()> {
         use crate::api::mcp::test_support::tool_call_with_behavior;
