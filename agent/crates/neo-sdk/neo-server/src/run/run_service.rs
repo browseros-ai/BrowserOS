@@ -586,14 +586,14 @@ mod observation_tests {
     fn init_facts_recheck_a_tab_pruned_after_listing() -> Result<(), TestError> {
         on_neo_runtime(async {
             let rig = TestRig::new().await?;
+            // Hold creation events too. Otherwise the tab watcher can refresh the URL
+            // before open_pages lists the tabs, letting the test close one too early.
+            rig.fake.hold_events();
             let page = rig.owner_tab("https://closing.example/").await?;
             let live = rig.owner_tab("https://live.example/?token=7Qx").await?;
             let service = rig.run_service(Duration::ZERO);
             let (run, _guard) = rig.run(Duration::from_secs(30), None)?;
             let held = service.dispatcher.observer().hold().await;
-            // Publish a distinct cache value only through this listing. Counting the CDP
-            // request alone can race its reply and let the close precede the snapshot.
-            rig.fake.hold_events();
             let listed_url = "https://live.example/?token=7Qx&snapshot=ready";
             assert!(rig.fake.navigate_tab(live.tab, listed_url, "Live"));
             let pending_service = Arc::clone(&service);
