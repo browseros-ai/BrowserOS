@@ -1,6 +1,10 @@
 import { expect } from 'bun:test'
 import assert from 'node:assert/strict'
-import { apiGet, waitUntil } from '../helpers'
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { apiGet, expectOk, waitUntil } from '../helpers'
+import { McpSession } from '../mcp-client'
+import { startRustServer } from '../rust-server'
 import type { CaseContext, ContractCase } from './cases'
 import { checkHostChild, runValue } from './sdk-helpers'
 
@@ -130,7 +134,128 @@ tools: browseros-neo
   )
 }
 
+async function switchSurface(ctx: CaseContext, personal: boolean) {
+  const root = await mkdtemp(join(ctx.scratchDir, 'skill-switch-'))
+  const path = join(root, 'skills/neo-forecast/SKILL.md')
+  const read = () => readFile(path, 'utf8')
+  const visit = async (
+    playwright: boolean,
+    use: (mcp: McpSession) => Promise<void>,
+  ) => {
+    const server = await startRustServer(ctx.browser.cdpPort, {
+      env: {
+        BROWSERCLAW_DIR: root,
+        CLAW_PLAYWRIGHT_RUN: playwright ? '1' : '0',
+        CLAW_SERVER_ULTRAFAST: undefined,
+        CLAW_DECISIONS_URL: 'disabled',
+      },
+    })
+    try {
+      if (playwright) {
+        await waitUntil(
+          async () => (await apiGet(server, '/system/ready')).ok,
+          'skill SDK',
+        )
+      }
+      const mcp = await McpSession.connect(server.baseUrl, 'skill-switch')
+      try {
+        await use(mcp)
+      } finally {
+        await mcp.close()
+      }
+    } finally {
+      await server.stop()
+    }
+  }
+
+  const name = 'forecast'
+  const mark = "return await neo.markSkillRun({ name: 'forecast' })"
+  await visit(false, async (mcp) => {
+    expectOk(
+      await mcp.callTool('save_skill', {
+        name,
+        description: 'Weather',
+        steps: ['Use browser.read.'],
+        learnedNotes: ['Check the date.'],
+      }),
+    )
+  })
+  const custom =
+    '\n## Inputs\n- City (string)\n\n## Personal instructions\nUse Celsius.\n'
+  if (personal) {
+    const original = (await read()).replace(
+      '---\n\n## Steps',
+      'license: MIT\nmetadata:\n  owner: local\n---\n\nToday’s weather.\n\n## Steps',
+    )
+    await writeFile(path, original + custom)
+  }
+  const old = await read()
+  await visit(true, async (mcp) => {
+    expect(await read()).toBe(old)
+    expect(await runValue({ mcp }, mark)).toContain('neo.saveSkill')
+    expect(await read()).toBe(old)
+    const updated = {
+      name,
+      description: 'Daily weather',
+      steps: ['Use page.title().\n   Keep this continuation.'],
+    }
+    expect(
+      await runValue(
+        { mcp },
+        `return await neo.saveSkill(${JSON.stringify(updated)})`,
+      ),
+    ).toBe('saved skill /neo-forecast')
+  })
+  const saved = await read()
+  if (personal) {
+    expect(saved).toContain(
+      'license: MIT\nmetadata:\n  owner: local\n---\n\nToday’s weather.',
+    )
+    expect(saved).toContain(custom)
+  }
+  expect(saved).toContain('Daily weather')
+  expect(saved).toContain('neo.markSkillRun')
+  expect(saved).toContain('neo.saveSkill')
+  expect(saved).not.toMatch(/browser\.read|mark_skill_run|save_skill/)
+  await visit(false, async (mcp) => {
+    const catalog = await read()
+    expect(catalog).toContain('mark_skill_run')
+    expect(catalog).toContain('save_skill')
+    expect(catalog).not.toMatch(/neo\.markSkillRun|neo\.saveSkill/)
+    expect(catalog).toContain('Use page.title().\n   Keep this continuation.')
+    if (personal) expect(catalog).toContain(custom)
+    expectOk(await mcp.callTool('mark_skill_run', { name }))
+    expect(await read()).toBe(catalog)
+  })
+  await visit(true, async (mcp) => {
+    expect(await read()).toBe(saved)
+    expect(await runValue({ mcp }, mark)).toBe(
+      'recording this run of /neo-forecast',
+    )
+    expect(await read()).toBe(saved)
+    expect(saved).toContain('Check the date.')
+    expect(
+      await runValue(
+        { mcp },
+        "return await neo.saveSkill({name: 'forecast', description: 'New title', learnedNotes: []})",
+      ),
+    ).toBe('saved skill /neo-forecast')
+    const edited = await read()
+    expect(edited).not.toContain('Check the date.')
+    expect(edited).toContain('Use page.title().\n   Keep this continuation.')
+    if (personal) expect(edited).toContain(custom)
+  })
+}
+
 export const skillCases: ContractCase[] = [
+  {
+    name: 'skills: a plain skill follows the active tools through rollback and re-enable',
+    run: (ctx) => switchSurface(ctx, false),
+  },
+  {
+    name: 'skills: re-saving a personal skill preserves its frontmatter, summary, inputs and instructions',
+    run: (ctx) => switchSurface(ctx, true),
+  },
   {
     name: 'skills: scripts catch tool validation errors and failed calls stay redacted',
     async run(ctx) {
