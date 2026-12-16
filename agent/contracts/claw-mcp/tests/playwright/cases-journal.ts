@@ -26,13 +26,29 @@ async function privacy(ctx: CaseContext, enabled: boolean) {
     }
   }
 
-  async function inspect(requireWal = false) {
+  async function inspect(requireWal = false, canRetry = true): Promise<void> {
     const files = await readdir(root, { recursive: true, withFileTypes: true })
     const nonempty = new Set<string>()
     let journals = 0
     for (const file of files) {
       if (!file.isFile()) continue
-      const bytes = await readFile(join(file.parentPath, file.name))
+      let bytes: Buffer
+      try {
+        bytes = await readFile(join(file.parentPath, file.name))
+      } catch (error) {
+        if (
+          canRetry &&
+          error instanceof Error &&
+          'code' in error &&
+          error.code === 'ENOENT' &&
+          file.parentPath === join(root, 'harness-integrations') &&
+          /^\.tmp[A-Za-z0-9]{6}$/.test(file.name)
+        ) {
+          // The writer can rename this file to skills.json after readdir.
+          return inspect(requireWal, false)
+        }
+        throw error
+      }
       check(bytes)
       if (file.parentPath === join(root, 'claw-sdk') && bytes.length > 0) {
         nonempty.add(file.name)
