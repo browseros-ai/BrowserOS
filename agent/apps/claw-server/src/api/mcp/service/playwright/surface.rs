@@ -5,74 +5,28 @@ use super::super::{
     AWAIT_HELP_TOOL_NAME, ClawMcpService, PURSUE_TOOL_NAME, PageNaming, REQUEST_HELP_TOOL_NAME,
     pursue,
 };
+use super::coverage;
 use crate::services::agent_settings::HumanHelp;
 use browseros_mcp::ToolResult;
+use rmcp::model::JsonObject;
 use serde_json::Value;
 
 /// Hides the shared tools when false. Cached waits can still drain and cached
 /// pursue calls receive a handback.
 pub(super) const LIST_EXCEPTIONS: bool = true;
-const EXCEPTIONS: [&str; 3] = [
-    PURSUE_TOOL_NAME,
-    REQUEST_HELP_TOOL_NAME,
-    AWAIT_HELP_TOOL_NAME,
-];
-#[derive(Clone, Copy)]
-enum Exposure {
-    Run,
-    Exception,
-    Retired,
-    Internal,
-}
 
-const REMOVED_TOOLS: &[(&str, Exposure)] = &[
-    ("navigate", Exposure::Internal),
-    ("snapshot", Exposure::Internal),
-    ("diff", Exposure::Internal),
-    ("act", Exposure::Internal),
-    ("wait", Exposure::Internal),
-    ("read", Exposure::Internal),
-    ("grep", Exposure::Internal),
-    ("download", Exposure::Internal),
-    ("upload", Exposure::Internal),
-    ("screenshot", Exposure::Internal),
-    ("pdf", Exposure::Internal),
-    ("tabs", Exposure::Internal),
-    ("windows", Exposure::Internal),
-    ("history", Exposure::Internal),
-    ("credentials", Exposure::Internal),
-    ("evaluate_in_page", Exposure::Internal),
-    ("read_output", Exposure::Internal),
-    ("tab_groups", Exposure::Internal),
-    ("browser_profiles", Exposure::Internal),
-    ("browser_target", Exposure::Internal),
-    ("payment_cards", Exposure::Internal),
-    ("setViewport", Exposure::Internal),
-    ("name_session", Exposure::Retired),
-    ("save_skill", Exposure::Retired),
-    ("mark_skill_run", Exposure::Retired),
-    ("run_skill", Exposure::Retired),
-    ("solve_captcha", Exposure::Retired),
-];
-
-fn exposure(name: &str) -> Exposure {
-    if name == "run" {
-        Exposure::Run
-    } else if EXCEPTIONS.contains(&name) {
-        Exposure::Exception
-    } else {
-        REMOVED_TOOLS
-            .iter()
-            .find_map(|(removed, exposure)| (*removed == name).then_some(*exposure))
-            .unwrap_or(Exposure::Internal)
-    }
+#[cfg(test)]
+fn removed_tools() -> impl Iterator<Item = &'static str> {
+    coverage::tools()
+        .filter(|name| !super::TOOLS.contains(name))
+        .chain(["setViewport"])
 }
 
 /// Cached exception calls need terminal answers even when the tool is no longer listed.
 #[derive(Debug, PartialEq, Eq)]
 pub(in crate::api::mcp::service) enum Admission {
     Call,
-    Refuse(&'static str),
+    Refuse(String),
     PursueHandback,
 }
 
@@ -80,7 +34,7 @@ pub(in crate::api::mcp::service) enum Admission {
 /// names remain valid; only references to the retired MCP tools are forbidden.
 #[cfg(test)]
 pub(in crate::api::mcp::service) fn removed_tool_reference(text: &str) -> Option<&'static str> {
-    for &(name, _) in REMOVED_TOOLS {
+    for name in removed_tools() {
         if name.contains('_') || name == "setViewport" {
             if text.contains(name) {
                 return Some(name);
@@ -104,8 +58,6 @@ pub(in crate::api::mcp::service) fn removed_tool_reference(text: &str) -> Option
         .find(|phrase| text.contains(phrase))
 }
 
-const REMOVED_MESSAGE: &str =
-    "This tool is no longer available over desktop MCP. Use run with Playwright instead.";
 const HELP_OFF_MESSAGE: &str = "Human help is turned off in BrowserOS neo settings. Use run to continue only if no human is needed; otherwise stop and tell the user in your chat what you need.";
 
 /// One policy snapshot per request. Listing gates can change while cached callers
@@ -126,32 +78,34 @@ impl Surface {
     }
 
     pub(in crate::api::mcp::service) fn listed(&self, name: &str) -> bool {
-        match exposure(name) {
-            Exposure::Run => true,
-            Exposure::Exception if self.list_exceptions => match name {
-                PURSUE_TOOL_NAME => self.pursue_offered,
-                REQUEST_HELP_TOOL_NAME | AWAIT_HELP_TOOL_NAME => self.human_help == HumanHelp::On,
-                _ => unreachable!("exception names come from EXCEPTIONS"),
-            },
-            Exposure::Exception | Exposure::Retired | Exposure::Internal => false,
+        match name {
+            "run" => true,
+            PURSUE_TOOL_NAME => self.list_exceptions && self.pursue_offered,
+            REQUEST_HELP_TOOL_NAME | AWAIT_HELP_TOOL_NAME => {
+                self.list_exceptions && self.human_help == HumanHelp::On
+            }
+            _ => false,
         }
     }
 
-    pub(in crate::api::mcp::service) fn admission(&self, name: &str) -> Admission {
-        match exposure(name) {
-            Exposure::Run => Admission::Call,
-            Exposure::Exception => match name {
-                PURSUE_TOOL_NAME if !self.list_exceptions => Admission::PursueHandback,
-                REQUEST_HELP_TOOL_NAME
-                    if !self.list_exceptions || self.human_help == HumanHelp::Off =>
-                {
-                    Admission::Refuse(HELP_OFF_MESSAGE)
-                }
-                // Await drains a request opened before help was disabled. Pursue
-                // rechecks its own plan and worker before starting any decisions.
-                _ => Admission::Call,
-            },
-            Exposure::Internal | Exposure::Retired => Admission::Refuse(REMOVED_MESSAGE),
+    pub(in crate::api::mcp::service) fn admission(
+        &self,
+        name: &str,
+        args: Option<&JsonObject>,
+    ) -> Admission {
+        match name {
+            PURSUE_TOOL_NAME if !self.list_exceptions => Admission::PursueHandback,
+            REQUEST_HELP_TOOL_NAME
+                if !self.list_exceptions || self.human_help == HumanHelp::Off =>
+            {
+                Admission::Refuse(HELP_OFF_MESSAGE.into())
+            }
+            // Await drains a request opened before help was disabled. Pursue
+            // rechecks its own plan and worker before starting any decisions.
+            "run" | REQUEST_HELP_TOOL_NAME | AWAIT_HELP_TOOL_NAME | PURSUE_TOOL_NAME => {
+                Admission::Call
+            }
+            _ => Admission::Refuse(coverage::refusal(name, args)),
         }
     }
 }
@@ -190,7 +144,7 @@ mod tests {
 
     #[test]
     fn wording_matcher_distinguishes_tool_references_from_ordinary_words() {
-        for &(name, _) in REMOVED_TOOLS {
+        for name in removed_tools() {
             assert!(
                 removed_tool_reference(&format!("Use `{name}` here")).is_some(),
                 "{name}"
@@ -252,11 +206,14 @@ mod tests {
                 }
                 assert_eq!(listed, expected);
                 assert!(
-                    matches!(surface.admission("snapshot"), Admission::Refuse(message) if message.contains("run"))
+                    matches!(surface.admission("snapshot", None), Admission::Refuse(message) if message.contains("run"))
                 );
-                assert_eq!(surface.admission(AWAIT_HELP_TOOL_NAME), Admission::Call);
                 assert_eq!(
-                    surface.admission(PURSUE_TOOL_NAME),
+                    surface.admission(AWAIT_HELP_TOOL_NAME, None),
+                    Admission::Call
+                );
+                assert_eq!(
+                    surface.admission(PURSUE_TOOL_NAME, None),
                     if exceptions {
                         Admission::Call
                     } else {
@@ -264,11 +221,11 @@ mod tests {
                     }
                 );
                 assert_eq!(
-                    surface.admission(REQUEST_HELP_TOOL_NAME),
+                    surface.admission(REQUEST_HELP_TOOL_NAME, None),
                     if exceptions {
                         Admission::Call
                     } else {
-                        Admission::Refuse(HELP_OFF_MESSAGE)
+                        Admission::Refuse(HELP_OFF_MESSAGE.into())
                     }
                 );
             }

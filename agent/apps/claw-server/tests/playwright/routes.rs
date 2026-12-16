@@ -684,15 +684,15 @@ async fn mcp_stateless_metadata_names_session_without_agent_argument() -> anyhow
 async fn desktop_cached_tools_are_refused_before_a_stateless_session_starts() -> anyhow::Result<()>
 {
     let app = playwright_app().await?;
-    for name in [
-        "name_session",
-        "tabs",
-        "snapshot",
-        "save_skill",
-        "mark_skill_run",
-        "run_skill",
-        "solve_captcha",
-    ] {
+    let catalog: std::collections::BTreeMap<String, Vec<String>> =
+        serde_json::from_str(include_str!("../fixtures/desktop-actions.json"))?;
+    for name in catalog.keys() {
+        if matches!(
+            name.as_str(),
+            "run" | "request_human_help" | "await_human_help" | "pursue"
+        ) {
+            continue;
+        }
         let body = stateless_mcp_request(
             &app.router,
             "tools/call",
@@ -710,6 +710,55 @@ async fn desktop_cached_tools_are_refused_before_a_stateless_session_starts() ->
         assert!(
             body["result"]["_meta"]["com.browseros.neo/session"].is_null(),
             "{body}"
+        );
+    }
+    for (name, arguments, hint) in [
+        ("tabs", json!({}), "context.pages()"),
+        ("tabs", json!({"action":"new"}), "context.newPage()"),
+        ("navigate", json!({"action":"back"}), "page.goBack()"),
+        ("act", json!({"kind":"hover"}), "locator.hover()"),
+        (
+            "screenshot",
+            json!({"annotate":true}),
+            "no numbered annotations",
+        ),
+        ("read", json!({"format":"markdown"}), "Markdown"),
+        ("read", json!({"format":"console"}), "console history"),
+        (
+            "name_session",
+            json!({"name":"demo","summary":"demo","category":"other"}),
+            "neo.createTask",
+        ),
+        (
+            "credentials",
+            json!({"action":"fill"}),
+            "Saved passwords are not available through run yet.",
+        ),
+        (
+            "payment_cards",
+            json!({}),
+            "Payment cards are not available through run yet.",
+        ),
+        (
+            "browser_profiles",
+            json!({"action":"load"}),
+            "neo.loadProfile",
+        ),
+        ("save_skill", json!({}), "neo.saveSkill"),
+    ] {
+        let body = stateless_mcp_request(
+            &app.router,
+            "tools/call",
+            json!({"name":name, "arguments":arguments}),
+            Some("Codex"),
+        )
+        .await?;
+        assert_eq!(body["result"]["isError"], true, "{body}");
+        assert!(
+            body["result"]["content"][0]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains(hint)),
+            "{name}: {body}"
         );
     }
     assert_eq!(app.state.sessions.count().await, 0);

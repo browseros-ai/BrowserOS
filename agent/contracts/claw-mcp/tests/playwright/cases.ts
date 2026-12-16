@@ -38,6 +38,7 @@ export interface ContractCase {
   run(ctx: CaseContext): Promise<void>
 }
 
+import { coverageCases } from './cases-coverage'
 import { neoRunCases } from './cases-neo-run'
 import { playwrightRunCases } from './cases-playwright-run'
 import { recipeCases } from './cases-recipes'
@@ -48,4 +49,5 @@ export const contractCases: ContractCase[] = [
   ...transportCases,
   ...neoRunCases,
   ...playwrightRunCases,
+  ...coverageCases,
 ]

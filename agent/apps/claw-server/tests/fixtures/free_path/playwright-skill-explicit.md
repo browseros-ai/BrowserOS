@@ -21,12 +21,19 @@ Preserve useful pages when the task ends. Use `task.close()` only when its tabs 
 
 Each script is a fresh async function. Await SDK calls and return the result you need.
 Use `page.ariaSnapshot()` to inspect, locators such as `page.getByRole(...)` to act, then verify the result.
-Refs such as `page.getByRef('e5')` come from the current tree; inspect again after the page changes.
 Wait for a locator or expected state. Read errors and captured logs before retrying; if delivery is unknown, inspect before repeating a write.
-To see a page, use `return await page.screenshot()` in run so its Buffer comes back as an image you can see. Do not convert it to base64 text.
-Return `await page.pdf()` for PDF bytes.
+To see a page, use `return await page.screenshot()` in run so its Buffer comes back as an image you can see. Do not convert it to base64 text. Return `await page.pdf()` for PDF bytes.
 Use `download.path()` or `download.saveAs(path)` for downloads. Path uploads must be inside the host's allowed folders, Downloads by default; buffer payloads need no local file.
 The realm is QuickJS, with no Node imports, fetch, or DOM globals. `page.evaluate()` runs inside the page, where site scripts can observe it.
+
+- Navigate with `page.goto(url)`, `page.goBack()`, `page.goForward()` or `page.reload()`. Check `page.title()` before you act. Use `page.close()` only on a tab you mean to close.
+- Set `const locator = page.getByRef('e5')` using a fresh ref. Inspect again after the page changes. Read `locator.innerText()` or search it with a regular expression. For links use `page.ariaSnapshot({ urls: true })`. For changes since the last snapshot use `page.ariaSnapshot({ delta: true })`.
+- Use `locator.click()`, `locator.hover()`, `locator.focus()` or `locator.dragTo(target)`. For forms use `locator.fill(text)`, `locator.check()`, `locator.uncheck()` and `locator.selectOption(value)`.
+- Type in the focused field with `page.keyboard.type(text)` or send a key with `page.keyboard.press('Enter')`.
+- When you need coordinates, use `page.mouse.click(x, y)` or `page.mouse.move(x, y)`. Drag by moving to the start, calling `page.mouse.down()`, moving to the end and calling `page.mouse.up()`. Scroll with `page.mouse.wheel(0, 400)`.
+- Wait for an element with `locator.waitFor()` or `page.waitForSelector(selector)`. Reserve `page.waitForTimeout(ms)` for a deliberate delay.
+- Before opening a dialog, register `page.once('dialog', dialog => dialog.accept())` or use `dialog.dismiss()` in the handler.
+- Upload with `locator.setInputFiles(files)`. Start `const pending = page.waitForEvent('download')` before the click, then get the file with `const download = await pending`.
 
 ## Optional page delegation
 

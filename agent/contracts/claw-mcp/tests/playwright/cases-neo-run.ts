@@ -580,7 +580,7 @@ return await page.title()`,
           assert(row !== null && typeof row === 'object')
           assert('dispatchKey' in row && typeof row.dispatchKey === 'string')
           assert('toolName' in row && typeof row.toolName === 'string')
-          return row
+          return { ...row, toolName: row.toolName }
         })
         // Match this run explicitly while waiting for async audit persistence.
         // Every visible child must already have its actual parent in the route.

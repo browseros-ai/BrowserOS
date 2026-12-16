@@ -9,6 +9,37 @@ import { runValue } from './sdk-helpers'
 
 export const playwrightRunCases: ContractCase[] = [
   {
+    name: 'playwright run: retired browser helpers get one dialect error',
+    smoke: true,
+    async run(ctx) {
+      for (const code of [
+        "const p = await browser.open('about:blank')",
+        'return browser.page(1).snapshot()',
+        'return await browser.pages.list()',
+      ]) {
+        const reply = await ctx.mcp.callTool('run', { code })
+        const text = expectError(reply)
+        expect(text.match(/Playwright/g)).toHaveLength(1)
+        expect(text).toContain('context.pages()')
+        expect(reply.structuredContent?.error).toMatchObject({
+          code: 'script_error',
+          message: expect.stringContaining('Playwright'),
+        })
+      }
+      expect(
+        await runValue(ctx, 'return browser.contexts().includes(context)'),
+      ).toBe(true)
+      for (const code of [
+        "const note = 'browser.open()'; return note.missing()",
+        'const pages = browser.pages; return ({}).missing.other',
+        'try { browser.open() } catch {} return ({}).missing()',
+      ]) {
+        const other = await ctx.mcp.callTool('run', { code })
+        expect(expectError(other)).not.toContain('Playwright')
+      }
+    },
+  },
+  {
     name: 'playwright run: navigate and read a page',
     smoke: true,
     async run(ctx) {
