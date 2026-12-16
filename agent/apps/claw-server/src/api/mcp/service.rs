@@ -665,7 +665,12 @@ impl ClawMcpService {
             url,
             title,
         };
-        let Some(entry) = self.state.help.open_live(&started.session, params).await else {
+        let Some(entry) = self
+            .state
+            .help
+            .open_live(started.session.id(), &started.session.child_token(), params)
+            .await
+        else {
             return CallToolResult::error(vec![rmcp::model::ContentBlock::text(
                 "BrowserOS neo session is no longer live",
             )]);
@@ -4898,7 +4903,7 @@ mod tests {
         let engine_states = state.neo.watch();
         let launch = EngineLaunch::from_config(&state.config, std::path::Path::new("unused.json"));
         assert!(launch.is_none());
-        state.neo.start(launch, &state.page_hold).await;
+        state.start_neo(launch).await;
         assert!(matches!(state.neo.state(), EngineState::Disabled(_)));
         state.neo.shutdown().await;
         assert!(matches!(state.neo.state(), EngineState::Disabled(_)));

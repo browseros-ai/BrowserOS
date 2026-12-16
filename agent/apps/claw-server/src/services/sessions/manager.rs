@@ -5,7 +5,6 @@ use crate::{
     error::{AppError, AppResult},
     identity::{ClientIdentity, ClientInfo, ConversationIdentity, generate_fun_name},
     ids::{ConvoId, SessionId},
-    services::help::HelpRegistry,
 };
 use futures_util::future::BoxFuture;
 use serde_json::json;
@@ -42,6 +41,8 @@ pub type RetainedGroupHook = Arc<
 /// How long a continuing task waits for its predecessor's teardown before it gives up on
 /// taking over the predecessor's tab group.
 const HAND_OVER_WAIT: Duration = Duration::from_secs(5);
+
+pub type SessionStopHook = Arc<dyn Fn(SessionId) -> BoxFuture<'static, ()> + Send + Sync>;
 
 /// Receives a session only after its end audit row is durable.
 pub type SessionCompletionHook = Arc<dyn Fn(String) + Send + Sync>;
@@ -153,7 +154,7 @@ pub struct Sessions {
     retained_group_hook: OnceLock<RetainedGroupHook>,
     audit_flush_hook: OnceLock<SessionAuditFlushHook>,
     completion_hook: OnceLock<SessionCompletionHook>,
-    takeovers: OnceLock<Arc<HelpRegistry>>,
+    stop_hook: OnceLock<SessionStopHook>,
     target_bindings: OnceLock<Arc<TargetBindings>>,
     transports: TransportLog,
     idle_after: Duration,
@@ -209,7 +210,7 @@ impl Sessions {
             retained_group_hook: OnceLock::new(),
             audit_flush_hook: OnceLock::new(),
             completion_hook: OnceLock::new(),
-            takeovers: OnceLock::new(),
+            stop_hook: OnceLock::new(),
             target_bindings: OnceLock::new(),
             transports: TransportLog::default(),
             idle_after,
@@ -240,8 +241,8 @@ impl Sessions {
         let _ = self.completion_hook.set(hook);
     }
 
-    pub(crate) fn set_takeovers(&self, help: Arc<HelpRegistry>) {
-        let _ = self.takeovers.set(help);
+    pub(crate) fn set_stop_hook(&self, hook: SessionStopHook) {
+        let _ = self.stop_hook.set(hook);
     }
 
     pub fn set_audit_flush_hook(&self, hook: SessionAuditFlushHook) {
@@ -741,8 +742,8 @@ impl Sessions {
             (kind, reason)
         };
         let cancelled_dispatches = session.stop_dispatches().await;
-        if let Some(help) = self.takeovers.get() {
-            help.finish_session(session.id()).await;
+        if let Some(hook) = self.stop_hook.get() {
+            hook(session.id().clone()).await;
         }
         session.wait_for_dispatches().await;
         if let Some(hook) = self.audit_flush_hook.get() {

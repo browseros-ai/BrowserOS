@@ -14,7 +14,7 @@ use super::{EngineLaunch, RunOutcome, reply};
 
 pub(super) async fn start(
     launch: EngineLaunch,
-    holds: &std::sync::Arc<crate::services::page_hold::PageHoldService>,
+    overlay: std::sync::Arc<dyn neo_server::hosted::WorkingOverlay>,
 ) -> anyhow::Result<EmbeddedEngine> {
     let original: Value = serde_json::from_slice(&tokio::fs::read(&launch.config_path).await?)?;
     let root = launch.config_path.parent().unwrap_or_else(|| Path::new(""));
@@ -43,7 +43,7 @@ pub(super) async fn start(
         resources_dir: std::path::absolute(launch.resources_dir)?,
         execution_dir,
         browseros_version: launch.browseros_version,
-        working_overlay: Some(holds.clone()),
+        working_overlay: Some(overlay),
         script_cdp: true,
         profile_dir: env::var("CLAW_PROFILE_DIR")
             .ok()

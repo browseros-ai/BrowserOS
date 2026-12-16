@@ -9,7 +9,7 @@
 //! false resume. Orphans left by a crashed or disconnected agent are swept the next time any
 //! session opens a request, bounding stale memory without a background task.
 
-use crate::{ids::SessionId, services::sessions::Session};
+use crate::ids::SessionId;
 use claw_api::models::{HelpRequest, HelpRequestKind};
 #[cfg(unix)]
 use neo_server::hosted::{EmbeddedEngine, HostLock};
@@ -164,14 +164,15 @@ impl HelpRegistry {
 
     pub(crate) async fn open_live(
         &self,
-        session: &Session,
+        session: &SessionId,
+        cancelled: &tokio_util::sync::CancellationToken,
         params: HelpOpenParams,
     ) -> Option<Arc<HelpEntry>> {
         let mut entries = self.entries.lock().await;
-        if session.child_token().is_cancelled() {
+        if cancelled.is_cancelled() {
             return None;
         }
-        Some(self.insert(&mut entries, session.id(), params))
+        Some(self.insert(&mut entries, session, params))
     }
 
     pub async fn open(&self, session: &SessionId, params: HelpOpenParams) -> Arc<HelpEntry> {

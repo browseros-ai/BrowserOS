@@ -26,12 +26,18 @@ pub mod labels;
 use crate::{
     analytics::{AnalyticsSink, events},
     ids::{DispatchId, SessionId},
-    services::{agent_settings::AgentSettingsStore, browser::BrowserService, sessions::Sessions},
+    services::{
+        agent_settings::AgentSettingsStore,
+        browser::BrowserService,
+        sessions::{Session, Sessions},
+    },
 };
 use browseros_core::{
     BrowserSession, CoreError, PageId, ProtocolSession, SessionId as CdpSessionId,
     overlay::{self, OverlayEvent, OverlayReply, OverlayState, Phase, Rect, Via},
+    pages::PageInfo,
 };
+use futures_util::future::BoxFuture;
 use serde_json::json;
 use std::{
     collections::{HashMap, HashSet},
@@ -40,6 +46,8 @@ use std::{
 };
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
+
+pub type TakeoverHook = Arc<dyn Fn(Arc<Session>, PageInfo) -> BoxFuture<'static, ()> + Send + Sync>;
 
 /// How long a held page stays held after neo's last action. Agent turns between actions take a
 /// few seconds; a hold that ended on every turn would flicker.
@@ -117,7 +125,7 @@ pub const INTERRUPTED_MESSAGE: &str = "Interrupted: the person took over this pa
 pub struct PageHoldService {
     /// The server's rollout switch (`[pages] working_overlay`).
     switch: bool,
-    pub(crate) takeovers: Option<Arc<crate::services::help::HelpRegistry>>,
+    takeover: Option<TakeoverHook>,
     agent_settings: Arc<AgentSettingsStore>,
     sessions: Arc<Sessions>,
     browser: Arc<BrowserService>,
@@ -137,7 +145,7 @@ impl PageHoldService {
     #[must_use]
     pub fn new(
         switch: bool,
-        takeovers: Option<Arc<crate::services::help::HelpRegistry>>,
+        takeover: Option<TakeoverHook>,
         agent_settings: Arc<AgentSettingsStore>,
         sessions: Arc<Sessions>,
         browser: Arc<BrowserService>,
@@ -145,7 +153,7 @@ impl PageHoldService {
     ) -> Arc<Self> {
         Arc::new(Self {
             switch,
-            takeovers,
+            takeover,
             agent_settings,
             sessions,
             browser,
@@ -498,26 +506,12 @@ impl PageHoldService {
         let Some(hold) = self.holds.lock().await.remove(page) else {
             return;
         };
-        if let Some(help) = &self.takeovers {
+        if let Some(takeover) = &self.takeover {
             if let Some(owner) = self.sessions.lookup(&hold.owner).await
                 && let Some(browser) = self.browser.session().await
                 && let Some(info) = browser.pages.get_info(page.clone()).await
             {
-                help.open_live(
-                    &owner,
-                    crate::services::help::HelpOpenParams {
-                        request_id: format!("help-{}", ulid::Ulid::new()),
-                        reason: "You took over this page. Hand it back when you’re done."
-                            .to_owned(),
-                        details: None,
-                        resume_hint: None,
-                        kind: None,
-                        browser_tab_id: Some(info.tab_id.0),
-                        url: Some(info.url),
-                        title: Some(info.title),
-                    },
-                )
-                .await;
+                takeover(owner, info).await;
             }
         } else {
             self.interrupt_catalog(page, &hold).await;

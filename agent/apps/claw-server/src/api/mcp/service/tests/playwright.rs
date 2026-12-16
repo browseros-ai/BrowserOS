@@ -533,7 +533,11 @@ async fn session_end_releases_unattended_help_and_rejects_late_takeover() -> any
         title: None,
     };
     let help = &call.state.help;
-    assert!(help.open_live(session, params()).await.is_some());
+    assert!(
+        help.open_live(session.id(), &session.child_token(), params())
+            .await
+            .is_some()
+    );
     assert!(
         call.state
             .sessions
@@ -541,7 +545,11 @@ async fn session_end_releases_unattended_help_and_rejects_late_takeover() -> any
             .await?
     );
     assert!(help.get(session.id()).await.is_none());
-    assert!(help.open_live(session, params()).await.is_none());
+    assert!(
+        help.open_live(session.id(), &session.child_token(), params())
+            .await
+            .is_none()
+    );
     Ok(())
 }
 

@@ -196,7 +196,8 @@ impl NeoEngine {
     pub async fn start(
         &self,
         launch: Option<EngineLaunch>,
-        holds: &Arc<crate::services::page_hold::PageHoldService>,
+        #[cfg(unix)] overlay: Arc<dyn neo_server::hosted::WorkingOverlay>,
+        #[cfg(unix)] attach: impl AsyncFnOnce(&Arc<EmbeddedEngine>),
     ) {
         #[cfg(unix)]
         if let Some(launch) = launch {
@@ -209,11 +210,9 @@ impl NeoEngine {
             }) {
                 return;
             }
-            let result = embedded::start(launch, holds).await.map(Arc::new);
-            if let Ok(sdk) = &result
-                && let Some(help) = &holds.takeovers
-            {
-                help.attach_engine(sdk).await;
+            let result = embedded::start(launch, overlay).await.map(Arc::new);
+            if let Ok(sdk) = &result {
+                attach(sdk).await;
             }
             // Shutdown may have won while the trace store opened. In that case dropping
             // the unpublished engine releases its executor without advertising it.
@@ -239,7 +238,6 @@ impl NeoEngine {
         }
         #[cfg(not(unix))]
         {
-            let _ = holds;
             debug_assert!(launch.is_none(), "this platform has no Playwright engine");
         }
     }
