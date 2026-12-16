@@ -386,8 +386,8 @@ async fn desktop_host_descriptions_do_not_teach_removed_tools() -> anyhow::Resul
         pursue_offered: false,
     };
     for name in ["snapshot", REQUEST_HELP_TOOL_NAME] {
-        if let surface::Admission::Refuse(text) = off.admission(name) {
-            assert_eq!(surface::removed_tool_reference(text), None, "{text}");
+        if let surface::Admission::Refuse(text) = off.admission(name, None) {
+            assert_eq!(surface::removed_tool_reference(&text), None, "{text}");
         }
     }
     Ok(())

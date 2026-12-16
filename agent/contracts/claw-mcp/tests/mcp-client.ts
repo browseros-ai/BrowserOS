@@ -105,6 +105,7 @@ export async function readRpcResponse(
 export class McpSession {
   #nextId = 1
   sessionId: string | undefined
+  instructions: string | undefined
 
   private constructor(
     readonly baseUrl: string,
@@ -160,6 +161,15 @@ export class McpSession {
         message.error.message,
         message.error.data,
       )
+    }
+    const info = message.result
+    if (
+      info &&
+      typeof info === 'object' &&
+      'instructions' in info &&
+      typeof info.instructions === 'string'
+    ) {
+      this.instructions = info.instructions
     }
     await fetch(`${this.baseUrl}/mcp${STRUCTURED_OPT_IN}`, {
       method: 'POST',

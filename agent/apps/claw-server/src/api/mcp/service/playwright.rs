@@ -2,6 +2,8 @@
 
 mod after_run;
 mod before_run;
+mod coverage;
+mod dialect;
 mod prompt;
 mod recipes;
 pub(super) mod run;
@@ -130,7 +132,7 @@ impl Playwright {
     }
 
     pub(super) fn admit(&self, host: &ClawMcpService, request: &CallToolRequestParams) -> Admitted {
-        match Surface::for_host(host).admission(&request.name) {
+        match Surface::for_host(host).admission(&request.name, request.arguments.as_ref()) {
             Admission::Call if request.name == "run" => Admitted::Run,
             Admission::Call => Admitted::Shared,
             Admission::Refuse(message) => {

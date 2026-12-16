@@ -64,6 +64,17 @@ tabs across calls, create a task with `neo.createTask`, return its id, and
 select it with `neo.task` on the next call. The runner enumerates the private
 profile to close tabs, including those left behind by a failed script.
 
+### Add a replacement for a retired tool
+
+Update the action in `resources/skills/browserclaw/run-coverage.json` when its
+`neo.*` method ships. Change `planned` to `host-method`, add a one-line
+`example` and give it a `snippet` id. Use that id in
+`tests/playwright/cases-coverage.ts` to set up the fixture and check the result.
+The Playwright pass runs the example verbatim and checks that the method appears
+in the tool description, instructions or guide. Cached callers see the same
+example. Keep `apps/claw-server/tests/fixtures/desktop-actions.json` frozen
+when the old tools go away.
+
 ## Capture raw CDP fixtures
 
 ```bash

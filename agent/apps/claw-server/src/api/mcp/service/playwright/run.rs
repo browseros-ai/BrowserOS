@@ -2,7 +2,7 @@
 //! this boundary owns session correlation, cancellation and a redacted host audit row.
 
 use super::super::StartedSession;
-use super::{after_run, before_run};
+use super::{after_run, before_run, dialect};
 use crate::api::mcp::dispatch::linked_cancel_token;
 use crate::{
     AppState,
@@ -45,7 +45,8 @@ pub(in crate::api::mcp::service) async fn call(
     }
     let began = Instant::now();
     let created_at = crate::clock::now_epoch_ms();
-    let input_tokens = estimate_tool_input_tokens("run", &Value::Object(args.clone()));
+    let input = Value::Object(args.clone());
+    let input_tokens = estimate_tool_input_tokens("run", &input);
     let call = RunCall {
         args,
         task: Some(state.neo.current_task(started.session.convo_id())),
@@ -101,6 +102,11 @@ pub(in crate::api::mcp::service) async fn call(
             pending_steps = Some(steps);
             sdk_run_id = Some(outcome.run_id.clone());
             let mut reply = outcome.reply;
+            if outcome.status == RunStatus::Error
+                && let Some(code) = input["code"].as_str()
+            {
+                dialect::explain(&mut reply, code);
+            }
             reply
                 .content
                 .extend(notes.into_iter().map(ContentBlock::text));

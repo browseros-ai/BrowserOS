@@ -1,0 +1,556 @@
+{
+  "navigate": [
+    {
+      "action": "url",
+      "status": "playwright",
+      "method": "page.goto",
+      "snippet": "navigate-url",
+      "example": "await page.goto(url)"
+    },
+    {
+      "action": "back",
+      "status": "playwright",
+      "method": "page.goBack",
+      "snippet": "navigate-back",
+      "example": "await page.goBack()"
+    },
+    {
+      "action": "forward",
+      "status": "playwright",
+      "method": "page.goForward",
+      "snippet": "navigate-forward",
+      "example": "await page.goForward()"
+    },
+    {
+      "action": "reload",
+      "status": "playwright",
+      "method": "page.reload",
+      "snippet": "navigate-reload",
+      "example": "await page.reload()"
+    }
+  ],
+  "snapshot": [
+    {
+      "action": "full",
+      "status": "built-in",
+      "method": "page.ariaSnapshot",
+      "snippet": "snapshot-full",
+      "example": "return await page.ariaSnapshot({ mode: 'full' })"
+    },
+    {
+      "action": "interactive",
+      "status": "built-in",
+      "method": "page.ariaSnapshot",
+      "snippet": "snapshot-interactive",
+      "example": "return await page.ariaSnapshot()"
+    }
+  ],
+  "diff": [
+    {
+      "action": "diff",
+      "status": "built-in",
+      "method": "page.ariaSnapshot",
+      "snippet": "diff",
+      "example": "return await page.ariaSnapshot({ delta: true })"
+    }
+  ],
+  "act": [
+    {
+      "action": "click",
+      "status": "playwright",
+      "method": "locator.click",
+      "snippet": "act-click",
+      "example": "await locator.click()"
+    },
+    {
+      "action": "click_at",
+      "status": "playwright",
+      "method": "page.mouse.click",
+      "snippet": "act-click_at",
+      "example": "await page.mouse.click(x, y)"
+    },
+    {
+      "action": "type",
+      "status": "playwright",
+      "method": "page.keyboard.type",
+      "snippet": "act-type",
+      "example": "await page.keyboard.type('Ada')"
+    },
+    {
+      "action": "type_at",
+      "status": "playwright",
+      "method": "page.keyboard.type",
+      "snippet": "act-type_at",
+      "example": "await page.mouse.click(x, y); await page.keyboard.type('Ada')"
+    },
+    {
+      "action": "fill",
+      "status": "playwright",
+      "method": "locator.fill",
+      "snippet": "act-fill",
+      "example": "await locator.fill('Ada')"
+    },
+    {
+      "action": "press",
+      "status": "playwright",
+      "method": "page.keyboard.press",
+      "snippet": "act-press",
+      "example": "await page.keyboard.press('Enter')"
+    },
+    {
+      "action": "hover",
+      "status": "playwright",
+      "method": "locator.hover",
+      "snippet": "act-hover",
+      "example": "await locator.hover()"
+    },
+    {
+      "action": "hover_at",
+      "status": "playwright",
+      "method": "page.mouse.move",
+      "snippet": "act-hover_at",
+      "example": "await page.mouse.move(x, y)"
+    },
+    {
+      "action": "focus",
+      "status": "playwright",
+      "method": "locator.focus",
+      "snippet": "act-focus",
+      "example": "await locator.focus()"
+    },
+    {
+      "action": "check",
+      "status": "playwright",
+      "method": "locator.check",
+      "snippet": "act-check",
+      "example": "await locator.check()"
+    },
+    {
+      "action": "uncheck",
+      "status": "playwright",
+      "method": "locator.uncheck",
+      "snippet": "act-uncheck",
+      "example": "await locator.uncheck()"
+    },
+    {
+      "action": "select",
+      "status": "playwright",
+      "method": "locator.selectOption",
+      "snippet": "act-select",
+      "example": "await locator.selectOption('blue')"
+    },
+    {
+      "action": "scroll",
+      "status": "playwright",
+      "method": "page.mouse.wheel",
+      "snippet": "act-scroll",
+      "example": "await page.mouse.wheel(0, 400)"
+    },
+    {
+      "action": "drag",
+      "status": "playwright",
+      "method": "locator.dragTo",
+      "snippet": "act-drag",
+      "example": "await locator.dragTo(target)"
+    },
+    {
+      "action": "drag_at",
+      "status": "playwright",
+      "method": "page.mouse.down",
+      "snippet": "act-drag_at",
+      "example": "await page.mouse.move(x, y); await page.mouse.down(); await page.mouse.move(endX, endY, { steps: 10 }); await page.mouse.up()"
+    },
+    {
+      "action": "dialog_accept",
+      "status": "playwright",
+      "method": "dialog.accept",
+      "snippet": "act-dialog_accept",
+      "example": "page.once('dialog', dialog => dialog.accept())"
+    },
+    {
+      "action": "dialog_dismiss",
+      "status": "playwright",
+      "method": "dialog.dismiss",
+      "snippet": "act-dialog_dismiss",
+      "example": "page.once('dialog', dialog => dialog.dismiss())"
+    }
+  ],
+  "wait": [
+    {
+      "action": "time",
+      "status": "playwright",
+      "method": "page.waitForTimeout",
+      "snippet": "wait-time",
+      "example": "await page.waitForTimeout(100)"
+    },
+    {
+      "action": "text",
+      "status": "playwright",
+      "method": "locator.waitFor",
+      "snippet": "wait-text",
+      "example": "const locator = page.getByText('Apply'); await locator.waitFor()"
+    },
+    {
+      "action": "selector",
+      "status": "playwright",
+      "method": "page.waitForSelector",
+      "snippet": "wait-selector",
+      "example": "await page.waitForSelector('#apply')"
+    }
+  ],
+  "read": [
+    {
+      "action": "text",
+      "status": "playwright",
+      "method": "locator.innerText",
+      "snippet": "read-text",
+      "example": "return await locator.innerText()"
+    },
+    {
+      "action": "links",
+      "status": "built-in",
+      "method": "page.ariaSnapshot",
+      "snippet": "read-links",
+      "example": "return await page.ariaSnapshot({ urls: true })"
+    },
+    {
+      "action": "markdown",
+      "status": "dropped",
+      "reason": "Playwright returns text or snapshots in run. It does not convert pages to Markdown."
+    },
+    {
+      "action": "console",
+      "status": "dropped",
+      "reason": "The browser keeps no console history for run. Listen for new messages with page.on('console', listener)."
+    }
+  ],
+  "grep": [
+    {
+      "action": "ax",
+      "status": "built-in",
+      "method": "page.ariaSnapshot",
+      "snippet": "grep-ax",
+      "example": "return (await page.ariaSnapshot()).match(/Form page/i)?.[0]"
+    },
+    {
+      "action": "content",
+      "status": "playwright",
+      "method": "locator.innerText",
+      "snippet": "grep-content",
+      "example": "return (await locator.innerText()).match(/plain paragraph/i)?.[0]"
+    }
+  ],
+  "download": [
+    {
+      "action": "download",
+      "status": "playwright",
+      "method": "page.waitForEvent",
+      "snippet": "download",
+      "example": "const file = page.waitForEvent('download'); await locator.click(); return await (await file).path()"
+    }
+  ],
+  "upload": [
+    {
+      "action": "upload",
+      "status": "playwright",
+      "method": "locator.setInputFiles",
+      "snippet": "upload",
+      "example": "await locator.setInputFiles({ name: 'note.txt', mimeType: 'text/plain', buffer: Buffer.from('hello') })"
+    }
+  ],
+  "screenshot": [
+    {
+      "action": "capture",
+      "status": "playwright",
+      "method": "page.screenshot",
+      "snippet": "screenshot-capture",
+      "example": "return await page.screenshot()"
+    },
+    {
+      "action": "annotate",
+      "status": "dropped",
+      "reason": "Screenshots in run have no numbered annotations. Use page.ariaSnapshot() for refs."
+    }
+  ],
+  "pdf": [
+    {
+      "action": "pdf",
+      "status": "playwright",
+      "method": "page.pdf",
+      "snippet": "pdf",
+      "example": "return await page.pdf()"
+    }
+  ],
+  "evaluate_in_page": [
+    {
+      "action": "evaluate_in_page",
+      "status": "playwright",
+      "method": "page.evaluate",
+      "snippet": "evaluate_in_page",
+      "example": "return await page.evaluate(() => document.title)"
+    }
+  ],
+  "tabs": [
+    {
+      "action": "list",
+      "status": "playwright",
+      "method": "context.pages",
+      "snippet": "tabs-list",
+      "example": "return context.pages().map(p => p.url())"
+    },
+    {
+      "action": "new",
+      "status": "playwright",
+      "method": "context.newPage",
+      "snippet": "tabs-new",
+      "example": "const tab = await context.newPage(); return tab.tabId"
+    },
+    {
+      "action": "close",
+      "status": "playwright",
+      "method": "page.close",
+      "snippet": "tabs-close",
+      "example": "await page.close()"
+    },
+    {
+      "action": "active",
+      "status": "planned",
+      "method": "neo.activeTab"
+    },
+    {
+      "action": "focus",
+      "status": "planned",
+      "method": "neo.focusTab"
+    }
+  ],
+  "run": [
+    {
+      "action": "run",
+      "status": "playwright",
+      "method": "page.title",
+      "snippet": "run",
+      "example": "return await page.title()"
+    }
+  ],
+  "name_session": [
+    {
+      "action": "name",
+      "status": "built-in",
+      "method": "neo.createTask",
+      "snippet": "name_session-name",
+      "example": "return (await neo.createTask('research notes')).id"
+    },
+    {
+      "action": "category",
+      "status": "dropped",
+      "reason": "Tasks in run store a name without a category."
+    },
+    {
+      "action": "summary",
+      "status": "dropped",
+      "reason": "Tasks in run store a name without a summary."
+    }
+  ],
+  "solve_captcha": [
+    {
+      "action": "solve_captcha",
+      "status": "built-in",
+      "method": "neo.solveCaptcha",
+      "snippet": "solve_captcha",
+      "example": "return await neo.solveCaptcha(page)"
+    }
+  ],
+  "tab_groups": [
+    {
+      "action": "list",
+      "status": "planned",
+      "method": "neo.listTabGroups"
+    },
+    {
+      "action": "create",
+      "status": "planned",
+      "method": "neo.createTabGroup"
+    },
+    {
+      "action": "update",
+      "status": "planned",
+      "method": "neo.updateTabGroup"
+    },
+    {
+      "action": "add",
+      "status": "planned",
+      "method": "neo.addToTabGroup"
+    },
+    {
+      "action": "ungroup",
+      "status": "planned",
+      "method": "neo.removeFromTabGroup"
+    },
+    {
+      "action": "close",
+      "status": "planned",
+      "method": "neo.closeTabGroup"
+    }
+  ],
+  "windows": [
+    {
+      "action": "list",
+      "status": "planned",
+      "method": "neo.listWindows"
+    },
+    {
+      "action": "create",
+      "status": "planned",
+      "method": "neo.openWindow"
+    },
+    {
+      "action": "close",
+      "status": "planned",
+      "method": "neo.closeWindow"
+    },
+    {
+      "action": "open_tab",
+      "status": "planned",
+      "method": "neo.openTabInWindow"
+    }
+  ],
+  "browser_profiles": [
+    {
+      "action": "list",
+      "status": "planned",
+      "method": "neo.listProfiles"
+    },
+    {
+      "action": "load",
+      "status": "planned",
+      "method": "neo.loadProfile"
+    }
+  ],
+  "history": [
+    {
+      "action": "history",
+      "status": "planned",
+      "method": "neo.recentHistory"
+    }
+  ],
+  "request_human_help": [
+    {
+      "action": "request_human_help",
+      "status": "planned",
+      "method": "neo.requestHelp"
+    }
+  ],
+  "await_human_help": [
+    {
+      "action": "await_human_help",
+      "status": "planned",
+      "method": "neo.awaitHelp"
+    }
+  ],
+  "pursue": [
+    {
+      "action": "pursue",
+      "status": "planned",
+      "method": "neo.pursue"
+    }
+  ],
+  "save_skill": [
+    {
+      "action": "save_skill",
+      "status": "planned",
+      "method": "neo.saveSkill"
+    }
+  ],
+  "mark_skill_run": [
+    {
+      "action": "mark_skill_run",
+      "status": "planned",
+      "method": "neo.markSkillRun"
+    }
+  ],
+  "run_skill": [
+    {
+      "action": "run_skill",
+      "status": "planned",
+      "method": "neo.runSkill"
+    }
+  ],
+  "browser_target": [
+    {
+      "action": "get",
+      "status": "dropped",
+      "reason": "A run does not keep a selected profile or window. Choose the target explicitly for each operation."
+    },
+    {
+      "action": "set",
+      "status": "dropped",
+      "reason": "A run does not keep a selected profile or window. Choose the target explicitly for each operation."
+    },
+    {
+      "action": "set_window",
+      "status": "dropped",
+      "reason": "A run does not keep a selected profile or window. Choose the target explicitly for each operation."
+    },
+    {
+      "action": "clear_window",
+      "status": "dropped",
+      "reason": "A run does not keep a selected profile or window. Choose the target explicitly for each operation."
+    },
+    {
+      "action": "clear",
+      "status": "dropped",
+      "reason": "A run does not keep a selected profile or window. Choose the target explicitly for each operation."
+    }
+  ],
+  "read_output": [
+    {
+      "action": "text",
+      "status": "dropped",
+      "reason": "A run does not page through stored output. Slice results in the script or save large files by path."
+    },
+    {
+      "action": "image",
+      "status": "dropped",
+      "reason": "A run does not page through stored output. Slice results in the script or save large files by path."
+    },
+    {
+      "action": "base64",
+      "status": "dropped",
+      "reason": "A run does not page through stored output. Slice results in the script or save large files by path."
+    }
+  ],
+  "credentials": [
+    {
+      "action": "list",
+      "status": "off-for-now",
+      "reason": "Saved passwords are not available through run yet."
+    },
+    {
+      "action": "add",
+      "status": "off-for-now",
+      "reason": "Saved passwords are not available through run yet."
+    },
+    {
+      "action": "fill",
+      "status": "off-for-now",
+      "reason": "Saved passwords are not available through run yet."
+    }
+  ],
+  "payment_cards": [
+    {
+      "action": "list",
+      "status": "off-for-now",
+      "reason": "Payment cards are not available through run yet."
+    },
+    {
+      "action": "add",
+      "status": "off-for-now",
+      "reason": "Payment cards are not available through run yet."
+    },
+    {
+      "action": "fill",
+      "status": "off-for-now",
+      "reason": "Payment cards are not available through run yet."
+    }
+  ]
+}
