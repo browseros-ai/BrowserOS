@@ -2,12 +2,13 @@
 
 mod after_run;
 mod before_run;
+#[cfg(unix)]
+mod browser;
 mod coverage;
 mod dialect;
 #[cfg(unix)]
 mod host;
 mod prompt;
-mod recipes;
 pub(super) mod run;
 #[cfg(test)]
 pub(super) mod surface;
@@ -69,7 +70,10 @@ impl Playwright {
     fn run_tool(&self, host: &ClawMcpService) -> Tool {
         let mut snapshot = host.state.neo.tool_snapshot();
         let gates = HostGates::read(&host.state);
-        for method in METHODS.iter().filter(|method| gates.enabled(method.gate)) {
+        for method in METHODS
+            .iter()
+            .filter(|method| method.gate.is_none_or(|gate| gates.enabled(gate)))
+        {
             snapshot.description.push_str("\n- ");
             snapshot.description.push_str(method.name);
             snapshot.description.push_str(method.description);

@@ -3,7 +3,9 @@
 use std::mem;
 use std::sync::Arc;
 
-use browseros_core::{NativeCapabilities, WithheldFeatures};
+use browseros_core::{NativeCapabilities, TabId, WithheldFeatures};
+#[cfg(test)]
+use neo_takeover::Locks;
 use neo_trace::{BlobId, KeptFile, OperationFilter, OperationRow, RunId, TaskId};
 use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool};
 use serde_json::Value;
@@ -70,6 +72,20 @@ impl EmbeddedEngine {
     #[must_use]
     pub fn tool(&self) -> Tool {
         self.tool.clone()
+    }
+
+    /// A host closing a window or group must leave the SDK's reserved blank tab open.
+    #[must_use]
+    pub fn is_neo_tab(&self, tab: TabId) -> bool {
+        self.runtime.stack.dispatcher.tabs().is_neo(tab)
+    }
+
+    #[cfg(test)]
+    pub(super) fn arm_fixture_locks(&self) -> Arc<Locks> {
+        let stack = &self.runtime.stack;
+        let locks = Locks::new(stack.store.clone(), stack.trace.clone());
+        stack.takeover.arm(Arc::clone(&locks));
+        locks
     }
 
     fn ensure_running(&self) -> Result<(), HostedError> {

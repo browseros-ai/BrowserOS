@@ -8,7 +8,7 @@ use neo_trace::{Effect, OperationId, OperationKind};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::HostedError;
+use super::{HostArgs, HostedError};
 use crate::browser::{RunScope, Sight};
 use crate::builtins::PageClaims;
 use crate::dispatch::{
@@ -23,8 +23,8 @@ pub struct HostMethod {
     pub name: &'static str,
     /// A write is subject to the takeover lock and holds its target while the host works.
     pub writes: bool,
-    /// The required Page property of the argument, or `None` for a method without a page.
-    pub page_field: Option<&'static str>,
+    /// The argument layout the script supplies.
+    pub args: HostArgs,
 }
 
 /// The embedding application's handler, bound to the authenticated caller for one run.
@@ -36,13 +36,13 @@ pub trait HostHandler: Send + Sync + 'static {
     /// A new task was picked. Reset task-local host state before the script resumes.
     fn task_created(&self) {}
 
-    /// Receives the registered name, the JSON argument without its page, the resolved tab and
+    /// Receives the registered name, the JSON argument without its pages, the resolved tabs and
     /// the operation id for audit correlation. An omitted argument arrives as null.
     fn call(
         &self,
         name: &'static str,
         input: Value,
-        tab: Option<TabId>,
+        tabs: Vec<TabId>,
         operation_id: OperationId,
     ) -> BoxFuture<'_, Result<Value, String>>;
 }
@@ -65,14 +65,14 @@ impl HostBinding {
         let _ = run.slot::<OnceLock<Self>>().set(self);
     }
 
-    pub(crate) fn methods(run: &RunCtx) -> Option<Vec<(&'static str, Option<&'static str>)>> {
+    pub(crate) fn methods(run: &RunCtx) -> Option<Vec<(&'static str, HostArgs)>> {
         let binding = run.slot::<OnceLock<Self>>();
         Some(
             binding
                 .get()?
                 .methods
                 .iter()
-                .map(|m| (m.name, m.page_field))
+                .map(|m| (m.name, m.args))
                 .collect(),
         )
     }
@@ -113,7 +113,7 @@ struct Callback {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Argument {
-    page: Option<PageTarget>,
+    pages: Vec<PageTarget>,
     input: Value,
 }
 
@@ -134,7 +134,12 @@ impl Method for Callback {
     }
 
     fn target(input: &Argument) -> Option<&PageTarget> {
-        input.page.as_ref()
+        // Only the door can open the lazy run page and bind it in the reply.
+        input
+            .pages
+            .iter()
+            .find(|page| page.is_run_default())
+            .or_else(|| input.pages.first())
     }
 
     async fn call(&self, op: &OpCtx<Self>, arg: Argument) -> Result<Value, LeafError> {
@@ -145,39 +150,47 @@ impl Method for Callback {
                 "this run has no host handler",
             ))
         })?;
-        if self.method.page_field.is_some() != arg.page.is_some() {
+        let valid = match self.method.args {
+            HostArgs::Value | HostArgs::Pair => arg.pages.is_empty(),
+            HostArgs::Page | HostArgs::PageField(_) => arg.pages.len() == 1,
+            HostArgs::Pages | HostArgs::PagesField(_) | HostArgs::ValuePages => {
+                !arg.pages.is_empty()
+            }
+        };
+        if !valid {
             return Err(LeafError::definite(OperationError::script(
                 ErrorCode::INVALID_INPUT,
-                "the host method requires its declared Page argument",
+                "the host method requires its declared Page arguments",
             )));
         }
-        let tab = if arg.page.is_some() {
-            let tab = op.page()?.tab;
-            // The embedder can permit browser-wide Playwright inspection while delegating
-            // control only on pages of the task it supplied, including the task's children.
+        let mut tabs = Vec::with_capacity(arg.pages.len());
+        for page in &arg.pages {
+            tabs.push(op.resolve_member(page).await?);
+        }
+        // A host may allow browser-wide inspection but delegate control only over
+        // pages of its own task family. Check every page before reserving any.
+        for &tab in &tabs {
             if op.tabs().sight(&host.scope, tab) != Sight::Shown {
                 return Err(LeafError::definite(OperationError::script(
                     ErrorCode::PAGE_NOT_IN_TASK,
                     "this tab is not one of your task's tabs",
                 )));
             }
-            Some(tab)
-        } else {
-            None
-        };
+            op.check_tab(tab).map_err(LeafError::definite)?;
+        }
         let _claim = if self.method.writes {
-            let claim = tab
-                .map(|tab| self.claims.claim_host(tab, op.id(), self.method.name))
-                .transpose()
+            let claim = self
+                .claims
+                .claim_host(&tabs, op.id(), self.method.name)
                 .map_err(LeafError::definite)?;
             op.recheck()?;
             op.mark_sent();
-            claim
+            Some(claim)
         } else {
             None
         };
         host.handler
-            .call(self.method.name, arg.input, tab, op.id())
+            .call(self.method.name, arg.input, tabs, op.id())
             .await
             .map_err(|message| {
                 LeafError::definite(OperationError::host(ErrorCode::HOST_ERROR, message))

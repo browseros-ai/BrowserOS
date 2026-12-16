@@ -46,12 +46,15 @@ impl RunHost {
         &self,
         method: &Method,
         mut input: Value,
-        tab: Option<TabId>,
+        tabs: &[TabId],
     ) -> Result<Value, String> {
+        let tab = tabs.first().copied();
         let state = &self.actions.state;
         let session = &self.started.session;
-        if !HostGates::read(state).enabled(method.gate) {
-            return Err(match method.gate {
+        if let Some(gate) = method.gate
+            && !HostGates::read(state).enabled(gate)
+        {
+            return Err(match gate {
                 Gate::HumanHelp => HUMAN_HELP_OFF_MESSAGE.to_owned(),
                 Gate::Pursue => {
                     let why = if state.ultrafast_enabled() {
@@ -64,13 +67,18 @@ impl RunHost {
             });
         }
 
-        if let Some(TabId(id)) = tab {
+        if let Some(TabId(id)) = tab
+            && !matches!(method.handler, Handler::Browser(_))
+        {
             input
                 .as_object_mut()
                 .ok_or("Expected an options object")?
                 .insert("page".into(), json!(id));
         }
         let entry = match method.handler {
+            Handler::Browser(action) => {
+                return super::browser::invoke(state, session, method, action, input, tabs).await;
+            }
             Handler::Pursue => {
                 let cancel = self.cancel.child_token();
                 // The SDK drops the callback on timeout or interruption. Cancel any page
@@ -152,18 +160,18 @@ impl HostHandler for RunHost {
         &self,
         name: &'static str,
         input: Value,
-        tab: Option<TabId>,
+        tabs: Vec<TabId>,
         operation_id: OperationId,
     ) -> BoxFuture<'_, Result<Value, String>> {
         Box::pin(async move {
             let method = methods::by_name(name).ok_or("Unknown host method")?;
             let id = operation_id.to_string();
-            let step = RunOperation::host(id.clone(), method.tool, tab);
+            let step = RunOperation::host(id.clone(), method.tool, tabs.first().copied());
             self.steps
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(id.clone(), step);
-            let result = self.invoke(method, input, tab).await;
+            let result = self.invoke(method, input, &tabs).await;
             if let Some(step) = self
                 .steps
                 .lock()
@@ -187,6 +195,74 @@ mod tests {
         services::agent_settings::HumanHelp,
     };
     use neo_trace::RunId;
+
+    #[tokio::test]
+    async fn browser_calls_keep_the_plan_gate_and_reject_extra_native_arguments()
+    -> anyhow::Result<()> {
+        let call = test_support::tool_call("run", json!({})).await?;
+        let peer = ProfileConnection::new();
+        call.state
+            .browser
+            .set_session_for_testing(current_session(peer.clone()))
+            .await;
+        let service = ClawMcpService::new(call.state);
+        let started = service
+            .ensure_session_started(SessionId::new("desktop"))
+            .await?;
+        let host = RunHost::new(&service, &started, CancellationToken::new());
+        let operation = || OperationId::new(RunId::new(), 1);
+        service.state.ultrafast.set(false);
+        let refusal = host
+            .call("neo.listProfiles", Value::Null, vec![], operation())
+            .await;
+        assert!(refusal.is_err_and(|message| message.contains("plan_feature_unavailable")));
+        service.state.ultrafast.set(true);
+        let reply = host
+            .call("neo.listProfiles", Value::Null, vec![], operation())
+            .await
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(reply["profiles"][0]["browserProfileId"], "eng");
+
+        for (name, input, tabs) in [
+            (
+                "neo.createTabGroup",
+                json!({"title":"test","tabIds":[102]}),
+                vec![TabId(101)],
+            ),
+            (
+                "neo.updateTabGroup",
+                json!(["group", {"groupId":"override"}]),
+                vec![],
+            ),
+            (
+                "neo.recentHistory",
+                json!({"browserContextId":"other"}),
+                vec![],
+            ),
+        ] {
+            let error = host.call(name, input, tabs, operation()).await;
+            assert!(
+                error.is_err_and(|message| message.starts_with("Invalid arguments")),
+                "{name}"
+            );
+        }
+        let calls = peer
+            .calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|(method, _)| method == "Browser.getProfiles")
+                .count(),
+            1
+        );
+        assert!(!calls.iter().any(|(method, _)| matches!(
+            method.as_str(),
+            "Browser.createTabGroup" | "Browser.updateTabGroup" | "History.getRecent"
+        )));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn one_chunk_then_a_later_run_waits_only_for_its_session() -> anyhow::Result<()> {
@@ -220,7 +296,7 @@ mod tests {
         tokio::time::pause();
         let before = tokio::time::Instant::now();
         let reply = first
-            .call("neo.requestHelp", input, Some(TabId(104)), operation())
+            .call("neo.requestHelp", input, vec![TabId(104)], operation())
             .await
             .map_err(anyhow::Error::msg)?;
         assert!(before.elapsed() >= HELP_WAIT_CHUNK);
@@ -243,8 +319,8 @@ mod tests {
             .set_human_help(HumanHelp::Off)
             .await?;
         for (name, page) in [
-            ("neo.requestHelp", Some(TabId(104))),
-            ("neo.awaitHelp", None),
+            ("neo.requestHelp", vec![TabId(104)]),
+            ("neo.awaitHelp", vec![]),
         ] {
             assert_eq!(
                 second.call(name, Value::Null, page, operation()).await,
@@ -258,7 +334,7 @@ mod tests {
             .await?;
         assert!(service.state.help.resolve(started.session.id(), None).await);
         let resolved = second
-            .call("neo.awaitHelp", Value::Null, None, operation())
+            .call("neo.awaitHelp", Value::Null, vec![], operation())
             .await
             .map_err(anyhow::Error::msg)?;
         assert_eq!(

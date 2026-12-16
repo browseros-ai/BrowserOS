@@ -7,6 +7,7 @@ import { waitUntil } from '../helpers'
 import { McpSession } from '../mcp-client'
 import { startRustServer } from '../rust-server'
 import type { CaseContext, ContractCase } from './cases'
+import { browserScenarios } from './cases-browser'
 import { awaitHelp, requestHelp } from './cases-help'
 import { pursue } from './cases-pursue'
 import { runValue } from './sdk-helpers'
@@ -260,10 +261,25 @@ const guide = Bun.file(
     '../../../../resources/skills/browserclaw/SKILL.playwright.md',
   ),
 )
-export const coverageCases: ContractCase[] = []
+export const coverageCases: ContractCase[] = [
+  {
+    name: 'coverage: desktop discovery never teaches protocol commands',
+    async run({ mcp }) {
+      const discovery = [
+        JSON.stringify(await mcp.listTools()),
+        mcp.instructions,
+        await guide.text(),
+        JSON.stringify(ledger),
+      ].join('\n')
+      expect(discovery).not.toMatch(
+        /\b(?:neo\.cdp|(?:Browser|History|Target|Page|Runtime|Network|DOM|Input|Storage|Emulation)\.[a-z]\w*)\b/,
+      )
+    },
+  },
+]
 
-// These examples need another actor while the script is awaiting its result.
 const hostScenarios = new Map([
+  ...browserScenarios,
   ['request_human_help', requestHelp],
   ['await_human_help', awaitHelp],
   ['pursue', pursue],

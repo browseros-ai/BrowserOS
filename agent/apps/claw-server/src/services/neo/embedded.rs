@@ -40,13 +40,13 @@ pub(super) async fn start(launch: EngineLaunch) -> anyhow::Result<EmbeddedEngine
         resources_dir: std::path::absolute(launch.resources_dir)?,
         execution_dir,
         browseros_version: launch.browseros_version,
-        script_cdp: true,
+        script_cdp: false,
         host_methods: super::methods::METHODS
             .iter()
             .map(|method| neo_server::hosted::HostMethod {
                 name: method.name,
                 writes: method.writes,
-                page_field: method.page_field,
+                args: method.handler.args(),
             })
             .collect(),
         profile_dir: env::var("CLAW_PROFILE_DIR")

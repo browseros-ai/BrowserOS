@@ -1,0 +1,471 @@
+/** The public examples live in the coverage ledger. Observe their effects in the
+ * suite's private browser, including changes visible only on the next run. */
+import { expect } from 'bun:test'
+import assert from 'node:assert/strict'
+import { expectError, expectOk, waitUntil } from '../helpers'
+import { McpSession } from '../mcp-client'
+import { startRustServer } from '../rust-server'
+import type { CaseContext, ContractCase } from './cases'
+import { privateBrowserCommand } from './cases-neo-run'
+import { checkHostChild, openHostPage, runValue } from './sdk-helpers'
+
+type BrowserCheck = (ctx: CaseContext, example: string) => Promise<void>
+
+// The SDK caches its page list within a run. Read native state independently
+// to distinguish a closed tab from one merely removed from a group.
+async function tabInfo(ctx: CaseContext, tabId: number) {
+  const result = await privateBrowserCommand(
+    ctx.browser.cdpPort,
+    'Browser.getTabs',
+  )
+  assert(
+    result &&
+      typeof result === 'object' &&
+      'tabs' in result &&
+      Array.isArray(result.tabs),
+  )
+  return result.tabs.find((tab) => tab.tabId === tabId)
+}
+
+function groupCheck(prepare: string, verify: string): BrowserCheck {
+  return async (ctx, example) => {
+    const id = await runValue(
+      ctx,
+      `
+      const task = await neo.createTask('group check')
+      const page = await task.newPage()
+      const other = await task.newPage()
+      ${prepare}
+      const result = await (async () => { ${example} })()
+      const { groups } = await neo.listTabGroups()
+      ${verify}
+      return page.tabId`,
+    )
+    assert(typeof id === 'number')
+  }
+}
+
+const existing = `const { group: { groupId } } = await neo.createTabGroup({ pages: [page], title: 'before' })`
+
+function profileCheck(method: string): BrowserCheck {
+  return async (ctx, example) => {
+    // The generic sidecar has no native identity. Probe the real browser with
+    // targeting enabled, since older fixtures lack the profile methods.
+    const server = await startRustServer(ctx.browser.cdpPort, {
+      env: {
+        CLAW_NATIVE_BROWSEROS_VERSION: '0.51.1.3',
+        CLAW_SERVER_ULTRAFAST: '1',
+      },
+    })
+    try {
+      const mcp = await McpSession.connect(server.baseUrl, 'browser-profiles')
+      try {
+        await waitUntil(async () => {
+          const response = await mcp.callTool('run', { code: 'return true' })
+          return !response.isError && response.structuredContent?.value === true
+        }, 'profile browser attachment')
+        const probe = await mcp.callTool('run', {
+          code: 'return await neo.listProfiles()',
+        })
+        await checkHostChild(server, mcp, 'browser_profiles', [
+          'browserProfileId',
+          'browserContextId',
+        ])
+        if (probe.isError) {
+          // A host regression must not pass as a browser missing the command.
+          await assert.rejects(
+            privateBrowserCommand(ctx.browser.cdpPort, 'Browser.getProfiles'),
+            /"code":-32601/,
+          )
+          if (method === 'neo.loadProfile') {
+            await assert.rejects(
+              privateBrowserCommand(
+                ctx.browser.cdpPort,
+                'Browser.loadProfile',
+                {
+                  browserProfileId: 'unsupported-profile-probe',
+                },
+              ),
+              /"code":-32601/,
+            )
+          }
+          expect(expectError(probe)).toContain(
+            'neo.listProfiles is unavailable in this browser',
+          )
+          const unsupported = await mcp.callTool('run', {
+            code: `const browserProfileId = 'unsupported-profile-probe'; ${example}`,
+          })
+          expect(expectError(unsupported)).toContain(
+            `${method} is unavailable in this browser`,
+          )
+          expect(await runValue({ mcp }, 'return true')).toBe(true)
+          return
+        }
+        const value = probe.structuredContent?.value
+        assert(
+          value &&
+            typeof value === 'object' &&
+            'profiles' in value &&
+            Array.isArray(value.profiles),
+        )
+        const id: unknown = value.profiles.find(
+          (profile) => profile.loaded,
+        )?.browserProfileId
+        assert(typeof id === 'string')
+        const result = await runValue(
+          { mcp },
+          `const browserProfileId = ${JSON.stringify(id)}; ${example}`,
+        )
+        if (method === 'neo.listProfiles') {
+          expect(result).toMatchObject({
+            profiles: expect.arrayContaining([
+              expect.objectContaining({ browserProfileId: id }),
+            ]),
+          })
+        } else {
+          expect(result).toMatchObject({
+            profile: {
+              browserProfileId: id,
+              loaded: true,
+              browserContextId: expect.any(String),
+            },
+          })
+        }
+      } finally {
+        await mcp.close()
+      }
+    } finally {
+      await server.stop()
+    }
+  }
+}
+
+export const browserScenarios = new Map<string, BrowserCheck>([
+  [
+    'list-groups',
+    groupCheck(
+      existing,
+      'expect(result.groups.some(g => g.groupId === groupId)).toBe(true)',
+    ),
+  ],
+  [
+    'create-group',
+    groupCheck(
+      '',
+      `
+    expect(result.group.title).toBe('research')
+    expect(result.group.tabIds).toEqual([page.tabId])
+    expect(groups.some(g => g.groupId === result.group.groupId)).toBe(true)`,
+    ),
+  ],
+  [
+    'update-group',
+    groupCheck(
+      existing,
+      `
+    const group = groups.find(g => g.groupId === groupId)
+    expect(group.title).toBe('research notes')
+    expect(group.color).toBe('blue')
+    expect(group.collapsed).toBe(false)
+    expect(group.tabIds).toEqual([page.tabId])`,
+    ),
+  ],
+  [
+    'add-to-group',
+    groupCheck(
+      `const { group: { groupId } } = await neo.createTabGroup({pages: [other], title: 'adding'})`,
+      `
+    const group = groups.find(g => g.groupId === groupId)
+    expect(group.tabIds.includes(other.tabId)).toBe(true)
+    expect(group.tabIds.includes(page.tabId)).toBe(true)`,
+    ),
+  ],
+  [
+    'remove-from-group',
+    async (ctx, example) => {
+      const id = await runValue(
+        ctx,
+        `
+      const page = await context.newPage(), other = await context.newPage()
+      const {group: {groupId}} = await neo.createTabGroup({ pages: [page, other], title: 'remove' })
+      await (async () => { ${example} })()
+      const {groups} = await neo.listTabGroups()
+      expect(groups.find(g => g.groupId === groupId).tabIds).toEqual([other.tabId])
+      return page.tabId`,
+      )
+      assert(typeof id === 'number')
+      const tab = await tabInfo(ctx, id)
+      expect(tab).toBeDefined()
+      expect(tab.groupId).toBeFalsy()
+    },
+  ],
+  [
+    'close-group',
+    async (ctx, example) => {
+      const id = await runValue(
+        ctx,
+        `
+      const page = await context.newPage()
+      ${existing}
+      await (async () => { ${example} })()
+      const {groups} = await neo.listTabGroups()
+      expect(groups.some(g => g.groupId === groupId)).toBe(false)
+      return page.tabId`,
+      )
+      assert(typeof id === 'number')
+      expect(await tabInfo(ctx, id)).toBeUndefined()
+    },
+  ],
+  [
+    'list-windows',
+    async (ctx, example) => {
+      const id = await ctx.openPage(ctx.fixture('/form.html'))
+      const tab = await tabInfo(ctx, id)
+      expect(await runValue(ctx, example)).toMatchObject({
+        windows: expect.arrayContaining([
+          expect.objectContaining({ windowId: tab.windowId }),
+        ]),
+      })
+    },
+  ],
+  [
+    'open-window',
+    async (ctx, example) => {
+      expect(
+        await runValue(
+          ctx,
+          `
+      const result = await (async () => { ${example} })()
+      const id = result.window.windowId
+      try { return (await neo.listWindows()).windows.some(w => w.windowId === id) }
+      finally { await neo.closeWindow(id) }`,
+        ),
+      ).toBe(true)
+    },
+  ],
+  [
+    'close-window',
+    async (ctx, example) => {
+      expect(
+        await runValue(
+          ctx,
+          `
+      const {window: {windowId}} = await neo.openWindow()
+      await (async () => { ${example} })()
+      return (await neo.listWindows()).windows.some(w => w.windowId === windowId)`,
+        ),
+      ).toBe(false)
+    },
+  ],
+  [
+    'open-tab-in-window',
+    async (ctx, example) => {
+      const windowId = await runValue(
+        ctx,
+        'return (await neo.openWindow()).window.windowId',
+      )
+      assert(typeof windowId === 'number')
+      try {
+        const result = await runValue(
+          ctx,
+          `
+        const windowId = ${windowId}, url = ${JSON.stringify(ctx.fixture('/form.html'))}
+        ${example}`,
+        )
+        assert(
+          result &&
+            typeof result === 'object' &&
+            'tabId' in result &&
+            typeof result.tabId === 'number',
+        )
+        expect((await tabInfo(ctx, result.tabId)).windowId).toBe(windowId)
+        expect(
+          await runValue(
+            ctx,
+            `return await context.pages().find(p => p.tabId === ${result.tabId}).title()`,
+          ),
+        ).toBe('Form fixture')
+      } finally {
+        expectOk(
+          await ctx.mcp.callTool('run', {
+            code: `await neo.closeWindow(${windowId})`,
+          }),
+        )
+      }
+    },
+  ],
+  ['list-profiles', profileCheck('neo.listProfiles')],
+  ['load-profile', profileCheck('neo.loadProfile')],
+  [
+    'recent-history',
+    async (ctx, example) => {
+      const url = ctx.fixture('/form.html?history=private-contract')
+      await ctx.openPage(url)
+      const result = await runValue(ctx, example)
+      assert(
+        result &&
+          typeof result === 'object' &&
+          'entries' in result &&
+          Array.isArray(result.entries),
+      )
+      expect(result.entries.length).toBeLessThanOrEqual(20)
+      expect(result.entries.some((entry) => entry.url === url)).toBe(true)
+    },
+  ],
+  [
+    'focus-tab',
+    async (ctx, example) => {
+      const mcp = await ctx.openSession('focus-tab')
+      const tabId = await openHostPage(mcp, ctx.fixture('/form.html'))
+      const other = await ctx.openPage(ctx.fixture('/links.html'), mcp)
+      await privateBrowserCommand(ctx.browser.cdpPort, 'Browser.activateTab', {
+        tabId: other,
+      })
+      expect((await tabInfo(ctx, tabId)).isActive).toBe(false)
+      expectOk(
+        await mcp.callTool('run', {
+          code: `const page = context.pages().find(p => p.tabId === ${tabId}); ${example}`,
+        }),
+      )
+      expect((await tabInfo(ctx, tabId)).isActive).toBe(true)
+    },
+  ],
+  [
+    'active-tab',
+    async (ctx, example) => {
+      const tabId = await ctx.openPage(ctx.fixture('/form.html'))
+      await privateBrowserCommand(ctx.browser.cdpPort, 'Browser.activateTab', {
+        tabId,
+      })
+      expect(await runValue(ctx, example)).toMatchObject({ tab: { tabId } })
+    },
+  ],
+])
+
+export const browserCases: ContractCase[] = [
+  {
+    name: 'browser: script CDP is disabled',
+    smoke: true,
+    async run(ctx) {
+      const reply = await ctx.mcp.callTool('run', {
+        code: "return await neo.cdp('Browser.getWindows')",
+      })
+      expect(expectError(reply)).toContain('neo.cdp is off')
+    },
+  },
+  {
+    name: 'browser: window closure protects the SDK blank tab',
+    async run(ctx) {
+      const windows = await runValue(
+        ctx,
+        'return (await neo.listWindows()).windows',
+      )
+      assert(Array.isArray(windows) && windows.length === 1)
+      const id: unknown = windows[0].windowId
+      assert(typeof id === 'number')
+      const reply = await ctx.mcp.callTool('run', {
+        code: `await neo.closeWindow(${id})`,
+      })
+      expect(expectError(reply)).toContain("Neo's reserved blank tab")
+      expect(
+        await runValue(
+          ctx,
+          'return (await neo.listWindows()).windows[0].windowId',
+        ),
+      ).toBe(id)
+    },
+  },
+  {
+    name: 'browser: explicit placement survives automatic grouping and later runs',
+    async run(ctx) {
+      const mcp = await ctx.openSession('codex')
+      const ids = await runValue(
+        { mcp },
+        `
+        const first = await context.newPage(), second = await context.newPage()
+        const removed = await context.newPage(), automatic = await context.newPage()
+        const { group } = await neo.createTabGroup({ pages: [first, removed], title: 'explicit' })
+        await neo.addToTabGroup(group.groupId, [second])
+        await neo.removeFromTabGroup([removed])
+        return [group.groupId, first.tabId, second.tabId, removed.tabId, automatic.tabId]`,
+      )
+      assert(Array.isArray(ids))
+      const [groupId, first, second, removed, automatic] = ids
+      // The last page is a positive control for asynchronous first-claim grouping.
+      await waitUntil(
+        async () => !!(await tabInfo(ctx, automatic))?.groupId,
+        'automatic grouping of the untouched page',
+      )
+      const groups = await runValue(
+        { mcp },
+        'return (await neo.listTabGroups()).groups',
+      )
+      assert(Array.isArray(groups))
+      const explicit = groups.find((group) => group.groupId === groupId)
+      expect(explicit?.title).toBe('explicit')
+      expect(explicit.tabIds.sort()).toEqual([first, second].sort())
+      expect((await tabInfo(ctx, removed)).groupId).toBeFalsy()
+      expect(
+        groups.some(
+          (group) =>
+            group.groupId !== groupId && group.tabIds.includes(automatic),
+        ),
+      ).toBe(true)
+    },
+  },
+  {
+    name: 'browser: writes check each Page before moving any tabs',
+    async run(ctx) {
+      const owner = await ctx.openSession('tab-owner')
+      const mcp = await ctx.openSession('other-task')
+      const foreign = await openHostPage(owner, ctx.fixture('/links.html'))
+      const attempts = await runValue(
+        { mcp },
+        `
+        const foreign = context.pages().find(p => p.tabId === ${foreign})
+        const own = await context.newPage()
+        const { group } = await neo.createTabGroup({ pages: [own], title: 'ours' })
+        const attempt = async f => {
+          try { await f(); return 'accepted' } catch (e) { return e.code }
+        }
+        const attempts = [
+          await attempt(() => neo.focusTab(foreign)),
+          await attempt(() => neo.createTabGroup({pages:[own,foreign], title:'foreign'})),
+          await attempt(() => neo.addToTabGroup(group.groupId, [own,foreign])),
+          await attempt(() => neo.removeFromTabGroup([own,foreign])),
+          await attempt(() => neo.removeFromTabGroup([own.tabId])),
+        ]
+        const { groups } = await neo.listTabGroups()
+        expect(groups.find(g => g.groupId === group.groupId).tabIds).toEqual([own.tabId])
+        return attempts`,
+      )
+      expect(attempts).toEqual([
+        'page_not_in_task',
+        'page_not_in_task',
+        'page_not_in_task',
+        'page_not_in_task',
+        'invalid_input',
+      ])
+    },
+  },
+  {
+    name: 'browser: cockpit records redacted children under the old tool names',
+    async run(ctx) {
+      const mcp = await ctx.openSession('browser-audit')
+      const title = 'private contract group'
+      const url = ctx.fixture('/form.html?audit=private')
+      const code = `
+        const tab = await context.newPage()
+        await tab.goto(${JSON.stringify(url)})
+        await neo.createTabGroup({pages:[tab], title:${JSON.stringify(title)}})
+        await neo.focusTab(tab)
+        await neo.listWindows()
+        await neo.recentHistory()
+        return true`
+      expect(await runValue({ mcp }, code)).toBe(true)
+      for (const tool of ['tab_groups', 'tabs', 'windows', 'history']) {
+        await checkHostChild(ctx.server, mcp, tool, [title, url])
+      }
+    },
+  },
+]

@@ -2,7 +2,7 @@
 //! owns API details; this text adds desktop task continuity and host-only handoffs.
 
 use super::super::ClawMcpService;
-use super::{Playwright, recipes};
+use super::Playwright;
 use crate::api::mcp::tab_grouping;
 use crate::config::TabGrouping;
 use crate::services::agent_settings::HumanHelp;
@@ -24,14 +24,9 @@ fn instructions(human_help: HumanHelp, pursue_listed: bool, tab_grouping: TabGro
         HumanHelp::On => HUMAN_HELP_GUIDANCE,
         HumanHelp::Off => ASK_IN_CHAT_GUIDANCE,
     };
-    let recipe_lines = recipes::instruction_lines();
     let mut paragraphs = vec![BROWSER_GUIDANCE, DESKTOP_GUIDANCE];
     if tab_grouping.is_automatic() {
         paragraphs.push(GROUP_GUIDANCE);
-    }
-    if !recipe_lines.is_empty() {
-        paragraphs.push("For what Playwright lacks, use these recipes inside run. Set named inputs from live results first.\nFor neo.cdp, browser protocol errors are script / cdp_error; fix the method or parameters. Any neo.cdp call returns host / owner_has_control while a human takeover lock is held; wait for hand-back and do not bypass it.\nProtected tab/window closes return script / unsupported; leave Neo's reserved blank tab and window open.");
-        paragraphs.push(&recipe_lines);
     }
     paragraphs.extend([help, PAGE_CONTENT_GUARD]);
     let text = tab_grouping::text(&paragraphs.join("\n\n"), tab_grouping).into_owned();
@@ -62,11 +57,23 @@ mod tests {
     const PICTURE_GUIDANCE: &str = "To see a page, use `return await page.screenshot()` in run so its Buffer comes back as an image you can see. Do not convert it to base64 text.";
 
     #[test]
-    fn embedded_guide_and_recipes_match_the_tool_list() {
+    fn embedded_guide_and_ledger_match_the_tool_list() {
         assert!(SKILL.contains(PICTURE_GUIDANCE));
-        for text in [SKILL, &recipes::instruction_lines()] {
-            assert_eq!(removed_tool_reference(text), None, "{text}");
+        assert_eq!(removed_tool_reference(SKILL), None);
+        for text in [
+            SKILL,
+            include_str!("../../../../../../../resources/skills/browserclaw/run-coverage.json"),
+        ] {
+            assert_no_protocol_names(text);
         }
+    }
+
+    fn assert_no_protocol_names(text: &str) {
+        static PROTOCOL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"\b(?:neo\.cdp|(?:Browser|History|Target|Page|Runtime|DOM|Network|Input|Storage|Fetch|Emulation)\.[a-z]\w*)\b")
+                .unwrap_or_else(|error| panic!("invalid protocol matcher: {error}"))
+        });
+        assert_eq!(PROTOCOL.find(text), None, "{text}");
     }
 
     #[cfg(unix)]
@@ -93,6 +100,7 @@ mod tests {
             let ManagedSkills { plain, ultrafast } = managed_skills(&config.resources_dir, config)?;
             for spec in [plain, ultrafast] {
                 assert!(spec.content().contains(PICTURE_GUIDANCE));
+                assert_no_protocol_names(spec.content());
                 assert_eq!(
                     removed_tool_reference(spec.content()),
                     None,
@@ -105,16 +113,14 @@ mod tests {
     }
 
     #[test]
-    fn instructions_teach_only_the_offered_features_and_include_the_recipes() {
+    fn instructions_teach_only_the_offered_features() {
         for help in [HumanHelp::On, HumanHelp::Off] {
             for pursue in [false, true] {
                 for grouping in [TabGrouping::Automatic, TabGrouping::Explicit] {
                     let text = instructions(help, pursue, grouping);
                     assert_eq!(removed_tool_reference(&text), None, "{text}");
                     assert!(text.contains(PICTURE_GUIDANCE));
-                    for recipe in recipes::all() {
-                        assert!(text.contains(&recipe.title), "{}", recipe.title);
-                    }
+                    assert_no_protocol_names(&text);
                     assert!(text.ends_with(PAGE_CONTENT_GUARD));
                     assert_eq!(text.contains(GROUP_GUIDANCE), grouping.is_automatic());
                     assert_eq!(text.contains("neo.requestHelp"), help == HumanHelp::On);

@@ -42,6 +42,8 @@ use bridge::Bridge;
 pub(crate) use bridge::Bridge;
 #[cfg(feature = "test-support")]
 pub(crate) use bridge::{Envelope, envelope};
+#[cfg(feature = "hosted-run")]
+pub use run_init::HostArgs;
 pub(crate) use run_init::RunInit;
 pub(crate) use run_logs::{LogLevel, LogLine, RunLogs};
 pub(crate) use run_script::{Script, ScriptEnd, ScriptOutcome, run_script};

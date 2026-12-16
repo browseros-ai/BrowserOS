@@ -32,6 +32,8 @@ pub(super) enum Host {
 
 /// The SDK stack without listeners or a screenshot camera.
 pub(super) struct HostedStack {
+    #[cfg(test)]
+    pub(super) takeover: Arc<TakeoverLock>,
     pub(super) dispatcher: Arc<Dispatcher>,
     pub(super) service: Arc<RunService>,
     pub(super) browser: Arc<BrowserLink>,
@@ -209,6 +211,8 @@ impl HostedStack {
             .map_err(|error| HostedError(format!("connecting to BrowserOS: {error}")))?;
         }
         Ok(Arc::new(Self {
+            #[cfg(test)]
+            takeover,
             dispatcher,
             service,
             store,
