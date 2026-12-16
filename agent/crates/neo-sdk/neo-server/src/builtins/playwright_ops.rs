@@ -26,8 +26,8 @@ use browseros_core::{BrowserView, CoreError, TabId, TargetId};
 use futures_util::future::BoxFuture;
 use neo_http::Settings;
 use neo_playwright::{
-    Answer, ErrorCode as PlaywrightCode, FileAccess, Op, OpEnv, OpTarget, PlaywrightError, Refusal,
-    RunState, TimedOut, url_scheme,
+    Answer, ErrorCode as PlaywrightCode, FileAccess, Op, OpEnv, OpTarget, OverlayGuard,
+    PlaywrightError, Refusal, RunState, TimedOut, url_scheme,
 };
 use neo_trace::{DiagnosticCode, ErrorOwner};
 use serde::{Deserialize, Deserializer};
@@ -35,7 +35,6 @@ use serde_json::{Map, Value, json};
 
 use super::event_release::EventRelease;
 use super::op_marks::{self, Hold, OpMarks};
-use super::playwright_facade::OverlayGuard;
 use super::{PlaywrightFacade, navigated};
 use crate::browser::{IntentReason, NeoTab, OpenFor, OpenIntent, PageRef, Sight};
 use crate::dispatch::{

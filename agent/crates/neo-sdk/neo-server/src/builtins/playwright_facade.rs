@@ -4,35 +4,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use browseros_core::{ProtocolSession, TabId, TargetId};
-
+use browseros_core::{TabId, TargetId};
 use futures_util::future::BoxFuture;
-use neo_playwright::{EventFence, EventScope, FileAccess, Playwright};
+use neo_playwright::{EventFence, EventScope, FileAccess, Playwright, WorkingOverlay};
 use tokio::sync::{OnceCell, SetOnce};
 use tokio::time;
 
 use crate::browser::{BrowserLink, NeoTab};
 use crate::dispatch::{EventLog, WorkerFact};
 use crate::host::{AgentFront, FilledTabs, LiveTab};
-
-/// A host's working overlay, entered by the SDK on the resolved native tab.
-/// A capture borrows the session without starting a hold. The opaque data is
-/// supplied by the host when it starts the run.
-pub trait WorkingOverlay: Send + Sync {
-    /// Dropping the returned guard ends this action, including on cancellation.
-    fn enter(
-        self: Arc<Self>,
-        tab: TabId,
-        host_data: &serde_json::Value,
-        action: neo_playwright::OverlayOp,
-    ) -> BoxFuture<'static, Option<Box<dyn OverlayGuard>>>;
-}
-
-/// The top document's isolated world, where the host mounted the shield.
-pub trait OverlayGuard: Send + Sync {
-    /// Use the drawing session for hit tests, input yields and capture hiding.
-    fn session(&self) -> &ProtocolSession;
-}
 
 /// neo-playwright's `Playwright` for this process. The crate wants one per browser
 /// connection, and Neo has exactly one: the link's session, which exists from the first

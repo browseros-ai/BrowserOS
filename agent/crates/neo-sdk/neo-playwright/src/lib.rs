@@ -79,7 +79,7 @@ pub use events::tab_frames::{ListedFrame, TabFrameList};
 pub use events::{EventFence, EventScope};
 pub use file_access::{FileAccess, FileAccessError, ProtectedPath, ReadPath, WritePath};
 pub use op::{Op, OverlayOp};
-pub use op_env::{OpEnv, Refusal};
+pub use op_env::{OpEnv, OverlayGuard, Refusal, WorkingOverlay};
 pub use op_spec::{Capability, OpLifetime, OpSpec, OpTarget};
 pub use playwright::Playwright;
 pub use playwright_error::{Answer, ErrorCode, NetFailure, PlaywrightError, TimedOut};
