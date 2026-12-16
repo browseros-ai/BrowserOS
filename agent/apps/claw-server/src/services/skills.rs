@@ -1892,7 +1892,7 @@ mod tests {
         let steps = "## Steps\n1. Read the page.\n\n";
         let header = "   ## Learned from past runs\n";
         let example = format!("{steps}{header}   - Example.\n");
-        assert_eq!(super::sync_learned_notes(&example, &[])?, example);
+        assert!(super::sync_learned_notes(&example, &[]).is_err());
         let body = format!("{steps}{header}- Old.\n");
         assert_eq!(super::sync_learned_notes(&body, &[])?, steps);
         Ok(())
@@ -1913,18 +1913,28 @@ mod tests {
     }
 
     #[test]
-    fn legacy_notes_leave_example_headings_alone() -> anyhow::Result<()> {
-        let examples = concat!(
-            "## Examples\n\n",
-            "~~~md\n## Learned from past runs\n- Sample.\n~~~\n\n",
-            "    ## Learned from past runs\n    - Sample.\n\n",
-            "> ## Learned from past runs\n\n",
-            "- Item\n  ## Learned from past runs\n  - Sample.\n\n",
-        );
-        assert_eq!(super::sync_learned_notes(examples, &[])?, examples);
-        let body = format!("{examples}## Learned from past runs\n- Old.\n");
-        assert_eq!(super::sync_learned_notes(&body, &[])?, examples);
-        Ok(())
+    fn legacy_notes_reject_reader_headings_in_examples() {
+        for example in [
+            "~~~md\n## Learned from past runs\n- Sample.\n~~~",
+            "```md\n## Learned from past runs\n- Sample.\n```",
+            "    ## Learned from past runs\n    - Sample.",
+            "- Item\n  ## Learned from past runs\n  - Sample.",
+        ] {
+            for real in ["", "## Learned from past runs\n- Old.\n"] {
+                let body = format!("## Examples\n\n{example}\n- Sibling.\n{real}");
+                for notes in [vec![], vec!["New.".into()]] {
+                    let error = super::sync_learned_notes(&body, &notes)
+                        .unwrap_err()
+                        .to_string();
+                    for message in ["## Learned from past runs", "example", "SKILL.md", "reword"] {
+                        assert!(
+                            error.to_lowercase().contains(&message.to_lowercase()),
+                            "{error}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1947,7 +1957,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_notes_keep_peer_and_parent_sections_but_skip_fenced_examples() -> anyhow::Result<()> {
+    fn legacy_notes_keep_peer_and_parent_sections() -> anyhow::Result<()> {
         for heading in [
             "# My data",
             "##\tMy data",
@@ -1956,16 +1966,16 @@ mod tests {
             "      ## My data",
         ] {
             let suffix = format!("{heading}\r\nKeep this.\t \r\n## Steps\r\n1. Old call.");
-            let body = format!(
-                "## Learned from past runs\r\n- Old.\r\n~~~md\r\n    ## Example\r\n~~~\r\n\r\n{suffix}"
-            );
+            let body = format!("## Learned from past runs\r\n- Old.\r\n\r\n{suffix}");
             assert_eq!(super::sync_learned_notes(&body, &[])?, suffix);
         }
+        let example = "## Learned from past runs\r\n- Old.\r\n~~~md\r\n    ## Example\r\n~~~\r\n";
+        assert!(super::sync_learned_notes(example, &[]).is_err());
         Ok(())
     }
 
     #[test]
-    fn legacy_notes_update_deep_openings_before_and_after_steps() -> anyhow::Result<()> {
+    fn legacy_notes_deep_openings_are_exact_or_explicitly_refused() -> anyhow::Result<()> {
         let steps = "## Steps\r\n1. Read the page.  \r\n   Keep this.\r\n";
         let custom = "## Personal\r\nCafé\t ";
         for indent in ["    ", "\t", "        "] {
@@ -1979,7 +1989,13 @@ mod tests {
                     );
                     assert_eq!(learned_notes(&body), ["Old."]);
                     for notes in [vec![], vec!["New.".to_owned()]] {
-                        let saved = super::sync_learned_notes(&body, &notes)?;
+                        let saved = match super::sync_learned_notes(&body, &notes) {
+                            Ok(saved) => saved,
+                            Err(error) => {
+                                assert!(error.to_string().contains("ambiguous"));
+                                continue;
+                            }
+                        };
                         assert_eq!(learned_notes(&saved), notes);
                         let section = if notes.is_empty() {
                             ""
@@ -1995,6 +2011,44 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn legacy_notes_verify_the_result_with_the_reader() -> anyhow::Result<()> {
+        let name = "neo-shop";
+        let original = "## Personal\nFirst.\n## Steps\n1. Old.\n## Other\nLast.\n## Learned from past runs\n- Keep.\n";
+        let mut edit = create(name, 1, super::SkillOrigin::Agent);
+        let convert = |edit: &super::CreateSkill, learned_notes| {
+            let generated = render_skill_markdown(
+                name,
+                &edit.description,
+                &edit.steps,
+                &edit.learned_notes,
+                true,
+            );
+            super::merge_playwright_save(
+                name,
+                generated,
+                original,
+                edit,
+                super::SuppliedSections {
+                    steps: true,
+                    learned_notes,
+                },
+            )
+        };
+        let saved = convert(&edit, false)?;
+        assert_eq!(learned_notes(&saved), ["Keep."]);
+        assert_eq!(prose_steps(&saved), edit.steps);
+        assert!(saved.contains("## Personal\nFirst.\n## Other\nLast."));
+        edit.learned_notes = vec!["New.".into()];
+        assert_eq!(learned_notes(&convert(&edit, true)?), ["New."]);
+        edit.learned_notes = vec!["One.\n- Two.".into()];
+        assert!(super::sync_learned_notes(original, &edit.learned_notes).is_err());
+        assert!(convert(&edit, true).is_err());
+        edit.steps = vec!["One.\n2. Two.".into()];
+        assert!(convert(&edit, false).is_err());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn legacy_notes_reject_ambiguous_edits_before_writing() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
@@ -2006,38 +2060,53 @@ mod tests {
         let path = &view.model.body_path;
         let original = tokio::fs::read_to_string(path).await?;
         let service = service.with_playwright_run(true);
-        for tail in [
+        let ambiguous = [
             "## Learned from past runs\n- A\n## Custom\nKeep.\n## Learned from past runs\n- B\n",
             "## Learned from past runs\n- A\n~~~md\n## Steps\n1. Keep.\n",
             "    ## Learned from past runs\n\n## Personal\nKeep.\n",
             "    ## Learned from past runs\nFree text.\n- Old.\n",
             "## Examples\n- First\n  ## Learned from past runs\n- Second\n",
             "## Examples\n\n    # Template\n    ## Learned from past runs\n- Second\n",
-        ] {
-            let body = format!("{original}\n{tail}");
-            tokio::fs::write(path, &body).await?;
-            let mut edit = create(name, 0, super::SkillOrigin::Agent);
-            edit.description = "Changed".into();
-            edit.site = Some("example.com".into());
-            edit.learned_notes = vec!["New.".into()];
-            let mut dispatched = false;
-            let result = service
-                .upsert_sections(
-                    edit,
-                    super::SuppliedSections {
-                        steps: false,
-                        learned_notes: true,
-                    },
-                    || {
-                        dispatched = true;
-                        Ok(())
-                    },
-                )
-                .await;
-            assert_eq!(tokio::fs::read_to_string(path).await?, body);
-            assert!(!dispatched);
-            assert_eq!(service.require(name).await?, view.model);
-            assert!(result.is_err_and(|e| e.to_string().contains("ambiguous")));
+            "## Examples\n~~~md\n## Learned from past runs\n- Sample.\n~~~\n- Sibling.\n",
+        ];
+        for (steps, learned_notes) in [(false, true), (true, false), (true, true)] {
+            let conversions = [
+                "## Steps\n1. Duplicate.\n",
+                "## Examples\n```\n## Steps\n1. Inside.\n```\n",
+            ];
+            for tail in ambiguous
+                .into_iter()
+                .chain(conversions.into_iter().filter(|_| steps))
+            {
+                let body = format!("{original}\n{tail}");
+                tokio::fs::write(path, &body).await?;
+                let modified = tokio::fs::metadata(path).await?.modified()?;
+                let mut edit = create(name, usize::from(steps), super::SkillOrigin::Agent);
+                edit.description = "Changed".into();
+                edit.site = Some("example.com".into());
+                if learned_notes {
+                    edit.learned_notes = vec!["New.".into()];
+                }
+                let mut dispatched = false;
+                let result = service
+                    .upsert_sections(
+                        edit,
+                        super::SuppliedSections {
+                            steps,
+                            learned_notes,
+                        },
+                        || {
+                            dispatched = true;
+                            Ok(())
+                        },
+                    )
+                    .await;
+                assert_eq!(tokio::fs::read_to_string(path).await?, body);
+                assert!(!dispatched);
+                assert_eq!(tokio::fs::metadata(path).await?.modified()?, modified);
+                assert_eq!(service.require(name).await?, view.model);
+                assert!(result.is_err_and(|e| e.to_string().contains("ambiguous")));
+            }
         }
         Ok(())
     }
