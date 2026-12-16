@@ -33,9 +33,14 @@ jobs:
         working-directory: agent
         run: cargo build --release --locked --target x86_64-pc-windows-msvc -p claw-server --bin browseros-claw-server-rs
 
-      - name: Check Windows file rules
+      - name: Check Windows file rules and upload errors
         working-directory: agent
-        run: cargo test --release --locked --target x86_64-pc-windows-msvc -p neo-playwright --lib windows_
+        run: >-
+          cargo test --release --locked --target x86_64-pc-windows-msvc -p neo-playwright --lib --
+          windows_
+          tests_that_a_missing_path_is_refused_before_any_page_work
+          tests_that_the_recheck_reads_a_path_gone_by_now_as_upstreams_access_error
+          allowed_missing_files_keep_upstreams_client_error
 
       - name: Check desktop discovery over HTTP and stdio
         working-directory: agent
