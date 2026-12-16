@@ -16,8 +16,8 @@ use crate::{
         cockpit::{CockpitQuery, SessionVisualService, TabActivityRecord, TabActivityService},
         harness::HarnessService,
         harness_skills::{ManagedSkills, managed_skills},
-        neo::NeoEngine,
-        page_hold::PageHoldService,
+        neo::{EngineLaunch, NeoEngine},
+        page_hold::{PageHoldService, TakeoverHook},
         profiles::ProfileService,
         recordings::{LiveRecordingBus, RecordingIngestService, RecordingStore},
         replay::ReplayService,
@@ -117,7 +117,51 @@ fn ultrafast_change_reason(
 /// non-looping agent never leaves a stale "needs you" request behind.
 const HELP_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(20 * 60);
 
+fn register_takeovers(
+    sessions: &Sessions,
+    help: Arc<crate::services::help::HelpRegistry>,
+) -> TakeoverHook {
+    sessions.set_stop_hook(Arc::new({
+        let help = help.clone();
+        move |session| {
+            let help = help.clone();
+            Box::pin(async move { help.finish_session(&session).await })
+        }
+    }));
+    Arc::new(move |owner, info| {
+        let help = help.clone();
+        Box::pin(async move {
+            help.open_live(
+                owner.id(),
+                &owner.child_token(),
+                crate::services::help::HelpOpenParams {
+                    request_id: format!("help-{}", ulid::Ulid::new()),
+                    reason: "You took over this page. Hand it back when you’re done.".to_owned(),
+                    details: None,
+                    resume_hint: None,
+                    kind: None,
+                    browser_tab_id: Some(info.tab_id.0),
+                    url: Some(info.url),
+                    title: Some(info.title),
+                },
+            )
+            .await;
+        })
+    })
+}
+
 impl AppState {
+    pub async fn start_neo(&self, launch: Option<EngineLaunch>) {
+        #[cfg(unix)]
+        self.neo
+            .start(launch, self.page_hold.clone(), async |sdk| {
+                self.help.attach_engine(sdk).await;
+            })
+            .await;
+        #[cfg(not(unix))]
+        self.neo.start(launch).await;
+    }
+
     /// The server's state, with the billing gateway this build compiles in.
     pub async fn new(config: Arc<Config>) -> AppResult<Self> {
         let home = resolve_user_home_with(|name| env::var_os(name))?;
@@ -229,8 +273,14 @@ impl AppState {
                 harness.clone(),
                 config.browserclaw_dir.join("skills"),
             )
+            .with_playwright_run(config.serves_playwright_run())
             .with_analytics(analytics_sink.clone()),
         );
+        if !config.mode.is_hosted()
+            && let Err(error) = skills.sync_run_instructions().await
+        {
+            tracing::warn!(%error, "could not sync skill run instructions");
+        }
         let skill_runs = Arc::new(SkillRunService::new_with_analytics(
             SkillsRepository::new(database.clone()),
             audit_log.clone(),
@@ -312,10 +362,12 @@ impl AppState {
         ));
         let captcha = crate::services::captcha::CaptchaService::from_env(config.mode);
         let help = Arc::new(crate::services::help::HelpRegistry::new(HELP_MAX_WAIT));
-        // SDK input cannot yield the catalog's overlay shield. A pursue handback must
-        // leave the tab ready for the next Playwright run.
+        let takeovers = config
+            .serves_playwright_run()
+            .then(|| register_takeovers(&sessions, help.clone()));
         let page_hold = PageHoldService::new(
-            config.behavior.working_overlay && !config.serves_playwright_run(),
+            config.behavior.working_overlay,
+            takeovers,
             agent_settings.clone(),
             sessions.clone(),
             browser.clone(),

@@ -5,13 +5,14 @@ use std::time::Duration;
 use browseros_core::NativeCapabilities;
 use neo_captcha::CaptchaSolver;
 use neo_http::{Settings, SettingsDefaults};
+use neo_takeover::Locks;
 use neo_telemetry::Telemetry;
 use neo_trace::{RedactionLimits, Redactor, TraceSink, TraceStore, WriterConfig};
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 
 use super::hosted_run::Completion;
-use super::{HostMethod, HostedError, HostedOptions, HostedRun};
+use super::{HostMethod, HostedError, HostedOptions, HostedRun, WorkingOverlay};
 use crate::browser::{BrowserLink, OpenFor, TabRegistry};
 use crate::builtins::{self, BuiltinDeps, PageClaims, PlaywrightFacade, TabJanitor};
 use crate::config::{AppConfig, Defaults, HostedMode};
@@ -26,7 +27,9 @@ pub(super) enum Host {
     Node(Option<Vec<PathBuf>>),
     Embedded {
         policy: Vec<u8>,
+        metadata_only: bool,
         methods: Arc<[HostMethod]>,
+        overlay: Option<Arc<dyn WorkingOverlay>>,
     },
 }
 
@@ -35,6 +38,7 @@ pub(super) struct HostedStack {
     pub(super) dispatcher: Arc<Dispatcher>,
     pub(super) service: Arc<RunService>,
     pub(super) browser: Arc<BrowserLink>,
+    pub(super) locks: Arc<Locks>,
     pub(super) trace: TraceSink,
     pub(super) store: TraceStore,
     holders: Option<Arc<HolderFeed>>,
@@ -99,6 +103,13 @@ impl HostedStack {
             &store,
             redactor,
             WriterConfig {
+                metadata_only: matches!(
+                    host,
+                    Host::Embedded {
+                        metadata_only: true,
+                        ..
+                    }
+                ),
                 replay_window: Defaults::REPLAY_WINDOW,
                 ..WriterConfig::default()
             },
@@ -140,15 +151,25 @@ impl HostedStack {
         .map_err(HostedError::from_error)?;
         if let Host::Embedded {
             methods: registered,
+            overlay,
             ..
         } = host
         {
+            if let Some(overlay) = overlay {
+                let _ = playwright.overlay.set(overlay);
+            }
             for method in registered.iter() {
                 method.register(&mut methods, &claims)?;
             }
         }
         let takeover = Arc::new(TakeoverLock::default());
-        // No host API here, so no locks or fits.
+        let locks = Locks::new(store.clone(), trace.clone());
+        let holds = Arc::new(HostHolds::default());
+        if embedded {
+            takeover.arm(Arc::clone(&locks));
+            let claims = Arc::clone(&locks);
+            holds.arm(move |tab| claims.hold(tab));
+        }
         let dispatcher = Arc::new(Dispatcher::new(
             methods.build(),
             builtins::door_rules(&takeover, &claims),
@@ -192,7 +213,7 @@ impl HostedStack {
                 Arc::clone(&dispatcher),
                 Arc::clone(&browser),
                 Arc::clone(&tabs),
-                Arc::new(HostHolds::default()),
+                holds,
                 settings.clone(),
             ),
             trace.clone(),
@@ -214,6 +235,7 @@ impl HostedStack {
             store,
             holders: feed,
             browser,
+            locks,
             trace,
             settings,
             shutdown,

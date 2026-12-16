@@ -3,8 +3,10 @@ import { expect } from 'bun:test'
 import assert from 'node:assert/strict'
 import { apiGet, expectError, waitUntil } from '../helpers'
 import { McpSession } from '../mcp-client'
+import { Person } from '../person'
 import { startPursueServer } from '../rust-server'
 import type { CaseContext } from './cases'
+import { openRequest } from './cases-help'
 import { checkHostChild, openHostPage, runValue } from './sdk-helpers'
 
 function choice(id: string) {
@@ -51,8 +53,8 @@ function decide(body: unknown) {
 function decisions() {
   // A second tab synchronizes the busy probe with an in-flight decision.
   // The cancellation probe instead waits for the HTTP client to disconnect.
-  const asked = Promise.withResolvers<void>()
-  const resume = Promise.withResolvers<void>()
+  let asked = Promise.withResolvers<void>()
+  let resume = Promise.withResolvers<void>()
   let mode: 'normal' | 'busy' | 'cancel' = 'normal'
   let pending: AbortSignal | undefined
   const server = Bun.serve({
@@ -95,6 +97,8 @@ function decisions() {
   return {
     port: server.port,
     busy() {
+      asked = Promise.withResolvers<void>()
+      resume = Promise.withResolvers<void>()
       mode = 'busy'
       return server.url.origin
     },
@@ -180,6 +184,62 @@ export async function pursue(ctx: CaseContext, example: string) {
     expect(payload.tasks).toBe(2)
     expect(payload.totals.pagesRead).toBeGreaterThanOrEqual(4)
     expect(payload.totals.tokensSaved).toBeGreaterThan(0)
+
+    for (const resumeAfter of [0, 100, 'cockpit'] as const) {
+      const taken = await connect(`pursue-takeover-${resumeAfter}`)
+      const links = ctx.fixture(`/links.html?active=${crypto.randomUUID()}`)
+      const held = await openHostPage(taken, links)
+      const person = await Person.on(ctx, links)
+      const gate = worker.busy()
+      const bodyFocused = 'document.activeElement === document.body'
+      try {
+        const pursuing = taken.callTool('run', {
+          code: `await page.locator('h1').click(); ${example}`,
+          timeout: 30_000,
+        })
+        try {
+          assert(
+            (
+              await fetch(`${gate}/waiting`, {
+                signal: AbortSignal.timeout(10_000),
+              })
+            ).ok,
+          )
+          expect(await person.read(bodyFocused)).toBe(true)
+          await person.press('Escape', 27)
+          if (resumeAfter === 'cockpit') {
+            await waitUntil(
+              async () => !!(await openRequest(server, taken)),
+              'Pursue takeover',
+            )
+            const blocked = await first.callTool('run', {
+              code: `await context.pages().find(p => p.tabId === ${held}).goto('${ctx.fixture('/scroll.html')}')`,
+            })
+            expect(blocked.structuredContent?.error).toMatchObject({
+              code: 'owner_has_control',
+              owner: 'host',
+            })
+          } else if (resumeAfter > 0) {
+            await Bun.sleep(resumeAfter)
+          }
+        } finally {
+          await fetch(`${gate}/resume`)
+        }
+        const outcome = await pursuing
+        expect(await person.read(bodyFocused)).toBe(true)
+        const detail = await checkHostChild(server, taken, 'pursue', [])
+        assert(Array.isArray(detail.dispatches))
+        expect(
+          detail.dispatches.filter((row) =>
+            ['act', 'navigate', 'tabs'].includes(row.toolName),
+          ),
+        ).toEqual([])
+        expect(await person.read('location.href')).toBe(links)
+        expect(outcome.structuredContent?.value).toMatchObject({ actions: 0 })
+      } finally {
+        person.close()
+      }
+    }
 
     const stopped = await connect('pursue-stop')
     await openHostPage(stopped, ctx.fixture('/links.html'))

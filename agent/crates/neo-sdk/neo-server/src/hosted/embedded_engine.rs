@@ -1,16 +1,19 @@
 //! The SDK's own JavaScript executor for a Rust host.
 
-use std::mem;
+use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::{fmt, mem};
 
-use browseros_core::{NativeCapabilities, WithheldFeatures};
+use browseros_core::{NativeCapabilities, TabId, WithheldFeatures};
 use neo_trace::{BlobId, KeptFile, OperationFilter, OperationRow, RunId, TaskId};
 use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool};
 use serde_json::Value;
 use tokio_util::task::AbortOnDropHandle;
 
 use super::hosted_stack::{Host, HostedStack};
-use super::{EmbeddedOptions, HostBinding, HostHandler, HostMethod, HostedError, HostedRuntime};
+use super::{
+    EmbeddedOptions, HostBinding, HostHandler, HostLock, HostMethod, HostedError, HostedRuntime,
+};
 use crate::App;
 use crate::browser::{BrowserLink, RunScope, TabRegistry};
 use crate::dispatch::ErrorCode;
@@ -23,6 +26,24 @@ pub struct EmbeddedEngine {
     runtime: HostedRuntime,
     tool: Tool,
     methods: Arc<[HostMethod]>,
+}
+
+/// The wire reply and its out-of-line values. Each call owns its bytes, even
+/// when concurrent scripts receive identical blob identifiers.
+pub struct EmbeddedReply {
+    /// The same tool result the SDK listener would send.
+    pub result: CallToolResult,
+    /// Large byte results for a metadata-only host. Never part of the wire payload.
+    pub blobs: Arc<BTreeMap<String, Vec<u8>>>,
+}
+
+impl fmt::Debug for EmbeddedReply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EmbeddedReply")
+            .field("is_error", &self.result.is_error)
+            .field("blob_count", &self.blobs.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl EmbeddedEngine {
@@ -46,16 +67,14 @@ impl EmbeddedEngine {
                 Value::Null => b"{}".to_vec(),
                 settings => serde_json::to_vec(settings).map_err(HostedError::from_error)?,
             };
+            let host = Host::Embedded {
+                policy,
+                metadata_only: options.metadata_only,
+                methods: registered,
+                overlay: options.working_overlay.take(),
+            };
             let config = options.config(cdp_port)?;
-            HostedStack::start_with_config(
-                Host::Embedded {
-                    policy,
-                    methods: registered,
-                },
-                config,
-                link,
-            )
-            .await
+            HostedStack::start_with_config(host, config, link).await
         })
         .await?;
         let tool = RunTool::new(runtime.stack.dispatcher.registry()).tool();
@@ -92,6 +111,19 @@ impl EmbeddedEngine {
         Ok(())
     }
 
+    /// Keep scripts off this tab until the host drops the guard or the 20-minute
+    /// takeover limit expires. A write already in flight may still finish.
+    pub fn take_over(&self, tab: TabId) -> HostLock {
+        let _runtime = self.runtime.handle().enter();
+        self.runtime.stack.locks.lock_host(tab)
+    }
+
+    /// Recheck the same tab lock before a host callback sends another browser action.
+    #[must_use]
+    pub fn owner_has_control(&self, tab: TabId) -> bool {
+        self.runtime.stack.locks.is_locked(tab)
+    }
+
     /// If the browser is offline before execution, the SDK returns an MCP tool error
     /// with a run ID. After shutdown, the call fails with `HostedError`.
     /// Dropping the call requests cancellation without a replay grace period.
@@ -102,8 +134,9 @@ impl EmbeddedEngine {
         host_data: Value,
         withheld: WithheldFeatures,
     ) -> Result<CallToolResult, HostedError> {
-        self.execute(arguments, task, host_data, withheld, None)
+        self.run_with_outputs(arguments, task, host_data, withheld, None)
             .await
+            .map(|reply| reply.result)
     }
 
     /// Runs with the embedding application's methods, bound to this call alone.
@@ -115,25 +148,31 @@ impl EmbeddedEngine {
         withheld: WithheldFeatures,
         host: Arc<dyn HostHandler>,
     ) -> Result<CallToolResult, HostedError> {
-        let root = TaskId::parse(host.task_family()).map_err(HostedError::from_error)?;
-        let binding = HostBinding {
-            handler: host,
-            methods: Arc::clone(&self.methods),
-            scope: RunScope::Family(root),
-        };
-        self.execute(arguments, task, host_data, withheld, Some(binding))
+        self.run_with_outputs(arguments, task, host_data, withheld, Some(host))
             .await
+            .map(|reply| reply.result)
     }
 
-    async fn execute(
+    /// Run with optional host methods and deliver private output bytes to this caller only.
+    pub async fn run_with_outputs(
         &self,
         arguments: JsonObject,
         task: Option<&str>,
         host_data: Value,
         withheld: WithheldFeatures,
-        host: Option<HostBinding>,
-    ) -> Result<CallToolResult, HostedError> {
+        host: Option<Arc<dyn HostHandler>>,
+    ) -> Result<EmbeddedReply, HostedError> {
         self.ensure_running()?;
+        let host = if let Some(handler) = host {
+            let root = TaskId::parse(handler.task_family()).map_err(HostedError::from_error)?;
+            Some(HostBinding {
+                handler,
+                methods: Arc::clone(&self.methods),
+                scope: RunScope::Family(root),
+            })
+        } else {
+            None
+        };
         let stack = Arc::clone(&self.runtime.stack);
         let meta = RunMeta::embedded(task, host_data, withheld);
         let waiter = self.runtime.handle().spawn(async move {
@@ -145,7 +184,10 @@ impl EmbeddedEngine {
             {
                 text.text.insert_str(0, "run is unavailable: ");
             }
-            result
+            EmbeddedReply {
+                result,
+                blobs: Arc::clone(&reply.blobs),
+            }
         });
         AbortOnDropHandle::new(waiter)
             .await

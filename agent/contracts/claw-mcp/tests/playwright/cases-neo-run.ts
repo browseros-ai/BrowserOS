@@ -1565,7 +1565,7 @@ return p.tabId;`,
 ]
 
 /** Reads the launcher's private browser independently of the server under test. */
-async function privateBrowserCommand(
+export async function privateBrowserCommand(
   cdpPort: number,
   method: string,
   params: Record<string, unknown> = {},

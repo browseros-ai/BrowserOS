@@ -402,6 +402,9 @@ impl<'a> PointerRunner<'a> {
         self.subject.log_waiting();
         let backoff = Backoff::outer(self.scope.timeout());
         for attempt in 0.. {
+            if let Some(input) = drag.as_deref_mut().and_then(|drag| drag.input.as_mut()) {
+                input.restore_overlay().await;
+            }
             let prechecks = action.prechecks(drag.as_deref_mut());
             let Some(located) = self
                 .next_location(backoff, attempt, action, prechecks)
@@ -626,6 +629,9 @@ impl<'a> PointerRunner<'a> {
                     attempt.log(format!("  waiting {}ms", wait.as_millis()));
                 }
             }
+            if let Some(input) = drag.as_deref_mut().and_then(|drag| drag.input.as_mut()) {
+                input.restore_overlay().await;
+            }
             if self.scope.sleep(wait).await.is_err() {
                 return Err(self.timed_out());
             }
@@ -731,10 +737,11 @@ impl<'a> PointerRunner<'a> {
             let input = match drag.as_deref_mut() {
                 Some(drag) => match drag.input {
                     Some(ref mut input) => input,
-                    None => drag.input.insert(self.hold().await?),
+                    None => drag.input.insert(input::hold(self.scope, self.page).await?),
                 },
-                None => own.insert(self.hold().await?),
+                None => own.insert(input::hold(self.scope, self.page).await?),
             };
+            input.yield_pointer(self.scope).await?;
             let (mut page_point, browser_mapped, mut own_point) =
                 match self.place(located, pin, measured, action).await? {
                     Placed::At {
@@ -917,6 +924,7 @@ impl<'a> PointerRunner<'a> {
                         Err(_expired) => return Err(self.timed_out()),
                     }
                 }
+                input.restore_overlay().await;
                 drop(own);
                 self.cursor.glide(self.scope, &root, page_point).await?;
                 glide_rechecks += 1;
@@ -1146,19 +1154,6 @@ impl<'a> PointerRunner<'a> {
         Err(self.timed_out())
     }
 
-    /// The tab's input lock, in arrival order, within the op's timeout, with the tab brought
-    /// forward first: a mouse move is acked at the tab's next frame.
-    async fn hold(&self) -> Result<PageInput, PlaywrightError> {
-        self.scope.bring_forward(self.page.tab()).await;
-        let scale = self.scope.view().pointer_scale(self.page.core_page());
-        let input = Arc::clone(self.page.state().input());
-        let held = PageInput::hold(input, self.page.root_session(), scale);
-        self.scope
-            .within(held)
-            .await
-            .map_err(|_expired| self.timed_out())
-    }
-
     /// Where this element's burst goes when it lives in an out-of-process frame, or a frame
     /// inside one: that frame's own session, in its own pixels (`own`, from the placement), so
     /// the browser starts its targeting at that frame and can never hand an event to a frame
@@ -1253,6 +1248,7 @@ impl<'a> PointerRunner<'a> {
     /// A burst that could not go out whole.
     fn burst_failed(&self, failure: BurstFailure, dialogs_from: u64) -> PlaywrightError {
         match failure {
+            BurstFailure::Refused(error) => error,
             BurstFailure::Expired => self.input_timed_out(dialogs_from),
             BurstFailure::Cdp(error) => self.scope.core_error(&error).after_input(),
         }

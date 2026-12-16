@@ -351,11 +351,7 @@ impl RunService {
         {
             ops.shutdown().await;
         }
-        // Before the reply, so a host that reads a download or a blob right after it finds the
-        // file; and before the end record, which drops the run state that lists the downloads.
-        builtins::keep_downloads(&run, self.store.outputs()).await;
-        let values = self.settings.trace_policy().values;
-        let end = keep_blobs(run.id(), end, self.store.outputs(), values).await;
+        let end = self.prepare_outputs(&run, end).await;
         // A run's init scripts end with it. Their removals start here, before the reply, and the
         // reply waits for none of them: awaiting them held a run whose last op was on a healthy
         // tab up to the grace whenever another tab it registered on had a busy renderer, so one
@@ -383,6 +379,17 @@ impl RunService {
         let reply = Arc::new(reply);
         guard.finish(reply.trace_end(meta.request_id.as_ref()));
         ticket.finish(reply);
+    }
+
+    /// The listener needs files before it replies. A private host takes its
+    /// blobs directly from the reply and leaves downloads with the browser.
+    async fn prepare_outputs(&self, run: &RunCtx, end: ScriptEnd) -> ScriptEnd {
+        if self.trace.metadata_only() {
+            return end;
+        }
+        let outputs = self.store.outputs();
+        builtins::keep_downloads(run, outputs).await;
+        keep_blobs(run.id(), end, outputs, self.settings.trace_policy().values).await
     }
 
     /// The run's telemetry: in flight from now until its `RunGuard` ends it with the verdict

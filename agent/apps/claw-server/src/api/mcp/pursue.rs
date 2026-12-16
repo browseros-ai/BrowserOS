@@ -240,6 +240,28 @@ impl PageDriver {
         let Some(index) = index else {
             return Err(ActError::NotOffered(what));
         };
+        // The SDK admits Pursue once. A person can take over while the
+        // decisions worker is answering, or between focusing and clicking.
+        #[cfg(unix)]
+        if self.state.config.serves_playwright_run() {
+            let page = PageId(self.page);
+            self.state
+                .page_hold
+                .drain_overlay_events(&self.session, &page)
+                .await;
+            let tab = self
+                .session
+                .pages
+                .get_tab_id(page)
+                .await
+                .ok_or_else(|| ActError::Refused("The page is no longer open".into()))?;
+            if self.state.neo.owner_has_control(tab) {
+                self.cancel.cancel();
+                return Err(ActError::Refused(
+                    crate::services::page_hold::person_control_message(),
+                ));
+            }
+        }
         let call = self.call_to(index, args);
         // The SDK can drop its handler mid-action. Let the cancelled dispatch finish
         // its observers and release the session registration even after that drop.
