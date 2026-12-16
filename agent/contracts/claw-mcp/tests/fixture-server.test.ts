@@ -30,6 +30,7 @@ const EXPECTED_PAGES = [
   'output-large.html',
   'overlay-hold.html',
   'overlay.html',
+  'replay-frame.html',
   'script-isolation.html',
   'scroll.html',
   'sdk-drag.html',

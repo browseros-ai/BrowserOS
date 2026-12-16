@@ -246,6 +246,91 @@ export const embeddedCases: ContractCase[] = [
     },
   },
   {
+    name: 'embedded: replay withholds unreadable and protected frames while the parent has focus',
+    async run(ctx) {
+      const page = '/replay-frame.html'
+      const frame = (child: string, mode = '') =>
+        ctx.fixture(`${page}?${new URLSearchParams({ child, mode })}`)
+      const other = ctx.fixture2(page)
+      using db = new Database(
+        resolve(ctx.server.homeDir, '../browserclaw/claw-sdk/trace.db'),
+        { readonly: true },
+      )
+      const decision = db.query<
+        { screenshot: string | null },
+        [string, string]
+      >(
+        `SELECT o.screenshot FROM runs r JOIN operations o ON r.id = o.run_id
+         WHERE r.id = ? AND o.name = ? AND r.complete = 1`,
+      )
+      for (const [kind, url, allow] of [
+        ['same-origin', frame(ctx.fixture(page)), false],
+        ['cross-origin', frame(other), false],
+        ['nested', frame(frame(other, 'open')), false],
+        ['object', frame(other, 'object'), false],
+        ['fallback', frame(other, 'fallback'), true],
+        ['fraction', frame(other, 'fraction'), false],
+        ['hidden', frame(other, 'hidden'), true],
+        ['invisible', frame(other, 'invisible'), true],
+        ['empty', frame(other, 'empty'), true],
+        ['safe', frame(ctx.fixture('/form.html'), 'open'), true],
+      ] as const) {
+        const session = await ctx.openSession(`replay-${kind}`)
+        const pictures = sessionPictures(
+          ctx,
+          `/api/v1/sessions/${session.sessionId}`,
+        )
+        const nav = await session.callTool('run', {
+          code: `await page.goto(${JSON.stringify(url)});
+          return [page.tabId, await page.evaluate(() => document.activeElement.tagName)]`,
+        })
+        expectOk(nav)
+        const value = nav.structuredContent?.value
+        assert(Array.isArray(value) && typeof value[0] === 'number')
+        assert.equal(value[1], 'BUTTON', kind)
+        const later = await session.callTool('run', {
+          code: 'return await page.title()',
+        })
+        expectOk(later)
+        assert.equal(later.structuredContent?.value, 'Replay frame', kind)
+        const expectPictures = () =>
+          waitUntil(async () => {
+            const steps = new Set((await pictures()).values())
+            return steps.has('nav.goto') && steps.has('read')
+          }, `${kind} navigation and read pictures`)
+        if (allow) {
+          await expectPictures()
+          continue
+        }
+        for (const [run, op] of [
+          [sdkRunId(nav), 'page.goto'],
+          [sdkRunId(later), 'page.title'],
+        ] as const) {
+          await waitUntil(
+            () => !!decision.get(run, op),
+            `${kind} ${op} capture`,
+          )
+          assert.equal(decision.get(run, op)?.screenshot, 'withheld', kind)
+        }
+        assert.equal((await pictures()).size, 0, kind)
+        if (kind === 'cross-origin') {
+          const next = await session.callTool('run', {
+            code: `await page.goto(${JSON.stringify(ctx.fixture('/form.html'))});
+            return page.tabId`,
+          })
+          expectOk(next)
+          assert.equal(next.structuredContent?.value, value[0])
+          expectOk(
+            await session.callTool('run', {
+              code: 'return await page.title()',
+            }),
+          )
+          await expectPictures()
+        }
+      }
+    },
+  },
+  {
     name: 'embedded: replay keeps ordinary pictures across runs after Escape',
     async run(ctx) {
       const session = await ctx.openSession('replay-escape')
