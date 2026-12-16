@@ -50,6 +50,11 @@ pub struct CreateSkill {
     pub source_session_id: Option<String>,
 }
 
+pub(crate) struct SuppliedSections {
+    pub steps: bool,
+    pub learned_notes: bool,
+}
+
 pub struct UpdateSkill {
     pub description: Option<String>,
     pub site: Option<String>,
@@ -405,6 +410,46 @@ impl SkillService {
     #[must_use]
     pub fn skill_dir(&self, name: &str) -> PathBuf {
         self.skills_dir.join(name)
+    }
+
+    /// A desktop rollback changes only the generated instruction. The marker records the
+    /// explicit save, so the next Playwright start can restore the line without another prompt.
+    pub(crate) async fn sync_run_instructions(&self) -> AppResult<()> {
+        let _guard = self.mutate.lock().await;
+        for model in self.repo.all().await? {
+            let mut body = self.read_body(&model.body_path).await;
+            let (front, _) = split_frontmatter(&body);
+            if !front.contains(&PLAYWRIGHT_MARKER) {
+                continue;
+            }
+            let Some((_, steps)) = body
+                .split_once("\n## Steps\n")
+                .or_else(|| body.split_once("\n## Steps\r\n"))
+            else {
+                continue;
+            };
+            let name = model.name.as_str();
+            let previous = skill_run_instruction(name, !self.playwright_guidance);
+            if steps.lines().next() != Some(previous.as_str()) {
+                continue;
+            }
+            let start = body.len() - steps.len();
+            body.replace_range(
+                start..start + previous.len(),
+                &skill_run_instruction(name, self.playwright_guidance),
+            );
+            let update = UpdateSkill {
+                description: None,
+                site: None,
+                steps: None,
+                learned_notes: None,
+                body: Some(body),
+            };
+            if let Err(error) = self.update_locked(name, update).await {
+                tracing::warn!(skill = name, %error, "could not sync skill run instruction");
+            }
+        }
+        Ok(())
     }
 
     #[cfg(any(unix, test))]
@@ -770,6 +815,21 @@ impl SkillService {
     /// skill's body from the same inputs. Idempotent on name; this is what the
     /// agent-facing MCP tool calls so re-authoring a task updates it in place.
     pub async fn upsert(&self, input: CreateSkill) -> AppResult<SkillView> {
+        self.upsert_sections(
+            input,
+            SuppliedSections {
+                steps: true,
+                learned_notes: true,
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn upsert_sections(
+        &self,
+        input: CreateSkill,
+        supplied: SuppliedSections,
+    ) -> AppResult<SkillView> {
         let _guard = self.mutate.lock().await;
         let name = normalized_skill_name(&input.name)?;
         let CreateSkill {
@@ -803,6 +863,13 @@ impl SkillService {
         {
             Some(view) => Ok(view),
             None => {
+                let content = if self.playwright_guidance {
+                    let path = self.require(&name).await?.body_path;
+                    let current = tokio::fs::read_to_string(&path).await.with_path(&path)?;
+                    merge_playwright_save(&name, content, &current, supplied)
+                } else {
+                    content
+                };
                 let detail = self
                     .update_locked(
                         &name,
@@ -1007,6 +1074,43 @@ fn split_frontmatter(body: &str) -> (Vec<&str>, Vec<&str>) {
     }
 }
 
+fn merge_playwright_save(
+    name: &str,
+    mut generated: String,
+    existing: &str,
+    supplied: SuppliedSections,
+) -> String {
+    use flow::prose::section_lines;
+
+    if !supplied.steps {
+        let mut lines = section_lines(existing, "## Steps").peekable();
+        if let Some(&first) = lines.peek()
+            && (first == skill_run_instruction(name, true)
+                || first == skill_run_instruction(name, false)
+                || first == catalog_mark_step(name))
+        {
+            lines.next();
+        }
+        let steps = lines.collect::<Vec<_>>().join("\n");
+        let steps = steps.trim_matches('\n');
+        if !steps.is_empty() {
+            let end = generated
+                .find("\n## Learned from past runs\n")
+                .unwrap_or(generated.len());
+            generated.insert_str(end, &format!("{steps}\n"));
+        }
+    }
+    if !supplied.learned_notes {
+        let notes = section_lines(existing, "## Learned from past runs")
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !notes.is_empty() {
+            generated.push_str(&format!("\n## Learned from past runs\n{notes}\n"));
+        }
+    }
+    keep_hand_written(&generated, existing)
+}
+
 /// Carries what a person added to `existing` into a freshly `generated` SKILL.md: frontmatter
 /// keys go before the closing fence, text above the first section stays on top, and sections
 /// rendering does not own follow the generated ones.
@@ -1140,6 +1244,22 @@ fn render_ultrafast_markdown(
     out
 }
 
+fn catalog_mark_step(name: &str) -> String {
+    format!("1. Call the mark_skill_run tool with name: {name} so this run is recorded.")
+}
+
+fn skill_run_instruction(name: &str, playwright: bool) -> String {
+    if playwright {
+        format!(
+            "To record this run, send `return await neo.markSkillRun({{ name: '{name}' }})` to `run`. To update the skill, call `neo.saveSkill` with the same name, a description and the steps you used."
+        )
+    } else {
+        format!(
+            "To record this run, call `mark_skill_run` with name `{name}`. To update the skill, call `save_skill` with the same name, a description and the steps you used."
+        )
+    }
+}
+
 fn render_skill_markdown(
     name: &str,
     description: &str,
@@ -1155,14 +1275,13 @@ fn render_skill_markdown(
     let mut out = format!("---\nname: {name}\ndescription: {description}\ntools: {SKILL_TOOLS}\n");
     let first = if playwright_guidance {
         // Only numbered items become editable task steps in the cockpit.
+        let instruction = skill_run_instruction(name, true);
         out.push_str(&format!(
-            "{PLAYWRIGHT_MARKER}\n---\n\n## Steps\nTo record this run, send `return await neo.markSkillRun({{ name: '{name}' }})` to `run`. To update the skill, call `neo.saveSkill` with the same name, a description and the steps you used.\n\n"
+            "{PLAYWRIGHT_MARKER}\n---\n\n## Steps\n{instruction}\n\n"
         ));
         1
     } else {
-        out.push_str(&format!(
-            "---\n\n## Steps\n1. Call the mark_skill_run tool with name: {name} so this run is recorded.\n"
-        ));
+        out.push_str(&format!("---\n\n## Steps\n{}\n", catalog_mark_step(name)));
         2
     };
     for (index, step) in steps.iter().enumerate() {
@@ -1390,6 +1509,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_surface_switch_leaves_a_personal_recording_instruction_alone() -> anyhow::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let service = skill_service(dir.path()).await?.with_playwright_run(true);
+        let name = "neo-shop";
+        let view = service
+            .upsert(create(name, 1, super::SkillOrigin::Agent))
+            .await?;
+        let personal = service
+            .get(name)
+            .await?
+            .body
+            .replace("To record this run", "After checkout");
+        tokio::fs::write(&view.model.body_path, &personal).await?;
+        let catalog = service.with_playwright_run(false);
+        catalog.sync_run_instructions().await?;
+        let current = catalog.get(name).await?;
+        assert_eq!(current.body, personal);
+        assert_eq!(current.view.model.version, view.model.version);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn only_an_explicit_save_switches_a_skill_to_playwright() -> anyhow::Result<()> {
         use crate::services::flow::{FlowStatus, new_row};
 
@@ -1405,6 +1547,7 @@ mod tests {
             .await?;
         let original = service.get(name).await?.body;
         let service = service.with_playwright_run(true);
+        service.sync_run_instructions().await?;
         service.sync_skill_md(true).await?;
         assert!(service.needs_playwright_resave(name).await?);
         assert_eq!(service.get(name).await?.body, original);

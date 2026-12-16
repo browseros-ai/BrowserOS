@@ -232,6 +232,11 @@ impl AppState {
             .with_playwright_run(config.serves_playwright_run())
             .with_analytics(analytics_sink.clone()),
         );
+        if !config.mode.is_hosted()
+            && let Err(error) = skills.sync_run_instructions().await
+        {
+            tracing::warn!(%error, "could not sync skill run instructions");
+        }
         let skill_runs = Arc::new(SkillRunService::new_with_analytics(
             SkillsRepository::new(database.clone()),
             audit_log.clone(),

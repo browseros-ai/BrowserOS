@@ -21,7 +21,7 @@ use crate::{
         help::{HelpEntry, HelpOpenParams, HelpWaitOutcome},
         neo::methods::Gate,
         sessions::{ClawTargetStore, RetirementCause, Session},
-        skills::{CreateSkill, SkillOrigin},
+        skills::{CreateSkill, SkillOrigin, SuppliedSections},
     },
 };
 use browseros_core::target::BrowserView;
@@ -2072,9 +2072,13 @@ fn help_wait_result(request_id: &str, outcome: HelpWaitOutcome) -> ToolResult {
 
 async fn save_skill(state: &AppState, session: &SessionId, args: &Value) -> Result<String, String> {
     let input = parse_save_skill(args, session.as_str().to_owned())?;
+    let supplied = SuppliedSections {
+        steps: args.get("steps").is_some_and(Value::is_array),
+        learned_notes: args.get("learnedNotes").is_some_and(Value::is_array),
+    };
     let view = state
         .skills
-        .upsert(input)
+        .upsert_sections(input, supplied)
         .await
         .map_err(|error| error.to_string())?;
     Ok(format!("saved skill /{}", view.model.name))
