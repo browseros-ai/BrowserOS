@@ -74,7 +74,14 @@ async function drawAttention(browserTabId: number, on: boolean): Promise<void> {
 }
 
 export function createAttentionAlerts(): AttentionAlerts {
-  return {
+  const bouncingRequests = new Set<string>()
+  let queue = Promise.resolve()
+  const serialize = (operation: () => Promise<void>) => {
+    const result = queue.then(operation)
+    queue = result.catch(() => {})
+    return result
+  }
+  const alerts: AttentionAlerts = {
     async show(help) {
       try {
         await chrome.notifications.create(help.requestId, {
@@ -86,7 +93,13 @@ export function createAttentionAlerts(): AttentionAlerts {
           requireInteraction: true,
           priority: 2,
         })
-      } catch {}
+      } catch (error) {
+        console.warn(
+          'Could not show human help notification',
+          help.requestId,
+          error,
+        )
+      }
       const native = nativeAttention()
       // The native request only works on macOS; elsewhere it answers false
       // and the window's own attention flash (the Windows taskbar) takes over.
@@ -95,12 +108,23 @@ export function createAttentionAlerts(): AttentionAlerts {
             native.requestAttention({ critical: true }, done),
           )
         : false
-      if (!requested) await drawAttention(help.browserTabId, true)
+      if (requested) bouncingRequests.add(help.requestId)
+      else await drawAttention(help.browserTabId, true)
     },
     async clear(requestId, browserTabId) {
       try {
         await chrome.notifications.clear(requestId)
-      } catch {}
+      } catch (error) {
+        console.warn(
+          'Could not clear human help notification',
+          requestId,
+          error,
+        )
+      }
+      if (bouncingRequests.delete(requestId) && bouncingRequests.size === 0) {
+        const native = nativeAttention()
+        if (native) await callNative((done) => native.cancelAttention(done))
+      }
       await drawAttention(browserTabId, false)
     },
     async setCount(count) {
@@ -109,8 +133,10 @@ export function createAttentionAlerts(): AttentionAlerts {
         await callNative<boolean>((done) =>
           native.setDockBadge(badgeText(count), done),
         )
-        if (count === 0)
+        if (count === 0) {
+          bouncingRequests.clear()
           await callNative((done) => native.cancelAttention(done))
+        }
       }
       try {
         await chrome.action.setBadgeBackgroundColor({ color: BADGE_COLOR })
@@ -124,6 +150,11 @@ export function createAttentionAlerts(): AttentionAlerts {
         })
       } catch {}
     },
+  }
+  return {
+    show: (help) => serialize(() => alerts.show(help)),
+    clear: (id, tab) => serialize(() => alerts.clear(id, tab)),
+    setCount: (count) => serialize(() => alerts.setCount(count)),
   }
 }
 

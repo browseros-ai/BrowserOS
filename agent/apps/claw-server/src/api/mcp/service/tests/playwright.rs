@@ -490,7 +490,7 @@ async fn human_help_translates_native_tab_ids_and_returns_them_after_resolution(
     assert_ne!(i64::from(page.page_id.0), 104);
     assert!(call.state.help.resolve(started.session.id(), None).await);
     let resolved = service
-        .call_await_human_help(&started, CancellationToken::new())
+        .call_await_human_help(&started, &json!({}), CancellationToken::new())
         .await;
     let body = resolved
         .structured_content
@@ -537,7 +537,7 @@ async fn await_human_help_reports_the_hand_back_note_and_clears_it() -> anyhow::
     );
 
     let result = service
-        .call_await_human_help(&started, CancellationToken::new())
+        .call_await_human_help(&started, &json!({}), CancellationToken::new())
         .await;
 
     let Some(structured) = result.structured_content.clone() else {
@@ -580,8 +580,9 @@ async fn operator_stop_keeps_the_original_native_help_tab() -> anyhow::Result<()
             },
         )
         .await;
+    let args = json!({});
     let (result, stopped) = tokio::join!(
-        service.run_help_wait(&started, &entry, CancellationToken::new()),
+        service.run_help_wait(&started, &entry, &args, CancellationToken::new()),
         async {
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 while started.session.active_dispatch_count().await == 0 {

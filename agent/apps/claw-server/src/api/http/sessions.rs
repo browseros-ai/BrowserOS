@@ -59,6 +59,11 @@ pub(super) async fn list(
 ) -> Result<Json<SessionList>, CanonicalError> {
     let query = parse_query(&request_id, &raw)?;
     if query.status == Some(TaskStatus::Live) {
+        let unfiltered = query.profile_id.is_none()
+            && query.site.is_none()
+            && query.search.is_none()
+            && query.since.is_none();
+        let slug = query.slug.clone();
         let mut items = state
             .cockpit
             .list(&LiveSessionFilters {
@@ -95,6 +100,10 @@ pub(super) async fn list(
                     .await
                     .map(Box::new);
             }
+        }
+        if unfiltered {
+            let orphans = orphaned_help_sessions(&state, &items, slug.as_deref()).await;
+            items.extend(orphans);
         }
         return Ok(Json(SessionList::new(items)));
     }
@@ -461,6 +470,14 @@ pub(super) async fn cancel(
             .map(|summary| summary.status)
         {
             Some(TaskStatus::Cancelled) => 0,
+            Some(status)
+                if can_recover_help(&state, &session_id, status)
+                    .await
+                    .map_err(|source| internal(&request_id, source))?
+                    && state.help.cancel(&session_id).await =>
+            {
+                0
+            }
             Some(_) => {
                 return Err(error(
                     &request_id,
@@ -479,6 +496,7 @@ pub(super) async fn cancel(
             }
         },
     };
+    state.help.cancel(&session_id).await;
     Ok(Json(CancelSessionResponse::new(
         SessionStatus::Cancelled,
         i64::try_from(cancelled_dispatches).unwrap_or(i64::MAX),
@@ -497,6 +515,90 @@ pub(super) async fn resolve_help(
         .filter(|note| !note.is_empty());
     let resolved = state.help.resolve(&session_id, note).await;
     Json(ResolveHelpResponse::new(resolved))
+}
+
+async fn can_recover_help(
+    state: &AppState,
+    owner: &SessionId,
+    status: TaskStatus,
+) -> AppResult<bool> {
+    // Audit history records transport closure as Done. A disconnect leaves the
+    // hand-back pending, while explicit completion and cancellation end it.
+    match status {
+        TaskStatus::Live => Ok(true),
+        TaskStatus::Done => {
+            state
+                .audit_log
+                .task_transport_disconnected(owner.as_str())
+                .await
+        }
+        TaskStatus::Failed | TaskStatus::Cancelled => Ok(false),
+    }
+}
+
+/// A request stays waiting after the agent that opened it disconnects, so another session can
+/// pick it up by id. The cockpit only lists connected sessions, so without these rows the person
+/// would have no card, banner or takeover bar to hand the request back from.
+async fn orphaned_help_sessions(
+    state: &AppState,
+    listed: &[SessionSummary],
+    slug: Option<&str>,
+) -> Vec<SessionSummary> {
+    use futures_util::{StreamExt, stream};
+
+    let listed: std::collections::HashSet<_> =
+        listed.iter().map(|item| item.session_id.as_str()).collect();
+    stream::iter(state.help.waiting_owners().await)
+        .filter(|owner| std::future::ready(!listed.contains(owner.as_str())))
+        .map(|owner| async move {
+            match orphaned_help_session(state, &owner, slug).await {
+                Ok(summary) => summary,
+                Err(error) => {
+                    // Leave the request in the registry. Later snapshots can recover
+                    // the card without losing the rest of the live session list.
+                    tracing::warn!(session_id = %owner, %error, "Could not load orphaned human help session");
+                    None
+                }
+            }
+        })
+        .buffered(8)
+        .filter_map(std::future::ready)
+        .collect()
+        .await
+}
+
+async fn orphaned_help_session(
+    state: &AppState,
+    owner: &SessionId,
+    slug: Option<&str>,
+) -> AppResult<Option<SessionSummary>> {
+    let Some(task) = state.audit_log.get_task_summary(owner.as_str()).await? else {
+        return Ok(None);
+    };
+    if slug.is_some_and(|slug| slug != task.slug)
+        || !can_recover_help(state, owner, task.status).await?
+    {
+        return Ok(None);
+    }
+    let Some(help) = state.help.snapshot(owner, None, None, None).await else {
+        return Ok(None);
+    };
+    let mut summary = contract_live_projection(LiveSessionProjection {
+        label: task.agent_label.clone(),
+        name: task.title.clone(),
+        profile_id: None,
+        harness: None,
+        color: crate::services::browser::hex_for_slug(&task.slug).to_string(),
+        task,
+        live: LiveStateProjection {
+            state: LiveActivityState::Idle,
+            browser_tabs: Vec::new(),
+        },
+    });
+    if let Some(live) = summary.live.as_deref_mut() {
+        live.help_request = Some(Box::new(help));
+    }
+    Ok(Some(summary))
 }
 
 async fn live_sessions(state: &AppState) -> HashMap<String, Arc<Session>> {

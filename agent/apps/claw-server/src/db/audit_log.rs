@@ -773,6 +773,14 @@ impl AuditLog {
             .map(TaskSummary::from))
     }
 
+    pub(crate) async fn task_transport_disconnected(&self, session_id: &str) -> AppResult<bool> {
+        Ok(query_end(self.db.connection(), session_id)
+            .await?
+            .is_some_and(|end| {
+                end.kind == "closed" && end.reason.as_deref() == Some("transport closed")
+            }))
+    }
+
     /// Returns a task summary with its ordered events and dispatches.
     pub async fn get_task(&self, session_id: &str) -> AppResult<Option<TaskDetail>> {
         let Some(summary) = Tasks::find_by_id(session_id.to_owned())

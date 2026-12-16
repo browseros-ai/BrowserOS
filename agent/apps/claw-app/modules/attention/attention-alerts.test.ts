@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'bun:test'
+import { afterEach, describe, expect, it, spyOn } from 'bun:test'
 import type { OpenHelp } from './attention.helpers'
 import { createAttentionAlerts } from './attention-alerts'
 
@@ -68,6 +68,54 @@ function stubChrome(withNative: boolean, nativeRequests = true) {
 }
 
 describe('createAttentionAlerts', () => {
+  it('logs failed notifications and still flashes the window', async () => {
+    const calls = stubChrome(false)
+    const error = new Error('notification denied')
+    const warning = spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      Object.assign(chrome.notifications, {
+        create: async () => {
+          throw error
+        },
+      })
+      await createAttentionAlerts().show(help)
+      expect(warning).toHaveBeenCalledWith(
+        'Could not show human help notification',
+        help.requestId,
+        error,
+      )
+      expect(calls).toEqual(['drawAttention true'])
+    } finally {
+      warning.mockRestore()
+    }
+  })
+
+  it('keeps dock attention until the last request is cleared', async () => {
+    const calls = stubChrome(true)
+    const alerts = createAttentionAlerts()
+    await alerts.show(help)
+    await alerts.show({ ...help, requestId: 'req-2' })
+    await alerts.clear('req-2', help.browserTabId)
+    expect(calls.filter((call) => call === 'dock bounce stop')).toEqual([])
+    await alerts.clear(help.requestId, help.browserTabId)
+    expect(calls.filter((call) => call === 'dock bounce stop')).toEqual([
+      'dock bounce stop',
+    ])
+  })
+
+  it('clears dock attention after an in-flight show', async () => {
+    const calls = stubChrome(true)
+    const alerts = createAttentionAlerts()
+    await Promise.all([
+      alerts.show(help),
+      alerts.clear(help.requestId, help.browserTabId),
+    ])
+    expect(calls.filter((call) => call.startsWith('dock bounce'))).toEqual([
+      'dock bounce critical=true',
+      'dock bounce stop',
+    ])
+  })
+
   it('keeps the dock bouncing and badged through BrowserOS when it can', async () => {
     const calls = stubChrome(true)
     const alerts = createAttentionAlerts()

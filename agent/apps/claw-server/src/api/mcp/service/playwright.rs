@@ -57,9 +57,7 @@ impl Playwright {
             request_help_tool.description = Some(REQUEST_HELP_DESCRIPTION.into());
             Arc::make_mut(&mut request_help_tool.input_schema)["properties"]["page"]["description"] =
                 json!("The native tab id from page.tabId in a run script. The cockpit brings exactly this tab to the front.");
-            let mut await_help_tool = await_help_tool();
-            Arc::make_mut(&mut await_help_tool.input_schema)["properties"]["requestId"]["description"] =
-                json!("The requestId returned by request_human_help. Optional; the server correlates this request by session.");
+            let await_help_tool = await_help_tool();
             Self {
                 request_help_tool,
                 await_help_tool,

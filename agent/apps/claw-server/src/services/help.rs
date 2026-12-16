@@ -1,25 +1,25 @@
-//! In-memory registry of pending human-help requests, one per session. A blocked agent opens a
-//! request and waits (re-calling the wait tool in bounded chunks); the cockpit surfaces it and a
-//! human hands control back, which resolves the request.
-//!
-//! Lifecycle: an entry is removed only when the agent's own wait call consumes a terminal outcome
-//! (resolved, timed out) or a hard cancel (cockpit Stop, session teardown) fires. The cockpit
-//! snapshot is a pure read that hides a resolved or expired entry without removing it, so a poll
-//! between the agent's bounded wait calls can never drop a hand-back note or turn a timeout into a
-//! false resume. Orphans left by a crashed or disconnected agent are swept the next time any
-//! session opens a request, bounding stale memory without a background task.
-
-use crate::ids::SessionId;
-use claw_api::models::{HelpRequest, HelpRequestKind};
-use std::{
-    collections::HashMap,
-    sync::{
-        Arc, Mutex as StdMutex,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+//! Request ids survive MCP reconnects. The owner session still selects the cockpit
+//! takeover and the default wait. Only a waiter consumes a terminal result.
+use crate::{
+    db::audit_log::RecordToolDispatchInput,
+    ids::{DispatchId, SessionId},
+    services::audit::{AuditEvent, AuditWorker},
 };
-use tokio::sync::{Mutex, Notify, watch};
+use claw_api::models::{HelpRequest, HelpRequestKind};
+use serde_json::json;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, OnceLock},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    sync::{Mutex, watch},
+    time::Instant,
+};
+
+/// How long a finished request waits for a waiter to collect its result before it is dropped.
+/// Without this, a request nobody waits on again would stay in memory for the server's lifetime.
+pub const FINISHED_RETENTION: Duration = Duration::from_secs(10 * 60);
 
 /// What the agent said when it opened the request, plus the tab it was blocked on, captured at
 /// request time so takeover targets the exact page even if the agent has several tabs open.
@@ -35,7 +35,7 @@ pub struct HelpOpenParams {
 }
 
 /// The outcome the agent observes after waiting a chunk.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HelpWaitOutcome {
     Resolved {
         note: Option<String>,
@@ -43,7 +43,7 @@ pub enum HelpWaitOutcome {
     Waiting {
         elapsed_seconds: i64,
     },
-    /// A hard cancel (cockpit Stop or session teardown): the request is discarded.
+    /// Cockpit Stop notifies all waiters.
     Cancelled,
     /// This wait call was cancelled by the client (its own timeout or a disconnect). The request
     /// is preserved so the agent's next wait call reattaches instead of losing the request.
@@ -62,14 +62,48 @@ pub struct HelpEntry {
     title: Option<String>,
     requested_at_ms: i64,
     created: Instant,
-    resolved: AtomicBool,
-    note: StdMutex<Option<String>>,
-    notify: Notify,
+    owner: SessionId,
+    page: Option<i64>,
+    outcome: watch::Sender<Option<HelpWaitOutcome>>,
+    finished_at: OnceLock<Instant>,
+    audit: Option<(Arc<AuditWorker>, RecordToolDispatchInput)>,
 }
 
 impl HelpEntry {
+    async fn record(&self, event: &str) {
+        tracing::info!(request_id=%self.request_id, session_id=%self.owner, event, "human help");
+        if let Some((worker, template)) = &self.audit {
+            // Retain only attribution, never the session, help text or hand-back note.
+            let mut input = template.clone();
+            input.created_at = Some(now_ms());
+            input.dispatch_id = DispatchId::new();
+            input.args_json = json!({"requestId":self.request_id,"event":event}).to_string();
+            if let Err(error) = worker.submit(AuditEvent::without_preview(input)).await {
+                tracing::warn!(%error,"human help audit submission failed");
+            }
+        }
+    }
+
+    pub fn page(&self, native: bool) -> Option<i64> {
+        if native {
+            self.browser_tab_id
+        } else {
+            self.page
+        }
+    }
+
     pub fn request_id(&self) -> &str {
         &self.request_id
+    }
+
+    fn is_waiting(&self, max_wait: Duration) -> bool {
+        self.outcome.borrow().is_none() && self.created.elapsed() < max_wait
+    }
+
+    fn is_stale(&self) -> bool {
+        self.finished_at
+            .get()
+            .is_some_and(|at| at.elapsed() >= FINISHED_RETENTION)
     }
 
     /// The original native tab stays available after resolution so an MCP wait
@@ -78,23 +112,11 @@ impl HelpEntry {
     pub fn browser_tab_id(&self) -> Option<i64> {
         self.browser_tab_id
     }
-
-    fn mark_resolved(&self, note: Option<String>) {
-        if let Ok(mut slot) = self.note.lock() {
-            *slot = note;
-        }
-        self.resolved.store(true, Ordering::Release);
-        self.notify.notify_waiters();
-    }
-
-    fn take_note(&self) -> Option<String> {
-        self.note.lock().ok().and_then(|slot| slot.clone())
-    }
 }
 
 pub struct HelpRegistry {
     max_wait: Duration,
-    entries: Mutex<HashMap<SessionId, Arc<HelpEntry>>>,
+    entries: Mutex<HashMap<String, Arc<HelpEntry>>>,
     /// Bumped whenever what the cockpit would show changes, so a listener can re-read instead of
     /// polling: a request opened, resolved, removed, or reaching its cap.
     changes: Arc<watch::Sender<u64>>,
@@ -126,16 +148,24 @@ impl HelpRegistry {
         self.max_wait
     }
 
-    /// Open a request, or return the existing one for this session so a re-call reattaches without
-    /// resetting the waiting timer. Also sweeps orphaned entries (past the cap, left by a crashed
-    /// or disconnected agent) so stale memory cannot accumulate.
     pub async fn open(&self, session: &SessionId, params: HelpOpenParams) -> Arc<HelpEntry> {
+        self.open_on_page(session, params, None, None).await
+    }
+
+    pub(crate) async fn open_on_page(
+        &self,
+        session: &SessionId,
+        params: HelpOpenParams,
+        page: Option<i64>,
+        audit: Option<(Arc<AuditWorker>, RecordToolDispatchInput)>,
+    ) -> Arc<HelpEntry> {
         let mut entries = self.entries.lock().await;
-        let max_wait = self.max_wait;
-        entries.retain(|_, entry| entry.created.elapsed() < max_wait);
-        if let Some(existing) = entries.get(session)
-            && !existing.resolved.load(Ordering::Acquire)
-        {
+        prune(&mut entries);
+        if let Some(existing) = entries.values().find(|e| {
+            &e.owner == session
+                && e.outcome.borrow().is_none()
+                && e.created.elapsed() < self.max_wait
+        }) {
             return existing.clone();
         }
         let entry = Arc::new(HelpEntry {
@@ -149,76 +179,165 @@ impl HelpRegistry {
             title: params.title,
             requested_at_ms: now_ms(),
             created: Instant::now(),
-            resolved: AtomicBool::new(false),
-            note: StdMutex::new(None),
-            notify: Notify::new(),
+            owner: session.clone(),
+            page,
+            audit,
+            outcome: watch::channel(None).0,
+            finished_at: OnceLock::new(),
         });
-        entries.insert(session.clone(), entry.clone());
+        entries.insert(entry.request_id.clone(), entry.clone());
         drop(entries);
         self.announce_change();
-        // An expired request disappears from the snapshot without any call, so say so when the
-        // cap passes; a listener re-reads and drops it.
         let changes = self.changes.clone();
+        let weak = Arc::downgrade(&entry);
+        let deadline = entry.created + self.max_wait;
         tokio::spawn(async move {
-            tokio::time::sleep(max_wait).await;
-            changes.send_modify(|version| *version = version.wrapping_add(1));
+            tokio::time::sleep_until(deadline).await;
+            if let Some(entry) = weak.upgrade() {
+                Self::finish(&entry, HelpWaitOutcome::TimedOut, &changes).await;
+            }
         });
+        entry.record("open").await;
         entry
     }
 
-    pub async fn get(&self, session: &SessionId) -> Option<Arc<HelpEntry>> {
-        self.entries.lock().await.get(session).cloned()
+    // The timer, Stop and hand-back can race. Publish exactly one terminal
+    // transition, even to waiters which have not yet started polling.
+    async fn finish(
+        entry: &HelpEntry,
+        outcome: HelpWaitOutcome,
+        changes: &watch::Sender<u64>,
+    ) -> bool {
+        let event = match outcome {
+            HelpWaitOutcome::Resolved { .. } => "resolve",
+            HelpWaitOutcome::Cancelled => "cancel",
+            HelpWaitOutcome::TimedOut => "expire",
+            _ => return false,
+        };
+        if !entry.outcome.send_if_modified(|slot| {
+            if slot.is_some() {
+                return false;
+            }
+            *slot = Some(outcome);
+            true
+        }) {
+            return false;
+        }
+        let _ = entry.finished_at.set(Instant::now());
+        changes.send_modify(|v| *v = v.wrapping_add(1));
+        entry.record(event).await;
+        true
     }
 
-    /// Hand control back to a waiting agent. Returns true when a pending request was found.
-    pub async fn resolve(&self, session: &SessionId, note: Option<String>) -> bool {
-        let entry = { self.entries.lock().await.get(session).cloned() };
-        match entry {
-            Some(entry) => {
-                entry.mark_resolved(note);
-                self.announce_change();
-                true
-            }
-            None => false,
+    async fn expire(&self, entry: &HelpEntry) {
+        if entry.created.elapsed() >= self.max_wait {
+            Self::finish(entry, HelpWaitOutcome::TimedOut, &self.changes).await;
         }
     }
 
-    /// Remove the entry only if it is still the one this waiter owns, so a stale waiter from an
-    /// already-resolved request cannot delete a newer request opened for the same session.
-    async fn remove_if_current(&self, session: &SessionId, entry: &Arc<HelpEntry>) {
+    pub async fn by_id(&self, id: &str) -> Option<Arc<HelpEntry>> {
+        let mut entries = self.entries.lock().await;
+        prune(&mut entries);
+        entries.get(id).cloned()
+    }
+
+    pub async fn get(&self, session: &SessionId) -> Option<Arc<HelpEntry>> {
+        let mut entries = self.entries.lock().await;
+        prune(&mut entries);
+        entries
+            .values()
+            .filter(|e| &e.owner == session)
+            .max_by_key(|e| (&e.created, &e.request_id))
+            .cloned()
+    }
+
+    /// Sessions that still have a request waiting on a human, connected or not. The cockpit uses
+    /// it to keep a request reachable after the agent that opened it has disconnected.
+    pub async fn waiting_owners(&self) -> Vec<SessionId> {
+        let mut entries = self.entries.lock().await;
+        prune(&mut entries);
+        let mut seen = HashSet::new();
+        let mut owners: Vec<_> = entries
+            .values()
+            .filter(|entry| entry.is_waiting(self.max_wait))
+            .filter(|entry| seen.insert(entry.owner.clone()))
+            .map(|entry| entry.owner.clone())
+            .collect();
+        owners.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        owners
+    }
+
+    pub async fn list(&self, native: bool, page: Option<i64>) -> Vec<serde_json::Value> {
+        self.list_visible_to(native, page, None).await
+    }
+
+    pub(crate) async fn list_visible_to(
+        &self,
+        native: bool,
+        page: Option<i64>,
+        viewer: Option<&SessionId>,
+    ) -> Vec<serde_json::Value> {
+        let mut locked = self.entries.lock().await;
+        prune(&mut locked);
+        let mut entries: Vec<_> = locked
+            .values()
+            .filter(|e| page.is_none() || e.page(native) == page)
+            .cloned()
+            .collect();
+        drop(locked);
+        entries.sort_by_key(|e| e.request_id.clone());
+        let mut rows = Vec::new();
+        for entry in entries {
+            self.expire(&entry).await;
+            let status = match entry.outcome.borrow().as_ref() {
+                Some(HelpWaitOutcome::TimedOut) => "timed_out",
+                Some(HelpWaitOutcome::Resolved { .. }) => "resolved",
+                Some(HelpWaitOutcome::Cancelled) => "cancelled",
+                _ => "waiting",
+            };
+            rows.push(json!({
+                // A request ID is the credential for reattachment. Discovery
+                // may show other requests' status without giving away that credential.
+                "requestId": viewer.filter(|session| *session == &entry.owner)
+                    .map(|_| entry.request_id()),
+                "page": entry.page(native),
+                "status": status,
+                "kind": entry.kind,
+                "requestedAtMs": entry.requested_at_ms,
+            }));
+        }
+        rows
+    }
+
+    pub async fn resolve(&self, session: &SessionId, note: Option<String>) -> bool {
+        let Some(entry) = self.get(session).await else {
+            return false;
+        };
+        self.expire(&entry).await;
+        Self::finish(&entry, HelpWaitOutcome::Resolved { note }, &self.changes).await
+    }
+
+    pub async fn cancel(&self, session: &SessionId) -> bool {
+        let Some(entry) = self.get(session).await else {
+            return false;
+        };
+        self.expire(&entry).await;
+        Self::finish(&entry, HelpWaitOutcome::Cancelled, &self.changes).await
+    }
+
+    async fn remove_if_current(&self, entry: &Arc<HelpEntry>) -> bool {
         let mut entries = self.entries.lock().await;
         if entries
-            .get(session)
+            .get(entry.request_id())
             .is_some_and(|current| Arc::ptr_eq(current, entry))
         {
-            entries.remove(session);
-            drop(entries);
+            entries.remove(entry.request_id());
             self.announce_change();
+            return true;
         }
+        false
     }
 
-    /// The terminal outcome to hand the waiting agent if the request has resolved or outlived the
-    /// cap, removing the entry as it is consumed. None while the request is still live.
-    async fn terminal_state(
-        &self,
-        session: &SessionId,
-        entry: &Arc<HelpEntry>,
-    ) -> Option<HelpWaitOutcome> {
-        if entry.resolved.load(Ordering::Acquire) {
-            let note = entry.take_note();
-            self.remove_if_current(session, entry).await;
-            return Some(HelpWaitOutcome::Resolved { note });
-        }
-        if entry.created.elapsed() >= self.max_wait {
-            self.remove_if_current(session, entry).await;
-            return Some(HelpWaitOutcome::TimedOut);
-        }
-        None
-    }
-
-    /// Wait up to `chunk` for this session's request to resolve. `terminal_cancel` (cockpit Stop or
-    /// session teardown) discards the request; `call_cancel` (this wait call's own cancellation)
-    /// leaves it in place so the agent's next call reattaches.
     pub async fn wait_chunk(
         &self,
         session: &SessionId,
@@ -227,25 +346,48 @@ impl HelpRegistry {
         terminal_cancel: &tokio_util::sync::CancellationToken,
         call_cancel: &tokio_util::sync::CancellationToken,
     ) -> HelpWaitOutcome {
-        if let Some(outcome) = self.terminal_state(session, entry).await {
-            return outcome;
-        }
-        let waiting = || HelpWaitOutcome::Waiting {
-            elapsed_seconds: entry.created.elapsed().as_secs() as i64,
-        };
         tokio::select! {
-            () = entry.notify.notified() => {
-                self.terminal_state(session, entry).await.unwrap_or_else(waiting)
-            }
+            biased;
             () = terminal_cancel.cancelled() => {
-                self.remove_if_current(session, entry).await;
-                HelpWaitOutcome::Cancelled
+                if &entry.owner != session {
+                    return HelpWaitOutcome::Interrupted;
+                }
+                self.expire(entry).await;
+                Self::finish(entry, HelpWaitOutcome::Cancelled, &self.changes).await;
+                self.wait_request(entry, Duration::ZERO, call_cancel).await.unwrap_or(HelpWaitOutcome::TimedOut)
             }
-            () = call_cancel.cancelled() => HelpWaitOutcome::Interrupted,
-            () = tokio::time::sleep(chunk) => {
-                self.terminal_state(session, entry).await.unwrap_or_else(waiting)
+            result = self.wait_request(entry, chunk, call_cancel) => result.unwrap_or(HelpWaitOutcome::TimedOut),
+        }
+    }
+
+    pub(crate) async fn wait_request(
+        &self,
+        entry: &Arc<HelpEntry>,
+        chunk: Duration,
+        call_cancel: &tokio_util::sync::CancellationToken,
+    ) -> Option<HelpWaitOutcome> {
+        let mut outcome = entry.outcome.subscribe();
+        self.expire(entry).await;
+        if outcome.borrow_and_update().is_none() && !chunk.is_zero() {
+            tokio::select! {
+                biased;
+                _ = outcome.changed() => {}
+                () = call_cancel.cancelled() => return Some(HelpWaitOutcome::Interrupted),
+                () = tokio::time::sleep(chunk) => {}
             }
         }
+        self.expire(entry).await;
+        let result = outcome.borrow().clone();
+        if let Some(result) = result {
+            let consumed = self.remove_if_current(entry).await;
+            // Only a successful hand-back authorizes resuming. Stop and expiry
+            // are shared outcomes for everyone already waiting on this entry.
+            return (consumed || !matches!(result, HelpWaitOutcome::Resolved { .. }))
+                .then_some(result);
+        }
+        Some(HelpWaitOutcome::Waiting {
+            elapsed_seconds: entry.created.elapsed().as_secs() as i64,
+        })
     }
 
     /// Build the cockpit wire view for a session, or None when there is nothing to show. A pure
@@ -262,9 +404,8 @@ impl HelpRegistry {
         fallback_url: Option<String>,
         fallback_title: Option<String>,
     ) -> Option<HelpRequest> {
-        let entries = self.entries.lock().await;
-        let entry = entries.get(session)?.clone();
-        if entry.resolved.load(Ordering::Acquire) || entry.created.elapsed() >= self.max_wait {
+        let entry = self.get(session).await?;
+        if entry.outcome.borrow().is_some() || entry.created.elapsed() >= self.max_wait {
             return None;
         }
         let tab = entry.browser_tab_id.or(fallback_tab_id)?;
@@ -283,6 +424,12 @@ impl HelpRegistry {
     }
 }
 
+/// Drops requests that finished more than `FINISHED_RETENTION` ago without a waiter collecting
+/// them. Runs on every registry read, so the map stays bounded while anything uses it.
+fn prune(entries: &mut HashMap<String, Arc<HelpEntry>>) {
+    entries.retain(|_, entry| !entry.is_stale());
+}
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -294,6 +441,38 @@ fn now_ms() -> i64 {
 mod tests {
     use super::*;
     use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn only_one_waiter_consumes_the_hand_back() {
+        let registry = HelpRegistry::new(Duration::from_secs(60));
+        let owner = SessionId::new("owner");
+        let entry = registry.open(&owner, params("single")).await;
+        assert!(registry.resolve(&owner, Some("done".into())).await);
+        let token = CancellationToken::new();
+        let (first, second) = tokio::join!(
+            registry.wait_request(&entry, Duration::ZERO, &token),
+            registry.wait_request(&entry, Duration::ZERO, &token),
+        );
+        assert!(matches!(
+            (first, second),
+            (Some(HelpWaitOutcome::Resolved { .. }), None)
+                | (None, Some(HelpWaitOutcome::Resolved { .. }))
+        ));
+    }
+
+    #[tokio::test]
+    async fn stop_reaches_every_waiter_with_the_entry() {
+        let registry = HelpRegistry::new(Duration::from_secs(60));
+        let owner = SessionId::new("owner");
+        let entry = registry.open(&owner, params("stopped")).await;
+        assert!(registry.cancel(&owner).await);
+        let (first, second) = tokio::join!(
+            wait(&registry, &entry, Duration::ZERO),
+            wait(&registry, &entry, Duration::ZERO),
+        );
+        assert_eq!(first, HelpWaitOutcome::Cancelled);
+        assert_eq!(second, HelpWaitOutcome::Cancelled);
+    }
 
     #[tokio::test]
     async fn listeners_hear_open_resolve_and_removal() {
@@ -309,7 +488,7 @@ mod tests {
         assert!(registry.resolve(&session, None).await);
         assert_eq!(*changes.borrow_and_update(), start + 2);
 
-        let outcome = wait(&registry, &session, &entry, Duration::from_millis(10)).await;
+        let outcome = wait(&registry, &entry, Duration::from_millis(10)).await;
         assert_eq!(outcome, HelpWaitOutcome::Resolved { note: None });
         assert_eq!(*changes.borrow_and_update(), start + 3);
     }
@@ -339,22 +518,15 @@ mod tests {
         }
     }
 
-    /// Wait a chunk with neither cancel token armed, the common case in tests.
     async fn wait(
         registry: &HelpRegistry,
-        session: &SessionId,
         entry: &Arc<HelpEntry>,
         chunk: Duration,
     ) -> HelpWaitOutcome {
         registry
-            .wait_chunk(
-                session,
-                entry,
-                chunk,
-                &CancellationToken::new(),
-                &CancellationToken::new(),
-            )
+            .wait_request(entry, chunk, &CancellationToken::new())
             .await
+            .unwrap_or(HelpWaitOutcome::TimedOut)
     }
 
     #[tokio::test]
@@ -377,7 +549,7 @@ mod tests {
                 .resolve(&session, Some("2fa done".to_string()))
                 .await
         );
-        let outcome = wait(&registry, &session, &entry, Duration::from_secs(1)).await;
+        let outcome = wait(&registry, &entry, Duration::from_secs(1)).await;
         assert_eq!(
             outcome,
             HelpWaitOutcome::Resolved {
@@ -392,7 +564,7 @@ mod tests {
         let registry = HelpRegistry::new(Duration::from_secs(60));
         let session = SessionId::new("s1");
         let entry = registry.open(&session, params("req-1")).await;
-        let outcome = wait(&registry, &session, &entry, Duration::from_millis(20)).await;
+        let outcome = wait(&registry, &entry, Duration::from_millis(20)).await;
         assert!(matches!(outcome, HelpWaitOutcome::Waiting { .. }));
         assert!(registry.get(&session).await.is_some());
     }
@@ -402,17 +574,8 @@ mod tests {
         let registry = HelpRegistry::new(Duration::from_secs(60));
         let session = SessionId::new("s1");
         let entry = registry.open(&session, params("req-1")).await;
-        let terminal = CancellationToken::new();
-        terminal.cancel();
-        let outcome = registry
-            .wait_chunk(
-                &session,
-                &entry,
-                Duration::from_secs(1),
-                &terminal,
-                &CancellationToken::new(),
-            )
-            .await;
+        registry.cancel(&session).await;
+        let outcome = wait(&registry, &entry, Duration::from_secs(1)).await;
         assert_eq!(outcome, HelpWaitOutcome::Cancelled);
         assert!(registry.get(&session).await.is_none());
     }
@@ -425,15 +588,9 @@ mod tests {
         let call = CancellationToken::new();
         call.cancel();
         let outcome = registry
-            .wait_chunk(
-                &session,
-                &entry,
-                Duration::from_secs(1),
-                &CancellationToken::new(),
-                &call,
-            )
+            .wait_request(&entry, Duration::from_secs(1), &call)
             .await;
-        assert_eq!(outcome, HelpWaitOutcome::Interrupted);
+        assert_eq!(outcome, Some(HelpWaitOutcome::Interrupted));
         // The request survives so the agent's next call reattaches.
         assert!(registry.get(&session).await.is_some());
     }
@@ -444,7 +601,7 @@ mod tests {
         let session = SessionId::new("s1");
         let entry = registry.open(&session, params("req-1")).await;
         tokio::time::sleep(Duration::from_millis(5)).await;
-        let outcome = wait(&registry, &session, &entry, Duration::from_millis(5)).await;
+        let outcome = wait(&registry, &entry, Duration::from_millis(5)).await;
         assert_eq!(outcome, HelpWaitOutcome::TimedOut);
         assert!(registry.get(&session).await.is_none());
     }
@@ -456,12 +613,12 @@ mod tests {
         let first = registry.open(&session, params("req-1")).await;
         // First request is resolved and consumed by its waiter, which removes it.
         registry.resolve(&session, None).await;
-        wait(&registry, &session, &first, Duration::from_secs(1)).await;
+        wait(&registry, &first, Duration::from_secs(1)).await;
         // A new request opens for the same session.
         let second = registry.open(&session, params("req-2")).await;
         assert_eq!(second.request_id(), "req-2");
         // A late cleanup from the first waiter must not delete the second.
-        registry.remove_if_current(&session, &first).await;
+        registry.remove_if_current(&first).await;
         let Some(current) = registry.get(&session).await else {
             panic!("the newer request must survive");
         };
@@ -521,15 +678,69 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn open_sweeps_orphaned_entries_past_the_cap() {
-        let registry = HelpRegistry::new(Duration::from_millis(1));
-        let orphan = SessionId::new("ended");
-        registry.open(&orphan, params("req-1")).await;
-        tokio::time::sleep(Duration::from_millis(5)).await;
-        // A later request from any session is the independent expiry path that clears the orphan.
-        registry
-            .open(&SessionId::new("fresh"), params("req-2"))
-            .await;
-        assert!(registry.get(&orphan).await.is_none());
+    async fn stop_between_chunks_is_visible_to_a_successor() {
+        let registry = HelpRegistry::new(Duration::from_secs(60));
+        let owner = SessionId::new("owner");
+        let entry = registry.open(&owner, params("first")).await;
+        registry.cancel(&owner).await;
+        assert_eq!(registry.list(false, None).await[0]["status"], "cancelled");
+        assert!(!registry.resolve(&owner, None).await);
+        assert_eq!(
+            wait(&registry, &entry, Duration::ZERO).await,
+            HelpWaitOutcome::Cancelled
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_finished_request_nobody_collects_is_dropped_after_retention() {
+        let registry = HelpRegistry::new(Duration::from_secs(60));
+        let owner = SessionId::new("owner");
+        registry.open(&owner, params("resolved")).await;
+        assert!(registry.resolve(&owner, Some("done".into())).await);
+        tokio::time::sleep(FINISHED_RETENTION - Duration::from_secs(1)).await;
+        assert!(registry.by_id("resolved").await.is_some());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(registry.by_id("resolved").await.is_none());
+
+        // An expired request nobody waits on is dropped the same way.
+        registry.open(&owner, params("expired")).await;
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        assert_eq!(registry.list(false, None).await[0]["status"], "timed_out");
+        tokio::time::sleep(FINISHED_RETENTION).await;
+        assert!(registry.list(false, None).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn waiting_owners_names_only_sessions_still_waiting() {
+        let registry = HelpRegistry::new(Duration::from_secs(60));
+        let waiting = SessionId::new("waiting");
+        let done = SessionId::new("done");
+        registry.open(&waiting, params("w")).await;
+        registry.open(&done, params("d")).await;
+        assert!(registry.resolve(&done, None).await);
+        assert_eq!(registry.waiting_owners().await, vec![waiting]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expiry_wakes_waiters_and_survives_unrelated_opens() {
+        let registry = HelpRegistry::new(Duration::from_secs(60));
+        let owner = SessionId::new("owner");
+        let other = SessionId::new("other");
+        let entry = registry.open(&owner, params("first")).await;
+        let orphan = registry.open(&other, params("second")).await;
+        let start = Instant::now();
+        assert_eq!(
+            wait(&registry, &entry, Duration::from_secs(90)).await,
+            HelpWaitOutcome::TimedOut
+        );
+        assert!(start.elapsed() < Duration::from_secs(90));
+        registry.open(&owner, params("third")).await;
+        assert_eq!(registry.list(false, None).await[0]["status"], "timed_out");
+        assert!(!registry.resolve(&other, None).await);
+        assert_eq!(
+            wait(&registry, &orphan, Duration::ZERO).await,
+            HelpWaitOutcome::TimedOut
+        );
+        assert!(registry.by_id("second").await.is_none());
     }
 }
