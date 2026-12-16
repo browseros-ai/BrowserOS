@@ -3118,9 +3118,10 @@ async fn tests_that_a_lock_stops_the_entry() -> TestResult {
     );
     assert!(!env.was_sent());
 
-    // Ask 1 is the door's before sending, ask 2 the one before the box; asks 3, 4 and 5 come
-    // before the first three keys.
-    let env = bench.host(&opened).locked_at(5);
+    // Ask 1 precedes sending and ask 2 precedes the field. Each digit gets three checks,
+    // before focus, keydown and keyup. Asks 3 through 8 cover two digits, so ask 9 stops
+    // the third before its focus check.
+    let env = bench.host(&opened).locked_at(9);
     let field = Field::new(&box_ref, origin).keys().with("246813")?;
     let entry = bench.enter(&env, &opened, vec![field]).await;
     assert_eq!(entry.outcome, EntryOutcome::Uncertain, "{entry:?}");
@@ -3134,6 +3135,30 @@ async fn tests_that_a_lock_stops_the_entry() -> TestResult {
         "a refusal Neo saw end is definite"
     );
     assert_eq!(bench.value(&opened, &box_ref).await?, "24");
+    bench.close(opened).await
+}
+
+#[tokio::test]
+#[ignore = "needs BrowserOS with CDP on BROWSEROS_CDP_PORT"]
+async fn tests_that_a_lock_before_keyup_counts_the_digit_already_sent() -> TestResult {
+    let bench = Bench::start().await?;
+    let opened = bench
+        .open("/private/moved.html?mode=stay", Place::Front)
+        .await?;
+    let box_ref = bench.r#ref(&opened, "textbox", "Verification code").await?;
+    // Ask 5 refuses the first keyup after the keydown has already sent the digit.
+    let env = bench.host(&opened).locked_at(5);
+    let field = Field::new(&box_ref, &bench.page_origin)
+        .keys()
+        .with("246813")?;
+    let entry = bench.enter(&env, &opened, vec![field]).await;
+    assert_eq!(entry.outcome, EntryOutcome::Uncertain, "{entry:?}");
+    assert_eq!(code(&entry), Some("owner_has_control"));
+    let owner = entry.error.as_ref().map(|error| error.owner);
+    assert_eq!(owner, Some(ErrorOwner::Host));
+    assert_eq!(entry.typed, vec![1]);
+    assert_eq!(entry.delivery, Delivery::Done);
+    assert_eq!(bench.value(&opened, &box_ref).await?, "2");
     bench.close(opened).await
 }
 
