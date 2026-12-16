@@ -1447,6 +1447,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tests_that_a_second_turnstile_frame_keeps_the_token_out_of_a_field_nothing_names_ours()
+    -> anyhow::Result<()> {
+        use browseros_mcp::framework::execute_tool;
+        let ctx = script_context().await;
+        // Ours sits in a shadow root the page can't query; the field it finds is the other widget's
+        // ("lone": in a container with no sitekey, "bare": in none) unless a container names ours.
+        for (shape, frames, written) in [
+            ("lone", 1, true),
+            ("lone", 2, false),
+            ("bare", 1, true),
+            ("bare", 2, false),
+            ("named", 2, true),
+        ] {
+            let args = json!({"sitekey":"test-key","token":"test-token","frames":frames});
+            let code = format!(
+                r#"
+                const shape = {};
+                class Event {{}}
+                const input = {{value:'',dispatchEvent(){{}},closest:()=>shape==='bare'?null:box}};
+                const box = {{
+                    tagName:'DIV',parentElement:null,parentNode:{{children:[]}},isConnected:true,
+                    getBoundingClientRect:()=>({{width:300,height:65}}),
+                    getAttribute:name=>name==='data-sitekey'&&shape==='named'?'test-key':name==='data-callback'?'theirs':null,
+                    querySelectorAll:()=>[input]
+                }};
+                box.parentNode.children=[box];
+                const document = {{querySelectorAll:s=>s==='.cf-turnstile'?(shape==='bare'?[]:[box]):[input],querySelector:()=>null}};
+                const getComputedStyle=()=>({{visibility:'visible'}});
+                let called = false;
+                const window = {{turnstile:{{}},theirs:()=>{{called=true}}}};
+                const applied = await {};
+                const present = await {};
+                return {{written:applied.written, holds:input.value==='test-token', present,
+                    called:called&&shape!=='named'}};
+            "#,
+                json!(shape),
+                script(APPLY, &args),
+                script(TOKEN_PRESENT, &args),
+            );
+            let result = execute_tool(
+                &browseros_mcp::tools::run::definition(),
+                json!({"code":code}),
+                &ctx,
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+            assert!(!result.is_error, "{shape}: {:?}", result.structured_content);
+            let output = result
+                .structured_content
+                .ok_or_else(|| anyhow::anyhow!("missing script result"))?;
+            assert_eq!(output["ok"], true, "{shape}/{frames}: {output}");
+            let value = &output["value"];
+            assert_eq!(value["written"], written, "{shape}/{frames}: {value}");
+            assert_eq!(value["holds"], written, "{shape}/{frames}: {value}");
+            assert_eq!(value["present"], written, "{shape}/{frames}: {value}");
+            assert_eq!(
+                value["called"],
+                written && shape == "lone",
+                "{shape}/{frames}: {value}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn tests_that_widget_errors_require_error_attributes() -> anyhow::Result<()> {
         use browseros_mcp::framework::execute_tool;
         let ctx = script_context().await;
