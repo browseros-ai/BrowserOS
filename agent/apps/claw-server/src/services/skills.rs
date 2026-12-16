@@ -1933,6 +1933,37 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn legacy_notes_update_deep_openings_before_and_after_steps() -> anyhow::Result<()> {
+        let steps = "## Steps\r\n1. Read the page.  \r\n   Keep this.\r\n";
+        let custom = "## Personal\r\nCafé\t ";
+        for indent in ["    ", "\t", "        "] {
+            for (prefix, suffix) in [
+                (String::new(), format!("{steps}{custom}")),
+                (format!("{steps}\r\n"), custom.to_owned()),
+            ] {
+                for gap in ["", "\r\n"] {
+                    let body = format!(
+                        "{prefix}{indent}## Learned from past runs  \r\n{gap}- Old.\r\n{suffix}"
+                    );
+                    assert_eq!(learned_notes(&body), ["Old."]);
+                    for notes in [vec![], vec!["New.".to_owned()]] {
+                        let saved = super::sync_learned_notes(&body, &notes)?;
+                        assert_eq!(learned_notes(&saved), notes);
+                        let section = if notes.is_empty() {
+                            ""
+                        } else {
+                            "## Learned from past runs\r\n- New.\r\n"
+                        };
+                        assert_eq!(saved, format!("{prefix}{section}{suffix}"));
+                        assert_eq!(super::sync_learned_notes(&saved, &notes)?, saved);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn legacy_notes_reject_ambiguous_edits_before_writing() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
@@ -1953,6 +1984,7 @@ mod tests {
             let mut edit = create(name, 0, super::SkillOrigin::Agent);
             edit.description = "Changed".into();
             edit.learned_notes = vec!["New.".into()];
+            let mut dispatched = false;
             let result = service
                 .upsert_sections(
                     edit,
@@ -1960,10 +1992,14 @@ mod tests {
                         steps: false,
                         learned_notes: true,
                     },
-                    || Ok(()),
+                    || {
+                        dispatched = true;
+                        Ok(())
+                    },
                 )
                 .await;
             assert_eq!(tokio::fs::read_to_string(path).await?, body);
+            assert!(!dispatched);
             assert!(result.is_err_and(|e| e.to_string().contains("ambiguous")));
         }
         Ok(())
