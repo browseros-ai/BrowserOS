@@ -131,6 +131,40 @@ it('unwinds both fixtures if the server exits during startup', async () => {
   expect(readdirSync(root).sort()).toEqual(['browser', 'bun'])
 })
 
+it('stops a wrapped browser that ignores TERM before removing its profile on rollback', async () => {
+  const ports = await resolveRuntimePorts()
+  const child = join(root, 'child.ts')
+  const wrapper = join(root, 'wrapper')
+  writeFileSync(
+    child,
+    `import { existsSync, writeFileSync } from 'node:fs'
+    const profile = process.argv.find(arg => arg.startsWith('--user-data-dir=')).slice('--user-data-dir='.length)
+    process.on('SIGTERM', () => {})
+    Bun.serve({ hostname: '127.0.0.1', port: ${ports.cdpPort}, fetch: () => new Response('ready') })
+    setInterval(() => {
+      if (!existsSync(profile) && existsSync(import.meta.dir)) {
+        writeFileSync(import.meta.dir + '/removed-early', profile)
+        process.exit(1)
+      }
+    }, 10)
+    setTimeout(() => {
+      if (existsSync(import.meta.dir)) writeFileSync(import.meta.dir + '/expired', profile)
+      process.exit(1)
+    }, 6_000)`,
+  )
+  writeFileSync(
+    wrapper,
+    `#!/bin/sh\n"${process.execPath}" "${child}" "$@" &\nwait\n`,
+    { mode: 0o700 },
+  )
+  process.env.BROWSEROS_BINARY = wrapper
+  writeFileSync(binary, '#!/bin/sh\nexit 23\n')
+
+  await expect(ensureBrowserOS(ports)).rejects.toThrow(/Process exited \(23\)/)
+  expect(await resolveRuntimePorts(ports)).toEqual(ports)
+  expect(readdirSync(root).sort()).toEqual(['bun', 'child.ts', 'wrapper'])
+}, 10_000)
+
 it('cleans up the browser when CDP cannot connect', async () => {
   await expect(withBrowser(async () => {})).rejects.toThrow(
     /CDP connection failed/,
