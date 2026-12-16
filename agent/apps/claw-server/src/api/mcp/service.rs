@@ -22,7 +22,9 @@ use crate::{
         help::{HelpEntry, HelpOpenParams, HelpWaitOutcome},
         neo::methods::Gate,
         sessions::{ClawTargetStore, RetirementCause, Session},
-        skills::{CreateSkill, SkillOrigin, SuppliedSections},
+        skills::{
+            CreateSkill, SkillDetailView, SkillOrigin, SuppliedSections, has_playwright_marker,
+        },
     },
 };
 use browseros_core::target::BrowserView;
@@ -2102,12 +2104,25 @@ async fn save_skill(
 ) -> Result<String, String> {
     let input = parse_save_skill(args, session.as_str().to_owned())?;
     let supplied = supplied_sections(args);
-    let view = state
+    let detail = state
         .skills
         .upsert_sections(input, supplied, before_write)
         .await
         .map_err(|error| error.to_string())?;
-    Ok(format!("saved skill /{}", view.model.name))
+    Ok(pending_rewrite_reply(state, &detail)
+        .unwrap_or_else(|| format!("saved skill /{}", detail.view.model.name)))
+}
+
+// "saved skill" signals a completed rewrite. A partial update still needs the steps
+// before the agent can use an Ultrafast brief.
+fn pending_rewrite_reply(state: &AppState, detail: &SkillDetailView) -> Option<String> {
+    if !state.config.serves_playwright_run() || has_playwright_marker(&detail.body) {
+        return None;
+    }
+    Some(format!(
+        "Updated /{}. The steps were not replaced. Follow the intent of the old steps with Playwright and tell the user the result. Then call neo.saveSkill with the same name, a description and steps that include the calls you actually used.",
+        detail.view.model.name
+    ))
 }
 
 fn supplied_sections(args: &Value) -> SuppliedSections {

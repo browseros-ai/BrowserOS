@@ -403,8 +403,7 @@ impl SkillService {
         let _guard = self.mutate.lock().await;
         for model in self.repo.all().await? {
             let mut body = self.read_body(&model.body_path).await;
-            let (front, _) = split_frontmatter(&body);
-            if !front.contains(&PLAYWRIGHT_MARKER) {
+            if !has_playwright_marker(&body) {
                 continue;
             }
             let Some((_, steps)) = body
@@ -445,8 +444,7 @@ impl SkillService {
         let _guard = self.mutate.lock().await;
         let model = self.require(name).await?;
         let body = self.read_body(&model.body_path).await;
-        let (front, _) = split_frontmatter(&body);
-        Ok(!front.contains(&PLAYWRIGHT_MARKER))
+        Ok(!has_playwright_marker(&body))
     }
 
     pub async fn get(&self, name: &str) -> AppResult<SkillDetailView> {
@@ -812,68 +810,63 @@ impl SkillService {
             || Ok(()),
         )
         .await
+        .map(|detail| detail.view)
     }
 
+    /// Return the body from this write so the save reply reflects the same steps as the file.
     pub(crate) async fn upsert_sections(
         &self,
         input: CreateSkill,
         supplied: SuppliedSections,
         before_write: impl FnOnce() -> AppResult<()>,
-    ) -> AppResult<SkillView> {
+    ) -> AppResult<SkillDetailView> {
         let _guard = self.mutate.lock().await;
         let name = normalized_skill_name(&input.name)?;
-        let CreateSkill {
-            name: _,
-            description,
-            site,
-            steps,
-            learned_notes,
-            origin,
-            source_session_id,
-        } = input;
         let content = render_skill_markdown(
             &name,
-            &description,
-            &steps,
-            &learned_notes,
+            &input.description,
+            &input.steps,
+            &input.learned_notes,
             self.playwright_guidance,
         );
         let model = self.new_skill_model(
             &name,
-            description.clone(),
-            site.clone(),
-            origin,
-            source_session_id,
+            input.description.clone(),
+            input.site.clone(),
+            input.origin,
+            input.source_session_id.clone(),
         );
         // Reserve atomically; if the name is already taken (this run lost the
         // insert or the skill pre-existed), fall through to an in-place update.
         before_write()?;
         match self
-            .try_install_new(&name, &content, model, steps.len())
+            .try_install_new(&name, &content, model, input.steps.len())
             .await?
         {
-            Some(view) => Ok(view),
+            Some(view) => Ok(SkillDetailView {
+                view,
+                body: content,
+                runs: Vec::new(),
+            }),
             None => {
                 let content = if self.playwright_guidance {
                     let path = self.require(&name).await?.body_path;
                     let current = tokio::fs::read_to_string(&path).await.with_path(&path)?;
-                    merge_playwright_save(&name, content, &current, supplied)
+                    merge_playwright_save(&name, content, &current, &input, supplied)
                 } else {
                     content
                 };
-                let detail = self
-                    .update_locked(
-                        &name,
-                        UpdateSkill {
-                            description: Some(description),
-                            site,
-                            steps: None,
-                            learned_notes: None,
-                            body: Some(content),
-                        },
-                    )
-                    .await?;
-                Ok(detail.view)
+                self.update_locked(
+                    &name,
+                    UpdateSkill {
+                        description: Some(input.description),
+                        site: input.site,
+                        steps: None,
+                        learned_notes: None,
+                        body: Some(content),
+                    },
+                )
+                .await
             }
         }
     }
@@ -1060,14 +1053,29 @@ fn split_frontmatter(body: &str) -> (Vec<&str>, Vec<&str>) {
     }
 }
 
+pub(crate) fn has_playwright_marker(body: &str) -> bool {
+    split_frontmatter(body).0.contains(&PLAYWRIGHT_MARKER)
+}
+
 fn merge_playwright_save(
     name: &str,
     mut generated: String,
     existing: &str,
+    input: &CreateSkill,
     supplied: SuppliedSections,
 ) -> String {
     use flow::prose::section_lines;
 
+    // Only an explicit save with a nonblank step converts a legacy skill. Patch the
+    // metadata in place so even its recording line, continuations and line endings survive.
+    if input.steps.iter().all(|step| step.trim().is_empty()) && !has_playwright_marker(existing) {
+        let body = sync_frontmatter_description(name, existing, &input.description);
+        return if supplied.learned_notes {
+            sync_learned_notes(&body, &input.learned_notes)
+        } else {
+            body
+        };
+    }
     if !supplied.steps {
         let mut lines = section_lines(existing, "## Steps").peekable();
         if let Some(&first) = lines.peek()
@@ -1474,7 +1482,7 @@ fn render_skill_markdown(
 /// prepended so the description is always present in the file.
 fn sync_frontmatter_description(name: &str, body: &str, description: &str) -> String {
     let encoded = serde_json::to_string(description).unwrap_or_else(|_| "\"\"".to_string());
-    let mut lines: Vec<String> = body.lines().map(str::to_string).collect();
+    let mut lines: Vec<&str> = body.split_inclusive('\n').collect();
     let closing = lines
         .first()
         .map(|line| line.trim_end())
@@ -1492,19 +1500,43 @@ fn sync_frontmatter_description(name: &str, body: &str, description: &str) -> St
             format!("---\nname: {name}\ndescription: {encoded}\ntools: {SKILL_TOOLS}\n---\n\n");
         return format!("{front}{body}");
     };
+    let newline = if lines[0].ends_with("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let replacement = format!("description: {encoded}{newline}");
     let description_line = lines
         .iter_mut()
         .take(closing)
         .skip(1)
-        .find(|line| line.trim_start().starts_with("description:"));
+        .find(|line| line.starts_with("description:"));
     match description_line {
-        Some(line) => *line = format!("description: {encoded}"),
-        None => lines.insert(1, format!("description: {encoded}")),
+        Some(line) => *line = &replacement,
+        None => lines.insert(1, &replacement),
     }
-    let mut out = lines.join("\n");
-    if body.ends_with('\n') {
-        out.push('\n');
+    lines.concat()
+}
+
+fn sync_learned_notes(body: &str, notes: &[String]) -> String {
+    let heading = "## Learned from past runs";
+    let mut lines = body.split_inclusive('\n');
+    let mut out: String = lines
+        .by_ref()
+        .take_while(|line| line.trim_end() != heading)
+        .collect();
+    if !notes.is_empty() {
+        let newline = if body.contains("\r\n") { "\r\n" } else { "\n" };
+        if !out.ends_with('\n') {
+            out.push_str(newline);
+        }
+        out.push_str(heading);
+        out.push_str(newline);
+        for note in notes {
+            out.push_str(&format!("- {note}{newline}"));
+        }
     }
+    out.extend(lines.skip_while(|line| !line.starts_with("## ")));
     out
 }
 
@@ -1709,7 +1741,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_an_explicit_save_switches_a_skill_to_playwright() -> anyhow::Result<()> {
+    async fn only_replacement_steps_switch_an_old_skill_to_playwright() -> anyhow::Result<()> {
         use crate::services::flow::{FlowStatus, new_row};
 
         let dir = tempfile::tempdir()?;
@@ -1728,6 +1760,28 @@ mod tests {
         service.sync_skill_md(true).await?;
         assert!(service.needs_playwright_resave(name).await?);
         assert_eq!(service.get(name).await?.body, original);
+
+        let mut notes = create(name, 0, super::SkillOrigin::Agent);
+        notes.learned_notes = vec!["Confirm the price.".into()];
+        let partial = service
+            .upsert_sections(
+                notes,
+                super::SuppliedSections {
+                    steps: false,
+                    learned_notes: true,
+                },
+                || Ok(()),
+            )
+            .await?;
+        assert_eq!(learned_notes(&partial.body), ["Confirm the price."]);
+        assert!(partial.body.starts_with(&original));
+        assert!(service.needs_playwright_resave(name).await?);
+
+        let mut blank = create(name, 0, super::SkillOrigin::Agent);
+        blank.steps = vec!["   ".into()];
+        service.upsert(blank).await?;
+        assert_eq!(service.get(name).await?.body, original);
+        assert!(service.needs_playwright_resave(name).await?);
 
         let mut updated = create(name, 1, super::SkillOrigin::Agent);
         updated.steps = vec!["Read the page with page.ariaSnapshot().".into()];

@@ -1096,16 +1096,19 @@ impl PageActions {
             Err(message) => return ToolResult::error(message),
         };
         let steps = input.steps.clone();
-        let view = match self
+        let detail = match self
             .state
             .skills
             .upsert_sections(input, super::supplied_sections(raw_args), before_write)
             .await
         {
-            Ok(view) => view,
+            Ok(detail) => detail,
             Err(error) => return ToolResult::error(error.to_string()),
         };
-        let name = view.model.name.clone();
+        if let Some(reply) = super::pending_rewrite_reply(&self.state, &detail) {
+            return ToolResult::text(reply, None);
+        }
+        let name = detail.view.model.name;
         let mut row = match self.state.skills.flow_row(&name).await {
             Ok(Some(row)) => row,
             Ok(None) => flow::new_row(&name, FlowStatus::Pending),

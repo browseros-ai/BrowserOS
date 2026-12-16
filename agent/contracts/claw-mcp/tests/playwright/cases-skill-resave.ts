@@ -1,7 +1,7 @@
 import { expect } from 'bun:test'
 import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { expectOk } from '../helpers'
+import { apiGet, expectOk } from '../helpers'
 import { McpSession } from '../mcp-client'
 import type { CaseContext, ContractCase } from './cases'
 import { skillServer } from './cases-skills'
@@ -17,6 +17,8 @@ async function resaveSkills(ctx: CaseContext, ultrafast: boolean) {
   const snapshot = () => Promise.all(names.map(read))
   const mark = (mcp: McpSession, name: string) =>
     runValue({ mcp }, `return await neo.markSkillRun({ name: '${name}' })`)
+  const save = (mcp: McpSession, input: object) =>
+    runValue({ mcp }, `return await neo.saveSkill(${JSON.stringify(input)})`)
 
   const catalog = skillServer(ctx, root, false)
   await catalog('catalog', async (mcp, server) => {
@@ -25,7 +27,10 @@ async function resaveSkills(ctx: CaseContext, ultrafast: boolean) {
         await mcp.callTool('save_skill', {
           name,
           description,
-          steps: ['Open with browser.open.', 'Read with browser.read.'],
+          steps: [
+            'Open with browser.open.',
+            'Read with browser.read.\n   Keep this line.  ',
+          ],
         }),
       )
     }
@@ -81,16 +86,79 @@ async function resaveSkills(ctx: CaseContext, ultrafast: boolean) {
       }
     }
     expect(await snapshot()).toEqual(old)
+    for (const input of [
+      { name: 'personal' },
+      { name: 'plain', steps: [] },
+      { name: 'crlf', steps: [' ', '\t\n'] },
+    ]) {
+      const before = await read(input.name)
+      const reply = await save(mcp, { ...input, description: 'Weather' })
+      expect(await mark(mcp, input.name)).toMatch(/intent of the old steps/i)
+      expect(reply).toMatch(
+        /steps were not replaced.*Playwright.*neo\.saveSkill.*same name.*steps.*calls.*used/i,
+      )
+      expect(reply).not.toMatch(/^saved skill|pending|brief/i)
+      expect(await read(input.name)).toBe(
+        before.replace(description, 'Weather'),
+      )
+      if (ultrafast) {
+        const response = await apiGet(
+          server,
+          `/api/v1/skills/neo-${input.name}`,
+        )
+        expect(await response.json()).toMatchObject({
+          skill: { ultrafast: { status: 'none' } },
+        })
+      }
+    }
+    await save(mcp, { name: 'new', description })
+    expect(await mark(mcp, 'new')).toBe('recording this run of /neo-new')
+  })
+  await visit('catalog', async (mcp) => {
+    const body = await read('personal')
+    expect(body).toContain('mark_skill_run')
+    expect(body).not.toContain('neo.markSkillRun')
+    expectOk(await mcp.callTool('mark_skill_run', { name: 'personal' }))
+    expect(await read('personal')).toBe(body)
+  })
+  await visit('playwright', async (mcp, server) => {
+    expect(await mark(mcp, 'personal')).toMatch(/intent of the old steps/i)
+    if (ultrafast) {
+      // A verified flow does not replace the prose steps.
+      const flowOnly = await save(mcp, {
+        name: 'tool',
+        effects: 'read',
+        inputs: { city: 'string' },
+        output: { city: 'string' },
+        examples: ['Oslo', 'Paris', 'Rome'].map((city) => ({ city })),
+        flow: [
+          {
+            step: 1,
+            fn: 'async ({ state, inputs }) => { state.city = inputs.city }',
+          },
+          { step: 2, fn: 'async ({ state }) => ({ city: state.city })' },
+        ],
+      })
+      expect(flowOnly).toContain('verified')
+      const verified = await read('tool')
+      await save(mcp, { name: 'tool', description: 'Weather' })
+      expect(await read('tool')).toBe(verified.replace(description, 'Weather'))
+      const flow = await apiGet(server, '/api/v1/skills/neo-tool')
+      expect(await flow.json()).toMatchObject({
+        skill: { ultrafast: { status: 'verified' } },
+      })
+      expect(await mark(mcp, 'tool')).toMatch(/intent of the old steps/i)
+    }
     for (const name of names) {
       const input = { name, description, steps: ['Read with page.title().'] }
-      const saved = await runValue(
-        { mcp },
-        `return await neo.saveSkill(${JSON.stringify(input)})`,
-      )
+      const saved = await save(mcp, input)
       expect(saved).toContain(`saved skill /neo-${name}`)
       if (ultrafast) expect(saved).toContain('following the brief')
       expect(await read(name)).toContain('page.title()')
     }
+    await save(mcp, { name: 'personal', description, learnedNotes: ['Check.'] })
+    expect(await read('personal')).toContain('Read with page.title().')
+    expect(await read('personal')).toContain('Keep personal.')
     const next = await McpSession.connect(server.baseUrl, 'after-save')
     try {
       await checkSaved(next)
