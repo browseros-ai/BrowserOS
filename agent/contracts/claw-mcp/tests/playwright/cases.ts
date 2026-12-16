@@ -39,6 +39,7 @@ export interface ContractCase {
 }
 
 import { browserCases } from './cases-browser'
+import { browserTakeover } from './cases-browser-takeover'
 import { coverageCases } from './cases-coverage'
 import { embeddedCases } from './cases-embedded'
 import { helpCases } from './cases-help'
@@ -56,6 +57,7 @@ export const contractCases: ContractCase[] = [
   ...neoRunCases,
   ...embeddedCases,
   ...overlayCases,
+  browserTakeover,
   ...playwrightRunCases,
   ...coverageCases,
 ]
