@@ -261,6 +261,13 @@ const guide = Bun.file(
     '../../../../resources/skills/browserclaw/SKILL.playwright.md',
   ),
 )
+
+function protocolName(text: string) {
+  const protocol =
+    /\b(?:neo\.cdp|(?:Browser|History|Target|Page|Runtime|Network|DOM|Input|Storage|Emulation)\.[a-z]\w*)\b/g
+  return text.match(protocol)?.[0]
+}
+
 export const coverageCases: ContractCase[] = [
   {
     name: 'coverage: desktop discovery never teaches protocol commands',
@@ -271,9 +278,24 @@ export const coverageCases: ContractCase[] = [
         await guide.text(),
         JSON.stringify(ledger),
       ].join('\n')
-      expect(discovery).not.toMatch(
-        /\b(?:neo\.cdp|(?:Browser|History|Target|Page|Runtime|Network|DOM|Input|Storage|Emulation)\.[a-z]\w*)\b/,
+      expect(protocolName(discovery)).toBeUndefined()
+      expect(
+        protocolName(
+          "neo.createTabGroup({ pages: [page] }); neo.activeTab(); Buffer.from('ok')",
+        ),
+      ).toBeUndefined()
+      expect(protocolName('await neo.cdp()')).toBe('neo.cdp')
+      const { default: protocol } = await import(
+        '../../../../crates/browseros-cdp/protocol/protocol.json'
       )
+      for (const { domain, commands } of protocol.domains) {
+        for (const { name } of commands) {
+          const command = `${domain}.${name}`
+          expect(protocolName(`Buffer.from('ok'); use \`${command}\``)).toBe(
+            command,
+          )
+        }
+      }
     },
   },
 ]

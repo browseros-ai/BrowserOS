@@ -68,12 +68,49 @@ mod tests {
         }
     }
 
-    fn assert_no_protocol_names(text: &str) {
+    fn protocol_name(text: &str) -> Option<&str> {
         static PROTOCOL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
             regex::Regex::new(r"\b(?:neo\.cdp|(?:Browser|History|Target|Page|Runtime|DOM|Network|Input|Storage|Fetch|Emulation)\.[a-z]\w*)\b")
                 .unwrap_or_else(|error| panic!("invalid protocol matcher: {error}"))
         });
-        assert_eq!(PROTOCOL.find(text), None, "{text}");
+        PROTOCOL.find(text).map(|hit| hit.as_str())
+    }
+
+    fn assert_no_protocol_names(text: &str) {
+        assert_eq!(protocol_name(text), None, "{text}");
+    }
+
+    #[test]
+    fn discovery_rejects_every_native_command_but_allows_named_methods() -> anyhow::Result<()> {
+        #[derive(serde::Deserialize)]
+        struct Protocol {
+            domains: Vec<Domain>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Domain {
+            domain: String,
+            commands: Vec<Command>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Command {
+            name: String,
+        }
+
+        let protocol: Protocol = serde_json::from_str(include_str!(
+            "../../../../../../../crates/browseros-cdp/protocol/protocol.json"
+        ))?;
+        assert_no_protocol_names(
+            "neo.createTabGroup({ pages: [page] }); neo.activeTab(); Buffer.from('ok')",
+        );
+        assert_eq!(protocol_name("await neo.cdp()"), Some("neo.cdp"));
+        for domain in protocol.domains {
+            for command in domain.commands {
+                let name = format!("{}.{}", domain.domain, command.name);
+                let text = format!("Buffer.from('ok'); use `{name}`");
+                assert_eq!(protocol_name(&text), Some(name.as_str()));
+            }
+        }
+        Ok(())
     }
 
     #[cfg(unix)]

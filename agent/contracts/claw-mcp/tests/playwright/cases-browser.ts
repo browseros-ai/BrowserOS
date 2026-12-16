@@ -13,7 +13,7 @@ type BrowserCheck = (ctx: CaseContext, example: string) => Promise<void>
 
 // The SDK caches its page list within a run. Read native state independently
 // to distinguish a closed tab from one merely removed from a group.
-async function tabInfo(ctx: CaseContext, tabId: number) {
+async function browserTabs(ctx: CaseContext) {
   const result = await privateBrowserCommand(
     ctx.browser.cdpPort,
     'Browser.getTabs',
@@ -24,7 +24,11 @@ async function tabInfo(ctx: CaseContext, tabId: number) {
       'tabs' in result &&
       Array.isArray(result.tabs),
   )
-  return result.tabs.find((tab) => tab.tabId === tabId)
+  return result.tabs
+}
+
+async function tabInfo(ctx: CaseContext, tabId: number) {
+  return (await browserTabs(ctx)).find((tab) => tab.tabId === tabId)
 }
 
 function groupCheck(prepare: string, verify: string): BrowserCheck {
@@ -342,6 +346,133 @@ export const browserScenarios = new Map<string, BrowserCheck>([
   ],
 ])
 
+function membershipCase(scope: 'foreign' | 'mixed'): ContractCase {
+  return {
+    name: `browser: writes leave ${scope} groups and windows untouched`,
+    async run(ctx) {
+      const mcp = await ctx.openSession('caller')
+      const other = await ctx.openSession('other-task')
+      const owner = scope === 'mixed' ? mcp : other
+      const source = await runValue(
+        { mcp },
+        `
+        const own = await context.newPage()
+        const { group } = await neo.createTabGroup({ pages: [own], title: 'source' })
+        return [own.tabId, group.groupId]`,
+      )
+      assert(Array.isArray(source))
+      const [candidate, sourceId] = source
+      const guests =
+        scope === 'mixed'
+          ? await runValue(
+              { mcp: other },
+              `
+        const pages = [await context.newPage(), await context.newPage()]
+        await neo.createTabGroup({ pages, title: 'guests' })
+        return pages.map(p => p.tabId)`,
+            )
+          : []
+      assert(Array.isArray(guests))
+      const target = await runValue(
+        { mcp: owner },
+        `
+        const member = await context.newPage()
+        const { group } = await neo.createTabGroup({ pages: [member], title: 'destination' })
+        const { window } = await neo.openWindow()
+        return [member.tabId, group.groupId, window.windowId]`,
+      )
+      assert(Array.isArray(target))
+      const [member, groupId, windowId] = target
+      if (scope === 'mixed') {
+        // A different browser client can place another task's tab in a
+        // container the caller created, without transferring ownership.
+        await privateBrowserCommand(
+          ctx.browser.cdpPort,
+          'Browser.addTabsToGroup',
+          {
+            groupId,
+            tabIds: [guests[0]],
+          },
+        )
+        await privateBrowserCommand(ctx.browser.cdpPort, 'Browser.moveTab', {
+          tabId: guests[1],
+          windowId,
+        })
+        expect((await tabInfo(ctx, guests[0])).groupId).toBe(groupId)
+        expect((await tabInfo(ctx, guests[1])).windowId).toBe(windowId)
+      }
+      const windowTabs = async () =>
+        (await browserTabs(ctx))
+          .filter((tab) => tab.windowId === windowId)
+          .map((tab) => tab.tabId)
+      const before = await windowTabs()
+      expect(before.length).toBeGreaterThan(scope === 'mixed' ? 1 : 0)
+      const attempts = await runValue(
+        { mcp },
+        `
+        const [candidate, sourceId] = ${JSON.stringify(source)}
+        const [member, groupId, windowId] = ${JSON.stringify(target)}
+        const page = id => context.pages().find(p => p.tabId === id)
+        const attempt = async f => {
+          try { await f(); return 'accepted' } catch (e) { return [e.code, e.delivery] }
+        }
+        return {
+          update: await attempt(() => neo.updateTabGroup(groupId, { title: 'changed' })),
+          add: await attempt(() => neo.addToTabGroup(groupId, [page(candidate)])),
+          remove: await attempt(() => neo.removeFromTabGroup([page(member)])),
+          move: await attempt(() => neo.addToTabGroup(sourceId, [page(member)])),
+          regroup: await attempt(() => neo.createTabGroup({ pages: [page(member)], title: 'moved' })),
+          close: await attempt(() => neo.closeTabGroup(groupId)),
+          openTab: await attempt(() => neo.openTabInWindow(windowId, ${JSON.stringify(ctx.fixture('/form.html'))})),
+          closeWindow: await attempt(() => neo.closeWindow(windowId)),
+        }`,
+      )
+      const denied = ['page_not_in_task', 'not_sent']
+      expect(attempts).toEqual({
+        update: denied,
+        add: denied,
+        remove: denied,
+        move: denied,
+        regroup: denied,
+        close: denied,
+        openTab: denied,
+        closeWindow: denied,
+      })
+      const groups = await runValue(
+        { mcp: owner },
+        'return (await neo.listTabGroups()).groups',
+      )
+      assert(Array.isArray(groups))
+      const group = groups.find((g) => g.groupId === groupId)
+      expect(group?.title).toBe('destination')
+      expect(group.tabIds.sort()).toEqual(
+        [member, ...guests.slice(0, 1)].sort(),
+      )
+      expect((await tabInfo(ctx, candidate)).groupId).toBe(sourceId)
+      expect(await windowTabs()).toEqual(before)
+      if (scope === 'mixed') {
+        await privateBrowserCommand(
+          ctx.browser.cdpPort,
+          'Browser.closeWindow',
+          { windowId },
+        )
+      } else {
+        const id = await runValue(
+          { mcp: owner },
+          `return (await neo.openTabInWindow(${windowId}, ${JSON.stringify(ctx.fixture('/form.html'))})).tabId`,
+        )
+        assert(typeof id === 'number')
+        expect((await tabInfo(ctx, id)).windowId).toBe(windowId)
+        await runValue(
+          { mcp: owner },
+          `await neo.closeWindow(${windowId}); return true`,
+        )
+        expect(await windowTabs()).toEqual([])
+      }
+    },
+  }
+}
+
 export const browserCases: ContractCase[] = [
   {
     name: 'browser: script CDP is disabled',
@@ -426,7 +557,7 @@ export const browserCases: ContractCase[] = [
         const own = await context.newPage()
         const { group } = await neo.createTabGroup({ pages: [own], title: 'ours' })
         const attempt = async f => {
-          try { await f(); return 'accepted' } catch (e) { return e.code }
+          try { await f(); return 'accepted' } catch (e) { return [e.code, e.delivery] }
         }
         const attempts = [
           await attempt(() => neo.focusTab(foreign)),
@@ -440,14 +571,34 @@ export const browserCases: ContractCase[] = [
         return attempts`,
       )
       expect(attempts).toEqual([
-        'page_not_in_task',
-        'page_not_in_task',
-        'page_not_in_task',
-        'page_not_in_task',
-        'invalid_input',
+        ['page_not_in_task', 'not_sent'],
+        ['page_not_in_task', 'not_sent'],
+        ['page_not_in_task', 'not_sent'],
+        ['page_not_in_task', 'not_sent'],
+        ['invalid_input', 'not_sent'],
       ])
     },
   },
+  {
+    name: 'browser: invalid options are script errors before dispatch',
+    async run(ctx) {
+      const result = await runValue(
+        ctx,
+        `
+        const tab = await context.newPage()
+        const { group } = await neo.createTabGroup({ pages: [tab], title: 'before' })
+        try { await neo.updateTabGroup(group.groupId, { title: 42 }) }
+        catch (e) {
+          const { groups } = await neo.listTabGroups()
+          return [e.owner, e.code, e.delivery, groups.find(g => g.groupId === group.groupId).title]
+        }
+        return 'accepted'`,
+      )
+      expect(result).toEqual(['script', 'invalid_input', 'not_sent', 'before'])
+    },
+  },
+  membershipCase('foreign'),
+  membershipCase('mixed'),
   {
     name: 'browser: cockpit records redacted children under the old tool names',
     async run(ctx) {
