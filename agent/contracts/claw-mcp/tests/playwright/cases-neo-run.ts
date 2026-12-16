@@ -1,6 +1,7 @@
 /** Verifies the embedded SDK, session tab ownership and grouping, and browser recovery. */
 
 import { Database } from 'bun:sqlite'
+import { expect } from 'bun:test'
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import {
@@ -1060,6 +1061,31 @@ return await page.screenshot({clip: {x:0,y:0,width:900,height:700}})`,
           'run to report the browser link is down',
           { timeoutMs: 5_000, intervalMs: 25 },
         )
+        const script = { code: 'console.log("script started"); return 1' }
+        const outage = await session.callTool('run', script)
+        const error = {
+          code: 'browser_unavailable',
+          owner: 'neo',
+          retryable: true,
+          message: 'the browser is not connected yet; retry in a few seconds',
+        }
+        expect(outage).toMatchObject({
+          isError: true,
+          structuredContent: { error },
+          _meta: {
+            'com.browseros.neo/run': {
+              id: expect.stringMatching(
+                /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+              ),
+              status: 'error',
+              effects: 'none',
+              error,
+            },
+          },
+        })
+        assert.match(textOf(outage), /run is unavailable: .*browser/i)
+        assert.match(textOf(outage), /retry in a few seconds/i)
+        assert.doesNotMatch(textOf(outage), /script started/)
         assert.deepEqual(
           (await session.listTools()).find((tool) => tool.name === 'run'),
           run,
@@ -1074,8 +1100,9 @@ return await page.screenshot({clip: {x:0,y:0,width:900,height:700}})`,
         await waitUntil(
           async () => {
             await assertLive()
-            const result = await session.callTool('run', { code: 'return 1' })
+            const result = await session.callTool('run', script)
             if (result.isError) return false
+            assert.match(textOf(result), /script started/)
             assert.equal(result.structuredContent?.value, 1)
             return (await get('/system/ready')).status === 200
           },
