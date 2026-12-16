@@ -335,6 +335,18 @@ impl NeoEngine {
         Vec::new()
     }
 
+    /// Only the desktop SDK produces operation pictures. Moving the reader to
+    /// the audit row leaves no second file to clean up in the SDK state folder.
+    pub fn take_screenshot(&self, id: &str) -> Option<tokio::sync::oneshot::Receiver<Vec<u8>>> {
+        #[cfg(unix)]
+        return self.inner.sdk.get()?.take_screenshot(id.parse().ok()?);
+        #[cfg(not(unix))]
+        {
+            let _ = id;
+            None
+        }
+    }
+
     #[must_use]
     pub fn current_task(&self, convo: &ConvoId) -> TaskKey {
         self.inner

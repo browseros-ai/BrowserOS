@@ -53,7 +53,7 @@ pub(super) async fn start(launch: EngineLaunch) -> anyhow::Result<EmbeddedEngine
         // access to other tabs with the desktop ownership advisory.
         settings: json!({
             "tabs": {"scope": "browser", "idleCloseSeconds": 86400},
-            "trace": {"screenshots": "off"},
+            "trace": {"screenshots": "perOperation"},
             "input": {"cursor": "on"}
         }),
     };

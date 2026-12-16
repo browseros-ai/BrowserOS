@@ -104,6 +104,87 @@ async function concurrentSessions(ctx: EmbeddedContext) {
 
 export const embeddedCases: ContractCase[] = [
   {
+    name: 'embedded: replay pictures follow the steps and skip password input',
+    async run(ctx) {
+      const session = await ctx.openSession('replay')
+      const url = JSON.stringify(ctx.fixture('/form.html'))
+      expectOk(
+        await session.callTool('run', {
+          code: `await page.goto(${url});
+          await page.locator('#name').fill('synthetic-text');
+          await page.locator('#apply').click()`,
+        }),
+      )
+      const path = `/api/v1/sessions/${session.sessionId}`
+      const pictures = async () => {
+        const response = await apiGet(ctx.server, path)
+        assert(response.ok)
+        const detail: unknown = await response.json()
+        assert(detail && typeof detail === 'object' && 'dispatches' in detail)
+        assert(Array.isArray(detail.dispatches))
+        const shots = new Map<number, string>()
+        for (const row of detail.dispatches) {
+          if (row.screenshotId === undefined) continue
+          assert.equal(row.screenshotId, row.dispatchId)
+          shots.set(row.screenshotId, row.toolName)
+        }
+        return shots
+      }
+      const steps = ['nav.goto', 'input.fill', 'input.click']
+      await waitUntil(async () => {
+        const names = new Set((await pictures()).values())
+        return steps.every((step) => names.has(step))
+      }, 'a picture per navigation, fill and click')
+      const shots = await pictures()
+      for (const [id, name] of shots) {
+        assert.notEqual(name, 'run')
+        const response = await apiGet(ctx.server, `${path}/screenshots/${id}`)
+        assert(response.ok)
+        assert.equal(response.headers.get('content-type'), 'image/jpeg')
+        assert.deepEqual(
+          [...new Uint8Array(await response.arrayBuffer()).slice(0, 3)],
+          [255, 216, 255],
+        )
+      }
+      const reply = await session.callTool('run', {
+        code: `await page.evaluate(() => document.querySelector('#name').type = 'password');
+        await page.locator('#name').fill('synthetic-password')`,
+      })
+      expectOk(reply)
+      assert('_meta' in reply && reply._meta && typeof reply._meta === 'object')
+      assert('com.browseros.neo/run' in reply._meta)
+      const run = reply._meta['com.browseros.neo/run']
+      assert(
+        run &&
+          typeof run === 'object' &&
+          'id' in run &&
+          typeof run.id === 'string',
+      )
+      const runId = run.id
+      using db = new Database(
+        resolve(ctx.server.homeDir, '../browserclaw/claw-sdk/trace.db'),
+        { readonly: true },
+      )
+      const fills = db.query<
+        { complete: number; screenshot: string | null },
+        [string]
+      >(
+        `SELECT r.complete, o.screenshot FROM runs r JOIN operations o ON r.id = o.run_id
+         WHERE r.id = ? AND o.name = 'locator.fill'`,
+      )
+      await waitUntil(
+        () => fills.get(runId)?.complete === 1,
+        'password camera decision',
+      )
+      assert.equal(fills.get(runId)?.screenshot, 'withheld')
+      assert.equal(
+        [...(await pictures()).values()].filter((name) => name === 'input.fill')
+          .length,
+        1,
+      )
+    },
+  },
+  {
     name: 'embedded: one redacted report for a script failure',
     async run(ctx) {
       // Force the local file sink even if the binary has a Sentry DSN.

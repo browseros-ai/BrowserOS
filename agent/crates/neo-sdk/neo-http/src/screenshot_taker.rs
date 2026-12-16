@@ -57,7 +57,6 @@ use std::path::Path;
 use std::sync::Arc;
 use tokio::time::Instant;
 
-// Bound the memory held by one pending receiver until the run returns.
 const MAX_REPLAY_JPEG_BYTES: usize = 4 * 1024 * 1024;
 
 /// Start only the camera on the embedding's browser connection, without a host listener.

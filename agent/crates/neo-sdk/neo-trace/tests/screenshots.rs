@@ -829,7 +829,6 @@ async fn replay_hands_each_operation_to_its_reader_without_a_second_file() -> Te
     end_run(&sink, run, 3);
     sink.flush().await?;
 
-    // A reader can arrive on either side of the camera's answer.
     let read = pictures.take(first).ok_or("missing pending picture")?;
     assert!(pictures.take(first).is_none());
     let mut job = next_job(&mut jobs).await?;
