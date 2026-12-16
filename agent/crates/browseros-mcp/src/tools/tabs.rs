@@ -12,15 +12,12 @@ use serde_json::{Value, json};
 macro_rules! group_recovery_guidance {
     () => {
         " \
-action=\"list\" reports the tab group id of every grouped page. Record yours on \
-your first list of a task, before you need it. Ownership is per connection: every \
-remade connection starts a new session and loses it, so list before you open \
-anything on a new connection and pass that id as groupId on action=\"new\". Your \
-pages then keep going to that group instead of a second one being started for the \
-same task, and the tabs already in it read as yours again. If you no longer have \
-the id, find it in the listing: after a reconnect your tabs read as another \
-agent's, and your group is titled with your own name as <yourName>/<task>. Only \
-action=\"new\" reclaims; groupId is ignored on the other actions."
+After a reconnect, list before you open anything. In a new session your earlier \
+tabs may read as another agent's. Use action=\"list\" to find the page and its \
+group id. Record the group id for later. Check the task in <yourName>/<task> \
+since other tasks can share your client name. Continue on the verified page by \
+id. If you need a new tab in that group, pass the group id as groupId on \
+action=\"new\". Existing tabs keep their owners. Other actions ignore groupId."
     };
 }
 
@@ -256,7 +253,7 @@ mod tests {
 
     /// An agent that no longer holds the id has only the listing to find it in,
     /// and after a reconnect its own tabs read as another agent's. Both halves
-    /// have to be stated or the reclaim is undiscoverable from this tool alone.
+    /// help the agent find the original page without opening a duplicate.
     #[test]
     fn the_description_says_how_to_find_a_group_id_you_no_longer_have() {
         assert!(DESCRIPTION.contains("list before you open"));

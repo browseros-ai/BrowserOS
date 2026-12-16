@@ -11,9 +11,9 @@ use serde_json::{Value, json};
 // One literal behind both the description and the exported span (see `tabs`).
 macro_rules! resume_guidance {
     () => {
-        " To resume earlier work after a reconnect, pass the \
-remembered group id as groupId on tabs action=\"new\" instead, which also makes \
-that group's tabs read as yours again."
+        " After a reconnect, use tabs action=\"list\" to find your earlier pages. \
+If you need a new tab in that group, pass its group id as groupId on tabs \
+action=\"new\". Existing tabs keep their owners."
     };
 }
 

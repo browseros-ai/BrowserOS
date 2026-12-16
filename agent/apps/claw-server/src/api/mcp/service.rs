@@ -3536,12 +3536,11 @@ mod tests {
     #[tokio::test]
     async fn tests_that_only_automatic_grouping_text_promises_groups() -> anyhow::Result<()> {
         use crate::config::{Behavior, TabGrouping};
-        const PROMISES: [&str; 9] = [
+        const PROMISES: [&str; 8] = [
             "own group",
             "grouped as",
             "tabs group as",
-            "read as yours again",
-            "take it back",
+            "Existing tabs keep their owners",
             "<yourName>/<task>",
             "keep going to that group",
             "group id instead",
@@ -3572,6 +3571,17 @@ mod tests {
                     .collect::<Vec<_>>();
                 let case = format!("{mode:?} {tab_grouping:?}");
                 if tab_grouping.is_automatic() {
+                    for name in ["tabs", "tab_groups"] {
+                        let description = tools
+                            .iter()
+                            .find(|tool| tool.name == name)
+                            .and_then(|tool| tool.description.as_deref())
+                            .unwrap_or_default();
+                        assert!(
+                            description.contains("Existing tabs keep their owners"),
+                            "{case} {name}: {description}"
+                        );
+                    }
                     assert!(!promised.is_empty(), "{case}");
                 } else {
                     assert!(promised.is_empty(), "{case}: {promised:?}");
