@@ -29,7 +29,6 @@ pub(in crate::api::mcp::service) async fn call(
     args: JsonObject,
     ct: CancellationToken,
 ) -> CallToolResult {
-    let state = &service.state;
     let dispatch_id = DispatchId::new();
     let dispatch_cancel = CancellationToken::new();
     let cancel = linked_cancel_token(
@@ -47,17 +46,80 @@ pub(in crate::api::mcp::service) async fn call(
             "BrowserOS neo session is no longer live",
         )]);
     }
+    let run = execute(
+        &service.page_actions(),
+        started,
+        args,
+        &cancel,
+        dispatch_id.clone(),
+        #[cfg(unix)]
+        None,
+    )
+    .await;
+    // Stop can still win during audit publication. The linked token forwards
+    // request and takeover cancellation on separate tasks, so check the sources.
+    let completed = started.session.finish_dispatch(&dispatch_id).await;
+    if !completed && started.session.operator_stop_requested() {
+        return CallToolResult::error(vec![ContentBlock::text("Operation cancelled by the User")]);
+    }
+    if completed
+        && !ct.is_cancelled()
+        && !dispatch_cancel.is_cancelled()
+        && !cancel.is_cancelled()
+        && let Some(status) = run.status
+    {
+        run_failure::apply_playwright(
+            &service.state,
+            status,
+            &run.input,
+            &run.result,
+            run.duration_ms,
+        )
+        .await;
+    }
+    run.result
+}
+
+struct ExecutedRun {
+    result: CallToolResult,
+    status: Option<RunStatus>,
+    input: Value,
+    duration_ms: i64,
+}
+
+/// The session dispatch belongs to the outer caller. Each script gets its own SDK
+/// lifetime and audit row, including scripts run inside a waiting host callback.
+async fn execute(
+    actions: &super::super::PageActions,
+    started: &StartedSession,
+    args: JsonObject,
+    cancel: &CancellationToken,
+    dispatch_id: DispatchId,
+    #[cfg(unix)] flow: Option<super::host::FlowRun>,
+) -> ExecutedRun {
+    let state = &actions.state;
+    #[cfg(unix)]
+    let host = std::sync::Arc::new(super::host::RunHost::new(
+        actions.clone(),
+        started,
+        cancel.clone(),
+        flow,
+    ));
+    let journal_enabled = state.ultrafast_enabled();
     let began = Instant::now();
     let created_at = crate::clock::now_epoch_ms();
     let input = Value::Object(args.clone());
     let input_tokens = estimate_tool_input_tokens("run", &input);
-    #[cfg(unix)]
-    let host = std::sync::Arc::new(super::host::RunHost::new(service, started, cancel.clone()));
     let call = RunCall {
         #[cfg(unix)]
         host: Some(host.clone()),
         args,
-        task: Some(state.neo.current_task(started.session.convo_id())),
+        task: Some(
+            actions
+                .sdk_task
+                .clone()
+                .unwrap_or_else(|| state.neo.current_task(started.session.convo_id())),
+        ),
         host_data: json!({
             "session": started.session.id().as_str(),
             "client": started.session.client_name(),
@@ -78,6 +140,7 @@ pub(in crate::api::mcp::service) async fn call(
         Some(Ok(outcome)) => Some(outcome.status),
         Some(Err(_)) => None,
     };
+    let cancelled = status == Some(RunStatus::Cancelled);
     let run = outcome.as_ref().and_then(|result| result.as_ref().ok());
     let task_name = run.and_then(after_run::naming::created_task_name);
     let sdk_run_id = run.map(|run| run.run_id.clone());
@@ -129,6 +192,29 @@ pub(in crate::api::mcp::service) async fn call(
         .extend(pending_steps.notes.drain(..).map(ContentBlock::text));
     result.content.extend(window_note.map(ContentBlock::text));
     let duration_ms = i64::try_from(began.elapsed().as_millis()).unwrap_or(i64::MAX);
+    if journal_enabled
+        && state.ultrafast_enabled()
+        && !cancelled
+        && !cancel.is_cancelled()
+        && sdk_run_id.is_some()
+        && let Some(code) = input["code"].as_str()
+        && let Some(entry) = super::journal::entry(
+            &operations,
+            &dispatch_id,
+            duration_ms,
+            code,
+            result.is_error.unwrap_or(false),
+        )
+        && crate::api::mcp::observers::journal::append(
+            state.config.browserclaw_dir.clone(),
+            started.session.id().as_str().to_owned(),
+            entry,
+        )
+        .await
+        .is_err()
+    {
+        tracing::warn!("Could not append the Playwright run journal");
+    }
     // A script and its return value can both contain secrets. Persist only outcome
     // flags, opaque SDK run correlation, the normalized declared task label and
     // token counts. The label belongs to the parent so it survives session closure.
@@ -146,7 +232,7 @@ pub(in crate::api::mcp::service) async fn call(
         args_json: json!({"code": "[redacted]"}).to_string(),
         result_meta: json!({
             "isError": result.is_error.unwrap_or(false),
-            "cancelled": status == Some(RunStatus::Cancelled),
+            "cancelled": cancelled,
             (SDK_RUN_ID_KEY): sdk_run_id,
             "taskName": task_name,
             "contentSummary": format!("{} block(s)", result.content.len()),
@@ -168,19 +254,66 @@ pub(in crate::api::mcp::service) async fn call(
         }
         Err(error) => tracing::warn!(%error, "Playwright run audit admission failed"),
     }
-    // Stop can still win during audit publication. The linked token forwards
-    // request and takeover cancellation on separate tasks, so check the sources.
-    let completed = started.session.finish_dispatch(&dispatch_id).await;
-    if !completed && started.session.operator_stop_requested() {
-        return CallToolResult::error(vec![ContentBlock::text("Operation cancelled by the User")]);
+    ExecutedRun {
+        result,
+        status,
+        input,
+        duration_ms,
     }
-    if completed
-        && !ct.is_cancelled()
-        && !dispatch_cancel.is_cancelled()
-        && !cancel.is_cancelled()
-        && let Some(status) = status
+}
+
+#[cfg(unix)]
+pub(in crate::api::mcp::service) async fn flow(
+    actions: &super::super::PageActions,
+    started: &StartedSession,
+    code: String,
+    mode: crate::services::flow::compose::Mode,
+    cancel: CancellationToken,
+) -> crate::services::flow::outcome::Outcome {
+    use crate::services::flow::{
+        compose::Mode,
+        outcome::{self, Outcome},
+    };
+    use std::sync::Arc;
+
+    let barrier = Arc::default();
+    let args = JsonObject::from_iter([
+        ("code".into(), Value::String(code)),
+        (
+            "timeout".into(),
+            json!(
+                actions
+                    .state
+                    .config
+                    .behavior
+                    .run_policy
+                    .wall_timeout()
+                    .as_millis()
+            ),
+        ),
+    ]);
+    let reply = execute(
+        actions,
+        started,
+        args,
+        &cancel,
+        DispatchId::new(),
+        Some(super::host::FlowRun::new(mode, Arc::clone(&barrier))),
+    )
+    .await
+    .result;
+    if reply.is_error == Some(true) {
+        return Outcome::RunFailed(
+            "the Playwright run stopped before reporting its outcome".into(),
+        );
+    }
+    let value = reply.structured_content.unwrap_or_default();
+    let outcome = outcome::parse(&value["value"]);
+    if matches!(mode, Mode::Verify | Mode::Triage)
+        && matches!(outcome, Outcome::VerifiedToCommit { .. })
+        && barrier.refused().is_none()
     {
-        run_failure::apply_playwright(state, status, &input, &result, duration_ms).await;
+        return Outcome::RunFailed("no write was refused at the commit step".into());
     }
-    result
+    outcome
 }

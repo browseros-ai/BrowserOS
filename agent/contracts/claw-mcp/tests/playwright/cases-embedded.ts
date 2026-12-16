@@ -8,6 +8,7 @@ import { apiGet, expectError, expectOk, waitUntil } from '../helpers'
 import { McpSession, readRpcResponse } from '../mcp-client'
 import { startRustServer } from '../rust-server'
 import type { CaseContext, ContractCase } from './cases'
+import { checkTrace } from './sdk-helpers'
 
 // The suite runs one case at a time. Wait for the script's first operation to finish
 // before testing concurrency or cancellation, then follow that same SDK run id.
@@ -39,21 +40,6 @@ function trace(ctx: Pick<CaseContext, 'server'>) {
 }
 
 type EmbeddedContext = Pick<CaseContext, 'server' | 'openSession' | 'fixture'>
-
-async function checkTrace(ctx: EmbeddedContext, markers: string[]) {
-  const root = resolve(ctx.server.homeDir, '../browserclaw/claw-sdk')
-  const files = await readdir(root, { recursive: true, withFileTypes: true })
-  assert(files.some((file) => file.name === 'trace.db'))
-  assert(files.some((file) => file.name === 'trace.db-wal'))
-  for (const file of files) {
-    if (!file.isFile()) continue
-    const bytes = await readFile(join(file.parentPath, file.name))
-    assert(
-      !markers.some((marker) => bytes.includes(marker)),
-      'private content reached a trace file',
-    )
-  }
-}
 
 async function privateTrace(ctx: EmbeddedContext) {
   const session = await ctx.openSession('private-trace')

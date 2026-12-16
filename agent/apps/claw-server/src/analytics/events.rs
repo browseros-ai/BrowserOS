@@ -114,9 +114,10 @@ pub(crate) const HANDOVER_CAUSE_VALUES: [&str; 4] =
     ["site_changed", "input_only", "transient", "unknown"];
 
 /// Why `run_skill` ran nothing, as the tool reports it to the agent.
-pub(crate) const RUN_REFUSAL_VALUES: [&str; 7] = [
+pub(crate) const RUN_REFUSAL_VALUES: [&str; 8] = [
     "no_flow",
     "flow_broken",
+    "dialect_mismatch",
     "inputs_invalid",
     "with_agent",
     "always_with_agent",

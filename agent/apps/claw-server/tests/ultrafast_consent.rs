@@ -118,6 +118,7 @@ async fn app(ultrafast: bool, gateway: Option<&FakeGateway>) -> anyhow::Result<A
 fn write_flow(commit_src: &str) -> FlowDoc {
     FlowDoc {
         meta: FlowMeta {
+            dialect: Default::default(),
             name: SKILL.to_string(),
             flow_version: 1,
             effects: Effects::Write,

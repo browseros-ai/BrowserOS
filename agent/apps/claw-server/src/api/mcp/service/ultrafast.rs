@@ -2,7 +2,9 @@
 //! carries a flow. That dispatch goes down the same path an agent's own `run` takes, so it gets
 //! the same guards, tab ownership and audit record; the tabs it opens belong to the caller.
 
-use super::{ClawMcpService, StartedSession, finish_local_dispatch, hosted, session_handle};
+use super::{
+    ClawMcpService, PageActions, StartedSession, finish_local_dispatch, hosted, session_handle,
+};
 use crate::{
     api::mcp::{
         dispatch::{ToolCall, ToolIdentity, dispatch_tool_call, linked_cancel_token},
@@ -21,7 +23,7 @@ use crate::{
             lifecycle::{self, Cause, Event},
             outcome::{self, Outcome},
             prose,
-            store::{self, Effects, FlowDoc},
+            store::{self, Dialect, Effects, FlowDoc},
             triage, verify,
         },
         sessions::ClawTargetStore,
@@ -37,7 +39,7 @@ use std::{sync::Arc, time::Instant as StdInstant};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
-pub(in crate::api::mcp) const RUN_SKILL_TOOL_NAME: &str = "run_skill";
+pub(in crate::api::mcp) use crate::services::neo::methods::RUN_SKILL_TOOL_NAME;
 const RUN_SKILL_DESCRIPTION: &str = "Run a saved BrowserOS neo skill's verified ultrafast flow with new inputs. Use it first whenever a skill's SKILL.md says \"Run it fast\". Returns one of three statuses. done: the task is finished; report the output. needs_agent: the flow stopped at a step; you now own the page it left open, and the reply has a compact view of it, whether the write already happened (effects.committed: never redo a write that is true, check the page when it is \"unknown\"), and the steps still to do. Continue from there with your normal tools, and follow its repair note if it has one. refused: nothing ran; follow its next note. With reason needs_consent, ask the user the question it gives you before anything else.";
 
 pub(super) fn run_skill_tool() -> Tool {
@@ -65,6 +67,7 @@ pub(super) fn run_skill_tool() -> Tool {
 enum Refusal {
     NoFlow,
     FlowBroken,
+    DialectMismatch,
     InputsInvalid,
     /// The user chose to run this write skill with their agent.
     WithAgent,
@@ -76,6 +79,7 @@ impl Refusal {
     fn as_str(self) -> &'static str {
         match self {
             Self::NoFlow => "no_flow",
+            Self::DialectMismatch => "dialect_mismatch",
             Self::FlowBroken => "flow_broken",
             Self::InputsInvalid => "inputs_invalid",
             Self::WithAgent => "with_agent",
@@ -84,16 +88,19 @@ impl Refusal {
     }
 }
 
-fn refused(reason: Refusal, name: &str, detail: &str) -> ToolResult {
+fn refused(dialect: Dialect, reason: Refusal, name: &str, detail: &str) -> ToolResult {
+    let mark = dialect.mark();
+    let run = dialect.run();
     let next = match reason {
+        Refusal::DialectMismatch => rewrite_guidance(dialect, name),
         Refusal::WithAgent | Refusal::AlwaysWithAgent => format!(
-            "It runs with you. Call mark_skill_run with name {name} and follow the skill's steps, reading each page as you go."
+            "It runs with you. Call {mark} with name {name} and follow the skill's steps, reading each page as you go."
         ),
         Refusal::InputsInvalid => format!(
-            "Fix the inputs ({detail}) and call run_skill again, or call mark_skill_run with name {name} and follow the skill's steps."
+            "Fix the inputs ({detail}) and call {run} again, or call {mark} with name {name} and follow the skill's steps."
         ),
         Refusal::NoFlow | Refusal::FlowBroken => {
-            format!("Call mark_skill_run with name {name} and follow the skill's steps.")
+            format!("Call {mark} with name {name} and follow the skill's steps.")
         }
     };
     let structured = json!({
@@ -106,6 +113,17 @@ fn refused(reason: Refusal, name: &str, detail: &str) -> ToolResult {
         format!("refused ({}): {detail}\n{next}", reason.as_str()),
         Some(structured),
     )
+}
+
+fn rewrite_guidance(dialect: Dialect, name: &str) -> String {
+    match dialect {
+        Dialect::Playwright => format!(
+            "Call neo.markSkillRun with name {name}. Do the task with the steps using Playwright and report the result first. Then call neo.saveSkill with the same name and the steps you used. Write the flow again from its brief."
+        ),
+        Dialect::Catalog => format!(
+            "Call mark_skill_run with name {name} and follow the steps with your agent. Keep the Playwright flow for when Playwright is enabled again."
+        ),
+    }
 }
 
 /// Whether a run that is still going caused a flow change. Its run is recorded only when its
@@ -135,7 +153,7 @@ fn refusal_reason(result: &ToolResult) -> Option<&str> {
 
 /// The browser half of a flow run, bound to the session that asked for it.
 pub(super) struct SessionFlowExec<'s> {
-    pub service: &'s ClawMcpService,
+    pub service: &'s PageActions,
     pub started: &'s StartedSession,
     pub cancel: CancellationToken,
 }
@@ -153,14 +171,37 @@ impl FlowExec for SessionFlowExec<'_> {
         stop_after: Option<u32>,
     ) -> BoxFuture<'a, Outcome> {
         Box::pin(async move {
+            if doc.meta.dialect != self.service.dialect() {
+                return Outcome::RunFailed("flow dialect does not match this engine".into());
+            }
             let code = compose::compose(doc, inputs, mode, stop_after, self.run_policy());
-            match self
-                .service
-                .internal_run(self.started, code, self.cancel.clone())
-                .await
-            {
-                Ok(value) => outcome::parse(&value),
-                Err(message) => Outcome::RunFailed(message),
+            match doc.meta.dialect {
+                Dialect::Catalog => match self
+                    .service
+                    .internal_run(self.started, code, self.cancel.clone())
+                    .await
+                {
+                    Ok(value) => outcome::parse(&value),
+                    Err(message) => Outcome::RunFailed(message),
+                },
+                #[cfg(unix)]
+                Dialect::Playwright => {
+                    let outcome = super::playwright::run::flow(
+                        self.service,
+                        self.started,
+                        code,
+                        mode,
+                        self.cancel.clone(),
+                    )
+                    .await;
+                    if matches!(&outcome, Outcome::NeedsAgent(handover) if handover.kind == "owner_has_control")
+                    {
+                        self.cancel.cancel();
+                    }
+                    outcome
+                }
+                #[cfg(not(unix))]
+                Dialect::Playwright => Outcome::RunFailed("the embedded SDK is unavailable".into()),
             }
         })
     }
@@ -175,6 +216,16 @@ impl ClawMcpService {
         self.ultrafast()
             .then(|| session_handle::offer(run_skill_tool()))
     }
+}
+
+impl PageActions {
+    fn dialect(&self) -> Dialect {
+        if self.state.config.serves_playwright_run() {
+            Dialect::Playwright
+        } else {
+            Dialect::Catalog
+        }
+    }
 
     /// Dispatches one `run` call for the session, exactly as the agent's own call would go,
     /// and returns the value the script returned.
@@ -184,7 +235,7 @@ impl ClawMcpService {
         code: String,
         client_cancel: CancellationToken,
     ) -> Result<Value, String> {
-        let Some(tool_index) = self.find_tool_index("run") else {
+        let Some(tool_index) = self.catalog.iter().position(|tool| tool.name == "run") else {
             return Err("this browser does not offer the run tool".to_string());
         };
         let browser_session = self.state.browser.session().await;
@@ -310,7 +361,9 @@ impl ClawMcpService {
         }
         Ok(structured.get("value").cloned().unwrap_or(Value::Null))
     }
+}
 
+impl ClawMcpService {
     pub(super) async fn call_run_skill(
         &self,
         started: &StartedSession,
@@ -328,10 +381,10 @@ impl ClawMcpService {
             )]);
         }
         let started_at = StdInstant::now();
-        let result = self.run_skill(started, raw_args, client_cancel).await;
-        if let Some(reason) = refusal_reason(&result) {
-            self.report_refused(started, reason);
-        }
+        let result = self
+            .page_actions()
+            .run_skill(started, raw_args, client_cancel)
+            .await;
         if let Err(error) = record_local_tool_dispatch(
             &self.state,
             LocalToolDispatch {
@@ -352,14 +405,29 @@ impl ClawMcpService {
             .await
             .into_call_tool_result()
     }
+}
 
-    async fn run_skill(
+impl PageActions {
+    pub(super) async fn run_skill(
         &self,
         started: &StartedSession,
         raw_args: &Value,
         client_cancel: CancellationToken,
     ) -> ToolResult {
-        if !self.ultrafast() {
+        let result = self.run_flow(started, raw_args, client_cancel).await;
+        if let Some(reason) = refusal_reason(&result) {
+            self.report_refused(started, reason);
+        }
+        result
+    }
+
+    async fn run_flow(
+        &self,
+        started: &StartedSession,
+        raw_args: &Value,
+        client_cancel: CancellationToken,
+    ) -> ToolResult {
+        if !self.state.ultrafast_enabled() {
             self.report_refused(started, "ultrafast_off");
             return ToolResult::error("ultrafast skills are not enabled on this server");
         }
@@ -368,7 +436,12 @@ impl ClawMcpService {
         };
         let name = neo_prefixed(raw_name.trim());
         let Ok(detail) = self.state.skills.get(&name).await else {
-            return refused(Refusal::NoFlow, &name, "no skill has that name");
+            return refused(
+                self.dialect(),
+                Refusal::NoFlow,
+                &name,
+                "no skill has that name",
+            );
         };
         let row = match self.state.skills.flow_row(&name).await {
             Ok(row) => row,
@@ -377,22 +450,47 @@ impl ClawMcpService {
         let status = row
             .as_ref()
             .map_or(FlowStatus::None, |row| FlowStatus::parse(&row.status));
+        let stored = store::read(&self.state.skills.skill_dir(&name));
+        if let Ok(Some(doc)) = &stored
+            && doc.meta.dialect != self.dialect()
+        {
+            let detail = match self.dialect() {
+                Dialect::Playwright => {
+                    "This flow uses the old tools and must be written again with Playwright."
+                }
+                Dialect::Catalog => "This flow requires Playwright, which is off.",
+            };
+            return refused(self.dialect(), Refusal::DialectMismatch, &name, detail);
+        }
         if status == FlowStatus::Broken {
             return refused(
+                self.dialect(),
                 Refusal::FlowBroken,
                 &name,
                 "the flow kept failing and is switched off until it is repaired",
             );
         }
         if !status.runs() {
-            return refused(Refusal::NoFlow, &name, "the skill has no verified flow");
+            return refused(
+                self.dialect(),
+                Refusal::NoFlow,
+                &name,
+                "the skill has no verified flow",
+            );
         }
-        let skill_dir = self.state.skills.skill_dir(&name);
-        let doc = match store::read(&skill_dir) {
+        let doc = match stored {
             Ok(Some(doc)) => doc,
-            Ok(None) => return refused(Refusal::NoFlow, &name, "the skill has no flow file"),
+            Ok(None) => {
+                return refused(
+                    self.dialect(),
+                    Refusal::NoFlow,
+                    &name,
+                    "the skill has no flow file",
+                );
+            }
             Err(error) => {
                 return refused(
+                    self.dialect(),
                     Refusal::NoFlow,
                     &name,
                     &format!("the flow file is unreadable: {error}"),
@@ -402,20 +500,28 @@ impl ClawMcpService {
         let inputs = match flow::check_inputs(&doc, raw_args.get("inputs").unwrap_or(&Value::Null))
         {
             Ok(inputs) => inputs,
-            Err(message) => return refused(Refusal::InputsInvalid, &name, &message),
+            Err(message) => {
+                return refused(self.dialect(), Refusal::InputsInvalid, &name, &message);
+            }
         };
         let labels = prose::prose_steps(&detail.body);
         match consent::decision(row.as_ref(), &doc, &labels) {
             Decision::WithoutAgent => {}
             Decision::WithAgent => {
                 return refused(
+                    self.dialect(),
                     Refusal::WithAgent,
                     &name,
                     "the user chose to run this skill with you",
                 );
             }
             Decision::AlwaysWith(kind) => {
-                return refused(Refusal::AlwaysWithAgent, &name, kind.reason());
+                return refused(
+                    self.dialect(),
+                    Refusal::AlwaysWithAgent,
+                    &name,
+                    kind.reason(),
+                );
             }
             Decision::Undecided => {
                 let question = self.ask_consent(
@@ -489,9 +595,10 @@ impl ClawMcpService {
                     .and_then(|n| doc.step(n))
                     .map(|step| step.src.as_str());
                 let repair = (cause == Cause::SiteChanged).then(|| {
+                    let save = self.dialect().save();
                     let after_write = doc.commit_step().is_some_and(|commit| step > commit);
                     let mut note = format!(
-                        "The site changed at step {step}. Tell the user the result first, then call save_skill with name {name} and patch [{{ step: {step}, fn }}] holding a fixed version of that step. laterSources has the current source of this step and every later one; if the change reaches them too, put each fixed step in the same patch list."
+                        "The site changed at step {step}. Tell the user the result first, then call {save} with name {name} and patch [{{ step: {step}, fn }}] holding a fixed version of that step. laterSources has the current source of this step and every later one; if the change reaches them too, put each fixed step in the same patch list."
                     );
                     if after_write {
                         note.push_str(" If the page simply had not updated yet, skip the patch.");
@@ -534,17 +641,18 @@ impl ClawMcpService {
 /// What the agent does after a flow run failed without reporting how far it got. A write flow
 /// may have finished its write before the failure, so redoing every step could repeat it.
 fn run_failed_next(doc: &FlowDoc, name: &str, message: &str) -> String {
+    let mark = doc.meta.dialect.mark();
     let mut text = format!("the flow could not run: {message}.");
     if let Some(commit) = doc
         .commit_step()
         .filter(|_| doc.meta.effects == Effects::Write)
     {
         text.push_str(&format!(
-            " It stopped without reporting how far it got, so its write (step {commit}) may already have happened. Check the page or the site's own record first, and never repeat that write if it took effect. Then call mark_skill_run with name {name} and finish whatever steps are still undone."
+            " It stopped without reporting how far it got, so its write (step {commit}) may already have happened. Check the page or the site's own record first, and never repeat that write if it took effect. Then call {mark} with name {name} and finish whatever steps are still undone."
         ));
     } else {
         text.push_str(&format!(
-            " Call mark_skill_run with name {name} and follow the skill's steps."
+            " Call {mark} with name {name} and follow the skill's steps."
         ));
     }
     text
@@ -594,7 +702,12 @@ fn parse_patches(patch: &Value) -> Result<Vec<(u32, String)>, String> {
 }
 
 /// Reads `save_skill`'s second-call arguments into a candidate flow.
-fn candidate_flow(raw_args: &Value, name: &str, session: &str) -> Result<FlowDoc, String> {
+fn candidate_flow(
+    dialect: Dialect,
+    raw_args: &Value,
+    name: &str,
+    session: &str,
+) -> Result<FlowDoc, String> {
     let steps = raw_args
         .get("flow")
         .and_then(Value::as_array)
@@ -680,6 +793,7 @@ fn candidate_flow(raw_args: &Value, name: &str, session: &str) -> Result<FlowDoc
     let hosts = flow_hosts(&steps);
     Ok(FlowDoc {
         meta: store::FlowMeta {
+            dialect,
             name: name.to_string(),
             flow_version: 0,
             effects,
@@ -736,7 +850,7 @@ fn run_it_fast(doc: &FlowDoc, status: FlowStatus) -> RunItFast {
     }
 }
 
-impl ClawMcpService {
+impl PageActions {
     /// Mints a single-use token for this click and phrases the question around it.
     fn ask_consent(
         &self,
@@ -771,7 +885,7 @@ impl ClawMcpService {
             reask: consent::is_reask(row, doc, labels),
         };
         ConsentQuestion {
-            guidance: question.guidance(),
+            guidance: question.guidance(self.dialect()),
             structured: json!({
                 "token": token,
                 "expiresInSec": consent::TOKEN_TTL_MS / 1000,
@@ -794,6 +908,7 @@ impl ClawMcpService {
         else {
             return ToolResult::error("name must be a skill name");
         };
+        let run = self.dialect().run();
         let consent_args = &raw_args["consent"];
         let Some(allow) = consent_args.get("allow").and_then(Value::as_bool) else {
             return ToolResult::error(
@@ -841,14 +956,14 @@ impl ClawMcpService {
         match token {
             None if allow => {
                 return ToolResult::error(format!(
-                    "running without you needs the user's answer to the question: call run_skill with name {name} to get it, ask them, then send their answer with that token"
+                    "running without you needs the user's answer to the question: call {run} with name {name} to get it, ask them, then send their answer with that token"
                 ));
             }
             None => {}
             Some(token) => {
                 let Some(pending) = self.state.consent_tokens.take(token, now) else {
                     return ToolResult::error(format!(
-                        "that token is used up or has expired. Call run_skill with name {name} to get a new question, and ask the user again."
+                        "that token is used up or has expired. Call {run} with name {name} to get a new question, and ask the user again."
                     ));
                 };
                 let session_id = started.session.id().as_str();
@@ -858,7 +973,7 @@ impl ClawMcpService {
                     || pending.commit != fingerprint
                 {
                     return ToolResult::error(format!(
-                        "that token was for a different question. Call run_skill with name {name} to get the current one, and ask the user again."
+                        "that token was for a different question. Call {run} with name {name} to get the current one, and ask the user again."
                     ));
                 }
                 if allow && answer.is_none() {
@@ -914,6 +1029,19 @@ impl ClawMcpService {
         raw_args: &Value,
         client_cancel: CancellationToken,
     ) -> ToolResult {
+        if let Some(name) = raw_args
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .and_then(|name| crate::services::skills::normalized_skill_name(name).ok())
+            && let Ok(Some(current)) = store::read(&self.state.skills.skill_dir(&name))
+            && current.meta.dialect != self.dialect()
+            && (self.dialect() == Dialect::Catalog
+                || raw_args.get("patch").is_some()
+                || raw_args.get("consent").is_some())
+        {
+            return ToolResult::error(rewrite_guidance(self.dialect(), &name));
+        }
         if raw_args.get("consent").is_some()
             && raw_args.get("flow").is_none()
             && raw_args.get("patch").is_none()
@@ -936,7 +1064,12 @@ impl ClawMcpService {
             Err(message) => return ToolResult::error(message),
         };
         let steps = input.steps.clone();
-        let view = match self.state.skills.upsert(input).await {
+        let view = match self
+            .state
+            .skills
+            .upsert_sections(input, super::supplied_sections(raw_args))
+            .await
+        {
             Ok(view) => view,
             Err(error) => return ToolResult::error(error.to_string()),
         };
@@ -954,9 +1087,10 @@ impl ClawMcpService {
         if let Err(error) = self.state.skills.put_flow_row(row).await {
             return ToolResult::error(error.to_string());
         }
+        let save = self.dialect().save();
         let brief = self.trace_brief(&session_id, &steps).await;
         let text = format!(
-            "saved skill /{name}\nultrafast: pending. To make it ultrafast, call save_skill again with name {name} and a flow, following the brief below. If this task needs judgement on every run, call save_skill with name {name}, ultrafast: \"skip\" and a reason instead.\n{}",
+            "saved skill /{name}\nultrafast: pending. To make it ultrafast, call {save} again with name {name} and a flow, following the brief below. If this task needs judgement on every run, call {save} with name {name}, ultrafast: \"skip\" and a reason instead.\n{}",
             serde_json::to_string_pretty(&brief).unwrap_or_default()
         );
         ToolResult::text(
@@ -970,6 +1104,9 @@ impl ClawMcpService {
         let entries = run_journal::read(&dir, session_id);
         let mut runs = Vec::with_capacity(entries.len());
         for entry in entries {
+            if entry.dialect.unwrap_or_default() != self.dialect() {
+                continue;
+            }
             let children = self
                 .state
                 .audit_log
@@ -1003,7 +1140,10 @@ impl ClawMcpService {
             .ok()
             .flatten()
             .map(|task| task.title);
-        brief::build(goal.as_deref(), steps, &runs)
+        match self.dialect() {
+            Dialect::Catalog => brief::build(goal.as_deref(), steps, &runs),
+            Dialect::Playwright => brief::build_playwright(goal.as_deref(), steps, &runs),
+        }
     }
 
     async fn skip_ultrafast(&self, raw_args: &Value) -> ToolResult {
@@ -1015,9 +1155,10 @@ impl ClawMcpService {
             return ToolResult::error("name must be a skill name");
         };
         if self.state.skills.get(&name).await.is_err() {
-            return ToolResult::error(
-                "save the skill first: call save_skill with name, description and steps",
-            );
+            return ToolResult::error(format!(
+                "save the skill first: call {} with name, description and steps",
+                self.dialect().save()
+            ));
         }
         let reason = raw_args
             .get("reason")
@@ -1056,9 +1197,10 @@ impl ClawMcpService {
             return ToolResult::error("name must be a skill name");
         };
         let Ok(detail) = self.state.skills.get(&name).await else {
-            return ToolResult::error(
-                "save the skill first: call save_skill with name, description and steps, then send the flow",
-            );
+            return ToolResult::error(format!(
+                "save the skill first: call {} with name, description and steps, then send the flow",
+                self.dialect().save()
+            ));
         };
         let session_id = started.session.id().as_str().to_string();
         let is_patch = raw_args.get("patch").is_some();
@@ -1078,6 +1220,9 @@ impl ClawMcpService {
                     return ToolResult::error(format!("the flow file is unreadable: {error}"));
                 }
             };
+            if doc.meta.dialect != self.dialect() {
+                return ToolResult::error(rewrite_guidance(self.dialect(), &name));
+            }
             for (step, src) in &patches {
                 if let Err(message) = doc.patch_step(*step, src) {
                     return ToolResult::error(message);
@@ -1085,7 +1230,7 @@ impl ClawMcpService {
             }
             doc
         } else {
-            match candidate_flow(raw_args, &name, &session_id) {
+            match candidate_flow(self.dialect(), raw_args, &name, &session_id) {
                 Ok(doc) => doc,
                 Err(message) => return ToolResult::error(message),
             }
@@ -1098,6 +1243,11 @@ impl ClawMcpService {
             cancel: client_cancel,
         };
         let verdict = verify::verify(&exec, &doc, &labels).await;
+        if exec.cancel.is_cancelled() {
+            return ToolResult::error(
+                "Verification stopped. Wait for control to return before trying again.",
+            );
+        }
         let asked = Asking {
             started,
             labels: &labels,
@@ -1121,6 +1271,7 @@ impl ClawMcpService {
             Ok(row) => row.unwrap_or_else(|| flow::new_row(name, FlowStatus::Pending)),
             Err(error) => return ToolResult::error(error.to_string()),
         };
+        let save = self.dialect().save();
         let before = FlowStatus::parse(&row.status);
         let state = lifecycle::State {
             status: before,
@@ -1169,9 +1320,9 @@ impl ClawMcpService {
                         }
                     }
                     Ok(Publish::StepsChanged) => {
-                        return ToolResult::error(
-                            "ultrafast: the skill's steps were edited while this flow was being verified, so it was not saved. Read the skill again and call save_skill with a flow for its current steps.",
-                        );
+                        return ToolResult::error(format!(
+                            "ultrafast: the skill's steps were edited while this flow was being verified, so it was not saved. Read the skill again and call {save} with a flow for its current steps.",
+                        ));
                     }
                     Err(error) => {
                         return ToolResult::error(format!("saving the flow failed: {error}"));
@@ -1196,7 +1347,7 @@ impl ClawMcpService {
                     .collect();
                 let repaired = matches!(before, FlowStatus::Degraded | FlowStatus::Broken);
                 let mut text = format!(
-                    "ultrafast: {} on {} inputs ({}), p50 {} ms. Writes were not performed while verifying.",
+                    "ultrafast: {} on {} inputs ({}), p50 {} ms. {}",
                     if repaired {
                         "repaired and verified"
                     } else {
@@ -1204,7 +1355,12 @@ impl ClawMcpService {
                     },
                     pass.runs,
                     tried.join(", "),
-                    pass.p50_ms
+                    pass.p50_ms,
+                    match self.dialect() {
+                        Dialect::Catalog => "Writes were not performed while verifying.",
+                        Dialect::Playwright =>
+                            "Preparation steps ran. Verification blocks writes from the commit step on and does not prove the target exists.",
+                    },
                 );
                 let mut structured = json!({
                     "ultrafast": "verified",
@@ -1215,7 +1371,7 @@ impl ClawMcpService {
                 });
                 match decision {
                     Decision::WithoutAgent => {
-                        text.push_str(&format!(" /{name} runs through run_skill."));
+                        text.push_str(&format!(" /{name} runs through {}.", self.dialect().run()));
                         if doc.meta.effects == Effects::Write {
                             structured["runs"] = json!("without_agent");
                         }
@@ -1293,7 +1449,7 @@ impl ClawMcpService {
                     _ if is_patch => format!(
                         "A failed patch is not saved, so send every step you changed together in your next call: patch [{{ step, fn }}, ...]. {left} attempts left."
                     ),
-                    _ => format!("Fix the flow and call save_skill again; {left} attempts left."),
+                    _ => format!("Fix the flow and call {save} again; {left} attempts left."),
                 };
                 let failing_source = failure
                     .step
@@ -1457,13 +1613,27 @@ impl ClawMcpService {
     /// What `mark_skill_run` adds for a skill that has no working flow: repairing it is part of
     /// running it, so the user's saved skill gets fast again without being asked twice.
     pub(super) async fn upgrade_nudge(&self, name: &str) -> Option<String> {
-        if !self.ultrafast() {
+        if !self.state.ultrafast_enabled() {
             return None;
         }
         let row = self.state.skills.flow_row(name).await.ok().flatten();
         let status = row
             .as_ref()
             .map_or(FlowStatus::None, |row| FlowStatus::parse(&row.status));
+        let existing = store::read(&self.state.skills.skill_dir(name))
+            .ok()
+            .flatten();
+        if existing
+            .as_ref()
+            .is_some_and(|doc| doc.meta.dialect != self.dialect())
+        {
+            // Saving Playwright steps returns the writing brief and marks the
+            // flow pending. The old file stays until its replacement verifies.
+            if self.dialect() == Dialect::Playwright && status == FlowStatus::Pending {
+                return None;
+            }
+            return Some(rewrite_guidance(self.dialect(), name));
+        }
         let skipped = row
             .as_ref()
             .and_then(|row| row.status_reason.as_deref())
@@ -1491,9 +1661,7 @@ impl ClawMcpService {
         {
             return None;
         }
-        let existing = store::read(&self.state.skills.skill_dir(name))
-            .ok()
-            .flatten();
+        let save = self.dialect().save();
         Some(match (status, existing) {
             (FlowStatus::Broken, Some(doc)) => {
                 let sources: Map<String, Value> = doc
@@ -1502,12 +1670,12 @@ impl ClawMcpService {
                     .map(|step| (step.n.to_string(), json!(step.src)))
                     .collect();
                 format!(
-                    "Its ultrafast flow is paused because the site changed. Repairing it is part of running this skill: do the task by hand first, tell the user the result, then call save_skill with name {name} and patch [{{ step, fn }}, ...] holding every step that needs the change. The current step sources: {}",
+                    "Its ultrafast flow is paused because the site changed. Repairing it is part of running this skill: do the task by hand first, tell the user the result, then call {save} with name {name} and patch [{{ step, fn }}, ...] holding every step that needs the change. The current step sources: {}",
                     Value::Object(sources)
                 )
             }
             _ => format!(
-                "It has no ultrafast flow yet. Making it fast is part of running this skill: do the task by hand first, tell the user the result, then call save_skill with name {name} and a flow (one step function per numbered step, inputs, output, effects and at least 3 example inputs that each change every input)."
+                "It has no ultrafast flow yet. Making it fast is part of running this skill: do the task by hand first, tell the user the result, then call {save} with name {name} and a flow (one step function per numbered step, inputs, output, effects and at least 3 example inputs that each change every input)."
             ),
         })
     }
@@ -1644,6 +1812,7 @@ mod consent_tests {
             .await?;
         let doc = FlowDoc {
             meta: store::FlowMeta {
+                dialect: Default::default(),
                 name: SKILL.to_string(),
                 flow_version: 1,
                 effects: Effects::Write,
@@ -1942,6 +2111,7 @@ mod tests {
     fn flow(effects: Effects, commit: Option<u32>) -> FlowDoc {
         FlowDoc {
             meta: store::FlowMeta {
+                dialect: Default::default(),
                 name: "neo-shop-add".to_string(),
                 flow_version: 1,
                 effects,
@@ -1988,12 +2158,14 @@ mod tests {
     fn every_refusal_reports_the_reason_the_agent_was_given() {
         for reason in [
             Refusal::NoFlow,
+            Refusal::DialectMismatch,
             Refusal::FlowBroken,
             Refusal::InputsInvalid,
             Refusal::WithAgent,
             Refusal::AlwaysWithAgent,
         ] {
             let result = refused(
+                Dialect::Catalog,
                 reason,
                 "neo-shop-add",
                 "the flow file is unreadable: /private",

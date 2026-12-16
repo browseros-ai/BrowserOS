@@ -43,17 +43,21 @@ import { browserTakeover } from './cases-browser-takeover'
 import { coverageCases } from './cases-coverage'
 import { embeddedCases } from './cases-embedded'
 import { helpCases } from './cases-help'
+import { journalCases } from './cases-journal'
 import { neoRunCases } from './cases-neo-run'
 import { overlayCases } from './cases-overlay'
 import { playwrightRunCases } from './cases-playwright-run'
 import { skillCases } from './cases-skills'
 import { transportCases } from './cases-transport'
+import { savedProseRollback } from './cases-ultrafast'
 
 export const contractCases: ContractCase[] = [
   ...browserCases,
   ...transportCases,
   ...helpCases,
+  ...journalCases,
   ...skillCases,
+  savedProseRollback,
   ...neoRunCases,
   ...embeddedCases,
   ...overlayCases,

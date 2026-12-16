@@ -39,6 +39,7 @@ const retired = [
   ['history', 'neo.recentHistory', {}],
   ['save_skill', 'neo.saveSkill', { name: 'test', description: 'Test' }],
   ['mark_skill_run', 'neo.markSkillRun', { name: 'test' }],
+  ['run_skill', 'neo.runSkill(', { name: 'test' }],
 ] as const
 
 async function checkDiscovery(
@@ -84,6 +85,7 @@ async function checkDiscovery(
   )
   expect(description).toContain('neo.saveSkill(')
   expect(description).toContain('neo.markSkillRun(')
+  expect(description.includes('neo.runSkill(')).toBe(gates.ultrafast)
 
   for (const [name, method, args] of retired) {
     const reply = await request({ name, arguments: args })

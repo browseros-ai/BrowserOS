@@ -74,7 +74,7 @@ pub enum Outcome {
         done: Value,
         duration_ms: Option<i64>,
     },
-    /// Verify mode reached the write and proved its target, without writing.
+    /// Verification reached the write without sending it. The SDK refuses before target resolution.
     VerifiedToCommit {
         dry: Value,
         duration_ms: Option<i64>,
@@ -131,6 +131,10 @@ pub fn parse(value: &Value) -> Outcome {
 /// The one-line instruction, generated from the packet so it always agrees with `committed`.
 #[must_use]
 pub fn next_instruction(handover: &Handover, commit_step: Option<u32>) -> String {
+    if handover.kind == "owner_has_control" {
+        return "Wait for the owner to give control back. Check the page before continuing."
+            .to_string();
+    }
     let at = handover
         .step
         .map_or_else(|| "the start".to_string(), |step| format!("step {step}"));
@@ -258,6 +262,9 @@ mod tests {
 
     #[test]
     fn next_follows_whether_the_write_happened() {
+        let mut held = handover(json!(false), 2);
+        held.kind = "owner_has_control".into();
+        assert!(next_instruction(&held, None).starts_with("Wait for the owner"));
         assert_eq!(
             next_instruction(&handover(json!(false), 2), Some(3)),
             "Continue from step 2 on page 7 with your normal tools. Nothing was written yet."

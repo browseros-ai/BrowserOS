@@ -52,6 +52,11 @@ pub(super) async fn start(
                 writes: method.writes,
                 args: method.handler.args(),
             })
+            .chain([neo_server::hosted::HostMethod {
+                name: super::methods::BEGIN_READ_ONLY,
+                writes: false,
+                args: neo_server::hosted::HostArgs::Value,
+            }])
             .collect(),
         profile_dir: env::var("CLAW_PROFILE_DIR")
             .ok()

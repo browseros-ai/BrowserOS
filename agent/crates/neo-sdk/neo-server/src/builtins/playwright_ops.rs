@@ -42,6 +42,8 @@ use crate::dispatch::{
     RegistryBuilder, RegistryError, RunCtx,
 };
 use crate::host::AgentFront;
+#[cfg(feature = "hosted-run")]
+use crate::hosted::HostBinding;
 use crate::navigation_scheme;
 
 /// neo-playwright's prelude, which the agent realm evaluates after its bootstrap: the
@@ -791,6 +793,8 @@ impl<M> OpEnv for OpCtxEnv<'_, M> {
     /// and the agent's for tab telemetry, whether or not the op then readies it.
     fn opened_tab(&self, tab: TabId) {
         self.op.run().named(self.op.id(), tab);
+        #[cfg(feature = "hosted-run")]
+        HostBinding::tab_opened(self.op.run(), tab);
         // Taken out first: the claim reports to telemetry, never under the env's lock.
         let opening = self
             .opening

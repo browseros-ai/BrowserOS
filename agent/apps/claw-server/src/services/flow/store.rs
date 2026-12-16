@@ -43,9 +43,43 @@ pub struct Example {
     pub expect: String,
 }
 
+/// Files saved before the SDK migration contain catalog scripts. Unknown dialects fail to parse.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Dialect {
+    #[default]
+    Catalog,
+    Playwright,
+}
+
+impl Dialect {
+    pub(crate) fn save(self) -> &'static str {
+        match self {
+            Self::Catalog => "save_skill",
+            Self::Playwright => "neo.saveSkill",
+        }
+    }
+
+    pub(crate) fn mark(self) -> &'static str {
+        match self {
+            Self::Catalog => "mark_skill_run",
+            Self::Playwright => "neo.markSkillRun",
+        }
+    }
+
+    pub(crate) fn run(self) -> &'static str {
+        match self {
+            Self::Catalog => "run_skill",
+            Self::Playwright => "neo.runSkill",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FlowMeta {
+    #[serde(default)]
+    pub dialect: Dialect,
     pub name: String,
     pub flow_version: i64,
     pub effects: Effects,
@@ -152,6 +186,7 @@ pub fn render(doc: &FlowDoc) -> String {
     let meta = &doc.meta;
     let mut out = String::from("---\n");
     out.push_str(&format!("name: {}\n", json_scalar(&meta.name)));
+    out.push_str(&format!("dialect: {}\n", json_scalar(&meta.dialect)));
     out.push_str(&format!("flowVersion: {}\n", meta.flow_version));
     out.push_str(&format!("effects: {}\n", meta.effects.as_str()));
     out.push_str(&format!("hosts: {}\n", json_scalar(&meta.hosts)));
@@ -296,6 +331,7 @@ mod tests {
         };
         FlowDoc {
             meta: FlowMeta {
+                dialect: Default::default(),
                 name: "neo-shop-add".to_string(),
                 flow_version: 3,
                 effects: Effects::Write,
@@ -332,6 +368,21 @@ mod tests {
         let parsed = parse(&render(&doc)).map_err(anyhow::Error::msg)?;
         assert_eq!(parsed, doc);
         assert_eq!(parsed.commit_step(), Some(2));
+        Ok(())
+    }
+
+    #[test]
+    fn only_unmarked_flows_default_to_the_catalog() -> anyhow::Result<()> {
+        let mut doc = sample();
+        doc.meta.dialect = Dialect::Playwright;
+        let file = render(&doc);
+        assert_eq!(parse(&file).map_err(anyhow::Error::msg)?, doc);
+        let legacy = file.replace("dialect: \"playwright\"\n", "");
+        assert_eq!(
+            parse(&legacy).map_err(anyhow::Error::msg)?.meta.dialect,
+            Dialect::Catalog
+        );
+        assert!(parse(&file.replace("playwright", "unknown")).is_err());
         Ok(())
     }
 

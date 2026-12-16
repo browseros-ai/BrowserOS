@@ -10,7 +10,7 @@ use neo_trace::{Effect, OperationId, OperationKind, TaskId};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{HostArgs, HostedError};
+use super::{HostArgs, HostedError, WriteBarrier};
 use crate::browser::{PageRef, RunScope, Seen, Sight};
 use crate::builtins::{PageClaim, PageClaims};
 use crate::dispatch::{
@@ -35,8 +35,22 @@ pub trait HostHandler: Send + Sync + 'static {
     /// The immutable root task id of the session, independent of any script task selection.
     fn task_family(&self) -> &str;
 
+    /// Optional write barrier for this invocation only. Install a fresh one per run.
+    fn write_barrier(&self) -> Option<Arc<WriteBarrier>> {
+        None
+    }
+
+    /// Restrict the registered methods available to this script, for example a nested run.
+    fn allows_method(&self, _name: &'static str) -> bool {
+        true
+    }
+
     /// A new task was picked. Reset task-local host state before the script resumes.
     fn task_created(&self) {}
+
+    /// The browser has identified a tab created by this run's own open operation.
+    /// The operation can still be interrupted before the script receives its page.
+    fn tab_opened(&self, _tab: TabId) {}
 
     /// Receives the registered name, the JSON argument without its pages, the resolved tabs and
     /// an operation for reservation and delivery. An omitted argument arrives as null.
@@ -57,6 +71,12 @@ pub(crate) struct HostBinding {
 }
 
 impl HostBinding {
+    pub(crate) fn tab_opened(run: &RunCtx, tab: TabId) {
+        if let Some(host) = run.slot::<OnceLock<Self>>().get() {
+            host.handler.tab_opened(tab);
+        }
+    }
+
     pub(crate) fn task_created(run: &RunCtx) {
         if let Some(host) = run.slot::<OnceLock<Self>>().get() {
             host.handler.task_created();
@@ -64,16 +84,19 @@ impl HostBinding {
     }
 
     pub(crate) fn install(self, run: &RunCtx) {
+        if let Some(barrier) = self.handler.write_barrier() {
+            run.install_write_barrier(barrier);
+        }
         let _ = run.slot::<OnceLock<Self>>().set(self);
     }
 
     pub(crate) fn methods(run: &RunCtx) -> Option<Vec<(&'static str, HostArgs)>> {
         let binding = run.slot::<OnceLock<Self>>();
+        let host = binding.get()?;
         Some(
-            binding
-                .get()?
-                .methods
+            host.methods
                 .iter()
+                .filter(|m| host.handler.allows_method(m.name))
                 .map(|m| (m.name, m.args))
                 .collect(),
         )
@@ -152,6 +175,12 @@ impl Method for Callback {
                 "this run has no host handler",
             ))
         })?;
+        if !host.handler.allows_method(self.method.name) {
+            return Err(LeafError::definite(OperationError::host(
+                ErrorCode::METHOD_UNAVAILABLE,
+                "this run does not offer that host method",
+            )));
+        }
         let valid = match self.method.args {
             HostArgs::Value | HostArgs::Pair => arg.pages.is_empty(),
             HostArgs::Page | HostArgs::PageField(_) => arg.pages.len() == 1,
@@ -210,6 +239,13 @@ impl<'a> HostOperation<'a> {
     #[must_use]
     pub fn id(&self) -> OperationId {
         self.op.id()
+    }
+
+    /// The task selected when this operation began. A nested run needs it before
+    /// the outer script returns its task updates to the host.
+    #[must_use]
+    pub fn task(&self) -> Option<&TaskId> {
+        self.task.as_ref()
     }
 
     /// The browser view with this run's native capability restrictions.
