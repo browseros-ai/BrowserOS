@@ -51,6 +51,15 @@ pub(crate) enum InputStep {
 }
 
 impl InputStep {
+    /// A raw key with no text can still edit a field, for example by pasting.
+    pub(crate) fn may_edit(&self) -> bool {
+        match self {
+            Self::Dispatch(InputEvent::Key(key)) => !key.is_plain_escape(),
+            Self::Dispatch(InputEvent::InsertText(_)) => true,
+            Self::Dispatch(InputEvent::Mouse(_)) | Self::Wait(_) => false,
+        }
+    }
+
     fn event(&self) -> Option<&InputEvent> {
         match self {
             Self::Dispatch(event) => Some(event),

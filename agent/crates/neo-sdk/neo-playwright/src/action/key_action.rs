@@ -181,9 +181,11 @@ impl<'a> KeyRunner<'a> {
             self.scope
                 .fail(ErrorCode::InvalidInput, &unknown.to_string())
         })?;
-        self.page
-            .protect_replay(ReplayTarget::Pinned(located.world(), pin))
-            .await;
+        if steps.iter().any(InputStep::may_edit) {
+            self.page
+                .protect_replay(ReplayTarget::Pinned(located.world(), pin))
+                .await;
+        }
         let sent = self.scope.send_effect()?;
         let navigations = keys.waits_after().then(|| {
             let root = self.page.root_session();

@@ -275,6 +275,20 @@ pub(crate) enum KeyEvent {
 }
 
 impl KeyEvent {
+    /// On macOS plain Escape cancels, but Alt+Escape requests completion.
+    pub(super) fn is_plain_escape(&self) -> bool {
+        match self {
+            Self::Down { commands, .. }
+                if !matches!(commands.as_slice(), [] | ["cancelOperation"]) =>
+            {
+                false
+            }
+            Self::Down { key, modifiers, .. } | Self::Up { key, modifiers } => {
+                key.code == "Escape" && key.text.is_empty() && *modifiers == Modifiers::default()
+            }
+        }
+    }
+
     /// The key this event presses or lets go, by its code.
     pub(crate) fn hold(&self) -> Hold {
         match self {
@@ -691,6 +705,41 @@ mod tests {
         assert_eq!(
             empty.err().map(|error| error.to_string()),
             Some("Unknown key: \"\"".to_owned())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tests_that_only_plain_escape_skips_replay_checks() -> Result<(), Box<dyn Error>> {
+        for platform in [Platform::Linux, Platform::Windows, Platform::Mac] {
+            let mut keyboard = Keyboard::new(platform);
+            let escape = keyboard.press("Escape", Duration::from_millis(10))?;
+            assert!(
+                !escape.iter().any(InputStep::may_edit),
+                "neither Escape event nor its delay can insert text on {platform:?}"
+            );
+            for key in [
+                "1",
+                "Backspace",
+                "Delete",
+                "Tab",
+                "ControlOrMeta+v",
+                "Shift+Insert",
+                "Alt+Escape",
+                "Shift+Escape",
+            ] {
+                let steps = keyboard.press(key, Duration::ZERO)?;
+                assert!(
+                    steps.iter().all(InputStep::may_edit),
+                    "check each event of {key} on {platform:?} even without text"
+                );
+            }
+        }
+        assert!(
+            Keyboard::insert_text("Escape")
+                .iter()
+                .any(InputStep::may_edit),
+            "inserting the word Escape writes text"
         );
         Ok(())
     }

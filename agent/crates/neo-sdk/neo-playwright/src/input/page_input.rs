@@ -428,12 +428,7 @@ impl Drop for PageInput {
 }
 
 async fn check_keyboard_target(page: &OpPage<'_>, step: Option<&InputStep>) {
-    if matches!(
-        step,
-        Some(InputStep::Dispatch(
-            InputEvent::Key(_) | InputEvent::InsertText(_)
-        ))
-    ) {
+    if step.is_some_and(InputStep::may_edit) {
         page.protect_replay(ReplayTarget::Focused).await;
     }
 }
