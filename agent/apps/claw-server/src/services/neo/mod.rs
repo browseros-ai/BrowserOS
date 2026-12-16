@@ -335,19 +335,13 @@ impl NeoEngine {
     pub async fn run(&self, call: RunCall) -> Result<RunOutcome, EngineUnavailable> {
         #[cfg(unix)]
         if let Some(sdk) = self.inner.sdk.get() {
-            let (result, pictures) = sdk
-                .run_with_pictures(
-                    call.args,
-                    call.task.as_ref().map(TaskKey::as_str),
-                    call.host_data,
-                    call.withheld,
-                    call.host,
-                )
+            let task = call.task.as_ref().map(TaskKey::as_str);
+            let result = sdk
+                .run_with_outputs(call.args, task, call.host_data, call.withheld, call.host)
                 .await
                 .map_err(|error| EngineUnavailable::new(error.to_string()))?;
-            let mut outcome = outcome::outcome(reply::shape(result))?;
-            outcome.pictures = Some(pictures);
-            embedded::hydrate(sdk, &mut outcome).await;
+            let mut outcome = outcome::outcome(reply::present(result.result, &result.blobs))?;
+            outcome.pictures = Some(result.pictures);
             return Ok(outcome);
         }
         #[cfg(not(unix))]

@@ -40,6 +40,75 @@ function trace(ctx: Pick<CaseContext, 'server'>) {
 
 type EmbeddedContext = Pick<CaseContext, 'server' | 'openSession' | 'fixture'>
 
+async function checkTrace(ctx: EmbeddedContext, markers: string[]) {
+  const root = resolve(ctx.server.homeDir, '../browserclaw/claw-sdk')
+  const files = await readdir(root, { recursive: true, withFileTypes: true })
+  assert(files.some((file) => file.name === 'trace.db'))
+  assert(files.some((file) => file.name === 'trace.db-wal'))
+  for (const file of files) {
+    if (!file.isFile()) continue
+    const bytes = await readFile(join(file.parentPath, file.name))
+    assert(
+      !markers.some((marker) => bytes.includes(marker)),
+      'private content reached a trace file',
+    )
+  }
+}
+
+async function privateTrace(ctx: EmbeddedContext) {
+  const session = await ctx.openSession('private-trace')
+  const literal = crypto.randomUUID()
+  const parts = [crypto.randomUUID(), crypto.randomUUID()]
+  const runtime = parts.join('')
+  const input = `const secret = ${JSON.stringify(parts)}.join('');`
+  const reply = await session.callTool('run', {
+    code: `${input}
+      await page.goto(${JSON.stringify(ctx.fixture('/fill.html'))})
+      await page.fill('#text', 'ordinary')
+      await page.fill('#password', secret)
+      await page.keyboard.insertText('${literal}')
+      const echo = await page.locator('#password').inputValue()
+      await page.evaluate(text => document.title = text, echo)
+      try { await __neo.invoke(secret, {}) } catch {}
+      console.log(echo)
+      return [echo, await page.title(), await page.locator('#text').inputValue()]`,
+  })
+  const value = reply.structuredContent?.value
+  assert(Array.isArray(value))
+  assert(value[0] === runtime + literal && value[1] === value[0])
+  assert.equal(value[2], 'ordinary')
+  assert(reply.content.some((block) => block.text?.includes(runtime)))
+  const failed = await session.callTool('run', {
+    code: `${input} throw new Error(secret)`,
+  })
+  assert(failed.isError && JSON.stringify(failed).includes(runtime))
+  const large = await session.callTool('run', {
+    code: `${input} return Buffer.from(secret.repeat(5000))`,
+  })
+  assert(JSON.stringify(large.structuredContent).includes('"$neo":"blob"'))
+  const download = await session.callTool('run', {
+    code: `${input}
+      const waiting = page.waitForEvent('download', { timeout: 10000 })
+      await page.evaluate(text => {
+        const link = document.createElement('a')
+        link.href = 'data:text/plain,' + text
+        link.download = 'fixture.txt'
+        link.click()
+      }, secret)
+      return Boolean(await (await waiting).path())`,
+  })
+  assert(download.structuredContent?.value === true)
+  const audit = await apiGet(
+    ctx.server,
+    `/api/v1/sessions/${session.sessionId}`,
+  )
+  assert(audit.ok)
+  const text = await audit.text()
+  assert(text.includes('input.fill') && text.includes('[redacted]'))
+  assert(!text.includes(runtime) && !text.includes(literal))
+  await checkTrace(ctx, [runtime, literal])
+}
+
 async function withServer(
   ctx: CaseContext,
   env: NodeJS.ProcessEnv,
@@ -182,6 +251,7 @@ export const embeddedCases: ContractCase[] = [
         'password camera decision',
       )
       assert.equal(fills.get(runId)?.screenshot, 'withheld')
+      await checkTrace(ctx, ['synthetic-password', 'synthetic-text'])
       assert.equal(
         [...(await pictures()).values()].filter((name) => name === 'input.fill')
           .length,
@@ -333,8 +403,14 @@ export const embeddedCases: ContractCase[] = [
         assert(reports.includes('error_label: engine:TypeError'))
         assert(reports.includes('fill(<str>)'))
         assert(!/synthetic-|Form fixture|form\.html|#name/.test(reports))
+        await checkTrace(host, ['synthetic-', 'Form fixture', 'form.html'])
       })
     },
+  },
+  {
+    name: 'embedded: private input stays out of trace files and audit',
+    run: (ctx) =>
+      withServer(ctx, { CLAW_SENTRY_DSN: 'disabled' }, privateTrace),
   },
   {
     name: 'embedded: another session and the cockpit respond during a JS loop',
@@ -393,13 +469,14 @@ export const embeddedCases: ContractCase[] = [
             signal: AbortSignal.timeout(15_000),
           })
         const id = 9001
+        const marker = crypto.randomUUID()
         const pending = post({
           id,
           method: 'tools/call',
           params: {
             name: 'run',
             arguments: {
-              code: 'await page.title(); await new Promise(() => {})',
+              code: `await page.title(); await new Promise(() => {}) // ${marker}`,
               timeout: 60_000,
             },
           },
@@ -431,6 +508,7 @@ export const embeddedCases: ContractCase[] = [
           timeoutMs: 8000,
         })
         await pending
+        await checkTrace(ctx, [marker])
       },
     }),
   ),

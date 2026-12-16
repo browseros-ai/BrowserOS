@@ -1,7 +1,8 @@
 //! The SDK's own JavaScript executor for a Rust host.
 
-use std::mem;
+use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::{fmt, mem};
 
 use browseros_core::{NativeCapabilities, TabId, WithheldFeatures};
 use neo_trace::{BlobId, KeptFile, OperationFilter, OperationRow, ReplayRun, RunId, TaskId};
@@ -27,6 +28,26 @@ pub struct EmbeddedEngine {
     methods: Arc<[HostMethod]>,
 }
 
+/// The wire reply and its out-of-line values. Each call owns its bytes, even
+/// when concurrent scripts receive identical blob identifiers.
+pub struct EmbeddedReply {
+    /// The same tool result the SDK listener would send.
+    pub result: CallToolResult,
+    /// Large byte results for a metadata-only host. Never part of the wire payload.
+    pub blobs: Arc<BTreeMap<String, Vec<u8>>>,
+    /// Single-use picture readers for this run's operations.
+    pub pictures: ReplayRun,
+}
+
+impl fmt::Debug for EmbeddedReply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EmbeddedReply")
+            .field("is_error", &self.result.is_error)
+            .field("blob_count", &self.blobs.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl EmbeddedEngine {
     /// Start connecting to the browser. Discovery is independent of the first CDP connection.
     pub async fn start(cdp_port: u16, options: EmbeddedOptions) -> Result<Self, HostedError> {
@@ -50,6 +71,7 @@ impl EmbeddedEngine {
             };
             let host = Host::Embedded {
                 policy,
+                metadata_only: options.metadata_only,
                 methods: registered,
                 overlay: options.working_overlay.take(),
             };
@@ -114,9 +136,9 @@ impl EmbeddedEngine {
         host_data: Value,
         withheld: WithheldFeatures,
     ) -> Result<CallToolResult, HostedError> {
-        self.run_with_pictures(arguments, task, host_data, withheld, None)
+        self.run_with_outputs(arguments, task, host_data, withheld, None)
             .await
-            .map(|(reply, _)| reply)
+            .map(|reply| reply.result)
     }
 
     /// Runs with the embedding application's methods, bound to this call alone.
@@ -128,26 +150,25 @@ impl EmbeddedEngine {
         withheld: WithheldFeatures,
         host: Arc<dyn HostHandler>,
     ) -> Result<CallToolResult, HostedError> {
-        self.run_with_pictures(arguments, task, host_data, withheld, Some(host))
+        self.run_with_outputs(arguments, task, host_data, withheld, Some(host))
             .await
-            .map(|(reply, _)| reply)
+            .map(|reply| reply.result)
     }
 
-    /// The host owns the run's readers until it projects the flushed operations.
-    /// Cancelling the call releases its pictures without waiting for the camera.
-    pub async fn run_with_pictures(
+    /// Run with optional host methods and deliver private output bytes to this caller only.
+    pub async fn run_with_outputs(
         &self,
         arguments: JsonObject,
         task: Option<&str>,
         host_data: Value,
         withheld: WithheldFeatures,
         host: Option<Arc<dyn HostHandler>>,
-    ) -> Result<(CallToolResult, ReplayRun), HostedError> {
+    ) -> Result<EmbeddedReply, HostedError> {
         self.ensure_running()?;
-        let binding = if let Some(host) = host {
-            let root = TaskId::parse(host.task_family()).map_err(HostedError::from_error)?;
+        let binding = if let Some(handler) = host {
+            let root = TaskId::parse(handler.task_family()).map_err(HostedError::from_error)?;
             Some(HostBinding {
-                handler: host,
+                handler,
                 methods: Arc::clone(&self.methods),
                 scope: RunScope::Family(root),
             })
@@ -168,12 +189,15 @@ impl EmbeddedEngine {
             {
                 text.text.insert_str(0, "run is unavailable: ");
             }
-            result
+            EmbeddedReply {
+                result,
+                blobs: Arc::clone(&reply.blobs),
+                pictures,
+            }
         });
-        let reply = AbortOnDropHandle::new(waiter)
+        AbortOnDropHandle::new(waiter)
             .await
-            .map_err(HostedError::from_error)?;
-        Ok((reply, pictures))
+            .map_err(HostedError::from_error)
     }
 
     /// The script's operations in start order. Flush the asynchronous writer before
