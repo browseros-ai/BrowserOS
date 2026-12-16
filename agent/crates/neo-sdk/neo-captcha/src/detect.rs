@@ -575,6 +575,7 @@ async fn scan(
         .collect();
     let mut active_children = FuturesUnordered::new();
     let mut child_complete = true;
+    let mut plain_timeout = false;
     loop {
         if Instant::now() >= deadline {
             if !pending_children.is_empty() {
@@ -637,6 +638,7 @@ async fn scan(
         };
         let (index, probe, ok_complete) = outcome?;
         child_complete &= ok_complete;
+        plain_timeout |= probe.is_none() && ok_complete;
         child_probes[index] = probe;
     }
     complete &= child_complete;
@@ -939,6 +941,11 @@ async fn scan(
         for (index, widget) in active_indices.into_iter().zip(active_widgets) {
             widgets.insert(index, widget);
         }
+    }
+    // A page showing no CAPTCHA Neo knows is never called clear while a frame went unread: the
+    // slow frame may be a check Neo cannot name (DataDome's, for one).
+    if plain_timeout && widgets.is_empty() {
+        complete = false;
     }
     Ok((widgets, complete))
 }
@@ -4235,6 +4242,23 @@ roots.push(el('div', {{id: 'box'}}, [
         }
         let result = detect(&page, Duration::from_secs(5)).await?;
         assert!(!result.complete);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tests_that_a_page_with_no_known_captcha_and_a_slow_frame_is_never_clear()
+    -> Result<(), PageError> {
+        let mut page = FakePage::new(json!([]));
+        let unknown = frame(
+            "check",
+            "https://geo.captcha-delivery.com/captcha/?initialCid=x",
+        );
+        page.frames.push(unknown.clone());
+        page.frame_delays
+            .insert(unknown.frame_id.clone(), Duration::from_secs(3));
+        let result = detect(&page, Duration::from_secs(5)).await?;
+        assert!(!result.complete);
+        assert_eq!(result.outcome, ScanOutcome::Unknown);
         Ok(())
     }
 }
