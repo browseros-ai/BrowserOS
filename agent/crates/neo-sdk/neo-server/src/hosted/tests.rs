@@ -901,11 +901,17 @@ async fn private_host_return_stays_live_through_later_calls_and_errors()
                 .structured_content
                 .is_some_and(|v| v.to_string().contains(&host.note))
         );
+        let meta = reply.meta.ok_or("missing run metadata")?;
+        let id = RunId::from_str(meta.0[RUN_META_KEY]["id"].as_str().ok_or("missing id")?)?;
+        let rows = engine.operations(id).await?;
+        assert!(rows.iter().any(|row| row.name == "neo.signal"));
     }
-    engine.close().await?;
+    // operations flushes each run. SQLite can remove the WAL as soon as the engine closes.
     let path = dir.path().join("state/claw-sdk");
-    for file in ["trace.db", "trace.db-wal"] {
-        let bytes = fs::read(path.join(file))?;
+    let wal = fs::read(path.join("trace.db-wal"))?;
+    assert!(!wal.is_empty());
+    engine.close().await?;
+    for bytes in [wal, fs::read(path.join("trace.db"))?] {
         assert!(
             !bytes
                 .windows(host.note.len())
