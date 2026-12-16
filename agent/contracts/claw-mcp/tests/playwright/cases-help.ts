@@ -1,14 +1,17 @@
 /** Drive help through the MCP script and the same HTTP routes the cockpit uses. */
 import { expect } from 'bun:test'
 import assert from 'node:assert/strict'
-import { readdir, readFile } from 'node:fs/promises'
-import { join, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { apiGet, expectError, waitUntil } from '../helpers'
 import type { McpSession } from '../mcp-client'
 import type { ContractServer } from '../rust-server'
 import type { CaseContext, ContractCase } from './cases'
-import { checkHostChild, openHostPage, runValue } from './sdk-helpers'
+import {
+  checkHostChild,
+  checkTrace,
+  openHostPage,
+  runValue,
+} from './sdk-helpers'
 
 export async function openRequest(server: ContractServer, mcp: McpSession) {
   const response = await apiGet(server, '/api/v1/sessions?status=live')
@@ -44,20 +47,6 @@ async function handBack(mcp: McpSession, note?: string) {
   )
   assert(response.ok)
   expect(await response.json()).toEqual({ resolved: true })
-}
-
-async function checkTrace(server: ContractServer, ...markers: string[]) {
-  const dir = resolve(server.homeDir, '../browserclaw/claw-sdk')
-  const files = (await readdir(dir)).filter((file) =>
-    file.startsWith('trace.db'),
-  )
-  assert(files.includes('trace.db'))
-  for (const file of files) {
-    const bytes = await readFile(join(dir, file))
-    for (const marker of markers) {
-      assert(!bytes.includes(marker), `hand-back note persisted in ${file}`)
-    }
-  }
 }
 
 export async function requestHelp(ctx: CaseContext, example: string) {
@@ -100,7 +89,7 @@ export async function requestHelp(ctx: CaseContext, example: string) {
     requestId: next.id,
     status: 'resolved',
   })
-  await checkTrace(ctx.server, marker)
+  await checkTrace(ctx, [marker])
 }
 
 // The help request stays open when a run times out. Both scripts name the other
@@ -170,7 +159,7 @@ export async function awaitHelp(ctx: CaseContext, example: string) {
     'only the owning session can consume the note by requestId',
   )
   await checkHostChild(ctx.server, second, 'await_human_help', secrets)
-  await checkTrace(ctx.server, note, otherNote)
+  await checkTrace(ctx, [note, otherNote])
 }
 
 async function setHelp(mcp: McpSession, enabled: boolean) {

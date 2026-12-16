@@ -3,6 +3,8 @@
 
 import { expect } from 'bun:test'
 import assert from 'node:assert/strict'
+import { readdir, readFile } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
 import { apiGet, expectOk } from '../helpers'
 import type { McpSession } from '../mcp-client'
 import type { ContractServer } from '../rust-server'
@@ -28,6 +30,24 @@ export async function openHostPage(mcp: McpSession, url: string) {
   )
   assert(typeof tab === 'number')
   return tab
+}
+
+export async function checkTrace(
+  ctx: Pick<CaseContext, 'server'>,
+  markers: string[],
+) {
+  const root = resolve(ctx.server.homeDir, '../browserclaw/claw-sdk')
+  const files = await readdir(root, { recursive: true, withFileTypes: true })
+  assert(files.some((file) => file.name === 'trace.db'))
+  assert(files.some((file) => file.name === 'trace.db-wal'))
+  for (const file of files) {
+    if (!file.isFile()) continue
+    const bytes = await readFile(join(file.parentPath, file.name))
+    assert(
+      !markers.some((marker) => bytes.includes(marker)),
+      'private content reached a trace file',
+    )
+  }
 }
 
 /** Check the cockpit wire view, including the association to the parent script. */
