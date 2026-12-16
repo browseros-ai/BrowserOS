@@ -37,7 +37,163 @@ function expectRefusal(result: McpToolResult) {
   })
 }
 
+function navigate(ctx: CaseContext, session: McpSession, tab: number) {
+  const url = ctx.fixture('/overlay-hold.html?moved')
+  return session.callTool('run', {
+    code: `await ${target(tab)}.goto(${JSON.stringify(url)})`,
+  })
+}
+
 export const overlayCases: ContractCase[] = [
+  ...(['hand-back', 'Stop', 'session close'] as const).map(
+    (release): ContractCase => ({
+      name: `playwright overlay: shared help protects both tabs until ${release}`,
+      async run(ctx) {
+        const owner = await ctx.openSession('two-tabs')
+        const other = await ctx.openSession('navigation')
+        const pages: { tab: number; person: Person }[] = []
+        try {
+          for (let i = 0; i < 2; i++) {
+            const url = ctx.fixture(
+              `/overlay-hold.html?multi=${crypto.randomUUID()}`,
+            )
+            const tab = await ctx.openPage(url, owner)
+            pages.push({ tab, person: await Person.on(ctx, url) })
+            expectOk(await owner.callTool('run', { code: click(tab) }))
+          }
+          for (const { tab, person } of pages) {
+            await person.press('Escape', 27)
+            await waitUntil(
+              () => person.read<boolean>(`!${overlay}`),
+              'shield removed',
+            )
+            if (tab === pages[0].tab) await waitForTakeover(ctx, owner, tab)
+          }
+          for (const { tab } of pages) {
+            expectRefusal(await navigate(ctx, owner, tab))
+            expectRefusal(await navigate(ctx, other, tab))
+          }
+          if (release === 'session close') {
+            assert((await owner.close()).ok)
+          } else {
+            const path = release === 'Stop' ? 'cancel' : 'help/resolve'
+            const response = await fetch(
+              `${owner.baseUrl}/api/v1/sessions/${owner.sessionId}/${path}`,
+              { method: 'POST' },
+            )
+            assert(response.ok)
+          }
+          for (const { tab } of pages) {
+            expectOk(await navigate(ctx, other, tab))
+          }
+        } finally {
+          for (const { person } of pages) person.close()
+          if (release !== 'session close') await owner.close()
+        }
+      },
+    }),
+  ),
+  {
+    name: 'playwright overlay: shared help survives an interrupted MCP wait',
+    async run(ctx) {
+      const owner = await ctx.openSession('interrupted-help')
+      const sessionId = owner.sessionId
+      assert(sessionId)
+      const tab = await ctx.openPage(ctx.fixture('/overlay-hold.html'), owner)
+      const post = (message: object) =>
+        fetch(`${owner.baseUrl}/mcp`, {
+          method: 'POST',
+          headers: {
+            'mcp-session-id': sessionId,
+            'content-type': 'application/json',
+            accept: 'application/json, text/event-stream',
+          },
+          body: JSON.stringify({ jsonrpc: '2.0', ...message }),
+          signal: AbortSignal.timeout(15_000),
+        })
+      const id = 8001
+      const pending = post({
+        id,
+        method: 'tools/call',
+        params: {
+          name: 'request_human_help',
+          arguments: { page: tab, reason: 'Choose an item' },
+        },
+      })
+      try {
+        await waitForTakeover(ctx, owner, tab)
+        expectRefusal(await navigate(ctx, ctx.mcp, tab))
+        assert(
+          (
+            await post({
+              method: 'notifications/cancelled',
+              params: { requestId: id },
+            })
+          ).ok,
+        )
+        const response = await pending
+        assert(response.ok)
+        await response.text()
+        await waitForTakeover(ctx, owner, tab)
+        expectRefusal(await navigate(ctx, ctx.mcp, tab))
+      } finally {
+        const result = await fetch(
+          `${owner.baseUrl}/api/v1/sessions/${sessionId}/help/resolve`,
+          { method: 'POST' },
+        )
+        assert(result.ok)
+      }
+      expectOk(await navigate(ctx, ctx.mcp, tab))
+    },
+  },
+  ...([false, true] as const).map(
+    (takeover): ContractCase => ({
+      name: `playwright overlay: delayed typing ${takeover ? 'stops on takeover' : 'holds trusted clicks and keys'}`,
+      async run(ctx) {
+        const owner = await ctx.openSession('typing')
+        const url = ctx.fixture(
+          `/overlay-hold.html?type=${crypto.randomUUID()}`,
+        )
+        const tab = await ctx.openPage(url, owner)
+        const person = await Person.on(ctx, url)
+        const value = "document.querySelector('#search').value"
+        const pending = owner.callTool('run', {
+          code: `const p=${target(tab)};
+            await p.locator('#search').click();
+            await p.keyboard.type('abcdefghij', {delay: 250});`,
+        })
+        try {
+          await waitUntil(
+            () => person.read<boolean>(`${value}.length > 0`),
+            'first character',
+          )
+          await person.press('ArrowLeft', 37)
+          await person.click(140, 150)
+          const partial = await person.read<string>(value)
+          expect(partial.length).toBeLessThan(10)
+          expect(
+            await person.read('[window.arrowKeys, window.clicks]'),
+          ).toEqual([0, 0])
+          if (takeover) {
+            await person.press('Escape', 27)
+            await waitForTakeover(ctx, owner, tab)
+            const atTakeover = await person.read<string>(value)
+            expect(atTakeover.length).toBeLessThan(10)
+            expectRefusal(await pending)
+            expect(await person.read(value)).toEqual(atTakeover)
+            expectRefusal(await navigate(ctx, owner, tab))
+          } else {
+            expectOk(await pending)
+            expect(await person.read(value)).toBe('abcdefghij')
+          }
+        } finally {
+          person.close()
+          await owner.close()
+          await pending
+        }
+      },
+    }),
+  ),
   {
     name: 'playwright overlay: script input lands, captures omit the shield, human input resumes after grace',
     async run(ctx) {
