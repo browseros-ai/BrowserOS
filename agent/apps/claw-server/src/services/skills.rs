@@ -2131,6 +2131,7 @@ mod tests {
         edit.learned_notes = vec!["One.\n- Two.".into()];
         assert!(super::sync_learned_notes(original, &edit.learned_notes).is_err());
         assert!(convert(&edit, true).is_err());
+        edit.learned_notes.clear();
         edit.steps = vec!["One.\n   Continue.".into()];
         let continued = convert(&edit, false)?;
         assert_eq!(prose_steps(&continued), ["One."]);
