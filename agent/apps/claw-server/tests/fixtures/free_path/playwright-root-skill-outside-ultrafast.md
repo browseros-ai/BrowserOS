@@ -43,8 +43,8 @@ Work comes back as a `neo.pursue` or `neo.runSkill` reply, an error, or a person
 
 ## Saved skills
 
-To run a saved skill, send `return await neo.markSkillRun({ name })` first, then follow its steps with Playwright. To save a repeatable task, call `await neo.saveSkill({ name, description, steps })` with the calls you used.
-An older skill was saved for the earlier tools, and its `neo.markSkillRun` reply asks once for a rewrite. Follow the intent of its steps with Playwright and report the result. Then save the steps you actually used under the same name with `neo.saveSkill`. The rewrite is done when that reply starts `saved skill`; the next `neo.markSkillRun` reply is then just `recording this run`.
+When you follow a saved skill's steps yourself, start with `return await neo.markSkillRun({ name })`, then use Playwright. To save a repeatable task, call `await neo.saveSkill({ name, description, steps })` with the calls you used.
+An older skill was saved for the earlier tools, and its `neo.markSkillRun` reply asks once for a rewrite. Follow the intent of its steps with Playwright and report the result. Then save the steps you actually used under the same name with `neo.saveSkill`. The save reply starts with `saved skill`. Check that the next `neo.markSkillRun` reply says `recording this run` without asking you to rewrite the old steps. It may still ask you to repair the flow.
 A flow comes second, when `neo.runSkill` is listed. That steps save returns a brief: write the flow from it and save again with `{ name, flow, inputs, output, effects, examples }`. The flow is done when the reply says `verified`; when it says `failing`, fix what it names and save again. A flow saved before the steps leaves the old steps in place.
 
 ## Human help

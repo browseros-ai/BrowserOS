@@ -38,7 +38,7 @@ Tabs are grouped as <client>/<task>. A group your script makes is left as it is,
 
 For a sign-in, one-time code, captcha, account choice or human approval, call return await neo.requestHelp({ page, reason: 'Sign in to continue' }) in run. Keep waiting with return await neo.awaitHelp() and leave the page alone until the status is resolved.
 
-For a saved skill, call return await neo.markSkillRun({ name }) in run first, then follow its steps with Playwright. An older skill's reply asks once for a rewrite under the same name: do what it says, steps first.
+When you follow a saved skill's steps yourself, start with return await neo.markSkillRun({ name }) in run, then use Playwright. An older skill's reply asks once for a rewrite under the same name: do what it says, steps first.
 Save a repeatable task with await neo.saveSkill({ name, description, steps }), listing the Playwright calls you used.
 
 With Ultrafast, try a saved skill's flow first: return await neo.runSkill({ name, inputs }) in run, and follow next when it is refused. A flow comes second: save the skill's steps under its name first, then write the flow from the brief that save returns.

@@ -36,7 +36,7 @@ const ASK_IN_CHAT_GUIDANCE: &str = "If a sign-in, one-time code, captcha, accoun
 
 /// Steps come first for every saved skill. A flow saved before the steps can verify and
 /// still leave an older skill's steps, and its one-time ask, in place.
-const SKILL_GUIDANCE: &str = "For a saved skill, call return await neo.markSkillRun({ name }) in run first, then follow its steps with Playwright. An older skill's reply asks once for a rewrite under the same name: do what it says, steps first.\nSave a repeatable task with await neo.saveSkill({ name, description, steps }), listing the Playwright calls you used.";
+const SKILL_GUIDANCE: &str = "When you follow a saved skill's steps yourself, start with return await neo.markSkillRun({ name }) in run, then use Playwright. An older skill's reply asks once for a rewrite under the same name: do what it says, steps first.\nSave a repeatable task with await neo.saveSkill({ name, description, steps }), listing the Playwright calls you used.";
 const ULTRAFAST_GUIDANCE: &str = "With Ultrafast, try a saved skill's flow first: return await neo.runSkill({ name, inputs }) in run, and follow next when it is refused. A flow comes second: save the skill's steps under its name first, then write the flow from the brief that save returns.";
 
 /// Names the answer an agent actually gets. `run is unavailable` covers the engine and the
