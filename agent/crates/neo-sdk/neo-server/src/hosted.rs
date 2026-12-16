@@ -1,4 +1,4 @@
-//! The real SDK inside another JavaScript host, enabled only by `hosted-run`.
+//! `EmbeddedEngine` runs scripts with QuickJS. `HostedRuntime` lets Node own JavaScript.
 //!
 //! `HostedRuntime` owns a private Tokio runtime and the sidecar's stack without listeners.
 //! `open_run` seeds the prelude; `HostedRun::invoke` admits synchronously through `Bridge`,
@@ -7,6 +7,8 @@
 //! the private executor, including core's otherwise process-long browser tasks.
 //! Trace records are real; the screenshot queue is disabled because there is no host camera.
 
+mod embedded_engine;
+mod embedded_options;
 mod hosted_error;
 mod hosted_options;
 mod hosted_run;
@@ -15,6 +17,8 @@ mod hosted_stack;
 #[cfg(test)]
 mod tests;
 
+pub use embedded_engine::EmbeddedEngine;
+pub use embedded_options::EmbeddedOptions;
 pub use hosted_error::HostedError;
 pub use hosted_options::HostedOptions;
 pub use hosted_run::HostedRun;

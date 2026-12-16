@@ -3,10 +3,9 @@
 //! the browser. Every SDK operation that script performs goes through one dispatcher, so policy,
 //! delivery and the trace have a single front door (STYLE.md P2).
 //!
-//! The default-off `hosted-run` feature exports `hosted`: the same bridge, dispatcher,
-//! trace, with JavaScript owned by the caller. Each connection owns a runtime
-//! built by [`App::runtime`]; closing it drains runs and releases all background browser tasks.
-//! It starts no listeners and queues no trace screenshots.
+//! The optional `hosted-run` feature exposes the same bridge, dispatcher and trace without
+//! listeners. The host can use QuickJS or supply its own JavaScript engine. Each connection
+//! owns a runtime built by [`App::runtime`]. Closing it drains runs and releases browser tasks.
 
 mod app;
 mod browser;

@@ -19,6 +19,7 @@ use neo_trace::{
 use tokio::task::JoinSet;
 use tokio::time::{self, Instant};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use super::request_ledger::{Admission, LedgerLimits, RunTicket};
 use super::snapshot_tips::SnapshotTips;
@@ -48,16 +49,18 @@ pub(crate) struct RunService {
     trace: TraceSink,
     settings: Settings,
     ledger: Arc<RequestLedger>,
+    // A caller can leave before its run finishes recording the cancellation.
+    executions: TaskTracker,
     /// Cancelled on SIGTERM: every run stops as `neo / shutting_down` and records its end.
     shutdown: CancellationToken,
     /// How long a run with a `requestId` outlives its last caller.
     orphan_grace: Duration,
     /// How many delta tips each task was given (`snapshot_tips.rs`).
     snapshot_tips: SnapshotTips,
-    /// Neo's blank tab, left out of a run's initial pages; `None` in the hosted embedding.
+    /// Neo's blank tab, left out of a run's initial pages; `None` in the Node embedding.
     blank_tab: Option<Arc<NeoTab>>,
     /// Which task held which tab before a restart of Neo's server; a run starts once the book
-    /// took them back. `None` in the hosted embedding, which keeps no file and never waits.
+    /// took them back. `None` in the Node embedding, which keeps no file and never waits.
     holders: Option<Arc<TabHolders>>,
     /// The process's telemetry: each admitted run starts its `RunSpan` here, which its
     /// `RunGuard` then owns; a call refused before it became a run is counted here too.
@@ -86,16 +89,21 @@ pub(crate) struct RunServiceParts {
     pub(crate) shutdown: CancellationToken,
     /// `Defaults::ORPHAN_GRACE` in the app.
     pub(crate) orphan_grace: Duration,
-    /// Neo's blank tab (`NeoTab`), which the sidecar keeps; `None` in the hosted embedding.
+    /// Neo's blank tab (`NeoTab`), which the sidecar keeps; `None` in the Node embedding.
     pub(crate) blank_tab: Option<Arc<NeoTab>>,
-    /// The tab-holders file the sidecar restores the task book from; `None` in the hosted
-    /// embedding.
+    /// The persistent task book. Node keeps none.
     pub(crate) holders: Option<Arc<TabHolders>>,
     /// The process's one telemetry handle (`Telemetry::noop` in the hosted embedding).
     pub(crate) telemetry: Telemetry,
 }
 
 impl RunService {
+    #[cfg(feature = "hosted-run")]
+    pub(crate) async fn drain_executions(&self) {
+        self.executions.close();
+        self.executions.wait().await;
+    }
+
     /// The other JS host uses precisely the product's initial tab listing, with the host
     /// observation that orders it against later replies.
     #[cfg(feature = "hosted-run")]
@@ -127,6 +135,7 @@ impl RunService {
             telemetry,
         } = parts;
         Arc::new(Self {
+            executions: TaskTracker::new(),
             ledger: RequestLedger::new(store.clone(), trace.clone(), LedgerLimits::default()),
             dispatcher,
             browser,
@@ -166,7 +175,8 @@ impl RunService {
             Admission::Fresh(ticket) => {
                 // No await between the claim and the spawn, so a caller that leaves now still
                 // leaves a run that publishes through its ticket.
-                tokio::spawn(Arc::clone(self).execute(request, handle, ticket, setting));
+                self.executions
+                    .spawn(Arc::clone(self).execute(request, handle, ticket, setting));
                 waiter.reply().await
             }
             Admission::Join(first) => first.reply().await,

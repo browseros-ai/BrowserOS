@@ -1,4 +1,5 @@
 use std::fmt;
+use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -14,7 +15,7 @@ use crate::browser::{BrowserLink, TabRegistry};
 /// A browser connection, its real server stack, and its private executor. Explicitly `close`
 /// to drain runs and flush traces; dropping an abandoned host releases its executor and sockets.
 pub struct HostedRuntime {
-    stack: Arc<HostedStack>,
+    pub(super) stack: Arc<HostedStack>,
     executor: Executor,
     closed: OnceCell<Result<(), HostedError>>,
 }
@@ -68,10 +69,16 @@ impl HostedRuntime {
         options: HostedOptions,
         link: impl FnOnce(NativeCapabilities, Arc<TabRegistry>) -> Arc<BrowserLink> + Send + 'static,
     ) -> Result<Self, HostedError> {
+        Self::launch(HostedStack::start(options, link)).await
+    }
+
+    pub(super) async fn launch(
+        start: impl Future<Output = Result<Arc<HostedStack>, HostedError>> + Send + 'static,
+    ) -> Result<Self, HostedError> {
         let executor = Executor::new()?;
         let stack = executor
             .handle
-            .spawn(HostedStack::start(options, link))
+            .spawn(start)
             .await
             .map_err(HostedError::from_error)??;
         Ok(Self {
@@ -79,6 +86,10 @@ impl HostedRuntime {
             executor,
             closed: OnceCell::new(),
         })
+    }
+
+    pub(super) fn handle(&self) -> &Handle {
+        &self.executor.handle
     }
 
     /// Opens a run with the product's initial tab listing. The caller chooses its deadline;

@@ -147,6 +147,21 @@ impl Settings {
         Self::new(Some(file), values, defaults, Some(report))
     }
 
+    /// Apply a linked host's policy to a private copy of the saved settings.
+    pub async fn snapshot(
+        file: &Path,
+        defaults: SettingsDefaults,
+        policy: &[u8],
+    ) -> Result<Self, String> {
+        let SavedSettings { values, report } = read_saved(file).await;
+        let settings = Self::new(None, values, defaults, Some(report));
+        let unknown = settings.patch(policy).await?;
+        if !unknown.is_empty() {
+            return Err(format!("unknown settings: {}", unknown.join(", ")));
+        }
+        Ok(settings)
+    }
+
     fn new(
         file: Option<PathBuf>,
         set: SetValues,
@@ -534,6 +549,25 @@ mod tests {
     use super::{Settings, TabsScope};
     use neo_trace::{RecordPolicy, RetentionPolicy};
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn host_overrides_leave_saved_preferences_intact()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("settings.json");
+        let saved = br#"{"tabs":{"scope":"task"},"trace":{"retentionSeconds":7200}}"#;
+        tokio::fs::write(&file, saved).await?;
+        let settings = Settings::snapshot(
+            &file,
+            Default::default(),
+            br#"{"tabs":{"scope":"browser"}}"#,
+        )
+        .await?;
+        assert_eq!(settings.tabs_scope(), TabsScope::Browser);
+        assert_eq!(settings.trace_retention(), Duration::from_secs(7200));
+        assert_eq!(tokio::fs::read(file).await?, saved);
+        Ok(())
+    }
 
     #[test]
     fn every_default_keeps_todays_behaviour_but_fill_pictures_and_tabs_scope() {

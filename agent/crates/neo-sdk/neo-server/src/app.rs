@@ -285,14 +285,7 @@ impl App {
         // Which task holds which tab, kept across a restart of Neo's server: every change of the
         // task book goes to the file from now on, and once the link first connects the book takes
         // back the saved tabs the browser still has. Runs start only after that (`RunService`).
-        let holders = TabHolders::open(&config.env.trace_dir()).await;
-        let (holder_feed, holder_notes) = HolderFeed::channel();
-        tabs.set_book_sink(Arc::clone(&holder_feed) as _);
-        tokio::spawn(Arc::clone(&holders).keep(
-            Arc::clone(&browser),
-            Arc::clone(&tabs),
-            holder_notes,
-        ));
+        let (holders, holder_feed) = track_holders(&config.env.trace_dir(), &browser, &tabs).await;
         // Armed by the host API with the owner's screen and views, beside the takeover lock.
         let front = Arc::new(AgentFront::default());
         // Read back before the facade starts, which marks its tabs before any op runs.
@@ -497,10 +490,23 @@ fn start_trace(store: &TraceStore) -> (TraceSink, ShotJobs) {
     (trace, screenshots)
 }
 
+/// Start restoring the task book. Wait for `holders.ready()` before choosing a tab.
+pub(crate) async fn track_holders(
+    directory: &Path,
+    browser: &Arc<BrowserLink>,
+    tabs: &Arc<TabRegistry>,
+) -> (Arc<TabHolders>, Arc<HolderFeed>) {
+    let holders = TabHolders::open(directory).await;
+    let (holder_feed, holder_notes) = HolderFeed::channel();
+    tabs.set_book_sink(Arc::clone(&holder_feed) as _);
+    tokio::spawn(Arc::clone(&holders).keep(Arc::clone(browser), Arc::clone(tabs), holder_notes));
+    (holders, holder_feed)
+}
+
 /// Neo's blank tab (`NeoTab`), kept open for the process's life: every close first makes sure of
 /// it (`PlaywrightFacade::keep`), and a task follows the link's watch starts and its closes. The
-/// sidecar's alone: the Node-hosted embedding's host launched its own browser.
-fn keep_blank_tab(
+/// Node add-on manages its own browser and does not need this keeper.
+pub(crate) fn keep_blank_tab(
     browser: &Arc<BrowserLink>,
     tabs: &Arc<TabRegistry>,
     store: &TraceStore,

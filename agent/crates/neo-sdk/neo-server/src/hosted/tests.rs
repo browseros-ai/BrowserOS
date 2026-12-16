@@ -12,8 +12,10 @@ use std::{fs, future, io};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
 use axum::{Json, Router};
+use browseros_core::WithheldFeatures;
 use neo_telemetry::Telemetry;
-use neo_trace::{RunId, RunStatus, TraceStore};
+use neo_trace::{RunId, RunStatus, TaskId, TraceStore};
+use rmcp::model::JsonObject;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -21,9 +23,10 @@ use tokio::task::JoinHandle;
 use tokio::time;
 
 use super::hosted_stack::HostedStack;
-use super::{HostedOptions, HostedRuntime};
+use super::{EmbeddedEngine, EmbeddedOptions, HostedOptions, HostedRuntime};
 use crate::browser::BrowserLink;
 use crate::config::HostedMode;
+use crate::run::RUN_META_KEY;
 use crate::test_rig::ManualClock;
 use crate::test_support::FakeCdp;
 
@@ -44,6 +47,78 @@ async fn finish_fixture(runtime: HostedRuntime, stage: &str) -> Result<(), Box<d
                 ),
             )
         })??;
+    Ok(())
+}
+
+async fn embed(dir: &TempDir, fake: Arc<FakeCdp>) -> Result<EmbeddedEngine, Box<dyn Error>> {
+    Ok(EmbeddedEngine::start_on(
+        0,
+        EmbeddedOptions {
+            state_dir: dir.path().join("state"),
+            script_cdp: true,
+            settings: json!({"tabs":{"scope":"browser"},"trace":{"screenshots":"off"}}),
+            ..EmbeddedOptions::default()
+        },
+        move |native, tabs| {
+            BrowserLink::start_with(native, tabs, move || future::ready(fake.connect()))
+        },
+    )
+    .await?)
+}
+
+#[tokio::test]
+async fn embedded_closes_before_the_first_connection() -> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let fake = FakeCdp::new();
+    fake.set_reachable(false);
+    let engine = embed(&dir, fake).await?;
+    assert!(engine.ready().is_err());
+    engine.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn embedded_discovers_offline_and_preserves_host_metadata() -> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let fake = FakeCdp::new();
+    fake.set_reachable(false);
+    let engine = embed(&dir, Arc::clone(&fake)).await?;
+    let tool = engine.tool();
+    assert_eq!(tool.name, "run");
+    let args: JsonObject = serde_json::from_value(json!({"code":"return 42"}))?;
+    let host = json!({"session":"desktop"});
+    let call = || {
+        engine.run(
+            args.clone(),
+            Some("task-1"),
+            host.clone(),
+            WithheldFeatures::none(),
+        )
+    };
+    assert!(call().await.is_err());
+    fake.set_reachable(true);
+    time::timeout(Duration::from_secs(10), async {
+        while engine.ready().is_err() {
+            time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    assert_eq!(engine.tool(), tool);
+    let reply = call().await?;
+    assert_eq!(reply.structured_content, Some(json!({"value":42})));
+    let meta = reply.meta.ok_or("missing metadata")?;
+    let id = RunId::from_str(meta.0[RUN_META_KEY]["id"].as_str().ok_or("missing id")?)?;
+    let (first, second) = tokio::join!(engine.close(), engine.close());
+    first?;
+    second?;
+    assert!(engine.ready().is_err());
+    let store = TraceStore::open(&dir.path().join("state/claw-sdk/trace.db")).await?;
+    let record = store.run(id).await?.ok_or("missing trace")?;
+    assert_eq!(
+        record.summary.task_id.as_ref().map(TaskId::as_str),
+        Some("task-1")
+    );
+    assert_eq!(record.host_data, Some(host));
     Ok(())
 }
 

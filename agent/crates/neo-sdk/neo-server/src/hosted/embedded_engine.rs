@@ -1,0 +1,120 @@
+//! The SDK's own JavaScript executor for a Rust host.
+
+use std::sync::Arc;
+
+use browseros_core::{NativeCapabilities, WithheldFeatures};
+use neo_trace::{BlobId, KeptFile, OperationFilter, OperationRow, RunId};
+use rmcp::model::{CallToolResult, JsonObject, Tool};
+use serde_json::Value;
+use tokio_util::task::AbortOnDropHandle;
+
+use super::hosted_stack::{Host, HostedStack};
+use super::{EmbeddedOptions, HostedError, HostedRuntime};
+use crate::browser::{BrowserLink, TabRegistry};
+use crate::mcp::{self, RunTool};
+use crate::run::RunMeta;
+
+/// Runs the SDK's tool on private workers. The host owns discovery and transport.
+#[derive(Debug)]
+pub struct EmbeddedEngine {
+    runtime: HostedRuntime,
+    tool: Tool,
+}
+
+impl EmbeddedEngine {
+    /// Start connecting to the browser. Discovery is independent of the first CDP connection.
+    pub async fn start(cdp_port: u16, options: EmbeddedOptions) -> Result<Self, HostedError> {
+        Self::start_on(cdp_port, options, move |native, tabs| {
+            BrowserLink::start(cdp_port, native, tabs)
+        })
+        .await
+    }
+
+    pub(super) async fn start_on(
+        cdp_port: u16,
+        options: EmbeddedOptions,
+        link: impl FnOnce(NativeCapabilities, Arc<TabRegistry>) -> Arc<BrowserLink> + Send + 'static,
+    ) -> Result<Self, HostedError> {
+        let runtime = HostedRuntime::launch(async move {
+            let policy = match &options.settings {
+                Value::Null => b"{}".to_vec(),
+                settings => serde_json::to_vec(settings).map_err(HostedError::from_error)?,
+            };
+            let config = options.config(cdp_port)?;
+            HostedStack::start_with_config(Host::Embedded(policy), config, link).await
+        })
+        .await?;
+        let tool = RunTool::new(runtime.stack.dispatcher.registry()).tool();
+        Ok(Self { runtime, tool })
+    }
+
+    /// The same frozen registry, description and schema as the SDK listener.
+    #[must_use]
+    pub fn tool(&self) -> Tool {
+        self.tool.clone()
+    }
+
+    /// The current connection failure, or success when the browser can serve a run.
+    pub fn ready(&self) -> Result<(), HostedError> {
+        if self.runtime.stack.shutdown.is_cancelled() {
+            return Err(HostedError(
+                "the Playwright engine was shut down".to_owned(),
+            ));
+        }
+        let status = self.runtime.stack.browser.status();
+        if !status.connected {
+            let reason = status.last_error.as_deref().unwrap_or("waiting for CDP");
+            return Err(HostedError(format!("browser is not connected: {reason}")));
+        }
+        Ok(())
+    }
+
+    /// Dropping the call requests cancellation without a replay grace period.
+    pub async fn run(
+        &self,
+        arguments: JsonObject,
+        task: Option<&str>,
+        host_data: Value,
+        withheld: WithheldFeatures,
+    ) -> Result<CallToolResult, HostedError> {
+        self.ready()?;
+        let stack = Arc::clone(&self.runtime.stack);
+        let meta = RunMeta::embedded(task, host_data, withheld);
+        let waiter = self.runtime.handle().spawn(async move {
+            let reply = mcp::run_tool(&stack.service, Some(arguments), meta).await;
+            RunTool::result(&reply)
+        });
+        AbortOnDropHandle::new(waiter)
+            .await
+            .map_err(HostedError::from_error)
+    }
+
+    /// The script's operations in start order. Flush the asynchronous writer before
+    /// projecting the rows, so the host can claim tabs as soon as the call returns.
+    pub async fn operations(&self, id: RunId) -> Result<Vec<OperationRow>, HostedError> {
+        let stack = &self.runtime.stack;
+        stack.trace.flush().await.map_err(HostedError::from_error)?;
+        let mut rows = stack
+            .store
+            .summary_operations(&[id], OperationFilter::Script)
+            .await
+            .map_err(HostedError::from_error)?;
+        Ok(rows.remove(&id).unwrap_or_default())
+    }
+
+    /// Open a large returned value by its run-scoped marker. The host bounds the read.
+    pub async fn blob(&self, run: RunId, id: BlobId) -> Result<Option<KeptFile>, HostedError> {
+        self.runtime
+            .stack
+            .store
+            .outputs()
+            .open_blob(run, id)
+            .await
+            .map_err(HostedError::from_error)
+    }
+
+    /// Cancel runs, flush the task book and trace, and release the executor.
+    pub async fn close(&self) -> Result<(), HostedError> {
+        self.runtime.close().await
+    }
+}

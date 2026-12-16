@@ -13,11 +13,10 @@ use rmcp::model::{
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{ErrorData, ServerHandler};
-use serde_json::Value;
 
 use super::{RunArgs, RunTool};
 use crate::dispatch::{OperationError, Registry};
-use crate::run::{RUN_META_KEY, RunMeta, RunRequest, RunService, RunTimeout};
+use crate::run::{RUN_META_KEY, RunMeta, RunReply, RunRequest, RunService, RunTimeout};
 
 /// The server's name in `initialize` and `server/discover`.
 const SERVER_NAME: &str = "browseros-claw-sdk";
@@ -162,23 +161,31 @@ impl ServerHandler for McpServer {
             .get::<Parts>()
             .and_then(|parts| TraceHeaders::read(&parts.headers));
         let meta = context.meta.get(RUN_META_KEY);
-        let reply = match parse(request.arguments, meta, headers.as_ref()) {
-            Ok(run) => tokio::select! {
-                reply = self.runs.run(run) => reply,
-                // The client's response stream is gone, which is the only cancel stateless rmcp
-                // delivers (it drops `notifications/cancelled`). Dropping the run's future is
-                // leaving it: a run without a requestId stops at once, one with a requestId
-                // waits out its orphan grace for a retry. Nobody reads this result.
-                () = context.ct.cancelled() => {
-                    return Ok(CallToolResult::error(vec![ContentBlock::text("the caller went away")]).into());
-                }
-            },
-            Err(refused) => {
-                let Refused { code, meta, error } = *refused;
-                self.runs.refuse(code, meta, &error)
+        let meta = RunMeta::parse(meta, headers.as_ref().map(TraceHeaders::pair));
+        let reply = tokio::select! {
+            reply = run_tool(&self.runs, request.arguments, meta) => reply,
+            // Dropping the waiter stops an anonymous run. A request id allows a retry
+            // to join during the orphan grace period.
+            () = context.ct.cancelled() => {
+                return Ok(CallToolResult::error(vec![ContentBlock::text("the caller went away")]).into());
             }
         };
         Ok(RunTool::result(&reply).into())
+    }
+}
+
+/// Both adapters record invalid arguments as refused runs and render the same reply.
+pub(crate) async fn run_tool(
+    runs: &Arc<RunService>,
+    arguments: Option<JsonObject>,
+    meta: Result<RunMeta, OperationError>,
+) -> Arc<RunReply> {
+    match parse(arguments, meta) {
+        Ok(request) => runs.run(request).await,
+        Err(refused) => {
+            let Refused { code, meta, error } = *refused;
+            runs.refuse(code, meta, &error)
+        }
     }
 }
 
@@ -186,10 +193,9 @@ impl ServerHandler for McpServer {
 /// arguments still records the task it came from.
 fn parse(
     arguments: Option<JsonObject>,
-    meta: Option<&Value>,
-    headers: Option<&TraceHeaders>,
+    meta: Result<RunMeta, OperationError>,
 ) -> Result<RunRequest, Box<Refused>> {
-    let meta = match RunMeta::parse(meta, headers.map(TraceHeaders::pair)) {
+    let meta = match meta {
         Ok(meta) => meta,
         Err(error) => {
             let code = RunArgs::parse(arguments)

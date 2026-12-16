@@ -20,5 +20,7 @@ mod run_description;
 mod run_tool;
 
 pub(crate) use mcp_server::McpServer;
+#[cfg(feature = "hosted-run")]
+pub(crate) use mcp_server::run_tool;
 use run_args::RunArgs;
-use run_tool::RunTool;
+pub(crate) use run_tool::RunTool;
