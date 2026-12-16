@@ -13,7 +13,7 @@ const requestHelp = (tab: number) => ({
 })
 const click = (tab: number) => `await ${target(tab)}.locator('#cart').click()`
 
-async function waitForTakeover(
+export async function waitForTakeover(
   ctx: CaseContext,
   owner: McpSession,
   tab: number,

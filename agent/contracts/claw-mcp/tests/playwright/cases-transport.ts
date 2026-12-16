@@ -33,6 +33,10 @@ const retired = [
   ['request_human_help', 'neo.requestHelp', { page: 7, reason: 'Sign in' }],
   ['await_human_help', 'neo.awaitHelp', {}],
   ['pursue', 'neo.pursue', { page: 7, goal: 'Find the cart' }],
+  ['tab_groups', 'neo.listTabGroups', {}],
+  ['windows', 'neo.listWindows', {}],
+  ['browser_profiles', 'neo.listProfiles', {}],
+  ['history', 'neo.recentHistory', {}],
   ['save_skill', 'neo.saveSkill', { name: 'test', description: 'Test' }],
   ['mark_skill_run', 'neo.markSkillRun', { name: 'test' }],
 ] as const
@@ -50,6 +54,29 @@ async function checkDiscovery(
   expect(result.tools.map((tool) => tool.name)).toEqual(['run'])
   const description = result.tools[0].description
   assert(typeof description === 'string')
+  expect(description).not.toContain('neo.cdp')
+  const lines = description.split('\n')
+  for (const method of [
+    'listTabGroups',
+    'createTabGroup',
+    'updateTabGroup',
+    'addToTabGroup',
+    'removeFromTabGroup',
+    'closeTabGroup',
+    'listWindows',
+    'openWindow',
+    'closeWindow',
+    'openTabInWindow',
+    'listProfiles',
+    'loadProfile',
+    'recentHistory',
+    'focusTab',
+    'activeTab',
+  ]) {
+    expect(
+      lines.filter((line) => line.startsWith(`- neo.${method}(`)),
+    ).toHaveLength(1)
+  }
   expect(description.includes('neo.requestHelp(')).toBe(gates.help)
   expect(description.includes('neo.awaitHelp(')).toBe(gates.help)
   expect(description.includes('neo.pursue(')).toBe(

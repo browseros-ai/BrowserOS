@@ -171,11 +171,40 @@ impl TabRegistry {
         if !state.proves_open(page.tab, seen) {
             return;
         }
-        let entry = state.entry(page, now);
-        entry.origin = TabOrigin::Agent;
-        entry.touched = now;
-        // A popup whose event came before its opener was marked.
-        state.inherit_agent_origin();
+        state.mark_agent_open(page, now);
+    }
+
+    /// Unlike a page opened by core, a host-created tab can be named by the
+    /// native reply before core's first listing. Admit the opening and assign
+    /// its task under the same lock, so a close or a different holder wins.
+    #[cfg(feature = "hosted-run")]
+    pub(crate) fn opened_for_host(
+        &self,
+        page: &PageRef,
+        seen: Seen,
+        task: &TaskId,
+        scope: &RunScope,
+    ) -> Result<bool, TaskError> {
+        let mut state = self.lock();
+        let selected = state.tasks.get(task)?;
+        if !scope.may_use(selected)
+            || !state.proves_open(page.tab, seen)
+            || state
+                .family_of(page.tab)
+                .is_some_and(|family| family != &selected.family)
+            || state
+                .open
+                .get(&page.tab)
+                .is_some_and(|entry| entry.origin == TabOrigin::Neo)
+        {
+            return Ok(false);
+        }
+        // A concurrent popup observation may already have assigned the tab
+        // within this family. Attach keeps that holder and its task selection.
+        state.tasks.attach(page.tab, task)?;
+        state.mark_agent_open(page, Instant::now());
+        state.inherit_popups();
+        Ok(true)
     }
 
     /// A run started: the janitor keeps every tab it uses until it ends. `default_page`, when
@@ -709,6 +738,14 @@ impl TabState {
                 .any(|(closed, number)| *closed == tab && *number > seen.0)
     }
 
+    fn mark_agent_open(&mut self, page: &PageRef, now: Instant) {
+        let entry = self.entry(page, now);
+        entry.origin = TabOrigin::Agent;
+        entry.touched = now;
+        // A popup whose event came before its opener was marked.
+        self.inherit_agent_origin();
+    }
+
     fn entry(&mut self, page: &PageRef, now: Instant) -> &mut TabEntry {
         self.open.entry(page.tab).or_insert_with(|| TabEntry {
             origin: TabOrigin::Found,
@@ -976,6 +1013,40 @@ mod tests {
             TaskPage::Tab(opener),
             "then the opener again"
         );
+        Ok(())
+    }
+
+    #[cfg(feature = "hosted-run")]
+    #[test]
+    fn embedded_open_keeps_a_popup_holder_and_refuses_foreign_reserved_or_closed_tabs()
+    -> Result<(), Box<dyn Error>> {
+        let tabs = TabRegistry::new();
+        let root = TaskId::parse("mine")?;
+        let other = TaskId::parse("theirs")?;
+        tabs.ensure_task(&root)?;
+        tabs.ensure_task(&other)?;
+        let task = tabs.create_task_in(None, &root)?;
+        let scope = RunScope::Family(root.clone());
+        let opened = page(1, 101);
+        let seen = tabs.seen();
+        assert!(tabs.opened_for_host(&opened, seen, &task.id, &scope)?);
+        assert_eq!(tabs.owner(opened.tab), Some(task.id.clone()));
+        let popup = page(2, 102);
+        tabs.popup(&popup, opened.tab, seen);
+        assert!(tabs.opened_for_host(&popup, seen, &root, &scope)?);
+        assert_eq!(tabs.owner(popup.tab), Some(task.id));
+        let foreign = page(3, 103);
+        tabs.touched(&foreign, seen);
+        tabs.own(&foreign, &other)?;
+        assert!(!tabs.opened_for_host(&foreign, seen, &root, &scope)?);
+        assert_eq!(tabs.owner(foreign.tab), Some(other));
+        let neo = page(4, 104);
+        tabs.make_neo(neo.tab);
+        assert!(!tabs.opened_for_host(&neo, seen, &root, &scope)?);
+        assert!(tabs.is_neo(neo.tab));
+        tabs.removing(opened.tab)();
+        assert!(!tabs.opened_for_host(&opened, seen, &root, &scope)?);
+        assert!(!tabs.is_open(opened.tab));
         Ok(())
     }
 

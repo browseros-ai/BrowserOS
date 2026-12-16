@@ -164,6 +164,11 @@ export type ErrorOwner = "neo" | "script" | "website" | "host";
 export type FrameVersion = { tab: TabId, version: number, };
 
 /**
+ * How an embedded script passes JSON and genuine Playwright Pages to a host callback.
+ */
+export type HostArgs = { "kind": "value" } | { "kind": "pair" } | { "kind": "pageField", "field": string } | { "kind": "page" } | { "kind": "pagesField", "field": string } | { "kind": "pages" } | { "kind": "valuePages" };
+
+/**
  * Freshness of a batch of page facts. Neither counter is a page identity.
  */
 export type Observation = { 
@@ -263,7 +268,7 @@ frames?: Array<FrameVersion>,
  * Whether this server has Jev helpers enabled (`NEO_JEV_ENABLED=1` and a usable key file).
  * Absent when disabled so ordinary run init bytes stay identical.
  */
-jev?: boolean, hostMethods?: Array<[string, string | null]>, };
+jev?: boolean, hostMethods?: Array<[string, HostArgs]>, };
 
 /**
  * A width and height, as a page's viewport size is reported. neo-server's run envelope carries

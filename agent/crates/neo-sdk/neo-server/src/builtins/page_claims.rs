@@ -1,7 +1,6 @@
 //! A shared page reservation for operations that drive a tab outside the dispatcher.
 
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use browseros_core::TabId;
@@ -24,12 +23,12 @@ struct Holder {
     host_method: Option<&'static str>,
 }
 
-/// One operation's hold on a tab. Dropping it releases the tab, also when the op is cut short by
+/// One operation's hold on its tabs. Dropping it releases them, also when the op is cut short by
 /// the run's stop or its task is aborted, because the op's future owns it.
 #[must_use]
 pub(crate) struct PageClaim {
     claims: Arc<PageClaims>,
-    tab: TabId,
+    tabs: Vec<TabId>,
     holder: OperationId,
 }
 
@@ -40,39 +39,44 @@ impl PageClaims {
         tab: TabId,
         holder: OperationId,
     ) -> Result<PageClaim, OperationError> {
-        self.reserve(tab, holder, None)
+        self.reserve(&[tab], holder, None)
     }
 
     #[cfg(feature = "hosted-run")]
     pub(crate) fn claim_host(
         self: &Arc<Self>,
-        tab: TabId,
+        tabs: &[TabId],
         holder: OperationId,
         method: &'static str,
     ) -> Result<PageClaim, OperationError> {
-        self.reserve(tab, holder, Some(method))
+        self.reserve(tabs, holder, Some(method))
     }
 
     fn reserve(
         self: &Arc<Self>,
-        tab: TabId,
+        tabs: &[TabId],
         holder: OperationId,
         host_method: Option<&'static str>,
     ) -> Result<PageClaim, OperationError> {
-        match self.lock().entry(tab) {
-            Entry::Occupied(held) => Err(busy(*held.get())),
-            Entry::Vacant(slot) => {
-                slot.insert(Holder {
+        // If any tab is busy, leave every reservation unchanged.
+        let mut held = self.lock();
+        if let Some(existing) = tabs.iter().find_map(|tab| held.get(tab)) {
+            return Err(busy(*existing));
+        }
+        for &tab in tabs {
+            held.insert(
+                tab,
+                Holder {
                     operation: holder,
                     host_method,
-                });
-                Ok(PageClaim {
-                    claims: Arc::clone(self),
-                    tab,
-                    holder,
-                })
-            }
+                },
+            );
         }
+        Ok(PageClaim {
+            claims: Arc::clone(self),
+            tabs: tabs.to_vec(),
+            holder,
+        })
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<TabId, Holder>> {
@@ -114,11 +118,13 @@ impl Drop for PageClaim {
         let mut held = self.claims.lock();
         // Only its own hold: the entry is replaced by nothing else while it lives, but a claim
         // never removes a hold it does not own.
-        if held
-            .get(&self.tab)
-            .is_some_and(|entry| entry.operation == self.holder)
-        {
-            held.remove(&self.tab);
+        for tab in &self.tabs {
+            if held
+                .get(tab)
+                .is_some_and(|entry| entry.operation == self.holder)
+            {
+                held.remove(tab);
+            }
         }
     }
 }

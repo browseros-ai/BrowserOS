@@ -7,6 +7,7 @@ import { waitUntil } from '../helpers'
 import { McpSession } from '../mcp-client'
 import { startRustServer } from '../rust-server'
 import type { CaseContext, ContractCase } from './cases'
+import { browserScenarios } from './cases-browser'
 import { awaitHelp, requestHelp } from './cases-help'
 import { pursue } from './cases-pursue'
 import { markSkillRun, saveSkill } from './cases-skills'
@@ -261,9 +262,48 @@ const guide = Bun.file(
     '../../../../resources/skills/browserclaw/SKILL.playwright.md',
   ),
 )
-export const coverageCases: ContractCase[] = []
+
+function protocolName(text: string) {
+  // Check all matches so a file upload's Buffer.from cannot mask a later command.
+  const protocol =
+    /\b(?:neo\.cdp|(?:Browser|History|Target)\.\w+|[A-Z]\w*\.[a-z]\w*)\b/g
+  return text.match(protocol)?.find((name) => name !== 'Buffer.from')
+}
+
+export const coverageCases: ContractCase[] = [
+  {
+    name: 'coverage: desktop discovery never teaches protocol commands',
+    async run({ mcp }) {
+      const discovery = [
+        JSON.stringify(await mcp.listTools()),
+        mcp.instructions,
+        await guide.text(),
+        JSON.stringify(ledger),
+      ].join('\n')
+      expect(protocolName(discovery)).toBeUndefined()
+      expect(
+        protocolName(
+          "neo.createTabGroup({ pages: [page] }); neo.activeTab(); Buffer.from('ok')",
+        ),
+      ).toBeUndefined()
+      expect(protocolName('await neo.cdp()')).toBe('neo.cdp')
+      const { default: protocol } = await import(
+        '../../../../crates/browseros-cdp/protocol/protocol.json'
+      )
+      for (const { domain, commands } of protocol.domains) {
+        for (const { name } of commands) {
+          const command = `${domain}.${name}`
+          expect(protocolName(`Buffer.from('ok'); use \`${command}\``)).toBe(
+            command,
+          )
+        }
+      }
+    },
+  },
+]
 
 const hostScenarios = new Map([
+  ...browserScenarios,
   ['request_human_help', requestHelp],
   ['await_human_help', awaitHelp],
   ['pursue', pursue],

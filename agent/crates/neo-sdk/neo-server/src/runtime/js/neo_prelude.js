@@ -839,19 +839,46 @@
       })
     }
 
-    const host = {}
-    for (const [name, field] of init?.hostMethods ?? []) {
-      host[name.slice('neo.'.length)] = async (argument = null) => {
-        if (field === null) return invoke(name, { input: argument })
-        const { [field]: page, ...input } = argument ?? {}
-        if (page !== runPage && !context._knownPages().includes(page)) {
-          throw refuse(
-            name,
-            'invalid_input',
-            `${name}: ${field} must be a Page`,
-          )
+    function hostCall(name, input, pages) {
+      if (!isArray(pages) || pages.length === 0) {
+        throw refuse(
+          name,
+          'invalid_input',
+          `${name}: expected a nonempty Page array`,
+        )
+      }
+      // Copy exactly the handles we checked. An array getter may change its answer.
+      const known = new Set(context._knownPages())
+      const checked = []
+      for (const page of pages) {
+        if (page !== runPage && !known.has(page)) {
+          throw refuse(name, 'invalid_input', `${name}: expected a Page`)
         }
-        return invoke(name, { page, input })
+        checked.push(page)
+      }
+      return invoke(name, { pages: checked, input })
+    }
+
+    const host = {}
+    for (const [name, { kind, field }] of init?.hostMethods ?? []) {
+      host[name.slice('neo.'.length)] = async (first = null, second = null) => {
+        switch (kind) {
+          case 'value':
+            return invoke(name, { pages: [], input: first })
+          case 'pair':
+            return invoke(name, { pages: [], input: [first, second] })
+          case 'page':
+            return hostCall(name, null, [first])
+          case 'pages':
+            return hostCall(name, null, first)
+          case 'valuePages':
+            return hostCall(name, first, second)
+          case 'pageField':
+          case 'pagesField': {
+            const { [field]: value, ...input } = first ?? {}
+            return hostCall(name, input, kind === 'pageField' ? [value] : value)
+          }
+        }
       }
     }
     return Object.freeze({
