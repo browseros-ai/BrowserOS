@@ -436,6 +436,7 @@ pub(crate) async fn hold(
 /// A burst that could not go out whole; what it sent may have landed.
 pub(crate) fn burst_failed(scope: &OpScope<'_>, failure: BurstFailure) -> PlaywrightError {
     match failure {
+        BurstFailure::Refused(error) => error,
         BurstFailure::Expired => scope.timed_out(ErrorCode::NotActionable),
         BurstFailure::Cdp(error) => scope.core_error(&error).after_input(),
     }

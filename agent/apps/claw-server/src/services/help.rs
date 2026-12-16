@@ -10,7 +10,11 @@
 //! session opens a request, bounding stale memory without a background task.
 
 use crate::ids::SessionId;
+#[cfg(unix)]
+use browseros_core::TabId;
 use claw_api::models::{HelpRequest, HelpRequestKind};
+#[cfg(unix)]
+use neo_server::hosted::{EmbeddedEngine, HostLock};
 use std::{
     collections::HashMap,
     sync::{
@@ -92,9 +96,18 @@ impl HelpEntry {
     }
 }
 
+struct RegisteredHelp {
+    entry: Arc<HelpEntry>,
+    #[cfg(unix)]
+    // A session has one cockpit hand-back, even if the person took several tabs.
+    claims: HashMap<TabId, Option<HostLock>>,
+}
+
 pub struct HelpRegistry {
     max_wait: Duration,
-    entries: Mutex<HashMap<SessionId, Arc<HelpEntry>>>,
+    entries: Arc<Mutex<HashMap<SessionId, RegisteredHelp>>>,
+    #[cfg(unix)]
+    engine: std::sync::OnceLock<std::sync::Weak<EmbeddedEngine>>,
     /// Bumped whenever what the cockpit would show changes, so a listener can re-read instead of
     /// polling: a request opened, resolved, removed, or reaching its cap.
     changes: Arc<watch::Sender<u64>>,
@@ -105,7 +118,9 @@ impl HelpRegistry {
     pub fn new(max_wait: Duration) -> Self {
         Self {
             max_wait,
-            entries: Mutex::new(HashMap::new()),
+            entries: Arc::default(),
+            #[cfg(unix)]
+            engine: std::sync::OnceLock::new(),
             changes: Arc::new(watch::Sender::new(0)),
         }
     }
@@ -126,17 +141,71 @@ impl HelpRegistry {
         self.max_wait
     }
 
+    #[cfg(unix)]
+    pub(crate) async fn attach_engine(&self, engine: &Arc<EmbeddedEngine>) {
+        let mut entries = self.entries.lock().await;
+        let _ = self.engine.set(Arc::downgrade(engine));
+        for request in entries.values_mut() {
+            let entry = &request.entry;
+            if !entry.resolved.load(Ordering::Acquire) && entry.created.elapsed() < self.max_wait {
+                for (tab, claim) in &mut request.claims {
+                    claim.get_or_insert_with(|| engine.take_over(*tab));
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn claim(&self, tab: TabId) -> Option<HostLock> {
+        Some(self.engine.get()?.upgrade()?.take_over(tab))
+    }
+
+    pub(crate) async fn finish_session(&self, session: &SessionId) {
+        if self.entries.lock().await.remove(session).is_some() {
+            self.announce_change();
+        }
+    }
+
+    pub(crate) async fn open_live(
+        &self,
+        session: &SessionId,
+        cancelled: &tokio_util::sync::CancellationToken,
+        params: HelpOpenParams,
+    ) -> Option<Arc<HelpEntry>> {
+        let mut entries = self.entries.lock().await;
+        if cancelled.is_cancelled() {
+            return None;
+        }
+        Some(self.insert(&mut entries, session, params))
+    }
+
+    pub async fn open(&self, session: &SessionId, params: HelpOpenParams) -> Arc<HelpEntry> {
+        let mut entries = self.entries.lock().await;
+        self.insert(&mut entries, session, params)
+    }
+
     /// Open a request, or return the existing one for this session so a re-call reattaches without
     /// resetting the waiting timer. Also sweeps orphaned entries (past the cap, left by a crashed
     /// or disconnected agent) so stale memory cannot accumulate.
-    pub async fn open(&self, session: &SessionId, params: HelpOpenParams) -> Arc<HelpEntry> {
-        let mut entries = self.entries.lock().await;
+    fn insert(
+        &self,
+        entries: &mut HashMap<SessionId, RegisteredHelp>,
+        session: &SessionId,
+        params: HelpOpenParams,
+    ) -> Arc<HelpEntry> {
         let max_wait = self.max_wait;
-        entries.retain(|_, entry| entry.created.elapsed() < max_wait);
-        if let Some(existing) = entries.get(session)
-            && !existing.resolved.load(Ordering::Acquire)
+        entries.retain(|_, request| request.entry.created.elapsed() < max_wait);
+        if let Some(existing) = entries.get_mut(session)
+            && !existing.entry.resolved.load(Ordering::Acquire)
         {
-            return existing.clone();
+            #[cfg(unix)]
+            if let Some(tab) = params.browser_tab_id.map(TabId) {
+                existing
+                    .claims
+                    .entry(tab)
+                    .or_insert_with(|| self.claim(tab));
+            }
+            return existing.entry.clone();
         }
         let entry = Arc::new(HelpEntry {
             request_id: params.request_id,
@@ -153,29 +222,60 @@ impl HelpRegistry {
             note: StdMutex::new(None),
             notify: Notify::new(),
         });
-        entries.insert(session.clone(), entry.clone());
-        drop(entries);
+        entries.insert(
+            session.clone(),
+            RegisteredHelp {
+                entry: entry.clone(),
+                #[cfg(unix)]
+                claims: entry
+                    .browser_tab_id
+                    .map(TabId)
+                    .map(|tab| (tab, self.claim(tab)))
+                    .into_iter()
+                    .collect(),
+            },
+        );
         self.announce_change();
         // An expired request disappears from the snapshot without any call, so say so when the
         // cap passes; a listener re-reads and drops it.
         let changes = self.changes.clone();
+        #[cfg(unix)]
+        let (registry, owner, expiring) = (
+            Arc::downgrade(&self.entries),
+            session.clone(),
+            Arc::downgrade(&entry),
+        );
         tokio::spawn(async move {
             tokio::time::sleep(max_wait).await;
+            // A later tab's own SDK TTL can extend beyond this shared request.
+            #[cfg(unix)]
+            if let (Some(entries), Some(entry)) = (registry.upgrade(), expiring.upgrade())
+                && let Some(request) = entries.lock().await.get_mut(&owner)
+                && Arc::ptr_eq(&request.entry, &entry)
+            {
+                request.claims.clear();
+            }
             changes.send_modify(|version| *version = version.wrapping_add(1));
         });
         entry
     }
 
     pub async fn get(&self, session: &SessionId) -> Option<Arc<HelpEntry>> {
-        self.entries.lock().await.get(session).cloned()
+        self.entries
+            .lock()
+            .await
+            .get(session)
+            .map(|request| request.entry.clone())
     }
 
     /// Hand control back to a waiting agent. Returns true when a pending request was found.
     pub async fn resolve(&self, session: &SessionId, note: Option<String>) -> bool {
-        let entry = { self.entries.lock().await.get(session).cloned() };
-        match entry {
-            Some(entry) => {
-                entry.mark_resolved(note);
+        let mut entries = self.entries.lock().await;
+        match entries.get_mut(session) {
+            Some(request) => {
+                #[cfg(unix)]
+                request.claims.clear();
+                request.entry.mark_resolved(note);
                 self.announce_change();
                 true
             }
@@ -189,7 +289,7 @@ impl HelpRegistry {
         let mut entries = self.entries.lock().await;
         if entries
             .get(session)
-            .is_some_and(|current| Arc::ptr_eq(current, entry))
+            .is_some_and(|current| Arc::ptr_eq(&current.entry, entry))
         {
             entries.remove(session);
             drop(entries);
@@ -263,7 +363,7 @@ impl HelpRegistry {
         fallback_title: Option<String>,
     ) -> Option<HelpRequest> {
         let entries = self.entries.lock().await;
-        let entry = entries.get(session)?.clone();
+        let entry = &entries.get(session)?.entry;
         if entry.resolved.load(Ordering::Acquire) || entry.created.elapsed() >= self.max_wait {
             return None;
         }

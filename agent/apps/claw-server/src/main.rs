@@ -205,7 +205,7 @@ async fn run(
         );
     }
     if stdio_mode {
-        state.neo.start(launch).await;
+        state.start_neo(launch).await;
         return serve_stdio(state).await;
     }
     serve(runtime, config, launch).await
@@ -302,7 +302,7 @@ async fn serve(
         async move {
             // This task is spawned only after the singleton listener is bound.
             // SDK startup failure stays local to run and never fails host startup.
-            heal_state.neo.start(launch).await;
+            heal_state.start_neo(launch).await;
             // Only the HTTP process that acquired the listener owns provisioning.
             // Keep repair off request handling and stop it with this runtime.
             heal_state

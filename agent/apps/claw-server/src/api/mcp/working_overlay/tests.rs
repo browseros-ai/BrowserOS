@@ -371,7 +371,7 @@ async fn a_finishing_agent_leaves_a_page_another_agent_is_acting_on() -> anyhow:
 
 #[cfg(unix)]
 #[tokio::test]
-async fn sdk_input_leaves_the_overlay_and_hold_off() -> anyhow::Result<()> {
+async fn sdk_input_uses_the_desktop_overlay_preference() -> anyhow::Result<()> {
     let call = tool_call_with_behavior(
         "act",
         json!({ "page": 1, "kind": "click", "ref": "e1" }),
@@ -382,6 +382,6 @@ async fn sdk_input_leaves_the_overlay_and_hold_off() -> anyhow::Result<()> {
         },
     )
     .await?;
-    assert!(!call.state.page_hold.enabled());
+    assert!(call.state.page_hold.enabled());
     Ok(())
 }

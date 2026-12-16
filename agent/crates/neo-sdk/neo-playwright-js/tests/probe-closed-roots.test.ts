@@ -14,6 +14,7 @@ const PAGE = `<html><body><main>
   <div id="host"></div>
   <div id="open"></div>
   <browseros-neo-takeover id="bar"></browseros-neo-takeover>
+  <browseros-agent-overlay id="overlay"></browseros-agent-overlay>
 </main></body></html>`
 
 /** The page, booted, with a closed root, an open root and a closed BrowserOS UI root. */
@@ -30,8 +31,9 @@ function booted() {
   const closed = shadow('host', 'closed', '<button>Closed button</button>')
   const open = shadow('open', 'open', '<p>Open text</p>')
   const bar = shadow('bar', 'closed', '<button>Bar button</button>')
+  const overlay = shadow('overlay', 'closed', '<button>Take over</button>')
   probe.boot({ frameSeq: 0, epoch: 'a' })
-  return { probe, closed, open, bar }
+  return { probe, closed, open, bar, overlay }
 }
 
 const SNAPSHOT = { op: 'snapshot', root: 'document', mode: 'ai' }
@@ -79,8 +81,16 @@ it('tests that a seed opens its closed root to every later read of the world, an
 })
 
 it("tests that a closed root of BrowserOS's own UI stays hidden when it is handed in", () => {
-  const { probe, bar } = booted()
-  const fed = probe.call({ ...SNAPSHOT, closedRoots: 1 }, null, bar.firstChild)
-  expect(texts(fed)).not.toContain('Bar button')
-  expect(texts(probe.call(SNAPSHOT))).not.toContain('Bar button')
+  const { probe, bar, overlay } = booted()
+  const fed = probe.call(
+    { ...SNAPSHOT, closedRoots: 2 },
+    null,
+    bar.firstChild,
+    overlay.firstChild,
+  )
+  for (const snapshot of [fed, probe.call(SNAPSHOT)]) {
+    expect(texts(snapshot)).not.toContain('Bar button')
+    expect(texts(snapshot)).not.toContain('Take over')
+  }
+  expect(probe.call(atButton)).toEqual({ kind: 'none' })
 })

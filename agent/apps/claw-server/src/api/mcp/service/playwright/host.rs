@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::super::{
     ClawMcpService, HELP_WAIT_CHUNK, HUMAN_HELP_OFF_MESSAGE, HostGates, PageActions,
-    StartedSession, help_wait_result, pursue,
+    StartedSession, help_wait_result, mark_skill_run, pursue, save_skill, skill_run_reply,
 };
 use crate::services::neo::{
     RunOperation, TaskKey,
@@ -50,8 +50,10 @@ impl RunHost {
     ) -> Result<Value, String> {
         let state = &self.actions.state;
         let session = &self.started.session;
-        if !HostGates::read(state).enabled(method.gate) {
-            return Err(match method.gate {
+        if let Some(gate) = method.gate
+            && !HostGates::read(state).enabled(gate)
+        {
+            return Err(match gate {
                 Gate::HumanHelp => HUMAN_HELP_OFF_MESSAGE.to_owned(),
                 Gate::Pursue => {
                     let why = if state.ultrafast_enabled() {
@@ -71,6 +73,21 @@ impl RunHost {
                 .insert("page".into(), json!(id));
         }
         let entry = match method.handler {
+            Handler::SaveSkill => {
+                return save_skill(state, session.id(), &input)
+                    .await
+                    .map(Value::String);
+            }
+            Handler::MarkSkillRun => {
+                let name = mark_skill_run(state, session.id(), &input).await?;
+                let resave = state
+                    .skills
+                    .needs_playwright_resave(&name)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let nudge = resave.then_some("Follow the intent of the old steps with Playwright. Then save this skill again with neo.saveSkill using the same name and the calls you actually used.");
+                return Ok(Value::String(skill_run_reply(&name, nudge)));
+            }
             Handler::Pursue => {
                 let cancel = self.cancel.child_token();
                 // The SDK drops the callback on timeout or interruption. Cancel any page

@@ -234,6 +234,19 @@ impl LockTable {
     }
 }
 
+/// A host's temporary claim on one tab. Dropping it hands back only this claim.
+#[must_use = "dropping the guard releases the tab"]
+pub struct HostLock {
+    locks: Arc<Locks>,
+    id: LockId,
+}
+
+impl Drop for HostLock {
+    fn drop(&mut self) {
+        let _ = self.locks.unlock_host(self.id);
+    }
+}
+
 /// Every lock in the process. Locks live in memory only and vanish with the process, which is
 /// safe: the agent's operations run in the same process.
 pub struct Locks {
@@ -268,6 +281,27 @@ impl Locks {
         ttl: LockTtl,
         binding: LockBinding,
     ) -> Lock {
+        let (lock, settled) = self.begin(tab, reads, ttl, binding);
+        settled.await.unwrap_or(lock)
+    }
+
+    /// Block the next agent operation immediately, without waiting on in-flight
+    /// writes. An abandoned claim still expires at the normal lock cap.
+    pub fn lock_host(self: &Arc<Self>, tab: TabId) -> HostLock {
+        let (lock, _) = self.begin(tab, Reads::Block, LockTtl(LockTtl::MAX), LockBinding::Host);
+        HostLock {
+            locks: Arc::clone(self),
+            id: lock.id,
+        }
+    }
+
+    fn begin(
+        self: &Arc<Self>,
+        tab: TabId,
+        reads: Reads,
+        ttl: LockTtl,
+        binding: LockBinding,
+    ) -> (Lock, oneshot::Receiver<Lock>) {
         let created_at = EpochMillis::now();
         let lock = Lock {
             id: LockId::new(),
@@ -289,7 +323,7 @@ impl Locks {
         );
         let (taken, settled) = oneshot::channel();
         tokio::spawn(life(Arc::clone(self), lock.id, tab, deadline, taken));
-        settled.await.unwrap_or(lock)
+        (lock, settled)
     }
 
     /// Ends a lock the host took. Idempotent: an ended lock is returned as it ended.

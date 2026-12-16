@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use browseros_core::screenshot::ScreenshotCapture;
+use browseros_core::{ProtocolSession, overlay};
 use futures_util::future;
 use serde_json::{Value, json};
 use tokio::runtime::Handle;
@@ -38,6 +39,7 @@ pub(super) struct ScreenshotPreparation {
     queue: Option<OwnedMutexGuard<()>>,
     masks: ScreenshotMasks,
     capture: Option<ScreenshotCapture>,
+    overlay: Option<ProtocolSession>,
 }
 
 impl ScreenshotPreparation {
@@ -48,6 +50,16 @@ impl ScreenshotPreparation {
             queue: Some(Arc::clone(page.state().screenshots()).lock_owned().await),
             masks: ScreenshotMasks::default(),
             capture: None,
+            overlay: None,
+        }
+    }
+
+    pub(super) async fn hide_overlay(&mut self, scope: &OpScope<'_>) {
+        if let Some(session) = scope.overlay_session() {
+            self.overlay = Some(session.clone());
+            if !overlay::hide(session).await {
+                self.overlay = None;
+            }
         }
     }
 
@@ -174,6 +186,10 @@ impl ScreenshotPreparation {
     /// Restores before returning bytes, so the caller can immediately inspect animation and
     /// caret state. If this await is cancelled, Drop retries the idempotent cleanup.
     pub(super) async fn restore(mut self) {
+        if let Some(session) = self.overlay.as_ref() {
+            overlay::restore_after_capture(session).await;
+            self.overlay = None;
+        }
         self.masks.restore().await;
         restore(&self.worlds).await;
         self.worlds.clear();
@@ -185,7 +201,11 @@ impl ScreenshotPreparation {
 
 impl Drop for ScreenshotPreparation {
     fn drop(&mut self) {
-        if self.worlds.is_empty() && self.masks.is_empty() && self.capture.is_none() {
+        if self.worlds.is_empty()
+            && self.masks.is_empty()
+            && self.capture.is_none()
+            && self.overlay.is_none()
+        {
             return;
         }
         let Ok(runtime) = Handle::try_current() else {
@@ -195,10 +215,14 @@ impl Drop for ScreenshotPreparation {
         let queue = self.queue.take();
         let mut masks = mem::take(&mut self.masks);
         let capture = self.capture.take();
+        let overlay = self.overlay.take();
         drop(runtime.spawn(async move {
             // A second screenshot must not replace the first one's cleanup callback while
             // restoration is still pending on a renderer.
             let _queue = queue;
+            if let Some(session) = overlay {
+                overlay::restore_after_capture(&session).await;
+            }
             masks.restore().await;
             restore(&worlds).await;
             if let Some(capture) = capture {
@@ -257,6 +281,7 @@ mod tests {
             queue: Some(Arc::clone(&queue).lock_owned().await),
             masks: ScreenshotMasks::default(),
             capture: None,
+            overlay: None,
         };
         drop(preparation);
         task::yield_now().await;

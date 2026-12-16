@@ -310,6 +310,8 @@ async fn desktop_lists_only_run_and_describes_available_methods() -> anyhow::Res
                         (REQUEST_HELP_TOOL_NAME, "neo.requestHelp", help.is_enabled()),
                         (AWAIT_HELP_TOOL_NAME, "neo.awaitHelp", help.is_enabled()),
                         (PURSUE_TOOL_NAME, "neo.pursue", fast && worker.is_some()),
+                        (SAVE_SKILL_TOOL_NAME, "neo.saveSkill", true),
+                        (MARK_SKILL_RUN_TOOL_NAME, "neo.markSkillRun", true),
                     ] {
                         assert!(service.get_tool(tool).is_none());
                         assert_eq!(description.matches(method).count(), usize::from(offered));
@@ -502,6 +504,45 @@ async fn await_human_help_reports_the_hand_back_note_and_clears_it() -> anyhow::
     );
     assert_eq!(structured["page"], 5000000000i64);
     assert!(call.state.help.get(&session_id).await.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_end_releases_unattended_help_and_rejects_late_takeover() -> anyhow::Result<()> {
+    let call = desktop_playwright_call("run", json!({})).await?;
+    let service = ClawMcpService::new(call.state.clone());
+    let started = service
+        .ensure_session_started(SessionId::new("help-end"))
+        .await?;
+    let session = &started.session;
+    let params = || HelpOpenParams {
+        request_id: "help-end".to_string(),
+        reason: "Sign in".to_string(),
+        details: None,
+        resume_hint: None,
+        kind: None,
+        browser_tab_id: Some(104),
+        url: None,
+        title: None,
+    };
+    let help = &call.state.help;
+    assert!(
+        help.open_live(session.id(), &session.child_token(), params())
+            .await
+            .is_some()
+    );
+    assert!(
+        call.state
+            .sessions
+            .remove(session.id(), "closed", None)
+            .await?
+    );
+    assert!(help.get(session.id()).await.is_none());
+    assert!(
+        help.open_live(session.id(), &session.child_token(), params())
+            .await
+            .is_none()
+    );
     Ok(())
 }
 
