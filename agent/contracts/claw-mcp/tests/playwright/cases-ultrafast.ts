@@ -499,6 +499,12 @@ export async function runSkill(ctx: CaseContext, example: string) {
   books.saved.length = 0
   books.opened.length = 0
   await visit('playwright', async (mcp) => {
+    // /system/ready covers the SDK and browser. The plan gate refreshes
+    // flow instructions in the background on each surface switch.
+    await waitUntil(
+      async () => (await skill()).includes('## Make it fast again'),
+      'the Playwright rewrite instructions',
+    )
     const guide = await skill()
     expectPersonalEdits(guide)
     expect(guide).toContain('## Make it fast again')
@@ -539,6 +545,10 @@ export async function runSkill(ctx: CaseContext, example: string) {
       reason: 'dialect_mismatch',
     })
     expect(result.structuredContent?.next).not.toContain('save_skill')
+    await waitUntil(
+      async () => !(await skill()).includes('## Run it fast'),
+      'the catalog to remove Playwright flow instructions',
+    )
     const rollback = await skill()
     expect(rollback).toContain('browseros-run: playwright')
     expectPersonalEdits(rollback)
@@ -548,6 +558,10 @@ export async function runSkill(ctx: CaseContext, example: string) {
     expect(books.saved).toEqual([])
   })
   await visit('playwright', async (mcp, server) => {
+    await waitUntil(
+      async () => (await skill()).includes('## Run it fast'),
+      'the restored Playwright flow instructions',
+    )
     expect(await skill()).toBe(guide)
     // Suspend only the inner flow's result page. Release it after Stop so a
     // detached flow continuing in the background would save Solaris.
