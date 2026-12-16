@@ -1840,6 +1840,77 @@ mod tests {
         assert_eq!(super::sync_learned_notes(&body, &[]), examples);
     }
 
+    #[test]
+    fn legacy_notes_preserve_every_steps_heading_the_reader_accepts() {
+        for indent in ["    ", "     ", "        ", "\t"] {
+            let suffix =
+                format!("{indent}## Steps\r\n1. Old call.  \r\n   More.\r\n## Personal\r\nCafé");
+            for prior in ["- Old.\r\n", "- Old.\r\n\r\n", "Old.\r\n\r\n", "\r\n"] {
+                let body = format!("## Learned from past runs\r\n{prior}{suffix}");
+                assert_eq!(prose_steps(&body), ["Old call."]);
+                assert_eq!(super::sync_learned_notes(&body, &[]), suffix);
+                let saved = super::sync_learned_notes(&body, &["New.".into()]);
+                assert_eq!(
+                    saved,
+                    format!("## Learned from past runs\r\n- New.\r\n{suffix}")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_notes_keep_peer_and_parent_sections_but_skip_fenced_examples() {
+        for heading in [
+            "# My data",
+            "##\tMy data",
+            "My data\r\n------",
+            "My data\r\n======",
+            "      ## My data",
+        ] {
+            let suffix = format!("{heading}\r\nKeep this.\t \r\n## Steps\r\n1. Old call.");
+            let body = format!(
+                "## Learned from past runs\r\n- Old.\r\n~~~md\r\n    ## Example\r\n~~~\r\n\r\n{suffix}"
+            );
+            assert_eq!(super::sync_learned_notes(&body, &[]), suffix);
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_notes_reject_ambiguous_edits_before_writing() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let name = "neo-shop";
+        let service = skill_service(dir.path()).await?;
+        let view = service
+            .upsert(create(name, 1, super::SkillOrigin::Agent))
+            .await?;
+        let path = &view.model.body_path;
+        let original = tokio::fs::read_to_string(path).await?;
+        let service = service.with_playwright_run(true);
+        for tail in [
+            "## Learned from past runs\n- A\n## Custom\nKeep.\n## Learned from past runs\n- B\n",
+            "## Learned from past runs\n- A\n~~~md\n## Steps\n1. Keep.\n",
+        ] {
+            let body = format!("{original}\n{tail}");
+            tokio::fs::write(path, &body).await?;
+            let mut edit = create(name, 0, super::SkillOrigin::Agent);
+            edit.description = "Changed".into();
+            edit.learned_notes = vec!["New.".into()];
+            let result = service
+                .upsert_sections(
+                    edit,
+                    super::SuppliedSections {
+                        steps: false,
+                        learned_notes: true,
+                    },
+                    || Ok(()),
+                )
+                .await;
+            assert_eq!(tokio::fs::read_to_string(path).await?, body);
+            assert!(result.is_err_and(|e| e.to_string().contains("ambiguous")));
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn only_replacement_steps_switch_an_old_skill_to_playwright() -> anyhow::Result<()> {
         use crate::services::flow::{FlowStatus, new_row};
