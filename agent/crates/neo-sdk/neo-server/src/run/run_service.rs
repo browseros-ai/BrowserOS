@@ -266,6 +266,8 @@ impl RunService {
         setting: TabsScope,
     ) {
         let RunRequest {
+            #[cfg(feature = "hosted-run")]
+            host,
             code,
             timeout,
             meta,
@@ -294,32 +296,29 @@ impl RunService {
                 self.tabs.touched(page, seen);
             }
         }
-        let RunMeta {
-            request_id,
-            task_id,
-            host_data,
-            access,
-            withheld,
-            trace,
-        } = meta;
-        let view = view.withholding(withheld);
-        let telemetry = self.start_telemetry(handle.id(), task_id.as_ref(), trace.as_ref());
+        let view = view.withholding(meta.withheld);
+        let telemetry =
+            self.start_telemetry(handle.id(), meta.task_id.as_ref(), meta.trace.as_ref());
         let (run, guard) = RunCtx::start(
             &self.dispatcher,
             RunStart {
                 id: handle.id(),
                 code: code.clone(),
-                request_id: request_id.clone(),
-                task_id,
-                host_data: host_data.map(HostData::into_value),
+                request_id: meta.request_id.clone(),
+                task_id: meta.task_id,
+                host_data: meta.host_data.map(HostData::into_value),
                 view,
                 deadline: Instant::now() + timeout.get(),
                 default_page: page.clone(),
                 tabs_scope: setting,
-                access,
+                access: meta.access,
                 telemetry,
             },
         );
+        #[cfg(feature = "hosted-run")]
+        if let Some(host) = host {
+            host.install(&run);
+        }
         #[cfg(test)]
         self.crash_if_asked();
         let script = async {
@@ -382,7 +381,7 @@ impl RunService {
             &self.tabs,
         );
         let reply = Arc::new(reply);
-        guard.finish(reply.trace_end(request_id.as_ref()));
+        guard.finish(reply.trace_end(meta.request_id.as_ref()));
         ticket.finish(reply);
     }
 

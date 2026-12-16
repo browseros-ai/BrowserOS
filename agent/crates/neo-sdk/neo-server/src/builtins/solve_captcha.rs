@@ -12,8 +12,8 @@ use neo_trace::Effect;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::captcha_claims::{self, CaptchaClaims};
 use super::captcha_solve;
+use super::page_claims::PageClaims;
 use crate::dispatch::{
     ErrorCode, LeafError, Listing, Method, MethodSpec, OpCtx, OperationError, PageTarget,
     RegistryBuilder, RegistryError,
@@ -36,7 +36,7 @@ const NO_KEY: &str = "this Neo has no CAPTCHA provider key, so neo.solveCaptcha 
 pub(crate) fn solve_captcha(
     builder: &mut RegistryBuilder,
     solver: Option<Arc<CaptchaSolver>>,
-    claims: Arc<CaptchaClaims>,
+    claims: Arc<PageClaims>,
 ) -> Result<(), RegistryError> {
     builder.define(SolveCaptcha { solver, claims })
 }
@@ -51,7 +51,7 @@ struct SolveCaptcha {
     /// `None` without a provider key.
     solver: Option<Arc<CaptchaSolver>>,
     /// Shared with the door's rules, where the same claims refuse other writes to the page.
-    claims: Arc<CaptchaClaims>,
+    claims: Arc<PageClaims>,
 }
 
 #[derive(Deserialize)]
@@ -107,7 +107,7 @@ impl Method for SolveCaptcha {
         let _claim = self
             .claims
             .try_claim(page.tab, op.id())
-            .map_err(|holder| LeafError::definite(captcha_claims::busy(holder)))?;
+            .map_err(LeafError::definite)?;
         // A tab that closed since the door resolved it fails here, with nothing sent.
         op.race(op.run().view().page(op.core_page()?.clone()))
             .await?;

@@ -1,17 +1,18 @@
 //! The SDK's own JavaScript executor for a Rust host.
 
+use std::mem;
 use std::sync::Arc;
 
 use browseros_core::{NativeCapabilities, WithheldFeatures};
-use neo_trace::{BlobId, KeptFile, OperationFilter, OperationRow, RunId};
+use neo_trace::{BlobId, KeptFile, OperationFilter, OperationRow, RunId, TaskId};
 use rmcp::model::{CallToolResult, JsonObject, Tool};
 use serde_json::Value;
 use tokio_util::task::AbortOnDropHandle;
 
 use super::hosted_stack::{Host, HostedStack};
-use super::{EmbeddedOptions, HostedError, HostedRuntime};
+use super::{EmbeddedOptions, HostBinding, HostHandler, HostMethod, HostedError, HostedRuntime};
 use crate::App;
-use crate::browser::{BrowserLink, TabRegistry};
+use crate::browser::{BrowserLink, RunScope, TabRegistry};
 use crate::mcp::{self, RunTool};
 use crate::run::RunMeta;
 
@@ -20,6 +21,7 @@ use crate::run::RunMeta;
 pub struct EmbeddedEngine {
     runtime: HostedRuntime,
     tool: Tool,
+    methods: Arc<[HostMethod]>,
 }
 
 impl EmbeddedEngine {
@@ -33,20 +35,34 @@ impl EmbeddedEngine {
 
     pub(super) async fn start_on(
         cdp_port: u16,
-        options: EmbeddedOptions,
+        mut options: EmbeddedOptions,
         link: impl FnOnce(NativeCapabilities, Arc<TabRegistry>) -> Arc<BrowserLink> + Send + 'static,
     ) -> Result<Self, HostedError> {
+        let methods: Arc<[HostMethod]> = mem::take(&mut options.host_methods).into();
+        let registered = Arc::clone(&methods);
         let runtime = HostedRuntime::launch(App::embedded_runtime, async move {
             let policy = match &options.settings {
                 Value::Null => b"{}".to_vec(),
                 settings => serde_json::to_vec(settings).map_err(HostedError::from_error)?,
             };
             let config = options.config(cdp_port)?;
-            HostedStack::start_with_config(Host::Embedded(policy), config, link).await
+            HostedStack::start_with_config(
+                Host::Embedded {
+                    policy,
+                    methods: registered,
+                },
+                config,
+                link,
+            )
+            .await
         })
         .await?;
         let tool = RunTool::new(runtime.stack.dispatcher.registry()).tool();
-        Ok(Self { runtime, tool })
+        Ok(Self {
+            runtime,
+            tool,
+            methods,
+        })
     }
 
     /// The same frozen registry, description and schema as the SDK listener.
@@ -78,11 +94,42 @@ impl EmbeddedEngine {
         host_data: Value,
         withheld: WithheldFeatures,
     ) -> Result<CallToolResult, HostedError> {
+        self.execute(arguments, task, host_data, withheld, None)
+            .await
+    }
+
+    /// Runs with the embedding application's methods, bound to this call alone.
+    pub async fn run_with_host(
+        &self,
+        arguments: JsonObject,
+        task: Option<&str>,
+        host_data: Value,
+        withheld: WithheldFeatures,
+        host: Arc<dyn HostHandler>,
+    ) -> Result<CallToolResult, HostedError> {
+        let root = TaskId::parse(host.task_family()).map_err(HostedError::from_error)?;
+        let binding = HostBinding {
+            handler: host,
+            methods: Arc::clone(&self.methods),
+            scope: RunScope::Family(root),
+        };
+        self.execute(arguments, task, host_data, withheld, Some(binding))
+            .await
+    }
+
+    async fn execute(
+        &self,
+        arguments: JsonObject,
+        task: Option<&str>,
+        host_data: Value,
+        withheld: WithheldFeatures,
+        host: Option<HostBinding>,
+    ) -> Result<CallToolResult, HostedError> {
         self.ready()?;
         let stack = Arc::clone(&self.runtime.stack);
         let meta = RunMeta::embedded(task, host_data, withheld);
         let waiter = self.runtime.handle().spawn(async move {
-            let reply = mcp::run_tool(&stack.service, Some(arguments), meta).await;
+            let reply = mcp::run_tool(&stack.service, Some(arguments), meta, host).await;
             RunTool::result(&reply)
         });
         AbortOnDropHandle::new(waiter)

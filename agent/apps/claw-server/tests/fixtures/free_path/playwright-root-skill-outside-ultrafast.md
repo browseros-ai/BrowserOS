@@ -37,8 +37,8 @@ The realm is QuickJS, with no Node imports, fetch, or DOM globals. `page.evaluat
 
 ## Human help
 
-If `request_human_help` is listed, use it for a sign-in, one-time code, captcha, account choice, or human approval. Pass `page.tabId` as page and a short reason.
-While the status is `waiting`, call `await_human_help` and leave the page alone. Resume only on `resolved`; stop on `cancelled` or `timed_out`.
+If the `run` description lists `neo.requestHelp`, use `return await neo.requestHelp({ page, reason })` for a sign-in, one-time code, captcha, account choice or human approval. Pass your Playwright Page and a short reason.
+While the status is `waiting`, call `return await neo.awaitHelp()` in another run and leave the page alone. Resume only on `resolved`. Stop on `cancelled` or `timed_out`.
 If human help is unavailable, ask in chat and stop work on that page.
 
 ## Recipes and connection failures

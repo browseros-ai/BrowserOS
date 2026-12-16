@@ -1,7 +1,7 @@
 /**
- * Behavioral contract for the Rust server's `/mcp` surface. Every case drives
- * the production entrypoint over real HTTP with a real BrowserOS attached and
- * asserts observable tool behavior only.
+ * Behavioral contract for the Rust server over HTTP and stdio with BrowserOS
+ * attached. The Pursue case uses the same router with a local billing gateway
+ * and decisions worker.
  *
  * Cases run sequentially against one suite-owned browser profile. The runner
  * closes tabs between cases, including tabs opened by scripts that fail.
@@ -40,6 +40,7 @@ export interface ContractCase {
 
 import { coverageCases } from './cases-coverage'
 import { embeddedCases } from './cases-embedded'
+import { helpCases } from './cases-help'
 import { neoRunCases } from './cases-neo-run'
 import { playwrightRunCases } from './cases-playwright-run'
 import { recipeCases } from './cases-recipes'
@@ -48,6 +49,7 @@ import { transportCases } from './cases-transport'
 export const contractCases: ContractCase[] = [
   ...recipeCases,
   ...transportCases,
+  ...helpCases,
   ...neoRunCases,
   ...embeddedCases,
   ...playwrightRunCases,

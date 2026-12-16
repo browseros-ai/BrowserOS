@@ -11,7 +11,7 @@ use crate::{
     ids::DispatchId,
     services::{
         audit::AuditEvent,
-        neo::{OperationOutcome, RunOperation, RunOutcome},
+        neo::{OperationOutcome, RunOperation},
     },
 };
 use browseros_core::TabId;
@@ -62,40 +62,47 @@ impl PendingSteps {
 pub(in crate::api::mcp::service::playwright) async fn prepare(
     state: &AppState,
     started: &StartedSession,
-    outcome: &RunOutcome,
     operations: &[RunOperation],
     parent: &DispatchId,
 ) -> PendingSteps {
     let began = std::time::Instant::now();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
     let cancel = started.session.child_token();
-    let mut notes = Vec::new();
-    // Bound projection and publication together. A congested audit queue or
-    // session shutdown must not hold a completed SDK reply indefinitely.
-    let projection = async {
-        let mut events = Vec::new();
-        // Tab claims have already reconciled the SDK's holders. Only execution
-        // metadata selects affected tabs; the ownership lookup never gates access.
-        notes = foreign_write_notice(state, started, operations)
+    // A stopped run can no longer refresh the browser. Preserve its audit rows even
+    // when cancellation or a slow link cuts the optional page metadata short.
+    let enrichment = async {
+        let notes = foreign_write_notice(state, started, operations)
             .await
             .into_iter()
             .collect();
-        let browser = state.browser.session().await;
-        if let Some(browser) = &browser {
-            // The SDK navigates on another CDP connection. Refresh the host's
-            // cached URLs once before reducing them to host names.
+        let mut pages = BTreeMap::new();
+        if !operations.is_empty()
+            && let Some(browser) = state.browser.session().await
+        {
             let _ = browser.pages.list().await;
+            for tab in operations
+                .iter()
+                .filter_map(|op| op.tab_id)
+                .collect::<BTreeSet<_>>()
+            {
+                if let Some(page) = browser.pages.get_info_by_tab(TabId(tab)).await {
+                    pages.insert(tab, (i64::from(page.page_id.0), site_host(&page.url)));
+                }
+            }
         }
-        for operation in projected_operations(operations) {
-            let page = match (&browser, operation.tab_id) {
-                (Some(browser), Some(tab)) => browser.pages.get_info_by_tab(TabId(tab)).await,
-                _ => None,
-            };
-            let page_id = page.as_ref().map(|page| i64::from(page.page_id.0));
-            // Skill drafts need a site, but SDK audit rows must never retain a
-            // path, query, title or script value. Read only the host's registry.
-            let site_host = page.as_ref().and_then(|page| site_host(&page.url));
-            let event = AuditEvent::without_preview(RecordToolDispatchInput {
+        (notes, pages)
+    };
+    let (notes, pages) = tokio::select! {
+        biased;
+        () = cancel.cancelled() => Default::default(),
+        result = tokio::time::timeout_at(deadline, enrichment) => result.unwrap_or_default(),
+    };
+    let events = projected_operations(operations)
+        .map(|operation| {
+            let page = operation.tab_id.and_then(|tab| pages.get(&tab));
+            let page_id = page.map(|(id, _)| *id);
+            let site_host = page.and_then(|(_, site)| site.as_deref());
+            AuditEvent::without_preview(RecordToolDispatchInput {
                 agent_id: started.session.convo_id().as_str().to_owned(),
                 slug: started.session.agent().slug().to_owned(),
                 agent_label: started.agent_label.clone(),
@@ -109,12 +116,14 @@ pub(in crate::api::mcp::service::playwright) async fn prepare(
                 // The cockpit reads positional arguments as a script call.
                 // Preserve that shape without storing the script's values.
                 args_json: json!(["[redacted]"]).to_string(),
-                result_meta: json!({
-                    "isError": matches!(operation.outcome, Some(OperationOutcome::Error)),
-                    "cancelled": matches!(operation.outcome, Some(OperationOutcome::Cancelled)),
-                    "siteHost": site_host,
-                })
-                .to_string(),
+                result_meta: operation.host_meta.clone().unwrap_or_else(|| {
+                    json!({
+                        "isError": matches!(operation.outcome, Some(OperationOutcome::Error)),
+                        "cancelled": matches!(operation.outcome, Some(OperationOutcome::Cancelled)),
+                        "siteHost": site_host,
+                    })
+                    .to_string()
+                }),
                 duration_ms: operation.duration_ms.unwrap_or(0).max(0),
                 created_at: Some(operation.started_at),
                 dispatch_id: DispatchId::new(),
@@ -123,23 +132,10 @@ pub(in crate::api::mcp::service::playwright) async fn prepare(
                 tool_input_token_estimate: 0,
                 tool_output_token_estimate: 0,
                 token_estimator_version: TOKEN_ESTIMATOR_VERSION,
-            });
-            events.push(event);
-        }
-        events
-    };
-    let events = tokio::select! {
-        biased;
-        () = cancel.cancelled() => Vec::new(),
-        result = tokio::time::timeout_at(deadline, projection) => {
-            result.unwrap_or_else(|_| {
-                tracing::warn!("SDK child audit projection timed out");
-                Vec::new()
             })
-        }
-    };
+        })
+        .collect();
     tracing::debug!(
-        run_id = outcome.run_id,
         elapsed_us = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX),
         "SDK run steps projection completed"
     );

@@ -7,8 +7,8 @@ use std::time::Instant;
 use browseros_core::TabId;
 use neo_telemetry::OpSettled;
 use neo_trace::{
-    Delivery, Effect, EpochMillis, OperationEnded, OperationId, OperationKind, OperationSite,
-    OperationStarted, Outcome, PageState, TraceSink, Values,
+    Delivery, Effect, EpochMillis, ErrorRecord, OperationEnded, OperationId, OperationKind,
+    OperationSite, OperationStarted, Outcome, PageState, TraceSink, Values,
 };
 use serde_json::Value;
 use tokio::sync::oneshot;
@@ -143,6 +143,27 @@ pub(super) enum Settled {
 }
 
 impl Settlement {
+    /// The caller receives the full answer. Host operations retain only a verdict because
+    /// either a value or an error message can repeat the private argument.
+    fn recorded_answer(
+        &self,
+        kind: OperationKind,
+        id: OperationId,
+    ) -> (Option<Value>, Option<ErrorRecord>) {
+        match &self.result {
+            Settled::Value(_) if kind == OperationKind::HostCall => (None, None),
+            Settled::Value(value) => (Some(value.clone()), None),
+            Settled::Failed(error) => {
+                let mut record = error.record(self.retryable, Some(id));
+                if kind == OperationKind::HostCall {
+                    "[redacted]".clone_into(&mut record.message);
+                }
+                (None, Some(record))
+            }
+            Settled::Retired(_) => (None, None),
+        }
+    }
+
     /// The delivery table. Not sent is `not_sent`, whatever happened. Sent and answered is
     /// `done`; sent and unanswered is `unknown`. Stops, panics and drops are always unanswered,
     /// and so is a leaf error that did not say. Retrying is safe when nothing was sent or the
@@ -225,7 +246,12 @@ impl OperationGuard {
             name,
             kind: spec.record,
             effect: spec.effect,
-            args,
+            // Host inputs can contain account details and values for private fills.
+            args: if spec.record == OperationKind::HostCall {
+                Value::Null
+            } else {
+                args
+            },
             at: EpochMillis::now(),
         };
         let unsent = match tab {
@@ -335,11 +361,7 @@ fn settle(
     let pumped = state.after_pump();
     let settlement = Settlement::decide(sent_at.is_some(), &spec, ending);
     log_notes(&trace, &state, &spec, id, tab);
-    let (result, error) = match &settlement.result {
-        Settled::Value(value) => (Some(value.clone()), None),
-        Settled::Failed(error) => (None, Some(error.record(settlement.retryable, Some(id)))),
-        Settled::Retired(_) => (None, None),
-    };
+    let (result, error) = settlement.recorded_answer(spec.record, id);
     // The host's private typing keeps no page facts at all, on the record or in the reply: a
     // form that submits by GET on its last character puts the typed value in the address, and a
     // page can echo it into its title (protected-fill ruling R13). Its tab is enough to find it.
@@ -351,15 +373,14 @@ fn settle(
         | OperationKind::HostCall => pages,
     };
     let page_after = match spec.record {
-        OperationKind::Protected => tab.map(|tab| PageState {
+        OperationKind::Protected | OperationKind::HostCall => tab.map(|tab| PageState {
             tab_id: Some(tab),
             url: None,
             title: None,
         }),
-        OperationKind::Builtin
-        | OperationKind::Defined
-        | OperationKind::Next { .. }
-        | OperationKind::HostCall => recorded_page_state(&pages, tab),
+        OperationKind::Builtin | OperationKind::Defined | OperationKind::Next { .. } => {
+            recorded_page_state(&pages, tab)
+        }
     };
     // The op's one telemetry report, from the values its record gets. Before the reply wakes the
     // script, so a run that fails on this op's error ends after telemetry has it, and that error

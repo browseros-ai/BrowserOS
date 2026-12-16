@@ -240,9 +240,17 @@ impl PageDriver {
         let Some(index) = index else {
             return Err(ActError::NotOffered(what));
         };
-        let result = dispatch_tool_call(self.call_to(index, args))
-            .await
-            .map_err(|error| ActError::Unreachable(error.to_string()))?;
+        let call = self.call_to(index, args);
+        // The SDK can drop its handler mid-action. Let the cancelled dispatch finish
+        // its observers and release the session registration even after that drop.
+        let result = if self.state.config.serves_playwright_run() {
+            tokio::spawn(dispatch_tool_call(call))
+                .await
+                .map_err(|error| ActError::Unreachable(error.to_string()))?
+        } else {
+            dispatch_tool_call(call).await
+        }
+        .map_err(|error| ActError::Unreachable(error.to_string()))?;
         let text = first_text(&result);
         if result.is_error.unwrap_or(false) {
             return Err(if covered_or_gone(&text) {

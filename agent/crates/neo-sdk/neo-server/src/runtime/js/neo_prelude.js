@@ -839,7 +839,23 @@
       })
     }
 
+    const host = {}
+    for (const [name, field] of init?.hostMethods ?? []) {
+      host[name.slice('neo.'.length)] = async (argument = null) => {
+        if (field === null) return invoke(name, { input: argument })
+        const { [field]: page, ...input } = argument ?? {}
+        if (page !== runPage && !context._knownPages().includes(page)) {
+          throw refuse(
+            name,
+            'invalid_input',
+            `${name}: ${field} must be a Page`,
+          )
+        }
+        return invoke(name, { page, input })
+      }
+    }
     return Object.freeze({
+      ...host,
       createTask: async (name) =>
         Task._from(
           await invoke('neo.createTask', name === undefined ? {} : { name }),

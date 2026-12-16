@@ -7,7 +7,7 @@ use neo_http::Settings;
 use neo_jev::Jev;
 
 use super::{
-    CaptchaClaims, PlaywrightFacade, host_fill, jev_helpers, neo_cdp, neo_tasks, playwright_ops,
+    PageClaims, PlaywrightFacade, host_fill, jev_helpers, neo_cdp, neo_tasks, playwright_ops,
     solve_captcha,
 };
 use crate::dispatch::{Policy, RegistryBuilder, RegistryError};
@@ -22,8 +22,8 @@ pub(crate) struct BuiltinDeps {
     /// `NEO_JEV_KEY_FILE` were configured, in which case the Jev helpers stay unlisted and fail
     /// `host / jev_unavailable`.
     pub(crate) jev: Option<Arc<Jev>>,
-    /// The tabs solves hold, which the door's CAPTCHA busy rule reads too.
-    pub(crate) claims: Arc<CaptchaClaims>,
+    /// The tabs reserved by methods that control the page outside the dispatcher.
+    pub(crate) claims: Arc<PageClaims>,
     /// Live host settings read by Playwright operations.
     pub(crate) settings: Settings,
     /// neo-playwright's facade, which every Playwright op runs on.
@@ -53,7 +53,7 @@ pub(crate) fn builtin_set(
     solve_captcha::solve_captcha(builder, solver, claims)
 }
 
-/// The dispatcher's rules, in their fixed order: the takeover lock, then the CAPTCHA busy rule.
+/// The dispatcher's rules, in their fixed order: the takeover lock, then the page busy rule.
 /// An owner's lock outranks a solve's claim when both would refuse.
 ///
 /// app.rs builds the door with these, and so does the built-ins' test harness, so a test of how
@@ -61,7 +61,7 @@ pub(crate) fn builtin_set(
 #[must_use]
 pub(crate) fn door_rules(
     takeover: &Arc<TakeoverLock>,
-    claims: &Arc<CaptchaClaims>,
+    claims: &Arc<PageClaims>,
 ) -> Vec<Arc<dyn Policy>> {
     vec![
         Arc::clone(takeover) as Arc<dyn Policy>,

@@ -207,6 +207,12 @@ impl Session {
         old_label
     }
 
+    /// Task creation already reset the handoff. Applying a label after the script
+    /// must preserve any handoff that happened later in the same script.
+    pub(crate) async fn apply_sdk_label(&self, name: String) {
+        self.identity.rename(name).await;
+    }
+
     pub async fn take_rename_nudge(&self) -> Option<String> {
         self.identity.take_rename_nudge().await
     }

@@ -1,10 +1,13 @@
-//! MCP HTTP coverage for desktop servers that opt into the Playwright run.
+//! MCP transport coverage for desktop servers that opt into the Playwright run.
 //! The shared route fixtures leave the SDK disabled so initialization and refusal
 //! assertions do not depend on a live browser.
 
 use super::*;
 use claw_server::{api::mcp::ClawMcpService, config::Behavior};
 use rmcp::handler::server::ServerHandler;
+
+#[path = "discovery.rs"]
+mod discovery;
 
 async fn playwright_app() -> anyhow::Result<TestApp> {
     playwright_app_with_native(current_native()).await
@@ -100,7 +103,7 @@ async fn older_native_lists_and_teaches_no_profile_surface() -> anyhow::Result<(
             .collect::<Vec<_>>();
         assert!(!names.contains(&"browser_profiles"), "{native}: {names:?}");
         assert!(!names.contains(&"browser_target"), "{native}: {names:?}");
-        assert_eq!(names, ["run", "request_human_help", "await_human_help"]);
+        assert_eq!(names, ["run"]);
         for tool in tools {
             let description = tool["description"].as_str().unwrap_or_default();
             assert!(
@@ -140,8 +143,7 @@ async fn mcp_initialize_list_guard_audit_and_delete() -> anyhow::Result<()> {
         .iter()
         .filter_map(|tool| tool["name"].as_str())
         .collect();
-    let expected = vec!["run", "request_human_help", "await_human_help"];
-    assert_eq!(listed, expected);
+    assert_eq!(listed, ["run"]);
 
     let blocked = json!({
         "jsonrpc": "2.0",
@@ -239,7 +241,8 @@ async fn tests_that_turning_human_help_off_over_http_reaches_mcp_agents() -> any
         .ok_or_else(|| anyhow::anyhow!("missing instructions"))?;
     assert_playwright_instructions(&app, instructions);
     assert!(instructions.contains("ask in chat and stop work on that page"));
-    assert!(!instructions.contains("request_human_help"));
+    assert!(!instructions.contains("neo.requestHelp"));
+    assert!(!instructions.contains("neo.awaitHelp"));
     let session_id = headers
         .get("mcp-session-id")
         .and_then(|value| value.to_str().ok())
@@ -264,9 +267,7 @@ async fn tests_that_turning_human_help_off_over_http_reaches_mcp_agents() -> any
         .iter()
         .filter_map(|tool| tool["name"].as_str())
         .collect();
-    assert!(listed.contains(&"run"), "{listed:?}");
-    assert!(!listed.contains(&"request_human_help"), "{listed:?}");
-    assert!(!listed.contains(&"await_human_help"), "{listed:?}");
+    assert_eq!(listed, ["run"]);
 
     let ask = json!({
         "jsonrpc": "2.0",
@@ -290,7 +291,7 @@ async fn tests_that_turning_human_help_off_over_http_reaches_mcp_agents() -> any
     assert!(
         body["result"]["content"][0]["text"]
             .as_str()
-            .is_some_and(|text| text.contains("turned off")),
+            .is_some_and(|text| text.contains("neo.requestHelp")),
         "call body: {body:?}"
     );
     Ok(())
@@ -349,7 +350,7 @@ async fn run_skill_is_refused_even_for_a_skill_with_a_verified_flow() -> anyhow:
 }
 
 #[tokio::test]
-async fn tests_that_explicit_grouping_never_sends_the_cleanup_tip() -> anyhow::Result<()> {
+async fn explicit_grouping_omits_the_cleanup_tip_when_run_is_unavailable() -> anyhow::Result<()> {
     use claw_server::config::TabGrouping;
     let app = test_app_with_behavior(
         49337,
@@ -374,25 +375,35 @@ async fn tests_that_explicit_grouping_never_sends_the_cleanup_tip() -> anyhow::R
     let reply = stateless_mcp_request(
         &app.router,
         "tools/call",
-        json!({ "name": "await_human_help", "arguments": {} }),
+        json!({ "name": "run", "arguments": { "code": "return 1" } }),
         Some("Codex"),
     )
     .await?;
-    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
     let text = reply["result"]["content"].to_string();
+    assert!(
+        text.contains("Playwright engine has not been started"),
+        "{reply}"
+    );
     assert!(!text.contains("tab group"), "{reply}");
     Ok(())
 }
 
 #[tokio::test]
-async fn mcp_tool_calls_are_counted_for_the_day() -> anyhow::Result<()> {
+async fn daily_counts_include_runs_and_exclude_retired_tools() -> anyhow::Result<()> {
     let app = playwright_app().await?;
     let started_ms = epoch_ms()?;
-    for name in ["await_human_help", "await_human_help", "request_human_help"] {
+    for name in [
+        "run",
+        "run",
+        "await_human_help",
+        "request_human_help",
+        "pursue",
+    ] {
         stateless_mcp_request(
             &app.router,
             "tools/call",
-            json!({ "name": name, "arguments": {} }),
+            json!({ "name": name, "arguments": { "code": "return 1" } }),
             Some("Codex"),
         )
         .await?;
@@ -406,12 +417,12 @@ async fn mcp_tool_calls_are_counted_for_the_day() -> anyhow::Result<()> {
     let (mut calls, mut error_calls) = (0, 0);
     for day in days {
         for count in app.state.tool_calls_daily.counts(&day).await? {
-            assert!(["await_human_help", "request_human_help"].contains(&count.tool_name.as_str()));
+            assert_eq!(count.tool_name, "run");
             calls += count.calls;
             error_calls += count.error_calls;
         }
     }
-    assert_eq!((calls, error_calls), (3, 1));
+    assert_eq!((calls, error_calls), (2, 2));
     Ok(())
 }
 
@@ -427,14 +438,14 @@ async fn mcp_stateless_product_precedence_fallback_and_reuse() -> anyhow::Result
         (Some("custom-mcp-proxy"), None, "custom-mcp-proxy/task"),
         (None, None, "agent/task"),
     ] {
-        let mut arguments = json!({});
+        let mut arguments = json!({"code": "return 1"});
         if let Some(name) = declared {
             arguments["agentName"] = json!(name);
         }
         let body = stateless_mcp_request(
             &app.router,
             "tools/call",
-            json!({ "name": "await_human_help", "arguments": arguments }),
+            json!({ "name": "run", "arguments": arguments }),
             reported,
         )
         .await?;
@@ -447,14 +458,21 @@ async fn mcp_stateless_product_precedence_fallback_and_reuse() -> anyhow::Result
     let first = stateless_mcp_request(
         &app.router,
         "tools/call",
-        json!({ "name": "await_human_help", "arguments": { "agentName": "cld-messaging" } }),
+        json!({ "name": "run", "arguments": { "code": "return 1", "agentName": "cld-messaging" } }),
         Some("Claude Code"),
     )
     .await?;
     let handle = first["result"]["_meta"]["com.browseros.neo/session"].clone();
     for reported in [None, Some("codex-mcp-client")] {
-        let reused = stateless_mcp_request(&app.router, "tools/call",
-            json!({ "name": "await_human_help", "arguments": { "session": handle, "agentName": "different-worker" } }), reported).await?;
+        let reused = stateless_mcp_request(
+            &app.router,
+            "tools/call",
+            json!({ "name": "run", "arguments": {
+                "code": "return 1", "session": handle, "agentName": "different-worker"
+            } }),
+            reported,
+        )
+        .await?;
         let session = session_from_result(&app, &reused).await?;
         assert_eq!(
             claw_server::api::mcp::naming::session_group_title(&session, "task"),
@@ -500,7 +518,7 @@ async fn mcp_declared_product_survives_profile_resolution_and_reuse() -> anyhow:
     let first = stateless_mcp_request(
         &app.router,
         "tools/call",
-        json!({ "name": "await_human_help", "arguments": { "agentName": "Codex" } }),
+        json!({ "name": "run", "arguments": { "code": "return 1", "agentName": "Codex" } }),
         Some("unknown-proxy"),
     )
     .await?;
@@ -525,7 +543,7 @@ async fn mcp_declared_product_survives_profile_resolution_and_reuse() -> anyhow:
     let reused = stateless_mcp_request(
         &app.router,
         "tools/call",
-        json!({ "name": "await_human_help", "arguments": { "session": handle, "agentName": "claude" } }),
+        json!({ "name": "run", "arguments": { "code": "return 1", "session": handle, "agentName": "claude" } }),
         None,
     ).await?;
     assert_eq!(
@@ -658,14 +676,14 @@ async fn mcp_stateless_metadata_names_session_without_agent_argument() -> anyhow
                         "name": "codex-mcp-client", "version": "1.0"
                     }
                 },
-                "name": "await_human_help",
-                "arguments": {}
+                "name": "run",
+                "arguments": { "code": "return 1" }
             }
         })),
         &[
             ("mcp-protocol-version", "2026-07-28"),
             ("mcp-method", "tools/call"),
-            ("mcp-name", "await_human_help"),
+            ("mcp-name", "run"),
         ],
     )
     .await?;
@@ -680,6 +698,22 @@ async fn mcp_stateless_metadata_names_session_without_agent_argument() -> anyhow
     Ok(())
 }
 
+fn retired_host_calls() -> [(&'static str, Value, &'static str); 3] {
+    [
+        (
+            "request_human_help",
+            json!({"page":7,"reason":"Sign in"}),
+            "neo.requestHelp",
+        ),
+        ("await_human_help", json!({}), "neo.awaitHelp"),
+        (
+            "pursue",
+            json!({"page":7,"goal":"Find the cart"}),
+            "neo.pursue",
+        ),
+    ]
+}
+
 #[tokio::test]
 async fn desktop_cached_tools_are_refused_before_a_stateless_session_starts() -> anyhow::Result<()>
 {
@@ -687,10 +721,7 @@ async fn desktop_cached_tools_are_refused_before_a_stateless_session_starts() ->
     let catalog: std::collections::BTreeMap<String, Vec<String>> =
         serde_json::from_str(include_str!("../fixtures/desktop-actions.json"))?;
     for name in catalog.keys() {
-        if matches!(
-            name.as_str(),
-            "run" | "request_human_help" | "await_human_help" | "pursue"
-        ) {
+        if name == "run" {
             continue;
         }
         let body = stateless_mcp_request(
@@ -745,7 +776,10 @@ async fn desktop_cached_tools_are_refused_before_a_stateless_session_starts() ->
             "neo.loadProfile",
         ),
         ("save_skill", json!({}), "neo.saveSkill"),
-    ] {
+    ]
+    .into_iter()
+    .chain(retired_host_calls())
+    {
         let body = stateless_mcp_request(
             &app.router,
             "tools/call",
@@ -779,17 +813,16 @@ async fn desktop_cached_tools_are_refused_before_a_stateless_session_starts() ->
 async fn task_name_names_only_hosted_sessions() -> anyhow::Result<()> {
     for app in [hosted_test_app().await?, playwright_app().await?] {
         let mode = app.state.config.mode;
-        let tool = if mode.is_hosted() {
-            "tabs"
+        let (tool, mut arguments) = if mode.is_hosted() {
+            ("tabs", json!({"action": "list"}))
         } else {
-            "await_human_help"
+            ("run", json!({"code": "return 1"}))
         };
+        arguments["taskName"] = json!("Invoice Processing");
         let first = stateless_mcp_request(
             &app.router,
             "tools/call",
-            json!({ "name": tool, "arguments": {
-                "action": "list", "taskName": "Invoice Processing"
-            } }),
+            json!({ "name": tool, "arguments": arguments }),
             Some("Claude Code"),
         )
         .await?;
@@ -805,12 +838,12 @@ async fn task_name_names_only_hosted_sessions() -> anyhow::Result<()> {
         let label = session.label().await;
         assert_eq!(label == "invoice-processing", mode.is_hosted(), "{mode:?}");
 
+        arguments["session"] = json!(handle);
+        arguments["taskName"] = json!("!!!");
         let rejected = stateless_mcp_request(
             &app.router,
             "tools/call",
-            json!({ "name": tool, "arguments": {
-                "action": "list", "session": handle, "taskName": "!!!"
-            } }),
+            json!({ "name": tool, "arguments": arguments }),
             Some("Claude Code"),
         )
         .await?;

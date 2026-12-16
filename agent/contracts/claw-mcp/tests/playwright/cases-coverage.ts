@@ -7,6 +7,8 @@ import { waitUntil } from '../helpers'
 import { McpSession } from '../mcp-client'
 import { startRustServer } from '../rust-server'
 import type { CaseContext, ContractCase } from './cases'
+import { awaitHelp, requestHelp } from './cases-help'
+import { pursue } from './cases-pursue'
 import { runValue } from './sdk-helpers'
 
 /** Setup binds variables for the ledger example. The observation can read
@@ -260,6 +262,13 @@ const guide = Bun.file(
 )
 export const coverageCases: ContractCase[] = []
 
+// These examples need another actor while the script is awaiting its result.
+const hostScenarios = new Map([
+  ['request_human_help', requestHelp],
+  ['await_human_help', awaitHelp],
+  ['pursue', pursue],
+])
+
 for (const [tool, rows] of Object.entries(ledger)) {
   for (const row of rows) {
     if (!['playwright', 'built-in', 'host-method'].includes(row.status)) {
@@ -272,6 +281,14 @@ for (const [tool, rows] of Object.entries(ledger)) {
       throw new Error(`Incomplete run coverage for ${tool}.${row.action}`)
     }
     const { snippet, method, example } = row
+    const host = hostScenarios.get(snippet)
+    if (host) {
+      coverageCases.push({
+        name: `coverage: ${tool} ${row.action} via ${method}`,
+        run: (ctx) => host(ctx, example),
+      })
+      continue
+    }
     const scenario = scenarios[snippet]
     if (!scenario) throw new Error(`Missing run scenario for ${snippet}`)
     coverageCases.push({

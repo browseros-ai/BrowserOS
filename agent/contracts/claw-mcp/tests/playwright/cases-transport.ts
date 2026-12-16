@@ -4,35 +4,125 @@
  * hygiene, session-id handling, DELETE teardown + audit tie-in.
  */
 
+import { expect } from 'bun:test'
+import assert from 'node:assert/strict'
+import { mkdtemp } from 'node:fs/promises'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline'
+import { Readable } from 'node:stream'
+import { findFreePort } from '../browser'
 import { apiGet, expectError, waitUntil } from '../helpers'
+import { statelessRequest } from '../mcp-client'
+import { RUST_BINARY, sandboxEnv, writeSidecar } from '../rust-server'
 import type { ContractCase } from './cases'
 
-// The private server starts with human help on and no decisions worker. Pursue
-// is offered only when ultrafast and a decisions worker are both configured.
-const EXPECTED_TOOLS = ['await_human_help', 'request_human_help', 'run']
+const retired = [
+  ['request_human_help', 'neo.requestHelp'],
+  ['await_human_help', 'neo.awaitHelp'],
+  ['pursue', 'neo.pursue'],
+] as const
+
+function checkList(result: unknown, pursue: boolean) {
+  assert(result && typeof result === 'object' && 'tools' in result)
+  assert(Array.isArray(result.tools))
+  expect(result.tools.map((tool) => tool.name)).toEqual(['run'])
+  const description = result.tools[0].description
+  expect(description).toContain('neo.requestHelp')
+  expect(description).toContain('neo.awaitHelp')
+  expect(description.includes('neo.pursue')).toBe(pursue)
+}
 
 export const transportCases: ContractCase[] = [
   {
-    name: 'transport: tools/list exposes run and the enabled desktop exceptions',
+    name: 'transport: both HTTP revisions expose only run and refuse cached calls before starting a task',
     smoke: true,
     async run(ctx) {
-      const tools = await ctx.mcp.listTools()
-      const names = tools.map((tool) => tool.name).sort()
-      if (!Bun.deepEquals(names, EXPECTED_TOOLS)) {
-        throw new Error(`unexpected tool catalog: ${names.join(', ')}`)
+      checkList({ tools: await ctx.mcp.listTools() }, false)
+      const url = ctx.server.baseUrl
+      let id = 1
+      checkList(await statelessRequest(url, id++), false)
+      for (const [name, method] of retired) {
+        const args = { page: 1, reason: 'cached', goal: 'cached' }
+        expect(expectError(await ctx.mcp.callTool(name, args))).toContain(
+          method,
+        )
+        const reply = await statelessRequest(url, id++, {
+          name,
+          arguments: args,
+        })
+        expect(reply).toMatchObject({
+          isError: true,
+          content: [{ text: expect.stringContaining(method) }],
+        })
+        expect(reply).not.toHaveProperty('structuredContent.session')
+        expect(JSON.stringify(reply)).not.toContain('com.browseros.neo/session')
       }
+      expect(expectError(await ctx.mcp.callTool('snapshot', {}))).toMatch(
+        /\brun\b/i,
+      )
     },
   },
   {
-    name: 'transport: a removed tool is refused with a pointer to run',
-    smoke: true,
+    name: 'transport: stdio lists only run with Pursue enabled and refuses each retired name',
     async run(ctx) {
-      const text = expectError(
-        await ctx.mcp.callTool('snapshot', {}),
-        'removed snapshot tool',
+      const root = await mkdtemp(join(ctx.scratchDir, 'stdio-'))
+      const sidecar = await writeSidecar(
+        root,
+        await findFreePort(),
+        ctx.browser.cdpPort,
       )
-      if (!/\brun\b/i.test(text)) {
-        throw new Error(`unexpected refusal: ${text.slice(0, 300)}`)
+      const child = Bun.spawn({
+        cmd: [RUST_BINARY, '--config', sidecar, '--stdio'],
+        env: {
+          ...(await sandboxEnv(root)),
+          CLAW_SERVER_ULTRAFAST: '1',
+          CLAW_DECISIONS_URL: 'http://127.0.0.1:9',
+        },
+        stdin: 'pipe',
+        stdout: 'pipe',
+        stderr: 'inherit',
+      })
+      const timeout = setTimeout(() => child.kill(9), 30_000)
+      const lines = createInterface({ input: Readable.from(child.stdout) })
+      const replies = lines[Symbol.asyncIterator]()
+      const send = (message: object) => {
+        child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`)
+        child.stdin.flush()
+      }
+      const request = async (id: number, method: string, params: object) => {
+        send({ id, method, params })
+        for (;;) {
+          const line = await replies.next()
+          assert(!line.done, 'stdio closed without a reply')
+          const reply: unknown = JSON.parse(line.value)
+          assert(reply && typeof reply === 'object')
+          if ('id' in reply && reply.id === id) {
+            assert('result' in reply, line.value)
+            return reply.result
+          }
+        }
+      }
+      try {
+        await request(1, 'initialize', {
+          protocolVersion: '2025-06-18',
+          capabilities: {},
+          clientInfo: { name: 'stdio-contract', version: '1' },
+        })
+        send({ method: 'notifications/initialized' })
+        checkList(await request(2, 'tools/list', {}), true)
+        for (const [i, [name, method]] of retired.entries()) {
+          expect(
+            await request(i + 3, 'tools/call', { name, arguments: {} }),
+          ).toMatchObject({
+            isError: true,
+            content: [{ text: expect.stringContaining(method) }],
+          })
+        }
+      } finally {
+        child.stdin.end()
+        await child.exited
+        clearTimeout(timeout)
+        lines.close()
       }
     },
   },

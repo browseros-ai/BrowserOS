@@ -4,13 +4,15 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 
-use super::HostedError;
+use super::{HostMethod, HostedError};
 use crate::config::{AppConfig, LaunchConfig};
 
 /// A listener-free host supplies its own paths, browser identity and provider configuration.
 /// No process settings, signal handlers or logging subscribers are installed by the engine.
 #[derive(Default)]
 pub struct EmbeddedOptions {
+    /// Extra methods for runs with an authenticated host callback.
+    pub host_methods: Vec<HostMethod>,
     /// Absolute path to the private directory for the trace, task book and run outputs.
     pub state_dir: PathBuf,
     /// Browser resources directory.

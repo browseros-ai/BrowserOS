@@ -17,7 +17,12 @@ import { join, resolve } from 'node:path'
 import { describeSteps } from '../../../../apps/claw-app/lib/step-sentences'
 import { findFreePort } from '../browser'
 import { apiGet, expectOk, waitUntil } from '../helpers'
-import { McpSession, readRpcResponse, textOf } from '../mcp-client'
+import {
+  McpSession,
+  readRpcResponse,
+  statelessRequest,
+  textOf,
+} from '../mcp-client'
 import { RUST_BINARY, startRustServer } from '../rust-server'
 import type { ContractCase } from './cases'
 
@@ -146,49 +151,10 @@ async function statelessRun(
     taskName?: string
   },
 ) {
-  const response = await fetch(`${baseUrl}/mcp?structured=1`, {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      accept: 'application/json, text/event-stream',
-      'mcp-protocol-version': '2026-07-28',
-      'mcp-method': 'tools/call',
-      'mcp-name': 'run',
-    },
-    body: JSON.stringify({
-      jsonrpc: '2.0',
-      id,
-      method: 'tools/call',
-      params: {
-        name: 'run',
-        arguments: args,
-        _meta: {
-          'io.modelcontextprotocol/protocolVersion': '2026-07-28',
-          'io.modelcontextprotocol/clientCapabilities': {},
-          'io.modelcontextprotocol/clientInfo': {
-            name: 'neo-run-stateless-contract',
-            version: '1.0',
-          },
-        },
-      },
-    }),
-    signal: AbortSignal.timeout(120_000),
+  const result = await statelessRequest(baseUrl, id, {
+    name: 'run',
+    arguments: args,
   })
-  if (!response.ok) {
-    throw new Error(
-      `stateless run failed: ${response.status} ${await response.text()}`,
-    )
-  }
-  if (response.headers.has('mcp-session-id')) {
-    throw new Error('stateless run unexpectedly minted a transport session')
-  }
-  const message = await readRpcResponse(response, id)
-  if (message.error) {
-    throw new Error(
-      `stateless run RPC failed: ${JSON.stringify(message.error)}`,
-    )
-  }
-  const result = message.result
   if (
     result === null ||
     typeof result !== 'object' ||
