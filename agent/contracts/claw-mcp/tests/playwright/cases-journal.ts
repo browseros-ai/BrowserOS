@@ -12,6 +12,12 @@ async function privacy(ctx: CaseContext, enabled: boolean) {
   const visit = skillServer(ctx, root, enabled)
   const markers = Array.from({ length: 5 }, () => crypto.randomUUID())
   const [typed, runtime, returned, details, note] = markers
+  const pin = 1000 + Math.floor(Math.random() * 9000)
+  const text = `Shelf${crypto.randomUUID().slice(0, 4)}`
+  const path = `doc${crypto.randomUUID().slice(0, 4)}`
+  // Match the PIN in its source context. Four digits alone can occur in timestamps.
+  markers.push(`return ${pin}`, text, path)
+
   function check(value: string | Buffer) {
     for (const marker of markers) {
       if (value.includes(marker)) throw new Error('Private data persisted')
@@ -63,6 +69,19 @@ async function privacy(ctx: CaseContext, enabled: boolean) {
         document.title = '${returned}'
       })`)
     assert((await run(safe)) === returned)
+    assert((await run(`return ${pin}`)) === pin)
+    assert((await run(`return await page.getByText('${text}').count()`)) === 0)
+    assert(
+      (await run(
+        `return await page.getByRole('button', { name: '${text}' }).count()`,
+      )) === 0,
+    )
+    assert(
+      (await run(
+        `if (false) await page.goto('${ctx.fixture(`/${path}`)}'); return await page.title()`,
+      )) === returned,
+    )
+    await inspect()
     assert((await run(`return '${returned}'`)) === returned)
     assert(
       (await run(

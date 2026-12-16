@@ -180,7 +180,8 @@ async function rewrite(
       `const inputs = { query: 'Emma' }\n${search}\nreturn await page.getByRole('link').innerText()`,
     ),
   ).toBe('Emma')
-  expect(await runValue({ mcp }, `${open}\n${click}\n${confirm}`)).toEqual({
+  expectOk(await mcp.callTool('run', { code: open }))
+  expect(await runValue({ mcp }, `${click}\n${confirm}`)).toEqual({
     saved: 'Emma',
   })
   expect(books.saved).toEqual(['Emma'])
@@ -189,9 +190,7 @@ async function rewrite(
   expect(JSON.parse(brief.slice(brief.indexOf('\n{')))).toMatchObject({
     journal: 'ok',
     template: expect.stringMatching(/page, context, neo/),
-    runs: expect.arrayContaining([
-      expect.objectContaining({ code: expect.stringContaining(click) }),
-    ]),
+    runs: expect.arrayContaining([expect.objectContaining({ code: open })]),
   })
 
   books.opened.length = 0
@@ -284,6 +283,15 @@ async function verifyRead(mcp: McpSession, origin: string) {
 
 const custom = '\n## Personal instructions\nPrefer the library edition.\n'
 
+const metadata = 'metadata:\n  owner: library-team'
+const personal = '- Prefer hardcover.\n### My library\n- Use the local branch.'
+
+function expectPersonalEdits(body: string) {
+  for (const part of [custom, metadata, personal]) {
+    expect(body.split(part)).toHaveLength(2)
+  }
+}
+
 export async function runSkill(ctx: CaseContext, example: string) {
   await using books = library()
   const root = await mkdtemp(join(ctx.scratchDir, 'ultrafast-'))
@@ -297,7 +305,13 @@ export async function runSkill(ctx: CaseContext, example: string) {
   // Earlier releases wrote the same flow without a dialect field.
   const old = (await flow()).replace(/^dialect: .*\n/m, '')
   await writeFile(join(dir, 'flow.md'), old)
-  await writeFile(join(dir, 'SKILL.md'), (await skill()) + custom)
+  const annotated =
+    (await skill())
+      .replace(/^<!--.*-->\n/gm, '')
+      .replace(/^---\n/, `---\n${metadata}\n`)
+      .replace(/^(- refused, .*?)$/m, `$1\n${personal}`) + custom
+  expectPersonalEdits(annotated)
+  await writeFile(join(dir, 'SKILL.md'), annotated)
   await visit('catalog', async (mcp) => {
     const result = await mcp.callTool('run_skill', args)
     expectOk(result)
@@ -308,6 +322,7 @@ export async function runSkill(ctx: CaseContext, example: string) {
   books.opened.length = 0
   await visit('playwright', async (mcp) => {
     const guide = await skill()
+    expectPersonalEdits(guide)
     expect(guide).toContain('## Make it fast again')
     expect(guide).toContain('neo.saveSkill')
     expect(guide).not.toContain('browseros-run: playwright')
@@ -332,7 +347,7 @@ export async function runSkill(ctx: CaseContext, example: string) {
   expect(current).toContain('dialect: "playwright"')
   const guide = await skill()
   expect(guide).toContain('browseros-run: playwright')
-  expect(guide).toContain(custom)
+  expectPersonalEdits(guide)
   expect(guide).toContain('## Run it fast')
   expectGuidance(guide)
   books.saved.length = 0
@@ -348,7 +363,7 @@ export async function runSkill(ctx: CaseContext, example: string) {
     expect(result.structuredContent?.next).not.toContain('save_skill')
     const rollback = await skill()
     expect(rollback).toContain('browseros-run: playwright')
-    expect(rollback).toContain(custom)
+    expectPersonalEdits(rollback)
     expect(rollback).not.toMatch(/Run it fast|Make it fast again|neo\.runSkill/)
     expect(await flow()).toBe(current)
     expect(books.opened).toEqual([])
@@ -470,7 +485,7 @@ export async function runSkill(ctx: CaseContext, example: string) {
       ],
     })
     assert(repaired.includes('repaired and verified'))
-    expect(await skill()).toContain(custom)
+    expectPersonalEdits(await skill())
     expect(await save(mcp, { consent: { allow: false } })).toContain(
       'with_agent',
     )
