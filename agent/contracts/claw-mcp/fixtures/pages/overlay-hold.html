@@ -16,8 +16,22 @@
     <script>
       window.clicks = 0
       window.pageClicks = 0
+      window.hovered = false
+      window.heldClicks = 0
+      window.arrowKeys = 0
+      window.shieldedKeys = 0
+      document.addEventListener('keydown', event => {
+        if (event.key === 'ArrowLeft') window.arrowKeys += 1
+        if (document.elementFromPoint(140, 150)?.matches('browseros-agent-overlay')) {
+          window.shieldedKeys += 1
+        }
+      })
+      document.getElementById('cart').addEventListener('mouseenter', () => {
+        window.hovered = true
+      })
       document.getElementById('cart').addEventListener('click', () => {
         window.clicks += 1
+        if (document.querySelector('browseros-agent-overlay')) window.heldClicks += 1
       })
       document.addEventListener('click', () => {
         window.pageClicks += 1

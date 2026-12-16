@@ -2,6 +2,7 @@
 //! HTTP starts the SDK after binding its listener. Stdio starts it before serving.
 
 mod embedded;
+pub(crate) mod methods;
 mod operation;
 mod outcome;
 mod reply;
@@ -31,7 +32,7 @@ pub struct NeoEngine {
 
 struct Inner {
     state: watch::Sender<EngineState>,
-    sdk: std::sync::OnceLock<EmbeddedEngine>,
+    sdk: std::sync::OnceLock<Arc<EmbeddedEngine>>,
     sessions: Mutex<session_tasks::SessionTasks>,
 }
 
@@ -105,6 +106,8 @@ impl RunTool {
 /// Arguments pass through unchanged for the SDK to validate. A host census has
 /// no task; an agent call seeds the session's current SDK task.
 pub struct RunCall {
+    /// Bound by the MCP host for a single agent run. Internal tab censuses have no handler.
+    pub host: Option<Arc<dyn neo_server::hosted::HostHandler>>,
     pub args: JsonObject,
     pub task: Option<TaskKey>,
     pub host_data: Value,
@@ -187,7 +190,12 @@ impl NeoEngine {
         }
     }
 
-    pub async fn start(&self, launch: Option<EngineLaunch>) {
+    pub async fn start(
+        &self,
+        launch: Option<EngineLaunch>,
+        overlay: Arc<dyn neo_server::hosted::WorkingOverlay>,
+        attach: impl AsyncFnOnce(&Arc<EmbeddedEngine>),
+    ) {
         if let Some(launch) = launch {
             if !self.inner.state.send_if_modified(|state| {
                 if !matches!(state, EngineState::Disabled(_)) {
@@ -198,7 +206,10 @@ impl NeoEngine {
             }) {
                 return;
             }
-            let result = embedded::start(launch).await;
+            let result = embedded::start(launch, overlay).await.map(Arc::new);
+            if let Ok(sdk) = &result {
+                attach(sdk).await;
+            }
             // Shutdown may have won while the trace store opened. In that case dropping
             // the unpublished engine releases its executor without advertising it.
             self.inner.state.send_if_modified(|state| {
@@ -282,17 +293,27 @@ impl NeoEngine {
         tool
     }
 
+    pub(crate) fn owner_has_control(&self, tab: browseros_core::TabId) -> bool {
+        self.inner
+            .sdk
+            .get()
+            .is_some_and(|sdk| sdk.owner_has_control(tab))
+    }
+
     pub async fn run(&self, call: RunCall) -> Result<RunOutcome, EngineUnavailable> {
         if let Some(sdk) = self.inner.sdk.get() {
-            let result = sdk
-                .run(
-                    call.args,
-                    call.task.as_ref().map(TaskKey::as_str),
-                    call.host_data,
-                    call.withheld,
-                )
-                .await
-                .map_err(|error| EngineUnavailable::new(error.to_string()))?;
+            let task = call.task.as_ref().map(TaskKey::as_str);
+            let result = match call.host {
+                Some(host) => {
+                    sdk.run_with_host(call.args, task, call.host_data, call.withheld, host)
+                        .await
+                }
+                None => {
+                    sdk.run(call.args, task, call.host_data, call.withheld)
+                        .await
+                }
+            }
+            .map_err(|error| EngineUnavailable::new(error.to_string()))?;
             let mut outcome = outcome::outcome(reply::shape(result))?;
             embedded::hydrate(sdk, &mut outcome).await;
             return Ok(outcome);

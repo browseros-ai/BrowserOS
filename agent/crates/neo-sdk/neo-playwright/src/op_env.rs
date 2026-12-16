@@ -18,12 +18,31 @@
 use std::future;
 use std::sync::Arc;
 
-use browseros_core::{BrowserView, TabId, TargetId};
+use browseros_core::{BrowserView, ProtocolSession, TabId, TargetId};
 use futures_util::future::BoxFuture;
 use neo_trace::ErrorOwner;
 use serde_json::Value;
 
-use crate::{FileAccess, RunState};
+use crate::{FileAccess, OverlayOp, RunState};
+
+/// A host's working overlay, entered by the SDK on the resolved native tab.
+/// A capture borrows the session without starting a hold. The opaque data is
+/// supplied by the host when it starts the run.
+pub trait WorkingOverlay: Send + Sync {
+    /// Dropping the returned guard ends this action, including on cancellation.
+    fn enter(
+        self: Arc<Self>,
+        tab: TabId,
+        host_data: &Value,
+        action: OverlayOp,
+    ) -> BoxFuture<'static, Option<Box<dyn OverlayGuard>>>;
+}
+
+/// The top document's isolated world, where the host mounted the shield.
+pub trait OverlayGuard: Send + Sync {
+    /// Use the drawing session for hit tests, input yields and capture hiding.
+    fn session(&self) -> &ProtocolSession;
+}
 
 /// What one operation needs from the host that runs it.
 pub trait OpEnv: Send + Sync {
@@ -80,6 +99,12 @@ pub trait OpEnv: Send + Sync {
     /// Whether this click should draw the agent cursor on the live page.
     fn draws_cursor(&self) -> bool {
         false
+    }
+
+    /// The top-level session where the host draws this tab's working overlay. Input
+    /// and screenshots must reach that same isolated world, even for a frame action.
+    fn overlay_session(&self) -> Option<&ProtocolSession> {
+        None
     }
 
     /// Host filesystem policy, consulted at the actual IO gateways. SDK hosts always supply

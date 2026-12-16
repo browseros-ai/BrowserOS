@@ -25,7 +25,7 @@ use std::{sync::Arc, time::Instant as StdInstant};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
-pub(in crate::api::mcp) const PURSUE_TOOL_NAME: &str = "pursue";
+use super::PURSUE_TOOL_NAME;
 
 const DEFAULT_MAX_STEPS: u64 = 12;
 const MAX_STEPS: u64 = 40;
@@ -164,7 +164,7 @@ impl ClawMcpService {
     /// tells agents their tool list changed, and there is a decisions worker to reach. A call
     /// checks the plan again before anything is asked.
     pub(super) fn pursue_offered(&self) -> bool {
-        self.ultrafast() && self.state.decisions.url().is_some()
+        super::HostGates::read(&self.state).pursue
     }
 
     pub(super) async fn call_pursue(
@@ -184,7 +184,10 @@ impl ClawMcpService {
             )]);
         }
         let started_at = StdInstant::now();
-        let result = self.pursue(started, raw_args, client_cancel).await;
+        let result = self
+            .page_actions()
+            .pursue(started, raw_args, client_cancel)
+            .await;
         if let Err(error) = record_local_tool_dispatch(
             &self.state,
             LocalToolDispatch {
@@ -205,14 +208,16 @@ impl ClawMcpService {
             .await
             .into_call_tool_result()
     }
+}
 
-    async fn pursue(
+impl super::PageActions {
+    pub(super) async fn pursue(
         &self,
         started: &StartedSession,
         raw_args: &Value,
         client_cancel: CancellationToken,
     ) -> ToolResult {
-        let naming = self.page_naming();
+        let naming = self.naming;
         let Some(page) = naming.pursue_page(raw_args) else {
             return ToolResult::error("pursue needs the page to work on");
         };
@@ -227,7 +232,7 @@ impl ClawMcpService {
         else {
             return ToolResult::error("pursue needs a goal");
         };
-        if self.mode().is_hosted()
+        if self.state.config.mode.is_hosted()
             || !self
                 .state
                 .billing
@@ -373,11 +378,15 @@ pub(super) fn already_handed_back(page: i64, naming: PageNaming) -> ToolResult {
     )
 }
 
+pub(super) fn not_started_message(page: i64, why: &str) -> String {
+    format!(
+        "neo's fast browsing did not start because {why}, so it is handing this task to you. Carry on with run on page {page}."
+    )
+}
+
 /// A run that never asked anything: a hand back with nothing done, which leaves pursue usable.
 pub(super) fn not_started(page: i64, why: &str) -> ToolResult {
-    let said = format!(
-        "neo's fast browsing did not start because {why}, so it is handing this task to you. Carry on with run on page {page}."
-    );
+    let said = not_started_message(page, why);
     ToolResult::text(
         said.clone(),
         Some(json!({

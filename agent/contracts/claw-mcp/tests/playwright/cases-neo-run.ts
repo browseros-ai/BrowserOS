@@ -1,6 +1,7 @@
 /** Verifies the embedded SDK, session tab ownership and grouping, and browser recovery. */
 
 import { Database } from 'bun:sqlite'
+import { expect } from 'bun:test'
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import {
@@ -17,7 +18,12 @@ import { join, resolve } from 'node:path'
 import { describeSteps } from '../../../../apps/claw-app/lib/step-sentences'
 import { findFreePort } from '../browser'
 import { apiGet, expectOk, waitUntil } from '../helpers'
-import { McpSession, readRpcResponse, textOf } from '../mcp-client'
+import {
+  McpSession,
+  readRpcResponse,
+  statelessRequest,
+  textOf,
+} from '../mcp-client'
 import { RUST_BINARY, startRustServer } from '../rust-server'
 import type { ContractCase } from './cases'
 
@@ -146,49 +152,10 @@ async function statelessRun(
     taskName?: string
   },
 ) {
-  const response = await fetch(`${baseUrl}/mcp?structured=1`, {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      accept: 'application/json, text/event-stream',
-      'mcp-protocol-version': '2026-07-28',
-      'mcp-method': 'tools/call',
-      'mcp-name': 'run',
-    },
-    body: JSON.stringify({
-      jsonrpc: '2.0',
-      id,
-      method: 'tools/call',
-      params: {
-        name: 'run',
-        arguments: args,
-        _meta: {
-          'io.modelcontextprotocol/protocolVersion': '2026-07-28',
-          'io.modelcontextprotocol/clientCapabilities': {},
-          'io.modelcontextprotocol/clientInfo': {
-            name: 'neo-run-stateless-contract',
-            version: '1.0',
-          },
-        },
-      },
-    }),
-    signal: AbortSignal.timeout(120_000),
+  const result = await statelessRequest(baseUrl, id, {
+    name: 'run',
+    arguments: args,
   })
-  if (!response.ok) {
-    throw new Error(
-      `stateless run failed: ${response.status} ${await response.text()}`,
-    )
-  }
-  if (response.headers.has('mcp-session-id')) {
-    throw new Error('stateless run unexpectedly minted a transport session')
-  }
-  const message = await readRpcResponse(response, id)
-  if (message.error) {
-    throw new Error(
-      `stateless run RPC failed: ${JSON.stringify(message.error)}`,
-    )
-  }
-  const result = message.result
   if (
     result === null ||
     typeof result !== 'object' ||
@@ -1060,6 +1027,31 @@ return await page.screenshot({clip: {x:0,y:0,width:900,height:700}})`,
           'run to report the browser link is down',
           { timeoutMs: 5_000, intervalMs: 25 },
         )
+        const script = { code: 'console.log("script started"); return 1' }
+        const outage = await session.callTool('run', script)
+        const error = {
+          code: 'browser_unavailable',
+          owner: 'neo',
+          retryable: true,
+          message: 'the browser is not connected yet; retry in a few seconds',
+        }
+        expect(outage).toMatchObject({
+          isError: true,
+          structuredContent: { error },
+          _meta: {
+            'com.browseros.neo/run': {
+              id: expect.stringMatching(
+                /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+              ),
+              status: 'error',
+              effects: 'none',
+              error,
+            },
+          },
+        })
+        assert.match(textOf(outage), /run is unavailable: .*browser/i)
+        assert.match(textOf(outage), /retry in a few seconds/i)
+        assert.doesNotMatch(textOf(outage), /script started/)
         assert.deepEqual(
           (await session.listTools()).find((tool) => tool.name === 'run'),
           run,
@@ -1074,8 +1066,9 @@ return await page.screenshot({clip: {x:0,y:0,width:900,height:700}})`,
         await waitUntil(
           async () => {
             await assertLive()
-            const result = await session.callTool('run', { code: 'return 1' })
+            const result = await session.callTool('run', script)
             if (result.isError) return false
+            assert.match(textOf(result), /script started/)
             assert.equal(result.structuredContent?.value, 1)
             return (await get('/system/ready')).status === 200
           },
@@ -1572,7 +1565,7 @@ return p.tabId;`,
 ]
 
 /** Reads the launcher's private browser independently of the server under test. */
-async function privateBrowserCommand(
+export async function privateBrowserCommand(
   cdpPort: number,
   method: string,
   params: Record<string, unknown> = {},

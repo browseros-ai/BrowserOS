@@ -262,3 +262,54 @@ export function imageOf(
   if (!image?.data || !image.mimeType) return undefined
   return { data: image.data, mimeType: image.mimeType }
 }
+
+/** Modern HTTP has no transport session. A run can return a separate task handle. */
+export async function statelessRequest(
+  baseUrl: string,
+  id: number,
+  call?: { name: string; arguments: object },
+): Promise<unknown> {
+  const method = call ? 'tools/call' : 'tools/list'
+  const response = await fetch(`${baseUrl}/mcp?structured=1`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      accept: 'application/json, text/event-stream',
+      'mcp-protocol-version': '2026-07-28',
+      'mcp-method': method,
+      ...(call && { 'mcp-name': call.name }),
+    },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id,
+      method,
+      params: {
+        ...call,
+        _meta: {
+          'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+          'io.modelcontextprotocol/clientCapabilities': {},
+          'io.modelcontextprotocol/clientInfo': {
+            name: 'neo-run-stateless-contract',
+            version: '1.0',
+          },
+        },
+      },
+    }),
+    signal: AbortSignal.timeout(120_000),
+  })
+  if (!response.ok) {
+    throw new Error(
+      `stateless request failed: ${response.status} ${await response.text()}`,
+    )
+  }
+  if (response.headers.has('mcp-session-id')) {
+    throw new Error('stateless request unexpectedly minted a transport session')
+  }
+  const message = await readRpcResponse(response, id)
+  if (message.error) {
+    throw new Error(
+      `stateless request RPC failed: ${JSON.stringify(message.error)}`,
+    )
+  }
+  return message.result
+}

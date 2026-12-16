@@ -1,6 +1,6 @@
 //! The user's agent-tool settings, persisted as `agent-settings.json` in the BrowserClaw dir.
 //! Loaded once at startup: a missing, corrupt, or unreadable file keeps human help on and never
-//! fails the start. The value is mirrored in an atomic because MCP `initialize`,
+//! fails the start. The value is mirrored in memory because MCP `initialize`,
 //! `server/discover`, and `tools/list` read it synchronously.
 
 use crate::{
@@ -9,7 +9,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 
 const AGENT_SETTINGS_FILE: &str = "agent-settings.json";
 
@@ -63,7 +63,7 @@ pub struct AgentSettingsUpdate {
 
 pub struct AgentSettingsStore {
     files: JsonStore,
-    human_help_enabled: AtomicBool,
+    human_help: watch::Sender<HumanHelp>,
     task_cleanup_tip_enabled: AtomicBool,
     working_overlay_enabled: AtomicBool,
     /// Serializes saves, so the file and the live value never disagree.
@@ -82,7 +82,7 @@ impl AgentSettingsStore {
         };
         Self {
             files,
-            human_help_enabled: AtomicBool::new(settings.human_help_enabled),
+            human_help: watch::channel(HumanHelp::from_enabled(settings.human_help_enabled)).0,
             task_cleanup_tip_enabled: AtomicBool::new(settings.task_cleanup_tip_enabled),
             working_overlay_enabled: AtomicBool::new(settings.working_overlay_enabled),
             writes: Mutex::new(()),
@@ -91,7 +91,11 @@ impl AgentSettingsStore {
 
     #[must_use]
     pub fn human_help(&self) -> HumanHelp {
-        HumanHelp::from_enabled(self.human_help_enabled.load(Ordering::Acquire))
+        *self.human_help.borrow()
+    }
+
+    pub(crate) fn watch_human_help(&self) -> watch::Receiver<HumanHelp> {
+        self.human_help.subscribe()
     }
 
     #[must_use]
@@ -128,8 +132,11 @@ impl AgentSettingsStore {
                 .unwrap_or_else(|| self.working_overlay_enabled()),
         };
         self.files.write_json(AGENT_SETTINGS_FILE, &file).await?;
-        self.human_help_enabled
-            .store(human_help.is_enabled(), Ordering::Release);
+        self.human_help.send_if_modified(|current| {
+            let changed = *current != human_help;
+            *current = human_help;
+            changed
+        });
         self.task_cleanup_tip_enabled
             .store(file.task_cleanup_tip_enabled, Ordering::Release);
         self.working_overlay_enabled

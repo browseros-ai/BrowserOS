@@ -25,7 +25,7 @@ use crate::app_runtime::{
     StartError, app_runtime, housekeeping, keep_blank_tab, open_trace, track_holders,
 };
 use crate::browser::{BrowserLink, OpenFor, TabEvent, TabRegistry};
-use crate::builtins::{self, BuiltinDeps, CaptchaClaims, PlaywrightFacade, TabJanitor};
+use crate::builtins::{self, BuiltinDeps, PageClaims, PlaywrightFacade, TabJanitor};
 use crate::config::{AppConfig, Defaults, HostedMode, JEV_ENABLED_ENV, JEV_KEY_FILE_ENV};
 use crate::dispatch::{Dispatcher, ErrorCode, Observer, RegistryBuilder};
 use crate::host::{
@@ -254,7 +254,7 @@ impl App {
             Some(Arc::clone(&filled)),
         );
 
-        let claims = Arc::new(CaptchaClaims::default());
+        let claims = Arc::new(PageClaims::default());
         let mut methods = RegistryBuilder::default();
         // One solver for the process: its paid-task budget and page reservations are its own.
         let deps = BuiltinDeps {

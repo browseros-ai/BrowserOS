@@ -1,17 +1,21 @@
 //! The SDK's own JavaScript executor for a Rust host.
 
+use std::mem;
 use std::sync::Arc;
 
-use browseros_core::{NativeCapabilities, WithheldFeatures};
-use neo_trace::{BlobId, KeptFile, OperationFilter, OperationRow, RunId};
-use rmcp::model::{CallToolResult, JsonObject, Tool};
+use browseros_core::{NativeCapabilities, TabId, WithheldFeatures};
+use neo_trace::{BlobId, KeptFile, OperationFilter, OperationRow, RunId, TaskId};
+use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool};
 use serde_json::Value;
 use tokio_util::task::AbortOnDropHandle;
 
 use super::hosted_stack::{Host, HostedStack};
-use super::{EmbeddedOptions, HostedError, HostedRuntime};
+use super::{
+    EmbeddedOptions, HostBinding, HostHandler, HostLock, HostMethod, HostedError, HostedRuntime,
+};
 use crate::app_runtime::embedded_runtime;
-use crate::browser::{BrowserLink, TabRegistry};
+use crate::browser::{BrowserLink, RunScope, TabRegistry};
+use crate::dispatch::ErrorCode;
 use crate::mcp::{self, RunTool};
 use crate::run::RunMeta;
 
@@ -20,6 +24,7 @@ use crate::run::RunMeta;
 pub struct EmbeddedEngine {
     runtime: HostedRuntime,
     tool: Tool,
+    methods: Arc<[HostMethod]>,
 }
 
 impl EmbeddedEngine {
@@ -33,20 +38,31 @@ impl EmbeddedEngine {
 
     pub(super) async fn start_on(
         cdp_port: u16,
-        options: EmbeddedOptions,
+        mut options: EmbeddedOptions,
         link: impl FnOnce(NativeCapabilities, Arc<TabRegistry>) -> Arc<BrowserLink> + Send + 'static,
     ) -> Result<Self, HostedError> {
+        let methods: Arc<[HostMethod]> = mem::take(&mut options.host_methods).into();
+        let registered = Arc::clone(&methods);
         let runtime = HostedRuntime::launch(embedded_runtime, async move {
             let policy = match &options.settings {
                 Value::Null => b"{}".to_vec(),
                 settings => serde_json::to_vec(settings).map_err(HostedError::from_error)?,
             };
+            let host = Host::Embedded {
+                policy,
+                methods: registered,
+                overlay: options.working_overlay.take(),
+            };
             let config = options.config(cdp_port)?;
-            HostedStack::start_with_config(Host::Embedded(policy), config, link).await
+            HostedStack::start_with_config(host, config, link).await
         })
         .await?;
         let tool = RunTool::new(runtime.stack.dispatcher.registry()).tool();
-        Ok(Self { runtime, tool })
+        Ok(Self {
+            runtime,
+            tool,
+            methods,
+        })
     }
 
     /// The same frozen registry, description and schema as the SDK listener.
@@ -55,13 +71,18 @@ impl EmbeddedEngine {
         self.tool.clone()
     }
 
-    /// The current connection failure, or success when the browser can serve a run.
-    pub fn ready(&self) -> Result<(), HostedError> {
+    fn ensure_running(&self) -> Result<(), HostedError> {
         if self.runtime.stack.shutdown.is_cancelled() {
             return Err(HostedError(
                 "the Playwright engine was shut down".to_owned(),
             ));
         }
+        Ok(())
+    }
+
+    /// The current connection failure, or success when the browser can serve a run.
+    pub fn ready(&self) -> Result<(), HostedError> {
+        self.ensure_running()?;
         let status = self.runtime.stack.browser.status();
         if !status.connected {
             let reason = status.last_error.as_deref().unwrap_or("waiting for CDP");
@@ -70,6 +91,21 @@ impl EmbeddedEngine {
         Ok(())
     }
 
+    /// Keep scripts off this tab until the host drops the guard or the 20-minute
+    /// takeover limit expires. A write already in flight may still finish.
+    pub fn take_over(&self, tab: TabId) -> HostLock {
+        let _runtime = self.runtime.handle().enter();
+        self.runtime.stack.locks.lock_host(tab)
+    }
+
+    /// Recheck the same tab lock before a host callback sends another browser action.
+    #[must_use]
+    pub fn owner_has_control(&self, tab: TabId) -> bool {
+        self.runtime.stack.locks.is_locked(tab)
+    }
+
+    /// If the browser is offline before execution, the SDK returns an MCP tool error
+    /// with a run ID. After shutdown, the call fails with `HostedError`.
     /// Dropping the call requests cancellation without a replay grace period.
     pub async fn run(
         &self,
@@ -78,12 +114,50 @@ impl EmbeddedEngine {
         host_data: Value,
         withheld: WithheldFeatures,
     ) -> Result<CallToolResult, HostedError> {
-        self.ready()?;
+        self.execute(arguments, task, host_data, withheld, None)
+            .await
+    }
+
+    /// Runs with the embedding application's methods, bound to this call alone.
+    pub async fn run_with_host(
+        &self,
+        arguments: JsonObject,
+        task: Option<&str>,
+        host_data: Value,
+        withheld: WithheldFeatures,
+        host: Arc<dyn HostHandler>,
+    ) -> Result<CallToolResult, HostedError> {
+        let root = TaskId::parse(host.task_family()).map_err(HostedError::from_error)?;
+        let binding = HostBinding {
+            handler: host,
+            methods: Arc::clone(&self.methods),
+            scope: RunScope::Family(root),
+        };
+        self.execute(arguments, task, host_data, withheld, Some(binding))
+            .await
+    }
+
+    async fn execute(
+        &self,
+        arguments: JsonObject,
+        task: Option<&str>,
+        host_data: Value,
+        withheld: WithheldFeatures,
+        host: Option<HostBinding>,
+    ) -> Result<CallToolResult, HostedError> {
+        self.ensure_running()?;
         let stack = Arc::clone(&self.runtime.stack);
         let meta = RunMeta::embedded(task, host_data, withheld);
         let waiter = self.runtime.handle().spawn(async move {
-            let reply = mcp::run_tool(&stack.service, Some(arguments), meta).await;
-            RunTool::result(&reply)
+            let reply = mcp::run_tool(&stack.service, Some(arguments), meta, host).await;
+            let mut result = RunTool::result(&reply);
+            if let Some(error) = &reply.error
+                && error.code == ErrorCode::BROWSER_UNAVAILABLE.as_str()
+                && let Some(ContentBlock::Text(text)) = result.content.first_mut()
+            {
+                text.text.insert_str(0, "run is unavailable: ");
+            }
+            result
         });
         AbortOnDropHandle::new(waiter)
             .await

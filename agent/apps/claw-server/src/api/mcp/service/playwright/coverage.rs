@@ -28,7 +28,6 @@ enum Replacement {
     #[serde(rename = "playwright", alias = "built-in", alias = "host-method")]
     Reachable {
         example: String,
-        #[cfg(test)]
         method: String,
         #[cfg(test)]
         snippet: String,
@@ -85,6 +84,15 @@ pub(super) fn refusal(name: &str, args: Option<&JsonObject>) -> String {
     match &row.replacement {
         Replacement::Reachable { example, .. } => {
             let mut hint = format!("Use run: `{example}`");
+            if requested.is_none() {
+                for other in rows.iter().skip(1) {
+                    if let Replacement::Reachable { method, .. } = &other.replacement
+                        && method.starts_with("neo.")
+                    {
+                        hint.push_str(&format!(" or `{method}(...)`"));
+                    }
+                }
+            }
             for row in rows {
                 if let Replacement::Dropped { reason } = &row.replacement {
                     hint.push(' ');
@@ -104,6 +112,14 @@ pub(super) fn refusal(name: &str, args: Option<&JsonObject>) -> String {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn retired_host_tools_point_to_their_registered_methods() {
+        for method in crate::services::neo::methods::METHODS {
+            let hint = refusal(method.tool, None);
+            assert!(hint.contains(&format!("{}(", method.name)), "{hint}");
+        }
+    }
 
     #[test]
     fn read_defaults_to_markdown_only_when_given_a_page() {

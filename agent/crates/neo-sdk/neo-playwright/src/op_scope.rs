@@ -269,6 +269,10 @@ impl<'env> OpScope<'env> {
         !self.conformance() && self.env.draws_cursor()
     }
 
+    pub(crate) fn overlay_session(&self) -> Option<&ProtocolSession> {
+        self.env.overlay_session()
+    }
+
     /// Whether nobody chose this op's timeout: only Neo's own prelude found none on the call,
     /// the page or the context ([`CallHeader`]'s stamp). Covered-click B stops early only then.
     pub(crate) fn timeout_built_in(&self) -> bool {

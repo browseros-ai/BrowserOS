@@ -314,13 +314,17 @@
     },
     {
       "action": "active",
-      "status": "planned",
-      "method": "neo.activeTab"
+      "status": "host-method",
+      "method": "neo.activeTab",
+      "snippet": "active-tab",
+      "example": "return await neo.activeTab()"
     },
     {
       "action": "focus",
-      "status": "planned",
-      "method": "neo.focusTab"
+      "status": "host-method",
+      "method": "neo.focusTab",
+      "snippet": "focus-tab",
+      "example": "return await neo.focusTab(page)"
     }
   ],
   "run": [
@@ -363,109 +367,145 @@
   "tab_groups": [
     {
       "action": "list",
-      "status": "planned",
-      "method": "neo.listTabGroups"
+      "status": "host-method",
+      "method": "neo.listTabGroups",
+      "snippet": "list-groups",
+      "example": "return await neo.listTabGroups()"
     },
     {
       "action": "create",
-      "status": "planned",
-      "method": "neo.createTabGroup"
+      "status": "host-method",
+      "method": "neo.createTabGroup",
+      "snippet": "create-group",
+      "example": "return await neo.createTabGroup({ pages: [page], title: 'research' })"
     },
     {
       "action": "update",
-      "status": "planned",
-      "method": "neo.updateTabGroup"
+      "status": "host-method",
+      "method": "neo.updateTabGroup",
+      "snippet": "update-group",
+      "example": "return await neo.updateTabGroup(groupId, { title: 'research notes', color: 'blue', collapsed: false })"
     },
     {
       "action": "add",
-      "status": "planned",
-      "method": "neo.addToTabGroup"
+      "status": "host-method",
+      "method": "neo.addToTabGroup",
+      "snippet": "add-to-group",
+      "example": "return await neo.addToTabGroup(groupId, [page])"
     },
     {
       "action": "ungroup",
-      "status": "planned",
-      "method": "neo.removeFromTabGroup"
+      "status": "host-method",
+      "method": "neo.removeFromTabGroup",
+      "snippet": "remove-from-group",
+      "example": "return await neo.removeFromTabGroup([page])"
     },
     {
       "action": "close",
-      "status": "planned",
-      "method": "neo.closeTabGroup"
+      "status": "host-method",
+      "method": "neo.closeTabGroup",
+      "snippet": "close-group",
+      "example": "return await neo.closeTabGroup(groupId)"
     }
   ],
   "windows": [
     {
       "action": "list",
-      "status": "planned",
-      "method": "neo.listWindows"
+      "status": "host-method",
+      "method": "neo.listWindows",
+      "snippet": "list-windows",
+      "example": "return await neo.listWindows()"
     },
     {
       "action": "create",
-      "status": "planned",
-      "method": "neo.openWindow"
+      "status": "host-method",
+      "method": "neo.openWindow",
+      "snippet": "open-window",
+      "example": "return await neo.openWindow()"
     },
     {
       "action": "close",
-      "status": "planned",
-      "method": "neo.closeWindow"
+      "status": "host-method",
+      "method": "neo.closeWindow",
+      "snippet": "close-window",
+      "example": "return await neo.closeWindow(windowId)"
     },
     {
       "action": "open_tab",
-      "status": "planned",
-      "method": "neo.openTabInWindow"
+      "status": "host-method",
+      "method": "neo.openTabInWindow",
+      "snippet": "open-tab-in-window",
+      "example": "return await neo.openTabInWindow(windowId, url)"
     }
   ],
   "browser_profiles": [
     {
       "action": "list",
-      "status": "planned",
-      "method": "neo.listProfiles"
+      "status": "host-method",
+      "method": "neo.listProfiles",
+      "snippet": "list-profiles",
+      "example": "return await neo.listProfiles()"
     },
     {
       "action": "load",
-      "status": "planned",
-      "method": "neo.loadProfile"
+      "status": "host-method",
+      "method": "neo.loadProfile",
+      "snippet": "load-profile",
+      "example": "return await neo.loadProfile(browserProfileId)"
     }
   ],
   "history": [
     {
       "action": "history",
-      "status": "planned",
-      "method": "neo.recentHistory"
+      "status": "host-method",
+      "method": "neo.recentHistory",
+      "snippet": "recent-history",
+      "example": "return await neo.recentHistory({ maxResults: 20 })"
     }
   ],
   "request_human_help": [
     {
       "action": "request_human_help",
-      "status": "planned",
-      "method": "neo.requestHelp"
+      "status": "host-method",
+      "method": "neo.requestHelp",
+      "snippet": "request_human_help",
+      "example": "return await neo.requestHelp({ page, reason: 'Sign in to continue', kind: 'login' })"
     }
   ],
   "await_human_help": [
     {
       "action": "await_human_help",
-      "status": "planned",
-      "method": "neo.awaitHelp"
+      "status": "host-method",
+      "method": "neo.awaitHelp",
+      "snippet": "await_human_help",
+      "example": "return await neo.awaitHelp()"
     }
   ],
   "pursue": [
     {
       "action": "pursue",
-      "status": "planned",
-      "method": "neo.pursue"
+      "status": "host-method",
+      "method": "neo.pursue",
+      "snippet": "pursue",
+      "example": "return await neo.pursue({ page, goal: 'Open the form page' })"
     }
   ],
   "save_skill": [
     {
       "action": "save_skill",
-      "status": "planned",
-      "method": "neo.saveSkill"
+      "status": "host-method",
+      "method": "neo.saveSkill",
+      "snippet": "save_skill",
+      "example": "return await neo.saveSkill({ name: 'daily-headlines', description: 'Read the daily headlines', steps: ['Read the headlines with page.locator(\"h2\").allTextContents().'], learnedNotes: ['Skip sponsored stories.'], site: 'news.example' })"
     }
   ],
   "mark_skill_run": [
     {
       "action": "mark_skill_run",
-      "status": "planned",
-      "method": "neo.markSkillRun"
+      "status": "host-method",
+      "method": "neo.markSkillRun",
+      "snippet": "mark_skill_run",
+      "example": "return await neo.markSkillRun({ name: 'daily-weather' })"
     }
   ],
   "run_skill": [

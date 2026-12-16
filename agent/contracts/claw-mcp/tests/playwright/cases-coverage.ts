@@ -7,6 +7,10 @@ import { waitUntil } from '../helpers'
 import { McpSession } from '../mcp-client'
 import { startRustServer } from '../rust-server'
 import type { CaseContext, ContractCase } from './cases'
+import { browserScenarios } from './cases-browser'
+import { awaitHelp, requestHelp } from './cases-help'
+import { pursue } from './cases-pursue'
+import { markSkillRun, saveSkill } from './cases-skills'
 import { runValue } from './sdk-helpers'
 
 /** Setup binds variables for the ledger example. The observation can read
@@ -258,7 +262,54 @@ const guide = Bun.file(
     '../../../../resources/skills/browserclaw/SKILL.playwright.md',
   ),
 )
-export const coverageCases: ContractCase[] = []
+
+function protocolName(text: string) {
+  // Check all matches so a file upload's Buffer.from cannot mask a later command.
+  const protocol =
+    /\b(?:neo\.cdp|(?:Browser|History|Target)\.\w+|[A-Z]\w*\.[a-z]\w*)\b/g
+  return text.match(protocol)?.find((name) => name !== 'Buffer.from')
+}
+
+export const coverageCases: ContractCase[] = [
+  {
+    name: 'coverage: desktop discovery never teaches protocol commands',
+    async run({ mcp }) {
+      const discovery = [
+        JSON.stringify(await mcp.listTools()),
+        mcp.instructions,
+        await guide.text(),
+        JSON.stringify(ledger),
+      ].join('\n')
+      expect(protocolName(discovery)).toBeUndefined()
+      expect(
+        protocolName(
+          "neo.createTabGroup({ pages: [page] }); neo.activeTab(); Buffer.from('ok')",
+        ),
+      ).toBeUndefined()
+      expect(protocolName('await neo.cdp()')).toBe('neo.cdp')
+      const { default: protocol } = await import(
+        '../../../../crates/browseros-cdp/protocol/protocol.json'
+      )
+      for (const { domain, commands } of protocol.domains) {
+        for (const { name } of commands) {
+          const command = `${domain}.${name}`
+          expect(protocolName(`Buffer.from('ok'); use \`${command}\``)).toBe(
+            command,
+          )
+        }
+      }
+    },
+  },
+]
+
+const hostScenarios = new Map([
+  ...browserScenarios,
+  ['request_human_help', requestHelp],
+  ['await_human_help', awaitHelp],
+  ['pursue', pursue],
+  ['save_skill', saveSkill],
+  ['mark_skill_run', markSkillRun],
+])
 
 for (const [tool, rows] of Object.entries(ledger)) {
   for (const row of rows) {
@@ -272,6 +323,14 @@ for (const [tool, rows] of Object.entries(ledger)) {
       throw new Error(`Incomplete run coverage for ${tool}.${row.action}`)
     }
     const { snippet, method, example } = row
+    const host = hostScenarios.get(snippet)
+    if (host) {
+      coverageCases.push({
+        name: `coverage: ${tool} ${row.action} via ${method}`,
+        run: (ctx) => host(ctx, example),
+      })
+      continue
+    }
     const scenario = scenarios[snippet]
     if (!scenario) throw new Error(`Missing run scenario for ${snippet}`)
     coverageCases.push({

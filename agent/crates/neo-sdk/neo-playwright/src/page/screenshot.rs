@@ -198,6 +198,7 @@ pub(crate) async fn capture(
                 {
                     return Ok(screenshot_document::Attempt::RetryPreparation);
                 }
+                preparation.hide_overlay(scope).await;
                 capture_pixels(
                     pw,
                     &page,

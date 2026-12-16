@@ -3,14 +3,17 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use super::HostedError;
+use super::{HostMethod, HostedError};
 use crate::config::{AppConfig, LaunchConfig};
 
 /// A listener-free host supplies its own paths, browser identity and provider configuration.
 /// No process settings, signal handlers or logging subscribers are installed by the engine.
 #[derive(Default)]
 pub struct EmbeddedOptions {
+    /// Extra methods for runs with an authenticated host callback.
+    pub host_methods: Vec<HostMethod>,
     /// Absolute path to the private directory for the trace, task book and run outputs.
     pub state_dir: PathBuf,
     /// Browser resources directory.
@@ -19,6 +22,8 @@ pub struct EmbeddedOptions {
     pub execution_dir: Option<PathBuf>,
     /// Native version used for capability checks.
     pub browseros_version: Option<String>,
+    /// Draw and yield a working overlay for page input. Disabled by default.
+    pub working_overlay: Option<Arc<dyn super::WorkingOverlay>>,
     /// Allow the script CDP method.
     pub script_cdp: bool,
     /// Default file read root.
