@@ -3,14 +3,17 @@ use crate::{
     error::{AppError, AppResult, IoPath},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use futures_util::future::BoxFuture;
 use std::{path::PathBuf, sync::Arc};
 use tokio::{fs, sync::oneshot};
+
+pub type PendingJpeg = BoxFuture<'static, Option<Vec<u8>>>;
 
 /// Either the audit insert or the SDK camera can finish first. If either
 /// producer drops its sender there is nothing to attach.
 pub struct StepPicture {
     pub row: oneshot::Receiver<i64>,
-    pub jpeg: oneshot::Receiver<Vec<u8>>,
+    pub jpeg: PendingJpeg,
 }
 
 #[derive(Clone)]
@@ -80,7 +83,10 @@ impl ScreenshotService {
         let service = Arc::clone(self);
         tokio::spawn(async move {
             for picture in pictures {
-                let Ok((row, bytes)) = tokio::try_join!(picture.row, picture.jpeg) else {
+                let Ok(row) = picture.row.await else {
+                    continue;
+                };
+                let Some(bytes) = picture.jpeg.await else {
                     continue;
                 };
                 if let Err(error) = service.attach(&session, row, &bytes).await {

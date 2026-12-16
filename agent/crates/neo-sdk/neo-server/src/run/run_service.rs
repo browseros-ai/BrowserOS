@@ -159,12 +159,16 @@ impl RunService {
     /// rmcp has no other cancel). The run itself lives in its own task: it is the panic
     /// boundary, and it outlives this future for a `requestId`'s orphan grace.
     pub(crate) async fn run(self: &Arc<Self>, request: RunRequest) -> Arc<RunReply> {
+        self.run_as(RunId::new(), request).await
+    }
+
+    pub(crate) async fn run_as(self: &Arc<Self>, id: RunId, request: RunRequest) -> Arc<RunReply> {
         let grace = if request.meta.request_id.is_some() {
             self.orphan_grace
         } else {
             Duration::ZERO
         };
-        let handle = RunHandle::new(RunId::new(), grace, request.meta.access);
+        let handle = RunHandle::new(id, grace, request.meta.access);
         let waiter = handle.waiter();
         // Read once, here: the same setting decides what this call may repeat and, if it runs,
         // which tabs it sees. A change answered later applies to the next call, never this one.

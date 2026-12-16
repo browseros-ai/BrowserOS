@@ -3,10 +3,9 @@
 use std::sync::Arc;
 
 use browseros_core::{NativeCapabilities, WithheldFeatures};
-use neo_trace::{BlobId, KeptFile, OperationFilter, OperationId, OperationRow, RunId};
+use neo_trace::{BlobId, KeptFile, OperationFilter, OperationRow, ReplayRun, RunId};
 use rmcp::model::{CallToolResult, JsonObject, Tool};
 use serde_json::Value;
-use tokio::sync::oneshot;
 use tokio_util::task::AbortOnDropHandle;
 
 use super::hosted_stack::{Host, HostedStack};
@@ -79,16 +78,33 @@ impl EmbeddedEngine {
         host_data: Value,
         withheld: WithheldFeatures,
     ) -> Result<CallToolResult, HostedError> {
+        self.run_with_pictures(arguments, task, host_data, withheld)
+            .await
+            .map(|(reply, _)| reply)
+    }
+
+    /// The host owns the run's readers until it projects the flushed operations.
+    /// Cancelling the call releases its pictures without waiting for the camera.
+    pub async fn run_with_pictures(
+        &self,
+        arguments: JsonObject,
+        task: Option<&str>,
+        host_data: Value,
+        withheld: WithheldFeatures,
+    ) -> Result<(CallToolResult, ReplayRun), HostedError> {
         self.ready()?;
+        let pictures = self.runtime.stack.pictures.start();
+        let id = pictures.id();
         let stack = Arc::clone(&self.runtime.stack);
         let meta = RunMeta::embedded(task, host_data, withheld);
         let waiter = self.runtime.handle().spawn(async move {
-            let reply = mcp::run_tool(&stack.service, Some(arguments), meta).await;
+            let reply = mcp::run_tool(&stack.service, Some(arguments), meta, Some(id)).await;
             RunTool::result(&reply)
         });
-        AbortOnDropHandle::new(waiter)
+        let reply = AbortOnDropHandle::new(waiter)
             .await
-            .map_err(HostedError::from_error)
+            .map_err(HostedError::from_error)?;
+        Ok((reply, pictures))
     }
 
     /// The script's operations in start order. Flush the asynchronous writer before
@@ -102,12 +118,6 @@ impl EmbeddedEngine {
             .await
             .map_err(HostedError::from_error)?;
         Ok(rows.remove(&id).unwrap_or_default())
-    }
-
-    /// Take a pending replay JPEG after [`Self::operations`] flushes the trace.
-    /// The reader closes without bytes if capture fails or privacy rules withhold it.
-    pub fn take_screenshot(&self, op: OperationId) -> Option<oneshot::Receiver<Vec<u8>>> {
-        self.runtime.stack.pictures.take(op)
     }
 
     /// Open a large returned value by its run-scoped marker. The host bounds the read.

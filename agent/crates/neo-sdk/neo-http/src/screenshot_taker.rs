@@ -57,8 +57,6 @@ use std::path::Path;
 use std::sync::Arc;
 use tokio::time::Instant;
 
-const MAX_REPLAY_JPEG_BYTES: usize = 4 * 1024 * 1024;
-
 /// Start only the camera on the embedding's browser connection, without a host listener.
 pub fn spawn_replay_camera(
     browser: Arc<BrowserSession>,
@@ -133,13 +131,7 @@ impl Camera {
                 Shot::Withheld
             }
             Ok(jpeg) => match replay {
-                Some(send) => {
-                    if jpeg.len() <= MAX_REPLAY_JPEG_BYTES && send.send(jpeg).is_ok() {
-                        Shot::Transferred
-                    } else {
-                        Shot::Dropped
-                    }
-                }
+                Some(writer) => writer.store(&jpeg).await,
                 None => Self::write(op, &path, &jpeg).await,
             },
         };

@@ -47,7 +47,10 @@ fn at(millis: i64) -> EpochMillis {
 const DAY: i64 = 24 * 60 * 60 * 1000;
 
 fn start_run(sink: &TraceSink, millis: i64) -> RunId {
-    let run = RunId::new();
+    start_named_run(sink, RunId::new(), millis)
+}
+
+fn start_named_run(sink: &TraceSink, run: RunId, millis: i64) -> RunId {
     sink.run_started(RunStarted {
         id: run,
         code: "x".into(),
@@ -820,7 +823,8 @@ async fn replay_hands_each_operation_to_its_reader_without_a_second_file() -> Te
         WriterConfig::default(),
         Some(queue.for_replay(pictures.clone())),
     );
-    let run = start_run(&sink, 0);
+    let pictures = pictures.start();
+    let run = start_named_run(&sink, pictures.id(), 0);
     let first = OperationId::new(run, 1);
     let second = OperationId::new(run, 2);
     for op in [first, second] {
@@ -841,17 +845,15 @@ async fn replay_hands_each_operation_to_its_reader_without_a_second_file() -> Te
             .take(second)
             .ok_or("missing second reader")?
             .await
-            .is_err()
+            .is_none()
     );
-    assert!(
-        job.answer
-            .replay()
-            .ok_or("missing camera sender")?
-            .send(vec![7])
-            .is_ok()
-    );
-    job.answer.send(Shot::Transferred);
-    assert_eq!(read.await?, [7]);
+    drop(pictures);
+    let jpeg = vec![7; 4 * 1024 * 1024 + 1];
+    let writer = job.answer.replay().ok_or("missing camera sender")?;
+    let shot = writer.store(&jpeg).await;
+    assert_eq!(shot, Shot::Transferred);
+    job.answer.send(shot);
+    assert_eq!(read.await.as_deref(), Some(jpeg.as_slice()));
     sink.flush().await?;
     assert!(store.run_summary(run).await?.ok_or("missing run")?.complete);
     assert_eq!(store.screenshot(first).await?, ShotRead::None);

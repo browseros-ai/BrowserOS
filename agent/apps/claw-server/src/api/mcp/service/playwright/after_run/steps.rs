@@ -12,7 +12,7 @@ use crate::{
     services::{
         audit::AuditEvent,
         neo::{OperationOutcome, RunOperation, RunOutcome},
-        screenshots::StepPicture,
+        screenshots::{PendingJpeg, StepPicture},
     },
 };
 use browseros_core::TabId;
@@ -23,7 +23,7 @@ use tokio::sync::oneshot;
 
 struct PendingStep {
     event: AuditEvent,
-    jpeg: Option<oneshot::Receiver<Vec<u8>>>,
+    jpeg: Option<PendingJpeg>,
 }
 
 /// A run's reply notes and deferred child rows share one deadline. The caller
@@ -149,8 +149,7 @@ pub(in crate::api::mcp::service::playwright) async fn prepare(
                 tool_output_token_estimate: 0,
                 token_estimator_version: TOKEN_ESTIMATOR_VERSION,
             });
-            let jpeg = state
-                .neo
+            let jpeg = outcome
                 .take_screenshot(&operation.id)
                 .filter(|_| page.is_some_and(|page| owned.contains(&page.page_id)));
             events.push(PendingStep { event, jpeg });
@@ -302,7 +301,7 @@ mod tests {
         let steps = PendingSteps {
             events: vec![PendingStep {
                 event,
-                jpeg: Some(jpeg),
+                jpeg: Some(Box::pin(async move { jpeg.await.ok() })),
             }],
             notes: Vec::new(),
             began: std::time::Instant::now(),

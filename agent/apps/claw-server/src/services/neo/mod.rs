@@ -10,6 +10,7 @@ mod outcome;
 mod reply;
 mod session_tasks;
 
+use futures_util::future::BoxFuture;
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -21,7 +22,7 @@ use neo_server::hosted::EmbeddedEngine;
 use rmcp::model::{CallToolResult, JsonObject};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::watch;
 
 use crate::{config::Config, ids::ConvoId};
 
@@ -128,6 +129,22 @@ pub struct RunOutcome {
     pub status: RunStatus,
     pub effects: Effects,
     pub tasks: Vec<TaskTouch>,
+    #[cfg(unix)]
+    pub(crate) pictures: Option<neo_trace::ReplayRun>,
+}
+
+impl RunOutcome {
+    pub(crate) fn take_screenshot(&self, id: &str) -> Option<BoxFuture<'static, Option<Vec<u8>>>> {
+        #[cfg(unix)]
+        {
+            self.pictures.as_ref()?.take(id.parse().ok()?)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = id;
+            None
+        }
+    }
 }
 
 /// The SDK's terminal run status, from the tool result.
@@ -296,8 +313,8 @@ impl NeoEngine {
     pub async fn run(&self, call: RunCall) -> Result<RunOutcome, EngineUnavailable> {
         #[cfg(unix)]
         if let Some(sdk) = self.inner.sdk.get() {
-            let result = sdk
-                .run(
+            let (result, pictures) = sdk
+                .run_with_pictures(
                     call.args,
                     call.task.as_ref().map(TaskKey::as_str),
                     call.host_data,
@@ -306,6 +323,7 @@ impl NeoEngine {
                 .await
                 .map_err(|error| EngineUnavailable::new(error.to_string()))?;
             let mut outcome = outcome::outcome(reply::shape(result))?;
+            outcome.pictures = Some(pictures);
             embedded::hydrate(sdk, &mut outcome).await;
             return Ok(outcome);
         }
@@ -333,20 +351,6 @@ impl NeoEngine {
         #[cfg(not(unix))]
         let _ = run_id;
         Vec::new()
-    }
-
-    /// Only the desktop SDK produces operation pictures. Moving the reader to
-    /// the audit row leaves no second file to clean up in the SDK state folder.
-    pub fn take_screenshot(&self, id: &str) -> Option<oneshot::Receiver<Vec<u8>>> {
-        #[cfg(unix)]
-        {
-            self.inner.sdk.get()?.take_screenshot(id.parse().ok()?)
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = id;
-            None
-        }
     }
 
     #[must_use]

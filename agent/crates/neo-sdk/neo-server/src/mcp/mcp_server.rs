@@ -163,7 +163,7 @@ impl ServerHandler for McpServer {
         let meta = context.meta.get(RUN_META_KEY);
         let meta = RunMeta::parse(meta, headers.as_ref().map(TraceHeaders::pair));
         let reply = tokio::select! {
-            reply = run_tool(&self.runs, request.arguments, meta) => reply,
+            reply = run_tool(&self.runs, request.arguments, meta, None) => reply,
             // Dropping the waiter stops an anonymous run. A request id allows a retry
             // to join during the orphan grace period.
             () = context.ct.cancelled() => {
@@ -179,9 +179,13 @@ pub(crate) async fn run_tool(
     runs: &Arc<RunService>,
     arguments: Option<JsonObject>,
     meta: Result<RunMeta, OperationError>,
+    reserved: Option<neo_trace::RunId>,
 ) -> Arc<RunReply> {
     match parse(arguments, meta) {
-        Ok(request) => runs.run(request).await,
+        Ok(request) => match reserved {
+            Some(id) => runs.run_as(id, request).await,
+            None => runs.run(request).await,
+        },
         Err(refused) => {
             let Refused { code, meta, error } = *refused;
             runs.refuse(code, meta, &error)

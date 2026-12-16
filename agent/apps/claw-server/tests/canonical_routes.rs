@@ -2838,9 +2838,13 @@ async fn audit_cleanup_deletes_replay_pictures_with_their_session() -> anyhow::R
         .await?;
     let (insert, row) = oneshot::channel();
     let (camera, jpeg) = oneshot::channel();
-    app.state
-        .screenshots
-        .attach_steps(session.to_owned(), vec![StepPicture { row, jpeg }]);
+    app.state.screenshots.attach_steps(
+        session.to_owned(),
+        vec![StepPicture {
+            row,
+            jpeg: Box::pin(async move { jpeg.await.ok() }),
+        }],
+    );
     assert!(insert.send(id).is_ok());
     assert!(camera.send(vec![255, 216, 255]).is_ok());
     tokio::time::timeout(Duration::from_secs(3), async {

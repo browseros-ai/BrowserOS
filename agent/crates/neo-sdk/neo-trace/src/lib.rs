@@ -44,6 +44,7 @@ mod operation_record;
 mod read_model;
 mod record_policy;
 mod redactor;
+mod replay_pictures;
 mod run_download;
 mod run_outputs;
 mod run_record;
@@ -71,13 +72,12 @@ pub use read_model::{
 };
 pub use record_policy::{RecordPolicy, Screenshots, Values};
 pub use redactor::{Bounded, RedactionLimits, Redactor, Truncation};
+pub use replay_pictures::{ReplayPictures, ReplayRun, ReplayWriter};
 pub use run_download::{DownloadStatus, RunDownload};
 pub use run_outputs::{KeptFile, RunOutputs};
 pub use run_record::{RunAccess, RunEffects, RunEnded, RunStarted, RunStatus, RunTabsScope};
 pub use salvage::{Loss, Recovery, Salvage};
-pub use screenshot_queue::{
-    ReplayPictures, Shot, ShotAnswer, ShotJob, ShotJobs, ShotQueue, screenshot_queue,
-};
+pub use screenshot_queue::{Shot, ShotAnswer, ShotJob, ShotJobs, ShotQueue, screenshot_queue};
 pub use trace_error::TraceError;
 pub use trace_store::{RetentionPolicy, Swept, TraceStore, is_neo_read, is_subscription};
 pub use trace_writer::{TraceRecordEvent, TraceSink, WriterConfig, spawn_writer};

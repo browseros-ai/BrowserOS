@@ -122,6 +122,8 @@ mod tests {
 
     fn outcome(status: RunStatus, tasks: Vec<TaskTouch>) -> RunOutcome {
         RunOutcome {
+            #[cfg(unix)]
+            pictures: None,
             reply: CallToolResult::success(Vec::new()),
             run_id: "test-run".to_string(),
             status,

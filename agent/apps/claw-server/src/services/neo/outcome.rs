@@ -39,6 +39,8 @@ pub(super) fn outcome(reply: CallToolResult) -> Result<RunOutcome, EngineUnavail
         EngineUnavailable::new(format!("invalid Playwright run metadata: {error}"))
     })?;
     Ok(RunOutcome {
+        #[cfg(unix)]
+        pictures: None,
         reply,
         run_id: meta.id,
         status: meta.status,
