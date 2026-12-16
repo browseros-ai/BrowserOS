@@ -3,7 +3,7 @@
 use std::mem;
 use std::sync::Arc;
 
-use browseros_core::{NativeCapabilities, TabId, WithheldFeatures};
+use browseros_core::{NativeCapabilities, WithheldFeatures};
 #[cfg(test)]
 use neo_takeover::Locks;
 use neo_trace::{BlobId, KeptFile, OperationFilter, OperationRow, RunId, TaskId};
@@ -72,12 +72,6 @@ impl EmbeddedEngine {
     #[must_use]
     pub fn tool(&self) -> Tool {
         self.tool.clone()
-    }
-
-    /// A host closing a window or group must leave the SDK's reserved blank tab open.
-    #[must_use]
-    pub fn is_neo_tab(&self, tab: TabId) -> bool {
-        self.runtime.stack.dispatcher.tabs().is_neo(tab)
     }
 
     #[cfg(test)]

@@ -185,11 +185,6 @@ impl EngineUnavailable {
 }
 
 impl NeoEngine {
-    #[cfg(unix)]
-    pub(crate) fn is_neo_tab(&self, tab: browseros_core::TabId) -> bool {
-        self.inner.sdk.get().is_some_and(|sdk| sdk.is_neo_tab(tab))
-    }
-
     #[must_use]
     pub fn disabled(why: &'static str) -> Self {
         Self {

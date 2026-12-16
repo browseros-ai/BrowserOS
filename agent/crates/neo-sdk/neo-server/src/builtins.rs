@@ -54,6 +54,8 @@ pub(crate) use host_fill::{
 #[cfg(test)]
 pub(crate) use host_fill::{EntryParts, PrivateEntry, register as register_host_fill};
 pub(crate) use keep_downloads::keep_downloads;
+#[cfg(feature = "hosted-run")]
+pub(crate) use page_claims::PageClaim;
 pub(crate) use page_claims::PageClaims;
 pub(crate) use playwright_facade::PlaywrightFacade;
 pub(crate) use playwright_ops::{PLAYWRIGHT_PRELUDE, remove_init_scripts};
