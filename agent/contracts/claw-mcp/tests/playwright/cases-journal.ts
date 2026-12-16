@@ -24,15 +24,17 @@ async function privacy(ctx: CaseContext, enabled: boolean) {
     }
   }
 
-  async function inspect() {
+  async function inspect(requireWal = false) {
     const files = await readdir(root, { recursive: true, withFileTypes: true })
+    const nonempty = new Set<string>()
     let journals = 0
     for (const file of files) {
       if (!file.isFile()) continue
-      // The SDK's independent trace persistence has its own regression tests.
-      if (file.parentPath.startsWith(join(root, 'claw-sdk'))) continue
       const bytes = await readFile(join(file.parentPath, file.name))
       check(bytes)
+      if (file.parentPath === join(root, 'claw-sdk') && bytes.length > 0) {
+        nonempty.add(file.name)
+      }
       if (file.parentPath !== join(root, 'journal')) continue
       journals++
       const entries = bytes
@@ -46,6 +48,8 @@ async function privacy(ctx: CaseContext, enabled: boolean) {
       )
       assert(!entries[0].value && !entries[0].logs && !entries[0].error)
     }
+    assert(nonempty.has('trace.db'), 'Missing trace database')
+    if (requireWal) assert(nonempty.has('trace.db-wal'), 'Missing live WAL')
     assert(journals === Number(enabled), 'Unexpected number of journals')
   }
 
@@ -81,7 +85,7 @@ async function privacy(ctx: CaseContext, enabled: boolean) {
         `if (false) await page.goto('${ctx.fixture(`/${path}`)}'); return await page.title()`,
       )) === returned,
     )
-    await inspect()
+    await inspect(true)
     assert((await run(`return '${returned}'`)) === returned)
     assert(
       (await run(
@@ -146,10 +150,10 @@ async function privacy(ctx: CaseContext, enabled: boolean) {
     const audit = await apiGet(server, api)
     assert(audit.ok)
     check(await audit.text())
-    await inspect()
+    await inspect(true)
   })
   await inspect()
-  await visit('playwright', inspect)
+  await visit('playwright', () => inspect())
   await inspect()
 }
 

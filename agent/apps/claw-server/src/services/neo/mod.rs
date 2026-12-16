@@ -319,20 +319,11 @@ impl NeoEngine {
         #[cfg(unix)]
         if let Some(sdk) = self.inner.sdk.get() {
             let task = call.task.as_ref().map(TaskKey::as_str);
-            let result = match call.host {
-                Some(host) => {
-                    sdk.run_with_host(call.args, task, call.host_data, call.withheld, host)
-                        .await
-                }
-                None => {
-                    sdk.run(call.args, task, call.host_data, call.withheld)
-                        .await
-                }
-            }
-            .map_err(|error| EngineUnavailable::new(error.to_string()))?;
-            let mut outcome = outcome::outcome(reply::shape(result))?;
-            embedded::hydrate(sdk, &mut outcome).await;
-            return Ok(outcome);
+            let result = sdk
+                .run_with_outputs(call.args, task, call.host_data, call.withheld, call.host)
+                .await
+                .map_err(|error| EngineUnavailable::new(error.to_string()))?;
+            return outcome::outcome(reply::present(result.result, &result.blobs));
         }
         #[cfg(not(unix))]
         let _ = call;

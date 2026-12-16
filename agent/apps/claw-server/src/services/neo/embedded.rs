@@ -1,6 +1,6 @@
 //! Desktop policy and launch facts for the listener-free SDK.
 
-use std::{env, path::Path, time::Duration};
+use std::{env, path::Path};
 
 use neo_captcha::config::{
     CAPSOLVER_KEY_FILE_ENV, CAPSOLVER_URL_ENV, PAID_TASK_LIMIT_ENV, TEST_FORCE_METHOD_ENV,
@@ -8,9 +8,8 @@ use neo_captcha::config::{
 };
 use neo_server::hosted::{EmbeddedEngine, EmbeddedOptions};
 use serde_json::{Value, json};
-use tokio::io::AsyncReadExt;
 
-use super::{EngineLaunch, RunOutcome, reply};
+use super::EngineLaunch;
 
 pub(super) async fn start(
     launch: EngineLaunch,
@@ -39,6 +38,7 @@ pub(super) async fn start(
     .filter_map(|key| env::var(key).ok().map(|value| (key.to_owned(), value)))
     .collect();
     let options = EmbeddedOptions {
+        metadata_only: true,
         state_dir: std::path::absolute(launch.state_dir)?,
         resources_dir: std::path::absolute(launch.resources_dir)?,
         execution_dir,
@@ -75,36 +75,4 @@ pub(super) async fn start(
         }),
     };
     Ok(EmbeddedEngine::start(launch.cdp_port, options).await?)
-}
-
-/// Present large images only when every marker in this run resolves within the budget.
-/// Failure leaves the SDK's original markers and the inline-image indices intact.
-pub(super) async fn hydrate(engine: &EmbeddedEngine, outcome: &mut RunOutcome) {
-    const MAX_BLOB_BYTES: u64 = 16 * 1024 * 1024;
-    let Some(requests) = reply::blob_requests(&outcome.reply) else {
-        return;
-    };
-    if requests.is_empty() {
-        return;
-    }
-    let fetch = async {
-        let run = outcome.run_id.parse().ok()?;
-        let mut remaining = MAX_BLOB_BYTES;
-        let mut blobs = std::collections::BTreeMap::new();
-        for (id, size) in requests {
-            remaining = remaining.checked_sub(size)?;
-            let blob = engine.blob(run, id.parse().ok()?).await.ok()??;
-            if blob.size != size {
-                return None;
-            }
-            let mut bytes = vec![0; usize::try_from(size).ok()?];
-            blob.file.take(size).read_exact(&mut bytes).await.ok()?;
-            blobs.insert(id, bytes);
-        }
-        Some(blobs)
-    };
-    match tokio::time::timeout(Duration::from_millis(2500), fetch).await {
-        Ok(Some(blobs)) => outcome.reply = reply::shape_with_blobs(outcome.reply.clone(), &blobs),
-        _ => tracing::warn!("SDK blob presentation skipped"),
-    }
 }

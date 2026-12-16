@@ -758,6 +758,7 @@ async fn hosted_composition_enables_jev_and_rotates_key_on_401() -> Result<(), B
 #[derive(Default)]
 struct HostFixture {
     barrier: Option<Arc<WriteBarrier>>,
+    note: String,
     created: AtomicUsize,
     root: &'static str,
     members: Vec<TabId>,
@@ -839,6 +840,7 @@ impl HostHandler for HostFixture {
                     self.release.cancel();
                     Ok(Value::Null)
                 }
+                ("neo.signal", Some("note")) => Ok(json!(self.note)),
                 ("neo.signal", Some("fail")) => Err("The host refused this operation.".into()),
                 ("neo.signal" | "neo.pair", _) => Ok(input),
                 _ => Err("unexpected method".into()),
@@ -848,12 +850,13 @@ impl HostHandler for HostFixture {
 }
 
 async fn callbacks(dir: &TempDir) -> Result<EmbeddedEngine, Box<dyn Error>> {
-    callbacks_with(dir, FakeCdp::new()).await
+    callbacks_with(dir, FakeCdp::new(), EmbeddedOptions::default()).await
 }
 
 async fn callbacks_with(
     dir: &TempDir,
     fake: Arc<FakeCdp>,
+    options: EmbeddedOptions,
 ) -> Result<EmbeddedEngine, Box<dyn Error>> {
     let engine = EmbeddedEngine::start_on(
         0,
@@ -872,7 +875,7 @@ async fn callbacks_with(
                 HostMethod { name: "neo.change", writes: true, args: HostArgs::Value },
                 HostMethod { name: "neo.visit", writes: true, args: HostArgs::Page },
             ],
-            ..EmbeddedOptions::default()
+            ..options
         },
         move |native, tabs| {
             BrowserLink::start_with(native, tabs, move || future::ready(fake.connect()))
@@ -905,6 +908,72 @@ async fn script(
     let reply = result.structured_content.ok_or("no reply")?;
     assert!(reply.get("value").is_some(), "{reply}");
     Ok(reply["value"].clone())
+}
+
+#[tokio::test]
+async fn private_host_return_stays_live_through_later_calls_and_errors()
+-> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let engine = callbacks_with(
+        &dir,
+        FakeCdp::new(),
+        EmbeddedOptions {
+            metadata_only: true,
+            ..EmbeddedOptions::default()
+        },
+    )
+    .await?;
+    let host = Arc::new(HostFixture {
+        root: "test",
+        note: format!("fixture-{}", RunId::new()),
+        ..HostFixture::default()
+    });
+    for end in ["return note", "throw new Error(note)"] {
+        let code = format!(
+            r"
+            const note = await neo.signal('note')
+            console.log(note)
+            try {{ await __neo.invoke(note, {{note}}) }} catch {{}}
+            const echoed = await neo.signal(note)
+            const pair = await neo.pair(42, {{ note: echoed }})
+            if (echoed !== note || pair[1].note !== note) throw new Error('lost reply')
+            {end}
+        "
+        );
+        let reply = engine
+            .run_with_host(
+                serde_json::from_value(json!({"code":code}))?,
+                Some("test"),
+                Value::Null,
+                WithheldFeatures::none(),
+                Arc::<HostFixture>::clone(&host),
+            )
+            .await?;
+        assert_eq!(reply.is_error.unwrap_or(false), end.starts_with("throw"));
+        assert!(
+            reply
+                .structured_content
+                .is_some_and(|v| v.to_string().contains(&host.note))
+        );
+        let meta = reply.meta.ok_or("missing run metadata")?;
+        let id = RunId::from_str(meta.0[RUN_META_KEY]["id"].as_str().ok_or("missing id")?)?;
+        let rows = engine.operations(id).await?;
+        assert!(rows.iter().any(|row| row.name == "neo.signal"));
+        assert!(rows.iter().any(|row| row.name == "neo.pair"));
+    }
+    // operations flushes each run. SQLite can remove the WAL as soon as the engine closes.
+    let path = dir.path().join("state/claw-sdk");
+    let wal = fs::read(path.join("trace.db-wal"))?;
+    assert!(!wal.is_empty());
+    engine.close().await?;
+    for bytes in [wal, fs::read(path.join("trace.db"))?] {
+        assert!(
+            !bytes
+                .windows(host.note.len())
+                .any(|part| part == host.note.as_bytes())
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -1156,7 +1225,7 @@ async fn embedded_indirect_members_are_reserved_and_rechecked_at_send() -> Resul
 {
     let dir = tempfile::tempdir()?;
     let fake = FakeCdp::new();
-    let engine = callbacks_with(&dir, Arc::clone(&fake)).await?;
+    let engine = callbacks_with(&dir, Arc::clone(&fake), EmbeddedOptions::default()).await?;
     let host = |root, members| {
         Arc::new(HostFixture {
             root,
@@ -1234,7 +1303,7 @@ async fn embedded_lost_replies_report_unknown_delivery() -> Result<(), Box<dyn E
         let dir = tempfile::tempdir()?;
         let fake = FakeCdp::new();
         fake.fail(command, error);
-        let engine = callbacks_with(&dir, Arc::clone(&fake)).await?;
+        let engine = callbacks_with(&dir, Arc::clone(&fake), EmbeddedOptions::default()).await?;
         let host = Arc::new(HostFixture {
             root: "alice",
             ..HostFixture::default()
@@ -1261,7 +1330,7 @@ async fn embedded_window_and_destination_changes_respect_the_second_members_lock
 -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
     let fake = FakeCdp::new();
-    let engine = callbacks_with(&dir, Arc::clone(&fake)).await?;
+    let engine = callbacks_with(&dir, Arc::clone(&fake), EmbeddedOptions::default()).await?;
     let root = "alice";
     let ids: [TabId; 2] = serde_json::from_value(
         script(
