@@ -974,23 +974,8 @@ return await page.screenshot({clip: {x:0,y:0,width:900,height:700}})`,
       const baseUrl = `http://127.0.0.1:${serverPort}`
       const get = (path: string) =>
         fetch(`${baseUrl}${path}`, { signal: AbortSignal.timeout(1_000) })
-      const failures: unknown[] = []
-      let mcp: McpSession | undefined
-      try {
-        await waitUntil(
-          async () => {
-            assert.equal(parent.exitCode, null, 'private claw server exited')
-            try {
-              return (await get('/system/ready')).ok
-            } catch {
-              return false
-            }
-          },
-          'the private server to be ready',
-          { timeoutMs: 30_000 },
-        )
-        const session = await McpSession.connect(baseUrl, 'neo-ready-contract')
-        mcp = session
+
+      async function checkRecovery(session: McpSession) {
         await waitUntil(
           async () =>
             !(await session.callTool('run', { code: 'return 1' })).isError,
@@ -1079,11 +1064,30 @@ return await page.screenshot({clip: {x:0,y:0,width:900,height:700}})`,
           'the same MCP session and readiness to recover',
           { timeoutMs: 30_000, intervalMs: 25 },
         )
-      } catch (error) {
-        failures.push(error)
       }
+
+      const failures: unknown[] = []
       try {
-        await mcp?.close()
+        await waitUntil(
+          async () => {
+            assert.equal(parent.exitCode, null, 'private claw server exited')
+            try {
+              return (await get('/system/ready')).ok
+            } catch {
+              return false
+            }
+          },
+          'the private server to be ready',
+          { timeoutMs: 30_000 },
+        )
+        const session = await McpSession.connect(baseUrl, 'neo-ready-contract')
+        try {
+          await checkRecovery(session)
+        } catch (error) {
+          failures.push(error)
+        } finally {
+          await session.close()
+        }
       } catch (error) {
         failures.push(error)
       }
