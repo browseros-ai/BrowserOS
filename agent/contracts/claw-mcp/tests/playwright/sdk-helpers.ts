@@ -36,6 +36,7 @@ export async function checkHostChild(
   mcp: McpSession,
   tool: string,
   privateValues: string[],
+  outcome?: 'ok' | 'error',
 ) {
   const response = await apiGet(server, `/api/v1/sessions/${mcp.sessionId}`)
   assert(response.ok)
@@ -51,6 +52,12 @@ export async function checkHostChild(
   const child = children[0]
   expect(child.sessionId).toBe(mcp.sessionId)
   expect(child.argsJson).toContain('[redacted]')
+  if (outcome) {
+    expect(JSON.parse(child.resultMeta)).toMatchObject({
+      isError: outcome === 'error',
+      cancelled: false,
+    })
+  }
   assert(typeof child.parentDispatchId === 'string')
   const parent = body.dispatches.find(
     (row) => row.dispatchKey === child.parentDispatchId,

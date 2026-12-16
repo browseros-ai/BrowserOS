@@ -310,6 +310,8 @@ async fn desktop_lists_only_run_and_describes_available_methods() -> anyhow::Res
                         (REQUEST_HELP_TOOL_NAME, "neo.requestHelp", help.is_enabled()),
                         (AWAIT_HELP_TOOL_NAME, "neo.awaitHelp", help.is_enabled()),
                         (PURSUE_TOOL_NAME, "neo.pursue", fast && worker.is_some()),
+                        (SAVE_SKILL_TOOL_NAME, "neo.saveSkill", true),
+                        (MARK_SKILL_RUN_TOOL_NAME, "neo.markSkillRun", true),
                     ] {
                         assert!(service.get_tool(tool).is_none());
                         assert_eq!(description.matches(method).count(), usize::from(offered));

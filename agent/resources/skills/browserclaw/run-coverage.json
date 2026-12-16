@@ -463,15 +463,19 @@
   "save_skill": [
     {
       "action": "save_skill",
-      "status": "planned",
-      "method": "neo.saveSkill"
+      "status": "host-method",
+      "method": "neo.saveSkill",
+      "snippet": "save_skill",
+      "example": "return await neo.saveSkill({ name: 'daily-headlines', description: 'Read the daily headlines', steps: ['Read the headlines with page.locator(\"h2\").allTextContents().'], learnedNotes: ['Skip sponsored stories.'], site: 'news.example' })"
     }
   ],
   "mark_skill_run": [
     {
       "action": "mark_skill_run",
-      "status": "planned",
-      "method": "neo.markSkillRun"
+      "status": "host-method",
+      "method": "neo.markSkillRun",
+      "snippet": "mark_skill_run",
+      "example": "return await neo.markSkillRun({ name: 'daily-weather' })"
     }
   ],
   "run_skill": [
