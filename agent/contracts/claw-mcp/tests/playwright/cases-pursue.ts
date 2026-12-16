@@ -138,6 +138,7 @@ export async function pursue(ctx: CaseContext, example: string) {
       outcome: 'completed',
       page: tab,
       actions: 1,
+      story: ['clicked Form page', 'said the goal was met'],
     })
     expect(await runValue({ mcp: first }, 'return await page.title()')).toBe(
       'Form fixture',
@@ -235,7 +236,14 @@ export async function pursue(ctx: CaseContext, example: string) {
           ),
         ).toEqual([])
         expect(await person.read('location.href')).toBe(links)
-        expect(outcome.structuredContent?.value).toMatchObject({ actions: 0 })
+        expect(outcome.structuredContent?.value).toMatchObject({
+          outcome: 'cancelled',
+          actions: 0,
+          said: expect.stringContaining('It took no action'),
+          story: [
+            'chose to click Form page, but did not because a person took over the page',
+          ],
+        })
       } finally {
         person.close()
       }

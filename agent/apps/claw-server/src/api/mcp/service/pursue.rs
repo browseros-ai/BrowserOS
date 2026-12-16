@@ -15,7 +15,7 @@ use crate::{
 use browseros_decide::{
     offer::{Destination, NamedValue},
     pursue::{Status, advance_writing},
-    report::{Told, tell},
+    report::{StoryKind, Told, tell},
     run::{Budget, Offered, Run},
 };
 use browseros_mcp::{TargetStore, ToolResult};
@@ -35,7 +35,7 @@ const PURSUE_DESCRIPTION: &str = "\
 Start here for any task that does something on a site: filling a form, searching and narrowing \
 results, adding to a cart, working through a checkout or sign-up step. Open or find the page, then \
 give neo that page and the whole outcome, not a single step: \"add Sensodyne Fresh Mint 150g to \
-the cart\", not \"click the search box\". neo decides each step and does it. Use it even when \
+the cart\", not \"click the search box\". neo chooses each step and reports what happened. Use it even when \
 you only want to read what is at the end of a flow: give the destination (\"open the seat map for \
 tonight's 7 pm show\", not \"are any corner seats free?\"), then read the page with run. Use run \
 instead only for a page you already have or for extraction across known urls. Put text you \
@@ -45,9 +45,9 @@ go to in `destinations`.
 
 It returns `outcome`:
  - `completed`: the page should now hold what the goal asked for. Read the page to confirm.
- - `handed_back`: neo got as far as it could. Carry on with run from the page it names, without \
-repeating the steps in `story`. A hand back is normal, not an error. After a hand back, use run \
-for the rest of the task.";
+ - `handed_back`: carry on with run from the page it names. Skip only confirmed steps in `story`. \
+Check which steps marked as not done are still needed. Read the page before retrying an unconfirmed action.
+ - `cancelled`: stop.";
 
 pub(super) fn pursue_tool() -> Tool {
     let Value::Object(input_schema) = json!({
@@ -95,7 +95,7 @@ pub(super) fn pursue_tool() -> Tool {
             "continueWith": { "type": "string", "description": "Present on a hand back: the tool to finish the task with." },
             "page": { "type": "integer" },
             "url": { "type": "string" },
-            "story": { "type": "array", "items": { "type": "string" }, "description": "What neo did, in order." },
+            "story": { "type": "array", "items": { "type": "string" }, "description": "Decisions in order. An action was done, was not done, or was tried without confirmation. Read the page before retrying an unconfirmed action." },
             "remaining": { "type": ["string", "null"], "description": "What is still to do, when neo can tell." },
             "status": { "type": "string", "description": "The detailed reason the run ended." },
             "actions": { "type": "integer" },
@@ -413,7 +413,7 @@ fn finished(page: i64, ending: Ending, told: &Told, writes: u32, reads: PageRead
             page,
             &told.url,
             &told.said,
-            &told.story,
+            told.story_lines(),
             told.try_next.as_deref(),
         ),
     };
@@ -440,16 +440,31 @@ fn finished(page: i64, ending: Ending, told: &Told, writes: u32, reads: PageRead
 
 /// What a hand back tells the agent: what neo did, what is left, and the one next step, so
 /// run picks the task up where pursue stopped instead of starting it again.
-fn hand_back_text(
+fn hand_back_text<'a>(
     page: i64,
     url: &str,
     said: &str,
-    story: &[String],
+    story: impl IntoIterator<Item = (StoryKind, &'a str)>,
     remaining: Option<&str>,
 ) -> String {
-    let mut text = format!("neo did part of this and is handing it back to you. {said}");
-    if !story.is_empty() {
-        text.push_str(&format!(" Done so far: {}.", story.join("; ")));
+    let mut done = Vec::new();
+    let mut other = Vec::new();
+    for (kind, line) in story {
+        match kind {
+            StoryKind::Done => done.push(line),
+            StoryKind::NotDone | StoryKind::Uncertain | StoryKind::Decision => other.push(line),
+        }
+    }
+    let mut text = if done.is_empty() {
+        format!("neo is handing this back to you. {said}")
+    } else {
+        format!(
+            "neo did part of this and is handing it back to you. {said} Done so far: {}.",
+            done.join("; ")
+        )
+    };
+    if !other.is_empty() {
+        text.push_str(&format!("\nOther decisions: {}.", other.join("; ")));
     }
     match remaining.map(str::trim).filter(|next| !next.is_empty()) {
         Some(next) => text.push_str(&format!(" Still to do: {next}")),
@@ -461,8 +476,13 @@ fn hand_back_text(
         format!("page {page} ({url})")
     };
     text.push_str(&format!(
-        "\nNext: finish this in one run script on {place}. Do not repeat the steps above, and do not call pursue again for this task."
+        "\nNext: finish this in one run script on {place}. "
     ));
+    text.push_str(match (done.is_empty(), other.is_empty()) {
+        (true, _) => "Do not call pursue again for this task.",
+        (false, true) => "Do not repeat the steps above, and do not call pursue again for this task.",
+        (false, false) => "Do not repeat the steps under 'Done so far', and do not call pursue again for this task.",
+    });
     text
 }
 
@@ -539,15 +559,15 @@ mod tests {
 
     #[test]
     fn a_hand_back_names_the_place_and_one_next_step() {
-        let story = vec![
-            "searched for Sensodyne".to_string(),
-            "opened the 150g pack".to_string(),
+        let story = [
+            (StoryKind::Done, "searched for Sensodyne"),
+            (StoryKind::Done, "opened the 150g pack"),
         ];
         let text = hand_back_text(
             7,
             "https://shop.test/p/150g",
             "It needs a delivery pincode.",
-            &story,
+            story,
             Some("enter a pincode and add it to the cart."),
         );
         assert!(
@@ -568,8 +588,44 @@ mod tests {
     }
 
     #[test]
+    fn only_confirmed_steps_are_skipped_on_hand_back() {
+        let other = [
+            (
+                StoryKind::NotDone,
+                "chose to click Next, but did not because the run was stopped",
+            ),
+            (
+                StoryKind::Uncertain,
+                "tried to click Save. Read the page before trying again",
+            ),
+            (StoryKind::Decision, "act was refused"),
+        ];
+        let text = hand_back_text(2, "", "It stopped.", other, None);
+        assert!(!text.contains("Done so far"), "{text}");
+        assert!(!text.contains("Do not repeat"), "{text}");
+        assert!(!text.contains("did part"), "{text}");
+
+        let mixed = [(StoryKind::Done, "clicked Start")]
+            .into_iter()
+            .chain(other);
+        let text = hand_back_text(2, "", "It stopped.", mixed, None);
+        assert!(
+            text.contains("Done so far: clicked Start.\nOther decisions: "),
+            "{text}"
+        );
+        for (_, line) in other {
+            assert!(text.contains(line), "{text}");
+        }
+        assert!(
+            text.contains("Do not repeat the steps under 'Done so far'"),
+            "{text}"
+        );
+        assert!(!text.contains("Do not repeat the steps above"), "{text}");
+    }
+
+    #[test]
     fn a_hand_back_with_nothing_left_known_says_to_read_the_page() {
-        let text = hand_back_text(2, "", "It stopped.", &[], None);
+        let text = hand_back_text(2, "", "It stopped.", [], None);
         assert!(text.contains("read the page first"), "{text}");
         assert!(text.contains("one run script on page 2."), "{text}");
         assert!(!text.contains("Done so far"), "{text}");

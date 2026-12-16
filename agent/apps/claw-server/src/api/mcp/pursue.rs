@@ -26,8 +26,10 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::AppState;
-use crate::api::mcp::dispatch::{ToolCall, ToolIdentity, dispatch_tool_call};
+use crate::api::mcp::dispatch::{DispatchStage, ToolCall, ToolIdentity, dispatch_with_stage};
 use crate::ids::SessionId;
+
+const PERSON_TOOK_OVER: &str = "a person took over the page";
 
 /// How long to let a page keep changing before reading it anyway.
 ///
@@ -230,13 +232,12 @@ impl PageDriver {
         )
     }
 
-    /// Runs one tool and returns its text, or why it refused.
     async fn run(
         &self,
         index: Option<usize>,
         what: Operation,
         args: Value,
-    ) -> Result<String, ActError> {
+    ) -> Result<(), ActError> {
         let Some(index) = index else {
             return Err(ActError::NotOffered(what));
         };
@@ -253,34 +254,26 @@ impl PageDriver {
                 .pages
                 .get_tab_id(page)
                 .await
-                .ok_or_else(|| ActError::Refused("The page is no longer open".into()))?;
+                .ok_or(ActError::NotSent("the page is no longer open"))?;
             if self.state.neo.owner_has_control(tab) {
                 self.cancel.cancel();
-                return Err(ActError::Refused(
-                    crate::services::page_hold::person_control_message(),
-                ));
+                return Err(ActError::NotSent(PERSON_TOOK_OVER));
             }
+        }
+        if self.stopped() {
+            return Err(ActError::NotSent("the run was stopped"));
         }
         let call = self.call_to(index, args);
         // The SDK can drop its handler mid-action. Let the cancelled dispatch finish
         // its observers and release the session registration even after that drop.
-        let result = if self.state.config.serves_playwright_run() {
-            tokio::spawn(dispatch_tool_call(call))
+        let (stage, result) = if self.state.config.serves_playwright_run() {
+            tokio::spawn(dispatch_with_stage(call))
                 .await
                 .map_err(|error| ActError::Unreachable(error.to_string()))?
         } else {
-            dispatch_tool_call(call).await
-        }
-        .map_err(|error| ActError::Unreachable(error.to_string()))?;
-        let text = first_text(&result);
-        if result.is_error.unwrap_or(false) {
-            return Err(if covered_or_gone(&text) {
-                ActError::GoneOrCovered(text)
-            } else {
-                ActError::Refused(text)
-            });
-        }
-        Ok(text)
+            dispatch_with_stage(call).await
+        };
+        action_result(stage, result)
     }
 
     fn set_mark(&self) {
@@ -331,9 +324,7 @@ impl PageDriver {
 
     async fn act(&self, decision: &browseros_decide::gate::Decision) -> Result<(), ActError> {
         let Some(args) = self.args_for(decision) else {
-            return Err(ActError::Refused(
-                "the chosen way of acting had no argument to act with".to_string(),
-            ));
+            return Err(ActError::NotSent("the action was missing an argument"));
         };
         // A key press carries no target: `ActKind::Press` reads `key` and
         // ignores `ref`, sending the key to whatever has focus. So the chosen
@@ -368,8 +359,11 @@ impl PageDriver {
                     json!({ "page": self.page, "kind": "focus", "ref": reference }),
                 )
                 .await;
-            if matches!(decision.how, Some(How::Press | How::Submit)) {
-                focusing?;
+            if matches!(decision.how, Some(How::Press | How::Submit)) || self.stopped() {
+                focusing.map_err(|error| match error {
+                    ActError::NotSent(_) | ActError::NotOffered(_) => error,
+                    _ => ActError::NotSent("the browser could not confirm focus on the control"),
+                })?;
             }
         }
         self.run(self.reach.act, Operation::Act, args).await?;
@@ -470,10 +464,37 @@ impl Driver for PageDriver {
     }
 }
 
-/// The text of a tool result.
-///
-/// Dispatch strips structured content from a tool with no output schema, so
-/// text is what actually arrives and parsing it is not a shortcut.
+fn action_result(
+    stage: DispatchStage,
+    result: Result<rmcp::model::CallToolResult, rmcp::ErrorData>,
+) -> Result<(), ActError> {
+    match stage {
+        DispatchStage::StoppedBeforeExecution => Err(ActError::NotSent("the run was stopped")),
+        DispatchStage::Rejected => {
+            let person = result.is_ok_and(|reply| {
+                first_text(&reply) == crate::services::page_hold::person_control_message()
+            });
+            Err(ActError::NotSent(if person {
+                PERSON_TOOK_OVER
+            } else {
+                "the browser refused the action before it started"
+            }))
+        }
+        DispatchStage::Sent => {
+            let reply = result.map_err(|error| ActError::Unreachable(error.to_string()))?;
+            if !reply.is_error.unwrap_or(false) {
+                return Ok(());
+            }
+            let text = first_text(&reply);
+            Err(if covered_or_gone(&text) {
+                ActError::GoneOrCovered(text)
+            } else {
+                ActError::Refused(text)
+            })
+        }
+    }
+}
+
 fn first_text(result: &rmcp::model::CallToolResult) -> String {
     result
         .content
@@ -504,6 +525,54 @@ fn covered_or_gone(reason: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_takeover_before_dispatch_does_not_count_as_an_attempt() -> anyhow::Result<()> {
+        use crate::api::mcp::test_support::tool_call_with_behavior;
+        use crate::config::{Behavior, ServerMode};
+        use crate::services::page_hold::HoldPhase;
+        use browseros_core::overlay::{OverlayEvent, Via};
+
+        let call = tool_call_with_behavior(
+            "act",
+            json!({ "page": 4, "kind": "click", "ref": "e1" }),
+            ServerMode::Desktop,
+            Behavior {
+                working_overlay: true,
+                ..Behavior::defaults(ServerMode::Desktop)
+            },
+        )
+        .await?;
+        call.state
+            .page_hold
+            .seed(PageId(4), &call.session_id, HoldPhase::Between, &[])
+            .await;
+        call.state
+            .page_hold
+            .handle_event(&PageId(4), OverlayEvent::TakeOver { via: Via::Esc })
+            .await;
+
+        let (stage, result) = dispatch_with_stage(call).await;
+        assert_eq!(
+            action_result(stage, result),
+            Err(ActError::NotSent("a person took over the page"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_error_after_dispatch_never_proves_the_action_was_not_sent() {
+        use crate::services::page_hold::{INTERRUPTED_MESSAGE, person_control_message};
+        use rmcp::model::{CallToolResult, ContentBlock};
+
+        for message in [INTERRUPTED_MESSAGE.to_string(), person_control_message()] {
+            let reply = CallToolResult::error(vec![ContentBlock::text(message)]);
+            assert!(matches!(
+                action_result(DispatchStage::Sent, Ok(reply)),
+                Err(ActError::Refused(_))
+            ));
+        }
+    }
 
     /// Reach as a peer that ships these tools and no others.
     fn reaching(act: bool, navigate: bool, tabs: bool) -> Reach {
