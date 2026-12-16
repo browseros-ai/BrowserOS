@@ -1949,7 +1949,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_notes_reject_reader_headings_in_examples() {
+    fn legacy_notes_reject_reader_headings_in_examples() -> anyhow::Result<()> {
         for example in [
             "~~~md\n## Learned from past runs\n- Sample.\n~~~",
             "```md\n## Learned from past runs\n- Sample.\n```",
@@ -1959,9 +1959,10 @@ mod tests {
             for real in ["", "## Learned from past runs\n- Old.\n"] {
                 let body = format!("## Examples\n\n{example}\n- Sibling.\n{real}");
                 for notes in [vec![], vec!["New.".into()]] {
-                    let error = super::sync_learned_notes(&body, &notes)
-                        .unwrap_err()
-                        .to_string();
+                    let Err(error) = super::sync_learned_notes(&body, &notes) else {
+                        anyhow::bail!("Accepted a notes heading inside {example:?}");
+                    };
+                    let error = error.to_string();
                     for message in ["## Learned from past runs", "example", "SKILL.md", "reword"] {
                         assert!(
                             error.to_lowercase().contains(&message.to_lowercase()),
@@ -1971,6 +1972,7 @@ mod tests {
                 }
             }
         }
+        Ok(())
     }
 
     #[test]
@@ -2048,6 +2050,55 @@ mod tests {
     }
 
     #[test]
+    fn legacy_notes_reject_unrelated_lists_but_replace_all_dash_notes() -> anyhow::Result<()> {
+        let heading = "## Learned from past runs\n";
+        for notes in [vec![], vec!["New.".into()]] {
+            for sample in ["* One.\n* Two.", "+ One.\n+ Two.", "1. First.\n2. Second."] {
+                let body = format!("{heading}- Old.\n\n{sample}\n");
+                assert!(super::sync_learned_notes(&body, &notes).is_err(), "{body}");
+            }
+            let body = format!("{heading}- Old.\n\n- More.\n## Personal\nKeep.");
+            let saved = super::sync_learned_notes(&body, &notes)?;
+            assert_eq!(learned_notes(&saved), notes);
+            assert!(saved.ends_with("## Personal\nKeep."));
+            assert_eq!(super::sync_learned_notes(&saved, &notes)?, saved);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_notes_keep_preamble_and_reject_unrelated_lists() -> anyhow::Result<()> {
+        let name = "neo-shop";
+        let edit = create(name, 1, super::SkillOrigin::Agent);
+        let preamble = "    SELECT *\n    FROM forecasts  ";
+        let convert = |sample: &str| {
+            let original =
+                format!("{preamble}\n\n## Steps\n1. Old.\n\n{sample}## Personal\nKeep.  \n");
+            let generated = render_skill_markdown(name, &edit.description, &edit.steps, &[], true);
+            super::merge_playwright_save(
+                name,
+                generated,
+                &original,
+                &edit,
+                super::SuppliedSections {
+                    steps: true,
+                    learned_notes: false,
+                },
+            )
+        };
+        let saved = convert("")?;
+        assert!(
+            saved.contains(&format!("\n{preamble}\n\n## Steps\n")),
+            "{saved}"
+        );
+        assert!(saved.ends_with("## Personal\nKeep.  \n"));
+        for marker in ["-", "*", "+"] {
+            assert!(convert(&format!("{marker} Unrelated.\n")).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn legacy_notes_verify_the_result_with_the_reader() -> anyhow::Result<()> {
         let name = "neo-shop";
         let original = "## Personal\nFirst.\n## Steps\n1. Old.\n## Other\nLast.\n## Learned from past runs\n- Keep.\n";
@@ -2080,6 +2131,10 @@ mod tests {
         edit.learned_notes = vec!["One.\n- Two.".into()];
         assert!(super::sync_learned_notes(original, &edit.learned_notes).is_err());
         assert!(convert(&edit, true).is_err());
+        edit.steps = vec!["One.\n   Continue.".into()];
+        let continued = convert(&edit, false)?;
+        assert_eq!(prose_steps(&continued), ["One."]);
+        assert!(continued.contains("1. One.\n   Continue.\n"));
         edit.steps = vec!["One.\n2. Two.".into()];
         assert!(convert(&edit, false).is_err());
         Ok(())
@@ -2101,12 +2156,14 @@ mod tests {
             "## Learned from past runs\n- A\n~~~md\n## Steps\n1. Keep.\n",
             "    ## Learned from past runs\n\n## Personal\nKeep.\n",
             "    ## Learned from past runs\nFree text.\n- Old.\n",
+            "## Learned from past runs\n- Old.\n\n* One.\n* Two.\n",
             "## Examples\n- First\n  ## Learned from past runs\n- Second\n",
             "## Examples\n\n    # Template\n    ## Learned from past runs\n- Second\n",
             "## Examples\n~~~md\n## Learned from past runs\n- Sample.\n~~~\n- Sibling.\n",
         ];
         for (steps, learned_notes) in [(false, true), (true, false), (true, true)] {
             let conversions = [
+                "- Example request\n- Example response\n",
                 "## Steps\n1. Duplicate.\n",
                 "## Examples\n```\n## Steps\n1. Inside.\n```\n",
             ];
