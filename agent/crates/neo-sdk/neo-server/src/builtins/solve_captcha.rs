@@ -183,12 +183,13 @@ fn solve_value(outcome: &SolveOutcome) -> Option<SolveOutput> {
         Attempt::Skipped
     };
     let work = solver_work(outcome);
+    let reason = outcome.reason.for_script();
     Some(SolveOutput {
         attempted: did_attempt,
         kind: outcome.kind,
         method: outcome.method,
-        reason: outcome.reason,
-        message: message_for(outcome.reason, outcome.kind, attempt, work),
+        reason,
+        message: message_for(reason, outcome.kind, attempt, work),
         duration_ms: outcome.duration_ms,
         paid_tasks: outcome.paid_tasks,
         provider: outcome.provider,
@@ -219,7 +220,14 @@ fn attempted(outcome: &SolveOutcome) -> bool {
         | SolveReason::NotBlocking
         | SolveReason::AlreadyPassed
         | SolveReason::UnsupportedType
-        | SolveReason::ScanIncomplete => false,
+        | SolveReason::ScanIncomplete
+        | SolveReason::ScanTopPage
+        | SolveReason::ScanFrameList
+        | SolveReason::ScanFrame
+        | SolveReason::ScanWidgetMatch
+        | SolveReason::ScanPageChanged
+        | SolveReason::ScanOutOfTime
+        | SolveReason::ScanStateUnknown => false,
         SolveReason::NoProvider | SolveReason::SpendLimitReached => acted,
         SolveReason::AutoPassed
         | SolveReason::CheckboxPassed
@@ -403,7 +411,14 @@ fn what_neo_did(
         SolveReason::UnsupportedType => {
             format!("Neo detected {name} and attempted nothing: it cannot solve this type")
         }
-        SolveReason::ScanIncomplete => {
+        SolveReason::ScanIncomplete
+        | SolveReason::ScanTopPage
+        | SolveReason::ScanFrameList
+        | SolveReason::ScanFrame
+        | SolveReason::ScanWidgetMatch
+        | SolveReason::ScanPageChanged
+        | SolveReason::ScanOutOfTime
+        | SolveReason::ScanStateUnknown => {
             "Neo could not fully scan the page and attempted nothing".to_owned()
         }
         SolveReason::AcceptanceUnconfirmed
@@ -468,7 +483,7 @@ mod tests {
         message_for, solve_value,
     };
 
-    const REASONS: [SolveReason; 27] = [
+    const REASONS: [SolveReason; 34] = [
         SolveReason::AutoPassed,
         SolveReason::CheckboxPassed,
         SolveReason::TilesAccepted,
@@ -479,6 +494,13 @@ mod tests {
         SolveReason::NotBlocking,
         SolveReason::UnsupportedType,
         SolveReason::ScanIncomplete,
+        SolveReason::ScanTopPage,
+        SolveReason::ScanFrameList,
+        SolveReason::ScanFrame,
+        SolveReason::ScanWidgetMatch,
+        SolveReason::ScanPageChanged,
+        SolveReason::ScanOutOfTime,
+        SolveReason::ScanStateUnknown,
         SolveReason::AcceptanceUnconfirmed,
         SolveReason::WidgetGoneBeforeRequest,
         SolveReason::WidgetGoneBeforeApply,
@@ -655,6 +677,13 @@ mod tests {
             SolveReason::AlreadyPassed,
             SolveReason::UnsupportedType,
             SolveReason::ScanIncomplete,
+            SolveReason::ScanTopPage,
+            SolveReason::ScanFrameList,
+            SolveReason::ScanFrame,
+            SolveReason::ScanWidgetMatch,
+            SolveReason::ScanPageChanged,
+            SolveReason::ScanOutOfTime,
+            SolveReason::ScanStateUnknown,
         ];
         for reason in always_false {
             let mut sample = outcome(SolveStatus::AlreadyClear, reason);
@@ -794,6 +823,28 @@ mod tests {
                  before continuing, and hand off to the user if a check still blocks it."
             )
         );
+        Ok(())
+    }
+
+    #[test]
+    fn every_scan_step_reads_to_the_script_as_scan_incomplete() -> Result<(), serde_json::Error> {
+        let read = |reason| {
+            solve_value(&outcome(SolveStatus::Failed, reason))
+                .map(serde_json::to_value)
+                .transpose()
+        };
+        let incomplete = read(SolveReason::ScanIncomplete)?;
+        for step in [
+            SolveReason::ScanTopPage,
+            SolveReason::ScanFrameList,
+            SolveReason::ScanFrame,
+            SolveReason::ScanWidgetMatch,
+            SolveReason::ScanPageChanged,
+            SolveReason::ScanOutOfTime,
+            SolveReason::ScanStateUnknown,
+        ] {
+            assert_eq!(read(step)?, incomplete, "{step:?}");
+        }
         Ok(())
     }
 

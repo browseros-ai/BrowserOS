@@ -123,6 +123,9 @@ pub struct Detection {
     /// The top document showed a Cloudflare interstitial. Ordinary pages can carry its marker.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cloudflare_wall: bool,
+    /// The first step that left the scan incomplete (a `Scan*` reason), when it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap: Option<SolveReason>,
 }
 
 impl Detection {
@@ -389,6 +392,14 @@ pub enum SolveReason {
     NotBlocking,     // already_clear
     UnsupportedType, // unsupported
     ScanIncomplete,
+    // The first step that left the scan incomplete; scripts read each as `scan_incomplete`.
+    ScanTopPage,
+    ScanFrameList,
+    ScanFrame,
+    ScanWidgetMatch,
+    ScanPageChanged,
+    ScanOutOfTime,
+    ScanStateUnknown,
     AcceptanceUnconfirmed,
     // reCAPTCHA v2's token path, each step that can leave the result unconfirmed: failed
     WidgetGoneBeforeRequest,
@@ -407,6 +418,23 @@ pub enum SolveReason {
     TilesExhausted,
     ChallengeNotPassed,
     SpendLimitReached, // needs_human
+}
+
+impl SolveReason {
+    /// What a script reads: every scan step is `scan_incomplete`, the reason scripts retry on.
+    #[must_use]
+    pub const fn for_script(self) -> Self {
+        match self {
+            Self::ScanTopPage
+            | Self::ScanFrameList
+            | Self::ScanFrame
+            | Self::ScanWidgetMatch
+            | Self::ScanPageChanged
+            | Self::ScanOutOfTime
+            | Self::ScanStateUnknown => Self::ScanIncomplete,
+            other => other,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

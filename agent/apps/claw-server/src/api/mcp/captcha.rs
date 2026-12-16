@@ -73,7 +73,9 @@ pub(super) async fn call_solve_captcha(
         let solved = captcha.solve(view, browseros_core::PageId(page), cancel, human_help_on).await;
         state.page_hold.end_action(&held_browser, browseros_core::PageId(page), &dispatch_id).await;
         match solved {
-            Ok(outcome) => {
+            Ok(mut outcome) => {
+                // Callers retry on `scan_incomplete`; the step it stopped at splits only the counter.
+                outcome.reason = outcome.reason.for_script();
                 let value = json!(outcome);
                 browseros_mcp::ToolResult {
                     content: vec![rmcp::model::ContentBlock::text(value.to_string())],
