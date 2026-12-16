@@ -2001,11 +2001,14 @@ mod tests {
             "## Learned from past runs\n- A\n~~~md\n## Steps\n1. Keep.\n",
             "    ## Learned from past runs\n\n## Personal\nKeep.\n",
             "    ## Learned from past runs\nFree text.\n- Old.\n",
+            "## Examples\n- First\n  ## Learned from past runs\n- Second\n",
+            "## Examples\n\n    # Template\n    ## Learned from past runs\n- Second\n",
         ] {
             let body = format!("{original}\n{tail}");
             tokio::fs::write(path, &body).await?;
             let mut edit = create(name, 0, super::SkillOrigin::Agent);
             edit.description = "Changed".into();
+            edit.site = Some("example.com".into());
             edit.learned_notes = vec!["New.".into()];
             let mut dispatched = false;
             let result = service
@@ -2023,9 +2026,32 @@ mod tests {
                 .await;
             assert_eq!(tokio::fs::read_to_string(path).await?, body);
             assert!(!dispatched);
+            assert_eq!(service.require(name).await?, view.model);
             assert!(result.is_err_and(|e| e.to_string().contains("ambiguous")));
         }
         Ok(())
+    }
+
+    #[test]
+    fn legacy_notes_reject_list_siblings_and_multiline_code() {
+        for example in [
+            "## Examples\n- First\n  ## Learned from past runs\n",
+            "## Examples\n* First\n    ## Learned from past runs\n\n",
+            "## Examples\n1. First\n   ## Learned from past runs\n",
+            "## Steps\n1. Read.\n   - First\n     ## Learned from past runs\n",
+            "## Examples\n\n    # Template\n    ## Learned from past runs\n",
+            "## Examples\n\n\t# Template\n\n\t## Learned from past runs\n",
+            "## Steps\n1. Read.\n\n       # Template\n        ## Learned from past runs\n",
+        ] {
+            let body = format!("{example}- Second\n## Personal\nKeep.\n").replace('\n', "\r\n");
+            for notes in [vec![], vec!["New.".into()]] {
+                let result = super::sync_learned_notes(&body, &notes);
+                assert!(
+                    result.is_err_and(|e| e.to_string().contains("ambiguous")),
+                    "{example:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
