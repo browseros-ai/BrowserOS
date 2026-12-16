@@ -62,7 +62,7 @@ impl EmbeddedEngine {
     ) -> Result<Self, HostedError> {
         let methods: Arc<[HostMethod]> = mem::take(&mut options.host_methods).into();
         let registered = Arc::clone(&methods);
-        let runtime = HostedRuntime::launch(app_runtime::build_embedded, async move {
+        let runtime = HostedRuntime::launch(app_runtime::embedded_runtime, async move {
             let policy = match &options.settings {
                 Value::Null => b"{}".to_vec(),
                 settings => serde_json::to_vec(settings).map_err(HostedError::from_error)?,

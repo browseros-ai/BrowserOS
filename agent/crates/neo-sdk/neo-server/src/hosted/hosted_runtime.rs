@@ -69,7 +69,7 @@ impl HostedRuntime {
         options: HostedOptions,
         link: impl FnOnce(NativeCapabilities, Arc<TabRegistry>) -> Arc<BrowserLink> + Send + 'static,
     ) -> Result<Self, HostedError> {
-        Self::launch(app_runtime::build, HostedStack::start(options, link)).await
+        Self::launch(app_runtime::app_runtime, HostedStack::start(options, link)).await
     }
 
     pub(super) async fn launch(

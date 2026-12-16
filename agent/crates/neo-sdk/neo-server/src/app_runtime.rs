@@ -47,7 +47,7 @@ pub enum StartError {
     Io(#[from] io::Error),
 }
 
-pub(crate) fn build() -> io::Result<Runtime> {
+pub(crate) fn app_runtime() -> io::Result<Runtime> {
     runtime_builder().build()
 }
 
@@ -60,7 +60,7 @@ fn runtime_builder() -> Builder {
 }
 
 #[cfg(feature = "hosted-run")]
-pub(crate) fn build_embedded() -> io::Result<Runtime> {
+pub(crate) fn embedded_runtime() -> io::Result<Runtime> {
     use std::thread;
 
     // A synchronous QuickJS loop can occupy a worker. Keep another available for
