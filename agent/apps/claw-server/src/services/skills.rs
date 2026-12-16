@@ -1546,6 +1546,8 @@ fn learned_notes_section(body: &str) -> AppResult<std::ops::Range<usize>> {
     // Markdown supplies the spans to ignore and boundaries the line reader misses.
     let mut headings = HashMap::new();
     let mut excluded = Vec::new();
+    let mut containers = Vec::new();
+    let mut in_steps = false;
     let mut block_end = 0;
     let parser = Parser::new_ext(body, Options::ENABLE_YAML_STYLE_METADATA_BLOCKS);
     let mut events = parser.into_offset_iter();
@@ -1555,6 +1557,10 @@ fn learned_notes_section(body: &str) -> AppResult<std::ops::Range<usize>> {
         block_end = block_end.max(range.end);
         match tag {
             Tag::MetadataBlock(_) => excluded.push((range, true)),
+            // A flush-left bullet ends the numbered Steps list. In an example
+            // it may instead belong to the surrounding list.
+            Tag::List(Some(_)) if top_level && in_steps => {}
+            Tag::List(_) | Tag::CodeBlock(CodeBlockKind::Indented) => containers.push(range),
             Tag::CodeBlock(CodeBlockKind::Fenced(_)) => {
                 // With no closer the final text event consumes the entire block.
                 let last = events
@@ -1571,6 +1577,9 @@ fn learned_notes_section(body: &str) -> AppResult<std::ops::Range<usize>> {
                 level: HeadingLevel::H1 | HeadingLevel::H2,
                 ..
             } => {
+                if top_level {
+                    in_steps = body[range.clone()].trim() == "## Steps";
+                }
                 let start = body[..range.start].rfind('\n').map_or(0, |i| i + 1);
                 if body[start..range.start].trim().is_empty() {
                     headings.insert(start, top_level);
@@ -1616,16 +1625,17 @@ fn learned_notes_section(body: &str) -> AppResult<std::ops::Range<usize>> {
             continue;
         }
         if heading != Some(&true) {
-            // Markdown may attach a title to a step or classify it as code. A bullet
-            // at column one belongs to the section. Nested bullets belong to the example.
             let next = body[offset..]
                 .lines()
                 .find(|line| !line.trim().is_empty())
                 .unwrap_or_default();
-            if !next.starts_with("- ") {
-                if next.trim_start().starts_with("- ") {
-                    continue;
-                }
+            let unindented_bullet = next.starts_with("- ");
+            if !unindented_bullet && next.trim_start().starts_with("- ") {
+                continue;
+            }
+            // Indented code starts after its first line's indentation, so only later
+            // line starts fall inside the code range.
+            if !unindented_bullet || containers.iter().any(|range| range.contains(&start)) {
                 return Err(AppError::conflict(
                     "The notes edit is ambiguous. Unindent the learned notes heading in SKILL.md first.",
                 ));
