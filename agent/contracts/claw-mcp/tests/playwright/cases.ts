@@ -48,6 +48,7 @@ import { journalCases } from './cases-journal'
 import { neoRunCases } from './cases-neo-run'
 import { overlayCases } from './cases-overlay'
 import { playwrightRunCases } from './cases-playwright-run'
+import { resaveCases } from './cases-skill-resave'
 import { skillCases } from './cases-skills'
 import { transportCases } from './cases-transport'
 import { savedProseRollback } from './cases-ultrafast'
@@ -58,6 +59,7 @@ export const contractCases: ContractCase[] = [
   ...helpCases,
   ...journalCases,
   ...skillCases,
+  ...resaveCases,
   savedProseRollback,
   ...neoRunCases,
   ...embeddedCases,

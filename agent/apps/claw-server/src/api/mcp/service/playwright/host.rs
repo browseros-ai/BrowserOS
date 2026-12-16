@@ -140,12 +140,16 @@ impl RunHost {
                     .needs_playwright_resave(&name)
                     .await
                     .map_err(|error| error.to_string())?;
-                let nudge = resave.then_some("Follow the intent of the old steps with Playwright. Then save this skill again with neo.saveSkill using the same name and the calls you actually used.");
+                if resave {
+                    let instruction = if state.ultrafast_enabled() {
+                        "Follow the intent of the old steps with Playwright and tell the user the result. Then save this skill again with neo.saveSkill using the same name, a description and steps that include the calls you actually used. Write the flow from the brief that save returns."
+                    } else {
+                        "Follow the intent of the old steps with Playwright. Then save this skill again with neo.saveSkill using the same name and the calls you actually used."
+                    };
+                    return Ok(Value::String(skill_run_reply(&name, Some(instruction))));
+                }
                 let upgrade = self.actions.upgrade_nudge(&name).await;
-                return Ok(Value::String(skill_run_reply(
-                    &name,
-                    upgrade.as_deref().or(nudge),
-                )));
+                return Ok(Value::String(skill_run_reply(&name, upgrade.as_deref())));
             }
             Handler::Pursue => {
                 let cancel = self.cancel.child_token();
