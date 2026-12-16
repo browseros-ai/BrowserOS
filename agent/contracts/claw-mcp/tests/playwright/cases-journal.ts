@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
 import { mkdtemp, readdir, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { apiGet, waitUntil } from '../helpers'
+import { isDeepStrictEqual } from 'node:util'
+import { apiGet, expectError, waitUntil } from '../helpers'
 import type { CaseContext, ContractCase } from './cases'
+import { handBack, openRequest } from './cases-help'
 import { skillServer } from './cases-skills'
 
 const safe = 'return await page.title()'
@@ -120,9 +122,8 @@ async function privacy(ctx: CaseContext, enabled: boolean) {
     })
     assert(failed.isError, 'The private diagnostic fixture must fail')
     check(server.logTail())
-    const pending = run(
-      `return await neo.requestHelp({page, reason: 'Sign in', details: '${details}'})`,
-    )
+    const ask = `return await neo.requestHelp({page, reason: 'Sign in', details: '${details}'})`
+    const pending = run(ask)
     const api = `/api/v1/sessions/${mcp.sessionId}`
     await waitUntil(async () => {
       const response = await apiGet(server, '/api/v1/sessions?status=live')
@@ -134,19 +135,40 @@ async function privacy(ctx: CaseContext, enabled: boolean) {
       )
       assert(held === true, 'A person owns the page during help')
     }
-    const response = await fetch(`${server.baseUrl}${api}/help/resolve`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ note }),
-    })
-    assert(response.ok)
-    const reply = await pending
+    const first = await openRequest(server, mcp)
+    assert(first)
+    await handBack(mcp, note)
     assert(
-      reply &&
-        typeof reply === 'object' &&
-        'status' in reply &&
-        reply.status === 'resolved',
+      isDeepStrictEqual(await pending, {
+        requestId: first.id,
+        status: 'resolved',
+        note,
+      }),
+      'The current help call must receive the matching note',
     )
+    if (enabled) {
+      const interrupted = await mcp.callTool('run', {
+        code: ask,
+        timeout: 3000,
+      })
+      assert(expectError(interrupted).includes('run_timeout'))
+      const next = await openRequest(server, mcp)
+      assert(next && next.id !== first.id)
+      const later = crypto.randomUUID()
+      markers.push(later)
+      await handBack(mcp, later)
+      const reply = await run(
+        `return await neo.awaitHelp(${JSON.stringify(next.id)})`,
+      )
+      assert(
+        isDeepStrictEqual(reply, {
+          requestId: next.id,
+          status: 'resolved',
+          note: later,
+        }),
+        'The later run must receive only its own hand-back note',
+      )
+    }
     const audit = await apiGet(server, api)
     assert(audit.ok)
     check(await audit.text())

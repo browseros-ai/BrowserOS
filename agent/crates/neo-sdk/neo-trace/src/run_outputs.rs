@@ -85,6 +85,8 @@ impl RunOutputs {
         tokio::fs::rename(partial, path).await?;
         // Publish the deadline durably before a blob can reach disk. Sync the new run entry
         // as well as its sidecar, so filesystem recovery cannot keep bytes without their lease.
+        // Windows flushes the file above but cannot open directories for fsync.
+        #[cfg(unix)]
         for directory in [self.run_dir(run), self.root.to_path_buf()] {
             tokio::fs::File::open(directory).await?.sync_all().await?;
         }
@@ -212,7 +214,17 @@ impl RunOutputs {
         }
         // Through a temporary name, so a copy cut short is never served as the download.
         let partial = target.with_extension("partial");
+        #[cfg(unix)]
         let size = tokio::fs::copy(source, &partial).await?;
+        // On Windows keep the trace directory's inherited ACL and copy only the bytes.
+        #[cfg(windows)]
+        let size = {
+            let mut input = tokio::fs::File::open(source).await?;
+            let mut output = tokio::fs::File::create(&partial).await?;
+            let size = tokio::io::copy(&mut input, &mut output).await?;
+            output.flush().await?;
+            size
+        };
         tokio::fs::rename(&partial, &target).await?;
         Ok(size)
     }

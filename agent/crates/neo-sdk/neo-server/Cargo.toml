@@ -140,6 +140,9 @@ tracing-subscriber.workspace = true
 # `generated/envelope.ts`. Outside that test the impls are never called. Default features only.
 ts-rs.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+clack-private-fs.workspace = true
+
 [dev-dependencies]
 neo-server = { path = ".", features = ["test-support"] }
 # A real trace store in a temp dir, read back by the dispatcher's tests.

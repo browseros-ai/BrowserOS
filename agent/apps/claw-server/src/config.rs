@@ -33,8 +33,6 @@ pub const HOSTED_MODE_ENV: &str = "BROWSERCLAW_HOSTED_MODE";
 /// Requests the desktop Playwright MCP run. The process value overrides the build default.
 pub const PLAYWRIGHT_RUN_ENV: &str = "CLAW_PLAYWRIGHT_RUN";
 const BAKED_PLAYWRIGHT_RUN: Option<&str> = option_env!("CLAW_PLAYWRIGHT_RUN");
-/// Mirrors the Cargo.toml target dependency on `neo-server`.
-const PLAYWRIGHT_ENGINE_BUILT: bool = cfg!(unix);
 /// Names the optional TOML file that tunes this server's [`Behavior`]. Unset or blank keeps the
 /// mode's defaults. Once set, the file must exist: a mistyped mount path would otherwise fall
 /// back to the defaults without a word.
@@ -320,15 +318,7 @@ impl Config {
     /// Explains at startup why a requested rollout is unavailable.
     #[must_use]
     pub fn playwright_run_unavailable_reason(&self) -> Option<&'static str> {
-        match (
-            self.behavior.playwright_run,
-            self.mode,
-            PLAYWRIGHT_ENGINE_BUILT,
-        ) {
-            (true, ServerMode::Hosted, _) => Some("hosted mode"),
-            (true, ServerMode::Desktop, false) => Some("this platform has no Playwright engine"),
-            _ => None,
-        }
+        (self.behavior.playwright_run && self.mode == ServerMode::Hosted).then_some("hosted mode")
     }
 
     /// Base URL external tools should reach BrowserClaw at: the Chrome-assigned
@@ -904,14 +894,11 @@ mod tests {
                     assert_eq!(config.behavior.playwright_run, requested, "{case}");
                     assert_eq!(
                         config.serves_playwright_run(),
-                        requested && mode == ServerMode::Desktop && cfg!(unix),
+                        requested && mode == ServerMode::Desktop,
                         "{case}"
                     );
-                    let reason = match (requested, mode, cfg!(unix)) {
-                        (true, ServerMode::Hosted, _) => Some("hosted mode"),
-                        (true, ServerMode::Desktop, false) => {
-                            Some("this platform has no Playwright engine")
-                        }
+                    let reason = match (requested, mode) {
+                        (true, ServerMode::Hosted) => Some("hosted mode"),
                         _ => None,
                     };
                     assert_eq!(config.playwright_run_unavailable_reason(), reason, "{case}");

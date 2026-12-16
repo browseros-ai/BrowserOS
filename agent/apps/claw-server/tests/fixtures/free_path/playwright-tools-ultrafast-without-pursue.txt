@@ -1,7 +1,7 @@
 ## run
 run is unavailable: the Playwright engine has not been started.
-- neo.requestHelp({ page, reason, details?, resumeHint?, kind? }) → { requestId, status }. Ask a person to take over this Page for login, captcha, approval or other help. If waiting, leave the page alone and continue the wait in another run.
-- neo.awaitHelp(requestId?) → { requestId, status }. Wait again for this session's request. Resume only on resolved. Stop on cancelled or timed_out.
+- neo.requestHelp({ page, reason, details?, resumeHint?, kind? }) → { requestId, status, note?: string }. Ask a person to take over this Page for login, captcha, approval or other help. If waiting, leave the page alone and continue the wait in another run. Only resolved replies can include the person's note.
+- neo.awaitHelp(requestId?) → { requestId, status, note?: string }. Wait again for this session's request. Resume only on resolved, which can include the person's note. Stop on cancelled or timed_out.
 - neo.listTabGroups() → { groups }. Each group has groupId, windowId and tabIds. Match tab ids to page.tabId.
 - neo.createTabGroup({ pages, title }) → { group }. Pass an array of your Pages. Keep group.groupId for later changes.
 - neo.updateTabGroup(groupId, { title?, color?, collapsed? }) updates only the supplied fields.

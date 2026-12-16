@@ -48,7 +48,6 @@ pub(in crate::api::mcp::service) async fn call(
         args,
         cancel,
         dispatch_id.clone(),
-        #[cfg(unix)]
         None,
     )
     .await;
@@ -68,10 +67,9 @@ async fn execute(
     args: JsonObject,
     cancel: CancellationToken,
     dispatch_id: DispatchId,
-    #[cfg(unix)] flow: Option<super::host::FlowRun>,
+    flow: Option<super::host::FlowRun>,
 ) -> CallToolResult {
     let state = &actions.state;
-    #[cfg(unix)]
     let host = std::sync::Arc::new(super::host::RunHost::new(
         actions.clone(),
         started,
@@ -84,7 +82,6 @@ async fn execute(
     let input = Value::Object(args.clone());
     let input_tokens = estimate_tool_input_tokens("run", &input);
     let call = RunCall {
-        #[cfg(unix)]
         host: Some(host.clone()),
         args,
         task: Some(
@@ -153,7 +150,6 @@ async fn execute(
         Some(Err(error)) => CallToolResult::error(vec![ContentBlock::text(error.to_string())]),
         None => CallToolResult::error(vec![ContentBlock::text("run was cancelled")]),
     };
-    #[cfg(unix)]
     host.collect(&mut operations);
     let mut pending_steps =
         after_run::steps::prepare(state, started, &operations, &dispatch_id).await;
@@ -227,7 +223,6 @@ async fn execute(
     result
 }
 
-#[cfg(unix)]
 pub(in crate::api::mcp::service) async fn flow(
     actions: &super::super::PageActions,
     started: &StartedSession,

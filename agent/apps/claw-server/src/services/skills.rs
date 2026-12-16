@@ -441,7 +441,6 @@ impl SkillService {
         Ok(())
     }
 
-    #[cfg(any(unix, test))]
     pub(crate) async fn needs_playwright_resave(&self, name: &str) -> AppResult<bool> {
         let _guard = self.mutate.lock().await;
         let model = self.require(name).await?;

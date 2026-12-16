@@ -32,13 +32,19 @@
 //! browser link's tab listings to its own door. Nothing here implements a trait for the service.
 
 mod agent_front;
+#[cfg(unix)]
 mod fill_answer;
+#[cfg(unix)]
 mod fill_ledger;
+#[cfg(unix)]
 mod fill_request;
+#[cfg(unix)]
 mod fill_service;
 mod filled_tabs;
+#[cfg(unix)]
 mod host_api;
 mod host_holds;
+#[cfg(unix)]
 mod tab_feed;
 mod tab_holders;
 mod takeover_lock;
@@ -46,12 +52,17 @@ mod takeover_lock;
 mod tests;
 
 pub(crate) use agent_front::AgentFront;
+#[cfg(unix)]
 pub(crate) use fill_ledger::FillLedger;
+#[cfg(unix)]
 pub(crate) use fill_service::{FillService, FillServiceParts};
 pub(crate) use filled_tabs::{FilledTabs, LiveTab};
+#[cfg(unix)]
 pub(crate) use host_api::{HostApi, HostInputs};
 pub(crate) use host_holds::HostHolds;
 #[cfg(test)]
 pub(crate) use tab_holders::Note;
-pub(crate) use tab_holders::{HolderFeed, RestoreState, TabHolders};
+#[cfg(unix)]
+pub(crate) use tab_holders::RestoreState;
+pub(crate) use tab_holders::{HolderFeed, TabHolders};
 pub(crate) use takeover_lock::TakeoverLock;

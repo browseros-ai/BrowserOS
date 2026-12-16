@@ -243,7 +243,6 @@ impl PageDriver {
         };
         // The SDK admits Pursue once. A person can take over while the
         // decisions worker is answering, or between focusing and clicking.
-        #[cfg(unix)]
         if self.state.config.serves_playwright_run() {
             let page = PageId(self.page);
             self.state

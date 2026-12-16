@@ -152,14 +152,11 @@ fn register_takeovers(
 
 impl AppState {
     pub async fn start_neo(&self, launch: Option<EngineLaunch>) {
-        #[cfg(unix)]
         self.neo
             .start(launch, self.page_hold.clone(), async |sdk| {
                 self.help.attach_engine(sdk).await;
             })
             .await;
-        #[cfg(not(unix))]
-        self.neo.start(launch).await;
     }
 
     /// The server's state, with the billing gateway this build compiles in.

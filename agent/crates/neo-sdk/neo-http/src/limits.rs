@@ -53,6 +53,7 @@ pub(crate) const MAX_TAIL: u32 = 1000;
 
 /// The shortest host token accepted, in bytes. A hex-encoded 16-byte random token is the
 /// shortest that passes; the app refuses to serve with anything shorter.
+#[cfg(unix)]
 pub(crate) const MIN_TOKEN_BYTES: usize = 32;
 
 /// A viewer's `width` and `height` bounds (`ViewerSize`): the sides a viewport can take.

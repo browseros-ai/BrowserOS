@@ -1,13 +1,10 @@
 //! Desktop session ownership and discovery for the linked Playwright engine.
 //! HTTP starts the SDK after binding its listener. Stdio starts it before serving.
 
-#[cfg(unix)]
 mod embedded;
 pub(crate) mod methods;
 mod operation;
-#[cfg(any(unix, test))]
 mod outcome;
-#[cfg(any(unix, test))]
 mod reply;
 mod session_tasks;
 
@@ -17,7 +14,6 @@ use std::{
     time::Duration,
 };
 
-#[cfg(unix)]
 use neo_server::hosted::EmbeddedEngine;
 use rmcp::model::{CallToolResult, JsonObject};
 use serde::Deserialize;
@@ -36,7 +32,6 @@ pub struct NeoEngine {
 
 struct Inner {
     state: watch::Sender<EngineState>,
-    #[cfg(unix)]
     sdk: std::sync::OnceLock<Arc<EmbeddedEngine>>,
     sessions: Mutex<session_tasks::SessionTasks>,
 }
@@ -112,7 +107,6 @@ impl RunTool {
 /// no task; an agent call seeds the session's current SDK task.
 pub struct RunCall {
     /// Bound by the MCP host for a single agent run. Internal tab censuses have no handler.
-    #[cfg(unix)]
     pub host: Option<Arc<dyn neo_server::hosted::HostHandler>>,
     pub args: JsonObject,
     pub task: Option<TaskKey>,
@@ -190,7 +184,6 @@ impl NeoEngine {
         Self {
             inner: Arc::new(Inner {
                 state: watch::channel(EngineState::Disabled(why)).0,
-                #[cfg(unix)]
                 sdk: std::sync::OnceLock::new(),
                 sessions: Mutex::default(),
             }),
@@ -200,10 +193,9 @@ impl NeoEngine {
     pub async fn start(
         &self,
         launch: Option<EngineLaunch>,
-        #[cfg(unix)] overlay: Arc<dyn neo_server::hosted::WorkingOverlay>,
-        #[cfg(unix)] attach: impl AsyncFnOnce(&Arc<EmbeddedEngine>),
+        overlay: Arc<dyn neo_server::hosted::WorkingOverlay>,
+        attach: impl AsyncFnOnce(&Arc<EmbeddedEngine>),
     ) {
-        #[cfg(unix)]
         if let Some(launch) = launch {
             if !self.inner.state.send_if_modified(|state| {
                 if !matches!(state, EngineState::Disabled(_)) {
@@ -240,17 +232,12 @@ impl NeoEngine {
                 true
             });
         }
-        #[cfg(not(unix))]
-        {
-            debug_assert!(launch.is_none(), "this platform has no Playwright engine");
-        }
     }
 
     /// Browser connectivity can change without changing the tool definition.
     #[must_use]
     pub fn state(&self) -> EngineState {
         let state = self.inner.state.borrow().clone();
-        #[cfg(unix)]
         if matches!(state, EngineState::Ready)
             && let Some(sdk) = self.inner.sdk.get()
             && let Err(error) = sdk.ready()
@@ -286,7 +273,6 @@ impl NeoEngine {
     /// await startup; tools/list uses tool() before reading this same snapshot.
     #[must_use]
     pub fn tool_snapshot(&self) -> RunTool {
-        #[cfg(unix)]
         if let Some(sdk) = self.inner.sdk.get() {
             let tool = sdk.tool();
             return RunTool {
@@ -307,7 +293,6 @@ impl NeoEngine {
         tool
     }
 
-    #[cfg(unix)]
     pub(crate) fn owner_has_control(&self, tab: browseros_core::TabId) -> bool {
         self.inner
             .sdk
@@ -316,7 +301,6 @@ impl NeoEngine {
     }
 
     pub async fn run(&self, call: RunCall) -> Result<RunOutcome, EngineUnavailable> {
-        #[cfg(unix)]
         if let Some(sdk) = self.inner.sdk.get() {
             let task = call.task.as_ref().map(TaskKey::as_str);
             let result = sdk
@@ -325,8 +309,6 @@ impl NeoEngine {
                 .map_err(|error| EngineUnavailable::new(error.to_string()))?;
             return outcome::outcome(reply::present(result.result, &result.blobs));
         }
-        #[cfg(not(unix))]
-        let _ = call;
         Err(EngineUnavailable::new(match self.state() {
             EngineState::Disabled(why) => why.to_owned(),
             EngineState::Unavailable { reason } => reason,
@@ -337,7 +319,6 @@ impl NeoEngine {
     }
 
     pub async fn operations(&self, run_id: &str) -> Vec<RunOperation> {
-        #[cfg(unix)]
         if let Some(sdk) = self.inner.sdk.get()
             && let Ok(id) = run_id.parse()
         {
@@ -346,8 +327,6 @@ impl NeoEngine {
                 Err(error) => tracing::warn!(%error, "SDK run metadata projection skipped"),
             }
         }
-        #[cfg(not(unix))]
-        let _ = run_id;
         Vec::new()
     }
 
@@ -387,7 +366,6 @@ impl NeoEngine {
             };
             true
         });
-        #[cfg(unix)]
         if let Some(sdk) = self.inner.sdk.get()
             && let Err(error) = sdk.close().await
         {

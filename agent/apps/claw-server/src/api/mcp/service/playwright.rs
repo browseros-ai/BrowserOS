@@ -2,11 +2,9 @@
 
 mod after_run;
 mod before_run;
-#[cfg(unix)]
 mod browser;
 mod coverage;
 mod dialect;
-#[cfg(unix)]
 mod host;
 mod journal;
 mod prompt;

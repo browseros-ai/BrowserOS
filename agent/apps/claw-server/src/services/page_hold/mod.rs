@@ -19,7 +19,6 @@
 //! re-draws it after the page navigates, and drains the events it queued in case a binding call
 //! was lost. A server that stops beating leaves pages that clear themselves.
 
-#[cfg(unix)]
 mod embedded;
 pub mod labels;
 

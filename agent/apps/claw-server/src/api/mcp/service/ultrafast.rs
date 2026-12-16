@@ -184,7 +184,6 @@ impl FlowExec for SessionFlowExec<'_> {
                     Ok(value) => outcome::parse(&value),
                     Err(message) => Outcome::RunFailed(message),
                 },
-                #[cfg(unix)]
                 Dialect::Playwright => {
                     let outcome = super::playwright::run::flow(
                         self.service,
@@ -200,8 +199,6 @@ impl FlowExec for SessionFlowExec<'_> {
                     }
                     outcome
                 }
-                #[cfg(not(unix))]
-                Dialect::Playwright => Outcome::RunFailed("the embedded SDK is unavailable".into()),
             }
         })
     }

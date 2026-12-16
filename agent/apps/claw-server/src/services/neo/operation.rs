@@ -48,7 +48,6 @@ enum OperationDelivery {
 
 impl RunOperation {
     /// A dropped callback has no result. Default to cancelled until it returns.
-    #[cfg(unix)]
     pub(crate) fn host(id: String, tool: &'static str, tab: Option<browseros_core::TabId>) -> Self {
         Self {
             id,
@@ -65,7 +64,6 @@ impl RunOperation {
         }
     }
 
-    #[cfg(unix)]
     pub(crate) fn finish_host(&mut self, result: Option<&serde_json::Value>) {
         self.duration_ms = Some(crate::clock::now_epoch_ms().saturating_sub(self.started_at));
         self.outcome = Some(if result.is_some() {
@@ -213,7 +211,6 @@ pub enum OperationOutcome {
     Unknown,
 }
 
-#[cfg(unix)]
 impl From<neo_trace::OperationRow> for RunOperation {
     fn from(row: neo_trace::OperationRow) -> Self {
         use neo_trace::{Delivery, Effect, Outcome};

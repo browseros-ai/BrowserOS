@@ -54,13 +54,12 @@ pub(crate) struct Method {
     pub writes: bool,
 }
 
-#[cfg(unix)]
 pub(crate) const BEGIN_READ_ONLY: &str = "neo.beginReadOnly";
 
 pub(crate) const METHODS: &[Method] = &[
     Method {
         name: "neo.requestHelp",
-        description: "({ page, reason, details?, resumeHint?, kind? }) → { requestId, status }. Ask a person to take over this Page for login, captcha, approval or other help. If waiting, leave the page alone and continue the wait in another run.",
+        description: "({ page, reason, details?, resumeHint?, kind? }) → { requestId, status, note?: string }. Ask a person to take over this Page for login, captcha, approval or other help. If waiting, leave the page alone and continue the wait in another run. Only resolved replies can include the person's note.",
         tool: REQUEST_HELP_TOOL_NAME,
         gate: Some(Gate::HumanHelp),
         handler: Handler::RequestHelp,
@@ -68,7 +67,7 @@ pub(crate) const METHODS: &[Method] = &[
     },
     Method {
         name: "neo.awaitHelp",
-        description: "(requestId?) → { requestId, status }. Wait again for this session's request. Resume only on resolved. Stop on cancelled or timed_out.",
+        description: "(requestId?) → { requestId, status, note?: string }. Wait again for this session's request. Resume only on resolved, which can include the person's note. Stop on cancelled or timed_out.",
         tool: AWAIT_HELP_TOOL_NAME,
         gate: Some(Gate::HumanHelp),
         handler: Handler::AwaitHelp,
@@ -232,7 +231,6 @@ pub(crate) fn by_name(name: &str) -> Option<&'static Method> {
     METHODS.iter().find(|method| method.name == name)
 }
 
-#[cfg(unix)]
 impl Handler {
     pub(super) fn args(self) -> neo_server::hosted::HostArgs {
         use BrowserAction::*;

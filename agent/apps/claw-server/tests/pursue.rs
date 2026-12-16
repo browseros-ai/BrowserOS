@@ -428,6 +428,5 @@ async fn agents_are_taught_pursue_only_when_it_is_offered() -> anyhow::Result<()
     Ok(())
 }
 
-#[cfg(unix)]
 #[path = "playwright/pursue.rs"]
 mod playwright;

@@ -493,6 +493,5 @@ async fn browser_profiles_http_roundtrip_preserves_descriptors_and_load_outcome(
     Ok(())
 }
 
-#[cfg(unix)]
 #[path = "playwright/browser_target_wire.rs"]
 mod playwright;

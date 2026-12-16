@@ -3532,7 +3532,6 @@ async fn claude_desktop_extension_reports_what_claude_has_installed() -> anyhow:
     Ok(())
 }
 
-#[cfg(unix)]
 #[path = "playwright/routes.rs"]
 mod playwright;
 

@@ -14,7 +14,7 @@ use super::hosted_stack::{Host, HostedStack};
 use super::{
     EmbeddedOptions, HostBinding, HostHandler, HostLock, HostMethod, HostedError, HostedRuntime,
 };
-use crate::App;
+use crate::app_runtime;
 use crate::browser::{BrowserLink, RunScope, TabRegistry};
 use crate::dispatch::ErrorCode;
 use crate::mcp::{self, RunTool};
@@ -62,7 +62,7 @@ impl EmbeddedEngine {
     ) -> Result<Self, HostedError> {
         let methods: Arc<[HostMethod]> = mem::take(&mut options.host_methods).into();
         let registered = Arc::clone(&methods);
-        let runtime = HostedRuntime::launch(App::embedded_runtime, async move {
+        let runtime = HostedRuntime::launch(app_runtime::embedded_runtime, async move {
             let policy = match &options.settings {
                 Value::Null => b"{}".to_vec(),
                 settings => serde_json::to_vec(settings).map_err(HostedError::from_error)?,
