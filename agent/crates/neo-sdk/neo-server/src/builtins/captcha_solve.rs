@@ -332,7 +332,7 @@ mod tests {
                     ("neo_captcha_verdict", "unsupported")
                 ]
             ),
-            Some(23),
+            Some(28),
             "`PerimeterX` under its own name, never folded into `unknown`"
         );
         Ok(())
