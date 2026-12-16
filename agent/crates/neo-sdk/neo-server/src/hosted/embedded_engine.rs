@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use browseros_core::{NativeCapabilities, WithheldFeatures};
 use neo_trace::{BlobId, KeptFile, OperationFilter, OperationRow, RunId};
-use rmcp::model::{CallToolResult, JsonObject, Tool};
+use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool};
 use serde_json::Value;
 use tokio_util::task::AbortOnDropHandle;
 
@@ -12,6 +12,7 @@ use super::hosted_stack::{Host, HostedStack};
 use super::{EmbeddedOptions, HostedError, HostedRuntime};
 use crate::App;
 use crate::browser::{BrowserLink, TabRegistry};
+use crate::dispatch::ErrorCode;
 use crate::mcp::{self, RunTool};
 use crate::run::RunMeta;
 
@@ -55,13 +56,18 @@ impl EmbeddedEngine {
         self.tool.clone()
     }
 
-    /// The current connection failure, or success when the browser can serve a run.
-    pub fn ready(&self) -> Result<(), HostedError> {
+    fn ensure_running(&self) -> Result<(), HostedError> {
         if self.runtime.stack.shutdown.is_cancelled() {
             return Err(HostedError(
                 "the Playwright engine was shut down".to_owned(),
             ));
         }
+        Ok(())
+    }
+
+    /// The current connection failure, or success when the browser can serve a run.
+    pub fn ready(&self) -> Result<(), HostedError> {
+        self.ensure_running()?;
         let status = self.runtime.stack.browser.status();
         if !status.connected {
             let reason = status.last_error.as_deref().unwrap_or("waiting for CDP");
@@ -70,6 +76,8 @@ impl EmbeddedEngine {
         Ok(())
     }
 
+    /// If the browser is offline before execution, the SDK returns an MCP tool error
+    /// with a run ID. After shutdown, the call fails with `HostedError`.
     /// Dropping the call requests cancellation without a replay grace period.
     pub async fn run(
         &self,
@@ -78,12 +86,19 @@ impl EmbeddedEngine {
         host_data: Value,
         withheld: WithheldFeatures,
     ) -> Result<CallToolResult, HostedError> {
-        self.ready()?;
+        self.ensure_running()?;
         let stack = Arc::clone(&self.runtime.stack);
         let meta = RunMeta::embedded(task, host_data, withheld);
         let waiter = self.runtime.handle().spawn(async move {
             let reply = mcp::run_tool(&stack.service, Some(arguments), meta).await;
-            RunTool::result(&reply)
+            let mut result = RunTool::result(&reply);
+            if let Some(error) = &reply.error
+                && error.code == ErrorCode::BROWSER_UNAVAILABLE.as_str()
+                && let Some(ContentBlock::Text(text)) = result.content.first_mut()
+            {
+                text.text.insert_str(0, "run is unavailable: ");
+            }
+            result
         });
         AbortOnDropHandle::new(waiter)
             .await
