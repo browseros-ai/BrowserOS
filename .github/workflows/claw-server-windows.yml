@@ -1,0 +1,61 @@
+name: Claw server on Windows
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/claw-server-windows.yml
+      - agent/ci/claw-server-smoke.mjs
+      - agent/apps/claw-server/**
+      - agent/crates/**
+      - agent/Cargo.toml
+      - agent/Cargo.lock
+  push:
+    branches: [ci/neo-run-windows]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: claw-server-windows-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: Build the Windows release binary
+        working-directory: agent
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc -p claw-server --bin browseros-claw-server-rs
+
+      - name: Check Windows file rules
+        working-directory: agent
+        run: cargo test --release --locked --target x86_64-pc-windows-msvc -p neo-playwright --lib windows_
+
+      # Extract the version pinned in updates/browser/appcast-claw-win.xml without running setup.
+      - name: Unpack BrowserOS neo
+        shell: pwsh
+        working-directory: ${{ runner.temp }}
+        run: |
+          $url = 'https://cdn.browseros.com/releases/browserclaw/0.52.1.1/win/BrowserOS_neo_v0.52.1.1_x64_installer.exe'
+          Invoke-WebRequest -Uri $url -OutFile neo.exe
+          if ((Get-FileHash neo.exe).Hash -ne 'f9a8493dd8cbcf11b349ff41e434f5d67c301d99613ccc221f418385e361f2cd') {
+            throw 'Unexpected BrowserOS neo installer digest'
+          }
+          7z e -tPE -r -y neo.exe CHROME.PACKED.7Z
+          if ($LASTEXITCODE) { throw 'Cannot extract the browser payload' }
+          7z x -y CHROME.PACKED.7Z
+          if ($LASTEXITCODE) { throw 'Cannot unpack the browser archive' }
+          7z x -y chrome.7z
+
+      - name: Check MCP discovery and navigate with run
+        working-directory: agent
+        run: node ci/claw-server-smoke.mjs target/x86_64-pc-windows-msvc/release/browseros-claw-server-rs.exe "$env:RUNNER_TEMP\Chrome-bin\chrome.exe"
