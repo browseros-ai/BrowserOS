@@ -1,34 +1,33 @@
-//! The desktop host's handle on the SDK's Playwright engine. This module owns the
-//! re-executed child, its files, loopback MCP wire and reply metadata. Callers never
-//! depend on an engine port or the SDK's private metadata keys.
+//! Desktop session ownership and discovery for the linked Playwright engine.
+//! HTTP starts the SDK after binding its listener. Stdio starts it before serving.
 
-mod child;
 #[cfg(unix)]
-mod engine_main;
-mod host_api;
+mod embedded;
+mod operation;
+#[cfg(any(unix, test))]
+mod outcome;
+#[cfg(any(unix, test))]
 mod reply;
 mod session_tasks;
-mod wire;
 
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
+#[cfg(unix)]
+use neo_server::hosted::EmbeddedEngine;
 use rmcp::model::{CallToolResult, JsonObject};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::{sync::watch, task::JoinHandle};
-use tokio_util::sync::CancellationToken;
+use tokio::sync::watch;
 
 use crate::{config::Config, ids::ConvoId};
 
-pub use host_api::{OperationOutcome, RunOperation};
+pub use operation::{OperationOutcome, RunOperation};
 pub use session_tasks::TaskKey;
 
-/// Cheap shared handle. Tests construct a disabled engine, so building AppState
-/// never starts another process or connects an SDK to a browser.
 #[derive(Clone)]
 pub struct NeoEngine {
     inner: Arc<Inner>,
@@ -36,32 +35,17 @@ pub struct NeoEngine {
 
 struct Inner {
     state: watch::Sender<EngineState>,
-    connection: Mutex<Connection>,
+    #[cfg(unix)]
+    sdk: std::sync::OnceLock<EmbeddedEngine>,
     sessions: Mutex<session_tasks::SessionTasks>,
-    stop: CancellationToken,
-    supervisor: Mutex<Option<JoinHandle<()>>>,
 }
 
-/// The wire belongs to the current child. The last validated definition survives
-/// that child's failure so discovery can still offer the SDK's cached tool.
-#[derive(Default)]
-struct Connection {
-    wire: Option<wire::Wire>,
-    host: Option<host_api::HostApi>,
-    tool: Option<RunTool>,
-}
-
-/// Ready means health and tools/list answered. The SDK itself reports a browser
-/// link that is still connecting.
 #[derive(Clone, Debug)]
 pub enum EngineState {
     Disabled(&'static str),
     Starting,
     Ready,
-    Unavailable {
-        reason: String,
-        retry_at: Option<Instant>,
-    },
+    Unavailable { reason: String },
 }
 
 /// Launch facts from the host. The original file supplies the browser's native
@@ -93,35 +77,14 @@ impl EngineLaunch {
     }
 }
 
-/// The SDK's definition from tools/list or its saved copy. The only locally
-/// authored definition is the unavailable fallback, never an SDK description.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+/// The host decorates the SDK schema with session and naming fields.
+#[derive(Clone, Debug)]
 pub struct RunTool {
     pub description: String,
     pub input_schema: Arc<JsonObject>,
 }
 
 impl RunTool {
-    /// rmcp remembers the first schema for a tool name. Reject a stale saved
-    /// dialect before discovery can pin it for this host process's lifetime.
-    #[cfg(unix)]
-    fn has_compatible_schema(&self) -> bool {
-        let schema = &self.input_schema;
-        let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
-            return false;
-        };
-        schema.get("type") == Some(&json!("object"))
-            && schema.get("additionalProperties") == Some(&json!(false))
-            && schema.get("required") == Some(&json!(["code"]))
-            && properties.len() == 2
-            && properties.get("code").and_then(|code| code.get("type")) == Some(&json!("string"))
-            && properties
-                .get("timeout")
-                .and_then(|timeout| timeout.get("type"))
-                == Some(&json!("integer"))
-    }
-
     #[must_use]
     pub fn fallback() -> Self {
         Self {
@@ -157,7 +120,7 @@ pub struct RunCall {
 /// The agent-visible reply, separated from the engine's run metadata.
 pub type AgentReply = CallToolResult;
 
-/// One reply parsed at the wire boundary. Task touches include failed runs and
+/// One SDK reply. Task touches include failed runs and
 /// exclude the implicit host-seeded task, which remains in SessionTasks.
 pub struct RunOutcome {
     pub reply: AgentReply,
@@ -167,7 +130,7 @@ pub struct RunOutcome {
     pub tasks: Vec<TaskTouch>,
 }
 
-/// The SDK's terminal run status, decoded at the loopback boundary.
+/// The SDK's terminal run status, from the tool result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunStatus {
@@ -220,53 +183,71 @@ impl EngineUnavailable {
 impl NeoEngine {
     #[must_use]
     pub fn disabled(why: &'static str) -> Self {
-        let (state, _) = watch::channel(EngineState::Disabled(why));
         Self {
             inner: Arc::new(Inner {
-                state,
-                connection: Mutex::new(Connection::default()),
-                sessions: Mutex::new(session_tasks::SessionTasks::default()),
-                stop: CancellationToken::new(),
-                supervisor: Mutex::new(None),
+                state: watch::channel(EngineState::Disabled(why)).0,
+                #[cfg(unix)]
+                sdk: std::sync::OnceLock::new(),
+                sessions: Mutex::default(),
             }),
         }
     }
 
-    /// Starts once without holding up host boot. Catalog hosts have no launch to schedule.
-    pub fn start(&self, launch: Option<EngineLaunch>) {
+    pub async fn start(&self, launch: Option<EngineLaunch>) {
         #[cfg(unix)]
-        {
-            let Some(launch) = launch else {
-                return;
-            };
-            // Publish the task under the same lock shutdown uses to take it.
-            let mut supervisor = self
-                .inner
-                .supervisor
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if self.inner.stop.is_cancelled() || supervisor.is_some() {
+        if let Some(launch) = launch {
+            if !self.inner.state.send_if_modified(|state| {
+                if !matches!(state, EngineState::Disabled(_)) {
+                    return false;
+                }
+                *state = EngineState::Starting;
+                true
+            }) {
                 return;
             }
-            tracing::info!("the Playwright engine is starting");
-            self.inner.state.send_replace(EngineState::Starting);
-            let engine = self.clone();
-            *supervisor = Some(tokio::spawn(async move {
-                child::supervise(&engine, launch).await;
-            }));
+            let result = embedded::start(launch).await;
+            // Shutdown may have won while the trace store opened. In that case dropping
+            // the unpublished engine releases its executor without advertising it.
+            self.inner.state.send_if_modified(|state| {
+                if !matches!(state, EngineState::Starting) {
+                    return false;
+                }
+                *state = match result {
+                    Ok(sdk) => {
+                        let _ = self.inner.sdk.set(sdk);
+                        tracing::info!("started the embedded Playwright engine");
+                        EngineState::Ready
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "could not start the Playwright engine");
+                        EngineState::Unavailable {
+                            reason: error.to_string(),
+                        }
+                    }
+                };
+                true
+            });
         }
         #[cfg(not(unix))]
-        {
-            debug_assert!(launch.is_none(), "this platform has no Playwright engine");
-        }
+        debug_assert!(launch.is_none(), "this platform has no Playwright engine");
     }
 
+    /// Browser connectivity can change without changing the tool definition.
     #[must_use]
     pub fn state(&self) -> EngineState {
-        self.inner.state.borrow().clone()
+        let state = self.inner.state.borrow().clone();
+        #[cfg(unix)]
+        if matches!(state, EngineState::Ready)
+            && let Some(sdk) = self.inner.sdk.get()
+            && let Err(error) = sdk.ready()
+        {
+            return EngineState::Unavailable {
+                reason: error.to_string(),
+            };
+        }
+        state
     }
 
-    /// Subscribers observe readiness and definition changes without owning the child.
     #[must_use]
     pub fn watch(&self) -> watch::Receiver<EngineState> {
         self.inner.state.subscribe()
@@ -291,14 +272,13 @@ impl NeoEngine {
     /// await startup; tools/list uses tool() before reading this same snapshot.
     #[must_use]
     pub fn tool_snapshot(&self) -> RunTool {
-        if let Some(tool) = &self
-            .inner
-            .connection
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .tool
-        {
-            return tool.clone();
+        #[cfg(unix)]
+        if let Some(sdk) = self.inner.sdk.get() {
+            let tool = sdk.tool();
+            return RunTool {
+                description: tool.description.unwrap_or_default().into_owned(),
+                input_schema: tool.input_schema,
+            };
         }
         let mut tool = RunTool::fallback();
         match self.state() {
@@ -313,28 +293,46 @@ impl NeoEngine {
         tool
     }
 
-    /// Dropping this future drops the response stream. Without requestId the
-    /// SDK cancels immediately when its stateless HTTP caller disappears.
     pub async fn run(&self, call: RunCall) -> Result<RunOutcome, EngineUnavailable> {
-        if self.inner.stop.is_cancelled() || !matches!(self.state(), EngineState::Ready) {
-            return Err(self.not_ready());
+        #[cfg(unix)]
+        if let Some(sdk) = self.inner.sdk.get() {
+            let result = sdk
+                .run(
+                    call.args,
+                    call.task.as_ref().map(TaskKey::as_str),
+                    call.host_data,
+                    call.withheld,
+                )
+                .await
+                .map_err(|error| EngineUnavailable::new(error.to_string()))?;
+            let mut outcome = outcome::outcome(reply::shape(result))?;
+            embedded::hydrate(sdk, &mut outcome).await;
+            return Ok(outcome);
         }
-        let wire = self
-            .inner
-            .connection
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .wire
-            .clone()
-            .ok_or_else(|| self.not_ready())?;
-        let mut result = wire.run(call).await;
-        if result.is_err() && !matches!(self.state(), EngineState::Ready) {
-            return Err(self.not_ready());
+        #[cfg(not(unix))]
+        let _ = call;
+        Err(EngineUnavailable::new(match self.state() {
+            EngineState::Disabled(why) => why.to_owned(),
+            EngineState::Unavailable { reason } => reason,
+            EngineState::Starting | EngineState::Ready => {
+                "the Playwright engine is starting".to_owned()
+            }
+        }))
+    }
+
+    pub async fn operations(&self, run_id: &str) -> Vec<RunOperation> {
+        #[cfg(unix)]
+        if let Some(sdk) = self.inner.sdk.get()
+            && let Ok(id) = run_id.parse()
+        {
+            match sdk.operations(id).await {
+                Ok(rows) => return rows.into_iter().map(RunOperation::from).collect(),
+                Err(error) => tracing::warn!(%error, "SDK run metadata projection skipped"),
+            }
         }
-        if let Ok(outcome) = &mut result {
-            self.hydrate_blobs(outcome).await;
-        }
-        result
+        #[cfg(not(unix))]
+        let _ = run_id;
+        Vec::new()
     }
 
     #[must_use]
@@ -363,104 +361,28 @@ impl NeoEngine {
             .tasks(convo)
     }
 
-    #[cfg(test)]
-    pub(crate) fn for_test_endpoint(port: u16) -> Result<Self, EngineUnavailable> {
-        let engine = Self::disabled("test engine");
-        engine
-            .inner
-            .connection
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .wire = Some(wire::Wire::new(port)?);
-        engine.inner.state.send_replace(EngineState::Ready);
-        Ok(engine)
-    }
-
-    /// Idempotent. The supervisor closes stdin, waits two seconds and kills if
-    /// necessary. kill_on_drop also covers cancellation of the supervisor.
     pub async fn shutdown(&self) {
-        self.inner.stop.cancel();
-        let task = self
-            .inner
-            .supervisor
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        // An off host never changes readiness or wakes subscribers during shutdown.
-        if !matches!(self.state(), EngineState::Disabled(_)) {
-            self.unavailable("the Playwright engine was shut down".to_owned());
-        }
-        if let Some(mut task) = task
-            && tokio::time::timeout(Duration::from_secs(3), &mut task)
-                .await
-                .is_err()
-        {
-            task.abort();
-            let _ = task.await;
-        }
-    }
-
-    fn unavailable(&self, reason: String) {
-        tracing::info!(%reason, "the Playwright engine is unavailable");
-        self.unavailable_until(reason, None);
-    }
-
-    fn unavailable_until(&self, reason: String, retry_at: Option<Instant>) {
-        let mut connection = self
-            .inner
-            .connection
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        connection.wire = None;
-        connection.host = None;
-        drop(connection);
-        self.inner
-            .state
-            .send_replace(EngineState::Unavailable { reason, retry_at });
-    }
-
-    fn not_ready(&self) -> EngineUnavailable {
-        // Readiness can race shutdown on another runtime thread. Once stopped,
-        // no caller may forward more work even if it saw the previous Ready state.
-        if self.inner.stop.is_cancelled() {
-            return EngineUnavailable::new("the Playwright engine was shut down");
-        }
-        EngineUnavailable::new(match self.state() {
-            EngineState::Disabled(why) => why.to_owned(),
-            EngineState::Starting => "the Playwright engine is starting".to_owned(),
-            EngineState::Unavailable { reason, retry_at } => {
-                if retry_at.is_some() {
-                    format!("{reason}; restarting")
-                } else {
-                    reason
-                }
+        self.inner.state.send_if_modified(|state| {
+            if matches!(state, EngineState::Disabled(_)) {
+                return false;
             }
-            EngineState::Ready => "the Playwright engine connection is gone".to_owned(),
-        })
+            *state = EngineState::Unavailable {
+                reason: "the Playwright engine was shut down".to_owned(),
+            };
+            true
+        });
+        #[cfg(unix)]
+        if let Some(sdk) = self.inner.sdk.get()
+            && let Err(error) = sdk.close().await
+        {
+            tracing::warn!(%error, "could not flush the Playwright engine");
+        }
     }
-}
-
-#[must_use]
-pub fn is_engine_invocation() -> bool {
-    std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == "__neo-sdk")
-}
-
-/// Called before the host constructs a Tokio runtime or installs its logger.
-#[cfg(unix)]
-pub fn engine_main() -> ! {
-    std::process::exit(engine_main::run());
-}
-
-#[cfg(not(unix))]
-pub fn engine_main() -> ! {
-    std::process::exit(1);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{EngineState, NeoEngine, RunCall, RunTool};
+    use super::{EngineState, NeoEngine};
     use std::time::Duration;
 
     #[tokio::test(start_paused = true)]
@@ -472,45 +394,5 @@ mod tests {
         engine.inner.state.send_replace(EngineState::Starting);
         let _ = engine.tool().await;
         assert_eq!(began.elapsed(), Duration::from_secs(5));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn discovery_returns_the_sdk_definition_as_soon_as_it_is_ready() -> anyhow::Result<()> {
-        let engine = NeoEngine::disabled("test engine");
-        engine.inner.state.send_replace(EngineState::Starting);
-        let waiting_engine = engine.clone();
-        let waiting = tokio::spawn(async move { waiting_engine.tool().await });
-        tokio::task::yield_now().await;
-        assert!(!waiting.is_finished());
-        let mut tool = RunTool::fallback();
-        tool.description = "SDK definition".to_owned();
-        engine
-            .inner
-            .connection
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .tool = Some(tool);
-        engine.inner.state.send_replace(EngineState::Ready);
-        assert_eq!(waiting.await?.description, "SDK definition");
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn stopped_engine_refuses_runs_even_with_a_stale_ready_snapshot() -> anyhow::Result<()> {
-        let engine = NeoEngine::for_test_endpoint(9)?;
-        engine.inner.stop.cancel();
-        let result = engine
-            .run(RunCall {
-                args: serde_json::from_value(serde_json::json!({"code": "return 1"}))?,
-                task: None,
-                host_data: serde_json::Value::Null,
-                withheld: browseros_core::WithheldFeatures::none(),
-            })
-            .await;
-        let Err(error) = result else {
-            anyhow::bail!("a stopped engine accepted a run");
-        };
-        assert!(error.reason.contains("shut down"));
-        Ok(())
     }
 }

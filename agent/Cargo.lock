@@ -545,6 +545,7 @@ dependencies = [
  "neo-captcha",
  "neo-screencast",
  "neo-server",
+ "neo-trace",
  "os_info",
  "percent-encoding",
  "posthog-rs",

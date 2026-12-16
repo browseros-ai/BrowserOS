@@ -4894,7 +4894,7 @@ mod tests {
         let engine_states = state.neo.watch();
         let launch = EngineLaunch::from_config(&state.config, std::path::Path::new("unused.json"));
         assert!(launch.is_none());
-        state.neo.start(launch);
+        state.neo.start(launch).await;
         assert!(matches!(state.neo.state(), EngineState::Disabled(_)));
         state.neo.shutdown().await;
         assert!(matches!(state.neo.state(), EngineState::Disabled(_)));

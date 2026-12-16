@@ -1,5 +1,5 @@
 //! MCP HTTP coverage for desktop servers that opt into the Playwright run.
-//! The shared route fixtures leave the SDK child stopped so initialization and refusal
+//! The shared route fixtures leave the SDK disabled so initialization and refusal
 //! assertions do not depend on a live browser.
 
 use super::*;

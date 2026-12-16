@@ -1,8 +1,17 @@
-/** Verifies SDK forwarding, session tab ownership and grouping, and child cleanup. */
+/** Verifies the embedded SDK, session tab ownership and grouping, and browser recovery. */
 
 import { Database } from 'bun:sqlite'
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { once } from 'node:events'
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from 'node:fs/promises'
+import { connect, createServer, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { describeSteps } from '../../../../apps/claw-app/lib/step-sentences'
@@ -12,20 +21,48 @@ import { McpSession, readRpcResponse, textOf } from '../mcp-client'
 import { RUST_BINARY, startRustServer } from '../rust-server'
 import type { ContractCase } from './cases'
 
-function engineChildren(parentPid: number): number[] {
-  const result = Bun.spawnSync({
-    cmd: ['pgrep', '-P', String(parentPid), '-f', '__neo-sdk'],
+// Only this server goes through the relay. Chromium uses the discovery request's
+// Host header to advertise the same port for the CDP WebSocket.
+async function cdpRelay(browserPort: number) {
+  const sockets = new Set<Socket>()
+  let online = true
+  const relay = createServer((client) => {
+    if (!online) {
+      client.destroy()
+      return
+    }
+    const browser = connect(browserPort, '127.0.0.1')
+    const close = () => {
+      client.destroy()
+      browser.destroy()
+      sockets.delete(client)
+    }
+    sockets.add(client)
+    for (const socket of [client, browser]) {
+      socket.once('error', close)
+      socket.once('close', close)
+    }
+    client.pipe(browser).pipe(client)
   })
-  if (result.exitCode === 1) return []
-  if (result.exitCode !== 0) {
-    throw new Error(`could not inspect SDK children: ${result.stderr}`)
+  relay.listen(0, '127.0.0.1')
+  await once(relay, 'listening')
+  const address = relay.address()
+  assert(address && typeof address !== 'string')
+  const disconnect = () => {
+    online = false
+    for (const socket of sockets) socket.destroy()
   }
-  return result.stdout
-    .toString()
-    .trim()
-    .split(/\s+/)
-    .map(Number)
-    .filter((pid) => Number.isSafeInteger(pid) && pid > 0)
+  return {
+    port: address.port,
+    disconnect,
+    reconnect() {
+      online = true
+    },
+    [Symbol.dispose]() {
+      disconnect()
+      relay.close()
+    },
+  }
 }
 
 function processExists(pid: number): boolean {
@@ -191,8 +228,7 @@ export const neoRunCases: ContractCase[] = [
       // The suite's own SDK may already hold a blank tab. Preserve every target
       // present after its read-only census, including that blank tab.
       const existingTargets = await pageTargetIds(ctx.browser.cdpPort)
-      // A separate parent lets this case exercise SIGKILL without poisoning the
-      // suite's server. Its browser is still the launcher's private test browser.
+      // Use a private server so we can inspect the exact PID that handled run.
       const root = await mkdtemp(join(tmpdir(), 'claw-mcp-neo-run-'))
       const homeDir = join(root, 'home')
       const resources = join(root, 'resources')
@@ -214,6 +250,8 @@ export const neoRunCases: ContractCase[] = [
         env: {
           ...process.env,
           HOME: homeDir,
+          TMPDIR: root,
+          CLAW_LOG: 'info',
           USERPROFILE: homeDir,
           XDG_CONFIG_HOME: join(homeDir, '.config'),
           CLAUDE_CONFIG_DIR: homeDir,
@@ -229,7 +267,6 @@ export const neoRunCases: ContractCase[] = [
         stdout: 'ignore',
         stderr: 'inherit',
       })
-      let enginePid: number | undefined
       const failures: unknown[] = []
       try {
         const baseUrl = `http://127.0.0.1:${serverPort}`
@@ -307,45 +344,70 @@ export const neoRunCases: ContractCase[] = [
             `stateless run lost its page or handle: ${JSON.stringify(modernSecond)}`,
           )
         }
-        const children = engineChildren(parent.pid)
-        if (children.length !== 1 || children[0] === undefined) {
-          throw new Error(
-            `expected one SDK child, found ${children.join(', ')}`,
-          )
-        }
-        enginePid = children[0]
-        // Only signal the process handle this case created. The recorded child
-        // must disappear through stdin EOF even though SIGKILL skips cleanup.
-        parent.kill(9)
-        await parent.exited
-        const recordedEngine = enginePid
-        await waitUntil(
-          () => !processExists(recordedEngine),
-          `SDK child ${recordedEngine} to exit after parent SIGKILL`,
-          { timeoutMs: 2_000, intervalMs: 25 },
+        const plain = await fetch(`${baseUrl}/mcp`, {
+          method: 'POST',
+          headers: {
+            'mcp-session-id': String(mcp.sessionId),
+            'content-type': 'application/json',
+            accept: 'application/json, text/event-stream',
+          },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 103,
+            method: 'tools/call',
+            params: {
+              name: 'run',
+              arguments: { code: 'return 42', timeout: 1000 },
+            },
+          }),
+          signal: AbortSignal.timeout(10_000),
+        })
+        assert(plain.ok)
+        const { result } = await readRpcResponse(plain, 103)
+        assert(result && typeof result === 'object' && 'content' in result)
+        assert(!('structuredContent' in result))
+        assert(Array.isArray(result.content))
+        assert.equal(result.content[0].text, '42')
+        assert.equal(parent.exitCode, null)
+        const children = Bun.spawnSync({
+          cmd: ['pgrep', '-P', String(parent.pid)],
+        })
+        // pgrep exits 1 when there are no matches.
+        assert.equal(
+          children.exitCode,
+          1,
+          `expected no child processes after run: ${children.stdout} ${children.stderr}`,
         )
+        const state = join(root, 'browserclaw')
+        const files = await readdir(join(state, 'claw-sdk'))
+        assert(
+          !files.some((name) =>
+            /^(neo-.*|run-tool|settings)\.json$/.test(name),
+          ),
+        )
+        assert(
+          !(await readdir(root)).some((name) => name.startsWith('neo-host-')),
+        )
+        assert(!(await readdir(state)).includes('host.sock'))
+        const logs = join(state, 'logs')
+        await waitUntil(async () => {
+          for (const name of await readdir(logs)) {
+            if (!name.startsWith('claw-server.log')) continue
+            const log = await readFile(join(logs, name), 'utf8')
+            if (log.includes('connected to the browser over CDP')) return true
+          }
+          return false
+        }, 'the SDK connection in claw-server logs')
+        await mcp.close()
       } catch (error) {
         failures.push(error)
       }
       try {
         if (parent.exitCode === null) parent.kill(9)
         await parent.exited
-        // A failed life-line assertion may leave our child alive. Clean up only
-        // that recorded PID, never another server or the owner's browser.
-        if (enginePid !== undefined && processExists(enginePid)) {
-          process.kill(enginePid, 'SIGKILL')
-          const recordedEngine = enginePid
-          await waitUntil(
-            () => !processExists(recordedEngine),
-            `recorded SDK child ${recordedEngine} to exit during cleanup`,
-            { timeoutMs: 2_000, intervalMs: 25 },
-          )
-        }
       } catch (error) {
         failures.push(error)
       }
-      // Run after the parent-death assertion so closing tabs cannot make
-      // that lifecycle check pass. Include any SDK blank tab created here.
       try {
         if (await ctx.browser.isRunning()) {
           await closeCreatedPages(ctx.browser.cdpPort, existingTargets)
@@ -894,7 +956,7 @@ return await page.screenshot({clip: {x:0,y:0,width:900,height:700}})`,
       ]
     : []),
   {
-    name: 'neo run: readiness follows engine recovery while health stays live',
+    name: 'neo run: readiness follows browser recovery while health stays live',
     async run(ctx) {
       const existingTargets = await pageTargetIds(ctx.browser.cdpPort)
       const root = await mkdtemp(join(tmpdir(), 'claw-mcp-neo-ready-'))
@@ -902,18 +964,17 @@ return await page.screenshot({clip: {x:0,y:0,width:900,height:700}})`,
       const resources = join(root, 'resources')
       await mkdir(join(homeDir, '.config'), { recursive: true })
       await mkdir(resources, { recursive: true })
+      using relay = await cdpRelay(ctx.browser.cdpPort)
       const serverPort = await findFreePort()
       const sidecar = join(root, 'sidecar.json')
       await writeFile(
         sidecar,
         JSON.stringify({
-          ports: { server: serverPort, cdp: ctx.browser.cdpPort },
+          ports: { server: serverPort, cdp: relay.port },
           directories: { resources },
           flags: { devMode: false },
         }),
       )
-      // A separate parent gives this case a recorded child PID to kill without
-      // interrupting the suite server or its cleanup session. The browser is suite-owned.
       const parent = Bun.spawn({
         cmd: [RUST_BINARY, '--config', sidecar],
         cwd: resolve(import.meta.dir, '../../../..'),
@@ -961,14 +1022,15 @@ return await page.screenshot({clip: {x:0,y:0,width:900,height:700}})`,
           'the private engine to execute run',
           { timeoutMs: 30_000 },
         )
-        const healthy = await get('/system/health')
-        assert.equal(healthy.status, 200)
-        const healthBody = await healthy.text()
+        const run = (await session.listTools()).find(
+          (tool) => tool.name === 'run',
+        )
+        assert(run)
         const assertLive = async () => {
           assert.equal(
             parent.exitCode,
             null,
-            'engine recovery replaced the host',
+            'browser recovery replaced the host',
           )
           assert(
             processExists(parent.pid),
@@ -976,34 +1038,35 @@ return await page.screenshot({clip: {x:0,y:0,width:900,height:700}})`,
           )
           const response = await get('/system/health')
           assert.equal(response.status, 200)
-          assert.equal(
-            await response.text(),
-            healthBody,
-            'health body changed during engine recovery',
-          )
+          const body: unknown = await response.json()
+          assert(body && typeof body === 'object' && 'status' in body)
+          assert.equal(body.status, 'ok')
         }
-        const children = engineChildren(parent.pid)
-        assert.equal(children.length, 1)
-        const enginePid = children[0]
-        assert(enginePid !== undefined)
-        process.kill(enginePid, 'SIGKILL')
+        await assertLive()
+        relay.disconnect()
         await waitUntil(
           async () => {
             await assertLive()
             const result = await session.callTool('run', { code: 'return 1' })
             return (
               result.isError === true &&
-              result.content.some((item) => item.text?.includes('restarting'))
+              /run is unavailable: .*(?:browser|cdp)/i.test(textOf(result))
             )
           },
-          'run to report the recorded engine restarting',
+          'run to report the browser link is down',
           { timeoutMs: 5_000, intervalMs: 25 },
+        )
+        assert.deepEqual(
+          (await session.listTools()).find((tool) => tool.name === 'run'),
+          run,
+          'a browser outage must preserve the run definition',
         )
         assert.equal(
           (await get('/system/ready')).status,
           503,
-          'readiness must fail while run reports engine restart',
+          'readiness must fail while the browser is disconnected',
         )
+        relay.reconnect()
         await waitUntil(
           async () => {
             await assertLive()
@@ -1023,24 +1086,9 @@ return await page.screenshot({clip: {x:0,y:0,width:900,height:700}})`,
       } catch (error) {
         failures.push(error)
       }
-      // Neither a failed session close nor child inspection may skip stopping
-      // the private host before its browser targets and state are reclaimed.
-      let children: number[] = []
-      try {
-        children = engineChildren(parent.pid)
-      } catch (error) {
-        failures.push(error)
-      }
       try {
         if (parent.exitCode === null) parent.kill(9)
         await parent.exited
-        for (const enginePid of children) {
-          await waitUntil(
-            () => !processExists(enginePid),
-            `recorded SDK child ${enginePid} to exit with its parent`,
-            { timeoutMs: 2_000, intervalMs: 25 },
-          )
-        }
       } catch (error) {
         failures.push(error)
       }

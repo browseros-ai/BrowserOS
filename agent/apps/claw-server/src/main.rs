@@ -6,7 +6,7 @@ use claw_server::{
     api::mcp::browser_mcp_service,
     build_router,
     config::{Cli, CliAction},
-    services::neo::{self, EngineLaunch},
+    services::neo::EngineLaunch,
 };
 use rmcp::{serve_server, transport::stdio};
 use serde_json::json;
@@ -51,10 +51,6 @@ const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 /// `#[tokio::main]` with a larger worker stack, which the attribute cannot set.
 fn main() -> anyhow::Result<()> {
-    // Re-exec enters the SDK before the host creates a runtime or installs logging.
-    if neo::is_engine_invocation() {
-        neo::engine_main();
-    }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(WORKER_STACK_BYTES)
@@ -209,7 +205,7 @@ async fn run(
         );
     }
     if stdio_mode {
-        state.neo.start(launch);
+        state.neo.start(launch).await;
         return serve_stdio(state).await;
     }
     serve(runtime, config, launch).await
@@ -306,7 +302,7 @@ async fn serve(
         async move {
             // This task is spawned only after the singleton listener is bound.
             // SDK startup failure stays local to run and never fails host startup.
-            heal_state.neo.start(launch);
+            heal_state.neo.start(launch).await;
             // Only the HTTP process that acquired the listener owns provisioning.
             // Keep repair off request handling and stop it with this runtime.
             heal_state
@@ -389,9 +385,7 @@ async fn serve_with_boot_task(
     axum::serve(listener, app.into_make_service())
         .with_graceful_shutdown(async move {
             wait_for_shutdown(shutdown).await;
-            // Stop SDK work before waiting for HTTP connections to drain. A run
-            // holding a response stream must not keep the child alive during
-            // shutdown, and the supervisor must never respawn it after this point.
+            // Stop SDK work before waiting for HTTP response streams to drain.
             engine.shutdown().await;
         })
         .await

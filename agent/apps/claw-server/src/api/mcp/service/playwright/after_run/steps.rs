@@ -38,10 +38,14 @@ impl PendingSteps {
     ) {
         let publish = async {
             state.audit_worker.flush_session(session_id).await?;
+            if self.events.is_empty() {
+                return Ok(());
+            }
             for event in self.events {
                 state.audit_worker.submit(event).await?;
             }
-            Ok::<_, crate::error::AppError>(())
+            // The actor updates the session's site after appending its steps.
+            state.audit_worker.flush_session(session_id).await
         };
         match tokio::time::timeout_at(self.deadline, publish).await {
             Ok(Ok(())) => {}

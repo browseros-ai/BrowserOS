@@ -139,48 +139,6 @@ async fn desktop_run_keeps_sdk_arguments_and_host_session_decorators() -> anyhow
 }
 
 #[tokio::test]
-async fn desktop_run_strips_host_fields_before_the_sdk_wire() -> anyhow::Result<()> {
-    use crate::services::neo::NeoEngine;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let port = listener.local_addr()?.port();
-    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
-    let app = axum::Router::new().route(
-        "/mcp",
-        axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
-            let sent = sent.clone();
-            async move {
-                let _ = sent.send(body["params"]["arguments"].clone());
-                axum::Json(json!({
-                    "jsonrpc":"2.0", "id":body["id"], "result": {
-                        "content":[{"type":"text","text":"42"}], "structuredContent":{"value":42}, "isError":false,
-                        "_meta":{"com.browseros.neo/run":{
-                            "id":"fake-run", "status":"ok", "effects":"none", "tasks":[]
-                        }}
-                    }
-                }))
-            }
-        }),
-    );
-    let server = tokio::spawn(async move { axum::serve(listener, app).await });
-    let mut call = desktop_playwright_call("tabs", json!({})).await?;
-    call.state.neo = NeoEngine::for_test_endpoint(port)?;
-    let service = ClawMcpService::new(call.state);
-    let result = call_tool_value(service, "run", json!({
-            "code":"return 42", "timeout":1000, "session":"old-handle", "agentName":"test-agent", "taskName":"test task"
-        })).await?.map_err(|error| anyhow::anyhow!("{error:?}"))?;
-    server.abort();
-    // The SDK's run declares no outputSchema; its value already leads the text content.
-    assert!(result.get("structuredContent").is_none(), "{result}");
-    assert_eq!(result["content"][0]["text"], "42", "{result}");
-    let forwarded = received
-        .recv()
-        .await
-        .ok_or_else(|| anyhow::anyhow!("no forwarded arguments"))?;
-    assert_eq!(forwarded, json!({"code":"return 42", "timeout":1000}));
-    Ok(())
-}
-
-#[tokio::test]
 async fn tests_that_only_hosted_servers_offer_set_viewport() -> anyhow::Result<()> {
     let hosted = viewport_test_service(ServerMode::Hosted).await?;
     let tool = hosted

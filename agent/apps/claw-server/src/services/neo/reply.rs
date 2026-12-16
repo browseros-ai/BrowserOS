@@ -1,6 +1,6 @@
 //! Presents the SDK's returned image bytes as MCP images. The text value and
 //! structured value share image markers, while run metadata and console output
-//! retain the SDK's form. The host API supplies fetched blobs; this adapter owns
+//! retain the SDK's form. The SDK supplies stored blobs; this adapter owns
 //! MIME detection, image blocks and the matching text/structured markers.
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -17,7 +17,7 @@ pub(super) fn shape(reply: CallToolResult) -> AgentReply {
 }
 
 /// Reuses the inline-image presentation after the host fetched returned blobs.
-/// The wire already shaped inline bytes, so their content indices stay fixed.
+/// The first pass already shaped inline bytes, so their content indices stay fixed.
 pub(super) fn shape_with_blobs(
     mut reply: CallToolResult,
     blobs: &BTreeMap<String, Vec<u8>>,
@@ -119,7 +119,7 @@ impl Presentation {
         let mut has_blobs = false;
         let mut pending = vec![&mut value];
         // Like the SDK's result fitter, walk iteratively to avoid adding a
-        // recursive host stack requirement to values accepted at the wire.
+        // recursive host stack requirement to values returned by the SDK.
         while let Some(node) = pending.pop() {
             if is_blob(node)
                 && let Some(id) = node["id"].as_str()

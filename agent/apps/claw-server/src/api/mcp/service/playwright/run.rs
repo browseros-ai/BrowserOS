@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 /// Prepare the window, forward, reconcile tabs/naming and prepare reply notes.
 /// Persist the parent before publishing children so every visible child has its run.
-/// Dropping the engine future closes its HTTP connection so the SDK cancels the run.
+/// Dropping the engine future cancels the SDK waiter on its private runtime.
 pub(in crate::api::mcp::service) async fn call(
     state: &AppState,
     started: &StartedSession,
