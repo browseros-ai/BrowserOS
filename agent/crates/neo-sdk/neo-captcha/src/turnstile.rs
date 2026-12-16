@@ -710,6 +710,8 @@ mod tests {
         live: bool,
         rect: Option<Rect>,
         secondary_rect: Option<Rect>,
+        /// An embedded form from another origin holds its own Turnstile, a frame inside its frame.
+        embedded_widget: bool,
         selected_frame: bool,
         clicks: Vec<(f64, f64)>,
         navigated: bool,
@@ -739,6 +741,7 @@ mod tests {
                 live: false,
                 rect: None,
                 secondary_rect: None,
+                embedded_widget: false,
                 selected_frame: false,
                 clicks: Vec::new(),
                 navigated: false,
@@ -854,7 +857,35 @@ mod tests {
                     rect: None,
                 });
             }
+            if self.state().embedded_widget {
+                let frame = |id: &str, url: &str| FrameRef {
+                    frame_id: id.into(),
+                    url: url.into(),
+                    rect: None,
+                };
+                frames.insert(0, frame("top-frame", "https://shop.example.test/checkout"));
+                frames.push(frame("form-frame", "https://forms.example.test/embed"));
+                frames.push(frame(
+                    "form-widget-frame",
+                    "https://challenges.cloudflare.com/turnstile/form-widget",
+                ));
+            }
             Ok(frames)
+        }
+
+        async fn frame_parent_ids(&self) -> Result<std::collections::HashMap<String, String>, PageError> {
+            Ok(if self.state().embedded_widget {
+                [
+                    ("fresh-frame", "top-frame"),
+                    ("form-frame", "top-frame"),
+                    ("form-widget-frame", "form-frame"),
+                ]
+                .into_iter()
+                .map(|(frame, parent)| (frame.into(), parent.into()))
+                .collect()
+            } else {
+                std::collections::HashMap::new()
+            })
         }
 
         async fn eval_in_frame(&self, _: &FrameRef, _: &str) -> Result<Value, PageError> {
@@ -2019,6 +2050,32 @@ mod tests {
         .await?;
         assert_ne!(result.method, SolveMethod::AutoPass);
         assert_eq!(backend.tasks().len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tests_that_a_widget_inside_an_embedded_frame_never_costs_the_pages_passed_widget()
+    -> anyhow::Result<()> {
+        // The page's own script can't reach a Turnstile inside another origin's frame, so it is
+        // never the one getResponse() answered for.
+        let page = FakePage::default();
+        {
+            let mut state = page.state();
+            state.tokens = vec!["passed-token".into()];
+            state.live = true;
+            state.embedded_widget = true;
+        }
+        let backend = FakeBackend::tokens(&["minted-fresh-token"]);
+        let (result, _) = run_with_method(
+            &page,
+            &backend,
+            &CancellationToken::new(),
+            Duration::from_secs(120),
+            None,
+        )
+        .await?;
+        assert_eq!(result.method, SolveMethod::AutoPass);
+        assert!(backend.tasks().is_empty());
         Ok(())
     }
 
