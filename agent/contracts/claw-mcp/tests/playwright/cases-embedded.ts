@@ -102,6 +102,33 @@ async function concurrentSessions(ctx: EmbeddedContext) {
   assert.equal(status(), 'timeout')
 }
 
+function sessionPictures(ctx: EmbeddedContext, path: string) {
+  return async () => {
+    const response = await apiGet(ctx.server, path)
+    assert(response.ok)
+    const detail: unknown = await response.json()
+    assert(detail && typeof detail === 'object' && 'dispatches' in detail)
+    assert(Array.isArray(detail.dispatches))
+    const shots = new Map<number, string>()
+    for (const row of detail.dispatches) {
+      if (row.screenshotId === undefined) continue
+      assert.equal(row.screenshotId, row.dispatchId)
+      shots.set(row.screenshotId, row.toolName)
+    }
+    return shots
+  }
+}
+
+function sdkRunId(reply: object) {
+  assert('_meta' in reply && reply._meta && typeof reply._meta === 'object')
+  assert('com.browseros.neo/run' in reply._meta)
+  const run = reply._meta['com.browseros.neo/run']
+  assert(
+    run && typeof run === 'object' && 'id' in run && typeof run.id === 'string',
+  )
+  return run.id
+}
+
 export const embeddedCases: ContractCase[] = [
   {
     name: 'embedded: replay pictures follow the steps and skip password input',
@@ -116,20 +143,7 @@ export const embeddedCases: ContractCase[] = [
         }),
       )
       const path = `/api/v1/sessions/${session.sessionId}`
-      const pictures = async () => {
-        const response = await apiGet(ctx.server, path)
-        assert(response.ok)
-        const detail: unknown = await response.json()
-        assert(detail && typeof detail === 'object' && 'dispatches' in detail)
-        assert(Array.isArray(detail.dispatches))
-        const shots = new Map<number, string>()
-        for (const row of detail.dispatches) {
-          if (row.screenshotId === undefined) continue
-          assert.equal(row.screenshotId, row.dispatchId)
-          shots.set(row.screenshotId, row.toolName)
-        }
-        return shots
-      }
+      const pictures = sessionPictures(ctx, path)
       const steps = ['nav.goto', 'input.fill', 'input.click']
       await waitUntil(async () => {
         const names = new Set((await pictures()).values())
@@ -151,16 +165,7 @@ export const embeddedCases: ContractCase[] = [
         await page.locator('#name').fill('synthetic-password')`,
       })
       expectOk(reply)
-      assert('_meta' in reply && reply._meta && typeof reply._meta === 'object')
-      assert('com.browseros.neo/run' in reply._meta)
-      const run = reply._meta['com.browseros.neo/run']
-      assert(
-        run &&
-          typeof run === 'object' &&
-          'id' in run &&
-          typeof run.id === 'string',
-      )
-      const runId = run.id
+      const runId = sdkRunId(reply)
       using db = new Database(
         resolve(ctx.server.homeDir, '../browserclaw/claw-sdk/trace.db'),
         { readonly: true },
@@ -182,6 +187,75 @@ export const embeddedCases: ContractCase[] = [
           .length,
         1,
       )
+    },
+  },
+  {
+    name: 'embedded: replay withholds a replaced OTP and later actions',
+    async run(ctx) {
+      using db = new Database(
+        resolve(ctx.server.homeDir, '../browserclaw/claw-sdk/trace.db'),
+        { readonly: true },
+      )
+      const decisions = db.query<
+        { name: string; screenshot: string | null },
+        [string]
+      >(
+        `SELECT o.name, o.screenshot FROM runs r JOIN operations o ON r.id = o.run_id
+         WHERE r.id = ? AND r.complete = 1 AND o.name IN ('locator.fill', 'keyboard.insertText', 'locator.click')`,
+      )
+      for (const [op, input] of [
+        ['locator.fill', "await page.locator('#name').fill('123456')"],
+        ['keyboard.insertText', "await page.keyboard.insertText('123456')"],
+      ] as const) {
+        const session = await ctx.openSession(op)
+        const reply = await session.callTool('run', {
+          code: `await page.goto(${JSON.stringify(ctx.fixture('/form.html'))});
+          await page.evaluate(() => {
+            const field = document.querySelector('#name');
+            field.autocomplete = 'one-time-code';
+            field.focus();
+            field.addEventListener('input', () => field.replaceWith(field.value));
+          });
+          ${input};
+          await page.locator('#apply').click()`,
+        })
+        expectOk(reply)
+        const id = sdkRunId(reply)
+        await waitUntil(
+          () => decisions.all(id).length === 2,
+          'completed OTP run',
+        )
+        const shots = new Map(
+          decisions.all(id).map((row) => [row.name, row.screenshot]),
+        )
+        assert.equal(shots.get(op), 'withheld')
+        assert.equal(shots.get('locator.click'), 'withheld')
+      }
+    },
+  },
+  {
+    name: 'embedded: replay retains the first steps of a long run',
+    async run(ctx) {
+      const session = await ctx.openSession('long-replay')
+      expectOk(
+        await session.callTool('run', {
+          code: `await page.goto(${JSON.stringify(ctx.fixture('/form.html'))});
+        await page.locator('#name').fill('synthetic-text');
+        for (let i = 0; i < 65; i++) await page.locator('#subscribe').click()`,
+        }),
+      )
+      const pictures = sessionPictures(
+        ctx,
+        `/api/v1/sessions/${session.sessionId}`,
+      )
+      await waitUntil(
+        async () => (await pictures()).size === 67,
+        'all 67 replay pictures',
+      )
+      const names = [...(await pictures()).values()]
+      assert(names.includes('nav.goto'))
+      assert(names.includes('input.fill'))
+      assert.equal(names.filter((name) => name === 'input.click').length, 65)
     },
   },
   {
