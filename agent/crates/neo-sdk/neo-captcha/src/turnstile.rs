@@ -325,14 +325,26 @@ async fn wait_token<P: CaptchaPage, B: CaptchaBackend>(
 
 /// Whether the browser's frames hold exactly one Turnstile widget. A failed lookup says no, which
 /// takes the path every widget took before live tokens.
+/// Counts the top document's Turnstile frames (a shadow root's included): one inside another
+/// origin's frame is beyond the page's `getResponse()`, so it never shares the page's token.
 async fn one_widget<P: CaptchaPage, B: CaptchaBackend>(ctx: &SolveCtx<'_, P, B>) -> bool {
-    checked(ctx, ctx.page.frames()).await.is_ok_and(|frames| {
-        frames
-            .iter()
-            .filter(|frame| cloudflare_frame(&frame.url))
-            .count()
-            == 1
-    })
+    let Ok(frames) = checked(ctx, ctx.page.frames()).await else {
+        return false;
+    };
+    let Some(top) = frames.first() else {
+        return false;
+    };
+    let parents = ctx.page.frame_parent_ids().await.unwrap_or_default();
+    frames
+        .iter()
+        .filter(|frame| {
+            cloudflare_frame(&frame.url)
+                && parents
+                    .get(&frame.frame_id)
+                    .is_none_or(|parent| *parent == top.frame_id)
+        })
+        .count()
+        == 1
 }
 
 fn cloudflare_frame(raw: &str) -> bool {
@@ -873,7 +885,9 @@ mod tests {
             Ok(frames)
         }
 
-        async fn frame_parent_ids(&self) -> Result<std::collections::HashMap<String, String>, PageError> {
+        async fn frame_parent_ids(
+            &self,
+        ) -> Result<std::collections::HashMap<String, String>, PageError> {
             Ok(if self.state().embedded_widget {
                 [
                     ("fresh-frame", "top-frame"),
