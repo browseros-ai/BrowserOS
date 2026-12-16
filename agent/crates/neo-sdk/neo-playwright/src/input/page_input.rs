@@ -35,6 +35,9 @@ use super::input_devices::{Held, Hold, InputDevices, InputEvent, InputStep};
 use super::keyboard::Platform;
 use super::mouse::MouseButton;
 use crate::op_scope::{OpScope, Sent};
+use crate::page::OpPage;
+use crate::probe::ReplayTarget;
+use crate::{PlaywrightError, input};
 
 /// One tab's input state behind its input lock.
 pub(crate) struct TabInput {
@@ -105,6 +108,11 @@ pub(crate) enum BurstFailure {
     Cdp(CoreError),
 }
 
+pub(crate) enum ScriptInput<'a> {
+    Page,
+    AfterEdit(Sent<'a>),
+}
+
 impl PageInput {
     /// Waits for the tab's input, in arrival order, and first sends what an earlier burst
     /// owes. Those sends are best effort: they only matter while the tab lives.
@@ -133,6 +141,28 @@ impl PageInput {
     /// pressed or moved. Nothing else hands out the tab's devices.
     pub(crate) fn plan(&self) -> InputDevices {
         self.tab.devices.clone()
+    }
+
+    pub(crate) async fn send_script_input(
+        &mut self,
+        scope: &OpScope<'_>,
+        page: &OpPage<'_>,
+        planned: InputDevices,
+        steps: Vec<InputStep>,
+        source: ScriptInput<'_>,
+    ) -> Result<(), PlaywrightError> {
+        // A takeover during the focus probe must still prevent a page op's first write.
+        check_keyboard_target(page, steps.first()).await;
+        let sent = match source {
+            ScriptInput::AfterEdit(sent) => sent,
+            ScriptInput::Page => scope.send_effect()?,
+        };
+        self.tab.devices = planned;
+        self.rest = steps.into();
+        self.pressed = false;
+        self.drain(&sent, scope, usize::MAX, Some(page))
+            .await
+            .map_err(|failure| input::burst_failed(scope, failure))
     }
 
     /// Makes `planned` the tab's devices, then sends `steps`, the burst built on them, in order.
@@ -225,14 +255,14 @@ impl PageInput {
     /// down.
     pub(crate) async fn send_first(
         &mut self,
-        _sent: &Sent<'_>,
+        sent: &Sent<'_>,
         scope: &OpScope<'_>,
         steps: Vec<InputStep>,
         count: usize,
     ) -> Result<(), BurstFailure> {
         self.rest = steps.into();
         self.pressed = false;
-        self.drain(scope, count).await
+        self.drain(sent, scope, count, None).await
     }
 
     /// Whether the burst sent last put a mouse button down, its reply or not: a burst into a
@@ -245,12 +275,12 @@ impl PageInput {
     /// then sends what it kept.
     pub(crate) async fn resume(
         &mut self,
-        _sent: &Sent<'_>,
+        sent: &Sent<'_>,
         scope: &OpScope<'_>,
         planned: InputDevices,
     ) -> Result<(), BurstFailure> {
         self.tab.devices = planned;
-        self.drain(scope, usize::MAX).await
+        self.drain(sent, scope, usize::MAX, None).await
     }
 
     /// Whether the tab's mouse holds `button`: a `dragTo` press, until its release.
@@ -299,8 +329,20 @@ impl PageInput {
         Ok(())
     }
 
-    async fn drain(&mut self, scope: &OpScope<'_>, count: usize) -> Result<(), BurstFailure> {
-        for _ in 0..count {
+    async fn drain(
+        &mut self,
+        _sent: &Sent<'_>,
+        scope: &OpScope<'_>,
+        count: usize,
+        script_page: Option<&OpPage<'_>>,
+    ) -> Result<(), BurstFailure> {
+        for index in 0..count {
+            // Keep the next key queued during the probe so cancellation releases it.
+            if index != 0
+                && let Some(page) = script_page
+            {
+                check_keyboard_target(page, self.rest.front()).await;
+            }
             let Some(step) = self.rest.pop_front() else {
                 break;
             };
@@ -382,6 +424,17 @@ impl Drop for PageInput {
             let mut tab = tab.lock_owned().await;
             tab.flush_owed(scale).await;
         }));
+    }
+}
+
+async fn check_keyboard_target(page: &OpPage<'_>, step: Option<&InputStep>) {
+    if matches!(
+        step,
+        Some(InputStep::Dispatch(
+            InputEvent::Key(_) | InputEvent::InsertText(_)
+        ))
+    ) {
+        page.protect_replay(ReplayTarget::Focused).await;
     }
 }
 

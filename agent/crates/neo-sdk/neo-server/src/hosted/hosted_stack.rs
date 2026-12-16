@@ -15,7 +15,9 @@ use tokio_util::sync::CancellationToken;
 use super::hosted_run::Completion;
 use super::{HostedError, HostedOptions, HostedRun};
 use crate::browser::{BrowserLink, OpenFor, TabRegistry};
-use crate::builtins::{self, BuiltinDeps, CaptchaClaims, PlaywrightFacade, TabJanitor};
+use crate::builtins::{
+    self, BuiltinDeps, CaptchaClaims, PicturePrivacy, PlaywrightFacade, TabJanitor,
+};
 use crate::config::{AppConfig, Defaults, HostedMode};
 use crate::dispatch::{Dispatcher, Observer, RegistryBuilder};
 use crate::host::{AgentFront, HolderFeed, HostHolds, TakeoverLock};
@@ -128,7 +130,7 @@ impl HostedStack {
             matches!(&config.env.hosted_mode, HostedMode::On),
             Arc::new(AgentFront::without_host()),
             file_access,
-            None,
+            jobs.as_ref().map(|_| PicturePrivacy::Replay),
         );
         if let Some(jobs) = jobs {
             let link = Arc::clone(&browser);
@@ -140,7 +142,9 @@ impl HostedStack {
                     session,
                     link.viewports(),
                     jobs,
-                    Arc::new(move |tab| entry.took_private_text(tab)),
+                    Arc::new(move |tab| {
+                        entry.took_private_text(tab) || entry.withholds_replay(tab)
+                    }),
                 );
             });
         }

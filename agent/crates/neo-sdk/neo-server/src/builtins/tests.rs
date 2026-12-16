@@ -36,7 +36,7 @@ use tokio_util::sync::CancellationToken;
 use super::event_release::EventRelease;
 use super::op_marks::{Hold, OpMarks};
 use super::playwright_ops::{self, FILE_PAGES, OpCtxEnv, leaf_error};
-use super::{BuiltinDeps, CaptchaClaims, PlaywrightFacade, TabJanitor};
+use super::{BuiltinDeps, CaptchaClaims, PicturePrivacy, PlaywrightFacade, TabJanitor};
 use crate::browser::{Adopt, BrowserLink, NeoTab, OpenFor, PageRef, TabRegistry, TabsScope};
 use crate::config::Defaults;
 use crate::dispatch::{
@@ -6848,7 +6848,7 @@ async fn a_start_that_cannot_list_the_tabs_treats_every_tab_as_filled() -> Resul
             false,
             Arc::default(),
             file_access,
-            Some(filled),
+            Some(PicturePrivacy::PrivateFills(filled)),
         );
         let playwright = within(facade.get()).await?;
         assert_eq!(
@@ -6906,7 +6906,7 @@ async fn pictures_follow_the_setting_while_filled_tabs_are_restored() -> Result<
         false,
         Arc::default(),
         Arc::new(FileAccess::new(Vec::new, Vec::new())),
-        Some(filled),
+        Some(PicturePrivacy::PrivateFills(filled)),
     );
     assert!(
         !facade.withholds_picture(filled_tab),

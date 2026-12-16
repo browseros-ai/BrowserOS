@@ -26,5 +26,5 @@ pub(crate) use input_devices::{InputDevices, InputStep, approach, one_point, shi
 pub(crate) use input_op::{InputOp, burst_failed, hold, millis};
 pub(crate) use keyboard::{Keyboard, Modifiers, Platform, UnknownKey};
 pub(crate) use mouse::{ClickOptions, MouseButton, Point};
-pub(crate) use page_input::{BurstFailure, PageInput, TabInput};
+pub(crate) use page_input::{BurstFailure, PageInput, ScriptInput, TabInput};
 pub(crate) use typed::Typed;

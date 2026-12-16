@@ -787,7 +787,7 @@ impl Input {
 /// autocomplete token for a password, a one-time code, or a payment card. Written
 /// as a JS arrow `(el) => bool` so it can run against `this`, `activeElement`, or
 /// `elementFromPoint`.
-const SENSITIVE_FIELD_PREDICATE: &str = "(el)=>{\
+pub const SENSITIVE_FIELD_PREDICATE: &str = "(el)=>{\
   if(!el)return false;\
   const type=((el.getAttribute&&el.getAttribute('type'))||el.type||'').toLowerCase();\
   if(el.tagName==='INPUT'&&type==='password')return true;\

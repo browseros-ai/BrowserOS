@@ -34,7 +34,7 @@ use crate::op_scope::{OpScope, Sent};
 use crate::page::OpPage;
 use crate::probe::{
     Edit, ElementState, FillValue, PageText, ProbeFailure, ProbeReply, ProbeRequest, ProbeTarget,
-    Resolution, Retarget, ScrollPlan, SelectOption, Want,
+    ReplayTarget, Resolution, Retarget, ScrollPlan, SelectOption, Want,
 };
 use crate::resolve::{self, Resolved};
 use crate::target::{Strictness, Target};
@@ -424,6 +424,10 @@ impl<'a> FormRunner<'a> {
         value: &FillValue,
     ) -> Result<Applied, PlaywrightError> {
         let mut input = input::hold(self.scope, self.page).await?;
+        // Dates and other direct-set fields can fire input inside the edit.
+        self.page
+            .protect_replay(ReplayTarget::Pinned(located.world(), pin))
+            .await;
         let sent = self.scope.send_effect()?;
         let edit = Edit::Fill {
             value: value.clone(),
@@ -442,9 +446,14 @@ impl<'a> FormRunner<'a> {
                 Keyboard::insert_text(&value.0)
             };
             input
-                .send_planned(&sent, self.scope, planned, steps)
-                .await
-                .map_err(|failure| input::burst_failed(self.scope, failure))?;
+                .send_script_input(
+                    self.scope,
+                    self.page,
+                    planned,
+                    steps,
+                    input::ScriptInput::AfterEdit(sent),
+                )
+                .await?;
         }
         Ok(Applied::Done(Vec::new()))
     }

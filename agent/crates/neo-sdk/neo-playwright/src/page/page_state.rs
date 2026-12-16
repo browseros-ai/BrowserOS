@@ -1,6 +1,6 @@
 //! What the crate keeps about one tab between operations.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use browseros_core::FrameId;
@@ -34,6 +34,7 @@ pub(crate) struct LastCover {
 /// | `input` | one burst at a time: a click's arm, input and verdict; a key press | tokio mutex, FIFO |
 /// | `focus` | the focus lease of input ops on tabs core did not create | tokio mutex, one CDP call |
 /// | `screenshots` | rendering preparation and restoration | tokio mutex, FIFO |
+/// | `withhold_replay` | before protected input | atomic, never cleared |
 /// | `media` | complete media updates and renderer replay | tokio mutex, across CDP writes |
 /// | `tokens` | arming requests | atomic |
 #[derive(Debug)]
@@ -46,6 +47,9 @@ pub(crate) struct PageState {
     /// Held across preparation, capture and restoration: another screenshot must never see
     /// the first screenshot's temporary styles or overwrite its animation cleanup.
     screenshots: Arc<AsyncMutex<()>>,
+    /// The page may copy a field's contents anywhere or restore them from history.
+    /// Keep the decision across runs and navigations, independent of field masks.
+    withhold_replay: AtomicBool,
     /// Hit-target interceptor tokens, unique on this tab.
     tokens: AtomicU32,
     /// Page lifetime, including gaps between runs; root and iframe renderers share one setting.
@@ -63,6 +67,7 @@ impl PageState {
             input: Arc::new(AsyncMutex::new(TabInput::new(platform))),
             focus: Arc::default(),
             screenshots: Arc::default(),
+            withhold_replay: AtomicBool::new(false),
             tokens: AtomicU32::new(1),
             media: Arc::default(),
             last_cover: Mutex::default(),
@@ -100,6 +105,14 @@ impl PageState {
     /// The queue for the complete screenshot lifecycle, including cancellation cleanup.
     pub(crate) fn screenshots(&self) -> &Arc<AsyncMutex<()>> {
         &self.screenshots
+    }
+
+    pub(crate) fn withhold_replay(&self) {
+        self.withhold_replay.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn withholds_replay(&self) -> bool {
+        self.withhold_replay.load(Ordering::Acquire)
     }
 
     /// Media settings are serialized with renderer setup and cancellation restoration.

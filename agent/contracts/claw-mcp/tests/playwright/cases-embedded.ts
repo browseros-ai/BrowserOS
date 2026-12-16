@@ -230,6 +230,17 @@ export const embeddedCases: ContractCase[] = [
         )
         assert.equal(shots.get(op), 'withheld')
         assert.equal(shots.get('locator.click'), 'withheld')
+
+        const later = await session.callTool('run', {
+          code: "await page.locator('#subscribe').click()",
+        })
+        expectOk(later)
+        const nextId = sdkRunId(later)
+        await waitUntil(
+          () => !!decisions.get(nextId),
+          'next run on the same tab',
+        )
+        assert.equal(decisions.get(nextId)?.screenshot, 'withheld')
       }
     },
   },

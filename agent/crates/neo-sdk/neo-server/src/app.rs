@@ -26,7 +26,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::browser::{BrowserLink, NeoTab, OpenFor, OpenIntent, TabEvent, TabRegistry};
-use crate::builtins::{self, BuiltinDeps, CaptchaClaims, PlaywrightFacade, TabJanitor};
+use crate::builtins::{
+    self, BuiltinDeps, CaptchaClaims, PicturePrivacy, PlaywrightFacade, TabJanitor,
+};
 use crate::config::{AppConfig, Defaults, HostedMode, JEV_ENABLED_ENV, JEV_KEY_FILE_ENV};
 use crate::dispatch::{Dispatcher, ErrorCode, Observer, RegistryBuilder};
 use crate::host::{
@@ -316,7 +318,7 @@ impl App {
             matches!(&config.env.hosted_mode, HostedMode::On),
             Arc::clone(&front),
             config.file_access(settings.clone()),
-            Some(Arc::clone(&filled)),
+            Some(PicturePrivacy::PrivateFills(Arc::clone(&filled))),
         );
 
         let claims = Arc::new(CaptchaClaims::default());
