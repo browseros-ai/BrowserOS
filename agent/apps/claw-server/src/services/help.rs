@@ -10,6 +10,8 @@
 //! session opens a request, bounding stale memory without a background task.
 
 use crate::ids::SessionId;
+#[cfg(unix)]
+use browseros_core::TabId;
 use claw_api::models::{HelpRequest, HelpRequestKind};
 #[cfg(unix)]
 use neo_server::hosted::{EmbeddedEngine, HostLock};
@@ -97,12 +99,13 @@ impl HelpEntry {
 struct RegisteredHelp {
     entry: Arc<HelpEntry>,
     #[cfg(unix)]
-    lock: Option<HostLock>,
+    // A session has one cockpit hand-back, even if the person took several tabs.
+    claims: HashMap<TabId, Option<HostLock>>,
 }
 
 pub struct HelpRegistry {
     max_wait: Duration,
-    entries: Mutex<HashMap<SessionId, RegisteredHelp>>,
+    entries: Arc<Mutex<HashMap<SessionId, RegisteredHelp>>>,
     #[cfg(unix)]
     engine: std::sync::OnceLock<std::sync::Weak<EmbeddedEngine>>,
     /// Bumped whenever what the cockpit would show changes, so a listener can re-read instead of
@@ -115,7 +118,7 @@ impl HelpRegistry {
     pub fn new(max_wait: Duration) -> Self {
         Self {
             max_wait,
-            entries: Mutex::new(HashMap::new()),
+            entries: Arc::default(),
             #[cfg(unix)]
             engine: std::sync::OnceLock::new(),
             changes: Arc::new(watch::Sender::new(0)),
@@ -145,14 +148,15 @@ impl HelpRegistry {
         for request in entries.values_mut() {
             let entry = &request.entry;
             if !entry.resolved.load(Ordering::Acquire) && entry.created.elapsed() < self.max_wait {
-                request.lock = self.take_over(entry);
+                for (tab, claim) in &mut request.claims {
+                    claim.get_or_insert_with(|| engine.take_over(*tab));
+                }
             }
         }
     }
 
     #[cfg(unix)]
-    fn take_over(&self, entry: &HelpEntry) -> Option<HostLock> {
-        let tab = browseros_core::TabId(entry.browser_tab_id?);
+    fn claim(&self, tab: TabId) -> Option<HostLock> {
         Some(self.engine.get()?.upgrade()?.take_over(tab))
     }
 
@@ -191,9 +195,16 @@ impl HelpRegistry {
     ) -> Arc<HelpEntry> {
         let max_wait = self.max_wait;
         entries.retain(|_, request| request.entry.created.elapsed() < max_wait);
-        if let Some(existing) = entries.get(session)
+        if let Some(existing) = entries.get_mut(session)
             && !existing.entry.resolved.load(Ordering::Acquire)
         {
+            #[cfg(unix)]
+            if let Some(tab) = params.browser_tab_id.map(TabId) {
+                existing
+                    .claims
+                    .entry(tab)
+                    .or_insert_with(|| self.claim(tab));
+            }
             return existing.entry.clone();
         }
         let entry = Arc::new(HelpEntry {
@@ -214,17 +225,36 @@ impl HelpRegistry {
         entries.insert(
             session.clone(),
             RegisteredHelp {
-                #[cfg(unix)]
-                lock: self.take_over(&entry),
                 entry: entry.clone(),
+                #[cfg(unix)]
+                claims: entry
+                    .browser_tab_id
+                    .map(TabId)
+                    .map(|tab| (tab, self.claim(tab)))
+                    .into_iter()
+                    .collect(),
             },
         );
         self.announce_change();
         // An expired request disappears from the snapshot without any call, so say so when the
         // cap passes; a listener re-reads and drops it.
         let changes = self.changes.clone();
+        #[cfg(unix)]
+        let (registry, owner, expiring) = (
+            Arc::downgrade(&self.entries),
+            session.clone(),
+            Arc::downgrade(&entry),
+        );
         tokio::spawn(async move {
             tokio::time::sleep(max_wait).await;
+            // A later tab's own SDK TTL can extend beyond this shared request.
+            #[cfg(unix)]
+            if let (Some(entries), Some(entry)) = (registry.upgrade(), expiring.upgrade())
+                && let Some(request) = entries.lock().await.get_mut(&owner)
+                && Arc::ptr_eq(&request.entry, &entry)
+            {
+                request.claims.clear();
+            }
             changes.send_modify(|version| *version = version.wrapping_add(1));
         });
         entry
@@ -244,7 +274,7 @@ impl HelpRegistry {
         match entries.get_mut(session) {
             Some(request) => {
                 #[cfg(unix)]
-                drop(request.lock.take());
+                request.claims.clear();
                 request.entry.mark_resolved(note);
                 self.announce_change();
                 true
