@@ -16,6 +16,7 @@ const STOP_GRACE_MS = 6_000
 const LOG_TAIL_LINES = 40
 
 export interface ContractServer {
+  logTail(): string
   baseUrl: string
   /** Where this server writes spill files: `<dir>/tool-output/`. */
   toolOutputDir: string
@@ -157,6 +158,7 @@ async function startServer(
   }
   return {
     baseUrl,
+    logTail: spawned.logTail,
     toolOutputDir: join(root, 'browseros', 'tool-output'),
     homeDir: join(root, 'home'),
     stop: () => stopServer(spawned, root),

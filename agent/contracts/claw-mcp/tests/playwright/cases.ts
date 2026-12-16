@@ -41,6 +41,7 @@ export interface ContractCase {
 import { coverageCases } from './cases-coverage'
 import { embeddedCases } from './cases-embedded'
 import { helpCases } from './cases-help'
+import { journalCases } from './cases-journal'
 import { neoRunCases } from './cases-neo-run'
 import { playwrightRunCases } from './cases-playwright-run'
 import { recipeCases } from './cases-recipes'
@@ -51,6 +52,7 @@ export const contractCases: ContractCase[] = [
   ...recipeCases,
   ...transportCases,
   ...helpCases,
+  ...journalCases,
   ...skillCases,
   ...neoRunCases,
   ...embeddedCases,

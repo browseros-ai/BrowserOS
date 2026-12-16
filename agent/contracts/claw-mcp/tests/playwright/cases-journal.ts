@@ -1,0 +1,140 @@
+import assert from 'node:assert/strict'
+import { mkdtemp, readdir, readFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { apiGet, waitUntil } from '../helpers'
+import type { CaseContext, ContractCase } from './cases'
+import { skillServer } from './cases-skills'
+
+const safe = 'return await page.title()'
+
+async function privacy(ctx: CaseContext, enabled: boolean) {
+  const root = await mkdtemp(join(ctx.scratchDir, 'journal-'))
+  const visit = skillServer(ctx, root, enabled)
+  const markers = Array.from({ length: 5 }, () => crypto.randomUUID())
+  const [typed, runtime, returned, details, note] = markers
+  function check(value: string | Buffer) {
+    for (const marker of markers) {
+      if (value.includes(marker)) throw new Error('Private data persisted')
+    }
+  }
+
+  async function inspect() {
+    const files = await readdir(root, { recursive: true, withFileTypes: true })
+    let journals = 0
+    for (const file of files) {
+      if (!file.isFile()) continue
+      // The SDK's independent trace persistence has its own regression tests.
+      if (file.parentPath.startsWith(join(root, 'claw-sdk'))) continue
+      const bytes = await readFile(join(file.parentPath, file.name))
+      check(bytes)
+      if (file.parentPath !== join(root, 'journal')) continue
+      journals++
+      const entries = bytes
+        .toString()
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line))
+      assert(
+        entries.length === 1 && entries[0].code === safe,
+        'Only the safe script belongs in this journal',
+      )
+      assert(!entries[0].value && !entries[0].logs && !entries[0].error)
+    }
+    assert(journals === Number(enabled), 'Unexpected number of journals')
+  }
+
+  await visit('playwright', async (mcp, server) => {
+    const run = async (code: string) => {
+      const reply = await mcp.callTool('run', { code })
+      assert(!reply.isError, 'Private fixture script failed')
+      check(server.logTail())
+      return reply.structuredContent?.value
+    }
+    if (!enabled) {
+      const refused = await mcp.callTool('run', {
+        code: "return await neo.runSkill({ name: 'unavailable' })",
+      })
+      assert(refused.isError, 'Ultrafast is off')
+    }
+    const url = ctx.fixture('/form.html')
+    await run(`await page.goto(${JSON.stringify(url)})
+      await page.evaluate(() => {
+        document.body.innerHTML = '<input type="password" id="field" aria-label="Private">'
+        document.title = '${returned}'
+      })`)
+    assert((await run(safe)) === returned)
+    assert((await run(`return '${returned}'`)) === returned)
+    assert(
+      (await run(
+        `await page.fill('#field', '${typed}'); return (await page.locator('#field').inputValue()).length`,
+      )) === typed.length,
+    )
+    const build = `String.fromCharCode(${Array.from(runtime, (ch) => ch.charCodeAt(0))})`
+    for (const action of [
+      'await field.fill(value)',
+      'await field.pressSequentially(value)',
+      'await field.type(value)',
+      'await page.keyboard.type(value)',
+      'await page.keyboard.insertText(value)',
+      "await field['fi' + 'll'](value)",
+    ]) {
+      assert(
+        (await run(`
+        const field = page.getByLabel('Private')
+        await field.fill('')
+        const value = ${build}
+        ${action}
+        return (await field.inputValue()).length
+      `)) === runtime.length,
+      )
+    }
+    assert(
+      (await run("return await page.getByLabel('Private').inputValue()")) ===
+        runtime,
+    )
+    const failed = await mcp.callTool('run', {
+      code: 'const value = await page.title(); console.log(value); throw new Error(value)',
+    })
+    assert(failed.isError, 'The private diagnostic fixture must fail')
+    check(server.logTail())
+    const pending = run(
+      `return await neo.requestHelp({page, reason: 'Sign in', details: '${details}'})`,
+    )
+    const api = `/api/v1/sessions/${mcp.sessionId}`
+    await waitUntil(async () => {
+      const response = await apiGet(server, '/api/v1/sessions?status=live')
+      return (await response.text()).includes(details)
+    }, 'help is open')
+    if (enabled) {
+      const held = await run(
+        `try { await neo.runSkill({ name: 'held' }) } catch (e) { return e.message.includes('control') }`,
+      )
+      assert(held === true, 'A person owns the page during help')
+    }
+    const response = await fetch(`${server.baseUrl}${api}/help/resolve`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ note }),
+    })
+    assert(response.ok)
+    const reply = await pending
+    assert(
+      reply &&
+        typeof reply === 'object' &&
+        'status' in reply &&
+        reply.status === 'resolved',
+    )
+    const audit = await apiGet(server, api)
+    assert(audit.ok)
+    check(await audit.text())
+    await inspect()
+  })
+  await inspect()
+  await visit('playwright', inspect)
+  await inspect()
+}
+
+export const journalCases: ContractCase[] = [true, false].map((enabled) => ({
+  name: `journal: private data absent across restart with Ultrafast ${enabled ? 'on' : 'off'}`,
+  run: (ctx) => privacy(ctx, enabled),
+}))
