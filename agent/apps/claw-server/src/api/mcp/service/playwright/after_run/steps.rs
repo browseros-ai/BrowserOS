@@ -256,6 +256,103 @@ async fn foreign_write_notice(
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stalled_tab_listing_still_publishes_all_host_children() -> anyhow::Result<()> {
+        use crate::{
+            api::mcp::{
+                observers::audit::{LocalToolDispatch, record_local_tool_dispatch},
+                test_support::{ProfileConnection, current_session, tool_call},
+            },
+            db::audit_log::ListDispatchesQuery,
+        };
+        use std::{sync::atomic::Ordering, time::Duration};
+
+        let call = tool_call("run", json!({})).await?;
+        let state = call.state;
+        let identity = call
+            .identity
+            .ok_or_else(|| anyhow::anyhow!("missing session"))?;
+        let started = StartedSession {
+            session: identity.session,
+            agent_label: identity.agent_label,
+        };
+        let connection = ProfileConnection::new();
+        connection.stall_tab_listing.store(true, Ordering::SeqCst);
+        state
+            .browser
+            .set_session_for_testing(current_session(connection))
+            .await;
+
+        let tools = ["request_human_help", "await_human_help", "pursue"];
+        let operations = tools.map(|name| {
+            let tab = (name != "await_human_help").then_some(TabId(101));
+            let mut op = RunOperation::host(name.into(), name, tab);
+            op.finish_host(Some(
+                &json!({"requestId":"private-id", "note":"private-note"}),
+            ));
+            op
+        });
+        let parent = call.dispatch_id;
+        tokio::time::pause();
+        let before = tokio::time::Instant::now();
+        let pending = tokio::time::timeout(
+            Duration::from_secs(4),
+            prepare(&state, &started, &operations, &parent),
+        )
+        .await?;
+        assert!(before.elapsed() >= Duration::from_secs(3));
+        tokio::time::resume();
+
+        record_local_tool_dispatch(
+            &state,
+            LocalToolDispatch {
+                session: &started.session,
+                agent_label: &started.agent_label,
+                tool_name: "run",
+                raw_args: &json!({}),
+                result: &browseros_mcp::ToolResult::text("done", None),
+                duration_ms: 0,
+                dispatch_id: parent.clone(),
+            },
+        )
+        .await?;
+        let session_id = started.session.id().as_str();
+        pending.record(&state, session_id).await;
+        // Read every admitted row even if publication returned before its flush.
+        state.audit_worker.flush_session(session_id).await?;
+        let mut rows = state
+            .audit_log
+            .list_dispatches(ListDispatchesQuery {
+                session_id: Some(session_id.to_owned()),
+                ..Default::default()
+            })
+            .await?
+            .rows;
+        let run = rows
+            .pop()
+            .ok_or_else(|| anyhow::anyhow!("missing parent"))?;
+        assert_eq!(run.dispatch_id.as_deref(), Some(parent.as_str()));
+        assert_eq!(
+            rows.len(),
+            3,
+            "all host calls must survive a browser timeout"
+        );
+        for (row, tool) in rows.iter().rev().zip(tools) {
+            assert_eq!(row.tool_name, tool);
+            assert_eq!(row.parent_dispatch_id.as_deref(), Some(parent.as_str()));
+            assert_eq!(row.args_json.as_deref(), Some(r#"["[redacted]"]"#));
+            assert!(
+                !row.result_meta
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("private-")
+            );
+            assert!(row.url.is_none() && row.title.is_none());
+        }
+        Ok(())
+    }
+
     fn operation(
         id: &str,
         parent_id: Option<&str>,
