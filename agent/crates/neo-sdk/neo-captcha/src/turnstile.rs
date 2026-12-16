@@ -646,6 +646,13 @@ async fn token<P: CaptchaPage, B: CaptchaBackend>(
         Err(_) => return Ok(unconfirmed()),
     };
     result.callback_ran = flag(&applied, "callbackRan");
+    if !flag(&applied, "written") && frames.is_some_and(|count| count > 1) {
+        return Ok((
+            SolveStatus::Failed,
+            SolveReason::AcceptanceUnconfirmed,
+            "The token was not written: the page has more than one Turnstile and none names this one; click this check's box or ask for human help.".into(),
+        ));
+    }
     if !flag(&applied, "written") || (flag(&applied, "callbackDeclared") && !result.callback_ran) {
         return Ok(unconfirmed());
     }
