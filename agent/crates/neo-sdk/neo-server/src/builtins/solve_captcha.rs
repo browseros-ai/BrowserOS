@@ -331,6 +331,10 @@ const fn family_name(kind: Option<CaptchaKind>) -> &'static str {
 }
 
 /// Factual summary of what Neo did for `reason`, naming the family from `kind`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one arm per solve reason: the sentence the model reads"
+)]
 fn what_neo_did(
     reason: SolveReason,
     kind: Option<CaptchaKind>,
