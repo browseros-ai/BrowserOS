@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
 import {
+  access,
   mkdir,
   mkdtemp,
   readdir,
@@ -18,6 +19,8 @@ import { setTimeout as sleep } from 'node:timers/promises'
 
 const server = resolve(process.argv[2])
 const browser = resolve(process.argv[3])
+// Keep this browser's DevTools endpoint, downloads and trace in a private
+// profile and home, separate from the installed user's browser.
 const root = await mkdtemp(join(tmpdir(), 'neo-smoke-'))
 const profile = join(root, 'profile')
 const home = join(root, 'home')
@@ -25,6 +28,32 @@ const screenshot = join(root, 'shot.png')
 const saved = join(home, 'Downloads', 'saved.txt')
 const config = join(root, 'sidecar.json')
 const title = `Embedded Neo on ${process.platform}`
+
+const legacyTools = [
+  'act',
+  'await_human_help',
+  'diff',
+  'download',
+  'evaluate_in_page',
+  'grep',
+  'history',
+  'mark_skill_run',
+  'name_session',
+  'navigate',
+  'pdf',
+  'read',
+  'read_output',
+  'request_human_help',
+  'run',
+  'save_skill',
+  'screenshot',
+  'snapshot',
+  'tab_groups',
+  'tabs',
+  'upload',
+  'wait',
+  'windows',
+]
 
 const env = {
   ...Object.fromEntries(
@@ -47,7 +76,7 @@ const env = {
   CLAW_ANALYTICS_ENABLED: 'false',
 }
 
-async function checkFiles(request) {
+async function checkFiles(run) {
   await writeFile(screenshot, 'old')
   await writeFile(saved, 'old')
   const code = `await page.screenshot({ path: ${JSON.stringify(screenshot)} })
@@ -57,23 +86,28 @@ async function checkFiles(request) {
     await download.saveAs(${JSON.stringify(saved)})
     await page.locator('input').setInputFiles(${JSON.stringify(saved)})
     return await page.locator('input').evaluate(el => el.files[0].text())`
-  const result = await request('tools/call', {
-    name: 'run',
-    arguments: { code },
-  })
-  assert(!result.isError, JSON.stringify(result.content))
-  assert.equal(JSON.parse(result.content[0].text.split('\n')[0]), 'sample')
+  assert.equal(await run(code), 'sample')
   assert.equal(await readFile(saved, 'utf8'), 'sample')
   assert.equal(
     (await readFile(screenshot)).toString('hex', 0, 8),
     '89504e470d0a1a0a',
   )
-  const outputs = join(env.BROWSERCLAW_DIR, 'claw-sdk', 'outputs')
-  const files = await readdir(outputs, { recursive: true })
-  const copy = files.find((name) => name.endsWith(join('downloads', '0')))
-  assert(copy, 'missing retained download')
-  assert.equal(await readFile(join(outputs, copy), 'utf8'), 'sample')
-  console.log('Screenshot, download and upload passed')
+  const store = join(env.BROWSERCLAW_DIR, 'claw-sdk')
+  await access(join(store, 'trace.db'))
+  const outputs = join(store, 'outputs')
+  const entries = await readdir(outputs, {
+    recursive: true,
+    withFileTypes: true,
+  }).catch((error) => {
+    if (error.code !== 'ENOENT' || error.path !== outputs) throw error
+    return []
+  })
+  assert.deepEqual(
+    entries.filter((entry) => !entry.isDirectory()),
+    [],
+    'Metadata-only desktop traces must not retain download or blob files',
+  )
+  console.log('Screenshot, download and upload passed with no retained copy')
   if (process.platform !== 'win32') return
 
   // Inspect the files before shutdown, while SQLite still has its journals open.
@@ -87,7 +121,6 @@ async function checkFiles(request) {
     $ErrorActionPreference = 'Stop'
     $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
     $store = 'state/claw-sdk'
-    if (!(Test-Path "$store/trace.db")) { throw 'Missing trace' }
     $files = @(Get-Item shot.png, home/Downloads/saved.txt)
     $files += Get-ChildItem $store -File -Recurse -Force
     foreach ($file in $files) {
@@ -105,6 +138,12 @@ async function checkFiles(request) {
   )
 }
 
+// If EOF or Browser.close leaves a child running, terminate only that child.
+function waitForExit(child, exit, timeout) {
+  const timer = setTimeout(() => child.kill('SIGKILL'), timeout)
+  return exit.finally(() => clearTimeout(timer))
+}
+
 async function checkTools(flag, url) {
   const child = spawn(server, ['--stdio', '--config', config], {
     cwd: root,
@@ -116,6 +155,8 @@ async function checkTools(flag, url) {
   await once(child, 'spawn')
   const exit = once(child, 'exit')
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]()
+  // One request is in flight at a time. Notifications can precede its reply,
+  // so consume lines until the server echoes that request's ID.
   let next = 0
   async function request(method, params) {
     const id = ++next
@@ -131,6 +172,27 @@ async function checkTools(flag, url) {
       return message.result
     }
   }
+  async function call(name, args) {
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const result = await request('tools/call', { name, arguments: args })
+      const text = result.content
+        .filter((item) => item.type === 'text')
+        .map((item) => item.text)
+        .join('\n')
+      if (!result.isError) return text
+      assert(
+        text.startsWith('no link to the browser yet') ||
+          text.startsWith('run is unavailable: browser is not connected'),
+        text,
+      )
+      await sleep(200)
+    }
+    throw new Error(`${name} never connected to BrowserOS`)
+  }
+  async function run(code) {
+    const text = await call('run', { code })
+    return JSON.parse(text.split('\n', 1)[0])
+  }
   try {
     await request('initialize', {
       protocolVersion: '2025-03-26',
@@ -144,49 +206,29 @@ async function checkTools(flag, url) {
     const names = tools.map((tool) => tool.name)
     console.log(`CLAW_PLAYWRIGHT_RUN=${flag} tools/list`, names)
     if (flag === '0') {
-      assert(names.includes('run'))
-      assert(names.includes('navigate') && names.includes('snapshot'))
+      assert.deepEqual(names.sort(), legacyTools)
+      const page = await call('tabs', { action: 'new', url })
+      assert.match(page, /\[Page \d+ snapshot\]/)
+      assert(page.includes('Download smoke sample'), page)
+      console.log('Legacy tabs opened the local page and returned its snapshot')
       return
     }
     assert.deepEqual(names, ['run'])
     assert.match(tools[0].description, /Playwright/)
     assert.match(tools[0].description, /neo\.awaitHelp\(/)
     const code = `await page.goto(${JSON.stringify(url)}); return await page.title()`
-    for (let attempt = 0; attempt < 100; attempt++) {
-      const result = await request('tools/call', {
-        name: 'run',
-        arguments: { code },
-      })
-      const text = result.content[0].text
-      if (
-        result.isError &&
-        text.startsWith('run is unavailable: browser is not connected')
-      ) {
-        await sleep(200)
-        continue
-      }
-      assert(!result.isError, text)
-      assert.equal(JSON.parse(text.split('\n')[0]), title)
-      console.log('run returned', title)
-      const help = await request('tools/call', {
-        name: 'run',
-        arguments: { code: "return await neo.awaitHelp('no-open-request')" },
-      })
-      assert(!help.isError, JSON.stringify(help.content))
-      assert.deepEqual(JSON.parse(help.content[0].text.split('\n')[0]), {
-        requestId: 'no-open-request',
-        status: 'timed_out',
-      })
-      console.log('neo.awaitHelp confirmed there was no open request')
-      await checkFiles(request)
-      return
-    }
-    throw new Error('The embedded SDK never connected to BrowserOS')
+    assert.equal(await run(code), title)
+    console.log('run returned', title)
+    const help = await run("return await neo.awaitHelp('no-open-request')")
+    assert.deepEqual(help, {
+      requestId: 'no-open-request',
+      status: 'timed_out',
+    })
+    console.log('neo.awaitHelp confirmed there was no open request')
+    await checkFiles(run)
   } finally {
     child.stdin.end()
-    const timer = setTimeout(() => child.kill('SIGKILL'), 10_000)
-    const [status] = await exit
-    clearTimeout(timer)
+    const [status] = await waitForExit(child, exit, 10_000)
     assert.equal(status, 0, 'claw-server shutdown')
   }
 }
@@ -199,7 +241,7 @@ const fixture = createServer((req, res) => {
   }
   res.setHeader('Content-Type', 'text/html')
   res.end(
-    `<title>${title}</title><a href="/report" download>Download</a><input type="file">`,
+    `<title>${title}</title><a href="/report" download>Download smoke sample</a><input type="file">`,
   )
 })
 
@@ -266,13 +308,11 @@ try {
     await checkTools('0', url)
     await checkTools('1', url)
   } finally {
-    const timer = setTimeout(() => child.kill('SIGKILL'), 5000)
     if (endpoint && child.exitCode === null) {
       const socket = new WebSocket(endpoint)
       socket.onopen = () => socket.send('{"id":1,"method":"Browser.close"}')
     }
-    await exit
-    clearTimeout(timer)
+    await waitForExit(child, exit, 5000)
   }
 } finally {
   fixture.close()
