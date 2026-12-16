@@ -11,6 +11,9 @@ use crate::config::{AppConfig, LaunchConfig};
 /// No process settings, signal handlers or logging subscribers are installed by the engine.
 #[derive(Default)]
 pub struct EmbeddedOptions {
+    /// Omit values, page text and output files regardless of saved trace preferences.
+    /// Use `EmbeddedEngine::run_with_outputs` to receive large results in memory.
+    pub metadata_only: bool,
     /// Extra methods for runs with an authenticated host callback.
     pub host_methods: Vec<HostMethod>,
     /// Absolute path to the private directory for the trace, task book and run outputs.

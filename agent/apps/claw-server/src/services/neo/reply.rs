@@ -1,6 +1,6 @@
 //! Presents the SDK's returned image bytes as MCP images. The text value and
 //! structured value share image markers, while run metadata and console output
-//! retain the SDK's form. The SDK supplies stored blobs; this adapter owns
+//! retain the SDK's form. The SDK supplies blobs with the live reply. This adapter owns
 //! MIME detection, image blocks and the matching text/structured markers.
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -12,16 +12,39 @@ use super::AgentReply;
 
 const BLOB_NOTE: &str = "Returned output was too large to inline. Blob bytes are not available in this reply; for a picture, use page.screenshot({ path }) or a smaller clip.";
 
-pub(super) fn shape(reply: CallToolResult) -> AgentReply {
+/// Preserve inline indices. Present large images only if this run supplied every
+/// requested blob at the declared size and their combined size fits the budget.
+pub(super) fn present(reply: AgentReply, blobs: &BTreeMap<String, Vec<u8>>) -> AgentReply {
+    const MAX_BLOB_BYTES: u64 = 16 * 1024 * 1024;
+    let reply = shape(reply);
+    if blobs.is_empty() {
+        return reply;
+    }
+    let Some(requests) = blob_requests(&reply) else {
+        return reply;
+    };
+    let mut remaining = MAX_BLOB_BYTES;
+    for (id, size) in requests {
+        let Some(left) = remaining.checked_sub(size) else {
+            return reply;
+        };
+        if blobs
+            .get(&id)
+            .is_none_or(|bytes| bytes.len() as u64 != size)
+        {
+            return reply;
+        }
+        remaining = left;
+    }
+    shape_with_blobs(reply, blobs)
+}
+
+fn shape(reply: CallToolResult) -> AgentReply {
     shape_with_blobs(reply, &BTreeMap::new())
 }
 
-/// Reuses the inline-image presentation after the host fetched returned blobs.
 /// The first pass already shaped inline bytes, so their content indices stay fixed.
-pub(super) fn shape_with_blobs(
-    mut reply: CallToolResult,
-    blobs: &BTreeMap<String, Vec<u8>>,
-) -> AgentReply {
+fn shape_with_blobs(mut reply: CallToolResult, blobs: &BTreeMap<String, Vec<u8>>) -> AgentReply {
     let Some(value) = reply
         .structured_content
         .as_ref()
@@ -72,9 +95,9 @@ pub(super) fn shape_with_blobs(
     reply
 }
 
-/// Only canonical returned blob markers may trigger a host fetch. Console text
+/// Only canonical returned blob markers identify live bytes. Console text
 /// and ordinary objects with extra fields remain script data.
-pub(super) fn blob_requests(reply: &AgentReply) -> Option<BTreeMap<String, u64>> {
+fn blob_requests(reply: &AgentReply) -> Option<BTreeMap<String, u64>> {
     let mut blobs = BTreeMap::new();
     let mut pending: Vec<_> = reply
         .structured_content
@@ -202,22 +225,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fetched_images_reuse_inline_indices_and_non_images_keep_the_blob_note()
+    fn live_images_reuse_inline_indices_and_non_images_keep_the_blob_note()
     -> Result<(), Box<dyn Error>> {
         let png = b"\x89PNG\r\n\x1a\n".to_vec();
         let blob = json!({"$neo":"blob", "id":"b0", "size":png.len()});
-        let original = shape(reply(
-            json!([bytes(&png), blob.clone(), blob]),
-            "\nconsole:\nkept",
-        ));
+        let original = reply(json!([bytes(&png), blob.clone(), blob]), "\nconsole:\nkept");
         assert_eq!(
             blob_requests(&original),
             Some(BTreeMap::from([("b0".to_owned(), 8)]))
         );
-        let shaped = serde_json::to_value(shape_with_blobs(
-            original,
-            &BTreeMap::from([("b0".to_owned(), png)]),
-        ))?;
+        let shaped =
+            serde_json::to_value(present(original, &BTreeMap::from([("b0".to_owned(), png)])))?;
         assert_eq!(shaped["content"][1]["type"], "image");
         assert_eq!(shaped["content"][2]["type"], "image");
         assert_eq!(
@@ -235,9 +253,9 @@ mod tests {
                 .is_some_and(|text| text.ends_with("\nconsole:\nkept"))
         );
 
-        let original = shape(reply(json!({"$neo":"blob", "id":"b0", "size":8}), ""));
-        let expected = serde_json::to_vec(&original)?;
-        let shaped = shape_with_blobs(
+        let original = reply(json!({"$neo":"blob", "id":"b0", "size":8}), "");
+        let expected = serde_json::to_vec(&shape(original.clone()))?;
+        let shaped = present(
             original,
             &BTreeMap::from([("b0".to_owned(), b"%PDF-1.4".to_vec())]),
         );

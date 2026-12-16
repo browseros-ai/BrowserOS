@@ -700,6 +700,7 @@ async fn hosted_composition_enables_jev_and_rotates_key_on_401() -> Result<(), B
 
 #[derive(Default)]
 struct HostFixture {
+    note: String,
     created: AtomicUsize,
     root: &'static str,
     entered: CancellationToken,
@@ -744,6 +745,7 @@ impl HostHandler for HostFixture {
                     self.release.cancel();
                     Ok(Value::Null)
                 }
+                ("neo.signal", Some("note")) => Ok(json!(self.note)),
                 ("neo.signal", Some("fail")) => Err("The host refused this operation.".to_owned()),
                 ("neo.signal", _) => Ok(input),
                 _ => Err("unexpected method".to_owned()),
@@ -752,7 +754,10 @@ impl HostHandler for HostFixture {
     }
 }
 
-async fn callbacks(dir: &TempDir) -> Result<EmbeddedEngine, Box<dyn Error>> {
+async fn callbacks(
+    dir: &TempDir,
+    options: EmbeddedOptions,
+) -> Result<EmbeddedEngine, Box<dyn Error>> {
     let fake = FakeCdp::new();
     let engine = EmbeddedEngine::start_on(
         0,
@@ -763,7 +768,7 @@ async fn callbacks(dir: &TempDir) -> Result<EmbeddedEngine, Box<dyn Error>> {
                 HostMethod { name: "neo.control", writes: true, page_field: Some("focus") },
                 HostMethod { name: "neo.signal", writes: false, page_field: None },
             ],
-            ..EmbeddedOptions::default()
+            ..options
         },
         move |native, tabs| {
             BrowserLink::start_with(native, tabs, move || future::ready(fake.connect()))
@@ -799,9 +804,66 @@ async fn script(
 }
 
 #[tokio::test]
+async fn private_host_return_stays_live_through_later_calls_and_errors()
+-> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let engine = callbacks(
+        &dir,
+        EmbeddedOptions {
+            metadata_only: true,
+            ..EmbeddedOptions::default()
+        },
+    )
+    .await?;
+    let host = Arc::new(HostFixture {
+        root: "test",
+        note: format!("fixture-{}", RunId::new()),
+        ..HostFixture::default()
+    });
+    for end in ["return note", "throw new Error(note)"] {
+        let code = format!(
+            r"
+            const note = await neo.signal('note')
+            console.log(note)
+            try {{ await __neo.invoke(note, {{note}}) }} catch {{}}
+            const echoed = await neo.signal(note)
+            if (echoed !== note) throw new Error('lost reply')
+            {end}
+        "
+        );
+        let reply = engine
+            .run_with_host(
+                serde_json::from_value(json!({"code":code}))?,
+                Some("test"),
+                Value::Null,
+                WithheldFeatures::none(),
+                Arc::<HostFixture>::clone(&host),
+            )
+            .await?;
+        assert_eq!(reply.is_error.unwrap_or(false), end.starts_with("throw"));
+        assert!(
+            reply
+                .structured_content
+                .is_some_and(|v| v.to_string().contains(&host.note))
+        );
+    }
+    engine.close().await?;
+    let path = dir.path().join("state/claw-sdk");
+    for file in ["trace.db", "trace.db-wal"] {
+        let bytes = fs::read(path.join(file))?;
+        assert!(
+            !bytes
+                .windows(host.note.len())
+                .any(|part| part == host.note.as_bytes())
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn embedded_calls_use_real_pages_and_the_hosts_task_family() -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
-    let engine = callbacks(&dir).await?;
+    let engine = callbacks(&dir, EmbeddedOptions::default()).await?;
     let ordinary = engine
         .run(
             serde_json::from_value(json!({"code":"return typeof neo.control"}))?,
@@ -900,7 +962,7 @@ async fn embedded_calls_use_real_pages_and_the_hosts_task_family() -> Result<(),
 async fn embedded_host_write_excludes_actions_until_return_or_cancellation()
 -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
-    let engine = callbacks(&dir).await?;
+    let engine = callbacks(&dir, EmbeddedOptions::default()).await?;
     let fixture = || {
         Arc::new(HostFixture {
             root: "test",

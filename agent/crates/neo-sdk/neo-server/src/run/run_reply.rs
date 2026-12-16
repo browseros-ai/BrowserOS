@@ -1,5 +1,8 @@
 //! What one `run` call answers.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use neo_trace::{
     Delivery, DiagnosticCode, ErrorOwner, ErrorRecord, OperationId, RequestId, RunAccess,
     RunEffects, RunId, RunStatus, RunTabsScope,
@@ -29,6 +32,10 @@ pub(crate) struct RunReply {
     pub(crate) status: ReplyStatus,
     /// Whether it changed anything, from its writes' delivery.
     pub(crate) effects: ReplyEffects,
+    /// Bytes that a metadata-only host takes with the live reply. Neither MCP
+    /// nor a stored request replay may serialize this side channel.
+    #[serde(skip)]
+    pub(crate) blobs: Arc<BTreeMap<String, Vec<u8>>>,
     /// The script's return value.
     #[serde(default)]
     pub(crate) value: Value,
@@ -186,6 +193,12 @@ impl RunReply {
         };
         let (logs, logs_dropped) = end.logs.into_parts();
         Self {
+            blobs: Arc::new(
+                end.blobs
+                    .into_iter()
+                    .map(|blob| (blob.id.to_string(), blob.bytes))
+                    .collect(),
+            ),
             id: run.id(),
             status,
             effects,
@@ -295,6 +308,7 @@ impl RunReply {
             id,
             status: ReplyStatus::Error,
             effects,
+            blobs: Arc::default(),
             value: Value::Null,
             error: Some(error),
             logs: Vec::new(),

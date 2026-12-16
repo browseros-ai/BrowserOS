@@ -73,6 +73,9 @@ pub struct WriterConfig {
     pub max_backlog: usize,
     /// How long a finished run's exact result is kept to answer a repeat of its request id.
     pub replay_window: Duration,
+    /// Keep values off for this writer's lifetime and omit page URLs and titles.
+    /// The dispatcher must supply only registered names or its fixed unknown method name.
+    pub metadata_only: bool,
 }
 
 impl Default for WriterConfig {
@@ -82,7 +85,17 @@ impl Default for WriterConfig {
             batch_window: Duration::from_millis(5),
             max_backlog: 8192,
             replay_window: Duration::from_secs(10 * 60),
+            metadata_only: false,
         }
+    }
+}
+
+impl WriterConfig {
+    fn effective_policy(&self, mut policy: RecordPolicy) -> RecordPolicy {
+        if self.metadata_only {
+            policy.values = Values::Off;
+        }
+        policy
     }
 }
 
@@ -228,7 +241,7 @@ enum Work {
 struct SinkInner {
     tx: mpsc::UnboundedSender<Command>,
     backlog: AtomicUsize,
-    max_backlog: usize,
+    config: WriterConfig,
     /// Source-side debug notes cannot wait for the writer queue. Updated before the host
     /// settings call answers, while stored records still follow the ordered policy command.
     record_values: AtomicBool,
@@ -269,7 +282,8 @@ impl TraceSink {
     /// behind, and not counted as a gap: a note records no effect, so losing one cannot hide a
     /// write.
     pub fn op_notes(&self, id: OperationId, notes: Vec<String>) {
-        if notes.is_empty() || self.inner.backlog.load(Ordering::Relaxed) >= self.inner.max_backlog
+        if notes.is_empty()
+            || self.inner.backlog.load(Ordering::Relaxed) >= self.inner.config.max_backlog
         {
             return;
         }
@@ -337,12 +351,19 @@ impl TraceSink {
     /// size of the values it keeps whole (the host's `trace.*` settings). In the queue, so every
     /// record sent before this call follows the old policy and every one after it the new.
     pub fn record_policy(&self, policy: RecordPolicy) {
+        let policy = self.inner.config.effective_policy(policy);
         self.inner
             .record_values
             .store(policy.values == Values::On, Ordering::Release);
         if self.command(Command::Policy(policy)).is_err() {
             tracing::warn!("trace writer stopped; record policy not applied");
         }
+    }
+
+    /// Whether names and output files must also exclude script content.
+    #[must_use]
+    pub fn metadata_only(&self) -> bool {
+        self.inner.config.metadata_only
     }
 
     /// The live value choice for source-side logging. Unlike stored records, call-log lines
@@ -365,7 +386,7 @@ impl TraceSink {
     }
 
     fn over_backlog(&self, run: RunId) -> bool {
-        if self.inner.backlog.load(Ordering::Relaxed) < self.inner.max_backlog {
+        if self.inner.backlog.load(Ordering::Relaxed) < self.inner.config.max_backlog {
             return false;
         }
         self.inner.dropped.count(run);
@@ -401,12 +422,13 @@ pub fn spawn_writer(
 ) -> TraceSink {
     let (tx, rx) = mpsc::unbounded_channel();
     let dropped = Arc::new(DroppedEvents::default());
+    let policy = config.effective_policy(RecordPolicy::default());
     let sink = TraceSink {
         inner: Arc::new(SinkInner {
             tx,
             backlog: AtomicUsize::new(0),
-            max_backlog: config.max_backlog,
-            record_values: AtomicBool::new(true),
+            config,
+            record_values: AtomicBool::new(policy.values == Values::On),
             dropped: Arc::clone(&dropped),
             events: broadcast::channel(1024).0,
         }),
@@ -414,7 +436,7 @@ pub fn spawn_writer(
     let writer = Writer {
         store: store.clone(),
         redactor,
-        policy: RecordPolicy::default(),
+        policy,
         config,
         runs: HashMap::new(),
         dropped,
@@ -485,7 +507,6 @@ struct OpenOperation {
 struct Writer {
     store: TraceStore,
     redactor: Redactor,
-    /// What the host asked to record; `RecordPolicy::default` until the app sends one.
     policy: RecordPolicy,
     config: WriterConfig,
     runs: HashMap<RunId, OpenRun>,
@@ -804,8 +825,14 @@ impl Writer {
             error
         });
         let page = event.page_after.map(|mut page| {
-            page.url = page.url.map(|url| redactor.text(&url));
-            page.title = page.title.map(|title| redactor.text(&title));
+            // A later page can echo input in either field. Openers still need the tab ID.
+            if self.config.metadata_only {
+                page.url = None;
+                page.title = None;
+            } else {
+                page.url = page.url.map(|url| redactor.text(&url));
+                page.title = page.title.map(|title| redactor.text(&title));
+            }
             page
         });
         let matched = tx

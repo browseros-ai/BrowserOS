@@ -228,13 +228,17 @@ impl OperationGuard {
     pub(super) fn start(trace: &TraceSink, run: &Arc<RunCtx>, start: OpStart) -> Self {
         let OpStart {
             state,
-            name,
+            mut name,
             spec,
             args,
             tab,
             site,
             reply,
         } = start;
+        // The start row precedes any refusal. A script can put arbitrary input in its name.
+        if trace.metadata_only() && name != spec.name {
+            spec.name.clone_into(&mut name);
+        }
         // An unregistered name, kept for the span as the door's refusal shows it: clipped, since a
         // script can send any string. A registered method's name is its spec's.
         let raw_name = (name != spec.name)

@@ -86,6 +86,18 @@ async function privateTrace(ctx: EmbeddedContext) {
     code: `${input} return Buffer.from(secret.repeat(5000))`,
   })
   assert(JSON.stringify(large.structuredContent).includes('"$neo":"blob"'))
+  const download = await session.callTool('run', {
+    code: `${input}
+      const waiting = page.waitForEvent('download', { timeout: 10000 })
+      await page.evaluate(text => {
+        const link = document.createElement('a')
+        link.href = 'data:text/plain,' + text
+        link.download = 'fixture.txt'
+        link.click()
+      }, secret)
+      return Boolean(await (await waiting).path())`,
+  })
+  assert(download.structuredContent?.value === true)
   const audit = await apiGet(
     ctx.server,
     `/api/v1/sessions/${session.sessionId}`,

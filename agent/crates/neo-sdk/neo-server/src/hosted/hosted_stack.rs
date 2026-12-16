@@ -26,6 +26,7 @@ pub(super) enum Host {
     Node(Option<Vec<PathBuf>>),
     Embedded {
         policy: Vec<u8>,
+        metadata_only: bool,
         methods: Arc<[HostMethod]>,
     },
 }
@@ -99,6 +100,13 @@ impl HostedStack {
             &store,
             redactor,
             WriterConfig {
+                metadata_only: matches!(
+                    host,
+                    Host::Embedded {
+                        metadata_only: true,
+                        ..
+                    }
+                ),
                 replay_window: Defaults::REPLAY_WINDOW,
                 ..WriterConfig::default()
             },

@@ -18,7 +18,7 @@ mod hosted_stack;
 #[cfg(test)]
 mod tests;
 
-pub use embedded_engine::EmbeddedEngine;
+pub use embedded_engine::{EmbeddedEngine, EmbeddedReply};
 pub use embedded_options::EmbeddedOptions;
 pub(crate) use host_method::HostBinding;
 pub use host_method::{HostHandler, HostMethod};
