@@ -120,7 +120,7 @@ pub(super) async fn observe<P: CaptchaPage, B: CaptchaBackend>(
                     next_click = Instant::now() + VERIFY;
                     until = until.max(next_click + POLL);
                 }
-                Ok(Ok(false) | Err(PageError::Navigated)) | Err(_) => {}
+                Ok(Ok(false) | Err(PageError::Navigated | PageError::Browser(_))) | Err(_) => {}
                 Ok(Err(PageError::Timeout)) if Instant::now() < ctx.deadline => {}
                 Ok(Err(error)) => return page_failure(error),
             }
@@ -235,6 +235,8 @@ mod tests {
         clicks: Mutex<Vec<Instant>>,
         /// The checkbox lookup in Cloudflare's frame never answers.
         lookup_hangs: bool,
+        /// The checkbox lookup fails the way a frame Cloudflare is reloading does.
+        lookup_fails: bool,
     }
 
     impl Page {
@@ -247,6 +249,7 @@ mod tests {
                 after_click: None,
                 clicks: Mutex::new(vec![]),
                 lookup_hangs: false,
+                lookup_fails: false,
             }
         }
         fn clicks(&self) -> usize {
@@ -376,6 +379,9 @@ mod tests {
             );
             if self.lookup_hangs {
                 std::future::pending::<()>().await;
+            }
+            if self.lookup_fails {
+                return Err(PageError::Browser("Frame is no longer available".into()));
             }
             Ok(self.current().checkbox.then_some(Rect {
                 x: 222.0,
@@ -587,6 +593,34 @@ mod tests {
             (SolveStatus::NeedsHuman, SolveReason::ChallengeNotPassed, 0)
         );
         assert_eq!(outcome.duration_ms, 10_000);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_checkbox_lookup_that_fails_keeps_observing_the_wall() -> anyhow::Result<()> {
+        // Cloudflare reloads its frame between "Verifying..." and the checkbox, so a lookup can
+        // meet a detached frame: the wall still clears by itself, or goes to a person on time.
+        for (changes, expected, ms) in [
+            (
+                vec![(0, ASKING), (3000, CLEARED)],
+                (SolveStatus::Solved, SolveReason::AutoPassed),
+                3000,
+            ),
+            (
+                vec![(0, ASKING)],
+                (SolveStatus::NeedsHuman, SolveReason::ChallengeNotPassed),
+                10_000,
+            ),
+        ] {
+            let mut page = Page::new(changes);
+            page.lookup_fails = true;
+            let outcome = page.solve().await?;
+            assert_eq!(
+                (outcome.status, outcome.reason, page.clicks()),
+                (expected.0, expected.1, 0)
+            );
+            assert_eq!(outcome.duration_ms, ms);
+        }
         Ok(())
     }
 }
