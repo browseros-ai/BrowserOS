@@ -27,6 +27,8 @@ impl WriteBarrier {
     }
 
     pub(super) fn check(&self, spec: &MethodSpec) -> Result<(), OperationError> {
+        // Intercepting the file chooser is labeled a read, but leases the native
+        // picker and prevents the owner from using it (as in read_only_admission).
         if self.closed.load(Ordering::Acquire)
             && (spec.effect == Effect::Write || spec.name == "events.interceptFileChooser")
         {

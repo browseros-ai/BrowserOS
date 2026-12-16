@@ -996,10 +996,15 @@ async fn embedded_barrier_blocks_writes_before_resolution_in_this_run_only()
     ",
     )
     .await?;
-    assert_eq!(barrier.refused(), Some("locator.click"));
+    assert_eq!(
+        barrier.refused(),
+        Some("locator.click"),
+        "later writes must not replace the first refused commit attempt"
+    );
     assert_eq!(
         result,
-        json!(["undefined", vec![json!(["read_only_run", "not_sent"]); 5]])
+        json!(["undefined", vec![json!(["read_only_run", "not_sent"]); 5]]),
+        "nested calls hide other host methods and refuse every write before resolving even a missing target"
     );
     let fresh = Arc::new(HostFixture {
         root: "test",
@@ -1013,7 +1018,8 @@ async fn embedded_barrier_blocks_writes_before_resolution_in_this_run_only()
             "await context.newPage(); return true"
         )
         .await?,
-        true
+        true,
+        "a new run in the same task must not inherit the closed barrier"
     );
     engine.close().await?;
     Ok(())

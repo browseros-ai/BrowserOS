@@ -20,6 +20,8 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(feature = "hosted-run")]
+use super::WriteBarrier;
 use super::opens_in_flight::{OpenInFlight, OpensInFlight};
 use super::operation_guard::Settlement;
 use super::run_tasks::RunTasks;
@@ -45,7 +47,7 @@ pub(crate) struct RunCtx {
     /// The host's immutable restriction; admission reads it before any page is resolved.
     access: Option<RunAccess>,
     #[cfg(feature = "hosted-run")]
-    barrier: OnceLock<Arc<super::WriteBarrier>>,
+    barrier: OnceLock<Arc<WriteBarrier>>,
     /// Read for the run's sight of each tab, live: the scope is fixed, which tabs it covers is not.
     tabs: Arc<TabRegistry>,
     view: BrowserView,
@@ -292,7 +294,7 @@ impl RunCtx {
 
     /// Installed before the script receives its first page.
     #[cfg(feature = "hosted-run")]
-    pub(crate) fn install_write_barrier(&self, barrier: Arc<super::WriteBarrier>) {
+    pub(crate) fn install_write_barrier(&self, barrier: Arc<WriteBarrier>) {
         let _ = self.barrier.set(barrier);
     }
 

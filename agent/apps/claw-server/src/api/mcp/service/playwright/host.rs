@@ -242,6 +242,9 @@ impl HostHandler for RunHost {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(id.clone(), step);
+            // Only replay and verification drive a nested script. Stop and takeover
+            // must win even if its reply is ready. Dropping the invocation cancels
+            // the SDK waiter before the flow can start triage or another example.
             let runs_flow = matches!(method.handler, Handler::RunSkill)
                 || matches!(method.handler, Handler::SaveSkill)
                     && (input.get("flow").is_some() || input.get("patch").is_some());
