@@ -2,9 +2,8 @@
 //! handler lives in its area's module. Any other path is a 404 in the contract's `Error`
 //! shape, and the request-id stamp wraps every route and that fallback.
 //!
-//! Every request must carry [`Authenticated`], which only [`host_service`](crate::host_service)'s
-//! auth inserts. Served without that auth, the router refuses everything: the routes can never
-//! be exposed by forgetting the wrapper.
+//! Every request must carry [`Authenticated`], which only the Unix host service inserts.
+//! Without that service the marker is uninhabited, so the router refuses every request.
 
 use crate::api_error::ApiError;
 #[cfg(unix)]

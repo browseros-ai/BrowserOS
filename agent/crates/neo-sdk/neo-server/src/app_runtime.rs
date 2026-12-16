@@ -47,7 +47,7 @@ pub enum StartError {
     Io(#[from] io::Error),
 }
 
-pub(crate) fn app_runtime() -> io::Result<Runtime> {
+pub(crate) fn build() -> io::Result<Runtime> {
     runtime_builder().build()
 }
 
@@ -60,7 +60,7 @@ fn runtime_builder() -> Builder {
 }
 
 #[cfg(feature = "hosted-run")]
-pub(crate) fn embedded_runtime() -> io::Result<Runtime> {
+pub(crate) fn build_embedded() -> io::Result<Runtime> {
     use std::thread;
 
     // A synchronous QuickJS loop can occupy a worker. Keep another available for
@@ -71,17 +71,22 @@ pub(crate) fn embedded_runtime() -> io::Result<Runtime> {
     runtime_builder().worker_threads(workers).build()
 }
 
+pub(crate) struct HolderTracking {
+    pub(crate) holders: Arc<TabHolders>,
+    pub(crate) feed: Arc<HolderFeed>,
+}
+
 /// Start restoring the task book. Wait for `holders.ready()` before choosing a tab.
 pub(crate) async fn track_holders(
     directory: &Path,
     browser: &Arc<BrowserLink>,
     tabs: &Arc<TabRegistry>,
-) -> (Arc<TabHolders>, Arc<HolderFeed>) {
+) -> HolderTracking {
     let holders = TabHolders::open(directory).await;
-    let (holder_feed, holder_notes) = HolderFeed::channel();
-    tabs.set_book_sink(Arc::clone(&holder_feed) as _);
+    let (feed, holder_notes) = HolderFeed::channel();
+    tabs.set_book_sink(Arc::clone(&feed) as _);
     tokio::spawn(Arc::clone(&holders).keep(Arc::clone(browser), Arc::clone(tabs), holder_notes));
-    (holders, holder_feed)
+    HolderTracking { holders, feed }
 }
 
 /// Neo's blank tab (`NeoTab`), kept open for the process's life: every close first makes sure of

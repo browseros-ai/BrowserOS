@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::hosted_run::Completion;
 use super::{HostMethod, HostedError, HostedOptions, HostedRun, WorkingOverlay};
-use crate::app_runtime::{housekeeping, keep_blank_tab, open_trace, track_holders};
+use crate::app_runtime::{self, HolderTracking};
 use crate::browser::{BrowserLink, OpenFor, TabRegistry};
 use crate::builtins::{self, BuiltinDeps, PageClaims, PlaywrightFacade, TabJanitor};
 use crate::config::{AppConfig, Defaults, HostedMode};
@@ -114,7 +114,7 @@ impl HostedStack {
             Host::Node(None) => Settings::defaults(config.settings_defaults()),
         };
         let file_access = config.file_access(settings.clone());
-        let store = open_trace(&config.env.trace_dir())
+        let store = app_runtime::open_trace(&config.env.trace_dir())
             .await
             .map_err(HostedError::from_error)?;
         let redactor = Redactor::new(RedactionLimits::default());
@@ -199,8 +199,9 @@ impl HostedStack {
         ));
         let shutdown = CancellationToken::new();
         let (blank_tab, holders, feed) = if let Some(attach) = attach {
-            let (holders, feed) = track_holders(&config.env.trace_dir(), &browser, &tabs).await;
-            let blank = keep_blank_tab(
+            let HolderTracking { holders, feed } =
+                app_runtime::track_holders(&config.env.trace_dir(), &browser, &tabs).await;
+            let blank = app_runtime::keep_blank_tab(
                 &browser,
                 &tabs,
                 &store,
@@ -226,7 +227,7 @@ impl HostedStack {
             holders,
             telemetry: telemetry.clone(),
         });
-        tokio::spawn(housekeeping(
+        tokio::spawn(app_runtime::housekeeping(
             TabJanitor::new(
                 Arc::clone(&dispatcher),
                 Arc::clone(&browser),

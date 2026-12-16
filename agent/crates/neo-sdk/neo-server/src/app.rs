@@ -21,9 +21,7 @@ use tokio::{signal, time};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
-use crate::app_runtime::{
-    StartError, app_runtime, housekeeping, keep_blank_tab, open_trace, track_holders,
-};
+use crate::app_runtime::{self, HolderTracking, StartError};
 use crate::browser::{BrowserLink, OpenFor, TabEvent, TabRegistry};
 use crate::builtins::{self, BuiltinDeps, PageClaims, PlaywrightFacade, TabJanitor};
 use crate::config::{AppConfig, Defaults, HostedMode, JEV_ENABLED_ENV, JEV_KEY_FILE_ENV};
@@ -147,7 +145,7 @@ impl App {
     /// The tokio runtime Neo runs on: multi-thread, with `Defaults::WORKER_STACK_BYTES` worker
     /// stacks, because a run nests QuickJS and the SDK call chain on one worker.
     pub fn runtime() -> io::Result<Runtime> {
-        app_runtime()
+        app_runtime::build()
     }
 
     /// Starts Neo against Chromium's CDP port (`ports.cdp`).
@@ -200,7 +198,7 @@ impl App {
             .map_err(|error| bind_error(address, error))?;
         log_startup(&config, address);
 
-        let store = open_trace(&config.env.trace_dir()).await?;
+        let store = app_runtime::open_trace(&config.env.trace_dir()).await?;
         let (trace, screenshots) = start_trace(&store);
         // The process's one telemetry handle, built before anything that reports to it: the tab
         // registry counts tabs from the browser link's first listing, and the host API's
@@ -237,7 +235,8 @@ impl App {
         // Which task holds which tab, kept across a restart of Neo's server: every change of the
         // task book goes to the file from now on, and once the link first connects the book takes
         // back the saved tabs the browser still has. Runs start only after that (`RunService`).
-        let (holders, holder_feed) = track_holders(&config.env.trace_dir(), &browser, &tabs).await;
+        let HolderTracking { holders, feed } =
+            app_runtime::track_holders(&config.env.trace_dir(), &browser, &tabs).await;
         // Armed by the host API with the owner's screen and views, beside the takeover lock.
         let front = Arc::new(AgentFront::default());
         // Read back before the facade starts, which marks its tabs before any op runs.
@@ -284,7 +283,7 @@ impl App {
             Observer::new(Arc::clone(&playwright) as _),
         ));
         let shutdown = CancellationToken::new();
-        let blank_tab = keep_blank_tab(
+        let blank_tab = app_runtime::keep_blank_tab(
             &browser,
             &tabs,
             &store,
@@ -331,7 +330,7 @@ impl App {
             Some(blank_tab),
             shutdown.clone(),
         ));
-        tokio::spawn(housekeeping(
+        tokio::spawn(app_runtime::housekeeping(
             TabJanitor::new(
                 dispatcher,
                 Arc::clone(&browser),
@@ -349,7 +348,7 @@ impl App {
             router: agent_router(mcp, browser, Some(holders)),
             shutdown,
             trace,
-            holders: holder_feed,
+            holders: feed,
             telemetry,
             tabs,
             #[cfg(feature = "test-support")]
@@ -552,7 +551,7 @@ mod housekeeping_tests {
     use neo_trace::{BlobId, EpochMillis, RunId};
     use tokio::{task, time};
 
-    use super::housekeeping;
+    use crate::app_runtime;
     use crate::builtins::TabJanitor;
     use crate::config::Defaults;
     use crate::host::HostHolds;
@@ -573,7 +572,7 @@ mod housekeeping_tests {
         // costs nothing then, so it is generous for GitHub's runners and a loaded machine (one
         // run in 1,600 missed 5 s with 200 copies running at once).
         let hang = Duration::from_secs(30);
-        let mut upkeep = Box::pin(housekeeping(
+        let mut upkeep = Box::pin(app_runtime::housekeeping(
             janitor,
             rig.sink.clone(),
             outputs.clone(),
@@ -687,7 +686,7 @@ mod storage_tests {
     use sqlx::Connection;
     use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 
-    use super::open_trace;
+    use crate::app_runtime;
 
     /// Compare logical contents: the setup connection's WAL checkpoint can change file bytes
     /// even when an unknown schema is refused without changing a row.
@@ -746,7 +745,7 @@ mod storage_tests {
 
         // Exercise the startup boundary: refuse the unknown schema, await close, preserve
         // the refused file, then start successfully on a fresh store.
-        let store = open_trace(directory.path()).await?;
+        let store = app_runtime::open_trace(directory.path()).await?;
         let aside = fs::read_dir(directory.path())?
             .collect::<Result<Vec<_>, _>>()?
             .into_iter()
