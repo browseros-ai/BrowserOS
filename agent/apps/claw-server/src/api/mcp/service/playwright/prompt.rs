@@ -277,19 +277,32 @@ mod tests {
     /// name must be one the host registers, or the guide sends an agent to a missing call.
     #[test]
     fn the_guide_names_only_methods_the_host_registers() {
-        static NAMED: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"\bneo\.([a-zA-Z]+)\b").expect("method name pattern"));
         assert!(SKILL.contains("the `run` description has one line for each named `neo` method"));
-        for found in NAMED.captures_iter(SKILL) {
-            let name = &found[0];
-            let sdk = matches!(&found[1], "createTask" | "task");
+        let mut named = 0;
+        for (at, _) in SKILL.match_indices("neo.") {
+            let word_before = SKILL[..at]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric);
+            let method: String = SKILL[at + "neo.".len()..]
+                .chars()
+                .take_while(char::is_ascii_alphabetic)
+                .collect();
+            // "BrowserOS neo." ends a sentence; only `neo.<word>` names a method.
+            if word_before || method.is_empty() {
+                continue;
+            }
+            named += 1;
+            let name = format!("neo.{method}");
+            let sdk = matches!(method.as_str(), "createTask" | "task");
             assert!(
                 sdk || crate::services::neo::methods::METHODS
                     .iter()
-                    .any(|method| method.name == name),
+                    .any(|registered| registered.name == name),
                 "{name}"
             );
         }
+        assert!(named > 10, "the guide named {named} methods");
     }
 
     #[test]
