@@ -190,7 +190,40 @@ export const embeddedCases: ContractCase[] = [
     },
   },
   {
-    name: 'embedded: replay withholds a replaced OTP and later actions',
+    name: 'embedded: replay keeps ordinary pictures across runs after Escape',
+    async run(ctx) {
+      const session = await ctx.openSession('replay-escape')
+      const url = JSON.stringify(ctx.fixture('/form.html'))
+      const pictures = sessionPictures(
+        ctx,
+        `/api/v1/sessions/${session.sessionId}`,
+      )
+      expectOk(
+        await session.callTool('run', {
+          code: `await page.goto(${url});
+        await page.keyboard.press('Escape');
+        await page.locator('#name').fill('synthetic-text');
+        await page.locator('#apply').click()`,
+        }),
+      )
+      expectOk(
+        await session.callTool('run', {
+          code: `await page.goto(${url});
+        await page.locator('#subscribe').click()`,
+        }),
+      )
+      await waitUntil(async () => {
+        const steps = [...(await pictures()).values()]
+        return (
+          steps.filter((name) => name === 'nav.goto').length === 2 &&
+          steps.includes('input.fill') &&
+          steps.filter((name) => name === 'input.click').length === 2
+        )
+      }, 'both navigations, ordinary fill and both clicks after Escape')
+    },
+  },
+  {
+    name: 'embedded: replay withholds a replaced OTP even after Escape',
     async run(ctx) {
       using db = new Database(
         resolve(ctx.server.homeDir, '../browserclaw/claw-sdk/trace.db'),
@@ -201,11 +234,12 @@ export const embeddedCases: ContractCase[] = [
         [string]
       >(
         `SELECT o.name, o.screenshot FROM runs r JOIN operations o ON r.id = o.run_id
-         WHERE r.id = ? AND r.complete = 1 AND o.name IN ('locator.fill', 'keyboard.insertText', 'locator.click')`,
+         WHERE r.id = ? AND r.complete = 1 AND o.name IN ('locator.fill', 'keyboard.insertText', 'keyboard.press', 'locator.click')`,
       )
       for (const [op, input] of [
         ['locator.fill', "await page.locator('#name').fill('123456')"],
         ['keyboard.insertText', "await page.keyboard.insertText('123456')"],
+        ['keyboard.press', "await page.keyboard.press('1')"],
       ] as const) {
         const session = await ctx.openSession(op)
         const reply = await session.callTool('run', {
@@ -232,15 +266,18 @@ export const embeddedCases: ContractCase[] = [
         assert.equal(shots.get('locator.click'), 'withheld')
 
         const later = await session.callTool('run', {
-          code: "await page.locator('#subscribe').click()",
+          code: `await page.keyboard.press('Escape');
+          await page.locator('#subscribe').click()`,
         })
         expectOk(later)
         const nextId = sdkRunId(later)
         await waitUntil(
-          () => !!decisions.get(nextId),
-          'next run on the same tab',
+          () => decisions.all(nextId).length === 2,
+          'Escape and click on the protected tab',
         )
-        assert.equal(decisions.get(nextId)?.screenshot, 'withheld')
+        for (const row of decisions.all(nextId)) {
+          assert.equal(row.screenshot, 'withheld', row.name)
+        }
       }
     },
   },
