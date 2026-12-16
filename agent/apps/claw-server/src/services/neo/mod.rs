@@ -21,7 +21,7 @@ use neo_server::hosted::EmbeddedEngine;
 use rmcp::model::{CallToolResult, JsonObject};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 use crate::{config::Config, ids::ConvoId};
 
@@ -337,9 +337,11 @@ impl NeoEngine {
 
     /// Only the desktop SDK produces operation pictures. Moving the reader to
     /// the audit row leaves no second file to clean up in the SDK state folder.
-    pub fn take_screenshot(&self, id: &str) -> Option<tokio::sync::oneshot::Receiver<Vec<u8>>> {
+    pub fn take_screenshot(&self, id: &str) -> Option<oneshot::Receiver<Vec<u8>>> {
         #[cfg(unix)]
-        return self.inner.sdk.get()?.take_screenshot(id.parse().ok()?);
+        {
+            self.inner.sdk.get()?.take_screenshot(id.parse().ok()?)
+        }
         #[cfg(not(unix))]
         {
             let _ = id;
