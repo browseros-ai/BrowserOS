@@ -370,9 +370,15 @@ mod tests {
             .set_session_for_testing(current_session(connection))
             .await;
 
-        let tools = ["request_human_help", "await_human_help", "pursue"];
+        let tools = [
+            "request_human_help",
+            "await_human_help",
+            "pursue",
+            "save_skill",
+            "mark_skill_run",
+        ];
         let operations = tools.map(|name| {
-            let tab = (name != "await_human_help").then_some(TabId(101));
+            let tab = matches!(name, "request_human_help" | "pursue").then_some(TabId(101));
             let mut op = RunOperation::host(name.into(), name, tab);
             op.finish_host(Some(
                 &json!({"requestId":"private-id", "note":"private-note"}),
@@ -421,7 +427,7 @@ mod tests {
         assert_eq!(run.dispatch_id.as_deref(), Some(parent.as_str()));
         assert_eq!(
             rows.len(),
-            3,
+            tools.len(),
             "all host calls must survive a browser timeout"
         );
         for (row, tool) in rows.iter().rev().zip(tools) {

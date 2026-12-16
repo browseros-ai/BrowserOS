@@ -20,6 +20,7 @@ Preserve useful pages when the task ends. Use `task.close()` only when its tabs 
 ## Playwright in run
 
 Each script is a fresh async function. Await SDK calls and return the result you need.
+To record a skill run, use `return await neo.markSkillRun({ name })`. Follow older steps with Playwright. To save a repeatable task or update it when asked, call `await neo.saveSkill({ name, description, steps })` with the calls you used.
 Use `page.ariaSnapshot()` to inspect, locators such as `page.getByRole(...)` to act, then verify the result.
 Wait for a locator or expected state. Read errors and captured logs before retrying; if delivery is unknown, inspect before repeating a write.
 To see a page, use `return await page.screenshot()` in run so its Buffer comes back as an image you can see. Do not convert it to base64 text. Return `await page.pdf()` for PDF bytes.

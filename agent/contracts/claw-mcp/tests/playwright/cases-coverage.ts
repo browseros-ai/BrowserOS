@@ -9,6 +9,7 @@ import { startRustServer } from '../rust-server'
 import type { CaseContext, ContractCase } from './cases'
 import { awaitHelp, requestHelp } from './cases-help'
 import { pursue } from './cases-pursue'
+import { markSkillRun, saveSkill } from './cases-skills'
 import { runValue } from './sdk-helpers'
 
 /** Setup binds variables for the ledger example. The observation can read
@@ -262,11 +263,12 @@ const guide = Bun.file(
 )
 export const coverageCases: ContractCase[] = []
 
-// These examples need another actor while the script is awaiting its result.
 const hostScenarios = new Map([
   ['request_human_help', requestHelp],
   ['await_human_help', awaitHelp],
   ['pursue', pursue],
+  ['save_skill', saveSkill],
+  ['mark_skill_run', markSkillRun],
 ])
 
 for (const [tool, rows] of Object.entries(ledger)) {

@@ -33,6 +33,8 @@ const retired = [
   ['request_human_help', 'neo.requestHelp', { page: 7, reason: 'Sign in' }],
   ['await_human_help', 'neo.awaitHelp', {}],
   ['pursue', 'neo.pursue', { page: 7, goal: 'Find the cart' }],
+  ['save_skill', 'neo.saveSkill', { name: 'test', description: 'Test' }],
+  ['mark_skill_run', 'neo.markSkillRun', { name: 'test' }],
 ] as const
 
 async function checkDiscovery(
@@ -53,6 +55,8 @@ async function checkDiscovery(
   expect(description.includes('neo.pursue(')).toBe(
     gates.ultrafast && gates.worker,
   )
+  expect(description).toContain('neo.saveSkill(')
+  expect(description).toContain('neo.markSkillRun(')
 
   for (const [name, method, args] of retired) {
     const reply = await request({ name, arguments: args })
