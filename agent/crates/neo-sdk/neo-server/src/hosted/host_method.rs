@@ -8,7 +8,7 @@ use neo_trace::{Effect, OperationId, OperationKind};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::HostedError;
+use super::{HostedError, WriteBarrier};
 use crate::browser::{RunScope, Sight};
 use crate::builtins::PageClaims;
 use crate::dispatch::{
@@ -32,6 +32,16 @@ pub struct HostMethod {
 pub trait HostHandler: Send + Sync + 'static {
     /// The immutable root task id of the session, independent of any script task selection.
     fn task_family(&self) -> &str;
+
+    /// Optional write barrier for this invocation only. Install a fresh one per run.
+    fn write_barrier(&self) -> Option<Arc<WriteBarrier>> {
+        None
+    }
+
+    /// Restrict the registered methods available to this script, for example a nested run.
+    fn allows_method(&self, _name: &'static str) -> bool {
+        true
+    }
 
     /// A new task was picked. Reset task-local host state before the script resumes.
     fn task_created(&self) {}
@@ -62,16 +72,19 @@ impl HostBinding {
     }
 
     pub(crate) fn install(self, run: &RunCtx) {
+        if let Some(barrier) = self.handler.write_barrier() {
+            run.install_write_barrier(barrier);
+        }
         let _ = run.slot::<OnceLock<Self>>().set(self);
     }
 
     pub(crate) fn methods(run: &RunCtx) -> Option<Vec<(&'static str, Option<&'static str>)>> {
         let binding = run.slot::<OnceLock<Self>>();
+        let host = binding.get()?;
         Some(
-            binding
-                .get()?
-                .methods
+            host.methods
                 .iter()
+                .filter(|m| host.handler.allows_method(m.name))
                 .map(|m| (m.name, m.page_field))
                 .collect(),
         )
@@ -145,6 +158,12 @@ impl Method for Callback {
                 "this run has no host handler",
             ))
         })?;
+        if !host.handler.allows_method(self.method.name) {
+            return Err(LeafError::definite(OperationError::host(
+                ErrorCode::METHOD_UNAVAILABLE,
+                "this run does not offer that host method",
+            )));
+        }
         if self.method.page_field.is_some() != arg.page.is_some() {
             return Err(LeafError::definite(OperationError::script(
                 ErrorCode::INVALID_INPUT,

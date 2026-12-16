@@ -27,6 +27,7 @@ use tokio_util::sync::CancellationToken;
 use super::hosted_stack::HostedStack;
 use super::{
     EmbeddedEngine, EmbeddedOptions, HostHandler, HostMethod, HostedOptions, HostedRuntime,
+    WriteBarrier,
 };
 use crate::browser::BrowserLink;
 use crate::config::HostedMode;
@@ -700,6 +701,7 @@ async fn hosted_composition_enables_jev_and_rotates_key_on_401() -> Result<(), B
 
 #[derive(Default)]
 struct HostFixture {
+    barrier: Option<Arc<WriteBarrier>>,
     created: AtomicUsize,
     root: &'static str,
     entered: CancellationToken,
@@ -708,6 +710,14 @@ struct HostFixture {
 }
 
 impl HostHandler for HostFixture {
+    fn write_barrier(&self) -> Option<Arc<WriteBarrier>> {
+        self.barrier.as_ref().map(Arc::clone)
+    }
+
+    fn allows_method(&self, name: &'static str) -> bool {
+        self.barrier.is_none() || name == "neo.signal"
+    }
+
     fn task_created(&self) {
         self.created.fetch_add(1, Ordering::Relaxed);
     }
@@ -735,6 +745,10 @@ impl HostHandler for HostFixture {
                         json!({ "tab":tab, "input":input, "op":operation, "caller": self.root,
                         "created": self.created.load(Ordering::Relaxed) }),
                     )
+                }
+                ("neo.signal", Some("readOnly")) => {
+                    self.barrier.as_ref().ok_or("no barrier")?.close();
+                    Ok(Value::Null)
                 }
                 ("neo.signal", Some("entered")) => {
                     self.entered.cancelled().await;
@@ -949,6 +963,57 @@ async fn embedded_host_write_excludes_actions_until_return_or_cancellation()
     )
     .await?;
     assert_eq!(result, "test");
+    engine.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn embedded_barrier_blocks_writes_before_resolution_in_this_run_only()
+-> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let engine = callbacks(&dir).await?;
+    let barrier = Arc::<WriteBarrier>::default();
+    let host = Arc::new(HostFixture {
+        root: "test",
+        barrier: Some(Arc::clone(&barrier)),
+        ..HostFixture::default()
+    });
+    let result = script(
+        &engine,
+        "test",
+        host,
+        r"
+        const prior = await context.newPage()
+        await neo.signal('readOnly')
+        const errors = []
+        for (const act of [() => prior.locator('missing').click(), () => context.newPage(),
+                () => prior.goto('https://fixture.invalid/'), () => prior.close(),
+                () => prior.evaluate(() => 1)]) {
+            try { await act() } catch (e) { errors.push([e.code, e.delivery]) }
+        }
+        return [typeof neo.control, errors]
+    ",
+    )
+    .await?;
+    assert_eq!(barrier.refused(), Some("locator.click"));
+    assert_eq!(
+        result,
+        json!(["undefined", vec![json!(["read_only_run", "not_sent"]); 5]])
+    );
+    let fresh = Arc::new(HostFixture {
+        root: "test",
+        ..HostFixture::default()
+    });
+    assert_eq!(
+        script(
+            &engine,
+            "test",
+            fresh,
+            "await context.newPage(); return true"
+        )
+        .await?,
+        true
+    );
     engine.close().await?;
     Ok(())
 }
