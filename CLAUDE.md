@@ -24,7 +24,7 @@ patch=$(git -C browser/chromium symbolic-ref --quiet HEAD) &&
 printf 'verified: %s\n' "${patch#refs/heads/}"
 ```
 
-- **Verified** — Work directly on that branch and skip `browseros patches ensure` (on a clean checkout it can select remote `main` and detach `HEAD`, and `--ref` can reject a local-only branch or detach `HEAD`). Open the patch PR from `browser/chromium/` separately and merge it before a dependent BrowserOS PR.
+- **Verified** — Work directly on that branch and skip `browseros patches ensure` (on a clean checkout it can select remote `main` and detach `HEAD`, and `--ref` can reject a local-only branch or detach `HEAD`). For [`bpatch`](tools/bpatch/README.md), capture `export PATCH_STORE="$PWD/browser/chromium/chromium_patches"` at the BrowserOS root before changing directories and pass `--store "$PATCH_STORE"` on every invocation (the global default can point to another clone; leave global `bpatch` config untouched). Open the patch PR from `browser/chromium/` separately and merge it before a dependent BrowserOS PR.
 - **Missing expected pair** — Stop and inspect why `browser/chromium/` is absent before editing or running `patches ensure`.
 - **Ordinary unpaired worktree (`browser/chromium/` absent)** — With private access, confirm `browser/` is a real directory and `browser/chromium` is genuinely absent (including dangling links) before creating the initial clone from the BrowserOS root: `[ -d browser ] && [ ! -L browser ] && [ ! -e browser/chromium ] && [ ! -L browser/chromium ] && (cd tools/build && uv sync && uv run browseros patches ensure)`. If that guard fails, stop and preserve existing work.
   - **Build-only** — Use that `main` checkout as-is.
