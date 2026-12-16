@@ -8,7 +8,7 @@ use std::{
 /// How long Turnstile keeps a token valid.
 const TOKEN_LIFE: Duration = Duration::from_secs(300);
 
-use super::types::{CaptchaKind, SolveStep};
+use super::types::{CaptchaKind, DocumentId, SolveStep};
 
 #[derive(Debug, Clone)]
 pub struct ActiveSolve {
@@ -22,7 +22,7 @@ pub struct ActiveSolve {
 #[derive(Default)]
 pub struct TabReservations {
     active: Mutex<HashMap<u32, ActiveSolve>>,
-    /// Live tokens already passed as solved, by hash, for their life.
+    /// Live tokens already passed as solved, by hash of document and token, for their life.
     passed: Mutex<HashMap<u64, Instant>>,
 }
 
@@ -126,11 +126,11 @@ impl SolveLease {
             active.step = step;
         }
     }
-    /// True the first time a live token is passed as solved. Seen live again, the page still
-    /// asks after it, so the site may have used or refused it and the caller solves fresh.
-    pub(crate) fn first_pass(&self, token: &str) -> bool {
+    /// True the first time a document's live token is passed as solved. The same document asking
+    /// again with it means the site may have used or refused it, so the caller solves fresh.
+    pub(crate) fn first_pass(&self, document: &DocumentId, token: &str) -> bool {
         let mut hasher = DefaultHasher::new();
-        token.hash(&mut hasher);
+        (document, token).hash(&mut hasher);
         let now = Instant::now();
         let mut passed = self
             .reservations
@@ -167,6 +167,23 @@ impl Drop for SolveLease {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_live_token_passes_once_per_document() -> anyhow::Result<()> {
+        let reservations = Arc::<TabReservations>::default();
+        let lease = reservations
+            .try_reserve(42, "cap_live")
+            .map_err(|_| anyhow::anyhow!("busy"))?;
+        let document = |loader: &str| DocumentId {
+            url: "https://example.com/form".into(),
+            loader_id: loader.into(),
+        };
+        assert!(lease.first_pass(&document("one"), "token"));
+        assert!(!lease.first_pass(&document("one"), "token"));
+        // A new document, e.g. a reload or another tab, is a new widget.
+        assert!(lease.first_pass(&document("two"), "token"));
+        Ok(())
+    }
 
     fn replace_reservation(
         reservations: &Arc<TabReservations>,

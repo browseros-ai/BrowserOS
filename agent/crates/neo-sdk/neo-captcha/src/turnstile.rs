@@ -398,7 +398,7 @@ async fn run<P: CaptchaPage, B: CaptchaBackend>(
     // replace a good one.
     if flag(&initial, "live")
         && let Some(own) = prior.0.iter().next()
-        && ctx.lease.first_pass(own)
+        && ctx.lease.first_pass(&ctx.document, own)
     {
         attempt(ctx, result, SolveMethod::AutoPass, SolveStep::AutoPass, 1);
         return Ok(passed(result));
