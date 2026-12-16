@@ -185,51 +185,60 @@ export async function pursue(ctx: CaseContext, example: string) {
     expect(payload.totals.pagesRead).toBeGreaterThanOrEqual(4)
     expect(payload.totals.tokensSaved).toBeGreaterThan(0)
 
-    const taken = await connect('pursue-takeover')
-    const links = ctx.fixture(`/links.html?active=${crypto.randomUUID()}`)
-    const held = await openHostPage(taken, links)
-    const person = await Person.on(ctx, links)
-    const gate = worker.busy()
-    try {
-      const pursuing = taken.callTool('run', {
-        code: `await page.locator('h1').click(); ${example}`,
-        timeout: 30_000,
-      })
+    for (const resumeAfter of [0, 100, 'cockpit'] as const) {
+      const taken = await connect(`pursue-takeover-${resumeAfter}`)
+      const links = ctx.fixture(`/links.html?active=${crypto.randomUUID()}`)
+      const held = await openHostPage(taken, links)
+      const person = await Person.on(ctx, links)
+      const gate = worker.busy()
+      const bodyFocused = 'document.activeElement === document.body'
       try {
-        assert(
-          (
-            await fetch(`${gate}/waiting`, {
-              signal: AbortSignal.timeout(10_000),
+        const pursuing = taken.callTool('run', {
+          code: `await page.locator('h1').click(); ${example}`,
+          timeout: 30_000,
+        })
+        try {
+          assert(
+            (
+              await fetch(`${gate}/waiting`, {
+                signal: AbortSignal.timeout(10_000),
+              })
+            ).ok,
+          )
+          expect(await person.read(bodyFocused)).toBe(true)
+          await person.press('Escape', 27)
+          if (resumeAfter === 'cockpit') {
+            await waitUntil(
+              async () => !!(await openRequest(server, taken)),
+              'Pursue takeover',
+            )
+            const blocked = await first.callTool('run', {
+              code: `await context.pages().find(p => p.tabId === ${held}).goto('${ctx.fixture('/scroll.html')}')`,
             })
-          ).ok,
-        )
-        await person.press('Escape', 27)
-        await waitUntil(
-          async () => !!(await openRequest(server, taken)),
-          'Pursue takeover',
-        )
-        const blocked = await first.callTool('run', {
-          code: `await context.pages().find(p => p.tabId === ${held}).goto('${ctx.fixture('/scroll.html')}')`,
-        })
-        expect(blocked.structuredContent?.error).toMatchObject({
-          code: 'owner_has_control',
-          owner: 'host',
-        })
+            expect(blocked.structuredContent?.error).toMatchObject({
+              code: 'owner_has_control',
+              owner: 'host',
+            })
+          } else if (resumeAfter > 0) {
+            await Bun.sleep(resumeAfter)
+          }
+        } finally {
+          await fetch(`${gate}/resume`)
+        }
+        const outcome = await pursuing
+        expect(await person.read(bodyFocused)).toBe(true)
+        const detail = await checkHostChild(server, taken, 'pursue', [])
+        assert(Array.isArray(detail.dispatches))
+        expect(
+          detail.dispatches.filter((row) =>
+            ['act', 'navigate', 'tabs'].includes(row.toolName),
+          ),
+        ).toEqual([])
+        expect(await person.read('location.href')).toBe(links)
+        expect(outcome.structuredContent?.value).toMatchObject({ actions: 0 })
       } finally {
-        await fetch(`${gate}/resume`)
+        person.close()
       }
-      const outcome = await pursuing
-      const detail = await checkHostChild(server, taken, 'pursue', [])
-      assert(Array.isArray(detail.dispatches))
-      expect(
-        detail.dispatches.filter((row) =>
-          ['act', 'navigate', 'tabs'].includes(row.toolName),
-        ),
-      ).toEqual([])
-      expect(await person.read('location.href')).toBe(links)
-      expect(outcome.structuredContent?.value).toMatchObject({ actions: 0 })
-    } finally {
-      person.close()
     }
 
     const stopped = await connect('pursue-stop')
