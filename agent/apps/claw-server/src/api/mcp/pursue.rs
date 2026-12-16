@@ -244,10 +244,15 @@ impl PageDriver {
         // decisions worker is answering, or between focusing and clicking.
         #[cfg(unix)]
         if self.state.config.serves_playwright_run() {
+            let page = PageId(self.page);
+            self.state
+                .page_hold
+                .drain_overlay_events(&self.session, &page)
+                .await;
             let tab = self
                 .session
                 .pages
-                .get_tab_id(PageId(self.page))
+                .get_tab_id(page)
                 .await
                 .ok_or_else(|| ActError::Refused("The page is no longer open".into()))?;
             if self.state.neo.owner_has_control(tab) {

@@ -671,17 +671,18 @@ impl Input {
         false
     }
 
-    /// What the working overlay shows for a ref: the element's accessible name, and where its
-    /// ring goes once the element is scrolled into view. Only refs in the top document get a
-    /// ring; the ring is drawn there.
-    pub async fn target_hint(&self, ref_id: &Ref) -> Option<TargetHint> {
+    /// The accessible name and top-document ring for the working overlay.
+    /// Pass `scroll = false` while permission to act is pending.
+    pub async fn target_hint(&self, ref_id: &Ref, scroll: bool) -> Option<TargetHint> {
         let resolved = self.observer.resolve_ref(ref_id).await.ok()?;
         let name = resolved.entry.name.clone();
         let top = self.page_session().await.ok()?;
         if !top.same_session(&resolved.session) {
             return Some(TargetHint { name, rect: None });
         }
-        scroll_into_view(&resolved.session, resolved.backend_node_id).await;
+        if scroll {
+            scroll_into_view(&resolved.session, resolved.backend_node_id).await;
+        }
         let rect = geometry::get_element_rect(&resolved.session, resolved.backend_node_id)
             .await
             .ok();
