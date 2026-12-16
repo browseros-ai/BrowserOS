@@ -283,7 +283,12 @@ impl PageActions {
             url: Some(url),
             title: Some(title),
         };
-        let entry = self.state.help.open(started.session.id(), params).await;
+        let entry = self
+            .state
+            .help
+            .open_live(started.session.id(), &started.session.child_token(), params)
+            .await
+            .ok_or("BrowserOS neo session is no longer live")?;
         // The extension's takeover bar owns the page while the person helps.
         self.state.page_hold.quiet(&named.page).await;
         Ok(entry)
@@ -4940,7 +4945,7 @@ mod tests {
         let engine_states = state.neo.watch();
         let launch = EngineLaunch::from_config(&state.config, std::path::Path::new("unused.json"));
         assert!(launch.is_none());
-        state.neo.start(launch).await;
+        state.start_neo(launch).await;
         assert!(matches!(state.neo.state(), EngineState::Disabled(_)));
         state.neo.shutdown().await;
         assert!(matches!(state.neo.state(), EngineState::Disabled(_)));

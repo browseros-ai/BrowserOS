@@ -63,7 +63,30 @@ pub(crate) enum OpKind {
     LocatorHandler(LocatorHandlerOp),
 }
 
+/// How a Playwright operation uses the host's working overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayOp {
+    /// Start a hold with this operation's public name.
+    Action(&'static str),
+    /// Hide the overlay for a picture without extending the hold.
+    Capture,
+}
+
 impl Op {
+    /// Ordinary reads and waits leave the page's hold alone.
+    #[must_use]
+    pub fn overlay(self) -> Option<OverlayOp> {
+        match self.0 {
+            OpKind::Action(_)
+            | OpKind::Input(_)
+            | OpKind::Page(PageOp::Goto | PageOp::GoBack | PageOp::GoForward | PageOp::Reload) => {
+                Some(OverlayOp::Action(self.spec().name))
+            }
+            OpKind::Page(PageOp::Screenshot) => Some(OverlayOp::Capture),
+            _ => None,
+        }
+    }
+
     /// Every operation, in a stable order: the families in [`OpKind`]'s order, then each
     /// family's declaration order. claw-sdk registers each one as a `MethodSpec`.
     pub fn all() -> impl Iterator<Item = Self> {

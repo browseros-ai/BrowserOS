@@ -12,7 +12,10 @@ use tokio::io::AsyncReadExt;
 
 use super::{EngineLaunch, RunOutcome, reply};
 
-pub(super) async fn start(launch: EngineLaunch) -> anyhow::Result<EmbeddedEngine> {
+pub(super) async fn start(
+    launch: EngineLaunch,
+    overlay: std::sync::Arc<dyn neo_server::hosted::WorkingOverlay>,
+) -> anyhow::Result<EmbeddedEngine> {
     let original: Value = serde_json::from_slice(&tokio::fs::read(&launch.config_path).await?)?;
     let root = launch.config_path.parent().unwrap_or_else(|| Path::new(""));
     let execution_dir = original["directories"]["execution"]
@@ -40,6 +43,7 @@ pub(super) async fn start(launch: EngineLaunch) -> anyhow::Result<EmbeddedEngine
         resources_dir: std::path::absolute(launch.resources_dir)?,
         execution_dir,
         browseros_version: launch.browseros_version,
+        working_overlay: Some(overlay),
         script_cdp: false,
         host_methods: super::methods::METHODS
             .iter()

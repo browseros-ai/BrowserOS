@@ -15,7 +15,6 @@ use axum::{Json, Router};
 use browseros_cdp::CdpError;
 use browseros_core::{TabId, WithheldFeatures};
 use futures_util::future::BoxFuture;
-use neo_takeover::{LockBinding, LockTtl, Reads};
 use neo_telemetry::Telemetry;
 use neo_trace::{Delivery, OperationId, OperationKind, RunId, RunStatus, TaskId, TraceStore};
 use rmcp::model::JsonObject;
@@ -80,6 +79,61 @@ async fn embedded_closes_before_the_first_connection() -> Result<(), Box<dyn Err
     fake.set_reachable(false);
     let engine = embed(&dir, fake).await?;
     assert!(engine.ready().is_err());
+    engine.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn embedded_takeover_refuses_writes_until_the_last_holder_leaves()
+-> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let fake = FakeCdp::new();
+    let tab = fake.open_tab("https://example.test/", "owner");
+    let other = fake.open_tab("https://other.test/", "agent");
+    let engine = embed(&dir, fake).await?;
+    time::timeout(Duration::from_secs(10), async {
+        while engine.ready().is_err() {
+            time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    let close = async |tab: TabId| -> Result<Value, Box<dyn Error>> {
+        let code = format!(
+            "try {{ await context.pages().find(p => p.tabId === {}).close(); return 'closed' }} \
+             catch (e) {{ return [e.owner, e.code] }}",
+            tab.0
+        );
+        let reply = engine
+            .run(
+                serde_json::from_value(json!({"code":code}))?,
+                None,
+                Value::Null,
+                WithheldFeatures::none(),
+            )
+            .await?;
+        Ok(reply.structured_content.ok_or("missing reply")?)
+    };
+    let first = engine.take_over(tab);
+    let second = engine.take_over(tab);
+    let blocked = json!({"value":["host","owner_has_control"]});
+    assert_eq!(close(tab).await?, blocked);
+    drop(first);
+    assert!(
+        engine.owner_has_control(tab),
+        "the second holder still blocks host actions"
+    );
+    assert!(
+        !engine.owner_has_control(other),
+        "the host may act on an unrelated tab"
+    );
+    assert_eq!(close(tab).await?, blocked);
+    assert_eq!(close(other).await?, json!({"value":"closed"}));
+    drop(second);
+    assert!(
+        !engine.owner_has_control(tab),
+        "hand-back releases host actions too"
+    );
+    assert_eq!(close(tab).await?, json!({"value":"closed"}));
     engine.close().await?;
     Ok(())
 }
@@ -1074,21 +1128,12 @@ async fn embedded_batch_refuses_a_foreign_or_locked_second_page() -> Result<(), 
         script(&engine, "bob", host("bob"), &code).await?,
         json!(["page_not_in_task", "not_sent", true])
     );
-    let locks = engine.arm_fixture_locks();
-    let ttl = LockTtl::new(Duration::from_secs(60)).ok_or("valid TTL")?;
-    let lock = locks
-        .lock(
-            serde_json::from_value(id)?,
-            Reads::Allow,
-            ttl,
-            LockBinding::Host,
-        )
-        .await;
+    let lock = engine.take_over(serde_json::from_value(id)?);
     assert_eq!(
         script(&engine, "alice", host("alice"), &code).await?,
         json!(["owner_has_control", "not_sent", true])
     );
-    locks.unlock_host(lock.id)?;
+    drop(lock);
     engine.close().await?;
     Ok(())
 }
@@ -1134,7 +1179,6 @@ async fn embedded_indirect_members_are_reserved_and_rechecked_at_send() -> Resul
         json!(["page_not_in_task", "not_sent"])
     );
 
-    let locks = engine.arm_fixture_locks();
     let own = host("alice", ids.to_vec());
     let pending = script(&engine, "alice", Arc::clone(&own), attempt);
     tokio::pin!(pending);
@@ -1142,10 +1186,7 @@ async fn embedded_indirect_members_are_reserved_and_rechecked_at_send() -> Resul
         () = own.entered.cancelled() => {}
         result = &mut pending => return Err(format!("host never reserved: {result:?}").into()),
     }
-    let ttl = LockTtl::new(Duration::from_secs(60)).ok_or("valid TTL")?;
-    let lock = locks
-        .lock(ids[1], Reads::Allow, ttl, LockBinding::Host)
-        .await;
+    let lock = engine.take_over(ids[1]);
     own.release.cancel();
     assert_eq!(pending.await?, json!(["owner_has_control", "not_sent"]));
     assert_eq!(
@@ -1154,7 +1195,7 @@ async fn embedded_indirect_members_are_reserved_and_rechecked_at_send() -> Resul
     );
     let command = "Browser.updateTabGroup";
     assert_eq!(fake.count(command), 0);
-    locks.unlock_host(lock.id)?;
+    drop(lock);
     fake.answer(command, json!({"changed":true}));
     assert_eq!(
         script(&engine, "alice", own, "return await neo.change()").await?,
@@ -1226,11 +1267,7 @@ async fn embedded_window_and_destination_changes_respect_the_second_members_lock
         members: ids.to_vec(),
         ..HostFixture::default()
     });
-    let locks = engine.arm_fixture_locks();
-    let ttl = LockTtl::new(Duration::from_secs(60)).ok_or("valid TTL")?;
-    let lock = locks
-        .lock(ids[1], Reads::Allow, ttl, LockBinding::Host)
-        .await;
+    let lock = engine.take_over(ids[1]);
     let writes = r"
         const source = await context.newPage()
         const results = []
@@ -1257,7 +1294,7 @@ async fn embedded_window_and_destination_changes_respect_the_second_members_lock
     for command in commands {
         assert_eq!(fake.count(command), 0);
     }
-    locks.unlock_host(lock.id)?;
+    drop(lock);
     assert_eq!(
         script(&engine, root, host, writes).await?,
         json!([{"changed":true}, {"changed":true}])

@@ -13,19 +13,14 @@ use crate::dispatch::{ErrorCode, Listing, OperationError, Policy, PolicyCheck};
 /// tab refuses it with `host / owner_has_control`, which the door reports `not_sent`. The
 /// idle-tab janitor reads the same locks, with the fits, through `HostHolds`.
 ///
-/// The locks belong to neo-http, which starts only once the browser link's first
-/// connect lands (its camera screenshots on the agent's own session). Until the host API arms
-/// this rule it refuses nothing, which is exact rather than lenient: a lock is taken only
-/// through the host API's routes, and those are served only after arming. `default()` is
-/// unarmed.
+/// The embedded engine arms the rule during startup. A standalone server arms it
+/// when neo-http starts accepting takeover requests.
 #[derive(Default)]
 pub(crate) struct TakeoverLock {
     locks: SetOnce<Arc<Locks>>,
 }
 
 impl TakeoverLock {
-    /// The host API started: from now on its locks decide. Called once per process; a second
-    /// call changes nothing.
     pub(crate) fn arm(&self, locks: Arc<Locks>) {
         let _ = self.locks.set(locks);
     }

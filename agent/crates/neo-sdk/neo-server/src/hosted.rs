@@ -27,3 +27,5 @@ pub use hosted_error::HostedError;
 pub use hosted_options::HostedOptions;
 pub use hosted_run::HostedRun;
 pub use hosted_runtime::HostedRuntime;
+pub use neo_playwright::{OverlayGuard, OverlayOp, WorkingOverlay};
+pub use neo_takeover::HostLock;
