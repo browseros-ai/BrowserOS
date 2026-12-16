@@ -852,7 +852,7 @@ impl SkillService {
                 let content = if self.playwright_guidance {
                     let path = self.require(&name).await?.body_path;
                     let current = tokio::fs::read_to_string(&path).await.with_path(&path)?;
-                    merge_playwright_save(&name, content, &current, &input, supplied)
+                    merge_playwright_save(&name, content, &current, &input, supplied)?
                 } else {
                     content
                 };
@@ -1063,7 +1063,7 @@ fn merge_playwright_save(
     existing: &str,
     input: &CreateSkill,
     supplied: SuppliedSections,
-) -> String {
+) -> AppResult<String> {
     use flow::prose::section_lines;
 
     // Only an explicit save with a nonblank step converts a legacy skill. Patch the
@@ -1073,7 +1073,7 @@ fn merge_playwright_save(
         return if supplied.learned_notes {
             sync_learned_notes(&body, &input.learned_notes)
         } else {
-            body
+            Ok(body)
         };
     }
     if !supplied.steps {
@@ -1100,7 +1100,7 @@ fn merge_playwright_save(
             generated.push_str(&format!("\n## Learned from past runs\n{notes}\n"));
         }
     }
-    keep_hand_written(name, &generated, existing)
+    Ok(keep_hand_written(name, &generated, existing))
 }
 
 /// Carries what a person added to `existing` into a freshly `generated` SKILL.md: frontmatter
@@ -1520,39 +1520,82 @@ fn sync_frontmatter_description(name: &str, body: &str, description: &str) -> St
 
 const NOTES_HEADING: &str = "## Learned from past runs";
 
-fn learned_notes_section(body: &str) -> std::ops::Range<usize> {
-    use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag};
+fn reader_section_end(body: &str, range: std::ops::Range<usize>) -> usize {
+    // Mirror flow::prose::section_lines even when Markdown treats the heading as code.
+    range.start
+        + body[range]
+            .split_inclusive('\n')
+            .take_while(|line| !line.trim_start().starts_with("## "))
+            .map(str::len)
+            .sum::<usize>()
+}
+
+fn learned_notes_section(body: &str) -> AppResult<std::ops::Range<usize>> {
+    use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
     let mut notes_start = None;
+    let mut scan_from = 0;
+    let mut end = body.len();
     let mut block_end = 0;
     let mut in_steps = false;
     let mut step_list = false;
     let parser = Parser::new_ext(body, Options::ENABLE_YAML_STYLE_METADATA_BLOCKS);
-    for (event, range) in parser.into_offset_iter() {
+    let mut events = parser.into_offset_iter();
+    while let Some((event, range)) = events.next() {
         let Event::Start(tag) = event else { continue };
         let top_level = range.start >= block_end;
         if top_level {
             block_end = range.end;
             step_list = in_steps && matches!(tag, Tag::List(Some(_)));
         }
-        let Tag::Heading {
-            level: HeadingLevel::H2,
-            ..
-        } = tag
-        else {
+        if matches!(tag, Tag::CodeBlock(CodeBlockKind::Fenced(_))) && end == body.len() {
+            if notes_start.is_some() {
+                let stop = reader_section_end(body, scan_from..range.start);
+                if stop < range.start {
+                    end = stop;
+                    continue;
+                }
+                scan_from = range.end;
+            }
+            // A fence can run to EOF or the end of its container without a closer.
+            // Its last text event then consumes the rest of the block.
+            if notes_start.is_some() || range.end == body.len() {
+                let last = events
+                    .by_ref()
+                    .take_while(|(event, _)| !matches!(event, Event::End(TagEnd::CodeBlock)))
+                    .last();
+                let closed = match last {
+                    Some((_, text)) => text.end < range.end,
+                    None => body[range].trim_end().contains('\n'),
+                };
+                if !closed {
+                    return Err(AppError::conflict(
+                        "The notes edit is ambiguous. Close the unfinished code fence in SKILL.md first.",
+                    ));
+                }
+            }
+            continue;
+        }
+        let Tag::Heading { level, .. } = tag else {
             continue;
         };
-        let start = body[..range.start].rfind('\n').map_or(0, |i| i + 1);
-        let line = &body[start..range.end];
-        if range.start - start > 3 || !line.trim_start().starts_with("## ") {
+        if !matches!(level, HeadingLevel::H1 | HeadingLevel::H2) {
             continue;
         }
-        // The reader ends notes even where Markdown nests the next section under a bullet.
-        if let Some(opening) = notes_start {
-            return opening..start;
+        let start = body[..range.start].rfind('\n').map_or(0, |i| i + 1);
+        // Keep a standalone H1 or H2 even when Markdown attaches it to the preceding bullet.
+        if notes_start.is_some() && body[start..range.start].trim().is_empty() {
+            end = end.min(start);
         }
+        let line = &body[start..range.end];
         if top_level {
             in_steps = line.trim() == "## Steps";
+        }
+        if level != HeadingLevel::H2
+            || range.start - start > 3
+            || !line.trim_start().starts_with("## ")
+        {
+            continue;
         }
         // Three spaces can attach the heading to the last step, but its bullets are outside.
         let after_steps = step_list
@@ -1561,14 +1604,23 @@ fn learned_notes_section(body: &str) -> std::ops::Range<usize> {
                 .trim_start_matches(['\r', '\n'])
                 .starts_with("- ");
         if line.trim() == NOTES_HEADING && (top_level || after_steps) {
+            if notes_start.is_some() {
+                return Err(AppError::conflict(
+                    "The notes edit is ambiguous. Merge the duplicate learned notes sections in SKILL.md first.",
+                ));
+            }
             notes_start = Some(start);
+            scan_from = range.end;
         }
     }
-    notes_start.unwrap_or(body.len())..body.len()
+    let Some(start) = notes_start else {
+        return Ok(body.len()..body.len());
+    };
+    Ok(start..reader_section_end(body, scan_from..end))
 }
 
-fn sync_learned_notes(body: &str, notes: &[String]) -> String {
-    let section = learned_notes_section(body);
+fn sync_learned_notes(body: &str, notes: &[String]) -> AppResult<String> {
+    let section = learned_notes_section(body)?;
     let mut out = body[..section.start].to_owned();
     if !notes.is_empty() {
         let newline = if body.contains("\r\n") { "\r\n" } else { "\n" };
@@ -1582,7 +1634,7 @@ fn sync_learned_notes(body: &str, notes: &[String]) -> String {
         }
     }
     out.push_str(&body[section.end..]);
-    out
+    Ok(out)
 }
 
 fn now_ms() -> i64 {
@@ -1786,48 +1838,51 @@ mod tests {
     }
 
     #[test]
-    fn legacy_notes_can_be_replaced_and_cleared_when_indented() {
+    fn legacy_notes_can_be_replaced_and_cleared_when_indented() -> anyhow::Result<()> {
         let prefix = "## Steps\r\n1. Read the page.  \r\n\r\n";
         let suffix = " ## Personal\r\nKeep this.  \r\n";
         let body = format!("{prefix}  ## Learned from past runs  \r\n- Old.\r\n{suffix}");
-        let saved = super::sync_learned_notes(&body, &["New.".into()]);
+        let saved = super::sync_learned_notes(&body, &["New.".into()])?;
         assert_eq!(learned_notes(&saved), ["New."]);
         assert_eq!(saved.matches("## Learned from past runs").count(), 1);
         assert_eq!(
-            super::sync_learned_notes(&saved, &[]),
+            super::sync_learned_notes(&saved, &[])?,
             format!("{prefix}{suffix}")
         );
         assert_eq!(
-            super::sync_learned_notes(&body, &[]),
+            super::sync_learned_notes(&body, &[])?,
             format!("{prefix}{suffix}")
         );
+        Ok(())
     }
 
     #[test]
-    fn legacy_notes_after_steps_distinguish_a_nested_example() {
+    fn legacy_notes_after_steps_distinguish_a_nested_example() -> anyhow::Result<()> {
         let steps = "## Steps\n1. Read the page.\n\n";
         let header = "   ## Learned from past runs\n";
         let example = format!("{steps}{header}   - Example.\n");
-        assert_eq!(super::sync_learned_notes(&example, &[]), example);
+        assert_eq!(super::sync_learned_notes(&example, &[])?, example);
         let body = format!("{steps}{header}- Old.\n");
-        assert_eq!(super::sync_learned_notes(&body, &[]), steps);
+        assert_eq!(super::sync_learned_notes(&body, &[])?, steps);
+        Ok(())
     }
 
     #[test]
-    fn legacy_notes_end_before_indented_steps_even_after_a_bullet() {
+    fn legacy_notes_end_before_indented_steps_even_after_a_bullet() -> anyhow::Result<()> {
         for indent in [" ", "  ", "   "] {
             let steps =
                 format!("{indent}## Steps\r\n1. Old call.  \r\n   More.\r\n## Personal\r\nCafé");
             let body = format!("## Learned from past runs\r\n- Old.\r\n{steps}");
-            assert_eq!(super::sync_learned_notes(&body, &[]), steps);
-            let saved = super::sync_learned_notes(&body, &["New.".into()]);
+            assert_eq!(super::sync_learned_notes(&body, &[])?, steps);
+            let saved = super::sync_learned_notes(&body, &["New.".into()])?;
             assert!(saved.ends_with(&steps));
             assert_eq!(prose_steps(&saved), ["Old call."]);
         }
+        Ok(())
     }
 
     #[test]
-    fn legacy_notes_leave_example_headings_alone() {
+    fn legacy_notes_leave_example_headings_alone() -> anyhow::Result<()> {
         let examples = concat!(
             "## Examples\n\n",
             "~~~md\n## Learned from past runs\n- Sample.\n~~~\n\n",
@@ -1835,31 +1890,33 @@ mod tests {
             "> ## Learned from past runs\n\n",
             "- Item\n  ## Learned from past runs\n  - Sample.\n\n",
         );
-        assert_eq!(super::sync_learned_notes(examples, &[]), examples);
+        assert_eq!(super::sync_learned_notes(examples, &[])?, examples);
         let body = format!("{examples}## Learned from past runs\n- Old.\n");
-        assert_eq!(super::sync_learned_notes(&body, &[]), examples);
+        assert_eq!(super::sync_learned_notes(&body, &[])?, examples);
+        Ok(())
     }
 
     #[test]
-    fn legacy_notes_preserve_every_steps_heading_the_reader_accepts() {
+    fn legacy_notes_preserve_every_steps_heading_the_reader_accepts() -> anyhow::Result<()> {
         for indent in ["    ", "     ", "        ", "\t"] {
             let suffix =
                 format!("{indent}## Steps\r\n1. Old call.  \r\n   More.\r\n## Personal\r\nCafé");
             for prior in ["- Old.\r\n", "- Old.\r\n\r\n", "Old.\r\n\r\n", "\r\n"] {
                 let body = format!("## Learned from past runs\r\n{prior}{suffix}");
                 assert_eq!(prose_steps(&body), ["Old call."]);
-                assert_eq!(super::sync_learned_notes(&body, &[]), suffix);
-                let saved = super::sync_learned_notes(&body, &["New.".into()]);
+                assert_eq!(super::sync_learned_notes(&body, &[])?, suffix);
+                let saved = super::sync_learned_notes(&body, &["New.".into()])?;
                 assert_eq!(
                     saved,
                     format!("## Learned from past runs\r\n- New.\r\n{suffix}")
                 );
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn legacy_notes_keep_peer_and_parent_sections_but_skip_fenced_examples() {
+    fn legacy_notes_keep_peer_and_parent_sections_but_skip_fenced_examples() -> anyhow::Result<()> {
         for heading in [
             "# My data",
             "##\tMy data",
@@ -1871,8 +1928,9 @@ mod tests {
             let body = format!(
                 "## Learned from past runs\r\n- Old.\r\n~~~md\r\n    ## Example\r\n~~~\r\n\r\n{suffix}"
             );
-            assert_eq!(super::sync_learned_notes(&body, &[]), suffix);
+            assert_eq!(super::sync_learned_notes(&body, &[])?, suffix);
         }
+        Ok(())
     }
 
     #[tokio::test]
