@@ -20,9 +20,12 @@ const VERIFY: Duration = Duration::from_secs(6);
 
 // All scripts run in MAIN; only apply mutates the page, after the document check.
 const WIDGET: &str = r#"
+// With a second Turnstile frame on the page (`args.frames`, counted after the provider call), only a
+// container naming this sitekey is ours: a lone container or field may be the other widget's.
+const several = typeof args.frames === 'number' && args.frames > 1;
 const widgets = [...document.querySelectorAll('.cf-turnstile')];
 const widget = widgets.find(e => e.getAttribute('data-sitekey') === args.sitekey)
-    || (widgets.length === 1 && (args.sitekey == null
+    || (!several && widgets.length === 1 && (args.sitekey == null
         || (widgets[0].getAttribute('data-sitekey') ?? args.sitekey) === args.sitekey) ? widgets[0] : null);
 const visible = e => !!e && e.isConnected && e.getBoundingClientRect().width > 0
     && e.getBoundingClientRect().height > 0 && getComputedStyle(e).visibility !== 'hidden';
@@ -31,6 +34,7 @@ const visible = e => !!e && e.isConnected && e.getBoundingClientRect().width > 0
 const fields = () => {
     const field = 'input[name="cf-turnstile-response"]';
     if (widget) return [...widget.querySelectorAll(field)];
+    if (several) return [];
     const all = [...document.querySelectorAll(field)];
     const box = all[0]?.closest?.('.cf-turnstile');
     const foreign = !!box && (box.getAttribute('data-sitekey') ?? args.sitekey) !== args.sitekey;
@@ -223,7 +227,19 @@ async fn read<P: CaptchaPage, B: CaptchaBackend>(
     ctx: &SolveCtx<'_, P, B>,
     challenge: &Challenge,
 ) -> Result<Value, PageError> {
-    checked(ctx, ctx.page.eval_main(&script(READ, &json!(challenge)))).await
+    read_with(ctx, challenge, None).await
+}
+
+/// `read` once the page's Turnstile frames are counted: with two, a container that doesn't name the
+/// challenge's sitekey lends it no callback.
+async fn read_with<P: CaptchaPage, B: CaptchaBackend>(
+    ctx: &SolveCtx<'_, P, B>,
+    challenge: &Challenge,
+    frames: Option<usize>,
+) -> Result<Value, PageError> {
+    let mut args = json!(challenge);
+    args["frames"] = json!(frames);
+    checked(ctx, ctx.page.eval_main(&script(READ, &args))).await
 }
 
 /// Response tokens already present on the page when `run` starts.
@@ -325,26 +341,32 @@ async fn wait_token<P: CaptchaPage, B: CaptchaBackend>(
 
 /// Whether the browser's frames hold exactly one Turnstile widget. A failed lookup says no, which
 /// takes the path every widget took before live tokens.
+async fn one_widget<P: CaptchaPage, B: CaptchaBackend>(ctx: &SolveCtx<'_, P, B>) -> bool {
+    widget_frames(ctx).await == Some(1)
+}
+
 /// Counts the top document's Turnstile frames (a shadow root's included): one inside another
 /// origin's frame is beyond the page's `getResponse()`, so it never shares the page's token.
-async fn one_widget<P: CaptchaPage, B: CaptchaBackend>(ctx: &SolveCtx<'_, P, B>) -> bool {
-    let Ok(frames) = checked(ctx, ctx.page.frames()).await else {
-        return false;
-    };
+/// `None` when the lookup fails.
+async fn widget_frames<P: CaptchaPage, B: CaptchaBackend>(
+    ctx: &SolveCtx<'_, P, B>,
+) -> Option<usize> {
+    let frames = checked(ctx, ctx.page.frames()).await.ok()?;
     let Some(top) = frames.first() else {
-        return false;
+        return Some(0);
     };
     let parents = ctx.page.frame_parent_ids().await.unwrap_or_default();
-    frames
-        .iter()
-        .filter(|frame| {
-            cloudflare_frame(&frame.url)
-                && parents
-                    .get(&frame.frame_id)
-                    .is_none_or(|parent| *parent == top.frame_id)
-        })
-        .count()
-        == 1
+    Some(
+        frames
+            .iter()
+            .filter(|frame| {
+                cloudflare_frame(&frame.url)
+                    && parents
+                        .get(&frame.frame_id)
+                        .is_none_or(|parent| *parent == top.frame_id)
+            })
+            .count(),
+    )
 }
 
 fn cloudflare_frame(raw: &str) -> bool {
@@ -590,7 +612,9 @@ async fn token<P: CaptchaPage, B: CaptchaBackend>(
             "Provider returned an empty Turnstile token; ask for human help.".into(),
         ));
     }
-    let fresh = read(ctx, challenge).await?;
+    // Counted now, after the provider call: a token is written only where the page shows it is ours.
+    let frames = widget_frames(ctx).await;
+    let fresh = read_with(ctx, challenge, frames).await?;
     if prior.has_fresh(&fresh) {
         return Ok(passed(result));
     }
@@ -606,6 +630,7 @@ async fn token<P: CaptchaPage, B: CaptchaBackend>(
         fields.remove("tokens");
     }
     args["token"] = json!(token);
+    args["frames"] = json!(frames);
     guard(ctx).await?;
     ctx.lease
         .set_progress(Some(CaptchaKind::Turnstile), SolveStep::Verifying);
