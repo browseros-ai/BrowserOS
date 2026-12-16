@@ -22,9 +22,20 @@ const VERIFY: Duration = Duration::from_secs(6);
 const WIDGET: &str = r#"
 const widgets = [...document.querySelectorAll('.cf-turnstile')];
 const widget = widgets.find(e => e.getAttribute('data-sitekey') === args.sitekey)
-    || (widgets.length === 1 ? widgets[0] : null);
+    || (widgets.length === 1 && (args.sitekey == null
+        || (widgets[0].getAttribute('data-sitekey') ?? args.sitekey) === args.sitekey) ? widgets[0] : null);
 const visible = e => !!e && e.isConnected && e.getBoundingClientRect().width > 0
     && e.getBoundingClientRect().height > 0 && getComputedStyle(e).visibility !== 'hidden';
+// Our widget's response fields. With no container naming ours, the page's one field is ours unless
+// another sitekey's container holds it (ours may sit in a shadow root or have no field).
+const fields = () => {
+    const field = 'input[name="cf-turnstile-response"]';
+    if (widget) return [...widget.querySelectorAll(field)];
+    const all = [...document.querySelectorAll(field)];
+    const box = all[0]?.closest?.('.cf-turnstile');
+    const foreign = !!box && (box.getAttribute('data-sitekey') ?? args.sitekey) !== args.sitekey;
+    return all.length === 1 && !foreign ? all : [];
+};
 "#;
 
 const READ: &str = r#"
@@ -41,8 +52,8 @@ for (const input of document.querySelectorAll('input[name="cf-turnstile-response
 try { push(window.turnstile?.getResponse()); } catch {}
 // Live: Turnstile itself holds the page's token and says it has not expired, so the widget passed
 // on its own. A token Neo or anything else wrote into the field differs from Turnstile's own.
-// Only when that token can be this challenge's: with two widgets and no container naming ours,
-// getResponse() answers for whichever rendered last.
+// Only when that token can be this challenge's: a container under another sitekey may hold it, and
+// with two widgets getResponse() answers for whichever rendered last (`run` counts their frames).
 let live = false;
 try {
     const ref = widget ?? undefined;
@@ -51,8 +62,7 @@ try {
     const named = !!widget && widget.getAttribute('data-sitekey') === args.sitekey;
     const ours = named
         ? widgets.filter(e => e.getAttribute('data-sitekey') === args.sitekey).length === 1
-        : !widgets.some(e => (e.getAttribute('data-sitekey') ?? args.sitekey) !== args.sitekey)
-            && document.querySelectorAll('input[name="cf-turnstile-response"]').length <= 1;
+        : !widgets.some(e => (e.getAttribute('data-sitekey') ?? args.sitekey) !== args.sitekey);
     const own = window.turnstile.getResponse(ref)?.trim();
     live = ours && !!own && tokens.every(token => token === own) && window.turnstile.isExpired(ref) === false;
 } catch {}
@@ -75,9 +85,7 @@ if (widget) {
     selector = path.join(' > ');
 }
 const wasVisible = visible(widget);
-const allInputs = [...document.querySelectorAll('input[name="cf-turnstile-response"]')];
-const inputs = widget ? [...widget.querySelectorAll('input[name="cf-turnstile-response"]')]
-    : (allInputs.length === 1 ? allInputs : []);
+const inputs = fields();
 for (const input of inputs) {
     input.value = args.token;
     input.dispatchEvent(new Event('input', {bubbles: true}));
@@ -121,9 +129,7 @@ return { transition: args.wasVisible === true && !!args.selector && !visible(doc
 
 const TOKEN_PRESENT: &str = r#"
 /* turnstile:token-present */
-const allInputs = [...document.querySelectorAll('input[name="cf-turnstile-response"]')];
-const inputs = widget ? [...widget.querySelectorAll('input[name="cf-turnstile-response"]')]
-    : (allInputs.length === 1 ? allInputs : []);
+const inputs = fields();
 return inputs.length > 0 && inputs.every(input => input.value === args.token);
 "#;
 
@@ -317,6 +323,24 @@ async fn wait_token<P: CaptchaPage, B: CaptchaBackend>(
     }
 }
 
+/// Whether the browser's frames hold exactly one Turnstile widget. A failed lookup says no, which
+/// takes the path every widget took before live tokens.
+async fn one_widget<P: CaptchaPage, B: CaptchaBackend>(ctx: &SolveCtx<'_, P, B>) -> bool {
+    checked(ctx, ctx.page.frames()).await.is_ok_and(|frames| {
+        frames
+            .iter()
+            .filter(|frame| cloudflare_frame(&frame.url))
+            .count()
+            == 1
+    })
+}
+
+fn cloudflare_frame(raw: &str) -> bool {
+    url::Url::parse(raw)
+        .ok()
+        .is_some_and(|url| url.host_str() == Some("challenges.cloudflare.com"))
+}
+
 async fn checkbox<P: CaptchaPage, B: CaptchaBackend>(
     ctx: &SolveCtx<'_, P, B>,
     challenge: &Challenge,
@@ -404,8 +428,10 @@ async fn run<P: CaptchaPage, B: CaptchaBackend>(
         return token(ctx, challenge, &prior, Some(initial), result).await;
     }
     // The widget passed before this call: the page needs nothing more, and a paid token would only
-    // replace a good one.
+    // replace a good one. Only on a page with one Turnstile frame: the page can't tell which widget
+    // getResponse() answered for (no field, a custom field, a closed shadow root), the frames can.
     if flag(&initial, "live")
+        && one_widget(ctx).await
         && let Some(own) = prior.0.iter().next()
         && ctx.lease.first_pass(&ctx.document, own)
     {
@@ -1294,20 +1320,23 @@ mod tests {
             ("render", true, true, true),
             ("explicit", false, false, true),
             ("gone", false, false, false),
+            // The page's one field sits in a container under another sitekey.
+            ("foreign", false, false, false),
         ] {
             let code = format!(
                 r#"
                 const mode = {};
                 class Event {{}}
-                const input = {{value:'',dispatchEvent(){{}}}};
+                const other = {{getAttribute:name=>name==='data-sitekey'?'other-key':null,querySelectorAll:()=>[input]}};
+                const input = {{value:'',dispatchEvent(){{}},closest:()=>mode==='foreign'?other:null}};
                 const widget = {{
                     tagName:'DIV',parentElement:null,parentNode:{{children:[]}},isConnected:true,
                     getBoundingClientRect:()=>({{width:300,height:65}}),
-                    getAttribute:()=>['missing','throws','rejects','named'].includes(mode)?'accepted':null,
+                    getAttribute:name=>name==='data-callback'&&['missing','throws','rejects','named'].includes(mode)?'accepted':null,
                     querySelectorAll:()=>[input]
                 }};
                 widget.parentNode.children=[widget];
-                const document = {{querySelectorAll:s=>s==='.cf-turnstile'?(['gone','explicit'].includes(mode)?[]:[widget]):(mode==='gone'?[]:[input]),querySelector:()=>null}};
+                const document = {{querySelectorAll:s=>s==='.cf-turnstile'?(mode==='foreign'?[other]:['gone','explicit'].includes(mode)?[]:[widget]):(mode==='gone'?[]:[input]),querySelector:()=>null}};
                 const getComputedStyle=()=>({{visibility:'visible'}});
                 const window = {{turnstile:mode==='render'?{{record:{{sitekey:'test-key',callback(){{}}}}}}:{{}}}};
                 if(mode==='named')window.accepted=()=>{{}};
@@ -1402,6 +1431,44 @@ mod tests {
                     "{key}: {error:?}"
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tests_that_a_lone_container_is_the_challenges_only_under_its_sitekey()
+    -> anyhow::Result<()> {
+        use browseros_mcp::framework::execute_tool;
+        let ctx = script_context().await;
+        // The challenge's sitekey, the lone container's, and the sitekey READ reports.
+        for (challenge, container, read) in [
+            // An unknown challenge sitekey is read from the page's one container.
+            (None, Some("page-key"), "page-key"),
+            (Some("own-key"), Some("own-key"), "own-key"),
+            (Some("own-key"), None, "own-key"),
+            // The container belongs to another widget, so the challenge keeps its own sitekey.
+            (Some("own-key"), Some("other-key"), "own-key"),
+        ] {
+            let code = format!(
+                "const key={}; const widget={{getAttribute:name=>name==='data-sitekey'?key:null,querySelector:()=>null}}; const document={{querySelectorAll:selector=>selector==='.cf-turnstile'?[widget]:[]}}; const window={{}}; return await {};",
+                json!(container),
+                script(READ, &json!({"sitekey": challenge})),
+            );
+            let result = execute_tool(
+                &browseros_mcp::tools::run::definition(),
+                json!({"code":code}),
+                &ctx,
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+            assert!(!result.is_error, "{:?}", result.structured_content);
+            let output = result
+                .structured_content
+                .ok_or_else(|| anyhow::anyhow!("missing script result"))?;
+            assert_eq!(
+                output["value"]["sitekey"], read,
+                "{challenge:?} {container:?}"
+            );
         }
         Ok(())
     }
@@ -1925,6 +1992,37 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn tests_that_a_passed_token_beside_a_second_widget_is_never_taken_as_the_challenges()
+    -> anyhow::Result<()> {
+        // getResponse() answers for the widget rendered last, which the page alone can't name
+        // (no field, a custom field, a shadow root): the browser's frames show two widgets.
+        let page = FakePage::default();
+        {
+            let mut state = page.state();
+            state.tokens = vec!["other-widget-token".into()];
+            state.live = true;
+            state.secondary_rect = Some(Rect {
+                x: 50.0,
+                y: 200.0,
+                width: 300.0,
+                height: 65.0,
+            });
+        }
+        let backend = FakeBackend::tokens(&["minted-fresh-token"]);
+        let (result, _) = run_with_method(
+            &page,
+            &backend,
+            &CancellationToken::new(),
+            Duration::from_secs(120),
+            None,
+        )
+        .await?;
+        assert_ne!(result.method, SolveMethod::AutoPass);
+        assert_eq!(backend.tasks().len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn tests_that_a_live_token_asked_about_again_is_solved_fresh() -> anyhow::Result<()> {
         let page = FakePage::default();
         {
@@ -1958,8 +2056,8 @@ mod tests {
             (vec!["written-by-neo"], "own", false, vec![], false),
             (vec!["own"], "", false, vec![], false),
             (vec![], "own", false, vec![], true),
-            // Two widgets, no container to name ours: getResponse() answers for the last one.
-            (vec!["", "own"], "own", false, vec![], false),
+            // Two fields, no container: the page can't tell the widgets apart, `run` counts frames.
+            (vec!["", "own"], "own", false, vec![], true),
             (vec!["own"], "own", false, vec!["test-key"], true),
             // A passed container under another sitekey, beside the challenge's explicit widget.
             (vec!["", "own"], "own", false, vec!["other-key"], false),
