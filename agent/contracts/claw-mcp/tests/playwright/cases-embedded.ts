@@ -2,7 +2,7 @@
 
 import { Database } from 'bun:sqlite'
 import assert from 'node:assert/strict'
-import { writeFile } from 'node:fs/promises'
+import { mkdir, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { apiGet, expectError, expectOk, waitUntil } from '../helpers'
 import { McpSession, readRpcResponse } from '../mcp-client'
@@ -11,7 +11,7 @@ import type { CaseContext, ContractCase } from './cases'
 
 // The suite runs one case at a time. Wait for the script's first operation to finish
 // before testing concurrency or cancellation, then follow that same SDK run id.
-function trace(ctx: CaseContext) {
+function trace(ctx: Pick<CaseContext, 'server'>) {
   const db = new Database(
     resolve(ctx.server.homeDir, '../browserclaw/claw-sdk/trace.db'),
     { readonly: true },
@@ -38,45 +38,105 @@ function trace(ctx: CaseContext) {
   }
 }
 
+type EmbeddedContext = Pick<CaseContext, 'server' | 'openSession' | 'fixture'>
+
+async function withServer(
+  ctx: CaseContext,
+  env: NodeJS.ProcessEnv,
+  run: (context: EmbeddedContext) => Promise<void>,
+) {
+  const server = await startRustServer(ctx.browser.cdpPort, { env })
+  const sessions: McpSession[] = []
+  try {
+    await waitUntil(
+      async () => (await apiGet(server, '/system/ready')).ok,
+      'embedded SDK',
+    )
+    await run({
+      server,
+      fixture: ctx.fixture,
+      async openSession(name = 'embedded') {
+        const session = await McpSession.connect(server.baseUrl, name)
+        sessions.push(session)
+        return session
+      },
+    })
+  } finally {
+    await Promise.allSettled(sessions.map((session) => session.close()))
+    await server.stop()
+  }
+}
+
+async function concurrentSessions(ctx: EmbeddedContext) {
+  const busy = await ctx.openSession('busy')
+  const other = await ctx.openSession('other')
+  const open = {
+    code: `await page.goto(${JSON.stringify(ctx.fixture('/form.html'))}); return page.tabId`,
+  }
+  const first = await busy.callTool('run', open)
+  const second = await other.callTool('run', open)
+  expectOk(first)
+  expectOk(second)
+  assert.equal(typeof first.structuredContent?.value, 'number')
+  assert.equal(typeof second.structuredContent?.value, 'number')
+  assert.notEqual(
+    first.structuredContent?.value,
+    second.structuredContent?.value,
+  )
+  using runs = trace(ctx)
+  const pending = busy.callTool('run', {
+    code: 'await page.title(); for (;;) {}',
+    timeout: 4000,
+  })
+  const status = await runs.started()
+  const [reply, cockpit] = await Promise.all([
+    other.callTool('run', { code: 'return page.tabId' }),
+    apiGet(ctx.server, '/api/v1/sessions?status=live'),
+  ])
+  expectOk(reply)
+  assert.equal(reply.structuredContent?.value, second.structuredContent?.value)
+  assert(cockpit.ok)
+  assert((await cockpit.text()).includes(String(busy.sessionId)))
+  assert.equal(status(), 'running')
+  assert.match(expectError(await pending), /run_timeout/)
+  assert.equal(status(), 'timeout')
+}
+
 export const embeddedCases: ContractCase[] = [
   {
     name: 'embedded: another session and the cockpit respond during a JS loop',
+    run: concurrentSessions,
+  },
+  {
+    name: 'embedded: one-worker host still serves concurrent sessions and the cockpit',
+    run: (ctx) =>
+      withServer(ctx, { TOKIO_WORKER_THREADS: '1' }, concurrentSessions),
+  },
+  {
+    name: 'embedded: padded profile override protects the trimmed directory',
     async run(ctx) {
-      const busy = await ctx.openSession('busy')
-      const other = await ctx.openSession('other')
-      const open = {
-        code: `await page.goto(${JSON.stringify(ctx.fixture('/form.html'))}); return page.tabId`,
-      }
-      const first = await busy.callTool('run', open)
-      const second = await other.callTool('run', open)
-      expectOk(first)
-      expectOk(second)
-      assert.equal(typeof first.structuredContent?.value, 'number')
-      assert.equal(typeof second.structuredContent?.value, 'number')
-      assert.notEqual(
-        first.structuredContent?.value,
-        second.structuredContent?.value,
+      const profile = join(ctx.scratchDir, 'synthetic profile')
+      await mkdir(profile)
+      const target = join(profile, 'capture.png')
+      const control = join(ctx.scratchDir, 'control.png')
+      await withServer(
+        ctx,
+        { CLAW_PROFILE_DIR: `  ${profile}  ` },
+        async ({ openSession }) => {
+          const session = await openSession('profile')
+          const save = (path: string) =>
+            session.callTool('run', {
+              code: `await page.screenshot({path: ${JSON.stringify(path)}})`,
+            })
+          expectOk(await save(control))
+          assert(await Bun.file(control).exists())
+          assert.match(
+            expectError(await save(target)),
+            /cannot read or write Neo's own files/,
+          )
+          assert.equal(await Bun.file(target).exists(), false)
+        },
       )
-      using runs = trace(ctx)
-      const pending = busy.callTool('run', {
-        code: 'await page.title(); for (;;) {}',
-        timeout: 4000,
-      })
-      const status = await runs.started()
-      const [reply, cockpit] = await Promise.all([
-        other.callTool('run', { code: 'return page.tabId' }),
-        apiGet(ctx.server, '/api/v1/sessions?status=live'),
-      ])
-      expectOk(reply)
-      assert.equal(
-        reply.structuredContent?.value,
-        second.structuredContent?.value,
-      )
-      assert(cockpit.ok)
-      assert((await cockpit.text()).includes(String(busy.sessionId)))
-      assert.equal(status(), 'running')
-      assert.match(expectError(await pending), /run_timeout/)
-      assert.equal(status(), 'timeout')
     },
   },
   ...(['MCP', 'cockpit'] as const).map(
@@ -146,21 +206,16 @@ export const embeddedCases: ContractCase[] = [
     async run(ctx) {
       const key = join(ctx.scratchDir, 'test-provider.key')
       await writeFile(key, 'fixture-key')
-      const server = await startRustServer(ctx.browser.cdpPort, {
-        env: {
+      await withServer(
+        ctx,
+        {
           BROWSEROS_CAPSOLVER_API_KEY_FILE: key,
           BROWSEROS_CAPSOLVER_API_URL: ctx.fixture('/'),
           BROWSEROS_2CAPTCHA_API_KEY_FILE: '',
           CLAW_HOST_TCP: 'invalid standalone listener address',
         },
-      })
-      try {
-        const session = await McpSession.connect(server.baseUrl, 'solver')
-        try {
-          await waitUntil(
-            async () => (await apiGet(server, '/system/ready')).ok,
-            'embedded SDK',
-          )
+        async ({ openSession }) => {
+          const session = await openSession('solver')
           const tool = (await session.listTools()).find(
             (tool) => tool.name === 'run',
           )
@@ -173,12 +228,8 @@ export const embeddedCases: ContractCase[] = [
             JSON.stringify(result.structuredContent?.value),
             /"reason":"no_captcha"/,
           )
-        } finally {
-          await session.close()
-        }
-      } finally {
-        await server.stop()
-      }
+        },
+      )
     },
   },
 ]
