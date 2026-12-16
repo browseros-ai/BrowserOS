@@ -205,6 +205,7 @@ struct Fake {
     page: RefCell<PageView>,
     stopped: Cell<bool>,
     refusal: Cell<Option<ActError>>,
+    page_after_lost_reply: Cell<Option<PageView>>,
     stop_during_action: bool,
     ran: RefCell<Vec<Move>>,
     /// How many times the loop read the page.
@@ -231,6 +232,7 @@ impl Fake {
             page: RefCell::new(page),
             stopped: Cell::new(false),
             refusal: Cell::new(None),
+            page_after_lost_reply: Cell::new(None),
             stop_during_action: false,
             ran: RefCell::new(Vec::new()),
             observed: RefCell::new(0),
@@ -320,6 +322,10 @@ impl Driver for Fake {
             return Err(error);
         }
         self.ran.borrow_mut().push(act.clone());
+        if let Some(page) = self.page_after_lost_reply.take() {
+            self.page.replace(page);
+            return Err(ActError::Unreachable("reply lost".into()));
+        }
         if self.stop_during_action {
             self.stopped.set(true);
         }
@@ -530,6 +536,62 @@ async fn a_stop_in_flight_or_an_error_after_dispatch_leaves_the_click_unconfirme
             ]
         );
     }
+}
+
+#[tokio::test]
+async fn details_does_not_get_credit_for_an_earlier_cart_change() {
+    for lost_reply in [false, true] {
+        let driver = Fake::new(cart(0)).swallowing(&["e2"]);
+        let first = if lost_reply {
+            driver.page_after_lost_reply.set(Some(cart(1)));
+            "tried to click Add, but the browser did not confirm it. It may or may not have happened. Read the page before trying again"
+        } else {
+            driver
+                .refusal
+                .set(Some(ActError::NotOffered(Operation::Act)));
+            "chose to click Add, but did not because the browser does not offer that action"
+        };
+        let oracle = Scripted::new(vec![click("e1"), click("e2")]);
+        let mut run = run_for("view cart details");
+        run.budget.max_steps = 2;
+
+        let outcome = advance(&oracle, &driver, run).await;
+        let told = tell(&outcome);
+        assert_eq!(told.story, [first, "clicked Details"]);
+        assert_eq!(told.actions, 1);
+        assert_eq!(told.changed, 0);
+        assert_eq!(outcome.trail[0].target.as_deref(), Some("e2"));
+        assert!(!outcome.trail[0].page_changed);
+        assert!(outcome.trail[0].moved.is_empty());
+    }
+}
+
+fn cart(count: u64) -> PageView {
+    page(
+        "https://example.test/",
+        count + 1,
+        vec![
+            control("e1", "button", "Add"),
+            control("e2", "button", "Details"),
+            control("e3", "button", &format!("Cart {count}")),
+        ],
+    )
+}
+
+#[tokio::test]
+async fn a_changed_cart_does_not_trigger_a_second_add_after_a_lost_reply() {
+    let driver = Fake::new(cart(0));
+    driver.page_after_lost_reply.set(Some(cart(1)));
+    let oracle = Scripted::new(vec![click("e1"), click("e1")]);
+    let mut run = run_for("add to cart");
+    run.budget.max_steps = 2;
+
+    let told = tell(&advance(&oracle, &driver, run).await);
+    assert_eq!(driver.targets_acted_on(), ["e1"]);
+    assert_eq!(told.actions, 0);
+    assert_eq!(told.changed, 0);
+    assert!(told.story[0].starts_with("tried to click Add"));
+    assert!(told.story[1].contains("set aside"));
 }
 
 #[tokio::test]
