@@ -21,9 +21,11 @@
 
 use crate::{OperationId, TraceSink};
 use browseros_core::TabId;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
-use tokio::sync::mpsc;
+use std::sync::{Arc, Mutex, PoisonError};
+use tokio::sync::{mpsc, oneshot};
 
 /// The queue between the writer ([`ShotQueue`], given to
 /// [`spawn_writer`](crate::spawn_writer)) and the camera ([`ShotJobs`]). Unbounded on purpose:
@@ -32,16 +34,67 @@ use tokio::sync::mpsc;
 #[must_use]
 pub fn screenshot_queue() -> (ShotQueue, ShotJobs) {
     let (tx, rx) = mpsc::unbounded_channel();
-    (ShotQueue(tx), ShotJobs(rx))
+    (
+        ShotQueue {
+            jobs: tx,
+            replay: None,
+        },
+        ShotJobs(rx),
+    )
+}
+
+type Readers = BTreeMap<OperationId, oneshot::Receiver<Vec<u8>>>;
+
+/// A listener-free host owns the only persistent copy. Register the reader before
+/// the writer acknowledges a flush, even if the camera has yet to receive the job.
+#[derive(Clone, Default)]
+pub struct ReplayPictures {
+    pending: Arc<Mutex<Readers>>,
+}
+
+impl ReplayPictures {
+    /// Take the operation's single-use reader. A dropped or withheld capture closes it.
+    pub fn take(&self, op: OperationId) -> Option<oneshot::Receiver<Vec<u8>>> {
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&op)
+    }
+
+    fn register(&self, op: OperationId) -> oneshot::Sender<Vec<u8>> {
+        // Runs can be abandoned before the host collects their operations.
+        const MAX_UNCLAIMED: usize = 64;
+        let (send, read) = oneshot::channel();
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        if pending.len() >= MAX_UNCLAIMED {
+            pending.pop_first();
+        }
+        pending.insert(op, read);
+        send
+    }
 }
 
 /// The writer's end of the queue.
-pub struct ShotQueue(mpsc::UnboundedSender<ShotJob>);
+pub struct ShotQueue {
+    jobs: mpsc::UnboundedSender<ShotJob>,
+    replay: Option<ReplayPictures>,
+}
 
 impl ShotQueue {
+    /// Route pictures to a host instead of keeping files beside the SDK trace.
+    #[must_use]
+    pub fn for_replay(mut self, pictures: ReplayPictures) -> Self {
+        self.replay = Some(pictures);
+        self
+    }
+
     /// Hands `job` to the camera. A camera that is gone drops it, which answers `Dropped`.
-    pub(crate) fn send(&self, job: ShotJob) {
-        drop(self.0.send(job));
+    pub(crate) fn send(&self, mut job: ShotJob) {
+        job.answer.replay = self
+            .replay
+            .as_ref()
+            .map(|pictures| pictures.register(job.op));
+        drop(self.jobs.send(job));
     }
 }
 
@@ -82,6 +135,8 @@ pub enum Shot {
         /// Its size, which the disk cap counts.
         bytes_len: u64,
     },
+    /// The host owns the JPEG. The trace has no file to retain or expire.
+    Transferred,
     /// No picture: too many newer jobs waited on its tab, the tab closed, or the capture failed
     /// or timed out on every attempt. Nothing was written, and the operation keeps no screenshot.
     Dropped,
@@ -97,6 +152,7 @@ pub struct ShotAnswer {
     op: OperationId,
     /// `None` once answered.
     sink: Option<TraceSink>,
+    replay: Option<oneshot::Sender<Vec<u8>>>,
 }
 
 impl ShotAnswer {
@@ -104,7 +160,13 @@ impl ShotAnswer {
         Self {
             op,
             sink: Some(sink),
+            replay: None,
         }
+    }
+
+    /// The embedded host takes the JPEG directly. Standalone jobs use their file path.
+    pub fn replay(&mut self) -> Option<oneshot::Sender<Vec<u8>>> {
+        self.replay.take()
     }
 
     /// Reports what became of the job.

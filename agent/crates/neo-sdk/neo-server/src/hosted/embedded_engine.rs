@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use browseros_core::{NativeCapabilities, WithheldFeatures};
-use neo_trace::{BlobId, KeptFile, OperationFilter, OperationRow, RunId};
+use neo_trace::{BlobId, KeptFile, OperationFilter, OperationId, OperationRow, RunId};
 use rmcp::model::{CallToolResult, JsonObject, Tool};
 use serde_json::Value;
 use tokio_util::task::AbortOnDropHandle;
@@ -101,6 +101,15 @@ impl EmbeddedEngine {
             .await
             .map_err(HostedError::from_error)?;
         Ok(rows.remove(&id).unwrap_or_default())
+    }
+
+    /// Take a pending replay JPEG after [`Self::operations`] flushes the trace.
+    /// The reader closes without bytes if capture fails or privacy rules withhold it.
+    pub fn take_screenshot(
+        &self,
+        op: OperationId,
+    ) -> Option<tokio::sync::oneshot::Receiver<Vec<u8>>> {
+        self.runtime.stack.pictures.take(op)
     }
 
     /// Open a large returned value by its run-scoped marker. The host bounds the read.

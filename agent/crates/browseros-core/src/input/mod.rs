@@ -640,6 +640,22 @@ impl Input {
         .await
     }
 
+    /// A background replay capture can lag behind a fill or race the next one.
+    /// Check populated fields even after blur. Only a boolean leaves the isolated world.
+    pub async fn allows_replay_picture(&self) -> bool {
+        let Ok(session) = self.page_session().await else {
+            return false;
+        };
+        let expression =
+            include_str!("allows-replay-picture.js").replace("__PRED__", SENSITIVE_FIELD_PREDICATE);
+        matches!(
+            PageJs::isolated_only(&session)
+                .eval::<bool>(&expression)
+                .await,
+            Ok(true)
+        )
+    }
+
     /// Best-effort: true when the element at the viewport point is a password or
     /// payment-card field. For `type_at`, which targets coordinates. Descends shadow
     /// roots and same-origin iframes (translating the point into the frame); a

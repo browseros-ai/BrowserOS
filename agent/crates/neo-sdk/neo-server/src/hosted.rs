@@ -5,7 +5,7 @@
 //! then returns its asynchronous envelope. Stop, deadline and drop converge on one task
 //! that drains operations and records the run's end. `close` flushes before shutting down
 //! the private executor, including core's otherwise process-long browser tasks.
-//! Trace records are real; the screenshot queue is disabled because there is no host camera.
+//! Node leaves the camera off. An embedded engine can hand replay JPEGs to its host.
 
 mod embedded_engine;
 mod embedded_options;

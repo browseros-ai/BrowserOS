@@ -384,7 +384,7 @@ impl TraceBatch {
                 Some(i64::try_from(bytes_len).unwrap_or(i64::MAX)),
             ),
             Shot::Withheld => (ShotState::Withheld, None),
-            Shot::Dropped => return Ok(()),
+            Shot::Dropped | Shot::Transferred => return Ok(()),
         };
         operations::Entity::update_many()
             .set(operations::ActiveModel {

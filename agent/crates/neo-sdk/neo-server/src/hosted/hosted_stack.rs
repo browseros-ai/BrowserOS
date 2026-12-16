@@ -6,7 +6,9 @@ use browseros_core::NativeCapabilities;
 use neo_captcha::CaptchaSolver;
 use neo_http::{Settings, SettingsDefaults};
 use neo_telemetry::Telemetry;
-use neo_trace::{RedactionLimits, Redactor, TraceSink, TraceStore, WriterConfig};
+use neo_trace::{
+    RedactionLimits, Redactor, ReplayPictures, Screenshots, TraceSink, TraceStore, WriterConfig,
+};
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 
@@ -27,13 +29,14 @@ pub(super) enum Host {
     Embedded(Vec<u8>),
 }
 
-/// The SDK stack without listeners or a screenshot camera.
+/// The SDK stack without listeners. Only the embedded script host requests pictures.
 pub(super) struct HostedStack {
     pub(super) dispatcher: Arc<Dispatcher>,
     pub(super) service: Arc<RunService>,
     pub(super) browser: Arc<BrowserLink>,
     pub(super) trace: TraceSink,
     pub(super) store: TraceStore,
+    pub(super) pictures: ReplayPictures,
     holders: Option<Arc<HolderFeed>>,
     settings: Settings,
     pub(super) shutdown: CancellationToken,
@@ -92,6 +95,14 @@ impl HostedStack {
             .await
             .map_err(HostedError::from_error)?;
         let redactor = Redactor::new(RedactionLimits::default());
+        let pictures = ReplayPictures::default();
+        let (queue, jobs) =
+            if embedded && settings.trace_policy().screenshots == Screenshots::PerOperation {
+                let (queue, jobs) = neo_trace::screenshot_queue();
+                (Some(queue.for_replay(pictures.clone())), Some(jobs))
+            } else {
+                (None, None)
+            };
         let trace = neo_trace::spawn_writer(
             &store,
             redactor,
@@ -99,7 +110,7 @@ impl HostedStack {
                 replay_window: Defaults::REPLAY_WINDOW,
                 ..WriterConfig::default()
             },
-            None,
+            queue,
         );
         if embedded {
             trace.record_policy(settings.trace_policy());
@@ -119,6 +130,20 @@ impl HostedStack {
             file_access,
             None,
         );
+        if let Some(jobs) = jobs {
+            let link = Arc::clone(&browser);
+            let facade = Arc::clone(&playwright);
+            tokio::spawn(async move {
+                let session = link.linked().await;
+                let entry = Arc::clone(facade.get().await);
+                neo_http::spawn_replay_camera(
+                    session,
+                    link.viewports(),
+                    jobs,
+                    Arc::new(move |tab| entry.took_private_text(tab)),
+                );
+            });
+        }
         let jev = config.jev_client();
         let solver = CaptchaSolver::new(config.captcha).map(Arc::new);
         let claims = Arc::new(CaptchaClaims::default());
@@ -200,6 +225,7 @@ impl HostedStack {
             dispatcher,
             service,
             store,
+            pictures,
             holders: feed,
             browser,
             trace,

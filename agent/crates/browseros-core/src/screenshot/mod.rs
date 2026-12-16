@@ -70,6 +70,20 @@ pub struct ScreenshotCaptureOptions {
     pub clip: Option<Viewport>,
 }
 
+impl ScreenshotCaptureOptions {
+    /// The cockpit stores a JPEG of the visible viewport for each pictured step.
+    #[must_use]
+    pub fn replay() -> Self {
+        Self {
+            format: Some(ScreenshotFormat::Jpeg),
+            quality: Some(50),
+            full_page: Some(false),
+            annotate: Some(false),
+            clip: None,
+        }
+    }
+}
+
 /// Boxes are in the image's own pixels, so they line up with what the caller sees: CSS
 /// boxes times the clip scale and the device pixel ratio. Viewport boxes are
 /// viewport-relative; full-page boxes add the sampled scroll offsets when that best-effort

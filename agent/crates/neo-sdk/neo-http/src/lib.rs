@@ -93,6 +93,7 @@ pub use fill_route::{FillAsk, FillDoor, FillRefusal, FillReply, FillVerb};
 pub use host_auth::{HostAuth, HostToken, PeerRule, TokenError};
 pub use host_service::{PeerInfo, host_router, host_service};
 pub use private_tabs::TookPrivateText;
+pub use screenshot_taker::spawn_replay_camera;
 pub use service::{MetricsText, Service, ServiceInputs, TabOpener, TabOwner, TabTask};
 pub use settings::{Settings, SettingsDefaults, TabsScope};
 pub use tab_stamps::TabFence;
