@@ -5,6 +5,15 @@
 
 import { describe, expect, it } from 'bun:test'
 import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import {
   buildTestCommand,
   getAtomicGroupTargets,
   listAllGroups,
@@ -55,4 +64,37 @@ describe('test groups', () => {
 
     expect(new Set(groups).size).toBe(groups.length)
   })
+})
+
+it('manual cleanup gives teardown guidance without looking up processes or profiles', () => {
+  const root = mkdtempSync(join(tmpdir(), 'manual-cleanup-'))
+  try {
+    mkdirSync(join(root, 'browseros-test-foreign'))
+    for (const command of ['lsof', 'pgrep', 'pkill', 'find']) {
+      writeFileSync(
+        join(root, command),
+        '#!/bin/sh\necho called >> "$TMPDIR/lookups"\nexit 1\n',
+        { mode: 0o700 },
+      )
+    }
+    const result = Bun.spawnSync(
+      ['/bin/bash', join(import.meta.dir, '__helpers__/cleanup.sh')],
+      {
+        env: {
+          PATH: root,
+          TMPDIR: root,
+          CDP_PORT: '0',
+          SERVER_PORT: '0',
+          EXTENSION_PORT: '0',
+        },
+      },
+    )
+    expect(result.exitCode).toBe(0)
+    expect(result.stdout.toString()).toContain('cleanupBrowserOS')
+    const remaining = readdirSync(root)
+    expect(remaining).toContain('browseros-test-foreign')
+    expect(remaining).not.toContain('lookups')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
 })

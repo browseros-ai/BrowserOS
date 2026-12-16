@@ -3,103 +3,167 @@
  * Copyright 2025 BrowserOS
  */
 
-import { afterEach, describe, expect, it } from 'bun:test'
+import { afterEach, beforeEach, expect, it } from 'bun:test'
 import {
-  chmodSync,
+  copyFileSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
-  readFileSync,
+  readdirSync,
   rmSync,
+  writeFileSync,
 } from 'node:fs'
-import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { killBrowser, spawnBrowser } from './__helpers__/browser'
+import { spawnBrowser } from './__helpers__/browser'
+import { cleanupBrowserOS, ensureBrowserOS } from './__helpers__/setup'
+import {
+  createTestRuntimePlan,
+  resolveRuntimePorts,
+} from './__helpers__/test-runtime'
+import { cleanupWithBrowser, withBrowser } from './__helpers__/with-browser'
 
-async function waitForFile(path: string): Promise<void> {
-  for (let attempt = 0; attempt < 50; attempt++) {
-    if (existsSync(path)) {
-      return
-    }
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
-  throw new Error(`timed out waiting for ${path}`)
-}
+let root: string
+let binary: string
+const original = { ...process.env }
+const overrides = [
+  'TMPDIR',
+  'PATH',
+  'BROWSEROS_BINARY',
+  'BROWSEROS_TEST_EXTRA_ARGS',
+  'BROWSEROS_TEST_CDP_PORT',
+  'BROWSEROS_TEST_SERVER_PORT',
+  'BROWSEROS_TEST_EXTENSION_PORT',
+  'BROWSEROS_TEST_USE_ENV_PORTS',
+]
 
-/** Runs the real spawn path and returns argv captured by a fake browser binary. */
-async function captureBrowserArgs(headless: boolean): Promise<string[]> {
-  const tempDir = mkdtempSync(join(tmpdir(), 'browseros-launch-args-'))
-  const argsPath = join(tempDir, 'args.txt')
-  const binaryPath = join(tempDir, 'browseros-fake')
-  await Bun.write(
-    binaryPath,
-    [
-      '#!/bin/sh',
-      'args_file="$BROWSEROS_TEST_ARGS_FILE.tmp"',
-      ': > "$args_file"',
-      'for arg in "$@"; do',
-      '  printf "%s\\n" "$arg" >> "$args_file"',
-      'done',
-      'mv "$args_file" "$BROWSEROS_TEST_ARGS_FILE"',
-      'sleep 60',
-    ].join('\n'),
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), 'browseros-launch-args-'))
+  binary = join(root, 'bun')
+  const script = join(import.meta.dir, '__fixtures__/fixture-child.ts')
+  writeFileSync(
+    binary,
+    `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`,
+    { mode: 0o700 },
   )
-  chmodSync(binaryPath, 0o755)
+  for (const key of overrides) delete process.env[key]
+  process.env.TMPDIR = root
+  process.env.PATH = root
+  process.env.BROWSEROS_BINARY = binary
+})
 
-  const cdpServer = createServer((_request, response) => {
-    response.writeHead(200, { 'content-type': 'application/json' })
-    response.end('{"Browser":"BrowserOS"}')
-  })
-  await new Promise<void>((resolve) => cdpServer.listen(0, resolve))
-  const address = cdpServer.address()
-  if (!address || typeof address === 'string') {
-    throw new Error('failed to allocate CDP test port')
+afterEach(async () => {
+  await Promise.all([cleanupBrowserOS(), cleanupWithBrowser()])
+  for (const key of overrides) {
+    if (original[key] === undefined) delete process.env[key]
+    else process.env[key] = original[key]
   }
+  rmSync(root, { recursive: true, force: true })
+})
 
-  const originalArgsFile = process.env.BROWSEROS_TEST_ARGS_FILE
-  process.env.BROWSEROS_TEST_ARGS_FILE = argsPath
-  try {
-    await spawnBrowser({
-      cdpPort: address.port,
-      serverPort: address.port + 1,
-      extensionPort: address.port + 2,
-      binaryPath,
-      userDataDir: mkdtempSync(join(tmpdir(), 'browseros-test-')),
-      headless,
-      extraArgs: [],
-    })
-
-    await waitForFile(argsPath)
-    return readFileSync(argsPath, 'utf8').split('\n')
-  } finally {
-    if (originalArgsFile === undefined) {
-      delete process.env.BROWSEROS_TEST_ARGS_FILE
-    } else {
-      process.env.BROWSEROS_TEST_ARGS_FILE = originalArgsFile
-    }
-    await killBrowser()
-    await new Promise<void>((resolve, reject) => {
-      cdpServer.close((error) => (error ? reject(error) : resolve()))
-    })
-    rmSync(tempDir, { recursive: true, force: true })
-  }
+async function argsAt(port: number): Promise<string[]> {
+  const response = await fetch(`http://127.0.0.1:${port}/json/version`)
+  return response.json()
 }
 
-describe('spawnBrowser', () => {
-  afterEach(async () => {
-    await killBrowser()
+async function profileAt(port: number) {
+  const args = await argsAt(port)
+  const path = args
+    .find((arg) => arg.startsWith('--user-data-dir='))
+    ?.split('=')[1]
+  if (!path || !existsSync(path)) throw new Error('Missing test profile')
+  return path
+}
+
+for (const headless of [false, true]) {
+  it(`uses the dev dock icon and respects headless=${headless}`, async () => {
+    const plan = await createTestRuntimePlan()
+    const fixture = await spawnBrowser({ ...plan, headless })
+    try {
+      const args = await argsAt(plan.ports.cdpPort)
+      expect(args).toContain('--browseros-dock-icon=dev')
+      expect(args.includes('--headless=new')).toBe(headless)
+    } finally {
+      await fixture.stop()
+    }
   })
+}
 
-  it('uses the dev dock icon without a headless flag in headed mode', async () => {
-    const args = await captureBrowserArgs(false)
+it('preserves a parallel browser through restart and repeated teardown', async () => {
+  const peer = await createTestRuntimePlan()
+  const browser = await spawnBrowser(peer)
+  try {
+    const peerProfile = await profileAt(peer.ports.cdpPort)
+    const first = await ensureBrowserOS()
+    expect(await ensureBrowserOS()).toEqual(first)
+    const profile = await profileAt(first.cdpPort)
+    const args = await argsAt(first.serverPort)
+    const config = args[args.indexOf('--config') + 1]
+    expect(existsSync(config)).toBe(true)
+    const second = await ensureBrowserOS(await resolveRuntimePorts())
+    expect(existsSync(config)).toBe(false)
+    expect(existsSync(profile)).toBe(false)
+    const nextProfile = await profileAt(second.cdpPort)
+    await cleanupBrowserOS()
+    await cleanupBrowserOS()
+    expect(existsSync(nextProfile)).toBe(false)
+    expect(await resolveRuntimePorts(second)).toEqual(second)
+    expect(await profileAt(peer.ports.cdpPort)).toBe(peerProfile)
+  } finally {
+    await browser.stop()
+  }
+}, 15_000)
 
-    expect(args).toContain('--browseros-dock-icon=dev')
-    expect(args).not.toContain('--headless=new')
+it('removes only its own files if browser spawn fails', async () => {
+  mkdirSync(join(root, 'browseros-test-foreign'))
+  process.env.BROWSEROS_BINARY = join(root, 'missing')
+  await expect(ensureBrowserOS()).rejects.toThrow(/ENOENT/)
+  expect(readdirSync(root).sort()).toEqual(['browseros-test-foreign', 'bun'])
+})
+
+it('unwinds both fixtures if the server exits during startup', async () => {
+  process.env.BROWSEROS_BINARY = join(root, 'browser')
+  copyFileSync(binary, process.env.BROWSEROS_BINARY)
+  writeFileSync(binary, '#!/bin/sh\nexit 23\n')
+  const ports = await resolveRuntimePorts()
+  await expect(ensureBrowserOS(ports)).rejects.toThrow(/Process exited \(23\)/)
+  expect(await resolveRuntimePorts(ports)).toEqual(ports)
+  expect(readdirSync(root).sort()).toEqual(['browser', 'bun'])
+})
+
+it('cleans up the browser when CDP cannot connect', async () => {
+  await expect(withBrowser(async () => {})).rejects.toThrow(
+    /CDP connection failed/,
+  )
+  expect(readdirSync(root)).toEqual(['bun'])
+}, 10_000)
+
+it('refuses busy port overrides before launching either fixture', async () => {
+  const listener = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    fetch: () => new Response('owned by peer'),
   })
+  try {
+    for (const key of ['cdpPort', 'serverPort', 'extensionPort']) {
+      await expect(ensureBrowserOS({ [key]: listener.port })).rejects.toThrow(
+        /in use/,
+      )
+    }
+    await expect(ensureBrowserOS({ cdpPort: 0 })).rejects.toThrow(/invalid/i)
+    process.env.BROWSEROS_TEST_CDP_PORT = String(listener.port)
+    await expect(withBrowser(async () => {})).rejects.toThrow(/in use/)
+    expect(await fetch(listener.url).then((r) => r.text())).toBe(
+      'owned by peer',
+    )
+    expect(readdirSync(root)).toEqual(['bun'])
+  } finally {
+    await listener.stop(true)
+  }
+})
 
-  it('adds the Chromium headless flag in headless mode', async () => {
-    const args = await captureBrowserArgs(true)
-
-    expect(args).toContain('--headless=new')
-  })
+it('prevents extra arguments from selecting a different profile', async () => {
+  process.env.BROWSEROS_TEST_EXTRA_ARGS =
+    '--user-data-dir=browseros-test-foreign'
+  await expect(ensureBrowserOS()).rejects.toThrow(/profile/)
 })

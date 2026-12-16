@@ -2,7 +2,9 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -20,7 +22,7 @@ import (
 var testCobraCmd = &cobra.Command{
 	Use:   "test [-- bun test args...]",
 	Short: "Start test environment, run tests, clean up",
-	Long:  "Kills conflicting ports, starts server + browser, waits for readiness, runs bun test, then cleans up.",
+	Long:  "Checks the test ports, starts the server and browser, runs bun test, then stops the processes it started.",
 	RunE:  runTest,
 }
 
@@ -35,23 +37,42 @@ func init() {
 	rootCmd.AddCommand(testCobraCmd)
 }
 
+func resolveTestPorts(root string) (proc.Ports, error) {
+	p, err := resolveTargetPorts(root, "")
+	if err != nil {
+		return proc.Ports{}, err
+	}
+	if p.CDP == p.Server || p.CDP == p.Extension || p.Server == p.Extension {
+		return proc.Ports{}, fmt.Errorf("duplicate test ports: %s", formatPorts(p))
+	}
+	for _, port := range []int{p.CDP, p.Server, p.Extension} {
+		if port <= 0 || port > 65535 {
+			return proc.Ports{}, fmt.Errorf("test port %d out of range", port)
+		}
+		// macOS allows a loopback bind while a wildcard listener holds the same port.
+		for _, host := range []string{"0.0.0.0", "127.0.0.1", "[::]", "[::1]"} {
+			probe, err := net.Listen("tcp", fmt.Sprintf("%s:%d", host, port))
+			if host[0] == '[' && (errors.Is(err, syscall.EAFNOSUPPORT) || errors.Is(err, syscall.EADDRNOTAVAIL)) {
+				continue
+			}
+			if err != nil {
+				return proc.Ports{}, fmt.Errorf("test port %d is already in use or unavailable: %w", port, err)
+			}
+			probe.Close()
+		}
+	}
+	return p, nil
+}
+
 func runTest(cmd *cobra.Command, args []string) error {
 	root, err := proc.FindMonorepoRoot()
 	if err != nil {
 		return err
 	}
 
-	p, err := resolveTargetPorts(root, "")
+	p, err := resolveTestPorts(root)
 	if err != nil {
 		return err
-	}
-
-	proc.LogMsg(proc.TagInfo, "Killing processes on test ports...")
-	proc.KillPorts(p)
-	proc.LogMsg(proc.TagInfo, "Ports cleared")
-
-	if n := proc.CleanupTempDirs("browseros-test-"); n > 0 {
-		proc.LogMsgf(proc.TagInfo, "Removed %d orphaned temp directories", n)
 	}
 
 	fmt.Println()
@@ -103,7 +124,6 @@ func runTest(cmd *cobra.Command, args []string) error {
 		os.Exit(1)
 	}()
 
-	env := proc.BuildEnv(p, "test")
 	serverDir := filepath.Join(root, "apps/server")
 
 	tempDir, err = os.MkdirTemp("", "browseros-test-")
@@ -113,6 +133,7 @@ func runTest(cmd *cobra.Command, args []string) error {
 	}
 	proc.LogMsgf(proc.TagBrowser, "Created temp profile: %s", tempDir)
 
+	env := append(proc.BuildEnv(p, "test"), "BROWSEROS_DIR="+filepath.Join(tempDir, ".browseros"))
 	sidecarPath := filepath.Join(tempDir, "server-config.json")
 	if err := writeServerSidecarConfig(sidecarPath, filepath.Join(root, "resources"), tempDir, p, ""); err != nil {
 		cleanup()
@@ -142,6 +163,7 @@ func runTest(cmd *cobra.Command, args []string) error {
 	procs = append(procs, proc.StartManaged(ctx, &wg, proc.ProcConfig{
 		Tag:     proc.TagBrowser,
 		Dir:     root,
+		Env:     env,
 		Restart: false,
 		Cmd: browser.BuildArgs(browser.ArgsConfig{
 			Root:              root,
