@@ -733,7 +733,6 @@ jobs:
                   binary = archive.read(f"resources/bin/browseros-claw-server{extension}")
               enabled = b"browseros-claw-playwright-run=1;" in binary
               disabled = b"browseros-claw-playwright-run=0;" in binary
-              # Versioned releases can predate the marker. Only opt-in requires it here.
               if enabled != (playwright_run == "1") or (enabled and disabled):
                   raise SystemExit(
                       f"{target}: BrowserClaw server ZIP does not match CLAW_PLAYWRIGHT_RUN={playwright_run}"
@@ -897,7 +896,6 @@ jobs:
     needs:
       - prepare
       - publish-versioned
-    # Opt-in builds stay private, including direct dispatches with publish_ota=false.
     if: ${{ always() && needs.prepare.result == 'success' && (needs.prepare.outputs.mode == 'finalize' || (needs.prepare.outputs.mode == 'build' && inputs.defer_finalize != true && (github.event_name == 'push' || inputs.playwright_run) && needs.publish-versioned.result == 'success')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30

@@ -429,7 +429,7 @@ export const clickRecoveryCases: ContractCase[] = (
         expect(value?.click?.domFallback).toBe(true)
         if (interaction === 'confirm')
           expect(value?.click?.status).toBe('unknown')
-        expect(['unknown', 'dispatched']).toContain(value?.click?.status)
+        expect(value?.click?.status).toMatch(/^(unknown|dispatched)$/)
         if (value?.click?.status === 'unknown')
           expect(value.click.retryable).toBe(false)
         if (surface === 'run')
