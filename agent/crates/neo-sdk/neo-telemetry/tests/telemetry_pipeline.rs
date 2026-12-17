@@ -937,7 +937,7 @@ fn no_label_outside_the_closed_sets_reaches_the_exposition() -> Result<(), Box<d
         ("neo_navigations_total", 500 + 1),
         ("neo_navigation_errors_total", NetError::ALL.len()),
         ("neo_captcha_solves_total", 11 * 7),
-        ("neo_captcha_reasons_total", 22),
+        ("neo_captcha_reasons_total", 27),
         ("neo_captcha_spend_total", 3),
     ] {
         let series = metrics.named(family).len();
