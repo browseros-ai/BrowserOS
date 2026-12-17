@@ -71,16 +71,16 @@ If pursue says `completed`, read the page with one `run` to confirm. If it says 
 If `pursue` is not in your tool list, skip this section.
 
 ";
-/// A signed resource can still carry the old timeout advice. Correct it before
-/// deriving either guide, since both use the same configured run budget.
+/// Match only the obsolete sentences. A signed guide can change the advice
+/// around them independently of the run budget.
 const LEGACY_RUN_GUIDANCE: [(&str, &str); 2] = [
     (
         "A run is hard-capped at 30 seconds and cannot be extended.",
         "Check the `run` tool's `timeout` schema for this server's default and maximum in milliseconds. The budget includes browser operations and waits. A value above the maximum is rejected before the script starts.",
     ),
     (
-        "A failed `run` comes back with the error and the captured logs. Read those first: they name the cause, and guessing from anything else sends you after the wrong one. Elapsed time adds a single thing the message may not make obvious: a run that died at about thirty seconds hit the wall-clock cap, so split the work rather than raising the timeout, which is clamped.",
-        "On a `run` failure, read the error and captured logs. Elapsed time alone cannot tell you which operation timed out. If the run exhausted its budget, check which actions took effect before continuing in smaller chunks.",
+        "Elapsed time adds a single thing the message may not make obvious: a run that died at about thirty seconds hit the wall-clock cap, so split the work rather than raising the timeout, which is clamped.",
+        "Elapsed time alone cannot tell you which operation timed out. If the run exhausted its budget, check which actions took effect before continuing in smaller chunks.",
     ),
 ];
 /// Added to the guide's description while ultrafast is on, so an agent that only reads the
@@ -265,21 +265,25 @@ mod tests {
         let root = tempdir()?;
         let dir = root.path().join("skills/browserclaw");
         fs::create_dir_all(&dir)?;
-        let mut legacy = embedded_browserclaw_skill().to_string();
-        for (old, current) in LEGACY_RUN_GUIDANCE {
-            assert!(!legacy.contains(old));
-            assert_eq!(legacy.matches(current).count(), 1);
-            legacy = legacy.replacen(current, old, 1);
-        }
-        legacy.push_str("\nRuntime marker\n");
+        // The runtime guide can change its introduction independently of the timeout advice.
+        let legacy = "---\nname: browseros-neo\ndescription: Runtime copy\n---\n\
+            A run is hard-capped at 30 seconds and cannot be extended.\n\
+            Check the logs first. Elapsed time adds a single thing the message may not make obvious: \
+            a run that died at about thirty seconds hit the wall-clock cap, so split the work rather \
+            than raising the timeout, which is clamped.\n";
         fs::write(dir.join("SKILL.catalog.md"), legacy)?;
 
+        let embedded = embedded_browserclaw_skill();
+        for (old, current) in LEGACY_RUN_GUIDANCE {
+            assert!(!embedded.contains(old));
+            assert_eq!(embedded.matches(current).count(), 1);
+        }
         for grouping in [TabGrouping::Automatic, TabGrouping::Explicit] {
             let plain = load_browserclaw_skill(root.path(), grouping)?;
             let ultrafast = with_ultrafast(&plain)?;
             for guide in [plain, ultrafast] {
                 let content = guide.content();
-                assert!(content.contains("Runtime marker"));
+                assert!(content.contains("Check the logs first."));
                 assert!(content.contains("`timeout` schema"));
                 assert!(!content.contains("clamped"));
                 for (old, current) in LEGACY_RUN_GUIDANCE {
