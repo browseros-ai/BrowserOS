@@ -1735,7 +1735,7 @@ fn checked_sections(body: &str, edit: SectionEdit) -> AppResult<std::ops::Range<
         let boundary = line.trim_start().starts_with("## ");
         if (owned || (converting && boundary)) && heading != Some(&true) {
             return Err(AppError::conflict(format!(
-                "The save is ambiguous. {title} is inside an example. Reword or remove that line in SKILL.md. Indenting it does not help."
+                "The save is ambiguous. {title} is indented or inside an example in SKILL.md. If it is a section heading, move it to the left margin. Do not delete the heading or turn it into plain text. If it is part of an example, change the example line so it no longer starts with `## `."
             )));
         }
         if boundary || (!converting && heading.is_some()) {
@@ -1765,7 +1765,7 @@ fn checked_sections(body: &str, edit: SectionEdit) -> AppResult<std::ops::Range<
         }
         if owned && !seen.insert(title) {
             return Err(AppError::conflict(format!(
-                "The save is ambiguous. Reword or remove the duplicate {title} heading in SKILL.md."
+                "The save is ambiguous. Rename the extra {title} heading in SKILL.md to a unique `## ` heading at the left margin, or merge the two sections."
             )));
         }
         if title == NOTES_HEADING {
@@ -1779,7 +1779,7 @@ fn checked_sections(body: &str, edit: SectionEdit) -> AppResult<std::ops::Range<
     }
     if let Some(section) = unsafe_section {
         return Err(AppError::conflict(format!(
-            "The save is ambiguous. Reword or remove the example or heading inside {section} in SKILL.md first."
+            "The save is ambiguous. In SKILL.md, move the text you want to keep under its own `## ` heading at the left margin, outside {section}. A save replaces everything inside {section}."
         )));
     }
     Ok(notes.unwrap_or(body.len()..body.len()))
