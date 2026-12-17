@@ -6,6 +6,7 @@ use tokio::time::{Duration, Instant, sleep_until};
 use super::{
     SolveCtx,
     config::ForcedMethod,
+    detect,
     page::CaptchaPage,
     providers::CaptchaBackend,
     types::{
@@ -97,9 +98,7 @@ return { written: inputs.length > 0, callbackRan, callbackDeclared, selector, wa
 const TRANSITION: &str = r#"
 /* turnstile:verify */
 return { transition: args.wasVisible === true && !!args.selector && !visible(document.querySelector(args.selector)),
-    ready: document.readyState === 'complete',
-    captchaFree: !document.querySelector('.cf-turnstile, .g-recaptcha, .h-captcha, [name="cf-turnstile-response"], [name="g-recaptcha-response"], [name="h-captcha-response"], iframe[src*="challenges.cloudflare.com"], iframe[src*="recaptcha"], iframe[src*="hcaptcha"]')
-        && !window._cf_chl_opt };
+    ready: document.readyState === 'complete' && !window._cf_chl_opt };
 "#;
 
 const TOKEN_PRESENT: &str = r#"
@@ -567,7 +566,9 @@ async fn token<P: CaptchaPage, B: CaptchaBackend>(
             return Err(PageError::Navigated);
         }
         if document != ctx.document {
-            if !flag(&evidence, "ready") || !flag(&evidence, "captchaFree") {
+            if !flag(&evidence, "ready")
+                || !bounded(ctx, detect::nothing_blocking(ctx.page)).await?
+            {
                 return Err(PageError::Navigated);
             }
         } else if !flag(&evidence, "transition") {
@@ -667,6 +668,8 @@ mod tests {
         callback_declared: bool,
         callback: bool,
         transition: bool,
+        /// Applying the token leads to this page: what Neo's scan finds there.
+        next_page: Option<Vec<Value>>,
         failed: bool,
         delay: Duration,
         delay_once: bool,
@@ -695,6 +698,7 @@ mod tests {
                 callback_declared: true,
                 callback: false,
                 transition: false,
+                next_page: None,
                 failed: false,
                 delay: Duration::ZERO,
                 delay_once: false,
@@ -740,8 +744,12 @@ mod tests {
             if let Some(error) = &state.error {
                 return Err(error.clone());
             }
+            if expression.contains("/* captcha:vendor */") {
+                return Ok(json!({"complete": true}));
+            }
             if expression.contains("turnstile:apply") {
                 state.applied = Some(expression.into());
+                state.navigated = state.next_page.is_some();
                 if let Some(token) = extract_script_args(expression)
                     .and_then(|args| args.get("token").and_then(Value::as_str).map(str::to_owned))
                 {
@@ -760,7 +768,11 @@ mod tests {
                 return Ok(json!(state.token_retained));
             }
             if expression.contains("turnstile:verify") {
-                return Ok(json!({"transition": state.transition}));
+                // A page that loads a CAPTCHA carries its frame whatever the scan makes of it.
+                let free = state.next_page.as_ref().is_none_or(Vec::is_empty);
+                return Ok(
+                    json!({"transition": state.transition, "ready": state.navigated, "captchaFree": free}),
+                );
             }
             state.polls += 1;
             let mut tokens = state.tokens.clone();
@@ -781,6 +793,9 @@ mod tests {
         }
 
         async fn frames(&self) -> Result<Vec<FrameRef>, PageError> {
+            if self.state().navigated {
+                return Ok(vec![]);
+            }
             let mut frames = vec![FrameRef {
                 frame_id: "fresh-frame".into(),
                 url: "https://challenges.cloudflare.com/turnstile/widget".into(),
@@ -803,6 +818,14 @@ mod tests {
 
         async fn eval_in_frame(&self, _: &FrameRef, _: &str) -> Result<Value, PageError> {
             Err(PageError::Browser("unexpected frame evaluation".into()))
+        }
+
+        async fn scan_dom(&self, _: Option<&FrameRef>, _: &str) -> Result<Value, PageError> {
+            let widgets = self.state().next_page.clone().unwrap_or_default();
+            Ok(
+                json!({"widgets": widgets, "frames": [], "expired": false, "complete": true,
+                "top": true, "url": document().url}),
+            )
         }
 
         async fn query_rect_in_frame(
@@ -1482,6 +1505,36 @@ mod tests {
             if status != SolveStatus::Solved {
                 assert!(result.message.to_lowercase().contains("submit"));
             }
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tests_that_a_next_page_loading_recaptcha_everywhere_accepts_the_token()
+    -> anyhow::Result<()> {
+        let badge = json!({"kind": "recaptcha_v3", "state": "widget_only", "invisible": true,
+            "enterprise": false, "sitekey": "site-wide-key"});
+        let again = json!({"kind": "turnstile", "state": "active", "invisible": false,
+            "enterprise": false, "sitekey": "fresh-key"});
+        for (next_page, expected) in [
+            (vec![], (SolveStatus::Solved, SolveReason::TokenAccepted)),
+            (
+                vec![badge],
+                (SolveStatus::Solved, SolveReason::TokenAccepted),
+            ),
+            (
+                vec![again],
+                (SolveStatus::Cancelled, SolveReason::Navigated),
+            ),
+        ] {
+            let page = FakePage::default();
+            {
+                let mut state = page.state();
+                state.callback = true;
+                state.next_page = Some(next_page.clone());
+            }
+            let result = finish(&page, &FakeBackend::token()).await?;
+            assert_eq!((result.status, result.reason), expected, "{next_page:?}");
         }
         Ok(())
     }

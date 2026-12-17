@@ -446,6 +446,19 @@ fn same_document(a: &str, b: &str) -> bool {
     a.split('#').next() == b.split('#').next()
 }
 
+/// After a token moved the page on: Neo's own scan finds nothing blocking the new document, as it
+/// would before a solve (no challenge, or only widgets that wait for no one). Many sites load
+/// reCAPTCHA on every page (a hidden frame, an invisible badge), so a CAPTCHA frame or container
+/// alone never proves the token failed. A partial scan proves nothing.
+pub(crate) async fn nothing_blocking(page: &impl CaptchaPage) -> Result<bool, PageError> {
+    let detection = detect(page, Duration::from_secs(2)).await?;
+    Ok(detection.complete
+        && detection
+            .challenges
+            .iter()
+            .all(|challenge| challenge.state == ChallengeState::WidgetOnly))
+}
+
 pub async fn detect(page: &impl CaptchaPage, budget: Duration) -> Result<Detection, PageError> {
     let deadline = Instant::now() + budget;
     let mut document = bounded(deadline, page.document()).await?;
