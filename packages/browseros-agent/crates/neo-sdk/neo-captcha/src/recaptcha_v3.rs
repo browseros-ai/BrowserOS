@@ -504,6 +504,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tests_that_a_heartbeat_before_the_refused_submit_leaves_the_submit_its_passes()
+    -> anyhow::Result<()> {
+        let page = FakePage::default();
+        let backend = FakeBackend::default();
+        run(&page, &backend).await?;
+        page.submit(&["heartbeat"; 10]);
+        page.submit(&["login", "global"]);
+        let second = run(&page, &backend).await?;
+        let actions: Vec<Option<String>> = bought(&backend).into_iter().map(|b| b.1).collect();
+        assert!(actions.contains(&Some("login".into())), "{actions:?}");
+        assert!(actions.contains(&Some("global".into())), "{actions:?}");
+        assert_eq!(second.paid_tasks, 5);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn tests_that_a_failed_pass_still_counts_the_passes_bought_beside_it()
     -> anyhow::Result<()> {
         let page = FakePage::default();
