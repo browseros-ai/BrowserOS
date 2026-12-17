@@ -5,8 +5,8 @@
 //! too low. Neo can't know the actions before the page asks, so the first call after a refusal
 //! wraps `execute` in the page and records each call; the page's next submit still gets Google's
 //! own token, which often passes. When the site refuses again and the caller solves again, Neo
-//! buys one vendor token for each of the last actions the page asked for, and the wrapper hands it
-//! to every call for that action while it is fresh. Every other call passes through to Google.
+//! buys one vendor token for each call the page made since, and the wrapper hands each to one
+//! later call for its action: Google's tokens verify once. Every other call goes to Google.
 
 use futures_util::future::join_all;
 use serde::Deserialize;
@@ -25,7 +25,8 @@ use crate::{
 };
 
 /// Installs the wrapper once per `grecaptcha` object and returns, then forgets, the calls the page
-/// made since the last read. A pass serves its action until it is 100 s old: Google's lasts 120 s.
+/// made since the last read. Each pass goes to one call for its action, under 100 s old (Google's
+/// lasts 120 s); with none left, the call goes to Google.
 const WATCH: &str = r#"/*neo:v3-watch*/(() => {
 const mark = Symbol.for('neo.v3');
 const g = window.grecaptcha;
@@ -40,8 +41,10 @@ for (const [t, enterprise] of targets) {
         if (typeof key !== 'string') return real.apply(this, arguments);
         const action = options && typeof options.action === 'string' ? options.action : '';
         s.calls.push({key, action, enterprise});
-        const pass = s.pool[(enterprise ? 'e' : 's') + '|' + key + '|' + action];
-        return pass && Date.now() - pass.at < 100000 ? Promise.resolve(pass.token) : real.apply(this, arguments);
+        const queue = s.pool[(enterprise ? 'e' : 's') + '|' + key + '|' + action] || [];
+        while (queue.length && Date.now() - queue[0].at >= 100000) queue.shift();
+        const pass = queue.shift();
+        return pass ? Promise.resolve(pass.token) : real.apply(this, arguments);
     };
     execute[mark] = true;
     t.execute = execute;
@@ -78,7 +81,7 @@ fn pool_script(passes: &[(String, String)]) -> String {
 const s = window[Symbol.for('neo.v3')];
 if (!s) return false;
 const at = Date.now();
-for (const [key, token] of {passes}) s.pool[key] = {{token, at}};
+for (const [key, token] of {passes}) (s.pool[key] = s.pool[key] || []).push({{token, at}});
 return true;
 }})()"#
     )
@@ -123,14 +126,9 @@ pub(super) async fn solve<P: CaptchaPage, B: CaptchaBackend>(
     // Names the family for the model's line, also when Neo only starts watching.
     ctx.lease
         .set_progress(Some(CaptchaKind::RecaptchaV3), SolveStep::Detecting);
-    // Every action since the last solve: Neo can't tell which calls were the refused submit's,
-    // and a heartbeat or page view after it must not push them out. Each extra pass is cents.
-    let mut calls: Vec<Call> = Vec::new();
-    for call in watch.calls {
-        if !calls.contains(&call) {
-            calls.push(call);
-        }
-    }
+    // One pass per call since the last solve: Neo can't tell which calls were the refused
+    // submit's, a later heartbeat must not push them out, and each token verifies once.
+    let calls = watch.calls;
     if calls.is_empty() {
         return not_blocking();
     }
@@ -403,7 +401,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tests_that_a_second_refusal_buys_one_v3_pass_per_action_the_page_asked_for()
+    async fn tests_that_a_second_refusal_buys_one_v3_pass_per_call_the_page_made()
     -> anyhow::Result<()> {
         let page = FakePage::default();
         let backend = FakeBackend::default();
@@ -417,6 +415,7 @@ mod tests {
             vec![
                 (KEY.into(), Some("login".into()), true),
                 (KEY.into(), Some("global".into()), true),
+                (KEY.into(), Some("global".into()), true),
                 (KEY.into(), Some("heartbeat".into()), true),
             ]
         );
@@ -427,7 +426,7 @@ mod tests {
                 second.paid_tasks,
                 second.attempts.token
             ),
-            (SolveStatus::TokenApplied, SolveReason::AwaitingSubmit, 3, 3)
+            (SolveStatus::TokenApplied, SolveReason::AwaitingSubmit, 4, 4)
         );
         let pooled = page.state().pooled.clone();
         assert_eq!(pooled.len(), 1);
@@ -445,7 +444,7 @@ mod tests {
             (third.reason, third.paid_tasks),
             (SolveReason::NotBlocking, 0)
         );
-        assert_eq!(backend.tasks().len(), 3);
+        assert_eq!(backend.tasks().len(), 4);
         Ok(())
     }
 
@@ -465,12 +464,17 @@ mod tests {
         Ok(())
     }
 
-    /// The page-side half in a real JS engine: the wrapper records each call, hands a pooled pass
-    /// to every call for its action while fresh, and passes every other call to Google's own execute.
+    /// The page-side half in a real JS engine: the wrapper records each call, hands each pooled
+    /// pass to one call for its action, and passes every other call to Google's own execute. A
+    /// server that verifies each token once accepts a heartbeat's and then the sign-in's.
     #[test]
-    fn tests_that_the_wrapper_serves_a_fresh_pass_to_its_action_and_passes_everything_else_through()
+    fn tests_that_the_wrapper_serves_each_pass_once_and_passes_everything_else_through()
     -> anyhow::Result<()> {
-        let pool = pool_script(&[(format!("s|{KEY}|login"), "vendor-login".into())]);
+        let pool = pool_script(&[
+            (format!("s|{KEY}|login"), "vendor-login".into()),
+            (format!("s|{KEY}|global"), "vendor-global-1".into()),
+            (format!("s|{KEY}|global"), "vendor-global-2".into()),
+        ]);
         let harness = format!(
             r#"
 globalThis.window = globalThis;
@@ -482,10 +486,16 @@ const second = watch();
 const pooled = {pool};
 const served = await grecaptcha.execute('{KEY}', {{action: 'login'}});
 const again = await grecaptcha.execute('{KEY}', {{action: 'login'}});
-const other = await grecaptcha.execute('{KEY}', {{action: 'global'}});
+const other = await grecaptcha.execute('{KEY}', {{action: 'other'}});
+// A heartbeat's "global" call, then the sign-in's; the heartbeat's request reaches the server first.
+const heartbeat = await grecaptcha.execute('{KEY}', {{action: 'global'}});
+const signIn = await grecaptcha.execute('{KEY}', {{action: 'global'}});
+const verified = new Set();
+const verify = (token) => token.startsWith('vendor-') && !verified.has(token) && !!verified.add(token);
+const accepted = [verify(heartbeat), verify(signIn)];
 const widget = await grecaptcha.execute(0, {{action: 'login'}});
 watch();
-console.log(JSON.stringify({{ first, before, second, pooled, served, again, other, widget, third: watch() }}));
+console.log(JSON.stringify({{ first, before, second, pooled, served, again, other, heartbeat, signIn, accepted, widget, third: watch() }}));
 "#
         );
         let output = std::process::Command::new("node")
@@ -506,8 +516,13 @@ console.log(JSON.stringify({{ first, before, second, pooled, served, again, othe
         );
         assert_eq!(got["pooled"], true);
         assert_eq!(got["served"], "vendor-login");
-        assert_eq!(got["again"], "vendor-login");
-        assert_eq!(got["other"], "google-global");
+        assert_eq!(got["again"], "google-login");
+        assert_eq!(got["other"], "google-other");
+        assert_eq!(
+            (&got["heartbeat"], &got["signIn"]),
+            (&json!("vendor-global-1"), &json!("vendor-global-2"))
+        );
+        assert_eq!(got["accepted"], json!([true, true]));
         assert_eq!(got["widget"], "google-login");
         assert_eq!(got["third"], json!({"ready":true,"calls":[]}));
         Ok(())
