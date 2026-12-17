@@ -355,8 +355,8 @@ const POISONED_CASES: [PoisonedCase; 8] = [
         route: "/hcaptcha",
         kind: Some("hcaptcha"),
         detected_state: Some("active"),
-        attempted: false,
-        reason: "unsupported_type",
+        attempted: true,
+        reason: "acceptance_unconfirmed",
     },
     // Its `type` stays `unknown`: claw-server's closed schema does not list PerimeterX.
     PoisonedCase {
@@ -473,8 +473,10 @@ async fn solve_on_captcha_pages(rig: &Rig, pages: &CaptchaPages) -> TestResult {
     // asks the provider with the detected sitekey. `/aws-oopif` and `/aws-same` are detected as
     // `active` in the isolated world, but `aws_waf::solve` re-reads `#captcha-container` in the
     // child frame's poisoned main world, sees no live challenge, and stops with
-    // `challenge_not_passed` before calling the provider. `/hcaptcha` and `/perimeterx` return
-    // `unsupported_type`, and the clear pages detect nothing.
+    // `challenge_not_passed` before calling the provider. `hcaptcha::solve` finds no checkbox
+    // frame and, in `/hcaptcha`'s poisoned main world, no response box of its own, so it stops
+    // with `acceptance_unconfirmed` before paying. `/perimeterx` returns `unsupported_type`, and the
+    // clear pages detect nothing.
     assert_eq!(
         pages.provider_calls(),
         1,
@@ -614,6 +616,192 @@ async fn solve_stale_turnstile(rig: &Rig, pages: &CaptchaPages) -> TestResult {
         2,
         "the minting provider stub must create exactly two tasks across both solves"
     );
+    client.cancel().await?;
+    Ok(())
+}
+
+/// Proves locally (no network) that `neo.solveCaptcha` buys a fresh hCaptcha token over a stale
+/// one, writes it into both response boxes hCaptcha renders and the site's callback, and buys a
+/// second distinct token on retry instead of treating its own first token as a pass.
+#[tokio::test(flavor = "multi_thread")]
+async fn solve_captcha_solves_stale_hcaptcha_fresh_and_retries() -> TestResult {
+    let Some(browser) = browser_or_skip() else {
+        return Ok(());
+    };
+    let pages = CaptchaPages::start(ProviderMode::Mint).await?;
+    let provider = pages.provider();
+    let rig = Rig::start_with(
+        &browser,
+        CaptchaKey::Placeholder,
+        &[("BROWSEROS_CAPSOLVER_API_URL", &provider)],
+    )?;
+    let failure = match time::timeout(TEST_BUDGET, solve_stale_hcaptcha(&rig, &pages)).await {
+        Ok(Ok(())) => return Ok(()),
+        Ok(Err(error)) => error.to_string(),
+        Err(_elapsed) => format!("the drive did not finish within {TEST_BUDGET:?}"),
+    };
+    Err(format!("{failure}\n{}", rig.logs()).into())
+}
+
+async fn solve_stale_hcaptcha(rig: &Rig, pages: &CaptchaPages) -> TestResult {
+    rig.until_ready().await?;
+    let client = rig.client().await?;
+    let url = pages.url("/hcaptcha-stale");
+    let code = format!(
+        r#"
+        const p = await context.newPage();
+        await p.goto({url:?});
+        const readState = () => p.evaluate(() => {{
+            const boxes = [...document.querySelectorAll(
+                'textarea[name="h-captcha-response"], textarea[name="g-recaptcha-response"]',
+            )]
+                .map((e) => e.value);
+            const callbacks = Array.isArray(window.__callbackTokens) ? window.__callbackTokens : [];
+            return {{ boxes, callbacks }};
+        }});
+        const first = await neo.solveCaptcha(p);
+        const afterFirst = await readState();
+        const second = await neo.solveCaptcha(p);
+        const afterSecond = await readState();
+        await p.close();
+        return {{ first, afterFirst, second, afterSecond }};"#
+    );
+    let result = run(
+        &client,
+        &code,
+        &json!({ "taskId": "e2e-hcaptcha-stale-retry" }),
+    )
+    .await?;
+    let observed = result
+        .structured_content
+        .as_ref()
+        .and_then(|content| content.get("value"))
+        .ok_or_else(|| format!("the hCaptcha stale script returned a value: {result:?}"))?;
+    if let Some(path) = env::var_os("CAPTCHA_STALE_HCAPTCHA_OUT") {
+        fs::write(path, serde_json::to_vec_pretty(observed)?)?;
+    }
+    for (solved, after, token, callbacks, label) in [
+        (
+            &observed["first"],
+            &observed["afterFirst"],
+            "FRESH-1",
+            json!(["FRESH-1"]),
+            "first",
+        ),
+        (
+            &observed["second"],
+            &observed["afterSecond"],
+            "FRESH-2",
+            json!(["FRESH-1", "FRESH-2"]),
+            "second",
+        ),
+    ] {
+        assert_wire_invariants(solved, label);
+        assert_eq!(
+            (
+                &solved["attempted"],
+                &solved["type"],
+                &solved["method"],
+                &solved["paidTasks"],
+                &solved["provider"],
+                &solved["reason"],
+            ),
+            (
+                &json!(true),
+                &json!("hcaptcha"),
+                &json!("token"),
+                &json!(1),
+                &json!("capsolver"),
+                &json!("awaiting_submit"),
+            ),
+            "{label} must buy a fresh hCaptcha token: {observed}"
+        );
+        assert_eq!(
+            (&after["boxes"], &after["callbacks"]),
+            (&json!([token, token]), &callbacks),
+            "{label} must write {token} into both boxes and the callback: {observed}"
+        );
+    }
+    assert_eq!(
+        pages.minted_tasks(),
+        2,
+        "exactly two hCaptcha tasks: {observed}"
+    );
+    client.cancel().await?;
+    Ok(())
+}
+
+/// Proves on hCaptcha's own widget that its checkbox, inside hCaptcha's cross-site frame, is found
+/// and pressed, and that the pass it gives is reported without paying a provider. hCaptcha's
+/// public test sitekey passes on a press. Needs network access to load hCaptcha.
+#[tokio::test(flavor = "multi_thread")]
+async fn solve_captcha_passes_live_hcaptcha_checkbox_without_paying() -> TestResult {
+    let Some(browser) = browser_or_skip() else {
+        return Ok(());
+    };
+    let pages = CaptchaPages::start(ProviderMode::Reject).await?;
+    let provider = pages.provider();
+    let rig = Rig::start_with(
+        &browser,
+        CaptchaKey::Placeholder,
+        &[("BROWSEROS_CAPSOLVER_API_URL", &provider)],
+    )?;
+    let failure = match time::timeout(TEST_BUDGET, solve_live_hcaptcha(&rig, &pages)).await {
+        Ok(Ok(())) => return Ok(()),
+        Ok(Err(error)) => error.to_string(),
+        Err(_elapsed) => format!("the drive did not finish within {TEST_BUDGET:?}"),
+    };
+    Err(format!("{failure}\n{}", rig.logs()).into())
+}
+
+async fn solve_live_hcaptcha(rig: &Rig, pages: &CaptchaPages) -> TestResult {
+    rig.until_ready().await?;
+    let client = rig.client().await?;
+    let url = pages.url("/hcaptcha-live");
+    let code = format!(
+        r#"
+        const p = await context.newPage();
+        await p.goto({url:?});
+        await p.waitForTimeout(4000);
+        const solved = await neo.solveCaptcha(p);
+        const after = await p.evaluate(() => ({{
+            box: (document.querySelector('textarea[name="h-captcha-response"]') || {{}}).value || '',
+            callbacks: (window.__callbackTokens || []).length,
+        }}));
+        await p.close();
+        return {{ solved, boxLength: after.box.length, callbacks: after.callbacks }};"#
+    );
+    let result = run(&client, &code, &json!({ "taskId": "e2e-hcaptcha-live" })).await?;
+    let observed = result
+        .structured_content
+        .as_ref()
+        .and_then(|content| content.get("value"))
+        .ok_or_else(|| format!("the live hCaptcha script returned a value: {result:?}"))?;
+    if let Some(path) = env::var_os("CAPTCHA_LIVE_HCAPTCHA_OUT") {
+        fs::write(path, serde_json::to_vec_pretty(observed)?)?;
+    }
+    let solved = &observed["solved"];
+    assert_wire_invariants(solved, "live hcaptcha");
+    assert_eq!(
+        (
+            &solved["type"],
+            &solved["method"],
+            &solved["reason"],
+            &solved["paidTasks"],
+        ),
+        (
+            &json!("hcaptcha"),
+            &json!("checkbox"),
+            &json!("checkbox_passed"),
+            &json!(0),
+        ),
+        "the test sitekey's checkbox must pass for free: {observed}"
+    );
+    assert!(
+        observed["boxLength"].as_u64().unwrap_or(0) > 0 && observed["callbacks"] == json!(1),
+        "hCaptcha's own token must be in its box and callback: {observed}"
+    );
+    assert_eq!(pages.provider_calls(), 0, "no provider call: {observed}");
     client.cancel().await?;
     Ok(())
 }

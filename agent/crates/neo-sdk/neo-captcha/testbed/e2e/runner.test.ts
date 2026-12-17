@@ -446,9 +446,9 @@ for (const server of ['sdk', 'claw-server'] as const) {
     expect(exitCode(records)).toBe(0)
     expect(summarize(records)).toMatchObject({
       pass: 25,
-      siteAccepted: 10,
+      siteAccepted: 11,
       deliveredOnly: 0,
-      detected: 15,
+      detected: 14,
       paidTasks: 0,
     })
     // PerimeterX's check is a detection refused by name (type `unknown` on purpose); its frame
@@ -505,12 +505,13 @@ for (const server of ['sdk', 'claw-server'] as const) {
       callbackFired: true,
     })
     expect(records.find((r) => r.id === 'hcaptcha-test')).toMatchObject({
-      verdict: 'unsolved',
-      attempted: server === 'sdk' ? false : null,
+      verdict: 'solved',
+      attempted: server === 'sdk' ? true : null,
       type: 'hcaptcha',
-      reason: 'unsupported_type',
-      check: 'detect',
-      site: 'rejected',
+      reason: 'checkbox_passed',
+      check: 'solve',
+      site: 'accepted',
+      outcome: 'PASS',
     })
     const closes = calls.filter((call) =>
       server === 'sdk'

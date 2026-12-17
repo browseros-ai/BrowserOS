@@ -27,8 +27,6 @@ test('tests that every expectation is a test-bed verdict, never a claw-server st
 test('tests that unsupported families are detections refused as unsupported, never solves', () => {
   const pages = [...FIXTURE_PAGES, ...DEMO_PAGES]
   for (const [id, type] of [
-    ['hcaptcha-test', 'hcaptcha'],
-    ['hcaptcha-demo', 'hcaptcha'],
     ['perimeterx-modal', 'unknown'],
   ]) {
     const page = pages.find((p) => p.id === id)

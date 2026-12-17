@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     Payments, arkose, aws_waf,
     config::{CaptchaConfig, ProviderConfig},
-    geetest,
+    geetest, hcaptcha,
     types::{
         ProviderAnswer, ProviderError, ProviderErrorKind, ProviderName, SolveAnswer, SolveTask,
         TileGrid,
@@ -96,6 +96,7 @@ pub trait VendorClient: Send + Sync {
             SolveTask::RecaptchaTiles(_)
             | SolveTask::RecaptchaToken(_)
             | SolveTask::TurnstileToken(_)
+            | SolveTask::Hcaptcha(_)
             | SolveTask::GeetestV3(_)
             | SolveTask::GeetestV4(_)
             | SolveTask::AwsWaf(_)
@@ -440,6 +441,8 @@ impl CapsolverClient {
                 optional(&mut metadata, "cdata", &params.cdata);
                 json!({"type":"AntiTurnstileTaskProxyLess","websiteURL":params.website_url,"websiteKey":params.website_key,"metadata":metadata})
             }
+            SolveTask::Hcaptcha(_) => hcaptcha::capsolver_task(task)
+                .map_err(|why| self.error(ProviderErrorKind::BadRequest, &why, false))?,
             SolveTask::GeetestV3(_) | SolveTask::GeetestV4(_) => geetest::capsolver_task(task)
                 .map_err(|why| self.error(ProviderErrorKind::BadRequest, &why, false))?,
             SolveTask::AwsWaf(_) => aws_waf::capsolver_task(task)
@@ -649,6 +652,7 @@ impl CapsolverClient {
                 secrets.extend(params.enterprise_s.as_deref())
             }
             Some(SolveTask::TurnstileToken(params)) => secrets.extend(params.cdata.as_deref()),
+            Some(SolveTask::Hcaptcha(_)) => {}
             Some(task @ (SolveTask::GeetestV3(_) | SolveTask::GeetestV4(_))) => {
                 secrets.extend(geetest::secrets(task))
             }
@@ -718,6 +722,7 @@ fn normalize(task: &SolveTask, solution: &Value) -> Result<SolveAnswer, ()> {
             return geetest::capsolver_answer(task, solution).ok_or(());
         }
         SolveTask::AwsWaf(_) => return aws_waf::capsolver_answer(task, solution).ok_or(()),
+        SolveTask::Hcaptcha(_) => return hcaptcha::answer(task, solution).ok_or(()),
         SolveTask::Arkose(_) => return arkose::capsolver_answer(task, solution).ok_or(()),
         _ => {}
     }
@@ -809,6 +814,7 @@ fn estimate(task: &SolveTask) -> f64 {
         SolveTask::RecaptchaTiles(_) => 0.0004,
         SolveTask::RecaptchaToken(_) => 0.0008,
         SolveTask::TurnstileToken(_) => 0.0012,
+        SolveTask::Hcaptcha(_) => hcaptcha::CAPSOLVER_ESTIMATE_USD,
         SolveTask::GeetestV3(_) | SolveTask::GeetestV4(_) => geetest::CAPSOLVER_ESTIMATE_USD,
         SolveTask::AwsWaf(_) => aws_waf::CAPSOLVER_ESTIMATE_USD,
         SolveTask::Arkose(_) => arkose::CAPSOLVER_ESTIMATE_USD,

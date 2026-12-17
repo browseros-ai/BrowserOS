@@ -28,6 +28,7 @@ impl CaptchaKind {
     pub fn is_supported(self) -> bool {
         match self {
             Self::RecaptchaV2 | Self::Turnstile | Self::CloudflareChallenge => true,
+            Self::Hcaptcha => super::hcaptcha::SUPPORTED,
             Self::Geetest => super::geetest::SUPPORTED,
             Self::AwsWaf => super::aws_waf::SUPPORTED,
             Self::Arkose => super::arkose::SUPPORTED,
@@ -227,6 +228,13 @@ pub struct AwsWafParams {
     pub existing_token: Option<String>,
     pub problem_url: Option<String>,
 }
+/// hCaptcha's token task: the page the widget is on, its sitekey, and whether it is invisible.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HcaptchaParams {
+    pub website_url: String,
+    pub website_key: String,
+    pub invisible: bool,
+}
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArkoseParams {
     pub website_url: String,
@@ -241,6 +249,7 @@ pub enum SolveTask {
     RecaptchaTiles(TilePuzzle),
     RecaptchaToken(RecaptchaParams),
     TurnstileToken(TurnstileParams),
+    Hcaptcha(HcaptchaParams),
     GeetestV3(GeetestV3Params),
     GeetestV4(GeetestV4Params),
     AwsWaf(AwsWafParams),
@@ -252,6 +261,7 @@ impl SolveTask {
             Self::RecaptchaTiles(_) => "recaptcha_tiles",
             Self::RecaptchaToken(_) => "recaptcha_token",
             Self::TurnstileToken(_) => "turnstile_token",
+            Self::Hcaptcha(_) => "hcaptcha_token",
             Self::GeetestV3(_) => "geetest_v3_token",
             Self::GeetestV4(_) => "geetest_v4_token",
             Self::AwsWaf(_) => "aws_waf_token",
@@ -746,6 +756,7 @@ mod tests {
                     CaptchaKind::RecaptchaV2
                     | CaptchaKind::Turnstile
                     | CaptchaKind::CloudflareChallenge => true,
+                    CaptchaKind::Hcaptcha => super::super::hcaptcha::SUPPORTED,
                     CaptchaKind::Geetest => super::super::geetest::SUPPORTED,
                     CaptchaKind::AwsWaf => super::super::aws_waf::SUPPORTED,
                     CaptchaKind::Arkose => super::super::arkose::SUPPORTED,

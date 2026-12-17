@@ -277,6 +277,7 @@ impl VendorClient for TwoCaptchaClient {
             SolveTask::RecaptchaTiles(_)
             | SolveTask::RecaptchaToken(_)
             | SolveTask::TurnstileToken(_)
+            | SolveTask::Hcaptcha(_)
             | SolveTask::GeetestV3(_)
             | SolveTask::GeetestV4(_)
             | SolveTask::AwsWaf(_)
@@ -350,6 +351,14 @@ fn task_body(task: &SolveTask) -> Result<Value, ProviderError> {
                     false,
                 )
             })?,
+        SolveTask::Hcaptcha(_) => super::hcaptcha::twocaptcha_task(task).map_err(|why| {
+            error(
+                ProviderErrorKind::BadRequest,
+                "INVALID_PARAMETERS",
+                &why,
+                false,
+            )
+        })?,
         SolveTask::AwsWaf(_) => super::aws_waf::twocaptcha_task(task).map_err(|why| {
             error(
                 ProviderErrorKind::BadRequest,
@@ -425,6 +434,7 @@ fn answer(task: &SolveTask, solution: &Value) -> Result<SolveAnswer, ProviderErr
         SolveTask::AwsWaf(_) => {
             super::aws_waf::twocaptcha_answer(task, solution).ok_or_else(invalid)
         }
+        SolveTask::Hcaptcha(_) => super::hcaptcha::answer(task, solution).ok_or_else(invalid),
         SolveTask::Arkose(_) => {
             super::arkose::twocaptcha_answer(task, solution).ok_or_else(invalid)
         }

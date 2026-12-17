@@ -323,7 +323,11 @@ export const FIXTURE_PAGES: readonly CaptchaPage[] = [
       '/hcaptcha.html',
       '10000000-ffff-ffff-ffff-000000000001',
     ),
-    ...unsupported('hcaptcha'),
+    expectReason: ['checkbox_passed'],
+    expectAttempted: true,
+    maxPaidTasks: 0,
+    notes:
+      "hCaptcha's test sitekey passes on a checkbox press, so Neo presses it and pays nothing.",
   },
   {
     ...fixture(
@@ -421,8 +425,8 @@ export const DEMO_PAGES: readonly CaptchaPage[] = [
     family: 'hcaptcha',
     url: 'https://accounts.hcaptcha.com/demo',
     sitekey: 'a5f74b19-9e45-40e0-b45d-47ff91b7a6c2',
-    ...unsupported('hcaptcha'),
-    mayNeedPaid: false,
+    expect: ['solved', 'token_applied'],
+    mayNeedPaid: true,
     ready: '!!document.querySelector(".h-captcha iframe")',
   },
   {

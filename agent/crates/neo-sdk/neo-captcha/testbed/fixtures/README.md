@@ -37,7 +37,7 @@ Each standalone page loads its vendor's real script. It mirrors widget state int
 | `turnstile-cf-marker.html` | Turnstile interactive checkbox beside Cloudflare's passive `_cf_chl_opt` bot-management marker | `3x00000000000000000000FF` |
 | `cloudflare-wall.html` | Static Cloudflare full-page wall (`cloudflare_challenge`); never clears, so Neo reports `challenge_not_passed` (`unsolved`, `attempted: true`) | `3x00000000000000000000FF` |
 | `no-captcha.html` | Ordinary form; always accepted (`no_captcha`, classified `already_clear`, `attempted: false`) | None |
-| `hcaptcha.html` | hCaptcha detection; refused as `unsupported_type` (classified `unsolved`, `attempted: false`) | `10000000-ffff-ffff-ffff-000000000001` |
+| `hcaptcha.html` | hCaptcha test checkbox; its test sitekey passes on a press, so Neo presses it for free (`checkbox_passed`, `attempted: true`, `maxPaidTasks: 0`) | `10000000-ffff-ffff-ffff-000000000001` |
 | `perimeterx-modal.html` | PerimeterX's press-and-hold check over a page, mimicked with no vendor script: `iframe#px-captcha-modal` and its `#px-captcha`; refused as `unsupported_type` (classified `unsolved`, `attempted: false`, type `unknown`, message naming PerimeterX) | None |
 | `perimeterx-waiting.html` | The same frame inserted but not shown, as before it challenges (`no_captcha`, classified `already_clear`, `attempted: false`) | None |
 

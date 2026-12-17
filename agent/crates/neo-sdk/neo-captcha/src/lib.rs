@@ -26,6 +26,7 @@ pub mod config;
 mod detect;
 pub mod events;
 mod geetest;
+mod hcaptcha;
 mod page;
 mod providers;
 mod recaptcha;
@@ -528,6 +529,7 @@ impl SolveDriver for LiveDriver {
         match challenge.kind {
             CaptchaKind::RecaptchaV2 => recaptcha::solve(ctx, challenge).await,
             CaptchaKind::Turnstile => turnstile::solve(ctx, challenge).await,
+            CaptchaKind::Hcaptcha => hcaptcha::solve(ctx, challenge).await,
             CaptchaKind::CloudflareChallenge => cloudflare::observe(ctx).await,
             CaptchaKind::Geetest => geetest::solve(ctx, challenge).await,
             CaptchaKind::AwsWaf => aws_waf::solve(ctx, challenge).await,
@@ -787,6 +789,7 @@ mod orchestration_tests {
             let (method, reason) = match challenge.kind {
                 CaptchaKind::RecaptchaV2 => (SolveMethod::Checkbox, SolveReason::CheckboxPassed),
                 CaptchaKind::Turnstile => (SolveMethod::AutoPass, SolveReason::AutoPassed),
+                CaptchaKind::Hcaptcha => (SolveMethod::Checkbox, SolveReason::CheckboxPassed),
                 _ => unreachable!("unsupported challenge reached flow"),
             };
             ctx.lease
@@ -1083,37 +1086,40 @@ mod orchestration_tests {
         );
     }
 
+    /// hCaptcha was refused as unsupported before its flow existed (0 of 10 passed in a week);
+    /// an active widget now reaches its flow, in the same event order as every other family.
     #[tokio::test]
-    async fn tests_that_active_hcaptcha_is_unsupported_and_has_ordered_events() -> anyhow::Result<()>
+    async fn tests_that_active_hcaptcha_reaches_its_flow_with_ordered_events() -> anyhow::Result<()>
     {
-        let outcome = run(
-            &FakeDriver::new(scan(
-                &[(CaptchaKind::Hcaptcha, ChallengeState::Active)],
-                true,
-            )),
+        let driver = FakeDriver::new(scan(
+            &[(CaptchaKind::Hcaptcha, ChallengeState::Active)],
             true,
-        )
-        .await?;
+        ));
+        let outcome = run(&driver, true).await?;
+        assert_eq!(driver.solve_calls.load(Ordering::Relaxed), 1);
         assert_eq!(
-            (outcome.status, outcome.reason),
-            (SolveStatus::Unsupported, SolveReason::UnsupportedType)
+            (outcome.status, outcome.reason, outcome.kind),
+            (
+                SolveStatus::Solved,
+                SolveReason::CheckboxPassed,
+                Some(CaptchaKind::Hcaptcha)
+            )
         );
-        assert!(outcome.message.contains("request_human_help"));
         assert_eq!(
             outcome
                 .events
                 .iter()
                 .map(|event| event.event)
                 .collect::<Vec<_>>(),
-            [CaptchaEventName::Detected, CaptchaEventName::Failed]
+            [
+                CaptchaEventName::Detected,
+                CaptchaEventName::Solving,
+                CaptchaEventName::Solved
+            ]
         );
         assert_eq!(
             outcome.events[0].data,
             json!({"type":"hcaptcha","state":"active","complete":true,"challenges":1})
-        );
-        assert_eq!(
-            outcome.events[1].data,
-            json!({"type":"hcaptcha","status":"unsupported","reason":"unsupported_type","provider":null})
         );
         assert!(
             outcome
@@ -1264,7 +1270,7 @@ mod orchestration_tests {
             let outcome = run(
                 &FakeDriver::new(scan(
                     &[
-                        (CaptchaKind::Hcaptcha, ChallengeState::Active),
+                        (CaptchaKind::Unknown, ChallengeState::Active),
                         (kind, ChallengeState::Active),
                     ],
                     true,

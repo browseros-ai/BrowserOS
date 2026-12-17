@@ -225,9 +225,11 @@ fn handle_mint_provider(
         let task_type = payload.pointer("/task/type").and_then(Value::as_str);
         let solution_field = match task_type {
             Some("AntiTurnstileTaskProxyLess") => "token",
-            Some("ReCaptchaV2TaskProxyLess" | "ReCaptchaV2EnterpriseTaskProxyLess") => {
-                "gRecaptchaResponse"
-            }
+            Some(
+                "ReCaptchaV2TaskProxyLess"
+                | "ReCaptchaV2EnterpriseTaskProxyLess"
+                | "HCaptchaTaskProxyLess",
+            ) => "gRecaptchaResponse",
             _ => {
                 return (
                     "200 OK",
@@ -347,6 +349,34 @@ fn unpoisoned_html(title: &str, body: &str) -> String {
     format!("<!doctype html><title>{title}</title><body>{body}</body>")
 }
 
+/// Unpoisoned stale-token hCaptcha widget without the vendor script: both response boxes hCaptcha
+/// renders start stale, and a callback records every token Neo applies.
+const HCAPTCHA_STALE_BODY: &str = r#"<p id="status">Verification failed</p>
+<form>
+  <div class="h-captcha" data-sitekey="10000000-ffff-ffff-ffff-000000000001" data-callback="onHcaptchaToken" style="width:300px;height:80px">
+    <textarea name="h-captcha-response" style="display:none">STALE-TOKEN</textarea>
+    <textarea name="g-recaptcha-response" style="display:none">STALE-TOKEN</textarea>
+  </div>
+</form>
+<script>
+window.__callbackTokens = [];
+window.onHcaptchaToken = function(token) {
+  window.__callbackTokens.push(token);
+};
+</script>"#;
+
+/// hCaptcha's own widget under its public test sitekey, which passes on a checkbox press.
+const HCAPTCHA_LIVE_BODY: &str = r#"<form>
+  <div class="h-captcha" data-sitekey="10000000-ffff-ffff-ffff-000000000001" data-callback="onHcaptchaToken"></div>
+</form>
+<script>
+window.__callbackTokens = [];
+window.onHcaptchaToken = function(token) {
+  window.__callbackTokens.push(token);
+};
+</script>
+<script src="https://js.hcaptcha.com/1/api.js" async defer></script>"#;
+
 fn page(path: &str, port: u16) -> Option<String> {
     let cross = format!("http://localhost:{port}");
     Some(match path {
@@ -448,6 +478,8 @@ window.onRecaptchaToken = function(token) {
 <script src="https://www.google.com/recaptcha/api.js" async defer></script>"#,
         ),
         "/recaptcha-overlay" => unpoisoned_html("reCAPTCHA v2 overlay", RECAPTCHA_OVERLAY_BODY),
+        "/hcaptcha-stale" => unpoisoned_html("hCaptcha stale token", HCAPTCHA_STALE_BODY),
+        "/hcaptcha-live" => unpoisoned_html("hCaptcha test key", HCAPTCHA_LIVE_BODY),
         _ => return None,
     })
 }
