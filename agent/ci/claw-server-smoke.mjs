@@ -291,8 +291,16 @@ try {
         join(profile, 'DevToolsActivePort'),
         'utf8',
       ).catch((error) => {
-        if (error.code !== 'ENOENT') throw error
-        return ''
+        if (error.code === 'ENOENT') return ''
+        // Windows can lock the file while Chromium writes the endpoint.
+        if (
+          process.platform === 'win32' &&
+          error.code === 'EBUSY' &&
+          error.syscall === 'open'
+        ) {
+          return ''
+        }
+        throw error
       })
       const [port, path] = contents.split(/\r?\n/)
       if (!path) continue
