@@ -123,10 +123,10 @@ pub(super) async fn observe<P: CaptchaPage, B: CaptchaBackend>(
             return result;
         }
         // Cloudflare shows its checkbox only when it wants a person's click; one from this browser
-        // on this exit is what earns the clearance cookie. Each click gets VERIFY to clear. While
-        // Cloudflare verifies a click (its checkbox gone), the wait follows it, up to HOLD after
-        // the click: it either clears the page or shows the checkbox again, which is clicked at
-        // once. A checkbox that never left gets its next click VERIFY after the last.
+        // on this exit is what earns the clearance cookie. Each click gets VERIFY to clear. Once
+        // Cloudflare takes a click (its checkbox gone), the wait holds until HOLD after it: it
+        // either clears the page or shows the checkbox again, which is clicked at once. A checkbox
+        // that never left gets its next click VERIFY after the last.
         if let PageState::Wall(wall) = &state
             && clicks < CLICKS
         {
@@ -144,8 +144,7 @@ pub(super) async fn observe<P: CaptchaPage, B: CaptchaBackend>(
                 Ok(Ok(Checkbox::Gone)) => {
                     if let Some(click) = last_click {
                         verifying = true;
-                        // One poll past the next, so that poll still runs and reads the page.
-                        until = until.max((Instant::now() + 2 * POLL).min(click + HOLD));
+                        until = until.max(click + HOLD);
                     }
                 }
                 Ok(Ok(Checkbox::Shown) | Err(PageError::Navigated | PageError::Browser(_)))
