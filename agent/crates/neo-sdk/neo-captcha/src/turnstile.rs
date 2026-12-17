@@ -570,7 +570,8 @@ async fn token<P: CaptchaPage, B: CaptchaBackend>(
             // A site that loads a CAPTCHA on every page leaves one there: Neo's own scan decides.
             if !flag(&evidence, "ready")
                 || (!flag(&evidence, "captchaFree")
-                    && !bounded(ctx, detect::nothing_blocking(ctx.page)).await?)
+                    && !bounded(ctx, detect::moved_past(ctx.page, &ctx.document, Some(key)))
+                        .await?)
             {
                 return Err(PageError::Navigated);
             }
@@ -671,8 +672,9 @@ mod tests {
         callback_declared: bool,
         callback: bool,
         transition: bool,
-        /// Applying the token leads to this page: what Neo's scan finds there.
+        /// Applying the token leads to this page: what Neo's scan finds there, and its address.
         next_page: Option<Vec<Value>>,
+        next_url: Option<String>,
         failed: bool,
         delay: Duration,
         delay_once: bool,
@@ -702,6 +704,7 @@ mod tests {
                 callback: false,
                 transition: false,
                 next_page: None,
+                next_url: None,
                 failed: false,
                 delay: Duration::ZERO,
                 delay_once: false,
@@ -825,9 +828,10 @@ mod tests {
 
         async fn scan_dom(&self, _: Option<&FrameRef>, _: &str) -> Result<Value, PageError> {
             let widgets = self.state().next_page.clone().unwrap_or_default();
+            let url = self.document().await?.url;
             Ok(
                 json!({"widgets": widgets, "frames": [], "expired": false, "complete": true,
-                "top": true, "url": document().url}),
+                "top": true, "url": url}),
             )
         }
 
@@ -855,8 +859,12 @@ mod tests {
 
         async fn document(&self) -> Result<DocumentId, PageError> {
             let mut document = document();
-            if self.state().navigated {
+            let state = self.state();
+            if state.navigated {
                 document.loader_id = "next-document".into();
+                if let Some(url) = &state.next_url {
+                    document.url = url.clone();
+                }
             }
             Ok(document)
         }
@@ -1519,25 +1527,40 @@ mod tests {
             "enterprise": false, "sitekey": "site-wide-key"});
         let again = json!({"kind": "turnstile", "state": "active", "invisible": false,
             "enterprise": false, "sitekey": "fresh-key"});
-        for (next_page, expected) in [
-            (vec![], (SolveStatus::Solved, SolveReason::TokenAccepted)),
+        let form = json!({"kind": "turnstile", "state": "widget_only", "invisible": true,
+            "enterprise": false, "sitekey": "fresh-key"});
+        let (welcome, error) = (
+            "https://fixture.test/welcome",
+            "https://fixture.test/form?error=1",
+        );
+        let accepted = (SolveStatus::Solved, SolveReason::TokenAccepted);
+        let refused = (SolveStatus::Cancelled, SolveReason::Navigated);
+        for (url, next_page, expected) in [
+            (welcome, vec![], accepted),
+            (welcome, vec![badge.clone()], accepted),
+            (welcome, vec![again], refused),
+            // A refused submit shows the form again: its own widget, its own address, or both.
             (
-                vec![badge],
-                (SolveStatus::Solved, SolveReason::TokenAccepted),
+                "https://fixture.test/form/retry",
+                vec![form.clone()],
+                refused,
             ),
-            (
-                vec![again],
-                (SolveStatus::Cancelled, SolveReason::Navigated),
-            ),
+            (error, vec![badge.clone()], refused),
+            (error, vec![form, badge], refused),
         ] {
             let page = FakePage::default();
             {
                 let mut state = page.state();
                 state.callback = true;
                 state.next_page = Some(next_page.clone());
+                state.next_url = Some(url.into());
             }
             let result = finish(&page, &FakeBackend::token()).await?;
-            assert_eq!((result.status, result.reason), expected, "{next_page:?}");
+            assert_eq!(
+                (result.status, result.reason),
+                expected,
+                "{url} {next_page:?}"
+            );
         }
         Ok(())
     }

@@ -15,7 +15,8 @@ const MAX_CONCURRENT_CHILD_SCANS: usize = 16;
 use super::{
     page::CaptchaPage,
     types::{
-        CaptchaKind, Challenge, ChallengeState, Detection, FrameRef, PageError, Rect, ScanOutcome,
+        CaptchaKind, Challenge, ChallengeState, Detection, DocumentId, FrameRef, PageError, Rect,
+        ScanOutcome,
     },
 };
 
@@ -446,17 +447,32 @@ fn same_document(a: &str, b: &str) -> bool {
     a.split('#').next() == b.split('#').next()
 }
 
-/// After a token moved the page on: Neo's own scan finds nothing blocking the new document, as it
-/// would before a solve (no challenge, or only widgets that wait for no one). Many sites load
-/// reCAPTCHA on every page (a hidden frame, an invisible badge), so a CAPTCHA frame or container
-/// alone never proves the token failed. A partial scan proves nothing.
-pub(crate) async fn nothing_blocking(page: &impl CaptchaPage) -> Result<bool, PageError> {
+/// After a token moved the page on: the form is gone and Neo's own scan finds nothing blocking the
+/// new document, as it would before a solve (no challenge, or only widgets that wait for no one).
+/// Many sites load reCAPTCHA on every page (a hidden frame, an invisible badge), so a CAPTCHA frame
+/// or container alone never proves the token failed. A refused submit that shows the form again
+/// scans the same way, so a page at the form's address, or with a widget of the solved sitekey, is
+/// the form coming back. A partial scan proves nothing.
+pub(crate) async fn moved_past(
+    page: &impl CaptchaPage,
+    form: &DocumentId,
+    sitekey: Option<&str>,
+) -> Result<bool, PageError> {
     let detection = detect(page, Duration::from_secs(2)).await?;
     Ok(detection.complete
-        && detection
-            .challenges
-            .iter()
-            .all(|challenge| challenge.state == ChallengeState::WidgetOnly))
+        && address(&detection.document.url) != address(&form.url)
+        && detection.challenges.iter().all(|challenge| {
+            challenge.state == ChallengeState::WidgetOnly
+                && sitekey.is_none_or(|key| challenge.sitekey.as_deref() != Some(key))
+        }))
+}
+
+/// A page's address without its query or fragment: a refused submit often adds `?error=…`.
+fn address(url: &str) -> &str {
+    url.split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .trim_end_matches('/')
 }
 
 pub async fn detect(page: &impl CaptchaPage, budget: Duration) -> Result<Detection, PageError> {
