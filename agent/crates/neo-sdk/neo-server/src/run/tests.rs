@@ -383,6 +383,8 @@ fn meta(request: Option<&str>, task: Option<&str>) -> Result<RunMeta, TestError>
 
 fn request(code: &str, meta: RunMeta) -> Result<RunRequest, TestError> {
     Ok(RunRequest {
+        #[cfg(feature = "hosted-run")]
+        host: None,
         code: code.to_owned(),
         timeout: RunTimeout::from_millis(None)?,
         meta,
@@ -523,6 +525,7 @@ async fn run_once(
         at: EpochMillis::now(),
     });
     let reply = Arc::new(RunReply {
+        blobs: Arc::default(),
         tasks: Vec::new(),
         id: handle.id(),
         status: ReplyStatus::Ok,
@@ -1610,6 +1613,79 @@ fn task_pages_keep_opening_order_across_context_and_task_openers() -> Result<(),
     })
 }
 
+#[test]
+fn metadata_only_replays_in_memory_and_refuses_a_repeat_after_restart() -> Result<(), TestError> {
+    on_neo_runtime(async {
+        let rig = TestRig::with_writer(WriterConfig {
+            metadata_only: true,
+            ..WriterConfig::default()
+        })
+        .await?;
+        rig.settings.patch(br#"{"trace":{"values":"on"}}"#).await?;
+        let service = rig.run_service(GRACE);
+        let id = "private-retry";
+        let call = |code| request(code, meta(Some(id), None)?);
+        let code = r"
+            const note = 'private-' + Math.random()
+            console.log(note)
+            const echo = await __neo.invoke('test.echo', {note})
+            return {echo, bytes: Buffer.from(note.repeat(40000))}
+        ";
+        let first = service.run(call(code)?).await;
+        assert_eq!(first.status, ReplyStatus::Ok);
+        let secret = first.value["echo"]["note"].as_str().ok_or("missing echo")?;
+        assert!(secret.starts_with("private-"));
+        assert!(first.logs.iter().any(|line| line.text.contains(secret)));
+        assert!(
+            first
+                .blobs
+                .get("b0")
+                .is_some_and(|bytes| bytes.starts_with(secret.as_bytes()))
+        );
+        rig.sink.flush().await?;
+        let row = rig
+            .store
+            .run(first.id)
+            .await?
+            .ok_or("missing request row")?;
+        assert_eq!(row.summary.values.as_deref(), Some("off"));
+        assert!(row.code.is_none() && row.result.is_none());
+        assert!(
+            rig.store
+                .replay(first.id, EpochMillis::now())
+                .await?
+                .is_none()
+        );
+        assert!(
+            !rig.dir
+                .path()
+                .join("outputs")
+                .join(first.id.to_string())
+                .exists()
+        );
+        for file in ["trace.db", "trace.db-wal"] {
+            let bytes = fs::read(rig.dir.path().join(file)).await?;
+            assert!(
+                !bytes
+                    .windows(secret.len())
+                    .any(|part| part == secret.as_bytes())
+            );
+        }
+        let retry = service.run(call("throw new Error('ran twice')")?).await;
+        assert!(
+            retry == first,
+            "the live retry must include the original bytes and logs"
+        );
+        let restarted = rig.restarted_service(GRACE).await?;
+        let duplicate = restarted.run(call("return 'ran twice'")?).await;
+        let error = error_of(&duplicate)?;
+        assert_eq!(error.code, "duplicate_request");
+        assert!(!error.retryable);
+        assert_eq!(runs_of(&rig, id).await?.len(), 1);
+        Ok(())
+    })
+}
+
 /// Value omission changes persistence only: a caller still receives and can fetch its result.
 #[test]
 fn values_off_preserves_the_reply_blobs_and_memory_replay_but_not_restart_replay()
@@ -1902,6 +1978,8 @@ fn neos_own_reads_of_other_tabs_leave_a_task_on_its_own_tab() -> Result<(), Test
 
         let looped = service
             .run(RunRequest {
+                #[cfg(feature = "hosted-run")]
+                host: None,
                 code: NEO_READS_UNTIL_THE_DEADLINE.to_owned(),
                 timeout: RunTimeout::from_millis(Some(300))?,
                 meta: meta(None, Some("task-mine"))?,

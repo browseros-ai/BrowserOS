@@ -83,7 +83,10 @@ async fn test_app_with_native_and_mode(
         start_browser,
         native,
         mode,
-        claw_server::config::Behavior::defaults(mode),
+        claw_server::config::Behavior {
+            playwright_run: false,
+            ..claw_server::config::Behavior::defaults(mode)
+        },
     )
     .await
 }
@@ -851,6 +854,7 @@ async fn tests_that_explicit_grouping_never_sends_the_cleanup_tip() -> anyhow::R
         ServerMode::Desktop,
         Behavior {
             tab_grouping: TabGrouping::Explicit,
+            playwright_run: false,
             ..Behavior::default()
         },
     )
@@ -3532,7 +3536,6 @@ async fn claude_desktop_extension_reports_what_claude_has_installed() -> anyhow:
     Ok(())
 }
 
-#[cfg(unix)]
 #[path = "playwright/routes.rs"]
 mod playwright;
 

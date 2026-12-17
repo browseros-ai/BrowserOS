@@ -5,7 +5,7 @@
 use browseros_core::TabId;
 use neo_trace::{
     Delivery, Effect, EpochMillis, ErrorOwner, ErrorRecord, OperationEnded, OperationId,
-    OperationKind, OperationStarted, Outcome, PageState, RedactionLimits, Redactor,
+    OperationKind, OperationStarted, Outcome, PageState, RedactionLimits, Redactor, ReplayPictures,
     RetentionPolicy, RunEnded, RunId, RunStarted, RunStatus, RunTabsScope, Shot, ShotJob, ShotJobs,
     ShotRead, ShotState, TraceRecordEvent, TraceSink, TraceStore, WriterConfig, screenshot_queue,
     spawn_writer,
@@ -47,7 +47,10 @@ fn at(millis: i64) -> EpochMillis {
 const DAY: i64 = 24 * 60 * 60 * 1000;
 
 fn start_run(sink: &TraceSink, millis: i64) -> RunId {
-    let run = RunId::new();
+    start_named_run(sink, RunId::new(), millis)
+}
+
+fn start_named_run(sink: &TraceSink, run: RunId, millis: i64) -> RunId {
     sink.run_started(RunStarted {
         id: run,
         code: "x".into(),
@@ -805,6 +808,57 @@ async fn with_screenshots_off_no_job_is_made_from_the_next_operation() -> TestRe
         vec![(1, TabId(3))],
         "perOperation takes them again"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn replay_hands_each_operation_to_its_reader_without_a_second_file() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let store = TraceStore::open(&dir.path().join("trace.db")).await?;
+    let (queue, mut jobs) = screenshot_queue();
+    let pictures = ReplayPictures::default();
+    let sink = spawn_writer(
+        &store,
+        redactor(),
+        WriterConfig::default(),
+        Some(queue.for_replay(pictures.clone())),
+    );
+    let pictures = pictures.start();
+    let run = start_named_run(&sink, pictures.id(), 0);
+    let first = OperationId::new(run, 1);
+    let second = OperationId::new(run, 2);
+    for op in [first, second] {
+        operation(&sink, op, Effect::Write, Some(7), None);
+    }
+    end_run(&sink, run, 3);
+    sink.flush().await?;
+
+    let read = pictures.take(first).ok_or("missing pending picture")?;
+    assert!(pictures.take(first).is_none());
+    let mut job = next_job(&mut jobs).await?;
+    let next = next_job(&mut jobs).await?;
+    assert_eq!(job.op, first);
+    assert_eq!(next.op, second);
+    next.answer.send(Shot::Withheld);
+    assert!(
+        pictures
+            .take(second)
+            .ok_or("missing second reader")?
+            .await
+            .is_none()
+    );
+    drop(pictures);
+    let jpeg = vec![7; 4 * 1024 * 1024 + 1];
+    let writer = job.answer.replay().ok_or("missing camera sender")?;
+    let shot = writer.store(&jpeg).await;
+    assert_eq!(shot, Shot::Transferred);
+    job.answer.send(shot);
+    assert_eq!(read.await.as_deref(), Some(jpeg.as_slice()));
+    sink.flush().await?;
+    assert!(store.run_summary(run).await?.ok_or("missing run")?.complete);
+    assert_eq!(store.screenshot(first).await?, ShotRead::None);
+    assert_eq!(store.screenshot(second).await?, ShotRead::Withheld);
+    assert!(!job.path.exists());
     Ok(())
 }
 

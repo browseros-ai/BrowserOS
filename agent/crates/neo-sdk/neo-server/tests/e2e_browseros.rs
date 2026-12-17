@@ -127,7 +127,7 @@ async fn drive(rig: &mut Rig) -> TestResult {
     let ops: Vec<_> = detail
         .operations
         .iter()
-        .filter(|op| !browseros_rig::is_worker_event_record(op))
+        .filter(|op| !browseros_rig::is_monitoring_record(op))
         .map(|op| (op.name.as_str(), op.effect, op.outcome, op.delivery))
         .collect();
     assert_eq!(
@@ -173,7 +173,7 @@ async fn the_load_is_an_op_on_the_new_tab(store: &TraceStore, run: RunId, tab: i
     let ops: Vec<(&str, Option<i64>, bool)> = opened
         .operations
         .iter()
-        .filter(|op| !browseros_rig::is_worker_event_record(op))
+        .filter(|op| !browseros_rig::is_monitoring_record(op))
         .map(|op| {
             (
                 op.name.as_str(),
@@ -1175,13 +1175,13 @@ async fn read_back_over_the_host_socket(rig: &Rig, id: RunId) -> TestResult {
         .and_then(Value::as_array)
         .ok_or("a run lists its operations")?
         .iter()
-        .filter(|op| !browseros_rig::is_worker_event_operation(op))
+        .filter(|op| !browseros_rig::is_monitoring_operation(op))
         .filter_map(|op| op.get("name").and_then(Value::as_str))
         .collect();
     assert_eq!(
         names,
         ["context.newPage", "page.goto", "page.title", "page.close"],
-        "the host records script operations alongside worker monitoring: {host_run}"
+        "the host records script operations alongside monitoring reads: {host_run}"
     );
     Ok(())
 }

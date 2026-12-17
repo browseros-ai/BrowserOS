@@ -24,8 +24,8 @@
     "test:lib": "bun run ./tests/__helpers__/run-test-group.ts lib",
     "test:root": "bun run ./tests/__helpers__/run-test-group.ts root",
     "test:tools": "bun run ./tests/__helpers__/run-test-group.ts tools",
-    "test:tools:filesystem": "bun run test:cleanup && bun --env-file=../../.env.development test ./tests/tools/filesystem",
-    "test:tools:input": "bun --env-file=../../.env.development test ./tests/tools/keyboard.test.ts",
+    "test:tools:filesystem": "bun run ./tests/__helpers__/run-test-group.ts tools/filesystem",
+    "test:tools:input": "bun run ./tests/__helpers__/run-test-group.ts tools/keyboard.test.ts",
     "test:cleanup": "./tests/__helpers__/cleanup.sh",
     "typecheck": "tsc --noEmit",
     "devtools": "bunx @ai-sdk/devtools"

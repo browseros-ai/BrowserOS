@@ -11,56 +11,37 @@ You use your browser for your own work. When an AI drives BrowserOS neo, it work
 - **Your tabs.** Pages you opened yourself.
 - **The AI's tabs.** Pages your AI opened for the task you gave it.
 
-Each AI's tabs land in their own colored tab group at the top of your tab strip, titled with the AI's name. Your tabs stay outside any group. One glance tells you what belongs to whom.
+By default, BrowserOS neo puts the tabs your AI opens into a colored group for that session. The label shows the agent and task name. If an agent creates a group of its own or opens a tab in a specific window, those tabs can appear outside the automatic group.
 
 ## Your AI knows the difference
 
-BrowserOS neo tells your AI which tabs belong to you and which it opened itself. Your AI uses that to stay out of your workflow by default. It knows your tabs are there and can read their titles and URLs, so it has context, but it doesn't jump in.
-
-If you want your AI to help with something you have open, reply to the email you're reading, extract the numbers from the doc on your screen, just ask. Your AI can work on the tab. That's your call.
+Your AI can see other tabs in the browser, including yours. It can tell which tabs belong to its task. For example, if you ask it to summarize the document you have open, it can use that tab.
 
 ## When an AI's session ends
 
-Close an AI's session and its tab group closes with it. The tabs it opened go away in one step. Your tabs are never touched.
-
-If you close one of an AI's tabs while it's still running, the AI notices right away. Nothing gets stuck.
+BrowserOS neo collapses the automatic tab group when the session ends. By default, it closes the group after 30 minutes. You or the agent can close any groups the agent created separately.
 
 ## Keep agents in separate windows
 
-Tab groups are labels, not walls. They tell each AI which tabs are its own, and a well-behaved AI stays in its lane, but nothing stops it from working in a tab outside its group. When several AIs share one signed-in profile and you want each one held to its own window, pin each task to a window with `browser_target`.
+Ask your agent to use a separate window for a task. For example, try this request.
 
-| | Tab group | Strict window pin |
-|---|---|---|
-| What it does | Labels which tabs an AI opened | Restricts every call of a task to one window |
-| Set up by | Automatic, one group per session | `browser_target` `action="set_window"` with `strict=true` |
-| Pages outside it | Listed and usable | Left out of listings; using one fails with `page_out_of_scope` or `window_out_of_scope` |
+```text
+Open a new window for this research and put each source in a new tab there.
+```
 
-A pin with `strict=false` (the default) only chooses where new tabs open. It does not restrict anything.
+Check that the sources appear together in the new window.
 
-### Pin a task to its own window
+An agent can still access tabs in other windows. If agents share a profile, signing out of a site in one window signs them all out.
 
-Each task needs its own session so that its pin is its own. Then, for each task:
+### Choose a window in a script
 
-1. Create a normal window in the profile with `windows` `action="create"` and note its window id. Create it before pinning: while a strict pin is set, creating a window fails with `pinned_window_restricts`.
-2. Pin the task to it with `browser_target` `action="set_window"`, `windowId=<id>`, `strict=true`.
-3. Read it back with `browser_target` `action="get"`. It should say the task is bound, name the profile and the pinned window, and report a healthy status before the AI touches any page.
+If you write scripts for the `run` tool, choose the window each time you open a tab. A task no longer stays pinned to a window or profile.
 
-From then on, every call in that task, including a whole `run` script, sees only that window. Change the pin between calls, never inside `run`: changing it inside a script fails with `target_change_in_run`.
+1. Call `await neo.openWindow()` and keep the returned `window.windowId`. For an existing window, find its `windowId` with `await neo.listWindows()`.
+2. Call `await neo.openTabInWindow(windowId, url)` with the window ID and the page URL. Keep the returned `tabId`.
+3. On the next `run`, find the page in `context.pages()` by matching `page.tabId` to that ID. Check the URL before you act.
 
-### After a reconnect
-
-The pin belongs to the task, not to the connection, and it survives known reconnects.
-
-- If your client connects without its own transport session id, BrowserOS neo hands it a session handle in every result (in `_meta` under `com.browseros.neo/session`, in the result text, and as `session` in structured results). Pass it back as `session` on later calls and the task keeps its pin, even across a server restart.
-- If your client never sees a session handle, its continuity is its tab group id instead. On the first `tabs` call of a new connection, run `tabs` `action="list"`, find your task's group, and pass its id as `groupId` on `tabs` `action="new"`. That recovers the task's binding before the new tab is created.
-
-Either way, read the binding back with `browser_target` `action="get"` before continuing.
-
-If the pinned window was closed, calls fail with `pinned_window_closed`. BrowserOS neo never moves the task to whatever window happens to be focused. Recover explicitly: pin a new window, or use `action="clear_window"` to keep the profile and drop the window, or `action="clear"` to return to the Default profile.
-
-### Limits
-
-A strict pin keeps cooperating agents from acting on each other's windows by accident. It is not a security boundary: an agent can change or clear its own pin at any time, so a pin does not contain an agent that sets out to leave its window. Agents sharing a profile also share its logins, so signing out in one window signs out every task in that profile.
+After a reconnect, check the window list again. If the window has closed, choose another one or open a new one.
 
 ## Where to next
 

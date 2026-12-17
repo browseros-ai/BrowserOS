@@ -33,8 +33,6 @@ pub const HOSTED_MODE_ENV: &str = "BROWSERCLAW_HOSTED_MODE";
 /// Requests the desktop Playwright MCP run. The process value overrides the build default.
 pub const PLAYWRIGHT_RUN_ENV: &str = "CLAW_PLAYWRIGHT_RUN";
 const BAKED_PLAYWRIGHT_RUN: Option<&str> = option_env!("CLAW_PLAYWRIGHT_RUN");
-/// Mirrors the Cargo.toml target dependency on `neo-server`.
-const PLAYWRIGHT_ENGINE_BUILT: bool = cfg!(unix);
 /// Names the optional TOML file that tunes this server's [`Behavior`]. Unset or blank keeps the
 /// mode's defaults. Once set, the file must exist: a mistyped mount path would otherwise fall
 /// back to the defaults without a word.
@@ -320,15 +318,7 @@ impl Config {
     /// Explains at startup why a requested rollout is unavailable.
     #[must_use]
     pub fn playwright_run_unavailable_reason(&self) -> Option<&'static str> {
-        match (
-            self.behavior.playwright_run,
-            self.mode,
-            PLAYWRIGHT_ENGINE_BUILT,
-        ) {
-            (true, ServerMode::Hosted, _) => Some("hosted mode"),
-            (true, ServerMode::Desktop, false) => Some("this platform has no Playwright engine"),
-            _ => None,
-        }
+        (self.behavior.playwright_run && self.mode == ServerMode::Hosted).then_some("hosted mode")
     }
 
     /// Base URL external tools should reach BrowserClaw at: the Chrome-assigned
@@ -389,8 +379,7 @@ fn resolve_mode(env: &ConfigEnv) -> anyhow::Result<ServerMode> {
     }
 }
 
-/// Blank values fall through so a copied environment example cannot override a baked opt-in.
-fn resolve_playwright_run(env: &ConfigEnv) -> anyhow::Result<bool> {
+fn resolve_playwright_run(env: &ConfigEnv, default: bool) -> anyhow::Result<bool> {
     let value = env
         .get(PLAYWRIGHT_RUN_ENV)
         .filter(|value| !value.trim().is_empty())
@@ -399,7 +388,7 @@ fn resolve_playwright_run(env: &ConfigEnv) -> anyhow::Result<bool> {
     match value {
         "1" => Ok(true),
         "0" => Ok(false),
-        raw if raw.trim().is_empty() => Ok(false),
+        raw if raw.trim().is_empty() => Ok(default),
         raw => anyhow::bail!("{PLAYWRIGHT_RUN_ENV} must be \"0\" or \"1\", got {raw:?}"),
     }
 }
@@ -409,7 +398,7 @@ fn resolve_playwright_run(env: &ConfigEnv) -> anyhow::Result<bool> {
 /// this build cannot apply comes back as ignored rather than failing (see [`behavior`]).
 fn resolve_behavior(env: &ConfigEnv, mode: ServerMode) -> anyhow::Result<behavior::Applied> {
     let mut defaults = Behavior::defaults(mode);
-    defaults.playwright_run = resolve_playwright_run(env)?;
+    defaults.playwright_run = resolve_playwright_run(env, defaults.playwright_run)?;
     // Preserve the legacy millisecond override as a fallback. The file is applied last so
     // a deployment's tab policy has one effective value for both browser cleanup paths.
     defaults.tab_close_after = Duration::from_millis(read_positive_ms(
@@ -873,21 +862,23 @@ mod tests {
         let dir = tempdir()?;
         let path = dir.path().join("sidecar.json");
         fs::write(&path, "{}")?;
-        for (runtime, baked, requested) in [
-            (None, None, Some(false)),
-            (None, Some("0"), Some(false)),
-            (None, Some("1"), Some(true)),
-            (None, Some(" "), Some(false)),
-            (Some(""), Some("1"), Some(true)),
-            (Some(" \t"), Some("1"), Some(true)),
-            (Some("0"), Some("1"), Some(false)),
-            (Some("1"), Some("0"), Some(true)),
-            (Some("1"), Some("2"), Some(true)),
-            (Some("2"), Some("1"), None),
-            (Some(" 1 "), None, None),
-            (Some(""), Some("2"), None),
-        ] {
-            for (mode, mode_env) in [(ServerMode::Desktop, "0"), (ServerMode::Hosted, "1")] {
+        for (mode, mode_env) in [(ServerMode::Desktop, "0"), (ServerMode::Hosted, "1")] {
+            let default = mode == ServerMode::Desktop;
+            for (runtime, baked, requested) in [
+                (None, None, Some(default)),
+                (None, Some("0"), Some(false)),
+                (None, Some("1"), Some(true)),
+                (None, Some(" "), Some(default)),
+                (Some(" "), Some("0"), Some(false)),
+                (Some(""), Some("1"), Some(true)),
+                (Some(" \t"), Some("1"), Some(true)),
+                (Some("0"), Some("1"), Some(false)),
+                (Some("1"), Some("0"), Some(true)),
+                (Some("1"), Some("2"), Some(true)),
+                (Some("2"), Some("1"), None),
+                (Some(" 1 "), None, None),
+                (Some(""), Some("2"), None),
+            ] {
                 let vars = [
                     (HOSTED_MODE_ENV, Some(mode_env)),
                     (PLAYWRIGHT_RUN_ENV, runtime),
@@ -904,14 +895,11 @@ mod tests {
                     assert_eq!(config.behavior.playwright_run, requested, "{case}");
                     assert_eq!(
                         config.serves_playwright_run(),
-                        requested && mode == ServerMode::Desktop && cfg!(unix),
+                        requested && mode == ServerMode::Desktop,
                         "{case}"
                     );
-                    let reason = match (requested, mode, cfg!(unix)) {
-                        (true, ServerMode::Hosted, _) => Some("hosted mode"),
-                        (true, ServerMode::Desktop, false) => {
-                            Some("this platform has no Playwright engine")
-                        }
+                    let reason = match (requested, mode) {
+                        (true, ServerMode::Hosted) => Some("hosted mode"),
                         _ => None,
                     };
                     assert_eq!(config.playwright_run_unavailable_reason(), reason, "{case}");
@@ -939,9 +927,9 @@ mod tests {
     }
 
     #[test]
-    fn behavior_file_cannot_enable_playwright_run() -> anyhow::Result<()> {
-        let config = load_with_behavior_file("0", "[run]\nplaywright_run = true")?;
-        assert!(!config.behavior.playwright_run);
+    fn behavior_file_cannot_disable_playwright_run() -> anyhow::Result<()> {
+        let config = load_with_behavior_file("0", "[run]\nplaywright_run = false")?;
+        assert!(config.serves_playwright_run());
         assert_eq!(config.behavior_ignored[0].key, "run.playwright_run");
         Ok(())
     }

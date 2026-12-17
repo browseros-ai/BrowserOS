@@ -33,7 +33,7 @@ pub struct Behavior {
     /// Hard/default script budget, shared by MCP discovery, execution and saved flows.
     pub run_policy: browseros_mcp::RunPolicy,
     /// Desktop rollout request set by `CLAW_PLAYWRIGHT_RUN`. It stays out of [`KNOBS`] so
-    /// deployment TOML cannot enable it. Use [`super::Config::serves_playwright_run`] to
+    /// deployment TOML cannot override it. Use [`super::Config::serves_playwright_run`] to
     /// account for the deployment mode and whether the target builds the engine.
     pub playwright_run: bool,
 }
@@ -56,7 +56,7 @@ impl Behavior {
                 ServerMode::Hosted => false,
             },
             run_policy: browseros_mcp::RunPolicy::default(),
-            playwright_run: false,
+            playwright_run: mode == ServerMode::Desktop,
         }
     }
 }

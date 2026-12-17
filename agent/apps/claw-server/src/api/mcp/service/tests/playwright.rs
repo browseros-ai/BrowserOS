@@ -1,7 +1,5 @@
 use super::*;
-use crate::api::mcp::service::playwright::{
-    REQUEST_HELP_DESCRIPTION as PLAYWRIGHT_REQUEST_HELP_DESCRIPTION, surface,
-};
+use crate::api::mcp::service::playwright::surface;
 use crate::{
     api::mcp::{dispatch::ToolCall, test_support},
     config::Behavior,
@@ -113,7 +111,12 @@ async fn desktop_run_keeps_sdk_arguments_and_host_session_decorators() -> anyhow
             .into_iter()
             .find(|tool| tool.name == "run")
             .ok_or_else(|| anyhow::anyhow!("run missing"))?;
-        assert_eq!(run.description.as_deref(), Some(sdk.description.as_str()));
+        assert!(
+            run.description
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with(&sdk.description)
+        );
         for field in ["code", "timeout"] {
             assert_eq!(
                 run.input_schema["properties"][field],
@@ -135,48 +138,6 @@ async fn desktop_run_keeps_sdk_arguments_and_host_session_decorators() -> anyhow
         sdk.input_schema["properties"]["code"]
     );
     assert_eq!(run.input_schema["properties"]["session"]["type"], "string");
-    Ok(())
-}
-
-#[tokio::test]
-async fn desktop_run_strips_host_fields_before_the_sdk_wire() -> anyhow::Result<()> {
-    use crate::services::neo::NeoEngine;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let port = listener.local_addr()?.port();
-    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
-    let app = axum::Router::new().route(
-        "/mcp",
-        axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
-            let sent = sent.clone();
-            async move {
-                let _ = sent.send(body["params"]["arguments"].clone());
-                axum::Json(json!({
-                    "jsonrpc":"2.0", "id":body["id"], "result": {
-                        "content":[{"type":"text","text":"42"}], "structuredContent":{"value":42}, "isError":false,
-                        "_meta":{"com.browseros.neo/run":{
-                            "id":"fake-run", "status":"ok", "effects":"none", "tasks":[]
-                        }}
-                    }
-                }))
-            }
-        }),
-    );
-    let server = tokio::spawn(async move { axum::serve(listener, app).await });
-    let mut call = desktop_playwright_call("tabs", json!({})).await?;
-    call.state.neo = NeoEngine::for_test_endpoint(port)?;
-    let service = ClawMcpService::new(call.state);
-    let result = call_tool_value(service, "run", json!({
-            "code":"return 42", "timeout":1000, "session":"old-handle", "agentName":"test-agent", "taskName":"test task"
-        })).await?.map_err(|error| anyhow::anyhow!("{error:?}"))?;
-    server.abort();
-    // The SDK's run declares no outputSchema; its value already leads the text content.
-    assert!(result.get("structuredContent").is_none(), "{result}");
-    assert_eq!(result["content"][0]["text"], "42", "{result}");
-    let forwarded = received
-        .recv()
-        .await
-        .ok_or_else(|| anyhow::anyhow!("no forwarded arguments"))?;
-    assert_eq!(forwarded, json!({"code":"return 42", "timeout":1000}));
     Ok(())
 }
 
@@ -264,7 +225,7 @@ async fn initialize_info_uses_browseros_neo_identity_and_prompt() -> anyhow::Res
     assert_eq!(info.server_info.version, VERSION);
     assert_eq!(info.server_info.title.as_deref(), Some(SERVER_TITLE));
     let instructions = info.instructions.unwrap_or_default();
-    assert!(instructions.contains("Playwright API"));
+    assert!(instructions.contains("The run description is the manual"));
     assert!(instructions.contains("page.tabId"));
     Ok(())
 }
@@ -326,39 +287,49 @@ async fn desktop_surface_never_advertises_task_name() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn desktop_lists_only_run_and_gated_exceptions() -> anyhow::Result<()> {
+async fn desktop_lists_only_run_and_describes_available_methods() -> anyhow::Result<()> {
     let call = desktop_playwright_call("tabs", json!({})).await?;
-    let service = ClawMcpService::new(call.state);
-    for exceptions in [false, true] {
-        for pursue in [false, true] {
+    let mut state = call.state;
+    for worker in [None, Some("http://127.0.0.1:9/".parse()?)] {
+        state.decisions = Arc::new(crate::services::decisions::Decisions::new(worker.clone()));
+        let service = ClawMcpService::new(state.clone());
+        for fast in [false, true] {
+            state.ultrafast.set(fast);
             for help in [HumanHelp::Off, HumanHelp::On] {
-                let policy = surface::Surface {
-                    list_exceptions: exceptions,
-                    human_help: help,
-                    pursue_offered: pursue,
-                };
-                let tools = service
-                    .playwright
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("Playwright missing"))?
-                    .listed_tools_for(&service, true, policy);
-                let names = tools
-                    .iter()
-                    .map(|tool| tool.name.as_ref())
-                    .collect::<Vec<_>>();
-                let mut expected = vec!["run"];
-                if exceptions {
-                    if help == HumanHelp::On {
-                        expected.extend([REQUEST_HELP_TOOL_NAME, AWAIT_HELP_TOOL_NAME]);
-                    }
-                    if pursue {
-                        expected.push(PURSUE_TOOL_NAME);
+                state.agent_settings.set_human_help(help).await?;
+                for modern in [false, true] {
+                    let tools = service.listed_tools(modern);
+                    assert_eq!(tools.len(), 1);
+                    assert_eq!(tools[0].name, "run");
+                    let description = tools[0].description.as_deref().unwrap_or_default();
+                    assert_eq!(
+                        service.get_tool("run").and_then(|tool| tool.description),
+                        tools[0].description
+                    );
+                    for (tool, method, offered) in [
+                        (REQUEST_HELP_TOOL_NAME, "neo.requestHelp", help.is_enabled()),
+                        (AWAIT_HELP_TOOL_NAME, "neo.awaitHelp", help.is_enabled()),
+                        (PURSUE_TOOL_NAME, "neo.pursue", fast && worker.is_some()),
+                        (SAVE_SKILL_TOOL_NAME, "neo.saveSkill", true),
+                        (MARK_SKILL_RUN_TOOL_NAME, "neo.markSkillRun", true),
+                        (RUN_SKILL_TOOL_NAME, "neo.runSkill", fast),
+                    ] {
+                        assert!(service.get_tool(tool).is_none());
+                        // An offered method has one line of its own. Another listed method's
+                        // line may name it, but nothing names a method that is not offered.
+                        let own_line = format!("\n- {method}(");
+                        assert_eq!(
+                            description.matches(&own_line).count(),
+                            usize::from(offered),
+                            "{method}"
+                        );
+                        assert_eq!(description.contains(method), offered, "{method}");
                     }
                 }
-                assert_eq!(names, expected);
             }
         }
     }
+    let service = ClawMcpService::new(state);
     for tool in service.catalog.iter().filter(|tool| tool.name != "run") {
         assert!(
             service.get_tool(tool.name).is_none(),
@@ -410,9 +381,8 @@ async fn desktop_host_descriptions_do_not_teach_removed_tools() -> anyhow::Resul
                     properties.remove("code");
                     properties.remove("timeout");
                 }
-            } else {
-                texts.push(tool.description.unwrap_or_default().into_owned());
             }
+            texts.push(tool.description.unwrap_or_default().into_owned());
             descriptions(&input, &mut texts);
             if let Some(schema) = tool.output_schema {
                 descriptions(&Value::Object(schema.as_ref().clone()), &mut texts);
@@ -421,16 +391,6 @@ async fn desktop_host_descriptions_do_not_teach_removed_tools() -> anyhow::Resul
     }
     for text in texts {
         assert_eq!(surface::removed_tool_reference(&text), None, "{text}");
-    }
-    let off = surface::Surface {
-        list_exceptions: false,
-        human_help: HumanHelp::Off,
-        pursue_offered: false,
-    };
-    for name in ["snapshot", REQUEST_HELP_TOOL_NAME] {
-        if let surface::Admission::Refuse(text) = off.admission(name) {
-            assert_eq!(surface::removed_tool_reference(text), None, "{text}");
-        }
     }
     Ok(())
 }
@@ -557,6 +517,45 @@ async fn await_human_help_reports_the_hand_back_note_and_clears_it() -> anyhow::
 }
 
 #[tokio::test]
+async fn session_end_releases_unattended_help_and_rejects_late_takeover() -> anyhow::Result<()> {
+    let call = desktop_playwright_call("run", json!({})).await?;
+    let service = ClawMcpService::new(call.state.clone());
+    let started = service
+        .ensure_session_started(SessionId::new("help-end"))
+        .await?;
+    let session = &started.session;
+    let params = || HelpOpenParams {
+        request_id: "help-end".to_string(),
+        reason: "Sign in".to_string(),
+        details: None,
+        resume_hint: None,
+        kind: None,
+        browser_tab_id: Some(104),
+        url: None,
+        title: None,
+    };
+    let help = &call.state.help;
+    assert!(
+        help.open_live(session.id(), &session.child_token(), params())
+            .await
+            .is_some()
+    );
+    assert!(
+        call.state
+            .sessions
+            .remove(session.id(), "closed", None)
+            .await?
+    );
+    assert!(help.get(session.id()).await.is_none());
+    assert!(
+        help.open_live(session.id(), &session.child_token(), params())
+            .await
+            .is_none()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn operator_stop_keeps_the_original_native_help_tab() -> anyhow::Result<()> {
     let call = desktop_playwright_call("run", json!({})).await?;
     let service = ClawMcpService::new(call.state.clone());
@@ -601,54 +600,6 @@ async fn operator_stop_keeps_the_original_native_help_tab() -> anyhow::Result<()
         .ok_or_else(|| anyhow::anyhow!("Stop result missing"))?;
     assert_eq!(body["cancellationKind"], "cockpit.operator-cancelled");
     assert_eq!(body["page"], 5000000000i64);
-    Ok(())
-}
-
-#[tokio::test]
-async fn help_tools_are_listed_with_their_descriptions_and_are_safe() -> anyhow::Result<()> {
-    let call = desktop_playwright_call("tabs", json!({})).await?;
-    let service = ClawMcpService::new(call.state);
-    let listed = service.listed_tools(false);
-
-    // request_human_help changes state (it creates a request) so it is not
-    // read-only; await_human_help only waits, so it is. Neither is destructive.
-    for (name, description, read_only) in [
-        (
-            REQUEST_HELP_TOOL_NAME,
-            PLAYWRIGHT_REQUEST_HELP_DESCRIPTION,
-            false,
-        ),
-        (AWAIT_HELP_TOOL_NAME, AWAIT_HELP_DESCRIPTION, true),
-    ] {
-        let Some(tool) = listed.iter().find(|tool| tool.name == name) else {
-            panic!("{name} missing from list");
-        };
-        assert_eq!(tool.description.as_deref(), Some(description));
-        let annotations = tool
-            .annotations
-            .as_ref()
-            .unwrap_or_else(|| panic!("{name} annotations"));
-        assert_eq!(annotations.read_only_hint, Some(read_only));
-        assert_eq!(annotations.destructive_hint, Some(false));
-    }
-    Ok(())
-}
-
-/// The service is built before the switch flips, so the change has to reach the next
-/// tools/list without a reconnect. Every other tool stays listed.
-#[tokio::test]
-async fn tests_that_turning_human_help_off_hides_both_help_tools() -> anyhow::Result<()> {
-    let call = desktop_playwright_call("tabs", json!({})).await?;
-    let service = ClawMcpService::new(call.state.clone());
-    call.state
-        .agent_settings
-        .set_human_help(HumanHelp::Off)
-        .await?;
-
-    let expected = vec!["run".to_string()];
-    for declare_agent_name in [false, true] {
-        assert_eq!(tool_names(&service, declare_agent_name), expected);
-    }
     Ok(())
 }
 
@@ -776,24 +727,18 @@ async fn pursue_and_its_guidance_follow_the_ultrafast_switch() -> anyhow::Result
     let service = ClawMcpService::new(state.clone());
     let check = |service: &ClawMcpService, expected: bool| -> anyhow::Result<()> {
         let tools = service.listed_tools(false);
-        assert_eq!(
-            tools.iter().any(|tool| tool.name == PURSUE_TOOL_NAME),
-            expected
-        );
-        assert_eq!(service.get_tool(PURSUE_TOOL_NAME).is_some(), expected);
+        assert_eq!(tools.len(), 1);
+        assert!(service.get_tool(PURSUE_TOOL_NAME).is_none());
         let run = tools
             .iter()
             .find(|tool| tool.name == "run")
             .ok_or_else(|| anyhow::anyhow!("run missing"))?;
         let description = run.description.as_deref().unwrap_or_default();
         let sdk = service.state.neo.tool_snapshot();
-        assert!(description.ends_with(&sdk.description));
-        assert_eq!(description.starts_with("With pursue listed"), expected);
+        assert!(description.starts_with(&sdk.description));
+        assert_eq!(description.contains("neo.pursue"), expected);
         let instructions = service.get_info().instructions.unwrap_or_default();
-        assert_eq!(
-            instructions.contains("give pursue the whole outcome"),
-            expected
-        );
+        assert_eq!(instructions.contains("neo.pursue"), expected);
         Ok(())
     };
     check(&service, false)?;

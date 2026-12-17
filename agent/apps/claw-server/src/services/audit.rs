@@ -60,7 +60,7 @@ struct PreviewRequest {
 }
 
 enum AuditCommand {
-    Event(Box<AuditEvent>),
+    Event(Box<AuditEvent>, Option<oneshot::Sender<i64>>),
     Flush {
         session_id: String,
         reply: oneshot::Sender<AppResult<()>>,
@@ -128,8 +128,18 @@ impl AuditWorker {
 
     /// A successful submit acknowledges bounded queue admission, not durable persistence.
     pub async fn submit(&self, event: AuditEvent) -> AppResult<()> {
+        self.submit_with_receipt(event, None).await
+    }
+
+    /// Replay needs the id assigned by the insert. Its picture belongs to a
+    /// specific operation and cannot coalesce with a newer live preview.
+    pub async fn submit_with_receipt(
+        &self,
+        event: AuditEvent,
+        receipt: Option<oneshot::Sender<i64>>,
+    ) -> AppResult<()> {
         self.sender
-            .send(AuditCommand::Event(Box::new(event)))
+            .send(AuditCommand::Event(Box::new(event), receipt))
             .await
             .map_err(|_| AppError::Internal("audit worker has shut down".to_string()))
     }
@@ -234,12 +244,15 @@ impl AuditActor {
         dirty_sessions: &mut HashSet<String>,
     ) {
         match command {
-            AuditCommand::Event(event) => {
+            AuditCommand::Event(event, receipt) => {
                 let event = *event;
                 let session_id = event.input.session_id.clone();
                 let dispatch_id = event.input.dispatch_id.clone();
                 match self.store.append(event.input).await {
                     Ok(row_id) => {
+                        if let Some(receipt) = receipt {
+                            let _ = receipt.send(row_id);
+                        }
                         dirty_sessions.insert(session_id.clone());
                         if let Some(capture) = event.preview {
                             self.queue_preview(PreviewRequest {
@@ -428,7 +441,7 @@ impl AuditActor {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::db::audit_log::{bounded_args_json, result_meta};
     use std::sync::{
@@ -571,7 +584,7 @@ mod tests {
         }
     }
 
-    fn event(session_id: &str, tool_name: &str) -> AuditEvent {
+    pub(crate) fn event(session_id: &str, tool_name: &str) -> AuditEvent {
         AuditEvent::without_preview(RecordToolDispatchInput {
             agent_id: "agent-session".to_string(),
             slug: "agent".to_string(),

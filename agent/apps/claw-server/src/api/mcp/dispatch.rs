@@ -344,8 +344,21 @@ enum DispatchExecution {
     ProtocolCancelled,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum DispatchStage {
+    Rejected,
+    StoppedBeforeExecution,
+    Sent,
+}
+
 /// Dispatches a tool through guards, execution, ordered effects, and read-only observers.
 pub async fn dispatch_tool_call(call: ToolCall) -> Result<CallToolResult, McpError> {
+    dispatch_with_stage(call).await.1
+}
+
+pub(super) async fn dispatch_with_stage(
+    call: ToolCall,
+) -> (DispatchStage, Result<CallToolResult, McpError>) {
     dispatch_tool_call_with(call, GUARDS, EFFECTS, OBSERVERS).await
 }
 
@@ -354,7 +367,7 @@ async fn dispatch_tool_call_with(
     guards: &[ToolGuard],
     effects: &[NamedToolEffect],
     observers: &[NamedToolObserver],
-) -> Result<CallToolResult, McpError> {
+) -> (DispatchStage, Result<CallToolResult, McpError>) {
     // A transport or idle timeout may mint a successor session. The persisted task
     // correlation, rather than that replaceable live ID, owns saved outputs.
     let task = call.state.targets.canonical_task(&call.session_id).await;
@@ -367,10 +380,13 @@ async fn dispatch_tool_call_with(
     {
         call.dispatch_cancel.cancel();
         call.cancel.cancel();
-        return Err(McpError::invalid_request(
-            "BrowserOS neo session is no longer live",
-            None,
-        ));
+        return (
+            DispatchStage::StoppedBeforeExecution,
+            Err(McpError::invalid_request(
+                "BrowserOS neo session is no longer live",
+                None,
+            )),
+        );
     }
     if let Some(page_id) = extract_page_id(&call) {
         let page_id = PageId(page_id);
@@ -382,6 +398,7 @@ async fn dispatch_tool_call_with(
         }
     }
 
+    let mut stage = DispatchStage::Rejected;
     let result = if let Some(rejection) = run_guards(&call, guards).await {
         Ok(rejection)
     } else if let Err(refusal) = super::working_overlay::begin(&call).await {
@@ -402,7 +419,7 @@ async fn dispatch_tool_call_with(
         {
             call.state.visuals.hold_card_data(page).await;
         }
-        match execute_with_cancellation(&call).await {
+        match execute_tracking_stage(&call, &mut stage).await {
             DispatchExecution::ProtocolCancelled => {
                 tracing::info!(
                     tool = call.tool().name,
@@ -462,11 +479,11 @@ async fn dispatch_tool_call_with(
         // The operator-cancellation envelope is a dispatch-layer error, not the tool's
         // promised output, so it must stay content-only even for schema-bearing tools;
         // forwarding its structured content would violate the tool's output_schema.
-        return Ok(wire_result(cancellation, false));
+        return (stage, Ok(wire_result(cancellation, false)));
     }
     call.dispatch_cancel.cancel();
     call.cancel.cancel();
-    result.map(|result| wire_result(result, true))
+    (stage, result.map(|result| wire_result(result, true)))
 }
 
 async fn run_guards(call: &ToolCall, guards: &[ToolGuard]) -> Option<ToolResult> {
@@ -524,7 +541,8 @@ async fn run_observers(context: ToolObserverContext<'_>, observers: &[NamedToolO
     }
 }
 
-async fn execute_with_cancellation(call: &ToolCall) -> DispatchExecution {
+async fn execute_tracking_stage(call: &ToolCall, stage: &mut DispatchStage) -> DispatchExecution {
+    *stage = DispatchStage::StoppedBeforeExecution;
     let started = Instant::now();
     if call.dispatch_cancel.is_cancelled() {
         return DispatchExecution::Completed(ExecutionOutcome {
@@ -594,6 +612,7 @@ async fn execute_with_cancellation(call: &ToolCall) -> DispatchExecution {
             .acquire_group_operation_guard(call.tool().name, &call.raw_args)
             .await
             .map_err(|()| browseros_mcp::framework::ToolError::Cancelled)?;
+        *stage = DispatchStage::Sent;
         execute_tool(call.tool(), call.raw_args.clone(), dependencies).await
     };
     let result = match execution.await {
@@ -724,9 +743,13 @@ pub fn page_id(call: &ToolCall, result: &ToolResult) -> Option<PageId> {
         .map(PageId)
 }
 
+pub(super) fn bounded_error_text(message: &str) -> String {
+    message.chars().take(DISPATCH_ERROR_TEXT_MAX).collect()
+}
+
 pub(crate) fn dispatch_error_text(result: &ToolResult) -> Option<String> {
     result.content.iter().find_map(|block| match block {
-        ContentBlock::Text(text) => Some(text.text.chars().take(DISPATCH_ERROR_TEXT_MAX).collect()),
+        ContentBlock::Text(text) => Some(bounded_error_text(&text.text)),
         _ => None,
     })
 }
@@ -754,6 +777,10 @@ pub fn linked_cancel_token(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn execute_with_cancellation(call: &ToolCall) -> DispatchExecution {
+        execute_tracking_stage(call, &mut DispatchStage::StoppedBeforeExecution).await
+    }
 
     /// Opens `url` through `tool` on a fresh synthetic browser under `behavior`, awaits the
     /// grouping work the effect would otherwise detach, and returns the call with the group
@@ -831,6 +858,7 @@ mod tests {
                         mode,
                         Behavior {
                             tab_grouping,
+                            playwright_run: false,
                             ..Behavior::default()
                         },
                     )
@@ -862,6 +890,7 @@ mod tests {
         };
         let explicit = Behavior {
             tab_grouping: TabGrouping::Explicit,
+            playwright_run: false,
             ..Behavior::default()
         };
         let native = ProfileConnection::new().with_default_profile();
@@ -2319,7 +2348,7 @@ mod tests {
         GUARD_OBSERVER_CALLS.store(0, Ordering::SeqCst);
         let call =
             crate::api::mcp::test_support::tool_call("tabs", json!({ "action": "list" })).await?;
-        let result = dispatch_tool_call_with(
+        let (stage, result) = dispatch_tool_call_with(
             call,
             &[rejecting_guard],
             &[NamedToolEffect {
@@ -2331,8 +2360,10 @@ mod tests {
                 run: guard_counting_observer,
             }],
         )
-        .await
-        .unwrap_or_else(|error| panic!("guard rejection should stay in-band: {error:?}"));
+        .await;
+        assert_eq!(stage, DispatchStage::Rejected);
+        let result =
+            result.unwrap_or_else(|error| panic!("guard rejection should stay in-band: {error:?}"));
         assert_eq!(result.is_error, Some(true));
         assert_eq!(EFFECT_CALLS.load(Ordering::SeqCst), 0);
         assert_eq!(GUARD_OBSERVER_CALLS.load(Ordering::SeqCst), 0);
@@ -2362,7 +2393,9 @@ mod tests {
         FINISH_OBSERVER_ENTERED.notified().await;
         assert_eq!(session.active_dispatch_count().await, 1);
         FINISH_OBSERVER_RELEASE.notify_one();
-        dispatch.await??;
+        let (stage, result) = dispatch.await?;
+        assert_eq!(stage, DispatchStage::Sent);
+        result?;
         assert_eq!(session.active_dispatch_count().await, 0);
         Ok(())
     }
@@ -2379,7 +2412,7 @@ mod tests {
             .clone();
         session.stop_dispatches().await;
 
-        let result = dispatch_tool_call_with(
+        let (stage, result) = dispatch_tool_call_with(
             call.clone(),
             &[],
             &[],
@@ -2390,6 +2423,7 @@ mod tests {
         )
         .await;
 
+        assert_eq!(stage, DispatchStage::StoppedBeforeExecution);
         let Err(error) = result else {
             panic!("stopped session must reject dispatch");
         };
@@ -2438,7 +2472,9 @@ mod tests {
         let cancel = tokio::spawn(async move { sessions.cancel_by_session(&session_id).await });
         call.dispatch_cancel.cancelled().await;
         LATE_EFFECT_RELEASE.notify_one();
-        let result = dispatch.await??;
+        let (stage, result) = dispatch.await?;
+        assert_eq!(stage, DispatchStage::Sent);
+        let result = result?;
         assert_eq!(cancel.await??, Some(1));
 
         assert_eq!(
@@ -2600,7 +2636,7 @@ mod tests {
             .session
             .clone();
         call.dispatch_cancel.cancel();
-        let result = dispatch_tool_call_with(
+        let (stage, result) = dispatch_tool_call_with(
             call.clone(),
             &[],
             &[],
@@ -2609,8 +2645,10 @@ mod tests {
                 run: observers::audit::apply,
             }],
         )
-        .await
-        .unwrap_or_else(|error| panic!("operator cancellation should stay in-band: {error:?}"));
+        .await;
+        assert_eq!(stage, DispatchStage::StoppedBeforeExecution);
+        let result = result
+            .unwrap_or_else(|error| panic!("operator cancellation should stay in-band: {error:?}"));
         call.state
             .audit_worker
             .flush_session(call.session_id.as_str())
@@ -2672,7 +2710,7 @@ mod tests {
             .session
             .clone();
         call.client_cancel.cancel();
-        let result = dispatch_tool_call_with(
+        let (stage, result) = dispatch_tool_call_with(
             call.clone(),
             &[],
             &[],
@@ -2688,6 +2726,7 @@ mod tests {
             ],
         )
         .await;
+        assert_eq!(stage, DispatchStage::StoppedBeforeExecution);
         let Err(error) = result else {
             panic!("client cancellation should be a protocol error");
         };
@@ -2706,6 +2745,5 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
     mod playwright;
 }

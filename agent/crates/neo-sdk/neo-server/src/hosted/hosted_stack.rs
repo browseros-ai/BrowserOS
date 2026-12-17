@@ -1,39 +1,69 @@
+#[cfg(windows)]
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+#[cfg(windows)]
+use std::{fs, io};
 
 use browseros_core::NativeCapabilities;
+#[cfg(windows)]
+use clack_private_fs::PrivateDirectory;
 use neo_captcha::CaptchaSolver;
 use neo_http::{Settings, SettingsDefaults};
+use neo_takeover::Locks;
 use neo_telemetry::Telemetry;
-use neo_trace::{RedactionLimits, Redactor, TraceSink, WriterConfig};
+use neo_trace::{
+    RedactionLimits, Redactor, ReplayPictures, Screenshots, TraceSink, TraceStore, WriterConfig,
+};
+#[cfg(windows)]
+use tokio::task;
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 
 use super::hosted_run::Completion;
-use super::{HostedError, HostedOptions, HostedRun};
-use crate::App;
-use crate::browser::{BrowserLink, TabRegistry};
-use crate::builtins::{self, BuiltinDeps, CaptchaClaims, PlaywrightFacade, TabJanitor};
+use super::{HostMethod, HostedError, HostedOptions, HostedRun, WorkingOverlay};
+use crate::app_runtime::{self, HolderTracking};
+use crate::browser::{BrowserLink, OpenFor, TabRegistry};
+use crate::builtins::{
+    self, BuiltinDeps, PageClaims, PicturePrivacy, PlaywrightFacade, TabJanitor,
+};
 use crate::config::{AppConfig, Defaults, HostedMode};
 use crate::dispatch::{Dispatcher, Observer, RegistryBuilder};
-use crate::host::{AgentFront, HostHolds, TakeoverLock};
+use crate::host::{AgentFront, HolderFeed, HostHolds, TakeoverLock};
 use crate::run::{RunService, RunServiceParts};
 
-/// The sidecar's dependency graph, with no HTTP, MCP, host socket or screenshot camera.
+/// Node owns its browser and waits for a connection. A linked script host keeps a
+/// persistent task book and serves discovery while the browser reconnects.
+pub(super) enum Host {
+    Node(Option<Vec<PathBuf>>),
+    Embedded {
+        policy: Vec<u8>,
+        metadata_only: bool,
+        methods: Arc<[HostMethod]>,
+        overlay: Option<Arc<dyn WorkingOverlay>>,
+    },
+}
+
+/// The SDK stack without listeners. Only the embedded script host requests pictures.
 pub(super) struct HostedStack {
-    dispatcher: Arc<Dispatcher>,
-    service: Arc<RunService>,
-    browser: Arc<BrowserLink>,
-    trace: TraceSink,
-    /// The embedding's own settings: no host API changes them, so each holds its default
-    /// (`tabs.scope` is `task`). Its runs carry no task, so task scope binds none of them.
+    pub(super) dispatcher: Arc<Dispatcher>,
+    pub(super) service: Arc<RunService>,
+    pub(super) browser: Arc<BrowserLink>,
+    pub(super) locks: Arc<Locks>,
+    pub(super) trace: TraceSink,
+    pub(super) store: TraceStore,
+    pub(super) pictures: ReplayPictures,
+    holders: Option<Arc<HolderFeed>>,
     settings: Settings,
-    shutdown: CancellationToken,
+    pub(super) shutdown: CancellationToken,
     completions: Mutex<Vec<Completion>>,
     /// Off: the embedding has no host API to scrape and no startup environment to configure
     /// push, so its runs, ops and tabs record nothing, and it binds no vocabulary.
     telemetry: Telemetry,
+    // Keep the verified directories pinned while SQLite and the holder log are open.
+    #[cfg(windows)]
+    _trace_dirs: [PrivateDirectory; 3],
 }
 
 impl HostedStack {
@@ -43,7 +73,7 @@ impl HostedStack {
     ) -> Result<Arc<Self>, HostedError> {
         let read_dirs = options.read_dirs.clone();
         let config = options.config()?;
-        Self::start_with_config(read_dirs, config, link).await
+        Self::start_with_config(Host::Node(read_dirs), config, link).await
     }
 
     #[cfg(test)]
@@ -54,44 +84,77 @@ impl HostedStack {
     ) -> Result<Arc<Self>, HostedError> {
         let read_dirs = options.read_dirs.clone();
         let config = options.config_over(process_env)?;
-        Self::start_with_config(read_dirs, config, link).await
+        Self::start_with_config(Host::Node(read_dirs), config, link).await
     }
 
     #[expect(
         clippy::too_many_lines,
         reason = "the embedding's composition root: one top-to-bottom startup order, which split helpers would hide"
     )]
-    async fn start_with_config(
-        read_dirs: Option<Vec<PathBuf>>,
+    pub(super) async fn start_with_config(
+        host: Host,
         config: AppConfig,
         link: impl FnOnce(NativeCapabilities, Arc<TabRegistry>) -> Arc<BrowserLink>,
     ) -> Result<Arc<Self>, HostedError> {
-        // No host API in the embedding. Its explicit roots replace the application default,
-        // and the same setting rule validates them before a facade can start.
-        let defaults = match read_dirs {
-            Some(dirs) => SettingsDefaults::new(dirs).map_err(HostedError)?,
-            None => config.settings_defaults(),
+        #[cfg(windows)]
+        let trace_dirs = {
+            let directory = config.env.trace_dir();
+            task::spawn_blocking(move || private_trace_dirs(&directory))
+                .await
+                .map_err(HostedError::from_error)?
+                .map_err(HostedError::from_error)?
         };
-        let settings = Settings::defaults(defaults);
+        let embedded = matches!(host, Host::Embedded { .. });
+        let settings = match &host {
+            Host::Embedded { policy, .. } => Settings::snapshot(
+                &config.env.settings_file(),
+                config.settings_defaults(),
+                policy,
+            )
+            .await
+            .map_err(HostedError)?,
+            Host::Node(Some(dirs)) => {
+                Settings::defaults(SettingsDefaults::new(dirs.clone()).map_err(HostedError)?)
+            }
+            Host::Node(None) => Settings::defaults(config.settings_defaults()),
+        };
         let file_access = config.file_access(settings.clone());
-        let store = App::hosted_trace(&config.env.trace_dir())
+        let store = app_runtime::open_trace(&config.env.trace_dir())
             .await
             .map_err(HostedError::from_error)?;
-        // No host API here, so nothing sets `trace.valueBytes`: the default limits.
         let redactor = Redactor::new(RedactionLimits::default());
+        let pictures = ReplayPictures::default();
+        let (queue, jobs) =
+            if embedded && settings.trace_policy().screenshots == Screenshots::PerOperation {
+                let (queue, jobs) = neo_trace::screenshot_queue();
+                (Some(queue.for_replay(pictures.clone())), Some(jobs))
+            } else {
+                (None, None)
+            };
         let trace = neo_trace::spawn_writer(
             &store,
             redactor,
             WriterConfig {
+                metadata_only: matches!(
+                    host,
+                    Host::Embedded {
+                        metadata_only: true,
+                        ..
+                    }
+                ),
                 replay_window: Defaults::REPLAY_WINDOW,
                 ..WriterConfig::default()
             },
-            None,
+            queue,
         );
+        if embedded {
+            trace.record_policy(settings.trace_policy());
+        }
         let telemetry = Telemetry::noop();
         let tabs = Arc::new(TabRegistry::new_with_telemetry(telemetry.clone()));
         let native =
             NativeCapabilities::from_browseros_version(config.launch.browseros_version.as_deref());
+        let attach = embedded.then(|| tabs.life().expect_open(OpenFor::Neo));
         let browser = link(native, Arc::clone(&tabs));
         // The sidecar serves no host API, so there is no owner's screen or view here and an
         // agent tab is simply made active (host/agent_front.rs).
@@ -100,11 +163,27 @@ impl HostedStack {
             matches!(&config.env.hosted_mode, HostedMode::On),
             Arc::new(AgentFront::without_host()),
             file_access,
-            None,
+            jobs.as_ref().map(|_| PicturePrivacy::Replay),
         );
+        if let Some(jobs) = jobs {
+            let link = Arc::clone(&browser);
+            let facade = Arc::clone(&playwright);
+            tokio::spawn(async move {
+                let session = link.linked().await;
+                let entry = Arc::clone(facade.get().await);
+                neo_http::spawn_replay_camera(
+                    session,
+                    link.viewports(),
+                    jobs,
+                    Arc::new(move |tab| {
+                        entry.took_private_text(tab) || entry.withholds_replay(tab)
+                    }),
+                );
+            });
+        }
         let jev = config.jev_client();
         let solver = CaptchaSolver::new(config.captcha).map(Arc::new);
-        let claims = Arc::new(CaptchaClaims::default());
+        let claims = Arc::new(PageClaims::default());
         let mut methods = RegistryBuilder::default();
         builtins::builtin_set(
             &mut methods,
@@ -118,8 +197,27 @@ impl HostedStack {
             },
         )
         .map_err(HostedError::from_error)?;
+        if let Host::Embedded {
+            methods: registered,
+            overlay,
+            ..
+        } = host
+        {
+            if let Some(overlay) = overlay {
+                let _ = playwright.overlay.set(overlay);
+            }
+            for method in registered.iter() {
+                method.register(&mut methods, &claims)?;
+            }
+        }
         let takeover = Arc::new(TakeoverLock::default());
-        // No host API here, so no locks or fits.
+        let locks = Locks::new(store.clone(), trace.clone());
+        let holds = Arc::new(HostHolds::default());
+        if embedded {
+            takeover.arm(Arc::clone(&locks));
+            let claims = Arc::clone(&locks);
+            holds.arm(move |tab| claims.hold(tab));
+        }
         let dispatcher = Arc::new(Dispatcher::new(
             methods.build(),
             builtins::door_rules(&takeover, &claims),
@@ -129,6 +227,22 @@ impl HostedStack {
             Observer::new(Arc::clone(&playwright) as _),
         ));
         let shutdown = CancellationToken::new();
+        let (blank_tab, holders, feed) = if let Some(attach) = attach {
+            let HolderTracking { holders, feed } =
+                app_runtime::track_holders(&config.env.trace_dir(), &browser, &tabs).await;
+            let blank = app_runtime::keep_blank_tab(
+                &browser,
+                &tabs,
+                &store,
+                &playwright,
+                &holders,
+                &shutdown,
+                attach,
+            );
+            (Some(blank), Some(holders), Some(feed))
+        } else {
+            (None, None, None)
+        };
         let service = RunService::new(RunServiceParts {
             dispatcher: Arc::clone(&dispatcher),
             browser: Arc::clone(&browser),
@@ -138,18 +252,16 @@ impl HostedStack {
             trace: trace.clone(),
             shutdown: shutdown.clone(),
             orphan_grace: Defaults::ORPHAN_GRACE,
-            // The host launched its own browser and keeps its own tabs.
-            blank_tab: None,
-            // Its runs start as they always did: no tab-holders file, no wait for one.
-            holders: None,
+            blank_tab,
+            holders,
             telemetry: telemetry.clone(),
         });
-        tokio::spawn(App::hosted_housekeeping(
+        tokio::spawn(app_runtime::housekeeping(
             TabJanitor::new(
                 Arc::clone(&dispatcher),
                 Arc::clone(&browser),
                 Arc::clone(&tabs),
-                Arc::new(HostHolds::default()),
+                holds,
                 settings.clone(),
             ),
             trace.clone(),
@@ -157,19 +269,27 @@ impl HostedStack {
             settings.clone(),
             shutdown.clone(),
         ));
-        time::timeout(Duration::from_secs(30), async {
-            browser.linked().await;
-            playwright.get().await;
-        })
-        .await
-        .map_err(|error| HostedError(format!("connecting to BrowserOS: {error}")))?;
+        if !embedded {
+            time::timeout(Duration::from_secs(30), async {
+                browser.linked().await;
+                playwright.get().await;
+            })
+            .await
+            .map_err(|error| HostedError(format!("connecting to BrowserOS: {error}")))?;
+        }
         Ok(Arc::new(Self {
             dispatcher,
             service,
+            store,
+            pictures,
+            holders: feed,
             browser,
+            locks,
             trace,
             settings,
             shutdown,
+            #[cfg(windows)]
+            _trace_dirs: trace_dirs,
             completions: Mutex::default(),
             telemetry,
         }))
@@ -238,9 +358,42 @@ impl HostedStack {
         for completion in completions {
             completion.wait().await?;
         }
+        if let Some(holders) = &self.holders {
+            time::timeout(Defaults::SHUTDOWN_DRAIN, self.service.drain_executions())
+                .await
+                .map_err(HostedError::from_error)?;
+            // The writer waits for the first connection before it can restore or change the book.
+            if self.browser.epoch().is_some() {
+                time::timeout(Defaults::SHUTDOWN_FLUSH, holders.flush())
+                    .await
+                    .map_err(HostedError::from_error)?;
+            }
+        }
         time::timeout(Defaults::SHUTDOWN_FLUSH, self.trace.flush())
             .await
             .map_err(HostedError::from_error)?
             .map_err(HostedError::from_error)
     }
+}
+
+/// SQLite creates its own journals. Establish inheritable, current-user-only access before
+/// opening the store. An existing file can have its own ACL, independent of its parent.
+#[cfg(windows)]
+fn private_trace_dirs(directory: &Path) -> io::Result<[PrivateDirectory; 3]> {
+    let secure = |path: &Path| {
+        clack_private_fs::create_dir_all(path)?;
+        clack_private_fs::require_private_directory(path)
+    };
+    let root = secure(directory)?;
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            clack_private_fs::require_private_file(&entry.path())?;
+        }
+    }
+    Ok([
+        root,
+        secure(&directory.join("outputs"))?,
+        secure(&directory.join("screenshots"))?,
+    ])
 }

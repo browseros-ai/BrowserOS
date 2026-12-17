@@ -6,7 +6,7 @@ use super::{
     FlowExec, check_inputs,
     compose::Mode,
     outcome::Outcome,
-    store::{Effects, FlowDoc, MAX_STEP_BYTES},
+    store::{Dialect, Effects, FlowDoc, MAX_STEP_BYTES},
 };
 use regex::Regex;
 use serde_json::{Map, Value};
@@ -25,9 +25,13 @@ const WRITE_METHODS: &str =
 
 static LITERAL_REF: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r#"['"`]e\d+['"`]"#).ok());
+static PLAYWRIGHT_REF: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r#"['"`](?:aria-ref=)?(?:f\d+)?[en]\d+['"`]"#).ok());
 static PAUSE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(r"(?:\bsleep|\.waitForTime)\(\s*(\d+)|setTimeout\([^,()]*,\s*(\d+)").ok()
 });
+static PLAYWRIGHT_PAUSE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"\.waitForTimeout\(\s*(\d+)|setTimeout\([^,]*,\s*(\d+)").ok());
 static BARE_WAIT: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"(?m)^\s*await\s+[\w.$\[\]]+\.waitFor(?:Selector|Text)\(").ok());
 static GENERATED_CLASS: LazyLock<Option<Regex>> = LazyLock::new(|| {
@@ -181,10 +185,11 @@ pub fn static_check(doc: &FlowDoc, labels: &[String]) -> Result<(), Failure> {
             );
         }
     }
-    if !doc
-        .steps
-        .iter()
-        .any(|step| step.src.contains("state.page =") || step.src.contains("state.page="))
+    if doc.meta.dialect == Dialect::Catalog
+        && !doc
+            .steps
+            .iter()
+            .any(|step| step.src.contains("state.page =") || step.src.contains("state.page="))
     {
         return fail(
             None,
@@ -193,7 +198,7 @@ pub fn static_check(doc: &FlowDoc, labels: &[String]) -> Result<(), Failure> {
         );
     }
     for step in &doc.steps {
-        check_step(step.n, &step.src, step.commit)?;
+        check_step(step.n, &step.src, step.commit, doc.meta.dialect)?;
     }
     Ok(())
 }
@@ -212,18 +217,22 @@ fn differs_everywhere(example: &Map<String, Value>, original: &Map<String, Value
     })
 }
 
-fn check_step(n: u32, src: &str, commit: bool) -> Result<(), Failure> {
+fn check_step(n: u32, src: &str, commit: bool, dialect: Dialect) -> Result<(), Failure> {
     let fail = |message: String| Err(Failure::new(Gate::Static, Some(n), message));
     if src.len() > MAX_STEP_BYTES {
         return fail(format!("the step is over {MAX_STEP_BYTES} bytes"));
     }
-    if let Some(found) = LITERAL_REF.as_ref().and_then(|re| re.find(src)) {
+    let (literal_ref, pause) = match dialect {
+        Dialect::Catalog => (&LITERAL_REF, &PAUSE),
+        Dialect::Playwright => (&PLAYWRIGHT_REF, &PLAYWRIGHT_PAUSE),
+    };
+    if let Some(found) = literal_ref.as_ref().and_then(|re| re.find(src)) {
         return fail(format!(
             "{} is a literal ref; refs change between page loads, so find the element from a snapshot inside the flow",
             found.as_str()
         ));
     }
-    for captures in PAUSE
+    for captures in pause
         .as_ref()
         .into_iter()
         .flat_map(|re| re.captures_iter(src))
@@ -234,12 +243,16 @@ fn check_step(n: u32, src: &str, commit: bool) -> Result<(), Failure> {
             .and_then(|m| m.as_str().parse::<u64>().ok())
             .unwrap_or(0);
         if ms > MAX_PAUSE_MS {
-            return fail(format!(
-                "a fixed pause of {ms} ms; wait on the thing itself with waitForSelector or waitForText instead"
-            ));
+            let hint = match dialect {
+                Dialect::Catalog => {
+                    "wait on the thing itself with waitForSelector or waitForText instead"
+                }
+                Dialect::Playwright => "wait for a locator with locator.waitFor() instead",
+            };
+            return fail(format!("a fixed pause of {ms} ms; {hint}"));
         }
     }
-    if BARE_WAIT.as_ref().is_some_and(|re| re.is_match(src)) {
+    if dialect == Dialect::Catalog && BARE_WAIT.as_ref().is_some_and(|re| re.is_match(src)) {
         return fail(
             "a waitForSelector or waitForText result is ignored; it does not throw on timeout, so check matched and handBack when it is false".to_string(),
         );
@@ -264,7 +277,7 @@ fn check_step(n: u32, src: &str, commit: bool) -> Result<(), Failure> {
             ));
         }
     }
-    if commit {
+    if commit && dialect == Dialect::Catalog {
         if let Some(found) = UNTESTABLE_CALL
             .as_ref()
             .and_then(|re| re.captures(src))
@@ -451,6 +464,7 @@ mod tests {
     fn doc(effects: Effects, steps: Vec<(&str, bool)>) -> FlowDoc {
         FlowDoc {
             meta: FlowMeta {
+                dialect: Default::default(),
                 name: "neo-x".to_string(),
                 flow_version: 0,
                 effects,
@@ -508,6 +522,25 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn playwright_uses_the_supplied_page_and_locators() {
+        let open = "async ({ page, inputs }) => { await page.goto(inputs.query) }";
+        let write = "async ({ page }) => {\n await page.waitForSelector('button')\n await page.getByRole('button').click() }";
+        let mut flow = doc(Effects::Write, vec![(open, false), (write, true)]);
+        flow.meta.dialect = Dialect::Playwright;
+        assert_eq!(static_check(&flow, &labels(2)), Ok(()));
+        for (bad, message) in [
+            ("await page.waitForTimeout(1001)", "fixed pause"),
+            ("setTimeout(() => {}, 4000)", "fixed pause"),
+            ("page.getByRef('f2e5')", "literal ref"),
+            ("page.locator('aria-ref=n12')", "literal ref"),
+            ("page.locator('.css-x1234')", "generated CSS"),
+        ] {
+            flow.steps[1].src = format!("async ({{ page }}) => {{ {bad} }}");
+            assert!(static_message(&flow, 2).contains(message), "{bad}");
+        }
     }
 
     #[test]

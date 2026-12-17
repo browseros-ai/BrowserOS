@@ -23,6 +23,24 @@ describe('mapTaskStatus', () => {
 })
 
 describe('mapDispatchToFrame', () => {
+  it('shows an interrupted SDK action as cancelled', () => {
+    const frame = mapDispatchToFrame(
+      row({
+        toolName: 'input.click',
+        parentDispatchId: 'run-1',
+        argsJson: '["[redacted]"]',
+        resultMeta: '{"cancelled":true}',
+      }),
+      SESSION_START_MS,
+      new Map(),
+    )
+    expect(frame).toMatchObject({
+      caption: 'The step was cancelled',
+      kind: 'block',
+      note: 'Cancelled',
+    })
+  })
+
   it('carries the source duration alongside the completion offset', () => {
     const frame = mapDispatchToFrame(
       row({ durationMs: 1_500 }),

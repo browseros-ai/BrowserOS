@@ -42,6 +42,8 @@ pub type RetainedGroupHook = Arc<
 /// taking over the predecessor's tab group.
 const HAND_OVER_WAIT: Duration = Duration::from_secs(5);
 
+pub type SessionStopHook = Arc<dyn Fn(SessionId) -> BoxFuture<'static, ()> + Send + Sync>;
+
 /// Receives a session only after its end audit row is durable.
 pub type SessionCompletionHook = Arc<dyn Fn(String) + Send + Sync>;
 
@@ -152,6 +154,7 @@ pub struct Sessions {
     retained_group_hook: OnceLock<RetainedGroupHook>,
     audit_flush_hook: OnceLock<SessionAuditFlushHook>,
     completion_hook: OnceLock<SessionCompletionHook>,
+    stop_hook: OnceLock<SessionStopHook>,
     target_bindings: OnceLock<Arc<TargetBindings>>,
     transports: TransportLog,
     idle_after: Duration,
@@ -207,6 +210,7 @@ impl Sessions {
             retained_group_hook: OnceLock::new(),
             audit_flush_hook: OnceLock::new(),
             completion_hook: OnceLock::new(),
+            stop_hook: OnceLock::new(),
             target_bindings: OnceLock::new(),
             transports: TransportLog::default(),
             idle_after,
@@ -235,6 +239,10 @@ impl Sessions {
     /// Installs the non-blocking notification that follows durable session completion.
     pub fn set_completion_hook(&self, hook: SessionCompletionHook) {
         let _ = self.completion_hook.set(hook);
+    }
+
+    pub(crate) fn set_stop_hook(&self, hook: SessionStopHook) {
+        let _ = self.stop_hook.set(hook);
     }
 
     pub fn set_audit_flush_hook(&self, hook: SessionAuditFlushHook) {
@@ -734,6 +742,9 @@ impl Sessions {
             (kind, reason)
         };
         let cancelled_dispatches = session.stop_dispatches().await;
+        if let Some(hook) = self.stop_hook.get() {
+            hook(session.id().clone()).await;
+        }
         session.wait_for_dispatches().await;
         if let Some(hook) = self.audit_flush_hook.get() {
             hook(session.id().as_str().to_string()).await?;

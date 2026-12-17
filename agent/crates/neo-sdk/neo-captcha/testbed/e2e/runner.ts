@@ -309,12 +309,15 @@ export async function runCaptchaE2E(
   }
   const records: ResultRecord[] = []
   try {
+    const catalog =
+      options.server === 'claw-server' &&
+      (await mcp.listTools()).some((tool) => tool.name === 'tabs')
     for (const entry of options.pages) {
       const record = await runPage(
         entry,
-        options.server === 'sdk'
-          ? sdkPage(mcp, entry.id, timeouts)
-          : clawServerPage(mcp, timeouts),
+        catalog
+          ? clawServerPage(mcp, timeouts)
+          : sdkPage(mcp, entry.id, timeouts),
         options,
       )
       records.push(record)

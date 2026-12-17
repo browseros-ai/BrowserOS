@@ -20,6 +20,8 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(feature = "hosted-run")]
+use super::WriteBarrier;
 use super::opens_in_flight::{OpenInFlight, OpensInFlight};
 use super::operation_guard::Settlement;
 use super::run_tasks::RunTasks;
@@ -37,6 +39,7 @@ use crate::browser::{PageRef, RunScope, RunView, Sight, TabRegistry, TabsScope, 
 /// The run service, the bridge's host futures and every op task hold an `Arc` to it.
 pub(crate) struct RunCtx {
     id: RunId,
+    pub(crate) host_data: Option<Value>,
     task_id: Option<TaskId>,
     /// The family of the host's task, read once at the run's start ([`RunCtx::family`]).
     family: Option<TaskId>,
@@ -44,6 +47,8 @@ pub(crate) struct RunCtx {
     scope: RunScope,
     /// The host's immutable restriction; admission reads it before any page is resolved.
     access: Option<RunAccess>,
+    #[cfg(feature = "hosted-run")]
+    barrier: OnceLock<Arc<WriteBarrier>>,
     /// Read for the run's sight of each tab, live: the scope is fixed, which tabs it covers is not.
     tabs: Arc<TabRegistry>,
     view: BrowserView,
@@ -95,7 +100,6 @@ pub(crate) struct RunStart {
     pub(crate) request_id: Option<RequestId>,
     /// The host's task; it picks the `page` default and groups runs in the trace.
     pub(crate) task_id: Option<TaskId>,
-    /// The host's own data, stored and never read.
     pub(crate) host_data: Option<Value>,
     /// The browser as this run sees it.
     pub(crate) view: RunView,
@@ -249,17 +253,20 @@ impl RunCtx {
             code,
             request_id,
             task_id: task_id.clone(),
-            host_data,
+            host_data: host_data.clone(),
             tabs_scope: scope.record(),
             access,
             at: EpochMillis::now(),
         });
         let run = Arc::new(Self {
             id,
+            host_data,
             task_id,
             family,
             scope,
             access,
+            #[cfg(feature = "hosted-run")]
+            barrier: OnceLock::new(),
             tabs: Arc::clone(door.tabs()),
             view: view.view,
             epoch: view.epoch,
@@ -284,6 +291,19 @@ impl RunCtx {
             telemetry: Some(telemetry),
         };
         (run, guard)
+    }
+
+    /// Installed before the script receives its first page.
+    #[cfg(feature = "hosted-run")]
+    pub(crate) fn install_write_barrier(&self, barrier: Arc<WriteBarrier>) {
+        let _ = self.barrier.set(barrier);
+    }
+
+    #[cfg(feature = "hosted-run")]
+    pub(super) fn check_write_barrier(&self, spec: &MethodSpec) -> Result<(), OperationError> {
+        self.barrier
+            .get()
+            .map_or(Ok(()), |barrier| barrier.check(spec))
     }
 
     /// Neo's id for this run.

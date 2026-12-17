@@ -61,11 +61,10 @@ impl PageNaming {
                 })
             }
             Self::NativeTab => {
-                let said = native_tab(raw_args).ok_or(
-                    "request_human_help: page is required. Pass page.tabId from a run script.",
-                )?;
+                let said =
+                    native_tab(raw_args).ok_or("neo.requestHelp requires a Playwright Page.")?;
                 let page = self.host_page(state, said).await.ok_or(
-                    "request_human_help: that page.tabId is not open in the connected browser. Find the tab with context.pages() in run and ask again.",
+                    "That page is no longer open. Find an open Page with context.pages() and ask again.",
                 )?;
                 Ok(NamedPage { said, page })
             }
@@ -77,9 +76,7 @@ impl PageNaming {
             Self::HostPage => {
                 "Pass the id of a page that is still open, the same number you use with snapshot and act."
             }
-            Self::NativeTab => {
-                "Pass page.tabId from a tab that is still open, found with context.pages() in run."
-            }
+            Self::NativeTab => "Pass an open Page from context.pages() in run.",
         };
         format!("request_human_help: page {said} is not one of your open pages. {hint}")
     }

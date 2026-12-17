@@ -42,7 +42,7 @@ neo-trace = { path = "crates/neo-sdk/neo-trace" }
 # Without default features: neo-server chooses whether the OpenTelemetry SDK is built (its `telemetry`
 # feature).
 neo-telemetry = { path = "crates/neo-sdk/neo-telemetry", default-features = false }
-neo-server = { path = "crates/neo-sdk/neo-server" }
+neo-server = { path = "crates/neo-sdk/neo-server", default-features = false }
 claw-api = { path = "crates/claw-api" }
 neo-sdk-api = { path = "crates/neo-sdk/neo-sdk-api" }
 hosted-api = { path = "crates/hosted-api" }
@@ -106,6 +106,7 @@ sea-orm-migration = { version = "1.1", default-features = false, features = ["sq
 ulid = "1.2"
 time = { version = "0.3", features = ["formatting", "parsing"] }
 tempfile = "3.14"
+clack-private-fs = "1.0.0"
 percent-encoding = "2.3"
 sqlx = { version = "0.8", default-features = false, features = ["sqlite", "runtime-tokio"] }
 toml = "0.8"

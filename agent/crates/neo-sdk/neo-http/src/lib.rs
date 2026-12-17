@@ -6,7 +6,7 @@
 //! host's [`Settings`],
 //! the agent's browser session and viewports, the writer's screenshot jobs, Xvnc's
 //! address and home size, and Chromium's CDP port) and serves [`Service::router`] on that socket
-//! through [`host_service`]:
+//! through `host_service` on Unix:
 //!
 //! ```text
 //!  HostListener (app) ─ bind ─▶ axum::serve(listener, host_service(routes, auth))
@@ -66,7 +66,9 @@ mod event_resume;
 mod events_route;
 mod fill_route;
 mod fit_routes;
+#[cfg(unix)]
 mod host_auth;
+#[cfg(unix)]
 mod host_service;
 mod keep_routes;
 mod limits;
@@ -90,9 +92,12 @@ mod takeover_routes;
 mod wire;
 
 pub use fill_route::{FillAsk, FillDoor, FillRefusal, FillReply, FillVerb};
+#[cfg(unix)]
 pub use host_auth::{HostAuth, HostToken, PeerRule, TokenError};
+#[cfg(unix)]
 pub use host_service::{PeerInfo, host_router, host_service};
 pub use private_tabs::TookPrivateText;
+pub use screenshot_taker::spawn_replay_camera;
 pub use service::{MetricsText, Service, ServiceInputs, TabOpener, TabOwner, TabTask};
 pub use settings::{Settings, SettingsDefaults, TabsScope};
 pub use tab_stamps::TabFence;

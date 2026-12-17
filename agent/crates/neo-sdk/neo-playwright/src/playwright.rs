@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use browseros_core::{BrowserSession, TabId, TargetId};
@@ -66,6 +67,7 @@ pub struct Playwright {
     snapshot_baselines: Arc<SnapshotBaselines>,
     /// The tabs a private entry typed into, for the host's camera.
     private_tabs: PrivateTabs,
+    replay_protection: AtomicBool,
     /// Admission facts survive individual runs and eviction of public crash events.
     crashes: Arc<TargetCrashes>,
     /// The tabs with an ended run's init-script removal still in flight, which every op's
@@ -117,6 +119,7 @@ impl Playwright {
             media,
             snapshot_baselines,
             private_tabs: PrivateTabs::default(),
+            replay_protection: AtomicBool::new(false),
             crashes,
             removals,
         })
@@ -276,6 +279,25 @@ impl Playwright {
     /// The tabs a private entry typed into.
     pub(crate) fn private_tabs(&self) -> &PrivateTabs {
         &self.private_tabs
+    }
+
+    /// Enable input checks before starting the embedded replay camera. Standalone
+    /// hosts retain their own private-entry and screenshot policies.
+    pub fn enable_replay_protection(&self) {
+        self.replay_protection.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn protects_replay(&self) -> bool {
+        self.replay_protection.load(Ordering::Acquire)
+    }
+
+    /// The camera checks this before and after capture. A protected input that
+    /// overlaps a capture disqualifies that picture and every later one on the tab.
+    #[must_use]
+    pub fn withholds_replay(&self, tab: TabId) -> bool {
+        self.pages
+            .get(tab)
+            .is_some_and(|page| page.withholds_replay())
     }
 
     /// Every tab the instance acted on.
@@ -522,6 +544,30 @@ mod tests {
         fn probe(&self, _frame: &str, _request: &Value) -> ProbeAnswer {
             ProbeAnswer::unexpected()
         }
+    }
+
+    #[tokio::test]
+    async fn tests_that_an_unknown_keyboard_target_withholds_only_replay_after_opt_in() -> TestResult
+    {
+        let tab = ScriptedTab::new(NoProbes);
+        let run = ScriptedRun::over(&tab).await?;
+        let pw = &run.playwright;
+        let id = run.page.tab();
+        let op = Op::from_name("keyboard.insertText").ok_or("missing keyboard.insertText")?;
+        let insert = || pw.invoke(&run.env, op, json!({ "page": run.page, "text": "a" }));
+        insert().await?;
+        assert!(
+            !pw.withholds_replay(id),
+            "standalone input has no replay policy"
+        );
+
+        pw.enable_replay_protection();
+        pw.set_fill_pictures_never(true);
+        insert().await?;
+        assert!(pw.withholds_replay(id), "the receiver was unknown");
+        assert!(!pw.withholds_picture(id), "this was ordinary script input");
+        assert_eq!(tab.sent("Input.insertText"), 2, "both inserts should land");
+        Ok(())
     }
 
     /// `page.frames` answers from the watcher's list and sends the tab nothing of its own: no

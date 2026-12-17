@@ -8,13 +8,13 @@ Any AI tool that speaks MCP over HTTP can use BrowserOS neo. Adding the MCP serv
 
 The MCP syntax varies by tool, and so does the way skills are loaded. Here are the tools we have documented so far.
 
-First, grab the endpoint URL from BrowserOS neo. Open a new tab, click **MCP** in the sidebar, and click **Copy** at the top of the page. It looks like this:
+Open a new tab in BrowserOS neo and click **Connected agents** in the sidebar. Click **Copy** beside **neo’s MCP address**. Use your address in the examples below, even if the port differs.
 
 ```text
 http://127.0.0.1:9200/mcp
 ```
 
-Now pick your AI tool below.
+Follow the steps for your AI tool below. After setup, check its MCP tool list. BrowserOS neo provides one tool by default, `run`.
 
 <Note>
 The examples name the server `browseros-neo`, matching the one-click setup. The name is yours to choose, but whatever you pick is the name your AI tool will know the browser by.
@@ -162,7 +162,7 @@ If you get your AI tool talking to BrowserOS neo and want to help others do the 
 
 ## Several agents in one browser
 
-Each AI tool you connect gets its own session and its own tab group. If several agents share one signed-in profile and you want each held to its own window, including after a reconnect, see [Keep agents in separate windows](/neo/tabs-and-isolation#keep-agents-in-separate-windows).
+BrowserOS neo groups tabs by session. You can also [ask each agent to use a separate window](/neo/tabs-and-isolation#keep-agents-in-separate-windows). Agents that share a profile still share its sign-ins and can see tabs in other windows.
 
 ## Where to next
 

@@ -20,7 +20,9 @@ mod launch_config;
 
 pub use app_config::{AppConfig, ConfigError};
 pub(crate) use defaults::Defaults;
-pub(crate) use env_config::{
-    EnvConfig, HostApiConfig, HostedMode, JEV_ENABLED_ENV, JEV_KEY_FILE_ENV, NeoHome,
-};
+#[cfg(any(unix, feature = "test-support"))]
+pub(crate) use env_config::HostApiConfig;
+pub(crate) use env_config::{EnvConfig, HostedMode, NeoHome};
+#[cfg(unix)]
+pub(crate) use env_config::{JEV_ENABLED_ENV, JEV_KEY_FILE_ENV};
 pub(crate) use launch_config::LaunchConfig;

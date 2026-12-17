@@ -18,6 +18,7 @@ use browseros_core::{CoreError, ProtocolSession, TabId};
 use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+#[cfg(unix)]
 use tokio::fs;
 use ts_rs::TS;
 
@@ -968,6 +969,7 @@ async fn finished(
 
 /// Copies `source` to `target`. A save onto the file itself is already done: copying a file
 /// over itself would empty it.
+#[cfg(unix)]
 async fn copy_to(_sent: &Sent<'_>, source: &Path, target: &Path) -> io::Result<()> {
     if let (Ok(from), Ok(to)) = (
         fs::canonicalize(source).await,
@@ -980,6 +982,17 @@ async fn copy_to(_sent: &Sent<'_>, source: &Path, target: &Path) -> io::Result<(
         fs::create_dir_all(parent).await?;
     }
     fs::copy(source, target).await.map(drop)
+}
+
+#[cfg(windows)]
+async fn copy_to(_sent: &Sent<'_>, source: &Path, target: &Path) -> io::Result<()> {
+    use std::fs::File;
+
+    let source = source.to_owned();
+    file_save::replace_private(target, move |file| {
+        io::copy(&mut File::open(source)?, file).map(drop)
+    })
+    .await
 }
 
 /// Which answer a dialog op gives: accept carries the prompt's text, if the script gave one.

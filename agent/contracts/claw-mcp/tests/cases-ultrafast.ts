@@ -214,12 +214,13 @@ export const ultrafastCases: ContractCase[] = [
     async run(ctx) {
       await withShop(ctx, async (shop, session, ctx) => {
         await savedShopSkill(ctx, session, shop, 'contract-shop-run')
+        const cartSize = () => shop.state.cart.length
         shop.reset()
         const done = await structured(session, 'run_skill', {
           name: 'contract-shop-run',
           inputs: { query: 'colgate', match: 'colgate' },
         })
-        if (done.status !== 'done' || shop.state.cart.length !== 1) {
+        if (done.status !== 'done' || cartSize() !== 1) {
           throw new Error(
             `expected done with one item: ${JSON.stringify(done)}`,
           )
@@ -235,7 +236,7 @@ export const ultrafastCases: ContractCase[] = [
           before.effects?.committed !== false ||
           before.cause !== 'site_changed' ||
           before.page?.owned !== true ||
-          shop.state.cart.length !== 0
+          cartSize() !== 0
         ) {
           throw new Error(
             `v2 should hand back before writing: ${JSON.stringify(before)}`,
@@ -251,7 +252,7 @@ export const ultrafastCases: ContractCase[] = [
           after.status !== 'needs_agent' ||
           after.effects?.committed !== true ||
           after.failed?.step !== 4 ||
-          shop.state.cart.length !== 1
+          cartSize() !== 1
         ) {
           throw new Error(
             `v3 should hand back after one write: ${JSON.stringify(after)}`,

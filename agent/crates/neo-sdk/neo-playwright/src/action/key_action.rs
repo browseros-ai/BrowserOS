@@ -29,7 +29,7 @@ use crate::input::{self, InputDevices, InputStep, UnknownKey};
 use crate::locator_handler::Prechecks;
 use crate::op_scope::{OpScope, Sent};
 use crate::page::OpPage;
-use crate::probe::{Edit, ProbeFailure, ProbeReply, ProbeRequest, Want};
+use crate::probe::{Edit, ProbeFailure, ProbeReply, ProbeRequest, ReplayTarget, Want};
 use crate::resolve::{self, Resolved};
 use crate::target::{Strictness, Target};
 use crate::world::Pin;
@@ -181,6 +181,11 @@ impl<'a> KeyRunner<'a> {
             self.scope
                 .fail(ErrorCode::InvalidInput, &unknown.to_string())
         })?;
+        if steps.iter().any(InputStep::may_edit) {
+            self.page
+                .protect_replay(ReplayTarget::Pinned(located.world(), pin))
+                .await?;
+        }
         let sent = self.scope.send_effect()?;
         let navigations = keys.waits_after().then(|| {
             let root = self.page.root_session();
@@ -196,9 +201,14 @@ impl<'a> KeyRunner<'a> {
             return Ok(false);
         }
         input
-            .send_planned(&sent, self.scope, planned, steps)
-            .await
-            .map_err(|failure| input::burst_failed(self.scope, failure))?;
+            .send_script_input(
+                self.scope,
+                self.page,
+                planned,
+                steps,
+                input::ScriptInput::AfterEdit(sent),
+            )
+            .await?;
         drop(input);
         if let Some(navigations) = navigations
             && navigations.settle(self.scope).await.is_err()

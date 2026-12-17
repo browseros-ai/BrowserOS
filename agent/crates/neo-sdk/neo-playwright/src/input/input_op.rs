@@ -24,7 +24,7 @@ use ts_rs::TS;
 
 use crate::input::{
     BurstFailure, ClickCursor, ClickOptions, InputDevices, InputStep, Keyboard, MouseButton,
-    PageInput, Point, Typed, UnknownKey,
+    PageInput, Point, ScriptInput, Typed, UnknownKey,
 };
 use crate::listed_enum::listed_enum;
 use crate::op_input::OpArgs;
@@ -409,11 +409,9 @@ async fn burst(
         }
         cursor.ripple(scope, &root, at).await?;
     }
-    let sent = scope.send_effect()?;
     input
-        .send_planned(&sent, scope, planned, steps)
+        .send_script_input(scope, &page, planned, steps, ScriptInput::Page)
         .await
-        .map_err(|failure| burst_failed(scope, failure))
 }
 
 /// The tab's input lock, within the op's timeout, with the tab brought forward first: a mouse
@@ -436,6 +434,7 @@ pub(crate) async fn hold(
 /// A burst that could not go out whole; what it sent may have landed.
 pub(crate) fn burst_failed(scope: &OpScope<'_>, failure: BurstFailure) -> PlaywrightError {
     match failure {
+        BurstFailure::Refused(error) => error,
         BurstFailure::Expired => scope.timed_out(ErrorCode::NotActionable),
         BurstFailure::Cdp(error) => scope.core_error(&error).after_input(),
     }

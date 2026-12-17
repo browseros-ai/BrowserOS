@@ -323,7 +323,9 @@ export function mapDispatchToFrame(
   const meta = row.resultMeta ? safeParse(row.resultMeta) : null
   const isError = meta?.isError === true
   const cancellationKind = meta?.cancellationKind
-  const cancelled = cancellationKind === 'cockpit.operator-cancelled'
+  const cancelled =
+    meta?.cancelled === true ||
+    cancellationKind === 'cockpit.operator-cancelled'
   const kind: ReplayKind = cancelled ? 'block' : isError ? 'block' : 'action'
   const note = cancelled ? 'Cancelled' : isError ? 'Errored' : undefined
   const node = row.title || row.url || row.toolName

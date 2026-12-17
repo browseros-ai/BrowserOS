@@ -11,10 +11,8 @@
 //!        Browser.getTabInfo ─ not active ─▶ Browser.activateTab
 //! ```
 //!
-//! Only the SDK reaches this: desktop's server never runs neo-playwright, and its rule that an
-//! agent never switches the user's tab stands. Nothing here fails or refuses an op: a tab that
-//! stays behind is as slow as before on Linux, and its cross-site frames stay unfocused after
-//! `focus()` (`toBeFocused()` fails there), which is what real Playwright sees on such a tab too.
+//! A tab that stays behind can be slow on Linux. Its cross-site frames stay unfocused after
+//! `focus()`, so `toBeFocused()` fails there as it does in Playwright.
 
 use std::sync::Arc;
 

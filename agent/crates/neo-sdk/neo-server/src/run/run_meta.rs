@@ -83,6 +83,27 @@ fn trace_text<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Strin
 }
 
 impl RunMeta {
+    /// A linked host supplies the plan directly. It never grants replay or orphan grace.
+    #[cfg(feature = "hosted-run")]
+    pub(crate) fn embedded(
+        task: Option<&str>,
+        host_data: Value,
+        withheld: WithheldFeatures,
+    ) -> Result<Self, OperationError> {
+        Ok(Self {
+            task_id: task
+                .map(TaskId::parse)
+                .transpose()
+                .map_err(|error| host_id("taskId", &error))?,
+            host_data: match host_data {
+                Value::Null => None,
+                data => Some(HostData::new(data)?),
+            },
+            withheld,
+            ..Self::default()
+        })
+    }
+
     /// Reads `_meta["com.browseros.neo/run"]`; absent is empty. Every failure is the host's:
     /// `host / invalid_meta`, naming the field. `header` is the request's own
     /// `(traceparent, tracestate)` headers, which win over `_meta`'s pair

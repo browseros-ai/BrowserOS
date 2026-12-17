@@ -19,6 +19,7 @@ use neo_trace::{
 use tokio::task::JoinSet;
 use tokio::time::{self, Instant};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use super::request_ledger::{Admission, LedgerLimits, RunTicket};
 use super::snapshot_tips::SnapshotTips;
@@ -48,16 +49,18 @@ pub(crate) struct RunService {
     trace: TraceSink,
     settings: Settings,
     ledger: Arc<RequestLedger>,
+    // A caller can leave before its run finishes recording the cancellation.
+    executions: TaskTracker,
     /// Cancelled on SIGTERM: every run stops as `neo / shutting_down` and records its end.
     shutdown: CancellationToken,
     /// How long a run with a `requestId` outlives its last caller.
     orphan_grace: Duration,
     /// How many delta tips each task was given (`snapshot_tips.rs`).
     snapshot_tips: SnapshotTips,
-    /// Neo's blank tab, left out of a run's initial pages; `None` in the hosted embedding.
+    /// Neo's blank tab, left out of a run's initial pages; `None` in the Node embedding.
     blank_tab: Option<Arc<NeoTab>>,
     /// Which task held which tab before a restart of Neo's server; a run starts once the book
-    /// took them back. `None` in the hosted embedding, which keeps no file and never waits.
+    /// took them back. `None` in the Node embedding, which keeps no file and never waits.
     holders: Option<Arc<TabHolders>>,
     /// The process's telemetry: each admitted run starts its `RunSpan` here, which its
     /// `RunGuard` then owns; a call refused before it became a run is counted here too.
@@ -86,16 +89,21 @@ pub(crate) struct RunServiceParts {
     pub(crate) shutdown: CancellationToken,
     /// `Defaults::ORPHAN_GRACE` in the app.
     pub(crate) orphan_grace: Duration,
-    /// Neo's blank tab (`NeoTab`), which the sidecar keeps; `None` in the hosted embedding.
+    /// Neo's blank tab (`NeoTab`), which the sidecar keeps; `None` in the Node embedding.
     pub(crate) blank_tab: Option<Arc<NeoTab>>,
-    /// The tab-holders file the sidecar restores the task book from; `None` in the hosted
-    /// embedding.
+    /// The persistent task book. Node keeps none.
     pub(crate) holders: Option<Arc<TabHolders>>,
     /// The process's one telemetry handle (`Telemetry::noop` in the hosted embedding).
     pub(crate) telemetry: Telemetry,
 }
 
 impl RunService {
+    #[cfg(feature = "hosted-run")]
+    pub(crate) async fn drain_executions(&self) {
+        self.executions.close();
+        self.executions.wait().await;
+    }
+
     /// The other JS host uses precisely the product's initial tab listing, with the host
     /// observation that orders it against later replies.
     #[cfg(feature = "hosted-run")]
@@ -127,6 +135,7 @@ impl RunService {
             telemetry,
         } = parts;
         Arc::new(Self {
+            executions: TaskTracker::new(),
             ledger: RequestLedger::new(store.clone(), trace.clone(), LedgerLimits::default()),
             dispatcher,
             browser,
@@ -150,12 +159,16 @@ impl RunService {
     /// rmcp has no other cancel). The run itself lives in its own task: it is the panic
     /// boundary, and it outlives this future for a `requestId`'s orphan grace.
     pub(crate) async fn run(self: &Arc<Self>, request: RunRequest) -> Arc<RunReply> {
+        self.run_as(RunId::new(), request).await
+    }
+
+    pub(crate) async fn run_as(self: &Arc<Self>, id: RunId, request: RunRequest) -> Arc<RunReply> {
         let grace = if request.meta.request_id.is_some() {
             self.orphan_grace
         } else {
             Duration::ZERO
         };
-        let handle = RunHandle::new(RunId::new(), grace, request.meta.access);
+        let handle = RunHandle::new(id, grace, request.meta.access);
         let waiter = handle.waiter();
         // Read once, here: the same setting decides what this call may repeat and, if it runs,
         // which tabs it sees. A change answered later applies to the next call, never this one.
@@ -166,7 +179,8 @@ impl RunService {
             Admission::Fresh(ticket) => {
                 // No await between the claim and the spawn, so a caller that leaves now still
                 // leaves a run that publishes through its ticket.
-                tokio::spawn(Arc::clone(self).execute(request, handle, ticket, setting));
+                self.executions
+                    .spawn(Arc::clone(self).execute(request, handle, ticket, setting));
                 waiter.reply().await
             }
             Admission::Join(first) => first.reply().await,
@@ -256,6 +270,8 @@ impl RunService {
         setting: TabsScope,
     ) {
         let RunRequest {
+            #[cfg(feature = "hosted-run")]
+            host,
             code,
             timeout,
             meta,
@@ -284,32 +300,29 @@ impl RunService {
                 self.tabs.touched(page, seen);
             }
         }
-        let RunMeta {
-            request_id,
-            task_id,
-            host_data,
-            access,
-            withheld,
-            trace,
-        } = meta;
-        let view = view.withholding(withheld);
-        let telemetry = self.start_telemetry(handle.id(), task_id.as_ref(), trace.as_ref());
+        let view = view.withholding(meta.withheld);
+        let telemetry =
+            self.start_telemetry(handle.id(), meta.task_id.as_ref(), meta.trace.as_ref());
         let (run, guard) = RunCtx::start(
             &self.dispatcher,
             RunStart {
                 id: handle.id(),
                 code: code.clone(),
-                request_id: request_id.clone(),
-                task_id,
-                host_data: host_data.map(HostData::into_value),
+                request_id: meta.request_id.clone(),
+                task_id: meta.task_id,
+                host_data: meta.host_data.map(HostData::into_value),
                 view,
                 deadline: Instant::now() + timeout.get(),
                 default_page: page.clone(),
                 tabs_scope: setting,
-                access,
+                access: meta.access,
                 telemetry,
             },
         );
+        #[cfg(feature = "hosted-run")]
+        if let Some(host) = host {
+            host.install(&run);
+        }
         #[cfg(test)]
         self.crash_if_asked();
         let script = async {
@@ -342,11 +355,7 @@ impl RunService {
         {
             ops.shutdown().await;
         }
-        // Before the reply, so a host that reads a download or a blob right after it finds the
-        // file; and before the end record, which drops the run state that lists the downloads.
-        builtins::keep_downloads(&run, self.store.outputs()).await;
-        let values = self.settings.trace_policy().values;
-        let end = keep_blobs(run.id(), end, self.store.outputs(), values).await;
+        let end = self.prepare_outputs(&run, end).await;
         // A run's init scripts end with it. Their removals start here, before the reply, and the
         // reply waits for none of them: awaiting them held a run whose last op was on a healthy
         // tab up to the grace whenever another tab it registered on had a busy renderer, so one
@@ -372,8 +381,19 @@ impl RunService {
             &self.tabs,
         );
         let reply = Arc::new(reply);
-        guard.finish(reply.trace_end(request_id.as_ref()));
+        guard.finish(reply.trace_end(meta.request_id.as_ref()));
         ticket.finish(reply);
+    }
+
+    /// The listener needs files before it replies. A private host takes its
+    /// blobs directly from the reply and leaves downloads with the browser.
+    async fn prepare_outputs(&self, run: &RunCtx, end: ScriptEnd) -> ScriptEnd {
+        if self.trace.metadata_only() {
+            return end;
+        }
+        let outputs = self.store.outputs();
+        builtins::keep_downloads(run, outputs).await;
+        keep_blobs(run.id(), end, outputs, self.settings.trace_policy().values).await
     }
 
     /// The run's telemetry: in flight from now until its `RunGuard` ends it with the verdict
@@ -577,14 +597,14 @@ mod observation_tests {
     fn init_facts_recheck_a_tab_pruned_after_listing() -> Result<(), TestError> {
         on_neo_runtime(async {
             let rig = TestRig::new().await?;
+            // Hold creation events too. Otherwise the tab watcher can refresh the URL
+            // before open_pages lists the tabs, letting the test close one too early.
+            rig.fake.hold_events();
             let page = rig.owner_tab("https://closing.example/").await?;
             let live = rig.owner_tab("https://live.example/?token=7Qx").await?;
             let service = rig.run_service(Duration::ZERO);
             let (run, _guard) = rig.run(Duration::from_secs(30), None)?;
             let held = service.dispatcher.observer().hold().await;
-            // Publish a distinct cache value only through this listing. Counting the CDP
-            // request alone can race its reply and let the close precede the snapshot.
-            rig.fake.hold_events();
             let listed_url = "https://live.example/?token=7Qx&snapshot=ready";
             assert!(rig.fake.navigate_tab(live.tab, listed_url, "Live"));
             let pending_service = Arc::clone(&service);

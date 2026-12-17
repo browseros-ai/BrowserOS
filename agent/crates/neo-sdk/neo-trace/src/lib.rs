@@ -44,6 +44,7 @@ mod operation_record;
 mod read_model;
 mod record_policy;
 mod redactor;
+mod replay_pictures;
 mod run_download;
 mod run_outputs;
 mod run_record;
@@ -71,6 +72,7 @@ pub use read_model::{
 };
 pub use record_policy::{RecordPolicy, Screenshots, Values};
 pub use redactor::{Bounded, RedactionLimits, Redactor, Truncation};
+pub use replay_pictures::{ReplayPictures, ReplayRun, ReplayWriter};
 pub use run_download::{DownloadStatus, RunDownload};
 pub use run_outputs::{KeptFile, RunOutputs};
 pub use run_record::{RunAccess, RunEffects, RunEnded, RunStarted, RunStatus, RunTabsScope};
