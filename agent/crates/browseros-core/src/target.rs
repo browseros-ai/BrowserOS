@@ -1210,32 +1210,8 @@ impl BrowserView {
             let mut frames = Vec::new();
             children(&document["root"], &mut frames);
             for child in frames {
-                let owner = parent
-                    .send_value("DOM.getFrameOwner", json!({"frameId":child.as_str()}))
-                    .await?;
-                let backend = owner["backendNodeId"]
-                    .as_i64()
-                    .ok_or_else(|| CoreError::Message("Frame owner has no backend node".into()))?;
-                let described = parent
-                    .send_value(
-                        "DOM.describeNode",
-                        json!({"backendNodeId":backend,"depth":1}),
-                    )
-                    .await?;
-                let cross_process = described["node"].get("contentDocument").is_none();
-                let target = self
-                    .session
-                    .frames()
-                    .resolve_frame_target_with_epoch(
-                        page.clone(),
-                        Some(child.clone()),
-                        Some(&parent),
-                        cross_process,
-                        access.epoch_guard()?,
-                    )
-                    .await?;
-                let session = access
-                    .frame_capability(target.session, child.clone(), parent.clone(), backend)
+                let (session, cross_process) = self
+                    .admit_child(&access, page.clone(), &parent, child.clone())
                     .await?;
                 if child == frame {
                     return Ok(session);
@@ -1249,6 +1225,59 @@ impl BrowserView {
             "Frame {} is no longer part of page {page:?}",
             frame.as_str()
         )))
+    }
+    /// `frame`'s session when its owner is in `parent`'s document, admitted as `frame_session`
+    /// admits it, without reading the page's documents again. `parent` is `page`'s root session
+    /// or a frame session returned for `page`.
+    pub async fn child_frame_session(
+        &self,
+        page: PageId,
+        parent: &crate::ProtocolSession,
+        frame: crate::FrameId,
+    ) -> Result<crate::ProtocolSession, CoreError> {
+        let access = Arc::new(PageAccess::new(
+            self.clone(),
+            self.page(page.clone()).await?,
+        ));
+        Ok(self.admit_child(&access, page, parent, frame).await?.0)
+    }
+    /// The session for `child`, whose owner is in `parent`'s document, and whether it is a
+    /// cross-process frame.
+    async fn admit_child(
+        &self,
+        access: &Arc<PageAccess>,
+        page: PageId,
+        parent: &crate::ProtocolSession,
+        child: crate::FrameId,
+    ) -> Result<(crate::ProtocolSession, bool), CoreError> {
+        let owner = parent
+            .send_value("DOM.getFrameOwner", json!({"frameId":child.as_str()}))
+            .await?;
+        let backend = owner["backendNodeId"]
+            .as_i64()
+            .ok_or_else(|| CoreError::Message("Frame owner has no backend node".into()))?;
+        let described = parent
+            .send_value(
+                "DOM.describeNode",
+                json!({"backendNodeId":backend,"depth":1}),
+            )
+            .await?;
+        let cross_process = described["node"].get("contentDocument").is_none();
+        let target = self
+            .session
+            .frames()
+            .resolve_frame_target_with_epoch(
+                page,
+                Some(child.clone()),
+                Some(parent),
+                cross_process,
+                access.epoch_guard()?,
+            )
+            .await?;
+        let session = access
+            .frame_capability(target.session, child, parent.clone(), backend)
+            .await?;
+        Ok((session, cross_process))
     }
     pub async fn observe(&self, page: PageId) -> Result<Arc<Observer>, CoreError> {
         let access = self.page_access(page.clone()).await?;
