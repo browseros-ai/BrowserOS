@@ -24,9 +24,13 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::Duration;
 use std::{fmt, mem};
 
-use browseros_core::{CoreError, ProtocolSession};
+use browseros_core::{CoreError, ProtocolSession, overlay};
+use futures_util::FutureExt;
+use futures_util::future::{BoxFuture, Shared};
+use neo_trace::ErrorOwner;
 use serde_json::Value;
 use tokio::runtime::Handle;
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -35,6 +39,16 @@ use super::input_devices::{Held, Hold, InputDevices, InputEvent, InputStep};
 use super::keyboard::Platform;
 use super::mouse::MouseButton;
 use crate::op_scope::{OpScope, Sent};
+use crate::page::OpPage;
+use crate::probe::ReplayTarget;
+use crate::{ErrorCode, PlaywrightError, Refusal, input};
+
+/// The tab retains the in-flight reply so cancellation during a yield still
+/// lets the next lock holder restore that exact yield before sending input.
+struct OverlayYield {
+    session: ProtocolSession,
+    reply: Shared<BoxFuture<'static, overlay::Yield>>,
+}
 
 /// One tab's input state behind its input lock.
 pub(crate) struct TabInput {
@@ -43,6 +57,7 @@ pub(crate) struct TabInput {
     /// the session its burst went out on: a key-up carries its key, so one owed by a burst into a
     /// cross-site frame (the private entry's) must never reach the page around that frame.
     owed: Vec<(ProtocolSession, InputEvent)>,
+    pending_overlay_resume: Option<OverlayYield>,
 }
 
 /// Events can carry typed text, which never prints (STYLE P4); the count is enough.
@@ -51,6 +66,10 @@ impl fmt::Debug for TabInput {
         f.debug_struct("TabInput")
             .field("devices", &self.devices)
             .field("owed", &self.owed.len())
+            .field(
+                "pending_overlay_resume",
+                &self.pending_overlay_resume.is_some(),
+            )
             .finish()
     }
 }
@@ -61,6 +80,7 @@ impl TabInput {
         Self {
             devices: InputDevices::new(platform),
             owed: Vec::new(),
+            pending_overlay_resume: None,
         }
     }
 
@@ -70,6 +90,16 @@ impl TabInput {
     pub(crate) async fn flush_owed(&mut self, pointer_scale: f64) {
         for (session, event) in mem::take(&mut self.owed) {
             let _released = dispatch(&session, pointer_scale, &event).await;
+        }
+        self.restore_overlay().await;
+    }
+
+    async fn restore_overlay(&mut self) {
+        if let Some(pending) = &self.pending_overlay_resume {
+            if let overlay::Yield::Yielded(id) = pending.reply.clone().await {
+                overlay::resume_input(&pending.session, id).await;
+            }
+            self.pending_overlay_resume = None;
         }
     }
 }
@@ -90,7 +120,7 @@ pub(crate) struct PageInput {
     /// What the current burst pressed and has not released, and its unsent rest.
     held: Vec<Held>,
     rest: VecDeque<InputStep>,
-    /// The last event sent, for [`PageInput::repeat_move`].
+    /// The last event sent, for [`Self::repeat_move`] and [`Self::private_burst_dispatched`].
     last: Option<InputEvent>,
     /// Whether the current burst put a mouse button down on the wire, for a caller that must
     /// tell a burst that stopped before its press from one that stopped after it.
@@ -102,7 +132,13 @@ pub(crate) struct PageInput {
 pub(crate) enum BurstFailure {
     /// The op's own Playwright timeout passed.
     Expired,
+    Refused(PlaywrightError),
     Cdp(CoreError),
+}
+
+pub(crate) enum ScriptInput<'a> {
+    Page,
+    AfterEdit(Sent<'a>),
 }
 
 impl PageInput {
@@ -127,12 +163,94 @@ impl PageInput {
         }
     }
 
+    /// Pointer placement and its hit tests must see the page below the shield.
+    pub(crate) async fn yield_pointer(
+        &mut self,
+        scope: &OpScope<'_>,
+    ) -> Result<(), PlaywrightError> {
+        let Some(session) = scope.overlay_session() else {
+            return Ok(());
+        };
+        self.yield_overlay(scope, session, overlay::Dispatch::Pointer)
+            .await?;
+        scope.recheck()
+    }
+
+    async fn yield_overlay(
+        &mut self,
+        scope: &OpScope<'_>,
+        session: &ProtocolSession,
+        dispatch: overlay::Dispatch,
+    ) -> Result<(), PlaywrightError> {
+        if !matches!(dispatch, overlay::Dispatch::Pointer) {
+            self.restore_overlay().await;
+        }
+        if self.tab.pending_overlay_resume.is_none() {
+            let drawing = session.clone();
+            let reply = async move { overlay::yield_dispatch(&drawing, dispatch).await }
+                .boxed()
+                .shared();
+            self.tab.pending_overlay_resume = Some(OverlayYield {
+                session: session.clone(),
+                reply: reply.clone(),
+            });
+            let answer = scope
+                .within(reply)
+                .await
+                .map_err(|_expired| scope.timed_out(ErrorCode::NotActionable))?;
+            if answer == overlay::Yield::Person {
+                return Err(Refusal {
+                    owner: ErrorOwner::Host,
+                    code: "owner_has_control".to_owned(),
+                    message: CoreError::PersonControl.to_string(),
+                    host_code: None,
+                }
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn restore_overlay(&mut self) {
+        self.tab.restore_overlay().await;
+    }
+
     /// A copy of the tab's keyboard and mouse to build a burst on. The tab keeps its own state
     /// until the burst goes out ([`PageInput::send_planned`], [`PageInput::resume`]), so a
     /// burst refused before it went out (an unknown key, a refused recheck) leaves nothing
     /// pressed or moved. Nothing else hands out the tab's devices.
     pub(crate) fn plan(&self) -> InputDevices {
         self.tab.devices.clone()
+    }
+
+    pub(crate) async fn send_script_input(
+        &mut self,
+        scope: &OpScope<'_>,
+        page: &OpPage<'_>,
+        planned: InputDevices,
+        steps: Vec<InputStep>,
+        source: ScriptInput<'_>,
+    ) -> Result<(), PlaywrightError> {
+        self.rest = steps.into();
+        self.pressed = false;
+        while let Some(InputStep::Wait(delay)) = self.rest.front() {
+            self.wait(scope, *delay)
+                .await
+                .map_err(|failure| input::burst_failed(scope, failure))?;
+            self.rest.pop_front();
+        }
+        self.prepare_dispatch(scope, Some(page)).await?;
+        let sent = match source {
+            ScriptInput::AfterEdit(sent) => {
+                scope.recheck()?;
+                sent
+            }
+            ScriptInput::Page => scope.send_effect()?,
+        };
+        self.tab.devices = planned;
+        self.drain(&sent, scope, usize::MAX, Some(page))
+            .await
+            .map_err(|failure| input::burst_failed(scope, failure))
     }
 
     /// Makes `planned` the tab's devices, then sends `steps`, the burst built on them, in order.
@@ -167,6 +285,7 @@ impl PageInput {
         steps: Vec<InputStep>,
         session: &ProtocolSession,
     ) -> Result<(), BurstFailure> {
+        self.last = None;
         let root = mem::replace(&mut self.session, session.clone());
         let burst = self.send_planned(sent, scope, planned, steps).await;
         // A burst that stopped part-way owes its releases on `session`, never on the root
@@ -180,6 +299,11 @@ impl PageInput {
         }
         self.session = root;
         burst
+    }
+
+    /// After [`Self::send_planned_on`], whether it dispatched an event even if the reply failed.
+    pub(crate) fn private_burst_dispatched(&self) -> bool {
+        self.last.is_some()
     }
 
     /// [`PageInput::send_planned`] with the mouse events on `session`, an out-of-process frame's
@@ -225,14 +349,14 @@ impl PageInput {
     /// down.
     pub(crate) async fn send_first(
         &mut self,
-        _sent: &Sent<'_>,
+        sent: &Sent<'_>,
         scope: &OpScope<'_>,
         steps: Vec<InputStep>,
         count: usize,
     ) -> Result<(), BurstFailure> {
         self.rest = steps.into();
         self.pressed = false;
-        self.drain(scope, count).await
+        self.drain(sent, scope, count, None).await
     }
 
     /// Whether the burst sent last put a mouse button down, its reply or not: a burst into a
@@ -245,12 +369,12 @@ impl PageInput {
     /// then sends what it kept.
     pub(crate) async fn resume(
         &mut self,
-        _sent: &Sent<'_>,
+        sent: &Sent<'_>,
         scope: &OpScope<'_>,
         planned: InputDevices,
     ) -> Result<(), BurstFailure> {
         self.tab.devices = planned;
-        self.drain(scope, usize::MAX).await
+        self.drain(sent, scope, usize::MAX, None).await
     }
 
     /// Whether the tab's mouse holds `button`: a `dragTo` press, until its release.
@@ -282,6 +406,9 @@ impl PageInput {
         _sent: &Sent<'_>,
         scope: &OpScope<'_>,
     ) -> Result<(), BurstFailure> {
+        self.yield_pointer(scope)
+            .await
+            .map_err(BurstFailure::Refused)?;
         let Some(event) = self.last.as_ref().filter(|event| event.is_mouse_move()) else {
             return Ok(());
         };
@@ -296,19 +423,65 @@ impl PageInput {
                 crash.record(&error);
                 BurstFailure::Cdp(error)
             })?;
+        self.restore_overlay().await;
         Ok(())
     }
 
-    async fn drain(&mut self, scope: &OpScope<'_>, count: usize) -> Result<(), BurstFailure> {
-        for _ in 0..count {
+    async fn prepare_dispatch(
+        &mut self,
+        scope: &OpScope<'_>,
+        script_page: Option<&OpPage<'_>>,
+    ) -> Result<(), PlaywrightError> {
+        let Some(step @ InputStep::Dispatch(event)) = self.rest.front() else {
+            return Ok(());
+        };
+        if let Some(page) = script_page
+            && step.may_edit()
+        {
+            page.protect_replay(ReplayTarget::Focused).await?;
+        }
+        let Some(session) = scope.overlay_session() else {
+            return Ok(());
+        };
+        let permit = match event.hold() {
+            Some(Hold::Press(Held::Key(code))) => overlay::Dispatch::KeyDown { code },
+            Some(Hold::Release(Held::Key(code))) => overlay::Dispatch::KeyUp { code },
+            _ if matches!(event, InputEvent::InsertText(_)) => overlay::Dispatch::BeforeInput,
+            _ => overlay::Dispatch::Pointer,
+        };
+        self.yield_overlay(scope, session, permit).await
+    }
+
+    async fn wait(&mut self, scope: &OpScope<'_>, delay: Duration) -> Result<(), BurstFailure> {
+        self.restore_overlay().await;
+        scope
+            .sleep(delay)
+            .await
+            .map_err(|_expired| BurstFailure::Expired)?;
+        scope.recheck().map_err(BurstFailure::Refused)
+    }
+
+    async fn drain(
+        &mut self,
+        _sent: &Sent<'_>,
+        scope: &OpScope<'_>,
+        count: usize,
+        script_page: Option<&OpPage<'_>>,
+    ) -> Result<(), BurstFailure> {
+        for index in 0..count {
+            let first_dispatch_prepared = index == 0 && script_page.is_some();
+            if !first_dispatch_prepared && matches!(self.rest.front(), Some(InputStep::Dispatch(_)))
+            {
+                self.prepare_dispatch(scope, script_page)
+                    .await
+                    .map_err(BurstFailure::Refused)?;
+                scope.recheck().map_err(BurstFailure::Refused)?;
+            }
             let Some(step) = self.rest.pop_front() else {
                 break;
             };
             match step {
-                InputStep::Wait(wait) => scope
-                    .sleep(wait)
-                    .await
-                    .map_err(|_expired| BurstFailure::Expired)?,
+                InputStep::Wait(delay) => self.wait(scope, delay).await?,
                 InputStep::Dispatch(event) => {
                     // Counted before the reply: the event is on the wire once sent.
                     self.note(&event);
@@ -323,6 +496,7 @@ impl PageInput {
                             crash.record(&error);
                             BurstFailure::Cdp(error)
                         })?;
+                    self.restore_overlay().await;
                 }
             }
         }
@@ -370,7 +544,7 @@ impl Drop for PageInput {
             let session = self.session_for(&event).clone();
             self.tab.owed.push((session, event));
         }
-        if self.tab.owed.is_empty() {
+        if self.tab.owed.is_empty() && self.tab.pending_overlay_resume.is_none() {
             return;
         }
         let Ok(runtime) = Handle::try_current() else {

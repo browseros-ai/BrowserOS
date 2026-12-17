@@ -84,10 +84,9 @@ path = "src/main.rs"
 default = ["telemetry"]
 # Neo's telemetry pipeline (the OpenTelemetry SDK and the OTLP push door). Without it
 # `Telemetry::new` is the no-op, `GET /v1/metrics` answers an empty exposition, and setting an OTLP
-# endpoint fails startup. The Node add-on turns it off: its hosted embedding never turns telemetry
-# on. claw-server keeps it, since its engine child is `App::start` on the inherited environment.
+# endpoint fails startup. The listener-free hosts use no-op telemetry.
 telemetry = ["neo-telemetry/otel"]
-# The real SDK door hosted by another JavaScript engine; no listeners or QuickJS realm.
+# Listener-free hosts can supply their own JavaScript engine or run scripts with QuickJS.
 hosted-run = []
 # `neo_server::test_support`: the fake browser behind core's CDP seam. The dev-dependency on this
 # crate below turns it on for every test build, unit and integration; release builds never have
@@ -140,6 +139,9 @@ tracing-subscriber.workspace = true
 # derive `TS`; tests/envelope_generated.rs prints them as the prelude's
 # `generated/envelope.ts`. Outside that test the impls are never called. Default features only.
 ts-rs.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+clack-private-fs.workspace = true
 
 [dev-dependencies]
 neo-server = { path = ".", features = ["test-support"] }

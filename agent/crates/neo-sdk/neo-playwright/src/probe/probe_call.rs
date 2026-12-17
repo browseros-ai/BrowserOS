@@ -13,10 +13,11 @@
 
 use std::error::Error;
 use std::fmt;
+use std::sync::LazyLock;
 
 use browseros_cdp::CdpError;
-use browseros_core::CoreError;
 use browseros_core::page_js::is_stale_context;
+use browseros_core::{CoreError, SENSITIVE_FIELD_PREDICATE};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -25,7 +26,7 @@ use crate::page::{self, MAX_VALUE_DEPTH, OpPage};
 use crate::private_entry::PrivateStep;
 use crate::probe::probe_reply::{self, ProbeReply};
 use crate::probe::probe_request::{ProbeCall, ProbePolicy, ProbeRequest};
-use crate::world::{BackendNodeId, IsolatedWorld, Pin};
+use crate::world::{BackendNodeId, IsolatedWorld, Pin, Place};
 
 /// The function declaration every request is sent with. It must equal `CALL_FUNCTION` in
 /// protocol.ts (a test checks it against probe-protocol.json). It runs on the world's global,
@@ -470,6 +471,48 @@ pub(crate) fn reply_of(called: Value) -> Result<ProbeReply, ProbeFailure> {
              crates/neo-sdk/neo-playwright-js"
         ))),
     }
+}
+
+pub(crate) enum ReplayTarget<'a> {
+    Pinned(&'a IsolatedWorld, Pin),
+    Focused,
+}
+
+pub(crate) async fn allows_input_replay(
+    scope: &OpScope<'_>,
+    page: &OpPage<'_>,
+    target: ReplayTarget<'_>,
+) -> Result<bool, ProbeFailure> {
+    static SCRIPT: LazyLock<String> = LazyLock::new(|| {
+        include_str!("allows-input-replay.js").replace("__PRED__", SENSITIVE_FIELD_PREDICATE)
+    });
+    let main;
+    let (world, arguments) = match target {
+        ReplayTarget::Pinned(world, pin) => (
+            world,
+            call_arguments(
+                &ProbeRequest::Pinned { pin },
+                policy(scope, page),
+                Handed::NONE,
+            )?,
+        ),
+        ReplayTarget::Focused => {
+            main = page.world(&page.main_endpoint(), Place::Main).await?;
+            (&main, Vec::new())
+        }
+    };
+    let params = json!({
+        "objectId": world.global(),
+        "functionDeclaration": SCRIPT.as_str(),
+        "arguments": arguments,
+        "returnByValue": true,
+    });
+    let session = world.session();
+    let called: Called = scope
+        .protocol_request(session, session.send("Runtime.callFunctionOn", params))
+        .await
+        .map_err(ProbeFailure::from_core)?;
+    Ok(called.exception_details.is_none() && called.result.value == Value::Bool(true))
 }
 
 /// The element `pin` names, as a remote object in this op's object group (released when the

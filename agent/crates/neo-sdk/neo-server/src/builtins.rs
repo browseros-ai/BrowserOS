@@ -9,7 +9,7 @@
 //!              ├▶ neo_tasks: named task records, tab lists, and child opens/closes
 //!              ├▶ host_fill: host.fill and host.fillCheck, internal: the host's private typing,
 //!              │  which the run service submits in a run of its own for the host's fill route
-//!              └▶ solve_captcha: neo.solveCaptcha ─ CaptchaClaims (also the door's busy rule)
+//!              └▶ solve_captcha: neo.solveCaptcha ─ PageClaims (also the door's busy rule)
 //!  TabJanitor::sweep ─▶ a Neo-origin run ─▶ Dispatcher::submit(page.close) per idle agent tab
 //!  keep_downloads ─▶ at a run's end, the finished files its download events handed it, copied
 //!                    beside the trace for the host (the run service calls it before it answers)
@@ -25,10 +25,9 @@
 //!
 //! `neo.solveCaptcha` is the one built-in that drives a page outside the door: the solver
 //! clicks through core for up to 120 s. Its claim on the tab, taken before it marks itself sent,
-//! is what keeps the script's other writes off that tab meanwhile ([`CaptchaClaims`]).
+//! is what keeps the script's other writes off that tab meanwhile ([`PageClaims`]).
 
 mod builtin_set;
-mod captcha_claims;
 mod captcha_solve;
 mod event_release;
 mod host_fill;
@@ -38,6 +37,7 @@ mod navigated;
 mod neo_cdp;
 mod neo_tasks;
 mod op_marks;
+mod page_claims;
 mod playwright_facade;
 mod playwright_ops;
 mod solve_captcha;
@@ -46,7 +46,7 @@ mod tab_janitor;
 mod tests;
 
 pub(crate) use builtin_set::{BuiltinDeps, builtin_set, door_rules};
-pub(crate) use captcha_claims::CaptchaClaims;
+#[cfg(unix)]
 pub(crate) use host_fill::{
     CHECK as HOST_FILL_CHECK, CHECK_CODE as HOST_FILL_CHECK_CODE, CheckCompared, CheckValues,
     ENTRY_BACKSTOP, FILL as HOST_FILL, FILL_CODE as HOST_FILL_CODE, FillProgress, FillValues,
@@ -55,7 +55,10 @@ pub(crate) use host_fill::{
 #[cfg(test)]
 pub(crate) use host_fill::{EntryParts, PrivateEntry, register as register_host_fill};
 pub(crate) use keep_downloads::keep_downloads;
-pub(crate) use playwright_facade::PlaywrightFacade;
+#[cfg(feature = "hosted-run")]
+pub(crate) use page_claims::PageClaim;
+pub(crate) use page_claims::PageClaims;
+pub(crate) use playwright_facade::{PicturePrivacy, PlaywrightFacade};
 pub(crate) use playwright_ops::{PLAYWRIGHT_PRELUDE, remove_init_scripts};
 pub(crate) use tab_janitor::TabJanitor;
 

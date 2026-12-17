@@ -23,10 +23,10 @@ on:
         default: true
       playwright_run:
         description: >-
-          Build a private draft with the Playwright MCP run enabled (requires publish_ota=false).
-          This uses up the server version. Production must build the next one.
+          Expose only run on desktop. Disable only for a private catalog draft with publish_ota=false.
+          A draft uses up the server version.
         type: boolean
-        default: false
+        default: true
   workflow_call:
     inputs:
       mode:
@@ -61,10 +61,10 @@ on:
         default: false
       playwright_run:
         description: >-
-          Build a private draft with the Playwright MCP run enabled (requires publish_ota=false).
-          This uses up the server version. Production must build the next one.
+          Expose only run on desktop. Disable only for a private catalog draft with publish_ota=false.
+          A draft uses up the server version.
         type: boolean
-        default: false
+        default: true
     outputs:
       version:
         description: "Prepared BrowserClaw server version"
@@ -149,8 +149,8 @@ jobs:
           VERSION: ${{ inputs.version || '' }}
         run: |
           set -euo pipefail
-          if [ "$PLAYWRIGHT_RUN" = true ] && [ "$PUBLISH_OTA" = true ]; then
-            echo "::error::playwright_run cannot be combined with publish_ota"
+          if [ "$PLAYWRIGHT_RUN" = false ] && [ "$PUBLISH_OTA" = true ]; then
+            echo "::error::publish_ota requires playwright_run"
             exit 1
           fi
           if [ "$MODE" != "build" ] && [ "$MODE" != "finalize" ]; then
@@ -209,8 +209,8 @@ jobs:
         run: |
           set -euo pipefail
           # Even if a tagged version has no ZIPs yet, it cannot hold a test build.
-          if [ "$MODE" = build ] && [ "$PLAYWRIGHT_RUN" = true ] && [ "$RESERVATION" = tag ]; then
-            echo "::error::playwright_run requires an untagged draft version"
+          if [ "$MODE" = build ] && [ "$PLAYWRIGHT_RUN" = false ] && [ "$RESERVATION" = tag ]; then
+            echo "::error::A catalog build requires an untagged draft version"
             exit 1
           fi
           if [ "$EVENT_NAME" = "push" ] && [ "$RESERVATION" = "tag" ] && \
@@ -485,7 +485,7 @@ jobs:
         shell: bash
         working-directory: ${{ env.AGENT_DIR }}
         env:
-          CLAW_PLAYWRIGHT_RUN: ${{ inputs.playwright_run && '1' || '0' }}
+          CLAW_PLAYWRIGHT_RUN: ${{ (github.event_name == 'push' || inputs.playwright_run) && '1' || '0' }}
           CLAW_POSTHOG_KEY: ${{ secrets.CLAW_POSTHOG_KEY }}
           # Optional. Without it the server writes its redacted run-failure reports to a
           # local log file instead of sending them, so a build without it still ships.
@@ -700,7 +700,7 @@ jobs:
 
       - name: Upload immutable BrowserClaw server resources
         env:
-          CLAW_PLAYWRIGHT_RUN: ${{ inputs.playwright_run && '1' || '0' }}
+          CLAW_PLAYWRIGHT_RUN: ${{ (github.event_name == 'push' || inputs.playwright_run) && '1' || '0' }}
           R2_ENDPOINT: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
         run: |
           set -euo pipefail
@@ -733,7 +733,6 @@ jobs:
                   binary = archive.read(f"resources/bin/browseros-claw-server{extension}")
               enabled = b"browseros-claw-playwright-run=1;" in binary
               disabled = b"browseros-claw-playwright-run=0;" in binary
-              # Versioned releases can predate the marker. Only opt-in requires it here.
               if enabled != (playwright_run == "1") or (enabled and disabled):
                   raise SystemExit(
                       f"{target}: BrowserClaw server ZIP does not match CLAW_PLAYWRIGHT_RUN={playwright_run}"
@@ -853,7 +852,7 @@ jobs:
           # The metadata read is a plain assignment so any gh failure aborts
           # under set -e instead of skipping the guard before --clobber.
           # Without deferral, finalize verifies and publishes as before.
-          if [ "$DEFER_FINALIZE" = "true" ] || [ "$PLAYWRIGHT_RUN" = "true" ]; then
+          if [ "$DEFER_FINALIZE" = "true" ] || [ "$PLAYWRIGHT_RUN" = "false" ]; then
             release="$(gh release view "$RELEASE_TAG" --json isDraft,targetCommitish,assets)"
             is_draft="$(jq -r '.isDraft' <<< "$release")"
             case "$is_draft" in
@@ -864,8 +863,8 @@ jobs:
                 ;;
             esac
             if [ "$is_draft" = "false" ]; then
-              if [ "$PLAYWRIGHT_RUN" = true ]; then
-                echo "::error::Cannot attach Playwright builds to a public release"
+              if [ "$PLAYWRIGHT_RUN" = false ]; then
+                echo "::error::Cannot attach catalog builds to a public release"
                 exit 1
               fi
               published_dir="$(mktemp -d)"
@@ -897,8 +896,7 @@ jobs:
     needs:
       - prepare
       - publish-versioned
-    # Opt-in builds stay private, including direct dispatches with publish_ota=false.
-    if: ${{ always() && needs.prepare.result == 'success' && (needs.prepare.outputs.mode == 'finalize' || (needs.prepare.outputs.mode == 'build' && inputs.defer_finalize != true && inputs.playwright_run != true && needs.publish-versioned.result == 'success')) }}
+    if: ${{ always() && needs.prepare.result == 'success' && (needs.prepare.outputs.mode == 'finalize' || (needs.prepare.outputs.mode == 'build' && inputs.defer_finalize != true && (github.event_name == 'push' || inputs.playwright_run) && needs.publish-versioned.result == 'success')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -985,8 +983,8 @@ jobs:
           extension = ".exe" if target == "windows-x64" else ""
           with zipfile.ZipFile(path) as archive:
               binary = archive.read(f"resources/bin/browseros-claw-server{extension}")
-          if b"browseros-claw-playwright-run=1;" in binary:
-              raise SystemExit(f"{target}: cannot finalize a Playwright-enabled BrowserClaw server")
+          if b"browseros-claw-playwright-run=1;" not in binary or b"browseros-claw-playwright-run=0;" in binary:
+              raise SystemExit(f"{target}: only a run-only BrowserClaw server can be finalized")
           PY
           done
 

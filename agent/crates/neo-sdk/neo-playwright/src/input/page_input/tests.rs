@@ -1,8 +1,11 @@
 use std::error::Error;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
-use tokio::sync::Mutex;
+use neo_trace::ErrorOwner;
+use serde_json::{Value, json};
+use tokio::sync::{Mutex, Notify};
 
 use super::{BurstFailure, PageInput, TabInput};
 use crate::input::input_devices::{InputDevices, InputStep, approach};
@@ -11,7 +14,191 @@ use crate::input::mouse::{ClickOptions, MouseButton, Point};
 use crate::op::Op;
 use crate::op_scope::OpScope;
 use crate::target::CallHeader;
-use crate::test_env::{Recording, TestEnv};
+use crate::test_env::{EnvCall, Recording, TestEnv};
+use crate::test_support::{
+    ProbeAnswer, SCRIPTED_MAIN, ScriptedRun, ScriptedTab, TabScript, TestResult,
+};
+use crate::{ErrorCode, Refusal};
+
+#[derive(Clone, Copy, Debug)]
+enum Pause {
+    Probe(usize),
+    Yield,
+}
+
+struct KeyboardPage {
+    pause: Pause,
+    probes: AtomicUsize,
+    pending: Notify,
+    keys: StdMutex<Vec<String>>,
+}
+
+fn replay_probe(method: &str, params: &Value) -> bool {
+    method == "Runtime.callFunctionOn"
+        && params["functionDeclaration"]
+            .as_str()
+            .is_some_and(|source| source.contains("function allowsInputReplay("))
+}
+
+impl TabScript for KeyboardPage {
+    fn probe(&self, _frame: &str, request: &Value) -> ProbeAnswer {
+        match request["op"].as_str() {
+            Some("resolve") => {
+                ProbeAnswer::reply(json!({ "kind": "element", "pin": 1, "preview": "<input>" }))
+            }
+            Some("edit") => ProbeAnswer::reply(json!({ "kind": "value", "value": "done" })),
+            _ => ProbeAnswer::unexpected(),
+        }
+    }
+
+    fn delay(&self, method: &str, params: &Value) -> Duration {
+        let pause = if replay_probe(method, params) {
+            let probe = self.probes.fetch_add(1, Ordering::Relaxed) + 1;
+            matches!(self.pause, Pause::Probe(at) if at == probe)
+        } else {
+            matches!(self.pause, Pause::Yield)
+                && method == "Runtime.evaluate"
+                && params["expression"]
+                    .as_str()
+                    .is_some_and(|js| js.contains("o.yieldInput("))
+        };
+        if pause {
+            self.pending.notify_one();
+            return Duration::from_millis(100);
+        }
+        Duration::ZERO
+    }
+
+    fn cdp_reply(&self, method: &str, params: &Value) -> Option<Value> {
+        if replay_probe(method, params) {
+            return Some(json!({ "result": { "type": "boolean", "value": true } }));
+        }
+        if method == "Input.dispatchKeyEvent" {
+            self.keys
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(format!(
+                    "{} {}",
+                    params["type"].as_str()?,
+                    params["code"].as_str()?
+                ));
+        }
+        None
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn takeover_during_a_replay_probe_or_escape_yield_stops_the_next_key() -> TestResult {
+    for (name, key, pause, already_sent) in [
+        ("keyboard.press", "a", Pause::Probe(1), false),
+        ("keyboard.type", "é", Pause::Probe(1), false),
+        ("locator.press", "a", Pause::Probe(1), false),
+        ("locator.press", "a", Pause::Probe(2), true),
+        ("keyboard.press", "Shift+A", Pause::Probe(2), true),
+        ("keyboard.press", "Shift", Pause::Probe(2), true),
+        ("keyboard.press", "Escape", Pause::Yield, false),
+        ("locator.press", "Escape", Pause::Yield, true),
+    ] {
+        let tab = ScriptedTab::new(KeyboardPage {
+            pause,
+            probes: AtomicUsize::default(),
+            pending: Notify::new(),
+            keys: StdMutex::default(),
+        });
+        let mut run = ScriptedRun::over(&tab).await?;
+        run.playwright.enable_replay_protection();
+        if matches!(pause, Pause::Yield) {
+            run.env.overlay_session = Some(
+                run.playwright
+                    .browser()
+                    .protocol_session(tab.session_for(SCRIPTED_MAIN)),
+            );
+        }
+        let op = Op::from_name(name).ok_or("missing keyboard operation")?;
+        let args = match name {
+            "locator.press" => {
+                json!({ "target": { "$neo": "locator", "page": run.page, "frame": null,
+                "chunks": [{ "parts": [{ "name": "css", "body": "input", "source": "input" }] }],
+                "display": "locator('input')" }, "strict": "strict", "key": key, "noWaitAfter": true })
+            }
+            "keyboard.type" => json!({ "page": run.page, "text": key, "delay": 10 }),
+            _ => json!({ "page": run.page, "key": key }),
+        };
+        let press = run.playwright.invoke(&run.env, op, args);
+        tokio::pin!(press);
+        tokio::select! {
+            answer = &mut press => panic!("{name} missed {pause:?}: {answer:?}"),
+            () = tab.script().pending.notified() => {}
+        }
+        assert_eq!(tab.slowed_in_flight(), 1);
+        run.env.refuse_rechecks(Some(Refusal {
+            owner: ErrorOwner::Host,
+            code: "owner_has_control".to_owned(),
+            message: "tab is held".to_owned(),
+            host_code: None,
+        }));
+        let refused = press.await.err().ok_or("takeover must stop the press")?;
+        assert_eq!(refused.code(), "owner_has_control", "{name} {pause:?}");
+        assert_eq!(tab.sent("Input.insertText"), 0, "{name} {pause:?}");
+        assert_eq!(
+            run.env.calls().contains(&EnvCall::MarkSent),
+            already_sent,
+            "{name} {pause:?}"
+        );
+        if key == "Escape" {
+            assert_eq!(tab.script().probes.load(Ordering::Relaxed), 0);
+        }
+        if matches!(key, "Shift" | "Shift+A") {
+            run.env.refuse_rechecks(None);
+            run.playwright
+                .invoke(&run.env, op, json!({ "page": run.page, "key": "Escape" }))
+                .await?;
+            assert_eq!(
+                *tab.script()
+                    .keys
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner),
+                [
+                    "rawKeyDown ShiftLeft",
+                    "keyUp ShiftLeft",
+                    "rawKeyDown Escape",
+                    "keyUp Escape"
+                ]
+            );
+        } else {
+            assert_eq!(tab.sent("Input.dispatchKeyEvent"), 0, "{name} {pause:?}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn abort_during_a_replay_probe_withholds_pictures_without_sending_input() -> TestResult {
+    let tab = ScriptedTab::new(KeyboardPage {
+        pause: Pause::Probe(1),
+        probes: AtomicUsize::default(),
+        pending: Notify::new(),
+        keys: StdMutex::default(),
+    });
+    let run = ScriptedRun::over(&tab).await?;
+    run.playwright.enable_replay_protection();
+    let op = Op::from_name("keyboard.press").ok_or("missing keyboard.press")?;
+    let press = run
+        .playwright
+        .invoke(&run.env, op, json!({ "page": run.page, "key": "a" }));
+    tokio::pin!(press);
+    tokio::select! {
+        answer = &mut press => panic!("no replay probe: {answer:?}"),
+        () = tab.script().pending.notified() => {}
+    }
+    run.env.abort("cancelled during target check");
+    let aborted = press.await.err().ok_or("abort must stop the press")?;
+    assert_eq!(aborted.error_code(), Some(ErrorCode::Aborted));
+    assert!(run.playwright.withholds_replay(run.page.tab()));
+    assert!(!run.env.calls().contains(&EnvCall::MarkSent));
+    assert_eq!(tab.sent("Input.dispatchKeyEvent"), 0);
+    Ok(())
+}
 
 /// Each recorded input event as `method type`.
 fn events(recording: &Recording) -> Vec<String> {

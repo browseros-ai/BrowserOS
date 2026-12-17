@@ -8702,7 +8702,8 @@ ${value.stack}`;
 
   // crates/neo-sdk/neo-playwright-js/src/probe/browseros-ui.ts
   var BROWSEROS_UI_HOSTS = new Set([
-    "browseros-neo-takeover"
+    "browseros-neo-takeover",
+    "browseros-agent-overlay"
   ]);
   function isBrowserOSUi(element) {
     return BROWSEROS_UI_HOSTS.has(element.localName);

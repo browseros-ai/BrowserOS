@@ -1,7 +1,7 @@
 /**
- * Behavioral contract for the Rust server's `/mcp` surface. Every case drives
- * the production entrypoint over real HTTP with a real BrowserOS attached and
- * asserts observable tool behavior only.
+ * Behavioral contract for the Rust server over HTTP and stdio with BrowserOS
+ * attached. The Pursue case uses the same router with a local billing gateway
+ * and decisions worker.
  *
  * Cases run sequentially against one suite-owned browser profile. The runner
  * closes tabs between cases, including tabs opened by scripts that fail.
@@ -38,14 +38,36 @@ export interface ContractCase {
   run(ctx: CaseContext): Promise<void>
 }
 
+import { browserCases } from './cases-browser'
+import { browserTakeover } from './cases-browser-takeover'
+import { coverageCases } from './cases-coverage'
+import { desktopCases } from './cases-desktop'
+import { embeddedCases } from './cases-embedded'
+import { helpCases } from './cases-help'
+import { journalCases } from './cases-journal'
 import { neoRunCases } from './cases-neo-run'
+import { overlayCases } from './cases-overlay'
 import { playwrightRunCases } from './cases-playwright-run'
-import { recipeCases } from './cases-recipes'
+import { pursueInputCases } from './cases-pursue'
+import { resaveCases } from './cases-skill-resave'
+import { skillCases } from './cases-skills'
 import { transportCases } from './cases-transport'
+import { savedProseRollback } from './cases-ultrafast'
 
 export const contractCases: ContractCase[] = [
-  ...recipeCases,
+  ...browserCases,
   ...transportCases,
+  ...helpCases,
+  ...journalCases,
+  ...skillCases,
+  ...resaveCases,
+  savedProseRollback,
   ...neoRunCases,
+  ...embeddedCases,
+  ...overlayCases,
+  browserTakeover,
   ...playwrightRunCases,
+  ...desktopCases,
+  ...pursueInputCases,
+  ...coverageCases,
 ]

@@ -3,8 +3,18 @@ use crate::{
     error::{AppError, AppResult, IoPath},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use futures_util::future::BoxFuture;
 use std::{path::PathBuf, sync::Arc};
-use tokio::fs;
+use tokio::{fs, sync::oneshot};
+
+pub type PendingJpeg = BoxFuture<'static, Option<Vec<u8>>>;
+
+/// Either the audit insert or the SDK camera can finish first. If either
+/// producer drops its sender there is nothing to attach.
+pub struct StepPicture {
+    pub row: oneshot::Receiver<i64>,
+    pub jpeg: PendingJpeg,
+}
 
 #[derive(Clone)]
 pub struct ScreenshotService {
@@ -64,6 +74,41 @@ impl ScreenshotService {
         fs::write(&path, bytes).await.with_path(path)
     }
 
+    /// One background task per run. Camera work and file writes stay out of
+    /// both the run reply and the audit actor's session flush.
+    pub fn attach_steps(self: &Arc<Self>, session: String, pictures: Vec<StepPicture>) {
+        if pictures.is_empty() {
+            return;
+        }
+        let service = Arc::clone(self);
+        tokio::spawn(async move {
+            for picture in pictures {
+                let Ok(row) = picture.row.await else {
+                    continue;
+                };
+                let Some(bytes) = picture.jpeg.await else {
+                    continue;
+                };
+                if let Err(error) = service.attach(&session, row, &bytes).await {
+                    tracing::warn!(%error, row, "step screenshot attachment failed");
+                }
+            }
+        });
+    }
+
+    async fn attach(&self, session: &str, row: i64, bytes: &[u8]) -> AppResult<()> {
+        let result = async {
+            self.write(session, row, bytes).await?;
+            self.audit_log.mark_session_screenshot(session, row).await
+        }
+        .await;
+        // A retention sweep can delete the session while the picture is in flight.
+        if !matches!(result, Ok(true)) {
+            let _ = fs::remove_file(self.path_for(session, row)).await;
+        }
+        result.map(|_| ())
+    }
+
     #[must_use]
     pub fn path_for(&self, session_id: &str, screenshot_id: i64) -> PathBuf {
         self.root
@@ -84,6 +129,20 @@ fn safe_session_key(session_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::safe_session_key;
+
+    #[tokio::test]
+    async fn a_picture_without_a_live_dispatch_leaves_no_file() -> anyhow::Result<()> {
+        use crate::db::{AuditLog, Database};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir()?;
+        let db = Database::open(dir.path().join("audit.db")).await?;
+        let service =
+            super::ScreenshotService::new(dir.path().join("shots"), Arc::new(AuditLog::new(db)));
+        service.attach("expired", 1, &[1, 2, 3]).await?;
+        assert!(!service.path_for("expired", 1).exists());
+        Ok(())
+    }
 
     #[test]
     fn session_storage_key_is_one_path_safe_segment() {

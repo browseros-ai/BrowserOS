@@ -24,6 +24,8 @@ const MAX_CODE_BYTES: usize = 64 * 1024;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JournalEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialect: Option<super::store::Dialect>,
     pub dispatch_id: String,
     pub at: i64,
     pub duration_ms: i64,
@@ -69,6 +71,7 @@ impl JournalEntry {
             .and_then(Value::as_str)
             .map(|error| trim(error, MAX_LOG_BYTES));
         Self {
+            dialect: None,
             dispatch_id,
             at,
             duration_ms,

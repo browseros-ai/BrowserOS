@@ -13,6 +13,7 @@ use browseros_decide::drive::{ActError, Driver, Move, Performed};
 use browseros_decide::gate::Handback;
 use browseros_decide::offer::{Destination, NamedValue};
 use browseros_decide::pursue::{Oracle, Status, Stuck, advance, advance_writing};
+use browseros_decide::report::tell;
 use browseros_decide::run::{Budget, Offered, Run};
 use browseros_decide::view::{Control, ControlState, PageView};
 use browseros_decide::vocabulary::{How, Operation};
@@ -202,6 +203,10 @@ fn page(url: &str, fingerprint: u64, controls: Vec<Control>) -> PageView {
 /// A browser that does what it is told, and records it.
 struct Fake {
     page: RefCell<PageView>,
+    stopped: Cell<bool>,
+    refusal: Cell<Option<ActError>>,
+    page_after_lost_reply: Cell<Option<PageView>>,
+    stop_during_action: bool,
     ran: RefCell<Vec<Move>>,
     /// How many times the loop read the page.
     observed: RefCell<usize>,
@@ -225,6 +230,10 @@ impl Fake {
     fn new(page: PageView) -> Self {
         Self {
             page: RefCell::new(page),
+            stopped: Cell::new(false),
+            refusal: Cell::new(None),
+            page_after_lost_reply: Cell::new(None),
+            stop_during_action: false,
             ran: RefCell::new(Vec::new()),
             observed: RefCell::new(0),
             pending: RefCell::new(None),
@@ -285,7 +294,7 @@ impl Fake {
 
 impl Driver for Fake {
     fn stopped(&self) -> bool {
-        false
+        self.stopped.get()
     }
 
     async fn observe(&self) -> Result<PageView, String> {
@@ -306,7 +315,20 @@ impl Driver for Fake {
     }
 
     async fn perform(&self, act: &Move) -> Result<Performed, ActError> {
+        if self.stopped() {
+            return Err(ActError::Unreachable("cancelled".into()));
+        }
+        if let Some(error) = self.refusal.take() {
+            return Err(error);
+        }
         self.ran.borrow_mut().push(act.clone());
+        if let Some(page) = self.page_after_lost_reply.take() {
+            self.page.replace(page);
+            return Err(ActError::Unreachable("reply lost".into()));
+        }
+        if self.stop_during_action {
+            self.stopped.set(true);
+        }
         match act {
             Move::Act(decision) => {
                 let aimed = decision.target.clone().unwrap_or_default();
@@ -356,6 +378,292 @@ impl Driver for Fake {
 
 fn run_for(goal: &str) -> Run {
     Run::new(goal, Budget::default())
+}
+
+struct StopOnLastChoice<'a> {
+    oracle: Scripted,
+    driver: &'a Fake,
+}
+
+impl Oracle for StopOnLastChoice<'_> {
+    async fn ask_within(
+        &self,
+        state: &serde_json::Value,
+        questions: &BTreeMap<String, Question>,
+        budget: Duration,
+    ) -> Result<Response, JevError> {
+        let response = self.oracle.ask_within(state, questions, budget).await?;
+        if self.oracle.turns.borrow().is_empty() {
+            self.driver.stopped.set(true);
+        }
+        Ok(response)
+    }
+}
+
+fn click(reference: &str) -> Vec<(&'static str, RawAnswer)> {
+    vec![
+        ("operation", choice("ACT", 0.95)),
+        ("act_how", choice("CLICK", 0.95)),
+        ("target", choice(reference, 0.95)),
+    ]
+}
+
+#[tokio::test]
+async fn story_of_a_click_cancelled_before_dispatch() {
+    let driver = Fake::new(page(
+        "https://example.test/",
+        1,
+        vec![control("e1", "link", "Next page")],
+    ));
+    let oracle = StopOnLastChoice {
+        oracle: Scripted::new(vec![click("e1")]),
+        driver: &driver,
+    };
+    let outcome = advance(&oracle, &driver, run_for("open the next page")).await;
+    let told = tell(&outcome);
+    assert!(driver.ran().is_empty());
+    assert_eq!(outcome.status, Status::Cancelled);
+    assert_eq!(told.actions, 0);
+    assert!(told.said.starts_with("It took no action"));
+    assert_eq!(
+        told.story,
+        ["chose to click Next page, but did not because the run was stopped"]
+    );
+}
+
+#[tokio::test]
+async fn story_of_a_refused_fill_followed_by_a_successful_fill() {
+    let driver = Fake::new(page(
+        "https://example.test/",
+        1,
+        vec![
+            control("e1", "textbox", "First field"),
+            control("e2", "textbox", "Second field"),
+        ],
+    ));
+    driver
+        .refusal
+        .set(Some(ActError::NotOffered(Operation::Act)));
+    let fill = |reference| {
+        vec![
+            ("operation", choice("ACT", 0.95)),
+            ("act_how", choice("FILL", 0.95)),
+            ("target", choice(reference, 0.95)),
+            ("fill_value", choice("term", 0.95)),
+        ]
+    };
+    let oracle = Scripted::new(vec![
+        fill("e1"),
+        fill("e2"),
+        vec![("operation", choice("DONE", 0.95))],
+    ]);
+    let run = run_for("fill the form").offering(Offered {
+        values: vec![NamedValue::new("term", "orchids")],
+        ..Offered::default()
+    });
+    let told = tell(&advance(&oracle, &driver, run).await);
+    assert_eq!(driver.targets_acted_on(), ["e2"]);
+    assert_eq!(told.actions, 1);
+    assert_eq!(
+        told.story,
+        [
+            "chose to type into First field, but did not because the browser does not offer that action",
+            "typed \"orchids\" into Second field",
+            "said the goal was met",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_stop_keeps_earlier_steps_and_only_marks_the_pending_step_unsent() {
+    let driver = Fake::new(page(
+        "https://example.test/",
+        1,
+        vec![
+            control("e1", "button", "Start"),
+            control("e2", "button", "Review"),
+            control("e3", "button", "Save"),
+        ],
+    ));
+    let oracle = StopOnLastChoice {
+        oracle: Scripted::new(vec![click("e1"), click("e2"), click("e3")]),
+        driver: &driver,
+    };
+    let told = tell(&advance(&oracle, &driver, run_for("save changes")).await);
+    assert_eq!(driver.targets_acted_on(), ["e1", "e2"]);
+    assert_eq!(told.actions, 2);
+    assert_eq!(
+        told.story,
+        [
+            "clicked Start",
+            "clicked Review",
+            "chose to click Save, but did not because the run was stopped",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_stop_in_flight_or_an_error_after_dispatch_leaves_the_click_unconfirmed() {
+    for error in [
+        None,
+        Some(ActError::Refused("synthetic private detail".into())),
+        Some(ActError::GoneOrCovered("synthetic private detail".into())),
+        Some(ActError::Unreachable("synthetic private detail".into())),
+    ] {
+        let mut driver = Fake::new(page(
+            "https://example.test/",
+            1,
+            vec![control("e1", "button", "Save")],
+        ));
+        driver.stop_during_action = error.is_none();
+        driver.refusal.set(error);
+        let oracle = Scripted::new(vec![click("e1")]);
+        let mut run = run_for("save changes");
+        run.budget.max_steps = 1;
+        let told = tell(&advance(&oracle, &driver, run).await);
+        if driver.stop_during_action {
+            assert_eq!(told.status, "cancelled");
+            assert_eq!(driver.targets_acted_on(), ["e1"]);
+        }
+        assert_eq!(told.actions, 0);
+        assert!(told.said.contains("tried to click Save"), "{}", told.said);
+        assert!(!told.said.contains("no action"));
+        assert!(!told.said.contains("synthetic private detail"));
+        assert_eq!(
+            told.story,
+            [
+                "tried to click Save, but the browser did not confirm it. It may or may not have happened. Read the page before trying again",
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+async fn details_does_not_get_credit_for_an_earlier_cart_change() {
+    for lost_reply in [false, true] {
+        let driver = Fake::new(cart(0)).swallowing(&["e2"]);
+        let first = if lost_reply {
+            driver.page_after_lost_reply.set(Some(cart(1)));
+            "tried to click Add, but the browser did not confirm it. It may or may not have happened. Read the page before trying again"
+        } else {
+            driver
+                .refusal
+                .set(Some(ActError::NotOffered(Operation::Act)));
+            "chose to click Add, but did not because the browser does not offer that action"
+        };
+        let oracle = Scripted::new(vec![click("e1"), click("e2")]);
+        let mut run = run_for("view cart details");
+        run.budget.max_steps = 2;
+
+        let outcome = advance(&oracle, &driver, run).await;
+        let told = tell(&outcome);
+        assert_eq!(told.story, [first, "clicked Details"]);
+        assert_eq!(told.actions, 1);
+        assert_eq!(told.changed, 0);
+        assert_eq!(outcome.trail[0].target.as_deref(), Some("e2"));
+        assert!(!outcome.trail[0].page_changed);
+        assert!(outcome.trail[0].moved.is_empty());
+    }
+}
+
+fn cart(count: u64) -> PageView {
+    page(
+        "https://example.test/",
+        count + 1,
+        vec![
+            control("e1", "button", "Add"),
+            control("e2", "button", "Details"),
+            control("e3", "button", &format!("Cart {count}")),
+        ],
+    )
+}
+
+#[tokio::test]
+async fn a_changed_cart_does_not_trigger_a_second_add_after_a_lost_reply() {
+    let driver = Fake::new(cart(0));
+    driver.page_after_lost_reply.set(Some(cart(1)));
+    let oracle = Scripted::new(vec![click("e1"), click("e1")]);
+    let mut run = run_for("add to cart");
+    run.budget.max_steps = 2;
+
+    let told = tell(&advance(&oracle, &driver, run).await);
+    assert_eq!(driver.targets_acted_on(), ["e1"]);
+    assert_eq!(told.actions, 0);
+    assert_eq!(told.changed, 0);
+    assert!(told.story[0].starts_with("tried to click Add"));
+    assert!(told.story[1].contains("set aside"));
+}
+
+#[tokio::test]
+async fn a_held_page_and_a_repeated_target_each_explain_why_nothing_was_sent() {
+    let driver = Fake::new(page(
+        "https://example.test/",
+        1,
+        vec![
+            control("e1", "button", "Start"),
+            control("e2", "button", "Save"),
+        ],
+    ));
+    driver
+        .refusal
+        .set(Some(ActError::NotSent("a person took over the page")));
+    let oracle = Scripted::new(vec![click("e1"), click("e2"), click("e2")]);
+    let mut run = run_for("save changes");
+    run.budget.max_steps = 3;
+    let told = tell(&advance(&oracle, &driver, run).await);
+    assert_eq!(driver.targets_acted_on(), ["e2"]);
+    assert_eq!(told.actions, 1);
+    assert_eq!(
+        told.story,
+        [
+            "chose to click Start, but did not because a person took over the page",
+            "clicked Save",
+            "chose to click Save, but did not because the control was chosen twice and set aside",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_move_that_cannot_be_built_leaves_the_field_alone() {
+    let driver = Fake::new(page(
+        "https://example.test/",
+        1,
+        vec![control("e1", "textbox", "Search")],
+    ));
+    let oracle = Scripted::new(vec![
+        vec![
+            ("operation", choice("ACT", 0.95)),
+            ("act_how", choice("FILL", 0.95)),
+            ("target", choice("e1", 0.95)),
+            ("fill_value", choice("unknown", 0.95)),
+        ],
+        vec![("operation", choice("BLOCKED", 0.95))],
+    ]);
+    let told = tell(&advance(&oracle, &driver, run_for("find the form")).await);
+    assert!(driver.ran().is_empty());
+    assert_eq!(told.actions, 0);
+    assert_eq!(
+        told.story,
+        [
+            "chose to type into Search, but did not because the move could not be built",
+            "said nothing on this page could do it",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_wait_past_the_limit_is_not_an_action() {
+    let driver = Fake::new(page("https://example.test/", 1, vec![]));
+    let mut run = run_for("wait for the form");
+    run.waits = browseros_decide::run::WAIT_LIMIT;
+    let oracle = Scripted::new(vec![vec![("operation", choice("WAIT", 0.95))]]);
+    let told = tell(&advance(&oracle, &driver, run).await);
+    assert!(driver.ran().is_empty());
+    assert_eq!(told.actions, 0);
+    assert_eq!(
+        told.story,
+        ["chose to wait for the page, but did not because the run reached its wait limit"]
+    );
 }
 
 /// The Wikipedia case. The highest ranked link sat inside an image caption
@@ -876,6 +1184,12 @@ async fn a_run_stops_moving_between_pages_after_its_limit() {
 
     let outcome = advance(&oracle, &driver, run).await;
 
+    let told = tell(&outcome);
+    assert_eq!(told.actions, 3);
+    assert_eq!(
+        told.story[3],
+        "chose to navigate to the_other_page, but did not because the run reached its navigation limit"
+    );
     assert!(
         matches!(outcome.status, Status::Blocked(_)),
         "ended as {:?}",

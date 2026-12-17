@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
-use browseros_core::{ProtocolSession, TabId};
+use browseros_core::{CoreError, ProtocolSession, TabId};
 use neo_trace::ErrorOwner;
 use tokio::runtime::Handle;
 
@@ -267,7 +267,7 @@ impl<'a> EntryRun<'a> {
         input
             .send_planned(sent, self.scope, planned, steps)
             .await
-            .map_err(|failure| self.stop(burst_code(&failure)))
+            .map_err(|failure| self.burst_stop(&failure))
     }
 
     /// One box: the focus step, the typing, the read-back.
@@ -506,9 +506,8 @@ impl<'a> EntryRun<'a> {
         let burst = input
             .send_planned_on(sent, self.scope, planned, steps, session)
             .await;
-        // On the wire once sent, whatever its reply.
-        self.set_typed(at, text.char_count());
-        burst.map_err(|failure| self.stop(burst_code(&failure)))
+        self.record_typed(input, at, text.char_count());
+        burst.map_err(|failure| self.burst_stop(&failure))
     }
 
     /// Key by key: before each key the host's rules and the focus, and before the last key
@@ -561,8 +560,8 @@ impl<'a> EntryRun<'a> {
             let burst = input
                 .send_planned_on(sent, self.scope, planned, steps, session)
                 .await;
-            self.set_typed(at, index + 1);
-            burst.map_err(|failure| self.stop(burst_code(&failure)))?;
+            self.record_typed(input, at, index + 1);
+            burst.map_err(|failure| self.burst_stop(&failure))?;
         }
         Ok(seen)
     }
@@ -708,12 +707,23 @@ impl<'a> EntryRun<'a> {
         input
             .send_planned_on(sent, self.scope, planned, steps, session)
             .await
-            .map_err(|failure| self.stop(burst_code(&failure)))
+            .map_err(|failure| self.burst_stop(&failure))
     }
 
-    fn set_typed(&mut self, at: usize, count: usize) {
-        if let Some(typed) = self.typed.get_mut(at) {
+    /// The first event carries the text. A refusal before key-up still counts the key-down.
+    fn record_typed(&mut self, input: &PageInput, at: usize, count: usize) {
+        if input.private_burst_dispatched()
+            && let Some(typed) = self.typed.get_mut(at)
+        {
             *typed = count;
+        }
+    }
+
+    fn burst_stop(&self, failure: &input::BurstFailure) -> Stop {
+        match failure {
+            input::BurstFailure::Refused(error) => self.refused(error),
+            input::BurstFailure::Expired => self.stop(EntryCode::RunTimeout),
+            input::BurstFailure::Cdp(error) => self.stop(burst_code(error)),
         }
     }
 
@@ -806,15 +816,12 @@ fn decode(value: serde_json::Value) -> Option<PrivateAnswer> {
     serde_json::from_value(value).ok()
 }
 
-fn burst_code(failure: &input::BurstFailure) -> EntryCode {
-    match failure {
-        input::BurstFailure::Expired => EntryCode::RunTimeout,
-        input::BurstFailure::Cdp(error) => match ErrorCode::from_core(error) {
-            ErrorCode::TargetClosed => EntryCode::TargetClosed,
-            ErrorCode::TargetCrashed => EntryCode::TargetCrashed,
-            ErrorCode::BrowserDisconnected => EntryCode::BrowserDisconnected,
-            _ => EntryCode::Internal,
-        },
+fn burst_code(error: &CoreError) -> EntryCode {
+    match ErrorCode::from_core(error) {
+        ErrorCode::TargetClosed => EntryCode::TargetClosed,
+        ErrorCode::TargetCrashed => EntryCode::TargetCrashed,
+        ErrorCode::BrowserDisconnected => EntryCode::BrowserDisconnected,
+        _ => EntryCode::Internal,
     }
 }
 
@@ -945,15 +952,14 @@ mod tests {
     use neo_trace::ErrorOwner;
 
     use super::{PRIVATE_TAB_MESSAGE, PrivateTabs};
-    use crate::input::BurstFailure;
     use crate::private_entry::EntryCode;
 
     #[test]
     fn target_crashed_input_burst_retains_the_private_entry_diagnostic() {
-        let failure = BurstFailure::Cdp(CoreError::Cdp(CdpError::Protocol {
+        let failure = CoreError::Cdp(CdpError::Protocol {
             code: -32000,
             message: "Target crashed".to_owned(),
-        }));
+        });
         assert_eq!(super::burst_code(&failure), EntryCode::TargetCrashed);
     }
 

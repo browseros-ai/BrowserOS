@@ -19,7 +19,7 @@
 //! Answers travel on the writer's own command queue, behind whatever was sent before them, so a
 //! flush after an answer finds it stored.
 
-use crate::{OperationId, TraceSink};
+use crate::{OperationId, ReplayPictures, ReplayWriter, TraceSink};
 use browseros_core::TabId;
 use std::fmt;
 use std::path::PathBuf;
@@ -32,16 +32,38 @@ use tokio::sync::mpsc;
 #[must_use]
 pub fn screenshot_queue() -> (ShotQueue, ShotJobs) {
     let (tx, rx) = mpsc::unbounded_channel();
-    (ShotQueue(tx), ShotJobs(rx))
+    (
+        ShotQueue {
+            jobs: tx,
+            replay: None,
+        },
+        ShotJobs(rx),
+    )
 }
 
 /// The writer's end of the queue.
-pub struct ShotQueue(mpsc::UnboundedSender<ShotJob>);
+pub struct ShotQueue {
+    jobs: mpsc::UnboundedSender<ShotJob>,
+    replay: Option<ReplayPictures>,
+}
 
 impl ShotQueue {
+    /// Route pictures to a host instead of keeping files beside the SDK trace.
+    #[must_use]
+    pub fn for_replay(mut self, pictures: ReplayPictures) -> Self {
+        self.replay = Some(pictures);
+        self
+    }
+
     /// Hands `job` to the camera. A camera that is gone drops it, which answers `Dropped`.
-    pub(crate) fn send(&self, job: ShotJob) {
-        drop(self.0.send(job));
+    pub(crate) fn send(&self, mut job: ShotJob) {
+        if let Some(pictures) = &self.replay {
+            let Some(writer) = pictures.register(job.op) else {
+                return;
+            };
+            job.answer.replay = Some(writer);
+        }
+        drop(self.jobs.send(job));
     }
 }
 
@@ -82,6 +104,8 @@ pub enum Shot {
         /// Its size, which the disk cap counts.
         bytes_len: u64,
     },
+    /// The host owns the JPEG. The trace has no file to retain or expire.
+    Transferred,
     /// No picture: too many newer jobs waited on its tab, the tab closed, or the capture failed
     /// or timed out on every attempt. Nothing was written, and the operation keeps no screenshot.
     Dropped,
@@ -97,6 +121,7 @@ pub struct ShotAnswer {
     op: OperationId,
     /// `None` once answered.
     sink: Option<TraceSink>,
+    replay: Option<ReplayWriter>,
 }
 
 impl ShotAnswer {
@@ -104,7 +129,13 @@ impl ShotAnswer {
         Self {
             op,
             sink: Some(sink),
+            replay: None,
         }
+    }
+
+    /// The embedded host takes the JPEG directly. Standalone jobs use their file path.
+    pub fn replay(&mut self) -> Option<ReplayWriter> {
+        self.replay.take()
     }
 
     /// Reports what became of the job.

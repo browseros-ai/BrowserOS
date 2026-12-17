@@ -35,6 +35,7 @@ pub(crate) async fn stamp(request: Request, next: Next) -> Response {
 }
 
 /// Stamps a response made outside the router: the host auth's refusals, which never reach it.
+#[cfg(unix)]
 pub(crate) fn stamp_alone(response: Response) -> Response {
     finish(response, Ulid::new())
 }

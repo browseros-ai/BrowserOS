@@ -2,7 +2,7 @@
 use std::future;
 use std::future::{Future, IntoFuture};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::{fmt, io};
 
@@ -11,27 +11,26 @@ use browseros_core::NativeCapabilities;
 use neo_captcha::CaptchaSolver;
 use neo_captcha::config::{CAPSOLVER_KEY_FILE_ENV, TWOCAPTCHA_KEY_FILE_ENV};
 use neo_http::Settings;
-use neo_telemetry::{Telemetry, TelemetryError, Vocabulary};
-use neo_trace::{
-    EpochMillis, RedactionLimits, Redactor, RetentionPolicy, RunOutputs, ShotJobs, TraceError,
-    TraceSink, TraceStore, WriterConfig,
-};
+use neo_telemetry::{Telemetry, Vocabulary};
+use neo_trace::{RedactionLimits, Redactor, ShotJobs, TraceSink, TraceStore, WriterConfig};
 use tokio::net::TcpListener;
-use tokio::runtime::{Builder, Runtime};
+use tokio::runtime::Runtime;
 use tokio::signal::unix::SignalKind;
 use tokio::sync::broadcast;
-use tokio::time::MissedTickBehavior;
-use tokio::{fs, signal, time};
+use tokio::{signal, time};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, info, warn};
+use tracing::{error, info, warn};
 
-use crate::browser::{BrowserLink, NeoTab, OpenFor, OpenIntent, TabEvent, TabRegistry};
-use crate::builtins::{self, BuiltinDeps, CaptchaClaims, PlaywrightFacade, TabJanitor};
+use crate::app_runtime::{self, HolderTracking, StartError};
+use crate::browser::{BrowserLink, OpenFor, TabEvent, TabRegistry};
+use crate::builtins::{
+    self, BuiltinDeps, PageClaims, PicturePrivacy, PlaywrightFacade, TabJanitor,
+};
 use crate::config::{AppConfig, Defaults, HostedMode, JEV_ENABLED_ENV, JEV_KEY_FILE_ENV};
 use crate::dispatch::{Dispatcher, ErrorCode, Observer, RegistryBuilder};
 use crate::host::{
     AgentFront, FillLedger, FillService, FillServiceParts, FilledTabs, HolderFeed, HostApi,
-    HostHolds, HostInputs, TabHolders, TakeoverLock,
+    HostHolds, HostInputs, TakeoverLock,
 };
 use crate::http::agent_router;
 use crate::mcp::McpServer;
@@ -144,58 +143,11 @@ pub struct App {
     store: TraceStore,
 }
 
-/// Why Neo could not start or keep serving. `main` maps `PortInUse` to exit 2 and everything
-/// else to exit 1.
-#[derive(Debug, thiserror::Error)]
-pub enum StartError {
-    /// Another process holds the agent port. Chromium reads exit 2 as "relaunch on the next
-    /// port", so only this failure may produce it.
-    #[error("the agent port {0} is in use")]
-    PortInUse(SocketAddr),
-    /// The built-in SDK methods did not register because a name was duplicated:
-    /// a programming error, which the first test that starts the app catches.
-    #[error("the SDK method set: {0}")]
-    Methods(String),
-    /// The trace store could not be opened, even fresh.
-    #[error("trace store: {0}")]
-    Trace(#[from] TraceError),
-    /// A usable host token is configured, but its socket could not be bound.
-    #[error("host socket: {0}")]
-    HostSocket(String),
-    /// Telemetry could not be built from its startup config (`EnvConfig::telemetry`).
-    #[error("telemetry: {0}")]
-    Telemetry(#[from] TelemetryError),
-    /// Binding, serving or installing the signal handler failed.
-    #[error("{0}")]
-    Io(#[from] io::Error),
-}
-
 impl App {
-    /// The hosted stack shares trace recovery with the sidecar, without binding its listeners.
-    #[cfg(feature = "hosted-run")]
-    pub(crate) async fn hosted_trace(directory: &Path) -> Result<TraceStore, StartError> {
-        open_trace(directory).await
-    }
-
-    /// The same idle-tab janitor and retention schedule, owned by the hosted runtime.
-    #[cfg(feature = "hosted-run")]
-    pub(crate) async fn hosted_housekeeping(
-        janitor: TabJanitor,
-        trace: TraceSink,
-        outputs: RunOutputs,
-        settings: Settings,
-        shutdown: CancellationToken,
-    ) {
-        housekeeping(janitor, trace, outputs, settings, shutdown).await;
-    }
-
     /// The tokio runtime Neo runs on: multi-thread, with `Defaults::WORKER_STACK_BYTES` worker
     /// stacks, because a run nests QuickJS and the SDK call chain on one worker.
     pub fn runtime() -> io::Result<Runtime> {
-        Builder::new_multi_thread()
-            .enable_all()
-            .thread_stack_size(Defaults::WORKER_STACK_BYTES)
-            .build()
+        app_runtime::app_runtime()
     }
 
     /// Starts Neo against Chromium's CDP port (`ports.cdp`).
@@ -248,7 +200,7 @@ impl App {
             .map_err(|error| bind_error(address, error))?;
         log_startup(&config, address);
 
-        let store = open_trace(&config.env.trace_dir()).await?;
+        let store = app_runtime::open_trace(&config.env.trace_dir()).await?;
         let (trace, screenshots) = start_trace(&store);
         // The process's one telemetry handle, built before anything that reports to it: the tab
         // registry counts tabs from the browser link's first listing, and the host API's
@@ -285,14 +237,8 @@ impl App {
         // Which task holds which tab, kept across a restart of Neo's server: every change of the
         // task book goes to the file from now on, and once the link first connects the book takes
         // back the saved tabs the browser still has. Runs start only after that (`RunService`).
-        let holders = TabHolders::open(&config.env.trace_dir()).await;
-        let (holder_feed, holder_notes) = HolderFeed::channel();
-        tabs.set_book_sink(Arc::clone(&holder_feed) as _);
-        tokio::spawn(Arc::clone(&holders).keep(
-            Arc::clone(&browser),
-            Arc::clone(&tabs),
-            holder_notes,
-        ));
+        let HolderTracking { holders, feed } =
+            app_runtime::track_holders(&config.env.trace_dir(), &browser, &tabs).await;
         // Armed by the host API with the owner's screen and views, beside the takeover lock.
         let front = Arc::new(AgentFront::default());
         // Read back before the facade starts, which marks its tabs before any op runs.
@@ -306,10 +252,10 @@ impl App {
             matches!(&config.env.hosted_mode, HostedMode::On),
             Arc::clone(&front),
             config.file_access(settings.clone()),
-            Some(Arc::clone(&filled)),
+            Some(PicturePrivacy::PrivateFills(Arc::clone(&filled))),
         );
 
-        let claims = Arc::new(CaptchaClaims::default());
+        let claims = Arc::new(PageClaims::default());
         let mut methods = RegistryBuilder::default();
         // One solver for the process: its paid-task budget and page reservations are its own.
         let deps = BuiltinDeps {
@@ -339,7 +285,7 @@ impl App {
             Observer::new(Arc::clone(&playwright) as _),
         ));
         let shutdown = CancellationToken::new();
-        let blank_tab = keep_blank_tab(
+        let blank_tab = app_runtime::keep_blank_tab(
             &browser,
             &tabs,
             &store,
@@ -386,7 +332,7 @@ impl App {
             Some(blank_tab),
             shutdown.clone(),
         ));
-        tokio::spawn(housekeeping(
+        tokio::spawn(app_runtime::housekeeping(
             TabJanitor::new(
                 dispatcher,
                 Arc::clone(&browser),
@@ -404,7 +350,7 @@ impl App {
             router: agent_router(mcp, browser, Some(holders)),
             shutdown,
             trace,
-            holders: holder_feed,
+            holders: feed,
             telemetry,
             tabs,
             #[cfg(feature = "test-support")]
@@ -497,122 +443,11 @@ fn start_trace(store: &TraceStore) -> (TraceSink, ShotJobs) {
     (trace, screenshots)
 }
 
-/// Neo's blank tab (`NeoTab`), kept open for the process's life: every close first makes sure of
-/// it (`PlaywrightFacade::keep`), and a task follows the link's watch starts and its closes. The
-/// sidecar's alone: the Node-hosted embedding's host launched its own browser.
-fn keep_blank_tab(
-    browser: &Arc<BrowserLink>,
-    tabs: &Arc<TabRegistry>,
-    store: &TraceStore,
-    playwright: &Arc<PlaywrightFacade>,
-    holders: &Arc<TabHolders>,
-    shutdown: &CancellationToken,
-    attach: OpenIntent,
-) -> Arc<NeoTab> {
-    let blank_tab = NeoTab::new(Arc::clone(browser), Arc::clone(tabs), store.clone());
-    blank_tab.set_attach_intent(attach);
-    playwright.keep(Arc::clone(&blank_tab));
-    let follower = Arc::clone(&blank_tab);
-    let holders = Arc::clone(holders);
-    let shutdown = shutdown.clone();
-    tokio::spawn(async move {
-        // Not before the task book took back its saved tabs: until then the registry cannot
-        // tell a task's blank tab from a free one, and Neo's tab would adopt it. The follow
-        // starts from a fresh listing, so nothing it missed meanwhile is lost.
-        holders.ready().await;
-        follower.follow(shutdown).await;
-    });
-    blank_tab
-}
-
 /// Tells the trace writer what to record (`trace.screenshots`, `trace.valueBytes`, `trace.values`) now and after
 /// every change of the host's settings, before the change answers. The policy travels in the
 /// writer's own queue, so a change applies from the next operation that ends.
 fn follow_trace_policy(settings: &Settings, trace: TraceSink) {
     settings.watch(move |settings| trace.record_policy(settings.trace_policy()));
-}
-
-/// Neo's periodic upkeep, one task until `shutdown`: every [`Defaults::HOUSEKEEPING_EVERY`] the
-/// janitor closes idle agent tabs; every
-/// [`Defaults::TRACE_SWEEP_EVERY`] the trace writer deletes records past retention.
-///
-/// Both intervals fire once at start, so a Neo that restarts often still sweeps. A step that
-/// fails is logged and tried again on its next tick: none of them may take the process down,
-/// and none blocks a run. A sweep in progress at SIGTERM is dropped with the runtime; the
-/// store marks its run `interrupted` at the next start. Each step reads the host's settings as
-/// it starts (`tabs.idleCloseSeconds`, `trace.retentionSeconds`), so a change applies at its
-/// next tick, with no restart.
-async fn housekeeping(
-    janitor: TabJanitor,
-    trace: TraceSink,
-    outputs: RunOutputs,
-    settings: Settings,
-    shutdown: CancellationToken,
-) {
-    let mut upkeep = time::interval(Defaults::HOUSEKEEPING_EVERY);
-    let mut retention = time::interval(Defaults::TRACE_SWEEP_EVERY);
-    // A tick missed while a sweep waited on the browser is not worth catching up on.
-    upkeep.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    retention.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            () = shutdown.cancelled() => return,
-            _ = upkeep.tick() => {
-                if let Err(error) = outputs.expire_blobs(EpochMillis::now()).await {
-                    warn!(%error, "expired result blobs could not be removed; retrying next minute");
-                }
-                let now = time::Instant::now();
-                if let Some(run) = janitor.sweep(now).await {
-                    debug!(%run, "idle-tab sweep recorded");
-                }
-            }
-            _ = retention.tick() => {
-                let policy = RetentionPolicy {
-                    max_age: settings.trace_retention(),
-                    ..RetentionPolicy::default()
-                };
-                match trace.sweep(policy, EpochMillis::now()).await {
-                    Ok(swept) => debug!(?swept, "trace retention sweep"),
-                    Err(error) => warn!(%error, "the trace retention sweep failed; retrying on the next tick"),
-                }
-            }
-        }
-    }
-}
-
-/// Opens the trace store in `trace_dir` (`EnvConfig::trace_dir`), or, when the file does not open (a schema this build does not know, a corrupt
-/// file), moves it aside and opens a fresh one: Neo must not crash-loop on its own records. The
-/// old file is kept beside the new one for a human to look at.
-///
-/// A fresh store loses request history: a host retrying a `requestId` from before the
-/// replacement runs it again. Log that boundary for the operator before moving the old store.
-async fn open_trace(trace_dir: &Path) -> Result<TraceStore, StartError> {
-    let path = trace_dir.join("trace.db");
-    let store = match TraceStore::open(&path).await {
-        Ok(store) => store,
-        Err(error) => {
-            let aside = PathBuf::from(format!(
-                "{}.broken-{}",
-                path.display(),
-                EpochMillis::now().millis()
-            ));
-            error!(%error, path = %path.display(), aside = %aside.display(), "the trace store does not open; starting a fresh one. Its request ids are lost, so a requestId retried from before this start runs again");
-            fs::rename(&path, &aside).await?;
-            for suffix in ["-wal", "-shm"] {
-                let sidecar = PathBuf::from(format!("{}{suffix}", path.display()));
-                // Absent when SQLite never wrote one.
-                let _ = fs::remove_file(sidecar).await;
-            }
-            TraceStore::open(&path).await?
-        }
-    };
-    // Output recovery must not pass through the database replacement path: a failed file
-    // cleanup is not a corrupt trace and must never discard request history.
-    store
-        .outputs()
-        .restore_blob_expiries(EpochMillis::now())
-        .await?;
-    Ok(store)
 }
 
 /// Why the agent port did not bind. Only a taken port is `PortInUse`, which `main` exits 2 on.
@@ -718,7 +553,7 @@ mod housekeeping_tests {
     use neo_trace::{BlobId, EpochMillis, RunId};
     use tokio::{task, time};
 
-    use super::housekeeping;
+    use crate::app_runtime;
     use crate::builtins::TabJanitor;
     use crate::config::Defaults;
     use crate::host::HostHolds;
@@ -739,7 +574,7 @@ mod housekeeping_tests {
         // costs nothing then, so it is generous for GitHub's runners and a loaded machine (one
         // run in 1,600 missed 5 s with 200 copies running at once).
         let hang = Duration::from_secs(30);
-        let mut upkeep = Box::pin(housekeeping(
+        let mut upkeep = Box::pin(app_runtime::housekeeping(
             janitor,
             rig.sink.clone(),
             outputs.clone(),
@@ -853,7 +688,7 @@ mod storage_tests {
     use sqlx::Connection;
     use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 
-    use super::open_trace;
+    use crate::app_runtime;
 
     /// Compare logical contents: the setup connection's WAL checkpoint can change file bytes
     /// even when an unknown schema is refused without changing a row.
@@ -912,7 +747,7 @@ mod storage_tests {
 
         // Exercise the startup boundary: refuse the unknown schema, await close, preserve
         // the refused file, then start successfully on a fresh store.
-        let store = open_trace(directory.path()).await?;
+        let store = app_runtime::open_trace(directory.path()).await?;
         let aside = fs::read_dir(directory.path())?
             .collect::<Result<Vec<_>, _>>()?
             .into_iter()

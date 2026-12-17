@@ -410,6 +410,23 @@ impl AuditLog {
         Ok(())
     }
 
+    /// A late camera result must still belong to a live session. Start with
+    /// the conditional write so a concurrent audit insert cannot stale a read.
+    pub(crate) async fn mark_session_screenshot(&self, session: &str, id: i64) -> AppResult<bool> {
+        let txn = self.db.connection().begin().await?;
+        let updated = ToolDispatches::update_many()
+            .col_expr(tool_dispatches::Column::HasScreenshot, Expr::value(true))
+            .filter(tool_dispatches::Column::SessionId.eq(session))
+            .filter(tool_dispatches::Column::Id.eq(id))
+            .exec(&txn)
+            .await?;
+        if updated.rows_affected > 0 {
+            recompute_task(&txn, session).await?;
+        }
+        txn.commit().await?;
+        Ok(updated.rows_affected > 0)
+    }
+
     pub async fn mark_screenshot_without_projection(&self, dispatch_id: i64) -> AppResult<()> {
         mark_screenshot(self.db.connection(), dispatch_id).await
     }

@@ -364,8 +364,8 @@ export const outputCases: ContractCase[] = [
       expect(retrieved?.data).toBe(image.data)
       const pdf = await bytesOf(ctx, output.id, 'pdf.pdf')
       expect(pdf.subarray(0, 5).toString()).toBe('%PDF-')
-      expect(pdf.length).toBe(
-        output.parts.find((part) => part.name === 'pdf.pdf')?.bytes,
+      expect(output.parts.find((part) => part.name === 'pdf.pdf')?.bytes).toBe(
+        pdf.length,
       )
       expect(result.structuredContent?.value).toEqual({ done: true })
     },

@@ -3,6 +3,7 @@ use crate::{
     identity::{ClientIdentity, ConversationIdentity},
     ids::{ConvoId, DispatchId, SessionId},
 };
+use browseros_core::TabId;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
@@ -41,6 +42,7 @@ pub struct Session {
     operator_stop_requested: AtomicBool,
     task_declared: AtomicBool,
     pursue_handed_back: AtomicBool,
+    explicit_placements: Mutex<BTreeSet<TabId>>,
     cancel: CancellationToken,
     last_activity: Mutex<Instant>,
 }
@@ -52,6 +54,16 @@ struct DispatchState {
 }
 
 impl Session {
+    /// A script can ungroup a tab before its first ownership census. A native
+    /// group lookup cannot distinguish that choice from a newly opened tab.
+    pub(crate) async fn record_explicit_placement(&self, tabs: &[TabId]) {
+        self.explicit_placements.lock().await.extend(tabs);
+    }
+
+    pub(crate) async fn explicitly_placed(&self, tab: TabId) -> bool {
+        self.explicit_placements.lock().await.contains(&tab)
+    }
+
     #[must_use]
     pub fn new(
         id: SessionId,
@@ -103,6 +115,7 @@ impl Session {
             operator_stop_requested: AtomicBool::new(false),
             task_declared: AtomicBool::new(false),
             pursue_handed_back: AtomicBool::new(false),
+            explicit_placements: Mutex::default(),
             cancel: CancellationToken::new(),
             last_activity: Mutex::new(now),
         })
@@ -205,6 +218,12 @@ impl Session {
             self.pursue_handed_back.store(false, Ordering::Release);
         }
         old_label
+    }
+
+    /// Task creation already reset the handoff. Applying a label after the script
+    /// must preserve any handoff that happened later in the same script.
+    pub(crate) async fn apply_sdk_label(&self, name: String) {
+        self.identity.rename(name).await;
     }
 
     pub async fn take_rename_nudge(&self) -> Option<String> {

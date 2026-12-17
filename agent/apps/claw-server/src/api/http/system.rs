@@ -28,8 +28,7 @@ pub(super) async fn ready(State(state): State<AppState>) -> (StatusCode, Json<He
         .browser
         .as_ref()
         .is_some_and(|browser| browser.connected);
-    let engine = state.neo.watch();
-    let status = readiness_status(connected, &engine.borrow());
+    let status = readiness_status(connected, &state.neo.state());
     (status, Json(report))
 }
 
@@ -131,8 +130,7 @@ mod readiness_tests {
             (EngineState::Starting, StatusCode::SERVICE_UNAVAILABLE),
             (
                 EngineState::Unavailable {
-                    reason: "the engine exited".to_string(),
-                    retry_at: None,
+                    reason: "the browser is disconnected".to_string(),
                 },
                 StatusCode::SERVICE_UNAVAILABLE,
             ),

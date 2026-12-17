@@ -132,3 +132,28 @@ test('tests that preflight reads a live endpoint over HTTP and MCP', async () =>
     await stub.stop()
   }
 })
+
+test('desktop claw-server and standalone SDK both list run but have different host methods', async () => {
+  for (const scenario of ['contract', 'no-tool'] as const) {
+    const stub = await startStubMcp({ server: 'desktop', scenario, pages: [] })
+    try {
+      const url = `${stub.url}/mcp`
+      const missing = scenario === 'no-tool'
+      expect(
+        await checkPreflight(url, {
+          server: 'claw-server',
+          expectToolMissing: missing,
+        }),
+      ).toMatchObject({
+        ok: true,
+        tools: ['run'],
+        solverListed: !missing,
+      })
+      expect((await checkPreflight(url, { server: 'sdk' })).blocker).toContain(
+        '--server claw-server',
+      )
+    } finally {
+      await stub.stop()
+    }
+  }
+})

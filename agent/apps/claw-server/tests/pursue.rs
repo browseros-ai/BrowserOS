@@ -53,7 +53,14 @@ const ULTRAFAST_DESKTOP: Setup = Setup {
 };
 
 async fn test_app(setup: Setup) -> anyhow::Result<TestApp> {
-    test_app_with_behavior(setup, Behavior::defaults(setup.mode)).await
+    test_app_with_behavior(
+        setup,
+        Behavior {
+            playwright_run: false,
+            ..Behavior::defaults(setup.mode)
+        },
+    )
+    .await
 }
 
 async fn test_app_with_behavior(setup: Setup, behavior: Behavior) -> anyhow::Result<TestApp> {
@@ -428,6 +435,5 @@ async fn agents_are_taught_pursue_only_when_it_is_offered() -> anyhow::Result<()
     Ok(())
 }
 
-#[cfg(unix)]
 #[path = "playwright/pursue.rs"]
 mod playwright;

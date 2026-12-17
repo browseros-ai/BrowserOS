@@ -8,7 +8,7 @@ BrowserOS neo is one MCP server, at one URL, on your own machine. Any AI tool th
 
 ## The endpoint URL
 
-Open a new tab in BrowserOS neo and click **MCP** in the sidebar. The top of the page shows the endpoint URL:
+Open a new tab in BrowserOS neo and click **Connected agents** in the sidebar. Look for **neo’s MCP address** at the top. Your port can differ from this example.
 
 ```text
 http://127.0.0.1:9200/mcp
@@ -18,9 +18,11 @@ That address is local to your computer. Nothing crosses the network. Click **Cop
 
 ## One-click setup
 
-Under the endpoint URL you'll see the list of AI tools we support out of the box. Find yours, click **Connect**, and restart the AI tool.
+Find your agent under **Not connected yet**. Click **Connect** and restart the agent.
 
-<Frame caption="One endpoint, one click per supported AI tool.">
+Check the agent's MCP tool list. By default, BrowserOS neo provides one tool, `run`. Your agent uses it to run Playwright scripts and call browser methods such as `neo.listWindows()`.
+
+<Frame caption="An earlier version of Connected agents, labeled MCP. Look for the address at the top and Connect beside your agent.">
   <img src="/images/browserclaw--mcp-install-board.png" alt="BrowserOS neo connect page showing an endpoint URL at the top and the supported AI tools listed underneath, each with a Connect button on the right." />
 </Frame>
 

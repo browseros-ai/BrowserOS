@@ -1,6 +1,7 @@
-use std::fmt;
+use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+use std::{fmt, io};
 
 use browseros_core::NativeCapabilities;
 use tokio::runtime::{Handle, Runtime};
@@ -8,13 +9,13 @@ use tokio::sync::OnceCell;
 
 use super::hosted_stack::HostedStack;
 use super::{HostedError, HostedOptions, HostedRun};
-use crate::App;
+use crate::app_runtime;
 use crate::browser::{BrowserLink, TabRegistry};
 
 /// A browser connection, its real server stack, and its private executor. Explicitly `close`
 /// to drain runs and flush traces; dropping an abandoned host releases its executor and sockets.
 pub struct HostedRuntime {
-    stack: Arc<HostedStack>,
+    pub(super) stack: Arc<HostedStack>,
     executor: Executor,
     closed: OnceCell<Result<(), HostedError>>,
 }
@@ -26,8 +27,8 @@ struct Executor {
 }
 
 impl Executor {
-    fn new() -> Result<Self, HostedError> {
-        let runtime = App::runtime().map_err(HostedError::from_error)?;
+    fn new(build_runtime: fn() -> io::Result<Runtime>) -> Result<Self, HostedError> {
+        let runtime = build_runtime().map_err(HostedError::from_error)?;
         Ok(Self {
             handle: runtime.handle().clone(),
             runtime: Mutex::new(Some(runtime)),
@@ -68,10 +69,18 @@ impl HostedRuntime {
         options: HostedOptions,
         link: impl FnOnce(NativeCapabilities, Arc<TabRegistry>) -> Arc<BrowserLink> + Send + 'static,
     ) -> Result<Self, HostedError> {
-        let executor = Executor::new()?;
+        Self::launch(app_runtime::app_runtime, HostedStack::start(options, link)).await
+    }
+
+    pub(super) async fn launch(
+        build_runtime: fn() -> io::Result<Runtime>,
+        start: impl Future<Output = Result<Arc<HostedStack>, HostedError>> + Send + 'static,
+    ) -> Result<Self, HostedError> {
+        // Build inside the guard so cancellation never drops a bare runtime in an async task.
+        let executor = Executor::new(build_runtime)?;
         let stack = executor
             .handle
-            .spawn(HostedStack::start(options, link))
+            .spawn(start)
             .await
             .map_err(HostedError::from_error)??;
         Ok(Self {
@@ -79,6 +88,10 @@ impl HostedRuntime {
             executor,
             closed: OnceCell::new(),
         })
+    }
+
+    pub(super) fn handle(&self) -> &Handle {
+        &self.executor.handle
     }
 
     /// Opens a run with the product's initial tab listing. The caller chooses its deadline;

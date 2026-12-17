@@ -8,7 +8,7 @@ fn main() {
     let marker = match value.as_str() {
         "1" => "1",
         "0" => "0",
-        raw if raw.trim().is_empty() => "0",
+        raw if raw.trim().is_empty() => "1",
         raw => panic!("CLAW_PLAYWRIGHT_RUN must be \"0\" or \"1\", got {raw:?}"),
     };
     // Release tooling reads the baked selection from the binary before publishing it.

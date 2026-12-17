@@ -26,8 +26,8 @@ use browseros_core::{BrowserView, CoreError, TabId, TargetId};
 use futures_util::future::BoxFuture;
 use neo_http::Settings;
 use neo_playwright::{
-    Answer, ErrorCode as PlaywrightCode, FileAccess, Op, OpEnv, OpTarget, PlaywrightError, Refusal,
-    RunState, TimedOut, url_scheme,
+    Answer, ErrorCode as PlaywrightCode, FileAccess, Op, OpEnv, OpTarget, OverlayGuard,
+    PlaywrightError, Refusal, RunState, TimedOut, url_scheme,
 };
 use neo_trace::{DiagnosticCode, ErrorOwner};
 use serde::{Deserialize, Deserializer};
@@ -42,6 +42,8 @@ use crate::dispatch::{
     RegistryBuilder, RegistryError, RunCtx,
 };
 use crate::host::AgentFront;
+#[cfg(feature = "hosted-run")]
+use crate::hosted::HostBinding;
 use crate::navigation_scheme;
 
 /// neo-playwright's prelude, which the agent realm evaluates after its bootstrap: the
@@ -176,6 +178,24 @@ impl PlaywrightOp {
     fn closes_tab(&self) -> bool {
         self.pages == PageEffect::Closes || self.spec.name == "page.runBeforeUnload"
     }
+
+    async fn enter_overlay(
+        &self,
+        op: &OpCtx<Self>,
+        page: Option<&PageRef>,
+    ) -> Result<Option<Box<dyn OverlayGuard>>, LeafError> {
+        let (Some(overlay), Some(page), Some(action)) =
+            (self.facade.overlay.get(), page, self.op.overlay())
+        else {
+            return Ok(None);
+        };
+        let data = op.run().host_data.as_ref().unwrap_or(&Value::Null);
+        let guard = op
+            .race_classified(Arc::clone(overlay).enter(page.tab, data, action))
+            .await?;
+        op.recheck()?;
+        Ok(guard)
+    }
 }
 
 impl Method for PlaywrightOp {
@@ -253,6 +273,7 @@ impl Method for PlaywrightOp {
                  closing it would quit the browser; try again",
             )));
         }
+        env.overlay = self.enter_overlay(op, page).await?;
         let input = input.resolved(page);
         // A bound run's other ops wait for this open before they judge a tab they do not know,
         // until the engine names its tab (`OpEnv::opened_tab`) or this op ends.
@@ -690,6 +711,7 @@ pub(super) struct OpCtxEnv<'a, M> {
     hosted: bool,
     front: Arc<AgentFront>,
     file_access: Arc<FileAccess>,
+    overlay: Option<Box<dyn OverlayGuard>>,
     /// The run's one `RunState`, shared by all of its ops and dropped when the run ends.
     run_state: Arc<RunState>,
     /// Neo's blank tab, which the engine keeps out of the op's listings and events.
@@ -715,6 +737,7 @@ impl<'a, M> OpCtxEnv<'a, M> {
             hosted,
             front,
             file_access,
+            overlay: None,
             run_state: op.run().slot::<RunState>(),
             blank_tab: None,
             settings: None,
@@ -730,6 +753,10 @@ impl<'a, M> OpCtxEnv<'a, M> {
 }
 
 impl<M> OpEnv for OpCtxEnv<'_, M> {
+    fn overlay_session(&self) -> Option<&browseros_core::ProtocolSession> {
+        self.overlay.as_ref().map(|guard| guard.session())
+    }
+
     fn draws_cursor(&self) -> bool {
         self.settings.is_some_and(Settings::draws_cursor)
     }
@@ -766,6 +793,8 @@ impl<M> OpEnv for OpCtxEnv<'_, M> {
     /// and the agent's for tab telemetry, whether or not the op then readies it.
     fn opened_tab(&self, tab: TabId) {
         self.op.run().named(self.op.id(), tab);
+        #[cfg(feature = "hosted-run")]
+        HostBinding::tab_opened(self.op.run(), tab);
         // Taken out first: the claim reports to telemetry, never under the env's lock.
         let opening = self
             .opening

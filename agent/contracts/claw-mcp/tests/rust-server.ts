@@ -16,6 +16,7 @@ const STOP_GRACE_MS = 6_000
 const LOG_TAIL_LINES = 40
 
 export interface ContractServer {
+  logTail(): string
   baseUrl: string
   /** Where this server writes spill files: `<dir>/tool-output/`. */
   toolOutputDir: string
@@ -58,7 +59,9 @@ function watchLogs(
   return () => lines.join('\n')
 }
 
-async function sandboxEnv(root: string): Promise<Record<string, string>> {
+export async function sandboxEnv(
+  root: string,
+): Promise<Record<string, string>> {
   const home = join(root, 'home')
   await mkdir(join(home, '.config'), { recursive: true })
   return {
@@ -76,7 +79,7 @@ async function sandboxEnv(root: string): Promise<Record<string, string>> {
   }
 }
 
-async function writeSidecar(
+export async function writeSidecar(
   root: string,
   serverPort: number,
   cdpPort: number,
@@ -155,40 +158,60 @@ async function startServer(
   }
   return {
     baseUrl,
+    logTail: spawned.logTail,
     toolOutputDir: join(root, 'browseros', 'tool-output'),
     homeDir: join(root, 'home'),
     stop: () => stopServer(spawned, root),
   }
 }
 
+const DEBUG_DIR = resolve(
+  MONOREPO_ROOT,
+  process.env.CARGO_TARGET_DIR ?? 'target',
+  'debug',
+)
 export const RUST_BINARY = resolve(
   MONOREPO_ROOT,
-  process.env.CLAW_SERVER_BINARY ??
-    join(
-      process.env.CARGO_TARGET_DIR ?? 'target',
-      'debug/browseros-claw-server-rs',
-    ),
+  process.env.CLAW_SERVER_BINARY ?? join(DEBUG_DIR, 'browseros-claw-server-rs'),
 )
+
+const PURSUE_BINARY = join(DEBUG_DIR, 'examples/contract_pursue')
 
 /**
  * `run.ts` pre-builds the debug binary so test timeouts never absorb a cold
  * Cargo build.
  */
-export function buildRustServer(): void {
-  // The build and runtime use the same flag. Bake the default into the shared
-  // binary even when the caller's shell enabled Playwright.
-  const env = { ...process.env }
-  delete env.CLAW_PLAYWRIGHT_RUN
+export function buildRustServer(withPursue = false): void {
+  const buildEnv = { ...process.env }
+  delete buildEnv.CLAW_PLAYWRIGHT_RUN
   const build = Bun.spawnSync({
-    cmd: ['cargo', 'build', '--locked', '-p', 'claw-server'],
+    cmd: [
+      'cargo',
+      'build',
+      '--locked',
+      '-p',
+      'claw-server',
+      '--bin',
+      'browseros-claw-server-rs',
+      ...(withPursue ? ['--example', 'contract_pursue'] : []),
+    ],
     cwd: MONOREPO_ROOT,
-    env,
+    env: buildEnv,
     stdout: 'inherit',
     stderr: 'inherit',
   })
   if (build.exitCode !== 0) {
     throw new Error(`cargo build -p claw-server failed (${build.exitCode})`)
   }
+}
+
+export async function startPursueServer(cdpPort: number, workerPort: number) {
+  if (!(await Bun.file(PURSUE_BINARY).exists())) buildRustServer(true)
+  return startServer(
+    [PURSUE_BINARY, '--worker-port', String(workerPort)],
+    cdpPort,
+    'claw-mcp-pursue-',
+  )
 }
 
 export async function startRustServer(

@@ -5,7 +5,39 @@ use serde_json::Value;
 use ts_rs::TS;
 
 use crate::browser::PageRef;
+#[cfg(feature = "hosted-run")]
+use crate::dispatch::RunCtx;
 use crate::dispatch::{FrameVersion, Observation, PageFact};
+#[cfg(feature = "hosted-run")]
+use crate::hosted::HostBinding;
+
+/// How an embedded script passes JSON and genuine Playwright Pages to a host callback.
+#[derive(Clone, Copy, Debug, Serialize, TS)]
+#[serde(tag = "kind", content = "field", rename_all = "camelCase")]
+#[cfg_attr(
+    not(feature = "hosted-run"),
+    expect(
+        dead_code,
+        unreachable_pub,
+        reason = "the shared run envelope carries host signatures only when embedded"
+    )
+)]
+pub enum HostArgs {
+    /// One JSON value, or null if omitted.
+    Value,
+    /// Two positional JSON values, delivered as a two-element array.
+    Pair,
+    /// One Page in this options property. Remaining properties form the JSON input.
+    PageField(&'static str),
+    /// One positional Page, with null JSON input.
+    Page,
+    /// A nonempty Page list in this options property. Remaining properties form the JSON input.
+    PagesField(&'static str),
+    /// One positional nonempty Page list, with null JSON input.
+    Pages,
+    /// One JSON value followed by a nonempty Page list.
+    ValuePages,
+}
 
 /// The run's init: the bootstrap's `__neo.run` hands it to each parameter's build
 /// (`__neo.provide`), which the prelude's bridge.ts `provide` reads. `run_script` and the hosted
@@ -31,6 +63,9 @@ pub(crate) struct RunInit<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     jev: Option<bool>,
+    #[serde(rename = "hostMethods", skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    host_methods: Option<Vec<(&'static str, HostArgs)>>,
 }
 
 impl<'a> RunInit<'a> {
@@ -48,6 +83,7 @@ impl<'a> RunInit<'a> {
             observed,
             frames,
             jev: None,
+            host_methods: None,
         }
     }
 
@@ -56,6 +92,12 @@ impl<'a> RunInit<'a> {
     #[must_use]
     pub(crate) fn with_jev(mut self, enabled: bool) -> Self {
         self.jev = enabled.then_some(true);
+        self
+    }
+
+    #[cfg(feature = "hosted-run")]
+    pub(crate) fn with_host(mut self, run: &RunCtx) -> Self {
+        self.host_methods = HostBinding::methods(run);
         self
     }
 

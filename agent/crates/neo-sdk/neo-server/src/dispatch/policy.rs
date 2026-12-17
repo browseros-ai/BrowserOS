@@ -14,7 +14,7 @@ use super::{Caller, MethodSpec, OperationError};
 ///
 /// Rules read in-memory state only and never await. That is what lets overlapping calls
 /// (`Promise.all`) pass through the door without waiting on each other (skeleton D7 rule 8).
-/// The list is fixed at startup: the takeover lock, then the CAPTCHA busy rule.
+/// The list is fixed at startup: the takeover lock, then the page busy rule.
 pub(crate) trait Policy: Send + Sync {
     /// `Err` refuses the op with that error. Delivery is then `not_sent`, unless a child op
     /// already sent something.
@@ -33,7 +33,7 @@ pub(crate) struct PolicyCheck<'a> {
     /// effect)` keys by it). Tab ids survive a Neo restart and core's page ids do not, so no
     /// rule keys by a page id. `None` for a method without a page.
     pub(crate) tab: Option<TabId>,
-    /// The op being checked. The CAPTCHA rule uses it to let a solve pass its own recheck.
+    /// The op being checked. The page busy rule lets each holder pass its own recheck.
     pub(crate) operation: OperationId,
     /// The one host lock this op's run may pass ([`RunCtx::pass_lock`](super::RunCtx::pass_lock)):
     /// only the host's private typing sets it, naming the lock the host holds on the tab it

@@ -12,21 +12,19 @@ keywords: ["Claude Desktop MCP", "Claude Cowork MCP", "BrowserOS neo Claude Desk
   <Step title="Install BrowserOS neo">
     Download BrowserOS neo from [browseros.com/agents](https://browseros.com/agents) if you haven't already. Launch it at least once so the local server is running.
   </Step>
-  <Step title="Download the BrowserOS neo extension">
-    Head to the [releases page](https://github.com/browseros-ai/browserclaw-claude-desktop/releases) and grab the latest `browserclaw-<version>.mcpb` file. This is the Claude Desktop extension package.
+  <Step title="Add BrowserOS neo to Claude">
+    In a new BrowserOS neo tab, open **Connected agents**. Click **Add to Claude** next to **Claude desktop app**.
   </Step>
-  <Step title="Drag it onto Claude Desktop">
-    Open Claude Desktop's Settings window and drag the `.mcpb` file onto it. Claude Desktop registers the extension and starts using BrowserOS neo's tools right away.
+  <Step title="Confirm the installation">
+    Click **Install** in Claude. BrowserOS neo should now show **Connected** beside **Claude desktop app**.
   </Step>
 </Steps>
 
-<Note>
-The repo and the `.mcpb` file still carry the product's old name, BrowserClaw. Only the product was renamed, not the release artifacts, so download the file spelled exactly as above.
-</Note>
+If Claude doesn't prompt you, open the menu beside **Claude desktop app** and choose **Set it up by hand**.
 
 ## Verify
 
-Open BrowserOS neo, then in Claude Desktop ask:
+BrowserOS neo gives Claude one browser tool by default, `run`. Try this request in Claude Desktop.
 
 ```text
 Open browseros.com/agents in a new tab and tell me the page title.
@@ -44,11 +42,11 @@ The extension is a small forwarding wrapper: Claude Desktop talks to it locally,
 
 ## Troubleshooting
 
-**Claude says `BrowserClaw is not running`.** Open BrowserOS neo. The local server starts with the app. The message uses the old product name because it comes from the extension, which still ships under it.
+**Claude says `BrowserClaw is not running`.** Open BrowserOS neo. The local server starts with the app. Some versions of the extension use the old product name in this message.
 
 **The extension does not load.** Restart Claude Desktop. If it still fails, remove the extension from Settings and install the latest release again.
 
-**Claude is not using the browser when it should.** Say `Use BrowserClaw for this` the first time and Claude picks up the tools. That is the name of the MCP entry, so it is the name Claude recognizes.
+**Claude is not using the browser when it should.** Ask Claude to use the `run` tool from BrowserOS neo for the task.
 
 ## Where to next
 

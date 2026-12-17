@@ -640,6 +640,22 @@ impl Input {
         .await
     }
 
+    /// A background replay capture can lag behind a fill or race the next one.
+    /// Check populated fields even after blur. Only a boolean leaves the isolated world.
+    pub async fn allows_replay_picture(&self) -> bool {
+        let Ok(session) = self.page_session().await else {
+            return false;
+        };
+        let expression =
+            include_str!("allows-replay-picture.js").replace("__PRED__", SENSITIVE_FIELD_PREDICATE);
+        matches!(
+            PageJs::isolated_only(&session)
+                .eval::<bool>(&expression)
+                .await,
+            Ok(true)
+        )
+    }
+
     /// Best-effort: true when the element at the viewport point is a password or
     /// payment-card field. For `type_at`, which targets coordinates. Descends shadow
     /// roots and same-origin iframes (translating the point into the frame); a
@@ -671,17 +687,18 @@ impl Input {
         false
     }
 
-    /// What the working overlay shows for a ref: the element's accessible name, and where its
-    /// ring goes once the element is scrolled into view. Only refs in the top document get a
-    /// ring; the ring is drawn there.
-    pub async fn target_hint(&self, ref_id: &Ref) -> Option<TargetHint> {
+    /// The accessible name and top-document ring for the working overlay.
+    /// Pass `scroll = false` while permission to act is pending.
+    pub async fn target_hint(&self, ref_id: &Ref, scroll: bool) -> Option<TargetHint> {
         let resolved = self.observer.resolve_ref(ref_id).await.ok()?;
         let name = resolved.entry.name.clone();
         let top = self.page_session().await.ok()?;
         if !top.same_session(&resolved.session) {
             return Some(TargetHint { name, rect: None });
         }
-        scroll_into_view(&resolved.session, resolved.backend_node_id).await;
+        if scroll {
+            scroll_into_view(&resolved.session, resolved.backend_node_id).await;
+        }
         let rect = geometry::get_element_rect(&resolved.session, resolved.backend_node_id)
             .await
             .ok();
@@ -771,7 +788,7 @@ impl Input {
 /// autocomplete token for a password, a one-time code, or a payment card. Written
 /// as a JS arrow `(el) => bool` so it can run against `this`, `activeElement`, or
 /// `elementFromPoint`.
-const SENSITIVE_FIELD_PREDICATE: &str = "(el)=>{\
+pub const SENSITIVE_FIELD_PREDICATE: &str = "(el)=>{\
   if(!el)return false;\
   const type=((el.getAttribute&&el.getAttribute('type'))||el.type||'').toLowerCase();\
   if(el.tagName==='INPUT'&&type==='password')return true;\

@@ -32,6 +32,7 @@ pub use browser::Browser;
 pub use capabilities::{BrowserOsVersion, NativeCapabilities, NativeFeature, WithheldFeatures};
 pub use connection::{CdpConnection, ProtocolSession};
 pub use error::{CoreError, CoveredElementTarget, TargetError};
+pub use input::SENSITIVE_FIELD_PREDICATE;
 pub use page_js::PageJs;
 pub use page_signals::{
     ConsoleEntry, ConsoleLevel, ConsoleMark, DocumentMark, DocumentSince, PageDialog, PageSignals,

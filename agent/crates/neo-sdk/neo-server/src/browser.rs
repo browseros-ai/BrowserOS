@@ -46,7 +46,9 @@ mod task_book;
 mod tests;
 
 pub(crate) use book_change::{BookChange, BookSink, SavedTask};
-pub(crate) use browser_link::{BrowserLink, LinkStatus, RunView};
+#[cfg(unix)]
+pub(crate) use browser_link::LinkStatus;
+pub(crate) use browser_link::{BrowserLink, RunView};
 #[cfg(test)]
 pub(crate) use neo_tab::Adopt;
 pub(crate) use neo_tab::NeoTab;

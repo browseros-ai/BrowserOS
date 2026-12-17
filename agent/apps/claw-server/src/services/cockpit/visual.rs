@@ -10,9 +10,7 @@ use crate::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use browseros_core::{
-    BrowserSession, PageId, TargetId,
-    pages::PageInfo,
-    screenshot::{ScreenshotCaptureOptions, ScreenshotFormat},
+    BrowserSession, PageId, TargetId, pages::PageInfo, screenshot::ScreenshotCaptureOptions,
     snapshot::DocumentId,
 };
 use std::{
@@ -284,7 +282,7 @@ impl SessionVisualService {
 
         let page_id = PageId(candidate.page_id);
         let target_id = TargetId::from(candidate.target_id);
-        let options = capture_options();
+        let options = ScreenshotCaptureOptions::replay();
         let capture_browser = browser.clone();
         let viewports = self.viewports.clone();
         let worker = tokio::spawn(async move {
@@ -411,24 +409,14 @@ fn rank_candidates(
     candidates
 }
 
-fn capture_options() -> ScreenshotCaptureOptions {
-    ScreenshotCaptureOptions {
-        format: Some(ScreenshotFormat::Jpeg),
-        quality: Some(50),
-        full_page: Some(false),
-        annotate: Some(false),
-        clip: None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{CardDocuments, InFlightCaptures, capture_options};
+    use super::{CardDocuments, InFlightCaptures, ScreenshotCaptureOptions};
     use browseros_core::screenshot::ScreenshotFormat;
 
     #[test]
     fn preview_capture_is_viewport_jpeg_without_annotations() {
-        let options = capture_options();
+        let options = ScreenshotCaptureOptions::replay();
         assert_eq!(options.format, Some(ScreenshotFormat::Jpeg));
         assert_eq!(options.quality, Some(50));
         assert_eq!(options.full_page, Some(false));

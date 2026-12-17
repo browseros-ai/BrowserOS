@@ -427,7 +427,7 @@ impl Dispatcher {
         &self.browser
     }
 
-    pub(super) fn tabs(&self) -> &Arc<TabRegistry> {
+    pub(crate) fn tabs(&self) -> &Arc<TabRegistry> {
         &self.tabs
     }
 
@@ -537,6 +537,8 @@ impl Dispatcher {
         // refusal therefore opens no lazy page, links no tab in the trace and sends nothing.
         // Child calls take this same path: composition must never bypass host permission.
         let decoded = decoded.and_then(|decoded| {
+            #[cfg(feature = "hosted-run")]
+            run.check_write_barrier(&spec)?;
             if run.access().is_some() {
                 read_only_admission(run, &spec, &input, decoded.target().as_ref(), &self.tabs)?;
             }
@@ -854,6 +856,25 @@ impl Dispatcher {
         }
     }
 
+    /// A method with several pages declares the lazy page as its primary target
+    /// whenever it appears. Every remaining target is already a concrete handle.
+    #[cfg(feature = "hosted-run")]
+    pub(super) async fn resolve_member(
+        &self,
+        run: &RunCtx,
+        target: &PageTarget,
+        primary: TabId,
+    ) -> Result<TabId, OperationError> {
+        match target.0 {
+            TargetHandle::RunDefault => Ok(primary),
+            TargetHandle::Page { tab } if tab == primary => Ok(primary),
+            TargetHandle::Page { tab } => self
+                .resolve(run, tab)
+                .await
+                .map(|resolved| resolved.page.tab),
+        }
+    }
+
     /// Checks a handle against core's cache, with no CDP call, and names the owner of a dead
     /// one: this script if it closed the page itself, Neo otherwise.
     async fn resolve(&self, run: &RunCtx, tab: TabId) -> Result<ResolvedPage, OperationError> {
@@ -884,6 +905,8 @@ impl Dispatcher {
         run: &RunCtx,
         check: &PolicyCheck<'_>,
     ) -> Result<(), OperationError> {
+        #[cfg(feature = "hosted-run")]
+        run.check_write_barrier(check.method)?;
         if let Some(tab) = check.tab {
             sees(run, tab)?;
         }

@@ -35,9 +35,10 @@ pub(crate) enum EnvCall {
 pub(crate) struct TestEnv {
     view: BrowserView,
     pub(crate) draws_cursor: bool,
+    pub(crate) overlay_session: Option<ProtocolSession>,
     run_state: Arc<RunState>,
     abort: watch::Sender<Option<String>>,
-    refusal: Option<Refusal>,
+    refusal: Mutex<Option<Refusal>>,
     file_access: Option<FileAccess>,
     /// How many `recheck`s pass before `refusal` applies; 0 refuses from the first.
     passing_rechecks: usize,
@@ -62,9 +63,10 @@ impl TestEnv {
         Self {
             view,
             draws_cursor: false,
+            overlay_session: None,
             run_state: Arc::default(),
             abort: watch::channel(None).0,
-            refusal: None,
+            refusal: Mutex::default(),
             file_access: None,
             passing_rechecks: 0,
             calls: Mutex::default(),
@@ -87,20 +89,21 @@ impl TestEnv {
 
     /// The same env, refusing every `recheck` with `refusal`.
     pub(crate) fn with_refusal(self, refusal: Refusal) -> Self {
-        Self {
-            refusal: Some(refusal),
-            ..self
-        }
+        self.with_refusal_after(0, refusal)
     }
 
     /// The same env, letting `passing` rechecks through and refusing every later one with
     /// `refusal`: a host that took the tab while an op was between two sends.
     pub(crate) fn with_refusal_after(self, passing: usize, refusal: Refusal) -> Self {
         Self {
-            refusal: Some(refusal),
+            refusal: Mutex::new(Some(refusal)),
             passing_rechecks: passing,
             ..self
         }
+    }
+
+    pub(crate) fn refuse_rechecks(&self, refusal: Option<Refusal>) {
+        *lock(&self.refusal) = refusal;
     }
 
     /// What the crate asked of the host so far.
@@ -158,6 +161,10 @@ impl OpEnv for TestEnv {
         self.draws_cursor
     }
 
+    fn overlay_session(&self) -> Option<&ProtocolSession> {
+        self.overlay_session.as_ref()
+    }
+
     fn file_access(&self) -> Option<&FileAccess> {
         self.file_access.as_ref()
     }
@@ -180,7 +187,7 @@ impl OpEnv for TestEnv {
         if rechecks <= self.passing_rechecks {
             return Ok(());
         }
-        self.refusal.clone().map_or(Ok(()), Err)
+        lock(&self.refusal).clone().map_or(Ok(()), Err)
     }
 
     fn mark_sent(&self) {

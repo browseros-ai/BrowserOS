@@ -18,6 +18,8 @@ use crate::dispatch::{
     Call, CallSite, Dispatcher, FrameVersion, Observation, OpAbort, OpFailure, OpReply, PageFact,
     PendingReply, RunCtx, StopReason,
 };
+#[cfg(feature = "hosted-run")]
+use crate::hosted::{HostBinding, HostHandler};
 
 /// How many failed ops a run remembers for its own error. A script's uncaught `NeoError` is
 /// nearly always its latest failure; one from further back is reported as Neo's.
@@ -60,6 +62,8 @@ pub(crate) struct Submitted(Started);
 enum Started {
     Op {
         pending: PendingReply,
+        #[cfg(feature = "hosted-run")]
+        meter: Option<Arc<dyn HostHandler>>,
         /// The realm's key for an abortable op, released with its answer.
         abort_key: Option<String>,
     },
@@ -252,6 +256,8 @@ impl Bridge {
             return Submitted(Started::Answered(ABORTED.to_owned()));
         }
         let site = CallSite::parse(site);
+        #[cfg(feature = "hosted-run")]
+        let meter = HostBinding::read_meter(&self.run, &name);
         let publication;
         let (call, abort_key) = match abortable(input) {
             Ok((key, input)) => {
@@ -279,7 +285,12 @@ impl Bridge {
                 replies.insert(publication.id, NavigationReceipt::Pending(reply.clone()));
                 Submitted(Started::Navigation { reply, abort_key })
             }
-            None => Submitted(Started::Op { pending, abort_key }),
+            None => Submitted(Started::Op {
+                pending,
+                abort_key,
+                #[cfg(feature = "hosted-run")]
+                meter,
+            }),
         }
     }
 
@@ -287,7 +298,25 @@ impl Bridge {
     /// every failure reaches the script as a `NeoError` with its owner and delivery.
     pub(crate) async fn answer(&self, submitted: Submitted) -> String {
         let (reply, abort_key) = match submitted.0 {
-            Started::Op { pending, abort_key } => (Arc::new(pending.wait().await), abort_key),
+            Started::Op {
+                pending,
+                abort_key,
+                #[cfg(feature = "hosted-run")]
+                meter,
+            } => {
+                #[cfg(feature = "hosted-run")]
+                let operation = pending.operation();
+                let reply = pending.wait().await;
+                // Measure only an answer released to this script. The trace may
+                // omit values, and the MCP reply may never include this read.
+                #[cfg(feature = "hosted-run")]
+                if let Some(host) = meter
+                    && let Ok(value) = &reply.outcome
+                {
+                    host.read_completed(operation, super::fit_result::json_len(value));
+                }
+                (Arc::new(reply), abort_key)
+            }
             Started::Navigation { reply, abort_key } => (reply.await, abort_key),
             Started::Answered(answer) => return answer,
         };

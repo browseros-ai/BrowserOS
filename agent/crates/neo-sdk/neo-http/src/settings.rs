@@ -31,6 +31,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 use tokio::fs;
+#[cfg(unix)]
 use tokio::io::AsyncWriteExt;
 
 /// The settings the host set, by name. A setting absent here is at its default.
@@ -145,6 +146,21 @@ impl Settings {
     pub async fn load(file: PathBuf, defaults: SettingsDefaults) -> Self {
         let SavedSettings { values, report } = read_saved(&file).await;
         Self::new(Some(file), values, defaults, Some(report))
+    }
+
+    /// Apply a linked host's policy to a private copy of the saved settings.
+    pub async fn snapshot(
+        file: &Path,
+        defaults: SettingsDefaults,
+        policy: &[u8],
+    ) -> Result<Self, String> {
+        let SavedSettings { values, report } = read_saved(file).await;
+        let settings = Self::new(None, values, defaults, Some(report));
+        let unknown = settings.patch(policy).await?;
+        if !unknown.is_empty() {
+            return Err(format!("unknown settings: {}", unknown.join(", ")));
+        }
+        Ok(settings)
     }
 
     fn new(
@@ -476,6 +492,7 @@ fn saved_fallbacks(name: &str, set: &mut SetValues) -> bool {
     applied
 }
 
+#[cfg(unix)]
 /// Writes `set` to a temporary file and renames it over `file`, so the file is never half
 /// written: a crash leaves the old one or the new one. Mode 0600 keeps it private to Neo.
 async fn save(file: &Path, set: &SetValues) -> io::Result<()> {
@@ -507,6 +524,11 @@ async fn save(file: &Path, set: &SetValues) -> io::Result<()> {
     written
 }
 
+#[cfg(not(unix))]
+async fn save(_file: &Path, _set: &SetValues) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 /// One line per change, with every setting whose value changed, from and to. No setting is a
 /// secret (the settings design, section 2), so values are logged.
 fn log_change(before: &SetValues, after: &SetValues, defaults: &SettingsDefaults) {
@@ -534,6 +556,25 @@ mod tests {
     use super::{Settings, TabsScope};
     use neo_trace::{RecordPolicy, RetentionPolicy};
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn host_overrides_leave_saved_preferences_intact()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("settings.json");
+        let saved = br#"{"tabs":{"scope":"task"},"trace":{"retentionSeconds":7200}}"#;
+        tokio::fs::write(&file, saved).await?;
+        let settings = Settings::snapshot(
+            &file,
+            Default::default(),
+            br#"{"tabs":{"scope":"browser"}}"#,
+        )
+        .await?;
+        assert_eq!(settings.tabs_scope(), TabsScope::Browser);
+        assert_eq!(settings.trace_retention(), Duration::from_secs(7200));
+        assert_eq!(tokio::fs::read(file).await?, saved);
+        Ok(())
+    }
 
     #[test]
     fn every_default_keeps_todays_behaviour_but_fill_pictures_and_tabs_scope() {

@@ -32,7 +32,10 @@ pub fn learned_notes(skill_md: &str) -> Vec<String> {
         .collect()
 }
 
-fn section_lines<'a>(skill_md: &'a str, heading: &'a str) -> impl Iterator<Item = &'a str> {
+pub(crate) fn section_lines<'a>(
+    skill_md: &'a str,
+    heading: &'a str,
+) -> impl Iterator<Item = &'a str> {
     skill_md
         .lines()
         .skip_while(move |line| line.trim() != heading)

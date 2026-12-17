@@ -40,10 +40,10 @@ on:
           - draft-only
       playwright_run:
         description: >-
-          Build the server with the Playwright MCP run enabled (draft-only).
-          This uses up the server version. Production must build the next one.
+          Expose only run on desktop. Disable only for a private catalog draft.
+          A draft uses up the server version.
         type: boolean
-        default: false
+        default: true
 
 permissions: {}
 
@@ -133,8 +133,8 @@ jobs:
               exit 1
               ;;
           esac
-          if [ "$PLAYWRIGHT_RUN" = true ] && [ "$PUBLICATION" != draft-only ]; then
-            echo "::error::playwright_run requires publication=draft-only"
+          if [ "$PLAYWRIGHT_RUN" != true ] && [ "$PUBLICATION" != draft-only ]; then
+            echo "::error::publication=alpha requires playwright_run"
             exit 1
           fi
           {

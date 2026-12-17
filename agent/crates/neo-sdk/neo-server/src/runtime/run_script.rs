@@ -228,8 +228,10 @@ async fn evaluate(
         script.observed.as_ref(),
         &frames,
     )
-    .with_jev(bridge.jev_enabled())
-    .to_json();
+    .with_jev(bridge.jev_enabled());
+    #[cfg(feature = "hosted-run")]
+    let init = init.with_host(run);
+    let init = init.to_json();
     let code = script.code;
     let natives = Arc::clone(bridge);
     let evaluation = SliceTimed::new(

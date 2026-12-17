@@ -57,6 +57,23 @@ use std::path::Path;
 use std::sync::Arc;
 use tokio::time::Instant;
 
+/// Start only the camera on the embedding's browser connection, without a host listener.
+pub fn spawn_replay_camera(
+    browser: Arc<BrowserSession>,
+    viewports: Arc<Viewports>,
+    jobs: ShotJobs,
+    withheld: crate::TookPrivateText,
+) {
+    let private = Arc::new(PrivateTabs::default());
+    private.arm(withheld);
+    Camera {
+        browser,
+        viewports,
+        private,
+    }
+    .spawn(jobs);
+}
+
 /// Takes trace screenshots on the agent's session, using its viewport coordination.
 pub(crate) struct Camera {
     pub(crate) browser: Arc<BrowserSession>,
@@ -97,14 +114,15 @@ impl Camera {
             op,
             tab,
             path,
-            answer,
+            mut answer,
         } = job;
         if self.private.withholds(tab) {
             tracing::debug!(%op, tab = tab.0, "screenshot withheld: the tab took a private fill");
             answer.send(Shot::Withheld);
             return;
         }
-        let shot = match self.capture(op, tab).await {
+        let replay = answer.replay();
+        let shot = match self.capture(op, tab, replay.is_some()).await {
             Err(missed) => missed.answer(op, tab),
             // Asked again: a fill that started while the capture ran has its value in these
             // pixels. They are dropped unwritten.
@@ -112,7 +130,10 @@ impl Camera {
                 tracing::debug!(%op, tab = tab.0, "screenshot withheld: a private fill began during the capture");
                 Shot::Withheld
             }
-            Ok(jpeg) => Self::write(op, &path, &jpeg).await,
+            Ok(jpeg) => match replay {
+                Some(writer) => writer.store(&jpeg).await,
+                None => Self::write(op, &path, &jpeg).await,
+            },
         };
         answer.send(shot);
     }
@@ -132,7 +153,7 @@ impl Camera {
 
     /// Captures `tab`, retrying an attempt that runs past `CAPTURE_TIMEOUT`. Each attempt runs
     /// as its own task, so a panic in it is a failed capture rather than the camera's end.
-    async fn capture(&self, op: OperationId, tab: TabId) -> Result<Vec<u8>, Missed> {
+    async fn capture(&self, op: OperationId, tab: TabId, replay: bool) -> Result<Vec<u8>, Missed> {
         let deadline = Instant::now() + CAPTURE_BUDGET;
         let mut attempts = 1;
         loop {
@@ -140,6 +161,7 @@ impl Camera {
                 Arc::clone(&self.browser),
                 Arc::clone(&self.viewports),
                 tab,
+                replay,
             ));
             let limit = deadline.min(Instant::now() + CAPTURE_TIMEOUT);
             let joined = match tokio::time::timeout_at(limit, &mut running).await {
@@ -200,6 +222,7 @@ impl Waiting {
 
 /// Why a capture got no picture.
 enum Missed {
+    Private,
     /// The tab closed, or its target changed under the capture.
     Closed,
     /// A JavaScript dialog is open: it stalls the renderer, so a capture would only wait on it
@@ -215,6 +238,7 @@ impl Missed {
     /// The job's answer, with its one log line. A closed tab or an open dialog is ordinary.
     fn answer(self, op: OperationId, tab: TabId) -> Shot {
         match self {
+            Self::Private => return Shot::Withheld,
             Self::Closed => tracing::debug!(%op, tab = tab.0, "screenshot dropped: tab closed"),
             Self::Dialog => tracing::debug!(%op, tab = tab.0, "screenshot dropped: dialog open"),
             Self::Failed(error) => {
@@ -233,6 +257,7 @@ async fn attempt(
     browser: Arc<BrowserSession>,
     viewports: Arc<Viewports>,
     tab: TabId,
+    replay: bool,
 ) -> Result<Vec<u8>, Missed> {
     let failed = |error: browseros_core::CoreError| Missed::Failed(error.to_string());
     let pages = browser
@@ -256,11 +281,25 @@ async fn attempt(
         .with_viewports(viewports)
         .hold_viewport(page.clone())
         .await;
+    let (options, guard) = if replay {
+        let input = browser.input(page.clone()).await;
+        if !input.allows_replay_picture().await {
+            return Err(Missed::Private);
+        }
+        (ScreenshotCaptureOptions::replay(), Some(input))
+    } else {
+        (capture_options(), None)
+    };
     let shot = browser
-        .screenshot_for_target(page, &target, capture_options())
+        .screenshot_for_target(page, &target, options)
         .await
         .map_err(failed)?
         .ok_or(Missed::Closed)?;
+    if let Some(input) = guard
+        && !input.allows_replay_picture().await
+    {
+        return Err(Missed::Private);
+    }
     let jpeg = STANDARD
         .decode(shot.data)
         .map_err(|error| Missed::Failed(format!("invalid screenshot data: {error}")))?;

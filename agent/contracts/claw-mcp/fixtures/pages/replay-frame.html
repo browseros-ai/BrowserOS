@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Replay frame</title>
+  </head>
+  <body>
+    <button>Parent</button>
+    <div id="host"></div>
+    <script>
+      const params = new URLSearchParams(location.search)
+      const child = params.get('child')
+      const host = document.getElementById('host')
+      if (child) {
+        const mode = params.get('mode')
+        const root = mode === 'open' ? host.attachShadow({ mode }) : host
+        if (mode === 'object' || mode === 'fallback') {
+          const object = document.createElement('object')
+          object.textContent = 'No document'
+          if (mode === 'object') object.data = child
+          root.append(object)
+        } else {
+          const frame = document.createElement('iframe')
+          if (mode === 'hidden') frame.hidden = true
+          if (mode === 'invisible') frame.style.visibility = 'hidden'
+          if (mode === 'empty') frame.style.cssText = 'border:0;height:0'
+          if (mode === 'fraction') frame.style.cssText = 'border:0;height:0.4px'
+          frame.src = child
+          root.append(frame)
+        }
+      } else {
+        host.innerHTML = '<input autocomplete="one-time-code" value="DEMO">'
+      }
+      if (window === top) document.querySelector('button').focus()
+    </script>
+  </body>
+</html>

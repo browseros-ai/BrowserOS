@@ -5,11 +5,15 @@ use std::time::Duration;
 use super::RunMeta;
 use crate::config::Defaults;
 use crate::dispatch::{ErrorCode, OperationError};
+#[cfg(feature = "hosted-run")]
+use crate::hosted::HostBinding;
 
 /// One `run` call. The MCP layer builds it from the tool's arguments (the model's) and `_meta`
 /// (the host's); nothing after it re-validates. A plain data bag.
-#[derive(Debug)]
 pub(crate) struct RunRequest {
+    /// A trusted per-run callback. Only the embedding adapter supplies one.
+    #[cfg(feature = "hosted-run")]
+    pub(crate) host: Option<HostBinding>,
     /// The body of the agent's async function.
     pub(crate) code: String,
     /// The run's budget.

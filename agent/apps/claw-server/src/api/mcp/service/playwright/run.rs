@@ -1,11 +1,10 @@
 //! Desktop Playwright runs bypass the old script dispatcher. The SDK owns execution;
 //! this boundary owns session correlation, cancellation and a redacted host audit row.
 
-use super::super::StartedSession;
-use super::{after_run, before_run};
-use crate::api::mcp::dispatch::linked_cancel_token;
+use super::super::{ClawMcpService, StartedSession};
+use super::{after_run, before_run, dialect};
+use crate::api::mcp::{dispatch::linked_cancel_token, observers::run_failure};
 use crate::{
-    AppState,
     db::audit_log::{RecordToolDispatchInput, SDK_RUN_ID_KEY},
     ids::DispatchId,
     services::{
@@ -23,32 +22,101 @@ use tokio_util::sync::CancellationToken;
 
 /// Prepare the window, forward, reconcile tabs/naming and prepare reply notes.
 /// Persist the parent before publishing children so every visible child has its run.
-/// Dropping the engine future closes its HTTP connection so the SDK cancels the run.
+/// Dropping the engine future cancels the SDK waiter on its private runtime.
 pub(in crate::api::mcp::service) async fn call(
-    state: &AppState,
+    service: &ClawMcpService,
     started: &StartedSession,
     args: JsonObject,
     ct: CancellationToken,
 ) -> CallToolResult {
     let dispatch_id = DispatchId::new();
     let dispatch_cancel = CancellationToken::new();
-    let cancel = linked_cancel_token(started.session.child_token(), ct, dispatch_cancel.clone());
+    let cancel = linked_cancel_token(
+        started.session.child_token(),
+        ct.clone(),
+        dispatch_cancel.clone(),
+    );
     let _cancel_on_drop = cancel.clone().drop_guard();
     if !started
         .session
-        .try_register_dispatch(dispatch_id.clone(), dispatch_cancel)
+        .try_register_dispatch(dispatch_id.clone(), dispatch_cancel.clone())
         .await
     {
         return CallToolResult::error(vec![ContentBlock::text(
             "BrowserOS neo session is no longer live",
         )]);
     }
+    let run = execute(
+        &service.page_actions(),
+        started,
+        args,
+        &cancel,
+        dispatch_id.clone(),
+        None,
+    )
+    .await;
+    // Stop can still win during audit publication. The linked token forwards
+    // request and takeover cancellation on separate tasks, so check the sources.
+    let completed = started.session.finish_dispatch(&dispatch_id).await;
+    if !completed && started.session.operator_stop_requested() {
+        return CallToolResult::error(vec![ContentBlock::text("Operation cancelled by the User")]);
+    }
+    if completed
+        && !ct.is_cancelled()
+        && !dispatch_cancel.is_cancelled()
+        && !cancel.is_cancelled()
+        && let Some(status) = run.status
+    {
+        run_failure::apply_playwright(
+            &service.state,
+            status,
+            &run.input,
+            &run.result,
+            run.duration_ms,
+        )
+        .await;
+    }
+    run.result
+}
+
+struct ExecutedRun {
+    result: CallToolResult,
+    status: Option<RunStatus>,
+    input: Value,
+    duration_ms: i64,
+}
+
+/// The session dispatch belongs to the outer caller. Each script gets its own SDK
+/// lifetime and audit row, including scripts run inside a waiting host callback.
+async fn execute(
+    actions: &super::super::PageActions,
+    started: &StartedSession,
+    args: JsonObject,
+    cancel: &CancellationToken,
+    dispatch_id: DispatchId,
+    flow: Option<super::host::FlowRun>,
+) -> ExecutedRun {
+    let state = &actions.state;
+    let host = std::sync::Arc::new(super::host::RunHost::new(
+        actions.clone(),
+        started,
+        cancel.clone(),
+        flow,
+    ));
+    let journal_enabled = state.ultrafast_enabled();
     let began = Instant::now();
     let created_at = crate::clock::now_epoch_ms();
-    let input_tokens = estimate_tool_input_tokens("run", &Value::Object(args.clone()));
+    let input = Value::Object(args.clone());
+    let input_tokens = estimate_tool_input_tokens("run", &input);
     let call = RunCall {
+        host: Some(host.clone()),
         args,
-        task: Some(state.neo.current_task(started.session.convo_id())),
+        task: Some(
+            actions
+                .sdk_task
+                .clone()
+                .unwrap_or_else(|| state.neo.current_task(started.session.convo_id())),
+        ),
         host_data: json!({
             "session": started.session.id().as_str(),
             "client": started.session.client_name(),
@@ -64,43 +132,49 @@ pub(in crate::api::mcp::service) async fn call(
             state.neo.run(call).await
         } => Some(outcome),
     };
-    let cancelled = match &outcome {
-        None => true,
-        Some(Ok(outcome)) => outcome.status == RunStatus::Cancelled,
-        Some(Err(_)) => false,
+    let status = match &outcome {
+        None => Some(RunStatus::Cancelled),
+        Some(Ok(outcome)) => Some(outcome.status),
+        Some(Err(_)) => None,
     };
-    let mut pending_steps = None;
-    let mut sdk_run_id = None;
-    let mut task_name = None;
+    let cancelled = status == Some(RunStatus::Cancelled);
+    let run = outcome.as_ref().and_then(|result| result.as_ref().ok());
+    let task_name = run.and_then(after_run::naming::created_task_name);
+    let sdk_run_id = run.map(|run| run.run_id.clone());
+    let mut operations = Vec::new();
+    let mut notes = Vec::new();
+    if let Some(outcome) = run {
+        state
+            .neo
+            .observe_tasks(started.session.convo_id(), &outcome.tasks);
+        // Ownership and audit projection share one bounded SDK snapshot.
+        // Resolve it before claim admission so a created tab's checkpoint
+        // remains inside its ownership window without reading page contents.
+        operations = tokio::select! {
+            biased;
+            () = cancel.cancelled() => Vec::new(),
+            result = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                state.neo.operations(&outcome.run_id),
+            ) => result.unwrap_or_else(|_| {
+                tracing::warn!("SDK run metadata read timed out");
+                Vec::new()
+            }),
+        };
+        notes = after_run::tabs::apply(state, started, &operations, created_at).await;
+        notes.extend(after_run::naming::apply(state, started, outcome).await);
+    }
+    host.collect(&mut operations);
+    let mut pending_steps =
+        after_run::steps::prepare(state, started, run, &operations, &dispatch_id).await;
     let mut result = match outcome {
         Some(Ok(outcome)) => {
-            task_name = after_run::naming::created_task_name(&outcome);
-            state
-                .neo
-                .observe_tasks(started.session.convo_id(), &outcome.tasks);
-            // Ownership and audit projection share one bounded SDK snapshot.
-            // Resolve it before claim admission so a created tab's checkpoint
-            // remains inside its ownership window without reading page contents.
-            let operations = tokio::select! {
-                biased;
-                () = cancel.cancelled() => Vec::new(),
-                result = tokio::time::timeout(
-                    std::time::Duration::from_secs(3),
-                    state.neo.operations(&outcome.run_id),
-                ) => result.unwrap_or_else(|_| {
-                    tracing::warn!("SDK run metadata read timed out");
-                    Vec::new()
-                }),
-            };
-            let mut notes = after_run::tabs::apply(state, started, &operations, created_at).await;
-            notes.extend(after_run::naming::apply(state, started, &outcome).await);
-            let mut steps =
-                after_run::steps::prepare(state, started, &outcome, &operations, &dispatch_id)
-                    .await;
-            notes.append(&mut steps.notes);
-            pending_steps = Some(steps);
-            sdk_run_id = Some(outcome.run_id.clone());
             let mut reply = outcome.reply;
+            if outcome.status == RunStatus::Error
+                && let Some(code) = input["code"].as_str()
+            {
+                dialect::explain(&mut reply, code);
+            }
             reply
                 .content
                 .extend(notes.into_iter().map(ContentBlock::text));
@@ -109,8 +183,34 @@ pub(in crate::api::mcp::service) async fn call(
         Some(Err(error)) => CallToolResult::error(vec![ContentBlock::text(error.to_string())]),
         None => CallToolResult::error(vec![ContentBlock::text("run was cancelled")]),
     };
+    result
+        .content
+        .extend(pending_steps.notes.drain(..).map(ContentBlock::text));
     result.content.extend(window_note.map(ContentBlock::text));
     let duration_ms = i64::try_from(began.elapsed().as_millis()).unwrap_or(i64::MAX);
+    if journal_enabled
+        && state.ultrafast_enabled()
+        && !cancelled
+        && !cancel.is_cancelled()
+        && sdk_run_id.is_some()
+        && let Some(code) = input["code"].as_str()
+        && let Some(entry) = super::journal::entry(
+            &operations,
+            &dispatch_id,
+            duration_ms,
+            code,
+            result.is_error.unwrap_or(false),
+        )
+        && crate::api::mcp::observers::journal::append(
+            state.config.browserclaw_dir.clone(),
+            started.session.id().as_str().to_owned(),
+            entry,
+        )
+        .await
+        .is_err()
+    {
+        tracing::warn!("Could not append the Playwright run journal");
+    }
     // A script and its return value can both contain secrets. Persist only outcome
     // flags, opaque SDK run correlation, the normalized declared task label and
     // token counts. The label belongs to the parent so it survives session closure.
@@ -144,16 +244,71 @@ pub(in crate::api::mcp::service) async fn call(
     });
     match state.audit_worker.submit(event).await {
         Ok(()) => {
-            if let Some(steps) = pending_steps {
-                steps.record(state, started.session.id().as_str()).await;
-            }
+            pending_steps
+                .record(state, started.session.id().as_str())
+                .await;
         }
         Err(error) => tracing::warn!(%error, "Playwright run audit admission failed"),
     }
-    if !started.session.finish_dispatch(&dispatch_id).await
-        && started.session.operator_stop_requested()
-    {
-        result = CallToolResult::error(vec![ContentBlock::text("Operation cancelled by the User")]);
+    ExecutedRun {
+        result,
+        status,
+        input,
+        duration_ms,
     }
-    result
+}
+
+pub(in crate::api::mcp::service) async fn flow(
+    actions: &super::super::PageActions,
+    started: &StartedSession,
+    code: String,
+    mode: crate::services::flow::compose::Mode,
+    cancel: CancellationToken,
+) -> crate::services::flow::outcome::Outcome {
+    use crate::services::flow::{
+        compose::Mode,
+        outcome::{self, Outcome},
+    };
+    use std::sync::Arc;
+
+    let barrier = Arc::default();
+    let args = JsonObject::from_iter([
+        ("code".into(), Value::String(code)),
+        (
+            "timeout".into(),
+            json!(
+                actions
+                    .state
+                    .config
+                    .behavior
+                    .run_policy
+                    .wall_timeout()
+                    .as_millis()
+            ),
+        ),
+    ]);
+    let reply = execute(
+        actions,
+        started,
+        args,
+        &cancel,
+        DispatchId::new(),
+        Some(super::host::FlowRun::new(mode, Arc::clone(&barrier))),
+    )
+    .await
+    .result;
+    if reply.is_error == Some(true) {
+        return Outcome::RunFailed(
+            "the Playwright run stopped before reporting its outcome".into(),
+        );
+    }
+    let value = reply.structured_content.unwrap_or_default();
+    let outcome = outcome::parse(&value["value"]);
+    if matches!(mode, Mode::Verify | Mode::Triage)
+        && matches!(outcome, Outcome::VerifiedToCommit { .. })
+        && barrier.refused().is_none()
+    {
+        return Outcome::RunFailed("no write was refused at the commit step".into());
+    }
+    outcome
 }

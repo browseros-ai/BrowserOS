@@ -213,7 +213,10 @@ impl HttpPeer {
                 asserted: false,
             },
             mode: Default::default(),
-            behavior: Default::default(),
+            behavior: claw_server::config::Behavior {
+                playwright_run: false,
+                ..Default::default()
+            },
             behavior_ignored: Vec::new(),
         });
         let mut config = config;
@@ -493,6 +496,5 @@ async fn browser_profiles_http_roundtrip_preserves_descriptors_and_load_outcome(
     Ok(())
 }
 
-#[cfg(unix)]
 #[path = "playwright/browser_target_wire.rs"]
 mod playwright;

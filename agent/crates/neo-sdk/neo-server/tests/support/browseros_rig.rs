@@ -34,14 +34,14 @@ mod fork_lock;
 
 /// What every test here returns.
 pub type TestResult = Result<(), Box<dyn Error>>;
-/// Worker monitoring starts an event pump and subscriptions before script statements. These
-/// known reads may bracket the script's operations; unexpected names and deliveries remain
-/// visible to the assertions that check the script's trace.
+/// Only Neo's own frame reads and worker subscriptions can bracket the script's operations.
+/// A script's explicit reads of the same methods must still reach the trace assertions.
 #[must_use]
-pub fn is_worker_event_operation(op: &Value) -> bool {
-    op.get("effect").and_then(Value::as_str) == Some("read")
+pub fn is_monitoring_operation(op: &Value) -> bool {
+    op.get("internal").and_then(Value::as_bool) == Some(true)
+        && op.get("effect").and_then(Value::as_str) == Some("read")
         && op.get("delivery").and_then(Value::as_str) == Some("not_sent")
-        && worker_event_target(
+        && monitoring_target(
             op.get("name").and_then(Value::as_str).unwrap_or_default(),
             op.get("args"),
             op.get("tabId").and_then(Value::as_i64),
@@ -50,14 +50,20 @@ pub fn is_worker_event_operation(op: &Value) -> bool {
 
 /// The same narrow classification on persisted records, before the host's JSON projection.
 #[must_use]
-pub fn is_worker_event_record(op: &neo_trace::OperationRow) -> bool {
-    op.effect == neo_trace::Effect::Read
+pub fn is_monitoring_record(op: &neo_trace::OperationRow) -> bool {
+    op.is_internal()
+        && op.effect == neo_trace::Effect::Read
         && op.delivery == Some(neo_trace::Delivery::NotSent)
-        && worker_event_target(&op.name, op.args.as_ref(), op.tab.map(|tab| tab.0))
+        && monitoring_target(&op.name, op.args.as_ref(), op.tab.map(|tab| tab.0))
 }
 
-fn worker_event_target(name: &str, args: Option<&Value>, tab: Option<i64>) -> bool {
+fn monitoring_target(name: &str, args: Option<&Value>, tab: Option<i64>) -> bool {
     match name {
+        "page.frames" => args.is_some_and(|args| {
+            tab.is_some()
+                && args.pointer("/page/tab").and_then(Value::as_i64) == tab
+                && args.pointer("/call/api").and_then(Value::as_str) == Some("page.frames")
+        }),
         "events.next" => tab.is_none(),
         "events.listen" => args.is_some_and(|args| {
             let enabled = args.get("enabled").and_then(Value::as_bool);

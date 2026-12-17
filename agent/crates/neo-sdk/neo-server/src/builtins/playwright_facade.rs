@@ -5,15 +5,21 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use browseros_core::{TabId, TargetId};
-
 use futures_util::future::BoxFuture;
-use neo_playwright::{EventFence, EventScope, FileAccess, Playwright};
+use neo_playwright::{EventFence, EventScope, FileAccess, Playwright, WorkingOverlay};
 use tokio::sync::{OnceCell, SetOnce};
 use tokio::time;
 
 use crate::browser::{BrowserLink, NeoTab};
 use crate::dispatch::{EventLog, WorkerFact};
 use crate::host::{AgentFront, FilledTabs, LiveTab};
+
+pub(crate) enum PicturePrivacy {
+    /// Restore the host's filled tabs before serving the first op (ruling R45).
+    PrivateFills(Arc<FilledTabs>),
+    #[cfg(feature = "hosted-run")]
+    Replay,
+}
 
 /// neo-playwright's `Playwright` for this process. The crate wants one per browser
 /// connection, and Neo has exactly one: the link's session, which exists from the first
@@ -24,6 +30,7 @@ use crate::host::{AgentFront, FilledTabs, LiveTab};
 /// miss an event that came between the script's call and the first op of the process. An op
 /// that comes first builds it itself, through the same cell, so there is still exactly one.
 pub(crate) struct PlaywrightFacade {
+    pub(crate) overlay: SetOnce<Arc<dyn WorkingOverlay>>,
     link: Arc<BrowserLink>,
     /// Frozen startup mode, passed through each op's environment. Only hosted BrowserOS
     /// suppresses console/page-error events; ordinary desktop connections keep their waits.
@@ -36,10 +43,7 @@ pub(crate) struct PlaywrightFacade {
     /// Neo's blank tab, made sure of before every close; unset in the Node-hosted embedding,
     /// whose host launched the browser itself.
     blank_tab: SetOnce<Arc<NeoTab>>,
-    /// The tabs that took a host's private fill before a restart, read back into the entry's own
-    /// set when the facade is built, so no op runs before it holds them (ruling R45). `None` in
-    /// the embedding, which serves no host API and so no fill.
-    filled: Option<Arc<FilledTabs>>,
+    privacy: Option<PicturePrivacy>,
     /// The host's `fill.pictures` is `never` (ruling R58), from its settings at start and on every
     /// change. Kept here as well as in the entry's own set, so a change made before the facade's
     /// first connect reaches the entry when it is built.
@@ -53,16 +57,17 @@ impl PlaywrightFacade {
         hosted: bool,
         front: Arc<AgentFront>,
         file_access: Arc<FileAccess>,
-        filled: Option<Arc<FilledTabs>>,
+        privacy: Option<PicturePrivacy>,
     ) -> Arc<Self> {
         let facade = Arc::new(Self {
+            overlay: SetOnce::new(),
             link,
             hosted,
             front,
             file_access,
             playwright: OnceCell::new(),
             blank_tab: SetOnce::new(),
-            filled,
+            privacy,
             pictures_never: AtomicBool::new(false),
         });
         // Waits for a first connect that may never come; nothing waits on this task.
@@ -167,8 +172,13 @@ impl PlaywrightFacade {
             .playwright
             .get_or_init(|| async {
                 let playwright = Playwright::new(self.link.linked().await);
-                if let Some(filled) = &self.filled {
-                    remember_filled(filled, &self.link, &playwright).await;
+                match &self.privacy {
+                    Some(PicturePrivacy::PrivateFills(filled)) => {
+                        remember_filled(filled, &self.link, &playwright).await;
+                    }
+                    #[cfg(feature = "hosted-run")]
+                    Some(PicturePrivacy::Replay) => playwright.enable_replay_protection(),
+                    None => {}
                 }
                 playwright
             })

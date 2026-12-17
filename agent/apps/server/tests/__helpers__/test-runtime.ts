@@ -1,162 +1,132 @@
-import { mkdtempSync } from 'node:fs'
-import { createServer } from 'node:net'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { TEST_PORTS } from '@browseros/shared/constants/ports'
+import { createServer, type Server } from 'node:net'
 
-const DEFAULT_BINARY_PATH =
-  process.env.BROWSEROS_BINARY ??
-  '/Applications/BrowserOS.app/Contents/MacOS/BrowserOS'
-const PORT_SCAN_RANGE = 100
-
-export interface RuntimePorts {
-  cdp: number
-  server: number
-  extension: number
+export interface TestEnvironmentConfig {
+  cdpPort: number
+  serverPort: number
+  extensionPort: number
 }
 
 export interface TestRuntimePlan {
-  ports: RuntimePorts
-  userDataDir: string
+  ports: TestEnvironmentConfig
   binaryPath: string
   headless: boolean
   extraArgs: string[]
-  usesFixedPorts: boolean
 }
 
-function parseExtraArgs(value: string | undefined): string[] {
-  if (!value) {
-    return []
+function requestedPort(name: string, option?: number): number | undefined {
+  const key = `BROWSEROS_TEST_${name}_PORT`
+  const fallback =
+    process.env.BROWSEROS_TEST_USE_ENV_PORTS === 'true'
+      ? process.env[`BROWSEROS_${name}_PORT`]
+      : undefined
+  const raw = option ?? (process.env[key] || fallback)
+  if (raw === undefined || raw === '') return undefined
+  const port = Number(raw)
+  if (!/^\d+$/.test(String(raw)) || port < 1 || port > 65535) {
+    throw new Error(`Invalid ${key} value: ${raw}`)
   }
-  return value
-    .split(/\s+/)
-    .map((part) => part.trim())
-    .filter((part) => part.length > 0)
+  return port
 }
 
-function parsePort(
-  value: string | undefined,
-  envName: string,
-): number | undefined {
-  if (!value) {
-    return undefined
-  }
-
-  const parsed = Number.parseInt(value, 10)
-  if (!Number.isInteger(parsed) || parsed <= 0 || parsed > 65535) {
-    throw new Error(`Invalid ${envName} value: ${value}`)
-  }
-  return parsed
-}
-
-async function isPortAvailable(port: number): Promise<boolean> {
-  return await new Promise<boolean>((resolve) => {
-    const server = createServer()
-    server.unref()
-    server.once('error', () => resolve(false))
-    server.listen(port, () => {
-      server.close(() => resolve(true))
+function listen(probe: Server, host: string, port: number): Promise<number> {
+  return new Promise((resolve, reject) => {
+    probe.once('error', (error: NodeJS.ErrnoException) => {
+      reject(
+        error.code === 'EADDRINUSE'
+          ? new Error(`Port ${port} is already in use`, { cause: error })
+          : error,
+      )
+    })
+    probe.listen({ host, port, exclusive: true }, () => {
+      const address = probe.address()
+      if (!address || typeof address === 'string') {
+        reject(new Error('Missing TCP address for test port'))
+        return
+      }
+      resolve(address.port)
     })
   })
 }
 
-async function findAvailablePort(
-  startPort: number,
-  reserved: Set<number>,
-): Promise<number> {
-  for (let port = startPort; port < startPort + PORT_SCAN_RANGE; port++) {
-    if (reserved.has(port)) {
-      continue
-    }
-    if (await isPortAvailable(port)) {
-      reserved.add(port)
-      return port
+// macOS permits a loopback bind alongside an existing wildcard listener.
+// Probe in turn since Linux treats the two binds as conflicting.
+async function reservePort(probe: Server, port: number): Promise<number> {
+  if (port !== 0) {
+    for (const host of ['0.0.0.0', '::', '::1']) {
+      const check = createServer()
+      try {
+        await listen(check, host, port)
+      } catch (error) {
+        const unavailable =
+          error.code === 'EAFNOSUPPORT' || error.code === 'EADDRNOTAVAIL'
+        if (!host.includes(':') || !unavailable) throw error
+      } finally {
+        if (check.listening) check.close()
+      }
     }
   }
-  throw new Error(`Failed to find available port near ${startPort}`)
+  return listen(probe, '127.0.0.1', port)
 }
 
-function resolveFixedPort(
-  testEnvName:
-    | 'BROWSEROS_TEST_CDP_PORT'
-    | 'BROWSEROS_TEST_SERVER_PORT'
-    | 'BROWSEROS_TEST_EXTENSION_PORT',
-  baseEnvName:
-    | 'BROWSEROS_CDP_PORT'
-    | 'BROWSEROS_SERVER_PORT'
-    | 'BROWSEROS_EXTENSION_PORT',
-): number | undefined {
-  const testPort = parsePort(process.env[testEnvName], testEnvName)
-  if (testPort !== undefined) {
-    return testPort
+export async function checkPort(port: number): Promise<void> {
+  const probe = createServer()
+  try {
+    await reservePort(probe, port)
+  } finally {
+    if (probe.listening) probe.close()
   }
-  if (process.env.BROWSEROS_TEST_USE_ENV_PORTS === 'true') {
-    return parsePort(process.env[baseEnvName], baseEnvName)
-  }
-  return undefined
 }
 
-function assertUniquePorts(ports: RuntimePorts): void {
-  const values = new Set([ports.cdp, ports.server, ports.extension])
-  if (values.size !== 3) {
+/** Hold fixed ports first so the OS cannot assign one to another fixture endpoint. */
+export async function resolveRuntimePorts(
+  options: Partial<TestEnvironmentConfig> = {},
+): Promise<TestEnvironmentConfig> {
+  const requested = {
+    cdpPort: requestedPort('CDP', options.cdpPort),
+    serverPort: requestedPort('SERVER', options.serverPort),
+    extensionPort: requestedPort('EXTENSION', options.extensionPort),
+  }
+  const ports = { cdpPort: 0, serverPort: 0, extensionPort: 0 }
+  const probes: Server[] = []
+  try {
+    const keys = ['cdpPort', 'serverPort', 'extensionPort'] as const
+    for (const key of [...keys].sort(
+      (a, b) => (requested[b] ?? 0) - (requested[a] ?? 0),
+    )) {
+      const probe = createServer()
+      probes.push(probe)
+      ports[key] = await reservePort(probe, requested[key] ?? 0)
+    }
+    return ports
+  } finally {
+    for (const probe of probes) {
+      if (probe.listening) probe.close()
+    }
+  }
+}
+
+export async function createTestRuntimePlan(
+  options?: Partial<TestEnvironmentConfig>,
+): Promise<TestRuntimePlan> {
+  const extraArgs =
+    process.env.BROWSEROS_TEST_EXTRA_ARGS?.split(/\s+/).filter(Boolean) ?? []
+  if (
+    extraArgs.some(
+      (arg) =>
+        /^--(user-data-dir|remote-debugging-port)(=|$)/.test(arg) ||
+        arg === '--',
+    )
+  ) {
     throw new Error(
-      `Port conflict detected: cdp=${ports.cdp} server=${ports.server} extension=${ports.extension}`,
+      'Browser arguments cannot override the test profile or CDP port',
     )
   }
-}
-
-export async function resolveRuntimePorts(): Promise<{
-  ports: RuntimePorts
-  usesFixedPorts: boolean
-}> {
-  const cdpOverride = resolveFixedPort(
-    'BROWSEROS_TEST_CDP_PORT',
-    'BROWSEROS_CDP_PORT',
-  )
-  const serverOverride = resolveFixedPort(
-    'BROWSEROS_TEST_SERVER_PORT',
-    'BROWSEROS_SERVER_PORT',
-  )
-  const extensionOverride = resolveFixedPort(
-    'BROWSEROS_TEST_EXTENSION_PORT',
-    'BROWSEROS_EXTENSION_PORT',
-  )
-
-  const reserved = new Set<number>()
-  const cdp = cdpOverride ?? (await findAvailablePort(TEST_PORTS.cdp, reserved))
-  reserved.add(cdp)
-  const server =
-    serverOverride ?? (await findAvailablePort(TEST_PORTS.server, reserved))
-  reserved.add(server)
-  const extension =
-    extensionOverride ??
-    (await findAvailablePort(TEST_PORTS.extension, reserved))
-
-  const ports = { cdp, server, extension }
-  assertUniquePorts(ports)
-
   return {
-    ports,
-    usesFixedPorts:
-      cdpOverride !== undefined ||
-      serverOverride !== undefined ||
-      extensionOverride !== undefined,
-  }
-}
-
-/** Resolves test environment settings into an explicit browser launch plan. */
-export async function createTestRuntimePlan(): Promise<TestRuntimePlan> {
-  const resolvedPorts = await resolveRuntimePorts()
-  const userDataDir = mkdtempSync(join(tmpdir(), 'browseros-test-'))
-  const headless = process.env.BROWSEROS_TEST_HEADLESS !== 'false'
-  const extraArgs = parseExtraArgs(process.env.BROWSEROS_TEST_EXTRA_ARGS)
-
-  return {
-    ports: resolvedPorts.ports,
-    userDataDir,
-    binaryPath: DEFAULT_BINARY_PATH,
-    headless,
+    ports: await resolveRuntimePorts(options),
+    binaryPath:
+      process.env.BROWSEROS_BINARY ??
+      '/Applications/BrowserOS.app/Contents/MacOS/BrowserOS',
+    headless: process.env.BROWSEROS_TEST_HEADLESS !== 'false',
     extraArgs,
-    usesFixedPorts: resolvedPorts.usesFixedPorts,
   }
 }

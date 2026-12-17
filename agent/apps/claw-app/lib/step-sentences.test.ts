@@ -94,6 +94,9 @@ describe('describeStep', () => {
       ),
     ).toBe('Selected files on San Francisco to New York | Google Flights')
     expect(
+      describeStep(call('upload', { args: { file: '/vm/report.pdf' } })),
+    ).toBe('Selected files on the page')
+    expect(
       describeStep(call('upload', { args: { files: [] }, ...FLIGHTS })),
     ).toBe(
       'Cleared file selection on San Francisco to New York | Google Flights',
@@ -277,7 +280,7 @@ describe('calls made inside a run script', () => {
     ).toBe('Opened amazon.in')
     expect(
       describeStep(call('nav.goto', { args: [3, CART.url], ...CART })),
-    ).toBe('Opened Amazon.in Shopping Cart')
+    ).toBe('Navigated to Amazon.in Shopping Cart')
     expect(
       describeStep(call('input.fill', { args: [3, 'e12', 'secret'] })),
     ).toBe('Typed into the page')
@@ -469,8 +472,9 @@ describe('SDK run audit rows', () => {
   })
 
   it.each([
-    ['nav.goto', 'Opened a new page'],
+    ['nav.goto', 'Navigated in the current tab'],
     ['pages.newPage', 'Opened a new page'],
+    ['upload', 'Changed the file selection'],
     ['nav.back', 'Went back to the page'],
     ['nav.forward', 'Went forward to the page'],
     ['nav.reload', 'Reloaded the page'],
@@ -479,6 +483,17 @@ describe('SDK run audit rows', () => {
     ['input.press', 'Pressed a key on the page'],
     ['input.hover', 'Moved to an item on the page'],
     ['input.selectOption', 'Picked an option on the page'],
+    ['input.check', 'Ticked a box on the page'],
+    ['input.uncheck', 'Unticked a box on the page'],
+    ['input.drag', 'Dragged an item on the page'],
+    ['input.scroll', 'Scrolled on the page'],
+    ['dialog.accept', 'Accepted a pop-up on the page'],
+    ['dialog.dismiss', 'Closed a pop-up on the page'],
+    ['mark_skill_run', 'Recorded a skill run'],
+    ['save_skill', 'Saved this as a skill'],
+    ['request_human_help', 'Asked you for help'],
+    ['await_human_help', 'Waited for you'],
+    ['pursue', 'neo took over the clicking'],
     ['read', 'Read the page'],
     ['screenshot', 'Took a picture of the page'],
     ['pages.close', 'Closed a page it had opened'],
@@ -494,6 +509,69 @@ describe('SDK run audit rows', () => {
         ?.sentence,
     ).toBe(sentence)
   })
+
+  it.each([
+    ['tab_groups', 'neo.createTabGroup', 'Created a tab group'],
+    ['tab_groups', 'neo.updateTabGroup', 'Updated a tab group'],
+    ['tab_groups', 'neo.addToTabGroup', 'Added tabs to a group'],
+    ['tab_groups', 'neo.removeFromTabGroup', 'Removed tabs from a group'],
+    ['tab_groups', 'neo.closeTabGroup', 'Closed a tab group'],
+    ['windows', 'neo.openWindow', 'Opened a window'],
+    ['windows', 'neo.closeWindow', 'Closed a window'],
+    ['windows', 'neo.openTabInWindow', 'Opened a tab in a window'],
+    ['browser_profiles', 'neo.loadProfile', 'Loaded a browser profile'],
+    ['tabs', 'neo.focusTab', 'Switched tabs'],
+  ])('keeps %s changes visible for %s', (tool, browserMethod, sentence) => {
+    const child = {
+      ...sdkChild(tool),
+      resultMeta: JSON.stringify({ browserMethod }),
+    }
+    expect(describeSteps([sdkRun(), child]).steps).toMatchObject([
+      { sentence, verb: 'navigate', hidden: false },
+    ])
+  })
+
+  it.each([
+    ['windows', 'neo.listWindows', 'Checked the open windows'],
+    ['tab_groups', 'neo.listTabGroups', 'Checked the tab groups'],
+    ['tabs', 'neo.activeTab', 'Checked the active tab'],
+    ['browser_profiles', 'neo.listProfiles', 'Checked the browser profiles'],
+  ])(
+    'keeps %s checks behind the scenes for %s',
+    (tool, browserMethod, sentence) => {
+      const child = {
+        ...sdkChild(tool),
+        resultMeta: JSON.stringify({ browserMethod }),
+      }
+      expect(isBehindTheScenes(child)).toBe(true)
+      expect(describeStep(child)).toBe(sentence)
+    },
+  )
+
+  it('does not claim that a cancelled operation completed', () => {
+    const child = {
+      ...sdkChild('input.click'),
+      resultMeta: JSON.stringify({ cancelled: true }),
+    }
+    expect(describeSteps([sdkRun(), child]).steps).toMatchObject([
+      { sentence: 'The step was cancelled', cancelled: true },
+    ])
+  })
+
+  it.each([
+    [['output', 'status', 'steps'], 'Ran a skill the fast way'],
+    [['next', 'reason', 'status'], 'The skill did not run'],
+    [['effects', 'failed', 'status'], 'Handed the skill back to the agent'],
+  ] as const)(
+    'distinguishes skill replies with keys %j',
+    (structuredKeys, sentence) => {
+      const child = {
+        ...sdkChild('run_skill'),
+        resultMeta: JSON.stringify({ structuredKeys }),
+      }
+      expect(describeStep(child)).toBe(sentence)
+    },
+  )
 
   it('tells a run through its redacted unknown child', () => {
     const run = sdkRun('run-1')

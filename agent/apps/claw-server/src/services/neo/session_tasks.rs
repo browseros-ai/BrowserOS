@@ -12,10 +12,16 @@ use sha2::{Digest, Sha256};
 use super::{TaskTouch, TaskTouchKind};
 use crate::ids::ConvoId;
 
-/// An SDK task id, constrained at the wire boundary to its 1..=128-byte contract.
+/// An SDK task id, constrained in run metadata to its 1..=128-byte contract.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(transparent)]
 pub struct TaskKey(String);
+
+impl From<&neo_trace::TaskId> for TaskKey {
+    fn from(task: &neo_trace::TaskId) -> Self {
+        Self(task.as_str().to_owned())
+    }
+}
 
 impl TaskKey {
     #[must_use]

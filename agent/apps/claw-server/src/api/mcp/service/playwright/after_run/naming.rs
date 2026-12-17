@@ -31,15 +31,8 @@ pub(in crate::api::mcp::service::playwright) async fn apply(
     started: &StartedSession,
     outcome: &RunOutcome,
 ) -> Vec<String> {
-    if outcome
-        .tasks
-        .iter()
-        .any(|task| task.kind == TaskTouchKind::Created)
-    {
-        started.session.reset_pursue_handoff();
-    }
     if let Some(name) = created_task_name(outcome) {
-        started.session.rename(name.clone()).await;
+        started.session.apply_sdk_label(name.clone()).await;
         // Keep search metadata bounded to the same local label as the cockpit.
         // The script and its return value remain redacted in the run's audit row.
         if let Err(error) = state
@@ -70,8 +63,11 @@ pub(in crate::api::mcp::service::playwright) async fn apply(
         return Vec::new();
     };
     let title = session_group_title(&started.session, &label);
+    // The tip arrives after work began, when the session's page already belongs to its
+    // unnamed task. A task created now does not adopt that page: the next run's `page` would
+    // be a new blank tab. So the tip shows the form that opens the task's own tab, and says so.
     vec![format!(
-        "Tip: this session is \"{title}\". Start a run script with neo.createTask('<2-3 word task label>') to name your work."
+        "Tip: this session is \"{title}\". To name your work, start a run with const task = await neo.createTask('<2-3 word task label>'); const page = await task.newPage(). The named task opens its own tab, so open your address in it."
     )]
 }
 
@@ -122,6 +118,7 @@ mod tests {
 
     fn outcome(status: RunStatus, tasks: Vec<TaskTouch>) -> RunOutcome {
         RunOutcome {
+            pictures: None,
             reply: CallToolResult::success(Vec::new()),
             run_id: "test-run".to_string(),
             status,
@@ -140,7 +137,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_created_task_with_the_same_name_resets_pursue() -> anyhow::Result<()> {
+    async fn applying_the_task_label_keeps_a_handoff_from_the_same_script() -> anyhow::Result<()> {
         let (state, started) = fixture(TabGrouping::Automatic).await?;
         started
             .session
@@ -152,11 +149,11 @@ mod tests {
             &started,
             &outcome(
                 RunStatus::Ok,
-                vec![task(TaskTouchKind::Created, Some("invoice processing"))?],
+                vec![task(TaskTouchKind::Created, Some("fresh errand"))?],
             ),
         )
         .await;
-        assert!(!started.session.pursue_handed_back());
+        assert!(started.session.pursue_handed_back());
         Ok(())
     }
 

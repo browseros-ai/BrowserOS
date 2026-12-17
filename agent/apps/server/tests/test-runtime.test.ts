@@ -4,14 +4,9 @@
  */
 
 import { afterEach, describe, expect, it } from 'bun:test'
-import { rmSync } from 'node:fs'
-import {
-  createTestRuntimePlan,
-  type TestRuntimePlan,
-} from './__helpers__/test-runtime'
+import { createTestRuntimePlan } from './__helpers__/test-runtime'
 
 const originalHeadless = process.env.BROWSEROS_TEST_HEADLESS
-const runtimePlans: TestRuntimePlan[] = []
 
 afterEach(() => {
   if (originalHeadless === undefined) {
@@ -19,11 +14,6 @@ afterEach(() => {
   } else {
     process.env.BROWSEROS_TEST_HEADLESS = originalHeadless
   }
-
-  for (const plan of runtimePlans) {
-    rmSync(plan.userDataDir, { recursive: true, force: true })
-  }
-  runtimePlans.length = 0
 })
 
 async function resolveHeadless(value: string | undefined): Promise<boolean> {
@@ -34,7 +24,6 @@ async function resolveHeadless(value: string | undefined): Promise<boolean> {
   }
 
   const plan = await createTestRuntimePlan()
-  runtimePlans.push(plan)
   return plan.headless
 }
 

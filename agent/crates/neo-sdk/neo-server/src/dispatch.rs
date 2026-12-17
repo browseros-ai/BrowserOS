@@ -70,3 +70,8 @@ pub(crate) use run_ctx::{OpLine, OpsReport, RunCtx, RunEnd, RunGuard, RunStart, 
 pub(crate) use run_tasks::{TabNote, TaskKind, TaskNote};
 pub(crate) use tabs_named::tabs_named;
 pub(crate) use telemetry_verdict::telemetry_verdict;
+
+#[cfg(feature = "hosted-run")]
+mod write_barrier;
+#[cfg(feature = "hosted-run")]
+pub use write_barrier::WriteBarrier;
