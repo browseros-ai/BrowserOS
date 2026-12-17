@@ -5,22 +5,22 @@ on:
   pull_request:
     paths:
       - .github/workflows/neo-sdk-live.yml
-      - packages/browseros-agent/crates/**
-      - packages/browseros-agent/Cargo.toml
-      - packages/browseros-agent/Cargo.lock
-      - packages/browseros-agent/package.json
-      - packages/browseros-agent/tools/browser-process.mjs
-      - packages/browseros-agent/tools/test-browser.mjs
+      - agent/crates/**
+      - agent/Cargo.toml
+      - agent/Cargo.lock
+      - agent/package.json
+      - agent/tools/browser-process.mjs
+      - agent/tools/test-browser.mjs
   push:
     branches: [main]
     paths:
       - .github/workflows/neo-sdk-live.yml
-      - packages/browseros-agent/crates/**
-      - packages/browseros-agent/Cargo.toml
-      - packages/browseros-agent/Cargo.lock
-      - packages/browseros-agent/package.json
-      - packages/browseros-agent/tools/browser-process.mjs
-      - packages/browseros-agent/tools/test-browser.mjs
+      - agent/crates/**
+      - agent/Cargo.toml
+      - agent/Cargo.lock
+      - agent/package.json
+      - agent/tools/browser-process.mjs
+      - agent/tools/test-browser.mjs
   workflow_dispatch:
 
 permissions:
@@ -38,7 +38,7 @@ jobs:
     timeout-minutes: 25
     defaults:
       run:
-        working-directory: packages/browseros-agent
+        working-directory: agent
     env:
       # Optimise the live host and its dependencies without changing repository profiles.
       # Debug builds can spend seconds cloning large console events on a current-thread runtime.
@@ -48,7 +48,7 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
       # Keep compilation at eight jobs to leave headroom on the 16-vCPU runner.
       CARGO_BUILD_JOBS: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && '2' || '8' }}
-      CARGO_BUILD_BUILD_DIR: ${{ github.workspace }}/packages/browseros-agent/target/build-private
+      CARGO_BUILD_BUILD_DIR: ${{ github.workspace }}/agent/target/build-private
       BROWSERCLAW_HOSTED_MODE: "0"
       NEO_LIVE_DIAGNOSTICS: "1"
       NEO_E2E_BROWSER: /usr/bin/browserclaw
@@ -60,7 +60,7 @@ jobs:
       - name: Set up Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version-file: packages/browseros-agent/package.json
+          bun-version-file: agent/package.json
 
       - name: Set up Node
         uses: actions/setup-node@v6
@@ -75,7 +75,7 @@ jobs:
         with:
           cache-provider: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'github' || 'warpbuild' }}
           prefix-key: neo-sdk-live-test-opt2-v1
-          workspaces: packages/browseros-agent
+          workspaces: agent
           shared-key: neo-sdk-live-test-opt2
           cache-on-failure: true
           add-rust-environment-hash-key: false
@@ -137,5 +137,5 @@ jobs:
           include-hidden-files: true
           path: |
             ${{ runner.temp }}/neo-sdk-live
-            packages/browseros-agent/.llm/test-browser
+            agent/.llm/test-browser
           retention-days: 14

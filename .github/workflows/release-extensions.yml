@@ -159,6 +159,16 @@ jobs:
           fetch-depth: 0
           ref: ${{ inputs.branch || github.event.repository.default_branch || 'main' }}
 
+      # The checked-out ref may predate the move and cannot supply a new helper.
+      - &agent-workspace
+        name: Locate agent workspace
+        shell: bash
+        run: |
+          dir=agent
+          if [[ ! -f "$dir/package.json" ]]; then dir="packages/browseros-$dir"; fi
+          test -f "$dir/package.json"
+          echo "AGENT_DIR=$dir" >> "$GITHUB_ENV"
+
       - name: Setup uv
         uses: astral-sh/setup-uv@v8.3.2
 
@@ -214,7 +224,7 @@ jobs:
 
       - name: Resolve extension release
         id: release
-        working-directory: packages/browseros
+        working-directory: tools/build
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
           EVENT_NAME: ${{ github.event_name }}
@@ -276,11 +286,11 @@ jobs:
             case "$NAME" in
               agent)
                 TITLE="BrowserOS Agent Extension - v$VERSION"
-                SCOPE="packages/browseros-agent/apps/app"
+                SCOPE="$AGENT_DIR/apps/app"
                 ;;
               browserclaw)
                 TITLE="BrowserOS neo Extension - v$VERSION"
-                SCOPE="packages/browseros-agent/apps/claw-app"
+                SCOPE="$AGENT_DIR/apps/claw-app"
                 ;;
               controller)
                 TITLE="BrowserOS Controller Extension - v$VERSION"
@@ -302,7 +312,7 @@ jobs:
                   echo "No changes in $SCOPE since $previous." > "$changelog"
                 fi
               fi
-              node packages/browseros-agent/scripts/release/cap-release-changelog.mjs \
+              node "$AGENT_DIR/scripts/release/cap-release-changelog.mjs" \
                 --input "$changelog" \
                 --output "$notes" \
                 --max-entries 15 \
@@ -380,6 +390,8 @@ jobs:
           fetch-depth: 0
           ref: ${{ needs.prepare.outputs.release_sha }}
 
+      - *agent-workspace
+
       - name: Setup uv
         uses: astral-sh/setup-uv@v8.3.2
 
@@ -391,18 +403,18 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version-file: packages/browseros-agent/package.json
+          bun-version-file: ${{ env.AGENT_DIR }}/package.json
 
       - name: Stamp in-repository extension version
         if: ${{ inputs.extension == 'agent' || inputs.extension == 'browserclaw' }}
-        working-directory: packages/browseros
+        working-directory: tools/build
         run: uv run browseros release component stamp --component "$EXTENSION" --version "$VERSION"
 
       - name: Verify Chrome is available
         run: google-chrome --version
 
       - name: Build and upload immutable extension CRX
-        working-directory: packages/browseros
+        working-directory: tools/build
         env:
           BRANCH: ${{ inputs.branch || '' }}
           GH_TOKEN: ${{ secrets.GH_TOKEN }}
@@ -446,7 +458,7 @@ jobs:
           for NAME in $NAMES; do
             TAG="ext-${NAME}/v${VERSION}"
             asset="${NAME}-${VERSION}.crx"
-            path="packages/browseros/build/extensions/dist/${asset}"
+            path="browser/build/extensions/dist/${asset}"
             if [ ! -f "$path" ]; then
               echo "::error::Missing built extension artifact $path"
               exit 1
@@ -490,7 +502,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: extension-release-${{ inputs.extension }}-${{ needs.prepare.outputs.version }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: packages/browseros/build/extensions/dist/*.crx
+          path: browser/build/extensions/dist/*.crx
           if-no-files-found: error
           retention-days: 30
 
@@ -521,7 +533,7 @@ jobs:
 
       - name: Preflight alpha feed update
         id: render
-        working-directory: packages/browseros
+        working-directory: tools/build
         env:
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -576,7 +588,7 @@ jobs:
         uses: astral-sh/setup-uv@v8.3.2
 
       - name: Verify prepared extension release
-        working-directory: packages/browseros
+        working-directory: tools/build
         env:
           GH_TOKEN: ${{ github.token }}
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
@@ -703,7 +715,7 @@ jobs:
         uses: astral-sh/setup-uv@v8.3.2
 
       - name: Render alpha feeds from current committed and live state
-        working-directory: packages/browseros
+        working-directory: tools/build
         env:
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -730,13 +742,13 @@ jobs:
             updates/extensions/extensions.alpha.json
             updates/extensions/bundled-manifest.xml
           )
-          packages/browseros-agent/scripts/release/commit-update-snapshot.sh \
+          agent/scripts/release/commit-update-snapshot.sh \
             "$DEFAULT_BRANCH" \
             "chore(release): update extension alpha feeds to ${VERSION}" \
             "${paths[@]}"
 
       - name: Publish committed alpha feeds
-        working-directory: packages/browseros
+        working-directory: tools/build
         env:
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -790,7 +802,7 @@ jobs:
       - uses: astral-sh/setup-uv@v8.3.2
 
       - name: Reflect released extension versions on main
-        working-directory: packages/browseros
+        working-directory: tools/build
         env:
           DEFAULT_BRANCH: ${{ steps.source.outputs.default_branch }}
           GH_TOKEN: ${{ secrets.RELEASE_REFLECT_TOKEN || github.token }}
@@ -802,8 +814,8 @@ jobs:
           paths=()
           for name in $NAMES; do
             case "$name" in
-              agent) manifest="packages/browseros-agent/apps/app/package.json" ;;
-              browserclaw) manifest="packages/browseros-agent/apps/claw-app/package.json" ;;
+              agent) manifest="agent/apps/app/package.json" ;;
+              browserclaw) manifest="agent/apps/claw-app/package.json" ;;
               *) continue ;;
             esac
             current="$(uv run browseros release component read --component "$name")"
@@ -815,7 +827,7 @@ jobs:
               fi
             fi
             uv run browseros release component stamp --component "$name" --version "$VERSION"
-            paths+=("$manifest" "packages/browseros-agent/bun.lock")
+            paths+=("$manifest" "agent/bun.lock")
           done
 
           if [ "${#paths[@]}" -eq 0 ] || git -C "$GITHUB_WORKSPACE" diff --quiet -- "${paths[@]}"; then
@@ -835,7 +847,7 @@ jobs:
                 --head "$branch")"
             fi
             head_sha="$(gh pr view "$pr_url" --json headRefOid --jq '.headRefOid')"
-            "$GITHUB_WORKSPACE/packages/browseros-agent/scripts/release/merge-release-pr.sh" "$pr_url" "$head_sha"
+            "$GITHUB_WORKSPACE/agent/scripts/release/merge-release-pr.sh" "$pr_url" "$head_sha"
             exit 0
           fi
 
@@ -851,4 +863,4 @@ jobs:
             --body "Reflects the published extension release at version ${VERSION}." \
             --base "$DEFAULT_BRANCH" \
             --head "$branch")"
-          "$GITHUB_WORKSPACE/packages/browseros-agent/scripts/release/merge-release-pr.sh" "$pr_url" "$head_sha"
+          "$GITHUB_WORKSPACE/agent/scripts/release/merge-release-pr.sh" "$pr_url" "$head_sha"

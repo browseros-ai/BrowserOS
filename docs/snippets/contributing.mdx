@@ -3,7 +3,7 @@ BrowserOS has two main parts you can contribute to:
 - **Agent** — The AI features, UI, and browser automation (TypeScript/React)
 - **Browser** — The custom Chromium build (C++/Python)
 
-Most contributors work on the Agent since it's much easier to set up.
+Outside contributors can work on [BrowserOS neo](https://github.com/browseros-ai/BrowserOS/blob/main/agent/CONTRIBUTING.md) without Chromium or private repository access.
 
 ## Quick Links
 
@@ -40,7 +40,7 @@ The Agent is a monorepo with 3 components:
 ```bash
 # Clone the repo
 git clone https://github.com/YOUR-USERNAME/BrowserOS.git
-cd BrowserOS/packages/browseros-agent
+cd BrowserOS/agent
 
 # Install dependencies
 bun install
@@ -82,7 +82,7 @@ Then load the extension in BrowserOS:
 
 ## Path 2: Browser Development
 
-Only go down this path if you're working on Chromium-level features like patches to the browser itself.
+Team members need Git read access to the private `browseros-ai/chromium-patches` repository. See the [browser development guide](https://github.com/browseros-ai/BrowserOS/blob/main/CONTRIBUTING.md#browser-development) for the full setup.
 
 **Requirements:**
 - ~100GB disk space
@@ -116,40 +116,33 @@ Only go down this path if you're working on Chromium-level features like patches
 
 ### Build Instructions
 
-**1. Clone Chromium source**
+**1. Fetch the patches and preview the build**
 
-Follow the official [Chromium: Get the Code](https://www.chromium.org/developers/how-tos/get-the-code/) guide. This sets up `depot_tools` and fetches ~100GB of source code.
-
-Note the path where you clone it (e.g., `~/chromium/src`).
-
-**2. Install UV and dependencies**
+Start at the repo root in each BrowserOS worktree. Check the patch root and Chromium version in the plan before downloading Chromium.
 
 ```bash
-# Install UV
-curl -LsSf https://astral.sh/uv/install.sh | sh
-
-# Navigate to build system
-cd packages/browseros
-
-# Install dependencies
+cd tools/build
 uv sync
+uv run browseros patches ensure
+uv run browseros build --preset debug --show-plan
 ```
 
-**3. Build debug version**
+**2. Get Chromium source**
+
+Follow [Chromium: Get the Code](https://www.chromium.org/developers/how-tos/get-the-code/) to install `depot_tools` and fetch the source. Use a separate checkout without local work. The debug preset resets it to the pinned version.
+
+**3. Build a debug version**
+
+From `tools/build`, replace `~/chromium/src` with your source directory.
 
 ```bash
-uv run browseros build \
-  --chromium-src <your-chromium-src-path> \
-  --setup \
-  --prep \
-  --build \
-  --build-type debug
+uv run browseros build --preset debug --chromium-src ~/chromium/src
 ```
 
-The `--setup` and `--prep` flags are only needed for the first build. After that, just use `--build` for incremental builds:
+For an incremental compile with the same patches and configuration, reuse the output of that build.
 
 ```bash
-uv run browseros build --chromium-src <path> --build --build-type debug
+uv run browseros build --chromium-src ~/chromium/src --build --build-type debug
 ```
 
 **4. Run BrowserOS**
@@ -157,7 +150,7 @@ uv run browseros build --chromium-src <path> --build --build-type debug
 <Tabs>
   <Tab title="macOS (ARM64)">
     ```bash
-    <chromium-src>/out/Default_arm64/BrowserOS\ Dev.app/Contents/MacOS/BrowserOS\ Dev \
+    ~/chromium/src/out/Default_browseros_arm64/BrowserOS\ Dev.app/Contents/MacOS/BrowserOS\ Dev \
       --enable-logging=stderr \
       --use-mock-keychain \
       --user-data-dir=/tmp/test-profile
@@ -165,22 +158,20 @@ uv run browseros build --chromium-src <path> --build --build-type debug
   </Tab>
   <Tab title="macOS (x64)">
     ```bash
-    <chromium-src>/out/Default_x64/BrowserOS\ Dev.app/Contents/MacOS/BrowserOS\ Dev \
+    ~/chromium/src/out/Default_browseros_x64/BrowserOS\ Dev.app/Contents/MacOS/BrowserOS\ Dev \
       --enable-logging=stderr \
       --use-mock-keychain \
       --user-data-dir=/tmp/test-profile
     ```
   </Tab>
   <Tab title="Windows">
-    ```bash
-    <chromium-src>\out\Default_x64\BrowserOS Dev.exe \
-      --enable-logging=stderr \
-      --user-data-dir=%TEMP%\test-profile
+    ```powershell
+    & "$HOME\chromium\src\out\Default_browseros_x64\chrome.exe" --enable-logging=stderr --user-data-dir="$env:TEMP\test-profile"
     ```
   </Tab>
   <Tab title="Linux">
     ```bash
-    <chromium-src>/out/Default_x64/browseros \
+    ~/chromium/src/out/Default_browseros_x64/browseros \
       --enable-logging=stderr \
       --user-data-dir=/tmp/test-profile
     ```
@@ -192,8 +183,8 @@ uv run browseros build --chromium-src <path> --build --build-type debug
 | Flag | Description |
 |------|-------------|
 | `--chromium-src` | Path to Chromium source directory |
-| `--setup` | Run setup phase (first build only) |
-| `--prep` | Run prep phase (first build only) |
+| `--preset debug` | Prepare, configure and compile a debug build |
+| `--show-plan` | Preview the steps without running them |
 | `--build` | Run the compile phase |
 | `--build-type` | `debug` or `release` |
 | `--sign` | Sign the build |

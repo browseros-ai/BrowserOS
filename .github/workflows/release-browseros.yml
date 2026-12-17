@@ -12,12 +12,19 @@ concurrency:
 
 jobs:
   preflight:
+    # Resolve private inputs only from protected public main. Downstream
+    # component publishers and signing jobs trust this dispatch's exact SHA.
+    if: >-
+      github.repository == 'browseros-ai/BrowserOS' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' && github.ref_protected
     name: Resolve main release
     permissions:
       contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
+      patches_sha: ${{ steps.patches.outputs.sha }}
       onboarding_version: ${{ steps.release.outputs.onboarding_version }}
       source_sha: ${{ steps.release.outputs.source_sha }}
       version: ${{ steps.release.outputs.version }}
@@ -27,11 +34,17 @@ jobs:
           fetch-depth: 0
           ref: ${{ github.sha }}
 
+      - name: Pin Chromium patches before starting any builds
+        id: patches
+        env:
+          GH_TOKEN: ${{ secrets.CHROMIUM_PATCHES_TOKEN }}
+        run: bash .github/scripts/resolve-chromium-patches.sh
+
       - uses: astral-sh/setup-uv@v8.3.2
 
       - name: Resolve release source and version
         id: release
-        working-directory: packages/browseros
+        working-directory: tools/build
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           DISPATCH_REF: ${{ github.ref }}
@@ -45,7 +58,7 @@ jobs:
           source_sha="$(git rev-parse HEAD)"
           test "$source_sha" = "$GITHUB_SHA"
           version="$(uv run python bos_build/scripts/bump_version.py --mode none)"
-          onboarding_version="$(jq -er '.version' "$GITHUB_WORKSPACE/packages/browseros-agent/apps/app-onboard/package.json")"
+          onboarding_version="$(jq -er '.version' "$GITHUB_WORKSPACE/agent/apps/app-onboard/package.json")"
           {
             echo "onboarding_version=$onboarding_version"
             echo "source_sha=$source_sha"
@@ -107,6 +120,7 @@ jobs:
       actions: write
       contents: read
     with:
+      patches-ref: ${{ needs.preflight.outputs.patches_sha }}
       products: browseros
       upload_to_r2: true
       resource_mode: published
@@ -124,6 +138,7 @@ jobs:
       actions: write
       contents: read
     with:
+      patches-ref: ${{ needs.preflight.outputs.patches_sha }}
       products: browseros
       sign: true
       upload_to_r2: true
@@ -141,6 +156,7 @@ jobs:
     permissions:
       contents: read
     with:
+      patches-ref: ${{ needs.preflight.outputs.patches_sha }}
       products: browseros
       arch: universal
       upload_to_r2: true
@@ -167,13 +183,14 @@ jobs:
       - uses: astral-sh/setup-uv@v8.3.2
 
       - name: Create or refresh browser draft
-        working-directory: packages/browseros
+        working-directory: tools/build
         env:
           GH_TOKEN: ${{ github.token }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          PATCHES_SHA: ${{ needs.preflight.outputs.patches_sha }}
           SOURCE_SHA: ${{ needs.preflight.outputs.source_sha }}
           VERSION: ${{ needs.preflight.outputs.version }}
         run: |
@@ -184,5 +201,6 @@ jobs:
             --platforms all \
             --macos-arch universal \
             --source-sha "$SOURCE_SHA" \
+            --patches-sha "$PATCHES_SHA" \
             --workflow-run-id "$GITHUB_RUN_ID" \
             --target "$SOURCE_SHA"

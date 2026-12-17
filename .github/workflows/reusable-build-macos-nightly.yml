@@ -3,6 +3,10 @@ name: "Reusable: Build macOS nightly"
 on:
   workflow_call:
     inputs:
+      patches-ref:
+        description: "Chromium patches commit frozen by the caller"
+        required: true
+        type: string
       product:
         description: Internal product topology key
         required: true
@@ -36,6 +40,8 @@ on:
         description: Actions artifact containing the signed DMG
         value: ${{ jobs.build.outputs.artifact_name }}
     secrets:
+      CHROMIUM_PATCHES_TOKEN:
+        required: true
       BROWSEROS_CONFIG_URL:
         required: true
       CLAW_POSTHOG_KEY:
@@ -70,6 +76,16 @@ permissions:
 
 jobs:
   build:
+    # Only the two protected nightly callers validate a reservation before
+    # handing it to the persistent signing runner. Its parent must match the
+    # dispatch SHA so another caller cannot choose code for this machine.
+    if: >-
+      github.repository == 'browseros-ai/BrowserOS' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' && github.ref_protected &&
+      inputs.source_sha == github.sha &&
+      (github.workflow_ref == 'browseros-ai/BrowserOS/.github/workflows/nightly-macos-browseros.yml@refs/heads/main' ||
+       github.workflow_ref == 'browseros-ai/BrowserOS/.github/workflows/nightly-macos-browserclaw.yml@refs/heads/main')
     name: Build signed ${{ inputs.product }} nightly
     runs-on: [self-hosted, macOS, ARM64, browseros-builder]
     concurrency:
@@ -137,6 +153,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Sync build repo to transaction reservation
+        id: sync
         env:
           BROWSEROS_REPO: ${{ steps.inputs.outputs.browseros_repo }}
           RESERVATION_SHA: ${{ inputs.reservation_sha }}
@@ -152,11 +169,18 @@ jobs:
             state_remote_ref="refs/remotes/origin/$STATE_REF"
             state_refspec="+refs/heads/$STATE_REF:$state_remote_ref"
           fi
+          # Never reset a mirror or a developer checkout configured for a different repository.
+          origin="$(git remote get-url origin)"
+          case "${origin%.git}" in
+            "https://github.com/$GITHUB_REPOSITORY"|"git@github.com:$GITHUB_REPOSITORY"|"ssh://git@github.com/$GITHUB_REPOSITORY") ;;
+            *) echo "::error::BROWSEROS_REPO_PATH must track the public repository"; exit 1 ;;
+          esac
           git fetch origin --tags --prune --prune-tags --force \
             '+refs/heads/main:refs/remotes/origin/main' \
             "$state_refspec"
           git reset --hard
-          git clean -fd
+          # Leave untracked files in the former workspace for the cache migration.
+          git clean -fd -e /packages/
           # The PR-head ref survives source-branch deletion and makes the
           # immutable reservation object reachable. Later state-only commits
           # are never browser inputs, even when this is a full-run retry.
@@ -167,7 +191,20 @@ jobs:
           git reset --hard "$RESERVATION_SHA"
           test "$(git rev-parse HEAD)" = "$RESERVATION_SHA"
 
+      - name: Migrate ignored agent caches
+        working-directory: ${{ steps.inputs.outputs.browseros_repo }}
+        shell: bash
+        run: bash .github/scripts/macos-agent-caches.sh
+
       - uses: astral-sh/setup-uv@v8.3.2
+
+      - name: Ensure pinned Chromium patches in the persistent build repo
+        working-directory: ${{ steps.inputs.outputs.browseros_repo }}/tools/build
+        shell: bash
+        env:
+          PATCHES_SHA: ${{ inputs.patches-ref }}
+          CHROMIUM_PATCHES_TOKEN: ${{ secrets.CHROMIUM_PATCHES_TOKEN }}
+        run: bash ../../.github/scripts/macos-chromium-patches.sh
 
       - name: Setup disposable Chromium workspace
         id: chromium_workspace
@@ -181,7 +218,7 @@ jobs:
           EXPECTED_VERSION: ${{ inputs.browser_version }}
         run: |
           set -euo pipefail
-          cd "$BROWSEROS_REPO/packages/browseros"
+          cd "$BROWSEROS_REPO/tools/build"
           version="$(uv run python bos_build/scripts/bump_version.py --mode none)"
           test "$version" = "$EXPECTED_VERSION"
 
@@ -191,7 +228,7 @@ jobs:
           VERSION: ${{ inputs.browser_version }}
         run: |
           set -euo pipefail
-          release_dir="$BROWSEROS_REPO/packages/browseros/releases/$VERSION"
+          release_dir="$BROWSEROS_REPO/browser/releases/$VERSION"
           if [ -d "$release_dir" ]; then
             find "$release_dir" -maxdepth 1 -type f -name 'BrowserOS_*.dmg' -delete
           fi
@@ -237,7 +274,7 @@ jobs:
           SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
         run: |
           set -euo pipefail
-          cd "$BROWSEROS_REPO/packages/browseros"
+          cd "$BROWSEROS_REPO/tools/build"
           # Resource caches live outside Chromium. Prune those leftovers while
           # retaining the synchronized source and its hook-managed toolchains.
           uv run browseros source clean-outputs \
@@ -251,10 +288,10 @@ jobs:
             --resource-mode published \
             --chromium-src "$CHROMIUM_SRC"
 
-      # Both cleanups are unconditional because the self-hosted runner outlives
-      # this job; leaking either resource poisons the next queued product build.
+      # After sync, clean up even on cancellation. Never run a cleanup script
+      # from the old checkout when validation or sync failed.
       - name: Clean up disposable Chromium workspace
-        if: always()
+        if: always() && steps.sync.outcome == 'success'
         shell: bash
         run: |
           set -euo pipefail
@@ -262,7 +299,7 @@ jobs:
           if [ -f "$script" ]; then bash "$script" cleanup; fi
 
       - name: Clean up macOS signing keychain
-        if: always()
+        if: always() && steps.sync.outcome == 'success'
         env:
           MACOS_SIGNING_STATE_PATH: ${{ steps.macos_signing.outputs.state_path }}
         shell: bash
@@ -276,8 +313,8 @@ jobs:
         with:
           name: ${{ steps.inputs.outputs.artifact_name }}
           path: |
-            ${{ steps.inputs.outputs.browseros_repo }}/packages/browseros/releases/${{ inputs.browser_version }}/${{ steps.inputs.outputs.artifact_glob }}
-            ${{ steps.inputs.outputs.browseros_repo }}/packages/browseros/releases/${{ inputs.browser_version }}/release.json
+            ${{ steps.inputs.outputs.browseros_repo }}/browser/releases/${{ inputs.browser_version }}/${{ steps.inputs.outputs.artifact_glob }}
+            ${{ steps.inputs.outputs.browseros_repo }}/browser/releases/${{ inputs.browser_version }}/release.json
           retention-days: 14
           if-no-files-found: error
           overwrite: true
