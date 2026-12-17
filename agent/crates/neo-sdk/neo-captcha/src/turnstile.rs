@@ -98,7 +98,8 @@ return { written: inputs.length > 0, callbackRan, callbackDeclared, selector, wa
 const TRANSITION: &str = r#"
 /* turnstile:verify */
 return { transition: args.wasVisible === true && !!args.selector && !visible(document.querySelector(args.selector)),
-    ready: document.readyState === 'complete' && !window._cf_chl_opt };
+    ready: document.readyState === 'complete' && !window._cf_chl_opt,
+    captchaFree: !document.querySelector('.cf-turnstile, .g-recaptcha, .h-captcha, [name="cf-turnstile-response"], [name="g-recaptcha-response"], [name="h-captcha-response"], iframe[src*="challenges.cloudflare.com"], iframe[src*="recaptcha"], iframe[src*="hcaptcha"]') };
 "#;
 
 const TOKEN_PRESENT: &str = r#"
@@ -566,8 +567,10 @@ async fn token<P: CaptchaPage, B: CaptchaBackend>(
             return Err(PageError::Navigated);
         }
         if document != ctx.document {
+            // A site that loads a CAPTCHA on every page leaves one there: Neo's own scan decides.
             if !flag(&evidence, "ready")
-                || !bounded(ctx, detect::nothing_blocking(ctx.page)).await?
+                || (!flag(&evidence, "captchaFree")
+                    && !bounded(ctx, detect::nothing_blocking(ctx.page)).await?)
             {
                 return Err(PageError::Navigated);
             }

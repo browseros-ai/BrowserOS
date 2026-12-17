@@ -853,18 +853,32 @@ impl<P: CaptchaPage, B: CaptchaBackend> Flow<'_, '_, P, B> {
     async fn accepted_transition(&self, before: &View) -> Result<bool, Stop> {
         let document = self.bounded(self.ctx.page.document()).await?;
         let accepted = if document != self.ctx.document {
-            let ready: bool = decode(
-                self.bounded(
-                    self.ctx
-                        .page
-                        .eval_main("/*recaptcha:clear*/document.readyState==='complete'"),
-                )
-                .await?,
-            )?;
-            ready
-                && self
-                    .bounded(detect::nothing_blocking(self.ctx.page))
-                    .await?
+            let clear: bool = decode(self.bounded(self.ctx.page.eval_main(
+                "/*recaptcha:clear*/document.readyState==='complete'&&!document.querySelector('iframe[src*=\"recaptcha\"],iframe[src*=\"challenges.cloudflare.com\"],iframe[src*=\"hcaptcha\"],.g-recaptcha,.cf-turnstile,.h-captcha')"
+            )).await?)?;
+            let frames = self.bounded(self.ctx.page.frames()).await?;
+            let no_captcha = clear
+                && !frames.iter().any(|f| {
+                    f.url.contains("recaptcha")
+                        || f.url.contains("hcaptcha")
+                        || f.url.contains("challenges.cloudflare.com")
+                });
+            // A site that loads reCAPTCHA on every page leaves a frame or badge there: Neo's own
+            // scan then decides, as it does before a solve.
+            no_captcha || {
+                let ready: bool = decode(
+                    self.bounded(
+                        self.ctx
+                            .page
+                            .eval_main("/*recaptcha:clear*/document.readyState==='complete'"),
+                    )
+                    .await?,
+                )?;
+                ready
+                    && self
+                        .bounded(detect::nothing_blocking(self.ctx.page))
+                        .await?
+            }
         } else {
             let now: Main = decode(
                 self.bounded(self.ctx.page.eval_main(&self.script(
