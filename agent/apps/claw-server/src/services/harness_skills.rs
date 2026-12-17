@@ -71,8 +71,7 @@ If pursue says `completed`, read the page with one `run` to confirm. If it says 
 If `pursue` is not in your tool list, skip this section.
 
 ";
-/// Before deriving either guide, replace only the exact historical sentences
-/// so we preserve newer wording in signed resources.
+/// Historical catalog sentences and their current equivalents.
 const LEGACY_RUN_GUIDANCE: [(&str, &str); 2] = [
     (
         "A run is hard-capped at 30 seconds and cannot be extended.",
@@ -94,7 +93,8 @@ struct SkillFrontmatter {
 }
 
 fn has_legacy_run_markers(content: &str) -> bool {
-    content.contains("hard-capped at 30 seconds") || content.contains("timeout, which is clamped")
+    content.contains("run is hard-capped at 30 seconds")
+        || content.contains("the timeout, which is clamped")
 }
 
 /// Loads the active signed resource copy, falling back to the compiled asset when unavailable.
@@ -104,15 +104,7 @@ pub fn load_browserclaw_skill(
     resources_dir: &Path,
     tab_grouping: TabGrouping,
 ) -> AppResult<SkillSpec> {
-    let adapt = |mut content: String| {
-        for (old, current) in LEGACY_RUN_GUIDANCE {
-            content = content.replacen(old, current, 1);
-        }
-        if has_legacy_run_markers(&content) {
-            tracing::warn!("BrowserClaw catalog still contains legacy run timeout wording");
-        }
-        with_tab_grouping(content, tab_grouping)
-    };
+    let adapt = |content| with_tab_grouping(content, tab_grouping);
     let path = resources_dir.join("skills/browserclaw/SKILL.catalog.md");
     match fs::read_to_string(&path) {
         Ok(content) => match parse_browserclaw_skill(adapt(content)) {
@@ -183,7 +175,17 @@ fn with_pursue_description(content: &str) -> String {
     )
 }
 
-fn parse_browserclaw_skill(content: String) -> Result<SkillSpec, String> {
+fn parse_browserclaw_skill(mut content: String) -> Result<SkillSpec, String> {
+    // Both the loader and direct ultrafast conversion pass here. Reject residual
+    // stale advice so the loader can use its embedded guide without guessing at edits.
+    for (old, current) in LEGACY_RUN_GUIDANCE {
+        if content.contains(old) {
+            content = content.replace(old, current);
+        }
+    }
+    if has_legacy_run_markers(&content) {
+        return Err("catalog contains obsolete run timeout advice".to_string());
+    }
     let normalized = content.replace("\r\n", "\n");
     let mut lines = normalized.lines();
     if lines.next() != Some("---") {
@@ -268,35 +270,37 @@ mod tests {
     }
 
     #[test]
-    fn reworded_run_advice_is_flagged_without_overwriting_it()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn stale_run_advice_uses_the_grouped_fallback() -> Result<(), Box<dyn std::error::Error>> {
         let root = tempdir()?;
         let dir = root.path().join("skills/browserclaw");
         fs::create_dir_all(&dir)?;
-        // The runtime guide can change its introduction independently of the timeout advice.
+        let expected = load_browserclaw_skill(root.path(), TabGrouping::Explicit)?;
+        for advice in [
+            "Each run is hard-capped at 30 seconds.",
+            "Do not raise the timeout, which is clamped.",
+        ] {
+            let runtime =
+                format!("---\nname: browseros-neo\ndescription: Runtime copy\n---\n{advice}\n");
+            fs::write(dir.join("SKILL.catalog.md"), runtime)?;
+            let loaded = load_browserclaw_skill(root.path(), TabGrouping::Explicit)?;
+            assert_eq!(loaded, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn direct_ultrafast_corrects_legacy_run_advice() -> Result<(), Box<dyn std::error::Error>> {
         let legacy = "---\nname: browseros-neo\ndescription: Runtime copy\n---\n\
-            Each run is hard-capped at 30 seconds.\n\
+            A run is hard-capped at 30 seconds and cannot be extended.\n\
             Check the logs first. Elapsed time adds a single thing the message may not make obvious: \
             a run that died at about thirty seconds hit the wall-clock cap, so split the work rather \
             than raising the timeout, which is clamped.\n";
-        fs::write(dir.join("SKILL.catalog.md"), legacy)?;
-
-        let guide = load_browserclaw_skill(root.path(), TabGrouping::Automatic)?;
-        assert!(
-            guide
-                .content()
-                .contains("Each run is hard-capped at 30 seconds.")
-        );
-        assert!(has_legacy_run_markers(guide.content()));
-        assert!(
-            guide
-                .content()
-                .contains("Check the logs first. Elapsed time alone")
-        );
-        assert!(!guide.content().contains("clamped"));
-        assert!(has_legacy_run_markers(
-            "Do not raise the timeout, which is clamped."
-        ));
+        let spec = super::SkillSpec::new("browseros-neo", legacy)?;
+        let guide = with_ultrafast(&spec)?;
+        let content = guide.content();
+        assert!(content.contains("`timeout` schema"));
+        assert!(content.contains("Check the logs first. Elapsed time alone"));
+        assert!(!content.contains("clamped"));
         Ok(())
     }
 
@@ -310,6 +314,8 @@ mod tests {
             assert!(!legacy.contains(old));
             assert_eq!(legacy.matches(current).count(), 1);
             legacy = legacy.replacen(current, old, 1);
+            legacy.push('\n');
+            legacy.push_str(old);
         }
         legacy.push_str("\nRuntime marker\n");
         fs::write(dir.join("SKILL.catalog.md"), legacy)?;
@@ -324,7 +330,7 @@ mod tests {
                 assert!(!has_legacy_run_markers(content));
                 for (old, current) in LEGACY_RUN_GUIDANCE {
                     assert!(!content.contains(old));
-                    assert_eq!(content.matches(current).count(), 1);
+                    assert_eq!(content.matches(current).count(), 2);
                 }
             }
         }
@@ -407,7 +413,8 @@ mod tests {
         let root = tempdir()?;
         let skill_dir = root.path().join("skills/browserclaw");
         fs::create_dir_all(&skill_dir)?;
-        let runtime = "---\nname: browseros-neo\ndescription: Runtime copy\n---\nruntime\n";
+        let runtime = "---\nname: browseros-neo\ndescription: Runtime copy\n---\n\
+            A run is no longer hard-capped at 30 seconds.\n";
         fs::write(skill_dir.join("SKILL.catalog.md"), runtime)?;
 
         let loaded = load_browserclaw_skill(root.path(), TabGrouping::Automatic)?;
