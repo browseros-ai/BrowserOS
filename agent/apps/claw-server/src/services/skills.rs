@@ -2287,6 +2287,40 @@ mod tests {
     }
 
     #[test]
+    fn legacy_notes_move_the_whole_example_before_changing_its_prefix() -> anyhow::Result<()> {
+        let steps = "## Steps\n1. Old.\n";
+        let notes = "## Learned from past runs\n- Keep this note.\n";
+        for example in [
+            "   ## Report title\n   Report body.\n",
+            "Example template:\n    ## Report title\n    Report body.\n",
+            "Example template:\n\n    ## Report title\n    Report body.\n",
+        ] {
+            let gap = if example.starts_with(' ') { "" } else { "\n" };
+            let original = format!("{steps}{gap}{example}\n{notes}");
+            let moved = format!("## Examples\n{example}");
+            let halfway = format!("{steps}\n{notes}\n{moved}");
+            let new_steps = ["Read the forecast."];
+            if let Ok(saved) = convert_legacy(&halfway, &new_steps, &new_steps) {
+                assert!(saved.ends_with(&moved), "{saved}");
+            }
+            check_conversion_advice(
+                &original,
+                &[
+                    concat!(
+                        "first move the whole example under its own unique `## ` heading ",
+                        "at the left margin, outside ## steps and ## learned from past runs. ",
+                        "then change the example line so it no longer starts with `## `."
+                    ),
+                    "a save replaces everything inside those two sections",
+                ],
+                &halfway.replace("## Report title", "### Report title"),
+                &moved.replace("## Report title", "### Report title"),
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn legacy_notes_move_examples_out_of_the_replaced_section() -> anyhow::Result<()> {
         let bullets = "- Example request\n- Example response\n";
         let original =
