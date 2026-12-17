@@ -71,8 +71,8 @@ If pursue says `completed`, read the page with one `run` to confirm. If it says 
 If `pursue` is not in your tool list, skip this section.
 
 ";
-/// Match only the obsolete sentences. A signed guide can change the advice
-/// around them independently of the run budget.
+/// Before deriving either guide, replace only the exact historical sentences
+/// so we preserve newer wording in signed resources.
 const LEGACY_RUN_GUIDANCE: [(&str, &str); 2] = [
     (
         "A run is hard-capped at 30 seconds and cannot be extended.",
@@ -93,6 +93,10 @@ struct SkillFrontmatter {
     description: String,
 }
 
+fn has_legacy_run_markers(content: &str) -> bool {
+    content.contains("hard-capped at 30 seconds") || content.contains("timeout, which is clamped")
+}
+
 /// Loads the active signed resource copy, falling back to the compiled asset when unavailable.
 ///
 /// `tab_grouping` decides whether the guide may promise the server's own tab groups.
@@ -103,6 +107,9 @@ pub fn load_browserclaw_skill(
     let adapt = |mut content: String| {
         for (old, current) in LEGACY_RUN_GUIDANCE {
             content = content.replacen(old, current, 1);
+        }
+        if has_legacy_run_markers(&content) {
+            tracing::warn!("BrowserClaw catalog still contains legacy run timeout wording");
         }
         with_tab_grouping(content, tab_grouping)
     };
@@ -220,8 +227,8 @@ mod tests {
 
     use super::{
         LEGACY_RUN_GUIDANCE, SKILL_GROUP_PROMISES, SKILL_PURSUE_ANCHOR, SKILL_PURSUE_DESCRIPTION,
-        SKILL_RUN_FIRST, TabGrouping, embedded_browserclaw_skill, load_browserclaw_skill,
-        with_ultrafast,
+        SKILL_RUN_FIRST, TabGrouping, embedded_browserclaw_skill, has_legacy_run_markers,
+        load_browserclaw_skill, with_ultrafast,
     };
 
     /// Each promise is removed by an exact string replace, so a reword of the shipped guide
@@ -261,31 +268,60 @@ mod tests {
     }
 
     #[test]
-    fn legacy_run_advice_is_corrected_for_both_plans() -> Result<(), Box<dyn std::error::Error>> {
+    fn reworded_run_advice_is_flagged_without_overwriting_it()
+    -> Result<(), Box<dyn std::error::Error>> {
         let root = tempdir()?;
         let dir = root.path().join("skills/browserclaw");
         fs::create_dir_all(&dir)?;
         // The runtime guide can change its introduction independently of the timeout advice.
         let legacy = "---\nname: browseros-neo\ndescription: Runtime copy\n---\n\
-            A run is hard-capped at 30 seconds and cannot be extended.\n\
+            Each run is hard-capped at 30 seconds.\n\
             Check the logs first. Elapsed time adds a single thing the message may not make obvious: \
             a run that died at about thirty seconds hit the wall-clock cap, so split the work rather \
             than raising the timeout, which is clamped.\n";
         fs::write(dir.join("SKILL.catalog.md"), legacy)?;
 
-        let embedded = embedded_browserclaw_skill();
+        let guide = load_browserclaw_skill(root.path(), TabGrouping::Automatic)?;
+        assert!(
+            guide
+                .content()
+                .contains("Each run is hard-capped at 30 seconds.")
+        );
+        assert!(has_legacy_run_markers(guide.content()));
+        assert!(
+            guide
+                .content()
+                .contains("Check the logs first. Elapsed time alone")
+        );
+        assert!(!guide.content().contains("clamped"));
+        assert!(has_legacy_run_markers(
+            "Do not raise the timeout, which is clamped."
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_run_advice_is_corrected_for_both_plans() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempdir()?;
+        let dir = root.path().join("skills/browserclaw");
+        fs::create_dir_all(&dir)?;
+        let mut legacy = embedded_browserclaw_skill().to_string();
         for (old, current) in LEGACY_RUN_GUIDANCE {
-            assert!(!embedded.contains(old));
-            assert_eq!(embedded.matches(current).count(), 1);
+            assert!(!legacy.contains(old));
+            assert_eq!(legacy.matches(current).count(), 1);
+            legacy = legacy.replacen(current, old, 1);
         }
+        legacy.push_str("\nRuntime marker\n");
+        fs::write(dir.join("SKILL.catalog.md"), legacy)?;
+
         for grouping in [TabGrouping::Automatic, TabGrouping::Explicit] {
             let plain = load_browserclaw_skill(root.path(), grouping)?;
             let ultrafast = with_ultrafast(&plain)?;
             for guide in [plain, ultrafast] {
                 let content = guide.content();
-                assert!(content.contains("Check the logs first."));
+                assert!(content.contains("Runtime marker"));
                 assert!(content.contains("`timeout` schema"));
-                assert!(!content.contains("clamped"));
+                assert!(!has_legacy_run_markers(content));
                 for (old, current) in LEGACY_RUN_GUIDANCE {
                     assert!(!content.contains(old));
                     assert_eq!(content.matches(current).count(), 1);
