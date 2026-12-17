@@ -32,6 +32,8 @@ paths:
     $ref: ./paths/sessions.yaml#/collection
   /api/v1/sessions/{sessionId}:
     $ref: ./paths/sessions.yaml#/detail
+  /api/v1/sessions/{sessionId}/run-source/{dispatchId}:
+    $ref: ./paths/sessions.yaml#/runSource
   /api/v1/sessions/{sessionId}/cancel:
     $ref: ./paths/sessions.yaml#/cancel
   /api/v1/sessions/{sessionId}/help/resolve:

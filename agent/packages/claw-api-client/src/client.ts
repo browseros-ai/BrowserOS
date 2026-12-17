@@ -228,6 +228,19 @@ export class ClawApiClient {
     )
   }
 
+  async getRunSource(
+    request: operations['getRunSource']['parameters']['path'],
+  ): Promise<string | null> {
+    return this.unwrap(
+      await this.client.GET(
+        '/api/v1/sessions/{sessionId}/run-source/{dispatchId}',
+        {
+          params: { path: request },
+        },
+      ),
+    )
+  }
+
   async cancelSession(request: SessionRequest): Promise<CancelSessionResponse> {
     return this.unwrap(
       await this.client.POST('/api/v1/sessions/{sessionId}/cancel', {

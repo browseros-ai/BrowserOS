@@ -40,15 +40,16 @@ export interface AgentCodeLineProps {
 
 const LIGHT_THEME = "github-light-high-contrast";
 const DARK_THEME = "github-dark-high-contrast";
-let agentCodeHighlighter: Promise<Highlighter> | null = null;
+let agentCodeHighlighter: Promise<Highlighter | null> | null = null;
 const tokenCache = new Map<string, AgentCodeTokenLines>();
 
 function getAgentCodeHighlighter() {
   if (!agentCodeHighlighter) {
+    // Extension policies can block the Wasm engine. Keep rendering plain text.
     agentCodeHighlighter = createHighlighter({
       themes: [LIGHT_THEME, DARK_THEME],
       langs: ["bash", "diff", "json", "tsx", "typescript"],
-    });
+    }).catch(() => null);
   }
   return agentCodeHighlighter;
 }
@@ -71,6 +72,9 @@ export function useAgentCodeTokens(
   } | null>(cached ? { key, code, language, lines: cached } : null);
 
   useEffect(() => {
+    // Plain text needs no highlighting. In particular, local run scripts must
+    // not survive the step log in the module-wide token cache.
+    if (language === "text") return;
     const current = tokenCache.get(key);
     if (current) {
       setResult({ key, code, language, lines: current });
@@ -79,7 +83,7 @@ export function useAgentCodeTokens(
 
     let cancelled = false;
     getAgentCodeHighlighter().then((highlighter) => {
-      if (cancelled) return;
+      if (cancelled || !highlighter) return;
       const lines = highlighter
         .codeToTokensWithThemes(code, {
           lang: language,

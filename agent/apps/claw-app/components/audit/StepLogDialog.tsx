@@ -24,7 +24,7 @@ import {
 import { Tabs, TabsList, TabsTrigger } from '@/components/motion/tabs'
 import { describeStep, isBehindTheScenes } from '@/lib/step-sentences'
 import { cn } from '@/lib/utils'
-import type { ToolDispatchRow } from '@/modules/api/audit.hooks'
+import { type ToolDispatchRow, useRunSource } from '@/modules/api/audit.hooks'
 import {
   formatStepDuration,
   logEntryText,
@@ -87,8 +87,8 @@ export function StepLogDialog({ session, dispatches }: StepLogDialogProps) {
               Full step log
             </h2>
             <p className="text-[14px] text-ink-2">
-              Everything neo recorded for this task, with the exact details your
-              AI agent sent.
+              Expand a step to see its details. Copy scripts individually. Copy
+              all keeps scripts redacted.
             </p>
           </header>
           <div className="flex flex-wrap items-center gap-2 border-border-2 border-y bg-bg-canvas px-6 py-2.5">
@@ -176,7 +176,11 @@ function LogRow({
   onOpenChange: (open: boolean) => void
 }) {
   const hidden = isBehindTheScenes(row)
-  const details = [row.argsJson, row.resultMeta]
+  const run = row.toolName === 'run' && row.parentDispatchId == null
+  const details = [
+    run ? otherRunArgs(row.argsJson) : row.argsJson,
+    row.resultMeta,
+  ]
     .filter((json): json is string => Boolean(json))
     .map(prettyJson)
     .join('\n\n')
@@ -219,14 +223,55 @@ function LogRow({
             <span className="truncate">{row.title || row.url}</span>
           </p>
         ) : null}
+        {run && open ? <RunSource row={row} /> : null}
         {details ? (
           <CodeBlock code={details} language="json" maxHeight={280} copyable />
-        ) : (
+        ) : run ? null : (
           <p className="text-[13.5px] text-ink-3">No details were recorded.</p>
         )}
       </CollapsibleContent>
     </Collapsible>
   )
+}
+
+/** The copy action belongs to the original text, separate from the JSON metadata. */
+function RunSource({ row }: { row: ToolDispatchRow }) {
+  const { data, isPending, isError } = useRunSource({
+    variables: { sessionId: row.sessionId, dispatchId: row.dispatchId },
+  })
+  if (data != null) {
+    return (
+      <CodeBlock
+        filename="Browser script"
+        code={data}
+        language="text"
+        copyable
+      />
+    )
+  }
+  return (
+    <p className="text-[13.5px] text-ink-3">
+      {isPending
+        ? 'Loading script…'
+        : isError
+          ? 'Could not load the script.'
+          : 'Script source was not saved for this run.'}
+    </p>
+  )
+}
+
+// The audit copy retains a redaction marker even when local source is available.
+// Keep other options visible and leave the underlying row intact for Copy all.
+function otherRunArgs(json: string | undefined): string | undefined {
+  if (!json) return
+  try {
+    const args = JSON.parse(json)
+    if (args?.code !== '[redacted]') return json
+    delete args.code
+    return Object.keys(args).length ? JSON.stringify(args) : undefined
+  } catch {
+    return json
+  }
 }
 
 function prettyJson(json: string): string {

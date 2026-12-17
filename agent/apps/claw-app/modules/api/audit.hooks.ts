@@ -122,6 +122,19 @@ export const useSessionDetail = createQuery<
     query.state.data?.session.status === 'live' ? 3000 : false,
 })
 
+// Fetch only for an expanded row. Keep source out of the shared session query,
+// replay and bulk copies, and release it when the row closes.
+export const useRunSource = createQuery<
+  string | null,
+  { sessionId: string; dispatchId: number },
+  Error
+>({
+  queryKey: ['api', 'run-source'],
+  fetcher: async (request) => (await apiClient()).getRunSource(request),
+  gcTime: 0,
+  retry: false,
+})
+
 // No factory refetchInterval: the audit detail screen opts in only while the
 // session is live (see task-detail.data.ts) so a finished session stops polling.
 export const useSessionScreenshots = createQuery<

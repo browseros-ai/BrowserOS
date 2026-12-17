@@ -17,9 +17,12 @@ pub const AUDIT_PREVIEW_CONCURRENCY_LIMIT: usize = 2;
 pub type AuditPreview =
     Arc<dyn Fn(String, i64) -> BoxFuture<'static, AppResult<bool>> + Send + Sync>;
 
+/// The worker persists the public, scrubbed dispatch and any private desktop
+/// source together. Keep the latter off the serializable audit row and out of Debug.
 pub struct AuditEvent {
     pub input: RecordToolDispatchInput,
     pub preview: Option<AuditPreview>,
+    pub(crate) run_source: Option<String>,
 }
 
 impl AuditEvent {
@@ -28,19 +31,28 @@ impl AuditEvent {
         Self {
             input,
             preview: None,
+            run_source: None,
         }
     }
 }
 
 trait AuditStore: Send + Sync {
-    fn append(&self, input: RecordToolDispatchInput) -> BoxFuture<'_, AppResult<i64>>;
+    fn append(
+        &self,
+        input: RecordToolDispatchInput,
+        source: Option<String>,
+    ) -> BoxFuture<'_, AppResult<i64>>;
     fn mark_screenshot(&self, dispatch_id: i64) -> BoxFuture<'_, AppResult<()>>;
     fn refresh_task<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, AppResult<()>>;
 }
 
 impl AuditStore for AuditLog {
-    fn append(&self, input: RecordToolDispatchInput) -> BoxFuture<'_, AppResult<i64>> {
-        Box::pin(self.append_tool_dispatch(input))
+    fn append(
+        &self,
+        input: RecordToolDispatchInput,
+        source: Option<String>,
+    ) -> BoxFuture<'_, AppResult<i64>> {
+        Box::pin(self.append_with_source(input, source))
     }
 
     fn mark_screenshot(&self, dispatch_id: i64) -> BoxFuture<'_, AppResult<()>> {
@@ -248,7 +260,7 @@ impl AuditActor {
                 let event = *event;
                 let session_id = event.input.session_id.clone();
                 let dispatch_id = event.input.dispatch_id.clone();
-                match self.store.append(event.input).await {
+                match self.store.append(event.input, event.run_source).await {
                     Ok(row_id) => {
                         if let Some(receipt) = receipt {
                             let _ = receipt.send(row_id);
@@ -489,7 +501,11 @@ pub(crate) mod tests {
     }
 
     impl AuditStore for TestStore {
-        fn append(&self, input: RecordToolDispatchInput) -> BoxFuture<'_, AppResult<i64>> {
+        fn append(
+            &self,
+            input: RecordToolDispatchInput,
+            _source: Option<String>,
+        ) -> BoxFuture<'_, AppResult<i64>> {
             Box::pin(async move {
                 self.append_started.notify_waiters();
                 let permit =

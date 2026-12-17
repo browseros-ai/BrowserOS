@@ -553,6 +553,67 @@ async fn mcp_declared_product_survives_profile_resolution_and_reuse() -> anyhow:
     Ok(())
 }
 
+#[tokio::test]
+async fn run_source_is_private_to_the_desktop_step_log() -> anyhow::Result<()> {
+    let app = playwright_app().await?;
+    // Even a failed SDK run has its exact source, including whitespace and
+    // Unicode beyond the shared argument limit. No live browser is needed.
+    let code = format!("  // {}\nreturn await page.title();\n", "例".repeat(1600));
+    let result = stateless_mcp_request(
+        &app.router,
+        "tools/call",
+        json!({ "name": "run", "arguments": { "code": code, "timeout": 5000 } }),
+        Some("Codex"),
+    )
+    .await?;
+    let session = session_from_result(&app, &result).await?;
+    let id = session.id().as_str();
+    app.state.audit_worker.flush_session(id).await?;
+    let detail_url = format!("/api/v1/sessions/{id}");
+    let (status, detail) = request_json(&app.router, "GET", &detail_url, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let row = &detail["dispatches"][0];
+    assert_eq!(row["argsJson"], r#"{"code":"[redacted]"}"#);
+    assert!(!detail.to_string().contains("page.title"));
+    let dispatch = row["dispatchId"]
+        .as_i64()
+        .ok_or_else(|| anyhow::anyhow!("missing run"))?;
+    let url = format!("{detail_url}/run-source/{dispatch}");
+    let (status, headers, source) = request_json_with_headers(
+        &app.router,
+        "GET",
+        &url,
+        None,
+        &[("sec-fetch-site", "none")],
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
+    assert_eq!(source, code);
+
+    let wrong_session = format!("/api/v1/sessions/other/run-source/{dispatch}");
+    assert_eq!(
+        request_json(&app.router, "GET", &wrong_session, None)
+            .await?
+            .1,
+        Value::Null
+    );
+    for headers in [
+        [("origin", "https://example.test")],
+        [("sec-fetch-site", "cross-site")],
+    ] {
+        let (status, _, _) =
+            request_json_with_headers(&app.router, "GET", &url, None, &headers).await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    let hosted = hosted_test_app().await?;
+    assert_eq!(
+        request_status(&hosted.router, "GET", &url).await?,
+        StatusCode::FORBIDDEN
+    );
+    Ok(())
+}
+
 /// Even an unavailable SDK run must return the model's task handle. The live
 /// contract covers structured SDK values; this route stays independent of a child process.
 #[tokio::test]

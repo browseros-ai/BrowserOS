@@ -317,7 +317,17 @@ impl AuditLog {
 
     /// Appends one persistence-ready dispatch without recomputing its session projection.
     pub async fn append_tool_dispatch(&self, input: RecordToolDispatchInput) -> AppResult<i64> {
-        let result = ToolDispatches::insert(tool_dispatches::ActiveModel {
+        self.append_with_source(input, None).await
+    }
+
+    /// Publish a run and its local source together. The cockpit can expand the row
+    /// as soon as it appears, while every ordinary audit reader sees only scrubbed args.
+    pub(crate) async fn append_with_source(
+        &self,
+        input: RecordToolDispatchInput,
+        source: Option<String>,
+    ) -> AppResult<i64> {
+        let insert = ToolDispatches::insert(tool_dispatches::ActiveModel {
             id: NotSet,
             created_at: Set(input.created_at.unwrap_or_else(now_epoch_ms)),
             agent_id: Set(input.agent_id),
@@ -339,10 +349,37 @@ impl AuditLog {
             dispatch_id: Set(Some(input.dispatch_id.into_inner())),
             parent_dispatch_id: Set(input.parent_dispatch_id.map(DispatchId::into_inner)),
             has_screenshot: Set(false),
-        })
-        .exec(self.db.connection())
+        });
+        let Some(code) = source else {
+            return Ok(insert.exec(self.db.connection()).await?.last_insert_id);
+        };
+        let txn = self.db.connection().begin().await?;
+        let id = insert.exec(&txn).await?.last_insert_id;
+        txn.execute(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "INSERT INTO local_run_sources (dispatch_id, code) VALUES (?, ?)",
+            [id.into(), code.into()],
+        ))
         .await?;
-        Ok(result.last_insert_id)
+        txn.commit().await?;
+        Ok(id)
+    }
+
+    /// Only the desktop step log reads source. Check ownership against the parent
+    /// dispatch rather than treating an incrementing row id as a session handle.
+    pub(crate) async fn local_run_source(
+        &self,
+        session_id: &str,
+        dispatch_id: i64,
+    ) -> AppResult<Option<String>> {
+        let statement = Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "SELECT s.code FROM local_run_sources s JOIN tool_dispatches d ON d.id = s.dispatch_id
+             WHERE d.session_id = ? AND d.id = ? AND d.tool_name = 'run' AND d.parent_dispatch_id IS NULL",
+            [session_id.into(), dispatch_id.into()],
+        );
+        let row = self.db.connection().query_one(statement).await?;
+        Ok(row.map(|row| row.try_get("", "code")).transpose()?)
     }
 
     pub async fn refresh_task(&self, session_id: &str) -> AppResult<()> {
@@ -1796,6 +1833,43 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn local_run_source_survives_reopen_and_expires_with_its_dispatch() -> anyhow::Result<()>
+    {
+        use sea_orm::{ConnectionTrait, DbBackend, Statement};
+        let dir = tempdir()?;
+        let path = dir.path().join(DATABASE_FILENAME);
+        let audit = AuditLog::new(Database::open(&path).await?);
+        let mut row = dispatch("session", "", false);
+        row.tool_name = "run".into();
+        row.args_json = json!({"code": "[redacted]"}).to_string();
+        let legacy = audit.append_tool_dispatch(row.clone()).await?;
+        row.dispatch_id = crate::ids::DispatchId::new();
+        let id = audit
+            .append_with_source(row, Some("return 42".into()))
+            .await?;
+        audit.db.close().await?;
+
+        let audit = AuditLog::new(Database::open(&path).await?);
+        assert_eq!(audit.local_run_source("session", legacy).await?, None);
+        assert_eq!(
+            audit.local_run_source("session", id).await?.as_deref(),
+            Some("return 42")
+        );
+        audit.delete_sessions(&["session".into()]).await?;
+        // Check the table directly. The ownership join alone would hide an orphan.
+        let retained = audit
+            .db
+            .connection()
+            .query_one(Statement::from_string(
+                DbBackend::Sqlite,
+                "SELECT 1 FROM local_run_sources".to_string(),
+            ))
+            .await?;
+        assert!(retained.is_none());
+        Ok(())
+    }
+
     #[test]
     fn result_metadata_keeps_only_a_known_pursue_outcome() -> anyhow::Result<()> {
         let handed_back = result_meta(false, false, &json!({ "outcome": "handed_back" }), 1);
@@ -3052,7 +3126,7 @@ impl AuditLog {
             .collect())
     }
 
-    /// Deletes every audit row for `session_ids` across the four audit tables in
+    /// Deletes every audit row for `session_ids` (including local sources by cascade) in
     /// one transaction. `tasks` is included so the derived summary never shows a
     /// phantom session.
     pub async fn delete_sessions(&self, session_ids: &[String]) -> AppResult<AuditDeleteCounts> {
