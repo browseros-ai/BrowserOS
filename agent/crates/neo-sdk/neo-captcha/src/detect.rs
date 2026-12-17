@@ -458,7 +458,8 @@ pub(crate) async fn moved_past(
     form: &DocumentId,
     sitekey: Option<&str>,
 ) -> Result<bool, PageError> {
-    let detection = detect(page, Duration::from_secs(2)).await?;
+    // Boxed: a full scan is a large future, and the solve awaiting it runs on the caller's stack.
+    let detection = Box::pin(detect(page, Duration::from_secs(2))).await?;
     Ok(detection.complete
         && address(&detection.document.url) != address(&form.url)
         && detection.challenges.iter().all(|challenge| {
