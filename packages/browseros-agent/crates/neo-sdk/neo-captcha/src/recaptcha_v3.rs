@@ -65,6 +65,11 @@ struct Watch {
     calls: Vec<Call>,
 }
 
+/// Passes bought per action at one solve: a runaway guard, not a budget, set from the most one
+/// measured submit asks for an action (BART's sign-in: "global" twice). A page that calls every
+/// second would otherwise spend the relay's 100 tasks a day per owner on one sign-in.
+const PER_ACTION: usize = 2;
+
 fn pool_key(call: &Call) -> String {
     format!(
         "{}|{}|{}",
@@ -128,7 +133,13 @@ pub(super) async fn solve<P: CaptchaPage, B: CaptchaBackend>(
         .set_progress(Some(CaptchaKind::RecaptchaV3), SolveStep::Detecting);
     // One pass per call since the last solve: Neo can't tell which calls were the refused
     // submit's, a later heartbeat must not push them out, and each token verifies once.
-    let calls = watch.calls;
+    let asked = watch.calls.len();
+    let mut calls: Vec<Call> = Vec::new();
+    for call in watch.calls {
+        if calls.iter().filter(|kept| **kept == call).count() < PER_ACTION {
+            calls.push(call);
+        }
+    }
     if calls.is_empty() {
         return not_blocking();
     }
@@ -164,6 +175,13 @@ pub(super) async fn solve<P: CaptchaPage, B: CaptchaBackend>(
     )
     .await;
     let mut flow = bought(attempts);
+    if calls.len() < asked {
+        flow.message = format!(
+            "{} The page asked {asked} times; Neo bought {} passes, at most {PER_ACTION} per action.",
+            flow.message,
+            calls.len()
+        );
+    }
     for reply in &replies {
         ctx.record_payment(&mut flow, reply);
     }
@@ -445,6 +463,32 @@ mod tests {
             (SolveReason::NotBlocking, 0)
         );
         assert_eq!(backend.tasks().len(), 4);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tests_that_a_page_calling_every_second_buys_at_most_two_passes_an_action()
+    -> anyhow::Result<()> {
+        let page = FakePage::default();
+        let backend = FakeBackend::default();
+        run(&page, &backend).await?;
+        page.submit(&["login", "global", "global"]);
+        page.submit(&["global"; 90]);
+        let second = run(&page, &backend).await?;
+        assert_eq!(
+            bought(&backend),
+            [
+                vec![(KEY.into(), Some("login".into()), true)],
+                vec![(KEY.into(), Some("global".into()), true); 2]
+            ]
+            .concat()
+        );
+        assert_eq!(second.paid_tasks, 3);
+        assert!(
+            second.message.contains("asked 93 times"),
+            "{}",
+            second.message
+        );
         Ok(())
     }
 
