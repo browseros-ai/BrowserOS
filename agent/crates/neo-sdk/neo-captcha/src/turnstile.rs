@@ -9,9 +9,9 @@ use super::{
     page::CaptchaPage,
     providers::CaptchaBackend,
     types::{
-        Attempts, CaptchaEventName, CaptchaKind, Challenge, FlowResult, PageError, ProviderError,
-        ProviderErrorKind, Rect, SolveAnswer, SolveMethod, SolveReason, SolveStatus, SolveStep,
-        SolveTask, TurnstileParams,
+        Attempts, CaptchaEventName, CaptchaKind, Challenge, FlowResult, FrameRef, PageError,
+        ProviderError, ProviderErrorKind, Rect, SolveAnswer, SolveMethod, SolveReason, SolveStatus,
+        SolveStep, SolveTask, TurnstileParams,
     },
 };
 
@@ -20,19 +20,24 @@ const VERIFY: Duration = Duration::from_secs(6);
 
 // All scripts run in MAIN; only apply mutates the page, after the document check.
 const WIDGET: &str = r#"
-// With a second Turnstile frame on the page (`args.frames`, counted after the provider call), only a
-// container naming this sitekey is ours: a lone container or field may be the other widget's.
+// With a second Turnstile frame on the page (`args.frames`), a lone container or field may be the
+// other widget's. Ours is then a container naming this sitekey, or the widget whose frame URL names
+// it (`args.widgetId`): its field is `#cf-chl-widget-<id>_response`, never found in a shadow root.
 const several = typeof args.frames === 'number' && args.frames > 1;
+const own = several && args.widgetId
+    ? document.getElementById('cf-chl-widget-' + args.widgetId + '_response') : null;
 const widgets = [...document.querySelectorAll('.cf-turnstile')];
 const widget = widgets.find(e => e.getAttribute('data-sitekey') === args.sitekey)
     || (!several && widgets.length === 1 && (args.sitekey == null
-        || (widgets[0].getAttribute('data-sitekey') ?? args.sitekey) === args.sitekey) ? widgets[0] : null);
+        || (widgets[0].getAttribute('data-sitekey') ?? args.sitekey) === args.sitekey) ? widgets[0] : null)
+    || own?.closest?.('.cf-turnstile') || null;
 const visible = e => !!e && e.isConnected && e.getBoundingClientRect().width > 0
     && e.getBoundingClientRect().height > 0 && getComputedStyle(e).visibility !== 'hidden';
 // Our widget's response fields. With no container naming ours, the page's one field is ours unless
 // another sitekey's container holds it (ours may sit in a shadow root or have no field).
 const fields = () => {
     const field = 'input[name="cf-turnstile-response"]';
+    if (own) return [own];
     if (widget) return [...widget.querySelectorAll(field)];
     if (several) return [];
     const all = [...document.querySelectorAll(field)];
@@ -131,6 +136,11 @@ return { transition: args.wasVisible === true && !!args.selector && !visible(doc
         && !window._cf_chl_opt };
 "#;
 
+const PLACEABLE: &str = r#"
+/* turnstile:placeable */
+return fields().length > 0;
+"#;
+
 const TOKEN_PRESENT: &str = r#"
 /* turnstile:token-present */
 const inputs = fields();
@@ -227,19 +237,25 @@ async fn read<P: CaptchaPage, B: CaptchaBackend>(
     ctx: &SolveCtx<'_, P, B>,
     challenge: &Challenge,
 ) -> Result<Value, PageError> {
-    read_with(ctx, challenge, None).await
+    read_with(ctx, challenge, &Value::Null).await
 }
 
-/// `read` once the page's Turnstile frames are counted: with two, a container that doesn't name the
-/// challenge's sitekey lends it no callback.
+/// `read` once the page's Turnstile frames are counted (`marks`): with two, a container that
+/// doesn't name the challenge's sitekey lends it no callback.
 async fn read_with<P: CaptchaPage, B: CaptchaBackend>(
     ctx: &SolveCtx<'_, P, B>,
     challenge: &Challenge,
-    frames: Option<usize>,
+    marks: &Value,
 ) -> Result<Value, PageError> {
     let mut args = json!(challenge);
-    args["frames"] = json!(frames);
+    merge(&mut args, marks);
     checked(ctx, ctx.page.eval_main(&script(READ, &args))).await
+}
+
+fn merge(args: &mut Value, marks: &Value) {
+    if let (Some(args), Some(marks)) = (args.as_object_mut(), marks.as_object()) {
+        args.extend(marks.clone());
+    }
 }
 
 /// Response tokens already present on the page when `run` starts.
@@ -342,30 +358,60 @@ async fn wait_token<P: CaptchaPage, B: CaptchaBackend>(
 /// Whether the browser's frames hold exactly one Turnstile widget. A failed lookup says no, which
 /// takes the path every widget took before live tokens.
 async fn one_widget<P: CaptchaPage, B: CaptchaBackend>(ctx: &SolveCtx<'_, P, B>) -> bool {
-    widget_frames(ctx).await == Some(1)
+    widget_frames(ctx)
+        .await
+        .is_some_and(|frames| frames.len() == 1)
 }
 
-/// Counts the top document's Turnstile frames (a shadow root's included): one inside another
-/// origin's frame is beyond the page's `getResponse()`, so it never shares the page's token.
-/// `None` when the lookup fails.
+/// The top document's Turnstile frames (a shadow root's included): one inside another origin's
+/// frame is beyond the page's `getResponse()`, so it never shares the page's token. `None` when the
+/// lookup fails.
 async fn widget_frames<P: CaptchaPage, B: CaptchaBackend>(
     ctx: &SolveCtx<'_, P, B>,
-) -> Option<usize> {
+) -> Option<Vec<FrameRef>> {
     let frames = checked(ctx, ctx.page.frames()).await.ok()?;
-    let Some(top) = frames.first() else {
-        return Some(0);
+    let Some(top) = frames.first().map(|frame| frame.frame_id.clone()) else {
+        return Some(Vec::new());
     };
     let parents = ctx.page.frame_parent_ids().await.unwrap_or_default();
     Some(
         frames
-            .iter()
+            .into_iter()
             .filter(|frame| {
                 cloudflare_frame(&frame.url)
                     && parents
                         .get(&frame.frame_id)
-                        .is_none_or(|parent| *parent == top.frame_id)
+                        .is_none_or(|parent| *parent == top)
             })
-            .count(),
+            .collect(),
+    )
+}
+
+/// What the page scripts need to tell our widget from another: how many Turnstile frames the page
+/// has, and our widget's id from the one frame whose URL names the challenge's sitekey
+/// (`.../rch/<id>/<sitekey>/...`).
+fn frame_marks(frames: Option<&[FrameRef]>, sitekey: &str) -> Value {
+    let id = frames.and_then(|frames| {
+        let mut ids = frames.iter().filter_map(|frame| {
+            let path = frame.url.split(['?', '#']).next()?;
+            let mut parts = path.split('/').skip_while(|part| *part != "rch").skip(1);
+            let (id, key) = (parts.next()?, parts.next()?);
+            (!id.is_empty() && key == sitekey).then(|| id.to_owned())
+        });
+        let id = ids.next()?;
+        ids.next().is_none().then_some(id)
+    });
+    json!({"frames": frames.map(<[FrameRef]>::len), "widgetId": id})
+}
+
+/// Another Turnstile is on the page and no field the page shows is this one's.
+fn not_ours(what: &str) -> Terminal {
+    (
+        SolveStatus::Failed,
+        SolveReason::NoResponseField,
+        format!(
+            "Another Turnstile is on this page and no field here is this one's, {what}; click this check's box or ask for human help."
+        ),
     )
 }
 
@@ -576,6 +622,17 @@ async fn token<P: CaptchaPage, B: CaptchaBackend>(
             .and_then(Value::as_str)
             .map(str::to_owned),
     };
+    // With another Turnstile on the page, a token can go only into a field the page shows is ours:
+    // check before paying for one.
+    let frames = widget_frames(ctx).await;
+    if frames.as_ref().is_some_and(|frames| frames.len() > 1) {
+        let mut args = state.clone();
+        merge(&mut args, &frame_marks(frames.as_deref(), key));
+        let placeable = checked(ctx, ctx.page.eval_main(&script(PLACEABLE, &args))).await?;
+        if placeable.as_bool() != Some(true) {
+            return Ok(not_ours("so no token was bought"));
+        }
+    }
     result.attempts.token += 1;
     attempt(
         ctx,
@@ -614,7 +671,9 @@ async fn token<P: CaptchaPage, B: CaptchaBackend>(
     }
     // Counted now, after the provider call: a token is written only where the page shows it is ours.
     let frames = widget_frames(ctx).await;
-    let fresh = read_with(ctx, challenge, frames).await?;
+    let marks = frame_marks(frames.as_deref(), key);
+    let several = frames.as_ref().is_some_and(|frames| frames.len() > 1);
+    let fresh = read_with(ctx, challenge, &marks).await?;
     if prior.has_fresh(&fresh) {
         return Ok(passed(result));
     }
@@ -630,7 +689,7 @@ async fn token<P: CaptchaPage, B: CaptchaBackend>(
         fields.remove("tokens");
     }
     args["token"] = json!(token);
-    args["frames"] = json!(frames);
+    merge(&mut args, &marks);
     guard(ctx).await?;
     ctx.lease
         .set_progress(Some(CaptchaKind::Turnstile), SolveStep::Verifying);
@@ -646,12 +705,8 @@ async fn token<P: CaptchaPage, B: CaptchaBackend>(
         Err(_) => return Ok(unconfirmed()),
     };
     result.callback_ran = flag(&applied, "callbackRan");
-    if !flag(&applied, "written") && frames.is_some_and(|count| count > 1) {
-        return Ok((
-            SolveStatus::Failed,
-            SolveReason::AcceptanceUnconfirmed,
-            "The token was not written: the page has more than one Turnstile and none names this one; click this check's box or ask for human help.".into(),
-        ));
+    if !flag(&applied, "written") && several {
+        return Ok(not_ours("so the token was not written"));
     }
     if !flag(&applied, "written") || (flag(&applied, "callbackDeclared") && !result.callback_ran) {
         return Ok(unconfirmed());
@@ -763,6 +818,7 @@ mod tests {
         applied: Option<String>,
         applied_tokens: Vec<String>,
         written: bool,
+        placeable: bool,
         token_retained: bool,
         callback_declared: bool,
         callback: bool,
@@ -793,6 +849,7 @@ mod tests {
                 applied: None,
                 applied_tokens: Vec::new(),
                 written: true,
+                placeable: true,
                 token_retained: true,
                 callback_declared: true,
                 callback: false,
@@ -857,6 +914,9 @@ mod tests {
                     "callbackDeclared": state.callback_declared,
                     "transition": state.transition}),
                 );
+            }
+            if expression.contains("turnstile:placeable") {
+                return Ok(json!(state.placeable));
             }
             if expression.contains("turnstile:token-present") {
                 return Ok(json!(state.token_retained));
@@ -1540,6 +1600,123 @@ mod tests {
                 "{shape}/{frames}: {value}"
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tests_that_a_second_turnstile_frame_finds_ours_by_its_frames_widget_id()
+    -> anyhow::Result<()> {
+        use browseros_mcp::framework::execute_tool;
+        let ctx = script_context().await;
+        // Ours is the visible one, in a container with no sitekey; the other sits in a shadow root.
+        // The id in our frame's URL names our field ("hidden": ours is the shadow root's, so the
+        // page can't reach it and nothing is written).
+        for (shape, id, written) in [
+            ("visible", Some("w1"), true),
+            ("visible", None, false),
+            ("hidden", Some("w1"), false),
+        ] {
+            let args = json!({"sitekey":"test-key","token":"test-token","frames":2,"widgetId":id});
+            let code = format!(
+                r#"
+                const shape = {};
+                class Event {{}}
+                const mine = {{value:'',dispatchEvent(){{}},closest:()=>box}};
+                const theirs = {{value:'',dispatchEvent(){{}},closest:()=>null}};
+                const box = {{
+                    tagName:'DIV',parentElement:null,parentNode:{{children:[]}},isConnected:true,
+                    getBoundingClientRect:()=>({{width:300,height:65}}),
+                    getAttribute:()=>null,
+                    querySelectorAll:()=>[mine]
+                }};
+                box.parentNode.children=[box];
+                const document = {{
+                    querySelectorAll:s=>s==='.cf-turnstile'?(shape==='visible'?[box]:[]):[shape==='visible'?mine:theirs],
+                    querySelector:()=>null,
+                    getElementById:id=>shape==='visible'&&id==='cf-chl-widget-w1_response'?mine:null
+                }};
+                const getComputedStyle=()=>({{visibility:'visible'}});
+                const window = {{turnstile:{{}}}};
+                const placeable = await {};
+                const applied = await {};
+                return {{placeable, written:applied.written, mine:mine.value==='test-token', theirs:theirs.value}};
+            "#,
+                json!(shape),
+                script(PLACEABLE, &args),
+                script(APPLY, &args),
+            );
+            let result = execute_tool(
+                &browseros_mcp::tools::run::definition(),
+                json!({"code":code}),
+                &ctx,
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+            assert!(!result.is_error, "{shape}: {:?}", result.structured_content);
+            let output = result
+                .structured_content
+                .ok_or_else(|| anyhow::anyhow!("missing script result"))?;
+            assert_eq!(output["ok"], true, "{shape}/{id:?}: {output}");
+            let value = &output["value"];
+            assert_eq!(value["placeable"], written, "{shape}/{id:?}: {value}");
+            assert_eq!(value["written"], written, "{shape}/{id:?}: {value}");
+            assert_eq!(value["mine"], written, "{shape}/{id:?}: {value}");
+            assert_eq!(value["theirs"], "", "{shape}/{id:?}: {value}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tests_that_our_widget_id_comes_from_the_one_frame_naming_our_sitekey() {
+        let frame = |url: &str| FrameRef {
+            frame_id: url.into(),
+            url: url.into(),
+            rect: None,
+        };
+        let url = |id: &str, key: &str| {
+            format!(
+                "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile/f/ov2/av0/rch/{id}/{key}/auto/fbE/new/normal?lang=auto"
+            )
+        };
+        let ours = frame(&url("w1", "0x4AAAAAAA"));
+        let theirs = frame(&url("w2", "0x4BBBBBBB"));
+        let twin = frame(&url("w3", "0x4AAAAAAA"));
+        let bare = frame("https://challenges.cloudflare.com/turnstile/widget");
+        for (frames, id) in [
+            (vec![ours.clone(), theirs.clone()], json!("w1")),
+            (vec![theirs.clone(), bare.clone()], Value::Null),
+            (vec![ours, theirs, twin], Value::Null),
+        ] {
+            let marks = frame_marks(Some(&frames), "0x4AAAAAAA");
+            assert_eq!(marks["frames"], frames.len(), "{frames:?}");
+            assert_eq!(marks["widgetId"], id, "{frames:?}");
+        }
+        assert_eq!(frame_marks(None, "0x4AAAAAAA")["frames"], Value::Null);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tests_that_a_second_turnstile_with_no_field_of_ours_never_pays() -> anyhow::Result<()>
+    {
+        let page = FakePage::default();
+        {
+            let mut state = page.state();
+            state.secondary_rect = Some(Rect {
+                x: 50.0,
+                y: 200.0,
+                width: 300.0,
+                height: 65.0,
+            });
+            state.placeable = false;
+        }
+        let backend = FakeBackend::token();
+        let result = finish(&page, &backend).await?;
+        assert_eq!(
+            (result.status, result.reason),
+            (SolveStatus::Failed, SolveReason::NoResponseField)
+        );
+        assert!(backend.tasks().is_empty());
+        assert_eq!(result.paid_tasks, 0);
+        assert!(page.state().applied_tokens.is_empty());
         Ok(())
     }
 
