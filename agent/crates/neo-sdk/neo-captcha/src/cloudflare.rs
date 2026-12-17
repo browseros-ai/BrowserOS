@@ -25,10 +25,6 @@ const POLL: Duration = Duration::from_millis(500);
 /// How long Cloudflare gets to clear the page after each checkbox click, as for embedded Turnstile.
 const VERIFY: Duration = Duration::from_secs(8);
 const CLICKS: u32 = 2;
-/// How long after a click the wait follows Cloudflare verifying it, before a second click: on
-/// scrapingcourse.com Cloudflare took up to 12.3 s after a click to show its checkbox again and get
-/// it clicked (12 runs), plus one POLL.
-const HOLD: Duration = Duration::from_secs(13);
 
 /// What the checkbox lookup found on the wall.
 enum Checkbox {
@@ -94,7 +90,6 @@ pub(super) async fn observe<P: CaptchaPage, B: CaptchaBackend>(
     let mut until = Instant::now() + WAIT;
     let mut clicks = 0;
     let mut next_click = Instant::now();
-    let mut last_click: Option<Instant> = None;
     // The checkbox left the wall after the last click: Cloudflare took it and is verifying.
     let mut verifying = false;
     let mut state = PageState::Unconfirmed;
@@ -126,9 +121,9 @@ pub(super) async fn observe<P: CaptchaPage, B: CaptchaBackend>(
         }
         // Cloudflare shows its checkbox only when it wants a person's click; one from this browser
         // on this exit is what earns the clearance cookie. Each click gets VERIFY to clear. Once
-        // Cloudflare takes a click (its checkbox gone), the wait holds until HOLD after it: it
-        // either clears the page or shows the checkbox again, which is clicked at once. A checkbox
-        // that never left gets its next click VERIFY after the last.
+        // Cloudflare takes a click (its checkbox gone), the checkbox it shows again within that
+        // VERIFY is clicked at once. A checkbox that never left gets its next click VERIFY after
+        // the last.
         if let PageState::Wall(wall) = &state
             && clicks < CLICKS
         {
@@ -138,17 +133,10 @@ pub(super) async fn observe<P: CaptchaPage, B: CaptchaBackend>(
                 Ok(Ok(Checkbox::Clicked)) => {
                     clicks += 1;
                     verifying = false;
-                    let now = Instant::now();
-                    last_click = Some(now);
-                    next_click = now + VERIFY;
+                    next_click = Instant::now() + VERIFY;
                     until = until.max(next_click + POLL);
                 }
-                Ok(Ok(Checkbox::Gone)) => {
-                    if let Some(click) = last_click {
-                        verifying = true;
-                        until = until.max(click + HOLD);
-                    }
-                }
+                Ok(Ok(Checkbox::Gone)) => verifying = clicks > 0,
                 Ok(Ok(Checkbox::Shown) | Err(PageError::Navigated | PageError::Browser(_)))
                 | Err(_) => {}
                 Ok(Err(PageError::Timeout)) if Instant::now() < ctx.deadline => {}
@@ -614,9 +602,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn clicks_the_checkbox_cloudflare_shows_again_after_verifying_a_click()
     -> anyhow::Result<()> {
-        // Cloudflare takes the first click, verifies it, then asks again: soon, or past the first
-        // 10 s. Each checkbox lookup takes 600 ms, as a real frame read can.
-        for (shows, reask) in [(2_000, 3_000), (0, 9_000), (2_000, 11_500)] {
+        // Cloudflare takes the first click, verifies it, then asks again before VERIFY is up. Each
+        // checkbox lookup takes 600 ms, as a real frame read can.
+        for (shows, reask) in [(2_000, 3_000), (2_000, 6_000), (2_000, 7_000)] {
             let mut page = Page::new(vec![(shows, ASKING)]);
             page.after_click = Some(WALL);
             page.reask_after = Some(Duration::from_millis(reask));
@@ -642,7 +630,7 @@ mod tests {
             (outcome.status, outcome.reason, page.clicks()),
             (SolveStatus::NeedsHuman, SolveReason::ChallengeNotPassed, 1)
         );
-        assert_eq!(outcome.duration_ms, 13_000);
+        assert_eq!(outcome.duration_ms, 10_000);
         Ok(())
     }
 
