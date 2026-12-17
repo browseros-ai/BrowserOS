@@ -65,10 +65,12 @@ struct Watch {
     calls: Vec<Call>,
 }
 
-/// Passes bought per action at one solve: a runaway guard, not a budget, set from the most one
-/// measured submit asks for an action (BART's sign-in: "global" twice). A page that calls every
-/// second would otherwise spend the relay's 100 tasks a day per owner on one sign-in.
-const PER_ACTION: usize = 2;
+/// Runaway guards on one solve, not a budget. BART's measured submit is 3 calls ("login" once,
+/// "global" twice); these leave room for a submit that runs one action 3 times, while a page that
+/// calls every second, or under 60 action names, can't spend the relay's 100 tasks a day per owner
+/// on one sign-in. The earliest calls are kept: the refused submit came right after the last solve.
+const PER_ACTION: usize = 3;
+const PER_SOLVE: usize = 6;
 
 fn pool_key(call: &Call) -> String {
     format!(
@@ -136,7 +138,9 @@ pub(super) async fn solve<P: CaptchaPage, B: CaptchaBackend>(
     let asked = watch.calls.len();
     let mut calls: Vec<Call> = Vec::new();
     for call in watch.calls {
-        if calls.iter().filter(|kept| **kept == call).count() < PER_ACTION {
+        if calls.len() < PER_SOLVE
+            && calls.iter().filter(|kept| **kept == call).count() < PER_ACTION
+        {
             calls.push(call);
         }
     }
@@ -177,7 +181,7 @@ pub(super) async fn solve<P: CaptchaPage, B: CaptchaBackend>(
     let mut flow = bought(attempts);
     if calls.len() < asked {
         flow.message = format!(
-            "{} The page asked {asked} times; Neo bought {} passes, at most {PER_ACTION} per action.",
+            "{} The page asked {asked} times; Neo bought {} passes, at most {PER_ACTION} per action and {PER_SOLVE} in all.",
             flow.message,
             calls.len()
         );
@@ -467,28 +471,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tests_that_a_page_calling_every_second_buys_at_most_two_passes_an_action()
+    async fn tests_that_a_page_calling_every_second_or_under_many_names_buys_at_most_six_passes()
     -> anyhow::Result<()> {
         let page = FakePage::default();
         let backend = FakeBackend::default();
         run(&page, &backend).await?;
-        page.submit(&["login", "global", "global"]);
+        // A submit that runs "global" 3 times, then a heartbeat every second for 90 s.
+        page.submit(&["login", "global", "global", "global"]);
         page.submit(&["global"; 90]);
         let second = run(&page, &backend).await?;
         assert_eq!(
             bought(&backend),
             [
                 vec![(KEY.into(), Some("login".into()), true)],
-                vec![(KEY.into(), Some("global".into()), true); 2]
+                vec![(KEY.into(), Some("global".into()), true); 3]
             ]
             .concat()
         );
-        assert_eq!(second.paid_tasks, 3);
+        assert_eq!(second.paid_tasks, 4);
         assert!(
-            second.message.contains("asked 93 times"),
+            second.message.contains("asked 94 times"),
             "{}",
             second.message
         );
+        // 60 action names between two solves buy the first 6.
+        let names: Vec<String> = (0..60).map(|n| format!("action{n}")).collect();
+        page.submit(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        let third = run(&page, &backend).await?;
+        assert_eq!(third.paid_tasks, 6);
+        assert_eq!(bought(&backend).len(), 10);
         Ok(())
     }
 
