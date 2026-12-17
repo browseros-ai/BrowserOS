@@ -146,7 +146,7 @@ pub struct LivePage {
     last_point: Mutex<(f64, f64)>,
     frame_parents: Mutex<HashMap<String, String>>,
     /// Frame sessions the latest frame list resolved.
-    frame_sessions: Mutex<HashMap<String, ProtocolSession>>,
+    frame_sessions: Mutex<HashMap<String, (ProtocolSession, ProtocolSession)>>,
     /// Set when the latest frame enumeration encountered an unresponsive child iframe so clicks
     /// jump directly to the verified target instead of sweeping intermediate hover points across
     /// a hung OOPIF.
@@ -205,12 +205,60 @@ impl LivePage {
         )
         .await
     }
-    /// The session the latest frame list found for `id`, else a fresh lookup.
-    async fn listed_frame(&self, id: &str) -> Result<ProtocolSession, PageError> {
+    /// `id`'s document on `session`: the session's own root, or a same-process frame's subtree.
+    async fn frame_document(
+        &self,
+        session: &ProtocolSession,
+        id: &str,
+    ) -> Result<Value, PageError> {
+        let tree = send(session, "Page.getFrameTree", json!({})).await?;
+        if tree["frameTree"]["frame"]["id"] == id {
+            let mut dom = send(
+                session,
+                "DOM.getDocument",
+                json!({"depth":-1,"pierce":true}),
+            )
+            .await?;
+            return Ok(dom["root"].take());
+        }
+        let owner = send(session, "DOM.getFrameOwner", json!({"frameId": id})).await?;
+        let mut node = send(
+            session,
+            "DOM.describeNode",
+            json!({"backendNodeId": owner["backendNodeId"], "depth":-1, "pierce":true}),
+        )
+        .await?;
+        node["node"]
+            .get_mut("contentDocument")
+            .map(Value::take)
+            .ok_or_else(|| bad("Frame document is unavailable"))
+    }
+    /// A child frame's session and document: from the session the latest frame list found it
+    /// in, admitted again from that list's parent when it was replaced or moved to another
+    /// process since, else looked up by id. Never the whole page per frame.
+    async fn child_frame(&self, id: &str) -> Result<(ProtocolSession, Value), PageError> {
         let listed = self.frame_sessions.lock().await.get(id).cloned();
-        match listed {
-            Some(session) => Ok(session),
-            None => self.frame(id).await,
+        let Some((parent, listed)) = listed else {
+            let session = self.frame(id).await?;
+            let document = self.frame_document(&session, id).await?;
+            return Ok((session, document));
+        };
+        match self.frame_document(&listed, id).await {
+            Err(PageError::Browser(_)) => {
+                let session = browser(self.view.child_frame_session(
+                    self.page.clone(),
+                    &parent,
+                    FrameId(id.to_owned()),
+                ))
+                .await?;
+                let document = self.frame_document(&session, id).await?;
+                self.frame_sessions
+                    .lock()
+                    .await
+                    .insert(id.to_owned(), (parent, session.clone()));
+                Ok((session, document))
+            }
+            read => Ok((listed, read?)),
         }
     }
     async fn inspect_child_frame(
@@ -234,7 +282,7 @@ impl LivePage {
                 self.frame_sessions
                     .lock()
                     .await
-                    .insert(id.clone(), session.clone());
+                    .insert(id.clone(), (parent.clone(), session.clone()));
                 let tree = send(&session, "Page.getFrameTree", json!({})).await?;
                 let frame = find_frame(&tree["frameTree"], &id)
                     .ok_or_else(|| bad("Frame missing from its session tree"))?;
@@ -524,7 +572,7 @@ impl CaptchaPage for LivePage {
     }
     async fn eval_in_frame(&self, frame: &FrameRef, expression: &str) -> Result<Value, PageError> {
         self.frame_operation(async {
-            let session = self.frame(&frame.frame_id).await?;
+            let (session, _) = self.child_frame(&frame.frame_id).await?;
             let frame_id = FrameId(frame.frame_id.clone());
             browser(
                 PageJs::isolated(&session)
@@ -542,20 +590,8 @@ impl CaptchaPage for LivePage {
         expression: &str,
     ) -> Result<Value, PageError> {
         self.frame_operation(async {
-            let session = self.frame(&frame.frame_id).await?;
-            let tree = send(&session, "Page.getFrameTree", json!({})).await?;
-            let dom = send(
-                &session,
-                "DOM.getDocument",
-                json!({"depth":-1,"pierce":true}),
-            )
-            .await?;
-            let document = if tree["frameTree"]["frame"]["id"] == frame.frame_id {
-                Some(&dom["root"])
-            } else {
-                find_document(&dom["root"], &frame.frame_id)
-            }
-            .ok_or_else(|| bad("Frame document is unavailable"))?;
+            let (session, document) = self.child_frame(&frame.frame_id).await?;
+            let document = &document;
             // A function called on the frame's document runs in that document's page world,
             // where the provider's callbacks live.
             browser(PageJs::page_world(&session).call(
@@ -569,59 +605,25 @@ impl CaptchaPage for LivePage {
     }
     async fn scan_dom(&self, frame: Option<&FrameRef>, function: &str) -> Result<Value, PageError> {
         self.frame_operation(async {
-            let (session, tree) = match frame {
+            let (session, document, id) = match frame {
                 Some(frame) => {
-                    let session = self.listed_frame(&frame.frame_id).await?;
-                    match send(&session, "Page.getFrameTree", json!({})).await {
-                        // A frame replaced since the list resolved it refuses that session:
-                        // look it up once more by id, as a frame not in the list is.
-                        Err(PageError::Browser(_))
-                            if self
-                                .frame_sessions
-                                .lock()
-                                .await
-                                .remove(&frame.frame_id)
-                                .is_some() =>
-                        {
-                            let session = self.frame(&frame.frame_id).await?;
-                            let tree = send(&session, "Page.getFrameTree", json!({})).await?;
-                            (session, tree)
-                        }
-                        tree => (session, tree?),
-                    }
+                    let (session, document) = self.child_frame(&frame.frame_id).await?;
+                    (session, document, frame.frame_id.clone())
                 }
                 None => {
                     let session = self.top().await?;
                     let tree = send(&session, "Page.getFrameTree", json!({})).await?;
-                    (session, tree)
+                    let root = text(&tree["frameTree"]["frame"], "id")?;
+                    let mut dom = send(
+                        &session,
+                        "DOM.getDocument",
+                        json!({"depth":-1,"pierce":true}),
+                    )
+                    .await?;
+                    (session, dom["root"].take(), root)
                 }
             };
-            let root = text(&tree["frameTree"]["frame"], "id")?;
-            let id = frame.map_or_else(|| root.clone(), |frame| frame.frame_id.clone());
-            // A same-process frame shares its parent's session: read only its owner's subtree,
-            // not the whole parent document once per frame.
-            let dom = if id == root {
-                send(
-                    &session,
-                    "DOM.getDocument",
-                    json!({"depth":-1,"pierce":true}),
-                )
-                .await?
-            } else {
-                let owner = send(&session, "DOM.getFrameOwner", json!({"frameId": id})).await?;
-                send(
-                    &session,
-                    "DOM.describeNode",
-                    json!({"backendNodeId": owner["backendNodeId"], "depth":-1, "pierce":true}),
-                )
-                .await?
-            };
-            let document = if id == root {
-                Some(&dom["root"])
-            } else {
-                dom["node"].get("contentDocument")
-            }
-            .ok_or_else(|| bad("Frame document is unavailable"))?;
+            let document = &document;
             let mut roots = Vec::new();
             collect_shadow_roots(document, &mut roots);
             roots.retain(|root| root["shadowRootType"] == "closed");
@@ -742,20 +744,8 @@ impl CaptchaPage for LivePage {
             if !valid_rect(origin) {
                 return Ok(None);
             }
-            let session = self.frame(&frame.frame_id).await?;
-            let tree = send(&session, "Page.getFrameTree", json!({})).await?;
-            let dom = send(
-                &session,
-                "DOM.getDocument",
-                json!({"depth":-1,"pierce":true}),
-            )
-            .await?;
-            let document = if tree["frameTree"]["frame"]["id"] == frame.frame_id {
-                Some(&dom["root"])
-            } else {
-                find_document(&dom["root"], &frame.frame_id)
-            }
-            .ok_or_else(|| bad("Frame document is unavailable"))?;
+            let (session, document) = self.child_frame(&frame.frame_id).await?;
+            let document = &document;
             let mut roots = vec![document];
             collect_shadow_roots(document, &mut roots);
             for root in roots {
@@ -956,20 +946,6 @@ fn find_frame<'a>(tree: &'a Value, id: &str) -> Option<&'a Value> {
         .as_array()?
         .iter()
         .find_map(|child| find_frame(child, id))
-}
-fn find_document<'a>(node: &'a Value, id: &str) -> Option<&'a Value> {
-    if node["frameId"] == id {
-        return node.get("contentDocument");
-    }
-    for key in ["children", "shadowRoots"] {
-        for child in node[key].as_array().into_iter().flatten() {
-            if let Some(document) = find_document(child, id) {
-                return Some(document);
-            }
-        }
-    }
-    node.get("contentDocument")
-        .and_then(|document| find_document(document, id))
 }
 fn collect_shadow_roots<'a>(node: &'a Value, roots: &mut Vec<&'a Value>) {
     for root in node["shadowRoots"].as_array().into_iter().flatten() {
@@ -2267,6 +2243,46 @@ mod tests {
             page.scan_dom(Some(&ad), DOM_PROBE).await?,
             json!({"widgets":[]})
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tests_that_a_frame_moved_out_of_process_after_the_list_scans() -> TestResult {
+        let (native, page) = fixture();
+        native.same_process.store(true, Ordering::SeqCst);
+        let list = page.scan_frames(None).await?;
+        let widget = list
+            .frames
+            .iter()
+            .find(|frame| frame.frame_id == "widget")
+            .ok_or("widget not listed")?
+            .clone();
+        // A cross-site navigation moves the frame out of its parent's process.
+        native.same_process.store(false, Ordering::SeqCst);
+        scanned(&native, json!({"widgets":[]}))?;
+        assert_eq!(
+            page.scan_dom(Some(&widget), DOM_PROBE).await?,
+            json!({"widgets":[]})
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tests_that_solve_steps_after_the_list_read_only_their_frame() -> TestResult {
+        let (native, page) = fixture();
+        native.same_process.store(true, Ordering::SeqCst);
+        let list = page.scan_frames(None).await?;
+        let widget = list
+            .frames
+            .iter()
+            .find(|frame| frame.frame_id == "widget")
+            .ok_or("widget not listed")?
+            .clone();
+        let page_reads = native.calls("DOM.getDocument")?.len();
+        let _ = page.eval_in_frame(&widget, "1").await;
+        let _ = page.eval_in_frame_main(&widget, "1").await;
+        let _ = page.query_rect_in_frame(&widget, "#checkbox").await;
+        assert_eq!(native.calls("DOM.getDocument")?.len(), page_reads);
         Ok(())
     }
 
