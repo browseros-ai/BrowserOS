@@ -2072,7 +2072,13 @@ mod tests {
                         anyhow::bail!("Accepted a notes heading inside {example:?}");
                     };
                     let error = error.to_string();
-                    for message in ["## Learned from past runs", "example", "SKILL.md", "reword"] {
+                    for message in [
+                        "## Learned from past runs",
+                        "example",
+                        "SKILL.md",
+                        "no longer starts with",
+                        "left margin",
+                    ] {
                         assert!(
                             error.to_lowercase().contains(&message.to_lowercase()),
                             "{error}"
@@ -2231,6 +2237,79 @@ mod tests {
                 steps: true,
                 learned_notes: false,
             },
+        )
+    }
+
+    fn check_conversion_advice(
+        original: &str,
+        advice: &[&str],
+        edited: &str,
+        kept: &str,
+    ) -> anyhow::Result<()> {
+        let steps = ["Read the forecast.", "Report the temperature."];
+        let Err(error) = convert_legacy(original, &steps, &steps) else {
+            anyhow::bail!("Expected an ambiguous conversion for {original}");
+        };
+        let message = error.to_string().to_lowercase();
+        for phrase in advice {
+            assert!(message.contains(phrase), "{message}");
+        }
+        assert!(!message.contains("reword") && !message.contains("remove"));
+        let saved = convert_legacy(edited, &steps, &steps)?;
+        assert_eq!(prose_steps(&saved), steps);
+        assert_eq!(learned_notes(&saved), ["Keep this note."]);
+        assert!(saved.ends_with(kept), "{saved}");
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_notes_move_an_indented_heading_to_the_left_margin() -> anyhow::Result<()> {
+        let steps = "## Steps\n1. Old.\n\n";
+        let notes = "## Learned from past runs\n- Keep this note.\n";
+        let hand = "## Personal\nFirst line.\nSecond line.\n";
+        for original in [
+            format!("{steps}  {hand}{notes}"),
+            format!("{steps}{notes}  {hand}"),
+        ] {
+            check_conversion_advice(
+                &original,
+                &[
+                    "## personal",
+                    "indented or inside an example",
+                    "left margin",
+                    "plain text",
+                ],
+                &original.replace("  ## Personal", "## Personal"),
+                hand,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_notes_move_examples_out_of_the_replaced_section() -> anyhow::Result<()> {
+        let bullets = "- Example request\n- Example response\n";
+        let original =
+            format!("## Steps\n1. Old.\n\n{bullets}## Learned from past runs\n- Keep this note.\n");
+        let kept = format!("## Examples\n{bullets}");
+        check_conversion_advice(
+            &original,
+            &["## steps", "move", "own", "left margin", "replaces"],
+            &original.replace(bullets, &kept),
+            &kept,
+        )
+    }
+
+    #[test]
+    fn legacy_notes_rename_the_duplicate_heading_and_keep_its_contents() -> anyhow::Result<()> {
+        let first = "## Steps\n1. Old.\n\n## Learned from past runs\n- Keep this note.\n";
+        let extra = "- First line.\n- Second line.\n";
+        let kept = format!("## Personal\n{extra}");
+        check_conversion_advice(
+            &format!("{first}## Learned from past runs\n{extra}"),
+            &["rename the extra", "## learned from past runs", "merge"],
+            &format!("{first}{kept}"),
+            &kept,
         )
     }
 
