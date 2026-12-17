@@ -569,11 +569,33 @@ impl CaptchaPage for LivePage {
     }
     async fn scan_dom(&self, frame: Option<&FrameRef>, function: &str) -> Result<Value, PageError> {
         self.frame_operation(async {
-            let session = match frame {
-                Some(frame) => self.listed_frame(&frame.frame_id).await?,
-                None => self.top().await?,
+            let (session, tree) = match frame {
+                Some(frame) => {
+                    let session = self.listed_frame(&frame.frame_id).await?;
+                    match send(&session, "Page.getFrameTree", json!({})).await {
+                        // A frame replaced since the list resolved it refuses that session:
+                        // look it up once more by id, as a frame not in the list is.
+                        Err(PageError::Browser(_))
+                            if self
+                                .frame_sessions
+                                .lock()
+                                .await
+                                .remove(&frame.frame_id)
+                                .is_some() =>
+                        {
+                            let session = self.frame(&frame.frame_id).await?;
+                            let tree = send(&session, "Page.getFrameTree", json!({})).await?;
+                            (session, tree)
+                        }
+                        tree => (session, tree?),
+                    }
+                }
+                None => {
+                    let session = self.top().await?;
+                    let tree = send(&session, "Page.getFrameTree", json!({})).await?;
+                    (session, tree)
+                }
             };
-            let tree = send(&session, "Page.getFrameTree", json!({})).await?;
             let root = text(&tree["frameTree"]["frame"], "id")?;
             let id = frame.map_or_else(|| root.clone(), |frame| frame.frame_id.clone());
             // A same-process frame shares its parent's session: read only its owner's subtree,
@@ -990,6 +1012,7 @@ mod tests {
         child_urls: Mutex<HashMap<String, String>>,
         child_sessions_missing_frame: Mutex<HashSet<String>>,
         child_documents: Mutex<HashMap<String, Value>>,
+        owners: Mutex<HashMap<String, i64>>,
         document: Mutex<Option<Value>>,
         top_document: Mutex<Option<Value>>,
         isolated_refused: AtomicBool,
@@ -1013,6 +1036,7 @@ mod tests {
                 child_urls: Mutex::new(HashMap::new()),
                 child_sessions_missing_frame: Mutex::new(HashSet::new()),
                 child_documents: Mutex::new(HashMap::new()),
+                owners: Mutex::new(HashMap::new()),
                 document: Mutex::new(None),
                 top_document: Mutex::new(None),
                 isolated_refused: AtomicBool::new(false),
@@ -1185,7 +1209,11 @@ mod tests {
                         message: "Frame with the given id does not belong to the target.".into(),
                     });
                 }
-                "DOM.getFrameOwner" => json!({"backendNodeId":5}),
+                "DOM.getFrameOwner" => {
+                    let owners = self.owners.lock().map_err(|_| CdpError::SessionGone)?;
+                    let frame = params["frameId"].as_str().unwrap_or_default();
+                    json!({"backendNodeId":owners.get(frame).copied().unwrap_or(5)})
+                }
                 "DOM.describeNode" if self.same_process.load(Ordering::Relaxed) => {
                     json!({"node":{"frameId":"widget", "contentDocument":{"nodeType":9, "backendNodeId":70}}})
                 }
@@ -2207,6 +2235,38 @@ mod tests {
         // Each document is read once by the scan itself, not again for each frame in it.
         assert_eq!(reads("s-page")?, 1);
         assert_eq!(reads("s-wrapper")?, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tests_that_a_frame_replaced_after_the_list_is_looked_up_again() -> TestResult {
+        let (native, page) = fixture();
+        *native.top_document.lock().map_err(|_| "poisoned")? = Some(json!({
+            "nodeType":9,"backendNodeId":1,
+            "children":[{"nodeName":"IFRAME","frameId":"ad","backendNodeId":5}]
+        }));
+        let list = page.scan_frames(None).await?;
+        let ad = list
+            .frames
+            .iter()
+            .find(|frame| frame.frame_id == "ad")
+            .ok_or("ad frame not listed")?
+            .clone();
+        // The ad's iframe element is replaced: the session the list resolved is refused.
+        *native.top_document.lock().map_err(|_| "poisoned")? = Some(json!({
+            "nodeType":9,"backendNodeId":1,
+            "children":[{"nodeName":"IFRAME","frameId":"ad","backendNodeId":6}]
+        }));
+        native
+            .owners
+            .lock()
+            .map_err(|_| "poisoned")?
+            .insert("ad".into(), 6);
+        scanned(&native, json!({"widgets":[]}))?;
+        assert_eq!(
+            page.scan_dom(Some(&ad), DOM_PROBE).await?,
+            json!({"widgets":[]})
+        );
         Ok(())
     }
 
