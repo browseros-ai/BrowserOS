@@ -210,7 +210,7 @@ mod tests {
     /// page is another agent's made a careful agent abandon its own work, so the
     /// note explains how to continue without opening a duplicate.
     #[tokio::test]
-    async fn an_earlier_page_can_be_reused_without_transferring_ownership() -> anyhow::Result<()> {
+    async fn earlier_session_notice_distinguishes_grouping_from_ownership() -> anyhow::Result<()> {
         let call = crate::api::mcp::test_support::tool_call(
             "evaluate_in_page",
             serde_json::json!({ "page": 7, "code": "return 1" }),

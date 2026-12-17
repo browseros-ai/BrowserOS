@@ -12,10 +12,10 @@ use serde_json::{Value, json};
 macro_rules! group_recovery_guidance {
     () => {
         " \
-action=\"list\" reports the tab group id of every grouped page. Record yours on \
-your first list of a task, before you need it. After a reconnect, list before \
-you open anything. Your earlier tabs may read as another agent's. Check the \
-task in <yourName>/<task> since other tasks can share your client name. \
+action=\"list\" reports the tab group id of every grouped page. Record your \
+task's group id when it first appears. After a reconnect, list before you open \
+anything. Your earlier tabs may read as another agent's. Check the task in \
+<yourName>/<task> since other tasks can share your client name. \
 To add a new tab to that group, pass its group id as groupId on action=\"new\". \
 Existing tabs keep their owners. Other actions ignore groupId."
     };
