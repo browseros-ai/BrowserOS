@@ -39,7 +39,7 @@ for (const [t, enterprise] of targets) {
     const execute = function (key, options) {
         if (typeof key !== 'string') return real.apply(this, arguments);
         const action = options && typeof options.action === 'string' ? options.action : '';
-        s.calls.push({key, action, enterprise, at: Date.now()});
+        s.calls.push({key, action, enterprise});
         const pass = s.pool[(enterprise ? 'e' : 's') + '|' + key + '|' + action];
         return pass && Date.now() - pass.at < 100000 ? Promise.resolve(pass.token) : real.apply(this, arguments);
     };
@@ -57,21 +57,10 @@ struct Call {
 }
 
 #[derive(Deserialize)]
-struct Seen {
-    #[serde(flatten)]
-    call: Call,
-    at: f64,
-}
-
-#[derive(Deserialize)]
 struct Watch {
     ready: bool,
-    calls: Vec<Seen>,
+    calls: Vec<Call>,
 }
-
-/// A submit's checks run within this of each other (BART's "login" and "global": milliseconds
-/// apart); a page-view call at load or a timer's refresh falls outside it.
-const BURST_MS: f64 = 5_000.0;
 
 fn pool_key(call: &Call) -> String {
     format!(
@@ -134,16 +123,12 @@ pub(super) async fn solve<P: CaptchaPage, B: CaptchaBackend>(
     // Names the family for the model's line, also when Neo only starts watching.
     ctx.lease
         .set_progress(Some(CaptchaKind::RecaptchaV3), SolveStep::Detecting);
-    // The refused submit is the page's last burst of calls.
-    let last = watch
-        .calls
-        .iter()
-        .map(|seen| seen.at)
-        .fold(f64::MIN, f64::max);
+    // Every action since the last solve: Neo can't tell which calls were the refused submit's,
+    // and a heartbeat or page view after it must not push them out. Each extra pass is cents.
     let mut calls: Vec<Call> = Vec::new();
-    for seen in watch.calls {
-        if seen.at >= last - BURST_MS && !calls.contains(&seen.call) {
-            calls.push(seen.call);
+    for call in watch.calls {
+        if !calls.contains(&call) {
+            calls.push(call);
         }
     }
     if calls.is_empty() {
@@ -181,9 +166,11 @@ pub(super) async fn solve<P: CaptchaPage, B: CaptchaBackend>(
     )
     .await;
     let mut flow = bought(attempts);
+    for reply in &replies {
+        ctx.record_payment(&mut flow, reply);
+    }
     let mut passes = Vec::new();
     for (call, reply) in calls.iter().zip(&replies) {
-        ctx.record_payment(&mut flow, reply);
         let (status, reason, message) = match reply {
             Ok(answer) => match &answer.answer {
                 SolveAnswer::Token(token) if !token.trim().is_empty() => {
@@ -235,7 +222,8 @@ mod tests {
         events::{CaptchaEventBus, EventLog},
         reservation::TabReservations,
         types::{
-            ChallengeState, DocumentId, FrameRef, ProviderAnswer, ProviderError, ProviderName, Rect,
+            ChallengeState, DocumentId, FrameRef, ProviderAnswer, ProviderError, ProviderErrorKind,
+            ProviderName, Rect,
         },
     };
 
@@ -253,13 +241,13 @@ mod tests {
         fn state(&self) -> MutexGuard<'_, State> {
             self.0.lock().unwrap_or_else(|e| e.into_inner())
         }
-        /// The page calls `grecaptcha.execute(KEY, {action})` at `at` ms, as on a submit.
-        fn submit(&self, at: u64, actions: &[&str]) {
+        /// The page calls `grecaptcha.execute(KEY, {action})` once per action, as on a submit.
+        fn submit(&self, actions: &[&str]) {
             let mut state = self.state();
             for action in actions {
                 state
                     .calls
-                    .push(json!({"key":KEY,"action":action,"enterprise":false,"at":at}));
+                    .push(json!({"key":KEY,"action":action,"enterprise":false}));
             }
         }
     }
@@ -325,6 +313,14 @@ mod tests {
                 SolveTask::RecaptchaToken(p) => p.page_action.clone().unwrap_or_default(),
                 _ => String::new(),
             };
+            if action == "vendor_down" {
+                return Err(ProviderError {
+                    provider: None,
+                    kind: ProviderErrorKind::NoBalance,
+                    message: "no balance".into(),
+                    charged: false,
+                });
+            }
             Ok(ProviderAnswer {
                 answer: SolveAnswer::Token(format!("vendor-{action}'\"\\")),
                 provider: ProviderName::Capsolver,
@@ -412,15 +408,16 @@ mod tests {
         let page = FakePage::default();
         let backend = FakeBackend::default();
         run(&page, &backend).await?;
-        // A page view at load, then the refused submit a minute later.
-        page.submit(1_000, &["page_view"]);
-        page.submit(61_000, &["login", "global", "global"]);
+        // The refused submit, then a heartbeat before the caller solves again.
+        page.submit(&["login", "global", "global"]);
+        page.submit(&["heartbeat"]);
         let second = run(&page, &backend).await?;
         assert_eq!(
             bought(&backend),
             vec![
                 (KEY.into(), Some("login".into()), true),
                 (KEY.into(), Some("global".into()), true),
+                (KEY.into(), Some("heartbeat".into()), true),
             ]
         );
         assert_eq!(
@@ -430,7 +427,7 @@ mod tests {
                 second.paid_tasks,
                 second.attempts.token
             ),
-            (SolveStatus::TokenApplied, SolveReason::AwaitingSubmit, 2, 2)
+            (SolveStatus::TokenApplied, SolveReason::AwaitingSubmit, 3, 3)
         );
         let pooled = page.state().pooled.clone();
         assert_eq!(pooled.len(), 1);
@@ -448,7 +445,23 @@ mod tests {
             (third.reason, third.paid_tasks),
             (SolveReason::NotBlocking, 0)
         );
-        assert_eq!(backend.tasks().len(), 2);
+        assert_eq!(backend.tasks().len(), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tests_that_a_failed_pass_still_counts_the_passes_bought_beside_it()
+    -> anyhow::Result<()> {
+        let page = FakePage::default();
+        let backend = FakeBackend::default();
+        run(&page, &backend).await?;
+        page.submit(&["vendor_down", "login"]);
+        let second = run(&page, &backend).await?;
+        assert_eq!(
+            (second.status, second.reason, second.paid_tasks),
+            (SolveStatus::NeedsHuman, SolveReason::ProviderUnavailable, 1)
+        );
+        assert!(page.state().pooled.is_empty(), "no pass reaches the page");
         Ok(())
     }
 
@@ -487,12 +500,10 @@ console.log(JSON.stringify({{ first, before, second, pooled, served, again, othe
         let got: Value = serde_json::from_slice(&output.stdout)?;
         assert_eq!(got["first"], json!({"ready":true,"calls":[]}));
         assert_eq!(got["before"], "google-login");
-        let call = &got["second"]["calls"][0];
         assert_eq!(
-            (&call["key"], &call["action"], &call["enterprise"]),
-            (&json!(KEY), &json!("login"), &json!(false))
+            got["second"],
+            json!({"ready":true,"calls":[{"key":KEY,"action":"login","enterprise":false}]})
         );
-        assert!(call["at"].is_number(), "each call carries its time");
         assert_eq!(got["pooled"], true);
         assert_eq!(got["served"], "vendor-login");
         assert_eq!(got["again"], "vendor-login");

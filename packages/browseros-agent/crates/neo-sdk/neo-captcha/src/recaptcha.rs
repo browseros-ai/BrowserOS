@@ -982,6 +982,7 @@ pub(crate) fn provider_failure(kind: ProviderErrorKind) -> (SolveStatus, SolveRe
         _ => (SolveStatus::NeedsHuman, SolveReason::ProviderError),
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
