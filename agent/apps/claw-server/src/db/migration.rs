@@ -38,6 +38,7 @@ impl MigratorTrait for Migrator {
             Box::new(m0029_add_skill_drafts::Migration),
             Box::new(m0030_add_inputs_json_to_skills::Migration),
             Box::new(m0031_index_source_session_id_on_skills::Migration),
+            Box::new(m0032_local_run_sources::Migration),
         ]
     }
 }
@@ -3234,6 +3235,44 @@ mod m0031_index_source_session_id_on_skills {
             manager
                 .get_connection()
                 .execute_unprepared("DROP INDEX IF EXISTS idx_skills_history_source_session")
+                .await?;
+            Ok(())
+        }
+    }
+}
+
+mod m0032_local_run_sources {
+    use super::*;
+
+    pub struct Migration;
+
+    impl MigrationName for Migration {
+        fn name(&self) -> &str {
+            "m0032_local_run_sources"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl MigrationTrait for Migration {
+        async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+            // Keep source out of the serializable dispatch model. Deleting audit history
+            // must also delete the private copy, even on a client unaware of this table.
+            manager
+                .get_connection()
+                .execute_unprepared(
+                    "CREATE TABLE IF NOT EXISTS local_run_sources (
+                        dispatch_id INTEGER PRIMARY KEY REFERENCES tool_dispatches(id) ON DELETE CASCADE,
+                        code TEXT NOT NULL
+                    )",
+                )
+                .await?;
+            Ok(())
+        }
+
+        async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+            manager
+                .get_connection()
+                .execute_unprepared("DROP TABLE IF EXISTS local_run_sources")
                 .await?;
             Ok(())
         }

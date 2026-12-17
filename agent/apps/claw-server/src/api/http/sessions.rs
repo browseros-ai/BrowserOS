@@ -28,7 +28,8 @@ use crate::{
 use axum::{
     Extension, Json,
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode, header},
+    response::IntoResponse,
 };
 use claw_api::models::{
     CancelSessionResponse, Dispatch, PlanSavings, PlanSavingsMeter, PlanSavingsPeriod,
@@ -190,6 +191,30 @@ pub(super) async fn get(
     let mut detail = contract_detail(task, live.as_ref(), binding).await;
     detail.session.skill_name = skill_name;
     Ok(Json(detail))
+}
+
+/// A deliberate expansion in the local step log is the only read path for
+/// source. Normal session detail is also available to web pages and stays redacted.
+pub(super) async fn run_source(
+    Extension(request_id): Extension<RequestId>,
+    State(state): State<AppState>,
+    Path((session_id, dispatch_id)): Path<(String, i64)>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, CanonicalError> {
+    if state.config.mode.is_hosted() || !super::trusted_extension_origin(&headers) {
+        return Err(error(
+            &request_id,
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "script source is restricted to the desktop app",
+        ));
+    }
+    let source = state
+        .audit_log
+        .local_run_source(&session_id, dispatch_id)
+        .await
+        .map_err(|source| internal(&request_id, source))?;
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(source)))
 }
 
 /// The skill saved from this task, by the app or the agent, if there is one.

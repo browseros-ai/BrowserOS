@@ -74,6 +74,10 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/api/v1/sessions", get(sessions::list))
         .route("/api/v1/sessions/{session_id}", get(sessions::get))
         .route(
+            "/api/v1/sessions/{session_id}/run-source/{dispatch_id}",
+            get(sessions::run_source),
+        )
+        .route(
             "/api/v1/sessions/{session_id}/skill-draft",
             get(sessions::skill_draft).post(sessions::draft_skill),
         )

@@ -3,6 +3,7 @@ use crate::{
     api::mcp::dispatch::{
         ToolCall, ToolObserver, ToolObserverContext, extract_page_id, result_page_id,
     },
+    config::ServerMode,
     db::{
         audit_log::{RecordToolDispatchInput, redacted_args_json, result_meta},
         profile_marks::{self, ProfileMark},
@@ -10,6 +11,7 @@ use crate::{
     ids::DispatchId,
     services::{
         audit::{AuditEvent, AuditPreview},
+        flow::compose::is_flow_script,
         sessions::Session,
     },
 };
@@ -141,9 +143,8 @@ async fn build_event(
         skip_screenshot: true,
         ..Default::default()
     };
-    // Source can embed credentials even when admission, syntax checking or
-    // cancellation prevents the bridge from discovering that call. Keep child
-    // step metadata, but never persist raw run source in the audit ledger.
+    // Session responses, exports and skill drafts share this row. Even when the
+    // desktop keeps a separate copy, source must stay out of these arguments.
     let audit_hints = if sensitive_script || call.tool().name == "run" {
         Some(&script_hints)
     } else {
@@ -196,7 +197,37 @@ async fn build_event(
         } else {
             Some(preview_callback(call, &identity.session))
         },
+        // The bridge can flag a dynamically selected sensitive operation that
+        // was invisible in the source. Respect it even on cancellation.
+        run_source: if call.tool().name == "run"
+            && !sensitive_script
+            && result
+                .audit_hints
+                .as_ref()
+                .is_none_or(browseros_mcp::AuditHints::is_empty)
+        {
+            local_run_source(call.state.config.mode, &call.raw_args)
+        } else {
+            None
+        },
     })
+}
+
+/// Both desktop dispatchers keep only the submitted script. Generated flows
+/// embed skill inputs, and even a script that never ran may contain credentials.
+pub(in crate::api::mcp) fn local_run_source(mode: ServerMode, args: &Value) -> Option<String> {
+    // Bound the worker queue like the run journal. Never offer partial code to copy.
+    const MAX_SOURCE_BYTES: usize = 64 * 1024;
+    let code = args.get("code")?.as_str()?;
+    if mode.is_hosted()
+        || code.len() > MAX_SOURCE_BYTES
+        || code.trim().is_empty()
+        || is_flow_script(code)
+        || browseros_mcp::tools::sensitive::source_may_hold_secrets(code)
+    {
+        return None;
+    }
+    Some(code.to_owned())
 }
 
 fn preview_callback(call: &ToolCall, session: &Arc<Session>) -> AuditPreview {
@@ -707,6 +738,64 @@ mod tests {
         assert!(!event.input.args_json.contains("4111111111111111"));
         assert!(!event.input.args_json.contains("987"));
         assert!(event.preview.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn run_source_excludes_hosted_sensitive_generated_and_incomplete_scripts() {
+        assert_eq!(
+            local_run_source(ServerMode::Hosted, &json!({"code":"return 1"})),
+            None
+        );
+        for invalid in [
+            json!({}),
+            json!({"code": 1}),
+            json!({"code": " "}),
+            json!({"code": "/*__ultrafast__*/ return inputs"}),
+            json!({"code": "await page.getByLabel('Password').fill('synthetic')"}),
+            json!({"code": "a".repeat(64 * 1024 + 1)}),
+        ] {
+            assert_eq!(local_run_source(ServerMode::Desktop, &invalid), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn catalog_run_source_stays_separate_from_scrubbed_arguments() -> anyhow::Result<()> {
+        let source = "return await browser.tabs();";
+        let call = crate::api::mcp::test_support::tool_call(
+            "run",
+            json!({"code": source, "password": "synthetic-pass", "text": "synthetic-text"}),
+        )
+        .await?;
+        let session = call.session_id.as_str();
+        for sensitive in [false, true] {
+            call.sensitive_input
+                .store(sensitive, std::sync::atomic::Ordering::Relaxed);
+            let result = ToolResult::text("synthetic result", None);
+            let event = build_event(&call, &result, 5, false)
+                .await
+                .ok_or_else(|| anyhow::anyhow!("missing run"))?;
+            assert_eq!(
+                serde_json::from_str::<Value>(&event.input.args_json)?,
+                json!({"code":"[redacted]", "password":"[redacted]", "text":"[redacted]"})
+            );
+            call.state.audit_worker.submit(event).await?;
+            call.state.audit_worker.flush_session(session).await?;
+            let rows = call
+                .state
+                .audit_log
+                .list_dispatches(ListDispatchesQuery::default())
+                .await?;
+            assert!(!serde_json::to_string(&rows)?.contains(source));
+            assert_eq!(
+                call.state
+                    .audit_log
+                    .local_run_source(session, rows.rows[0].id)
+                    .await?
+                    .as_deref(),
+                (!sensitive).then_some(source)
+            );
+        }
         Ok(())
     }
 

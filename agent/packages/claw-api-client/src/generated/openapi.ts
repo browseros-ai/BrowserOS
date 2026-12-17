@@ -219,6 +219,23 @@ export interface paths {
     patch?: never
     trace?: never
   }
+  '/api/v1/sessions/{sessionId}/run-source/{dispatchId}': {
+    parameters: {
+      query?: never
+      header?: never
+      path?: never
+      cookie?: never
+    }
+    /** @description Private desktop script text for a single expanded run. Never included in session exports. */
+    get: operations['getRunSource']
+    put?: never
+    post?: never
+    delete?: never
+    options?: never
+    head?: never
+    patch?: never
+    trace?: never
+  }
   '/api/v1/sessions/{sessionId}/cancel': {
     parameters: {
       query?: never
@@ -2614,6 +2631,39 @@ export interface operations {
         }
       }
       404: components['responses']['NotFound']
+      500: components['responses']['InternalError']
+    }
+  }
+  getRunSource: {
+    parameters: {
+      query?: never
+      header?: never
+      path: {
+        sessionId: components['parameters']['SessionId']
+        dispatchId: number
+      }
+      cookie?: never
+    }
+    requestBody?: never
+    responses: {
+      /** @description Original script, or null when the session has no source for this dispatch. */
+      200: {
+        headers: {
+          [name: string]: unknown
+        }
+        content: {
+          'application/json': string | null
+        }
+      }
+      /** @description Source is unavailable to hosted clients and ordinary web pages. */
+      403: {
+        headers: {
+          [name: string]: unknown
+        }
+        content: {
+          'application/json': components['schemas']['ApiError']
+        }
+      }
       500: components['responses']['InternalError']
     }
   }

@@ -5,17 +5,28 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { parseHTML } from 'linkedom'
 import { act } from 'react'
 import type { Root } from 'react-dom/client'
+import { StepLogDialog } from '@/components/audit/StepLogDialog'
 import { describeSteps } from '@/lib/step-sentences'
-import type { ToolDispatchRow } from '@/modules/api/audit.hooks'
+import { type ToolDispatchRow, useRunSource } from '@/modules/api/audit.hooks'
 import { TaskSteps } from './TaskSteps'
 
 const globalDescriptors = new Map(
-  ['window', 'document', 'navigator', 'HTMLElement', 'Element', 'Node'].map(
-    (name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)],
-  ),
+  [
+    'window',
+    'document',
+    'navigator',
+    'HTMLElement',
+    'Element',
+    'Node',
+    'requestAnimationFrame',
+    'cancelAnimationFrame',
+    'ResizeObserver',
+    'getComputedStyle',
+  ].map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)]),
 )
 
 let root: Root
@@ -32,6 +43,14 @@ beforeEach(async () => {
     HTMLElement: dom.window.HTMLElement,
     Element: dom.window.Element,
     Node: dom.window.Node,
+    requestAnimationFrame: (callback: FrameRequestCallback) =>
+      setTimeout(() => callback(performance.now()), 16),
+    cancelAnimationFrame: clearTimeout,
+    ResizeObserver: class {
+      observe() {}
+      disconnect() {}
+    },
+    getComputedStyle: () => ({ direction: 'ltr' }),
   }
   for (const [name, value] of Object.entries(globals)) {
     Object.defineProperty(globalThis, name, {
@@ -249,6 +268,80 @@ describe('neo’s run in What happened', () => {
 })
 
 describe('TaskSteps with SDK runs', () => {
+  it('shows and copies only the expanded script while bulk copy stays redacted', async () => {
+    const source = '  const title = "<b>sample</b>"\nreturn title\n'
+    const copies: string[] = []
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: async (text: string) => copies.push(text) },
+    })
+    const sessionId = 'session-1'
+    const dispatches = ['new', 'old'].map((id) =>
+      call('run', 1000, {
+        args: { code: '[redacted]', timeout: 5000 },
+        meta: { sdkRunId: id },
+      }),
+    )
+    const client = new QueryClient({
+      defaultOptions: { queries: { staleTime: Infinity } },
+    })
+    for (const [i, { dispatchId }] of dispatches.entries()) {
+      client.setQueryData(
+        useRunSource.getKey({ sessionId, dispatchId }),
+        i === 0 ? source : null,
+      )
+    }
+    await act(async () =>
+      root.render(
+        <QueryClientProvider client={client}>
+          <StepLogDialog
+            session={{
+              sessionId,
+              slug: 'agent',
+              label: 'Agent',
+              name: 'Example',
+              startedAt: 0,
+              durationMs: 2000,
+              dispatchCount: 2,
+              toolSequence: ['run', 'run'],
+              status: 'done',
+              errorCount: 0,
+            }}
+            dispatches={dispatches}
+          />
+        </QueryClientProvider>,
+      ),
+    )
+    await click(button('Show the full step log'))
+    const dialog = document.querySelector('[role="dialog"]') as HTMLElement
+    expect(dialog.classList.contains('ph-no-capture')).toBe(true)
+    expect(dialog.textContent).not.toContain('<b>sample</b>')
+    const triggers = dialog.querySelectorAll<HTMLButtonElement>(
+      '[data-slot="collapsible-trigger"]',
+    )
+    await click(triggers[0])
+    expect(dialog.textContent).toContain('<b>sample</b>')
+    expect(dialog.querySelector('b')).toBeNull()
+    expect(dialog.textContent).toContain('sdkRunId')
+    expect(dialog.textContent).toContain('timeout')
+    await click(
+      dialog.querySelector<HTMLButtonElement>('[aria-label="Copy code"]') ??
+        undefined,
+    )
+    expect(copies).toEqual([source])
+    await click(
+      Array.from(dialog.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('Copy all'),
+      ),
+    )
+    expect(copies[1]).toContain('[redacted]')
+    expect(copies[1]).not.toContain('sample')
+    await click(triggers[0])
+    await click(triggers[1])
+    expect(dialog.textContent).not.toContain('sample')
+    expect(dialog.textContent).toContain('Script source was not saved')
+  })
+
   it('keeps a failed run before its successful children and marks it as failed', async () => {
     await renderSteps([
       {

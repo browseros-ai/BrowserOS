@@ -3,7 +3,10 @@
 
 use super::super::{ClawMcpService, StartedSession};
 use super::{after_run, before_run, dialect};
-use crate::api::mcp::{dispatch::linked_cancel_token, observers::run_failure};
+use crate::api::mcp::{
+    dispatch::linked_cancel_token,
+    observers::{audit::local_run_source, run_failure},
+};
 use crate::{
     db::audit_log::{RecordToolDispatchInput, SDK_RUN_ID_KEY},
     ids::DispatchId,
@@ -211,10 +214,9 @@ async fn execute(
     {
         tracing::warn!("Could not append the Playwright run journal");
     }
-    // A script and its return value can both contain secrets. Persist only outcome
-    // flags, opaque SDK run correlation, the normalized declared task label and
-    // token counts. The label belongs to the parent so it survives session closure.
-    let event = AuditEvent::without_preview(RecordToolDispatchInput {
+    // The SDK bypasses the catalog observer. Attach source through the same
+    // desktop-only path, keeping scripts and return values out of shared rows.
+    let mut event = AuditEvent::without_preview(RecordToolDispatchInput {
         agent_id: started.session.convo_id().as_str().to_string(),
         slug: started.session.agent().slug().to_string(),
         agent_label: started.agent_label.clone(),
@@ -242,6 +244,7 @@ async fn execute(
         tool_output_token_estimate: estimate_tool_output_tokens(&result.content),
         token_estimator_version: TOKEN_ESTIMATOR_VERSION,
     });
+    event.run_source = local_run_source(state.config.mode, &input);
     match state.audit_worker.submit(event).await {
         Ok(()) => {
             pending_steps

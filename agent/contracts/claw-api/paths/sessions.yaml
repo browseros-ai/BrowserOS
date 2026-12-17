@@ -79,6 +79,35 @@ detail:
         $ref: ../responses.yaml#/NotFound
       '500':
         $ref: ../responses.yaml#/InternalError
+runSource:
+  get:
+    operationId: getRunSource
+    description: Private desktop script text for a single expanded run. Never included in session exports.
+    parameters:
+      - $ref: ../parameters.yaml#/SessionId
+      - name: dispatchId
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+          minimum: 1
+    responses:
+      '200':
+        description: Original script, or null when the session has no source for this dispatch.
+        content:
+          application/json:
+            schema:
+              type: string
+              nullable: true
+      '403':
+        description: Source is unavailable to hosted clients and ordinary web pages.
+        content:
+          application/json:
+            schema:
+              $ref: ../schemas/common.yaml#/ApiError
+      '500':
+        $ref: ../responses.yaml#/InternalError
 cancel:
   post:
     operationId: cancelSession
