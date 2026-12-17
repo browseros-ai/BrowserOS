@@ -496,23 +496,7 @@ impl<P: CaptchaPage, B: CaptchaBackend> Flow<'_, '_, P, B> {
                 Ok(answer.answer)
             }
             Err(e) => {
-                let (status, reason) = match e.kind {
-                    ProviderErrorKind::NotConfigured => {
-                        (SolveStatus::NeedsHuman, SolveReason::NoProvider)
-                    }
-                    ProviderErrorKind::Auth
-                    | ProviderErrorKind::NoBalance
-                    | ProviderErrorKind::Unsupported => {
-                        (SolveStatus::NeedsHuman, SolveReason::ProviderUnavailable)
-                    }
-                    ProviderErrorKind::SpendLimit => {
-                        (SolveStatus::NeedsHuman, SolveReason::SpendLimitReached)
-                    }
-                    ProviderErrorKind::Cancelled => {
-                        (SolveStatus::Cancelled, SolveReason::CallerCancelled)
-                    }
-                    _ => (SolveStatus::NeedsHuman, SolveReason::ProviderError),
-                };
+                let (status, reason) = provider_failure(e.kind);
                 Err(Stop(status, reason, e.message))
             }
         }
@@ -762,6 +746,7 @@ impl<P: CaptchaPage, B: CaptchaBackend> Flow<'_, '_, P, B> {
             enterprise_s: self.challenge.recaptcha_s.clone(),
             page_action: self.challenge.action.clone(),
             user_agent: self.ctx.user_agent.clone(),
+            v3: false,
         });
         let SolveAnswer::Token(token) = self.paid(&task).await? else {
             return Err(provider_error("Expected a response token"));
@@ -985,6 +970,18 @@ pub async fn solve<P: CaptchaPage, B: CaptchaBackend>(
     flow.out
 }
 
+/// What a failed paid task means for the solve: the caller's stop, or a person's step.
+pub(crate) fn provider_failure(kind: ProviderErrorKind) -> (SolveStatus, SolveReason) {
+    match kind {
+        ProviderErrorKind::NotConfigured => (SolveStatus::NeedsHuman, SolveReason::NoProvider),
+        ProviderErrorKind::Auth | ProviderErrorKind::NoBalance | ProviderErrorKind::Unsupported => {
+            (SolveStatus::NeedsHuman, SolveReason::ProviderUnavailable)
+        }
+        ProviderErrorKind::SpendLimit => (SolveStatus::NeedsHuman, SolveReason::SpendLimitReached),
+        ProviderErrorKind::Cancelled => (SolveStatus::Cancelled, SolveReason::CallerCancelled),
+        _ => (SolveStatus::NeedsHuman, SolveReason::ProviderError),
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

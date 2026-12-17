@@ -322,6 +322,13 @@ fn task_body(task: &SolveTask) -> Result<Value, ProviderError> {
         }
         // https://2captcha.com/api-docs/recaptcha-v2
         // https://2captcha.com/api-docs/recaptcha-v2-enterprise
+        // https://2captcha.com/api-docs/recaptcha-v3
+        SolveTask::RecaptchaToken(p) if p.v3 => {
+            // The highest score 2Captcha sells: a site that refused this browser's own score wants it.
+            let mut body = json!({"type":"RecaptchaV3TaskProxyless","websiteURL":p.website_url,"websiteKey":p.website_key,"minScore":0.9,"isEnterprise":p.enterprise});
+            optional(&mut body, "pageAction", &p.page_action);
+            body
+        }
         SolveTask::RecaptchaToken(p) => {
             let mut body = json!({"type":if p.enterprise { "RecaptchaV2EnterpriseTaskProxyless" } else { "RecaptchaV2TaskProxyless" },"websiteURL":p.website_url,"websiteKey":p.website_key,"isInvisible":p.invisible});
             if let Some(s) = p.enterprise_s.as_ref().filter(|s| !s.trim().is_empty()) {
@@ -632,6 +639,7 @@ mod tests {
             enterprise_s: Some("data-s".into()),
             page_action: Some("ignored-undocumented-action".into()),
             user_agent: Some("test-agent".into()),
+            v3: false,
         })
     }
     fn tiles(grid: TileGrid) -> SolveTask {

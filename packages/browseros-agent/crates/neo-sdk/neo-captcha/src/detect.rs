@@ -3418,6 +3418,10 @@ console.log(JSON.stringify(scan([], false)));
                 if expression == "navigator.userAgent" {
                     return Ok(json!("fake-agent"));
                 }
+                // The fixture's badge page never loaded Google's script: no `grecaptcha` to watch.
+                if expression.contains("neo:v3-watch") {
+                    return Ok(json!({"ready": false, "calls": []}));
+                }
                 self.0.eval_main(expression).await
             }
             async fn scan_dom(

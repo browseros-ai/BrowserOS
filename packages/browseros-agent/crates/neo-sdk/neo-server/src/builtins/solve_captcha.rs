@@ -370,6 +370,17 @@ fn what_neo_did(
         SolveReason::TokenAccepted => {
             format!("Neo applied {article} {label} token and the page changed after it")
         }
+        SolveReason::AwaitingSubmit if kind == Some(CaptchaKind::RecaptchaV3) => {
+            "Neo bought a fresh invisible reCAPTCHA pass for each check the page ran; submit once \
+             now"
+            .to_owned()
+        }
+        SolveReason::NotBlocking if kind == Some(CaptchaKind::RecaptchaV3) => {
+            "Neo found Google's invisible reCAPTCHA, which has no widget, and now watches its \
+             checks: if the site refuses the next submit, run neo.solveCaptcha(page) again before \
+             submitting"
+                .to_owned()
+        }
         SolveReason::AwaitingSubmit => format!("Neo applied {article} {label} token"),
         SolveReason::NoCaptcha => {
             "Neo found no CAPTCHA it knows on the page and attempted nothing".to_owned()

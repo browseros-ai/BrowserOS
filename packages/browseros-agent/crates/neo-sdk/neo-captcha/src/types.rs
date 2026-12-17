@@ -189,6 +189,8 @@ pub struct RecaptchaParams {
     pub enterprise_s: Option<String>,
     pub page_action: Option<String>,
     pub user_agent: Option<String>,
+    /// A score-only (v3) token for `page_action`, not a checkbox (v2) token.
+    pub v3: bool,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct TurnstileParams {

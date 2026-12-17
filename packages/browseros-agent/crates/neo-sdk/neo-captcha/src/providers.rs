@@ -413,6 +413,18 @@ impl CapsolverClient {
                     })?;
                 json!({"type":"ReCaptchaV2Classification","image":puzzle.image_base64,"question":id})
             }
+            SolveTask::RecaptchaToken(params) if params.v3 => {
+                validate_site(&params.website_url, &params.website_key).map_err(|()| bad())?;
+                // https://docs.capsolver.com/en/guide/captcha/ReCaptchaV3/
+                let kind = if params.enterprise {
+                    "ReCaptchaV3EnterpriseTaskProxyLess"
+                } else {
+                    "ReCaptchaV3TaskProxyLess"
+                };
+                let mut payload = json!({"type":kind,"websiteURL":params.website_url,"websiteKey":params.website_key});
+                optional(&mut payload, "pageAction", &params.page_action);
+                payload
+            }
             SolveTask::RecaptchaToken(params) => {
                 validate_site(&params.website_url, &params.website_key).map_err(|()| bad())?;
                 // https://docs.capsolver.com/en/guide/captcha/ReCaptchaV2/
@@ -937,6 +949,7 @@ mod tests {
             enterprise_s: Some("data-s".into()),
             page_action: None,
             user_agent: Some("test-agent".into()),
+            v3: false,
         })
     }
 

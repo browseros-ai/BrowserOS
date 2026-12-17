@@ -29,6 +29,7 @@ mod geetest;
 mod page;
 mod providers;
 mod recaptcha;
+mod recaptcha_v3;
 pub mod reservation;
 mod turnstile;
 mod twocaptcha;
@@ -380,6 +381,27 @@ impl CaptchaSolver {
                     .iter()
                     .all(|challenge| challenge.state == ChallengeState::WidgetOnly)
                 {
+                    // A score-only check has no widget: the site refuses the submit instead.
+                    if let Some(challenge) = detection
+                        .challenges
+                        .iter()
+                        .find(|challenge| challenge.kind == CaptchaKind::RecaptchaV3)
+                    {
+                        let ctx = SolveCtx {
+                            page,
+                            backend: &providers,
+                            payments: &payments,
+                            events: &events,
+                            lease: &lease,
+                            cancel: &cancel,
+                            deadline,
+                            page_url: detection.document.url.clone(),
+                            document: detection.document.clone(),
+                            user_agent,
+                            forced_method: self.forced_method,
+                        };
+                        return recaptcha_v3::solve(&ctx, challenge).await;
+                    }
                     return terminal(
                         SolveStatus::AlreadyClear,
                         SolveReason::NotBlocking,
@@ -708,17 +730,25 @@ mod orchestration_tests {
     struct FakePage {
         document: Result<DocumentId, PageError>,
         clicks: AtomicU32,
+        /// What the page's reCAPTCHA v3 watch reads, when the page has `grecaptcha`.
+        v3_watch: Option<Value>,
     }
     impl FakePage {
         fn new(document: Result<DocumentId, PageError>) -> Self {
             Self {
                 document,
                 clicks: AtomicU32::new(0),
+                v3_watch: None,
             }
         }
     }
     impl CaptchaPage for FakePage {
-        async fn eval_main(&self, _: &str) -> Result<Value, PageError> {
+        async fn eval_main(&self, expression: &str) -> Result<Value, PageError> {
+            if expression.contains("neo:v3-watch")
+                && let Some(watch) = &self.v3_watch
+            {
+                return Ok(watch.clone());
+            }
             Ok(json!("fake-agent"))
         }
         async fn document(&self) -> Result<DocumentId, PageError> {
@@ -1204,6 +1234,60 @@ mod orchestration_tests {
             );
             assert_eq!(driver.solve_calls.load(Ordering::Relaxed), 0);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tests_that_a_refused_v3_submit_asks_a_provider_for_passes_not_called_clear()
+    -> anyhow::Result<()> {
+        let mut page = FakePage::new(Ok(document("current")));
+        page.v3_watch = Some(json!({"ready":true,"calls":[
+            {"key":"6LeTestKeyTestKeyTestKeyTestKeyTestKey00","action":"login","enterprise":false,"at":1}
+        ]}));
+        let driver = FakeDriver::new(scan(
+            &[(CaptchaKind::RecaptchaV3, ChallengeState::WidgetOnly)],
+            true,
+        ));
+        let outcome = service()
+            .solve_with(
+                &page,
+                PageId(42),
+                CancellationToken::new(),
+                false,
+                tokio::time::Instant::now() + Duration::from_secs(120),
+                &driver,
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        assert_eq!(
+            (outcome.status, outcome.reason),
+            // This test service has no vendor configured: reaching for one is the proof.
+            (SolveStatus::NeedsHuman, SolveReason::NoProvider)
+        );
+        assert_eq!(driver.solve_calls.load(Ordering::Relaxed), 0);
+
+        // Before the page asks again, Neo only watches: clear, and named, so the model's line
+        // tells it to solve again if the site refuses the next submit.
+        page.v3_watch = Some(json!({"ready":true,"calls":[]}));
+        let watching = service()
+            .solve_with(
+                &page,
+                PageId(42),
+                CancellationToken::new(),
+                false,
+                tokio::time::Instant::now() + Duration::from_secs(120),
+                &driver,
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        assert_eq!(
+            (watching.status, watching.reason, watching.kind),
+            (
+                SolveStatus::AlreadyClear,
+                SolveReason::NotBlocking,
+                Some(CaptchaKind::RecaptchaV3)
+            )
+        );
         Ok(())
     }
 

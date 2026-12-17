@@ -1,0 +1,504 @@
+//! A score-only reCAPTCHA (v3) that a site refused: watch the page's own calls, then buy passes.
+//!
+//! v3 has no widget. The site calls `grecaptcha.execute(key, {action})` when the person submits,
+//! sends the token to its server, and refuses the submit when Google's score for this browser is
+//! too low. Neo can't know the actions before the page asks, so the first call after a refusal
+//! wraps `execute` in the page and records each call; the page's next submit still gets Google's
+//! own token, which often passes. When the site refuses again and the caller solves again, Neo
+//! buys one vendor token for each of the last actions the page asked for, and the wrapper hands it
+//! to every call for that action while it is fresh. Every other call passes through to Google.
+
+use futures_util::future::join_all;
+use serde::Deserialize;
+
+use crate::{
+    SolveCtx,
+    page::CaptchaPage,
+    page_failure,
+    providers::CaptchaBackend,
+    recaptcha::provider_failure,
+    terminal,
+    types::{
+        Attempts, CaptchaKind, Challenge, FlowResult, PageError, RecaptchaParams, SolveAnswer,
+        SolveMethod, SolveReason, SolveStatus, SolveStep, SolveTask,
+    },
+};
+
+/// Installs the wrapper once per `grecaptcha` object and returns, then forgets, the calls the page
+/// made since the last read. A pass serves its action until it is 100 s old: Google's lasts 120 s.
+const WATCH: &str = r#"/*neo:v3-watch*/(() => {
+const mark = Symbol.for('neo.v3');
+const g = window.grecaptcha;
+const targets = [[g, false], [g && g.enterprise, true]].filter(([t]) => t && typeof t.execute === 'function');
+if (!targets.length) return {ready: false, calls: []};
+let s = window[mark];
+if (!s) { s = {calls: [], pool: {}}; Object.defineProperty(window, mark, {value: s}); }
+for (const [t, enterprise] of targets) {
+    if (t.execute[mark]) continue;
+    const real = t.execute;
+    const execute = function (key, options) {
+        if (typeof key !== 'string') return real.apply(this, arguments);
+        const action = options && typeof options.action === 'string' ? options.action : '';
+        s.calls.push({key, action, enterprise, at: Date.now()});
+        const pass = s.pool[(enterprise ? 'e' : 's') + '|' + key + '|' + action];
+        return pass && Date.now() - pass.at < 100000 ? Promise.resolve(pass.token) : real.apply(this, arguments);
+    };
+    execute[mark] = true;
+    t.execute = execute;
+}
+return {ready: true, calls: s.calls.splice(0)};
+})()"#;
+
+#[derive(Debug, Deserialize, PartialEq, Eq, Hash, Clone)]
+struct Call {
+    key: String,
+    action: String,
+    enterprise: bool,
+}
+
+#[derive(Deserialize)]
+struct Seen {
+    #[serde(flatten)]
+    call: Call,
+    at: f64,
+}
+
+#[derive(Deserialize)]
+struct Watch {
+    ready: bool,
+    calls: Vec<Seen>,
+}
+
+/// A submit's checks run within this of each other (BART's "login" and "global": milliseconds
+/// apart); a page-view call at load or a timer's refresh falls outside it.
+const BURST_MS: f64 = 5_000.0;
+
+fn pool_key(call: &Call) -> String {
+    format!(
+        "{}|{}|{}",
+        if call.enterprise { "e" } else { "s" },
+        call.key,
+        call.action
+    )
+}
+
+fn pool_script(passes: &[(String, String)]) -> String {
+    let passes = serde_json::to_string(passes).unwrap_or_else(|_| "[]".into());
+    format!(
+        r#"/*neo:v3-pool*/(() => {{
+const s = window[Symbol.for('neo.v3')];
+if (!s) return false;
+const at = Date.now();
+for (const [key, token] of {passes}) s.pool[key] = {{token, at}};
+return true;
+}})()"#
+    )
+}
+
+fn not_blocking() -> FlowResult {
+    terminal(
+        SolveStatus::AlreadyClear,
+        SolveReason::NotBlocking,
+        "The CAPTCHA widget is not blocking the page. Continue the task.",
+    )
+}
+
+fn bought(attempts: u32) -> FlowResult {
+    FlowResult {
+        status: SolveStatus::TokenApplied,
+        method: SolveMethod::Token,
+        reason: SolveReason::AwaitingSubmit,
+        attempts: Attempts {
+            token: attempts,
+            ..Default::default()
+        },
+        paid_tasks: 0,
+        provider: None,
+        cost_usd: 0.0,
+        callback_ran: false,
+        message: "Neo bought a fresh reCAPTCHA pass for each check the page runs on submit. Submit once now.".into(),
+    }
+}
+
+pub(super) async fn solve<P: CaptchaPage, B: CaptchaBackend>(
+    ctx: &SolveCtx<'_, P, B>,
+    _challenge: &Challenge,
+) -> FlowResult {
+    let watch = match ctx.page.eval_main(WATCH).await {
+        Ok(value) => serde_json::from_value::<Watch>(value).ok(),
+        Err(error) => return page_failure(error),
+    };
+    let Some(watch) = watch.filter(|watch| watch.ready) else {
+        return not_blocking();
+    };
+    // Names the family for the model's line, also when Neo only starts watching.
+    ctx.lease
+        .set_progress(Some(CaptchaKind::RecaptchaV3), SolveStep::Detecting);
+    // The refused submit is the page's last burst of calls.
+    let last = watch
+        .calls
+        .iter()
+        .map(|seen| seen.at)
+        .fold(f64::MIN, f64::max);
+    let mut calls: Vec<Call> = Vec::new();
+    for seen in watch.calls {
+        if seen.at >= last - BURST_MS && !calls.contains(&seen.call) {
+            calls.push(seen.call);
+        }
+    }
+    if calls.is_empty() {
+        return not_blocking();
+    }
+    if !ctx.backend.is_configured() {
+        return terminal(
+            SolveStatus::NeedsHuman,
+            SolveReason::NoProvider,
+            "No CAPTCHA provider configured",
+        );
+    }
+    let attempts = u32::try_from(calls.len()).unwrap_or(u32::MAX);
+    ctx.lease
+        .set_progress(Some(CaptchaKind::RecaptchaV3), SolveStep::Token);
+    let tasks: Vec<SolveTask> = calls
+        .iter()
+        .map(|call| {
+            SolveTask::RecaptchaToken(RecaptchaParams {
+                website_url: ctx.page_url.clone(),
+                website_key: call.key.clone(),
+                invisible: true,
+                enterprise: call.enterprise,
+                enterprise_s: None,
+                page_action: Some(call.action.clone()).filter(|action| !action.is_empty()),
+                user_agent: ctx.user_agent.clone(),
+                v3: true,
+            })
+        })
+        .collect();
+    let replies = join_all(
+        tasks
+            .iter()
+            .map(|task| ctx.backend.solve(task, ctx.deadline, ctx.cancel)),
+    )
+    .await;
+    let mut flow = bought(attempts);
+    let mut passes = Vec::new();
+    for (call, reply) in calls.iter().zip(&replies) {
+        ctx.record_payment(&mut flow, reply);
+        let (status, reason, message) = match reply {
+            Ok(answer) => match &answer.answer {
+                SolveAnswer::Token(token) if !token.trim().is_empty() => {
+                    passes.push((pool_key(call), token.clone()));
+                    continue;
+                }
+                _ => (
+                    SolveStatus::NeedsHuman,
+                    SolveReason::ProviderError,
+                    "Expected a response token".to_owned(),
+                ),
+            },
+            Err(error) => {
+                let (status, reason) = provider_failure(error.kind);
+                (status, reason, error.message.clone())
+            }
+        };
+        return FlowResult {
+            status,
+            reason,
+            message,
+            ..flow
+        };
+    }
+    // A new document has no watch state, so the passes never reach it.
+    let stop = match ctx.page.eval_main(&pool_script(&passes)).await {
+        Ok(serde_json::Value::Bool(true)) => return flow,
+        Ok(_) => page_failure(PageError::Navigated),
+        Err(error) => page_failure(error),
+    };
+    FlowResult {
+        status: stop.status,
+        reason: stop.reason,
+        message: stop.message,
+        ..flow
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex, MutexGuard};
+
+    use serde_json::{Value, json};
+    use tokio::time::{Duration, Instant};
+    use tokio_util::sync::CancellationToken;
+
+    use super::*;
+    use crate::{
+        events::{CaptchaEventBus, EventLog},
+        reservation::TabReservations,
+        types::{
+            ChallengeState, DocumentId, FrameRef, ProviderAnswer, ProviderError, ProviderName, Rect,
+        },
+    };
+
+    const KEY: &str = "6LeTestKeyTestKeyTestKeyTestKeyTestKey00";
+
+    #[derive(Default)]
+    struct State {
+        calls: Vec<Value>,
+        pooled: Vec<String>,
+    }
+
+    #[derive(Default)]
+    struct FakePage(Mutex<State>);
+    impl FakePage {
+        fn state(&self) -> MutexGuard<'_, State> {
+            self.0.lock().unwrap_or_else(|e| e.into_inner())
+        }
+        /// The page calls `grecaptcha.execute(KEY, {action})` at `at` ms, as on a submit.
+        fn submit(&self, at: u64, actions: &[&str]) {
+            let mut state = self.state();
+            for action in actions {
+                state
+                    .calls
+                    .push(json!({"key":KEY,"action":action,"enterprise":false,"at":at}));
+            }
+        }
+    }
+    impl CaptchaPage for FakePage {
+        async fn eval_main(&self, expression: &str) -> Result<Value, PageError> {
+            let mut state = self.state();
+            if expression.contains("neo:v3-watch") {
+                let calls = std::mem::take(&mut state.calls);
+                return Ok(json!({"ready":true,"calls":calls}));
+            }
+            if expression.contains("neo:v3-pool") {
+                state.pooled.push(expression.to_owned());
+                return Ok(json!(true));
+            }
+            Ok(Value::Null)
+        }
+        async fn document(&self) -> Result<DocumentId, PageError> {
+            Ok(document())
+        }
+        async fn frames(&self) -> Result<Vec<FrameRef>, PageError> {
+            Ok(vec![])
+        }
+        async fn eval_in_frame(&self, _: &FrameRef, _: &str) -> Result<Value, PageError> {
+            Ok(Value::Null)
+        }
+        async fn click_at(&self, _: f64, _: f64) -> Result<(), PageError> {
+            Ok(())
+        }
+        async fn screenshot_clip(&self, _: Rect) -> Result<String, PageError> {
+            Ok(String::new())
+        }
+        async fn query_rect_in_frame(
+            &self,
+            _: &FrameRef,
+            _: &str,
+        ) -> Result<Option<Rect>, PageError> {
+            Ok(None)
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeBackend(Mutex<Vec<SolveTask>>);
+    impl FakeBackend {
+        fn tasks(&self) -> Vec<SolveTask> {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        }
+    }
+    impl CaptchaBackend for FakeBackend {
+        fn is_configured(&self) -> bool {
+            true
+        }
+        async fn solve(
+            &self,
+            task: &SolveTask,
+            _: Instant,
+            _: &CancellationToken,
+        ) -> Result<ProviderAnswer, ProviderError> {
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(task.clone());
+            let action = match task {
+                SolveTask::RecaptchaToken(p) => p.page_action.clone().unwrap_or_default(),
+                _ => String::new(),
+            };
+            Ok(ProviderAnswer {
+                answer: SolveAnswer::Token(format!("vendor-{action}'\"\\")),
+                provider: ProviderName::Capsolver,
+                task_id: Some("task-1".into()),
+                cost_usd: Some(0.001),
+            })
+        }
+    }
+
+    fn document() -> DocumentId {
+        DocumentId {
+            url: "https://fixture.test/login".into(),
+            loader_id: "doc-1".into(),
+        }
+    }
+
+    async fn run(page: &FakePage, backend: &FakeBackend) -> anyhow::Result<FlowResult> {
+        let reservations = Arc::<TabReservations>::default();
+        let lease = reservations
+            .try_reserve(7, "v3-test")
+            .map_err(|_| anyhow::anyhow!("busy"))?;
+        let events = EventLog::new(CaptchaEventBus::new(), "v3-test".into(), 7);
+        let cancel = CancellationToken::new();
+        Ok(solve(
+            &SolveCtx {
+                page,
+                backend,
+                payments: &Default::default(),
+                events: &events,
+                lease: &lease,
+                cancel: &cancel,
+                deadline: Instant::now() + Duration::from_secs(120),
+                page_url: document().url,
+                document: document(),
+                user_agent: None,
+                forced_method: None,
+            },
+            &Challenge {
+                kind: CaptchaKind::RecaptchaV3,
+                state: ChallengeState::WidgetOnly,
+                frame: None,
+                challenge_frame: None,
+                host_frame: None,
+                sitekey: Some(KEY.into()),
+                invisible: false,
+                enterprise: false,
+                recaptcha_s: None,
+                action: None,
+                cdata: None,
+                callback: None,
+            },
+        )
+        .await)
+    }
+
+    fn bought(backend: &FakeBackend) -> Vec<(String, Option<String>, bool)> {
+        backend
+            .tasks()
+            .into_iter()
+            .filter_map(|task| match task {
+                SolveTask::RecaptchaToken(p) => Some((p.website_key, p.page_action, p.v3)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn tests_that_a_refused_v3_page_buys_nothing_until_its_own_submit_asks_again()
+    -> anyhow::Result<()> {
+        let page = FakePage::default();
+        let backend = FakeBackend::default();
+        let first = run(&page, &backend).await?;
+        assert_eq!(
+            (first.status, first.reason, first.paid_tasks),
+            (SolveStatus::AlreadyClear, SolveReason::NotBlocking, 0)
+        );
+        assert!(backend.tasks().is_empty(), "the first solve only watches");
+        assert!(page.state().pooled.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tests_that_a_second_refusal_buys_one_v3_pass_per_action_the_page_asked_for()
+    -> anyhow::Result<()> {
+        let page = FakePage::default();
+        let backend = FakeBackend::default();
+        run(&page, &backend).await?;
+        // A page view at load, then the refused submit a minute later.
+        page.submit(1_000, &["page_view"]);
+        page.submit(61_000, &["login", "global", "global"]);
+        let second = run(&page, &backend).await?;
+        assert_eq!(
+            bought(&backend),
+            vec![
+                (KEY.into(), Some("login".into()), true),
+                (KEY.into(), Some("global".into()), true),
+            ]
+        );
+        assert_eq!(
+            (
+                second.status,
+                second.reason,
+                second.paid_tasks,
+                second.attempts.token
+            ),
+            (SolveStatus::TokenApplied, SolveReason::AwaitingSubmit, 2, 2)
+        );
+        let pooled = page.state().pooled.clone();
+        assert_eq!(pooled.len(), 1);
+        let script = &pooled[0];
+        for (key, token) in [
+            (format!("s|{KEY}|login"), r#"vendor-login'\"\\"#),
+            (format!("s|{KEY}|global"), r#"vendor-global'\"\\"#),
+        ] {
+            assert!(script.contains(&key), "{key} not pooled");
+            assert!(script.contains(token), "{token} not escaped into the pool");
+        }
+        // Nothing more is bought until the page asks again.
+        let third = run(&page, &backend).await?;
+        assert_eq!(
+            (third.reason, third.paid_tasks),
+            (SolveReason::NotBlocking, 0)
+        );
+        assert_eq!(backend.tasks().len(), 2);
+        Ok(())
+    }
+
+    /// The page-side half in a real JS engine: the wrapper records each call, hands a pooled pass
+    /// to every call for its action while fresh, and passes every other call to Google's own execute.
+    #[test]
+    fn tests_that_the_wrapper_serves_a_fresh_pass_to_its_action_and_passes_everything_else_through()
+    -> anyhow::Result<()> {
+        let pool = pool_script(&[(format!("s|{KEY}|login"), "vendor-login".into())]);
+        let harness = format!(
+            r#"
+globalThis.window = globalThis;
+window.grecaptcha = {{ execute: async (key, options) => 'google-' + options.action }};
+const watch = () => {WATCH};
+const first = watch();
+const before = await grecaptcha.execute('{KEY}', {{action: 'login'}});
+const second = watch();
+const pooled = {pool};
+const served = await grecaptcha.execute('{KEY}', {{action: 'login'}});
+const again = await grecaptcha.execute('{KEY}', {{action: 'login'}});
+const other = await grecaptcha.execute('{KEY}', {{action: 'global'}});
+const widget = await grecaptcha.execute(0, {{action: 'login'}});
+watch();
+console.log(JSON.stringify({{ first, before, second, pooled, served, again, other, widget, third: watch() }}));
+"#
+        );
+        let output = std::process::Command::new("node")
+            .args(["--input-type=module", "-e"])
+            .arg(harness)
+            .output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "node v3 wrapper test failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let got: Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(got["first"], json!({"ready":true,"calls":[]}));
+        assert_eq!(got["before"], "google-login");
+        let call = &got["second"]["calls"][0];
+        assert_eq!(
+            (&call["key"], &call["action"], &call["enterprise"]),
+            (&json!(KEY), &json!("login"), &json!(false))
+        );
+        assert!(call["at"].is_number(), "each call carries its time");
+        assert_eq!(got["pooled"], true);
+        assert_eq!(got["served"], "vendor-login");
+        assert_eq!(got["again"], "vendor-login");
+        assert_eq!(got["other"], "google-global");
+        assert_eq!(got["widget"], "google-login");
+        assert_eq!(got["third"], json!({"ready":true,"calls":[]}));
+        Ok(())
+    }
+}
