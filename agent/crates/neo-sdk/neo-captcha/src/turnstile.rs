@@ -21,11 +21,13 @@ const VERIFY: Duration = Duration::from_secs(6);
 // All scripts run in MAIN; only apply mutates the page, after the document check.
 const WIDGET: &str = r#"
 // With a second Turnstile frame on the page (`args.frames`), a lone container or field may be the
-// other widget's. Ours is then a container naming this sitekey, or the widget whose frame URL names
-// it (`args.widgetId`): its field is `#cf-chl-widget-<id>_response`, never found in a shadow root.
+// other widget's. Ours is then a container naming this sitekey, or the field of a widget whose frame
+// URL names it (`args.widgetIds`): `#cf-chl-widget-<id>_response`, never found in a shadow root. The
+// token fits every widget of its sitekey, so the one such field the page reaches is ours; two are refused.
 const several = typeof args.frames === 'number' && args.frames > 1;
-const own = several && args.widgetId
-    ? document.getElementById('cf-chl-widget-' + args.widgetId + '_response') : null;
+const reached = several && Array.isArray(args.widgetIds) ? args.widgetIds
+    .map(id => document.getElementById('cf-chl-widget-' + id + '_response')).filter(Boolean) : [];
+const own = reached.length === 1 ? reached[0] : null;
 const widgets = [...document.querySelectorAll('.cf-turnstile')];
 const widget = widgets.find(e => e.getAttribute('data-sitekey') === args.sitekey)
     || (!several && widgets.length === 1 && (args.sitekey == null
@@ -388,20 +390,20 @@ async fn widget_frames<P: CaptchaPage, B: CaptchaBackend>(
 }
 
 /// What the page scripts need to tell our widget from another: how many Turnstile frames the page
-/// has, and our widget's id from the one frame whose URL names the challenge's sitekey
+/// has, and the widget ids of the frames whose URL names the challenge's sitekey
 /// (`.../rch/<id>/<sitekey>/...`).
 fn frame_marks(frames: Option<&[FrameRef]>, sitekey: &str) -> Value {
-    let id = frames.and_then(|frames| {
-        let mut ids = frames.iter().filter_map(|frame| {
+    let ids: Vec<&str> = frames
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|frame| {
             let path = frame.url.split(['?', '#']).next()?;
             let mut parts = path.split('/').skip_while(|part| *part != "rch").skip(1);
             let (id, key) = (parts.next()?, parts.next()?);
-            (!id.is_empty() && key == sitekey).then(|| id.to_owned())
-        });
-        let id = ids.next()?;
-        ids.next().is_none().then_some(id)
-    });
-    json!({"frames": frames.map(<[FrameRef]>::len), "widgetId": id})
+            (!id.is_empty() && key == sitekey).then_some(id)
+        })
+        .collect();
+    json!({"frames": frames.map(<[FrameRef]>::len), "widgetIds": ids})
 }
 
 /// Another Turnstile is on the page and no field the page shows is this one's.
@@ -1609,14 +1611,19 @@ mod tests {
         use browseros_mcp::framework::execute_tool;
         let ctx = script_context().await;
         // Ours is the visible one, in a container with no sitekey; the other sits in a shadow root.
-        // The id in our frame's URL names our field ("hidden": ours is the shadow root's, so the
-        // page can't reach it and nothing is written).
-        for (shape, id, written) in [
-            ("visible", Some("w1"), true),
-            ("visible", None, false),
-            ("hidden", Some("w1"), false),
+        // The ids in the frame URLs naming our sitekey name our field ("hidden": ours is the shadow
+        // root's, so the page can't reach it and nothing is written). A same-sitekey twin in a
+        // shadow root leaves ours the one reachable field; two reachable twins ("twins") are refused.
+        for (shape, ids, written) in [
+            ("visible", vec!["w1"], true),
+            ("visible", vec![], false),
+            ("hidden", vec!["w1"], false),
+            ("visible", vec!["w1", "w2"], true),
+            ("twins", vec!["w1", "w2"], false),
         ] {
-            let args = json!({"sitekey":"test-key","token":"test-token","frames":2,"widgetId":id});
+            let id = &ids;
+            let args =
+                json!({"sitekey":"test-key","token":"test-token","frames":2,"widgetIds":ids});
             let code = format!(
                 r#"
                 const shape = {};
@@ -1631,9 +1638,10 @@ mod tests {
                 }};
                 box.parentNode.children=[box];
                 const document = {{
-                    querySelectorAll:s=>s==='.cf-turnstile'?(shape==='visible'?[box]:[]):[shape==='visible'?mine:theirs],
+                    querySelectorAll:s=>s==='.cf-turnstile'?(shape==='visible'?[box]:[]):(shape==='twins'?[mine,theirs]:[shape==='visible'?mine:theirs]),
                     querySelector:()=>null,
-                    getElementById:id=>shape==='visible'&&id==='cf-chl-widget-w1_response'?mine:null
+                    getElementById:id=>shape!=='hidden'&&id==='cf-chl-widget-w1_response'?mine
+                        :shape==='twins'&&id==='cf-chl-widget-w2_response'?theirs:null
                 }};
                 const getComputedStyle=()=>({{visibility:'visible'}});
                 const window = {{turnstile:{{}}}};
@@ -1667,7 +1675,7 @@ mod tests {
     }
 
     #[test]
-    fn tests_that_our_widget_id_comes_from_the_one_frame_naming_our_sitekey() {
+    fn tests_that_our_widget_ids_come_from_the_frames_naming_our_sitekey() {
         let frame = |url: &str| FrameRef {
             frame_id: url.into(),
             url: url.into(),
@@ -1682,14 +1690,14 @@ mod tests {
         let theirs = frame(&url("w2", "0x4BBBBBBB"));
         let twin = frame(&url("w3", "0x4AAAAAAA"));
         let bare = frame("https://challenges.cloudflare.com/turnstile/widget");
-        for (frames, id) in [
-            (vec![ours.clone(), theirs.clone()], json!("w1")),
-            (vec![theirs.clone(), bare.clone()], Value::Null),
-            (vec![ours, theirs, twin], Value::Null),
+        for (frames, ids) in [
+            (vec![ours.clone(), theirs.clone()], json!(["w1"])),
+            (vec![theirs.clone(), bare.clone()], json!([])),
+            (vec![ours, theirs, twin], json!(["w1", "w3"])),
         ] {
             let marks = frame_marks(Some(&frames), "0x4AAAAAAA");
             assert_eq!(marks["frames"], frames.len(), "{frames:?}");
-            assert_eq!(marks["widgetId"], id, "{frames:?}");
+            assert_eq!(marks["widgetIds"], ids, "{frames:?}");
         }
         assert_eq!(frame_marks(None, "0x4AAAAAAA")["frames"], Value::Null);
     }
