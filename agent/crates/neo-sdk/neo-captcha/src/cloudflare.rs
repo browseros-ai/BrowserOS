@@ -25,8 +25,10 @@ const POLL: Duration = Duration::from_millis(500);
 /// How long Cloudflare gets to clear the page after each checkbox click, as for embedded Turnstile.
 const VERIFY: Duration = Duration::from_secs(8);
 const CLICKS: u32 = 2;
-/// How long after a click the wait may follow Cloudflare verifying it: twice VERIFY, a runaway guard.
-const HOLD: Duration = Duration::from_secs(16);
+/// How long after a click the wait follows Cloudflare verifying it, before a second click: on
+/// scrapingcourse.com Cloudflare took up to 12.3 s after a click to show its checkbox again and get
+/// it clicked (12 runs), plus one POLL.
+const HOLD: Duration = Duration::from_secs(13);
 
 /// What the checkbox lookup found on the wall.
 enum Checkbox {
@@ -614,7 +616,7 @@ mod tests {
     -> anyhow::Result<()> {
         // Cloudflare takes the first click, verifies it, then asks again: soon, or past the first
         // 10 s. Each checkbox lookup takes 600 ms, as a real frame read can.
-        for (shows, reask) in [(2_000, 3_000), (0, 10_500), (0, 14_000)] {
+        for (shows, reask) in [(2_000, 3_000), (0, 9_000), (2_000, 11_500)] {
             let mut page = Page::new(vec![(shows, ASKING)]);
             page.after_click = Some(WALL);
             page.reask_after = Some(Duration::from_millis(reask));
@@ -640,7 +642,7 @@ mod tests {
             (outcome.status, outcome.reason, page.clicks()),
             (SolveStatus::NeedsHuman, SolveReason::ChallengeNotPassed, 1)
         );
-        assert_eq!(outcome.duration_ms, 16_000);
+        assert_eq!(outcome.duration_ms, 13_000);
         Ok(())
     }
 
