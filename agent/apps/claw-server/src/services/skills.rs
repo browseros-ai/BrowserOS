@@ -1735,7 +1735,7 @@ fn checked_sections(body: &str, edit: SectionEdit) -> AppResult<std::ops::Range<
         let boundary = line.trim_start().starts_with("## ");
         if (owned || (converting && boundary)) && heading != Some(&true) {
             return Err(AppError::conflict(format!(
-                "The save is ambiguous. {title} is indented or inside an example in SKILL.md. If it is a section heading, move it to the left margin. Do not delete the heading or turn it into plain text. If it is part of an example, change the example line so it no longer starts with `## `."
+                "The save is ambiguous. {title} is indented or inside an example in SKILL.md. If it is a section heading, move it to the left margin. Do not delete the heading or turn it into plain text. If it is part of an example, first move the whole example under its own unique `## ` heading at the left margin, outside ## Steps and ## Learned from past runs. Then change the example line so it no longer starts with `## `. A save replaces everything inside those two sections."
             )));
         }
         if boundary || (!converting && heading.is_some()) {
