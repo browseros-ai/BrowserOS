@@ -25,6 +25,17 @@ const POLL: Duration = Duration::from_millis(500);
 /// How long Cloudflare gets to clear the page after each checkbox click, as for embedded Turnstile.
 const VERIFY: Duration = Duration::from_secs(8);
 const CLICKS: u32 = 2;
+/// How long after a click the wait may follow Cloudflare verifying it: twice VERIFY, a runaway guard.
+const HOLD: Duration = Duration::from_secs(16);
+
+/// What the checkbox lookup found on the wall.
+enum Checkbox {
+    /// No checkbox: Cloudflare is running its check, or verifying a click.
+    Gone,
+    /// The checkbox is on screen, but no click is due yet.
+    Shown,
+    Clicked,
+}
 
 enum PageState {
     /// The wall, in the document it was read from.
@@ -81,6 +92,9 @@ pub(super) async fn observe<P: CaptchaPage, B: CaptchaBackend>(
     let mut until = Instant::now() + WAIT;
     let mut clicks = 0;
     let mut next_click = Instant::now();
+    let mut last_click: Option<Instant> = None;
+    // The checkbox left the wall after the last click: Cloudflare took it and is verifying.
+    let mut verifying = false;
     let mut state = PageState::Unconfirmed;
     while Instant::now() < until {
         state = match time::timeout_at(until, page_state(ctx.page, &ctx.document, &origin)).await {
@@ -109,18 +123,33 @@ pub(super) async fn observe<P: CaptchaPage, B: CaptchaBackend>(
             return result;
         }
         // Cloudflare shows its checkbox only when it wants a person's click; one from this browser
-        // on this exit is what earns the clearance cookie. Each click gets VERIFY to clear.
+        // on this exit is what earns the clearance cookie. Each click gets VERIFY to clear. While
+        // Cloudflare verifies a click (its checkbox gone), the wait follows it, up to HOLD after
+        // the click: it either clears the page or shows the checkbox again, which is clicked at
+        // once. A checkbox that never left gets its next click VERIFY after the last.
         if let PageState::Wall(wall) = &state
             && clicks < CLICKS
-            && Instant::now() >= next_click
         {
-            match time::timeout_at(until, click_checkbox(ctx, challenge, wall, clicks + 1)).await {
-                Ok(Ok(true)) => {
+            let due = verifying || Instant::now() >= next_click;
+            let lookup = click_checkbox(ctx, challenge, wall, clicks + 1, due);
+            match time::timeout_at(until, lookup).await {
+                Ok(Ok(Checkbox::Clicked)) => {
                     clicks += 1;
-                    next_click = Instant::now() + VERIFY;
+                    verifying = false;
+                    let now = Instant::now();
+                    last_click = Some(now);
+                    next_click = now + VERIFY;
                     until = until.max(next_click + POLL);
                 }
-                Ok(Ok(false) | Err(PageError::Navigated | PageError::Browser(_))) | Err(_) => {}
+                Ok(Ok(Checkbox::Gone)) => {
+                    if let Some(click) = last_click {
+                        verifying = true;
+                        // One poll past the next, so that poll still runs and reads the page.
+                        until = until.max((Instant::now() + 2 * POLL).min(click + HOLD));
+                    }
+                }
+                Ok(Ok(Checkbox::Shown) | Err(PageError::Navigated | PageError::Browser(_)))
+                | Err(_) => {}
                 Ok(Err(PageError::Timeout)) if Instant::now() < ctx.deadline => {}
                 Ok(Err(error)) => return page_failure(error),
             }
@@ -142,13 +171,14 @@ pub(super) async fn observe<P: CaptchaPage, B: CaptchaBackend>(
     }
 }
 
-/// Clicks the checkbox on the wall document `wall`, if Cloudflare shows one; true once clicked.
+/// Looks for the checkbox on the wall document `wall` and, when `due`, clicks it.
 async fn click_checkbox<P: CaptchaPage, B: CaptchaBackend>(
     ctx: &SolveCtx<'_, P, B>,
     challenge: &Challenge,
     wall: &DocumentId,
     attempt: u32,
-) -> Result<bool, PageError> {
+    due: bool,
+) -> Result<Checkbox, PageError> {
     // Every read and the click check the wall's own document, as page_state just saw it (its
     // address may have changed in place): never a click on the site.
     let ctx = &SolveCtx {
@@ -161,8 +191,11 @@ async fn click_checkbox<P: CaptchaPage, B: CaptchaBackend>(
         .await?
         .and_then(turnstile::checkbox_click_point)
     else {
-        return Ok(false);
+        return Ok(Checkbox::Gone);
     };
+    if !due {
+        return Ok(Checkbox::Shown);
+    }
     let kind = CaptchaKind::CloudflareChallenge;
     ctx.lease.set_progress(Some(kind), SolveStep::Checkbox);
     ctx.events.emit(
@@ -170,7 +203,7 @@ async fn click_checkbox<P: CaptchaPage, B: CaptchaBackend>(
         json!({"type": kind, "method": SolveMethod::Checkbox, "attempt": attempt}),
     );
     match turnstile::checked(ctx, ctx.page.click_at(x, y)).await {
-        Ok(()) | Err(PageError::Navigated) => Ok(true),
+        Ok(()) | Err(PageError::Navigated) => Ok(Checkbox::Clicked),
         Err(error) => Err(error),
     }
 }
@@ -232,11 +265,17 @@ mod tests {
         error_on_change: bool,
         /// What the page shows from 1.5 s after the first click on the checkbox.
         after_click: Option<Screen>,
+        /// Cloudflare shows its checkbox again this long after the first click.
+        reask_after: Option<Duration>,
+        /// What the page shows from 1.5 s after the second click.
+        after_second_click: Option<Screen>,
         clicks: Mutex<Vec<Instant>>,
         /// The checkbox lookup in Cloudflare's frame never answers.
         lookup_hangs: bool,
         /// The checkbox lookup fails the way a frame Cloudflare is reloading does.
         lookup_fails: bool,
+        /// How long the checkbox lookup in Cloudflare's frame takes.
+        lookup_delay: Duration,
     }
 
     impl Page {
@@ -247,9 +286,12 @@ mod tests {
                 cookie_delay: Duration::ZERO,
                 error_on_change: false,
                 after_click: None,
+                reask_after: None,
+                after_second_click: None,
                 clicks: Mutex::new(vec![]),
                 lookup_hangs: false,
                 lookup_fails: false,
+                lookup_delay: Duration::ZERO,
             }
         }
         fn clicks(&self) -> usize {
@@ -259,13 +301,23 @@ mod tests {
                 .len()
         }
         fn current(&self) -> Screen {
-            if let (Some(screen), Some(first)) = (
-                self.after_click,
-                self.clicks
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .first(),
-            ) && first.elapsed() >= Duration::from_millis(1500)
+            let clicks = self
+                .clicks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let (Some(screen), Some(second)) = (self.after_second_click, clicks.get(1))
+                && second.elapsed() >= Duration::from_millis(1500)
+            {
+                return screen;
+            }
+            if let (Some(after), Some(first)) = (self.reask_after, clicks.first())
+                && first.elapsed() >= after
+            {
+                return ASKING;
+            }
+            if let (Some(screen), Some(first)) = (self.after_click, clicks.first())
+                && first.elapsed() >= Duration::from_millis(1500)
             {
                 return screen;
             }
@@ -383,6 +435,7 @@ mod tests {
             if self.lookup_fails {
                 return Err(PageError::Browser("Frame is no longer available".into()));
             }
+            time::sleep(self.lookup_delay).await;
             Ok(self.current().checkbox.then_some(Rect {
                 x: 222.0,
                 y: 324.0,
@@ -554,6 +607,41 @@ mod tests {
             assert_eq!(outcome.paid_tasks, 0);
             assert!(outcome.duration_ms <= 30_000, "{}", outcome.duration_ms);
         }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn clicks_the_checkbox_cloudflare_shows_again_after_verifying_a_click()
+    -> anyhow::Result<()> {
+        // Cloudflare takes the first click, verifies it, then asks again: soon, or past the first
+        // 10 s. Each checkbox lookup takes 600 ms, as a real frame read can.
+        for (shows, reask) in [(2_000, 3_000), (0, 10_500), (0, 14_000)] {
+            let mut page = Page::new(vec![(shows, ASKING)]);
+            page.after_click = Some(WALL);
+            page.reask_after = Some(Duration::from_millis(reask));
+            page.after_second_click = Some(CLEARED);
+            page.lookup_delay = Duration::from_millis(600);
+            let outcome = page.solve().await?;
+            assert_eq!(
+                (outcome.status, outcome.reason, page.clicks()),
+                (SolveStatus::Solved, SolveReason::CheckboxPassed, 2),
+                "checkbox at {shows} ms, again {reask} ms after the first click"
+            );
+            assert_eq!(outcome.paid_tasks, 0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_click_cloudflare_never_answers_goes_to_a_person_on_time() -> anyhow::Result<()> {
+        let mut page = Page::new(vec![(0, ASKING)]);
+        page.after_click = Some(WALL);
+        let outcome = page.solve().await?;
+        assert_eq!(
+            (outcome.status, outcome.reason, page.clicks()),
+            (SolveStatus::NeedsHuman, SolveReason::ChallengeNotPassed, 1)
+        );
+        assert_eq!(outcome.duration_ms, 16_000);
         Ok(())
     }
 
