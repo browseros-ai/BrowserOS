@@ -169,7 +169,7 @@ fn with_pursue_description(content: &str) -> String {
         return content.to_string();
     };
     let line_end = content[start + 1..]
-        .find('\n')
+        .find(['\r', '\n'])
         .map_or(content.len(), |offset| start + 1 + offset);
     format!(
         "{}{SKILL_PURSUE_DESCRIPTION}{}",
@@ -317,6 +317,9 @@ mod tests {
                 guide.content(),
                 format!("{header}Tip: {current}  {current}{tail}")
             );
+            let ultrafast = with_ultrafast(&guide)?;
+            let description = format!("description: Runtime copy{SKILL_PURSUE_DESCRIPTION}\r\n");
+            assert!(ultrafast.content().contains(&description));
         }
         Ok(())
     }
