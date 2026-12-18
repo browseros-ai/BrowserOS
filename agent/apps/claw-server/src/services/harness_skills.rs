@@ -93,8 +93,13 @@ struct SkillFrontmatter {
 }
 
 fn has_legacy_run_markers(content: &str) -> bool {
-    content.contains("run is hard-capped at 30 seconds")
-        || content.contains("the timeout, which is clamped")
+    // Ignore line wrapping and sentence case only for detection. Keep the installed
+    // guide's Markdown and frontmatter intact.
+    let mut text = content.split_whitespace().collect::<Vec<_>>().join(" ");
+    text.make_ascii_lowercase();
+    text.contains("run is hard-capped at 30 seconds")
+        || text.contains("the timeout, which is clamped")
+        || text.contains("a run that died at about thirty seconds hit the wall-clock cap")
 }
 
 /// Loads the active signed resource copy, falling back to the compiled asset when unavailable.
@@ -278,12 +283,18 @@ mod tests {
         for advice in [
             "Each run is hard-capped at 30 seconds.",
             "Do not raise the timeout, which is clamped.",
+            "A run that died at about thirty seconds hit the wall-clock cap.",
+            "A run is hard-capped at\n  30 seconds and cannot be extended.",
+            "Do not raise the timeout,\r\nwhich is clamped.",
+            "A run that died at about thirty\nseconds hit the wall-clock cap.",
         ] {
             let runtime =
                 format!("---\nname: browseros-neo\ndescription: Runtime copy\n---\n{advice}\n");
-            fs::write(dir.join("SKILL.catalog.md"), runtime)?;
+            fs::write(dir.join("SKILL.catalog.md"), &runtime)?;
             let loaded = load_browserclaw_skill(root.path(), TabGrouping::Explicit)?;
-            assert_eq!(loaded, expected);
+            assert_eq!(loaded, expected, "{advice}");
+            let spec = super::SkillSpec::new("browseros-neo", runtime)?;
+            assert!(with_ultrafast(&spec).is_err(), "{advice}");
         }
         Ok(())
     }
@@ -414,7 +425,7 @@ mod tests {
         let skill_dir = root.path().join("skills/browserclaw");
         fs::create_dir_all(&skill_dir)?;
         let runtime = "---\nname: browseros-neo\ndescription: Runtime copy\n---\n\
-            A run is no longer hard-capped at 30 seconds.\n";
+            A run is no longer hard-capped at\n  30 seconds.\n\nCheck the `timeout` schema.\n";
         fs::write(skill_dir.join("SKILL.catalog.md"), runtime)?;
 
         let loaded = load_browserclaw_skill(root.path(), TabGrouping::Automatic)?;
