@@ -93,8 +93,6 @@ struct SkillFrontmatter {
 }
 
 fn has_legacy_run_markers(content: &str) -> bool {
-    // Ignore line wrapping and sentence case only for detection. Keep the installed
-    // guide's Markdown and frontmatter intact.
     let mut text = content.split_whitespace().collect::<Vec<_>>().join(" ");
     text.make_ascii_lowercase();
     text.contains("run is hard-capped at 30 seconds")
@@ -181,15 +179,20 @@ fn with_pursue_description(content: &str) -> String {
 }
 
 fn parse_browserclaw_skill(mut content: String) -> Result<SkillSpec, String> {
-    // Both the loader and direct ultrafast conversion pass here. Reject residual
-    // stale advice so the loader can use its embedded guide without guessing at edits.
-    for (old, current) in LEGACY_RUN_GUIDANCE {
-        if content.contains(old) {
-            content = content.replace(old, current);
-        }
-    }
+    // Match complete historical sentences in the original Markdown so a line wrap
+    // doesn't cost the guide its other instructions. Only build patterns for old guides.
     if has_legacy_run_markers(&content) {
-        return Err("catalog contains obsolete run timeout advice".to_string());
+        for (old, current) in LEGACY_RUN_GUIDANCE {
+            let pattern = regex::escape(old).replace(' ', r"\s+");
+            let sentence = regex::Regex::new(&format!(r"(?i)\b{pattern}"))
+                .map_err(|error| error.to_string())?;
+            content = sentence
+                .replace_all(&content, regex::NoExpand(current))
+                .into_owned();
+        }
+        if has_legacy_run_markers(&content) {
+            return Err("catalog contains obsolete run timeout advice".to_string());
+        }
     }
     let normalized = content.replace("\r\n", "\n");
     let mut lines = normalized.lines();
@@ -284,7 +287,6 @@ mod tests {
             "Each run is hard-capped at 30 seconds.",
             "Do not raise the timeout, which is clamped.",
             "A run that died at about thirty seconds hit the wall-clock cap.",
-            "A run is hard-capped at\n  30 seconds and cannot be extended.",
             "Do not raise the timeout,\r\nwhich is clamped.",
             "A run that died at about thirty\nseconds hit the wall-clock cap.",
         ] {
@@ -300,9 +302,29 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_run_advice_preserves_the_runtime_guide() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempdir()?;
+        let dir = root.path().join("skills/browserclaw");
+        fs::create_dir_all(&dir)?;
+        let header = "---\r\nname: browseros-neo\r\ndescription: Runtime copy\r\n---\r\n";
+        let tail = "\r\n\r\n    keep  this indent\r\n";
+        for (old, current) in LEGACY_RUN_GUIDANCE {
+            let wrapped = old.replace(' ', "\r\n  ");
+            let runtime = format!("{header}Tip: {wrapped}  {old}{tail}");
+            fs::write(dir.join("SKILL.catalog.md"), runtime)?;
+            let guide = load_browserclaw_skill(root.path(), TabGrouping::Automatic)?;
+            assert_eq!(
+                guide.content(),
+                format!("{header}Tip: {current}  {current}{tail}")
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn direct_ultrafast_corrects_legacy_run_advice() -> Result<(), Box<dyn std::error::Error>> {
         let legacy = "---\nname: browseros-neo\ndescription: Runtime copy\n---\n\
-            A run is hard-capped at 30 seconds and cannot be extended.\n\
+            A run is hard-capped at\n  30 seconds and cannot be extended.\n\
             Check the logs first. Elapsed time adds a single thing the message may not make obvious: \
             a run that died at about thirty seconds hit the wall-clock cap, so split the work rather \
             than raising the timeout, which is clamped.\n";
