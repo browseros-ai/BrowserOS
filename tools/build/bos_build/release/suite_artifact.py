@@ -15,7 +15,10 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping, Protocol
+from urllib.parse import urlsplit
 
+from ..core.products import get_product_descriptor
+from ..lib.r2 import require_https_release_url
 from ..products.resource_sources import source_resources_for_product
 from .suite import SuiteRecord
 
@@ -164,8 +167,8 @@ def publish_suite_browser_artifact(
         raise ValueError("Suite browser artifacts publish only after the state merge")
     if product not in record.products:
         raise ValueError(f"Unknown suite product: {product}")
-    receipt_path = artifact_root / "release.json"
-    document = json.loads(receipt_path.read_text(encoding="utf-8"))
+    receipt_content = (artifact_root / "release.json").read_bytes()
+    document = json.loads(receipt_content)
     if not isinstance(document, dict):
         raise ValueError("Suite browser release receipt must be an object")
 
@@ -207,18 +210,28 @@ def publish_suite_browser_artifact(
     artifact = artifacts["arm64"]
     if not isinstance(artifact, dict):
         raise ValueError("Suite browser release artifact metadata must be an object")
-    filename = artifact.get("filename")
+    descriptor = get_product_descriptor(product)
+    filename = descriptor.artifact_filename("dmg", record.browser_version, "arm64")
+    pattern = descriptor.artifact_filename("dmg", record.browser_version, "*")
+    images = {path.name for path in artifact_root.glob(pattern)}
+    if artifact.get("filename") != filename or images != {filename}:
+        raise ValueError(f"Expected only {filename} for this suite release")
+    prefix = f"releases/{product}/{record.browser_version}/macos"
+    artifact_key = f"{prefix}/{filename}"
+    require_https_release_url(artifact.get("url"))
+    if not urlsplit(artifact["url"]).path.endswith(f"/{artifact_key}"):
+        raise ValueError("Suite browser artifact URL does not match release object")
     checksum = artifact.get("sha256")
     size = artifact.get("size")
+    signature = artifact.get("sparkle_signature")
     if (
-        not isinstance(filename, str)
-        or Path(filename).name != filename
-        or not isinstance(checksum, str)
+        not isinstance(checksum, str)
         or not _SHA256_RE.fullmatch(checksum)
-        or not isinstance(size, int)
+        or type(size) is not int
         or size <= 0
-        or not isinstance(artifact.get("sparkle_signature"), str)
-        or not artifact.get("sparkle_signature")
+        or not isinstance(signature, str)
+        or not signature.strip()
+        or type(artifact.get("sparkle_length")) is not int
         or artifact.get("sparkle_length") != size
     ):
         raise ValueError("Suite browser release artifact metadata is incomplete")
@@ -227,8 +240,6 @@ def publish_suite_browser_artifact(
     if len(content) != size or _sha256(content) != checksum:
         raise ValueError("Suite browser release artifact bytes do not match receipt")
 
-    prefix = f"releases/{product}/{record.browser_version}/macos"
-    artifact_key = f"{prefix}/{filename}"
     receipt_key = f"{prefix}/release.json"
     binding = {
         "transaction": record.transaction_id,
@@ -242,7 +253,6 @@ def publish_suite_browser_artifact(
         content_type="application/x-apple-diskimage",
         binding=binding,
     )
-    receipt_content = receipt_path.read_bytes()
     backend.ensure(
         receipt_key,
         receipt_content,
