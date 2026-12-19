@@ -6,8 +6,9 @@ import os
 import plistlib
 import subprocess
 import tempfile
+import traceback
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime
 from io import StringIO
 from pathlib import Path
@@ -18,6 +19,7 @@ from unittest import mock
 import yaml
 
 from ...core.context import Context
+from ...lib import logger
 from ...lib.env import EnvConfig
 from ...lib.paths import get_browser_root
 from ...lib.testing import TEST_PATCH_ROOT
@@ -941,6 +943,62 @@ class BrowserPasskeySigningTest(unittest.TestCase):
         os.environ["PROD_MACOS_NOTARIZATION_TEAM_ID"] = PASSKEY_TEAM_ID
         return ctx
 
+    @unittest.skipUnless(os.name == "posix", "Uses a disposable security command")
+    def test_preflight_keeps_profile_and_decoder_output_private(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ctx = self._neo_with_profile(root)
+            profile = root / "neo.provisionprofile"
+            security = root / "security"
+            security.write_text(
+                "#!/bin/sh\n"
+                '[ "$1 $2 $3" = "cms -D -i" ] || exit 2\n'
+                'echo "::warning::SENTINEL-diagnostic" >&2\n'
+                '/bin/cat "$4"\n'
+                'exit "$STATUS"\n'
+            )
+            security.chmod(0o700)
+            summary = root / "summary.md"
+            summary.touch()
+            os.environ.update(
+                PATH=tmp, GITHUB_ACTIONS="true", GITHUB_STEP_SUMMARY=str(summary)
+            )
+            data = plistlib.loads(profile.read_bytes())
+            data["Name"] = "SENTINEL-profile"
+            xml = plistlib.dumps(data)
+            invalid_number = (
+                b'<?xml version="1.0"?><plist><integer>SENTINEL-value</integer></plist>'
+            )
+            wrong_app = _passkey_profile(bundle_id="SENTINEL-app")
+            data["Entitlements"]["com.apple.developer.team-identifier"] = "SENTINEL-team"
+            for case, body, status in (
+                ("success", xml, 0),
+                ("failure", xml, 1),
+                ("invalid integer", invalid_number, 0),
+                ("broken XML", xml.replace(b"</dict>", b"</SENTINEL-tag>"), 0),
+                ("invalid bytes", b"SENTINEL-\xff", 0),
+                ("wrong app", plistlib.dumps(wrong_app), 0),
+                ("wrong team", plistlib.dumps(data), 0),
+            ):
+                profile.write_bytes(body)
+                os.environ["STATUS"] = str(status)
+                with (
+                    self.subTest(case=case),
+                    redirect_stdout(StringIO()) as out,
+                    redirect_stderr(StringIO()) as err,
+                    mock.patch.object(logger, "_log_file", StringIO()) as log,
+                ):
+                    if case == "success":
+                        MacOSSignModule().preflight(ctx)
+                    else:
+                        with self.assertRaises(macos_module.ValidationError) as raised:
+                            MacOSSignModule().preflight(ctx)
+                        error = "".join(traceback.format_exception(raised.exception))
+                        self.assertNotIn("SENTINEL-", error)
+                    self.assertNotIn("SENTINEL-", out.getvalue() + err.getvalue())
+                    self.assertNotIn("SENTINEL-", log.getvalue())
+                    self.assertNotIn("SENTINEL-", summary.read_text())
+
     def test_neo_preflight_requires_current_distribution_profile_for_ci_identity(self):
         with tempfile.TemporaryDirectory() as tmp:
             ctx = self._neo_with_profile(Path(tmp))
@@ -1149,10 +1207,11 @@ class BrowserPasskeySigningTest(unittest.TestCase):
             claims["keychain-access-groups"] = list(
                 macos_module.browser_passkey_groups(PASSKEY_TEAM_ID, PASSKEY_BUNDLE_ID)
             )
+            signed_team = PASSKEY_TEAM_ID
 
             def run(cmd, cwd=None, check=True):
                 if "--verbose=4" in cmd:
-                    return _completed(cmd, stdout=f"TeamIdentifier={PASSKEY_TEAM_ID}")
+                    return _completed(cmd, stdout=f"TeamIdentifier={signed_team}")
                 if "--entitlements" in cmd:
                     return _completed(
                         cmd, stdout=plistlib.dumps(claims).decode("utf-8")
@@ -1170,6 +1229,12 @@ class BrowserPasskeySigningTest(unittest.TestCase):
                 macos_module.verify_browser_passkey_signature(
                     app_path, ctx, PASSKEY_TEAM_ID
                 )
+                signed_team = "SENTINEL-signed-team"
+                with self.assertRaises(RuntimeError) as raised:
+                    macos_module.verify_browser_passkey_signature(
+                        app_path, ctx, PASSKEY_TEAM_ID
+                    )
+                self.assertNotIn(signed_team, str(raised.exception))
 
 
 class VerifySignatureComponentTest(unittest.TestCase):
