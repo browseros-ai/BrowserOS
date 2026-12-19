@@ -284,7 +284,6 @@ mod tests {
         let content = embedded_browserclaw_skill();
         assert_eq!(content.matches(SKILL_RUN_FIRST.0).count(), 1);
         assert_eq!(content.matches(SKILL_PURSUE_ANCHOR).count(), 1);
-        assert_eq!(content.matches("\ndescription: ").count(), 1);
     }
 
     #[test]
@@ -316,12 +315,16 @@ mod tests {
         let root = tempdir()?;
         let dir = root.path().join("skills/browserclaw");
         fs::create_dir_all(&dir)?;
+        // @ marks where the sentence belongs in the original YAML source.
         for scalar in [
             r#""Use \"neo\" here@" # comment"#,
             "'It''s neo@'",
             "|\n  Use neo\n  on Windows@",
             ">-\n  Use neo\n  on Windows@",
             "Use neo@  # comment",
+            "!!str \"Use neo@\"",
+            "&hint 'Use neo@'",
+            "|-\n  \"Use neo\"@",
         ] {
             let template = format!(
                 "---\nname: browseros-neo\nnote: 雪\ndescription: {scalar}\nextra: true\n---\nKeep me.\ndescription: Body\n"
@@ -335,6 +338,9 @@ mod tests {
                 let guide = with_ultrafast(&plain)?;
                 let expected = template.replace('@', SKILL_PURSUE_DESCRIPTION);
                 assert!(guide.content().starts_with(expected.trim_end()), "{scalar}");
+                let (_, header) = super::parse_frontmatter(guide.content())?;
+                let description = header.description.value.trim_end();
+                assert!(description.ends_with(SKILL_PURSUE_DESCRIPTION), "{scalar}");
             }
         }
         Ok(())
@@ -460,10 +466,8 @@ mod tests {
             );
             assert!(content.contains("even if you only want to read what is at the end"));
             assert!(content.contains("do not call pursue again for that task"));
-            let description = content
-                .lines()
-                .find(|line| line.starts_with("description: "))
-                .ok_or("no description")?;
+            let (_, header) = super::parse_frontmatter(content)?;
+            let description = header.description.value.trim_end();
             assert!(
                 description.ends_with(SKILL_PURSUE_DESCRIPTION),
                 "{description}"
