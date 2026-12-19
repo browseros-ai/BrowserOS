@@ -219,6 +219,22 @@ def normalize_component_version(component_id: str, version: str) -> str:
     return ".".join(str(part) for part in parts)
 
 
+def validate_component_pins(components: Mapping[str, str | None]) -> dict[str, str]:
+    """Reject aliases and versions that would change when resolved for download."""
+    pins = {}
+    for name, version in components.items():
+        if not version:
+            raise ValueError(f"Missing published component pin for {name}")
+        if (
+            not version.isascii()
+            or version == "0.0.0.0"
+            or normalize_component_version(name, version) != version
+        ):
+            raise ValueError(f"Expected an exact published component version for {name}")
+        pins[name] = version
+    return pins
+
+
 def increment_component_version(component_id: str, version: str) -> str:
     """Advance a component according to its release progression."""
     normalized = normalize_component_version(component_id, version)

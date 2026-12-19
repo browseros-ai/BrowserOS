@@ -18,7 +18,8 @@ import yaml
 from .context import Context
 from .step import Step
 from ..lib.utils import get_platform
-from ..products.resource_sources import source_resources_for_product
+from ..products.resource_sources import published_component_versions
+from ..release.components import validate_component_pins
 
 CHECKPOINT_SCHEMA = "browseros-build-resume-checkpoint-v1"
 CONTRACT_SCHEMA = "browseros-build-resume-contract-v1"
@@ -97,9 +98,15 @@ def validate_resume_before_execution(
     runs: Sequence[tuple[Context, Sequence[str]]],
 ) -> None:
     states = [state for ctx, _steps in runs if (state := _state(ctx)) is not None]
-    if not states or not states[0].strict:
+    if not states:
         return
     state = states[0]
+    published_merge = any(
+        "merge_universal" in steps and ctx.resource_mode == "published"
+        for ctx, steps in runs
+    )
+    if not state.strict and not published_merge:
+        return
     if state.unresumable_reason:
         raise ResumeValidationError(
             _restart_message(
@@ -107,6 +114,11 @@ def validate_resume_before_execution(
                 state.resume_from or "the requested step",
             )
         )
+    if published_merge:
+        try:
+            validate_component_pins(state.candidate["resources"]["component_versions"])
+        except ValueError as exc:
+            raise ResumeValidationError(str(exc)) from exc
     if not state.resume_from:
         return
 
@@ -367,17 +379,7 @@ def _resource_identity(ctx: Context) -> dict[str, Any]:
             )
         return identity
 
-    source = source_resources_for_product(ctx.product.id)
-    server_version = (
-        ctx.env.browseros_server_resource_version
-        if ctx.product.id == "browseros"
-        else ctx.env.browserclaw_server_resource_version
-    )
-    components = {
-        source.server_component: server_version,
-        source.extension_component: ctx.env.bundled_product_extension_version,
-        source.onboarding_component: ctx.env.onboarding_resource_version,
-    }
+    components = published_component_versions(ctx.product.id, ctx.env)
     missing = [name for name, value in components.items() if not value]
     if missing:
         raise _Unresumable(

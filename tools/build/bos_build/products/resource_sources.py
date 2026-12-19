@@ -3,6 +3,8 @@
 
 from dataclasses import dataclass
 
+from ..lib.env import EnvConfig
+
 
 @dataclass(frozen=True)
 class SourceResources:
@@ -41,3 +43,16 @@ def source_resources_for_product(product_id: str) -> SourceResources:
     except KeyError as exc:
         valid = ", ".join(sorted(SOURCE_RESOURCES))
         raise ValueError(f"Unknown product '{product_id}'. Valid: {valid}") from exc
+
+
+def published_component_versions(product_id: str, env: EnvConfig) -> dict[str, str | None]:
+    source = source_resources_for_product(product_id)
+    return {
+        source.server_component: (
+            env.browseros_server_resource_version
+            if product_id == "browseros"
+            else env.browserclaw_server_resource_version
+        ),
+        source.extension_component: env.bundled_product_extension_version,
+        source.onboarding_component: env.onboarding_resource_version,
+    }
