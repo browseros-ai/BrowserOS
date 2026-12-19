@@ -12,9 +12,12 @@ import { createRecordingsRelay } from '@/modules/recorder'
 import type { TakeoverResolveMessage } from '@/modules/takeover/takeover.types'
 import { createTakeoverBridge } from '@/modules/takeover/takeover-bridge'
 import { registerExtensionUpdates } from '@/modules/updates/register'
+import { watchTab } from '@/modules/watch/worker'
 
 /** Supplies Chrome's trusted tab/document identity to the durable recorder relay. */
 export default defineBackground(() => {
+  // CDP can address this worker in one profile. Keep Watch off the message bus.
+  Object.assign(globalThis, { browserosWatchTab: watchTab })
   registerExtensionUpdates()
   registerDiagnostics('browseros-neo', resolveBrowserOSServerBaseUrl)
   const relay = createRecordingsRelay({

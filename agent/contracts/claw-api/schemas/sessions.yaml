@@ -77,6 +77,17 @@ ToolEvent:
     at:
       type: integer
       format: int64
+WatchSessionTabRequest:
+  type: object
+  additionalProperties: false
+  required: [browserTabId, watchToken]
+  properties:
+    browserTabId:
+      type: integer
+      format: int64
+      minimum: 1
+    watchToken:
+      type: string
 SessionBrowserTab:
   type: object
   additionalProperties: false
@@ -86,6 +97,16 @@ SessionBrowserTab:
       type: integer
       format: int64
       minimum: 1
+    watchToken:
+      type: string
+      description: Opaque identity of this live tab claim and its browser target. Only the trusted cockpit snapshot supplies it.
+    browserProfile:
+      allOf:
+        - $ref: '#/SessionBrowserProfile'
+      description: >-
+        The current display name of this tab's saved profile, only in the trusted
+        cockpit snapshot. Omitted for the original Default profile and when
+        there is only one saved profile.
     url:
       type: string
     title:
@@ -300,7 +321,7 @@ SessionSummary:
     live:
       allOf:
         - $ref: '#/LiveSessionState'
-      description: Present only on summaries returned by an explicit `status=live` list query.
+      description: Present on `status=live` lists and trusted cockpit snapshots.
     skillName:
       type: string
       description: The skill saved from this task, when there is one.

@@ -103,6 +103,23 @@ export interface paths {
     patch?: never
     trace?: never
   }
+  '/api/v1/cockpit/live': {
+    parameters: {
+      query?: never
+      header?: never
+      path?: never
+      cookie?: never
+    }
+    get?: never
+    put?: never
+    /** @description The regular cockpit requests its live snapshot with POST so the browser supplies the extension Origin. */
+    post: operations['cockpitLive']
+    delete?: never
+    options?: never
+    head?: never
+    patch?: never
+    trace?: never
+  }
   '/api/v1/cockpit/stats': {
     parameters: {
       query?: never
@@ -230,6 +247,23 @@ export interface paths {
     get: operations['getRunSource']
     put?: never
     post?: never
+    delete?: never
+    options?: never
+    head?: never
+    patch?: never
+    trace?: never
+  }
+  '/api/v1/sessions/{sessionId}/watch': {
+    parameters: {
+      query?: never
+      header?: never
+      path?: never
+      cookie?: never
+    }
+    get?: never
+    put?: never
+    /** @description Focus a live session tab selected by a user in the regular cockpit. */
+    post: operations['watchSessionTab']
     delete?: never
     options?: never
     head?: never
@@ -1156,9 +1190,18 @@ export interface components {
       /** @description Present only while the agent is waiting for human help on this session. */
       helpRequest?: components['schemas']['HelpRequest']
     }
+    WatchSessionTabRequest: {
+      /** Format: int64 */
+      browserTabId: number
+      watchToken: string
+    }
     SessionBrowserTab: {
       /** Format: int64 */
       browserTabId: number
+      /** @description Opaque identity of this live tab claim and its browser target. Only the trusted cockpit snapshot supplies it. */
+      watchToken?: string
+      /** @description The current display name of this tab's saved profile, only in the trusted cockpit snapshot. Omitted for the original Default profile and when there is only one saved profile. */
+      browserProfile?: components['schemas']['SessionBrowserProfile']
       url: string
       title: string
       /** Format: int64 */
@@ -1274,7 +1317,7 @@ export interface components {
       ultrafast?: components['schemas']['SessionUltrafastRun']
       /** @description Present only when this session had a pursue call that finished its goal or handed the page back. */
       pursue?: components['schemas']['SessionPursueRun']
-      /** @description Present only on summaries returned by an explicit `status=live` list query. */
+      /** @description Present on `status=live` lists and trusted cockpit snapshots. */
       live?: components['schemas']['LiveSessionState']
       /** @description The skill saved from this task, when there is one. */
       skillName?: string
@@ -2392,6 +2435,34 @@ export interface operations {
       500: components['responses']['InternalError']
     }
   }
+  cockpitLive: {
+    parameters: {
+      query?: never
+      header?: never
+      path?: never
+      cookie?: never
+    }
+    requestBody?: never
+    responses: {
+      /** @description Connected sessions with verified Watch targets when available. */
+      200: {
+        headers: {
+          [name: string]: unknown
+        }
+        content: {
+          'application/json': components['schemas']['SessionList']
+        }
+      }
+      /** @description Only the installed cockpit may request this snapshot. */
+      403: {
+        headers: {
+          [name: string]: unknown
+        }
+        content?: never
+      }
+      500: components['responses']['InternalError']
+    }
+  }
   getCockpitStats: {
     parameters: {
       query?: never
@@ -2665,6 +2736,38 @@ export interface operations {
         }
       }
       500: components['responses']['InternalError']
+    }
+  }
+  watchSessionTab: {
+    parameters: {
+      query?: never
+      header?: never
+      path: {
+        sessionId: components['parameters']['SessionId']
+      }
+      cookie?: never
+    }
+    requestBody: {
+      content: {
+        'application/json': components['schemas']['WatchSessionTabRequest']
+      }
+    }
+    responses: {
+      /** @description The owning cockpit confirmed the active tab and focused window. */
+      204: {
+        headers: {
+          [name: string]: unknown
+        }
+        content?: never
+      }
+      /** @description Only the installed cockpit may request focus. */
+      403: {
+        headers: {
+          [name: string]: unknown
+        }
+        content?: never
+      }
+      409: components['responses']['Conflict']
     }
   }
   cancelSession: {

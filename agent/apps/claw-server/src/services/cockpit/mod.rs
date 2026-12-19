@@ -1,6 +1,9 @@
 mod activity;
 mod query;
 mod visual;
+mod watch;
+
+pub(crate) use watch::{WatchAccess, WatchTarget};
 
 pub use activity::{RecordToolInput, TabActivityRecord, TabActivityService, ToolEvent};
 pub use query::{

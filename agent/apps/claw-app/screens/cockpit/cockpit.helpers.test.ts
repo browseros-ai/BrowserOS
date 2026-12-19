@@ -4,9 +4,11 @@ import {
   colorForSlug,
   formatRelative,
   partOfDay,
+  profilePhrase,
   roundTimeSaved,
   sessionsToLiveCards,
   siteOf,
+  taskProfilePhrase,
 } from './cockpit.helpers'
 
 function browserTab(over: Partial<SessionBrowserTab> = {}): SessionBrowserTab {
@@ -43,6 +45,50 @@ function liveSession(over: Partial<SessionSummary> = {}): SessionSummary {
   }
 }
 
+describe('profilePhrase', () => {
+  it.each([
+    [undefined, 'In another profile'],
+    ['', 'In another profile'],
+    ['Work', 'In your Work profile'],
+    ['  Work   ', 'In your Work profile'],
+    ['Wo\u202Erk', 'In your Work profile'],
+    ['\u2066Work\u0000   Team\u2069', 'In your Work Team profile'],
+    ['<b>Work</b>', 'In your <b>Work</b> profile'],
+    ['Person 2', 'In your Person 2 profile'],
+    [
+      'Client accounts, North America renewals',
+      'In your Client accounts, North America renewals profile',
+    ],
+    ['  ', 'In another profile'],
+    ['Default', 'In a profile named ‘Default’'],
+    ['default', 'In a profile named ‘default’'],
+    ['Work profile', 'In your Work profile'],
+    ['Test Profile', 'In your Test Profile'],
+    ['عمل', 'In your عمل profile'],
+  ])('describes %s without changing the stored name', (name, expected) => {
+    expect(profilePhrase(name).text).toBe(expected)
+  })
+})
+
+describe('taskProfilePhrase', () => {
+  const original = browserTab()
+  const named = (name: string) => browserTab({ browserProfile: { name } })
+  it('counts distinct visible names across all tabs and stays quiet for Default', () => {
+    expect(taskProfilePhrase([])).toBeNull()
+    expect(taskProfilePhrase([original])).toBeNull()
+    expect(taskProfilePhrase([original, named('Work')])?.text).toBe(
+      'In your Work profile',
+    )
+    expect(
+      taskProfilePhrase([named('Wo\u202Erk'), named(' Work ')])?.text,
+    ).toBe('In your Work profile')
+    expect(
+      taskProfilePhrase([named('Work'), named('Home'), original])?.text,
+    ).toBe('In 2 other profiles')
+    expect(taskProfilePhrase([named('')])?.text).toBe('In another profile')
+  })
+})
+
 describe('siteOf', () => {
   it('returns the host without leading www', () => {
     expect(siteOf('https://www.example.com/foo')).toBe('example.com')
@@ -71,6 +117,33 @@ describe('display fallbacks', () => {
 })
 
 describe('sessionsToLiveCards', () => {
+  it('keeps the browser profile separate from the shared agent', () => {
+    const cards = sessionsToLiveCards(
+      [undefined, 'Default', 'Team'].map((name, i) =>
+        liveSession({
+          sessionId: String(i),
+          browserProfile: { name: 'Saved' },
+          live: {
+            state: 'active',
+            browserTabs: [
+              browserTab({ browserProfile: name ? { name } : undefined }),
+            ],
+          },
+        }),
+      ),
+    )
+    expect(
+      cards.map((card) => [
+        card.label,
+        card.browserTabs[0].browserProfile?.name,
+      ]),
+    ).toEqual([
+      ['Codex', undefined],
+      ['Codex', 'Default'],
+      ['Codex', 'Team'],
+    ])
+  })
+
   it('keeps two same-profile sessions as distinct cards and Stop identities', () => {
     const cards = sessionsToLiveCards([
       liveSession({ sessionId: 'session-a', startedAt: 100 }),

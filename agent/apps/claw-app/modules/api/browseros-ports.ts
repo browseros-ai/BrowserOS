@@ -49,6 +49,24 @@ export function apiBaseUrlSourcesFromWindow(
   }
 }
 
+/** Watch cannot use an API URL supplied by a launcher, query string or page storage. */
+export async function managedCockpitUrl(
+  requireActive = false,
+): Promise<string | null> {
+  if (
+    typeof chrome === 'undefined' ||
+    chrome.runtime?.id !== 'pjimfkbpehlcllblajnpfamdfjhhlgkc' ||
+    chrome.extension?.inIncognitoContext !== false
+  )
+    return null
+  const port = await readBrowserOSPort(BROWSEROS_SERVER_PORT_PREF)
+  if (!port) return null
+  const caller = await chrome.tabs.getCurrent()
+  if (caller?.incognito !== false || (requireActive && !caller.active))
+    return null
+  return loopbackBaseUrl(port)
+}
+
 /** Resolves the BrowserOS-managed sidecar server base URL. */
 export async function resolveBrowserOSServerBaseUrl(
   sources = apiBaseUrlSourcesFromWindow(),

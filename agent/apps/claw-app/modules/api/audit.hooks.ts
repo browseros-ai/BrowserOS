@@ -30,14 +30,23 @@ import {
   type SessionSummary,
   type SetAuditRetentionRequest,
 } from '@browseros/claw-api'
-import { buildSessionScreenshotUrl } from '@browseros/claw-api-client'
+import {
+  ApiResponseError,
+  buildSessionScreenshotUrl,
+} from '@browseros/claw-api-client'
 import { useEffect, useState } from 'react'
 import {
   createInfiniteQuery,
   createMutation,
   createQuery,
 } from 'react-query-kit'
-import { apiBaseUrl, apiClient, resolveApiBaseUrl } from './client'
+import { managedCockpitUrl } from './browseros-ports'
+import {
+  apiBaseUrl,
+  apiClient,
+  apiClientForBaseUrl,
+  resolveApiBaseUrl,
+} from './client'
 
 // The screens speak task-*; the contract speaks session-*. Aliased here
 // so call sites keep their vocabulary while the shapes stay canonical.
@@ -87,8 +96,21 @@ export const useAuditAgents = createQuery<AuditAgentList>({
 // default, so consumers that only need a one-off snapshot do not poll.
 export const useLiveSessions = createQuery<SessionList>({
   queryKey: ['api', 'sessions', 'live'],
-  fetcher: async () =>
-    (await apiClient()).listSessions({ status: SessionStatus.Live }),
+  fetcher: async () => {
+    const base = await managedCockpitUrl()
+    if (base) {
+      try {
+        return await apiClientForBaseUrl(base).cockpitLive()
+      } catch (error) {
+        // Older servers have the read-only list, without Watch tokens.
+        if (
+          !(error instanceof ApiResponseError && error.response.status === 404)
+        )
+          throw error
+      }
+    }
+    return (await apiClient()).listSessions({ status: SessionStatus.Live })
+  },
 })
 
 /** How often a live task's badge refreshes its activity when the cockpit is not polling. */

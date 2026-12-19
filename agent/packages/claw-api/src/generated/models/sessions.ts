@@ -199,6 +199,18 @@ export interface SessionBrowserTab {
      */
     browserTabId: number;
     /**
+     * Opaque identity of this live tab claim and its browser target. Only the trusted cockpit snapshot supplies it.
+     * @type {string}
+     * @memberof SessionBrowserTab
+     */
+    watchToken?: string;
+    /**
+     * The current display name of this tab's saved profile, only in the trusted cockpit snapshot. Omitted for the original Default profile and when there is only one saved profile.
+     * @type {SessionBrowserProfile}
+     * @memberof SessionBrowserTab
+     */
+    browserProfile?: SessionBrowserProfile;
+    /**
      *
      * @type {string}
      * @memberof SessionBrowserTab
@@ -546,7 +558,7 @@ export interface SessionSummary {
      */
     pursue?: SessionPursueRun;
     /**
-     * Present only on summaries returned by an explicit `status=live` list query.
+     * Present on `status=live` lists and trusted cockpit snapshots.
      * @type {LiveSessionState}
      * @memberof SessionSummary
      */
@@ -647,4 +659,24 @@ export interface ToolEvent {
      * @memberof ToolEvent
      */
     at: number;
+}
+
+/**
+ *
+ * @export
+ * @interface WatchSessionTabRequest
+ */
+export interface WatchSessionTabRequest {
+    /**
+     *
+     * @type {number}
+     * @memberof WatchSessionTabRequest
+     */
+    browserTabId: number;
+    /**
+     *
+     * @type {string}
+     * @memberof WatchSessionTabRequest
+     */
+    watchToken: string;
 }

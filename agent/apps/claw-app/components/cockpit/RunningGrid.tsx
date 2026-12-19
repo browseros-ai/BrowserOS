@@ -1,7 +1,7 @@
 import { useQueryClient } from '@tanstack/react-query'
 import { useLiveSessions, useSessions } from '@/modules/api/audit.hooks'
 import { useCancelSession } from '@/modules/api/cancel.hooks'
-import { useFocusBrowserTab } from '@/modules/api/focus.hooks'
+import { useWatchTab } from '@/modules/api/watch.hooks'
 import type { LiveSessionCardRecord } from '@/screens/cockpit/cockpit.helpers'
 import { AgentRunningCard } from './AgentRunningCard'
 
@@ -22,22 +22,11 @@ export function RunningGrid({
   inControlSessionId,
 }: RunningGridProps) {
   const queryClient = useQueryClient()
-  const focus = useFocusBrowserTab()
+  const watch = useWatchTab()
   const cancel = useCancelSession()
 
   if (sessions.length === 0) return null
 
-  const onWatch = (browserTabId: number) => {
-    focus.mutate(
-      { browserTabId },
-      {
-        onError: (err) => {
-          // eslint-disable-next-line no-console
-          console.warn('focus browser tab failed', { browserTabId, err })
-        },
-      },
-    )
-  }
   const onStop = (sessionId: string) => {
     cancel.mutate(
       { sessionId },
@@ -57,10 +46,6 @@ export function RunningGrid({
       },
     )
   }
-  const pendingBrowserTabId =
-    focus.isPending && focus.variables
-      ? focus.variables.browserTabId
-      : undefined
   const cancelPendingSessionId =
     cancel.isPending && cancel.variables
       ? cancel.variables.sessionId
@@ -79,14 +64,20 @@ export function RunningGrid({
       </h2>
       <div className="grid grid-cols-[repeat(auto-fill,minmax(280px,1fr))] gap-4">
         {sessions.map((session) => {
-          const tabId = session.browserTabs[0]?.browserTabId
           const help = session.helpRequest
           return (
             <AgentRunningCard
               key={session.sessionId}
               session={session}
               inControl={inControlSessionId === session.sessionId}
-              onGoToTab={onWatch}
+              onGoToTab={(tab, event) =>
+                watch.mutate({
+                  sessionId: session.sessionId,
+                  browserTabId: tab.browserTabId,
+                  watchToken: tab.watchToken,
+                  trusted: event.isTrusted,
+                })
+              }
               onTakeOver={
                 help && onTakeOver
                   ? () => onTakeOver(session.sessionId, help.browserTabId)
@@ -96,7 +87,8 @@ export function RunningGrid({
               isFocusPending={
                 help
                   ? takeOverPendingSessionId === session.sessionId
-                  : pendingBrowserTabId === tabId
+                  : watch.isPending &&
+                    watch.variables.sessionId === session.sessionId
               }
               isCancelPending={cancelPendingSessionId === session.sessionId}
             />

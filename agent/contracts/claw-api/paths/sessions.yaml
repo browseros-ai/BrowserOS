@@ -108,6 +108,40 @@ runSource:
               $ref: ../schemas/common.yaml#/ApiError
       '500':
         $ref: ../responses.yaml#/InternalError
+cockpitLive:
+  post:
+    operationId: cockpitLive
+    description: The regular cockpit requests its live snapshot with POST so the browser supplies the extension Origin.
+    responses:
+      '200':
+        description: Connected sessions with verified Watch targets when available.
+        content:
+          application/json:
+            schema:
+              $ref: ../schemas/sessions.yaml#/SessionList
+      '403':
+        description: Only the installed cockpit may request this snapshot.
+      '500':
+        $ref: ../responses.yaml#/InternalError
+watch:
+  post:
+    operationId: watchSessionTab
+    description: Focus a live session tab selected by a user in the regular cockpit.
+    parameters:
+      - $ref: ../parameters.yaml#/SessionId
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: ../schemas/sessions.yaml#/WatchSessionTabRequest
+    responses:
+      '204':
+        description: The owning cockpit confirmed the active tab and focused window.
+      '403':
+        description: Only the installed cockpit may request focus.
+      '409':
+        $ref: ../responses.yaml#/Conflict
 cancel:
   post:
     operationId: cancelSession

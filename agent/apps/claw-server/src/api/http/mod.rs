@@ -36,6 +36,7 @@ mod sessions;
 mod settings;
 mod skills;
 mod system;
+mod watch;
 
 /// UTF-8 request-body ceiling enforced before recording ingest and advertised by
 /// `/api/v1/system` so the relay can reject oversized queued batches before POSTing.
@@ -53,6 +54,8 @@ pub fn router(state: AppState) -> Router<AppState> {
             post(extension_update_ready),
         )
         .route("/api/v1/cockpit/stats", get(cockpit::stats))
+        .route("/api/v1/cockpit/live", post(sessions::cockpit_live))
+        .route("/api/v1/sessions/{session_id}/watch", post(watch::focus))
         .route(
             "/api/v1/feedback/invitation",
             get(feedback::invitation).post(feedback::respond),
@@ -291,8 +294,18 @@ pub async fn request_context(mut req: Request, next: Next) -> Response {
     req.extensions_mut().insert(request_id.clone());
     let method = req.method().clone();
     let path = req.uri().path().to_string();
-    let reject_origin = (path == "/api/v1/recordings/events"
-        && !trusted_recording_origin(req.headers()))
+    // These POSTs require the actual extension Origin. A headerless native
+    // client or an opaque origin cannot request Watch metadata or focus.
+    let cockpit_only = path == "/api/v1/cockpit/live"
+        || (path.starts_with("/api/v1/sessions/") && path.ends_with("/watch"));
+    let reject_origin = (cockpit_only
+        && !req
+            .headers()
+            .get_all(header::ORIGIN)
+            .iter()
+            .map(HeaderValue::as_bytes)
+            .eq([BROWSERCLAW_EXTENSION_ORIGIN.as_bytes()]))
+        || (path == "/api/v1/recordings/events" && !trusted_recording_origin(req.headers()))
         || ((path == "/api/v1/extension/update-ready"
             || path == "/api/v1/screencasts"
             || is_plan_path(&path))

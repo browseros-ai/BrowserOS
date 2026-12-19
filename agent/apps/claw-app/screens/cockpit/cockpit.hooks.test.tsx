@@ -150,6 +150,7 @@ function MiniCockpit({ sessions }: { sessions: LiveSessionCardRecord[] }) {
         sessions={sessions}
         onTakeOver={takeover.takeOver}
         takeOverPendingSessionId={takeover.pendingTakeOverSessionId}
+        inControlSessionId={takeover.inControlSession?.sessionId}
       />
       {takeover.inControlSession && (
         <InControlBar
@@ -229,6 +230,37 @@ function click(selector: string) {
 }
 
 describe('cockpit human-help takeover', () => {
+  it('describes the help tab even when the preview is in Default', async () => {
+    await render([
+      session({
+        browserTabs: [
+          browserTab({ browserTabId: 78 }),
+          browserTab({ browserProfile: { name: 'Work' } }),
+        ],
+      }),
+    ])
+    const action = document.querySelector(
+      '[data-session-card] [data-take-over]',
+    )
+    const description = action?.getAttribute('aria-describedby')
+    expect(document.getElementById(description ?? '')?.title).toBe(
+      'In your Work profile',
+    )
+    expect(
+      document.querySelector('[data-needs-you-banner]')?.textContent,
+    ).toContain('to the front, in your Work profile.')
+    await click('[data-session-card] [data-take-over]')
+    expect(focusCalls).toEqual([{ browserTabId: 77 }])
+    const bar = document.querySelector('[aria-label="You are in control"]')
+    expect(bar?.textContent).toContain('page, in your Work profile.')
+    expect(bar?.closest('.ph-no-capture')).not.toBeNull()
+    expect(
+      document
+        .querySelector('[data-watch-browser-tab]')
+        ?.hasAttribute('aria-describedby'),
+    ).toBe(false)
+  })
+
   it('flips a blocked session to the needs-you state with its reason and timer', async () => {
     await render([session()])
 

@@ -60,44 +60,7 @@ pub(super) async fn list(
 ) -> Result<Json<SessionList>, CanonicalError> {
     let query = parse_query(&request_id, &raw)?;
     if query.status == Some(TaskStatus::Live) {
-        let mut items = state
-            .cockpit
-            .list(&LiveSessionFilters {
-                profile_id: query.profile_id,
-                slug: query.slug,
-                site: query.site,
-                search: query.search,
-                since: query.since,
-            })
-            .await
-            .map_err(|source| internal(&request_id, source))?
-            .into_iter()
-            .map(contract_live_projection)
-            .collect::<Vec<_>>();
-        for item in &mut items {
-            let session_id = SessionId::new(item.session_id.clone());
-            let target = item
-                .live
-                .as_deref()
-                .and_then(|live| {
-                    live.browser_tabs
-                        .iter()
-                        .max_by_key(|tab| tab.last_activity_at.unwrap_or(0))
-                })
-                .map(|tab| (tab.browser_tab_id, tab.url.clone(), tab.title.clone()));
-            let (tab_id, url, title) = match target {
-                Some((tab_id, url, title)) => (Some(tab_id), Some(url), Some(title)),
-                None => (None, None, None),
-            };
-            if let Some(live) = item.live.as_deref_mut() {
-                live.help_request = state
-                    .help
-                    .snapshot(&session_id, tab_id, url, title)
-                    .await
-                    .map(Box::new);
-            }
-        }
-        return Ok(Json(SessionList::new(items)));
+        return live_list(&state, &request_id, query, false).await;
     }
     let response_status_filter = query.status;
     let stored_status_filter = query.status.filter(|status| *status != TaskStatus::Done);
@@ -162,6 +125,70 @@ pub(super) async fn list(
     let mut response = SessionList::new(items);
     response.next_cursor = result.next_cursor;
     Ok(Json(response))
+}
+
+pub(super) async fn cockpit_live(
+    Extension(request_id): Extension<RequestId>,
+    State(state): State<AppState>,
+) -> Result<Json<SessionList>, CanonicalError> {
+    live_list(
+        &state,
+        &request_id,
+        SessionQuery::default(),
+        !state.config.mode.is_hosted(),
+    )
+    .await
+}
+
+async fn live_list(
+    state: &AppState,
+    request_id: &RequestId,
+    query: SessionQuery,
+    cockpit: bool,
+) -> Result<Json<SessionList>, CanonicalError> {
+    let filters = LiveSessionFilters {
+        profile_id: query.profile_id,
+        slug: query.slug,
+        site: query.site,
+        search: query.search,
+        since: query.since,
+    };
+    let projections = if cockpit {
+        state
+            .cockpit
+            .list_with_watch(&filters, Some(super::watch::access(state)))
+            .await
+    } else {
+        state.cockpit.list(&filters).await
+    }
+    .map_err(|source| internal(request_id, source))?;
+    let mut items = Vec::with_capacity(projections.len());
+    for projection in projections {
+        let mut item = contract_live_projection(projection);
+        let session_id = SessionId::new(item.session_id.clone());
+        let target = item
+            .live
+            .as_deref()
+            .and_then(|live| {
+                live.browser_tabs
+                    .iter()
+                    .max_by_key(|tab| tab.last_activity_at.unwrap_or(0))
+            })
+            .map(|tab| (tab.browser_tab_id, tab.url.clone(), tab.title.clone()));
+        let (tab_id, url, title) = match target {
+            Some((tab_id, url, title)) => (Some(tab_id), Some(url), Some(title)),
+            None => (None, None, None),
+        };
+        if let Some(live) = item.live.as_deref_mut() {
+            live.help_request = state
+                .help
+                .snapshot(&session_id, tab_id, url, title)
+                .await
+                .map(Box::new);
+        }
+        items.push(item);
+    }
+    Ok(Json(SessionList::new(items)))
 }
 
 pub(super) async fn get(
@@ -722,6 +749,10 @@ fn contract_live_tab(projection: LiveTabProjection) -> SessionBrowserTab {
             .map(|event| claw_api::models::ToolEvent::new(event.name, event.at))
             .collect(),
     );
+    tab.watch_token = projection.watch_token;
+    tab.browser_profile = projection
+        .browser_profile
+        .map(|name| Box::new(SessionBrowserProfile::new(name)));
     tab.first_activity_at = projection.first_activity_at;
     tab.last_activity_at = projection.last_activity_at;
     tab.last_tool_name = projection.last_tool_name;

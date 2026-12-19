@@ -12,6 +12,7 @@ import type { LiveSessionCardRecord } from '@/screens/cockpit/cockpit.helpers'
 import {
   helpRequestSite,
   helpRequestTitle,
+  tabProfileClause,
   waitingLabel,
 } from '@/screens/cockpit/cockpit.helpers'
 
@@ -104,6 +105,9 @@ function HelpRequestAlert({
   const kind = help.kind ?? 'other'
   const Icon = KIND_ICON[kind]
   const site = helpRequestSite(help)
+  const tab = session.browserTabs.find(
+    (tab) => tab.browserTabId === help.browserTabId,
+  )
 
   return (
     <Alert
@@ -148,8 +152,9 @@ function HelpRequestAlert({
           >
             Stop task
           </Button>
-          <span className="text-[13.5px] text-ink-3">
-            We’ll bring the {site} page to the front. {KIND_HINT[kind]}
+          <span className="wrap-anywhere text-[13.5px] text-ink-3">
+            We’ll bring the {site} page to the front{tabProfileClause(tab)}.{' '}
+            {KIND_HINT[kind]}
           </span>
         </AlertAction>
       </AlertContent>
