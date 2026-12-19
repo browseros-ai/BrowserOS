@@ -1,11 +1,9 @@
+/** Live CDP overlay rewrite regressions. Run via `bun run test:browser -- bun test crates/browseros-core/tests/agent-overlay-live.test.ts`. */
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 
 const cdpPort = process.env.BROWSEROS_CDP_PORT
-const assets = new URL(
-  '../../crates/browseros-core/src/assets/',
-  import.meta.url,
-)
+const assets = new URL('../src/assets/', import.meta.url)
 const template = readFileSync(
   new URL('agent-overlay.js', assets),
   'utf8',
@@ -38,7 +36,7 @@ const OVERLAY_API = "window[Symbol.for('browseros.agentOverlay')]"
 interface OverlayReply {
   status: string
   state?: string
-  events: Array<{ type: string; via?: string }>
+  events: Array<{ type: string; via?: string; at?: number }>
 }
 
 interface CdpResponse {
@@ -48,7 +46,11 @@ interface CdpResponse {
 }
 
 async function openTab() {
-  if (!cdpPort) throw new Error('BROWSEROS_CDP_PORT is required')
+  if (!cdpPort) {
+    throw new Error(
+      'BROWSEROS_CDP_PORT is required; run via bun run test:browser -- bun test crates/browseros-core/tests/agent-overlay-live.test.ts',
+    )
+  }
   const created = (await (
     await fetch(`http://127.0.0.1:${cdpPort}/json/new?about:blank`, {
       method: 'PUT',
@@ -253,7 +255,7 @@ const SHOW_BETWEEN = {
   label: 'Working out the next step',
 }
 
-describe.skipIf(!cdpPort)('working overlay live browser regressions', () => {
+describe('working overlay live browser regressions', () => {
   test('tests that Take over and Escape each fire once after document.open rewrite, block held input, and restore page input after teardown', async () => {
     for (const route of ['button', 'esc'] as const) {
       const tab = await openTab()
