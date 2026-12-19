@@ -84,7 +84,7 @@ export const providerTemplates: ProviderTemplate[] = [
     setupGuideUrl: 'https://platform.moonshot.ai/console/api-keys',
   },
   enrichTemplate('openai', {
-    defaultModelId: 'gpt-5',
+    defaultModelId: 'gpt-5.5',
     apiKeyUrl: 'https://platform.openai.com/api-keys',
     setupGuideUrl:
       'https://docs.browseros.com/features/bring-your-own-llm#openai',
@@ -120,7 +120,7 @@ export const providerTemplates: ProviderTemplate[] = [
       'https://docs.browseros.com/features/bring-your-own-llm#ollama',
   },
   enrichTemplate('openrouter', {
-    defaultModelId: 'anthropic/claude-sonnet-4.5',
+    defaultModelId: 'anthropic/claude-sonnet-4.6',
     apiKeyUrl: 'https://openrouter.ai/keys',
     setupGuideUrl:
       'https://docs.browseros.com/features/bring-your-own-llm#openrouter',
