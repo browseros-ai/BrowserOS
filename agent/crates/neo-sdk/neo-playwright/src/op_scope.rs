@@ -298,6 +298,13 @@ impl<'env> OpScope<'env> {
         self.env.view()
     }
 
+    /// Bind an input or script endpoint to the current run's native capabilities.
+    /// Frame caches and recovered workers may outlive that run, so only the owned
+    /// handle (and any releases it owes) carries the operation's popup policy.
+    pub(crate) fn agent_session(&self, session: ProtocolSession) -> ProtocolSession {
+        session.with_agent_popup_policy(self.view().native())
+    }
+
     /// This run's Playwright state, which the host drops with the run.
     pub(crate) fn run_state(&self) -> &Arc<RunState> {
         self.env.run_state()

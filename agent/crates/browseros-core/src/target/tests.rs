@@ -946,6 +946,7 @@ async fn legacy_or_missing_metadata_never_admits_and_popup_ids_fail_before_mutat
     );
     Ok(())
 }
+
 #[tokio::test]
 async fn bound_agent_popup_commands_keep_session_admission_and_independent_input() -> TestResult {
     let native = Native::new();
@@ -955,21 +956,30 @@ async fn bound_agent_popup_commands_keep_session_admission_and_independent_input
         .session
         .clone()
         .with_agent_popup_policy(scoped.native());
-    let params = json!({"expression":"1","userGesture":false});
-    agent.send_value("Runtime.evaluate", params.clone()).await?;
-    agent
-        .send_decoded::<_, Value>("Runtime.evaluate", &params)
-        .await?;
-    page.session
-        .send_value("Runtime.evaluate", params.clone())
-        .await?;
-    let calls = native.calls("Runtime.evaluate");
-    assert_eq!(calls.len(), 3);
-    for call in &calls[..2] {
-        assert_eq!(call.params["browserosBackgroundPopup"], true);
-        assert_eq!(call.params["userGesture"], false);
+    let method = "Runtime.evaluate";
+    let mut expected = Vec::new();
+    for params in [
+        json!({"expression":"1","userGesture":true}),
+        json!({"expression":"1","userGesture":false}),
+        json!({"expression":"1"}),
+    ] {
+        agent.send_value(method, params.clone()).await?;
+        agent.send_decoded::<_, Value>(method, &params).await?;
+        page.session.send_value(method, params.clone()).await?;
+
+        let mut marked = params.clone();
+        marked["browserosBackgroundPopup"] = json!(true);
+        expected.extend([marked.clone(), marked, params]);
     }
-    assert_eq!(calls[2].params, params);
+    let sent: Vec<_> = native
+        .calls(method)
+        .into_iter()
+        .map(|call| call.params)
+        .collect();
+    assert_eq!(
+        sent, expected,
+        "both agent sends preserve the exact gesture and leave the independent handle alone"
+    );
     Ok(())
 }
 
@@ -980,14 +990,36 @@ async fn bound_agent_popup_parameter_cannot_override_a_host_refusal() -> TestRes
     let scoped =
         capable.withholding(crate::WithheldFeatures::none().with(NativeFeature::BackgroundPopups));
     let page = scoped.page_session(page_id(&scoped, 1).await?).await?;
-    let params = json!({"expression":"1","browserosBackgroundPopup":true});
-    assert!(matches!(
-        page.session.send_value("Runtime.evaluate", params).await,
-        Err(CoreError::FeatureWithheld {
-            feature: NativeFeature::BackgroundPopups
-        })
-    ));
-    assert!(native.calls("Runtime.evaluate").is_empty());
+    let agent = page
+        .session
+        .clone()
+        .with_agent_popup_policy(scoped.native());
+    let method = "Runtime.evaluate";
+    for session in [&page.session, &agent] {
+        let params = json!({"expression":"1","browserosBackgroundPopup":true});
+        assert!(
+            matches!(
+                session.send_value(method, params).await,
+                Err(CoreError::FeatureWithheld {
+                    feature: NativeFeature::BackgroundPopups
+                })
+            ),
+            "neither handle can override a host refusal by supplying its own parameter"
+        );
+    }
+    assert!(native.calls(method).is_empty(), "refusal precedes dispatch");
+    let ordinary = json!({"expression":"1","userGesture":false});
+    agent.send_value(method, ordinary.clone()).await?;
+    let calls = native.calls(method);
+    assert_eq!(
+        calls.len(),
+        1,
+        "withholding the option still allows ordinary evaluation"
+    );
+    assert_eq!(
+        calls[0].params, ordinary,
+        "the host withheld the popup option"
+    );
     Ok(())
 }
 

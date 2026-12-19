@@ -22,8 +22,10 @@ use crate::test_support::{
 use crate::{ErrorCode, Refusal};
 
 fn popup_env(recording: &Arc<Recording>) -> TestEnv {
+    use browseros_core::CdpConnection;
+
     let browser = BrowserSession::new_with_native(
-        Arc::clone(recording) as Arc<dyn browseros_core::CdpConnection>,
+        Arc::clone(recording) as Arc<dyn CdpConnection>,
         BrowserSessionHooks::default(),
         NativeCapabilities::from_browseros_version(Some("0.54.0.1")),
     );
@@ -324,7 +326,10 @@ async fn tests_that_a_key_owed_by_a_burst_on_a_frames_session_is_let_go_on_that_
         .into_iter()
         .map(|(method, params, session)| {
             if session.as_deref() == Some("frame") {
-                assert_eq!(params["browserosBackgroundPopup"], true, "{method}");
+                assert_eq!(
+                    params["browserosBackgroundPopup"], true,
+                    "{method} can open a popup even on a key-up owed by a stopped frame burst"
+                );
             }
             let kind = params["type"].as_str().unwrap_or("");
             format!("{method} {kind} on {}", session.unwrap_or_default())
@@ -545,7 +550,10 @@ async fn tests_that_a_burst_into_a_frame_sends_its_mouse_there_and_its_keys_on_t
         .into_iter()
         .map(|(method, params, session)| {
             if session.as_deref() == Some("frame") {
-                assert_eq!(params["browserosBackgroundPopup"], true, "{method}");
+                assert_eq!(
+                    params["browserosBackgroundPopup"], true,
+                    "{method} can trigger a frame click even when its release was deferred"
+                );
             }
             let kind = params["type"].as_str().unwrap_or("");
             format!("{method} {kind} on {}", session.unwrap_or_default())
