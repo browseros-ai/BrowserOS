@@ -65,6 +65,12 @@ struct Observation {
     blocker_session: Option<ProtocolSession>,
 }
 
+impl Observation {
+    fn overlay_blocks_click(&self) -> bool {
+        self.points.is_empty() && self.blocker.as_deref() == Some("browseros-agent-overlay")
+    }
+}
+
 impl Input {
     pub(super) async fn click_node(
         &self,
@@ -252,16 +258,24 @@ impl Input {
         at: Option<Point>,
     ) -> Result<Observation, CoreError> {
         let observed = self.probe_click(session, target, at).await?;
-        if crate::overlay::enabled()
-            && observed.blocker.as_deref() == Some("browseros-agent-overlay")
-            && let Some(point) = observed.blocked_point
-            && crate::overlay::prepare_pointer(
+        // A blocked corner is irrelevant when the probe found a clear point.
+        // A known obstruction with no usable alternative, however, must never
+        // fall through to DOM activation even if the isolated call times out.
+        if !crate::overlay::enabled() || !observed.overlay_blocks_click() {
+            return Ok(observed);
+        }
+        if let Some(point) = observed.blocked_point {
+            crate::overlay::prepare_pointer(
                 observed.blocker_session.as_ref().unwrap_or(session),
                 &[point],
             )
-            .await?
-        {
-            return self.probe_click(session, target, at).await;
+            .await?;
+        }
+        let observed = self.probe_click(session, target, at).await?;
+        if observed.overlay_blocks_click() {
+            return Err(CoreError::Message(
+                "The working overlay still covers the target. No press was sent.".into(),
+            ));
         }
         Ok(observed)
     }

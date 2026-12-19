@@ -21,9 +21,9 @@
  * action through.
  */
 import {
-  coverControl,
   coverMark,
   labelPlainPoint,
+  nestedControlAt,
   notOwnAt,
   ownPress,
   positionPoint,
@@ -230,26 +230,15 @@ export function act(
   } as const
   if (!arm || (!arm.browserMapped && !place.inView)) return measured
   if (arm.expectRect && !sameRect(box, arm.expectRect)) return measured
-  // Playwright accepts descendants of the target. A card can reveal a
-  // separate action under the mouse during travel without changing its rect.
-  // Reuse Neo's control rules for the checked click, leaving icons and text
-  // inside the requested control clickable.
-  if (request.own && !own && !arm.browserMapped && coverControl(subject)) {
-    const hit = notOwnAt(subject, place.point)
-    if (hit && subject.contains(hit)) {
-      for (
-        let at: Element | null = hit;
-        at && at !== subject;
-        at = at.parentElement
+  if (request.own && !own && !arm.browserMapped) {
+    const nested = nestedControlAt(subject, place.point)
+    if (nested)
+      return coveredReply(
+        world,
+        element,
+        place.point,
+        output.previewNode(nested),
       )
-        if (coverControl(at))
-          return coveredReply(
-            world,
-            element,
-            place.point,
-            output.previewNode(at),
-          )
-    }
   }
   // A transformed frame can map a different clipped centroid, or scale a subpixel
   // local target into view. Rust checked that geometry; events establish its hit.

@@ -312,7 +312,23 @@ export const overlayCases: ContractCase[] = [
         expect(await person.read('[window.behind, window.pageClicks]')).toEqual(
           [2, 3],
         )
-        await person.click(bottom.x, bottom.y)
+        // A CDP move with buttons=0 can clear :active before the person lets
+        // go. Even then the in-flight gesture owns this point through release.
+        const press = { ...bottom, button: 'left', clickCount: 1 }
+        await person.send('Input.dispatchMouseEvent', {
+          ...press,
+          type: 'mousePressed',
+          buttons: 1,
+        })
+        const collision = await owner.callTool('run', {
+          code: `await ${target(tab)}.mouse.click(${bottom.x},${bottom.y})`,
+        })
+        expect(collision.isError).toBe(true)
+        expect(await person.read(`!!${overlay}`)).toBe(true)
+        await person.send('Input.dispatchMouseEvent', {
+          ...press,
+          type: 'mouseReleased',
+        })
         await waitForTakeover(ctx, owner, tab)
         expect(await person.read('[window.behind, window.pageClicks]')).toEqual(
           [2, 3],

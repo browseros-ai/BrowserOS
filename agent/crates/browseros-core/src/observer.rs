@@ -716,6 +716,23 @@ pub async fn resolve_ref_entry(
     ax_params: Value,
 ) -> Result<ResolvedElement, CoreError> {
     if is_live(session, entry.backend_node_id).await {
+        // An exact blocker ref can originate outside the AX traversal. A
+        // concurrent mount can also fall between the DOM and AX reads. Verify
+        // the actual node in the isolated world, never a button's display name.
+        if crate::overlay::enabled() && entry.frame_id.is_none()
+            && (entry.exact || entry.role == "button")
+            && Box::pin(crate::PageJs::isolated_only(session).call::<bool>(
+                entry.backend_node_id,
+                "function(){const host=this.getRootNode().host || this;return !!host.matches?.('html > browseros-agent-overlay[data-browseros-agent-overlay]')}",
+                &[],
+            )).await?
+        {
+            return Err(CoreError::StaleRef {
+                ref_id: entry.ref_id.clone(),
+                role: entry.role.clone(),
+                name: entry.name.clone(),
+            });
+        }
         return Ok(ResolvedElement {
             session: session.clone(),
             backend_node_id: entry.backend_node_id,

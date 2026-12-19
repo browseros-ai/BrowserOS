@@ -11,7 +11,7 @@
     let api = window[key];
     // The isolated world survives a server update. Retire old listeners without losing
     // a takeover whose binding notification may still be in flight.
-    const version = 2;
+    const version = 3;
     if (api?.version !== version) {
       const previousReply = api?.beat(35000);
       api?.dispose();
@@ -34,7 +34,7 @@
 .layer { position: fixed; inset: 0; pointer-events: none; font: 400 14px/1.3 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Roboto, "Helvetica Neue", Arial, sans-serif;
   color: #fff; -webkit-font-smoothing: antialiased; --out: cubic-bezier(0.16, 1, 0.3, 1); --spring: cubic-bezier(0.34, 1.56, 0.64, 1); }
 .layer[data-capture="hidden"] { opacity: 0 !important; }
-.layer[data-capture="hidden"] button:not(:active) { pointer-events: none; }
+.layer[data-capture="hidden"] button:not(:active):not([data-pressed]) { pointer-events: none; }
 .tint { position: absolute; inset: 0; opacity: 0; transition: opacity 0.7s var(--out);
   background: radial-gradient(120% 90% at 50% 50%, transparent 62%, rgba(2,84,236,0.12) 100%), linear-gradient(rgba(2,84,236,0.035), rgba(2,84,236,0.035)); }
 .layer[data-state="working"] .tint { opacity: 1; }
@@ -88,10 +88,12 @@ button { pointer-events: auto; font: inherit; font-size: 13.5px; font-weight: 70
 button:active { background: rgba(255,255,255,0.24); }
 button svg { width: 16px; height: 16px; flex: none; }
 button:focus-visible { outline: 2px solid #7fb4ff; outline-offset: 2px; }
-.ghost { background: rgba(255,255,255,0.10); color: #fff; }
+.ghost { justify-content: center; background: rgba(255,255,255,0.10); color: #fff; }
 .ghost:hover { background: rgba(255,255,255,0.18); }
 @keyframes spin { to { transform: rotate(360deg); } }
 @keyframes bloom { 0% { opacity: 0; } 25% { opacity: 1; } 100% { opacity: 0; } }
+/* Equal widths keep the original hit box when Take over becomes Close mid-gesture. */
+@media (min-width: 561px) { .main { min-width: 116px; } }
 @media (max-width: 560px) { .main span { display: none; } }
 @media (prefers-reduced-motion: reduce) {
   .edge i, .orbit i, .bloom { animation: none !important; }
@@ -217,6 +219,18 @@ button:focus-visible { outline: 2px solid #7fb4ff; outline-offset: 2px; }
           event.stopPropagation();
         }
       };
+      // Another CDP mouse move with buttons=0 clears CSS :active even though
+      // there was no release. Track actual presses until up or cancel, including
+      // a release outside the control. These observers never cancel page input.
+      const presses = new Set();
+      const startPress = (event) => {
+        if (!event.isTrusted) return;
+        presses.add(event.pointerId);
+        el.main.dataset.pressed = '';
+      };
+      const endPress = (event) => {
+        if (event.isTrusted && presses.delete(event.pointerId) && !presses.size) delete el.main.dataset.pressed;
+      };
       // Both senders hit the same native button. Move only on an actual collision
       // and keep that edge until another collision, including across heartbeats.
       const prepare = (points) => {
@@ -227,7 +241,7 @@ button:focus-visible { outline: 2px solid #7fb4ff; outline-offset: 2px; }
           return points.some(({ x, y }) => x >= r.left - 1 && x <= r.right + 1 && y >= r.top - 1 && y <= r.bottom + 1);
         };
         if (!overlaps()) return 'clear';
-        if (el.main.matches(':active')) return 'busy';
+        if (presses.size || el.main.matches(':active')) return 'busy';
         layer.toggleAttribute('data-top');
         if (!overlaps()) return 'moved';
         layer.toggleAttribute('data-top');
@@ -269,6 +283,9 @@ button:focus-visible { outline: 2px solid #7fb4ff; outline-offset: 2px; }
           'pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'touchstart', 'touchmove', 'touchend', 'touchcancel']) {
           el.main.addEventListener(type, (event) => event.stopPropagation());
         }
+        el.main.addEventListener('pointerdown', startPress);
+        window.addEventListener('pointerup', endPress, true);
+        window.addEventListener('pointercancel', endPress, true);
         el.main.addEventListener('keydown', onButtonKey);
         el.main.addEventListener('keyup', onButtonKey);
         window.addEventListener('keydown', onKey, true);
@@ -280,6 +297,9 @@ button:focus-visible { outline: 2px solid #7fb4ff; outline-offset: 2px; }
       const dispose = () => {
         for (const name of Object.keys(timers)) clear(name);
         window.removeEventListener('keydown', onKey, true);
+        window.removeEventListener('pointerup', endPress, true);
+        window.removeEventListener('pointercancel', endPress, true);
+        presses.clear();
         try { if (host) host.remove(); } catch (_) {}
         host = layer = null;
         el = {};

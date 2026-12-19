@@ -783,22 +783,13 @@ impl<'a> PointerRunner<'a> {
             // landed: a refused send or a missed verdict logs none, and a retry no second one.
             let mut own_note = None;
             if !action.force {
-                let token = self.page.state().next_token();
-                let plan = ArmPlan {
-                    action: req.hit,
-                    block_all: action.trial,
-                    token,
-                    expiry_ms: arm_expiry(self.scope.timeout(), &burst),
-                    expect_rect: Some(measured.rect),
-                    browser_mapped,
-                };
-                let arm = self.act_request(
+                let (arm, token) = self.press_check(
                     located,
                     action,
-                    &req,
-                    ProbeTarget::Pin(pin),
-                    ScrollPlan::None,
-                    Some(plan),
+                    pin,
+                    measured.rect,
+                    browser_mapped,
+                    arm_expiry(self.scope.timeout(), &burst),
                 );
                 match self.call(located, &arm).await? {
                     Called::Reply(ProbeReply::Armed {
@@ -812,13 +803,7 @@ impl<'a> PointerRunner<'a> {
                             .as_ref()
                             .and_then(|press| press.checked)
                             .map(|checked| (pin, checked));
-                        let armed = ArmGuard::new(
-                            self.scope,
-                            located.world().clone(),
-                            token,
-                            Arc::clone(self.page.state().input()),
-                            scale,
-                        );
+                        let armed = self.press_guard(located, token, scale);
                         // Covered-click C: the interceptor is armed on what is the target's own,
                         // at that case's point, and the input goes there (a transformed frame gets
                         // no such press).
@@ -1066,31 +1051,17 @@ impl<'a> PointerRunner<'a> {
                         }
                         Placed::At { .. } | Placed::Outside => continue,
                     }
-                    let token = self.page.state().next_token();
-                    let arm = self.act_request(
+                    let (arm, token) = self.press_check(
                         located,
                         action,
-                        &req,
-                        ProbeTarget::Pin(pin),
-                        ScrollPlan::None,
-                        Some(ArmPlan {
-                            action: req.hit,
-                            block_all: action.trial,
-                            token,
-                            expiry_ms,
-                            expect_rect: Some(measured.rect),
-                            browser_mapped,
-                        }),
+                        pin,
+                        measured.rect,
+                        browser_mapped,
+                        expiry_ms,
                     );
                     match self.call(located, &arm).await? {
                         Called::Reply(ProbeReply::Armed { point, own, .. }) => {
-                            guard = Some(ArmGuard::new(
-                                self.scope,
-                                located.world().clone(),
-                                token,
-                                Arc::clone(self.page.state().input()),
-                                scale,
-                            ));
+                            guard = Some(self.press_guard(located, token, scale));
                             // Even a new valid label point invalidates the queued coordinates.
                             if point != destination || own != accepted_press {
                                 continue;
@@ -1330,6 +1301,50 @@ impl<'a> PointerRunner<'a> {
             BurstFailure::Expired => self.input_timed_out(dialogs_from),
             BurstFailure::Cdp(error) => self.scope.core_error(&error).after_input(),
         }
+    }
+
+    /// The preliminary and final checks pin the same target and rect. Each
+    /// gets a fresh token so earlier cleanup cannot disarm a later press.
+    fn press_check(
+        &self,
+        located: &Resolved,
+        action: &PointerAction,
+        pin: Pin,
+        rect: Rect,
+        browser_mapped: bool,
+        expiry_ms: u64,
+    ) -> (ProbeRequest, u32) {
+        let token = self.page.state().next_token();
+        let req = requirements(action.kind);
+        let plan = ArmPlan {
+            action: req.hit,
+            block_all: action.trial,
+            token,
+            expiry_ms,
+            expect_rect: Some(rect),
+            browser_mapped,
+        };
+        (
+            self.act_request(
+                located,
+                action,
+                &req,
+                ProbeTarget::Pin(pin),
+                ScrollPlan::None,
+                Some(plan),
+            ),
+            token,
+        )
+    }
+
+    fn press_guard(&self, located: &Resolved, token: u32, scale: f64) -> ArmGuard {
+        ArmGuard::new(
+            self.scope,
+            located.world().clone(),
+            token,
+            Arc::clone(self.page.state().input()),
+            scale,
+        )
     }
 
     /// Builds the `act` request for this action's row.

@@ -204,6 +204,17 @@ async fn call<T: serde::de::DeserializeOwned>(
     .ok()?
 }
 
+/// The fallback for a failed DOM scan. Only a positive absence allows a
+/// degraded root snapshot. No heartbeat or event queue is consumed here.
+pub(crate) async fn confirmed_absent(session: &ProtocolSession) -> bool {
+    call::<bool>(
+        session,
+        "!document.querySelector('html > browseros-agent-overlay[data-browseros-agent-overlay]')",
+    )
+    .await
+        == Some(true)
+}
+
 /// The one dispatch the desktop host is about to send. Physical key codes
 /// identify key events without passing typed text to the overlay.
 #[derive(Clone, Copy, Serialize)]

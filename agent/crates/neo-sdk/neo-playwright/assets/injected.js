@@ -9221,6 +9221,17 @@ ${value.stack}`;
   function coverControl(element) {
     return element.matches(NATIVE_CONTROLS) || explicitControl(element);
   }
+  function nestedControlAt(owner, point) {
+    if (!coverControl(owner))
+      return;
+    const hit = hitAt(owner, point);
+    if (!hit || !owner.contains(hit))
+      return;
+    for (let at = hit;at && at !== owner; at = at.parentElement)
+      if (coverControl(at))
+        return at;
+    return;
+  }
   function controlRole(world, control) {
     if (isFrame(control))
       return "iframe";
@@ -9683,13 +9694,10 @@ ${value.stack}`;
       return measured;
     if (arm.expectRect && !sameRect(box, arm.expectRect))
       return measured;
-    if (request.own && !own && !arm.browserMapped && coverControl(subject)) {
-      const hit = notOwnAt(subject, place.point);
-      if (hit && subject.contains(hit)) {
-        for (let at = hit;at && at !== subject; at = at.parentElement)
-          if (coverControl(at))
-            return coveredReply(world, element, place.point, output.previewNode(at));
-      }
+    if (request.own && !own && !arm.browserMapped) {
+      const nested = nestedControlAt(subject, place.point);
+      if (nested)
+        return coveredReply(world, element, place.point, output.previewNode(nested));
     }
     const interception = output.arm(subject, arm.action, arm.browserMapped ? undefined : place.point, arm.blockAll);
     if (interception === "error:notconnected")

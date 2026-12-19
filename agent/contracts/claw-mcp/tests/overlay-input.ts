@@ -1,3 +1,5 @@
+/** Shared overlay checks. A second CDP client observes and uses the page
+ * independently of the MCP session driving Neo on the same tab. */
 import { expect } from 'bun:test'
 import { waitUntil } from './helpers'
 import type { Person } from './person'
@@ -85,13 +87,15 @@ export async function coverPageButton(person: Person) {
     document.body.append(button)
   })()`)
   // Catalog can still be saving its post-action screenshot when act returns.
-  // A hidden button should be inert. Exercise it only once it is visible again.
-  await waitUntil(
-    () =>
-      person.read<boolean>(
-        `document.elementFromPoint(${x},${y})?.localName === 'browseros-agent-overlay'`,
-      ),
-    'the visible overlay button to receive the hit',
-  )
+  // One sample can land just before the capture starts. Require the hit to
+  // remain on the button across two polls, without retrying the actual click.
+  let visible = false
+  await waitUntil(async () => {
+    const wasVisible = visible
+    visible = await person.read<boolean>(
+      `document.elementFromPoint(${x},${y})?.localName === 'browseros-agent-overlay'`,
+    )
+    return wasVisible && visible
+  }, 'the visible overlay button to receive the hit')
   return { x, y }
 }

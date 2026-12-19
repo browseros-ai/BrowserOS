@@ -382,7 +382,19 @@ async fn acquire_frame_data(
             super::omit_overlay(&mut nodes, &scan.overlay_nodes);
             (scan.hits, scan.clipped_text, None)
         }
-        Err(reason) => (HashMap::new(), HashSet::new(), Some(reason)),
+        Err(reason) => {
+            // Cursor metadata is optional, but the same scan identifies Neo's
+            // closed shadow tree. Never publish unfiltered refs while it is up.
+            if frame_id.is_none()
+                && crate::overlay::enabled()
+                && !crate::overlay::confirmed_absent(&target.session).await
+            {
+                return Err(CoreError::Message(
+                    "Could not separate page controls from the working overlay. Retry the snapshot.".into(),
+                ));
+            }
+            (HashMap::new(), HashSet::new(), Some(reason))
+        }
     };
     let (document_id, document_outcome) =
         revalidate_document_after_acquisition(root_session, frame_id.as_ref(), document_id, budget)

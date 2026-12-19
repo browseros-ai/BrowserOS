@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::{fmt, mem};
 
-use browseros_core::{CoreError, ProtocolSession, overlay};
+use browseros_core::{CoreError, ProtocolSession, input::Point as CorePoint, overlay};
 use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, Shared};
 use neo_trace::ErrorOwner;
@@ -185,7 +185,7 @@ impl PageInput {
         let Some(session) = scope.overlay_session() else {
             return Ok(false);
         };
-        let at = point.into();
+        let at: CorePoint = point.into();
         let result = scope
             .within(overlay::prepare_pointer(session, &[at]))
             .await
@@ -481,7 +481,13 @@ impl PageInput {
         if let InputEvent::Mouse(mouse) = event
             && self.mouse_session.is_none()
             && (matches!(mouse.hold(), Some(Hold::Press(_)))
-                || (mouse.is_move() && self.rest.len() == 1))
+                || (mouse.is_move()
+                    && (self.rest.len() == 1
+                        || matches!(
+                            self.rest.get(1),
+                            Some(InputStep::Dispatch(InputEvent::Mouse(next)))
+                                if matches!(next.hold(), Some(Hold::Press(_)))
+                        ))))
         {
             Self::clear_control(scope, mouse.at()).await?;
         }
