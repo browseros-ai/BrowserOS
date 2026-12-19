@@ -22,8 +22,7 @@ export function useAttentionTitle(count: number): void {
   }, [count])
 }
 
-/** Whether macOS (or the OS) lets the browser show notifications. */
-export const useNotificationPermission = createQuery<'granted' | 'denied'>({
+export const useNotificationPermission = createQuery({
   queryKey: ['attention', 'permission'],
   fetcher: notificationPermission,
   refetchOnWindowFocus: true,

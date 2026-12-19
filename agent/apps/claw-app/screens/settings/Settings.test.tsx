@@ -1,8 +1,3 @@
-/**
- * The Settings screen against a stubbed claw-server. The real react-query
- * hooks run with fake browser APIs, analytics, and controls.
- */
-
 import {
   afterAll,
   afterEach,

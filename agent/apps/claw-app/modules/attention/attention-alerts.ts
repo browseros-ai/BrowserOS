@@ -129,24 +129,30 @@ export function createAttentionAlerts(): AttentionAlerts {
 
 /** A sample notification, so the person can see what an alert looks like. */
 export async function showTestNotification(): Promise<void> {
+  // Reusing a visible notification's ID can silently replace it on macOS.
+  await chrome.notifications.clear(TEST_NOTIFICATION_ID)
   await chrome.notifications.create(TEST_NOTIFICATION_ID, {
     type: 'basic',
     iconUrl: iconUrl(),
     title: 'Your AI agent needs you',
     message:
       'This is how neo tells you an agent is stuck on a sign-in, a code or a captcha.',
+    requireInteraction: true,
     priority: 2,
   })
 }
 
-/** Whether the system lets the browser show notifications at all. */
-export function notificationPermission(): Promise<'granted' | 'denied'> {
+/** Chromium reports the extension's permission. The OS decides what appears. */
+export function notificationPermission(): Promise<
+  'granted' | 'denied' | 'unavailable'
+> {
   return new Promise((resolve) => {
     try {
-      chrome.notifications.getPermissionLevel((level) => resolve(level))
+      chrome.notifications.getPermissionLevel((level) => {
+        resolve(chrome.runtime.lastError ? 'unavailable' : level)
+      })
     } catch {
-      // No notification API to ask means nothing to warn about.
-      resolve('granted')
+      resolve('unavailable')
     }
   })
 }
