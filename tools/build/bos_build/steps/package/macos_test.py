@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Tests for macOS DMG packaging."""
 
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -10,7 +12,10 @@ from pathlib import Path
 from unittest import mock
 
 from . import macos as macos_module
+from ...core.context import Context
 from ...lib.notarization import NOTARYTOOL_WAIT_TIMEOUT
+from ..sign import macos as signing
+from .evidence import verified_package
 from .macos import DmgAppearance, notarize_dmg, resolve_dmg_appearance, sign_dmg
 
 
@@ -134,6 +139,143 @@ def _fake_dmgbuild(capture, on_build=None):
     return module
 
 
+class MountedDmgTest(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.ctx = Context(
+            artifact_only=True, build_type="release", architecture="arm64"
+        )
+        self.app = root / "BrowserOS.app"
+        self.app.mkdir()
+        self.ctx.get_app_path = lambda: self.app
+        self.ctx.get_dist_dir = lambda: root
+        self.ctx.patches_sha = "c" * 40
+        self.ctx.verified_patches_sha = lambda: self.ctx.patches_sha
+        self.ctx.artifact_registry.add("signed_app", self.app)
+        self.dmg = root / self.ctx.get_artifact_name("dmg")
+        self.enterContext(mock.patch.dict(os.environ, {}, clear=True))
+        self.enterContext(
+            mock.patch.object(
+                signing,
+                "check_environment",
+                return_value=(
+                    True,
+                    {"certificate_name": "fixture", "team_id": "fixture"},
+                ),
+            )
+        )
+        self.enterContext(
+            mock.patch.object(macos_module, "create_dmg", side_effect=self.create)
+        )
+        self.enterContext(
+            mock.patch.object(macos_module, "sign_dmg", return_value=True)
+        )
+        self.enterContext(
+            mock.patch.object(macos_module, "notarize_dmg", side_effect=self.staple)
+        )
+        self.enterContext(mock.patch.object(macos_module, "run_command", self.run_tool))
+        self.enterContext(mock.patch.object(signing, "run_command", self.run_tool))
+        self.enterContext(
+            mock.patch("os.path.ismount", side_effect=lambda p: p == self.mount)
+        )
+        self.enterContext(
+            mock.patch(
+                "os.statvfs", create=True, return_value=types.SimpleNamespace(f_flag=1)
+            )
+        )
+        self.mount = None
+        self.commands = []
+        self.rejected_path = ""
+
+    def create(self, *args):
+        self.dmg.write_bytes(b"image")
+        return True
+
+    def staple(self, *args):
+        self.dmg.write_bytes(b"stapled")
+        return True
+
+    def run_tool(self, cmd, check=True):
+        self.commands.append(cmd)
+        if cmd[:2] == ["hdiutil", "attach"]:
+            self.assertIn("-readonly", cmd)
+            self.assertIn("-nobrowse", cmd)
+            self.assertIn("-noautoopen", cmd)
+            self.assertIn(str(self.dmg), cmd)
+            self.assertEqual(self.dmg.read_bytes(), b"stapled")
+            self.mount = Path(cmd[cmd.index("-mountpoint") + 1])
+            app = self.mount / self.app.name
+            server = "Resources/BrowserOSServer/default/resources/bin/"
+            framework = "Frameworks/BrowserOS Framework.framework/"
+            sparkle = framework + "Versions/123/Frameworks/Sparkle.framework/"
+            for rel in (
+                "MacOS/BrowserOS",
+                server + "browseros_server",
+                server + "third_party/bun",
+                sparkle + "Versions/B/Autoupdate",
+                framework + "Versions/123/libtest.dylib",
+            ):
+                path = app / "Contents" / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch(mode=0o755)
+        elif cmd[:2] == ["hdiutil", "detach"]:
+            self.assertEqual(Path(cmd[-1]), self.mount)
+            shutil.rmtree(self.mount / self.app.name)
+            self.mount = None
+        if self.rejected_path and self.rejected_path in cmd[-1] and cmd[0] == "codesign":
+            if check:
+                raise subprocess.CalledProcessError(1, cmd)
+            return _completed(cmd, 1)
+        return _completed(cmd)
+
+    def test_signed_package_checks_stapled_image_and_each_mounted_component(self):
+        macos_module.MacOSPackageModule().execute(self.ctx)
+        checked = {Path(c[-1]).name: c for c in self.commands if c[0] == "codesign"}
+        for name in (
+            self.dmg.name,
+            self.app.name,
+            "BrowserOS",
+            "BrowserOS Framework.framework",
+            "Sparkle.framework",
+            "Autoupdate",
+            "browseros_server",
+            "bun",
+            "libtest.dylib",
+        ):
+            self.assertIn(name, checked)
+            self.assertIn("--strict", checked[name])
+            self.assertIn("--all-architectures", checked[name])
+        self.assertIn("--deep", checked[self.app.name])
+        mounted = checked[self.app.name][-1]
+        self.assertNotEqual(mounted, str(self.app))
+        self.assertIn(["xcrun", "stapler", "validate", mounted], self.commands)
+        self.assertTrue(
+            any(c[0] == "spctl" and c[-1] == mounted for c in self.commands)
+        )
+        self.assertIsNone(self.mount)
+        verified_package(self.ctx, self.dmg, self.ctx.patches_sha)
+        os.environ["ONBOARDING_RESOURCE_VERSION"] = "9.8.7"
+        with self.assertRaises(ValueError):
+            verified_package(self.ctx, self.dmg, self.ctx.patches_sha)
+
+    def test_failed_verification_detaches_without_issuing_evidence(self):
+        for self.rejected_path in (".dmg", ".app", "Autoupdate", "third_party/bun"):
+            with self.subTest(failure=self.rejected_path):
+                with self.assertRaises((RuntimeError, subprocess.CalledProcessError)):
+                    macos_module.MacOSPackageModule().execute(self.ctx)
+                self.assertIsNone(self.mount)
+                self.assertFalse(self.ctx.artifact_registry.has("dmg"))
+                with self.assertRaises(ValueError):
+                    verified_package(self.ctx, self.dmg, self.ctx.patches_sha)
+
+    def test_unsigned_local_image_cannot_be_uploaded_later(self):
+        self.ctx.artifact_registry = type(self.ctx.artifact_registry)()
+        macos_module.MacOSPackageModule().execute(self.ctx)
+        self.assertTrue(self.dmg.is_file())
+        with self.assertRaises(ValueError):
+            verified_package(self.ctx, self.dmg, self.ctx.patches_sha)
+
+
 class MacOSDmgLayoutTest(unittest.TestCase):
     def _app_and_background(self, tmp):
         app = Path(tmp) / "BrowserOS neo.app"
@@ -165,37 +307,40 @@ class MacOSDmgLayoutTest(unittest.TestCase):
             self.assertIn("(165, 190)", settings)
             self.assertIn("(475, 190)", settings)
 
-    def test_create_dmg_without_appearance_uses_pkg_dmg(self):
+    def test_plain_image_contains_only_app_and_applications_link(self):
         with tempfile.TemporaryDirectory() as tmp:
             app = Path(tmp) / "App.app"
             app.mkdir()
             dmg = Path(tmp) / "out.dmg"
-            pkg_dmg = Path(tmp) / "pkg-dmg"
-            pkg_dmg.write_text("#!/bin/sh\n")
-            calls = []
+            stages = []
 
-            def run(cmd, cwd=None, check=True):
-                calls.append(cmd)
-                dmg.write_text("dmg")
+            def run(cmd):
+                if cmd[0] == "ditto":
+                    shutil.copytree(cmd[1], cmd[2])
+                else:
+                    self.assertEqual(cmd[:2], ["hdiutil", "create"])
+                    self.assertEqual(cmd[cmd.index("-format") + 1], "UDBZ")
+                    self.assertEqual(cmd[cmd.index("-volname") + 1], "BrowserOS")
+                    stage = Path(cmd[cmd.index("-srcfolder") + 1])
+                    self.assertEqual(
+                        sorted(p.name for p in stage.iterdir()),
+                        ["App.app", "Applications"],
+                    )
+                    self.assertEqual(
+                        os.readlink(stage / "Applications"), "/Applications"
+                    )
+                    stages.append(stage)
                 return _completed(cmd)
 
             with mock.patch.object(macos_module, "run_command", run):
-                ok = macos_module.create_dmg(
-                    app, dmg, "BrowserOS", pkg_dmg_path=pkg_dmg, appearance=None
-                )
-
-            self.assertTrue(ok)
-            self.assertEqual(calls[0][0], str(pkg_dmg))
-            self.assertIn("--symlink", calls[0])
-            self.assertIn("/Applications:/Applications", calls[0])
-            self.assertEqual(calls[0][calls[0].index("--format") + 1], "UDBZ")
+                self.assertTrue(macos_module.create_dmg(app, dmg))
+            self.assertEqual(len(stages), 1)
+            self.assertFalse(stages[0].exists())
 
     def test_create_dmg_fails_hard_when_layout_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
             app, background = self._app_and_background(tmp)
             dmg = Path(tmp) / "out.dmg"
-            pkg_dmg = Path(tmp) / "pkg-dmg"
-            pkg_dmg.write_text("#!/bin/sh\n")
             appearance = DmgAppearance(background=background)
             capture = {}
             run_calls = []
@@ -215,12 +360,10 @@ class MacOSDmgLayoutTest(unittest.TestCase):
                     app,
                     dmg,
                     "BrowserOS neo",
-                    pkg_dmg_path=pkg_dmg,
                     appearance=appearance,
                 )
 
             self.assertFalse(ok)
-            # No silent fall back to an unstyled pkg-dmg image.
             self.assertEqual(run_calls, [])
 
     def test_resolve_dmg_appearance_opt_in(self):

@@ -121,7 +121,6 @@ class ReleaseGoldenTest(unittest.TestCase):
                         "sign_macos",
                         "package_macos",
                         "sparkle_sign",
-                        "upload",
                     ],
                 ),
                 (
@@ -133,7 +132,6 @@ class ReleaseGoldenTest(unittest.TestCase):
                         "sign_macos",
                         "package_macos",
                         "sparkle_sign",
-                        "upload",
                     ],
                 ),
                 (
@@ -359,6 +357,7 @@ class SwitchesTest(unittest.TestCase):
             ["arm64", "x64"],
         )
         self.assertEqual(runs[2][1][0], "merge_universal")
+        self.assertEqual([arch for arch, steps in runs if "upload" in steps], ["universal"])
 
 
 class PackageInputPlanTest(unittest.TestCase):
@@ -548,7 +547,6 @@ class SliceRunsFromTest(unittest.TestCase):
                 "sign_macos",
                 "package_macos",
                 "sparkle_sign",
-                "upload",
             ],
         )
         self.assertEqual(runs[1:], full[1:])
