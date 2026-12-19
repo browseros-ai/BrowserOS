@@ -8,6 +8,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from ...core.context import Context
+from ...products.resource_sources import published_component_versions
 
 
 def _sidecar(path: Path) -> Path:
@@ -31,10 +32,22 @@ class PackageEvidence:
     # Older local records could be issued without patch or installer production.
     schema: str = "browseros-package-build-v2"
 
+    def record(self, ctx: Context) -> dict[str, object]:
+        record = asdict(self)
+        if self.filename.endswith(".dmg"):
+            record["schema"] = "browseros-verified-dmg-v1"
+            if self.resource_mode == "published":
+                record["component_versions"] = published_component_versions(
+                    self.product, ctx.env
+                )
+        return record
+
 
 def published_source_sha() -> str:
     """Use the same public revision for a published-resource package and its receipt."""
-    return os.environ.get("BROWSEROS_BUILD_SOURCE_SHA", os.environ.get("GITHUB_SHA", ""))
+    return os.environ.get(
+        "BROWSEROS_BUILD_SOURCE_SHA", os.environ.get("GITHUB_SHA", "")
+    )
 
 
 def _identity(ctx: Context, path: Path, patches_sha: str) -> PackageEvidence:
@@ -54,20 +67,24 @@ def _identity(ctx: Context, path: Path, patches_sha: str) -> PackageEvidence:
     )
 
 
+def clear_package_evidence(path: Path) -> None:
+    _sidecar(path).unlink(missing_ok=True)
+
+
 def record_package_evidence(ctx: Context, *paths: Path) -> None:
     """Only packagers can attest new bytes, after signing and stapling finish."""
     if not ctx.patches_sha:
         # Local development builds may use an uncommitted patch tree. Never
         # let such a build inherit evidence from an earlier release.
         for path in paths:
-            _sidecar(path).unlink(missing_ok=True)
+            clear_package_evidence(path)
         return
 
     patches_sha = ctx.verified_patches_sha()
     for path in paths:
         identity = _identity(ctx, path, patches_sha)
         with NamedTemporaryFile(dir=path.parent, delete_on_close=False) as temp:
-            temp.write(json.dumps(asdict(identity), sort_keys=True).encode())
+            temp.write(json.dumps(identity.record(ctx), sort_keys=True).encode())
             temp.close()
             Path(temp.name).replace(_sidecar(path))
 
@@ -81,6 +98,6 @@ def verified_package(ctx: Context, path: Path, patches_sha: str) -> tuple[int, s
             f"Missing or invalid build evidence for {path.name}. Rebuild it."
         ) from exc
     actual = _identity(ctx, path, patches_sha)
-    if saved != asdict(actual):
+    if saved != actual.record(ctx):
         raise ValueError(f"Build evidence mismatch for {path.name}. Rebuild it.")
     return actual.size, actual.sha256

@@ -508,10 +508,9 @@ class LaneManifestCliTest(unittest.TestCase):
             if steps == ["upload"]:
                 UploadModule().execute(ctx)
                 return
-            # Preserve the real packaging handoff. Only the native DMG
-            # creator is replaced with inert bytes in this temporary root.
+            ctx.artifact_registry.add("signed_app", ctx.get_app_path())
             with mock.patch.object(
-                MacOSPackageModule, "_create_dmg",
+                MacOSPackageModule, "_create_signed_notarized_dmg",
                 side_effect=lambda app, path, *_: path.write_bytes(b"fixture"),
             ):
                 MacOSPackageModule().execute(ctx)

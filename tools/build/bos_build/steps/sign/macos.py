@@ -1567,27 +1567,22 @@ def verify_signature(
     """Verify application signature"""
     log_info("\n🔍 Verifying application signature integrity...")
 
-    result = run_command(
-        ["codesign", "--verify", "--deep", "--strict", "--verbose=2", str(app_path)],
-        check=False,
-    )
+    verify = ["codesign", "--verify", "--strict", "--all-architectures", "--verbose=2"]
+    result = run_command([*verify, "--deep", str(app_path)], check=False)
 
     if result.returncode != 0:
         log_error("Signature verification failed!")
         return False
 
-    # --deep seals plain executables under Resources/ as files without
-    # validating their own signatures (Apple's notary does, per slice) —
-    # verify each file-type component directly so a bad slice fails here
-    # instead of after a multi-minute notarization round-trip. Helpers,
-    # frameworks, and XPC services are proper sub-bundles --deep already
-    # recurses into.
+    # --deep treats loose executables in Resources as data, not nested code.
     components = find_components_to_sign(app_path, ctx)
-    for component in components["executables"] + components["dylibs"]:
-        result = run_command(
-            ["codesign", "--verify", "--verbose=2", str(component)],
-            check=False,
-        )
+    paths = {component for group in components.values() for component in group}
+    paths.update((app_path / "Contents/MacOS").glob("*"))
+    app_root = app_path.resolve()
+    for component in sorted(paths):
+        if not component.resolve(strict=True).is_relative_to(app_root):
+            raise RuntimeError(f"Code outside app bundle: {component}")
+        result = run_command([*verify, str(component)], check=False)
         if result.returncode != 0:
             log_error(f"Component signature verification failed: {component}")
             return False
@@ -1818,16 +1813,13 @@ def sign_app(ctx: Context, create_dmg: bool = True) -> bool:
 
             from ..package.macos import create_signed_notarized_dmg
 
-            # Find pkg-dmg tool
-            pkg_dmg_path = ctx.get_pkg_dmg_path()
-
             # Create, sign, and notarize DMG
             if dmg_path and not create_signed_notarized_dmg(
                 app_path=app_path,
                 dmg_path=dmg_path,
                 certificate_name=env_vars["certificate_name"],
                 volume_name=ctx.product.mac.dmg_volume_name,
-                pkg_dmg_path=pkg_dmg_path,
+                ctx=ctx,
                 keychain_profile=env_vars["keychain_profile"],
                 keychain_path=keychain_path,
                 notarization_env=env_vars,

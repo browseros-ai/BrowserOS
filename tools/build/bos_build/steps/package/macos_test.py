@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 from . import macos as macos_module
-from ...core.context import Context
+from ...core.context import ArtifactRegistry, Context
 from ...lib.notarization import NOTARYTOOL_WAIT_TIMEOUT
 from ..sign import macos as signing
 from .evidence import verified_package
@@ -154,6 +154,7 @@ class MountedDmgTest(unittest.TestCase):
         self.ctx.artifact_registry.add("signed_app", self.app)
         self.dmg = root / self.ctx.get_artifact_name("dmg")
         self.enterContext(mock.patch.dict(os.environ, {}, clear=True))
+        self.enterContext(mock.patch("os.ST_RDONLY", 1, create=True))
         self.enterContext(
             mock.patch.object(
                 signing,
@@ -185,6 +186,7 @@ class MountedDmgTest(unittest.TestCase):
         )
         self.mount = None
         self.commands = []
+        self.rejected_tool = ""
         self.rejected_path = ""
 
     def create(self, *args):
@@ -220,9 +222,15 @@ class MountedDmgTest(unittest.TestCase):
                 path.touch(mode=0o755)
         elif cmd[:2] == ["hdiutil", "detach"]:
             self.assertEqual(Path(cmd[-1]), self.mount)
-            shutil.rmtree(self.mount / self.app.name)
+            shutil.rmtree(Path(cmd[-1]) / self.app.name)
             self.mount = None
-        if self.rejected_path and self.rejected_path in cmd[-1] and cmd[0] == "codesign":
+        if cmd[0] == self.rejected_tool:
+            raise subprocess.CalledProcessError(1, cmd)
+        if (
+            self.rejected_path
+            and self.rejected_path in cmd[-1]
+            and cmd[0] == "codesign"
+        ):
             if check:
                 raise subprocess.CalledProcessError(1, cmd)
             return _completed(cmd, 1)
@@ -268,8 +276,28 @@ class MountedDmgTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     verified_package(self.ctx, self.dmg, self.ctx.patches_sha)
 
+    def test_writable_mount_is_rejected_and_detached(self):
+        with mock.patch("os.statvfs", return_value=types.SimpleNamespace(f_flag=0)):
+            with self.assertRaisesRegex(RuntimeError, "read-only"):
+                macos_module.MacOSPackageModule().execute(self.ctx)
+        self.assertIsNone(self.mount)
+        self.assertFalse(self.ctx.artifact_registry.has("dmg"))
+
+    def test_ticket_or_gatekeeper_rejection_invalidates_prior_evidence(self):
+        for tool in ("xcrun", "spctl"):
+            with self.subTest(tool=tool):
+                self.rejected_tool = ""
+                macos_module.MacOSPackageModule().execute(self.ctx)
+                verified_package(self.ctx, self.dmg, self.ctx.patches_sha)
+                self.rejected_tool = tool
+                with self.assertRaises(subprocess.CalledProcessError):
+                    macos_module.MacOSPackageModule().execute(self.ctx)
+                self.assertIsNone(self.mount)
+                with self.assertRaises(ValueError):
+                    verified_package(self.ctx, self.dmg, self.ctx.patches_sha)
+
     def test_unsigned_local_image_cannot_be_uploaded_later(self):
-        self.ctx.artifact_registry = type(self.ctx.artifact_registry)()
+        self.ctx.artifact_registry = ArtifactRegistry()
         macos_module.MacOSPackageModule().execute(self.ctx)
         self.assertTrue(self.dmg.is_file())
         with self.assertRaises(ValueError):
