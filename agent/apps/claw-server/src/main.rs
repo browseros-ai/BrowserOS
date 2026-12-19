@@ -445,12 +445,13 @@ async fn wait_for_shutdown_signal() {
 
 #[cfg(test)]
 mod tests {
-    use super::{PortConflict, ready_after, serve_with_boot_task};
+    use super::{EngineLaunch, PortConflict, ready_after, serve_with_boot_task};
     use axum::Router;
     use claw_server::{
         AppRuntime, AppState,
         analytics::{AnalyticsSink, events},
         config::Config,
+        services::neo::EngineState,
     };
     use serde_json::Value;
     use std::{
@@ -483,15 +484,11 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn listener_binds_while_boot_task_is_still_running() -> anyhow::Result<()> {
-        let root = tempdir()?;
-        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let port = probe.local_addr()?.port();
-        drop(probe);
+    async fn desktop_state(root: &tempfile::TempDir, port: u16) -> anyhow::Result<AppState> {
         let config = Arc::new(Config {
             server_port: port,
-            cdp_port: 49337,
+            // Neither the host nor the embedded SDK should reach a developer's browser.
+            cdp_port: 0,
             proxy_port: None,
             resources_dir: root.path().join("resources"),
             browserclaw_dir: root.path().to_path_buf(),
@@ -507,36 +504,130 @@ mod tests {
             behavior: Default::default(),
             behavior_ignored: Vec::new(),
         });
-        let state = AppState::new_with_home(config.clone(), root.path().join("home")).await?;
+        Ok(AppState::new_with_home(config, root.path().join("home")).await?)
+    }
+
+    #[tokio::test]
+    async fn listener_can_shut_down_before_engine_boot() -> anyhow::Result<()> {
+        let root = tempdir()?;
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = probe.local_addr()?.port();
+        let state = desktop_state(&root, port).await?;
+        // A late startup would try to read this missing file, even without a browser.
+        let launch = EngineLaunch::from_config(&state.config, &root.path().join("missing.json"));
+        assert!(launch.is_some());
         let shutdown = state.shutdown.clone();
-        let mut runtime = AppRuntime::start(state);
+        let mut runtime = AppRuntime::start(state.clone());
         let analytics = Arc::new(RecordingAnalytics::default());
         let (boot_started_tx, boot_started_rx) = oneshot::channel();
-        let release = Arc::new(tokio::sync::Notify::new());
-        let boot_release = release.clone();
-        let client = tokio::spawn(async move {
-            tokio::time::timeout(Duration::from_secs(1), boot_started_rx).await??;
+        let (release_tx, release_rx) = oneshot::channel();
+        let (boot_done_tx, boot_done_rx) = oneshot::channel();
+        let client = async move {
+            boot_started_rx.await?;
             let stream = TcpStream::connect(("127.0.0.1", port)).await?;
             drop(stream);
-            release.notify_one();
             shutdown.request();
             anyhow::Ok(())
-        });
+        };
 
-        serve_with_boot_task(
+        drop(probe);
+        let server = serve_with_boot_task(
             &mut runtime,
             Router::new(),
-            config,
+            state.config.clone(),
             analytics.clone(),
             async move {
                 let _ = boot_started_tx.send(());
-                boot_release.notified().await;
+                if release_rx.await.is_ok() {
+                    state.start_neo(launch).await;
+                    let _ = boot_done_tx.send(());
+                }
             },
-        )
-        .await?;
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::try_join!(server, client)
+        })
+        .await??;
         assert_eq!(analytics.snapshot(), vec![events::SERVER_STARTED]);
-        client.await??;
+
+        // Match async_main: HTTP has drained and stopped the engine once, then
+        // the outer shutdown runs before the runtime joins the pending boot task.
+        let engine = runtime.state().neo;
+        engine.shutdown().await;
+        let states = engine.watch();
+        assert!(
+            release_tx.send(()).is_ok(),
+            "boot task stopped before launch"
+        );
+        tokio::time::timeout(Duration::from_secs(5), boot_done_rx).await??;
         runtime.shutdown().await?;
+        assert!(!states.has_changed()?, "late startup: {:?}", engine.state());
+        Ok(())
+    }
+
+    fn desktop_launch(state: &AppState) -> anyhow::Result<EngineLaunch> {
+        let path = state.config.browserclaw_dir.join("config.json");
+        std::fs::write(&path, "{}")?;
+        EngineLaunch::from_config(&state.config, &path)
+            .ok_or_else(|| anyhow::anyhow!("desktop fixture must enable run"))
+    }
+
+    #[tokio::test]
+    async fn shutdown_before_start_rejects_a_valid_launch_without_attaching() -> anyhow::Result<()>
+    {
+        let root = tempdir()?;
+        let state = desktop_state(&root, 0).await?;
+        let launch = desktop_launch(&state)?;
+        state.neo.shutdown().await;
+        let states = state.neo.watch();
+        state
+            .neo
+            .start(Some(launch), state.page_hold.clone(), async |_| {
+                panic!("attached an SDK after shutdown");
+            })
+            .await;
+        assert!(!states.has_changed()?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_engine_attachment_prevents_publication() -> anyhow::Result<()> {
+        let root = tempdir()?;
+        let state = desktop_state(&root, 0).await?;
+        let engine = &state.neo;
+        // Stop after the SDK opens but before the host can publish Ready.
+        engine
+            .start(
+                Some(desktop_launch(&state)?),
+                state.page_hold.clone(),
+                async |_| {
+                    assert!(matches!(engine.state(), EngineState::Starting));
+                    engine.shutdown().await;
+                },
+            )
+            .await;
+        assert!(
+            matches!(engine.state(), EngineState::Unavailable { reason } if reason.contains("shut down"))
+        );
+        assert!(engine.tool_snapshot().description.contains("shut down"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn desktop_engine_starts_and_shuts_down_once() -> anyhow::Result<()> {
+        let root = tempdir()?;
+        let state = desktop_state(&root, 0).await?;
+        state.start_neo(Some(desktop_launch(&state)?)).await;
+        // The watch reports SDK publication independently of live CDP connectivity.
+        let mut states = state.neo.watch();
+        assert!(matches!(*states.borrow(), EngineState::Ready));
+        state.neo.shutdown().await;
+        assert!(matches!(
+            *states.borrow_and_update(),
+            EngineState::Unavailable { .. }
+        ));
+        state.neo.shutdown().await;
+        assert!(!states.has_changed()?);
         Ok(())
     }
 
@@ -544,25 +635,8 @@ mod tests {
     async fn listener_bind_failure_emits_no_server_started_event() -> anyhow::Result<()> {
         let root = tempdir()?;
         let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let config = Arc::new(Config {
-            server_port: occupied.local_addr()?.port(),
-            cdp_port: 49337,
-            proxy_port: None,
-            resources_dir: root.path().join("resources"),
-            browserclaw_dir: root.path().to_path_buf(),
-            session_idle: Duration::from_secs(300),
-            session_complete_idle: Duration::from_secs(300),
-            mcp_transport_idle: Duration::from_secs(300),
-            session_retention: Duration::from_secs(7_200),
-            session_sweep_interval: Duration::from_secs(60),
-            replay_retention_days: 7,
-            dev_mode: false,
-            native: Default::default(),
-            mode: Default::default(),
-            behavior: Default::default(),
-            behavior_ignored: Vec::new(),
-        });
-        let state = AppState::new_with_home(config.clone(), root.path().join("home")).await?;
+        let state = desktop_state(&root, occupied.local_addr()?.port()).await?;
+        let config = state.config.clone();
         let mut runtime = AppRuntime::start(state);
         let analytics = Arc::new(RecordingAnalytics::default());
 

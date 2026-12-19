@@ -11,7 +11,10 @@ mod session_tasks;
 use futures_util::future::BoxFuture;
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -33,6 +36,10 @@ pub struct NeoEngine {
 
 struct Inner {
     state: watch::Sender<EngineState>,
+    // Disabled covers both a host without run and an HTTP boot task that hasn't
+    // started yet. Shutdown must close admission without notifying disabled hosts.
+    // Both accesses run under the state writer lock, so relaxed ordering suffices.
+    stopped: AtomicBool,
     sdk: std::sync::OnceLock<Arc<EmbeddedEngine>>,
     sessions: Mutex<session_tasks::SessionTasks>,
 }
@@ -192,6 +199,7 @@ impl NeoEngine {
         Self {
             inner: Arc::new(Inner {
                 state: watch::channel(EngineState::Disabled(why)).0,
+                stopped: AtomicBool::new(false),
                 sdk: std::sync::OnceLock::new(),
                 sessions: Mutex::default(),
             }),
@@ -206,7 +214,9 @@ impl NeoEngine {
     ) {
         if let Some(launch) = launch {
             if !self.inner.state.send_if_modified(|state| {
-                if !matches!(state, EngineState::Disabled(_)) {
+                if self.inner.stopped.load(Ordering::Relaxed)
+                    || !matches!(state, EngineState::Disabled(_))
+                {
                     return false;
                 }
                 *state = EngineState::Starting;
@@ -368,7 +378,9 @@ impl NeoEngine {
 
     pub async fn shutdown(&self) {
         self.inner.state.send_if_modified(|state| {
-            if matches!(state, EngineState::Disabled(_)) {
+            if self.inner.stopped.swap(true, Ordering::Relaxed)
+                || matches!(state, EngineState::Disabled(_))
+            {
                 return false;
             }
             *state = EngineState::Unavailable {
