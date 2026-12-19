@@ -8097,9 +8097,11 @@ ${value.stack}`;
         if (own !== "" && own !== node.name)
           value = own;
       } else if (!node.name) {
-        const label = ownText(node, this.inert) || (node.role === "link" && !this.urls ? node.url ?? "" : "");
-        if (label !== "")
-          value = text ? label : clip(label, OWN_TEXT_CLIP);
+        const own = ownText(node, this.inert);
+        if (own !== "")
+          value = text ? own : clip(own, OWN_TEXT_CLIP);
+        else if (node.role === "link" && !this.urls && node.url)
+          value = clip(node.url, OWN_TEXT_CLIP);
       }
       const line = copy(node, { ref: true, urls: this.urls, text: value, hidden });
       const choices = node.role === "combobox" || node.role === "listbox" ? nativeOptions(node, under(hidden, node)) : [];

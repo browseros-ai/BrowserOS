@@ -13,8 +13,8 @@ use super::own_text::{name_as_content, own_text};
 use super::rule::{Child, FIELD, Rule, actionable, kept_ref, named, section_label, shown_text};
 use super::walk::Walked;
 
-/// A nameless control's own text, or a link's url as its label, is clipped to this many UTF-16
-/// units when the page's text is left out.
+/// A nameless control's own text is clipped to this many UTF-16 units when the page's text is left
+/// out, and a link's url as its label always.
 const OWN_TEXT_CLIP: usize = 80;
 
 /// Past this many options, a native select lists only its selected ones when the page's text is
@@ -483,17 +483,19 @@ impl<'a, 't> Printer<'a, 't> {
             (!own.is_empty() && Some(own.as_str()) != name).then_some(own)
         } else if named(name).is_none() {
             // A link with no words of its own still says where it goes, unless its `/url` line
-            // does.
-            let mut label = own_text(node, self.inert.listed(), self.on_top);
-            if label.is_empty() && node.role == "link" && !self.urls {
-                label = node.url.clone().unwrap_or_default();
-            }
-            if label.is_empty() {
-                None
-            } else if text {
-                Some(label)
+            // does. That url is clipped in every form: it is not the page's text, and a site's
+            // long cursor urls (DoorDash's nav links) filled a text snapshot's cap before the
+            // content. `urls: true` prints each one whole.
+            let own = own_text(node, self.inert.listed(), self.on_top);
+            if !own.is_empty() {
+                Some(if text { own } else { clip(&own, OWN_TEXT_CLIP) })
+            } else if node.role == "link" && !self.urls {
+                node.url
+                    .as_deref()
+                    .filter(|url| !url.is_empty())
+                    .map(|url| clip(url, OWN_TEXT_CLIP))
             } else {
-                Some(clip(&label, OWN_TEXT_CLIP))
+                None
             }
         } else {
             None

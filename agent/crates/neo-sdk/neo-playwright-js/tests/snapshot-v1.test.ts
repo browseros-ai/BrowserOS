@@ -293,7 +293,7 @@ it("tests rule 5: a nameless control's own text takes an image's alt text, never
   expect(both(json)).toEqual([printed, printed])
 })
 
-it('tests rule 5: a link with nothing else to say says its url, clipped without text, and not with urls: true', () => {
+it('tests rule 5: a link with nothing else to say says its url, clipped in both forms, and not with urls: true', () => {
   const long = `https://en.wikipedia.org/wiki/Special:Search?search=${'a'.repeat(80)}`
   const json = [
     {
@@ -310,7 +310,7 @@ it('tests rule 5: a link with nothing else to say says its url, clipped without 
   const rest =
     '- link [ref=e13]: Read more\n- link "Docs" [ref=e14]\n- button [ref=e15]'
   expect(both(json)).toEqual([
-    `- link [ref=e11]: https://news.ycombinator.com\n- link [ref=e12]: ${long}\n${rest}`,
+    `- link [ref=e11]: https://news.ycombinator.com\n- link [ref=e12]: ${long.slice(0, 80)}…\n${rest}`,
     `- link [ref=e11]: https://news.ycombinator.com\n- link [ref=e12]: ${long.slice(0, 80)}…\n${rest}`,
   ])
   // With urls: true the `/url` line says where it goes, so the label stays empty.
