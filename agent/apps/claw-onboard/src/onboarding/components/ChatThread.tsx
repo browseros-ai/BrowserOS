@@ -1095,6 +1095,15 @@ function BatchSummaryBubble({
         ))}
       </div>
 
+      {bubble.rejectionMessage && (
+        <p
+          role="alert"
+          className="m-0 rounded-xl border border-amber/30 bg-amber-tint/70 px-3 py-2 text-[13px] text-ink-deep leading-[19px]"
+        >
+          {bubble.rejectionMessage}
+        </p>
+      )}
+
       {run.summary.batchExcludedSensitiveData && (
         <p className="m-0 rounded-xl border border-border-2 bg-card/80 px-3 py-2 text-[13px] text-ink-2 leading-[19px]">
           {BATCH_EXCLUSION_NOTICE}

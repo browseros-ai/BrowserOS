@@ -28,10 +28,12 @@ import {
   type OnboardingIntent,
   type OnboardingView,
   type RunEntryView,
+  rejectionErrorCopy,
 } from '../import-session/model'
 import type {
   BrowserOSImportItemResult,
   BrowserOSImportSourceResultStatus,
+  BrowserOSOnboardingError,
 } from '../import-session/wire'
 import { importItemLabel, importItemListLabel } from '../onboarding-v2.helpers'
 
@@ -91,6 +93,26 @@ function EntryItemIssues({ entry }: { entry: RunEntryView }) {
   )
 }
 
+function RejectionBanner({
+  error,
+}: {
+  error: BrowserOSOnboardingError | undefined
+}) {
+  if (!error) return null
+  return (
+    <div
+      role="alert"
+      className="mb-4 flex items-start gap-2.5 rounded-xl border border-amber/30 bg-amber-tint p-4 text-[12.5px] text-ink-2"
+    >
+      <AlertTriangle
+        aria-hidden="true"
+        className="mt-0.5 size-4 shrink-0 text-amber"
+      />
+      <span>{rejectionErrorCopy(error)}</span>
+    </div>
+  )
+}
+
 function LegacySingleSummary({
   view,
   run,
@@ -134,6 +156,7 @@ function LegacySingleSummary({
             </p>
           )}
         </div>
+        <RejectionBanner error={view.rejectionError} />
         <div className="flex flex-wrap gap-2.5">
           {needsConfirmation ? (
             <Button
@@ -248,6 +271,7 @@ function LegacySingleSummary({
           text="Payment cards were skipped."
         />
       </div>
+      <RejectionBanner error={view.rejectionError} />
       <Button type="button" size="lg" onClick={onContinue}>
         <ArrowRight className="size-4" />
         Continue
@@ -643,6 +667,8 @@ function BatchSummary({
           </div>
         )}
       </div>
+
+      <RejectionBanner error={view.rejectionError} />
 
       <div className="flex flex-wrap items-center gap-2.5">
         {showRetryButton && (

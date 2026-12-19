@@ -28,6 +28,7 @@ import {
   type OnboardingView,
   type PickerSourceRow,
   type PickerView,
+  rejectionErrorCopy,
 } from './import-session/model'
 
 /** Minimal presentation state not owned by `import-session/`. */
@@ -124,6 +125,7 @@ export type ChatBubble =
       readonly id: string
       readonly kind: 'batchSummary'
       readonly run: ImportRunView
+      readonly rejectionMessage?: string
       readonly instant?: boolean
     }
   | {
@@ -385,6 +387,91 @@ function pushFailureLines(
   }
 }
 
+function addSucceededRun(
+  turns: ChatTurn[],
+  run: ImportRunView,
+  rejectionMessage: string | undefined,
+  suppressDock: boolean,
+  flag: { readonly instant?: true },
+): DockItem[] {
+  if (run.wireMode === 'legacy-single') {
+    pushNeo(turns, {
+      id: 'import-progress',
+      kind: 'progress',
+      text: importDoneLine(run.summary.succeededItems, {
+        isAllEmpty: run.summary.isAllEmpty,
+      }),
+      value: 1,
+      ...flag,
+    })
+    if (rejectionMessage) {
+      pushNeo(turns, {
+        id: 'import-rejection',
+        kind: 'text',
+        tone: 'quiet',
+        text: rejectionMessage,
+        ...flag,
+      })
+    }
+    if (suppressDock || run.autoContinuePending) return []
+    return [{ kind: 'primary', label: 'Continue', action: 'complete' }]
+  }
+
+  pushNeo(turns, {
+    id: 'import-batch-summary',
+    kind: 'batchSummary',
+    run,
+    ...(rejectionMessage ? { rejectionMessage } : {}),
+    ...flag,
+  })
+  return suppressDock
+    ? []
+    : [{ kind: 'primary', label: 'Continue', action: 'complete' }]
+}
+
+function addSingleFailedRun(
+  turns: ChatTurn[],
+  view: OnboardingView,
+  run: ImportRunView,
+  rejectionMessage: string | undefined,
+  suppressDock: boolean,
+  showProfileChipOnSingleFailure: boolean,
+  flag: { readonly instant?: true },
+): DockItem[] {
+  pushFailureLines(turns, singleFailureDetail(run), flag)
+  if (rejectionMessage) {
+    pushNeo(turns, {
+      id: 'import-rejection',
+      kind: 'text',
+      tone: 'quiet',
+      text: rejectionMessage,
+      ...flag,
+    })
+  }
+  if (view.picker.requiresConfirmation) {
+    pushNeo(turns, {
+      id: 'import-confirm-selection',
+      kind: 'text',
+      tone: 'quiet',
+      text: 'Pick your profile and what to bring over before trying again.',
+      ...flag,
+    })
+    return suppressDock
+      ? []
+      : [
+          { kind: 'quiet', label: 'Not now', action: 'skip' },
+          {
+            kind: 'primary',
+            label: 'Review and try again',
+            action: 'editSelection',
+          },
+        ]
+  }
+  return suppressDock
+    ? []
+    : buildPickerDock(view, showProfileChipOnSingleFailure, true)
+}
+
 function addRun(
   turns: ChatTurn[],
   view: OnboardingView,
@@ -424,62 +511,32 @@ function addRun(
     return suppressDock ? [] : importingDock(view, run)
   }
 
-  if (run.status === 'succeeded') {
-    if (run.wireMode === 'legacy-single') {
-      pushNeo(turns, {
-        id: 'import-progress',
-        kind: 'progress',
-        text: importDoneLine(run.summary.succeededItems, {
-          isAllEmpty: run.summary.isAllEmpty,
-        }),
-        value: 1,
-        ...flag,
-      })
-      if (suppressDock || run.autoContinuePending) return []
-      return [{ kind: 'primary', label: 'Continue', action: 'complete' }]
-    }
+  const rejectionMessage =
+    view.rejectionError && !suppressDock
+      ? rejectionErrorCopy(view.rejectionError)
+      : undefined
 
-    pushNeo(turns, {
-      id: 'import-batch-summary',
-      kind: 'batchSummary',
-      run,
-      ...flag,
-    })
-    return suppressDock
-      ? []
-      : [{ kind: 'primary', label: 'Continue', action: 'complete' }]
+  if (run.status === 'succeeded') {
+    return addSucceededRun(turns, run, rejectionMessage, suppressDock, flag)
   }
 
   if (run.status === 'failed' && run.wireMode === 'legacy-single') {
-    pushFailureLines(turns, singleFailureDetail(run), flag)
-    if (view.picker.requiresConfirmation) {
-      pushNeo(turns, {
-        id: 'import-confirm-selection',
-        kind: 'text',
-        tone: 'quiet',
-        text: 'Pick your profile and what to bring over before trying again.',
-        ...flag,
-      })
-      return suppressDock
-        ? []
-        : [
-            { kind: 'quiet', label: 'Not now', action: 'skip' },
-            {
-              kind: 'primary',
-              label: 'Review and try again',
-              action: 'editSelection',
-            },
-          ]
-    }
-    return suppressDock
-      ? []
-      : buildPickerDock(view, options.showProfileChipOnSingleFailure, true)
+    return addSingleFailedRun(
+      turns,
+      view,
+      run,
+      rejectionMessage,
+      suppressDock,
+      options.showProfileChipOnSingleFailure,
+      flag,
+    )
   }
 
   pushNeo(turns, {
     id: 'import-batch-summary',
     kind: 'batchSummary',
     run,
+    ...(rejectionMessage ? { rejectionMessage } : {}),
     ...flag,
   })
   return suppressDock ? [] : batchTerminalDock(view, run)
@@ -627,7 +684,7 @@ function addLogins(
   }
 
   if (view.rejectionError) {
-    pushFailureLines(turns, view.rejectionError.message, flag)
+    pushFailureLines(turns, rejectionErrorCopy(view.rejectionError), flag)
   }
 
   return editable

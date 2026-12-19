@@ -86,6 +86,62 @@ export function sourceDisplayLabel(
   )
 }
 
+const REQUEST_REJECTION_CODES: ReadonlySet<string> = new Set([
+  'user_interaction_required',
+  'import_in_progress',
+  'batch_already_applied',
+  'invalid_request',
+  'too_many_sources',
+  'invalid_source',
+  'no_supported_items',
+  'managed_source_unconfirmed',
+  'profile_creation_not_allowed',
+  'nothing_to_retry',
+])
+
+function isRejectionErrorOnState(state: BrowserOSOnboardingState): boolean {
+  if (!state.error) return false
+  return (
+    state.status !== 'failed' || REQUEST_REJECTION_CODES.has(state.error.code)
+  )
+}
+
+function clearStaleRejection(
+  model: OnboardingSessionModel,
+): OnboardingSessionModel {
+  if (!isRejectionErrorOnState(model.state)) return model
+  const { error: _ignored, ...rest } = model.state
+  return { ...model, state: rest }
+}
+
+/** Plain, jargon-free explanation for a rejected onboarding command. */
+export function rejectionErrorCopy(error: BrowserOSOnboardingError): string {
+  const trimmed = error.message.trim()
+  if (trimmed.length > 0) return trimmed
+  switch (error.code) {
+    case 'nothing_to_retry':
+      return 'There is nothing left to retry for the selected profiles.'
+    case 'invalid_source':
+      return 'That profile is no longer available to import.'
+    case 'user_interaction_required':
+      return 'Click the action button to continue.'
+    case 'batch_already_applied':
+      return 'An import has already been applied in this session.'
+    case 'import_in_progress':
+      return 'Wait for the current import to finish or cancel it first.'
+    case 'too_many_sources':
+      return 'Too many profiles were selected for one import.'
+    case 'no_supported_items':
+      return 'None of the selected items can be copied in a multi-profile import.'
+    case 'managed_source_unconfirmed':
+      return 'Confirm managed profiles before starting the import.'
+    case 'profile_creation_not_allowed':
+      return 'Creating new profiles is not allowed by your organization policy.'
+    default:
+      return 'Could not complete that action. Try again.'
+  }
+}
+
 /** Plain, jargon-free explanation for failed or skipped import item outcomes. */
 export function itemReasonCopy(
   reason: BrowserOSImportItemReason | (string & {}) | undefined,
@@ -1116,7 +1172,9 @@ function reduceSnapshotReceived(
     mergedState.status === 'importing' ||
     mergedState.status === 'succeeded' ||
     mergedState.status === 'completed' ||
-    mergedState.status === 'ready'
+    mergedState.status === 'ready' ||
+    (mergedState.canStartBatch === false &&
+      isTerminalRunStatus(mergedState.status))
       ? false
       : model.editingAfterTerminal
 
@@ -1965,7 +2023,9 @@ function buildRunView(
     ),
     entries,
     summary,
-    ...(model.state.error && runStatus === 'failed'
+    ...(model.state.error &&
+    runStatus === 'failed' &&
+    !isRejectionErrorOnState(model.state)
       ? { error: model.state.error }
       : {}),
   }
@@ -2025,7 +2085,7 @@ export function projectOnboardingView(
         !setupActive,
       canRetrySetup: model.state.setupState === 'failed',
     },
-    ...(model.state.status !== 'failed' && model.state.error
+    ...(isRejectionErrorOnState(model.state) && model.state.error
       ? { rejectionError: model.state.error }
       : {}),
   }
@@ -2713,12 +2773,11 @@ function handleToggleRetrySource(
   })
 }
 
-export function applyIntent(
+function executeIntent(
   model: OnboardingSessionModel,
+  view: OnboardingView,
   intent: OnboardingIntent,
 ): IntentExecution {
-  const view = projectOnboardingView(model)
-
   switch (intent.type) {
     case 'toggleSource':
       return handleToggleSource(model, view, intent.sourceId)
@@ -2831,6 +2890,26 @@ export function applyIntent(
         cancelAutoContinue: true,
         diagnostic: { kind: 'setup_requested', retry: true },
       }
+  }
+}
+
+export function applyIntent(
+  model: OnboardingSessionModel,
+  intent: OnboardingIntent,
+): IntentExecution {
+  const view = projectOnboardingView(model)
+  const execution = executeIntent(model, view, intent)
+  if (
+    !execution.result.ok ||
+    (intent.type === 'dismissManagedConfirmation' && !execution.changed) ||
+    !isRejectionErrorOnState(execution.model.state)
+  ) {
+    return execution
+  }
+  return {
+    ...execution,
+    model: clearStaleRejection(execution.model),
+    changed: true,
   }
 }
 

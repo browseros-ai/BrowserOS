@@ -17,10 +17,11 @@ import { MacKeychainDialog } from '../components/MacKeychainDialog'
 import { MacKeychainReminder } from '../components/MacKeychainNotice'
 import { ManagedSourceDialog } from '../components/ManagedSourceDialog'
 import { StepWrap } from '../components/StepWrap'
-import type {
-  OnboardingIntent,
-  OnboardingView,
-  PickerSourceRow,
+import {
+  type OnboardingIntent,
+  type OnboardingView,
+  type PickerSourceRow,
+  rejectionErrorCopy,
 } from '../import-session/model'
 
 export interface ImportStepProps {
@@ -292,7 +293,7 @@ export function ImportStep({ view, onIntent, onContinue }: ImportStepProps) {
               role="alert"
               className="mb-4 rounded-xl border border-amber/30 bg-amber-tint p-4 text-[12.5px] text-ink-2"
             >
-              {view.rejectionError.message}
+              {rejectionErrorCopy(view.rejectionError)}
             </div>
           )}
 

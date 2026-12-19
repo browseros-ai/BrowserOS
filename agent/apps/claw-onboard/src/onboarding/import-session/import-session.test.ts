@@ -27,6 +27,7 @@ import {
   itemReasonCopy,
   projectOnboardingView,
   reduceSessionModel,
+  rejectionErrorCopy,
   sourceDisplayLabel,
 } from './model'
 import { type OnboardingProduct, policyForProduct } from './policy'
@@ -2692,6 +2693,200 @@ describe('binding r4 + 008.msg contract invariants', () => {
       })
       hRetry.unsubscribe()
     }
+
+    // 1d. 013.msg acceptance blocker: A/B/C/D partial (D corrupt history) + nothing_to_retry on RETRY_IMPORT [A],
+    // plus cancelled and applicable failed summaries, preserving results and clearing stale feedback on accepted actions.
+    for (const product of ['app-onboard', 'claw-onboard'] as const) {
+      const h = createTestHarness({ product })
+      const partialABCD = newNativeState({
+        status: 'partial',
+        canStartBatch: false,
+        results: [
+          {
+            sourceId: SOURCE_A.id,
+            displayName: SOURCE_A.displayName,
+            status: 'succeeded',
+            destination: {
+              kind: 'current',
+              profileName: 'Personal',
+              retained: true,
+            },
+            items: [
+              { item: 'history', status: 'succeeded', importedCount: 5 },
+              { item: 'bookmarks', status: 'succeeded', importedCount: 3 },
+            ],
+          },
+          {
+            sourceId: SOURCE_B.id,
+            displayName: SOURCE_B.displayName,
+            status: 'succeeded',
+            destination: { kind: 'new', profileName: 'Work', retained: true },
+            items: [
+              { item: 'history', status: 'succeeded', importedCount: 4 },
+              { item: 'bookmarks', status: 'succeeded', importedCount: 2 },
+            ],
+          },
+          {
+            sourceId: SOURCE_C.id,
+            displayName: SOURCE_C.displayName,
+            status: 'succeeded',
+            destination: { kind: 'new', profileName: 'Work 2', retained: true },
+            items: [
+              { item: 'history', status: 'succeeded', importedCount: 6 },
+              { item: 'bookmarks', status: 'succeeded', importedCount: 2 },
+            ],
+          },
+          {
+            sourceId: SOURCE_D.id,
+            displayName: SOURCE_D.displayName,
+            status: 'partial',
+            destination: { kind: 'new', profileName: 'Side', retained: true },
+            items: [
+              {
+                item: 'history',
+                status: 'failed',
+                reason: 'source_unreadable',
+                importedCount: 0,
+              },
+              { item: 'bookmarks', status: 'succeeded', importedCount: 4 },
+            ],
+          },
+        ],
+      })
+      h.transport.push({
+        ...partialABCD,
+        error: {
+          code: 'nothing_to_retry',
+          message: 'No retryable items remain for the requested profile.',
+        },
+      })
+
+      const rejectedView = h.session.getView()
+      expect(rejectedView.phase).toBe('partial')
+      expect(rejectedView.run?.entries).toHaveLength(4)
+      expect(rejectedView.run?.summary.retryableSourceIds).toEqual([
+        SOURCE_D.id,
+      ])
+      expect(rejectedView.rejectionError).toEqual({
+        code: 'nothing_to_retry',
+        message: 'No retryable items remain for the requested profile.',
+      })
+
+      // Rejected local intent (retrying already-succeeded A) must NOT clear rejection feedback.
+      expect(
+        h.session.dispatch({ type: 'retryImport', sourceIds: [SOURCE_A.id] }),
+      ).toEqual({ ok: false, reason: 'no_retryable_entries' })
+      expect(h.session.getView().rejectionError?.code).toBe('nothing_to_retry')
+
+      // Accepted retryImport sends ONLY [D] (never broadened to A) and clears stale rejection immediately.
+      h.transport.clearSent()
+      expect(h.session.dispatch({ type: 'retryImport' })).toEqual({ ok: true })
+      expect(h.transport.sent).toEqual([
+        { kind: 'RETRY_IMPORT', request: { sourceIds: [SOURCE_D.id] } },
+      ])
+      expect(h.session.getView().rejectionError).toBeUndefined()
+
+      // Applicable failed batch summary (retained interrupted D) + nothing_to_retry surfaces rejectionError without overwriting summary.
+      h.transport.push(
+        newNativeState({
+          status: 'failed',
+          canStartBatch: true,
+          error: {
+            code: 'nothing_to_retry',
+            message: 'Nothing left to retry for this batch.',
+          },
+          results: [
+            {
+              sourceId: SOURCE_C.id,
+              displayName: SOURCE_C.displayName,
+              status: 'failed',
+              destination: {
+                kind: 'new',
+                profileName: 'Work',
+                retained: false,
+              },
+              items: [
+                {
+                  item: 'history',
+                  status: 'failed',
+                  reason: 'source_unreadable',
+                  importedCount: 0,
+                },
+              ],
+            },
+            {
+              sourceId: SOURCE_D.id,
+              displayName: SOURCE_D.displayName,
+              status: 'failed',
+              destination: {
+                kind: 'new',
+                profileName: 'Side',
+                retained: true,
+              },
+              items: [
+                {
+                  item: 'history',
+                  status: 'failed',
+                  reason: 'internal_error',
+                  importedCount: 5,
+                },
+              ],
+            },
+          ],
+        }),
+      )
+      expect(h.session.getView().phase).toBe('failed')
+      expect(h.session.getView().run?.summary.hasRetainedInterruptedData).toBe(
+        true,
+      )
+      expect(h.session.getView().run?.error).toBeUndefined()
+      expect(h.session.getView().rejectionError?.code).toBe('nothing_to_retry')
+
+      // Accepted toggleRetrySource clears stale rejection on the summary.
+      expect(
+        h.session.dispatch({
+          type: 'toggleRetrySource',
+          sourceId: SOURCE_C.id,
+        }),
+      ).toEqual({ ok: true })
+      expect(h.session.getView().rejectionError).toBeUndefined()
+
+      // Re-inject rejection with empty message to verify fallback copy and clearing on complete.
+      h.transport.push({
+        ...partialABCD,
+        error: { code: 'nothing_to_retry', message: '' },
+      })
+      expect(
+        rejectionErrorCopy(
+          h.session.getView().rejectionError ?? {
+            code: 'nothing_to_retry',
+            message: '',
+          },
+        ),
+      ).toBe('There is nothing left to retry for the selected profiles.')
+      expect(h.session.dispatch({ type: 'complete' })).toEqual({ ok: true })
+      expect(h.session.getView().rejectionError).toBeUndefined()
+      h.unsubscribe()
+    }
+
+    // Verify all rejectionErrorCopy fallbacks stay jargon-free.
+    const rejectionFallbacks = [
+      'nothing_to_retry',
+      'invalid_source',
+      'user_interaction_required',
+      'batch_already_applied',
+      'import_in_progress',
+      'too_many_sources',
+      'no_supported_items',
+      'managed_source_unconfirmed',
+      'profile_creation_not_allowed',
+      'unknown_code',
+    ]
+      .map((code) => rejectionErrorCopy({ code, message: '' }))
+      .join(' ')
+    expect(rejectionFallbacks).not.toMatch(
+      /\b(MCP|server|endpoint|terminal|config)\b/i,
+    )
 
     // 2. Selected login-only source remains untickable after transitioning to batch mode.
     const loginOnlySource: BrowserOSImportSource = {

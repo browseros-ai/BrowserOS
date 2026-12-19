@@ -1210,4 +1210,165 @@ describe('ImportStep — Windows matrix and reload hydration', () => {
       sourceB.id,
     )
   })
+
+  it('displays inline rejection beside retained batch results for partial (A/B/C/D nothing_to_retry), cancelled, and failed summaries and clears on accepted action', () => {
+    const [sourceA, sourceB, sourceC, sourceD] = SYNTHETIC_ONBOARDING_SOURCES
+    const transport = createFakeTransport()
+    const session = createOnboardingSession(
+      { transport, clock: createFakeClock(), fallbackPlatform: 'mac' },
+      APP_POLICY,
+    )
+    const unsub = session.subscribe(() => undefined)
+
+    // Exact BOSP-5 case: synthetic A/B/C/D partial (D corrupt history) + RETRY_IMPORT [A] -> nothing_to_retry.
+    transport.push(
+      makeBatchState({
+        sources: [sourceA, sourceB, sourceC, sourceD],
+        status: 'partial',
+        canStartBatch: false,
+        error: {
+          code: 'nothing_to_retry',
+          message: 'No retryable items remain for the selected profile.',
+        },
+        results: [
+          {
+            sourceId: sourceA.id,
+            displayName: sourceA.displayName,
+            status: 'succeeded',
+            destination: {
+              kind: 'current',
+              profileName: 'Personal',
+              retained: true,
+            },
+            items: [
+              { item: 'history', status: 'succeeded', importedCount: 5 },
+              { item: 'bookmarks', status: 'succeeded', importedCount: 3 },
+            ],
+          },
+          {
+            sourceId: sourceB.id,
+            displayName: sourceB.displayName,
+            status: 'succeeded',
+            destination: { kind: 'new', profileName: 'Work', retained: true },
+            items: [
+              { item: 'history', status: 'succeeded', importedCount: 4 },
+              { item: 'bookmarks', status: 'succeeded', importedCount: 2 },
+            ],
+          },
+          {
+            sourceId: sourceC.id,
+            displayName: sourceC.displayName,
+            status: 'succeeded',
+            destination: { kind: 'new', profileName: 'Work 2', retained: true },
+            items: [
+              { item: 'history', status: 'succeeded', importedCount: 6 },
+              { item: 'bookmarks', status: 'succeeded', importedCount: 2 },
+            ],
+          },
+          {
+            sourceId: sourceD.id,
+            displayName: sourceD.displayName,
+            status: 'partial',
+            destination: { kind: 'new', profileName: 'Side', retained: true },
+            items: [
+              {
+                item: 'history',
+                status: 'failed',
+                reason: 'source_unreadable',
+                importedCount: 0,
+              },
+              { item: 'bookmarks', status: 'succeeded', importedCount: 4 },
+            ],
+          },
+        ],
+      }),
+    )
+
+    const partialHtml = renderView(session.getView())
+    expect(partialHtml).toContain('role="alert"')
+    expect(partialHtml).toContain(
+      'No retryable items remain for the selected profile.',
+    )
+    expect(partialHtml).toContain('Personal')
+    expect(partialHtml).toContain('Work 2')
+    expect(partialHtml).toContain('Side')
+    expect(partialHtml).toContain('Copied: Bookmarks (4)')
+    expect(buttonMarkupFor(partialHtml, 'Retry failed')).not.toContain(
+      'disabled=""',
+    )
+
+    // Accepted Retry failed targets only [D] (never broadened to A) and clears stale alert.
+    transport.clearSent()
+    expect(session.dispatch({ type: 'retryImport' })).toEqual({ ok: true })
+    expect(transport.sent).toEqual([
+      { kind: 'RETRY_IMPORT', request: { sourceIds: [sourceD.id] } },
+    ])
+    expect(renderView(session.getView())).not.toContain('role="alert"')
+
+    // Cancelled batch summary + rejected retry renders inline alert alongside retained results and clears on editSelection.
+    transport.push(
+      makeBatchState({
+        sources: [sourceA, sourceB, sourceC, sourceD],
+        status: 'cancelled',
+        canStartBatch: true,
+        error: {
+          code: 'user_interaction_required',
+          message: 'Click Retry failed to try again.',
+        },
+        results: [
+          {
+            sourceId: sourceC.id,
+            displayName: sourceC.displayName,
+            status: 'cancelled',
+            destination: { kind: 'new', profileName: 'Work', retained: false },
+            items: [{ item: 'history', status: 'cancelled', importedCount: 0 }],
+          },
+        ],
+      }),
+    )
+    const cancelledHtml = renderView(session.getView())
+    expect(cancelledHtml).toContain('role="alert"')
+    expect(cancelledHtml).toContain('Click Retry failed to try again.')
+    expect(cancelledHtml).toContain('No profile was created.')
+    expect(session.dispatch({ type: 'editSelection' })).toEqual({ ok: true })
+    expect(renderView(session.getView())).not.toContain('role="alert"')
+
+    // Applicable failed batch summary + nothing_to_retry renders inline alert alongside retained data and clears on complete.
+    transport.push(
+      makeBatchState({
+        sources: [sourceA, sourceB, sourceC, sourceD],
+        status: 'failed',
+        canStartBatch: false,
+        error: {
+          code: 'nothing_to_retry',
+          message: 'Nothing left to retry for this batch.',
+        },
+        results: [
+          {
+            sourceId: sourceD.id,
+            displayName: sourceD.displayName,
+            status: 'failed',
+            destination: { kind: 'new', profileName: 'Side', retained: true },
+            items: [
+              {
+                item: 'history',
+                status: 'failed',
+                reason: 'internal_error',
+                importedCount: 5,
+              },
+            ],
+          },
+        ],
+      }),
+    )
+    const failedHtml = renderView(session.getView())
+    expect(failedHtml).toContain('role="alert"')
+    expect(failedHtml).toContain('Nothing left to retry for this batch.')
+    expect(failedHtml).toContain(
+      'Did not finish. Some data was kept: History (5).',
+    )
+    expect(session.dispatch({ type: 'complete' })).toEqual({ ok: true })
+    expect(session.getView().rejectionError).toBeUndefined()
+    unsub()
+  })
 })

@@ -918,6 +918,62 @@ describe('Scenarios 8, 9, 10, 19, 20, 21: Cancel, partial failure, subset retry,
       'Retry failed',
     ])
     h3.unsubscribe()
+
+    // 4. 013.msg: partial + nothing_to_retry preserves batchSummary with inline rejectionMessage and clears on accepted retry.
+    const h4 = createHarness('mac')
+    h4.transport.push(
+      newNativeSnapshot({
+        status: 'partial',
+        canStartBatch: false,
+        error: {
+          code: 'nothing_to_retry',
+          message: 'No retryable items remain for the requested profile.',
+        },
+        results: [
+          {
+            sourceId: SOURCE_A.id,
+            displayName: SOURCE_A.displayName,
+            status: 'succeeded',
+            destination: {
+              kind: 'current',
+              profileName: 'Personal',
+              retained: true,
+            },
+            items: [{ item: 'history', status: 'succeeded', importedCount: 5 }],
+          },
+          {
+            sourceId: SOURCE_D.id,
+            displayName: SOURCE_D.displayName,
+            status: 'partial',
+            destination: { kind: 'new', profileName: 'Side', retained: true },
+            items: [
+              {
+                item: 'history',
+                status: 'failed',
+                reason: 'source_unreadable',
+                importedCount: 0,
+              },
+              { item: 'bookmarks', status: 'succeeded', importedCount: 4 },
+            ],
+          },
+        ],
+      }),
+    )
+    const summaryBubble = bubbles(h4.chat()).find(
+      (b) => b.kind === 'batchSummary',
+    )
+    expect(summaryBubble?.kind).toBe('batchSummary')
+    if (summaryBubble?.kind === 'batchSummary') {
+      expect(summaryBubble.rejectionMessage).toBe(
+        'No retryable items remain for the requested profile.',
+      )
+    }
+    expect(dockLabels(h4.chat())).toEqual(['Continue', 'Retry failed'])
+    expect(h4.session.dispatch({ type: 'retryImport' })).toEqual({ ok: true })
+    const afterRetry = bubbles(h4.chat()).find((b) => b.kind === 'batchSummary')
+    expect(afterRetry).toBeUndefined()
+    expect(h4.session.getView().rejectionError).toBeUndefined()
+    h4.unsubscribe()
   })
 })
 

@@ -481,6 +481,190 @@ describe('ChatThread', () => {
       /\b(MCP|server|endpoint|terminal|config)\b/i,
     )
   })
+
+  it('displays inline rejection beside retained batch results for partial (A/B/C/D nothing_to_retry), cancelled, and failed summaries without jargon and clears on accepted action', () => {
+    const clock = createFakeClock()
+    const transport = createFakeTransport()
+    const session = createOnboardingSession(
+      { transport, clock, fallbackPlatform: 'mac' },
+      CLAW_POLICY,
+    )
+    const unsub = session.subscribe(() => undefined)
+    const batchBase: Omit<BrowserOSOnboardingState, 'status'> = {
+      apiVersion: BROWSEROS_ONBOARDING_API_VERSION,
+      capabilities: [...ALL_CAPABILITIES],
+      platform: 'mac',
+      currentProfile: { name: 'Person 1' },
+      canStartBatch: false,
+      batchLimits: { maxEntries: 8, items: ['history', 'bookmarks'] },
+      sources: [SOURCE_A, SOURCE_B, SOURCE_C, SOURCE_D],
+    }
+
+    // Exact BOSP-5 case: synthetic A/B/C/D partial (D corrupt history) + RETRY_IMPORT [A] -> nothing_to_retry.
+    transport.push({
+      ...batchBase,
+      status: 'partial',
+      error: {
+        code: 'nothing_to_retry',
+        message: 'No retryable items remain for the selected profile.',
+      },
+      results: [
+        {
+          sourceId: SOURCE_A.id,
+          displayName: SOURCE_A.displayName,
+          status: 'succeeded',
+          destination: {
+            kind: 'current',
+            profileName: 'Personal',
+            retained: true,
+          },
+          items: [
+            { item: 'history', status: 'succeeded', importedCount: 5 },
+            { item: 'bookmarks', status: 'succeeded', importedCount: 3 },
+          ],
+        },
+        {
+          sourceId: SOURCE_B.id,
+          displayName: SOURCE_B.displayName,
+          status: 'succeeded',
+          destination: { kind: 'new', profileName: 'Work', retained: true },
+          items: [
+            { item: 'history', status: 'succeeded', importedCount: 4 },
+            { item: 'bookmarks', status: 'succeeded', importedCount: 2 },
+          ],
+        },
+        {
+          sourceId: SOURCE_C.id,
+          displayName: SOURCE_C.displayName,
+          status: 'succeeded',
+          destination: { kind: 'new', profileName: 'Work 2', retained: true },
+          items: [
+            { item: 'history', status: 'succeeded', importedCount: 6 },
+            { item: 'bookmarks', status: 'succeeded', importedCount: 2 },
+          ],
+        },
+        {
+          sourceId: SOURCE_D.id,
+          displayName: SOURCE_D.displayName,
+          status: 'partial',
+          destination: { kind: 'new', profileName: 'Side', retained: true },
+          items: [
+            {
+              item: 'history',
+              status: 'failed',
+              reason: 'source_unreadable',
+              importedCount: 0,
+            },
+            { item: 'bookmarks', status: 'succeeded', importedCount: 4 },
+          ],
+        },
+      ],
+    })
+
+    const partialChat = buildOnboardingChat(session.getView(), {
+      step: 'logins',
+    })
+    const partialHtml = renderThread(partialChat)
+    expect(partialHtml).toContain('role="alert"')
+    expect(partialHtml).toContain(
+      'No retryable items remain for the selected profile.',
+    )
+    expect(partialHtml).toContain('Personal')
+    expect(partialHtml).toContain('Work 2')
+    expect(partialHtml).toContain('Side')
+    expect(partialHtml).toContain('Copied: Bookmarks')
+    expect(renderDock(partialChat)).toContain('Retry failed')
+    expect(stripTags(partialHtml)).not.toMatch(
+      /\b(MCP|server|endpoint|terminal|config)\b/i,
+    )
+
+    // Accepted retry targets only [D] and clears stale rejection immediately.
+    transport.clearSent()
+    expect(session.dispatch({ type: 'retryImport' })).toEqual({ ok: true })
+    expect(transport.sent).toEqual([
+      { kind: 'RETRY_IMPORT', request: { sourceIds: [SOURCE_D.id] } },
+    ])
+    const afterRetryHtml = renderThread(
+      buildOnboardingChat(session.getView(), { step: 'logins' }),
+    )
+    expect(afterRetryHtml).not.toContain('role="alert"')
+
+    // Cancelled batch summary + rejected retry renders inline alert and clears on editSelection.
+    transport.push({
+      ...batchBase,
+      status: 'cancelled',
+      canStartBatch: true,
+      error: {
+        code: 'user_interaction_required',
+        message: 'Click Retry failed to try again.',
+      },
+      results: [
+        {
+          sourceId: SOURCE_C.id,
+          displayName: SOURCE_C.displayName,
+          status: 'cancelled',
+          destination: { kind: 'new', profileName: 'Work', retained: false },
+          items: [{ item: 'history', status: 'cancelled', importedCount: 0 }],
+        },
+      ],
+    })
+    const cancelledHtml = renderThread(
+      buildOnboardingChat(session.getView(), { step: 'logins' }),
+    )
+    expect(cancelledHtml).toContain('role="alert"')
+    expect(cancelledHtml).toContain('Click Retry failed to try again.')
+    expect(cancelledHtml).toContain('No profile was created.')
+    expect(stripTags(cancelledHtml)).not.toMatch(
+      /\b(MCP|server|endpoint|terminal|config)\b/i,
+    )
+    expect(session.dispatch({ type: 'editSelection' })).toEqual({ ok: true })
+    expect(
+      renderThread(buildOnboardingChat(session.getView(), { step: 'logins' })),
+    ).not.toContain('role="alert"')
+
+    // Applicable failed batch summary + nothing_to_retry renders inline alert alongside retained data and clears on complete.
+    transport.push({
+      ...batchBase,
+      status: 'failed',
+      canStartBatch: false,
+      error: {
+        code: 'nothing_to_retry',
+        message: 'Nothing left to retry for this batch.',
+      },
+      results: [
+        {
+          sourceId: SOURCE_D.id,
+          displayName: SOURCE_D.displayName,
+          status: 'failed',
+          destination: { kind: 'new', profileName: 'Side', retained: true },
+          items: [
+            {
+              item: 'history',
+              status: 'failed',
+              reason: 'internal_error',
+              importedCount: 5,
+            },
+          ],
+        },
+      ],
+    })
+    const failedHtml = renderThread(
+      buildOnboardingChat(session.getView(), { step: 'logins' }),
+    )
+    expect(failedHtml).toContain('role="alert"')
+    expect(failedHtml).toContain('Nothing left to retry for this batch.')
+    expect(failedHtml).toContain(
+      'Did not finish. Some data was kept: History (5).',
+    )
+    expect(stripTags(failedHtml)).not.toMatch(
+      /\b(MCP|server|endpoint|terminal|config)\b/i,
+    )
+    expect(session.dispatch({ type: 'complete' })).toEqual({ ok: true })
+    expect(
+      renderThread(buildOnboardingChat(session.getView(), { step: 'logins' })),
+    ).not.toContain('role="alert"')
+    unsub()
+  })
 })
 
 describe('ReplyDock', () => {
