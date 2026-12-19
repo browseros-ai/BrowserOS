@@ -72,16 +72,19 @@ async function privacy(ctx: CaseContext, enabled: boolean) {
   await visit('playwright', async (mcp, server) => {
     assert(mcp.sessionId)
     owner = mcp.sessionId
+    type DispatchOptions = { timeout?: number; source?: 'stored' | 'absent' }
     // Audit rows are queued on completion. A run during a pending help request
     // finishes before that request, even though its script was submitted later.
-    const dispatch = async (code: string, timeout?: number) => {
+    const dispatch = async (
+      code: string,
+      { timeout, source = 'stored' }: DispatchOptions = {},
+    ) => {
       const reply = await mcp.callTool('run', { code, timeout })
-      // The password fixture is ineligible even for the private desktop copy.
-      completed.push(code.includes('type="password"') ? null : code)
+      completed.push(source === 'absent' ? null : code)
       return reply
     }
-    const run = async (code: string) => {
-      const reply = await dispatch(code)
+    const run = async (code: string, options?: DispatchOptions) => {
+      const reply = await dispatch(code, options)
       assert(!reply.isError, 'Private fixture script failed')
       checkPrivateData(server.logTail(), markers)
       return reply.structuredContent?.value
@@ -93,11 +96,15 @@ async function privacy(ctx: CaseContext, enabled: boolean) {
       assert(refused.isError, 'Ultrafast is off')
     }
     const url = ctx.fixture('/form.html')
-    await run(`await page.goto(${JSON.stringify(url)})
+    // The password setup is ineligible even for the private desktop copy.
+    await run(
+      `await page.goto(${JSON.stringify(url)})
       await page.evaluate(() => {
         document.body.innerHTML = '<input type="password" id="field" aria-label="Private">'
         document.title = '${returned}'
-      })`)
+      })`,
+      { source: 'absent' },
+    )
     assert((await run(safe)) === returned)
     assert((await run(`return ${pin}`)) === pin)
     assert((await run(`return await page.getByText('${text}').count()`)) === 0)
@@ -171,7 +178,7 @@ async function privacy(ctx: CaseContext, enabled: boolean) {
       'The current help call must receive the matching note',
     )
     if (enabled) {
-      const interrupted = await dispatch(ask, 3000)
+      const interrupted = await dispatch(ask, { timeout: 3000 })
       assert(expectError(interrupted).includes('run_timeout'))
       const next = await openRequest(server, mcp)
       assert(next && next.id !== first.id)
