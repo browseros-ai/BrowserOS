@@ -149,6 +149,7 @@ button:focus-visible { outline: 2px solid #7fb4ff; outline-offset: 2px; }
       let docObserver = null;
       let hostObserver = null;
       let observedRoot = null;
+      let boundRoot = null;
       let restoreTimes = [];
       let guardPausedUntil = 0;
       let label = '';
@@ -222,6 +223,25 @@ button:focus-visible { outline: 2px solid #7fb4ff; outline-offset: 2px; }
         observedRoot = root || null;
         if (observedRoot) rootObserver.observe(observedRoot, { childList: true });
       };
+      const bindWindow = () => {
+        for (const type of KEYS) window.addEventListener(type, onKey, true);
+        window.addEventListener('wheel', onWheel, { capture: true, passive: false });
+        for (const type of SWALLOW) window.addEventListener(type, onWindowPointer, { capture: true, passive: false });
+      };
+      const unbindWindow = () => {
+        for (const type of KEYS) window.removeEventListener(type, onKey, true);
+        window.removeEventListener('wheel', onWheel, true);
+        for (const type of SWALLOW) window.removeEventListener(type, onWindowPointer, true);
+      };
+      const bindShadow = () => {
+        if (!layer) return;
+        for (const type of SWALLOW) el.shield.addEventListener(type, onShield, { passive: false });
+        for (const type of SWALLOW) el.island.addEventListener(type, keep);
+        el.shield.addEventListener('pointerleave', onShieldLeave);
+        el.take.addEventListener('click', onTakeClick);
+        el.let.addEventListener('click', onLetClick);
+        el.main.onclick = onMainClick;
+      };
       const repair = (force = false) => {
         if (!host || !layer || taken) return false;
         if (!force && !HELD.has(state)) return false;
@@ -230,7 +250,8 @@ button:focus-visible { outline: 2px solid #7fb4ff; outline-offset: 2px; }
         if (rootObserver && root !== observedRoot) bindRootObserver(root);
         const inert = !!(host.inert || host.hasAttribute('inert'));
         const misplaced = !host.isConnected || host.parentNode !== root || (!captureDepth && !isOrdered(root));
-        if (!inert && !misplaced) return true;
+        const rootChanged = root !== boundRoot;
+        if (!inert && !misplaced && !rootChanged) return true;
         const now = Date.now();
         if (!force) {
           if (now < guardPausedUntil) { flushGuard(); return false; }
@@ -248,6 +269,12 @@ button:focus-visible { outline: 2px solid #7fb4ff; outline-offset: 2px; }
             host.removeAttribute('inert');
           }
           if (misplaced) placeHost(root);
+          if (rootChanged) {
+            // document.open() clears window and descendant listeners while keeping the isolated world.
+            bindWindow();
+            bindShadow();
+            boundRoot = root;
+          }
         } catch (_) {}
         flushGuard();
         return isMounted();
@@ -294,11 +321,15 @@ button:focus-visible { outline: 2px solid #7fb4ff; outline-offset: 2px; }
         }));
         setTimeout(() => { if (current) current.remove(); }, 500);
       };
+      const onMainClick = (event) => { if (event.isTrusted && mainHandler) mainHandler(); };
+      const onShieldLeave = (event) => { if (event.isTrusted) later('touch', 900, releaseTouch); };
+      const onTakeClick = (event) => { if (event.isTrusted) takeOver('button'); };
+      const onLetClick = (event) => { if (event.isTrusted) letFinish(); };
       const setMain = (text, iconName, handler) => {
         mainHandler = handler;
         el.main.innerHTML = `${icon(iconName)}<span></span>`;
         el.main.querySelector('span').textContent = text;
-        el.main.onclick = (event) => { if (event.isTrusted) handler(); };
+        el.main.onclick = onMainClick;
       };
       const letFinish = () => {
         releaseTouch();
@@ -494,25 +525,18 @@ button:focus-visible { outline: 2px solid #7fb4ff; outline-offset: 2px; }
           island: layer.querySelector('.island'), who: layer.querySelector('.who'), what: layer.querySelector('.what'),
           main: layer.querySelector('.main'), take: layer.querySelector('.take'), let: layer.querySelector('.let'),
         };
-        for (const type of SWALLOW) el.shield.addEventListener(type, onShield, { passive: false });
-        for (const type of SWALLOW) el.island.addEventListener(type, keep);
-        el.shield.addEventListener('pointerleave', (event) => { if (event.isTrusted) later('touch', 900, releaseTouch); });
-        el.take.addEventListener('click', (event) => { if (event.isTrusted) takeOver('button'); });
-        el.let.addEventListener('click', (event) => { if (event.isTrusted) letFinish(); });
-        for (const type of KEYS) window.addEventListener(type, onKey, true);
-        window.addEventListener('wheel', onWheel, { capture: true, passive: false });
-        for (const type of SWALLOW) window.addEventListener(type, onWindowPointer, { capture: true, passive: false });
-        placeHost(document.documentElement);
+        bindShadow();
+        bindWindow();
+        boundRoot = document.documentElement;
+        placeHost(boundRoot);
         return true;
       };
       const dispose = () => {
         stopGuard();
         for (const name of Object.keys(timers)) clear(name);
-        for (const type of KEYS) window.removeEventListener(type, onKey, true);
-        window.removeEventListener('wheel', onWheel, true);
-        for (const type of SWALLOW) window.removeEventListener(type, onWindowPointer, true);
+        unbindWindow();
         try { if (host) host.remove(); } catch (_) {}
-        host = shadow = layer = null;
+        host = shadow = layer = boundRoot = null;
         el = {};
         state = null;
         mainHandler = null;
@@ -545,7 +569,7 @@ button:focus-visible { outline: 2px solid #7fb4ff; outline-offset: 2px; }
         },
         beat(expiryMs) {
           const root = document.documentElement;
-          if (!isMounted() || (!captureDepth && HELD.has(state) && !isOrdered(root))) {
+          if (!isMounted() || root !== boundRoot || (!captureDepth && HELD.has(state) && !isOrdered(root))) {
             return { status: taken ? 'person' : 'absent', events: drain() };
           }
           arm(expiryMs);
