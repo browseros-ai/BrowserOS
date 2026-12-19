@@ -349,8 +349,6 @@ class UploadMetadataTest(unittest.TestCase):
                 last.write_bytes(b"built")
                 record_package_evidence(build, first, middle)
 
-                # A new process discovers all files. Even the valid first
-                # file must stay local if the last one cannot be verified.
                 retry = _upload_ctx(root, product_id=product, architecture="universal")
                 metadata = {
                     path.name: {

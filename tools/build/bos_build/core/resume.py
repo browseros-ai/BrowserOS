@@ -939,7 +939,6 @@ def _download_resource_paths(ctx: Context) -> list[Path]:
 
 
 def _resource_paths(ctx: Context) -> dict[tuple[str, Path], bool]:
-    """Map each input or destination to whether the copy operation requires it."""
     config = _load_yaml_mapping(ctx.get_copy_resources_config())
     operations = config.get("copy_operations")
     if not isinstance(operations, list):
@@ -1027,8 +1026,6 @@ def _chromium_mutation_digest_for_root(
         return None
     paths = _git_changed_paths(root, excludes=_CHROMIUM_MUTATION_EXCLUDES)
     if verified_resources:
-        # Reconstruct only the parts of the patch-time tree overwritten by
-        # verified copies. All other files and nested repositories stay live.
         def overwritten(rel: str) -> bool:
             path = root / rel
             return path in verified_resources or any(

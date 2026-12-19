@@ -1570,7 +1570,6 @@ _MACH_O_MAGIC = {
 
 
 def _components_to_verify(app_path: Path, ctx: Optional[Context]) -> Iterator[Path]:
-    """Find code independently of which binaries we choose to sign."""
     bundles = (
         server_bundles_for_product(ctx.product.id) if ctx else all_server_bundles()
     )

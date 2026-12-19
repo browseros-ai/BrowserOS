@@ -458,8 +458,7 @@ def upload_release_artifacts(
         }
 
         if create_only:
-            # Only the verified DMG filename determines its receipt key.
-            metadata.pop("release_key", None)
+            metadata["release_key"] = _get_artifact_key(artifact_path.name, platform)
             signature = metadata.get("sparkle_signature")
             length = metadata.get("sparkle_length")
             if (
