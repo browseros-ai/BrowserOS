@@ -73,7 +73,12 @@ class ReleaseReceiptTest(unittest.TestCase):
         store = _ConditionalStore(receipt)
         with mock.patch("bos_build.lib.r2.get_r2_client", return_value=store):
             self.assertEqual(get_release_json("1.2.3", "macos", env), receipt)
-            for invalid in ("http://cdn.browseros.com/file.dmg", "https:///file.dmg"):
+            for invalid in (
+                "http://cdn.browseros.com/file.dmg",
+                "https:///file.dmg",
+                "https://user@cdn.browseros.com/file.dmg",
+                None,
+            ):
                 artifact["url"] = invalid
                 with self.subTest(url=invalid), self.assertRaises(ValueError):
                     get_release_json("1.2.3", "macos", env)

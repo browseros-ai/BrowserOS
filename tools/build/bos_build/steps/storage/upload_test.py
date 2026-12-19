@@ -6,11 +6,12 @@ import tempfile
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from bos_build.core.context import ArtifactRegistry
+from bos_build.core.context import ArtifactRegistry, Context
 from bos_build.core.planner import preflight
 from bos_build.lib.env import EnvConfig
 from bos_build.release.prepared_resources import PreparedResourcesManifest
@@ -102,16 +103,39 @@ class MacOSStagingTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.store = _ReleaseStore()
-        self.enterContext(mock.patch.dict("os.environ", {}, clear=True))
-        self.enterContext(mock.patch("bos_build.steps.storage.upload.IS_MACOS", lambda: True))
-        self.enterContext(mock.patch("bos_build.steps.storage.upload.get_r2_client", return_value=self.store))
-        self.enterContext(mock.patch("bos_build.lib.r2.get_r2_client", return_value=self.store))
-        self.ctx = _upload_ctx(self.root)
-        self.ctx.architecture = "universal"
-        self.ctx.env.browseros_server_resource_version = "0.0.168"
-        self.ctx.env.bundled_product_extension_version = "0.0.161.0"
-        self.ctx.env.onboarding_resource_version = "0.0.2"
-        self.ctx.env.r2_cdn_base_url = EnvConfig().r2_cdn_base_url
+        self.enterContext(
+            mock.patch.dict(
+                os.environ,
+                {
+                    "BROWSEROS_SERVER_RESOURCE_VERSION": "0.0.168",
+                    "BUNDLED_PRODUCT_EXTENSION_VERSION": "0.0.161.0",
+                    "ONBOARDING_RESOURCE_VERSION": "0.0.2",
+                },
+                clear=True,
+            )
+        )
+        self.enterContext(
+            mock.patch.object(EnvConfig, "has_r2_config", return_value=True)
+        )
+        self.enterContext(
+            mock.patch("bos_build.steps.storage.upload.IS_MACOS", lambda: True)
+        )
+        self.enterContext(
+            mock.patch(
+                "bos_build.steps.storage.upload.get_r2_client", return_value=self.store
+            )
+        )
+        self.enterContext(
+            mock.patch("bos_build.lib.r2.get_r2_client", return_value=self.store)
+        )
+        self.ctx = Context(
+            artifact_only=True,
+            architecture="universal",
+            semantic_version="1.2.3",
+            patches_sha="c" * 40,
+        )
+        self.ctx.get_dist_dir = lambda: self.root
+        self.ctx.verified_patches_sha = lambda: self.ctx.patches_sha
         self.prefix = "releases/browseros/1.2.3/macos/"
         self.signatures = {}
         for arch in ("arm64", "x64", "universal"):
@@ -129,7 +153,10 @@ class MacOSStagingTest(unittest.TestCase):
         UploadModule().execute(self.ctx)
         self.assertEqual(
             self.store.writes,
-            [(self.prefix + name, "*") for name in [*sorted(self.signatures), "release.json"]],
+            [
+                (self.prefix + name, "*")
+                for name in [*sorted(self.signatures), "release.json"]
+            ],
         )
         release = json.loads(self.store.objects[self.prefix + "release.json"])
         self.assertEqual(release, self.ctx.artifact_registry.get("release_metadata"))
@@ -153,7 +180,9 @@ class MacOSStagingTest(unittest.TestCase):
                     self.assertEqual(self.store.objects, {prefix + name: b"preserve"})
 
     def test_unavailable_listing_cannot_establish_freshness(self):
-        with mock.patch.object(self.store, "list_objects_v2", side_effect=PermissionError):
+        with mock.patch.object(
+            self.store, "list_objects_v2", side_effect=PermissionError
+        ):
             with self.assertRaises(ValueError):
                 preflight(["upload"], ctx=self.ctx)
             self.assertFalse(self.store.writes)
@@ -165,29 +194,39 @@ class MacOSStagingTest(unittest.TestCase):
                 self.store.race_key = self.prefix + name
                 with self.assertRaises(RuntimeError):
                     UploadModule().execute(self.ctx)
-                self.assertEqual(self.store.objects[self.store.race_key], b"other writer")
+                self.assertEqual(
+                    self.store.objects[self.store.race_key], b"other writer"
+                )
                 self.assertFalse(self.ctx.artifact_registry.has("release_metadata"))
 
-    def test_partial_image_set_incomplete_signatures_or_invalid_pins_never_upload(self):
-        for error in ("unsigned", "wrong length", "bad pin", "missing"):
-            with self.subTest(error=error):
-                name = "BrowserOS_v1.2.3_universal.dmg"
-                self.signatures[name] = ("signature", len("universal"))
-                self.ctx.env.onboarding_resource_version = "0.0.2"
-                if error == "unsigned":
-                    del self.signatures[name]
-                elif error == "wrong length":
-                    self.signatures[name] = ("signature", 1)
-                elif error == "bad pin":
-                    self.ctx.env.onboarding_resource_version = "latest"
-                else:
-                    (self.root / name).unlink()
+    def test_universal_upload_requires_all_images(self):
+        (self.root / "BrowserOS_v1.2.3_universal.dmg").unlink()
+        with self.assertRaises(ValueError):
+            UploadModule().execute(self.ctx)
+        self.assertFalse(self.store.writes)
+
+    def test_universal_upload_requires_complete_sparkle_signatures(self):
+        name = "BrowserOS_v1.2.3_universal.dmg"
+        del self.signatures[name]
+        with self.assertRaises(ValueError):
+            UploadModule().execute(self.ctx)
+        self.signatures[name] = ("signature", 1)
+        with self.assertRaises(ValueError):
+            UploadModule().execute(self.ctx)
+        self.assertFalse(self.store.writes)
+
+    def test_published_universal_receipt_rejects_missing_or_mutable_versions(self):
+        for invalid in ("latest", ""):
+            with self.subTest(version=invalid):
+                os.environ["ONBOARDING_RESOURCE_VERSION"] = invalid
+                with self.assertRaises(ValueError):
+                    generate_release_json(self.ctx, [], "macos")
                 with self.assertRaises(ValueError):
                     UploadModule().execute(self.ctx)
                 self.assertFalse(self.store.writes)
 
     def test_http_override_is_rejected_before_upload(self):
-        self.ctx.env.r2_cdn_base_url = "http://cdn.browseros.com"
+        os.environ["R2_CDN_BASE_URL"] = "http://cdn.browseros.com"
         with self.assertRaises(ValueError):
             preflight(["upload"], ctx=self.ctx)
         with self.assertRaises(ValueError):
@@ -209,25 +248,30 @@ class UploadMetadataTest(unittest.TestCase):
             record_package_evidence(ctx, package)
             ctx.patches_sha = ""
             record_package_evidence(ctx, package)
-            with self.assertRaisesRegex(ValueError, "Missing or invalid build evidence"):
+            with self.assertRaisesRegex(
+                ValueError, "Missing or invalid build evidence"
+            ):
                 upload_release_artifacts(_upload_ctx(root))
             self.assertFalse((root / "release.json").exists())
 
     def test_retry_requires_the_original_build_pin_and_bytes_before_any_upload(self):
-        for product, prefix in (("browseros", "BrowserOS"), ("browserclaw", "BrowserOS_neo")):
+        for product, prefix in (
+            ("browseros", "BrowserOS"),
+            ("browserclaw", "BrowserOS_neo"),
+        ):
+            store = _ReleaseStore()
             with (
                 self.subTest(product=product),
                 tempfile.TemporaryDirectory() as tmp,
                 mock.patch.dict("os.environ", {"BROWSEROS_DEFER_R2_UPLOAD": "0"}),
                 mock.patch("bos_build.steps.storage.upload.BOTO3_AVAILABLE", True),
-                mock.patch("bos_build.steps.storage.upload.IS_MACOS", return_value=True),
-                mock.patch("bos_build.steps.storage.upload.get_r2_client") as client,
-                mock.patch("bos_build.steps.storage.upload.upload_file_to_r2") as upload,
-                mock.patch("bos_build.steps.storage.upload.get_release_json", return_value=None),
                 mock.patch(
-                    "bos_build.steps.storage.upload.update_json_in_r2",
-                    side_effect=_first_receipt_write,
-                ) as update,
+                    "bos_build.steps.storage.upload.IS_MACOS", return_value=True
+                ),
+                mock.patch(
+                    "bos_build.steps.storage.upload.get_r2_client", return_value=store
+                ) as client,
+                mock.patch("bos_build.lib.r2.get_r2_client", return_value=store),
             ):
                 root = Path(tmp)
                 build = _upload_ctx(root, product_id=product, artifact_prefix=prefix)
@@ -240,7 +284,9 @@ class UploadMetadataTest(unittest.TestCase):
                 # A new process discovers both files. Even the valid first
                 # file must stay local if the last one cannot be verified.
                 retry = _upload_ctx(root, product_id=product, artifact_prefix=prefix)
-                with self.assertRaisesRegex(ValueError, "Missing or invalid build evidence"):
+                with self.assertRaisesRegex(
+                    ValueError, "Missing or invalid build evidence"
+                ):
                     upload_release_artifacts(retry)
                 record_package_evidence(build, last)
                 retry.verified_patches_sha = lambda: "d" * 40
@@ -252,13 +298,14 @@ class UploadMetadataTest(unittest.TestCase):
                     upload_release_artifacts(retry)
                 last.write_bytes(b"built")
                 with (
-                    mock.patch.dict("os.environ", {"BROWSEROS_BUILD_SOURCE_SHA": "f" * 40}),
+                    mock.patch.dict(
+                        "os.environ", {"BROWSEROS_BUILD_SOURCE_SHA": "f" * 40}
+                    ),
                     self.assertRaisesRegex(ValueError, "Build evidence mismatch"),
                 ):
                     upload_release_artifacts(retry)
                 client.assert_not_called()
-                upload.assert_not_called()
-                update.assert_not_called()
+                self.assertFalse(store.writes)
                 self.assertFalse((root / "release.json").exists())
 
                 ok, receipt = upload_release_artifacts(retry)
@@ -268,8 +315,10 @@ class UploadMetadataTest(unittest.TestCase):
                     receipt["artifacts"]["x64"]["sha256"],
                     hashlib.sha256(b"built").hexdigest(),
                 )
-                self.assertEqual(upload.call_count, 2)
-                update.assert_called_once()
+                self.assertEqual(
+                    [Path(key).name for key, _ in store.writes],
+                    [first.name, last.name, "release.json"],
+                )
 
     def test_deferred_linux_upload_rejects_partial_registered_pair(self) -> None:
         with (
@@ -354,6 +403,7 @@ class UploadMetadataTest(unittest.TestCase):
             ctx = _upload_ctx(root)
             record_package_evidence(ctx, root / filename)
 
+            preflight(["upload"], ctx=ctx)
             success, release = upload_release_artifacts(
                 ctx,
                 {filename: {"sparkle_signature": "SIG==", "sparkle_length": 10}},
@@ -545,18 +595,8 @@ class UploadMetadataTest(unittest.TestCase):
             mock.patch("bos_build.steps.storage.upload.IS_MACOS", lambda: True),
             mock.patch("bos_build.steps.storage.upload.IS_WINDOWS", lambda: False),
             mock.patch(
-                "bos_build.steps.storage.upload.get_r2_client", return_value=object()
-            ),
-            mock.patch(
-                "bos_build.steps.storage.upload.get_release_json", return_value=None
-            ),
-            mock.patch(
-                "bos_build.steps.storage.upload.update_json_in_r2",
-                side_effect=_first_receipt_write,
-            ),
-            mock.patch(
-                "bos_build.steps.storage.upload.upload_file_to_r2",
-                return_value=True,
+                "bos_build.steps.storage.upload.get_r2_client",
+                return_value=_ReleaseStore(),
             ),
         ):
             dist_dir = Path(tmp)
@@ -597,6 +637,7 @@ class UploadMetadataTest(unittest.TestCase):
         ]
 
         for product_id, display_name, prefix, selected_name, stale_name in cases:
+            store = _ReleaseStore()
             with (
                 self.subTest(product_id=product_id),
                 tempfile.TemporaryDirectory() as tmp,
@@ -604,21 +645,9 @@ class UploadMetadataTest(unittest.TestCase):
                 mock.patch("bos_build.steps.storage.upload.IS_MACOS", lambda: True),
                 mock.patch("bos_build.steps.storage.upload.IS_WINDOWS", lambda: False),
                 mock.patch(
-                    "bos_build.steps.storage.upload.get_r2_client",
-                    return_value=object(),
+                    "bos_build.steps.storage.upload.get_r2_client", return_value=store
                 ),
-                mock.patch(
-                    "bos_build.steps.storage.upload.get_release_json",
-                    return_value=None,
-                ),
-                mock.patch(
-                    "bos_build.steps.storage.upload.update_json_in_r2",
-                    side_effect=_first_receipt_write,
-                ) as update_receipt,
-                mock.patch(
-                    "bos_build.steps.storage.upload.upload_file_to_r2",
-                    return_value=True,
-                ) as upload_file,
+                mock.patch("bos_build.lib.r2.get_r2_client", return_value=store),
             ):
                 dist_dir = Path(tmp)
                 (dist_dir / selected_name).write_bytes(b"selected")
@@ -637,13 +666,9 @@ class UploadMetadataTest(unittest.TestCase):
                 self.assertEqual(
                     release["artifacts"]["arm64"]["filename"], selected_name
                 )
-                uploaded_names = [
-                    Path(call.args[1]).name for call in upload_file.call_args_list
-                ]
-                self.assertEqual(uploaded_names, [selected_name])
+                path = f"releases/{product_id}/1.2.3/macos/"
                 self.assertEqual(
-                    update_receipt.call_args.args[1],
-                    f"releases/{product_id}/1.2.3/macos/release.json",
+                    list(store.objects), [path + selected_name, path + "release.json"]
                 )
 
     def test_upload_keeps_same_product_macos_arch_artifacts(self) -> None:

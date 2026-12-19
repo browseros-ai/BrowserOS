@@ -6,6 +6,7 @@ import random
 import time
 from pathlib import Path
 from typing import Callable, Dict, Optional
+from urllib.parse import urlsplit
 
 from .env import EnvConfig
 from .utils import log_info, log_error, log_success, log_warning
@@ -183,6 +184,21 @@ def download_from_r2(
     return download_file_from_r2(client, r2_key, dest_path, bucket)
 
 
+def require_https_release_url(url: object) -> None:
+    """Refuse insecure release links before a consumer can request or publish one."""
+    if not isinstance(url, str) or not url.isprintable():
+        raise ValueError("Release URL must be an HTTPS URL")
+    parsed = urlsplit(url)
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username is not None
+        or "\\" in url
+        or any(char.isspace() for char in url)
+    ):
+        raise ValueError("Release URLs must use HTTPS with a host and no credentials")
+
+
 def get_release_json(
     version: str,
     platform: str,
@@ -213,12 +229,15 @@ def get_release_json(
         try:
             response = client.get_object(Bucket=env.r2_bucket, Key=r2_key)
             content = response["Body"].read().decode("utf-8")
-            return json.loads(content)
+            release = json.loads(content)
         except client.exceptions.NoSuchKey:
             continue
         except Exception as e:
             log_error(f"Failed to fetch release.json: {e}")
             return None
+        for artifact in release["artifacts"].values():
+            require_https_release_url(artifact.get("url"))
+        return release
 
     log_warning(f"release.json not found: {keys[0]}")
     return None
