@@ -1,5 +1,6 @@
 import { expect } from 'bun:test'
 import assert from 'node:assert/strict'
+import { waitUntil } from '../helpers'
 import { Person } from '../person'
 import type { ContractCase } from './cases'
 import { waitForTakeover } from './cases-overlay'
@@ -75,14 +76,21 @@ export const browserTakeover: ContractCase = {
       )
     }
     expect(await handBack.json()).toMatchObject({ resolved: true })
-    expect(
-      await runValue(
+    await runValue(
+      { mcp },
+      `await neo.removeFromTabGroup([${target(first)}])
+       await neo.closeTabGroup(${group})
+       await neo.closeWindow(${windowId})
+       return true`,
+    )
+    // The close acknowledgement can precede native window destruction.
+    // Retry only the observation, never the writes released by hand-back.
+    await waitUntil(async () => {
+      const present = await runValue(
         { mcp },
-        `await neo.removeFromTabGroup([${target(first)}])
-         await neo.closeTabGroup(${group})
-         await neo.closeWindow(${windowId})
-         return (await neo.listWindows()).windows.some(w => w.windowId === ${windowId})`,
-      ),
-    ).toBe(false)
+        `return (await neo.listWindows()).windows.some(w => w.windowId === ${windowId})`,
+      )
+      return present === false
+    }, 'the window to close after hand-back')
   },
 }
