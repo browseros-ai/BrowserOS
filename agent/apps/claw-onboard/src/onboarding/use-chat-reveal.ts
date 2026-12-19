@@ -58,7 +58,10 @@ export function revealPlan(
   for (const turn of turns) {
     for (const bubble of turn.bubbles) {
       const instant =
-        reducedMotion || turn.from === 'you' || bubble.kind === 'keychain'
+        reducedMotion ||
+        turn.from === 'you' ||
+        bubble.kind === 'keychain' ||
+        Boolean(bubble.instant)
       if (typed.has(bubble.id) || (instant && !next)) {
         shown.add(bubble.id)
         continue

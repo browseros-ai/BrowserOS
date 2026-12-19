@@ -3,19 +3,15 @@
  * Copyright 2025 BrowserOS
  * SPDX-License-Identifier: AGPL-3.0-or-later
  *
- * What the onboarding chat offers to bring over from another browser, in the
- * person's words. Everything here derives from the Chromium import source the
- * person picked: one chip per `supportedItems`, so a profile (or a platform)
- * that cannot bring logins simply never shows those chips.
+ * `claw-onboard`-specific display helpers for import item chips and completion
+ * copy. Source filtering, platform rules, selection state, and Keychain logic
+ * live in `./import-session/`; this module formats only what the chat shows.
  */
 
-import type {
-  BrowserOSImportItem,
-  BrowserOSImportSource,
-  BrowserOSStartImportRequest,
-} from './browseros-onboarding-api'
+import { isLoginItem, OPTIONAL_IMPORT_ITEMS } from './import-session/model'
+import type { BrowserOSImportItem } from './import-session/wire'
 
-/** Display order: logins first, then the everyday data, then the opt-ins. */
+/** Display order: logins first, then everyday data, then opt-ins. */
 const CHIP_ORDER: readonly BrowserOSImportItem[] = [
   'cookies',
   'passwords',
@@ -53,85 +49,43 @@ export function importItemLabel(item: string): string {
   )
 }
 
-/** Opt-in items stay off until tapped; they change how the browser behaves. */
-export const OPTIONAL_IMPORT_ITEMS: readonly BrowserOSImportItem[] = [
-  'searchEngines',
-  'extensions',
-]
-
-const LOGIN_ITEMS: readonly BrowserOSImportItem[] = ['cookies', 'passwords']
-
-function isOptionalImportItem(item: BrowserOSImportItem): boolean {
-  return OPTIONAL_IMPORT_ITEMS.includes(item)
-}
-
 export interface ImportChip {
-  item: BrowserOSImportItem
-  label: string
+  readonly item: BrowserOSImportItem
+  readonly label: string
   /** Optional chips sit in their own row so toggling never moves a chip. */
-  optional: boolean
+  readonly optional: boolean
 }
 
-export function importChipsFor(source: BrowserOSImportSource): ImportChip[] {
+export function importChipsForItems(
+  items: readonly BrowserOSImportItem[],
+): ImportChip[] {
   const rank = (item: BrowserOSImportItem) => {
     const index = CHIP_ORDER.indexOf(item)
     return index === -1 ? CHIP_ORDER.length : index
   }
-  return [...new Set(source.supportedItems)]
+  return [...new Set(items)]
     .sort((a, b) => rank(a) - rank(b))
     .map((item) => ({
       item,
       label: importItemLabel(item),
-      optional: isOptionalImportItem(item),
+      optional: OPTIONAL_IMPORT_ITEMS.includes(item),
     }))
 }
 
-/**
- * Native reports `recommendedItems` identical to `supportedItems`, so the
- * default is every supported item except the opt-ins (#2120). Following
- * `recommendedItems` alone would switch Extensions and Search engines on.
- */
-export function defaultImportItemsForSource(
-  source: BrowserOSImportSource,
-): BrowserOSImportItem[] {
-  return source.supportedItems.filter((item) => !isOptionalImportItem(item))
-}
-
-export function sanitizeImportSelection(
-  source: BrowserOSImportSource,
-  items: readonly BrowserOSImportItem[],
-): BrowserOSImportItem[] {
-  const selectedItems = new Set(items)
-  return [...new Set(source.supportedItems)].filter((item) =>
-    selectedItems.has(item),
-  )
-}
-
-export function startImportRequestFor(
-  source: BrowserOSImportSource,
-  items?: readonly BrowserOSImportItem[],
-): BrowserOSStartImportRequest | null {
-  const importItems =
-    items === undefined
-      ? defaultImportItemsForSource(source)
-      : sanitizeImportSelection(source, items)
-  if (importItems.length === 0) return null
-  return { sourceId: source.id, items: importItems }
-}
-
 export function includesLogins(items: readonly BrowserOSImportItem[]): boolean {
-  return items.some((item) => LOGIN_ITEMS.includes(item))
+  return items.some(isLoginItem)
 }
 
-/** "Google Chrome" reads as "Chrome" in the chat; other browsers keep their name. */
-export function browserShortName(source: BrowserOSImportSource): string {
-  return source.browserName.replace(/^Google /, '') || 'your browser'
-}
-
-/** The line neo ends the import on. It names only what native reported done. */
+/** The line neo ends a single-profile import on. Names only items native reported succeeded. */
 export function importDoneLine(
   completedItems: readonly BrowserOSImportItem[],
+  options?: { readonly isAllEmpty?: boolean },
 ): string {
+  if (completedItems.length === 0) {
+    return options?.isAllEmpty
+      ? 'Done. Nothing saved was found to bring over.'
+      : 'Done.'
+  }
   if (includesLogins(completedItems)) return 'Done. Your logins are here.'
   const done = new Set(completedItems)
   // Round 4's line for every import without logins, whenever it is true.
@@ -139,7 +93,6 @@ export function importDoneLine(
     return 'Done. Your bookmarks and history are here.'
   }
   const labels = [...done].map((item) => importItemLabel(item).toLowerCase())
-  if (labels.length === 0) return 'Done.'
   if (labels.length === 1) {
     // "history" and "autofill" are mass nouns; the other labels are plural.
     const verb = labels[0].endsWith('s') ? 'are' : 'is'
@@ -147,49 +100,4 @@ export function importDoneLine(
   }
   const list = `${labels.slice(0, -1).join(', ')} and ${labels.at(-1)}`
   return `Done. Your ${list} are here.`
-}
-
-export type ClientPlatform = 'mac' | 'windows' | 'other'
-
-/** The native API omits platform; use browser platform hints, never source IDs. */
-export function detectPlatform(): ClientPlatform {
-  if (typeof navigator === 'undefined') return 'other'
-  const client = navigator as Navigator & {
-    userAgentData?: { platform?: string }
-  }
-  const platform = client.userAgentData?.platform || client.platform
-  if (/^(macOS|MacIntel|MacPPC|Mac68K)$/i.test(platform)) return 'mac'
-  if (/^Win/i.test(platform)) return 'windows'
-  return 'other'
-}
-
-/**
- * What the chat may offer from a source on this platform. On Windows the
- * patch lists cookies and passwords whenever Chrome's files exist, but the
- * importer silently skips Chrome 127+ App-Bound (v20) values, so logins are
- * never offered or sent there (owner, round 4). Dropping them natively is a
- * follow-up Chromium change; until then this is the only guard.
- */
-export function offeredSource(
-  source: BrowserOSImportSource,
-  platform: ClientPlatform,
-): BrowserOSImportSource {
-  if (platform !== 'windows') return source
-  const keep = (item: BrowserOSImportItem) => !LOGIN_ITEMS.includes(item)
-  return {
-    ...source,
-    supportedItems: source.supportedItems.filter(keep),
-    recommendedItems: source.recommendedItems.filter(keep),
-  }
-}
-
-/** macOS asks for the Keychain only when Chrome's encrypted data comes over. */
-export function needsMacKeychainPermission(
-  isMac: boolean,
-  source: BrowserOSImportSource | undefined,
-  selectedItems: readonly BrowserOSImportItem[],
-): boolean {
-  if (!isMac || !source || !/^(Google )?Chrome$/i.test(source.browserName))
-    return false
-  return includesLogins(sanitizeImportSelection(source, selectedItems))
 }

@@ -8,13 +8,13 @@ import { ChevronDown } from 'lucide-react'
 import { useEffect, useId, useRef, useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
-import type { BrowserOSImportSource } from '../browseros-onboarding-api'
+import type { PickerSourceRow } from '../import-session/model'
 import type { ChatAction, DockItem } from '../onboarding-chat'
 
 export interface ReplyDockProps {
   items: readonly DockItem[]
   visible: boolean
-  /** Runs inside the click handler: `import` must reach Chromium on this stack. */
+  /** Runs inside the click handler: `import` and `retryFailed` must reach Chromium on this stack. */
   onAction: (action: ChatAction, label: string) => void
   onPickSource: (sourceId: string) => void
 }
@@ -32,7 +32,11 @@ export function ReplyDock({
   return (
     <div className="relative z-20 mt-5 flex h-[60px] shrink-0 items-center justify-end gap-7">
       {quiet.map((item) => (
-        <DockButton key={item.label} item={item} onAction={onAction} />
+        <DockButton
+          key={`${item.action}:${item.label}`}
+          item={item}
+          onAction={onAction}
+        />
       ))}
       {main.length > 0 && (
         <div className="flex animate-fade-up items-center gap-2.5">
@@ -45,7 +49,11 @@ export function ReplyDock({
                 onPick={onPickSource}
               />
             ) : (
-              <DockButton key={item.label} item={item} onAction={onAction} />
+              <DockButton
+                key={`${item.action}:${item.label}`}
+                item={item}
+                onAction={onAction}
+              />
             ),
           )}
         </div>
@@ -67,8 +75,9 @@ function DockButton({
     return (
       <button
         type="button"
+        disabled={item.disabled}
         onClick={() => onAction(item.action, item.label)}
-        className="animate-fade-up cursor-pointer whitespace-nowrap rounded-md px-0.5 py-1.5 font-semibold text-[17px] text-ink-2 leading-[22px] outline-none transition-colors hover:text-ink-deep focus-visible:ring-4 focus-visible:ring-primary/25"
+        className="animate-fade-up cursor-pointer whitespace-nowrap rounded-md px-0.5 py-1.5 font-semibold text-[17px] text-ink-2 leading-[22px] outline-none transition-colors hover:text-ink-deep focus-visible:ring-4 focus-visible:ring-primary/25 disabled:cursor-default disabled:opacity-40"
       >
         {item.prefix && (
           <span className="font-medium text-ink-3">{item.prefix} </span>
@@ -106,7 +115,7 @@ function SourceAvatar({
   index,
   className,
 }: {
-  source: BrowserOSImportSource
+  source: PickerSourceRow
   index: number
   className?: string
 }) {
@@ -128,14 +137,14 @@ function SourceAvatar({
 }
 
 interface ProfileChipProps {
-  sources: readonly BrowserOSImportSource[]
+  sources: readonly PickerSourceRow[]
   selectedId: string
   onPick: (sourceId: string) => void
 }
 
 /**
- * Names the source by Chromium's `displayName` ("Google Chrome - Work"). One
- * profile is the common case: then the chip is a plain label with no chevron.
+ * Names the source by Chromium's `displayName` ("Google Chrome - Personal").
+ * One profile is the common case: then the chip is a plain label with no chevron.
  */
 function ProfileChip({ sources, selectedId, onPick }: ProfileChipProps) {
   const [open, setOpen] = useState(false)
@@ -143,7 +152,7 @@ function ProfileChip({ sources, selectedId, onPick }: ProfileChipProps) {
   const listId = useId()
   const selectedIndex = Math.max(
     0,
-    sources.findIndex((source) => source.id === selectedId),
+    sources.findIndex((source) => source.sourceId === selectedId),
   )
   const selected = sources[selectedIndex]
   const single = sources.length <= 1
@@ -231,20 +240,21 @@ function ProfileChip({ sources, selectedId, onPick }: ProfileChipProps) {
             className="min-h-0 overflow-y-auto"
           >
             {sources.map((source, index) => {
-              const isSelected = source.id === selected.id
+              const isSelected = source.sourceId === selected.sourceId
               return (
                 <button
-                  key={source.id}
+                  key={source.sourceId}
                   type="button"
                   role="option"
                   aria-selected={isSelected}
+                  disabled={!source.canToggle}
                   title={source.displayName}
                   onClick={() => {
-                    onPick(source.id)
+                    onPick(source.sourceId)
                     setOpen(false)
                   }}
                   className={cn(
-                    'flex h-14 w-full cursor-pointer items-center gap-3 rounded-xl px-3 text-left text-[17px] text-ink-deep leading-[22px] outline-none hover:bg-card-tint focus-visible:ring-2 focus-visible:ring-primary/40',
+                    'flex h-14 w-full cursor-pointer items-center gap-3 rounded-xl px-3 text-left text-[17px] text-ink-deep leading-[22px] outline-none hover:bg-card-tint focus-visible:ring-2 focus-visible:ring-primary/40 disabled:cursor-default disabled:opacity-40',
                     isSelected ? 'bg-secondary font-semibold' : 'font-medium',
                   )}
                 >
