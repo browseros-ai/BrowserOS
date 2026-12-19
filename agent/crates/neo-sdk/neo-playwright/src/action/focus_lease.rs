@@ -1,10 +1,10 @@
-//! Focus emulation for input on tabs core did not create for the agent: popups, and tabs the
+//! Focus emulation on tabs core did not create for the agent: popups, and tabs the
 //! owner or another session opened (design D10, decisions.md).
 //!
 //! A background tab is throttled: Chromium stops hit testing and compositing there, and
 //! measured on BrowserOS a click's move and press took about 5 s to be acknowledged without
 //! focus emulation. Core turns emulation on for good on the tabs it opens for the agent. Any
-//! other tab keeps its real focus state, so an input op leases emulation for its own length:
+//! other tab borrows emulation only during input or a `toBeFocused` assertion:
 //!
 //! ```text
 //!  op starts ── acquire ── holders 0 → 1: Emulation.setFocusEmulationEnabled { true }
@@ -36,7 +36,7 @@ pub(crate) struct FocusLease {
 }
 
 /// Each out-of-process frame has its own focus state. Record only sessions reached
-/// during input and pin them to their socket so cleanup cannot affect a new connection.
+/// during the lease and pin them to their socket so cleanup cannot affect a new connection.
 #[derive(Debug, Default)]
 struct LeaseState {
     holders: u32,

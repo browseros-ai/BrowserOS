@@ -181,7 +181,7 @@ impl RendererSessions {
             .ensure(session, state, Renderer::DiscoveredChild)
             .await?;
         // An adopted tab can already have a binding from an earlier read. Only
-        // borrow focus when an input lease is live, even for that cached binding.
+        // borrow focus during input or a focus assertion, even for that cached binding.
         if let Some(focus) = state.focus_lease() {
             focus.include_child(session).await?;
         }

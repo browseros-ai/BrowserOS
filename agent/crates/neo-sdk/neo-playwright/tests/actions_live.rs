@@ -537,15 +537,23 @@ async fn tests_that_clicks_land_in_an_agent_tab_and_in_an_adopted_tab_under_a_re
 #[ignore = "needs BrowserOS with CDP on BROWSEROS_CDP_PORT"]
 async fn adopted_child_focus_is_released_on_completion_and_cancellation() -> TestResult {
     let run = LiveRun::connect().await?.without_activation();
-    let server = FixtureServer::start(pages()).await?;
+    // Use one cross-site leaf so only the renderer under test can take focus.
+    let mut fixtures = nest_pages();
+    fixtures.insert(
+        "/nest/adopted.html".to_owned(),
+        Page::html(
+            r#"<!doctype html><script src="frame.js"></script><body data-children="B:b3.html">"#,
+        ),
+    );
+    let server = FixtureServer::start(fixtures).await?;
     let page = run
-        .open_adopted(&server.url("127.0.0.1", "/nest/top.html"))
+        .open_adopted(&server.url("127.0.0.1", "/nest/adopted.html"))
         .await?;
-    let child = server.url("localhost", "/nest/b1.html");
-    let button = down(&page, &["b1"], role("button"));
+    let child = server.url("localhost", "/nest/b3.html");
+    let button = down(&page, &["b3"], role("button"));
     let read = action("locator.textContent", &button, json!({}), 5000);
     run.invoke("locator.textContent", read).await?;
-    // A read cannot lease focus. Record the child's own view at the instant of focus,
+    // A text read cannot lease focus. Record the child's own view at the instant of focus,
     // before the action returns and its guard schedules cleanup.
     let before = run
         .frame_eval(
@@ -601,13 +609,27 @@ async fn adopted_child_focus_is_released_on_completion_and_cancellation() -> Tes
         ",
     )
     .await?;
-    let field = down(&page, &["b1"], css("#typing"));
+    let field = down(&page, &["b3"], css("#typing"));
     run.invoke(
         "locator.focus",
         action("locator.focus", &field, json!({}), 5000),
     )
     .await?;
     wait_for_visibility("hidden").await?;
+    // Let the original lease expire before checking. An immediate assertion
+    // could otherwise see the tail of the focus action and hide a regression.
+    for (target, is_not) in [(&field, false), (&button, true)] {
+        run.invoke(
+            "expect.locator",
+            json!({
+                "call": {"api": "expect.toBeFocused", "timeoutMs": 2000},
+                "target": target, "expression": "to.be.focused", "isNot": is_not,
+                "matcher": "toBeFocused", "expectation": "focused", "expected": "",
+            }),
+        )
+        .await?;
+        wait_for_visibility("hidden").await?;
+    }
     run.invoke(
         "keyboard.type",
         json!({"call":{"api":"keyboard.type","timeoutMs":5000},"page":brand(&page),"text":"a"}),

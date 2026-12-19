@@ -32,7 +32,7 @@ pub(crate) struct LastCover {
 /// |---|---|---|
 /// | `frames` | installs, invalidation | std mutex inside, never across an await |
 /// | `input` | one burst at a time: a click's arm, input and verdict; a key press | tokio mutex, FIFO |
-/// | `focus` | the focus lease of input ops on tabs core did not create | tokio mutex, ordered renderer writes |
+/// | `focus` | input and focus assertions on tabs core did not create | tokio mutex, ordered renderer writes |
 /// | `screenshots` | rendering preparation and restoration | tokio mutex, FIFO |
 /// | `withhold_replay` | before protected input | atomic, never cleared |
 /// | `media` | complete media updates and renderer replay | tokio mutex, across CDP writes |
