@@ -35,8 +35,12 @@ async fn a_cancelled_child_enable_is_retried_by_the_next_holder_and_restored_onc
 -> Result<(), Box<dyn Error>> {
     let wire = TestConnection::new([(FOCUS, json!({})), (FOCUS, cdp_pending())]);
     wire.always(FOCUS, json!({}))?;
-    let root = ProtocolSession::for_session(wire.clone(), SessionId::from("root"));
-    let child = ProtocolSession::for_session(wire.clone(), SessionId::from("child"));
+    let root =
+        ProtocolSession::for_session(Arc::<TestConnection>::clone(&wire), SessionId::from("root"));
+    let child = ProtocolSession::for_session(
+        Arc::<TestConnection>::clone(&wire),
+        SessionId::from("child"),
+    );
     let lease = Arc::new(FocusLease::default());
     let first = lease.acquire(&root).await?;
     let second = lease.acquire(&root).await?;
@@ -59,7 +63,8 @@ async fn tests_that_overlapping_holds_turn_emulation_on_once_and_off_after_the_l
 -> Result<(), Box<dyn Error>> {
     let wire = TestConnection::new([]);
     wire.always(FOCUS, json!({}))?;
-    let session = ProtocolSession::for_session(wire.clone(), SessionId::from("tab"));
+    let session =
+        ProtocolSession::for_session(Arc::<TestConnection>::clone(&wire), SessionId::from("tab"));
     let lease = Arc::new(FocusLease::default());
 
     let first = lease.acquire(&session).await?;
