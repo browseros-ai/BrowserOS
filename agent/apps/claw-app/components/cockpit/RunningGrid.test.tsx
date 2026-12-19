@@ -1,6 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
 import type { SessionBrowserTab } from '@browseros/claw-api'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import {
+  defaultScheduler,
+  notifyManager,
+  QueryClient,
+  QueryClientProvider,
+} from '@tanstack/react-query'
 import { parseHTML } from 'linkedom'
 import { act, type ComponentProps, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
@@ -114,6 +119,8 @@ let container: HTMLElement
 let queryClient: QueryClient
 
 beforeEach(async () => {
+  // Flush React Query callbacks inside act while the synthetic window exists.
+  notifyManager.setScheduler(queueMicrotask)
   cancelCalls.length = 0
   localActivations.length = 0
   watchRequests.length = 0
@@ -130,6 +137,10 @@ beforeEach(async () => {
   const dom = parseHTML(
     '<!doctype html><html><body><div id="root"></div></body></html>',
   )
+  Object.defineProperty(dom.window, 'location', {
+    value: new URL('chrome-extension://fixture/newtab.html'),
+    configurable: true,
+  })
   const globals = {
     window: dom.window,
     document: dom.document,
@@ -156,6 +167,11 @@ beforeEach(async () => {
       },
     },
     fetch: async (req: Request) => {
+      if (req.url.endsWith('/cockpit/live')) {
+        watchRequests.push([req.method, req.url])
+        return Response.json({}, { status })
+      }
+      if (req.method === 'GET') return Response.json({ items: [] })
       watchRequests.push([req.method, req.url, await req.json()])
       return new Response(null, { status })
     },
@@ -194,6 +210,7 @@ afterEach(async () => {
   disconnect()
   await act(async () => root.unmount())
   queryClient.clear()
+  notifyManager.setScheduler(defaultScheduler)
   for (const [name, descriptor] of globalDescriptors) {
     if (descriptor) Object.defineProperty(globalThis, name, descriptor)
     else Reflect.deleteProperty(globalThis, name)
@@ -205,7 +222,7 @@ async function render(sessions: LiveSessionCardRecord[]) {
   await act(async () =>
     root.render(
       <QueryClientProvider client={queryClient}>
-        <RunningGrid sessions={sessions} />
+        <RunningGrid sessions={sessions} onTakeOver={() => {}} />
       </QueryClientProvider>,
     ),
   )
@@ -269,6 +286,26 @@ describe('RunningGrid', () => {
     expect(quiet?.textContent).toContain('Last active on Example')
   })
 
+  it('requests a trusted snapshot and preserves read-only listing on an old server', async () => {
+    status = 404
+    expect(await _auditHooks.useLiveSessions.fetcher(undefined)).toEqual({
+      items: [],
+    })
+    expect(watchRequests).toEqual([
+      ['POST', 'http://127.0.0.1:9200/api/v1/cockpit/live'],
+    ])
+  })
+
+  it('keeps a private tab out of the trusted snapshot', async () => {
+    Object.assign(chrome.tabs, {
+      getCurrent: async () => ({ incognito: true, active: true }),
+    })
+    expect(await _auditHooks.useLiveSessions.fetcher(undefined)).toEqual({
+      items: [],
+    })
+    expect(watchRequests).toEqual([])
+  })
+
   it('watches only the clicked session and its preview tab across profiles', async () => {
     const target = {
       ...browserTab({ browserTabId: 42 }),
@@ -302,6 +339,131 @@ describe('RunningGrid', () => {
     expect(invalidatedQueryKeys).toContainEqual(
       _auditHooks.useLiveSessions.getKey(),
     )
+  })
+
+  it.each([
+    'untrusted click',
+    'no activation',
+    'background',
+    'private extension',
+    'private tab',
+    'wrong extension',
+    'missing server',
+    'missing token',
+  ])('does not send a Watch request for %s', async (reason) => {
+    await render([
+      session({
+        browserTabs: [
+          {
+            ...browserTab(),
+            watchToken: reason === 'missing token' ? undefined : 'claim',
+          },
+        ],
+      }),
+    ])
+    if (reason === 'no activation')
+      Object.defineProperty(navigator, 'userActivation', {
+        value: { isActive: false },
+      })
+    if (reason === 'background') document.hasFocus = () => false
+    if (reason === 'private extension')
+      Object.assign(chrome.extension, { inIncognitoContext: true })
+    if (reason === 'private tab')
+      Object.assign(chrome.tabs, {
+        getCurrent: async () => ({ active: true, incognito: true }),
+      })
+    if (reason === 'wrong extension')
+      Object.assign(chrome.runtime, { id: 'other' })
+    if (reason === 'missing server') Reflect.deleteProperty(chrome, 'browserOS')
+    await clickWatch('[data-watch-browser-tab]', reason !== 'untrusted click')
+    expect(watchRequests).toEqual([])
+    expect(localActivations).toEqual([])
+    expect(errors).toEqual([expect.objectContaining({ status: 'error' })])
+  })
+
+  it('describes Watch and Help now with their own private profile lines', async () => {
+    const name = 'Client accounts, North America renewals'
+    await render([
+      session({ sessionId: 'original' }),
+      session({
+        sessionId: 'working',
+        browserTabs: [browserTab({ browserProfile: { name } })],
+      }),
+      session({
+        sessionId: 'waiting',
+        browserTabs: [browserTab({ browserProfile: { name: 'Work' } })],
+        helpRequest: {
+          requestId: 'help',
+          reason: 'Sign in',
+          browserTabId: 101,
+          requestedAt: 100,
+        },
+      }),
+    ])
+    const original = container.querySelector('[data-session-card="original"]')
+    expect(original?.querySelector('[aria-describedby]')).toBeNull()
+    expect(original?.textContent).not.toContain('profile')
+    for (const [id, action, profile] of [
+      ['working', '[data-watch-browser-tab]', name],
+      ['waiting', '[data-take-over]', 'Work'],
+    ]) {
+      const card = container.querySelector(`[data-session-card="${id}"]`)
+      const description = card
+        ?.querySelector(action)
+        ?.getAttribute('aria-describedby')
+      if (!description) throw new Error('Missing profile description')
+      const line = document.getElementById(description)
+      expect(card?.contains(line)).toBe(true)
+      expect(line?.closest('.ph-no-capture')).not.toBeNull()
+      expect(line?.querySelector('.sr-only')?.textContent).toBe(
+        `In your ${profile} profile`,
+      )
+      expect(line?.title).toBe(`In your ${profile} profile`)
+      expect(line?.querySelector('bdi')?.textContent).toBe(profile)
+      expect(line?.querySelector('bdi')?.classList).toContain('truncate')
+      expect(line?.previousElementSibling?.textContent).toContain('Codex')
+      expect(line?.nextElementSibling?.querySelector(action)).not.toBeNull()
+    }
+  })
+
+  it('names the task’s other profiles without misdescribing a Default action', async () => {
+    const tabs = [
+      browserTab(),
+      browserTab({ browserTabId: 102, browserProfile: { name: 'Work' } }),
+      browserTab({ browserTabId: 103, browserProfile: { name: 'Home' } }),
+    ]
+    await render([
+      session({ browserTabs: tabs }),
+      session({
+        sessionId: 'waiting',
+        browserTabs: tabs,
+        helpRequest: {
+          requestId: 'help',
+          reason: 'Sign in',
+          browserTabId: 101,
+          requestedAt: 100,
+        },
+      }),
+    ])
+    expect(
+      container.querySelectorAll('[title="In 2 other profiles"]'),
+    ).toHaveLength(2)
+    expect(
+      container
+        .querySelector('[data-watch-browser-tab]')
+        ?.hasAttribute('aria-describedby'),
+    ).toBe(false)
+    expect(
+      container
+        .querySelector('[data-take-over]')
+        ?.hasAttribute('aria-describedby'),
+    ).toBe(false)
+    const row = document.querySelector('[data-go-to-browser-tab="102"]')
+    expect(row?.getAttribute('aria-label')).toBe(
+      'Go to Example, in your Work profile',
+    )
+    expect(row?.closest('.ph-no-capture')).not.toBeNull()
+    expect(row?.querySelector('bdi')?.textContent).toBe('Work')
   })
 
   it('counts the tabs only when the agent has more than one', async () => {

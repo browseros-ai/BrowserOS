@@ -7,6 +7,7 @@ import { PageHeader } from '@/components/layout/PageHeader'
 import { ButtonLink } from '@/components/motion/button/base'
 import { MakeSkillButton } from '@/components/skills/MakeSkillButton'
 import { taskDayAndTime, tookLabel } from '@/screens/audit/audit.helpers'
+import { profilePhrase } from '@/screens/cockpit/cockpit.helpers'
 import { UltrafastLine } from './UltrafastLine'
 
 interface TaskPageHeaderProps {
@@ -21,6 +22,8 @@ interface TaskPageHeaderProps {
  */
 export function TaskPageHeader({ session, lastPageUrl }: TaskPageHeaderProps) {
   const location = useLocation()
+  const profile =
+    session.browserProfile && profilePhrase(session.browserProfile.name)
   // Router state carries where the person came from; a direct link goes to History.
   const from =
     typeof location.state === 'object' &&
@@ -52,12 +55,15 @@ export function TaskPageHeader({ session, lastPageUrl }: TaskPageHeaderProps) {
               <span>{taskDayAndTime(session.startedAt, Date.now())}</span>
               <span aria-hidden>·</span>
               <span>{tookLabel(session.durationMs)}</span>
-              {session.browserProfile ? (
+              {profile ? (
                 <>
                   <span aria-hidden>·</span>
-                  <span className="inline-flex items-center gap-1.5 rounded-full border border-border-2 bg-card px-2.5 py-0.5 font-semibold text-[12.5px] text-ink-2">
-                    <UserRound aria-hidden className="size-3.5" />
-                    In your {session.browserProfile.name} profile
+                  <span
+                    title={profile.text}
+                    className="ph-no-capture inline-flex max-w-full items-center gap-1.5 rounded-full border border-border-2 bg-card px-2.5 py-0.5 font-semibold text-[12.5px] text-ink-2"
+                  >
+                    <UserRound aria-hidden className="size-3.5 shrink-0" />
+                    <bdi className="min-w-0 truncate">{profile.text}</bdi>
                   </span>
                 </>
               ) : null}

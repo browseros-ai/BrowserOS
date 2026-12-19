@@ -15,7 +15,7 @@ use crate::{
         sessions::{Session, Sessions},
     },
 };
-use browseros_core::pages::PageInfo;
+use browseros_core::{BrowserSession, BrowserView, DEFAULT_PROFILE_DIRECTORY, pages::PageInfo};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -40,6 +40,8 @@ pub enum LiveActivityState {
 
 #[derive(Debug, Clone)]
 pub struct LiveTabProjection {
+    pub(crate) watch_token: Option<String>,
+    pub(crate) browser_profile: Option<String>,
     pub browser_tab_id: i64,
     pub url: String,
     pub title: String,
@@ -107,6 +109,14 @@ impl CockpitQuery {
         &self,
         filters: &LiveSessionFilters,
     ) -> AppResult<Vec<LiveSessionProjection>> {
+        self.list_with_watch(filters, None).await
+    }
+
+    pub(crate) async fn list_with_watch(
+        &self,
+        filters: &LiveSessionFilters,
+        watch: Option<super::WatchAccess<'_>>,
+    ) -> AppResult<Vec<LiveSessionProjection>> {
         let sessions = self.sessions.snapshot().await;
         let profiles = self.profiles.list_profiles().await?;
         let mut projected = Vec::with_capacity(sessions.len());
@@ -151,17 +161,46 @@ impl CockpitQuery {
             .session_tabs
             .list_open_session_tabs(&session_ids)
             .await?;
-        let Some(pages) = self.current_pages().await else {
+        let Some((browser, epoch, pages)) = self.current_pages().await else {
             let connected = self.connected_session_ids().await;
             return Ok(projected
                 .into_iter()
                 .filter(|projected| connected.contains(&projected.task.session_id))
                 .collect());
         };
-        let pages_by_tab = pages
-            .iter()
-            .map(|page| (page.tab_id.0, page))
-            .collect::<HashMap<_, _>>();
+        let pages_by_tab = pages.iter().fold(HashMap::new(), |mut by_tab, page| {
+            by_tab
+                .entry(page.tab_id.0)
+                .and_modify(|p| *p = None)
+                .or_insert(Some(page));
+            by_tab
+        });
+        // A single read-only catalog covers every claimed tab. A run may span
+        // profiles, so only a tab's current native identity can name its profile.
+        let mut profiles = Vec::new();
+        if watch.is_some()
+            && ownership.iter().any(|row| {
+                pages_by_tab
+                    .get(&row.tab_id)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|page| page.browser_profile_id.is_some())
+            })
+        {
+            profiles = BrowserView::unbound(browser.clone(), None)
+                .list_profiles()
+                .await
+                .unwrap_or_default();
+            if browser.connection().connection_epoch() != epoch
+                || !self
+                    .browser
+                    .session()
+                    .await
+                    .is_some_and(|current| Arc::ptr_eq(&browser, &current))
+            {
+                profiles.clear();
+            }
+        }
         let activity = self.tab_activity.reconcile_pages(&pages).await;
         let activity_by_incarnation = activity
             .iter()
@@ -179,7 +218,7 @@ impl CockpitQuery {
             .collect::<HashMap<_, _>>();
         let mut tab_candidates = Vec::new();
         for ownership in ownership {
-            let Some(page) = pages_by_tab.get(&ownership.tab_id) else {
+            let Some(Some(page)) = pages_by_tab.get(&ownership.tab_id) else {
                 continue;
             };
             let record = activity_by_incarnation.get(&(
@@ -189,7 +228,9 @@ impl CockpitQuery {
                 page.target_id.as_str(),
             ));
             let active = record.is_some_and(|record| record.status == "active");
-            let tab = LiveTabProjection {
+            let mut tab = LiveTabProjection {
+                watch_token: None,
+                browser_profile: None,
                 browser_tab_id: ownership.tab_id,
                 url: page.url.clone(),
                 title: page.title.clone(),
@@ -203,6 +244,24 @@ impl CockpitQuery {
                     .map(|record| record.recent_tools.clone())
                     .unwrap_or_default(),
             };
+            if let Some(access) = &watch
+                && let Some(target) = super::WatchTarget::claimed(&ownership, page, epoch)
+                && let Some(profile) = target.saved_profile(&profiles)
+            {
+                let original = profile.directory == DEFAULT_PROFILE_DIRECTORY;
+                if !original && profiles.len() > 1 {
+                    tab.browser_profile = Some(profile.name.clone());
+                }
+                let id = crate::ids::SessionId::new(ownership.session_id.clone());
+                if (original || access.profile_choice)
+                    && let Some(session) = self.sessions.lookup(&id).await
+                    && !session.operator_stop_requested()
+                    && !session.child_token().is_cancelled()
+                    && let Some(revision) = access.bindings.live_revision(&id).await
+                {
+                    tab.watch_token = target.token(id.as_str(), revision, &profile.directory);
+                }
+            }
             tab_candidates.push(ProjectedTab {
                 ownership_id: ownership.id,
                 session_id: ownership.session_id,
@@ -271,13 +330,17 @@ impl CockpitQuery {
             .collect()
     }
 
-    async fn current_pages(&self) -> Option<Vec<PageInfo>> {
+    async fn current_pages(&self) -> Option<(Arc<BrowserSession>, u64, Vec<PageInfo>)> {
         let browser = self.browser.session().await?;
         if !browser.is_connected() {
             return None;
         }
+        let epoch = browser.connection().connection_epoch();
         match browser.pages.list().await {
-            Ok(pages) => Some(pages),
+            Ok(pages) if epoch == browser.connection().connection_epoch() => {
+                Some((browser, epoch, pages))
+            }
+            Ok(_) => None,
             Err(error) => {
                 tracing::warn!(error = %error, "failed to reconcile live browser pages");
                 None

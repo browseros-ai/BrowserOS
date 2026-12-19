@@ -196,6 +196,12 @@ impl SessionBrowserProfile {
 pub struct SessionBrowserTab {
     #[serde(rename = "browserTabId")]
     pub browser_tab_id: i64,
+    /// Opaque identity of this live tab claim and its browser target. Only the trusted cockpit snapshot supplies it.
+    #[serde(rename = "watchToken", skip_serializing_if = "Option::is_none")]
+    pub watch_token: Option<String>,
+    /// The current display name of this tab's saved profile, only in the trusted cockpit snapshot. Omitted for the original Default profile and when there is only one saved profile.
+    #[serde(rename = "browserProfile", skip_serializing_if = "Option::is_none")]
+    pub browser_profile: Option<Box<models::SessionBrowserProfile>>,
     #[serde(rename = "url")]
     pub url: String,
     #[serde(rename = "title")]
@@ -222,6 +228,8 @@ impl SessionBrowserTab {
     ) -> SessionBrowserTab {
         SessionBrowserTab {
             browser_tab_id,
+            watch_token: None,
+            browser_profile: None,
             url,
             title,
             first_activity_at: None,
@@ -504,7 +512,7 @@ pub struct SessionSummary {
     /// Present only when this session had a pursue call that finished its goal or handed the page back.
     #[serde(rename = "pursue", skip_serializing_if = "Option::is_none")]
     pub pursue: Option<Box<models::SessionPursueRun>>,
-    /// Present only on summaries returned by an explicit `status=live` list query.
+    /// Present on `status=live` lists and trusted cockpit snapshots.
     #[serde(rename = "live", skip_serializing_if = "Option::is_none")]
     pub live: Option<Box<models::LiveSessionState>>,
     /// The skill saved from this task, when there is one.
@@ -628,5 +636,22 @@ pub struct ToolEvent {
 impl ToolEvent {
     pub fn new(name: String, at: i64) -> ToolEvent {
         ToolEvent { name, at }
+    }
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WatchSessionTabRequest {
+    #[serde(rename = "browserTabId")]
+    pub browser_tab_id: i64,
+    #[serde(rename = "watchToken")]
+    pub watch_token: String,
+}
+
+impl WatchSessionTabRequest {
+    pub fn new(browser_tab_id: i64, watch_token: String) -> WatchSessionTabRequest {
+        WatchSessionTabRequest {
+            browser_tab_id,
+            watch_token,
+        }
     }
 }

@@ -44,6 +44,7 @@ import type {
   SystemInfo,
   TelemetryState,
   UpdateAgentSettingsRequest,
+  WatchSessionTabRequest,
 } from '@browseros/claw-api'
 import createClient, { type Client } from 'openapi-fetch'
 import { ApiResponseError } from './errors'
@@ -210,6 +211,30 @@ export class ClawApiClient {
         body: request.updateTelemetryRequest,
       }),
     )
+  }
+
+  async cockpitLive(): Promise<SessionList> {
+    return this.unwrap(
+      await this.client.POST('/api/v1/cockpit/live', { redirect: 'error' }),
+    )
+  }
+
+  async watchSessionTab(
+    sessionId: string,
+    body: WatchSessionTabRequest,
+  ): Promise<void> {
+    const result = await this.client.POST(
+      '/api/v1/sessions/{sessionId}/watch',
+      {
+        params: { path: { sessionId } },
+        body,
+        redirect: 'error',
+        signal: AbortSignal.timeout(6000),
+      },
+    )
+    this.expectSuccess(result)
+    if (result.response.status !== 204)
+      throw new Error('Watch was not confirmed')
   }
 
   async listSessions(request: ListSessionsRequest = {}): Promise<SessionList> {

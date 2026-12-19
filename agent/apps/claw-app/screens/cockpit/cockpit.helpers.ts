@@ -50,6 +50,49 @@ export function formatRelative(ms: number, now: number): string {
   return `${days}d ago`
 }
 
+function cleanProfileName(name = '') {
+  return name
+    .replace(/\s+/gu, ' ')
+    .replace(/[\p{Cc}\p{Bidi_Control}]/gu, '')
+    .trim()
+}
+
+function plainPhrase(text: string) {
+  return { text, prefix: text, name: '', suffix: '' }
+}
+
+/** The server omits the original profile. A different profile can have that same name. */
+export function profilePhrase(displayName?: string) {
+  const name = cleanProfileName(displayName)
+  if (!name) return plainPhrase('In another profile')
+  const namedDefault = name.toLowerCase() === 'default'
+  const prefix = namedDefault ? 'In a profile named' : 'In your'
+  const label = namedDefault ? `‘${name}’` : name
+  const suffix = namedDefault || /\bprofile$/i.test(name) ? '' : 'profile'
+  return {
+    prefix,
+    name: label,
+    suffix,
+    text: [prefix, label, suffix].filter(Boolean).join(' '),
+  }
+}
+
+export function taskProfilePhrase(tabs: SessionBrowserTab[]) {
+  const names = new Set(
+    tabs.flatMap((tab) =>
+      tab.browserProfile ? [cleanProfileName(tab.browserProfile.name)] : [],
+    ),
+  )
+  if (!names.size) return null
+  if (names.size === 1) return profilePhrase(names.values().next().value)
+  return plainPhrase(`In ${names.size} other profiles`)
+}
+
+export function tabProfileClause(tab: SessionBrowserTab | undefined) {
+  if (!tab?.browserProfile) return ''
+  return `, ${profilePhrase(tab.browserProfile.name).text.replace(/^In /, 'in ')}`
+}
+
 export interface LiveSessionCardRecord {
   sessionId: string
   profileId?: string

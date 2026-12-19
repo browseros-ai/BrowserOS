@@ -18,6 +18,8 @@ paths:
     $ref: ./paths/system.yaml#/extensionUpdateReady
   /api/v1/system:
     $ref: ./paths/system.yaml#/info
+  /api/v1/cockpit/live:
+    $ref: ./paths/sessions.yaml#/cockpitLive
   /api/v1/cockpit/stats:
     $ref: ./paths/cockpit.yaml#/stats
   /api/v1/feedback/invitation:
@@ -34,6 +36,8 @@ paths:
     $ref: ./paths/sessions.yaml#/detail
   /api/v1/sessions/{sessionId}/run-source/{dispatchId}:
     $ref: ./paths/sessions.yaml#/runSource
+  /api/v1/sessions/{sessionId}/watch:
+    $ref: ./paths/sessions.yaml#/watch
   /api/v1/sessions/{sessionId}/cancel:
     $ref: ./paths/sessions.yaml#/cancel
   /api/v1/sessions/{sessionId}/help/resolve:
@@ -210,6 +214,8 @@ components:
       $ref: ./schemas/sessions.yaml#/LiveSessionActivityState
     LiveSessionState:
       $ref: ./schemas/sessions.yaml#/LiveSessionState
+    WatchSessionTabRequest:
+      $ref: ./schemas/sessions.yaml#/WatchSessionTabRequest
     SessionBrowserTab:
       $ref: ./schemas/sessions.yaml#/SessionBrowserTab
     SessionTokenUsage:

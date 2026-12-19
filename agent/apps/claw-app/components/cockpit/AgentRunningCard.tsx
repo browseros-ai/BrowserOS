@@ -1,4 +1,5 @@
-import { Eye, Hand, Square } from 'lucide-react'
+import { Eye, Hand, Square, UserRound } from 'lucide-react'
+import { useId } from 'react'
 import { AgentProgress } from '@/components/agents/loading-states/agent-progress'
 import { SiteChip } from '@/components/favicon/SiteChip'
 import { AgentMark } from '@/components/harness/AgentMark'
@@ -12,16 +13,20 @@ import { Card } from '@/components/motion/card'
 import { describeIdleStep, describeLiveStep } from '@/lib/step-sentences'
 import { cn } from '@/lib/utils'
 import type { LiveSessionCardRecord } from '@/screens/cockpit/cockpit.helpers'
-import { helpRequestSite, siteOf } from '@/screens/cockpit/cockpit.helpers'
+import {
+  helpRequestSite,
+  siteOf,
+  taskProfilePhrase,
+} from '@/screens/cockpit/cockpit.helpers'
 import { MiniScreencast } from './MiniScreencast'
-import { TabCountChip } from './TabCountChip'
+import { type GoToTab, TabCountChip } from './TabCountChip'
 
 interface AgentRunningCardProps {
   session: LiveSessionCardRecord
   /** True while the person is in control of this session's page. */
   inControl?: boolean
   /** Brings one of the session's browser tabs to the front. */
-  onGoToTab: (browserTabId: number) => void
+  onGoToTab: GoToTab
   onTakeOver?: () => void
   onStop: () => void
   isFocusPending?: boolean
@@ -55,8 +60,15 @@ export function AgentRunningCard({
 }: AgentRunningCardProps) {
   // browserTabs is sorted by activity, so the first tab is the one in use.
   const tab = session.browserTabs[0]
+  const descriptionId = useId()
   const help = session.helpRequest
   const waiting = help !== undefined
+  const profile = taskProfilePhrase(session.browserTabs)
+  const actionTab =
+    help && !inControl && onTakeOver
+      ? session.browserTabs.find((t) => t.browserTabId === help.browserTabId)
+      : tab
+  const describedBy = actionTab?.browserProfile ? descriptionId : undefined
   // No tool call for a minute: the agent may be thinking or already finished. The card stays
   // until the session ends, but stops claiming the agent is busy.
   const idle = !waiting && !inControl && session.state === 'idle'
@@ -141,10 +153,12 @@ export function AgentRunningCard({
             </>
           ) : null}
         </p>
+        {profile && <ProfileLine id={descriptionId} profile={profile} />}
         <div className="mt-auto flex gap-2 pt-2.5">
           {waiting && !inControl && onTakeOver ? (
             <Button
               size="sm"
+              aria-describedby={describedBy}
               data-take-over={session.sessionId}
               onClick={onTakeOver}
               disabled={isFocusPending}
@@ -157,8 +171,9 @@ export function AgentRunningCard({
             <Button
               size="sm"
               variant="secondary"
+              aria-describedby={describedBy}
               data-watch-browser-tab={tab.browserTabId}
-              onClick={() => onGoToTab(tab.browserTabId)}
+              onClick={(event) => onGoToTab(tab, event)}
               disabled={isFocusPending}
               className="h-[34px] px-3.5 font-semibold text-[13.5px]"
             >
@@ -181,5 +196,38 @@ export function AgentRunningCard({
         </div>
       </div>
     </Card>
+  )
+}
+
+function ProfileLine({
+  id,
+  profile,
+}: {
+  id: string
+  profile: NonNullable<ReturnType<typeof taskProfilePhrase>>
+}) {
+  return (
+    <p
+      id={id}
+      title={profile.text}
+      className="flex min-w-0 items-center gap-1.5 text-[13.5px] text-ink-2"
+    >
+      <span
+        aria-hidden
+        className="grid size-[22px] shrink-0 place-items-center rounded-full border border-border-2 bg-card"
+      >
+        <UserRound className="size-[13px] text-ink-3" />
+      </span>
+      <span className="sr-only">{profile.text}</span>
+      <span aria-hidden className="flex min-w-0 gap-[0.28em] whitespace-nowrap">
+        <span className="shrink-0">{profile.prefix}</span>
+        {profile.name && (
+          <bdi className="min-w-0 truncate font-semibold text-ink">
+            {profile.name}
+          </bdi>
+        )}
+        {profile.suffix && <span className="shrink-0">{profile.suffix}</span>}
+      </span>
+    </p>
   )
 }

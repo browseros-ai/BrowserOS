@@ -146,12 +146,21 @@ impl TargetBindings {
         &self,
         session: &SessionId,
     ) -> AppResult<Option<TargetBinding>> {
+        Ok(self.execution_snapshot(session).await?.0)
+    }
+
+    /// Clearing an explicit binding also advances the revision. A click on an old
+    /// default-profile card must not survive a select and clear in between polls.
+    pub(crate) async fn execution_snapshot(
+        &self,
+        session: &SessionId,
+    ) -> AppResult<(Option<TargetBinding>, u64)> {
         let records = self.records.lock().await;
         let Some(record) = records.record(session) else {
-            return Ok(None);
+            return Ok((None, 0));
         };
         record.require_live()?;
-        Ok(record.binding.clone())
+        Ok((record.binding.clone(), record.revision))
     }
 
     pub(crate) async fn is_stopped(&self, session: &SessionId) -> bool {
@@ -160,6 +169,15 @@ impl TargetBindings {
             .await
             .record(session)
             .is_some_and(|record| record.stopped)
+    }
+
+    /// Live snapshots need only a generation for invalidating clicks after re-selection.
+    /// The saved profile and pin are read when the user clicks Watch.
+    pub(crate) async fn live_revision(&self, session: &SessionId) -> Option<u64> {
+        match self.records.lock().await.record(session) {
+            Some(record) => (!record.stopped).then_some(record.revision),
+            None => Some(0),
+        }
     }
 
     /// The latest successor is a live-map lookup hint, never authority to forget intent.

@@ -47,6 +47,16 @@ function render(node: React.ReactNode, current?: Plan) {
 }
 
 describe('task page and browser profiles', () => {
+  it('keeps blank and repeated profile names readable in the task header', () => {
+    const header = (name: string) =>
+      render(
+        <TaskPageHeader session={{ ...session, browserProfile: { name } }} />,
+      )
+    expect(header(' ')).toContain('In another profile')
+    expect(header('Work profile')).not.toContain('profile profile')
+    expect(header('Default')).toContain('In a profile named ‘Default’')
+  })
+
   it('names the profile a task worked in', () => {
     const html = render(
       <TaskPageHeader
