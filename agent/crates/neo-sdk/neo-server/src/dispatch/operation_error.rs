@@ -255,6 +255,8 @@ error_codes! {
     CDP_ERROR = "cdp_error";
     /// The owner holds the tab (sdk-traces' takeover lock).
     OWNER_HAS_CONTROL = "owner_has_control";
+    /// The working overlay cannot safely yield a pointer target to the agent.
+    OVERLAY_BLOCKED = "overlay_blocked";
     /// A script's own picture (`page.screenshot`, `locator.screenshot`, `page.pdf`) of a tab
     /// that took a host's private fill (protected-fill ruling R46).
     PRIVATE_TAB = "private_tab";

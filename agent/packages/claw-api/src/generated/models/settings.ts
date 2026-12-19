@@ -31,7 +31,7 @@ export interface AgentSettings {
      */
     taskCleanupTipEnabled: boolean;
     /**
-     * Whether a page neo acts on shows that neo is working on it and holds the person's clicks and typing until they take over.
+     * Whether to show working status and Take over on the page. Clicks and typing remain available.
      * @type {boolean}
      * @memberof AgentSettings
      */

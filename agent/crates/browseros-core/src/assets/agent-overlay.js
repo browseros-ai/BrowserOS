@@ -9,10 +9,14 @@
     }
     const key = Symbol.for('browseros.agentOverlay');
     let api = window[key];
-    if (!api) {
+    // The isolated world survives a server update. Retire old listeners without losing
+    // a takeover whose binding notification may still be in flight.
+    const version = 4;
+    if (api?.version !== version) {
+      const previousReply = api?.beat(35000);
+      api?.dispose();
       const ICON = {
         grab: 'M188,76a31.85,31.85,0,0,0-11.21,2,32,32,0,0,0-48.79-11A32,32,0,0,0,76,92v16H68a32,32,0,0,0-32,32v12a92,92,0,0,0,184,0V108A32,32,0,0,0,188,76Zm8,76a68,68,0,0,1-136,0V140a8,8,0,0,1,8-8h8v20a12,12,0,0,0,24,0V92a8,8,0,0,1,16,0v28a12,12,0,0,0,24,0V92a8,8,0,0,1,16,0v28a12,12,0,0,0,24,0V108a8,8,0,0,1,16,0Z',
-        palm: 'M216,104v48a88,88,0,0,1-176,0V64a16,16,0,0,1,32,0v56a8,8,0,0,0,16,0V32a16,16,0,0,1,32,0v80a8,8,0,0,0,16,0V48a16,16,0,0,1,32,0v80.67A48.08,48.08,0,0,0,128,176a8,8,0,0,0,16,0,32,32,0,0,1,32-32,8,8,0,0,0,8-8V104a16,16,0,0,1,32,0Z',
         check: 'M232.49,80.49l-128,128a12,12,0,0,1-17,0l-56-56a12,12,0,1,1,17-17L96,183,215.51,63.51a12,12,0,0,1,17,17Z',
         close: 'M208.49,191.51a12,12,0,0,1-17,17L128,145,64.49,208.49a12,12,0,0,1-17-17L111,128,47.51,64.49a12,12,0,0,1,17-17L128,111l63.51-63.52a12,12,0,0,1,17,17L145,128Z',
       };
@@ -29,16 +33,12 @@
 * { box-sizing: border-box; }
 .layer { position: fixed; inset: 0; pointer-events: none; font: 400 14px/1.3 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Roboto, "Helvetica Neue", Arial, sans-serif;
   color: #fff; -webkit-font-smoothing: antialiased; --out: cubic-bezier(0.16, 1, 0.3, 1); --spring: cubic-bezier(0.34, 1.56, 0.64, 1); }
-/* Hidden from a capture by opacity, not visibility: a hidden shield would let input through. */
 .layer[data-capture="hidden"] { opacity: 0 !important; }
-.shield { position: absolute; inset: 0; pointer-events: none; }
-.layer[data-held="on"] .shield { pointer-events: auto; cursor: default; touch-action: none; }
-.layer[data-yield="on"], .layer[data-yield="on"] * { pointer-events: none !important; }
+.layer[data-capture="hidden"] button:not(:active):not([data-pressed]) { pointer-events: none; }
 .tint { position: absolute; inset: 0; opacity: 0; transition: opacity 0.7s var(--out);
   background: radial-gradient(120% 90% at 50% 50%, transparent 62%, rgba(2,84,236,0.12) 100%), linear-gradient(rgba(2,84,236,0.035), rgba(2,84,236,0.035)); }
 .layer[data-state="working"] .tint { opacity: 1; }
 .layer[data-state="between"] .tint { opacity: 0.6; }
-.layer[data-touch="on"] .tint { opacity: 1; background: radial-gradient(120% 90% at 50% 50%, transparent 40%, rgba(2,84,236,0.24) 100%), linear-gradient(rgba(12,39,66,0.10), rgba(12,39,66,0.10)); }
 .edge { position: absolute; inset: 0; padding: 3px; overflow: hidden; opacity: 0; transform: scale(1.02);
   -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite: xor; mask-composite: exclude;
   transition: opacity 0.6s var(--out), transform 0.8s var(--out); }
@@ -50,7 +50,6 @@
 .layer[data-state="working"] .edge { opacity: 1; transform: none; }
 .layer[data-state="between"] .edge { opacity: 0.6; transform: none; }
 .layer[data-state="between"] .edge i { animation-duration: 8s; }
-.layer[data-touch="on"] .edge i { animation-duration: 1.6s; }
 .layer[data-state="working"] .edge-base, .layer[data-state="between"] .edge-base { opacity: 1; }
 .layer[data-state="finished"] .edge-base { opacity: 1; box-shadow: inset 0 0 0 2px rgba(47,224,140,0.9), inset 0 0 22px rgba(47,224,140,0.18); }
 .layer[data-fade="on"] .edge-base, .layer[data-fade="on"] .island { opacity: 0 !important; transition: opacity 1.2s; }
@@ -60,21 +59,12 @@
   box-shadow: 0 0 0 2px #0254ec, 0 0 0 7px rgba(2,84,236,0.16), 0 0 28px 4px rgba(2,84,236,0.25);
   transition: transform 0.6s cubic-bezier(0.22,1,0.36,1), width 0.6s cubic-bezier(0.22,1,0.36,1), height 0.6s cubic-bezier(0.22,1,0.36,1), opacity 0.4s; }
 .layer[data-state="working"] .ring[data-show="on"] { opacity: 1; }
-.lens { position: absolute; left: 0; top: 0; width: 64px; height: 64px; margin: -32px 0 0 -32px; border-radius: 50%; opacity: 0; scale: 0.6;
-  display: grid; place-items: center; color: #fff; background: rgba(2,84,236,0.55); -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px);
-  box-shadow: 0 0 0 2px rgba(255,255,255,0.95), 0 0 0 8px rgba(2,84,236,0.22), 0 10px 30px -6px rgba(2,22,51,0.5);
-  transition: opacity 0.25s, scale 0.35s var(--spring); }
-.lens svg { width: 24px; height: 24px; }
-.layer[data-touch="on"] .lens { opacity: 1; scale: 1; animation: breathe 1.6s ease-in-out infinite; }
-.ripple { position: absolute; width: 18px; height: 18px; margin: -9px 0 0 -9px; border-radius: 50%; border: 2px solid rgba(255,255,255,0.95);
-  box-shadow: 0 0 0 2px rgba(2,84,236,0.6); animation: ripple 0.7s var(--out) forwards; }
-.island { position: absolute; bottom: 18px; left: 50%; width: min(460px, calc(100% - 32px)); transform: translate(-50%, 150%); opacity: 0;
-  pointer-events: auto; color: #fff; background: rgba(12,39,66,0.9); -webkit-backdrop-filter: blur(18px) saturate(160%); backdrop-filter: blur(18px) saturate(160%);
+.island { position: absolute; bottom: 18px; left: 50%; width: min(460px, calc(100% - 32px)); transform: translateX(-50%);
+  pointer-events: none; color: #fff; background: rgba(12,39,66,0.9); -webkit-backdrop-filter: blur(18px) saturate(160%); backdrop-filter: blur(18px) saturate(160%);
   border: 1px solid rgba(255,255,255,0.12); border-radius: 18px;
   box-shadow: 0 1px 0 rgba(255,255,255,0.14) inset, 0 18px 50px -12px rgba(2,22,51,0.55), 0 0 0 6px rgba(2,84,236,0.10);
-  transition: transform 0.7s var(--spring), opacity 0.4s var(--out), background 0.4s, color 0.4s; }
-.layer[data-state] .island { transform: translate(-50%, 0); opacity: 1; }
-.island[data-nudge="on"] { animation: nudge 0.42s var(--out); }
+  transition: opacity 0.4s var(--out); }
+.layer[data-top] .island { top: 18px; bottom: auto; }
 .row { display: flex; align-items: center; gap: 12px; padding: 10px; }
 .mark { position: relative; width: 36px; height: 36px; flex: none; display: grid; place-items: center; }
 .mark > svg { position: relative; z-index: 1; width: 30px; height: 30px; border-radius: 8px; display: block; }
@@ -93,36 +83,27 @@
   transition: transform 0.45s var(--out), opacity 0.35s, filter 0.35s; }
 .what span[data-at="out"] { transform: translateY(-110%); opacity: 0; filter: blur(3px); }
 .what span[data-at="in"] { transform: translateY(110%); opacity: 0; filter: blur(3px); }
-button { font: inherit; font-size: 13.5px; font-weight: 700; line-height: 1; border-radius: 11px; border: 0; margin: 0; cursor: pointer; white-space: nowrap;
-  padding: 9px 13px; display: inline-flex; align-items: center; gap: 7px; transition: transform 0.15s, background 0.2s; }
-button:active { transform: scale(0.97); }
+button { pointer-events: auto; font: inherit; font-size: 13.5px; font-weight: 700; line-height: 1; border-radius: 11px; border: 0; margin: 0; cursor: pointer; white-space: nowrap;
+  padding: 9px 13px; display: inline-flex; align-items: center; gap: 7px; transition: background 0.2s; }
+button:active { background: rgba(255,255,255,0.24); }
+/* The icon and label are replaced on completion. Keep the native button
+   itself as the press target so a release still produces a click. */
+button * { pointer-events: none; }
 button svg { width: 16px; height: 16px; flex: none; }
 button:focus-visible { outline: 2px solid #7fb4ff; outline-offset: 2px; }
-.ghost { background: rgba(255,255,255,0.10); color: #fff; }
+.ghost { justify-content: center; background: rgba(255,255,255,0.10); color: #fff; }
 .ghost:hover { background: rgba(255,255,255,0.18); }
-.primary { background: #0254ec; color: #fff; }
-.primary:hover { background: #0246c6; }
-.layer[data-state="finished"] .ghost { background: rgba(255,255,255,0.10); color: #fff; }
-.layer[data-touch="on"] .main { display: none; }
-.ask { display: grid; grid-template-rows: 0fr; transition: grid-template-rows 0.5s var(--out); }
-.ask > div { overflow: hidden; }
-.layer[data-touch="on"] .ask { grid-template-rows: 1fr; }
-.ask-inner { padding: 2px 14px 14px 58px; display: grid; gap: 10px; }
-.ask p { margin: 0; font-size: 13.5px; line-height: 1.45; color: rgba(255,255,255,0.78); }
-.actions { display: flex; gap: 8px; flex-wrap: wrap; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @keyframes bloom { 0% { opacity: 0; } 25% { opacity: 1; } 100% { opacity: 0; } }
-@keyframes ripple { from { transform: scale(0.4); opacity: 1; } to { transform: scale(3.4); opacity: 0; } }
-@keyframes breathe { 50% { box-shadow: 0 0 0 2px rgba(255,255,255,0.95), 0 0 0 14px rgba(2,84,236,0.10), 0 10px 30px -6px rgba(2,22,51,0.5); } }
-@keyframes nudge { 0%, 100% { translate: 0 0; } 20% { translate: -7px 0; } 45% { translate: 6px 0; } 70% { translate: -3px 0; } }
-@media (max-width: 560px) { .ask-inner { padding-left: 14px; } .main span { display: none; } }
+/* Equal widths keep the original hit box when Take over becomes Close mid-gesture. */
+@media (min-width: 561px) { .main { min-width: 116px; } }
+@media (max-width: 560px) { .main span { display: none; } }
 @media (prefers-reduced-motion: reduce) {
-  .edge i, .orbit i, .lens, .ripple, .island[data-nudge="on"], .bloom { animation: none !important; }
+  .edge i, .orbit i, .bloom { animation: none !important; }
   .ring, .island, .edge { transition: opacity 0.2s !important; }
 }
 @media (prefers-reduced-transparency: reduce) {
   .island { background: #0c2742; -webkit-backdrop-filter: none; backdrop-filter: none; }
-  .lens { background: #0254ec; -webkit-backdrop-filter: none; backdrop-filter: none; }
 }`;
       const COPY = {
         working: 'BrowserOS neo is working on this page',
@@ -130,34 +111,24 @@ button:focus-visible { outline: 2px solid #7fb4ff; outline-offset: 2px; }
         done: 'Finished. The page is yours.',
         between: 'Working out the next step',
       };
-      const HELD = new Set(['working', 'between']);
-      const SWALLOW = ['click', 'dblclick', 'auxclick', 'contextmenu', 'mousedown', 'mouseup', 'pointerdown', 'pointerup',
-        'pointermove', 'mousemove', 'touchstart', 'touchmove', 'touchend', 'dragstart', 'dragover', 'drop', 'wheel'];
-      const KEYS = ['keydown', 'keypress', 'keyup', 'beforeinput'];
+      const ACTIVE = new Set(['working', 'between']);
       let host = null;
       let layer = null;
       let el = {};
       let state = null;
       let label = '';
-      let yielded = false;
-      // The person took the page over: the overlay is gone and neo's input stays out until the
-      // server has heard it and draws the overlay again with resume.
-      let taken = false;
-      // Catalog actions yield both devices. A Playwright key never lowers the pointer shield.
+      let taken = previousReply?.status === 'person';
+      let queue = previousReply?.events || [];
+      let captureDepth = 0;
+      // Only a dispatch of Tab should skip our button. Overlapping permits expire
+      // independently, even when a cancelled action never calls resumeInput.
       const yields = new Map();
       let yieldSeq = 0;
       const syncYields = () => {
-        yielded = Array.from(yields.values()).some(({ permit }) => !permit || permit.type === 'pointer');
-        sync();
+        const index = Array.from(yields.values()).some(
+          ({ permit }) => permit?.type === 'keydown' && permit.code === 'Tab') ? -1 : 0;
+        if (el.main && el.main.tabIndex !== index) el.main.tabIndex = index;
       };
-      const clearYields = () => {
-        for (const { timer } of yields.values()) clearTimeout(timer);
-        yields.clear();
-        yielded = false;
-      };
-      let captureDepth = 0;
-      let queue = [];
-      let lastReachIn = 0;
       let timers = {};
       const clear = (name) => { clearTimeout(timers[name]); timers[name] = null; };
       const later = (name, ms, fn) => { clear(name); timers[name] = setTimeout(fn, ms); };
@@ -168,14 +139,6 @@ button:focus-visible { outline: 2px solid #7fb4ff; outline-offset: 2px; }
         try {
           if (typeof globalThis.__browserosOverlay === 'function') globalThis.__browserosOverlay(JSON.stringify(entry));
         } catch (_) {}
-      };
-      const held = () => !!layer && HELD.has(state) && !yielded;
-      const sync = () => {
-        if (!layer) return;
-        layer.dataset.state = state;
-        layer.dataset.held = held() ? 'on' : 'off';
-        layer.dataset.yield = yielded ? 'on' : 'off';
-        if (!held()) layer.dataset.touch = 'off';
       };
       const swapText = (text) => {
         const current = el.what.querySelector('span:not([data-at="out"])');
@@ -193,7 +156,11 @@ button:focus-visible { outline: 2px solid #7fb4ff; outline-offset: 2px; }
       const setMain = (text, iconName, handler) => {
         el.main.innerHTML = `${icon(iconName)}<span></span>`;
         el.main.querySelector('span').textContent = text;
-        el.main.onclick = (event) => { if (event.isTrusted) handler(); };
+        el.main.setAttribute('aria-label', text);
+        el.main.onclick = (event) => {
+          event.stopPropagation();
+          if (event.isTrusted && event.button === 0) handler();
+        };
       };
       const setRing = (rect) => {
         if (!rect || !(rect.width > 0) || !(rect.height > 0)) { el.ring.dataset.show = 'off'; return; }
@@ -203,9 +170,8 @@ button:focus-visible { outline: 2px solid #7fb4ff; outline-offset: 2px; }
         el.ring.style.transform = `translate(${rect.x - pad}px, ${rect.y - pad}px)`;
         el.ring.dataset.show = 'on';
       };
-      const releaseTouch = () => { if (layer) layer.dataset.touch = 'off'; };
       const takeOver = (via) => {
-        if (!held() && !(yielded && HELD.has(state))) return;
+        if (!ACTIVE.has(state)) return;
         taken = true;
         emit({ type: 'take-over', via });
         dispose();
@@ -231,44 +197,13 @@ button:focus-visible { outline: 2px solid #7fb4ff; outline-offset: 2px; }
             later('finish', 1400, dispose);
           });
         }
-        sync();
+        layer.dataset.state = state;
       };
-      const spawnRipple = (x, y) => {
-        const ripple = document.createElement('span');
-        ripple.className = 'ripple';
-        ripple.style.left = `${x}px`;
-        ripple.style.top = `${y}px`;
-        layer.append(ripple);
-        setTimeout(() => ripple.remove(), 750);
-      };
-      const onShield = (event) => {
-        if (!event.isTrusted || !layer) return;
-        event.stopPropagation();
-        if (!held()) return;
-        if (event.cancelable) event.preventDefault();
-        const point = event.touches && event.touches[0] ? event.touches[0] : event;
-        if (event.type === 'pointermove' || event.type === 'pointerdown' || event.type === 'touchstart') {
-          el.lens.style.transform = `translate(${point.clientX}px, ${point.clientY}px)`;
-          if (layer.dataset.touch !== 'on') {
-            layer.dataset.touch = 'on';
-            if (Date.now() - lastReachIn > 10000) { lastReachIn = Date.now(); emit({ type: 'reach-in', phase: state }); }
-          }
-          later('touch', 2200, releaseTouch);
-        }
-        if (event.type === 'pointerdown' || event.type === 'touchstart') {
-          spawnRipple(point.clientX, point.clientY);
-          delete el.island.dataset.nudge;
-          void el.island.offsetWidth;
-          el.island.dataset.nudge = 'on';
-        }
-      };
-      const permitsKey = (event) => {
+      // CDP and hardware both produce trusted events. Match only the dispatch
+      // that could invoke a control, never exempt an entire action or text edit.
+      const permitted = (event) => {
         for (const { permit } of yields.values()) {
-          if (!permit) return true;
-          // One dispatchKeyEvent can also produce keypress and beforeinput.
-          if (permit.used && permit.type === 'keydown' &&
-              (event.type === 'keypress' || event.type === 'beforeinput')) return true;
-          if (!permit.used && permit.type === event.type && permit.code === event.code) {
+          if (permit && !permit.used && permit.type === event.type && permit.code === (event.code || (event.key === ' ' ? 'Space' : event.key))) {
             permit.used = true;
             return true;
           }
@@ -276,25 +211,48 @@ button:focus-visible { outline: 2px solid #7fb4ff; outline-offset: 2px; }
         return false;
       };
       const onKey = (event) => {
-        if (!event.isTrusted || !layer || !HELD.has(state) || permitsKey(event)) return;
-        if (event.type === 'keydown' && event.key === 'Escape') {
-          event.preventDefault();
-          event.stopImmediatePropagation();
-          takeOver('esc');
-          return;
-        }
+        if (!event.isTrusted || event.key !== 'Escape' || !ACTIVE.has(state) || permitted(event)) return;
         event.preventDefault();
         event.stopImmediatePropagation();
+        takeOver('esc');
       };
-      const keep = (event) => { event.stopPropagation(); };
-      // The shield's wheel region reaches the compositor only on the commit after its pointer-events
-      // flip back on, so a wheel right after neo's yield could scroll on the compositor thread. A
-      // blocking window listener stays registered for the overlay's life and sends every wheel here.
-      const onWheel = (event) => { if (event.isTrusted && held() && event.cancelable) event.preventDefault(); };
+      const onButtonKey = (event) => {
+        if (event.isTrusted && ['Enter', ' ', 'Space'].includes(event.key) && permitted(event)) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+      };
+      // Another CDP mouse move with buttons=0 clears CSS :active even though
+      // there was no release. Track actual presses until up or cancel, including
+      // a release outside the control. These observers never cancel page input.
+      const presses = new Set();
+      const startPress = (event) => {
+        if (!event.isTrusted) return;
+        presses.add(event.pointerId);
+        el.main.dataset.pressed = '';
+      };
+      const endPress = (event) => {
+        if (event.isTrusted && presses.delete(event.pointerId) && !presses.size) delete el.main.dataset.pressed;
+      };
+      // Both senders hit the same native button. Move only on an actual collision
+      // and keep that edge until another collision, including across heartbeats.
+      const prepare = (points) => {
+        if (taken) return 'person';
+        if (!layer) return 'absent';
+        const overlaps = () => {
+          const r = el.main.getBoundingClientRect();
+          return points.some(({ x, y }) => x >= r.left - 1 && x <= r.right + 1 && y >= r.top - 1 && y <= r.bottom + 1);
+        };
+        if (!overlaps()) return 'clear';
+        if (presses.size || el.main.matches(':active')) return 'busy';
+        layer.toggleAttribute('data-top');
+        if (!overlaps()) return 'moved';
+        layer.toggleAttribute('data-top');
+        return 'busy';
+      };
       const mount = () => {
         host = document.createElement('browseros-agent-overlay');
         host.setAttribute('data-browseros-agent-overlay', '');
-        host.setAttribute('aria-hidden', 'true');
         for (const [name, value] of Object.entries({ all: 'initial', position: 'fixed', inset: '0', 'pointer-events': 'none',
           'z-index': '2147483647', display: 'block', contain: 'strict' })) {
           host.style.setProperty(name, value, 'important');
@@ -313,29 +271,27 @@ button:focus-visible { outline: 2px solid #7fb4ff; outline-offset: 2px; }
         }
         layer = document.createElement('div');
         layer.className = 'layer';
-        layer.innerHTML = `<div class="tint"></div><div class="shield"></div><div class="edge"><i></i></div><div class="edge-base"></div>
-<div class="bloom"></div><div class="ring"></div><div class="lens">${icon('palm')}</div>
-<div class="island"><div class="row"><div class="mark"><span class="orbit"><i></i></span>__BROWSEROS_OVERLAY_MARK__<span class="ok">${icon('check')}</span></div>
-<div class="copy"><div class="who"></div><div class="what"></div></div><button class="ghost main" type="button"></button></div>
-<div class="ask"><div><div class="ask-inner"><p>Clicks and typing here are held while neo works, so you don't bump into each other. Take over to use the page yourself.</p>
-<div class="actions"><button class="primary take" type="button">${icon('grab')}Take over</button><button class="ghost let" type="button">Let neo finish</button></div></div></div></div></div>`;
+        layer.innerHTML = `<div class="tint"></div><div class="edge"><i></i></div><div class="edge-base"></div>
+<div class="bloom"></div><div class="ring"></div>
+<div class="island"><div class="row"><div class="mark" aria-hidden="true"><span class="orbit"><i></i></span>__BROWSEROS_OVERLAY_MARK__<span class="ok">${icon('check')}</span></div>
+<div class="copy" aria-hidden="true"><div class="who"></div><div class="what"></div></div><button class="ghost main" type="button"></button></div></div>`;
         shadow.appendChild(layer);
         el = {
-          shield: layer.querySelector('.shield'), ring: layer.querySelector('.ring'), lens: layer.querySelector('.lens'),
-          island: layer.querySelector('.island'), who: layer.querySelector('.who'), what: layer.querySelector('.what'),
+          ring: layer.querySelector('.ring'), who: layer.querySelector('.who'), what: layer.querySelector('.what'),
           main: layer.querySelector('.main'),
         };
-        for (const type of SWALLOW) el.shield.addEventListener(type, onShield, { passive: false });
-        for (const type of SWALLOW) el.island.addEventListener(type, keep);
-        el.shield.addEventListener('pointerleave', (event) => { if (event.isTrusted) later('touch', 900, releaseTouch); });
-        layer.querySelector('.take').addEventListener('click', (event) => { if (event.isTrusted) takeOver('button'); });
-        layer.querySelector('.let').addEventListener('click', (event) => {
-          if (!event.isTrusted) return;
-          releaseTouch();
-          emit({ type: 'let-finish' });
-        });
-        for (const type of KEYS) window.addEventListener(type, onKey, true);
-        window.addEventListener('wheel', onWheel, { capture: true, passive: false });
+        // Everything else is transparent to hit testing. Contain the entire gesture
+        // here, including events targeted at the icon, without cancelling native focus.
+        for (const type of ['dblclick', 'auxclick', 'contextmenu', 'mousedown', 'mouseup', 'mousemove',
+          'pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'touchstart', 'touchmove', 'touchend', 'touchcancel']) {
+          el.main.addEventListener(type, (event) => event.stopPropagation());
+        }
+        el.main.addEventListener('pointerdown', startPress);
+        window.addEventListener('pointerup', endPress, true);
+        window.addEventListener('pointercancel', endPress, true);
+        el.main.addEventListener('keydown', onButtonKey);
+        el.main.addEventListener('keyup', onButtonKey);
+        window.addEventListener('keydown', onKey, true);
         // Both sit at the maximum z-index, where tree order decides: neo's pointer stays on top.
         const pointer = document.querySelector('browseros-agent-pointer');
         document.documentElement.insertBefore(host, pointer && pointer.parentNode === document.documentElement ? pointer : null);
@@ -343,18 +299,22 @@ button:focus-visible { outline: 2px solid #7fb4ff; outline-offset: 2px; }
       };
       const dispose = () => {
         for (const name of Object.keys(timers)) clear(name);
-        for (const type of KEYS) window.removeEventListener(type, onKey, true);
-        window.removeEventListener('wheel', onWheel, true);
+        window.removeEventListener('keydown', onKey, true);
+        window.removeEventListener('pointerup', endPress, true);
+        window.removeEventListener('pointercancel', endPress, true);
+        presses.clear();
         try { if (host) host.remove(); } catch (_) {}
         host = layer = null;
         el = {};
         state = null;
-        clearYields();
+        for (const { timer } of yields.values()) clearTimeout(timer);
+        yields.clear();
         captureDepth = 0;
       };
       const arm = (expiryMs) => later('expiry', expiryMs || 35000, dispose);
       const drain = () => { const events = queue; queue = []; return events; };
       api = {
+        version, prepare,
         show(command) {
           if (command.phase === 'quiet') { dispose(); return { status: 'disposed', events: drain() }; }
           // A local take over wins until the server has heard it and answers with resume.
@@ -379,8 +339,6 @@ button:focus-visible { outline: 2px solid #7fb4ff; outline-offset: 2px; }
           if (taken) return 'person';
           if (!layer) return 'absent';
           const id = ++yieldSeq;
-          // A yield that is never resumed (its action was cancelled) must not leave the page
-          // unheld: it lapses on its own, long enough for neo to type into a slow page.
           const timer = setTimeout(() => { yields.delete(id); syncYields(); }, expiryMs || 30000);
           yields.set(id, { timer, permit });
           syncYields();
@@ -391,8 +349,7 @@ button:focus-visible { outline: 2px solid #7fb4ff; outline-offset: 2px; }
           clearTimeout(yields.get(id)?.timer);
           yields.delete(id);
           syncYields();
-          // True once the shield is back up; false while another action still holds it down.
-          return !yielded;
+          return yields.size === 0;
         },
         hide() {
           if (!layer) return false;

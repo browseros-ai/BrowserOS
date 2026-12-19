@@ -264,7 +264,7 @@ impl PageHoldService {
         )
         .await;
         // A queued takeover belongs to the session that drew the previous
-        // shield, even when a different session's write drains the event.
+        // overlay, even when a different session's write drains the event.
         self.handle_reply(&page, reply).await;
         if self.takeover.is_some()
             && let Some(hold) = self.holds.lock().await.get_mut(&page)

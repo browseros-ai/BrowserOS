@@ -23,6 +23,7 @@
 import {
   coverMark,
   labelPlainPoint,
+  nestedControlAt,
   notOwnAt,
   ownPress,
   positionPoint,
@@ -229,6 +230,18 @@ export function act(
   } as const
   if (!arm || (!arm.browserMapped && !place.inView)) return measured
   if (arm.expectRect && !sameRect(box, arm.expectRect)) return measured
+  // This includes trials and double-clicks even when request.own does
+  // not permit redirecting a press to a label or wrapper.
+  if (arm.checkNested && !own && !arm.browserMapped) {
+    const nested = nestedControlAt(subject, place.point)
+    if (nested)
+      return coveredReply(
+        world,
+        element,
+        place.point,
+        output.previewNode(nested),
+      )
+  }
   // A transformed frame can map a different clipped centroid, or scale a subpixel
   // local target into view. Rust checked that geometry; events establish its hit.
   const interception = output.arm(

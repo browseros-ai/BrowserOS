@@ -419,13 +419,27 @@ impl ProtocolSession {
     }
 
     pub async fn send_value(&self, method: &str, params: Value) -> Result<Value, CoreError> {
+        self.send_value_on_dispatch(method, &params, || {}).await
+    }
+
+    /// Record owed input cleanup after admission and epoch checks, before
+    /// handing the command to the transport. Its reply may never arrive.
+    pub(crate) async fn send_value_on_dispatch(
+        &self,
+        method: &str,
+        params: &Value,
+        on_dispatch: impl FnOnce(),
+    ) -> Result<Value, CoreError> {
         let session = self.session_id.as_ref();
-        self.dispatch(method, &params, |epoch| match epoch {
-            Some(expected) => {
-                self.connection
-                    .send_at_epoch(expected, method, params.clone(), session)
+        self.dispatch(method, params, |epoch| {
+            on_dispatch();
+            match epoch {
+                Some(expected) => {
+                    self.connection
+                        .send_at_epoch(expected, method, params.clone(), session)
+                }
+                None => self.connection.send(method, params.clone(), session),
             }
-            None => self.connection.send(method, params.clone(), session),
         })
         .await
     }

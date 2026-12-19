@@ -376,10 +376,25 @@ async fn acquire_frame_data(
     // render; a cursor failure keeps the contents and is reported; document identity falls back
     // to capture-local refs.
     let (nodes, cursor_hits, document_id) = tokio::join!(ax_tree, cursor_hits, document_id);
-    let nodes = nodes?.nodes;
+    let mut nodes = nodes?.nodes;
     let (cursor_hits, clipped_text, cursor_error) = match cursor_hits {
-        Ok(scan) => (scan.hits, scan.clipped_text, None),
-        Err(reason) => (HashMap::new(), HashSet::new(), Some(reason)),
+        Ok(scan) => {
+            super::omit_overlay(&mut nodes, &scan.overlay_nodes);
+            (scan.hits, scan.clipped_text, None)
+        }
+        Err(reason) => {
+            // Cursor metadata is optional, but the same scan identifies Neo's
+            // closed shadow tree. Never publish unfiltered refs while it is up.
+            if frame_id.is_none()
+                && crate::overlay::enabled()
+                && !crate::overlay::confirmed_absent(&target.session).await
+            {
+                return Err(CoreError::Message(
+                    "Could not separate page controls from the working overlay. Retry the snapshot.".into(),
+                ));
+            }
+            (HashMap::new(), HashSet::new(), Some(reason))
+        }
     };
     let (document_id, document_outcome) =
         revalidate_document_after_acquisition(root_session, frame_id.as_ref(), document_id, budget)

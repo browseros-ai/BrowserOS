@@ -19,12 +19,14 @@
       window.hovered = false
       window.heldClicks = 0
       window.arrowKeys = 0
-      window.shieldedKeys = 0
+      window.edits = []
+      for (const type of ['beforeinput', 'input']) {
+        document.getElementById('search').addEventListener(type, event => {
+          window.edits.push([type, event.isTrusted, event.data])
+        })
+      }
       document.addEventListener('keydown', event => {
         if (event.key === 'ArrowLeft') window.arrowKeys += 1
-        if (document.elementFromPoint(140, 150)?.matches('browseros-agent-overlay')) {
-          window.shieldedKeys += 1
-        }
       })
       document.getElementById('cart').addEventListener('mouseenter', () => {
         window.hovered = true

@@ -53,7 +53,7 @@ pub(super) async fn begin(call: &ToolCall) -> Result<(), String> {
             hint.and_then(|hint| hint.rect),
         )
         .await?;
-    // Drawing the shield can deliver a takeover that arrived during setup.
+    // Drawing the overlay can deliver a takeover that arrived during setup.
     if embedded {
         let info = call
             .page_snapshot

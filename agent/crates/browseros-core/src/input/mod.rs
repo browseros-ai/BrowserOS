@@ -257,6 +257,7 @@ impl Input {
                     {
                         pointer.click_effect(&session, Point { x, y }).await;
                     }
+                    self.clear_overlay(&session, &[Point { x, y }]).await?;
                     let at = self.dispatch_point(&session, Point { x, y }).await;
                     let opts = self.dispatch_options(&session, opts).await;
                     dispatch_click_with_options(&session, at.x, at.y, opts, 0).await
@@ -275,6 +276,7 @@ impl Input {
                         .move_to(&session, PointerAction::Hover, Point { x, y })
                         .await;
                 }
+                self.clear_overlay(&session, &[Point { x, y }]).await?;
                 let at = self.dispatch_point(&session, Point { x, y }).await;
                 dispatch_hover(&session, at.x, at.y).await
             })
@@ -288,6 +290,7 @@ impl Input {
             self.with_page_session_retry(|session| {
                 let text = text.to_string();
                 async move {
+                    self.clear_overlay(&session, &[Point { x, y }]).await?;
                     let at = self.dispatch_point(&session, Point { x, y }).await;
                     dispatch_click(&session, at.x, at.y, MouseButton::Left, 1, 0).await?;
                     if clear {
@@ -304,6 +307,7 @@ impl Input {
     pub async fn drag_at(&self, from: Point, to: Point) -> Result<(), CoreError> {
         self.held(Box::pin(async {
             self.with_page_session_retry(|session| async move {
+                self.clear_overlay(&session, &[from, to]).await?;
                 let from = self.dispatch_point(&session, from).await;
                 let to = self.dispatch_point(&session, to).await;
                 dispatch_drag(&session, from, to).await
@@ -342,13 +346,11 @@ impl Input {
         target: InputTarget,
     ) -> Result<Point, CoreError> {
         scroll_into_view(session, target.backend_node_id).await;
-        let mut point = get_element_center(session, target.backend_node_id).await?;
-        self.check_click_point(session, &target, point).await?;
+        let mut point = self.checked_center(session, &target).await?;
         if let Some(pointer) = self.drawing_pointer().await
             && pointer.move_to(session, PointerAction::Hover, point).await
         {
-            point = get_element_center(session, target.backend_node_id).await?;
-            self.check_click_point(session, &target, point).await?;
+            point = self.checked_center(session, &target).await?;
         }
         let at = self.dispatch_point(session, point).await;
         dispatch_hover(session, at.x, at.y).await?;
@@ -557,14 +559,20 @@ impl Input {
             }
             scroll_into_view(&source.session, source.backend_node_id).await;
             scroll_into_view(&target.session, target.backend_node_id).await;
-            let from = get_element_center(&source.session, source.backend_node_id).await?;
-            let to = get_element_center(&target.session, target.backend_node_id).await?;
-            dispatch_drag(
-                &source.session,
-                self.dispatch_point(&source.session, from).await,
-                self.dispatch_point(&source.session, to).await,
-            )
-            .await?;
+            let session = &source.session;
+            let nodes = [source.backend_node_id, target.backend_node_id];
+            let [start, _] = self.drag_endpoints(session, nodes).await?;
+            let at = self.dispatch_point(session, start).await;
+            dispatch_hover(session, at.x, at.y).await?;
+            // A mouseenter handler can move the source or cover either end.
+            // Recheck both documents and local hits before taking the button.
+            let [from, to] = self.drag_endpoints(session, nodes).await?;
+            if from != start {
+                return Err(CoreError::ClickPointUnavailable(
+                    "The drag source moved before the press.".into(),
+                ));
+            }
+            mouse::drag_at_rest(session, at, self.dispatch_point(session, to).await).await?;
             Ok(DragResult { from, to })
         }))
         .await
@@ -705,7 +713,7 @@ impl Input {
         Some(TargetHint { name, rect })
     }
 
-    /// Lowers the working overlay's shield for one input action; see `crate::overlay`.
+    /// Checks local takeover before one input action; see `crate::overlay`.
     async fn held<T>(
         &self,
         action: impl std::future::Future<Output = Result<T, CoreError>>,
@@ -740,19 +748,32 @@ impl Input {
         }
     }
 
-    async fn check_click_point(
+    async fn clear_overlay(
+        &self,
+        session: &ProtocolSession,
+        points: &[Point],
+    ) -> Result<(), CoreError> {
+        if overlay::enabled() {
+            overlay::prepare_pointer(session, points).await?;
+        }
+        Ok(())
+    }
+
+    async fn checked_center(
         &self,
         session: &ProtocolSession,
         target: &InputTarget,
-        point: Point,
-    ) -> Result<(), CoreError> {
+    ) -> Result<Point, CoreError> {
+        let [point] = self
+            .checked_centers(session, [target.backend_node_id])
+            .await?;
         match click_blocker_at_point(session, target.backend_node_id, point).await {
             Ok(Some(blocker)) => Err(CoreError::ElementCovered {
                 target: Box::new(target.error_target.clone()),
                 blocker,
                 blocker_ref: None,
             }),
-            Ok(None) | Err(_) => Ok(()),
+            Ok(None) | Err(_) => Ok(point),
         }
     }
 
@@ -954,6 +975,8 @@ mod tests {
         check_state: Value,
         /// The check state a mouse press leaves behind, for controls the click toggles.
         check_state_after_click: Option<Value>,
+        /// The browser receives this key down but never acknowledges it.
+        stall_key_down: Option<&'static str>,
         /// The held move (counting from 1) that never gets an answer, to cancel a drag mid-way.
         stall_held_move: Option<usize>,
         /// The held move (counting from 1) that the browser rejects, to fail a drag mid-way.
@@ -1193,6 +1216,14 @@ mod tests {
                         }
                     }
                     "Runtime.callFunctionOn" => self.call_function(params),
+                    "Input.dispatchKeyEvent"
+                        if params["type"] == "keyDown"
+                            && self.state.lock().is_ok_and(|state| {
+                                state.stall_key_down.is_some_and(|key| params["key"] == key)
+                            }) =>
+                    {
+                        std::future::pending().await
+                    }
                     "Input.insertText" => {
                         if let Ok(mut state) = self.state.lock() {
                             let typed = params["text"].as_str().unwrap_or_default();
@@ -1453,6 +1484,7 @@ mod tests {
                 tab_target: "target-1",
                 check_state: Value::Null,
                 check_state_after_click: None,
+                stall_key_down: None,
                 stall_held_move: None,
                 fail_held_move: None,
                 held_moves: 0,
@@ -2544,7 +2576,34 @@ mod tests {
         Ok(())
     }
 
-    /// The calls a drag's cleanup task sends, once it has had a moment to run.
+    #[tokio::test]
+    async fn cancelling_a_combo_releases_only_dispatched_keys_in_reverse() -> Result<(), CoreError>
+    {
+        let (connection, input, _) = input_harness(HitTestResponse::Clear).await?;
+        connection.configure(|state| state.stall_key_down = Some("Shift"))?;
+        connection.take_calls()?;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), input.press("Control+Shift+A"))
+                .await
+                .is_err()
+        );
+        let calls = cleanup_calls(&connection).await?;
+        let keys: Vec<_> = sent(&calls, "Input.dispatchKeyEvent")
+            .map(|event| json!([event["type"], event["key"]]))
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                json!(["keyDown", "Control"]),
+                json!(["keyDown", "Shift"]),
+                json!(["keyUp", "Shift"]),
+                json!(["keyUp", "Control"]),
+            ]
+        );
+        Ok(())
+    }
+
+    /// The calls an input cleanup task sends, once it has had a moment to run.
     async fn cleanup_calls(connection: &HarnessConnection) -> Result<Vec<TestCall>, CoreError> {
         tokio::time::sleep(Duration::from_millis(50)).await;
         connection.take_calls()

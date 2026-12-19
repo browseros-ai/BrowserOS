@@ -83,6 +83,7 @@ pub fn modifier_bitmask(modifiers: &[String]) -> i64 {
 }
 
 pub async fn type_text(session: &ProtocolSession, text: &str) -> Result<(), CoreError> {
+    let mut keys = PressedKeys::new(session);
     for ch in text.chars() {
         let is_newline = ch == '\n';
         let key = if is_newline {
@@ -91,35 +92,20 @@ pub async fn type_text(session: &ProtocolSession, text: &str) -> Result<(), Core
             ch.to_string()
         };
         let info = get_key_info(&key);
-        dispatch_key(
-            session,
-            json!({
-                "type": "keyDown",
-                "key": key,
-                "code": info.code,
-                "windowsVirtualKeyCode": info.key_code
-            }),
-        )
+        keys.dispatch(json!({
+            "type": "keyDown",
+            "key": key,
+            "code": info.code,
+            "windowsVirtualKeyCode": info.key_code
+        }))
         .await?;
-        dispatch_key(
-            session,
-            json!({
-                "type": "char",
-                "text": if is_newline { "\r".to_string() } else { ch.to_string() },
-                "key": key
-            }),
-        )
+        keys.dispatch(json!({
+            "type": "char",
+            "text": if is_newline { "\r".to_string() } else { ch.to_string() },
+            "key": key
+        }))
         .await?;
-        dispatch_key(
-            session,
-            json!({
-                "type": "keyUp",
-                "key": key,
-                "code": info.code,
-                "windowsVirtualKeyCode": info.key_code
-            }),
-        )
-        .await?;
+        keys.release().await?;
     }
     Ok(())
 }
@@ -135,48 +121,24 @@ pub async fn insert_text(session: &ProtocolSession, text: &str) -> Result<(), Co
 }
 
 pub async fn clear_field(session: &ProtocolSession) -> Result<(), CoreError> {
-    dispatch_key(
-        session,
-        json!({
-            "type": "keyDown",
-            "key": "a",
-            "code": "KeyA",
-            "modifiers": PLATFORM_MODIFIER,
-            "windowsVirtualKeyCode": 65
-        }),
-    )
+    let mut keys = PressedKeys::new(session);
+    keys.dispatch(json!({
+        "type": "keyDown",
+        "key": "a",
+        "code": "KeyA",
+        "modifiers": PLATFORM_MODIFIER,
+        "windowsVirtualKeyCode": 65
+    }))
     .await?;
-    dispatch_key(
-        session,
-        json!({
-            "type": "keyUp",
-            "key": "a",
-            "code": "KeyA",
-            "modifiers": PLATFORM_MODIFIER,
-            "windowsVirtualKeyCode": 65
-        }),
-    )
+    keys.release().await?;
+    keys.dispatch(json!({
+        "type": "keyDown",
+        "key": "Backspace",
+        "code": "Backspace",
+        "windowsVirtualKeyCode": 8
+    }))
     .await?;
-    dispatch_key(
-        session,
-        json!({
-            "type": "keyDown",
-            "key": "Backspace",
-            "code": "Backspace",
-            "windowsVirtualKeyCode": 8
-        }),
-    )
-    .await?;
-    dispatch_key(
-        session,
-        json!({
-            "type": "keyUp",
-            "key": "Backspace",
-            "code": "Backspace",
-            "windowsVirtualKeyCode": 8
-        }),
-    )
-    .await
+    keys.release().await
 }
 
 pub async fn press_combo(session: &ProtocolSession, key: &str) -> Result<(), CoreError> {
@@ -192,18 +154,16 @@ pub async fn press_combo(session: &ProtocolSession, key: &str) -> Result<(), Cor
         validate_key(modifier)?;
     }
 
+    let mut keys = PressedKeys::new(session);
     let bitmask = modifier_bitmask(&modifiers);
     for modifier in &modifiers {
         let info = get_key_info(modifier);
-        dispatch_key(
-            session,
-            json!({
-                "type": "keyDown",
-                "key": modifier,
-                "code": info.code,
-                "windowsVirtualKeyCode": info.key_code
-            }),
-        )
+        keys.dispatch(json!({
+            "type": "keyDown",
+            "key": modifier,
+            "code": info.code,
+            "windowsVirtualKeyCode": info.key_code
+        }))
         .await?;
     }
 
@@ -227,34 +187,8 @@ pub async fn press_combo(session: &ProtocolSession, key: &str) -> Result<(), Cor
     if !text.is_empty() {
         key_down.insert("text".to_string(), Value::String(text));
     }
-    dispatch_key(session, Value::Object(key_down)).await?;
-
-    dispatch_key(
-        session,
-        json!({
-            "type": "keyUp",
-            "key": main_key,
-            "code": main_info.code,
-            "modifiers": bitmask,
-            "windowsVirtualKeyCode": main_info.key_code
-        }),
-    )
-    .await?;
-
-    for modifier in modifiers.iter().rev() {
-        let info = get_key_info(modifier);
-        dispatch_key(
-            session,
-            json!({
-                "type": "keyUp",
-                "key": modifier,
-                "code": info.code,
-                "windowsVirtualKeyCode": info.key_code
-            }),
-        )
-        .await?;
-    }
-    Ok(())
+    keys.dispatch(Value::Object(key_down)).await?;
+    keys.release().await
 }
 
 #[derive(Debug)]
@@ -306,10 +240,74 @@ fn get_char_text(key: &str) -> String {
     }
 }
 
-async fn dispatch_key(session: &ProtocolSession, params: Value) -> Result<(), CoreError> {
-    let params = strip_nulls(params);
-    let _: Value = session.send("Input.dispatchKeyEvent", params).await?;
-    Ok(())
+const KEY_EVENT: &str = "Input.dispatchKeyEvent";
+
+/// A catalog gesture owns the keys it put down. Normal releases keep the
+/// overlay shortcut permit. A takeover or cancelled future can only unwind
+/// already dispatched keys, in reverse order, on the original CDP session.
+struct PressedKeys<'a> {
+    session: &'a ProtocolSession,
+    cleanup: ProtocolSession,
+    releases: Vec<Value>,
+}
+
+impl<'a> PressedKeys<'a> {
+    fn new(session: &'a ProtocolSession) -> Self {
+        Self {
+            session,
+            cleanup: session.cancellation_endpoint(),
+            releases: Vec::new(),
+        }
+    }
+
+    async fn dispatch(&mut self, params: Value) -> Result<(), CoreError> {
+        let params = strip_nulls(params);
+        let session = self.session;
+        let send =
+            session.send_value_on_dispatch(KEY_EVENT, &params, || match params["type"].as_str() {
+                Some("keyDown") => {
+                    let mut up = params.clone();
+                    up["type"] = json!("keyUp");
+                    if let Some(fields) = up.as_object_mut() {
+                        fields.remove("text");
+                    }
+                    self.releases.push(up);
+                }
+                Some("keyUp") => {
+                    self.releases.pop();
+                }
+                _ => {}
+            });
+        Box::pin(crate::overlay::with_cdp_input(
+            session, KEY_EVENT, &params, send,
+        ))
+        .await?;
+        Ok(())
+    }
+
+    async fn release(&mut self) -> Result<(), CoreError> {
+        while let Some(up) = self.releases.last().cloned() {
+            self.dispatch(up).await?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PressedKeys<'_> {
+    fn drop(&mut self) {
+        if self.releases.is_empty() {
+            return;
+        }
+        let endpoint = self.cleanup.clone();
+        let releases = std::mem::take(&mut self.releases);
+        tokio::spawn(async move {
+            for up in releases.into_iter().rev() {
+                if let Err(error) = endpoint.send_value(KEY_EVENT, up).await {
+                    tracing::debug!(%error, "could not release a key after interrupted input");
+                }
+            }
+        });
+    }
 }
 
 fn strip_nulls(value: Value) -> Value {

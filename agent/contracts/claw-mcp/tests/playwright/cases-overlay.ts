@@ -2,6 +2,7 @@ import { expect } from 'bun:test'
 import assert from 'node:assert/strict'
 import { apiGet, expectOk, waitUntil } from '../helpers'
 import type { McpSession, McpToolResult } from '../mcp-client'
+import { coverPageButton, exercisePage, waitForClose } from '../overlay-input'
 import { Person } from '../person'
 import type { CaseContext, ContractCase } from './cases'
 import { runValue } from './sdk-helpers'
@@ -32,11 +33,11 @@ export async function waitForTakeover(
   }, 'the cockpit to show the held tab')
 }
 
-function expectRefusal(result: McpToolResult) {
+function expectRefusal(result: McpToolResult, code = 'owner_has_control') {
   expect(result.isError).toBe(true)
   expect(result.structuredContent?.error).toMatchObject({
     owner: 'host',
-    code: 'owner_has_control',
+    code,
   })
 }
 
@@ -68,7 +69,7 @@ export const overlayCases: ContractCase[] = [
             await person.press('Escape', 27)
             await waitUntil(
               () => person.read<boolean>(`!${overlay}`),
-              'shield removed',
+              'overlay removed',
             )
             if (tab === pages[0].tab) await waitForTakeover(ctx, owner, tab)
           }
@@ -165,67 +166,296 @@ export const overlayCases: ContractCase[] = [
     },
   },
   ...([false, true] as const).map(
-    (takeover): ContractCase => ({
-      name: `playwright overlay: delayed typing ${takeover ? 'stops on takeover' : 'holds trusted clicks and keys'}`,
+    (trial): ContractCase => ({
+      name: `playwright overlay: a person can edit during a 60-step ${trial ? 'trial' : 'click'} approach`,
       async run(ctx) {
-        const owner = await ctx.openSession('typing')
         const url = ctx.fixture(
-          `/overlay-hold.html?type=${crypto.randomUUID()}`,
+          `/overlay-hold.html?move=${crypto.randomUUID()}`,
         )
-        const tab = await ctx.openPage(url, owner)
+        const tab = await ctx.openPage(url)
         const person = await Person.on(ctx, url)
-        const value = "document.querySelector('#search').value"
-        const pending = owner.callTool('run', {
-          code: `const p=${target(tab)};
-            await p.locator('#search').click();
-            await p.keyboard.type('abcdefghij', {delay: 250});`,
+        await person.read(
+          `window.moves = 0; document.onmousemove = e => { if (e.isTrusted) window.moves++ }`,
+        )
+        // One locator call. A separate mouse.move would miss the interval when
+        // Playwright used to intercept the first trusted press from either client.
+        const pending = ctx.mcp.callTool('run', {
+          code: `const p = ${target(tab)};
+            await p.locator('#cart').click({ steps: 60, trial: ${trial} });
+            await p.locator('#search').fill('continued');`,
         })
         try {
           await waitUntil(
-            () => person.read<boolean>(`${value}.length > 0`),
-            'first character',
+            () => person.read<boolean>(`window.moves >= 3 && !!${overlay}`),
+            'the approach',
+            { intervalMs: 3 },
           )
-          await person.press('ArrowLeft', 37)
-          await person.click(140, 150)
-          const partial = await person.read<string>(value)
-          expect(partial.length).toBeLessThan(10)
+          await person.click(140, 235)
           expect(
-            await person.read('[window.arrowKeys, window.clicks]'),
-          ).toEqual([0, 0])
-          if (takeover) {
-            await person.press('Escape', 27)
-            await waitForTakeover(ctx, owner, tab)
-            const atTakeover = await person.read<string>(value)
-            expect(atTakeover.length).toBeLessThan(10)
-            expectRefusal(await pending)
-            expect(await person.read(value)).toEqual(atTakeover)
-            expectRefusal(await navigate(ctx, owner, tab))
-          } else {
-            expectOk(await pending)
-            expect(await person.read(value)).toBe('abcdefghij')
-            expect(await person.read('window.shieldedKeys')).toBe(10)
-            expectOk(
-              await owner.callTool('run', {
-                code: `const p = ${target(tab)};
-                await p.keyboard.press('ArrowLeft');
-                await p.keyboard.insertText('é');
-                await p.keyboard.press('Escape');`,
-              }),
-            )
-            expect(
-              await person.read(`[window.arrowKeys, ${value}, !!${overlay}]`),
-            ).toEqual([1, 'abcdefghiéj', true])
-          }
+            await person.read('[document.activeElement.id, window.pageClicks]'),
+          ).toEqual(['search', 1])
+          await person.send('Input.insertText', { text: 'd' })
+          expect(await person.read('document.activeElement.value')).toBe('d')
+          expect(await person.read<number>('window.moves')).toBeLessThan(60)
+          expectOk(await pending)
+          expect(
+            await person.read(
+              '[window.clicks, window.pageClicks, document.querySelector("#search").value]',
+            ),
+          ).toEqual([trial ? 0 : 1, trial ? 1 : 2, 'continued'])
         } finally {
           person.close()
-          await owner.close()
           await Promise.allSettled([pending])
         }
       },
     }),
   ),
   {
-    name: 'playwright overlay: script input lands, captures omit the shield, human input resumes after grace',
+    name: 'playwright overlay: a nested action revealed during approach never gets the press',
+    async run(ctx) {
+      const url = ctx.fixture(
+        `/overlay-hold.html?nested=${crypto.randomUUID()}`,
+      )
+      const tab = await ctx.openPage(url)
+      const person = await Person.on(ctx, url)
+      try {
+        await person.read(`
+          window.moves = 0
+          window.otherClicks = 0
+          document.onmousemove = () => {
+            if (++window.moves !== 3) return
+            const other = document.createElement('button')
+            other.textContent = 'Buy now'
+            other.style = 'position:absolute;inset:0'
+            other.onclick = () => window.otherClicks++
+            document.getElementById('cart').append(other)
+          }`)
+        const result = await ctx.mcp.callTool('run', {
+          code: `await ${target(tab)}.locator('#cart').click({steps: 60, timeout: 3500})`,
+        })
+        // A safe retry may find another point on the cart, or report a cover.
+        expect(
+          await person.read('!!document.querySelector("#cart button")'),
+        ).toBe(true)
+        expect(
+          await person.read('[window.otherClicks, window.clicks]'),
+        ).toEqual([0, result.isError ? 0 : 1])
+      } finally {
+        person.close()
+      }
+    },
+  },
+  ...(
+    [
+      {
+        method: 'dblclick',
+        options: '',
+        name: 'double-click after default movement',
+      },
+      {
+        method: 'dblclick',
+        options: 'steps: 60,',
+        name: 'double-click after 60 moves',
+      },
+      {
+        method: 'dblclick',
+        options: 'trial: true,',
+        name: 'trial double-click',
+      },
+      { method: 'click', options: 'trial: true,', name: 'trial click' },
+    ] as const
+  ).map(
+    ({ method, options, name }): ContractCase => ({
+      name: `playwright overlay: ${name} refuses a nested action`,
+      async run(ctx) {
+        const url = ctx.fixture(
+          `/overlay-hold.html?card=${crypto.randomUUID()}`,
+        )
+        const tab = await ctx.openPage(url)
+        const person = await Person.on(ctx, url)
+        try {
+          await person.read(`(() => {
+            const card = document.createElement('div')
+            card.id = 'cart'
+            card.setAttribute('role', 'button')
+            card.textContent = 'Open item'
+            document.querySelector('#cart').replaceWith(card)
+            window.presses = 0
+            card.onmouseenter = () => {
+              const other = document.createElement('button')
+              other.style = 'position:absolute;inset:0'
+              other.textContent = 'Other'
+              other.onpointerdown = () => window.presses++
+              card.append(other)
+            }
+          })()`)
+          const result = await ctx.mcp.callTool('run', {
+            code: `await ${target(tab)}.locator('#cart').${method}({${options} timeout: 2500})`,
+          })
+          expect(
+            await person.read(
+              '[!!document.querySelector("#cart button"), window.presses, window.pageClicks]',
+            ),
+          ).toEqual([true, 0, 0])
+          expect(result.isError).toBe(true)
+        } finally {
+          person.close()
+        }
+      },
+    }),
+  ),
+  {
+    name: 'playwright overlay: input lands during active work and the same run continues',
+    async run(ctx) {
+      const url = ctx.fixture(`/overlay-hold.html?edit=${crypto.randomUUID()}`)
+      const tab = await ctx.openPage(url)
+      const person = await Person.on(ctx, url)
+      await person.read(
+        'window.moves = 0; document.onmousemove = () => window.moves++',
+      )
+      const pending = ctx.mcp.callTool('run', {
+        code: `const p = ${target(tab)};
+          await p.mouse.move(440, 250, {steps: 120});
+          await p.waitForFunction(() => document.querySelector('#search').value === 'd');
+          await p.locator('#cart').click();`,
+      })
+      try {
+        await waitUntil(
+          () => person.read<boolean>(`window.moves >= 3 && !!${overlay}`),
+          'agent movement',
+          { intervalMs: 5 },
+        )
+        await exercisePage(person)
+        expectOk(await pending)
+        expect(await person.read('window.clicks')).toBe(2)
+        const response = await apiGet(
+          ctx.server,
+          '/api/v1/sessions?status=live',
+        )
+        const { items } = (await response.json()) as {
+          items: Array<{ sessionId: string; live?: { helpRequest?: unknown } }>
+        }
+        const current = items.find((row) => row.sessionId === ctx.mcp.sessionId)
+        assert(current && !current.live?.helpRequest)
+      } finally {
+        person.close()
+        await Promise.allSettled([pending])
+      }
+    },
+  },
+  {
+    name: 'playwright overlay: preparation failure blocks a direct click until absence is confirmed',
+    async run(ctx) {
+      const url = ctx.fixture(`/overlay-hold.html?fault=${crypto.randomUUID()}`)
+      const tab = await ctx.openPage(url)
+      const person = await Person.on(ctx, url)
+      try {
+        expectOk(await ctx.mcp.callTool('run', { code: click(tab) }))
+        const { x, y } = await coverPageButton(person)
+        const direct = () =>
+          ctx.mcp.callTool('run', {
+            code: `await ${target(tab)}.mouse.click(${x},${y})`,
+          })
+        await person.injectOverlayFault(
+          "api.prepare = () => { throw Error('failed preparation') }",
+        )
+        expectRefusal(await direct(), 'overlay_blocked')
+        expect(await person.read(`[!!${overlay}, window.behind]`)).toEqual([
+          true,
+          0,
+        ])
+        await person.injectOverlayFault(
+          "api.prepare = () => { api.dispose(); throw Error('removed') }",
+        )
+        expectOk(await direct())
+        expect(await person.read('window.behind')).toBe(1)
+      } finally {
+        person.close()
+      }
+    },
+  },
+  {
+    name: 'playwright overlay: locator and direct presses clear Take over, the person can still use it',
+    async run(ctx) {
+      const owner = await ctx.openSession('control')
+      const url = ctx.fixture(
+        `/overlay-hold.html?control=${crypto.randomUUID()}`,
+      )
+      const tab = await ctx.openPage(url, owner)
+      const person = await Person.on(ctx, url)
+      try {
+        expectOk(await owner.callTool('run', { code: click(tab) }))
+        const bottom = await coverPageButton(person)
+        expectOk(
+          await owner.callTool('run', {
+            code: `await ${target(tab)}.locator('#behind').click()`,
+          }),
+        )
+        const top = await coverPageButton(person)
+        expect(top.y).toBeLessThan(bottom.y)
+        expectOk(
+          await owner.callTool('run', {
+            code: `await ${target(tab)}.mouse.click(${top.x},${top.y})`,
+          }),
+        )
+        expect(await coverPageButton(person)).toEqual(bottom)
+        expect(await person.read('[window.behind, window.pageClicks]')).toEqual(
+          [2, 3],
+        )
+        // A CDP move with buttons=0 can clear :active before the person lets
+        // go. Even then the in-flight gesture owns this point through release.
+        await person.whilePressed(bottom, async () => {
+          const collision = await owner.callTool('run', {
+            code: `await ${target(tab)}.mouse.click(${bottom.x},${bottom.y})`,
+          })
+          expectRefusal(collision, 'overlay_blocked')
+          expect(await person.read(`!!${overlay}`)).toBe(true)
+        })
+        await waitForTakeover(ctx, owner, tab)
+        expect(await person.read('[window.behind, window.pageClicks]')).toEqual(
+          [2, 3],
+        )
+        expectRefusal(await owner.callTool('run', { code: click(tab) }))
+      } finally {
+        person.close()
+        await owner.close()
+      }
+    },
+  },
+  {
+    name: 'playwright overlay: delayed typing stops on explicit takeover',
+    async run(ctx) {
+      const owner = await ctx.openSession('typing')
+      const url = ctx.fixture(`/overlay-hold.html?type=${crypto.randomUUID()}`)
+      const tab = await ctx.openPage(url, owner)
+      const person = await Person.on(ctx, url)
+      const value = "document.querySelector('#search').value"
+      const pending = owner.callTool('run', {
+        code: `const p=${target(tab)};
+          await p.locator('#search').click();
+          await p.keyboard.type('abcdefghij', {delay: 250});`,
+      })
+      try {
+        await waitUntil(
+          () => person.read<boolean>(`${value}.length > 0`),
+          'first character',
+        )
+        await person.press('Escape', 27)
+        await waitForTakeover(ctx, owner, tab)
+        const atTakeover = await person.read<string>(value)
+        expect(atTakeover.length).toBeLessThan(10)
+        expectRefusal(await pending)
+        expect(await person.read(value)).toEqual(atTakeover)
+        expectRefusal(await navigate(ctx, owner, tab))
+      } finally {
+        person.close()
+        await owner.close()
+        await Promise.allSettled([pending])
+      }
+    },
+  },
+  {
+    name: 'playwright overlay: agent keys, clean captures and person input before and after grace',
     async run(ctx) {
       const url = ctx.fixture(`/overlay-hold.html?run=${crypto.randomUUID()}`)
       const tab = await ctx.openPage(url)
@@ -249,6 +479,9 @@ export const overlayCases: ContractCase[] = [
            await cart.click();
            await p.locator('#search').click();
            await p.keyboard.type('boots');
+           await p.keyboard.press('ArrowLeft');
+           await p.keyboard.insertText('é');
+           await p.keyboard.press('Escape');
            const snapshot = await p.ariaSnapshot();
            const png = await p.screenshot({ clip: ${JSON.stringify(overlayEdge)} });
            return { hovered, snapshot, corner: png.toString('base64') };`,
@@ -260,14 +493,26 @@ export const overlayCases: ContractCase[] = [
         expect(JSON.stringify(result)).not.toMatch(
           /Take over|working on this page|Let neo finish|browseros-agent-overlay/i,
         )
-        const held = await corner()
+        // The first frame after the agent's screenshot can still show the
+        // hidden overlay. Wait for the edge to repaint before sampling it.
+        // The independent post-grace capture below still checks both images.
+        assert(result && typeof result === 'object' && 'corner' in result)
+        let held: unknown
+        await waitUntil(
+          async () => {
+            held = await corner()
+            return held !== result.corner
+          },
+          'the working edge to repaint after capture',
+          { timeoutMs: 3000 },
+        )
         await person.press('ArrowLeft', 37)
         await person.click(140, 150)
         const state = () =>
           person.read(
             '[window.heldClicks, window.clicks, window.arrowKeys, document.querySelector("#search").value]',
           )
-        expect(await state()).toEqual([1, 1, 0, 'boots'])
+        expect(await state()).toEqual([2, 2, 2, 'bootés'])
         await waitUntil(
           () => person.read<boolean>(`!${overlay}`),
           'the hold to expire',
@@ -281,14 +526,66 @@ export const overlayCases: ContractCase[] = [
         expect(result).toMatchObject({ corner: clear })
         await person.press('ArrowLeft', 37)
         await person.click(140, 150)
-        expect(await state()).toEqual([1, 2, 1, 'boots'])
+        expect(await state()).toEqual([2, 3, 3, 'bootés'])
       } finally {
         person.close()
       }
     },
   },
   {
-    name: 'playwright overlay: a drag reaches its target under the shield',
+    name: 'playwright overlay: a nested button permits card drag and external drop',
+    async run(ctx) {
+      const url = ctx.fixture(`/overlay-hold.html?drop=${crypto.randomUUID()}`)
+      const tab = await ctx.openPage(url)
+      const person = await Person.on(ctx, url)
+      try {
+        await person.read(`(() => {
+          const card = document.createElement('div')
+          card.setAttribute('role', 'button')
+          card.id = 'cart'
+          card.draggable = true
+          document.querySelector('#cart').replaceWith(card)
+          const button = document.createElement('button')
+          button.id = 'nested'
+          button.style = 'position:absolute;inset:0'
+          card.append(button)
+          window.gesture = []
+          document.ondragover = event => event.preventDefault()
+          for (const type of ['pointerdown','dragstart','drop','dragend']) {
+            document.addEventListener(type, event => {
+              window.gesture.push([type, event.target.id, event.isTrusted])
+              if (type === 'drop') window.payload = event.dataTransfer.getData('text/plain')
+            })
+          }
+        })()`)
+        expectOk(
+          await ctx.mcp.callTool('run', {
+            code: `const p = ${target(tab)}
+            await p.locator('#cart').dragTo(p.locator('#search'), {timeout: 3500})`,
+          }),
+        )
+        expect(await person.read('window.gesture')).toEqual([
+          ['pointerdown', 'nested', true],
+          ['dragstart', 'cart', true],
+          ['drop', 'search', true],
+          ['dragend', 'cart', true],
+        ])
+        // External drop dispatches DataTransfer events on the pinned element.
+        expectOk(
+          await ctx.mcp.callTool('run', {
+            code: `await ${target(tab)}.locator('#cart').drop({data:{'text/plain':'sample'}}, {timeout:3500})`,
+          }),
+        )
+        expect(
+          await person.read('[window.gesture.at(-1), window.payload]'),
+        ).toEqual([['drop', 'cart', false], 'sample'])
+      } finally {
+        person.close()
+      }
+    },
+  },
+  {
+    name: 'playwright overlay: a drag reaches its target with the overlay visible',
     async run(ctx) {
       expect(
         await runValue(
@@ -316,11 +613,8 @@ export const overlayCases: ContractCase[] = [
       let handBack: Response
       try {
         await waitUntil(
-          () =>
-            person.read<boolean>(
-              `window.clicks === 1 && document.elementFromPoint(140, 150) === ${overlay}`,
-            ),
-          'the shield to cover the button after the first click',
+          () => person.read<boolean>(`window.clicks === 1 && !!${overlay}`),
+          'the first click with the overlay visible',
         )
         await person.press('Escape', 27)
         await waitForTakeover(ctx, owner, tab)
@@ -340,6 +634,28 @@ export const overlayCases: ContractCase[] = [
       expectOk(await owner.callTool('run', { code: click(tab) }))
       const borrowed = await other.callTool('run', { code: click(tab) })
       expect(expectOk(borrowed)).toContain('tabs that are not yours')
+    },
+  },
+  {
+    name: 'playwright overlay: a press on the label still closes the bar when work finishes before release',
+    async run(ctx) {
+      const owner = await ctx.openSession('finish-on-press')
+      const url = ctx.fixture(`/overlay-hold.html?run=${crypto.randomUUID()}`)
+      const tab = await ctx.openPage(url, owner)
+      const person = await Person.on(ctx, url)
+      try {
+        expectOk(await owner.callTool('run', { code: click(tab) }))
+        const point = await coverPageButton(person)
+        await person.whilePressed(point, async () => {
+          assert((await owner.close()).ok)
+          await waitForClose(person)
+        })
+        expect(
+          await person.read(`[!!${overlay}, window.behind, window.pageClicks]`),
+        ).toEqual([false, 0, 1])
+      } finally {
+        person.close()
+      }
     },
   },
   {

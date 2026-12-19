@@ -34,9 +34,8 @@
 # isolated_world = true
 
 # [pages]
-# Whether a page neo acts on shows that neo is working on it and holds the
-# person's clicks and typing until they take over. Needs a claw-server newer
-# than 0.0.84.
+# Show working status and Take over on the page. Clicks and typing remain available.
+# The setting requires a claw-server newer than 0.0.84.
 # working_overlay = false
 
 # [run]

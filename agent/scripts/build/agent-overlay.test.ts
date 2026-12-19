@@ -59,7 +59,10 @@ function page(options: { frame?: boolean } = {}) {
     )
   const api = () =>
     world[key] as {
-      yieldInput(expiryMs: number): number | string
+      yieldInput(
+        expiryMs: number,
+        permit?: { type: string; code: string },
+      ): number | string
       resumeInput(id: number | string): boolean
       hide(): boolean
       reveal(): boolean
@@ -76,13 +79,13 @@ function page(options: { frame?: boolean } = {}) {
 }
 
 describe('working overlay script', () => {
-  test('tests that it draws once, hidden from assistive tech and with a closed shadow root', () => {
+  test('tests that it draws once, accessible and with a closed shadow root', () => {
     const { run, hosts } = page()
     expect(run(show).status).toBe('shown')
     expect(run({ ...show, phase: 'between', rect: null }).state).toBe('between')
     expect(hosts().length).toBe(1)
     const host = hosts()[0]
-    expect(host?.getAttribute('aria-hidden')).toBe('true')
+    expect(host?.getAttribute('aria-hidden')).toBeNull()
     expect(host?.hasAttribute('inert')).toBe(false)
     expect((host as unknown as { shadowRoot: unknown }).shadowRoot).toBeNull()
   })
@@ -104,7 +107,7 @@ describe('working overlay script', () => {
     expect(beat.events).toEqual([])
   })
 
-  test('tests that neo lowers the shield only while it acts, and never once the person took over', () => {
+  test('tests that the overlay refuses dispatches after takeover', () => {
     const { run, api, pressEsc } = page()
     expect(run({ op: 'beat', expiryMs: 35_000 }).status).toBe('absent')
     run(show)
@@ -125,7 +128,7 @@ describe('working overlay script', () => {
     expect(beat.events.map((event) => event.type)).toEqual(['take-over'])
   })
 
-  test('tests that concurrent actions each keep the shield down until the last one ends', () => {
+  test('tests that concurrent permits finish independently', () => {
     const { run, api } = page()
     run(show)
     const first = api().yieldInput(30_000)
@@ -134,7 +137,21 @@ describe('working overlay script', () => {
     expect(api().resumeInput(second)).toBe(true)
   })
 
-  test('tests that a cancelled action stops holding the shield down while neo keeps acting', async () => {
+  test('only an agent Escape dispatch can spend one Escape permit', () => {
+    const { window, run, api, pressEsc } = page()
+    run(show)
+    api().yieldInput(30_000)
+    api().yieldInput(30_000, { type: 'keydown', code: 'Escape' })
+    const synthetic = new window.Event('keydown', { bubbles: true })
+    Object.defineProperty(synthetic, 'key', { value: 'Escape' })
+    window.dispatchEvent(synthetic)
+    pressEsc()
+    expect(run({ op: 'beat', expiryMs: 35_000 }).status).toBe('working')
+    pressEsc()
+    expect(run({ op: 'beat', expiryMs: 35_000 }).status).toBe('person')
+  })
+
+  test('tests that a cancelled permit expires while neo keeps acting', async () => {
     const { run, api } = page()
     run(show)
     // Never resumed: its action was cancelled.
@@ -142,10 +159,10 @@ describe('working overlay script', () => {
     for (let action = 0; action < 4; action += 1) {
       const id = api().yieldInput(60)
       await Bun.sleep(30)
-      const shieldUp = api().resumeInput(id)
+      const allResumed = api().resumeInput(id)
       // The cancelled action lapses 60ms after it started; later actions never extend it.
-      if (action === 0) expect(shieldUp).toBe(false)
-      if (action >= 2) expect(shieldUp).toBe(true)
+      if (action === 0) expect(allResumed).toBe(false)
+      if (action >= 2) expect(allResumed).toBe(true)
     }
   })
 

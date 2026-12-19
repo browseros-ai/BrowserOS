@@ -181,6 +181,16 @@ pub async fn dispatch_drag(
     to: Point,
 ) -> Result<(), CoreError> {
     dispatch_hover(session, from.x, from.y).await?;
+    drag_at_rest(session, from, to).await
+}
+
+/// The ref path rechecks its nodes after the approach. Another hover here
+/// could change the hit target again before the press.
+pub(super) async fn drag_at_rest(
+    session: &ProtocolSession,
+    from: Point,
+    to: Point,
+) -> Result<(), CoreError> {
     // Armed before the press is sent: a cancellation can land after Chromium applied it.
     let mut held = HeldButton::new(session, from);
     dispatch_held(session, "mousePressed", from).await?;

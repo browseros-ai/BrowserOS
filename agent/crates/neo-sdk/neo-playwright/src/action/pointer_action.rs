@@ -229,6 +229,12 @@ pub(crate) struct Checkable {
     radio: bool,
 }
 
+/// The probe's cleanup token must travel with the request that arms it.
+struct PressCheck {
+    request: ProbeRequest,
+    token: u32,
+}
+
 /// One probe call's outcome, with the op's timeout and the liveness rule applied.
 enum Called {
     Reply(ProbeReply),
@@ -777,28 +783,21 @@ impl<'a> PointerRunner<'a> {
 
             // ② Arm the interceptor while the element still has ①'s rect.
             let mut guard = None;
+            let mut destination = measured.point;
+            let mut accepted_press = None;
             // Covered-click C's line for a press of the target's own, logged once the press has
             // landed: a refused send or a missed verdict logs none, and a retry no second one.
             let mut own_note = None;
             if !action.force {
-                let token = self.page.state().next_token();
-                let plan = ArmPlan {
-                    action: req.hit,
-                    block_all: action.trial,
-                    token,
-                    expiry_ms: arm_expiry(self.scope.timeout(), &burst),
-                    expect_rect: Some(measured.rect),
-                    browser_mapped,
-                };
-                let arm = self.act_request(
+                let check = self.press_check(
                     located,
                     action,
-                    &req,
-                    ProbeTarget::Pin(pin),
-                    ScrollPlan::None,
-                    Some(plan),
+                    pin,
+                    measured.rect,
+                    browser_mapped,
+                    arm_expiry(self.scope.timeout(), &burst),
                 );
-                match self.call(located, &arm).await? {
+                match self.call(located, &check.request).await? {
                     Called::Reply(ProbeReply::Armed {
                         point, own: press, ..
                     }) => {
@@ -810,31 +809,15 @@ impl<'a> PointerRunner<'a> {
                             .as_ref()
                             .and_then(|press| press.checked)
                             .map(|checked| (pin, checked));
-                        let armed = ArmGuard::new(
-                            self.scope,
-                            located.world().clone(),
-                            token,
-                            Arc::clone(self.page.state().input()),
-                            scale,
-                        );
+                        let armed = self.press_guard(located, check.token, scale);
                         // Covered-click C: the interceptor is armed on what is the target's own,
                         // at that case's point, and the input goes there (a transformed frame gets
                         // no such press).
                         if press.is_some() && point != measured.point {
-                            let (moved, moved_own) = if located.path().hops().is_empty() {
-                                // A point of the same frame moves on the page by the same offset.
-                                let moved = PagePoint {
-                                    x: page_point.x + point.x - measured.point.x,
-                                    y: page_point.y + point.y - measured.point.y,
-                                };
-                                (moved, None)
-                            } else {
-                                // The parent pages were hit-tested at the measured point, and a
-                                // same-process frame gets no route check: the new point is placed
-                                // again, with every parent's hit test, before any input. A cover
-                                // above it is a sighting like the first placement's, so the watch
-                                // is cleared only once the point is clear.
-                                let at = Measurement { point, ..measured };
+                            // Redirected labels need the same rounding, control clearance
+                            // and parent hit checks as the point verified after travel.
+                            let at = Measurement { point, ..measured };
+                            let (moved, moved_own) =
                                 match self.place(located, pin, at, action).await? {
                                     Placed::At { point, own, .. } => (point, own),
                                     Placed::Covered { by, cover, hop, at } => {
@@ -857,8 +840,7 @@ impl<'a> PointerRunner<'a> {
                                         drop(armed);
                                         return Ok(Inner::Reresolve);
                                     }
-                                }
-                            };
+                                };
                             planned = input.plan();
                             page_point = moved;
                             own_point = moved_own;
@@ -866,6 +848,8 @@ impl<'a> PointerRunner<'a> {
                         }
                         self.covers.cleared();
                         own_note = press.as_ref().map(own_line);
+                        destination = point;
+                        accepted_press = press;
                         guard = Some(armed);
                     }
                     Called::Reply(ProbeReply::Measured { in_view, .. }) => {
@@ -892,38 +876,35 @@ impl<'a> PointerRunner<'a> {
                         }
                         continue;
                     }
-                    Called::Reply(ProbeReply::None { stale_ref: None } | ProbeReply::Detached) => {
-                        return self.detached_from_dom();
-                    }
-                    Called::Reply(other) => {
-                        return Err(self.subject.refused(other));
-                    }
-                    Called::Gone => {
-                        return self.subject.lost(located).map(|()| Inner::Reresolve);
-                    }
-                    Called::Expired => return Err(self.timed_out()),
+                    other => return self.interrupted_press(located, other),
                 }
                 self.scope.log(format!("  element is {}", req.waits_for()));
             }
             // Arming checks the target's own cover and can redirect a label press. A glide
             // uses that accepted point, then the next pass checks the page again before input.
-            if self.cursor.needs_glide(self.scope, page_point) {
-                // A verdict stops this specific interceptor. Wait for it before releasing the
-                // input lock so the owner's input can pass freely during travel.
-                if let Some(mut armed) = guard {
-                    let stopped = self
-                        .scope
-                        .within(armed.verdict(self.scope, self.page))
-                        .await;
-                    match stopped {
-                        Ok(Ok(_)) => {}
-                        Ok(Err(ProbeFailure::Gone(_))) => {
-                            return self.subject.lost(located).map(|()| Inner::Reresolve);
-                        }
-                        Ok(Err(failure)) => return Err(resolve::failed(self.scope, failure)),
-                        Err(_expired) => return Err(self.timed_out()),
+            let glide = self.cursor.needs_glide(self.scope, page_point);
+            let approach = input::approach(&burst)
+                .filter(|_| !action.force && matches!(action.perform, Perform::Click(_)));
+            // Both a glide and the actual mouse moves can take hundreds of ms. The
+            // first trusted press seen then can be the person's, especially in a
+            // trial. Disarm synchronously: Drop queues cleanup behind this same lock.
+            if (glide || approach.is_some())
+                && let Some(mut armed) = guard.take()
+            {
+                let stopped = self
+                    .scope
+                    .within(armed.verdict(self.scope, self.page))
+                    .await;
+                match stopped {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(ProbeFailure::Gone(_))) => {
+                        return self.subject.lost(located).map(|()| Inner::Reresolve);
                     }
+                    Ok(Err(failure)) => return Err(resolve::failed(self.scope, failure)),
+                    Err(_expired) => return Err(self.timed_out()),
                 }
+            }
+            if glide {
                 input.restore_overlay().await;
                 drop(own);
                 self.cursor.glide(self.scope, &root, page_point).await?;
@@ -1002,6 +983,7 @@ impl<'a> PointerRunner<'a> {
                     Called::Expired => return Err(self.timed_out()),
                 },
             };
+            let expiry_ms = arm_expiry(self.scope.timeout(), &burst);
             self.cursor.ripple(self.scope, &root, page_point).await?;
             let sent = self.scope.send_effect()?;
             let dialogs_from = self.pw.events().head();
@@ -1016,49 +998,104 @@ impl<'a> PointerRunner<'a> {
                 RequestedNavigations::watch(self.pw.browser().cdp_events(), sessions)
             });
             self.scope.log(format!("  performing {} action", req.name));
-            let sending = match (into_frame, route) {
-                (Some(frame), _) => {
-                    let steps = input::shifted(burst, frame.shift);
-                    match input
-                        .send_planned_mouse_on(&sent, self.scope, planned, steps, &frame.session)
-                        .await
-                    {
-                        // The frame's target went away under the burst once its press was on the
-                        // wire: the press navigated it into another process, or closed it.
-                        // Root-session input would have gone on to whatever took its place, and the
-                        // verdict below reads a world gone under it as input that landed; so does
-                        // this. A press whose own dispatch failed this way counts too, though the
-                        // frame may have gone just before the press arrived: the two fail alike,
-                        // and pressing again could click twice where a mousedown handler navigated
-                        // the frame, so that rare unclicked case is the one accepted.
-                        Err(BurstFailure::Cdp(CoreError::Cdp(CdpError::SessionGone)))
-                            if input.pressed() =>
-                        {
-                            Ok(())
-                        }
-                        // It went away before the press: nothing was clicked, and the element is
-                        // looked for again, as when its world goes before the input.
-                        Err(BurstFailure::Cdp(CoreError::Cdp(CdpError::SessionGone))) => {
-                            return self.subject.lost(located).map(|()| Inner::Reresolve);
-                        }
-                        sent => sent,
-                    }
+            let frame_route = into_frame.is_some();
+            let sending = if let Some(prefix) = approach.or_else(|| route.map(|(_, count)| count)) {
+                // Keep the original burst, modifiers, navigation watch and route. No
+                // button is down until the pinned destination passes a fresh check.
+                if let Some(frame) = into_frame {
+                    input.route_mouse(frame.session);
+                    burst = input::shifted(burst, frame.shift);
                 }
-                (None, None) => input.send_planned(&sent, self.scope, planned, burst).await,
-                (None, Some((before, approach))) => {
-                    if let Err(failure) = input.send_first(&sent, self.scope, burst, approach).await
+                if let Err(failure) = input.send_first(&sent, self.scope, burst, prefix).await {
+                    if frame_route
+                        && matches!(
+                            failure,
+                            BurstFailure::Cdp(CoreError::Cdp(CdpError::SessionGone))
+                        )
                     {
-                        return Err(self.burst_failed(failure, dialogs_from));
+                        return self.subject.lost(located).map(|()| Inner::Reresolve);
                     }
+                    return Err(self.burst_failed(failure, dialogs_from));
+                }
+                if let Some((before, _)) = route {
                     match self
                         .route(located, input, &sent, before, dialogs_from)
                         .await?
                     {
-                        Route::Reached => input.resume(&sent, self.scope, planned).await,
+                        Route::Reached => {}
                         Route::Lost => continue,
                         Route::Reresolve => return Ok(Inner::Reresolve),
                     }
                 }
+                if approach.is_some() {
+                    let at = Measurement {
+                        point: destination,
+                        ..measured
+                    };
+                    match self.place(located, pin, at, action).await? {
+                        Placed::At {
+                            point,
+                            own,
+                            browser_mapped: mapped,
+                        } if point == page_point
+                            && own == own_point
+                            && mapped == browser_mapped => {}
+                        Placed::Reresolve => return Ok(Inner::Reresolve),
+                        Placed::Covered { by, cover, hop, at } => {
+                            self.log_covered(by);
+                            self.saw_above(located, hop, at, cover)?;
+                            continue;
+                        }
+                        Placed::At { .. } | Placed::Outside => continue,
+                    }
+                    let check = self.press_check(
+                        located,
+                        action,
+                        pin,
+                        measured.rect,
+                        browser_mapped,
+                        expiry_ms,
+                    );
+                    match self.call(located, &check.request).await? {
+                        Called::Reply(ProbeReply::Armed { point, own, .. }) => {
+                            guard = Some(self.press_guard(located, check.token, scale));
+                            // Even a new valid label point invalidates the queued coordinates.
+                            if point != destination || own != accepted_press {
+                                continue;
+                            }
+                        }
+                        Called::Reply(ProbeReply::Covered { by, cover }) => {
+                            self.log_covered(by);
+                            self.covers
+                                .saw(own_seat(located, pin, measured.point), cover);
+                            continue;
+                        }
+                        Called::Reply(ProbeReply::Measured { .. } | ProbeReply::State { .. }) => {
+                            continue;
+                        }
+                        other => return self.interrupted_press(located, other),
+                    }
+                    self.scope.recheck()?;
+                }
+                input.resume(&sent, self.scope, planned).await
+            } else if let Some(frame) = into_frame {
+                let steps = input::shifted(burst, frame.shift);
+                input
+                    .send_planned_mouse_on(&sent, self.scope, planned, steps, &frame.session)
+                    .await
+            } else {
+                input.send_planned(&sent, self.scope, planned, burst).await
+            };
+            // A frame can navigate or close in response to mousedown, even before
+            // its reply. Never retry a press that may have landed in that frame.
+            let sending = match sending {
+                Err(BurstFailure::Cdp(CoreError::Cdp(CdpError::SessionGone))) if frame_route => {
+                    if !input.pressed() {
+                        return self.subject.lost(located).map(|()| Inner::Reresolve);
+                    }
+                    Ok(())
+                }
+                result => result,
             };
             if let Err(failure) = sending {
                 return Err(self.burst_failed(failure, dialogs_from));
@@ -1254,6 +1291,66 @@ impl<'a> PointerRunner<'a> {
         }
     }
 
+    fn interrupted_press(
+        &self,
+        located: &Resolved,
+        outcome: Called,
+    ) -> Result<Inner, PlaywrightError> {
+        match outcome {
+            Called::Reply(ProbeReply::None { stale_ref: None } | ProbeReply::Detached) => {
+                self.detached_from_dom()
+            }
+            Called::Reply(other) => Err(self.subject.refused(other)),
+            Called::Gone => self.subject.lost(located).map(|()| Inner::Reresolve),
+            Called::Expired => Err(self.timed_out()),
+        }
+    }
+
+    /// The preliminary and final checks pin the same target and rect. Each
+    /// gets a fresh token so earlier cleanup cannot disarm a later press.
+    fn press_check(
+        &self,
+        located: &Resolved,
+        action: &PointerAction,
+        pin: Pin,
+        rect: Rect,
+        browser_mapped: bool,
+        expiry_ms: u64,
+    ) -> PressCheck {
+        let token = self.page.state().next_token();
+        let req = requirements(action.kind);
+        let plan = ArmPlan {
+            action: req.hit,
+            check_nested: matches!(action.kind, PointerKind::Click | PointerKind::Dblclick),
+            block_all: action.trial,
+            token,
+            expiry_ms,
+            expect_rect: Some(rect),
+            browser_mapped,
+        };
+        PressCheck {
+            request: self.act_request(
+                located,
+                action,
+                &req,
+                ProbeTarget::Pin(pin),
+                ScrollPlan::None,
+                Some(plan),
+            ),
+            token,
+        }
+    }
+
+    fn press_guard(&self, located: &Resolved, token: u32, scale: f64) -> ArmGuard {
+        ArmGuard::new(
+            self.scope,
+            located.world().clone(),
+            token,
+            Arc::clone(self.page.state().input()),
+            scale,
+        )
+    }
+
     /// Builds the `act` request for this action's row.
     fn act_request(
         &self,
@@ -1351,6 +1448,27 @@ impl<'a> PointerRunner<'a> {
     /// The element's frame-local point in the main viewport, with every parent frame's hit
     /// test unless `force`.
     async fn place(
+        &mut self,
+        located: &Resolved,
+        pin: Pin,
+        measured: Measurement,
+        action: &PointerAction,
+    ) -> Result<Placed, PlaywrightError> {
+        // The host button may be the obstruction on the topmost iframe.
+        // Relocation changes hit testing, so repeat the full projection once.
+        let placed = self.project_point(located, pin, measured, action).await?;
+        let at = match &placed {
+            Placed::At { point, .. } => *point,
+            Placed::Covered { hop: 0, at, .. } => PagePoint { x: at.x, y: at.y },
+            _ => return Ok(placed),
+        };
+        if PageInput::clear_control(self.scope, at).await? {
+            return self.project_point(located, pin, measured, action).await;
+        }
+        Ok(placed)
+    }
+
+    async fn project_point(
         &mut self,
         located: &Resolved,
         pin: Pin,

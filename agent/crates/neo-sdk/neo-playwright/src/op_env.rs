@@ -38,7 +38,7 @@ pub trait WorkingOverlay: Send + Sync {
     ) -> BoxFuture<'static, Option<Box<dyn OverlayGuard>>>;
 }
 
-/// The top document's isolated world, where the host mounted the shield.
+/// The top document's isolated world, where the host mounted the overlay.
 pub trait OverlayGuard: Send + Sync {
     /// Use the drawing session for hit tests, input yields and capture hiding.
     fn session(&self) -> &ProtocolSession;

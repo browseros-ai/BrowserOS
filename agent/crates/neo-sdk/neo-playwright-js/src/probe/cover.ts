@@ -740,6 +740,23 @@ export function coverControl(element: Element): boolean {
   return element.matches(NATIVE_CONTROLS) || explicitControl(element)
 }
 
+/**
+ * Playwright accepts descendants. A card can reveal a separate action under
+ * the mouse during travel without changing its rect. Check the same point
+ * again when arming, allowing ordinary text and icons inside the control.
+ */
+export function nestedControlAt(
+  owner: Element,
+  point: Point,
+): Element | undefined {
+  if (!coverControl(owner)) return undefined
+  const hit = hitAt(owner, point)
+  if (!hit || !owner.contains(hit)) return undefined
+  for (let at: Element | null = hit; at && at !== owner; at = at.parentElement)
+    if (coverControl(at)) return at
+  return undefined
+}
+
 /** A control's role as an answer prints it: a frame is an `iframe`, as a snapshot prints one. */
 export function controlRole(world: World, control: Element): string {
   if (isFrame(control)) return 'iframe'
