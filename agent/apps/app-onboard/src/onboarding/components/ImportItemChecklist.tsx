@@ -1,19 +1,27 @@
+/**
+ * @license
+ * Copyright 2025 BrowserOS
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+
 import { ChevronRight } from 'lucide-react'
 import { useId } from 'react'
 import { Checkbox } from '@/components/ui/checkbox'
-import type { BrowserOSImportItem } from '../browseros-onboarding-api'
+import type { BrowserOSImportItem } from '../import-session/wire'
 import { importItemLabel, splitImportSelection } from '../onboarding-v2.helpers'
 
-interface ImportItemChecklistProps {
+export interface ImportItemChecklistProps {
   items: readonly BrowserOSImportItem[]
   checkedItems: readonly BrowserOSImportItem[]
   onToggle: (item: BrowserOSImportItem) => void
+  windowsPasswordsNote?: boolean
 }
 
 export function ImportItemChecklist({
   items,
   checkedItems,
   onToggle,
+  windowsPasswordsNote = false,
 }: ImportItemChecklistProps) {
   const checklistId = useId()
   const checkedItemSet = new Set(checkedItems)
@@ -22,18 +30,27 @@ export function ImportItemChecklist({
   function renderRow(item: BrowserOSImportItem) {
     const controlId = `${checklistId}-${item}`
     return (
-      <label
-        key={item}
-        htmlFor={controlId}
-        className="flex cursor-pointer items-center gap-2.5"
-      >
-        <Checkbox
-          id={controlId}
-          checked={checkedItemSet.has(item)}
-          onCheckedChange={() => onToggle(item)}
-        />
-        <span className="text-[12.5px] text-ink">{importItemLabel(item)}</span>
-      </label>
+      <div key={item} className="flex flex-col gap-1">
+        <label
+          htmlFor={controlId}
+          className="flex cursor-pointer items-center gap-2.5"
+        >
+          <Checkbox
+            id={controlId}
+            checked={checkedItemSet.has(item)}
+            onCheckedChange={() => onToggle(item)}
+          />
+          <span className="text-[12.5px] text-ink">
+            {importItemLabel(item)}
+          </span>
+        </label>
+        {windowsPasswordsNote && item === 'passwords' && (
+          <p className="pl-6.5 text-[11.5px] text-ink-3 leading-snug">
+            System-installed Chrome passwords may be skipped by Windows
+            security; you can import them via Chrome CSV export.
+          </p>
+        )}
+      </div>
     )
   }
 

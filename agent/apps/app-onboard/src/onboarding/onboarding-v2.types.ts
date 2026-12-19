@@ -5,5 +5,3 @@
  */
 
 export type Step = 0 | 1 | 2
-
-export type ImportPhase = 'picker' | 'importing' | 'failed' | 'imported'
