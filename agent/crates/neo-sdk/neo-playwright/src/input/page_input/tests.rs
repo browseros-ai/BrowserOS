@@ -16,7 +16,7 @@ use crate::op_scope::OpScope;
 use crate::target::CallHeader;
 use crate::test_env::{EnvCall, Recording, TestEnv};
 use crate::test_support::{
-    ProbeAnswer, SCRIPTED_MAIN, ScriptedRun, ScriptedTab, TabScript, TestResult,
+    ProbeAnswer, SCRIPTED_MAIN, SCRIPTED_OOPIF, ScriptedRun, ScriptedTab, TabScript, TestResult,
 };
 use crate::{ErrorCode, Refusal};
 
@@ -546,5 +546,103 @@ async fn tests_that_a_burst_into_a_frame_sends_its_mouse_there_and_its_keys_on_t
         ],
         "each event on its own session, the owed releases too"
     );
+    Ok(())
+}
+
+/// The adopted tab already has a live cross-site field. Its first raw key
+/// must not be sent if the child's endpoint cannot be identified safely.
+#[derive(Clone, Copy, Debug)]
+enum ChildRead {
+    Unreadable,
+    Reconnect,
+}
+
+struct InputFrames {
+    fault: ChildRead,
+    reads: AtomicUsize,
+    reading_child: Notify,
+}
+
+impl TabScript for InputFrames {
+    fn probe(&self, _frame: &str, _request: &Value) -> ProbeAnswer {
+        ProbeAnswer::unexpected()
+    }
+
+    fn oopif(&self) -> bool {
+        true
+    }
+
+    fn cdp_reply(&self, method: &str, _params: &Value) -> Option<Value> {
+        // Supply the frame ancestry read by the browser-level target filter.
+        (method == "Target.getTargets").then(|| {
+            json!({"targetInfos":[{
+                "type":"iframe", "targetId": SCRIPTED_OOPIF, "parentFrameId": SCRIPTED_MAIN,
+                "url":"https://pay.a.test/"
+            }]})
+        })
+    }
+
+    fn delay(&self, method: &str, _params: &Value) -> Duration {
+        if method == "Page.getFrameTree" && self.reads.fetch_add(1, Ordering::Relaxed) == 1 {
+            self.reading_child.notify_one();
+            return Duration::from_millis(20);
+        }
+        Duration::ZERO
+    }
+
+    fn cdp_error(&self, method: &str, _params: &Value) -> Option<&'static str> {
+        (method == "Page.getFrameTree"
+            && self.reads.load(Ordering::Relaxed) > 1
+            && matches!(self.fault, ChildRead::Unreadable))
+        .then_some("child cannot answer")
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn raw_keys_require_live_children_to_be_readable() -> TestResult {
+    check_interrupted_input(ChildRead::Unreadable).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn raw_keys_require_live_children_on_the_original_socket() -> TestResult {
+    check_interrupted_input(ChildRead::Reconnect).await
+}
+
+async fn check_interrupted_input(fault: ChildRead) -> TestResult {
+    let tab = ScriptedTab::new(InputFrames {
+        fault,
+        reads: AtomicUsize::default(),
+        reading_child: Notify::new(),
+    });
+    let run = ScriptedRun::over(&tab).await?;
+    let op = Op::from_name("keyboard.press").ok_or("missing keyboard operation")?;
+    let press = run
+        .playwright
+        .invoke(&run.env, op, json!({"page":run.page, "key":"x"}));
+    tokio::pin!(press);
+    tokio::select! {
+        answer = &mut press => return Err(format!("expected child discovery, got {answer:?}").into()),
+        () = tab.script().reading_child.notified() => {}
+    }
+    if matches!(fault, ChildRead::Reconnect) {
+        tab.reconnect();
+    }
+    let answer = press.await;
+    assert_eq!(
+        tab.sent("Input.dispatchKeyEvent"),
+        0,
+        "{fault:?}: an unverified child must not receive a key"
+    );
+    assert!(
+        answer.is_err(),
+        "{fault:?}: report failure so the caller can retry"
+    );
+    if matches!(fault, ChildRead::Reconnect) {
+        assert_eq!(
+            tab.sent("Emulation.setFocusEmulationEnabled"),
+            1,
+            "only the original root may acquire focus before discovery loses its socket"
+        );
+    }
     Ok(())
 }

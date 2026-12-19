@@ -347,6 +347,11 @@ impl Expectation {
         })
     }
 
+    /// Playwright checks both the active element and its document's focus.
+    pub(super) fn checks_focus(&self) -> bool {
+        self.expression == Expression::Focused
+    }
+
     /// Locator matchers are strict, as upstream's `callOnSelector({ strict: !isArray })`.
     pub(crate) fn strictness(&self) -> Strictness {
         if self.expression.every_match() {

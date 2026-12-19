@@ -1,98 +1,59 @@
-//! The agent's tab in front before Neo sends it input or captures it, so Linux draws it, and so
-//! the tab has the page focus its cross-site frames read (`focus()` takes the input hold too).
-//!
-//! ```text
-//!  neo-playwright op ─ input lock / capture ─▶ OpEnv::bring_forward(tab) ─▶ AgentFront
-//!    armed (the host API runs: an owner, views)  ─▶ neo_takeover::Front::bring_forward(tab, task)
-//!        owner holds the screen, or a view watches another tab or task ─▶ stays behind
-//!        else, under the front turn: already active, or Browser.activateTab (a move followers read)
-//!    the app before its host API serves ─▶ stays behind (an owner may arrive at once)
-//!    without_host (no host API in this process: no owner screen, no views) ─▶ the run's view:
-//!        Browser.getTabInfo ─ not active ─▶ Browser.activateTab
-//! ```
-//!
-//! A tab that stays behind can be slow on Linux. Its cross-site frames stay unfocused after
-//! `focus()`, so `toBeFocused()` fails there as it does in Playwright.
+//! Selection policy for Playwright input and capture. Only a dedicated display may
+//! follow an operation. A desktop user can switch tabs at any point, so saving and
+//! restoring selection would both flicker and overwrite a newer choice.
 
 use std::sync::Arc;
 
-use browseros_core::{BrowserView, TabId};
+#[cfg(feature = "hosted-run")]
+use browseros_core::BrowserView;
+use browseros_core::TabId;
 use neo_takeover::{Forward, Front};
 use neo_trace::TaskId;
+#[cfg(feature = "hosted-run")]
 use serde_json::{Value, json};
 use tokio::sync::SetOnce;
 use tracing::debug;
 
-/// Brings an agent tab forward for one op (`OpEnv::bring_forward`). In the app it is armed with
-/// the service's [`Front`] when the host API starts, together with the takeover lock, so with an
-/// owner around every move goes through the one front turn and the screen rule; until then it
-/// moves nothing, since an owner may arrive the moment the API serves. A process with no host
-/// API at all ([`AgentFront::without_host`]) activates directly.
+/// Chosen at startup independently of whether this process serves a host API.
+/// In particular, the desktop embedder has no host API and shares the user's screen.
 #[derive(Default)]
-pub(crate) struct AgentFront {
-    front: SetOnce<Front>,
-    /// No host API will ever arm this process: there is no owner's screen or view to respect.
-    without_host: bool,
+pub(crate) enum AgentFront {
+    #[default]
+    Desktop,
+    /// Wait for the host API to arm its screen and viewer rules before moving anything.
+    Hosted(SetOnce<Front>),
+    /// The Node harness owns its private browser and has no viewer service.
+    #[cfg(feature = "hosted-run")]
+    Isolated,
 }
 
 impl AgentFront {
-    /// For a process that serves no host API (the hosted sidecar, the spec harness).
-    #[cfg(feature = "hosted-run")]
-    pub(crate) fn without_host() -> Self {
-        Self {
-            front: SetOnce::new(),
-            without_host: true,
+    pub(crate) fn arm(&self, front: Front) {
+        if let Self::Hosted(slot) = self {
+            let _ = slot.set(front);
         }
     }
 
-    /// The host API started: from now on its front decides. Called once per process; a second
-    /// call changes nothing.
-    pub(crate) fn arm(&self, front: Front) {
-        let _ = self.front.set(front);
-    }
-
-    /// Makes `tab` its window's active tab if nothing of the owner's says otherwise. Never fails:
-    /// what happened is logged.
-    // TODO(remove): without this a background agent tab breaks three things, two of them on
-    // Linux only, where no display draws such a tab (SS-054, LH-001):
-    // - Input and frames (Linux): the focus emulation core gives the tab keeps it rendering
-    //   frames that viz throttles to one BeginFrame a second (ThrottleUndrawnFrames), so every
-    //   mouse move waits ~1 s for its ack.
-    // - Captures (Linux): a screenshot waits for the presentation of a forced frame, ~1.2 s
-    //   headed and possibly forever headless. This is not the throttle (1.2 s with zero
-    //   throttled BeginFrames); its cause is not yet found. The first lead is Chromium's
-    //   CDPScreenshotNewSurface feature, not yet measured.
-    // - Focus in cross-site frames (every platform): each renderer process keeps its own focus
-    //   state, and core's focus emulation is on the page session only (as upstream Playwright
-    //   sets it), so it reaches only the main frame's process. A cross-site frame's process reads
-    //   the tab's real page focus, which a background tab lacks until it is activated or input
-    //   reaches it: there, after `focus()`, `document.hasFocus()` stays false and Playwright's
-    //   `toBeFocused()` fails. Measured on a background tab with no activation:
-    //   `Emulation.setFocusEmulationEnabled` sent on the frame's own session makes it true
-    //   (claw-sdk `lead/verify/oopif-focus/NOTES.md`).
-    // Remove it only when ALL of these hold for a background agent tab:
-    // 1. Input and rAF are fast on Linux: the focus-emulation browser patch
-    //    (claw-sdk `lead/verify/ss054/BROWSER-PATCH-DESIGN.md`), which lifts the throttle only.
-    // 2. Captures are fast on Linux: `neo-playwright/tests/background_tab_live.rs` passes there.
-    // 3. Cross-site frames take focus: Neo sends `Emulation.setFocusEmulationEnabled` on every
-    //    out-of-process frame session of an agent tab (at attach, after a frame's cross-process
-    //    navigation, nested frames too), and `tests/cross_site_focus_browseros.rs` passes with
-    //    this activation gone. The browser patch needs the same per-frame command to unthrottle
-    //    those frames, so one change can serve 1 and 3.
+    /// A hosted display can draw a background tab slowly on Linux. Bringing it
+    /// forward is best effort and must respect the owner's takeover and views.
     pub(crate) async fn bring_forward(
         self: Arc<Self>,
-        view: BrowserView,
+        #[cfg(feature = "hosted-run")] view: BrowserView,
         tab: TabId,
         task: Option<TaskId>,
     ) {
-        let outcome = match self.front.get() {
-            Some(front) => front
-                .bring_forward(tab, task)
-                .await
-                .map(|forward| describe(&forward))
-                .map_err(|error| error.to_string()),
-            None if self.without_host => activate(&view, tab).await,
-            None => Ok("stays behind: the host API is not serving yet"),
+        let outcome = match self.as_ref() {
+            Self::Desktop => return,
+            Self::Hosted(slot) => {
+                let Some(front) = slot.get() else { return };
+                front
+                    .bring_forward(tab, task)
+                    .await
+                    .map(|forward| describe(&forward))
+                    .map_err(|error| error.to_string())
+            }
+            #[cfg(feature = "hosted-run")]
+            Self::Isolated => activate(&view, tab).await,
         };
         match outcome {
             Ok(what) => debug!(tab = tab.0, what, "agent tab forward"),
@@ -101,8 +62,7 @@ impl AgentFront {
     }
 }
 
-/// With no host API there is no owner's screen or view to respect: activate the tab unless it
-/// already is its window's active tab.
+#[cfg(feature = "hosted-run")]
 async fn activate(view: &BrowserView, tab: TabId) -> Result<&'static str, String> {
     let info = view
         .cdp("Browser.getTabInfo", json!({ "tabId": tab.0 }), None)

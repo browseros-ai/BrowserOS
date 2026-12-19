@@ -1,8 +1,10 @@
 import { expect } from 'bun:test'
 import assert from 'node:assert/strict'
+import { waitUntil } from '../helpers'
 import { Person } from '../person'
 import type { ContractCase } from './cases'
 import { waitForTakeover } from './cases-overlay'
+import { selectTab } from './native-tabs'
 import { runValue } from './sdk-helpers'
 
 const target = (tab: number) => `context.pages().find(p => p.tabId === ${tab})`
@@ -23,11 +25,11 @@ export const browserTakeover: ContractCase = {
       Array.isArray(ids) && ids.length === 3 && ids.every(Number.isInteger),
     )
     const [windowId, first, held] = ids
+    await selectTab(ctx, held)
     const groupId = await runValue(
       { mcp },
       `const held = ${target(held)}
        const { group } = await neo.createTabGroup({ pages: [${target(first)}, held], title: 'shared' })
-       await neo.focusTab(held)
        await held.locator('#cart').click()
        return group.groupId`,
     )
@@ -74,14 +76,21 @@ export const browserTakeover: ContractCase = {
       )
     }
     expect(await handBack.json()).toMatchObject({ resolved: true })
-    expect(
-      await runValue(
+    await runValue(
+      { mcp },
+      `await neo.removeFromTabGroup([${target(first)}])
+       await neo.closeTabGroup(${group})
+       await neo.closeWindow(${windowId})
+       return true`,
+    )
+    // The close acknowledgement can precede native window destruction.
+    // Retry only the observation, never the writes released by hand-back.
+    await waitUntil(async () => {
+      const present = await runValue(
         { mcp },
-        `await neo.removeFromTabGroup([${target(first)}])
-         await neo.closeTabGroup(${group})
-         await neo.closeWindow(${windowId})
-         return (await neo.listWindows()).windows.some(w => w.windowId === ${windowId})`,
-      ),
-    ).toBe(false)
+        `return (await neo.listWindows()).windows.some(w => w.windowId === ${windowId})`,
+      )
+      return present === false
+    }, 'the window to close after hand-back')
   },
 }

@@ -156,12 +156,14 @@ impl HostedStack {
             NativeCapabilities::from_browseros_version(config.launch.browseros_version.as_deref());
         let attach = embedded.then(|| tabs.life().expect_open(OpenFor::Neo));
         let browser = link(native, Arc::clone(&tabs));
-        // The sidecar serves no host API, so there is no owner's screen or view here and an
-        // agent tab is simply made active (host/agent_front.rs).
+        let front = match &host {
+            Host::Embedded { .. } => AgentFront::Desktop,
+            Host::Node(_) => AgentFront::Isolated,
+        };
         let playwright = PlaywrightFacade::start(
             Arc::clone(&browser),
             matches!(&config.env.hosted_mode, HostedMode::On),
-            Arc::new(AgentFront::without_host()),
+            Arc::new(front),
             file_access,
             jobs.as_ref().map(|_| PicturePrivacy::Replay),
         );

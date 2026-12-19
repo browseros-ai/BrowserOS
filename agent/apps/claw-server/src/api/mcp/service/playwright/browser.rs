@@ -101,10 +101,6 @@ impl BrowserAction {
                 "History.getRecent",
                 json!(decode::<Option<History>>(input)?.unwrap_or_default()),
             ),
-            Self::FocusTab => (
-                "Browser.activateTab",
-                json!({"tabId": tabs.first().ok_or("Expected a Page")?}),
-            ),
             Self::ActiveTab => ("Browser.getActiveTab", json!({})),
             Self::ListTabGroups => ("Browser.getTabGroups", json!({})),
             Self::ListWindows => ("Browser.getWindows", json!({})),

@@ -11,29 +11,10 @@ import { McpSession } from '../mcp-client'
 import { startRustServer } from '../rust-server'
 import type { CaseContext, ContractCase } from './cases'
 import { privateBrowserCommand } from './cases-neo-run'
+import { browserTabs, selectTab, tabInfo } from './native-tabs'
 import { checkHostChild, openHostPage, runValue } from './sdk-helpers'
 
 type BrowserCheck = (ctx: CaseContext, example: string) => Promise<void>
-
-// The SDK caches its page list within a run. Read native state independently
-// to distinguish a closed tab from one merely removed from a group.
-async function browserTabs(ctx: CaseContext) {
-  const result = await privateBrowserCommand(
-    ctx.browser.cdpPort,
-    'Browser.getTabs',
-  )
-  assert(
-    result &&
-      typeof result === 'object' &&
-      'tabs' in result &&
-      Array.isArray(result.tabs),
-  )
-  return result.tabs
-}
-
-async function tabInfo(ctx: CaseContext, tabId: number) {
-  return (await browserTabs(ctx)).find((tab) => tab.tabId === tabId)
-}
 
 function groupCheck(prepare: string, verify: string): BrowserCheck {
   return async (ctx, example) => {
@@ -321,30 +302,10 @@ export const browserScenarios = new Map<string, BrowserCheck>([
     },
   ],
   [
-    'focus-tab',
-    async (ctx, example) => {
-      const mcp = await ctx.openSession('focus-tab')
-      const tabId = await openHostPage(mcp, ctx.fixture('/form.html'))
-      const other = await ctx.openPage(ctx.fixture('/links.html'), mcp)
-      await privateBrowserCommand(ctx.browser.cdpPort, 'Browser.activateTab', {
-        tabId: other,
-      })
-      expect((await tabInfo(ctx, tabId)).isActive).toBe(false)
-      expectOk(
-        await mcp.callTool('run', {
-          code: `const page = context.pages().find(p => p.tabId === ${tabId}); ${example}`,
-        }),
-      )
-      expect((await tabInfo(ctx, tabId)).isActive).toBe(true)
-    },
-  ],
-  [
     'active-tab',
     async (ctx, example) => {
       const tabId = await ctx.openPage(ctx.fixture('/form.html'))
-      await privateBrowserCommand(ctx.browser.cdpPort, 'Browser.activateTab', {
-        tabId,
-      })
+      await selectTab(ctx, tabId)
       expect(await runValue(ctx, example)).toMatchObject({ tab: { tabId } })
     },
   ],
@@ -564,7 +525,6 @@ export const browserCases: ContractCase[] = [
           try { await f(); return 'accepted' } catch (e) { return [e.code, e.delivery] }
         }
         const attempts = [
-          await attempt(() => neo.focusTab(foreign)),
           await attempt(() => neo.createTabGroup({pages:[own,foreign], title:'foreign'})),
           await attempt(() => neo.addToTabGroup(group.groupId, [own,foreign])),
           await attempt(() => neo.removeFromTabGroup([own,foreign])),
@@ -575,7 +535,6 @@ export const browserCases: ContractCase[] = [
         return attempts`,
       )
       expect(attempts).toEqual([
-        ['page_not_in_task', 'not_sent'],
         ['page_not_in_task', 'not_sent'],
         ['page_not_in_task', 'not_sent'],
         ['page_not_in_task', 'not_sent'],
@@ -664,14 +623,14 @@ export const browserCases: ContractCase[] = [
         const tab = await context.newPage()
         await tab.goto(${JSON.stringify(url)})
         await neo.createTabGroup({pages:[tab], title:${JSON.stringify(title)}})
-        await neo.focusTab(tab)
+        await neo.activeTab()
         await neo.listWindows()
         await neo.recentHistory()
         return true`
       expect(await runValue({ mcp }, code)).toBe(true)
       for (const [tool, sentence, hidden] of [
         ['tab_groups', 'Created a tab group', false],
-        ['tabs', 'Switched tabs', false],
+        ['tabs', 'Checked the active tab', true],
         ['windows', 'Checked the open windows', true],
         ['history', 'Looked through your browsing history', false],
       ] as const) {

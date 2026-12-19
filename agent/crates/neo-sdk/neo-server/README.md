@@ -295,8 +295,9 @@ Screenshots and PDFs returned as buffers, snapshots with text or delta, and text
 are allowed. A screenshot `path` captures first, then its `page.saveScreenshot` write is refused
 without saving a file. PDF `path` keeps its existing unsupported-method refusal. A file chooser
 wait fails with `read_only_run`; `page.on('filechooser')` registers nothing because its setup
-fails quietly. Reads may scroll or install observation probes. Screenshots may bring a tab
-forward and temporarily change focus, caret, animations or rendering; PDFs fire print events.
+fails quietly. Reads may scroll or install observation probes. Desktop input and screenshots leave
+tab selection to the user. In hosted mode they may bring a tab forward. Screenshots can
+temporarily change page focus, caret, animations or rendering. PDFs fire print events.
 
 Read-only access cannot promise a page load is harmless. The site's own scripts run with the
 owner's cookies. A GET can sign out, unsubscribe, use a one-time link or mark something read;

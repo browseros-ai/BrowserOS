@@ -37,8 +37,8 @@ impl<'op> OpPage<'op> {
         scope
             .protocol_request(
                 &session,
-                pw.media()
-                    .ensure_root(&admitted.core_page, &session, state.media()),
+                pw.renderers()
+                    .ensure_root(&admitted.core_page, &session, &state),
             )
             .await
             .map_err(|error| scope.core_error(&error))?;
@@ -161,13 +161,15 @@ impl<'op> OpPage<'op> {
     ) -> Result<IsolatedWorld, ProbeFailure> {
         // A new OOPIF may be discovered before its attachment event is replayed. Synchronize
         // its page preferences before its first frame query or main-world script.
-        let media = self.scope.begin_protocol(&endpoint.session);
-        self.pw
-            .media()
-            .ensure(&endpoint.session, self.state.media())
-            .await
-            .map_err(ProbeFailure::from_core)
-            .inspect_err(|failure| media.probe_failure(failure))?;
+        if !endpoint.session.same_session(&self.root_session()) {
+            let setup = self.scope.begin_protocol(&endpoint.session);
+            self.pw
+                .renderers()
+                .ensure_child(&endpoint.session, &self.state)
+                .await
+                .map_err(ProbeFailure::from_core)
+                .inspect_err(|failure| setup.probe_failure(failure))?;
+        }
         let installer = Installer {
             browser: self.pw.browser(),
             epoch: self.pw.epoch(),

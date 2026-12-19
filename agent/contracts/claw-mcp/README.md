@@ -43,10 +43,10 @@ their private browser and server.
 On Linux, the repeated screenshot case runs headed. The CI browser wrapper
 starts Xvfb for it.
 
-Run fixture-server and MCP-client tests without a browser:
+Run the fixture server, journal privacy and MCP client tests without a browser.
 
 ```bash
-bun test contracts/claw-mcp/tests/fixture-server.test.ts contracts/claw-mcp/tests/mcp-client.test.ts
+bun test contracts/claw-mcp/tests/fixture-server.test.ts contracts/claw-mcp/tests/journal-source.test.ts contracts/claw-mcp/tests/mcp-client.test.ts
 ```
 
 ## Add a case

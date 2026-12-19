@@ -6,12 +6,15 @@ import { apiGet, expectError, waitUntil } from '../helpers'
 import type { CaseContext, ContractCase } from './cases'
 import { handBack, openRequest } from './cases-help'
 import { skillServer } from './cases-skills'
+import { checkPrivateData, localSourceScan } from './journal-source'
 
 const safe = 'return await page.title()'
 
 async function privacy(ctx: CaseContext, enabled: boolean) {
   const root = await mkdtemp(join(ctx.scratchDir, 'journal-'))
   const visit = skillServer(ctx, root, enabled)
+  const completed: Array<string | null> = []
+  let owner: string
   const markers: string[] = Array.from({ length: 5 }, () => crypto.randomUUID())
   const [typed, runtime, returned, details, note] = markers
   const pin = 1000 + Math.floor(Math.random() * 9000)
@@ -20,13 +23,8 @@ async function privacy(ctx: CaseContext, enabled: boolean) {
   // Match the PIN in its source context. Four digits alone can occur in timestamps.
   markers.push(`return ${pin}`, text, path)
 
-  function check(value: string | Buffer) {
-    for (const marker of markers) {
-      if (value.includes(marker)) throw new Error('Private data persisted')
-    }
-  }
-
   async function inspect(requireWal = false, canRetry = true): Promise<void> {
+    const scan = await localSourceScan(root, owner, completed, markers)
     const files = await readdir(root, { recursive: true, withFileTypes: true })
     const nonempty = new Set<string>()
     let journals = 0
@@ -49,7 +47,7 @@ async function privacy(ctx: CaseContext, enabled: boolean) {
         }
         throw error
       }
-      check(bytes)
+      scan(join(file.parentPath, file.name), bytes)
       if (file.parentPath === join(root, 'claw-sdk') && bytes.length > 0) {
         nonempty.add(file.name)
       }
@@ -72,24 +70,41 @@ async function privacy(ctx: CaseContext, enabled: boolean) {
   }
 
   await visit('playwright', async (mcp, server) => {
-    const run = async (code: string) => {
-      const reply = await mcp.callTool('run', { code })
+    assert(mcp.sessionId)
+    owner = mcp.sessionId
+    type DispatchOptions = { timeout?: number; source?: 'stored' | 'absent' }
+    // Audit rows are queued on completion. A run during a pending help request
+    // finishes before that request, even though its script was submitted later.
+    const dispatch = async (
+      code: string,
+      { timeout, source = 'stored' }: DispatchOptions = {},
+    ) => {
+      const reply = await mcp.callTool('run', { code, timeout })
+      completed.push(source === 'absent' ? null : code)
+      return reply
+    }
+    const run = async (code: string, options?: DispatchOptions) => {
+      const reply = await dispatch(code, options)
       assert(!reply.isError, 'Private fixture script failed')
-      check(server.logTail())
+      checkPrivateData(server.logTail(), markers)
       return reply.structuredContent?.value
     }
     if (!enabled) {
-      const refused = await mcp.callTool('run', {
-        code: "return await neo.runSkill({ name: 'unavailable' })",
-      })
+      const refused = await dispatch(
+        "return await neo.runSkill({ name: 'unavailable' })",
+      )
       assert(refused.isError, 'Ultrafast is off')
     }
     const url = ctx.fixture('/form.html')
-    await run(`await page.goto(${JSON.stringify(url)})
+    // The password setup is ineligible even for the private desktop copy.
+    await run(
+      `await page.goto(${JSON.stringify(url)})
       await page.evaluate(() => {
         document.body.innerHTML = '<input type="password" id="field" aria-label="Private">'
         document.title = '${returned}'
-      })`)
+      })`,
+      { source: 'absent' },
+    )
     assert((await run(safe)) === returned)
     assert((await run(`return ${pin}`)) === pin)
     assert((await run(`return await page.getByText('${text}').count()`)) === 0)
@@ -133,11 +148,11 @@ async function privacy(ctx: CaseContext, enabled: boolean) {
       (await run("return await page.getByLabel('Private').inputValue()")) ===
         runtime,
     )
-    const failed = await mcp.callTool('run', {
-      code: 'const value = await page.title(); console.log(value); throw new Error(value)',
-    })
+    const failed = await dispatch(
+      'const value = await page.title(); console.log(value); throw new Error(value)',
+    )
     assert(failed.isError, 'The private diagnostic fixture must fail')
-    check(server.logTail())
+    checkPrivateData(server.logTail(), markers)
     const ask = `return await neo.requestHelp({page, reason: 'Sign in', details: '${details}'})`
     const pending = run(ask)
     const api = `/api/v1/sessions/${mcp.sessionId}`
@@ -163,10 +178,7 @@ async function privacy(ctx: CaseContext, enabled: boolean) {
       'The current help call must receive the matching note',
     )
     if (enabled) {
-      const interrupted = await mcp.callTool('run', {
-        code: ask,
-        timeout: 3000,
-      })
+      const interrupted = await dispatch(ask, { timeout: 3000 })
       assert(expectError(interrupted).includes('run_timeout'))
       const next = await openRequest(server, mcp)
       assert(next && next.id !== first.id)
@@ -187,7 +199,7 @@ async function privacy(ctx: CaseContext, enabled: boolean) {
     }
     const audit = await apiGet(server, api)
     assert(audit.ok)
-    check(await audit.text())
+    checkPrivateData(await audit.text(), markers)
     await inspect(true)
   })
   await inspect()

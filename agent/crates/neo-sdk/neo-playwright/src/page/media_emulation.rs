@@ -259,11 +259,10 @@ pub(crate) async fn emulate(
     // lock afterwards so frames attached during discovery cannot miss this update.
     let guard = state.lock_owned().await;
     let next = guard.settings.clone().unwrap_or_default().patched(input);
-    pw.media().remember(&root, Arc::clone(page.state().media()));
+    pw.renderers().remember(&root, Arc::clone(page.state()));
     for frame in tree.ids() {
         if let Some(session) = tree.endpoint(frame) {
-            pw.media()
-                .remember(session, Arc::clone(page.state().media()));
+            pw.renderers().remember(session, Arc::clone(page.state()));
         }
     }
     let mut sessions = vec![root.at_connection_epoch()];
@@ -271,7 +270,7 @@ pub(crate) async fn emulate(
     if let Some(id) = root.session_id() {
         seen.insert(id.clone());
     }
-    for session in pw.media().sessions(page.state().media()) {
+    for session in pw.renderers().sessions(page.state()) {
         if let Some(id) = session.session_id()
             && seen.insert(id.clone())
         {
@@ -280,7 +279,7 @@ pub(crate) async fn emulate(
             let crash = scope.begin_protocol(&session);
             if let Err(error) = pw.browser().frames().enable_initialization(&session).await {
                 if child_closed(&error) {
-                    pw.media().forget(&session);
+                    pw.renderers().forget(&session);
                     continue;
                 }
                 return Err(scope.protocol_error(&crash, &error));
@@ -301,7 +300,7 @@ pub(crate) async fn emulate(
         let crash = scope.begin_protocol(session);
         match next.send_in_page(&root, session).await {
             Ok(RendererDelivery::Applied) => {}
-            Ok(RendererDelivery::ClosedChild) => pw.media().forget(session),
+            Ok(RendererDelivery::ClosedChild) => pw.renderers().forget(session),
             Err(error) => return Err(scope.protocol_error(&crash, &error)),
         }
     }

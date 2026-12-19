@@ -118,6 +118,9 @@ impl PageRegistry {
             FrameSeq(0)
         };
         let platform = self.platform(browser).await;
+        // Only tabs created through core own persistent renderer focus. A task can
+        // also claim a popup or a human tab, which must keep its real focus between ops.
+        let focus = (!browser.pages.is_agent_created(&admitted.core_page).await).then(Arc::default);
         let frames = || {
             FrameWorlds::new(first).with_attach_log(
                 Arc::clone(&self.attach_log),
@@ -127,7 +130,7 @@ impl PageRegistry {
         Arc::clone(
             self.lock()
                 .entry(admitted.tab)
-                .or_insert_with(|| Arc::new(PageState::new(frames(), platform))),
+                .or_insert_with(|| Arc::new(PageState::new(frames(), platform, focus))),
         )
     }
 

@@ -170,8 +170,8 @@ pub(crate) async fn capture(
             .await?;
             let page = OpPage::admit_handle(pw, scope, &input.page).await?;
             pw.private_tabs().refuse_picture(page.tab())?;
-            // A capture waits for a forced frame's presentation; brought forward, the tab has
-            // one at once.
+            // A dedicated display can present a forced frame sooner by selecting the tab.
+            // Desktop hosts keep the user's selection on every attempt.
             scope.bring_forward(page.tab()).await;
             let mut preparation = ScreenshotPreparation::acquire(&page).await;
             // Observe commits before preparation too: a replacement must receive its own

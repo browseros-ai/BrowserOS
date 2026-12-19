@@ -15,7 +15,7 @@ use crate::resolve::{self, Landed, Resolver};
 use crate::target::{PageRef, Target};
 use crate::wire::{self, Command, Describe, Nothing, OpWire, Route, Run, options};
 use crate::world::Place;
-use crate::{ErrorCode, Playwright, PlaywrightError, locator_handler};
+use crate::{ErrorCode, Playwright, PlaywrightError, action, locator_handler};
 
 listed_enum! {
     /// Retrying matchers. Non-retrying value matchers (`toBe`, `toEqual`, ...) run in the
@@ -398,6 +398,15 @@ async fn locator(
     };
     let expect = Expectation::new(Subject::Locator(target.display.clone()), args, scope)?;
     let page = OpPage::admit_handle(pw, scope, &target.page).await?;
+    // An adopted page loses document focus when the previous input releases
+    // its lease. Give toBeFocused (including .not) the same document state as
+    // input, without moving focus between elements or selecting the native tab.
+    // Hold once across retries so polling doesn't repeatedly focus and blur.
+    let _focus = if expect.checks_focus() {
+        action::lease(scope, &page).await?
+    } else {
+        None
+    };
     let resolver = Resolver::new(&page, scope, &target, expect.strictness());
     let poll = || async {
         let request = |last, frame_visible| expect.request(ProbeTarget::Chunk(last), frame_visible);

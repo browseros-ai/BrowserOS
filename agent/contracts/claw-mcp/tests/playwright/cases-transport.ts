@@ -56,6 +56,7 @@ async function checkDiscovery(
   const description = result.tools[0].description
   assert(typeof description === 'string')
   expect(description).not.toContain('neo.cdp')
+  expect(description).not.toContain('focusTab')
   const lines = description.split('\n')
   for (const method of [
     'listTabGroups',
@@ -71,7 +72,6 @@ async function checkDiscovery(
     'listProfiles',
     'loadProfile',
     'recentHistory',
-    'focusTab',
     'activeTab',
   ]) {
     expect(

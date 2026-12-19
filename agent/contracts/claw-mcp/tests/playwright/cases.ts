@@ -38,6 +38,7 @@ export interface ContractCase {
   run(ctx: CaseContext): Promise<void>
 }
 
+import { backgroundCases } from './cases-background'
 import { browserCases } from './cases-browser'
 import { browserTakeover } from './cases-browser-takeover'
 import { coverageCases } from './cases-coverage'
@@ -55,6 +56,7 @@ import { transportCases } from './cases-transport'
 import { savedProseRollback } from './cases-ultrafast'
 
 export const contractCases: ContractCase[] = [
+  ...backgroundCases,
   ...browserCases,
   ...transportCases,
   ...helpCases,

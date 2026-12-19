@@ -879,6 +879,7 @@ impl<M> OpEnv for OpCtxEnv<'_, M> {
     fn bring_forward(&self, tab: TabId) -> BoxFuture<'_, ()> {
         let run = self.op.run();
         Box::pin(Arc::clone(&self.front).bring_forward(
+            #[cfg(feature = "hosted-run")]
             run.view().clone(),
             tab,
             run.task_id().cloned(),

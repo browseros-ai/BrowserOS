@@ -1,8 +1,6 @@
 //! The browser fact behind SS-054 and LH-001, stated as a test: an agent tab left in the
 //! background of the owner's window answers mouse input and screenshots at full speed. This
-//! suite's host brings nothing forward (`OpEnv::bring_forward` does nothing), so it measures the
-//! browser, not the SDK, which brings an agent tab forward before input or a capture
-//! (neo-server's `AgentFront`).
+//! suite uses the desktop policy: input and screenshots leave native selection alone.
 //!
 //! The pinned Linux browser is expected to pass both parts. Historically it had two slow paths:
 //! - Input. Focus emulation keeps the background tab "visible", so its renderer submits frames
@@ -14,9 +12,7 @@
 //!   throttled); its cause is not yet found.
 //!
 //! Both halves must stay fast on Linux: lifting the throttle alone leaves captures slow.
-//! `AgentFront`'s activation is not kept for this alone: a background tab's cross-site
-//! frames also take focus only from it (neo-server `tests/cross_site_focus_browseros.rs`), and
-//! its TODO lists everything that must hold before it goes.
+//! Cross-site frame focus has separate coverage in neo-server's `cross_site_focus_browseros`.
 //!
 //! Needs BrowserOS with CDP on `BROWSEROS_CDP_PORT` (default 9005):
 //! `cargo test -p neo-playwright --test background_tab_live -- --ignored`.

@@ -4,6 +4,7 @@ import { apiGet, expectOk, waitUntil } from '../helpers'
 import type { McpSession, McpToolResult } from '../mcp-client'
 import { Person } from '../person'
 import type { CaseContext, ContractCase } from './cases'
+import { selectTab } from './native-tabs'
 import { runValue } from './sdk-helpers'
 
 const overlay = "document.querySelector('browseros-agent-overlay')"
@@ -229,6 +230,9 @@ export const overlayCases: ContractCase[] = [
     async run(ctx) {
       const url = ctx.fixture(`/overlay-hold.html?run=${crypto.randomUUID()}`)
       const tab = await ctx.openPage(url)
+      // This case compares the person's visible pixels with Claw's capture.
+      // Background input no longer selects the tab or drives its CSS transitions.
+      await selectTab(ctx, tab)
       const person = await Person.on(ctx, url)
       try {
         const overlayEdge = { x: 0, y: 0, width: 12, height: 12 }
@@ -260,7 +264,18 @@ export const overlayCases: ContractCase[] = [
         expect(JSON.stringify(result)).not.toMatch(
           /Take over|working on this page|Let neo finish|browseros-agent-overlay/i,
         )
-        const held = await corner()
+        assert(result && typeof result === 'object' && 'corner' in result)
+        // Restoring the overlay after capture precedes its next composited frame.
+        // Wait for that frame while the hold is active, before sending human input.
+        let held: unknown
+        await waitUntil(async () => {
+          held = await corner()
+          return (
+            typeof held === 'string' &&
+            held.length > 0 &&
+            held !== result.corner
+          )
+        }, 'the person to see the shield after the agent capture')
         await person.press('ArrowLeft', 37)
         await person.click(140, 150)
         const state = () =>

@@ -33,7 +33,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fixture_server::{FixtureServer, Page, nest_pages};
-use live_run::{EnvCall, LiveRun, TestPage, TestResult, brand};
+use live_run::{EnvCall, LiveRun, TestPage, TestResult};
 use locator::{attr, css, enter_frame, locator, role};
 use neo_playwright::{Answer, ErrorCode, PlaywrightError, Refusal};
 use neo_trace::ErrorOwner;
@@ -88,7 +88,7 @@ async fn click(run: &LiveRun, target: &Value, options: Value) -> Result<Value, P
 async fn goto(run: &LiveRun, page: &TestPage, url: &str) -> TestResult {
     run.invoke(
         "page.goto",
-        json!({ "call": { "timeoutMs": 30_000 }, "page": brand(page), "url": url,
+        json!({ "call": { "timeoutMs": 30_000 }, "page": live_run::brand(page), "url": url,
                 "waitUntil": "load" }),
     )
     .await?;
@@ -533,6 +533,229 @@ async fn tests_that_clicks_land_in_an_agent_tab_and_in_an_adopted_tab_under_a_re
     Ok(())
 }
 
+/// One cross-site leaf with a button and a field. Keep the server alive until
+/// the last operation so a frame reload can always reach its original site.
+struct AdoptedFixture {
+    _server: FixtureServer,
+    page: TestPage,
+    child_url: String,
+}
+
+async fn adopted_focus_fixture(run: &LiveRun) -> TestResult<AdoptedFixture> {
+    let mut fixtures = nest_pages();
+    fixtures.insert(
+        "/nest/adopted.html".to_owned(),
+        Page::html(
+            r#"<!doctype html><script src="frame.js"></script><body data-children="B:b3.html">"#,
+        ),
+    );
+    let server = FixtureServer::start(fixtures).await?;
+    let page = run
+        .open_adopted(&server.url("127.0.0.1", "/nest/adopted.html"))
+        .await?;
+    let child = server.url("localhost", "/nest/b3.html");
+    Ok(AdoptedFixture {
+        _server: server,
+        page,
+        child_url: child,
+    })
+}
+
+/// The test client sets up a field the user already focused. Its frame reads
+/// use a separate browser connection so they cannot populate the agent's cache.
+#[tokio::test]
+#[ignore = "needs BrowserOS with CDP on BROWSEROS_CDP_PORT"]
+async fn adopted_child_focus_on_first_raw_key_after_the_owner_switches_tabs() -> TestResult {
+    let owner = LiveRun::connect().await?.without_activation();
+    // Core can have attached before the first Playwright operation binds the
+    // root. Let the browser load and auto-attach while the user owns the tab.
+    let agent = LiveRun::connect().await?.without_activation();
+    let fixture = adopted_focus_fixture(&agent).await?;
+    let page = &fixture.page;
+    let child = &fixture.child_url;
+    let sentinel = owner.open_adopted("about:blank").await?;
+    let select = async |tab: &TestPage| -> TestResult {
+        owner
+            .browser()
+            .cdp("Browser.activateTab", json!({"tabId":tab.tab.0}), None)
+            .await?;
+        Ok(())
+    };
+    select(page).await?;
+    let focused = owner
+        .frame_eval(
+            page,
+            child,
+            r"
+        const field = document.querySelector('input')
+        field.focus()
+        field.addEventListener('keydown', () => { window.keyFocus = document.hasFocus() })
+        document.activeElement === field && document.hasFocus()
+    ",
+        )
+        .await?;
+    assert_eq!(
+        focused,
+        json!(true),
+        "the user left the caret in the cross-site field"
+    );
+    select(&sentinel).await?;
+    let hidden = async || -> TestResult {
+        time::timeout(Duration::from_secs(2), async {
+            while owner
+                .frame_eval(page, child, "document.visibilityState")
+                .await?
+                != json!("hidden")
+                || owner.eval(page, "document.visibilityState").await? != json!("hidden")
+            {
+                time::sleep(Duration::from_millis(20)).await;
+            }
+            Ok(())
+        })
+        .await?
+    };
+    hidden().await?;
+    agent
+        .invoke(
+            "keyboard.type",
+            json!({"call":{"api":"keyboard.type","timeoutMs":5000},"page":live_run::brand(page),"text":"x"}),
+        )
+        .await?;
+    hidden().await?;
+    let current = owner
+        .browser()
+        .cdp("Browser.getTabInfo", json!({"tabId": sentinel.tab.0}), None)
+        .await?;
+    assert_eq!(
+        current.pointer("/tab/isActive"),
+        Some(&json!(true)),
+        "typing must leave the user's new tab selected"
+    );
+    assert_eq!(
+        owner
+            .frame_eval(
+                page,
+                child,
+                "[window.keyFocus, document.querySelector('input').value]"
+            )
+            .await?,
+        json!([true, "x"]),
+        "the first raw key must reach a focused child without a preceding locator"
+    );
+    owner.close_page(page).await;
+    owner.close_page(&sentinel).await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "needs BrowserOS with CDP on BROWSEROS_CDP_PORT"]
+async fn adopted_child_focus_is_released_on_completion_and_cancellation() -> TestResult {
+    let run = LiveRun::connect().await?.without_activation();
+    let AdoptedFixture {
+        _server,
+        page,
+        child_url: child,
+    } = adopted_focus_fixture(&run).await?;
+    let button = down(&page, &["b3"], role("button"));
+    let read = action("locator.textContent", &button, json!({}), 5000);
+    run.invoke("locator.textContent", read).await?;
+    // A text read cannot lease focus. Record the child's own view at the instant of focus,
+    // before the action returns and its guard schedules cleanup.
+    let before = run
+        .frame_eval(
+            &page,
+            &child,
+            r"
+        document.querySelector('button').addEventListener('focus', () => {
+            window.focused = document.hasFocus()
+        })
+        document.querySelector('input').addEventListener('keydown', () => {
+            window.keyFocus = document.hasFocus()
+        })
+        document.visibilityState
+    ",
+        )
+        .await?;
+    assert_eq!(
+        before,
+        json!("hidden"),
+        "an adopted child starts in the background"
+    );
+    run.invoke(
+        "locator.focus",
+        action("locator.focus", &button, json!({}), 5000),
+    )
+    .await?;
+    assert_eq!(
+        run.frame_eval(&page, &child, "window.focused").await?,
+        json!(true),
+        "the child must receive document focus without a native tab switch"
+    );
+    let wait_for_visibility = async |expected: &str| -> TestResult {
+        time::timeout(Duration::from_secs(2), async {
+            while run
+                .frame_eval(&page, &child, "document.visibilityState")
+                .await?
+                != json!(expected)
+            {
+                time::sleep(Duration::from_millis(20)).await;
+            }
+            Ok(())
+        })
+        .await?
+    };
+    wait_for_visibility("hidden").await?;
+    let field = down(&page, &["b3"], css("input"));
+    run.invoke(
+        "locator.focus",
+        action("locator.focus", &field, json!({}), 5000),
+    )
+    .await?;
+    wait_for_visibility("hidden").await?;
+    // Let the original lease expire before checking. An immediate assertion
+    // could otherwise see the tail of the focus action and hide a regression.
+    for (target, is_not) in [(&field, false), (&button, true)] {
+        run.invoke(
+            "expect.locator",
+            json!({
+                "call": {"api": "expect.toBeFocused", "timeoutMs": 2000},
+                "target": target, "expression": "to.be.focused", "isNot": is_not,
+                "matcher": "toBeFocused", "expectation": "focused", "expected": "",
+            }),
+        )
+        .await?;
+        wait_for_visibility("hidden").await?;
+    }
+    // Page keyboard calls have no locator. They must still reach the focused
+    // frame after the preceding focus operation has returned its lease.
+    run.invoke(
+        "keyboard.type",
+        json!({"call":{"api":"keyboard.type","timeoutMs":5000},"page":live_run::brand(&page),"text":"a"}),
+    )
+    .await?;
+    assert_eq!(
+        run.frame_eval(
+            &page,
+            &child,
+            "[window.keyFocus, document.querySelector('input').value]"
+        )
+        .await?,
+        json!([true, "a"]),
+        "a separate keyboard operation must deliver keys to the focused child document"
+    );
+    wait_for_visibility("hidden").await?;
+    // Keep input in flight until the child observes emulation, then drop the op.
+    tokio::select! {
+        result = click(&run, &button, json!({"trial": true, "delay": 3000})) => {
+            return Err(format!("click ended before cancellation: {result:?}").into());
+        }
+        result = wait_for_visibility("visible") => result?,
+    }
+    wait_for_visibility("hidden").await?;
+    run.close_page(&page).await;
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "needs BrowserOS with CDP on BROWSEROS_CDP_PORT"]
 async fn tests_that_a_click_dropped_mid_burst_disarms_releases_and_restores_the_lease() -> TestResult
@@ -838,7 +1061,8 @@ async fn device(
     page: &TestPage,
     fields: Value,
 ) -> Result<Value, PlaywrightError> {
-    let mut input = json!({ "call": { "api": op, "timeoutMs": 5000 }, "page": brand(page) });
+    let mut input =
+        json!({ "call": { "api": op, "timeoutMs": 5000 }, "page": live_run::brand(page) });
     if let (Some(input), Value::Object(fields)) = (input.as_object_mut(), fields) {
         input.extend(fields);
     }
@@ -868,14 +1092,14 @@ async fn tests_that_a_confirm_opened_by_a_click_is_answered_and_the_click_finish
     // A listener accepts it while the click waits on it.
     run.invoke(
         "events.listen",
-        json!({ "page": brand(&page), "event": "dialog", "enabled": true, "since": now_ms()? }),
+        json!({ "page": live_run::brand(&page), "event": "dialog", "enabled": true, "since": now_ms()? }),
     )
     .await?;
     let answered = async {
         let pumped = run.invoke("events.next", json!({})).await?;
         run.invoke(
             "dialog.accept",
-            json!({ "page": brand(&page), "dialog": pumped["events"][0]["dialog"]["id"] }),
+            json!({ "page": live_run::brand(&page), "dialog": pumped["events"][0]["dialog"]["id"] }),
         )
         .await
     };
@@ -904,7 +1128,7 @@ async fn tests_that_a_confirm_opened_by_a_click_is_answered_and_the_click_finish
     let pumped = run.invoke("events.next", json!({})).await?;
     run.invoke(
         "dialog.dismiss",
-        json!({ "page": brand(&page), "dialog": pumped["events"][0]["dialog"]["id"] }),
+        json!({ "page": live_run::brand(&page), "dialog": pumped["events"][0]["dialog"]["id"] }),
     )
     .await?;
     run.close_page(&page).await;

@@ -30,7 +30,6 @@ pub(crate) enum BrowserAction {
     ListProfiles,
     LoadProfile,
     RecentHistory,
-    FocusTab,
     ActiveTab,
 }
 
@@ -186,14 +185,6 @@ pub(crate) const METHODS: &[Method] = &[
         writes: false,
     },
     Method {
-        name: "neo.focusTab",
-        description: "(page) selects your Page in its window.",
-        tool: "tabs",
-        gate: None,
-        handler: Handler::Browser(BrowserAction::FocusTab),
-        writes: true,
-    },
-    Method {
         name: "neo.activeTab",
         description: "() → { tab }. Match tab.tabId to page.tabId.",
         tool: "tabs",
@@ -241,7 +232,6 @@ impl Handler {
                 HostArgs::Value
             }
             Self::Browser(action) => match action {
-                FocusTab => HostArgs::Page,
                 CreateTabGroup => HostArgs::PagesField("pages"),
                 RemoveFromTabGroup => HostArgs::Pages,
                 AddToTabGroup => HostArgs::ValuePages,

@@ -216,7 +216,11 @@ impl FrameRegistry {
             frame_id,
             same_process_parent,
             cross_process,
-            None,
+            // A walk started on a pinned root must never resolve or operate on
+            // a descendant from a replacement socket, even if IDs are reused.
+            same_process_parent
+                .and_then(ProtocolSession::epoch_guard)
+                .cloned(),
         )
         .await
     }
