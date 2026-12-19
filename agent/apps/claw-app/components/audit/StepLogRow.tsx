@@ -172,17 +172,8 @@ function RunSource({ row }: { row: ToolDispatchRow }) {
       variables: { sessionId: row.sessionId, dispatchId: row.dispatchId },
     },
   )
-  if (data != null) {
-    return (
-      <CodeBlock
-        filename="Browser script"
-        code={data}
-        language="text"
-        copyable
-        copyLabel="Copy script"
-      />
-    )
-  }
+  // Check pending and error before retained data so a denied revalidation
+  // clears access to stale source and exposes Retry.
   if (isPending || (isError && isFetching)) {
     return <p className="text-[13.5px] text-ink-3">Loading script…</p>
   }
@@ -199,6 +190,17 @@ function RunSource({ row }: { row: ToolDispatchRow }) {
           Retry
         </Button>
       </div>
+    )
+  }
+  if (data != null) {
+    return (
+      <CodeBlock
+        filename="Browser script"
+        code={data}
+        language="text"
+        copyable
+        copyLabel="Copy script"
+      />
     )
   }
   return (

@@ -992,6 +992,100 @@ describe('StepLogDialog SDK child links, copy labels, errors, and state reset', 
     expect(missingRouteRegion.textContent).toContain('await page.reload()')
   })
 
+  it('clears stale script and exposes Retry when a refresh is denied, then recovers on Retry', async () => {
+    const sessionId = 'sess-revalidate'
+    const copies: string[] = []
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: async (text: string) => copies.push(text) },
+    })
+    const dispatches: ToolDispatchRow[] = [
+      {
+        ...call('run', 1_000, {
+          args: { code: '[redacted]' },
+          meta: { isError: false, sdkRunId: 'sdk-revalidate' },
+        }),
+        dispatchId: 451,
+        sessionId,
+        dispatchKey: 'run-revalidate',
+      },
+    ]
+
+    let attempt = 0
+    mockTransport(() => {
+      attempt += 1
+      if (attempt === 1) {
+        return new Response(JSON.stringify('const initial = "stale-v1"'), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      if (attempt === 2) {
+        return new Response(
+          JSON.stringify({ code: 'forbidden', message: 'restricted' }),
+          { status: 403, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      return new Response(JSON.stringify('const fresh = "recovered-v2"'), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    })
+
+    const client = new QueryClient()
+    await act(async () =>
+      root.render(
+        <QueryClientProvider client={client}>
+          <StepLogDialog
+            session={createSessionSummary(sessionId, dispatches)}
+            dispatches={dispatches}
+          />
+        </QueryClientProvider>,
+      ),
+    )
+
+    await click(button('Show the full step log'))
+    const dialog = document.querySelector('[role="dialog"]') as HTMLElement
+    const trigger = dialog.querySelector<HTMLButtonElement>(
+      '[data-slot="collapsible-trigger"]',
+    )
+    await click(trigger ?? undefined)
+    await flushQueries()
+
+    expect(dialog.textContent).toContain('stale-v1')
+    expect(dialog.querySelector('[aria-label="Copy script"]')).not.toBeNull()
+
+    // Denied refresh clears access to retained script and exposes Retry.
+    await act(async () => {
+      await client.refetchQueries({
+        queryKey: useRunSource.getKey({ sessionId, dispatchId: 451 }),
+      })
+    })
+    await flushQueries()
+
+    expect(attempt).toBe(2)
+    expect(dialog.textContent).not.toContain('stale-v1')
+    expect(dialog.querySelector('[aria-label="Copy script"]')).toBeNull()
+    expect(dialog.textContent).toContain('local')
+    const retryButton = Array.from(dialog.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Retry',
+    )
+    expect(retryButton).toBeDefined()
+
+    // Retry recovers with fresh source.
+    await click(retryButton)
+    await flushQueries()
+
+    expect(attempt).toBe(3)
+    expect(dialog.textContent).toContain('recovered-v2')
+    const copyButton = dialog.querySelector<HTMLButtonElement>(
+      '[aria-label="Copy script"]',
+    )
+    expect(copyButton).not.toBeNull()
+    await click(copyButton ?? undefined)
+    expect(copies).toEqual(['const fresh = "recovered-v2"'])
+  })
+
   it('clears expanded rows and script text on modal close and session switch without refetching', async () => {
     const dispatchesA: ToolDispatchRow[] = [
       {
