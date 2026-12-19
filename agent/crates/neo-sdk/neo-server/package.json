@@ -9,9 +9,9 @@
     "test:conformance": "bun test conformance/src"
   },
   "devDependencies": {
-    "@playwright/test": "1.65.2",
-    "playwright": "1.65.2",
-    "playwright-core": "1.65.2",
+    "@playwright/test": "1.66.0",
+    "playwright": "1.66.0",
+    "playwright-core": "1.66.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "pngjs": "7.0.0",
     "jpeg-js": "0.4.4",
