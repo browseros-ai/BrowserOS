@@ -37,6 +37,9 @@ const BROWSERCLAW_EXTENSION_ORIGIN: &str = "chrome-extension://pjimfkbpehlcllbla
 const EXPECTED_ALLOW_METHODS: &str = "GET,POST,PUT,PATCH,DELETE,OPTIONS";
 const EXPECTED_ALLOW_HEADERS: &str = "accept,content-type,authorization,mcp-session-id,mcp-protocol-version,last-event-id,x-recording-batch-id,x-recording-tab-id,x-recording-document-id,x-recording-has-gap";
 
+#[path = "canonical_routes/watch.rs"]
+mod watch;
+
 struct TestApp {
     router: Router,
     state: AppState,
@@ -45,6 +48,7 @@ struct TestApp {
 }
 
 struct FixtureConnection {
+    watch: watch::Browser,
     events: broadcast::Sender<Arc<CdpEvent>>,
     targeted: TargetedEvents,
     tabs: tokio::sync::Mutex<Vec<Value>>,
@@ -75,6 +79,7 @@ impl FixtureConnection {
         let (events, _) = broadcast::channel(1);
         Arc::new(Self {
             events,
+            watch: watch::Browser::default(),
             targeted: TargetedEvents::default(),
             tabs: tokio::sync::Mutex::new((1..=8).map(fixture_tab).collect()),
             get_tabs_calls: AtomicUsize::new(0),
@@ -125,7 +130,7 @@ impl CdpConnection for FixtureConnection {
         params: Value,
         session: Option<&'a browseros_core::SessionId>,
     ) -> futures_util::future::BoxFuture<'a, Result<Value, browseros_cdp::CdpError>> {
-        self.send_at_epoch(1, method, params, session)
+        self.send_at_epoch(self.connection_epoch(), method, params, session)
     }
 
     fn send_at_epoch<'a>(
@@ -136,13 +141,14 @@ impl CdpConnection for FixtureConnection {
         session: Option<&'a CdpSessionId>,
     ) -> BoxFuture<'a, Result<Value, CdpError>> {
         Box::pin(async move {
-            // This fixture's epoch is immutable; validation and any synchronous
-            // recorded publication cannot be separated by a reconnect.
-            if expected_epoch != 1 {
+            if expected_epoch != self.connection_epoch() {
                 return Err(browseros_cdp::CdpError::ConnectionEpochChanged {
                     expected: expected_epoch,
-                    actual: 1,
+                    actual: self.connection_epoch(),
                 });
+            }
+            if let Some(reply) = self.watch.reply(method, &params, session).await {
+                return Ok(reply);
             }
             match method {
                 "Browser.getTabs" => {
@@ -239,7 +245,7 @@ impl CdpConnection for FixtureConnection {
     }
 
     fn connection_epoch(&self) -> u64 {
-        1
+        self.watch.epoch.load(Ordering::SeqCst) + 1
     }
 }
 
