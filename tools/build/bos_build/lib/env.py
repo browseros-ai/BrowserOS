@@ -134,6 +134,16 @@ class EnvConfig:
         return os.environ.get("PROD_MACOS_BROWSERCLAW_PASSKEY_PROFILE_PATH")
 
     @property
+    def macos_browserclaw_passkey_required(self) -> bool:
+        name = "PROD_MACOS_BROWSERCLAW_PASSKEY_REQUIRED"
+        value = os.environ.get(name, "")
+        if value in ("true", "1"):
+            return True
+        if value in ("", "false", "0"):
+            return False
+        raise RuntimeError(f"{name} must be true, 1, false, 0, or empty")
+
+    @property
     def macos_keychain_password(self) -> Optional[str]:
         """macOS login keychain password (used to unlock keychain on build servers)"""
         return os.environ.get("MACOS_KEYCHAIN_PASSWORD")

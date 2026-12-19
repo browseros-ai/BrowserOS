@@ -2,6 +2,7 @@
 """Application signing and notarization module for BrowserOS (macOS)"""
 
 import fnmatch
+import hashlib
 import os
 import plistlib
 import re
@@ -10,6 +11,7 @@ import subprocess
 import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
@@ -54,6 +56,7 @@ SERVER_RESOURCES_BUNDLE_REL = all_server_bundles()[0].macos_bundle_resources_roo
 SERVER_RESOURCES_JUNK_FILES = {".DS_Store"}
 
 BROWSER_PASSKEY_ENTITLEMENTS_NAME = "app-entitlements-browseros.plist"
+NEO_PASSKEY_PROFILE_SECRET = "PROD_MACOS_BROWSERCLAW_PASSKEY_PROFILE_B64"
 BROWSER_PASSKEY_ENTITLEMENT = (
     "com.apple.developer.web-browser.public-key-credential"
 )
@@ -216,8 +219,35 @@ def get_browser_passkey_profile_path(
 ) -> Optional[Path]:
     """Resolve the uncommitted, app-specific profile used by release signing."""
     config = BROWSER_PASSKEY_PRODUCTS[product_id]
-    value = getattr(env, config.env_attr) if env else os.environ.get(config.profile_env)
+    env = env or EnvConfig()
+    value = getattr(env, config.env_attr)
+    if (
+        product_id == "browserclaw"
+        and env.macos_browserclaw_passkey_required
+        and not value
+    ):
+        raise RuntimeError(
+            f"BrowserOS neo requires {config.profile_env}. "
+            f"Check the {NEO_PASSKEY_PROFILE_SECRET} secret in CI."
+        )
     return Path(value).expanduser() if value else None
+
+
+def _report_neo_passkey_fallback() -> None:
+    message = (
+        "Signing BrowserOS neo without macOS platform passkeys. "
+        f"No profile was supplied. Check {NEO_PASSKEY_PROFILE_SECRET}."
+    )
+    print(f"::warning::{message}")
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        try:
+            with Path(summary).open("a", encoding="utf-8") as output:
+                output.write(f"- {message}\n")
+        except OSError as exc:
+            log_warning(
+                f"Could not write the passkey warning to the job summary: {exc}"
+            )
 
 
 def _plist_from_command_output(output: str, source: str) -> Dict[str, Any]:
@@ -296,6 +326,67 @@ def validate_browser_passkey_profile(
             "Provisioning profile does not authorize browser keychain groups: "
             + ", ".join(missing_groups)
         )
+
+
+def _validate_release_profile(
+    path: Path, ctx: Context, team_id: str, *, signed_app: Path | None = None
+) -> None:
+    profile = decode_provisioning_profile(path)
+    validate_browser_passkey_profile(
+        profile, team_id, ctx.product.mac_bundle_id(ctx.build_type)
+    )
+    if ctx.product.id != "browserclaw":
+        return
+
+    if profile.get("ProvisionsAllDevices") is not True:
+        raise RuntimeError("Neo requires a Developer ID profile for all devices")
+    expires = profile.get("ExpirationDate")
+    if not isinstance(expires, datetime):
+        raise RuntimeError("Neo provisioning profile has no valid ExpirationDate")
+    if expires.tzinfo is None:
+        expires = expires.replace(tzinfo=UTC)
+    if expires <= datetime.now(UTC):
+        raise RuntimeError("Neo provisioning profile has expired")
+
+    certificates = profile.get("DeveloperCertificates")
+    if (
+        not isinstance(certificates, list)
+        or not certificates
+        or not all(isinstance(cert, bytes) and cert for cert in certificates)
+    ):
+        raise RuntimeError(
+            "Neo provisioning profile has no valid DeveloperCertificates"
+        )
+
+    identity = ctx.env.macos_certificate_name or ""
+    if re.fullmatch(r"[0-9a-fA-F]{40}", identity) and not any(
+        hashlib.sha1(cert).hexdigest() == identity.lower() for cert in certificates
+    ):
+        raise RuntimeError(
+            "Neo provisioning profile does not allow MACOS_CERTIFICATE_NAME"
+        )
+    if signed_app is not None and _signing_leaf(signed_app) not in certificates:
+        raise RuntimeError(
+            "Neo's embedded profile does not allow the app signing certificate"
+        )
+
+
+def _signing_leaf(app_path: Path) -> bytes:
+    with tempfile.TemporaryDirectory(prefix="neo-signature-") as tmp:
+        prefix = Path(tmp) / "cert"
+        result = run_command(
+            [
+                "codesign",
+                "--display",
+                f"--extract-certificates={prefix}",
+                str(app_path),
+            ],
+            check=False,
+        )
+        leaf = Path(tmp) / "cert0"
+        if result.returncode != 0 or not leaf.is_file():
+            raise RuntimeError("Could not extract Neo's signing certificate")
+        return leaf.read_bytes()
 
 
 def validate_browser_passkey_entitlements(
@@ -399,13 +490,15 @@ def validate_browser_passkey_signing_inputs(
     config = BROWSER_PASSKEY_PRODUCTS[ctx.product.id]
     profile_path = get_browser_passkey_profile_path(ctx.env, ctx.product.id)
     if profile_path is None:
-        # Managed-capability approval can lag a release by weeks. Preserve a
-        # normally signed, fully usable browser while the profile is absent;
-        # only platform passkeys are unavailable in this fallback mode.
         log_warning(
             f"{config.profile_env} is not configured; signing "
             f"{ctx.product.display_name} without macOS platform passkeys"
         )
+        if (
+            ctx.product.id == "browserclaw"
+            and os.environ.get("GITHUB_ACTIONS") == "true"
+        ):
+            _report_neo_passkey_fallback()
         return None
     if not profile_path.is_file():
         raise RuntimeError(
@@ -421,9 +514,7 @@ def validate_browser_passkey_signing_inputs(
         )
 
     bundle_id = ctx.product.mac_bundle_id(ctx.build_type)
-    validate_browser_passkey_profile(
-        decode_provisioning_profile(profile_path), team_id, bundle_id
-    )
+    _validate_release_profile(profile_path, ctx, team_id)
     verify_compiled_browser_passkey_identity(app_path, ctx, team_id)
     return BrowserPasskeySigningInputs(
         team_id=team_id,
@@ -485,7 +576,16 @@ def resolved_app_entitlements(
     # codesign seals it as bundle content. Temporary entitlements live only for
     # the codesign handoff and never enter release artifacts or source control.
     embedded_profile = app_path / "Contents" / "embedded.provisionprofile"
-    shutil.copy2(passkey_inputs.profile_path, embedded_profile)
+    if ctx and ctx.product.id == "browserclaw":
+        if embedded_profile.exists() and embedded_profile.samefile(
+            passkey_inputs.profile_path
+        ):
+            raise RuntimeError("Use a separate source profile outside the Neo bundle")
+        embedded_profile.unlink(missing_ok=True)
+        shutil.copyfile(passkey_inputs.profile_path, embedded_profile)
+        embedded_profile.chmod(0o644)
+    else:
+        shutil.copy2(passkey_inputs.profile_path, embedded_profile)
     log_info(f"  Embedded browser passkey profile: {embedded_profile}")
 
     with tempfile.TemporaryDirectory(prefix="browser-passkey-entitlements-") as tmp:
@@ -596,21 +696,21 @@ class MacOSSignModule(Step):
         if not requires_browser_passkey_signing(ctx):
             return
 
-        config = BROWSER_PASSKEY_PRODUCTS[ctx.product.id]
-        profile_path = get_browser_passkey_profile_path(ctx.env, ctx.product.id)
-        if profile_path is None:
-            log_warning(
-                f"{config.profile_env} is not configured; "
-                f"{ctx.product.display_name} will be released without macOS "
-                "platform passkeys"
-            )
-            return
-        if not profile_path.is_file():
-            raise ValidationError(
-                f"{ctx.product.display_name} passkey profile not found: {profile_path}"
-            )
-
         try:
+            profile_path = get_browser_passkey_profile_path(ctx.env, ctx.product.id)
+            if profile_path is None:
+                config = BROWSER_PASSKEY_PRODUCTS[ctx.product.id]
+                log_warning(
+                    f"{config.profile_env} is not configured; "
+                    f"{ctx.product.display_name} will be released without macOS "
+                    "platform passkeys"
+                )
+                return
+            if not profile_path.is_file():
+                raise ValidationError(
+                    f"{ctx.product.display_name} passkey profile not found: {profile_path}"
+                )
+
             compiled_team_id = _product_release_team_id(ctx)
             configured_team_id = ctx.env.macos_notarization_team_id or ""
             if configured_team_id != compiled_team_id:
@@ -619,11 +719,7 @@ class MacOSSignModule(Step):
                     f"expected {compiled_team_id}, got "
                     f"{configured_team_id or '<missing>'}"
                 )
-            validate_browser_passkey_profile(
-                decode_provisioning_profile(profile_path),
-                compiled_team_id,
-                ctx.product.mac_bundle_id(ctx.build_type),
-            )
+            _validate_release_profile(profile_path, ctx, compiled_team_id)
         except RuntimeError as exc:
             raise ValidationError(str(exc)) from exc
 
@@ -1448,11 +1544,7 @@ def verify_browser_passkey_signature(
     embedded_profile = app_path / "Contents" / "embedded.provisionprofile"
     if not embedded_profile.is_file():
         raise RuntimeError("Signed browser app has no embedded provisioning profile")
-    validate_browser_passkey_profile(
-        decode_provisioning_profile(embedded_profile),
-        team_id,
-        ctx.product.mac_bundle_id(ctx.build_type),
-    )
+    _validate_release_profile(embedded_profile, ctx, team_id, signed_app=app_path)
 
 
 def verify_signature(
