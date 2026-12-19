@@ -298,19 +298,7 @@ matching signing key and build-time secrets.
 
 Windows signing needs the eSigner secrets and `SPARKLE_PRIVATE_KEY`. macOS uses
 repository variables `BROWSEROS_REPO_PATH` and `BROWSEROS_CHROMIUM_SRC` plus
-the signing and notarization secrets on the persistent builder. Signed macOS
-releases require separate base64-encoded Developer ID provisioning profiles:
-`PROD_MACOS_BROWSEROS_PASSKEY_PROFILE_B64` for `com.browseros.BrowserOS` and
-`PROD_MACOS_BROWSERCLAW_PASSKEY_PROFILE_B64` for
-`com.browseros.BrowserClaw`. Each profile must authorize team `8YMKWU47S5`, its
-bundle-specific keychain groups, and
-`com.apple.developer.web-browser.public-key-credential`; the build validates
-those claims before signing. The profiles are not interchangeable because
-Apple assigns the managed capability to an exact App ID.
-Until Apple approves a profile, its secret may remain unset: the corresponding
-browser still builds, signs, and runs with the standard entitlements, but macOS
-platform passkeys are unavailable. Once a secret is configured, a missing,
-wrong, or malformed profile is a hard release error.
+the signing and notarization secrets on the persistent builder.
 `BROWSEROS_CHROMIUM_SRC` is a dedicated, CI-owned APFS clone base. Setup keeps
 its pinned Chromium identity strict but repairs local Git changes and
 BrowserOS-owned output directories before the release runs against a disposable
@@ -324,3 +312,37 @@ in that case.
 
 See `warpbuild-ci.md` for runner labels, caches and queue recovery, and
 `nightly-macos-ci.md` for persistent macOS setup.
+
+### Enable Apple passkeys in Neo
+
+Each browser needs its own [Developer ID provisioning profile](https://developer.apple.com/documentation/technotes/tn3125-inside-code-signing-provisioning-profiles)
+for platform passkeys. BrowserOS uses `PROD_MACOS_BROWSEROS_PASSKEY_PROFILE_B64`
+for `com.browseros.BrowserOS`. Its profile cannot authorize Neo.
+
+1. Have the organization's Apple Developer Account Holder check whether Apple
+   has granted the [browser passkey entitlement](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.web-browser.public-key-credential)
+   for `com.browseros.BrowserClaw`. If needed, [request access from Apple](https://developer.apple.com/contact/request/macos-browsers-passkeys/).
+2. After approval, create a Developer ID profile for that App ID on team
+   `8YMKWU47S5`. Select the Developer ID Application certificate used by CI.
+   The profile must authorize the browser passkey entitlement and the app's
+   keychain groups.
+3. Store the base64-encoded profile in the repository's Actions secret
+   `PROD_MACOS_BROWSERCLAW_PASSKEY_PROFILE_B64`. The signing helper decodes
+   the file and sets `PROD_MACOS_BROWSERCLAW_PASSKEY_PROFILE_PATH`.
+4. Run a macOS [draft-only release](#dispatch). Check that the signed app
+   contains `Contents/embedded.provisionprofile`. Run
+   `codesign --display --entitlements - --xml "$APP"` with `APP` set to the
+   app bundle. Check for `com.apple.developer.web-browser.public-key-credential`
+   set to true and `8YMKWU47S5.com.browseros.BrowserClaw.webauthn` in
+   `keychain-access-groups`. Verify passkey sign-in on a test Mac.
+5. After the draft passes, change `PROD_MACOS_BROWSERCLAW_PASSKEY_REQUIRED`
+   to `"true"` in the build steps of `release-macos.yml` and
+   `reusable-build-macos-nightly.yml`. Update both matching expectations in
+   `ci_workflow_test.py` in the same PR.
+
+Both workflows default to `"false"`. Without a profile, Neo signs with standard
+entitlements and reports the missing passkey support in an Actions warning
+and the job summary. Requiring the profile stops preflight and signing if the
+profile path is empty. A supplied profile must pass validation in either mode.
+Neo checks the profile's scope, expiration, and CI certificate before the build.
+After signing, it matches the app's leaf certificate against the embedded profile.

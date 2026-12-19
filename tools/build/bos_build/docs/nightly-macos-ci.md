@@ -150,7 +150,10 @@ Workspace and signing-keychain cleanup use
 syncs, cleanup runs even on failure or cancellation. If sync fails, the
 runner skips cleanup to avoid executing scripts from a stale checkout.
 
-The optional `PROD_MACOS_BROWSEROS_PASSKEY_PROFILE_B64` and
-`PROD_MACOS_BROWSERCLAW_PASSKEY_PROFILE_B64` secrets remain product-specific.
-Missing profiles leave normal signing available without platform passkeys;
-configured invalid profiles fail before the long build.
+Signed nightlies use separate `PROD_MACOS_BROWSEROS_PASSKEY_PROFILE_B64` and
+`PROD_MACOS_BROWSERCLAW_PASSKEY_PROFILE_B64` secrets. A configured invalid
+profile fails preflight. Without a profile, Neo warns in the job summary and
+signs without platform passkeys by default. Set
+`PROD_MACOS_BROWSERCLAW_PASSKEY_REQUIRED` to `"true"` in the **Build signed nightly**
+step to stop that fallback for Neo. Follow the
+[Neo provisioning and verification steps](release-ci.md#enable-apple-passkeys-in-neo).
