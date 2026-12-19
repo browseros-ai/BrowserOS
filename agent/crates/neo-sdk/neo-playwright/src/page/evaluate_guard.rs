@@ -488,7 +488,7 @@ impl<'op> EvaluateGuard<'op> {
         };
         // Main-world evaluation can use a freshly resolved endpoint without
         // going through the isolated world's session, including after a retry.
-        let session = self
+        let session: ProtocolSession = self
             .frame
             .endpoint
             .session

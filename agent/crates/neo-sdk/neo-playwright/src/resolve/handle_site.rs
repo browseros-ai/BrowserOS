@@ -50,7 +50,7 @@ impl<'a> HandleSite<'a> {
         scope: &'a OpScope<'a>,
         target: &ElementTarget,
     ) -> Result<Option<Self>, PlaywrightError> {
-        let (world, parents) = match page.frames().by_seq(target.seq) {
+        let (world, parents) = match page.world_by_seq(target.seq) {
             SeqLookup::Live { world, parents } => (*world, parents),
             SeqLookup::Retired => return Ok(None),
             SeqLookup::Unknown => {

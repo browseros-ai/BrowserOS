@@ -286,6 +286,11 @@ impl PageInput {
         session: &ProtocolSession,
     ) -> Result<(), BurstFailure> {
         self.last = None;
+        // Private fills may replace the root with a fresh handle. Carry the
+        // operation's policy on the replacement and any releases it owes.
+        let session = session
+            .clone()
+            .with_agent_popup_policy(scope.view().native());
         let root = mem::replace(&mut self.session, session.clone());
         let burst = self.send_planned(sent, scope, planned, steps).await;
         // A burst that stopped part-way owes its releases on `session`, never on the root
@@ -320,7 +325,11 @@ impl PageInput {
         steps: Vec<InputStep>,
         session: &ProtocolSession,
     ) -> Result<(), BurstFailure> {
-        self.mouse_session = Some(session.clone());
+        self.mouse_session = Some(
+            session
+                .clone()
+                .with_agent_popup_policy(scope.view().native()),
+        );
         let burst = self.send_planned(sent, scope, planned, steps).await;
         // If the op is dropped before this line, `Drop` still finds `mouse_session` in place.
         if burst.is_err() {

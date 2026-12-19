@@ -1233,8 +1233,7 @@ impl Snapshotter<'_> {
         };
         let request = self.request(ProbeTarget::Document, depth);
         for _ in 0..2 {
-            let SeqLookup::Live { world: parent, .. } = self.page.frames().by_seq(printer.seq)
-            else {
+            let SeqLookup::Live { world: parent, .. } = self.page.world_by_seq(printer.seq) else {
                 return Err(Unread::Detached);
             };
             let hopped =

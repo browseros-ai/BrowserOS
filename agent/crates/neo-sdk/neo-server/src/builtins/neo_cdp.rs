@@ -121,7 +121,8 @@ impl<const ENABLED: bool> Method for NeoCdp<ENABLED> {
             None
         };
         protect_neo_tab(op, &input.method, &params).await?;
-        view.native().mark_agent_command(&input.method, &mut params);
+        view.native()
+            .apply_agent_popup_policy(&input.method, &mut params);
         // Session lookup and the reserved-tab check can wait. Recheck at the send boundary.
         op.recheck()?;
         op.mark_sent();

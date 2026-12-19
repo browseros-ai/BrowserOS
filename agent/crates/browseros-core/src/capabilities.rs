@@ -346,13 +346,17 @@ impl NativeCapabilities {
     /// Apply the host's popup policy to an admitted agent command. The
     /// caller still owns the gesture, routing and cancellation of this write.
     /// A script cannot opt out by supplying a false value through raw CDP.
-    pub fn mark_agent_command(&self, method: &str, params: &mut Value) {
-        let feature = NativeFeature::BackgroundPopups;
-        if self.supports(feature)
-            && feature
-                .spec()
-                .raw_params
-                .contains(&(method, BACKGROUND_POPUP))
+    pub fn apply_agent_popup_policy(&self, method: &str, params: &mut Value) {
+        if self.supports(NativeFeature::BackgroundPopups) {
+            Self::request_background_popups(method, params);
+        }
+    }
+
+    pub(crate) fn request_background_popups(method: &str, params: &mut Value) {
+        if NativeFeature::BackgroundPopups
+            .spec()
+            .raw_params
+            .contains(&(method, BACKGROUND_POPUP))
             && let Some(fields) = params.as_object_mut()
         {
             fields.insert(BACKGROUND_POPUP.to_owned(), Value::Bool(true));

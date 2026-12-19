@@ -8,7 +8,7 @@ use crate::op_scope::{AdmittedPage, OpScope};
 use crate::page::PageState;
 use crate::probe::{self, ProbeFailure};
 use crate::target::PageRef;
-use crate::world::{Endpoint, FrameWorlds, Installer, IsolatedWorld, Place};
+use crate::world::{Endpoint, FrameSeq, FrameWorlds, Installer, IsolatedWorld, Place, SeqLookup};
 use crate::{ErrorCode, Playwright, PlaywrightError};
 
 /// The page an op acts on. Admission (the run view's profile and window check) happens once,
@@ -174,21 +174,31 @@ impl<'op> OpPage<'op> {
             browser: self.pw.browser(),
             epoch: self.pw.epoch(),
         };
-        // Only the SDK's isolated world owns this clone. Its probes and any
-        // input routed to that frame use the actual frame session, while the
-        // original endpoint remains available for unrelated browser work.
-        let endpoint = Endpoint {
-            session: endpoint
-                .session
-                .clone()
-                .with_agent_popup_policy(self.scope.view().native()),
-            frame: endpoint.frame.clone(),
-        };
         let install = self.scope.begin_protocol(&endpoint.session);
-        self.state
+        // Engine installation and its cache belong to the document. Only
+        // the returned clone belongs to this run, whose host can withhold
+        // features independently of the run that installed the engine.
+        let mut world = self
+            .state
             .frames()
-            .world(installer, &endpoint, place)
+            .world(installer, endpoint, place)
             .await
-            .inspect_err(|failure| install.probe_failure(failure))
+            .inspect_err(|failure| install.probe_failure(failure))?;
+        world.set_agent_popup_policy(self.scope.view().native());
+        Ok(world)
+    }
+
+    /// A ref can skip installation and resolve straight to cached worlds.
+    /// Parent hit checks must use the same policy as the target frame.
+    pub(crate) fn world_by_seq(&self, seq: FrameSeq) -> SeqLookup {
+        let mut lookup = self.frames().by_seq(seq);
+        if let SeqLookup::Live { world, parents } = &mut lookup {
+            let native = self.scope.view().native();
+            world.set_agent_popup_policy(native);
+            for parent in parents {
+                parent.world.set_agent_popup_policy(native);
+            }
+        }
+        lookup
     }
 }

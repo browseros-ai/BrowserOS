@@ -348,7 +348,7 @@ impl<'a> Resolver<'a> {
         way: &mut Way,
     ) -> Result<Result<IsolatedWorld, Step>, PlaywrightError> {
         if let Some(jump) = chunk.jump {
-            return match self.page.frames().by_seq(jump.seq) {
+            return match self.page.world_by_seq(jump.seq) {
                 SeqLookup::Live { world, parents } => {
                     let path = FramePath::from_parents(parents);
                     *way = Way {

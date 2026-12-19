@@ -47,7 +47,7 @@ fn older_unknown_and_withheld_browsers_keep_standard_commands_available() {
         capable.withholding(withheld),
     ] {
         let mut params = json!({"type":"mouseReleased"});
-        native.mark_agent_command("Input.dispatchMouseEvent", &mut params);
+        native.apply_agent_popup_policy("Input.dispatchMouseEvent", &mut params);
         assert_eq!(params, json!({"type":"mouseReleased"}));
         assert!(
             native
@@ -69,12 +69,12 @@ fn older_unknown_and_withheld_browsers_keep_standard_commands_available() {
 fn raw_policy_overrides_false_only_for_covered_commands() {
     let native = NativeCapabilities::from_browseros_version(Some("0.55"));
     let mut params = json!({"userGesture":true, "browserosBackgroundPopup":false});
-    native.mark_agent_command("Runtime.evaluate", &mut params);
+    native.apply_agent_popup_policy("Runtime.evaluate", &mut params);
     assert_eq!(
         params,
         json!({"userGesture":true, "browserosBackgroundPopup":true})
     );
     let mut unrelated = json!({});
-    native.mark_agent_command("Page.navigate", &mut unrelated);
+    native.apply_agent_popup_policy("Page.navigate", &mut unrelated);
     assert_eq!(unrelated, json!({}));
 }
