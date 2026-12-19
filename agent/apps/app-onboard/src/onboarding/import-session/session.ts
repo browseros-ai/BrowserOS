@@ -147,6 +147,7 @@ export function createOnboardingSession(
       previousStatus === 'importing' &&
       nextStatus === 'succeeded' &&
       cachedView.run !== null &&
+      cachedView.run.wireMode === 'legacy-single' &&
       cachedView.run.entryCount === 1 &&
       !cachedView.setup.active &&
       !model.completionRequested &&
@@ -157,6 +158,7 @@ export function createOnboardingSession(
         nextStatus !== 'succeeded' ||
         cachedView.setup.active ||
         model.completionRequested ||
+        cachedView.run?.wireMode !== 'legacy-single' ||
         cachedView.run?.entryCount !== 1
       ) {
         clearAutoContinue(true)

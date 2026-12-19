@@ -910,6 +910,9 @@ function BatchSummaryEntryCard({
   const unretainedCancelled = entry.cancelledItems.filter(
     (item) => (item.importedCount ?? 0) === 0,
   )
+  const retainedCancelled = !isInterrupted
+    ? entry.cancelledItems.filter((item) => (item.importedCount ?? 0) > 0)
+    : []
 
   return (
     <div className="flex flex-col gap-1.5 rounded-2xl border border-border-2 bg-card px-3.5 py-3 text-[14px] leading-[20px]">
@@ -1020,6 +1023,16 @@ function BatchSummaryEntryCard({
               : itemReasonCopy(item.reason, item.item)}
           </p>
         ))}
+
+      {retainedCancelled.map((item) => (
+        <p
+          key={`${item.item}:cancelled-retained`}
+          className="m-0 text-[13px] text-amber leading-[19px]"
+        >
+          {importItemLabel(item.item)}: Did not finish ({item.importedCount}{' '}
+          kept).
+        </p>
+      ))}
 
       {unretainedCancelled.length > 0 && (
         <p className="m-0 text-[13px] text-ink-3 leading-[19px]">

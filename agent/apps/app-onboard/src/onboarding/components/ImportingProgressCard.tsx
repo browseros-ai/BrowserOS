@@ -132,7 +132,6 @@ function ProgressEntryRow({ entry }: { entry: RunEntryView }) {
   )
 }
 
-/** Displays Chromium import progress for single-profile and multi-profile runs. */
 export function ImportingProgressCard({
   run,
   canCancelCapability,

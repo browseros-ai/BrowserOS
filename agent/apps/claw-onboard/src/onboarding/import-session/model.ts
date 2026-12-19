@@ -56,7 +56,7 @@ function resolveBatchAllowedItems(
 ): readonly BrowserOSImportItem[] {
   const wireAllowed = state.batchLimits?.items
   if (!wireAllowed) return BATCH_ALLOWED_ITEMS
-  return BATCH_ALLOWED_ITEMS.filter((item) => wireAllowed.includes(item))
+  return dedupeItems(wireAllowed.filter((item) => !isLoginItem(item)))
 }
 
 export function isChromeSource(
@@ -416,10 +416,8 @@ export interface OnboardingSessionModel {
         string,
         {
           readonly sourceId: string
-          /** Null follows default items for the source; explicit array preserves user toggles. */
           readonly customItems: readonly BrowserOSImportItem[] | null
           readonly destination: BrowserOSImportDestination
-          /** True only when the user explicitly switched this entry to `new`. */
           readonly explicitNew: boolean
           readonly managedConfirmed: boolean
         }
@@ -1141,10 +1139,10 @@ function isPickerLocked(
 ): boolean {
   if (setupActive || model.state.status === 'importing') return true
   if (phase === 'picker') return false
-  // Preserve inline editing after a single-profile START_IMPORT failure.
   const isSingleFailure =
     model.state.status === 'failed' &&
-    (mode === 'single' || model.committedAttempt?.wireMode === 'legacy-single')
+    (mode === 'single' ||
+      resolveWireMode(model, model.state.results ?? []) === 'legacy-single')
   if (isSingleFailure) return false
   return true
 }
@@ -1207,7 +1205,7 @@ function buildPickerView(
     let disabledReason: PickerSourceRow['disabledReason'] = null
     if (locked) {
       disabledReason = 'locked'
-    } else if (eligibleToTickItems.length === 0) {
+    } else if (!selected && eligibleToTickItems.length === 0) {
       disabledReason = 'no_supported_items'
     } else if (mode === 'batch' && !selected && atMaxEntries) {
       disabledReason = 'max_entries'
@@ -2042,7 +2040,6 @@ function handleToggleSource(
     })
   }
 
-  // Batch mode: unticking removes entry and re-enforces destination policy.
   const existing = model.draft.entries[sourceId]
   if (existing) {
     const remaining: Record<string, DraftEntry> = {}
@@ -2069,7 +2066,6 @@ function handleToggleSource(
     })
   }
 
-  // Batch mode: ticking a new entry.
   if (row.disabledReason === 'no_supported_items') {
     return reject(model, 'empty_items')
   }
@@ -2658,7 +2654,6 @@ function handleToggleRetrySource(
   })
 }
 
-/** Validates and executes one user intent against the pure session model. */
 export function applyIntent(
   model: OnboardingSessionModel,
   intent: OnboardingIntent,
@@ -2780,7 +2775,6 @@ export function applyIntent(
   }
 }
 
-/** Pure reducer entry point for deterministic unit and transcript tests. */
 export function reduceSessionModel(
   model: OnboardingSessionModel,
   event: OnboardingSessionEvent,

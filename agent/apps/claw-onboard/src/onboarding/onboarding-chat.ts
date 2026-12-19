@@ -555,7 +555,6 @@ function addMultiProfilePickerBubbles(
   }
 }
 
-/** neo's source/item selection and import progress/summary flow. */
 function addLogins(
   turns: ChatTurn[],
   view: OnboardingView,
@@ -660,7 +659,6 @@ export function buildOnboardingChat(
       instant,
     })
   } else if (view.run) {
-    // Reload hydration landed directly into a running or terminal import.
     dock =
       !view.picker.locked && view.picker.hasSources
         ? addLogins(turns, view, narrative, { includeYouStart: false, instant })

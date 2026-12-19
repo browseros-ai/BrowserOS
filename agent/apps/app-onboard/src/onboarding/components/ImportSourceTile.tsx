@@ -22,7 +22,6 @@ function disabledReasonLabel(
   return null
 }
 
-/** Renders one Chromium import source option as a radio (v1) or checkbox (batch). */
 export function ImportSourceTile({
   row,
   mode,

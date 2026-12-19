@@ -113,7 +113,9 @@ function LegacySingleSummary({
         <div className="mb-4 rounded-xl border border-amber/30 bg-amber-tint p-4">
           <div className="mb-2 flex items-center gap-2 font-bold text-[13px] text-ink">
             <AlertTriangle className="size-4 text-amber" />
-            Something went wrong.
+            {run.summary.wasCancelled
+              ? 'Import cancelled'
+              : 'Something went wrong.'}
           </div>
           <div className="text-[12.5px] text-ink-2">
             {run.error?.message ??
@@ -675,7 +677,6 @@ function BatchSummary({
   )
 }
 
-/** Renders the completed, partial, cancelled, or failed Chromium import summary. */
 export function ImportedSummaryCard(props: ImportedSummaryCardProps) {
   if (props.run.wireMode === 'batch') {
     return (

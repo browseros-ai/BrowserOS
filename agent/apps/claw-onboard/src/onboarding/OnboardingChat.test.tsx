@@ -417,10 +417,33 @@ describe('ChatThread', () => {
     expect(destinationFailuresHtml).toContain('No profile was created.')
     expect(destinationFailuresHtml).toContain('Not created')
 
+    const partialRetainedCancelledHtml = buildBatchHtml({
+      ...base,
+      status: 'partial',
+      canStartBatch: false,
+      results: [
+        {
+          sourceId: SOURCE_C.id,
+          displayName: SOURCE_C.displayName,
+          status: 'partial',
+          destination: { kind: 'new', profileName: 'Work', retained: true },
+          items: [
+            { item: 'bookmarks', status: 'succeeded', importedCount: 3 },
+            { item: 'history', status: 'cancelled', importedCount: 4 },
+          ],
+        },
+      ],
+    })
+    expect(partialRetainedCancelledHtml).toContain('Copied: Bookmarks')
+    expect(partialRetainedCancelledHtml).toContain(
+      'History: Did not finish (4 kept).',
+    )
+
     for (const html of [
       emptyNewHtml,
       retainedCancelledHtml,
       destinationFailuresHtml,
+      partialRetainedCancelledHtml,
     ]) {
       expect(stripTags(html)).not.toMatch(
         /\b(MCP|server|endpoint|terminal|config)\b/i,

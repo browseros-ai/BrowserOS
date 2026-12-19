@@ -2455,4 +2455,124 @@ describe('binding r4 + 008.msg contract invariants', () => {
     expect(clock2.pendingCount).toBe(0)
     unsub2()
   })
+
+  it('keeps picker unlocked on reload onto failed START_IMPORT, lets selected login-only rows untick in batch, honors non-login batchLimits.items, and never auto-continues 1-entry batch', () => {
+    // 1. Reload onto failed START_IMPORT on P-new keeps picker unlocked so Try again works.
+    const h1 = createTestHarness({ product: 'claw-onboard' })
+    h1.transport.push(
+      newNativeState({
+        status: 'failed',
+        error: { code: 'import_cancelled', message: 'Import was cancelled.' },
+        results: [
+          {
+            sourceId: SOURCE_A.id,
+            displayName: SOURCE_A.displayName,
+            status: 'failed',
+          },
+        ],
+      }),
+    )
+    expect(h1.session.getView().hydratedFromReload).toBe(true)
+    expect(h1.session.getView().run?.wireMode).toBe('legacy-single')
+    expect(h1.session.getView().picker.locked).toBe(false)
+    expect(h1.session.getView().picker.canSubmit).toBe(true)
+    expect(h1.session.dispatch({ type: 'submitImport' })).toEqual({ ok: true })
+    h1.unsubscribe()
+
+    // 2. Selected login-only source remains untickable after transitioning to batch mode.
+    const loginOnlySource: BrowserOSImportSource = {
+      ...SOURCE_A,
+      id: 'synthetic-login-only',
+      supportedItems: ['cookies', 'passwords'],
+      recommendedItems: ['cookies', 'passwords'],
+    }
+    const h2 = createTestHarness({ product: 'app-onboard' })
+    h2.transport.push(newNativeState({ sources: [loginOnlySource, SOURCE_C] }))
+    expect(h2.session.getView().picker.selectedRows[0]?.sourceId).toBe(
+      loginOnlySource.id,
+    )
+    expect(
+      h2.session.dispatch({ type: 'toggleSource', sourceId: SOURCE_C.id }),
+    ).toEqual({ ok: true })
+    const loginRowInBatch = h2.session
+      .getView()
+      .picker.rows.find((row) => row.sourceId === loginOnlySource.id)
+    expect(loginRowInBatch?.selected).toBe(true)
+    expect(loginRowInBatch?.canToggle).toBe(true)
+    expect(
+      h2.session.dispatch({
+        type: 'toggleSource',
+        sourceId: loginOnlySource.id,
+      }),
+    ).toEqual({ ok: true })
+    expect(
+      h2.session.getView().picker.selectedRows.map((row) => row.sourceId),
+    ).toEqual([SOURCE_C.id])
+    h2.unsubscribe()
+
+    // 3. Future non-login additions to batchLimits.items (e.g. autofill) are offered while login items stay excluded.
+    const h3 = createTestHarness({ product: 'app-onboard' })
+    h3.transport.push(
+      newNativeState({
+        batchLimits: {
+          maxEntries: 8,
+          items: ['history', 'bookmarks', 'autofill', 'passwords', 'cookies'],
+        },
+        sources: [SINGLE_CHROME_A, SINGLE_CHROME_C],
+      }),
+    )
+    h3.session.dispatch({ type: 'toggleSource', sourceId: SINGLE_CHROME_C.id })
+    expect(h3.session.getView().picker.selectedRows[0]?.offeredItems).toEqual([
+      'history',
+      'bookmarks',
+      'autofill',
+    ])
+    h3.unsubscribe()
+
+    // 4. 1-entry batch (destination: new) never arms claw-onboard's 1500ms auto-continue timer.
+    const h4 = createTestHarness({ product: 'claw-onboard' })
+    h4.transport.push(
+      newNativeState({
+        status: 'importing',
+        canStartBatch: false,
+        results: [
+          {
+            sourceId: SOURCE_A.id,
+            displayName: SOURCE_A.displayName,
+            status: 'importing',
+            destination: {
+              kind: 'new',
+              profileName: 'Personal',
+              retained: false,
+            },
+            items: [{ item: 'history', status: 'importing' }],
+          },
+        ],
+      }),
+    )
+    h4.transport.push(
+      newNativeState({
+        status: 'succeeded',
+        canStartBatch: false,
+        results: [
+          {
+            sourceId: SOURCE_A.id,
+            displayName: SOURCE_A.displayName,
+            status: 'succeeded',
+            destination: {
+              kind: 'new',
+              profileName: 'Personal',
+              retained: true,
+            },
+            items: [{ item: 'history', status: 'succeeded', importedCount: 5 }],
+          },
+        ],
+      }),
+    )
+    h4.transport.clearSent()
+    h4.clock.advanceBy(3000)
+    expect(h4.session.getView().run?.autoContinuePending).toBe(false)
+    expect(h4.transport.sent).toEqual([])
+    h4.unsubscribe()
+  })
 })

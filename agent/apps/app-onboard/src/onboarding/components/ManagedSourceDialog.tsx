@@ -16,7 +16,6 @@ export interface ManagedSourceDialogProps {
   onDismiss: () => void
 }
 
-/** Confirms explicit user consent before adding an organization-managed profile. */
 export function ManagedSourceDialog({
   pending,
   onConfirm,

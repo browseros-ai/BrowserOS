@@ -136,7 +136,7 @@ export interface BrowserOSImportProgress {
   readonly currentItem?: BrowserOSImportItem
   readonly currentSourceId?: string
   readonly currentSourceName?: string
-  /** Lists strictly `succeeded` items (>=1 record handed over), never empty/failed/skipped/cancelled. */
+  /** In batches, lists strictly `succeeded` items (>=1 record handed over). Under `START_IMPORT`, lists ended items. */
   readonly completedItems: readonly BrowserOSImportItem[]
   readonly totalItems: number
   readonly completedSources?: number
@@ -165,12 +165,12 @@ export interface BrowserOSOnboardingState {
   readonly batchLimits?: BrowserOSBatchLimits
   readonly sources: readonly BrowserOSImportSource[]
   readonly progress?: BrowserOSImportProgress
-  /** Set by native only on rejected request (`status: 'ready'`) or terminal `status: 'failed'`. */
+  /** Set by native on rejected requests (preserving current status) or terminal `status: 'failed'`. */
   readonly error?: BrowserOSOnboardingError
   readonly results?: readonly BrowserOSImportSourceResult[]
 }
 
-/** Legacy single-source request sent only when `multiProfileImport` is absent. */
+/** Single-source request used on v1 native and when 1 source targets `current` on v2 native. */
 export interface BrowserOSStartImportRequest {
   readonly sourceId: string
   readonly items?: readonly BrowserOSImportItem[]

@@ -161,7 +161,6 @@ export interface WebUIOnboardingPortsOptions {
   readonly mockOptions?: SyntheticMockTransportOptions
 }
 
-/** Builds production WebUI ports, falling back cleanly to the synthetic mock when `chrome.send` is absent. */
 export function createWebUIOnboardingPorts(
   options: WebUIOnboardingPortsOptions = {},
 ): OnboardingSessionPorts {
