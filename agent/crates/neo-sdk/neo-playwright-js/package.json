@@ -12,7 +12,7 @@
     "gen:probe": "cargo run -p neo-playwright --example probe-gen"
   },
   "devDependencies": {
-    "acorn": "^8.19.0",
+    "acorn": "^8.19.2",
     "linkedom": "^0.18.15",
     "yaml": "2.9.1"
   }
