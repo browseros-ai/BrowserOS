@@ -18,7 +18,10 @@ import yaml
 from .context import Context
 from .step import Step
 from ..lib.utils import get_platform
-from ..products.resource_sources import published_component_versions
+from ..products.resource_sources import (
+    published_component_versions,
+    requires_published_pins,
+)
 from ..release.components import validate_component_pins
 
 CHECKPOINT_SCHEMA = "browseros-build-resume-checkpoint-v1"
@@ -101,9 +104,8 @@ def validate_resume_before_execution(
     if not states:
         return
     state = states[0]
-    published_merge = any(
-        "merge_universal" in steps and ctx.resource_mode == "published"
-        for ctx, steps in runs
+    published_merge = requires_published_pins(
+        runs[0][0].resource_mode, state.full_arch_plans
     )
     if not state.strict and not published_merge:
         return

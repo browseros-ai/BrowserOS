@@ -6,7 +6,7 @@ import re
 import subprocess
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, List, Optional, Sequence, Tuple
 
 import typer
 
@@ -36,6 +36,7 @@ from ..core.resume import (
 from ..core.resolver import resolve_config, resolve_pipeline
 from ..lib.notify import slack_subscriber
 from ..patchkit.checkout import release_patches_sha
+from ..products.resource_sources import published_component_env, requires_published_pins
 from ..release.lane import write_lane_manifest
 from ..core.runner import StepExecutionError, run as run_pipeline
 from ..core.step import (
@@ -592,6 +593,7 @@ class _PlanProjection:
     header: List[str]
     arch_plans: List[Tuple[str, List[str]]]
     build_runs: Callable[[], List[Tuple[Context, List[str]]]] = _display_only_runs
+    plan_env: tuple[str, ...] = ()
 
 
 def _patch_source_header(patch_root: Optional[Path], build_type: str) -> List[str]:
@@ -812,7 +814,12 @@ def _resolve_preset(
                 log_error(str(e))
                 raise typer.Exit(1)
 
-        return _PlanProjection(header, arch_plans, build_runs)
+        plan_env = (
+            tuple(published_component_env(switches.product).values())
+            if requires_published_pins(switches.resource_mode, full_arch_plans)
+            else ()
+        )
+        return _PlanProjection(header, arch_plans, build_runs, plan_env)
     except ValueError as e:
         log_error(str(e))
         raise typer.Exit(1)
@@ -953,20 +960,25 @@ def _print_plan(projection: _PlanProjection) -> None:
     """Print the composed steps + required env; env values never shown."""
     for line in projection.header:
         typer.echo(line)
+    if projection.plan_env:
+        _print_required_env("plan", projection.plan_env)
     for arch_name, steps in projection.arch_plans:
         typer.echo("")
         typer.echo(f"{arch_name} ({len(steps)} steps):")
         for i, name in enumerate(steps, start=1):
             typer.echo(f"  {i:2}. {name}")
-        env_vars = required_env(steps)
-        typer.echo("")
-        if not env_vars:
-            typer.echo(f"Required env ({arch_name}): none")
-            continue
-        typer.echo(f"Required env ({arch_name}):")
-        for var in env_vars:
-            marker = "✓ set" if os.environ.get(var) else "✗ MISSING"
-            typer.echo(f"  {var}  {marker}")
+        _print_required_env(arch_name, required_env(steps))
+
+
+def _print_required_env(label: str, env_vars: Sequence[str]) -> None:
+    typer.echo("")
+    if not env_vars:
+        typer.echo(f"Required env ({label}): none")
+        return
+    typer.echo(f"Required env ({label}):")
+    for var in env_vars:
+        marker = "✓ set" if os.environ.get(var) else "✗ MISSING"
+        typer.echo(f"  {var}  {marker}")
 
 
 def _resolve_profile_path(profile: Path) -> Path:

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Product-owned source resource declarations."""
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from ..lib.env import EnvConfig
@@ -45,14 +46,29 @@ def source_resources_for_product(product_id: str) -> SourceResources:
         raise ValueError(f"Unknown product '{product_id}'. Valid: {valid}") from exc
 
 
-def published_component_versions(product_id: str, env: EnvConfig) -> dict[str, str | None]:
+def requires_published_pins(
+    resource_mode: str, full_arch_plans: Sequence[tuple[str, Sequence[str]]]
+) -> bool:
+    return resource_mode == "published" and any(
+        "merge_universal" in steps for _, steps in full_arch_plans
+    )
+
+
+def published_component_env(product_id: str) -> dict[str, str]:
     source = source_resources_for_product(product_id)
     return {
         source.server_component: (
-            env.browseros_server_resource_version
+            "BROWSEROS_SERVER_RESOURCE_VERSION"
             if product_id == "browseros"
-            else env.browserclaw_server_resource_version
+            else "BROWSERCLAW_SERVER_RESOURCE_VERSION"
         ),
-        source.extension_component: env.bundled_product_extension_version,
-        source.onboarding_component: env.onboarding_resource_version,
+        source.extension_component: "BUNDLED_PRODUCT_EXTENSION_VERSION",
+        source.onboarding_component: "ONBOARDING_RESOURCE_VERSION",
+    }
+
+
+def published_component_versions(product_id: str, env: EnvConfig) -> dict[str, str | None]:
+    return {
+        component: getattr(env, variable.lower())
+        for component, variable in published_component_env(product_id).items()
     }

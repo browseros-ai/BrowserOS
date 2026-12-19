@@ -689,6 +689,7 @@ class ResumeValidationCliTest(_PinnedSourceTest):
             semantic_version="0.31.0",
             chromium_version="137.0.7151.69",
             browseros_build_offset="80",
+            resource_mode="published",
             resume_state=resume_state,
         )
 
