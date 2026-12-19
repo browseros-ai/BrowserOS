@@ -109,11 +109,11 @@ export function itemReasonCopy(
       }
       return 'Not available to copy directly on this system. For Chrome passwords, export them as a CSV from Chrome and import them in Password Manager.'
     case 'destination_unavailable':
-      return 'The destination profile is no longer available.'
+      return 'The destination profile could not be created or kept.'
     case 'extensions_incomplete':
       return 'Some extensions did not finish installing.'
     case 'internal_error':
-      return 'An unexpected error stopped this item from copying.'
+      return 'The import stopped before this item finished.'
     default:
       return 'Could not copy this item.'
   }
@@ -203,6 +203,8 @@ export interface RunEntryView {
   readonly accountName: string
   readonly status: BrowserOSImportSourceResultStatus
   readonly destination?: BrowserOSImportResultDestination
+  /** Authoritative retention flag: true iff at least one record from this entry was kept in the destination. */
+  readonly destinationRetained: boolean
   readonly error?: BrowserOSOnboardingError
   readonly hasItemOutcomes: boolean
   /** Strictly `status === 'succeeded'` items. Never includes empty/failed/skipped/cancelled. */
@@ -211,6 +213,8 @@ export interface RunEntryView {
   readonly failedItems: readonly BrowserOSImportItemResult[]
   readonly skippedItems: readonly BrowserOSImportItemResult[]
   readonly cancelledItems: readonly BrowserOSImportItemResult[]
+  /** Interrupted (`failed` or `cancelled`) items that kept records (`importedCount > 0`); never retried. */
+  readonly retainedInterruptedItems: readonly BrowserOSImportItemResult[]
   readonly pendingItems: readonly BrowserOSImportItemResult[]
   readonly isAllEmpty: boolean
   readonly hasImportedLogins: boolean
@@ -229,6 +233,8 @@ export interface ImportSummaryView {
   readonly hasImportedLogins: boolean
   readonly isAllEmpty: boolean
   readonly wasCancelled: boolean
+  /** True when any failed or cancelled entry retained records (`destinationRetained` or interrupted `importedCount > 0`). */
+  readonly hasRetainedInterruptedData: boolean
   /** True for multi-profile batch runs where credentials and session cookies are excluded. */
   readonly batchExcludedSensitiveData: boolean
   readonly createdNewProfileCount: number
@@ -1340,37 +1346,39 @@ function buildPickerView(
   }
 }
 
-function didEntryCreateNewProfile(
-  entry: RunEntryView,
-  canStartBatch: boolean | undefined,
+function didEntryCreateNewProfile(entry: RunEntryView): boolean {
+  return entry.destination?.kind === 'new' && entry.destinationRetained
+}
+
+function resolveDestinationRetained(
+  result: BrowserOSImportSourceResult,
+  hasItemOutcomes: boolean,
+  succeededCount: number,
+  retainedInterruptedCount: number,
 ): boolean {
-  if (canStartBatch === true) return false
-  if (entry.destination?.kind !== 'new') return false
-  if (entry.status === 'succeeded' || entry.status === 'partial') return true
-
-  if (entry.status === 'cancelled') {
-    return (
-      entry.succeededItems.length > 0 ||
-      entry.emptyItems.length > 0 ||
-      entry.failedItems.length > 0 ||
-      entry.skippedItems.length > 0
-    )
+  if (result.destination?.retained !== undefined) {
+    return result.destination.retained
   }
-
-  if (entry.status === 'failed') {
-    if (entry.error?.code === 'destination_unavailable') return false
-    return (
-      entry.succeededItems.length > 0 ||
-      entry.emptyItems.length > 0 ||
-      [...entry.failedItems, ...entry.skippedItems].some(
-        (item) =>
-          item.reason !== 'destination_unavailable' &&
-          item.reason !== 'unsupported',
-      )
-    )
+  if (hasItemOutcomes) {
+    return succeededCount > 0 || retainedInterruptedCount > 0
   }
+  return result.status === 'succeeded' || result.status === 'partial'
+}
 
-  return false
+function hasRetryableBatchItems(
+  result: BrowserOSImportSourceResult,
+  hasItemOutcomes: boolean,
+  incompleteItems: readonly BrowserOSImportItemResult[],
+  batchAllowedSet: ReadonlySet<BrowserOSImportItem>,
+): boolean {
+  if (result.error?.code === 'profile_creation_not_allowed') return false
+  if (!hasItemOutcomes) return true
+  return incompleteItems.some(
+    (item) =>
+      batchAllowedSet.has(item.item) &&
+      (item.importedCount ?? 0) === 0 &&
+      item.reason !== 'unsupported',
+  )
 }
 
 function isSourceChromeForEntry(
@@ -1464,14 +1472,24 @@ function buildRunEntryView(
     pendingItems,
   } = partitionItemResults(rawItems, wireMode, batchAllowedSet)
 
-  const isAllEmpty =
-    hasItemOutcomes &&
-    emptyItems.length > 0 &&
-    succeededItems.length === 0 &&
-    failedItems.length === 0 &&
-    skippedItems.length === 0 &&
-    cancelledItems.length === 0 &&
-    pendingItems.length === 0
+  const retainedInterruptedItems = [...failedItems, ...cancelledItems].filter(
+    (item) => (item.importedCount ?? 0) > 0,
+  )
+  const destinationRetained = resolveDestinationRetained(
+    result,
+    hasItemOutcomes,
+    succeededItems.length,
+    retainedInterruptedItems.length,
+  )
+
+  const isAllEmpty = hasItemOutcomes
+    ? emptyItems.length > 0 &&
+      succeededItems.length === 0 &&
+      failedItems.length === 0 &&
+      skippedItems.length === 0 &&
+      cancelledItems.length === 0 &&
+      pendingItems.length === 0
+    : result.status === 'succeeded' && result.destination?.retained === false
 
   const hasImportedLogins =
     wireMode === 'batch'
@@ -1492,12 +1510,6 @@ function buildRunEntryView(
         : (result.status === 'failed' || result.status === 'cancelled') &&
           (committed?.items.some(isLoginItem) ?? false)
 
-  const hasRetryableBatchItem =
-    !hasItemOutcomes ||
-    [...failedItems, ...skippedItems, ...cancelledItems, ...pendingItems].some(
-      (item) => batchAllowedSet.has(item.item) && item.reason !== 'unsupported',
-    )
-
   const retryable =
     wireMode === 'batch' &&
     canRetryCapability &&
@@ -1505,7 +1517,12 @@ function buildRunEntryView(
     (result.status === 'partial' ||
       result.status === 'failed' ||
       result.status === 'cancelled') &&
-    hasRetryableBatchItem
+    hasRetryableBatchItems(
+      result,
+      hasItemOutcomes,
+      [...failedItems, ...cancelledItems, ...pendingItems],
+      batchAllowedSet,
+    )
 
   return {
     sourceId: result.sourceId,
@@ -1518,6 +1535,7 @@ function buildRunEntryView(
     accountName,
     status: result.status,
     ...(result.destination ? { destination: result.destination } : {}),
+    destinationRetained,
     ...(result.error ? { error: result.error } : {}),
     hasItemOutcomes,
     succeededItems,
@@ -1525,6 +1543,7 @@ function buildRunEntryView(
     failedItems,
     skippedItems,
     cancelledItems,
+    retainedInterruptedItems,
     pendingItems,
     isAllEmpty,
     hasImportedLogins,
@@ -1589,9 +1608,15 @@ function buildImportSummary(
         (entry) =>
           entry.status === 'cancelled' || entry.cancelledItems.length > 0,
       ),
+    hasRetainedInterruptedData: entries.some(
+      (entry) =>
+        entry.retainedInterruptedItems.length > 0 ||
+        ((entry.status === 'failed' || entry.status === 'cancelled') &&
+          entry.destinationRetained),
+    ),
     batchExcludedSensitiveData: wireMode === 'batch',
     createdNewProfileCount: entries.filter((entry) =>
-      didEntryCreateNewProfile(entry, state.canStartBatch),
+      didEntryCreateNewProfile(entry),
     ).length,
     succeededEntryCount: entries.filter((e) => e.status === 'succeeded').length,
     partialEntryCount: entries.filter((e) => e.status === 'partial').length,
@@ -1728,6 +1753,7 @@ function canEditRunSelection(
   runStatus: ActiveOrTerminalRunStatus,
   canStartBatch: boolean,
   isTerminalAndActive: boolean,
+  isAllEmpty: boolean,
 ): boolean {
   if (!isTerminalAndActive) return false
   if (mode === 'single' || wireMode === 'legacy-single') {
@@ -1737,7 +1763,8 @@ function canEditRunSelection(
     canStartBatch &&
     (runStatus === 'failed' ||
       runStatus === 'cancelled' ||
-      runStatus === 'partial')
+      runStatus === 'partial' ||
+      isAllEmpty)
   )
 }
 
@@ -1863,6 +1890,7 @@ function buildRunView(
       runStatus,
       canStartBatch,
       isTerminalAndActive,
+      summary.isAllEmpty,
     ),
     autoContinuePending: model.autoContinuePending,
     progress: buildRunProgress(
@@ -2312,7 +2340,11 @@ function handleSubmitImport(
           browserName: row.browserName,
           accountName: row.accountName,
           items,
-          destination: { kind: destKind, profileName: destProfileName },
+          destination: {
+            kind: destKind,
+            profileName: destProfileName,
+            retained: false,
+          },
         }
       },
     )
@@ -2496,6 +2528,7 @@ function handleRetryImport(
       const nextItems = entry.items?.map((item) =>
         item.status === 'succeeded' ||
         item.status === 'empty' ||
+        (item.importedCount ?? 0) > 0 ||
         !batchAllowedSet.has(item.item) ||
         item.reason === 'unsupported'
           ? item

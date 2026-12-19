@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  *
  * Synthetic mock transport implementing the startup onboarding wire contract
- * (`startup-contract-r3.md` Section 8.1 A-D fixture). Runs purely over the
+ * (`startup-contract-r4.md` Section 8.1 A-D fixture). Runs purely over the
  * injected `OnboardingClockPort` with zero browser globals so both Vite preview
  * mode and unit tests exercise the exact same session code paths as Chromium.
  */
@@ -16,7 +16,6 @@ import {
   type BrowserOSBatchImportEntry,
   type BrowserOSImportItem,
   type BrowserOSImportItemResult,
-  type BrowserOSImportResultDestination,
   type BrowserOSImportSource,
   type BrowserOSImportSourceResult,
   type BrowserOSImportSourceResultStatus,
@@ -30,13 +29,14 @@ import {
 } from './wire'
 
 /**
- * Section 8.1 synthetic fixture (A-D) aligned with BOSP-5 rev 2 S1:
- * non-sensitive history/bookmarks only — zero personal data, keys, autofill,
- * cookies, or passwords.
- * - A: Default / Personal
- * - B: Profile 1 / Work (managed)
- * - C: Profile 2 / Work (duplicate name with B)
- * - D: Profile 3 / Side (corrupt history in partial-failure scenarios)
+ * Section 8.1 synthetic fixture (A-D) aligned with binding `startup-contract-r4.md`:
+ * non-sensitive history/bookmarks only — zero real profiles, keys, autofill,
+ * cookies, or passwords. RFC 2606 `.example.test` labels disambiguate duplicate
+ * `Work` profiles B and C.
+ * - A: Default / Personal (a@example.test)
+ * - B: Profile 1 / Work (b@example.test, managed)
+ * - C: Profile 2 / Work (c@example.test, duplicate name with B)
+ * - D: Profile 3 / Side (no account; corrupt history in partial-failure scenarios)
  */
 export const SYNTHETIC_ONBOARDING_SOURCES: readonly BrowserOSImportSource[] = [
   {
@@ -45,7 +45,7 @@ export const SYNTHETIC_ONBOARDING_SOURCES: readonly BrowserOSImportSource[] = [
     browserName: 'Google Chrome',
     profileName: '',
     profileLabel: 'Personal',
-    accountName: '',
+    accountName: 'a@example.test',
     isManaged: false,
     supportedItems: ['history', 'bookmarks'],
     recommendedItems: ['history', 'bookmarks'],
@@ -56,7 +56,7 @@ export const SYNTHETIC_ONBOARDING_SOURCES: readonly BrowserOSImportSource[] = [
     browserName: 'Google Chrome',
     profileName: 'Work',
     profileLabel: 'Work',
-    accountName: '',
+    accountName: 'b@example.test',
     isManaged: true,
     supportedItems: ['history', 'bookmarks'],
     recommendedItems: ['history', 'bookmarks'],
@@ -67,7 +67,7 @@ export const SYNTHETIC_ONBOARDING_SOURCES: readonly BrowserOSImportSource[] = [
     browserName: 'Google Chrome',
     profileName: 'Work',
     profileLabel: 'Work',
-    accountName: '',
+    accountName: 'c@example.test',
     isManaged: false,
     supportedItems: ['history', 'bookmarks'],
     recommendedItems: ['history', 'bookmarks'],
@@ -96,8 +96,12 @@ export interface SyntheticMockTransportOptions {
   readonly maxEntries?: number
   /** Source IDs whose `history` fails with `source_unreadable` on first run and succeeds on retry. */
   readonly partialFailureSourceIds?: readonly string[]
-  /** Source IDs whose every requested item finishes as `empty` (`completedItems: []`, `succeeded`). */
+  /** Source IDs whose every requested item finishes as `empty` (`retained: false`, `succeeded`). */
   readonly allEmptySourceIds?: readonly string[]
+  /** Simulate destination creation failure per source (`profile_creation_not_allowed` for policy, `import_failed` otherwise). */
+  readonly destinationFailureBySourceId?: Readonly<
+    Record<string, 'profile_creation_not_allowed' | 'import_failed'>
+  >
   /** Explicit preview setup outcome for COMPLETE / RETRY_SETUP. */
   readonly mockSetupResult?: Exclude<BrowserOSSetupState, 'idle'>
 }
@@ -112,6 +116,16 @@ const NEW_CAPABILITIES = [
   'itemOutcomes',
 ] as const
 
+const KNOWN_IMPORT_ITEMS: ReadonlySet<string> = new Set<BrowserOSImportItem>([
+  'history',
+  'bookmarks',
+  'passwords',
+  'cookies',
+  'autofill',
+  'extensions',
+  'searchEngines',
+])
+
 const MOCK_BATCH_ALLOWED_ITEMS: readonly BrowserOSImportItem[] = [
   'history',
   'bookmarks',
@@ -120,9 +134,14 @@ const MOCK_BATCH_ALLOWED_ITEMS: readonly BrowserOSImportItem[] = [
 interface MutableBatchEntry {
   readonly sourceId: string
   readonly displayName: string
-  readonly destination: BrowserOSImportResultDestination
+  readonly destination: {
+    readonly kind: 'current' | 'new'
+    readonly profileName: string
+    retained: boolean
+  }
   status: BrowserOSImportSourceResultStatus
   items: BrowserOSImportItemResult[]
+  error?: { readonly code: string; readonly message: string }
 }
 
 function makeUniqueProfileName(
@@ -188,13 +207,21 @@ export function createSyntheticMockTransport(
   const maxEntries = options.maxEntries ?? 8
   const partialFailureSet = new Set(options.partialFailureSourceIds ?? [])
   const allEmptySet = new Set(options.allEmptySourceIds ?? [])
+  const destinationFailures = options.destinationFailureBySourceId ?? {}
   const failedOnce = new Set<string>()
 
   const subscribers = new Set<(state: BrowserOSOnboardingState) => void>()
   const activeTimers = new Set<() => void>()
 
   let canStartBatch = true
+  let batchKeptRecord = false
   let batchEntries: MutableBatchEntry[] | null = null
+  let activeLegacyRun: {
+    readonly sourceId: string
+    readonly displayName: string
+    readonly items: readonly BrowserOSImportItem[]
+    completedItems: BrowserOSImportItem[]
+  } | null = null
   let lastSnapshot: BrowserOSOnboardingState | null = null
   let isImporting = false
   let setupState: BrowserOSSetupState | undefined
@@ -244,19 +271,6 @@ export function createSyntheticMockTransport(
     }
   }
 
-  function emitReady(error?: {
-    readonly code: string
-    readonly message: string
-  }) {
-    emit({
-      apiVersion: BROWSEROS_ONBOARDING_API_VERSION,
-      status: 'ready',
-      ...baseFields(),
-      sources: [...sources],
-      ...(error ? { error } : {}),
-    })
-  }
-
   function snapshotResults(): BrowserOSImportSourceResult[] {
     if (!batchEntries) return []
     return batchEntries.map((entry) => ({
@@ -265,6 +279,7 @@ export function createSyntheticMockTransport(
       status: entry.status,
       destination: { ...entry.destination },
       items: entry.items.map((item) => ({ ...item })),
+      ...(entry.error ? { error: entry.error } : {}),
     }))
   }
 
@@ -283,12 +298,26 @@ export function createSyntheticMockTransport(
       !failedOnce.has(sourceId)
     ) {
       failedOnce.add(sourceId)
-      return { item, status: 'failed', reason: 'source_unreadable' }
-    }
-    if (platform === 'windows' && item === 'cookies') {
-      return { item, status: 'skipped', reason: 'unsupported' }
+      return {
+        item,
+        status: 'failed',
+        reason: 'source_unreadable',
+        importedCount: 0,
+      }
     }
     return { item, status: 'succeeded', importedCount: 5 }
+  }
+
+  function resolveBatchFailureError(): {
+    readonly code: string
+    readonly message: string
+  } {
+    const entryError = batchEntries?.find((entry) => entry.error)?.error
+    return {
+      code: 'import_failed',
+      message:
+        entryError?.message ?? 'Could not complete the requested import.',
+    }
   }
 
   function emitBatchSnapshot(
@@ -325,14 +354,7 @@ export function createSyntheticMockTransport(
         totalSources: batchEntries.length,
       },
       results: snapshotResults(),
-      ...(status === 'failed'
-        ? {
-            error: {
-              code: 'import_failed',
-              message: 'Could not complete the requested import.',
-            },
-          }
-        : {}),
+      ...(status === 'failed' ? { error: resolveBatchFailureError() } : {}),
     })
   }
 
@@ -349,11 +371,33 @@ export function createSyntheticMockTransport(
 
       const entryIndex = targetIndices[queuePos]
       const entry = batchEntries[entryIndex]
+      const destFailure = destinationFailures[entry.sourceId]
+      if (destFailure && entry.destination.kind === 'new') {
+        const message =
+          destFailure === 'profile_creation_not_allowed'
+            ? 'Your organization policy does not allow creating new browser profiles.'
+            : 'Could not create a destination profile for this import.'
+        entry.status = 'failed'
+        entry.error = { code: destFailure, message }
+        entry.items = entry.items.map((item) => ({
+          item: item.item,
+          status: 'failed',
+          reason: 'destination_unavailable',
+          importedCount: 0,
+        }))
+        emitBatchSnapshot(entryIndex, undefined)
+        if (queuePos + 1 < targetIndices.length) {
+          schedule(() => runEntryAt(queuePos + 1), MOCK_STEP_DELAY_MS)
+        } else {
+          isImporting = false
+        }
+        return
+      }
+
       const pendingIndices = entry.items
         .map((item, idx) => (item.status === 'pending' ? idx : -1))
         .filter((idx) => idx >= 0)
 
-      // No destination is created when an entry has no runnable batch items.
       if (pendingIndices.length === 0) {
         entry.status = computeEntryStatus(entry.items, false)
         emitBatchSnapshot(entryIndex, undefined)
@@ -362,10 +406,6 @@ export function createSyntheticMockTransport(
       }
 
       entry.status = 'importing'
-      if (entry.destination.kind === 'new') {
-        canStartBatch = false
-      }
-
       const firstPending = entry.items[pendingIndices[0]].item
       entry.items[pendingIndices[0]] = {
         item: firstPending,
@@ -389,8 +429,10 @@ export function createSyntheticMockTransport(
           isRetry,
         )
         entry.items[idx] = outcome
-        if (outcome.status === 'succeeded') {
+        if ((outcome.importedCount ?? 0) > 0) {
+          entry.destination.retained = true
           canStartBatch = false
+          batchKeptRecord = true
         }
 
         const nextPos = itemPos + 1
@@ -419,6 +461,58 @@ export function createSyntheticMockTransport(
     runEntryAt(0)
   }
 
+  function validateBatchEntrySyntax(
+    entries: readonly BrowserOSBatchImportEntry[],
+  ): { readonly code: string; readonly message: string } | null {
+    if (entries.length === 0) {
+      return {
+        code: 'invalid_request',
+        message: 'Select at least one profile to copy.',
+      }
+    }
+    if (entries.length === 1 && entries[0].destination.kind === 'current') {
+      return {
+        code: 'invalid_request',
+        message:
+          'Single-profile import into the current profile uses START_IMPORT.',
+      }
+    }
+    const seen = new Set<string>()
+    let currentCount = 0
+    for (const entry of entries) {
+      if (
+        !entry.sourceId ||
+        seen.has(entry.sourceId) ||
+        entry.items.length === 0 ||
+        (entry.destination.kind !== 'current' &&
+          entry.destination.kind !== 'new')
+      ) {
+        return {
+          code: 'invalid_request',
+          message:
+            'Each selected profile must include at least one valid item.',
+        }
+      }
+      for (const item of entry.items) {
+        if (!KNOWN_IMPORT_ITEMS.has(item)) {
+          return {
+            code: 'invalid_request',
+            message: 'Request contained an unknown import item.',
+          }
+        }
+      }
+      seen.add(entry.sourceId)
+      if (entry.destination.kind === 'current') currentCount += 1
+    }
+    if (currentCount > 1) {
+      return {
+        code: 'invalid_request',
+        message: 'Only one profile can target the current profile.',
+      }
+    }
+    return null
+  }
+
   function validateBatchEntries(
     entries: readonly BrowserOSBatchImportEntry[],
   ): { readonly code: string; readonly message: string } | null {
@@ -434,34 +528,31 @@ export function createSyntheticMockTransport(
         message: 'A batch has already been applied in this session.',
       }
     }
-    if (entries.length === 0) {
-      return {
-        code: 'invalid_request',
-        message: 'Select at least one profile to copy.',
-      }
-    }
+    const syntaxError = validateBatchEntrySyntax(entries)
+    if (syntaxError) return syntaxError
     if (entries.length > maxEntries) {
       return {
         code: 'too_many_sources',
         message: `You can copy at most ${maxEntries} profiles at once.`,
       }
     }
-    const seen = new Set<string>()
-    let currentCount = 0
     for (const entry of entries) {
-      if (seen.has(entry.sourceId) || entry.items.length === 0) {
-        return {
-          code: 'invalid_request',
-          message: 'Each selected profile must include at least one item.',
-        }
-      }
-      seen.add(entry.sourceId)
-      if (entry.destination.kind === 'current') currentCount += 1
       const source = sources.find((s) => s.id === entry.sourceId)
       if (!source) {
         return {
           code: 'invalid_source',
           message: 'One of the selected profiles is no longer available.',
+        }
+      }
+      const supportedSet = new Set(source.supportedItems)
+      const runnable = entry.items.filter(
+        (item) =>
+          MOCK_BATCH_ALLOWED_ITEMS.includes(item) && supportedSet.has(item),
+      )
+      if (runnable.length === 0) {
+        return {
+          code: 'no_supported_items',
+          message: 'None of the selected items are supported for batch import.',
         }
       }
       if (source.isManaged && entry.managedConfirmed !== true) {
@@ -470,31 +561,32 @@ export function createSyntheticMockTransport(
           message: 'Confirm managed profiles before starting the import.',
         }
       }
-      const supportedSet = new Set(source.supportedItems)
-      if (!entry.items.some((item) => supportedSet.has(item))) {
-        return {
-          code: 'no_supported_items',
-          message: 'None of the selected items are supported by this profile.',
-        }
-      }
-    }
-    if (currentCount > 1) {
-      return {
-        code: 'invalid_request',
-        message: 'Only one profile can target the current profile.',
-      }
     }
     return null
+  }
+
+  function emitRejection(error: {
+    readonly code: string
+    readonly message: string
+  }) {
+    const base = lastSnapshot ?? {
+      apiVersion: BROWSEROS_ONBOARDING_API_VERSION,
+      status: 'ready' as const,
+      ...baseFields(),
+      sources: [...sources],
+    }
+    emit({ ...base, error })
   }
 
   function handleStartBatchImport(request: BrowserOSStartBatchImportRequest) {
     const validationError = validateBatchEntries(request.entries)
     if (validationError) {
-      emitReady(validationError)
+      emitRejection(validationError)
       return
     }
 
     clearPendingTimers()
+    activeLegacyRun = null
     const usedNames = new Set<string>()
     const firstCurrent = request.entries.find(
       (entry) => entry.destination.kind === 'current',
@@ -514,33 +606,44 @@ export function createSyntheticMockTransport(
       const source = sources.find((s) => s.id === entry.sourceId)
       const label = source ? sourceDisplayLabel(source) : entry.sourceId
       const displayName = source?.displayName ?? entry.sourceId
-      const destination: BrowserOSImportResultDestination =
+      const destination =
         entry.destination.kind === 'current'
-          ? { kind: 'current', profileName: resolvedCurrentName }
+          ? {
+              kind: 'current' as const,
+              profileName: resolvedCurrentName,
+              retained: false,
+            }
           : {
-              kind: 'new',
+              kind: 'new' as const,
               profileName: makeUniqueProfileName(
                 entry.destination.profileName?.trim() || label,
                 usedNames,
               ),
+              retained: false,
             }
 
       const supported = new Set(source?.supportedItems ?? [])
-      const effectiveItems = entry.items.filter((item) => supported.has(item))
+      // Binding r4 §4: drop known unsupported items silently when runnable items remain.
+      const runnableItems: BrowserOSImportItem[] = []
+      const seenItems = new Set<BrowserOSImportItem>()
+      for (const item of entry.items) {
+        if (
+          seenItems.has(item) ||
+          !MOCK_BATCH_ALLOWED_ITEMS.includes(item) ||
+          !supported.has(item)
+        ) {
+          continue
+        }
+        seenItems.add(item)
+        runnableItems.push(item)
+      }
+
       return {
         sourceId: entry.sourceId,
         displayName,
         destination,
         status: 'queued',
-        items: effectiveItems.map((item) =>
-          MOCK_BATCH_ALLOWED_ITEMS.includes(item)
-            ? { item, status: 'pending' as const }
-            : {
-                item,
-                status: 'skipped' as const,
-                reason: 'unsupported' as const,
-              },
-        ),
+        items: runnableItems.map((item) => ({ item, status: 'pending' })),
       }
     })
 
@@ -552,8 +655,46 @@ export function createSyntheticMockTransport(
 
   function handleCancelImport() {
     clearPendingTimers()
-    if (!isImporting || !batchEntries) return
+    if (!isImporting) return
     isImporting = false
+
+    if (activeLegacyRun) {
+      const { sourceId, displayName, items, completedItems } = activeLegacyRun
+      activeLegacyRun = null
+      const anyEnded = completedItems.length > 0
+      emit({
+        apiVersion: BROWSEROS_ONBOARDING_API_VERSION,
+        status: anyEnded ? 'succeeded' : 'failed',
+        ...baseFields(),
+        sources: [...sources],
+        progress: {
+          currentSourceId: sourceId,
+          currentSourceName: displayName,
+          completedItems: [...completedItems],
+          totalItems: items.length,
+          completedSources: anyEnded ? 1 : 0,
+          totalSources: 1,
+        },
+        results: [
+          {
+            sourceId,
+            displayName,
+            status: anyEnded ? 'succeeded' : 'failed',
+          },
+        ],
+        ...(anyEnded
+          ? {}
+          : {
+              error: {
+                code: 'import_cancelled',
+                message: 'Import was cancelled.',
+              },
+            }),
+      })
+      return
+    }
+
+    if (!batchEntries) return
     for (const entry of batchEntries) {
       if (entry.status === 'importing' || entry.status === 'queued') {
         entry.items = entry.items.map((item) =>
@@ -567,45 +708,133 @@ export function createSyntheticMockTransport(
     emitBatchSnapshot(null, undefined)
   }
 
+  function hasMockRetryableItem(entry: MutableBatchEntry): boolean {
+    const incomplete =
+      entry.status === 'partial' ||
+      entry.status === 'failed' ||
+      entry.status === 'cancelled'
+    if (!incomplete || entry.error?.code === 'profile_creation_not_allowed') {
+      return false
+    }
+    return entry.items.some(
+      (item) =>
+        (item.status === 'failed' ||
+          item.status === 'cancelled' ||
+          item.status === 'pending') &&
+        (item.importedCount ?? 0) === 0,
+    )
+  }
+
+  function validateRetryRequest(sourceIds: readonly string[] | undefined):
+    | {
+        readonly ok: false
+        readonly error: { readonly code: string; readonly message: string }
+      }
+    | { readonly ok: true; readonly requested: ReadonlySet<string> | null } {
+    if (isImporting) {
+      return {
+        ok: false,
+        error: {
+          code: 'import_in_progress',
+          message: 'An import is already running.',
+        },
+      }
+    }
+    if (!batchEntries || setupState !== undefined) {
+      return {
+        ok: false,
+        error: {
+          code: 'nothing_to_retry',
+          message: 'There is no batch import to retry.',
+        },
+      }
+    }
+    if (!sourceIds) return { ok: true, requested: null }
+    const knownIds = new Set(batchEntries.map((entry) => entry.sourceId))
+    for (const id of sourceIds) {
+      if (!knownIds.has(id)) {
+        return {
+          ok: false,
+          error: {
+            code: 'invalid_source',
+            message: 'One of the requested profiles is not in this batch.',
+          },
+        }
+      }
+    }
+    return { ok: true, requested: new Set(sourceIds) }
+  }
+
   function handleRetryImport(sourceIds: readonly string[] | undefined) {
-    if (!batchEntries || isImporting) return
+    const validated = validateRetryRequest(sourceIds)
+    if (!validated.ok) {
+      emitRejection(validated.error)
+      return
+    }
+    if (!batchEntries) return
     clearPendingTimers()
 
-    const requested = sourceIds ? new Set(sourceIds) : null
     const targetIndices: number[] = []
     for (let i = 0; i < batchEntries.length; i += 1) {
       const entry = batchEntries[i]
-      const incomplete =
-        entry.status === 'partial' ||
-        entry.status === 'failed' ||
-        entry.status === 'cancelled'
-      if (!incomplete) continue
-      if (requested && !requested.has(entry.sourceId)) continue
+      if (validated.requested && !validated.requested.has(entry.sourceId)) {
+        continue
+      }
+      if (!hasMockRetryableItem(entry)) continue
       entry.status = 'queued'
+      entry.error = undefined
       entry.items = entry.items.map((item) =>
         item.status === 'succeeded' ||
         item.status === 'empty' ||
-        item.reason === 'unsupported'
+        (item.importedCount ?? 0) > 0
           ? item
           : { item: item.item, status: 'pending' },
       )
       targetIndices.push(i)
     }
 
-    if (targetIndices.length === 0) return
+    if (targetIndices.length === 0) {
+      emitRejection({
+        code: 'nothing_to_retry',
+        message: 'There are no failed or cancelled items left to retry.',
+      })
+      return
+    }
     runBatchQueue(targetIndices, true)
   }
 
   function handleLegacyStartImport(request: BrowserOSStartImportRequest) {
+    if (isImporting) {
+      emitRejection({
+        code: 'import_in_progress',
+        message: 'An import is already running.',
+      })
+      return
+    }
+    if (batchKeptRecord) {
+      emitRejection({
+        code: 'batch_already_applied',
+        message: 'A batch has already been applied in this session.',
+      })
+      return
+    }
+
     clearPendingTimers()
+    batchEntries = null
     const source = sources.find((s) => s.id === request.sourceId)
     const items = request.items?.length
       ? [...request.items]
       : [...(source?.recommendedItems ?? [])]
     const displayName = source?.displayName ?? request.sourceId
-    const isAllEmpty = allEmptySet.has(request.sourceId)
     isImporting = true
+    activeLegacyRun = {
+      sourceId: request.sourceId,
+      displayName,
+      items,
+      completedItems: [],
+    }
 
+    // Binding r4 §5: START_IMPORT keeps v1 reporting (no `destination`, no `items`).
     const makeLegacyState = (
       status: 'importing' | 'succeeded',
       completedItems: readonly BrowserOSImportItem[],
@@ -619,7 +848,7 @@ export function createSyntheticMockTransport(
         ...(currentItem ? { currentItem } : {}),
         currentSourceId: request.sourceId,
         currentSourceName: displayName,
-        completedItems: isAllEmpty ? [] : [...completedItems],
+        completedItems: [...completedItems],
         totalItems: items.length,
         completedSources: status === 'succeeded' ? 1 : 0,
         totalSources: 1,
@@ -629,43 +858,37 @@ export function createSyntheticMockTransport(
           sourceId: request.sourceId,
           displayName,
           status,
-          ...(mode === 'new'
-            ? {
-                items: items.map((item) => {
-                  if (status === 'succeeded') {
-                    return isAllEmpty
-                      ? { item, status: 'empty' as const, importedCount: 0 }
-                      : { item, status: 'succeeded' as const, importedCount: 5 }
-                  }
-                  if (completedItems.includes(item)) {
-                    return isAllEmpty
-                      ? { item, status: 'empty' as const, importedCount: 0 }
-                      : { item, status: 'succeeded' as const, importedCount: 5 }
-                  }
-                  if (item === currentItem) {
-                    return { item, status: 'importing' as const }
-                  }
-                  return { item, status: 'pending' as const }
-                }),
-              }
-            : {}),
         },
       ],
     })
 
     emit(makeLegacyState('importing', [], items[0]))
     schedule(() => {
-      if (!isImporting) return
-      emit(makeLegacyState('importing', items.slice(0, 1), items[1]))
+      if (!isImporting || !activeLegacyRun) return
+      const firstDone = items.slice(0, 1)
+      activeLegacyRun.completedItems = firstDone
+      if (firstDone.length > 0) canStartBatch = false
+      emit(makeLegacyState('importing', firstDone, items[1]))
       schedule(() => {
-        if (!isImporting) return
+        if (!isImporting || !activeLegacyRun) return
+        activeLegacyRun.completedItems = [...items]
+        if (items.length > 0) canStartBatch = false
         isImporting = false
+        activeLegacyRun = null
         emit(makeLegacyState('succeeded', items))
       }, MOCK_STEP_DELAY_MS)
     }, MOCK_STEP_DELAY_MS)
   }
 
   function handleSetupCommand() {
+    if (isImporting) {
+      emitRejection({
+        code: 'import_in_progress',
+        message: 'Wait for the current import to finish or cancel it first.',
+      })
+      return
+    }
+    canStartBatch = false
     setupState = 'preparing'
     const base = lastSnapshot ?? {
       apiVersion: BROWSEROS_ONBOARDING_API_VERSION,
@@ -673,26 +896,52 @@ export function createSyntheticMockTransport(
       ...baseFields(),
       sources: [...sources],
     }
-    emit({ ...base, setupState: 'preparing' })
+    emit({ ...base, ...baseFields(), setupState: 'preparing' })
     if (options.mockSetupResult && options.mockSetupResult !== 'preparing') {
       setupState = options.mockSetupResult
-      emit({ ...base, setupState })
+      emit({ ...base, ...baseFields(), setupState })
     }
   }
 
   function handlePageOrRefresh(isRefresh: boolean) {
-    if (!isRefresh && lastSnapshot && (isImporting || batchEntries !== null)) {
+    if (isRefresh && isImporting) {
+      emitRejection({
+        code: 'import_in_progress',
+        message: 'An import is already running.',
+      })
+      return
+    }
+    if (
+      !isRefresh &&
+      lastSnapshot &&
+      lastSnapshot.status !== 'idle' &&
+      lastSnapshot.status !== 'detecting' &&
+      lastSnapshot.status !== 'ready'
+    ) {
       emit(lastSnapshot)
       return
     }
     clearPendingTimers()
+    const preservedResults =
+      batchKeptRecord && batchEntries ? { results: snapshotResults() } : {}
     emit({
       apiVersion: BROWSEROS_ONBOARDING_API_VERSION,
       status: 'detecting',
       ...baseFields(),
       sources: [...sources],
+      ...preservedResults,
     })
-    schedule(() => emitReady(), MOCK_READY_DELAY_MS)
+    schedule(
+      () =>
+        emit({
+          apiVersion: BROWSEROS_ONBOARDING_API_VERSION,
+          status: 'ready',
+          ...baseFields(),
+          sources: [...sources],
+          ...preservedResults,
+        }),
+      MOCK_READY_DELAY_MS,
+    )
   }
 
   return {

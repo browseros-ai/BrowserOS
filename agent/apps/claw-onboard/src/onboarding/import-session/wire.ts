@@ -77,8 +77,10 @@ export type BrowserOSImportDestination =
 
 export interface BrowserOSImportResultDestination {
   readonly kind: 'current' | 'new'
-  /** Never empty in batch snapshots: tentative deduplicated name while queued, final once started. */
+  /** Never empty in batch snapshots: final profile name from start for `new`, current name for `current`. */
   readonly profileName: string
+  /** True once at least one record from this entry was handed over; a `new` profile persists after onboarding iff true. */
+  readonly retained?: boolean
 }
 
 export type BrowserOSImportItemStatus =
@@ -145,7 +147,6 @@ export interface BrowserOSBatchLimits {
   readonly maxEntries: number
   /** Allowed non-sensitive item allowlist for START_BATCH_IMPORT (e.g. ['history', 'bookmarks']). */
   readonly items?: readonly BrowserOSImportItem[]
-  readonly keychainPrompts?: 'perSource'
 }
 
 export interface BrowserOSOnboardingState {

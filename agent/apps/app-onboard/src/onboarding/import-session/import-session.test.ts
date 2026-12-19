@@ -36,6 +36,7 @@ import {
 } from './session'
 import {
   BROWSEROS_ONBOARDING_API_VERSION,
+  type BrowserOSImportItem,
   type BrowserOSImportItemReason,
   type BrowserOSImportSource,
   type BrowserOSOnboardingChrome,
@@ -1365,7 +1366,7 @@ describe('All-empty succeeded, Windows matrix, zero-supported-items, and maxEntr
     const { session, transport, unsubscribe } = createTestHarness()
     transport.push(
       newNativeState({
-        batchLimits: { maxEntries: 2, keychainPrompts: 'perSource' },
+        batchLimits: { maxEntries: 2, items: ['history', 'bookmarks'] },
       }),
     )
 
@@ -1758,11 +1759,16 @@ describe('Click-stack flush ordering, immutable attempt history, auto-continue, 
   })
 
   it('emits strictly PII-free diagnostic events and jargon-free reason copy', () => {
-    // Verify default synthetic fixture A-D holds only history & bookmarks and no personal data.
+    // Verify default synthetic fixture A-D holds only history & bookmarks and RFC 2606 synthetic labels.
+    expect(SYNTHETIC_ONBOARDING_SOURCES.map((s) => s.accountName)).toEqual([
+      'a@example.test',
+      'b@example.test',
+      'c@example.test',
+      '',
+    ])
     for (const source of SYNTHETIC_ONBOARDING_SOURCES) {
       expect(source.supportedItems).toEqual(['history', 'bookmarks'])
       expect(source.recommendedItems).toEqual(['history', 'bookmarks'])
-      expect(source.accountName).toBe('')
     }
 
     const { session, transport, diagnostics, unsubscribe } = createTestHarness()
@@ -2050,17 +2056,51 @@ describe('createChromiumWebUITransport and createSyntheticMockTransport adapter 
     expect(s2.getView().phase).toBe('succeeded')
     unsub2()
 
-    // 3. Synthetic mock reports unsupported batch items as skipped/unsupported without creating a destination.
+    // 3. Binding r4 §4 Scenario 11 & 22 & 25: silent drop of known unsupported items,
+    // no_supported_items when nothing remains, invalid_request for unknown item / 1->current, too_many_sources.
     const clock3b = createFakeClock()
-    const unsupportedMock = createSyntheticMockTransport(clock3b, {
+    const validationMock = createSyntheticMockTransport(clock3b, {
       timing: 'sync',
       sources: [SINGLE_CHROME_A, SINGLE_CHROME_C],
     })
-    const unsupportedSnapshots: BrowserOSOnboardingState[] = []
-    const unsubUnsupported = unsupportedMock.subscribe((s) =>
-      unsupportedSnapshots.push(s),
+    const validationSnapshots: BrowserOSOnboardingState[] = []
+    const unsubValidation = validationMock.subscribe((s) =>
+      validationSnapshots.push(s),
     )
-    unsupportedMock.send({
+
+    // 1-entry batch targeting current -> invalid_request.
+    validationMock.send({
+      kind: 'START_BATCH_IMPORT',
+      request: {
+        entries: [
+          {
+            sourceId: SOURCE_A.id,
+            items: ['history'],
+            destination: { kind: 'current' },
+          },
+        ],
+      },
+    })
+    expect(validationSnapshots.at(-1)?.error?.code).toBe('invalid_request')
+    expect(validationSnapshots.at(-1)?.canStartBatch).toBe(true)
+
+    // Unknown item name -> invalid_request.
+    validationMock.send({
+      kind: 'START_BATCH_IMPORT',
+      request: {
+        entries: [
+          {
+            sourceId: SOURCE_A.id,
+            items: ['logins' as BrowserOSImportItem],
+            destination: { kind: 'new', profileName: 'BadItem' },
+          },
+        ],
+      },
+    })
+    expect(validationSnapshots.at(-1)?.error?.code).toBe('invalid_request')
+
+    // Known unsupported items only -> whole batch rejected with no_supported_items, no profile created.
+    validationMock.send({
       kind: 'START_BATCH_IMPORT',
       request: {
         entries: [
@@ -2072,16 +2112,73 @@ describe('createChromiumWebUITransport and createSyntheticMockTransport adapter 
         ],
       },
     })
-    const lastUnsupported = unsupportedSnapshots.at(-1)
-    expect(lastUnsupported?.status).toBe('failed')
-    expect(lastUnsupported?.canStartBatch).toBe(true)
-    expect(lastUnsupported?.results?.[0]?.items).toEqual([
-      { item: 'passwords', status: 'skipped', reason: 'unsupported' },
-      { item: 'cookies', status: 'skipped', reason: 'unsupported' },
-    ])
-    unsubUnsupported()
+    expect(validationSnapshots.at(-1)?.error?.code).toBe('no_supported_items')
+    expect(validationSnapshots.at(-1)?.canStartBatch).toBe(true)
+    expect(validationSnapshots.at(-1)?.results).toBeUndefined()
 
-    // 4. All-empty mock source.
+    // Too many sources (> maxEntries) -> too_many_sources.
+    validationMock.send({
+      kind: 'START_BATCH_IMPORT',
+      request: {
+        entries: Array.from({ length: 9 }, (_, index) => ({
+          sourceId: `synthetic-overflow-${index}`,
+          items: ['history'] as BrowserOSImportItem[],
+          destination: {
+            kind: 'new' as const,
+            profileName: `Overflow ${index}`,
+          },
+        })),
+      },
+    })
+    expect(validationSnapshots.at(-1)?.error?.code).toBe('too_many_sources')
+
+    // Mixed runnable + known unsupported -> silently drops passwords; only history runs and appears in results.
+    validationMock.send({
+      kind: 'START_BATCH_IMPORT',
+      request: {
+        entries: [
+          {
+            sourceId: SOURCE_A.id,
+            items: ['history', 'passwords'],
+            destination: { kind: 'new', profileName: 'Personal' },
+          },
+        ],
+      },
+    })
+    const mixedResult = validationSnapshots.at(-1)
+    expect(mixedResult?.status).toBe('succeeded')
+    expect(mixedResult?.canStartBatch).toBe(false)
+    expect(mixedResult?.results?.[0]?.destination?.retained).toBe(true)
+    expect(mixedResult?.results?.[0]?.items).toEqual([
+      { item: 'history', status: 'succeeded', importedCount: 5 },
+    ])
+
+    // Scenario 20: after a batch kept a record, both START_BATCH_IMPORT and START_IMPORT reject with batch_already_applied.
+    validationMock.send({
+      kind: 'START_BATCH_IMPORT',
+      request: {
+        entries: [
+          {
+            sourceId: SOURCE_C.id,
+            items: ['history'],
+            destination: { kind: 'new', profileName: 'Work' },
+          },
+        ],
+      },
+    })
+    expect(validationSnapshots.at(-1)?.error?.code).toBe(
+      'batch_already_applied',
+    )
+    validationMock.send({
+      kind: 'START_IMPORT',
+      request: { sourceId: SOURCE_C.id, items: ['history'] },
+    })
+    expect(validationSnapshots.at(-1)?.error?.code).toBe(
+      'batch_already_applied',
+    )
+    unsubValidation()
+
+    // 4. All-empty mock source on a 1-entry new batch -> succeeded, retained: false, no profile created, canStartBatch stays true.
     const clock3 = createFakeClock()
     const emptyMock = createSyntheticMockTransport(clock3, {
       timing: 'sync',
@@ -2092,12 +2189,21 @@ describe('createChromiumWebUITransport and createSyntheticMockTransport adapter 
       policyForProduct('app-onboard'),
     )
     const unsub3 = s3.subscribe(() => {})
+    s3.dispatch({
+      type: 'setDestination',
+      sourceId: SOURCE_A.id,
+      destination: { kind: 'new', profileName: 'EmptyProfile' },
+    })
     s3.dispatch({ type: 'submitImport' })
     expect(s3.getView().phase).toBe('succeeded')
     expect(s3.getView().run?.summary.isAllEmpty).toBe(true)
+    expect(s3.getView().run?.summary.createdNewProfileCount).toBe(0)
+    expect(s3.getView().run?.entries[0]?.destinationRetained).toBe(false)
+    expect(s3.getView().canStartBatch).toBe(true)
+    expect(s3.getView().run?.canEditSelection).toBe(true)
     unsub3()
 
-    // 4. P-old-native mock mode + setup failure retry.
+    // 5. P-old-native mock mode + setup failure retry.
     const clock4 = createFakeClock()
     const oldMock = createSyntheticMockTransport(clock4, {
       mode: 'old-native',
@@ -2117,5 +2223,236 @@ describe('createChromiumWebUITransport and createSyntheticMockTransport adapter 
     s4.dispatch({ type: 'retrySetup' })
     expect(s4.getView().setup.state).toBe('failed')
     unsub4()
+  })
+})
+
+describe('binding r4 + 008.msg contract invariants', () => {
+  it('distinguishes retained vs non-retained destinations and never retries items that kept records', () => {
+    const { session, transport, unsubscribe } = createTestHarness()
+    transport.push(
+      newNativeState({
+        status: 'partial',
+        canStartBatch: false,
+        results: [
+          {
+            sourceId: SOURCE_A.id,
+            displayName: SOURCE_A.displayName,
+            status: 'succeeded',
+            destination: {
+              kind: 'new',
+              profileName: 'EmptyNew',
+              retained: false,
+            },
+            items: [
+              { item: 'history', status: 'empty', importedCount: 0 },
+              { item: 'bookmarks', status: 'empty', importedCount: 0 },
+            ],
+          },
+          {
+            sourceId: SOURCE_C.id,
+            displayName: SOURCE_C.displayName,
+            status: 'cancelled',
+            destination: {
+              kind: 'new',
+              profileName: 'Work',
+              retained: true,
+            },
+            items: [
+              { item: 'history', status: 'cancelled', importedCount: 12 },
+              { item: 'bookmarks', status: 'cancelled', importedCount: 0 },
+            ],
+          },
+          {
+            sourceId: SOURCE_D.id,
+            displayName: SOURCE_D.displayName,
+            status: 'failed',
+            destination: {
+              kind: 'new',
+              profileName: 'Side',
+              retained: true,
+            },
+            items: [
+              {
+                item: 'history',
+                status: 'failed',
+                reason: 'internal_error',
+                importedCount: 7,
+              },
+            ],
+          },
+        ],
+      }),
+    )
+
+    const view = session.getView()
+    expect(view.run?.summary.createdNewProfileCount).toBe(2)
+    expect(view.run?.summary.hasRetainedInterruptedData).toBe(true)
+
+    const [entryA, entryC, entryD] = view.run?.entries ?? []
+    expect(entryA?.destinationRetained).toBe(false)
+    expect(entryA?.isAllEmpty).toBe(true)
+    expect(entryA?.retryable).toBe(false)
+
+    expect(entryC?.destinationRetained).toBe(true)
+    expect(entryC?.retainedInterruptedItems).toEqual([
+      { item: 'history', status: 'cancelled', importedCount: 12 },
+    ])
+    expect(entryC?.retryable).toBe(true)
+
+    // Entry D failed after keeping records on its only item: never retryable.
+    expect(entryD?.destinationRetained).toBe(true)
+    expect(entryD?.retainedInterruptedItems).toEqual([
+      {
+        item: 'history',
+        status: 'failed',
+        reason: 'internal_error',
+        importedCount: 7,
+      },
+    ])
+    expect(entryD?.retryable).toBe(false)
+    expect(view.run?.summary.retryableSourceIds).toEqual([SOURCE_C.id])
+
+    // Retrying entry C preserves the retained history item and only resets bookmarks to pending.
+    expect(session.dispatch({ type: 'retryImport' })).toEqual({ ok: true })
+    const optimisticEntryC = session
+      .getView()
+      .run?.entries.find((e) => e.sourceId === SOURCE_C.id)
+    expect(optimisticEntryC?.cancelledItems).toEqual([
+      { item: 'history', status: 'cancelled', importedCount: 12 },
+    ])
+    expect(optimisticEntryC?.pendingItems).toEqual([
+      { item: 'bookmarks', status: 'pending' },
+    ])
+    unsubscribe()
+  })
+
+  it('covers 008.msg destination creation failures: profile_creation_not_allowed vs import_failed', () => {
+    // 1. Policy failure: profile_creation_not_allowed (non-retryable, retained: false, no profile created).
+    const clock1 = createFakeClock()
+    const policyMock = createSyntheticMockTransport(clock1, {
+      timing: 'sync',
+      destinationFailureBySourceId: {
+        [SOURCE_C.id]: 'profile_creation_not_allowed',
+      },
+    })
+    const s1 = createOnboardingSession(
+      { transport: policyMock, clock: clock1, fallbackPlatform: 'mac' },
+      policyForProduct('app-onboard'),
+    )
+    const unsub1 = s1.subscribe(() => {})
+    s1.dispatch({ type: 'toggleSource', sourceId: SOURCE_C.id })
+    s1.dispatch({ type: 'submitImport' })
+
+    expect(s1.getView().phase).toBe('partial')
+    expect(s1.getView().run?.summary.createdNewProfileCount).toBe(0)
+    const failedPolicyEntry = s1
+      .getView()
+      .run?.entries.find((e) => e.sourceId === SOURCE_C.id)
+    expect(failedPolicyEntry?.status).toBe('failed')
+    expect(failedPolicyEntry?.destinationRetained).toBe(false)
+    expect(failedPolicyEntry?.error?.code).toBe('profile_creation_not_allowed')
+    expect(failedPolicyEntry?.retryable).toBe(false)
+    expect(failedPolicyEntry?.failedItems.map((i) => i.reason)).toEqual([
+      'destination_unavailable',
+      'destination_unavailable',
+    ])
+    expect(s1.getView().run?.canRetryImport).toBe(false)
+    unsub1()
+
+    // 2. Non-policy creation failure: import_failed (retryable, retained: false, no profile created).
+    const clock2 = createFakeClock()
+    const genericFailMock = createSyntheticMockTransport(clock2, {
+      timing: 'sync',
+      destinationFailureBySourceId: {
+        [SOURCE_C.id]: 'import_failed',
+      },
+    })
+    const s2 = createOnboardingSession(
+      { transport: genericFailMock, clock: clock2, fallbackPlatform: 'mac' },
+      policyForProduct('claw-onboard'),
+    )
+    const unsub2 = s2.subscribe(() => {})
+    s2.dispatch({ type: 'toggleSource', sourceId: SOURCE_C.id })
+    s2.dispatch({ type: 'submitImport' })
+
+    expect(s2.getView().phase).toBe('partial')
+    expect(s2.getView().run?.summary.createdNewProfileCount).toBe(0)
+    const failedGenericEntry = s2
+      .getView()
+      .run?.entries.find((e) => e.sourceId === SOURCE_C.id)
+    expect(failedGenericEntry?.status).toBe('failed')
+    expect(failedGenericEntry?.destinationRetained).toBe(false)
+    expect(failedGenericEntry?.error?.code).toBe('import_failed')
+    expect(failedGenericEntry?.retryable).toBe(true)
+    expect(s2.getView().run?.canRetryImport).toBe(true)
+    unsub2()
+  })
+
+  it('covers r4 Scenarios 21, 23, and 24 on synthetic mock: failed batch keeps canStartBatch true; START_IMPORT reattach, COMPLETE guard, and CANCEL_IMPORT', () => {
+    // Scenario 21: D history-only into new fails -> retained: false, canStartBatch stays true, second batch succeeds.
+    const clock1 = createFakeClock()
+    const retryableBatchMock = createSyntheticMockTransport(clock1, {
+      timing: 'sync',
+      partialFailureSourceIds: [SOURCE_D.id],
+    })
+    const s1 = createOnboardingSession(
+      { transport: retryableBatchMock, clock: clock1, fallbackPlatform: 'mac' },
+      policyForProduct('app-onboard'),
+    )
+    const unsub1 = s1.subscribe(() => {})
+    s1.dispatch({ type: 'toggleSource', sourceId: SOURCE_A.id })
+    s1.dispatch({ type: 'toggleSource', sourceId: SOURCE_D.id })
+    s1.dispatch({
+      type: 'setDestination',
+      sourceId: SOURCE_D.id,
+      destination: { kind: 'new', profileName: 'Side' },
+    })
+    s1.dispatch({
+      type: 'toggleItem',
+      sourceId: SOURCE_D.id,
+      item: 'bookmarks',
+    })
+    s1.dispatch({ type: 'submitImport' })
+
+    expect(s1.getView().phase).toBe('failed')
+    expect(s1.getView().run?.entries[0]?.destinationRetained).toBe(false)
+    expect(s1.getView().canStartBatch).toBe(true)
+    expect(s1.dispatch({ type: 'editSelection' })).toEqual({ ok: true })
+    s1.dispatch({ type: 'toggleSource', sourceId: SOURCE_A.id })
+    s1.dispatch({ type: 'submitImport' })
+    expect(s1.getView().phase).toBe('succeeded')
+    expect(s1.getView().canStartBatch).toBe(false)
+    unsub1()
+
+    // Scenarios 23 & 24: START_IMPORT reattaches on PAGE_READY, rejects COMPLETE while running, and CANCEL_IMPORT stops with import_cancelled.
+    const clock2 = createFakeClock()
+    const singleMock = createSyntheticMockTransport(clock2, {
+      timing: 'delayed',
+    })
+    const snapshots: BrowserOSOnboardingState[] = []
+    const unsub2 = singleMock.subscribe((s) => snapshots.push(s))
+    singleMock.send({ kind: 'PAGE_READY' })
+    clock2.runAll()
+    singleMock.send({
+      kind: 'START_IMPORT',
+      request: { sourceId: SOURCE_A.id, items: ['history', 'bookmarks'] },
+    })
+    expect(snapshots.at(-1)?.status).toBe('importing')
+
+    // COMPLETE while START_IMPORT is running -> rejected with import_in_progress.
+    singleMock.send({ kind: 'COMPLETE' })
+    expect(snapshots.at(-1)?.error?.code).toBe('import_in_progress')
+    expect(snapshots.at(-1)?.status).toBe('importing')
+
+    // PAGE_READY while START_IMPORT is running -> reattaches with live importing snapshot.
+    singleMock.send({ kind: 'PAGE_READY' })
+    expect(snapshots.at(-1)?.status).toBe('importing')
+
+    // CANCEL_IMPORT before any item ended -> failed with import_cancelled.
+    singleMock.send({ kind: 'CANCEL_IMPORT' })
+    expect(snapshots.at(-1)?.status).toBe('failed')
+    expect(snapshots.at(-1)?.error?.code).toBe('import_cancelled')
+    expect(clock2.pendingCount).toBe(0)
+    unsub2()
   })
 })
