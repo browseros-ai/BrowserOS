@@ -53,7 +53,7 @@ const SKILL_GROUP_PROMISES: [(&str, &str); 2] = [
 /// The guide's run-first line, and what it says while ultrafast lists pursue.
 const SKILL_RUN_FIRST: (&str, &str) = (
     "Reach for `run` first; the granular tools are the fallback.",
-    "With ultrafast, start with `pursue` whenever getting to what you need means clicking through a site (see the section above); reach for `run` to read what pursue lands on, for a page you already have, and for what pursue hands back. The granular tools are the fallback.",
+    "With ultrafast, start with `pursue` whenever getting to what you need means clicking through a site. Reach for `run` to read what pursue lands on, for a page you already have, and for what pursue hands back. The granular tools are the fallback.",
 );
 /// Where the pursue section goes in the guide while ultrafast is on: first, so it is the
 /// first thing an agent reads before the step-by-step loop.
@@ -68,7 +68,7 @@ With the ultrafast plan, `pursue` is in your tool list. Choose the tool by how y
 
 If pursue says `completed`, read the page with one `run` to confirm. If it says `handed_back`, carry on with one `run` script from the page and url it names. Skip only confirmed steps in `story`. Check which steps marked as not done are still needed. Read the page before retrying an unconfirmed action, and do not call pursue again for that task. If the page draws what you need on a canvas, read it with a screenshot.
 
-If `pursue` is not in your tool list, skip this section.
+If `pursue` is not in your tool list, skip this section. Otherwise, these choices take precedence over general advice to start with `run`.
 
 ";
 /// Historical catalog sentences and their current equivalents.
@@ -146,22 +146,20 @@ fn with_tab_grouping(content: String, tab_grouping: TabGrouping) -> String {
 pub fn with_ultrafast(spec: &SkillSpec) -> AppResult<SkillSpec> {
     let (header, body) = ultrafast_header(spec.content()).map_err(AppError::Internal)?;
     let (run_first, pursue_first) = SKILL_RUN_FIRST;
-    let sentence = guide_sentence(run_first).map_err(AppError::Internal)?;
-    let rewritten = sentence.replace_all(body, regex::NoExpand(pursue_first));
-    // A custom guide may phrase its advice differently. Keep it and make precedence explicit.
-    let priority = if rewritten == body {
-        "When `pursue` is available, these tool choices take precedence over general advice to start with `run`.\n\n"
-    } else {
-        ""
-    };
-    let content = match rewritten.find(SKILL_PURSUE_ANCHOR) {
+    // Match the known sentence across line wraps. The section states which rule wins
+    // for custom wording, including wraps interrupted by Markdown quote markers.
+    let sentence = regex::Regex::new(&sentence_pattern(run_first))
+        .map_err(|error| AppError::Internal(error.to_string()))?;
+    let body = sentence.replace_all(body, regex::NoExpand(pursue_first));
+    let content = match body.find(SKILL_PURSUE_ANCHOR) {
         Some(at) => {
-            let (before, after) = rewritten.split_at(at);
-            format!("{header}{before}{SKILL_PURSUE_SECTION}{priority}{after}")
+            let (before, after) = body.split_at(at);
+            format!("{header}{before}{SKILL_PURSUE_SECTION}{after}")
         }
         None => format!(
-            "{header}{}\n\n{SKILL_PURSUE_SECTION}{priority}",
-            rewritten.trim_end()
+            "{header}{}\n\n{}",
+            body.trim_end(),
+            SKILL_PURSUE_SECTION.trim_end()
         ),
     };
     parse_browserclaw_skill(content).map_err(|error| {
@@ -197,9 +195,9 @@ fn ultrafast_header(raw: &str) -> Result<(String, &str), String> {
     Ok((content, body))
 }
 
-fn guide_sentence(text: &str) -> Result<regex::Regex, String> {
+fn sentence_pattern(text: &str) -> String {
     let pattern = regex::escape(text).replace(' ', r"\s+");
-    regex::Regex::new(&format!(r"(?i)\b{pattern}")).map_err(|error| error.to_string())
+    format!(r"\b{pattern}")
 }
 
 fn parse_browserclaw_skill(mut content: String) -> Result<SkillSpec, String> {
@@ -207,7 +205,9 @@ fn parse_browserclaw_skill(mut content: String) -> Result<SkillSpec, String> {
     // doesn't cost the guide its other instructions. Only build patterns for old guides.
     if has_legacy_run_markers(&content) {
         for (old, current) in LEGACY_RUN_GUIDANCE {
-            content = guide_sentence(old)?
+            let sentence = regex::Regex::new(&format!("(?i){}", sentence_pattern(old)))
+                .map_err(|error| error.to_string())?;
+            content = sentence
                 .replace_all(&content, regex::NoExpand(current))
                 .into_owned();
         }
@@ -400,12 +400,22 @@ mod tests {
     fn ultrafast_clarifies_tool_priority_without_guessing_at_custom_wording()
     -> Result<(), Box<dyn std::error::Error>> {
         let custom = "Start every task with `run`. Keep the receipt.";
-        let raw = format!("---\nname: browseros-neo\ndescription: Test\n---\n{custom}");
-        let spec = super::SkillSpec::new("browseros-neo", raw)?;
-        let guide = with_ultrafast(&spec)?;
-        assert!(guide.content().contains(custom));
-        assert!(guide.content().contains("take precedence"));
-        assert!(guide.content().contains("use `pursue` to get there"));
+        let caution = format!("Never {}", SKILL_RUN_FIRST.0.to_ascii_lowercase());
+        for advice in ["", SKILL_RUN_FIRST.0] {
+            let raw = format!(
+                "---\nname: browseros-neo\ndescription: Test\n---\n{advice}\n{custom}\n{caution}"
+            );
+            let spec = super::SkillSpec::new("browseros-neo", raw)?;
+            let guide = with_ultrafast(&spec)?;
+            assert!(guide.content().contains(custom));
+            assert!(guide.content().contains(&caution));
+            assert!(
+                guide
+                    .content()
+                    .contains("take precedence over general advice to start with `run`")
+            );
+            assert!(guide.content().contains("use `pursue` to get there"));
+        }
         Ok(())
     }
 
