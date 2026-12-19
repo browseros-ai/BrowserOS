@@ -24,4 +24,6 @@ pub(crate) use math_round::math_round;
 pub(crate) use number_text::number_text;
 pub(crate) use space::{is_space, trim, trim_end, trim_start};
 pub(crate) use string_to_number::is_number;
-pub(crate) use utf16::{prefix_as_javascript, prefix_between_characters, skip_units, units};
+pub(crate) use utf16::{
+    prefix_as_javascript, prefix_between_characters, skip_units, suffix_between_characters, units,
+};

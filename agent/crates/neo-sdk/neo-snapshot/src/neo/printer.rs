@@ -16,6 +16,9 @@ use super::walk::Walked;
 /// A nameless control's own text is clipped to this many UTF-16 units when the page's text is left
 /// out, and a link's url as its label always.
 const OWN_TEXT_CLIP: usize = 80;
+/// A url label's clip keeps this many UTF-16 units of its end, where sibling links differ (a sku,
+/// an id, a slug).
+const URL_CLIP_TAIL: usize = 35;
 
 /// Past this many options, a native select lists only its selected ones when the page's text is
 /// left out.
@@ -493,7 +496,7 @@ impl<'a, 't> Printer<'a, 't> {
                 node.url
                     .as_deref()
                     .filter(|url| !url.is_empty())
-                    .map(|url| clip(url, OWN_TEXT_CLIP))
+                    .map(|url| clip_middle(url, OWN_TEXT_CLIP))
             } else {
                 None
             }
@@ -752,6 +755,19 @@ fn clip(text: &str, max: usize) -> String {
     format!(
         "{}…",
         js::trim_end(js::prefix_between_characters(text, max))
+    )
+}
+
+/// `clipMiddle` in the TypeScript renderer: `text` cut to `max` units at its middle, its start, "…",
+/// then its last `URL_CLIP_TAIL` units, neither cut inside a character.
+fn clip_middle(text: &str, max: usize) -> String {
+    if js::units(text) <= max {
+        return text.to_owned();
+    }
+    format!(
+        "{}…{}",
+        js::prefix_between_characters(text, max - URL_CLIP_TAIL),
+        js::suffix_between_characters(text, URL_CLIP_TAIL)
     )
 }
 

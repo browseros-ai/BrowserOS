@@ -22,6 +22,21 @@ pub(crate) fn prefix_between_characters(s: &str, max: usize) -> &str {
     s
 }
 
+/// The tail `clipMiddle` keeps in the TypeScript renderer: `s.slice(s.length - max)`, one unit
+/// shorter when that unit is the second half of a surrogate pair. On a string of whole characters
+/// that is its longest suffix of at most `max` units.
+pub(crate) fn suffix_between_characters(s: &str, max: usize) -> &str {
+    let mut taken = 0;
+    for (index, character) in s.char_indices().rev() {
+        taken += character.len_utf16();
+        if taken > max {
+            // `index + len` is where the next character starts, so `get` always has the suffix.
+            return s.get(index + character.len_utf8()..).unwrap_or_default();
+        }
+    }
+    s
+}
+
 /// `s.slice(0, max)` exactly as JavaScript cuts it, also inside a character. JavaScript then keeps
 /// the pair's first half alone, which a Rust string cannot hold: it is written as U+FFFD, one
 /// unit, which is what any reader outside the script engine receives for that half.

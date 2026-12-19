@@ -293,7 +293,7 @@ it("tests rule 5: a nameless control's own text takes an image's alt text, never
   expect(both(json)).toEqual([printed, printed])
 })
 
-it('tests rule 5: a link with nothing else to say says its url, clipped in both forms, and not with urls: true', () => {
+it('tests rule 5: a link with nothing else to say says its url, clipped at its middle in both forms, and not with urls: true', () => {
   const long = `https://en.wikipedia.org/wiki/Special:Search?search=${'a'.repeat(80)}`
   const json = [
     {
@@ -310,13 +310,30 @@ it('tests rule 5: a link with nothing else to say says its url, clipped in both 
   const rest =
     '- link [ref=e13]: Read more\n- link "Docs" [ref=e14]\n- button [ref=e15]'
   expect(both(json)).toEqual([
-    `- link [ref=e11]: https://news.ycombinator.com\n- link [ref=e12]: ${long.slice(0, 80)}…\n${rest}`,
-    `- link [ref=e11]: https://news.ycombinator.com\n- link [ref=e12]: ${long.slice(0, 80)}…\n${rest}`,
+    `- link [ref=e11]: https://news.ycombinator.com\n- link [ref=e12]: ${long.slice(0, 45)}…${long.slice(-35)}\n${rest}`,
+    `- link [ref=e11]: https://news.ycombinator.com\n- link [ref=e12]: ${long.slice(0, 45)}…${long.slice(-35)}\n${rest}`,
   ])
   // With urls: true the `/url` line says where it goes, so the label stays empty.
   expect(render(json.slice(0, 2), { text: false, urls: true })).toBe(
     '- link [ref=e11]:\n  - /url: https://news.ycombinator.com\n' +
       `- link [ref=e12]:\n  - /url: ${long}`,
+  )
+})
+
+it('tests rule 5: sibling links that share a long start keep the end that tells them apart', () => {
+  const shop = `https://shop.example/anything/oatandhoney/shop/product?utm_source=home&utm_medium=icon${'&x=1'.repeat(8)}&sku=`
+  const json = ['OH-2231', 'OH-2232', 'OH-2233'].map((sku, index) => ({
+    role: 'link',
+    ref: `e${index + 1}`,
+    url: shop + sku,
+  })) as Node[]
+  const labels = render(json, { text: true })
+    .split('\n')
+    .map((line) => line.slice(line.indexOf(': ') + 2))
+  expect(labels.map((label) => label.length)).toEqual([81, 81, 81])
+  expect(new Set(labels).size).toBe(3)
+  expect(labels[0]).toBe(
+    `${shop.slice(0, 45)}…${(shop + 'OH-2231').slice(-35)}`,
   )
 })
 

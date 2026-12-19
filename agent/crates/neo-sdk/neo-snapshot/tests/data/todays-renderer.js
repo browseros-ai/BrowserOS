@@ -944,6 +944,7 @@ function keptRef(node) {
 var TEXT_LIMIT_CHARS = 3000 * CHARS_PER_TOKEN;
 var DEFAULT_MAX_TOKENS = 8000;
 var OWN_TEXT_CLIP = 80;
+var URL_CLIP_TAIL = 35;
 var LONG_SELECT = 12;
 var SEPARATORS_ONLY = /^[\s|·•‧∙/\\\-–—‐›»«‹><:;,.()[\]{}]*$/;
 function withDefaults(passed) {
@@ -1228,7 +1229,7 @@ class Printer {
       if (own !== "")
         value = text ? own : clip(own, OWN_TEXT_CLIP);
       else if (node.role === "link" && !this.urls && node.url)
-        value = clip(node.url, OWN_TEXT_CLIP);
+        value = clipMiddle(node.url, OWN_TEXT_CLIP);
     }
     const line = copy(node, { ref: true, urls: this.urls, text: value, hidden });
     const choices = node.role === "combobox" || node.role === "listbox" ? nativeOptions(node, under(hidden, node)) : [];
@@ -1385,6 +1386,19 @@ function clip(text, length) {
   if (last >= 55296 && last <= 56319)
     length--;
   return `${text.slice(0, length).trimEnd()}…`;
+}
+function clipMiddle(text, length) {
+  if (text.length <= length)
+    return text;
+  let head = length - URL_CLIP_TAIL;
+  let from = text.length - URL_CLIP_TAIL;
+  const last = text.charCodeAt(head - 1);
+  if (last >= 55296 && last <= 56319)
+    head--;
+  const first = text.charCodeAt(from);
+  if (first >= 56320 && first <= 57343)
+    from++;
+  return `${text.slice(0, head)}…${text.slice(from)}`;
 }
 function partialComment(partial) {
   return `# partial: ${partial.frame} not read (${partial.reason})`;
