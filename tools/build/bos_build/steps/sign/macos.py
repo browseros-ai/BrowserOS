@@ -54,6 +54,7 @@ SERVER_RESOURCES_BUNDLE_REL = all_server_bundles()[0].macos_bundle_resources_roo
 SERVER_RESOURCES_JUNK_FILES = {".DS_Store"}
 
 BROWSER_PASSKEY_ENTITLEMENTS_NAME = "app-entitlements-browseros.plist"
+NEO_PASSKEY_PROFILE_SECRET = "PROD_MACOS_BROWSERCLAW_PASSKEY_PROFILE_B64"
 BROWSER_PASSKEY_ENTITLEMENT = (
     "com.apple.developer.web-browser.public-key-credential"
 )
@@ -216,8 +217,35 @@ def get_browser_passkey_profile_path(
 ) -> Optional[Path]:
     """Resolve the uncommitted, app-specific profile used by release signing."""
     config = BROWSER_PASSKEY_PRODUCTS[product_id]
-    value = getattr(env, config.env_attr) if env else os.environ.get(config.profile_env)
+    env = env or EnvConfig()
+    value = getattr(env, config.env_attr)
+    if (
+        product_id == "browserclaw"
+        and env.macos_browserclaw_passkey_required
+        and not value
+    ):
+        raise RuntimeError(
+            f"BrowserOS neo requires {config.profile_env}. "
+            f"Check the {NEO_PASSKEY_PROFILE_SECRET} secret in CI."
+        )
     return Path(value).expanduser() if value else None
+
+
+def _report_neo_passkey_fallback() -> None:
+    message = (
+        "Signing BrowserOS neo without macOS platform passkeys. "
+        f"No profile was supplied. Check {NEO_PASSKEY_PROFILE_SECRET}."
+    )
+    print(f"::warning::{message}")
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        try:
+            with Path(summary).open("a", encoding="utf-8") as output:
+                output.write(f"- {message}\n")
+        except OSError as exc:
+            log_warning(
+                f"Could not write the passkey warning to the job summary: {exc}"
+            )
 
 
 def _plist_from_command_output(output: str, source: str) -> Dict[str, Any]:
@@ -399,13 +427,12 @@ def validate_browser_passkey_signing_inputs(
     config = BROWSER_PASSKEY_PRODUCTS[ctx.product.id]
     profile_path = get_browser_passkey_profile_path(ctx.env, ctx.product.id)
     if profile_path is None:
-        # Managed-capability approval can lag a release by weeks. Preserve a
-        # normally signed, fully usable browser while the profile is absent;
-        # only platform passkeys are unavailable in this fallback mode.
         log_warning(
             f"{config.profile_env} is not configured; signing "
             f"{ctx.product.display_name} without macOS platform passkeys"
         )
+        if ctx.product.id == "browserclaw" and os.environ.get("GITHUB_ACTIONS") == "true":
+            _report_neo_passkey_fallback()
         return None
     if not profile_path.is_file():
         raise RuntimeError(
@@ -596,21 +623,21 @@ class MacOSSignModule(Step):
         if not requires_browser_passkey_signing(ctx):
             return
 
-        config = BROWSER_PASSKEY_PRODUCTS[ctx.product.id]
-        profile_path = get_browser_passkey_profile_path(ctx.env, ctx.product.id)
-        if profile_path is None:
-            log_warning(
-                f"{config.profile_env} is not configured; "
-                f"{ctx.product.display_name} will be released without macOS "
-                "platform passkeys"
-            )
-            return
-        if not profile_path.is_file():
-            raise ValidationError(
-                f"{ctx.product.display_name} passkey profile not found: {profile_path}"
-            )
-
         try:
+            profile_path = get_browser_passkey_profile_path(ctx.env, ctx.product.id)
+            if profile_path is None:
+                config = BROWSER_PASSKEY_PRODUCTS[ctx.product.id]
+                log_warning(
+                    f"{config.profile_env} is not configured; "
+                    f"{ctx.product.display_name} will be released without macOS "
+                    "platform passkeys"
+                )
+                return
+            if not profile_path.is_file():
+                raise ValidationError(
+                    f"{ctx.product.display_name} passkey profile not found: {profile_path}"
+                )
+
             compiled_team_id = _product_release_team_id(ctx)
             configured_team_id = ctx.env.macos_notarization_team_id or ""
             if configured_team_id != compiled_team_id:

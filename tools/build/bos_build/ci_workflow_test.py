@@ -1093,6 +1093,7 @@ class ChromiumBuildWorkflowTest(unittest.TestCase):
             build["env"]["PROD_MACOS_BROWSERCLAW_PASSKEY_PROFILE_PATH"],
             "${{ steps.macos_signing.outputs.browserclaw_passkey_profile_path }}",
         )
+        self.assertEqual(build["env"]["PROD_MACOS_BROWSERCLAW_PASSKEY_REQUIRED"], "false")
         self.assertEqual(cleanup["if"], "always() && steps.sync.outcome == 'success'")
         self.assertEqual(
             cleanup["env"]["MACOS_SIGNING_STATE_PATH"],
@@ -3824,6 +3825,7 @@ class ProductNightlyWorkflowTest(unittest.TestCase):
             build["env"]["PROD_MACOS_BROWSERCLAW_PASSKEY_PROFILE_PATH"],
             "${{ steps.macos_signing.outputs.browserclaw_passkey_profile_path }}",
         )
+        self.assertEqual(build["env"]["PROD_MACOS_BROWSERCLAW_PASSKEY_REQUIRED"], "false")
         self.assertNotIn("BROWSERCLAW_ONBOARD_RESOURCE_VERSION", build["env"])
         for secret in (
             "R2_ACCESS_KEY_ID",
