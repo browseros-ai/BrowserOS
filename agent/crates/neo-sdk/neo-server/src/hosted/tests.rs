@@ -113,7 +113,7 @@ async fn embedded_input_does_not_request_activation() -> Result<(), Box<dyn Erro
     assert_eq!(reply.structured_content, Some(json!({"value":true})));
     assert!(
         fake.count("Input.dispatchKeyEvent") > 0,
-        "input reached the browser"
+        "a rejected key press would make the zero-activation assertion vacuous"
     );
     for method in [
         "Browser.activateTab",

@@ -90,7 +90,7 @@ impl RendererBindings {
         // The media lock serializes the first-use fallback with the attach hook.
         let guard = Arc::clone(state.media()).lock_owned().await;
         if !binding.ready.load(Ordering::Acquire) {
-            if !matches!(kind, Renderer::Root) && state.focus().is_none() {
+            if !matches!(kind, Renderer::Root) && state.focus_lease().is_none() {
                 // Core already enabled the root. A frame renderer has its own document
                 // focus, and enabling it never changes native tab or window selection.
                 session
@@ -182,8 +182,33 @@ impl RendererSessions {
             .await?;
         // An adopted tab can already have a binding from an earlier read. Only
         // borrow focus when an input lease is live, even for that cached binding.
-        if let Some(focus) = state.focus() {
+        if let Some(focus) = state.focus_lease() {
             focus.include_child(session).await?;
+        }
+        Ok(())
+    }
+
+    /// Page keyboard and mouse calls have no locator. The browser routes the
+    /// burst from the root to the focused or hit-tested frame, which may have
+    /// returned its previous lease. Include this page's bound renderers only
+    /// for the lifetime of the new input operation.
+    pub(crate) async fn include_input_frames(
+        &self,
+        root: &ProtocolSession,
+        state: &Arc<PageState>,
+    ) -> Result<(), CoreError> {
+        let Some(lease) = state.focus_lease() else {
+            return Ok(());
+        };
+        for child in self.sessions(state) {
+            if child.same_session(root) {
+                continue;
+            }
+            match lease.include_child(&child).await {
+                Ok(()) => {}
+                Err(error) if media_emulation::child_closed(&error) => self.forget(&child),
+                Err(error) => return Err(error),
+            }
         }
         Ok(())
     }

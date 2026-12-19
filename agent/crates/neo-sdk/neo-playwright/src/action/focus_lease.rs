@@ -128,7 +128,7 @@ pub(crate) async fn lease(
     scope: &OpScope<'_>,
     page: &OpPage<'_>,
 ) -> Result<Option<FocusLeaseGuard>, PlaywrightError> {
-    let Some(lease) = page.state().focus() else {
+    let Some(lease) = page.state().focus_lease() else {
         return Ok(None);
     };
     let root = page.root_session();

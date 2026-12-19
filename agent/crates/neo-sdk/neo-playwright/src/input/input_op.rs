@@ -401,6 +401,14 @@ async fn burst(
     let mut planned = input.plan();
     let steps = build(&mut planned)
         .map_err(|unknown| scope.fail(ErrorCode::InvalidInput, &unknown.to_string()))?;
+    scope
+        .within(
+            pw.renderers()
+                .include_input_frames(&page.root_session(), page.state()),
+        )
+        .await
+        .map_err(|_expired| scope.timed_out(ErrorCode::NotActionable))?
+        .map_err(|error| scope.core_error(&error))?;
     if let Some(at) = click.filter(|_| scope.draws_cursor()) {
         let root = page.root_session();
         let mut cursor = ClickCursor::new(true);

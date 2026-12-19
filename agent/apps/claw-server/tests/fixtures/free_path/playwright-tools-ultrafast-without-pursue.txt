@@ -30,8 +30,8 @@ The run description is the manual: the look-act loop, waits, errors, tasks and o
 The browseros-neo skill, when your client has it, is the operating guide for choosing a method, reading a hand-back, rewriting a saved skill and recovering.
 
 Name the work before its first page call, so the user can follow it: const task = await neo.createTask('research notes'); const page = await task.newPage(); await page.goto('https://example.com'); return { taskId: task.id, tabId: page.tabId };
-Later runs continue in that task. Keep task.id. Call await neo.task(id) after reconnecting or at the start of each run when using multiple tasks.
-Work in the background. Focus fields as needed. Leave tab and window selection to the user. For known PDF URLs, avoid popups with `const pdf = await context.newPage(); await pdf.goto(url)`.
+Later runs continue in that task. Keep task.id. Use await neo.task(id) after reconnecting or at each run start for multiple tasks.
+Work in the background. Focus fields as needed. Leave tab and window selection to the user. For a safe PDF URL, avoid popups with `const pdf = await context.newPage(); await pdf.goto(url)`. Preserve opener-dependent flows.
 Leave tabs you did not open as you found them unless asked to change them, and preserve useful pages when the task ends.
 
 Tabs are grouped as <client>/<task>. A group your script makes is left as it is, and its cleanup is the script's.

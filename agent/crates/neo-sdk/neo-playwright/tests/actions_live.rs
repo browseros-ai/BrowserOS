@@ -588,6 +588,42 @@ async fn adopted_child_focus_is_released_on_completion_and_cancellation() -> Tes
         .await?
     };
     wait_for_visibility("hidden").await?;
+    // Page keyboard calls have no locator. They must still reach the focused
+    // frame after the preceding focus operation has returned its lease.
+    run.frame_eval(
+        &page,
+        &child,
+        r"
+        const box = document.body.appendChild(document.createElement('input'))
+        box.id = 'typing'
+        box.addEventListener('keydown', () => { window.keyFocus = document.hasFocus() })
+        true
+        ",
+    )
+    .await?;
+    let field = down(&page, &["b1"], css("#typing"));
+    run.invoke(
+        "locator.focus",
+        action("locator.focus", &field, json!({}), 5000),
+    )
+    .await?;
+    wait_for_visibility("hidden").await?;
+    run.invoke(
+        "keyboard.type",
+        json!({"call":{"api":"keyboard.type","timeoutMs":5000},"page":brand(&page),"text":"a"}),
+    )
+    .await?;
+    assert_eq!(
+        run.frame_eval(
+            &page,
+            &child,
+            "[window.keyFocus, document.getElementById('typing').value]"
+        )
+        .await?,
+        json!([true, "a"]),
+        "a separate keyboard operation must deliver keys to the focused child document"
+    );
+    wait_for_visibility("hidden").await?;
     // Keep input in flight until the child observes emulation, then drop the op.
     tokio::select! {
         result = click(&run, &button, json!({"trial": true, "delay": 3000})) => {

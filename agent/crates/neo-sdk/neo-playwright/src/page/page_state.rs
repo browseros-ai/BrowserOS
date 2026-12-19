@@ -103,7 +103,7 @@ impl PageState {
     }
 
     /// The tab's focus emulation holders.
-    pub(crate) fn focus(&self) -> Option<&Arc<FocusLease>> {
+    pub(crate) fn focus_lease(&self) -> Option<&Arc<FocusLease>> {
         self.focus.as_ref()
     }
 

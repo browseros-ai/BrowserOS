@@ -2,8 +2,8 @@ import { expect } from 'bun:test'
 import assert from 'node:assert/strict'
 import { Person } from '../person'
 import type { ContractCase } from './cases'
-import { privateBrowserCommand } from './cases-neo-run'
 import { waitForTakeover } from './cases-overlay'
+import { selectTab } from './native-tabs'
 import { runValue } from './sdk-helpers'
 
 const target = (tab: number) => `context.pages().find(p => p.tabId === ${tab})`
@@ -24,9 +24,7 @@ export const browserTakeover: ContractCase = {
       Array.isArray(ids) && ids.length === 3 && ids.every(Number.isInteger),
     )
     const [windowId, first, held] = ids
-    await privateBrowserCommand(ctx.browser.cdpPort, 'Browser.activateTab', {
-      tabId: held,
-    })
+    await selectTab(ctx, held)
     const groupId = await runValue(
       { mcp },
       `const held = ${target(held)}

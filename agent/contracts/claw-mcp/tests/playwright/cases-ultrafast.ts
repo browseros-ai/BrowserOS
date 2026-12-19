@@ -8,9 +8,9 @@ import { apiGet, expectError, expectOk, waitUntil } from '../helpers'
 import { McpSession } from '../mcp-client'
 import { Person } from '../person'
 import type { CaseContext, ContractCase } from './cases'
-import { privateBrowserCommand } from './cases-neo-run'
 import { waitForTakeover } from './cases-overlay'
 import { skillServer } from './cases-skills'
+import { selectTab } from './native-tabs'
 import { checkHostChild, runValue } from './sdk-helpers'
 
 const name = 'save-book'
@@ -402,9 +402,7 @@ async function takeOverFlow(
   const { mcp } = ctx
   const live = await runValue(ctx, 'return page.tabId')
   assert(typeof live === 'number')
-  await privateBrowserCommand(ctx.browser.cdpPort, 'Browser.activateTab', {
-    tabId: live,
-  })
+  await selectTab(ctx, live)
   const before = await tabIds(mcp)
   const query = phase === 'live' ? 'Persuasion' : 'Middlemarch'
   books.pauseSearch(phase === 'live' ? query : 'Emma')
@@ -419,9 +417,7 @@ async function takeOverFlow(
     const added = during.filter((id) => !before.includes(id))
     expect(added).toHaveLength(phase === 'triage' ? 1 : 0)
     const tab = phase === 'triage' ? added[0] : live
-    await privateBrowserCommand(ctx.browser.cdpPort, 'Browser.activateTab', {
-      tabId: tab,
-    })
+    await selectTab(ctx, tab)
     await person.press('Escape', 27)
     await waitForTakeover(ctx, mcp, tab)
     expect(await pending).toEqual({

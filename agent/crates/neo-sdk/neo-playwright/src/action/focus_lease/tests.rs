@@ -1,9 +1,8 @@
 use std::error::Error;
 use std::sync::Arc;
 
-use browseros_core::testing::{TestConnection, cdp_pending};
+use browseros_core::testing::{self, TestConnection};
 use browseros_core::{ProtocolSession, SessionId};
-use futures_util::FutureExt;
 use serde_json::{Value, json};
 use tokio::task;
 
@@ -33,7 +32,9 @@ fn settings(
 #[tokio::test]
 async fn a_cancelled_child_enable_is_retried_by_the_next_holder_and_restored_once()
 -> Result<(), Box<dyn Error>> {
-    let wire = TestConnection::new([(FOCUS, json!({})), (FOCUS, cdp_pending())]);
+    use futures_util::FutureExt;
+
+    let wire = TestConnection::new([(FOCUS, json!({})), (FOCUS, testing::cdp_pending())]);
     wire.always(FOCUS, json!({}))?;
     let root =
         ProtocolSession::for_session(Arc::<TestConnection>::clone(&wire), SessionId::from("root"));
@@ -45,7 +46,10 @@ async fn a_cancelled_child_enable_is_retried_by_the_next_holder_and_restored_onc
     let first = lease.acquire(&root).await?;
     let second = lease.acquire(&root).await?;
     // Dropping the pending request loses the acknowledgement, even if the browser applied it.
-    assert!(lease.include_child(&child).now_or_never().is_none());
+    assert!(
+        lease.include_child(&child).now_or_never().is_none(),
+        "drop the enable before the renderer acknowledges it"
+    );
     drop(first);
     lease.include_child(&child).await?;
     lease.include_child(&child).await?;
@@ -53,7 +57,8 @@ async fn a_cancelled_child_enable_is_retried_by_the_next_holder_and_restored_onc
     settle().await;
     assert_eq!(
         settings(&wire, &child)?,
-        [json!(true), json!(true), json!(false)]
+        [json!(true), json!(true), json!(false)],
+        "retry a lost acknowledgement, share the confirmed setting and restore only once"
     );
     Ok(())
 }
