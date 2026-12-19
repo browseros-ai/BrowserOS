@@ -811,73 +811,56 @@ class BrowserPasskeySigningTest(unittest.TestCase):
                         self._context(root, product_id=product_id)
                     )
 
+    def _neo_release(self, root: Path) -> Context:
+        self.enterContext(mock.patch.dict(os.environ, {}, clear=True))
+        ctx = self._context(root, product_id="browserclaw")
+        ctx.root_dir = get_browser_root()
+        ctx.get_entitlements_dir = lambda: ctx.root_dir / "entitlements"
+        ctx.env = EnvConfig()
+        return ctx
+
     def test_neo_requires_profile_before_build_and_at_signing_when_enabled(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            ctx = self._context(root, product_id="browserclaw")
-            ctx.env = EnvConfig()
+            ctx = self._neo_release(root)
+            secret = "PROD_MACOS_BROWSERCLAW_PASSKEY_PROFILE_B64"
             for enabled in ("true", "1"):
-                with mock.patch.dict(
-                    os.environ,
-                    {"PROD_MACOS_BROWSERCLAW_PASSKEY_REQUIRED": enabled},
-                    clear=True,
-                ):
-                    secret = "PROD_MACOS_BROWSERCLAW_PASSKEY_PROFILE_B64"
-                    with self.subTest(enabled=enabled, phase="preflight"):
-                        with self.assertRaisesRegex(
-                            macos_module.ValidationError, secret
-                        ):
-                            MacOSSignModule().preflight(ctx)
-                    with self.subTest(enabled=enabled, phase="sign"):
-                        with self.assertRaisesRegex(RuntimeError, secret):
-                            macos_module.validate_browser_passkey_signing_inputs(
-                                root / "Neo.app", ctx, PASSKEY_TEAM_ID
-                            )
+                os.environ["PROD_MACOS_BROWSERCLAW_PASSKEY_REQUIRED"] = enabled
+                with self.subTest(enabled=enabled, phase="preflight"):
+                    with self.assertRaisesRegex(macos_module.ValidationError, secret):
+                        MacOSSignModule().preflight(ctx)
+                with self.subTest(enabled=enabled, phase="sign"):
+                    with self.assertRaisesRegex(RuntimeError, secret):
+                        macos_module.validate_browser_passkey_signing_inputs(
+                            root / "Neo.app", ctx, PASSKEY_TEAM_ID
+                        )
 
     def test_neo_rejects_invalid_policy_only_for_neo_releases(self):
-        with (
-            tempfile.TemporaryDirectory() as tmp,
-            mock.patch.dict(
-                os.environ,
-                {"PROD_MACOS_BROWSERCLAW_PASSKEY_REQUIRED": "yes"},
-                clear=True,
-            ),
-        ):
+        with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            neo = self._neo_release(root)
+            os.environ["PROD_MACOS_BROWSERCLAW_PASSKEY_REQUIRED"] = "yes"
             for product, build in (("browseros", "release"), ("browserclaw", "debug")):
                 ctx = self._context(root, product_id=product, build_type=build)
                 ctx.env = EnvConfig()
                 MacOSSignModule().preflight(ctx)
-            ctx = self._context(root, product_id="browserclaw")
-            ctx.env = EnvConfig()
             with self.assertRaisesRegex(
                 macos_module.ValidationError, "PASSKEY_REQUIRED"
             ):
-                MacOSSignModule().preflight(ctx)
+                MacOSSignModule().preflight(neo)
 
     def test_neo_optional_fallback_warns_once_in_actions_and_uses_standard_claims(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            ctx = self._context(root, product_id="browserclaw")
-            ctx.env = EnvConfig()
-            ctx.get_entitlements_dir = lambda: get_browser_root() / "entitlements"
+            ctx = self._neo_release(root)
             summary = root / "summary.md"
             app = root / "Neo.app"
+            os.environ["GITHUB_ACTIONS"] = "true"
+            os.environ["GITHUB_STEP_SUMMARY"] = str(summary)
             for value in ("", "false", "0"):
+                os.environ["PROD_MACOS_BROWSERCLAW_PASSKEY_REQUIRED"] = value
                 summary.write_text("Existing summary\n")
-                with (
-                    self.subTest(value=value),
-                    redirect_stdout(StringIO()) as output,
-                    mock.patch.dict(
-                        os.environ,
-                        {
-                            "GITHUB_ACTIONS": "true",
-                            "GITHUB_STEP_SUMMARY": str(summary),
-                            "PROD_MACOS_BROWSERCLAW_PASSKEY_REQUIRED": value,
-                        },
-                        clear=True,
-                    ),
-                ):
+                with self.subTest(value=value), redirect_stdout(StringIO()) as output:
                     MacOSSignModule().preflight(ctx)
                     inputs = macos_module.validate_browser_passkey_signing_inputs(
                         app, ctx, PASSKEY_TEAM_ID
@@ -889,17 +872,14 @@ class BrowserPasskeySigningTest(unittest.TestCase):
                         claims = plistlib.loads(path.read_bytes())
                     self.assertNotIn(macos_module.BROWSER_PASSKEY_ENTITLEMENT, claims)
                     self.assertNotIn("keychain-access-groups", claims)
-                    lines = summary.read_text().splitlines()
-                    self.assertEqual(lines[0], "Existing summary")
-                    self.assertEqual(len(lines), 2)
+                    existing, warning = summary.read_text().splitlines()
+                    self.assertEqual(existing, "Existing summary")
                     self.assertIn(
-                        "BrowserOS neo without macOS platform passkeys", lines[1]
+                        "BrowserOS neo without macOS platform passkeys", warning
                     )
+                    self.assertIn("PROD_MACOS_BROWSERCLAW_PASSKEY_PROFILE_B64", warning)
                     self.assertIn(
-                        "PROD_MACOS_BROWSERCLAW_PASSKEY_PROFILE_B64", lines[1]
-                    )
-                    self.assertIn(
-                        "::warning::" + lines[1].removeprefix("- "), output.getvalue()
+                        "::warning::" + warning.removeprefix("- "), output.getvalue()
                     )
                     self.assertEqual(output.getvalue().count("::warning::"), 1)
 
@@ -949,28 +929,31 @@ class BrowserPasskeySigningTest(unittest.TestCase):
                         MacOSSignModule().preflight(ctx)
 
     def _neo_with_profile(self, root: Path) -> Context:
+        ctx = self._neo_release(root)
         profile = root / "neo.provisionprofile"
-        profile.write_bytes(b"synthetic profile")
-        profile.chmod(0o600)
-        ctx = self._context(root, product_id="browserclaw")
-        ctx.root_dir = get_browser_root()
-        ctx.env = _env(
-            macos_browserclaw_passkey_profile_path=str(profile),
-            macos_browserclaw_passkey_required=True,
-            macos_notarization_team_id=PASSKEY_TEAM_ID,
-            macos_certificate_name=hashlib.sha1(b"current").hexdigest().upper(),
+        profile.write_bytes(
+            plistlib.dumps(
+                _passkey_profile(bundle_id=PASSKEY_BUNDLE_IDS["browserclaw"])
+            )
         )
+        profile.chmod(0o600)
+        os.environ["PROD_MACOS_BROWSERCLAW_PASSKEY_PROFILE_PATH"] = str(profile)
+        os.environ["PROD_MACOS_NOTARIZATION_TEAM_ID"] = PASSKEY_TEAM_ID
         return ctx
 
     def test_neo_preflight_requires_current_distribution_profile_for_ci_identity(self):
         with tempfile.TemporaryDirectory() as tmp:
             ctx = self._neo_with_profile(Path(tmp))
+            os.environ["MACOS_CERTIFICATE_NAME"] = (
+                hashlib.sha1(b"current").hexdigest().upper()
+            )
             profile = _passkey_profile(bundle_id=PASSKEY_BUNDLE_IDS["browserclaw"])
             with mock.patch.object(
                 macos_module, "decode_provisioning_profile", return_value=profile
             ) as decode:
                 MacOSSignModule().preflight(ctx)
                 for field, invalid in (
+                    ("ProvisionsAllDevices", None),
                     ("ProvisionsAllDevices", False),
                     ("ProvisionsAllDevices", "true"),
                     ("ExpirationDate", datetime(2001, 1, 1)),
@@ -981,6 +964,8 @@ class BrowserPasskeySigningTest(unittest.TestCase):
                 ):
                     with self.subTest(field=field, value=invalid):
                         decode.return_value = {**profile, field: invalid}
+                        if invalid is None:
+                            del decode.return_value[field]
                         with self.assertRaises(macos_module.ValidationError):
                             MacOSSignModule().preflight(ctx)
 
@@ -988,7 +973,8 @@ class BrowserPasskeySigningTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             ctx = self._neo_with_profile(root)
-            ctx.env.macos_certificate_name = "Developer ID Application"
+            os.environ["PROD_MACOS_BROWSERCLAW_PASSKEY_REQUIRED"] = "true"
+            os.environ["MACOS_CERTIFICATE_NAME"] = "Developer ID Application"
             bundle = PASSKEY_BUNDLE_IDS["browserclaw"]
             app = root / "Neo.app"
             framework = ctx.product.mac_framework_name("release")
@@ -1003,12 +989,11 @@ class BrowserPasskeySigningTest(unittest.TestCase):
             _write_passkey_template(
                 ctx.chromium_src / "chrome/app/app-entitlements-browseros.plist"
             )
-            profile = _passkey_profile(bundle_id=bundle)
             leaf = b"current"
 
             def run(cmd, cwd=None, check=True):
                 if cmd[:2] == ["security", "cms"]:
-                    return _completed(cmd, stdout=plistlib.dumps(profile).decode())
+                    return _completed(cmd, stdout=Path(cmd[-1]).read_text())
                 if "--entitlements" in cmd:
                     return _completed(cmd, stdout=claims)
                 for arg in cmd:
@@ -1027,10 +1012,14 @@ class BrowserPasskeySigningTest(unittest.TestCase):
                     assert path is not None
                     claims = path.read_text()
                 embedded = app / "Contents/embedded.provisionprofile"
-                self.assertEqual(embedded.read_bytes(), b"synthetic profile")
+                self.assertEqual(
+                    embedded.read_bytes(), inputs.profile_path.read_bytes()
+                )
                 if os.name == "posix":
                     with self.subTest(check="profile permissions"):
-                        self.assertEqual(inputs.profile_path.stat().st_mode & 0o777, 0o600)
+                        self.assertEqual(
+                            inputs.profile_path.stat().st_mode & 0o777, 0o600
+                        )
                         self.assertEqual(embedded.stat().st_mode & 0o777, 0o644)
                 macos_module.verify_browser_passkey_signature(app, ctx, PASSKEY_TEAM_ID)
                 for leaf in (b"wrong", b""):
@@ -1038,6 +1027,12 @@ class BrowserPasskeySigningTest(unittest.TestCase):
                         macos_module.verify_browser_passkey_signature(
                             app, ctx, PASSKEY_TEAM_ID
                         )
+                leaf = b"current"
+                embedded.write_bytes(plistlib.dumps(_passkey_profile()))
+                with self.assertRaisesRegex(RuntimeError, "application identifier"):
+                    macos_module.verify_browser_passkey_signature(
+                        app, ctx, PASSKEY_TEAM_ID
+                    )
 
     def test_missing_profile_uses_standard_entitlements_and_removes_stale_copy(self):
         with tempfile.TemporaryDirectory() as tmp:
