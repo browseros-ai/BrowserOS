@@ -77,7 +77,7 @@ with the same `candidate_sha` and `patches_sha`. The v2 gate carries both
 through candidate merge and finalization. Finalization checks the uploaded
 receipts against the gate before creating or refreshing a draft.
 
-Existing artifacts remain available for inspection and download. Standalone
+R2 receipt readers require HTTPS artifact URLs, including for older receipts. Standalone
 notes rendering for an entirely historical receipt set omits the patch line.
 A v1 lane manifest or gate cannot authorize a new release. A receipt without
 `patches_sha` cannot create or refresh a draft. Rebuild affected lanes from
@@ -149,6 +149,30 @@ dispatch SHA. Set that version on main before dispatching when the browser
 itself needs a new version. Server and extension versions are independently
 allocated by their component workflows.
 
+### Standalone signed macOS builds
+
+For BrowserOS on macOS alone, select `browseros` and `universal` in
+`release-macos.yml` on protected main. Supply the approved patches SHA
+and these exact published versions.
+
+| Input | BrowserOS component | Format |
+| --- | --- | --- |
+| `server_version` | Server for both Darwin architectures | `MAJOR.MINOR.PATCH` |
+| `extension_version` | Agent CRX | Four decimal integers |
+| `onboarding_version` | App onboarding bundle | `MAJOR.MINOR.PATCH` |
+
+The plan checks the versioned files and the bug reporter selected by the
+dispatch commit's bundled manifest. A published universal build takes one
+product per dispatch. An arm64 build can omit all three pins. Source builds
+use the caller's prepared resources.
+
+Before an R2 upload, reserve a fresh browser version. BrowserOS checks both
+the product and legacy macOS prefixes. Each object requires a conditional
+create. The workflow stages the images in a new temporary directory. It
+checks each finished image on a read-only mount before the universal lane
+can upload the three DMGs and write one receipt. With `upload_to_r2=false`,
+Actions still requires all selected images to pass.
+
 ## Standalone component releases
 
 The component workflows remain independently dispatchable and use main by
@@ -182,7 +206,11 @@ uv run browseros ota server promote --product browserclaw --publish
 
 ## Retry procedures
 
-Rerun failed jobs in the original full-release run:
+If a BrowserOS macOS upload wrote any objects, preserve them and reconcile
+the incomplete release before another dispatch. A new upload refuses an
+occupied version, even if the receipt is missing.
+
+For other failures, rerun failed jobs in the original full-release run.
 
 ```bash
 RUN_ID=<github-run-id>

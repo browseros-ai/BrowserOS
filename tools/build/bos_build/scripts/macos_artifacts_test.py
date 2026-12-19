@@ -1,5 +1,3 @@
-"""Check the exact files exposed to upload-artifact, including --no-upload builds."""
-
 import os
 import tempfile
 import unittest
@@ -9,12 +7,11 @@ from unittest import mock
 from ..core.context import Context
 from ..core.products import get_product_descriptor
 from ..steps.package.evidence import record_package_evidence
+from .macos_artifacts import main
 
 
 class MacOSArtifactsTest(unittest.TestCase):
     def test_actions_only_receives_the_complete_verified_set_for_this_product(self):
-        from .macos_artifacts import main
-
         for product, arch, mode in (
             ("browseros", "universal", "published"),
             ("browserclaw", "arm64", "published"),

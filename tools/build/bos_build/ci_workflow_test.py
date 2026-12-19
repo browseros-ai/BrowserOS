@@ -2479,7 +2479,10 @@ print(json.dumps({
         for label, product in (("BrowserOS", "browseros"), ("BrowserOS neo", "browserclaw")):
             upload = next(s for s in steps if s.get("name") == f"Upload {label} DMG artifact")
             self.assertLess(steps.index(build), steps.index(upload))
-            self.assertEqual(upload["if"], f"success() && steps.{build['id']}.outputs.{product} != ''")
+            self.assertEqual(
+                upload["if"],
+                f"success() && (steps.inputs.outputs.products == '{product}' || steps.inputs.outputs.products == 'all')",
+            )
             self.assertEqual(upload["with"]["path"], "${{ steps." + build["id"] + ".outputs." + product + " }}")
             self.assertEqual(upload["with"]["if-no-files-found"], "error")
             self.assertFalse(upload["with"].get("overwrite", False))
