@@ -1049,7 +1049,7 @@ class BrowserPasskeySigningTest(unittest.TestCase):
             )
             leaf = b"current"
 
-            def run(cmd, cwd=None, check=True):
+            def run(cmd, **kwargs):
                 if cmd[:2] == ["security", "cms"]:
                     return _completed(cmd, stdout=Path(cmd[-1]).read_text())
                 if "--entitlements" in cmd:
@@ -1059,7 +1059,7 @@ class BrowserPasskeySigningTest(unittest.TestCase):
                         Path(arg.split("=", 1)[1] + "0").write_bytes(leaf)
                 return _completed(cmd, stdout=f"TeamIdentifier={PASSKEY_TEAM_ID}")
 
-            with mock.patch.object(macos_module, "run_command", run):
+            with mock.patch.object(subprocess, "run", run):
                 inputs = macos_module.validate_browser_passkey_signing_inputs(
                     app, ctx, PASSKEY_TEAM_ID
                 )
@@ -1209,7 +1209,7 @@ class BrowserPasskeySigningTest(unittest.TestCase):
             )
             signed_team = PASSKEY_TEAM_ID
 
-            def run(cmd, cwd=None, check=True):
+            def run(cmd, **kwargs):
                 if "--verbose=4" in cmd:
                     return _completed(cmd, stdout=f"TeamIdentifier={signed_team}")
                 if "--entitlements" in cmd:
@@ -1219,7 +1219,7 @@ class BrowserPasskeySigningTest(unittest.TestCase):
                 self.fail(f"unexpected command: {cmd}")
 
             with (
-                mock.patch.object(macos_module, "run_command", run),
+                mock.patch.object(subprocess, "run", run),
                 mock.patch.object(
                     macos_module,
                     "decode_provisioning_profile",

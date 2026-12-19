@@ -84,7 +84,10 @@ decode_base64_value() {
   if printf '%s' "$value" | base64 --decode > "$output" 2>/dev/null; then
     return 0
   fi
-  printf '%s' "$value" | base64 -D > "$output"
+  if ! printf '%s' "$value" | base64 -D > "$output" 2>/dev/null; then
+    echo "::error::Could not decode the macOS signing certificate or provisioning profile" >&2
+    return 1
+  fi
 }
 
 decode_certificate() {

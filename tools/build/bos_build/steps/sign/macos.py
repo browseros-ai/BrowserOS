@@ -250,6 +250,23 @@ def _report_neo_passkey_fallback() -> None:
             )
 
 
+def _read_private_signing_output(
+    cmd: list[str], error: str, *, include_stderr: bool = False
+) -> str:
+    try:
+        result = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT if include_stderr else subprocess.DEVNULL,
+            encoding="utf-8",
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        result = None
+    if result is None or result.returncode != 0:
+        raise RuntimeError(error)
+    return result.stdout
+
+
 def _plist_from_command_output(output: str, source: str) -> Dict[str, Any]:
     """Extract an XML plist from command output that may contain diagnostics."""
     start = output.find("<?xml")
@@ -259,21 +276,20 @@ def _plist_from_command_output(output: str, source: str) -> Dict[str, Any]:
     end += len("</plist>")
     try:
         payload = plistlib.loads(output[start:end].encode("utf-8"))
-    except (plistlib.InvalidFileException, ValueError) as exc:
-        raise RuntimeError(f"Could not parse {source} property list: {exc}") from exc
+    except Exception:
+        payload = None
     if not isinstance(payload, dict):
-        raise RuntimeError(f"{source} property list is not a dictionary")
+        raise RuntimeError(f"Could not parse {source} property list as a dictionary")
     return payload
 
 
 def decode_provisioning_profile(profile_path: Path) -> Dict[str, Any]:
     """Decode a macOS provisioning profile through Apple's CMS tooling."""
-    result = run_command(
-        ["security", "cms", "-D", "-i", str(profile_path)], check=False
+    output = _read_private_signing_output(
+        ["security", "cms", "-D", "-i", str(profile_path)],
+        "Could not decode provisioning profile",
     )
-    if result.returncode != 0:
-        raise RuntimeError(f"Could not decode provisioning profile: {profile_path}")
-    return _plist_from_command_output(result.stdout, "provisioning profile")
+    return _plist_from_command_output(output, "provisioning profile")
 
 
 def _profile_allows_value(patterns: Any, value: str) -> bool:
@@ -300,14 +316,13 @@ def validate_browser_passkey_profile(
     if app_id != expected_app_id:
         raise RuntimeError(
             "Provisioning profile application identifier does not match "
-            f"the browser: expected {expected_app_id}, got {app_id or '<missing>'}"
+            f"the browser: expected {expected_app_id}"
         )
 
     profile_team = entitlements.get("com.apple.developer.team-identifier")
     if profile_team != team_id:
         raise RuntimeError(
-            "Provisioning profile team does not match signing team: "
-            f"expected {team_id}, got {profile_team or '<missing>'}"
+            f"Provisioning profile team does not match signing team: expected {team_id}"
         )
 
     if entitlements.get(BROWSER_PASSKEY_ENTITLEMENT) is not True:
@@ -374,18 +389,19 @@ def _validate_release_profile(
 def _signing_leaf(app_path: Path) -> bytes:
     with tempfile.TemporaryDirectory(prefix="neo-signature-") as tmp:
         prefix = Path(tmp) / "cert"
-        result = run_command(
+        error = "Could not extract Neo's signing certificate"
+        _read_private_signing_output(
             [
                 "codesign",
                 "--display",
                 f"--extract-certificates={prefix}",
                 str(app_path),
             ],
-            check=False,
+            error,
         )
         leaf = Path(tmp) / "cert0"
-        if result.returncode != 0 or not leaf.is_file():
-            raise RuntimeError("Could not extract Neo's signing certificate")
+        if not leaf.is_file():
+            raise RuntimeError(error)
         return leaf.read_bytes()
 
 
@@ -1508,20 +1524,19 @@ def verify_browser_passkey_signature(
     if get_browser_passkey_profile_path(ctx.env, ctx.product.id) is None:
         return
 
-    signature = run_command(
-        ["codesign", "--display", "--verbose=4", str(app_path)], check=False
+    signature = _read_private_signing_output(
+        ["codesign", "--display", "--verbose=4", str(app_path)],
+        "Could not inspect the browser code signature",
+        include_stderr=True,
     )
-    if signature.returncode != 0:
-        raise RuntimeError("Could not inspect the browser code signature")
-    team_match = re.search(r"(?:^|\n)TeamIdentifier=([^\n]+)", signature.stdout)
+    team_match = re.search(r"(?:^|\n)TeamIdentifier=([^\n]+)", signature)
     signed_team_id = team_match.group(1).strip() if team_match else ""
     if signed_team_id != team_id:
         raise RuntimeError(
-            "Signed app team does not match the configured team: "
-            f"expected {team_id}, got {signed_team_id or '<missing>'}"
+            f"Signed app team does not match the configured team: expected {team_id}"
         )
 
-    claims = run_command(
+    claims = _read_private_signing_output(
         [
             "codesign",
             "--display",
@@ -1530,12 +1545,11 @@ def verify_browser_passkey_signature(
             "--xml",
             str(app_path),
         ],
-        check=False,
+        "Could not inspect the browser signed entitlements",
+        include_stderr=True,
     )
-    if claims.returncode != 0:
-        raise RuntimeError("Could not inspect the browser signed entitlements")
     validate_browser_passkey_entitlements(
-        _plist_from_command_output(claims.stdout, "signed entitlements"),
+        _plist_from_command_output(claims, "signed entitlements"),
         team_id,
         ctx.product.mac_bundle_id(ctx.build_type),
         f"Signed {ctx.product.display_name} entitlements",
