@@ -390,6 +390,12 @@ pub enum SolveReason {
     UnsupportedType, // unsupported
     ScanIncomplete,
     AcceptanceUnconfirmed,
+    // reCAPTCHA v2's token path, each step that can leave the result unconfirmed: failed
+    WidgetGoneBeforeRequest,
+    WidgetGoneBeforeApply,
+    NoResponseField,
+    TokenLeftForm,
+    CallbackNotRun,
     ProviderError,
     BrowserError,
     DeadlineExceeded, // failed
