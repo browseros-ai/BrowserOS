@@ -1,6 +1,6 @@
 import { z } from 'zod/v4'
 import { defineTool, errorResult, textResult } from './framework'
-import { resolveUploadFiles } from './upload-policy'
+import { resolveUploadFiles, UploadPolicyError } from './upload-policy'
 
 export const upload = defineTool({
   name: 'upload',
@@ -29,19 +29,21 @@ export const upload = defineTool({
       return errorResult('upload: provide file or files[].')
     }
 
-    // Hand the browser the resolved paths: they are the files the policy checked.
-    let resolved: string[]
+    // Paths are checked only after the page and ref resolve (inside uploadFile), so an invalid
+    // target cannot probe which local paths exist. The browser gets the resolved paths: they
+    // are the files the policy checked. The result reports the caller's own paths.
+    const input = ctx.session.input(args.page)
     try {
-      resolved = await resolveUploadFiles(files)
+      await input.uploadFile(args.ref, files, resolveUploadFiles)
     } catch (error) {
-      return errorResult(error instanceof Error ? error.message : String(error))
+      if (error instanceof UploadPolicyError) return errorResult(error.message)
+      throw error
     }
-    await ctx.session.input(args.page).uploadFile(args.ref, resolved)
     return textResult(`Uploaded ${files.length} file(s) to ${args.ref}`, {
       page: args.page,
       ref: args.ref,
-      files: resolved,
-      uploaded: resolved.length,
+      files,
+      uploaded: files.length,
     })
   },
 })

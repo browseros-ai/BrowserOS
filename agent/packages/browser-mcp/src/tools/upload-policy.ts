@@ -33,6 +33,14 @@ const HOME_PROTECTED: readonly string[][] = [
   ['.npmrc'],
   ['.pypirc'],
   ['.password-store'],
+  ['.local', 'share', 'keyrings'],
+  ['.cargo', 'credentials'],
+  ['.cargo', 'credentials.toml'],
+  ['.terraform.d'],
+  ['.gem', 'credentials'],
+  ['.m2', 'settings.xml'],
+  ['.m2', 'settings-security.xml'],
+  ['.config', 'op'],
   ['.config', 'gcloud'],
   ['.config', 'gh'],
   ['.config', 'google-chrome'],
@@ -69,6 +77,9 @@ const WINDOWS_APPDATA_PROTECTED: readonly string[][] = [
   ['Mozilla'],
 ]
 
+/** A path refused by the policy; the tool reports its message as an error result. */
+export class UploadPolicyError extends Error {}
+
 const CASE_INSENSITIVE =
   process.platform === 'win32' || process.platform === 'darwin'
 
@@ -92,27 +103,33 @@ async function resolveOne(
 ): Promise<string> {
   // A relative path resolves against the server's working directory, which the agent cannot see.
   if (!isAbsolute(file)) {
-    throw new Error(`Upload path must be absolute: ${file}`)
+    throw new UploadPolicyError(`Upload path must be absolute: ${file}`)
   }
   let real: string
   try {
     real = await realpath(file)
   } catch (error) {
-    throw new Error(`Cannot upload ${file}: ${describe(error)}`)
+    throw new UploadPolicyError(`Cannot upload ${file}: ${describe(error)}`)
   }
-  const info = await stat(real)
+  const info = await stat(real).catch((error: unknown) => {
+    throw new UploadPolicyError(
+      `Cannot inspect upload file ${file}: ${describe(error)}`,
+    )
+  })
   if (!info.isFile()) {
-    throw new Error(`Upload path is not a file: ${file}`)
+    throw new UploadPolicyError(`Upload path is not a file: ${file}`)
   }
   if (isProtectedPath(real, protectedRoots)) {
-    throw new Error(
+    throw new UploadPolicyError(
       `Upload refused: ${file} is in a protected location (keys, credentials or browser profile data). Copy the file somewhere else first if it is safe to share.`,
     )
   }
   try {
     await access(real, constants.R_OK)
   } catch (error) {
-    throw new Error(`Cannot read upload file ${file}: ${describe(error)}`)
+    throw new UploadPolicyError(
+      `Cannot read upload file ${file}: ${describe(error)}`,
+    )
   }
   return real
 }

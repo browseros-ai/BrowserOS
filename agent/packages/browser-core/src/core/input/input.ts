@@ -288,17 +288,37 @@ export class Input {
     return false
   }
 
-  async uploadFile(ref: string, files: string[]): Promise<void>
-  async uploadFile(backendNodeId: number, files: string[]): Promise<void>
-  async uploadFile(target: string | number, files: string[]): Promise<void> {
+  /**
+   * Sets files on a file input. `prepare`, when given, runs after the target resolves and
+   * before anything is set, and returns the files to set: callers use it to validate local
+   * paths only once the page and ref are known, so an invalid target cannot be used to probe
+   * which local paths exist.
+   */
+  async uploadFile(
+    ref: string,
+    files: string[],
+    prepare?: (files: string[]) => Promise<string[]>,
+  ): Promise<void>
+  async uploadFile(
+    backendNodeId: number,
+    files: string[],
+    prepare?: (files: string[]) => Promise<string[]>,
+  ): Promise<void>
+  async uploadFile(
+    target: string | number,
+    files: string[],
+    prepare?: (files: string[]) => Promise<string[]>,
+  ): Promise<void> {
     if (typeof target === 'string') {
       const { session, backendNodeId } = await this.observer.resolveRef(target)
-      await session.DOM.setFileInputFiles({ files, backendNodeId })
+      const selected = prepare ? await prepare(files) : files
+      await session.DOM.setFileInputFiles({ files: selected, backendNodeId })
       return
     }
 
+    const selected = prepare ? await prepare(files) : files
     await this.withPageSessionRetry((session) =>
-      session.DOM.setFileInputFiles({ files, backendNodeId: target }),
+      session.DOM.setFileInputFiles({ files: selected, backendNodeId: target }),
     )
   }
 
