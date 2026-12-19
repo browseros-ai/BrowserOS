@@ -421,8 +421,10 @@ def upload_release_artifacts(
     platform = _get_platform()
     artifacts = detect_artifacts(ctx)
     create_only = platform == "macos" and ctx.product.id == "browseros"
-    universal = create_only and ctx.architecture == "universal"
-    if universal:
+    if create_only:
+        # A create-only release cannot be assembled by successive upload runs.
+        if ctx.plan_architectures and ctx.plan_architectures != (ctx.architecture,):
+            raise ValueError("Stage one macOS architecture or use --arch universal")
         expected = set(ctx.macos_artifact_names())
         if {path.name for path in artifacts} != expected:
             raise ValueError(
@@ -455,13 +457,22 @@ def upload_release_artifacts(
             "sha256": checksum,
         }
 
-        if universal and (
-            not metadata.get("sparkle_signature")
-            or metadata.get("sparkle_length") != size
-        ):
-            raise ValueError(
-                f"Missing or invalid Sparkle metadata for {artifact_path.name}"
-            )
+        if create_only:
+            # Only the verified DMG filename determines its receipt key.
+            metadata.pop("release_key", None)
+            signature = metadata.get("sparkle_signature")
+            length = metadata.get("sparkle_length")
+            if (
+                not isinstance(signature, str)
+                or not signature.strip()
+                or type(length) is not int
+                or length != size
+                or size == 0
+            ):
+                raise ValueError(
+                    f"Missing or invalid Sparkle metadata for {artifact_path.name}. "
+                    "Run sparkle_sign before upload in the same invocation."
+                )
 
         if platform == "linux":
             # `detect_artifacts` returns LinuxArtifactPair.paths in this fixed
