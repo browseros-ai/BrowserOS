@@ -14,6 +14,7 @@ from unittest import mock
 import yaml
 
 from ...core.context import Context
+from ...lib.env import EnvConfig
 from ...lib.testing import TEST_PATCH_ROOT
 from ...core.products import get_product_descriptor
 from ...lib.notarization import NOTARYTOOL_WAIT_TIMEOUT
@@ -799,6 +800,27 @@ class BrowserPasskeySigningTest(unittest.TestCase):
                     MacOSSignModule().preflight(
                         self._context(root, product_id=product_id)
                     )
+
+    def test_neo_requires_profile_before_build_and_at_signing_when_enabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ctx = self._context(root, product_id="browserclaw")
+            ctx.env = EnvConfig()
+            for enabled in ("true", "1"):
+                with mock.patch.dict(
+                    os.environ,
+                    {"PROD_MACOS_BROWSERCLAW_PASSKEY_REQUIRED": enabled},
+                    clear=True,
+                ):
+                    secret = "PROD_MACOS_BROWSERCLAW_PASSKEY_PROFILE_B64"
+                    with self.subTest(enabled=enabled, phase="preflight"):
+                        with self.assertRaisesRegex(macos_module.ValidationError, secret):
+                            MacOSSignModule().preflight(ctx)
+                    with self.subTest(enabled=enabled, phase="sign"):
+                        with self.assertRaisesRegex(RuntimeError, secret):
+                            macos_module.validate_browser_passkey_signing_inputs(
+                                root / "Neo.app", ctx, PASSKEY_TEAM_ID
+                            )
 
     def test_configured_missing_profile_is_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
