@@ -24,8 +24,32 @@ pub enum CaptchaReason {
     UnsupportedType,
     /// Neo could not scan the whole page.
     ScanIncomplete,
+    /// The top page's scan did not finish.
+    ScanTopPage,
+    /// Listing the page's frames did not finish.
+    ScanFrameList,
+    /// A frame's own scan did not finish.
+    ScanFrame,
+    /// Which widget a frame belongs to stayed unclear.
+    ScanWidgetMatch,
+    /// The page changed during the scan.
+    ScanPageChanged,
+    /// The scan ran out of time.
+    ScanOutOfTime,
+    /// The scan finished and a widget's state stayed unknown.
+    ScanStateUnknown,
     /// Neo acted and could not confirm the result.
     AcceptanceUnconfirmed,
+    /// The widget left the page before Neo asked for a token.
+    WidgetGoneBeforeRequest,
+    /// The widget left the page before Neo applied the token.
+    WidgetGoneBeforeApply,
+    /// The widget had no response field to hold the token.
+    NoResponseField,
+    /// The applied token left the form.
+    TokenLeftForm,
+    /// The page's callback did not run on the applied token.
+    CallbackNotRun,
     /// The provider failed.
     ProviderError,
     /// A browser call failed.
@@ -52,7 +76,7 @@ pub enum CaptchaReason {
 
 impl CaptchaReason {
     /// Every value, in wire order.
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 34] = [
         Self::AutoPassed,
         Self::CheckboxPassed,
         Self::TilesAccepted,
@@ -63,7 +87,19 @@ impl CaptchaReason {
         Self::NotBlocking,
         Self::UnsupportedType,
         Self::ScanIncomplete,
+        Self::ScanTopPage,
+        Self::ScanFrameList,
+        Self::ScanFrame,
+        Self::ScanWidgetMatch,
+        Self::ScanPageChanged,
+        Self::ScanOutOfTime,
+        Self::ScanStateUnknown,
         Self::AcceptanceUnconfirmed,
+        Self::WidgetGoneBeforeRequest,
+        Self::WidgetGoneBeforeApply,
+        Self::NoResponseField,
+        Self::TokenLeftForm,
+        Self::CallbackNotRun,
         Self::ProviderError,
         Self::BrowserError,
         Self::DeadlineExceeded,
@@ -91,7 +127,19 @@ impl CaptchaReason {
             Self::NotBlocking => "not_blocking",
             Self::UnsupportedType => "unsupported_type",
             Self::ScanIncomplete => "scan_incomplete",
+            Self::ScanTopPage => "scan_top_page",
+            Self::ScanFrameList => "scan_frame_list",
+            Self::ScanFrame => "scan_frame",
+            Self::ScanWidgetMatch => "scan_widget_match",
+            Self::ScanPageChanged => "scan_page_changed",
+            Self::ScanOutOfTime => "scan_out_of_time",
+            Self::ScanStateUnknown => "scan_state_unknown",
             Self::AcceptanceUnconfirmed => "acceptance_unconfirmed",
+            Self::WidgetGoneBeforeRequest => "widget_gone_before_request",
+            Self::WidgetGoneBeforeApply => "widget_gone_before_apply",
+            Self::NoResponseField => "no_response_field",
+            Self::TokenLeftForm => "token_left_form",
+            Self::CallbackNotRun => "callback_not_run",
             Self::ProviderError => "provider_error",
             Self::BrowserError => "browser_error",
             Self::DeadlineExceeded => "deadline_exceeded",
