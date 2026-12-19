@@ -240,7 +240,7 @@ function button(name: string): HTMLElement | undefined {
   ) as HTMLElement | undefined
 }
 
-async function click(element: HTMLElement | undefined) {
+async function click(element: HTMLElement | null | undefined) {
   await act(async () => {
     element?.dispatchEvent(
       new globalThis.window.Event('click', { bubbles: true }),
@@ -355,8 +355,8 @@ describe('neo’s run in What happened', () => {
 })
 
 describe('TaskSteps with SDK runs', () => {
-  it('shows and copies only the expanded script while bulk copy stays redacted', async () => {
-    const source = '  const title = "<b>sample</b>"\nreturn title\n'
+  it('formats the script in All steps and Scripts, keeps Main steps raw, copies the original and redacts bulk copies', async () => {
+    const source = '  const title="<b>sample</b>;ok";return title;\n'
     const copies: string[] = []
     Object.defineProperty(navigator, 'clipboard', {
       configurable: true,
@@ -407,14 +407,22 @@ describe('TaskSteps with SDK runs', () => {
       '[data-slot="collapsible-trigger"]',
     )
     await click(triggers[0])
-    expect(dialog.textContent).toContain('<b>sample</b>')
+    await act(() => import('@/components/audit/FormattedRunScript'))
+    const scriptLines = () =>
+      Array.from(
+        dialog.querySelector('pre code')?.children ?? [],
+        (line) => line.lastElementChild?.textContent,
+      )
+    expect(scriptLines()).toEqual([
+      'const title = "<b>sample</b>;ok";',
+      'return title;',
+    ])
     expect(dialog.querySelector('b')).toBeNull()
     expect(dialog.textContent).toContain('sdkRunId')
     expect(dialog.textContent).toContain('timeout')
     expect(dialog.querySelector('[aria-label="Copy details"]')).not.toBeNull()
     await click(
-      dialog.querySelector<HTMLButtonElement>('[aria-label="Copy script"]') ??
-        undefined,
+      dialog.querySelector<HTMLButtonElement>('[aria-label="Copy script"]'),
     )
     expect(copies).toEqual([source])
     await click(
@@ -424,6 +432,19 @@ describe('TaskSteps with SDK runs', () => {
     )
     expect(copies[1]).toContain('[redacted]')
     expect(copies[1]).not.toContain('sample')
+    const tabs = dialog.querySelectorAll<HTMLButtonElement>('[role="tab"]')
+    await click(tabs[1])
+    expect(scriptLines()).toEqual(source.split('\n'))
+    await click(tabs[2])
+    expect(scriptLines()).toEqual([
+      'const title = "<b>sample</b>;ok";',
+      'return title;',
+    ])
+    await click(
+      dialog.querySelector<HTMLButtonElement>('[aria-label="Copy script"]'),
+    )
+    expect(copies[2]).toBe(source)
+    await click(tabs[0])
     await click(triggers[0])
     await click(triggers[1])
     expect(dialog.textContent).not.toContain('sample')

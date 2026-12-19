@@ -10,7 +10,7 @@
 
 import { FileCode2, Globe } from 'lucide-react'
 import { useIsPresent, useReducedMotion } from 'motion/react'
-import { useEffect, useRef } from 'react'
+import { lazy, Suspense, useEffect, useRef } from 'react'
 import { CodeBlock } from '@/components/agents/code-block'
 import { Button } from '@/components/motion/button/base'
 import {
@@ -32,8 +32,11 @@ import {
   runSourceErrorMessage,
 } from './step-log.helpers'
 
+const FormattedRunScript = lazy(() => import('./FormattedRunScript'))
+
 interface StepLogRowProps {
   row: ToolDispatchRow
+  formatScript: boolean
   startedAt: number
   open: boolean
   focusSeq: number | undefined
@@ -44,6 +47,7 @@ interface StepLogRowProps {
 
 export function StepLogRow({
   row,
+  formatScript,
   startedAt,
   open,
   focusSeq,
@@ -132,7 +136,9 @@ export function StepLogRow({
             <span className="truncate">{row.title || row.url}</span>
           </p>
         ) : null}
-        {run && open && isPresent ? <RunSource row={row} /> : null}
+        {run && open && isPresent ? (
+          <RunSource row={row} formatScript={formatScript} />
+        ) : null}
         {childScriptNotice ? (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border-2 bg-card px-3 py-2 text-[13.5px] text-ink-2">
             <span>{childScriptNotice.message}</span>
@@ -166,7 +172,13 @@ export function StepLogRow({
 }
 
 /** The copy action belongs to the original text, separate from the JSON metadata. */
-function RunSource({ row }: { row: ToolDispatchRow }) {
+function RunSource({
+  row,
+  formatScript,
+}: {
+  row: ToolDispatchRow
+  formatScript: boolean
+}) {
   const { data, error, isPending, isFetching, isError, refetch } = useRunSource(
     {
       variables: { sessionId: row.sessionId, dispatchId: row.dispatchId },
@@ -193,7 +205,7 @@ function RunSource({ row }: { row: ToolDispatchRow }) {
     )
   }
   if (data != null) {
-    return (
+    const original = (
       <CodeBlock
         filename="Browser script"
         code={data}
@@ -201,6 +213,12 @@ function RunSource({ row }: { row: ToolDispatchRow }) {
         copyable
         copyLabel="Copy script"
       />
+    )
+    if (!formatScript) return original
+    return (
+      <Suspense fallback={original}>
+        <FormattedRunScript source={data} />
+      </Suspense>
     )
   }
   return (

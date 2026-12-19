@@ -270,6 +270,7 @@ export function StepLogDialog({
               <StepLogRow
                 key={`${row.sessionId}:${row.dispatchId}`}
                 row={row}
+                formatScript={activeFilter !== 'main'}
                 startedAt={session.startedAt}
                 open={view.openIds.has(row.dispatchId)}
                 focusSeq={
