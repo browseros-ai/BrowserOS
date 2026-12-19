@@ -71,17 +71,25 @@ export const backgroundCases: ContractCase[] = [
       // the tab seen at run start would overwrite this more recent user choice.
       const person = await Person.on(ctx, url)
       try {
-        const pending =
+        const switchAndRelease = async () => {
+          await waitUntil(
+            () => person.read<boolean>("document.title === 'waiting'"),
+            'click to start',
+          )
+          await selectTab(ctx, second)
+          await person.read("document.querySelector('#apply').id = 'ready'")
+        }
+        // Observe both failures immediately and drain both clients before
+        // teardown. A late rejection can otherwise fail the next test.
+        const [click, selection] = await Promise.allSettled([
           work(`await p.evaluate(() => { document.title = 'waiting' })
-          await p.locator('#ready').click({ timeout: 10000 })
-          return await p.locator('#result').innerText()`)
-        await waitUntil(
-          () => person.read<boolean>("document.title === 'waiting'"),
-          'click to start',
-        )
-        await selectTab(ctx, second)
-        await person.read("document.querySelector('#apply').id = 'ready'")
-        expect(await pending).toBe('applied')
+            await p.locator('#ready').click({ timeout: 10000 })
+            return await p.locator('#result').innerText()`),
+          switchAndRelease(),
+        ])
+        if (selection.status === 'rejected') throw selection.reason
+        if (click.status === 'rejected') throw click.reason
+        expect(click.value).toBe('applied')
         await expectSelected(ctx, second)
         expect(
           await work(`if (typeof neo.focusTab !== 'undefined') return false
