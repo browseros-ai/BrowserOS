@@ -181,6 +181,61 @@ class ShowPlanPresetTest(_ProfileMixin):
                 self.assertNotIn("BUNDLED_PRODUCT_EXTENSION_VERSION", output)
                 self.assertNotIn("ONBOARDING_RESOURCE_VERSION", output)
 
+    def test_universal_upload_preview_shows_pin_statuses_in_both_module_modes(self):
+        profile = self._profile(
+            "product: browseros\narch: universal\nbuild_type: release\n"
+            "modules: [sparkle_sign, upload]\n"
+        )
+        pins = (
+            "BROWSEROS_SERVER_RESOURCE_VERSION",
+            "BUNDLED_PRODUCT_EXTENSION_VERSION",
+            "ONBOARDING_RESOURCE_VERSION",
+        )
+        direct = ("--modules", "sparkle_sign,upload", "--build-type", "release")
+        for args in (
+            (*direct, "--arch", "universal", "--product", "browseros"),
+            ("--profile", str(profile)),
+        ):
+            for present in (False, True):
+                with self.subTest(args=args, present=present):
+                    env = {"ARCH": "x64", "SPARKLE_PRIVATE_KEY": "hidden-key"}
+                    if present:
+                        env.update(dict.fromkeys(pins, "hidden-pin"))
+                    output = self._mac_plan(*args, env=env)
+                    self.assertEqual(plan_lines(output), ["sparkle_sign", "upload"])
+                    self.assertIn("SPARKLE_PRIVATE_KEY  ✓ set", output)
+                    marker = "✓ set" if present else "✗ MISSING"
+                    for pin in pins:
+                        self.assertEqual(output.count(f"{pin}  {marker}"), 1)
+                    self.assertNotIn("BROWSERCLAW_SERVER_RESOURCE_VERSION", output)
+                    self.assertNotIn("hidden-", output)
+
+    def test_upload_preview_uses_effective_product_architecture_and_steps(self):
+        upload = self._profile("product: browserclaw\narch: arm64\nmodules: [upload]\n")
+        profile = ("--profile", str(upload))
+        universal = ("--arch", "universal")
+        env = {"ARCH": "universal"}
+        for args in (
+            ("--modules", "upload"),
+            (*profile, *universal, "--product", "browseros"),
+        ):
+            with self.subTest(args=args):
+                output = self._mac_plan(*args, env=env)
+                self.assertIn("BROWSEROS_SERVER_RESOURCE_VERSION  ✗ MISSING", output)
+        for args in (
+            ("--modules", "upload", "--arch", "x64"),
+            ("--modules", "upload", "--product", "browserclaw"),
+            ("--modules", "sparkle_sign"),
+            (*profile, *universal),
+            (*profile, "--product", "browseros"),
+            ("--profile", str(self._profile("arch: universal\nmodules: [compile]\n"))),
+        ):
+            with self.subTest(args=args):
+                output = self._mac_plan(*args, env=env)
+                self.assertNotIn("SERVER_RESOURCE_VERSION", output)
+                self.assertNotIn("BUNDLED_PRODUCT_EXTENSION_VERSION", output)
+                self.assertNotIn("ONBOARDING_RESOURCE_VERSION", output)
+
     def test_exits_zero_without_chromium(self):
         with scrubbed_env():
             result = invoke("--preset", "release", "--show-plan")
