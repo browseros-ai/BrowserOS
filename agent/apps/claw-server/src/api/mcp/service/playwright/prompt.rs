@@ -27,7 +27,7 @@ const PURSUE_GUIDANCE: &str = "Choose by the path. With the address in hand or t
 
 /// The task a script creates after work began does not adopt the tab the run was using, so
 /// the example opens the tab from the task. That holds whenever the task is created.
-const DESKTOP_GUIDANCE: &str = "Name the work before its first page call, so the user can follow it: const task = await neo.createTask('research notes'); const page = await task.newPage(); await page.goto('https://example.com'); return { taskId: task.id, tabId: page.tabId };\nLater runs continue in that task. Keep task.id, and select the task with await neo.task(id) after a reconnect, or at the top of each run when you work in more than one.\nLeave tabs you did not open as you found them unless asked to change them, and preserve useful pages when the task ends.";
+const DESKTOP_GUIDANCE: &str = "Name the work before its first page call, so the user can follow it: const task = await neo.createTask('research notes'); const page = await task.newPage(); await page.goto('https://example.com'); return { taskId: task.id, tabId: page.tabId };\nLater runs continue in that task. Keep task.id. Call await neo.task(id) after reconnecting or at the start of each run when using multiple tasks.\nWork in the background. Focus fields as needed. Leave tab and window selection to the user. For known PDF URLs, avoid popups with `const pdf = await context.newPage(); await pdf.goto(url)`.\nLeave tabs you did not open as you found them unless asked to change them, and preserve useful pages when the task ends.";
 
 const GROUP_GUIDANCE: &str = "Tabs are grouped as <client>/<task>. A group your script makes is left as it is, and its cleanup is the script's.";
 

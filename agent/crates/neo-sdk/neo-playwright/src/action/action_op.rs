@@ -738,7 +738,7 @@ async fn blur(
     edit_target(pw, scope, input, Edit::Blur).await
 }
 
-/// Focus and blur keep their existing read-admission path, without acquiring an input lease.
+/// A field in an adopted child renderer needs document focus only while the edit runs.
 async fn edit_target(
     pw: &Playwright,
     scope: &OpScope<'_>,
@@ -746,6 +746,7 @@ async fn edit_target(
     edit: Edit,
 ) -> Result<Nothing, PlaywrightError> {
     let page = OpPage::admit_handle(pw, scope, input.target.page()).await?;
+    let _lease = lease(scope, &page).await?;
     ElementRunner::new(scope, &page, &input.target, input.strict)
         .edit(edit)
         .await

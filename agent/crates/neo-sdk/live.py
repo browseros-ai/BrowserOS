@@ -136,6 +136,7 @@ def main():
         parser.error("no live suites found")
     suites.extend([
         Suite("neo-server", "acceptance_browseros"),
+        Suite("neo-server", "cross_site_focus_browseros", ignored_only=False),
         Suite("neo-server", "probe_reply_browseros", ignored_only=False),
         Suite("neo-server", "snapshot_unmarked_browseros", ignored_only=False),
     ])

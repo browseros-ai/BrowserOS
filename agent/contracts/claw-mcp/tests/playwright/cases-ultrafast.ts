@@ -8,6 +8,7 @@ import { apiGet, expectError, expectOk, waitUntil } from '../helpers'
 import { McpSession } from '../mcp-client'
 import { Person } from '../person'
 import type { CaseContext, ContractCase } from './cases'
+import { privateBrowserCommand } from './cases-neo-run'
 import { waitForTakeover } from './cases-overlay'
 import { skillServer } from './cases-skills'
 import { checkHostChild, runValue } from './sdk-helpers'
@@ -399,10 +400,11 @@ async function takeOverFlow(
   phase: 'live' | 'triage',
 ) {
   const { mcp } = ctx
-  const focus =
-    'await neo.focusTab(page); return (await neo.activeTab()).tab.tabId'
-  const live = await runValue(ctx, focus)
+  const live = await runValue(ctx, 'return page.tabId')
   assert(typeof live === 'number')
+  await privateBrowserCommand(ctx.browser.cdpPort, 'Browser.activateTab', {
+    tabId: live,
+  })
   const before = await tabIds(mcp)
   const query = phase === 'live' ? 'Persuasion' : 'Middlemarch'
   books.pauseSearch(phase === 'live' ? query : 'Emma')
@@ -417,6 +419,9 @@ async function takeOverFlow(
     const added = during.filter((id) => !before.includes(id))
     expect(added).toHaveLength(phase === 'triage' ? 1 : 0)
     const tab = phase === 'triage' ? added[0] : live
+    await privateBrowserCommand(ctx.browser.cdpPort, 'Browser.activateTab', {
+      tabId: tab,
+    })
     await person.press('Escape', 27)
     await waitForTakeover(ctx, mcp, tab)
     expect(await pending).toEqual({
@@ -430,7 +435,7 @@ async function takeOverFlow(
       'the result link to appear under takeover',
     )
     const refused = await mcp.callTool('run', {
-      code: `await neo.focusTab(context.pages().find(p => p.tabId === ${tab}))`,
+      code: `await context.pages().find(p => p.tabId === ${tab}).locator('a').click()`,
     })
     expect(refused.structuredContent?.error).toMatchObject({
       owner: 'host',
@@ -450,7 +455,7 @@ async function takeOverFlow(
   }
   expect(await response.json()).toMatchObject({ resolved: true })
   await waitForTabs(mcp, before)
-  expect(await runValue(ctx, focus)).toBe(live)
+  expect(await runValue(ctx, 'return page.tabId')).toBe(live)
   if (phase === 'triage') {
     expect(
       await runValue(ctx, "return await page.locator('h1').innerText()"),

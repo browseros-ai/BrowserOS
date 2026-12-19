@@ -3,16 +3,9 @@
 //! leaves the frame's document focused, so `toBeFocused()` and `document.hasFocus()` hold there,
 //! and `fill()` and typed keys land.
 //!
-//! Each renderer process keeps its own focus state. Core sets focus emulation on an agent tab's
-//! page session, as upstream Playwright 1.64.1 does (`crPage.ts`, main frame only), and that
-//! reaches only the main frame's process. A cross-site frame's process reads the page focus the
-//! browser gives the tab, which a background tab does not have: there `hasFocus()` stays false
-//! after `focus()`, and Playwright's own check with it (`isFocused` reads
-//! `ownerDocument.hasFocus()`). What gives the frame its focus here is the tab coming forward:
-//! `focus()` takes the tab's input hold, which first brings the tab forward
-//! (`neo-playwright` `input::hold`, neo-server's `AgentFront`, #3522). With that activation off,
-//! every cross-site case below fails and the same-origin one still passes (claw-sdk
-//! `lead/verify/oopif-focus/NOTES.md`). The activation's TODO says what must replace it first.
+//! Each renderer keeps its own focus state. Emulating focus only on the page leaves the
+//! active element in a cross-site child with an unfocused document. Selecting the tab hides
+//! that bug, so check the native selection separately from the renderer's view of focus.
 //!
 //! ```text
 //!  the owner's tab (Target.createTarget), outside any script
@@ -115,7 +108,12 @@ async fn focus_in_a_cross_site_frame_holds_on_a_tab_behind_the_owners() -> TestR
     let Some(browser) = browseros_rig::browser_or_skip() else {
         return Ok(());
     };
-    let rig = Rig::start(&browser, CaptchaKey::Absent)?;
+    // Exercise local desktop policy even though the rig normally simulates hosted Neo.
+    let rig = Rig::start_with(
+        &browser,
+        CaptchaKey::Absent,
+        &[("BROWSERCLAW_HOSTED_MODE", "0")],
+    )?;
     let failure = match time::timeout(TEST_BUDGET, drive(&rig)).await {
         Ok(Ok(())) => return Ok(()),
         Ok(Err(error)) => error.to_string(),
@@ -168,6 +166,9 @@ async fn drive(rig: &Rig) -> TestResult {
             "toBeFocused": true,
             "value": "424277",
         });
+        if !active(&cdp, owner_tab).await? || active(&cdp, tab).await? {
+            failed.push(format!("{name}: native tab selection changed"));
+        }
         if seen != expected {
             failed.push(format!("{name}: {seen}"));
         }

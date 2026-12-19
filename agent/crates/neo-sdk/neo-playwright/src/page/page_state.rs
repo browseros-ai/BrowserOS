@@ -32,7 +32,7 @@ pub(crate) struct LastCover {
 /// |---|---|---|
 /// | `frames` | installs, invalidation | std mutex inside, never across an await |
 /// | `input` | one burst at a time: a click's arm, input and verdict; a key press | tokio mutex, FIFO |
-/// | `focus` | the focus lease of input ops on tabs core did not create | tokio mutex, one CDP call |
+/// | `focus` | the focus lease of input ops on tabs core did not create | tokio mutex, ordered renderer writes |
 /// | `screenshots` | rendering preparation and restoration | tokio mutex, FIFO |
 /// | `withhold_replay` | before protected input | atomic, never cleared |
 /// | `media` | complete media updates and renderer replay | tokio mutex, across CDP writes |
@@ -43,7 +43,8 @@ pub(crate) struct PageState {
     /// The tab's keyboard and mouse. Holding the lock is holding the tab's input, which keeps
     /// two ops' events from interleaving and a frame's one interceptor slot to one op.
     input: Arc<AsyncMutex<TabInput>>,
-    focus: Arc<FocusLease>,
+    /// Absent when core already emulates focus for this page's lifetime.
+    focus: Option<Arc<FocusLease>>,
     /// Held across preparation, capture and restoration: another screenshot must never see
     /// the first screenshot's temporary styles or overwrite its animation cleanup.
     screenshots: Arc<AsyncMutex<()>>,
@@ -61,11 +62,15 @@ pub(crate) struct PageState {
 
 impl PageState {
     /// A tab whose frames `frames` numbers, in a browser on `platform`.
-    pub(crate) fn new(frames: FrameWorlds, platform: Platform) -> Self {
+    pub(crate) fn new(
+        frames: FrameWorlds,
+        platform: Platform,
+        focus: Option<Arc<FocusLease>>,
+    ) -> Self {
         Self {
             frames,
             input: Arc::new(AsyncMutex::new(TabInput::new(platform))),
-            focus: Arc::default(),
+            focus,
             screenshots: Arc::default(),
             withhold_replay: AtomicBool::new(false),
             tokens: AtomicU32::new(1),
@@ -98,8 +103,8 @@ impl PageState {
     }
 
     /// The tab's focus emulation holders.
-    pub(crate) fn focus(&self) -> &Arc<FocusLease> {
-        &self.focus
+    pub(crate) fn focus(&self) -> Option<&Arc<FocusLease>> {
+        self.focus.as_ref()
     }
 
     /// The queue for the complete screenshot lifecycle, including cancellation cleanup.

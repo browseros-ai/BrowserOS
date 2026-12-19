@@ -21,7 +21,7 @@ use crate::input::input_op;
 use crate::op::{Op, OpKind};
 use crate::op_input::OpInput;
 use crate::op_scope::OpScope;
-use crate::page::{MediaSessions, PageRegistry, RemovalFences, context_op, page_op};
+use crate::page::{PageRegistry, RemovalFences, RendererSessions, context_op, page_op};
 use crate::private_entry::PrivateTabs;
 use crate::read::read_op;
 use crate::snapshot::{SnapshotBaselines, snapshot_op};
@@ -59,8 +59,8 @@ pub struct Playwright {
     epoch: Epoch,
     /// Every tab the instance acted on.
     pages: Arc<PageRegistry>,
-    /// Replays page-owned media into newly attached iframe sessions.
-    media: MediaSessions,
+    /// Replays page-owned media and focus into newly attached iframe sessions.
+    renderers: RendererSessions,
     /// Each tab's last whole-page v1 snapshot text its caller was given, for
     /// `ariaSnapshot({ delta: true })`. It outlives runs on purpose; the watcher drops a tab's
     /// when its document changes.
@@ -107,7 +107,7 @@ impl Playwright {
         drop(tokio::spawn(async move {
             registry.note_open_tabs(&reader).await;
         }));
-        let media = MediaSessions::new(&browser);
+        let renderers = RendererSessions::new(&browser);
         let removals = Arc::new(RemovalFences::new(Arc::clone(&crashes)));
         Arc::new(Self {
             browser,
@@ -116,7 +116,7 @@ impl Playwright {
             progress,
             epoch: Epoch::random(),
             pages,
-            media,
+            renderers,
             snapshot_baselines,
             private_tabs: PrivateTabs::default(),
             replay_protection: AtomicBool::new(false),
@@ -272,8 +272,8 @@ impl Playwright {
     }
 
     /// Session replay for preferences owned by a tab, independent of any one run.
-    pub(crate) fn media(&self) -> &MediaSessions {
-        &self.media
+    pub(crate) fn renderers(&self) -> &RendererSessions {
+        &self.renderers
     }
 
     /// The tabs a private entry typed into.

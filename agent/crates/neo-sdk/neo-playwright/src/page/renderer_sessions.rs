@@ -1,7 +1,7 @@
-//! Page media at the browser's renderer-initialization seam. Core pauses the new OOPIFs of a page
-//! that emulates media, invokes this lease before resume, and asks it to rediscover ancestry after
-//! event lag. Bindings belong to one CDP epoch; the actual preferences stay on `PageState` across
-//! runs and reconnects.
+//! Per-page renderer setup. Each cross-site child needs its own focus emulation and media
+//! settings. Only media requires a debugger pause before page scripts run. For focus the
+//! synchronization point is the first frame operation, which can outrun auto-attachment.
+//! Endpoint bindings expire on detach or reconnect. Page state outlives the socket.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -10,23 +10,22 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use browseros_core::frames::FrameInitializer;
 use browseros_core::{BrowserSession, CoreError, PageId, ProtocolSession, SessionId};
 use futures_util::future::BoxFuture;
+use serde_json::json;
 
-use crate::page::frame_tree;
-use crate::page::media_emulation::{self, MediaState};
-use tokio::sync::Mutex as AsyncMutex;
+use crate::page::{PageState, frame_tree, media_emulation};
 
 /// One renderer's inherited page state and whether its initial configuration has completed.
 #[derive(Clone)]
 struct Binding {
     session: ProtocolSession,
-    state: Arc<AsyncMutex<MediaState>>,
+    state: Arc<PageState>,
     ready: Arc<AtomicBool>,
 }
 
 #[derive(Clone)]
 struct Root {
     page: PageId,
-    state: Arc<AsyncMutex<MediaState>>,
+    state: Arc<PageState>,
 }
 
 #[derive(Default)]
@@ -37,13 +36,13 @@ struct Bindings {
 
 /// Weak browser ownership avoids a cycle through core's initializer registry. Losing the
 /// transport epoch discards endpoint identities while retaining `PageState`'s preferences.
-struct MediaBindings {
+struct RendererBindings {
     browser: Weak<BrowserSession>,
     epoch: AtomicU64,
     bindings: Mutex<Bindings>,
 }
 
-impl MediaBindings {
+impl RendererBindings {
     fn current(&self) -> MutexGuard<'_, Bindings> {
         let mut bindings = self.bindings.lock().unwrap_or_else(PoisonError::into_inner);
         let epoch = self
@@ -57,7 +56,7 @@ impl MediaBindings {
         bindings
     }
 
-    fn remember(&self, session: &ProtocolSession, state: Arc<AsyncMutex<MediaState>>) -> Binding {
+    fn remember(&self, session: &ProtocolSession, state: Arc<PageState>) -> Binding {
         let mut bindings = self.current();
         let Some(id) = session.session_id() else {
             return Binding {
@@ -83,14 +82,28 @@ impl MediaBindings {
     async fn ensure(
         &self,
         session: &ProtocolSession,
-        state: &Arc<AsyncMutex<MediaState>>,
+        state: &Arc<PageState>,
+        kind: Renderer,
     ) -> Result<(), CoreError> {
         let session = session.at_connection_epoch();
         let binding = self.remember(&session, Arc::clone(state));
-        let guard = Arc::clone(state).lock_owned().await;
+        // The media lock serializes the first-use fallback with the attach hook.
+        let guard = Arc::clone(state.media()).lock_owned().await;
         if !binding.ready.load(Ordering::Acquire) {
+            if !matches!(kind, Renderer::Root) && state.focus().is_none() {
+                // Core already enabled the root. A frame renderer has its own document
+                // focus, and enabling it never changes native tab or window selection.
+                session
+                    .send_value(
+                        "Emulation.setFocusEmulationEnabled",
+                        json!({"enabled": true}),
+                    )
+                    .await?;
+            }
             if guard.is_emulated() {
-                if let Some(browser) = self.browser.upgrade() {
+                if !matches!(kind, Renderer::AttachedChild)
+                    && let Some(browser) = self.browser.upgrade()
+                {
                     browser.frames().enable_initialization(&session).await?;
                 }
                 guard.replay(&session).await?;
@@ -101,25 +114,33 @@ impl MediaBindings {
     }
 }
 
+/// Core arms recursive auto-attach before invoking the child hook. Re-arming
+/// there can strand a navigating child in the debugger.
+enum Renderer {
+    Root,
+    AttachedChild,
+    DiscoveredChild,
+}
+
 /// The facade owns this lease. Core keeps only a weak initializer, so dropping Playwright
-/// releases all media bindings without leaving a browser task or a strong ownership cycle.
-pub(crate) struct MediaSessions {
-    inner: Arc<MediaBindings>,
+/// releases all renderer bindings without leaving a browser task or a strong ownership cycle.
+pub(crate) struct RendererSessions {
+    inner: Arc<RendererBindings>,
     _initializer: Arc<dyn FrameInitializer>,
 }
 
-struct MediaInitializer {
-    inner: Weak<MediaBindings>,
+struct RendererInitializer {
+    inner: Weak<RendererBindings>,
 }
 
-impl MediaSessions {
+impl RendererSessions {
     pub(crate) fn new(browser: &Arc<BrowserSession>) -> Self {
-        let inner = Arc::new(MediaBindings {
+        let inner = Arc::new(RendererBindings {
             browser: Arc::downgrade(browser),
             epoch: AtomicU64::new(browser.connection().connection_epoch()),
             bindings: Mutex::default(),
         });
-        let initializer: Arc<dyn FrameInitializer> = Arc::new(MediaInitializer {
+        let initializer: Arc<dyn FrameInitializer> = Arc::new(RendererInitializer {
             inner: Arc::downgrade(&inner),
         });
         browser.frames().register_initializer(&initializer);
@@ -135,7 +156,7 @@ impl MediaSessions {
         &self,
         page: &PageId,
         session: &ProtocolSession,
-        state: &Arc<AsyncMutex<MediaState>>,
+        state: &Arc<PageState>,
     ) -> Result<(), CoreError> {
         self.inner.current().roots.insert(
             page.clone(),
@@ -144,25 +165,33 @@ impl MediaSessions {
                 state: Arc::clone(state),
             },
         );
-        self.ensure(session, state).await
+        self.inner.ensure(session, state, Renderer::Root).await
     }
 
-    pub(crate) fn remember(&self, session: &ProtocolSession, state: Arc<AsyncMutex<MediaState>>) {
+    pub(crate) fn remember(&self, session: &ProtocolSession, state: Arc<PageState>) {
         self.inner.remember(session, state);
     }
 
-    pub(crate) async fn ensure(
+    pub(crate) async fn ensure_child(
         &self,
         session: &ProtocolSession,
-        state: &Arc<AsyncMutex<MediaState>>,
+        state: &Arc<PageState>,
     ) -> Result<(), CoreError> {
-        self.inner.ensure(session, state).await
+        self.inner
+            .ensure(session, state, Renderer::DiscoveredChild)
+            .await?;
+        // An adopted tab can already have a binding from an earlier read. Only
+        // borrow focus when an input lease is live, even for that cached binding.
+        if let Some(focus) = state.focus() {
+            focus.include_child(session).await?;
+        }
+        Ok(())
     }
 
     /// Include renderers initialized while discovery ran. Holding the page lock at this point
     /// orders this snapshot against initialization, so a new child gets this update or replays
     /// the committed value before resume. Epoch pruning excludes endpoints from old sockets.
-    pub(crate) fn sessions(&self, state: &Arc<AsyncMutex<MediaState>>) -> Vec<ProtocolSession> {
+    pub(crate) fn sessions(&self, state: &Arc<PageState>) -> Vec<ProtocolSession> {
         self.inner
             .current()
             .sessions
@@ -179,9 +208,9 @@ impl MediaSessions {
     }
 }
 
-impl FrameInitializer for MediaInitializer {
-    /// Every admitted page has a binding; only one whose page emulates media has anything to
-    /// install, so only its new frames start paused. The page lock is also taken by every op
+impl FrameInitializer for RendererInitializer {
+    /// Focus can wait for the first operation, so only pages emulating media need to
+    /// pause new frames. The page lock is also taken by every op
     /// that admits the page, so a held lock reads as nothing to install: a needless pause can
     /// leave a frame stalled for good, while emulation that is changing at this instant still
     /// reaches the frame through that change's own broadcast.
@@ -197,7 +226,10 @@ impl FrameInitializer for MediaInitializer {
         else {
             return false;
         };
-        state.try_lock().is_ok_and(|state| state.is_emulated())
+        state
+            .media()
+            .try_lock()
+            .is_ok_and(|state| state.is_emulated())
     }
 
     fn detached(&self, session: &SessionId) {
@@ -228,12 +260,9 @@ impl FrameInitializer for MediaInitializer {
                     })
             };
             if let Some(binding) = inherited {
-                let binding = inner.remember(session, binding.state);
-                // Core has already armed recursive attachment. The same page lock serializes
-                // initialization with media changes and cancellation restoration before resume.
-                let guard = Arc::clone(&binding.state).lock_owned().await;
-                guard.replay(session).await?;
-                binding.ready.store(true, Ordering::Release);
+                inner
+                    .ensure(session, &binding.state, Renderer::AttachedChild)
+                    .await?;
             }
             Ok(())
         })
@@ -251,7 +280,7 @@ impl FrameInitializer for MediaInitializer {
             let saved = inner.current().roots.get(page).cloned();
             if let Some(root) = saved {
                 let binding = inner.remember(session, Arc::clone(&root.state));
-                let guard = root.state.lock_owned().await;
+                let guard = Arc::clone(root.state.media()).lock_owned().await;
                 guard.replay(session).await?;
                 binding.ready.store(true, Ordering::Release);
             }
@@ -270,18 +299,21 @@ impl FrameInitializer for MediaInitializer {
             let roots: Vec<_> = inner.current().roots.values().cloned().collect();
             let mut failure = None;
             for root in roots {
-                let session = match browser.pages.get_session(root.page.clone()).await {
+                let root_session = match browser.pages.get_session(root.page.clone()).await {
                     Ok(attached) => attached.session.at_connection_epoch(),
                     Err(error) => {
                         failure = Some(error);
                         continue;
                     }
                 };
-                match frame_tree::read(&browser, &root.page, &session).await {
+                match frame_tree::read(&browser, &root.page, &root_session).await {
                     Ok(tree) => {
                         for frame in tree.ids() {
                             if let Some(session) = tree.endpoint(frame)
-                                && let Err(error) = inner.ensure(session, &root.state).await
+                                && !session.same_session(&root_session)
+                                && let Err(error) = inner
+                                    .ensure(session, &root.state, Renderer::DiscoveredChild)
+                                    .await
                                 && !media_emulation::child_closed(&error)
                             {
                                 failure = Some(error);
@@ -303,8 +335,10 @@ impl FrameInitializer for MediaInitializer {
 
 #[cfg(test)]
 mod tests {
-    use super::MediaSessions;
-    use crate::page::media_emulation::MediaState;
+    use super::RendererSessions;
+    use crate::input::Platform;
+    use crate::page::PageState;
+    use crate::world::{FrameSeq, FrameWorlds};
     use browseros_core::testing::TestConnection;
     use browseros_core::{
         BrowserSession, BrowserSessionHooks, CdpConnection, ProtocolSession, SessionId,
@@ -313,7 +347,6 @@ mod tests {
     use std::error::Error;
     use std::sync::Arc;
     use std::time::Duration;
-    use tokio::sync::Mutex;
     use tokio::{task, time};
 
     #[tokio::test]
@@ -322,24 +355,31 @@ mod tests {
         let connection = TestConnection::new([]);
         let transport = Arc::clone(&connection) as Arc<dyn CdpConnection>;
         let browser = BrowserSession::new(Arc::clone(&transport), BrowserSessionHooks::default());
-        let media = MediaSessions::new(&browser);
-        let state = Arc::new(Mutex::new(MediaState::default()));
+        let renderers = RendererSessions::new(&browser);
+        let state = Arc::new(PageState::new(
+            FrameWorlds::new(FrameSeq(0)),
+            Platform::Linux,
+            None,
+        ));
         let root = ProtocolSession::for_session(Arc::clone(&transport), SessionId::from("root"));
         let child = ProtocolSession::for_session(transport, SessionId::from("child"));
-        media.remember(&root, Arc::clone(&state));
-        media.remember(&child, Arc::clone(&state));
+        renderers.remember(&root, Arc::clone(&state));
+        renderers.remember(&child, Arc::clone(&state));
         connection.emit(
             "Target.detachedFromTarget",
             json!({"sessionId":"child","targetId":"child-frame"}),
             root.session_id().cloned(),
         );
         time::timeout(Duration::from_secs(1), async {
-            while media.sessions(&state).len() != 1 {
+            while renderers.sessions(&state).len() != 1 {
                 task::yield_now().await;
             }
         })
         .await?;
-        assert_eq!(media.sessions(&state)[0].session_id(), root.session_id());
+        assert_eq!(
+            renderers.sessions(&state)[0].session_id(),
+            root.session_id()
+        );
         assert!(
             connection.calls()?.is_empty(),
             "detachment must release the binding without probing its dead endpoint"

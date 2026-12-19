@@ -16,7 +16,7 @@ use neo_trace::{RedactionLimits, Redactor, ShotJobs, TraceSink, TraceStore, Writ
 use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
 use tokio::signal::unix::SignalKind;
-use tokio::sync::broadcast;
+use tokio::sync::{SetOnce, broadcast};
 use tokio::{signal, time};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
@@ -239,8 +239,13 @@ impl App {
         // back the saved tabs the browser still has. Runs start only after that (`RunService`).
         let HolderTracking { holders, feed } =
             app_runtime::track_holders(&config.env.trace_dir(), &browser, &tabs).await;
-        // Armed by the host API with the owner's screen and views, beside the takeover lock.
-        let front = Arc::new(AgentFront::default());
+        // Local SDK launches share the user's desktop even when the host API runs.
+        let hosted = matches!(&config.env.hosted_mode, HostedMode::On);
+        let front = Arc::new(if hosted {
+            AgentFront::Hosted(SetOnce::new())
+        } else {
+            AgentFront::Desktop
+        });
         // Read back before the facade starts, which marks its tabs before any op runs.
         let filled = FilledTabs::open(&config.env.trace_dir()).await;
         tokio::spawn(forget_closed_filled_tabs(
@@ -249,7 +254,7 @@ impl App {
         ));
         let playwright = PlaywrightFacade::start(
             Arc::clone(&browser),
-            matches!(&config.env.hosted_mode, HostedMode::On),
+            hosted,
             Arc::clone(&front),
             config.file_access(settings.clone()),
             Some(PicturePrivacy::PrivateFills(Arc::clone(&filled))),

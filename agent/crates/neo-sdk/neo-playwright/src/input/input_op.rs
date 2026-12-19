@@ -414,10 +414,8 @@ async fn burst(
         .await
 }
 
-/// The tab's input lock, within the op's timeout, with the tab brought forward first: a mouse
-/// move or wheel is acked at the tab's next frame, and a cross-site frame's document takes the
-/// focus only once its tab has the page focus this gives (focus emulation reaches only the main
-/// frame's process).
+/// A mouse move or wheel waits for the next frame. A host with a dedicated display may
+/// bring the tab forward before we lock its input. Desktop hosts leave selection alone.
 pub(crate) async fn hold(
     scope: &OpScope<'_>,
     page: &OpPage<'_>,

@@ -321,10 +321,8 @@
     },
     {
       "action": "focus",
-      "status": "host-method",
-      "method": "neo.focusTab",
-      "snippet": "focus-tab",
-      "example": "return await neo.focusTab(page)"
+      "status": "dropped",
+      "reason": "The user chooses the active tab. Work on the Page in the background."
     }
   ],
   "run": [

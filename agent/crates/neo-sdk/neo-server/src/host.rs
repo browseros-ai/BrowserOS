@@ -18,7 +18,7 @@
 //!  POST /v1/tabs/{tab}/fill ─▶ FillService ─ FillLedger (its own record of request ids,
 //!        beside the trace) ─ a Neo-started run with one host.fill op (fill_service.rs)
 //!  idle-tab janitor ─▶ HostHolds::hold ─▶ Service::tab_hold: a lock or a fit, now or until when
-//!  an op's input or capture ─▶ AgentFront::bring_forward ─▶ Front::bring_forward (agent_front.rs)
+//!  hosted input or capture ─▶ AgentFront::bring_forward ─▶ Front::bring_forward (agent_front.rs)
 //!  tab_watch's events, in order ─▶ tab_feed ─▶ Service::tab_closed, and on a
 //!        new watch start Service::retain_tabs(a listing taken then, never a queued one, and
 //!        the fence taken before it)

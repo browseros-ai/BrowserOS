@@ -535,6 +535,73 @@ async fn tests_that_clicks_land_in_an_agent_tab_and_in_an_adopted_tab_under_a_re
 
 #[tokio::test]
 #[ignore = "needs BrowserOS with CDP on BROWSEROS_CDP_PORT"]
+async fn adopted_child_focus_is_released_on_completion_and_cancellation() -> TestResult {
+    let run = LiveRun::connect().await?.without_activation();
+    let server = FixtureServer::start(pages()).await?;
+    let page = run
+        .open_adopted(&server.url("127.0.0.1", "/nest/top.html"))
+        .await?;
+    let child = server.url("localhost", "/nest/b1.html");
+    let button = down(&page, &["b1"], role("button"));
+    let read = action("locator.textContent", &button, json!({}), 5000);
+    run.invoke("locator.textContent", read).await?;
+    // A read cannot lease focus. Record the child's own view at the instant of focus,
+    // before the action returns and its guard schedules cleanup.
+    let before = run
+        .frame_eval(
+            &page,
+            &child,
+            r"
+        document.querySelector('button').addEventListener('focus', () => {
+            window.focused = document.hasFocus()
+        })
+        document.visibilityState
+    ",
+        )
+        .await?;
+    assert_eq!(
+        before,
+        json!("hidden"),
+        "an adopted child starts in the background"
+    );
+    run.invoke(
+        "locator.focus",
+        action("locator.focus", &button, json!({}), 5000),
+    )
+    .await?;
+    assert_eq!(
+        run.frame_eval(&page, &child, "window.focused").await?,
+        json!(true),
+        "the child must receive document focus without a native tab switch"
+    );
+    let wait_for_visibility = async |expected: &str| -> TestResult {
+        time::timeout(Duration::from_secs(2), async {
+            while run
+                .frame_eval(&page, &child, "document.visibilityState")
+                .await?
+                != json!(expected)
+            {
+                time::sleep(Duration::from_millis(20)).await;
+            }
+            Ok(())
+        })
+        .await?
+    };
+    wait_for_visibility("hidden").await?;
+    // Keep input in flight until the child observes emulation, then drop the op.
+    tokio::select! {
+        result = click(&run, &button, json!({"trial": true, "delay": 3000})) => {
+            return Err(format!("click ended before cancellation: {result:?}").into());
+        }
+        result = wait_for_visibility("visible") => result?,
+    }
+    wait_for_visibility("hidden").await?;
+    run.close_page(&page).await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "needs BrowserOS with CDP on BROWSEROS_CDP_PORT"]
 async fn tests_that_a_click_dropped_mid_burst_disarms_releases_and_restores_the_lease() -> TestResult
 {
     let run = LiveRun::connect().await?.without_activation();

@@ -17,9 +17,10 @@
 //! together under one tokio mutex, so the on and off messages leave in the order the count
 //! moved and a release can never turn emulation off under an op that just acquired it.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use browseros_core::{CoreError, ProtocolSession};
+use browseros_core::{CoreError, ProtocolSession, SessionId};
 use serde_json::{Value, json};
 use tokio::runtime::Handle;
 use tokio::sync::Mutex;
@@ -31,7 +32,52 @@ use crate::{ErrorCode, PlaywrightError};
 /// One tab's focus emulation holders. Lives in the tab's `PageState`.
 #[derive(Debug, Default)]
 pub(crate) struct FocusLease {
-    holders: Mutex<u32>,
+    state: Mutex<LeaseState>,
+}
+
+/// Each out-of-process frame has its own focus state. Record only sessions reached
+/// during input and pin them to their socket so cleanup cannot affect a new connection.
+#[derive(Debug, Default)]
+struct LeaseState {
+    holders: u32,
+    sessions: HashMap<Option<SessionId>, BorrowedRenderer>,
+}
+
+/// An interrupted enable may have reached the renderer. It still needs cleanup,
+/// but another holder must retry before relying on the setting.
+#[derive(Debug)]
+struct BorrowedRenderer {
+    cleanup: ProtocolSession,
+    enabled: bool,
+}
+
+impl LeaseState {
+    async fn include(&mut self, session: &ProtocolSession) -> Result<(), CoreError> {
+        if self.holders == 0 {
+            return Ok(());
+        }
+        let endpoint = session.at_connection_epoch();
+        let renderer = self
+            .sessions
+            .entry(session.session_id().cloned())
+            .or_insert_with(|| BorrowedRenderer {
+                // A page can move out of the op's scope before its guard drops. Only
+                // the idempotent restore may use this endpoint after that move.
+                cleanup: endpoint.cancellation_endpoint(),
+                enabled: false,
+            });
+        if renderer.enabled {
+            return Ok(());
+        }
+        endpoint
+            .send::<_, Value>(
+                "Emulation.setFocusEmulationEnabled",
+                json!({"enabled": true}),
+            )
+            .await?;
+        renderer.enabled = true;
+        Ok(())
+    }
 }
 
 /// One op's hold on its tab's focus emulation. Dropping it releases the hold on every exit:
@@ -40,8 +86,6 @@ pub(crate) struct FocusLease {
 #[derive(Debug)]
 pub(crate) struct FocusLeaseGuard {
     lease: Arc<FocusLease>,
-    /// The tab's root session, where emulation is set.
-    session: ProtocolSession,
 }
 
 impl FocusLease {
@@ -56,24 +100,25 @@ impl FocusLease {
         self: &Arc<Self>,
         session: &ProtocolSession,
     ) -> Result<FocusLeaseGuard, CoreError> {
-        let mut holders = self.holders.lock().await;
-        *holders += 1;
+        let mut state = self.state.lock().await;
+        state.holders += 1;
         // Counted before the call: if the call fails, or this future is dropped while it is in
         // flight, the guard's release turns emulation off again instead of leaving it on.
         let guard = FocusLeaseGuard {
             lease: Arc::clone(self),
-            session: session.clone(),
         };
-        if *holders == 1 {
-            session
-                .send::<_, Value>(
-                    "Emulation.setFocusEmulationEnabled",
-                    json!({ "enabled": true }),
-                )
-                .await?;
-        }
-        drop(holders);
+        state.include(session).await?;
         Ok(guard)
+    }
+
+    /// An input op can discover another renderer on each retry. Serialize its
+    /// acquisition with the final release, including the case where release won.
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "a concurrent last release must send disable after this child's enable"
+    )]
+    pub(crate) async fn include_child(&self, session: &ProtocolSession) -> Result<(), CoreError> {
+        self.state.lock().await.include(session).await
     }
 }
 
@@ -83,11 +128,11 @@ pub(crate) async fn lease(
     scope: &OpScope<'_>,
     page: &OpPage<'_>,
 ) -> Result<Option<FocusLeaseGuard>, PlaywrightError> {
-    if scope.view().is_agent_created(page.core_page()).await {
+    let Some(lease) = page.state().focus() else {
         return Ok(None);
-    }
+    };
     let root = page.root_session();
-    match scope.within(page.state().focus().acquire(&root)).await {
+    match scope.within(lease.acquire(&root)).await {
         Ok(Ok(guard)) => Ok(Some(guard)),
         Ok(Err(error)) => Err(scope.core_error(&error)),
         Err(_expired) => Err(scope.timed_out(ErrorCode::NoMatch)),
@@ -102,8 +147,7 @@ impl Drop for FocusLeaseGuard {
             return;
         };
         let lease = Arc::clone(&self.lease);
-        let session = self.session.clone();
-        drop(runtime.spawn(release(lease, session)));
+        drop(runtime.spawn(release(lease)));
     }
 }
 
@@ -111,17 +155,20 @@ impl Drop for FocusLeaseGuard {
     clippy::await_holding_invalid_type,
     reason = "the count and the CDP setting change together; see FocusLease::acquire"
 )]
-async fn release(lease: Arc<FocusLease>, session: ProtocolSession) {
-    let mut holders = lease.holders.lock().await;
-    *holders = holders.saturating_sub(1);
-    if *holders == 0 {
-        // Best effort: a tab that closed has nothing left to restore.
-        let _restored = session
-            .send::<_, Value>(
-                "Emulation.setFocusEmulationEnabled",
-                json!({ "enabled": false }),
-            )
-            .await;
+async fn release(lease: Arc<FocusLease>) {
+    let mut state = lease.state.lock().await;
+    state.holders = state.holders.saturating_sub(1);
+    if state.holders == 0 {
+        // Restore even if a child navigated away while the operation was in flight.
+        for (_, renderer) in state.sessions.drain() {
+            let _restored = renderer
+                .cleanup
+                .send::<_, Value>(
+                    "Emulation.setFocusEmulationEnabled",
+                    json!({ "enabled": false }),
+                )
+                .await;
+        }
     }
 }
 

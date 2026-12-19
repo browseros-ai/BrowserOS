@@ -15,7 +15,6 @@ run is unavailable: the Playwright engine has not been started.
 - neo.listProfiles() → { profiles }. Use browserProfileId for a saved profile and browserContextId for a loaded profile. Profiles need the Ultrafast plan and a browser that supports them; otherwise the call fails with nothing sent, and you tell the user that profile is unavailable.
 - neo.loadProfile(browserProfileId) → { profile }. The loaded profile.browserContextId expires on restart. Same plan and browser requirement as neo.listProfiles.
 - neo.recentHistory({ maxResults? }) → { entries }. Read recent browsing history.
-- neo.focusTab(page) selects your Page in its window.
 - neo.activeTab() → { tab }. Match tab.tabId to page.tabId.
 - neo.saveSkill({ name, description, steps?, learnedNotes?, site? }) → string. Save a repeatable task, or update one by saving again under the same name. Use lowercase letters, digits and hyphens in the name. steps and learnedNotes are arrays of strings; write the Playwright calls you actually used into steps. The save is done when the reply starts 'saved skill'. Return the reply: it can carry a brief for one more save.
 - neo.runSkill({ name, inputs? }) → { status, ... }. Ultrafast: replay a saved skill's verified flow with new inputs, with no page reading by you. Try it first for a saved skill. done: report output. needs_agent: the flow stopped at a step, so follow next from the page it names; a write with effects.committed true is done, and one marked unknown is unconfirmed, so read the page before repeating it. refused: nothing ran, so follow next; for needs_consent ask the user its question first. To create a flow, save the skill's steps under its name first, then follow the brief that save returns and save again with { name, flow, inputs, output, effects, examples }; it is done when the reply says verified.
@@ -31,7 +30,8 @@ The run description is the manual: the look-act loop, waits, errors, tasks and o
 The browseros-neo skill, when your client has it, is the operating guide for choosing a method, reading a hand-back, rewriting a saved skill and recovering.
 
 Name the work before its first page call, so the user can follow it: const task = await neo.createTask('research notes'); const page = await task.newPage(); await page.goto('https://example.com'); return { taskId: task.id, tabId: page.tabId };
-Later runs continue in that task. Keep task.id, and select the task with await neo.task(id) after a reconnect, or at the top of each run when you work in more than one.
+Later runs continue in that task. Keep task.id. Call await neo.task(id) after reconnecting or at the start of each run when using multiple tasks.
+Work in the background. Focus fields as needed. Leave tab and window selection to the user. For known PDF URLs, avoid popups with `const pdf = await context.newPage(); await pdf.goto(url)`.
 Leave tabs you did not open as you found them unless asked to change them, and preserve useful pages when the task ends.
 
 Tabs are grouped as <client>/<task>. A group your script makes is left as it is, and its cleanup is the script's.

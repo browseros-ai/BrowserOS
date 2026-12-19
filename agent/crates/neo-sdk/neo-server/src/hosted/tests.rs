@@ -72,6 +72,16 @@ async fn embed(dir: &TempDir, fake: Arc<FakeCdp>) -> Result<EmbeddedEngine, Box<
     .await?)
 }
 
+async fn wait_for_browser(engine: &EmbeddedEngine) -> Result<(), Box<dyn Error>> {
+    time::timeout(Duration::from_secs(10), async {
+        while engine.ready().is_err() {
+            time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn embedded_closes_before_the_first_connection() -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
@@ -79,6 +89,40 @@ async fn embedded_closes_before_the_first_connection() -> Result<(), Box<dyn Err
     fake.set_reachable(false);
     let engine = embed(&dir, fake).await?;
     assert!(engine.ready().is_err());
+    engine.close().await?;
+    Ok(())
+}
+
+/// Native selection alone would miss a switch followed by a restore. The embedded
+/// engine must never ask for activation, even while dispatching real input.
+#[tokio::test]
+async fn embedded_input_does_not_request_activation() -> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let fake = FakeCdp::new();
+    let engine = embed(&dir, Arc::clone(&fake)).await?;
+    wait_for_browser(&engine).await?;
+    let code = "const p = await context.newPage(); await p.keyboard.press('PageDown'); return true";
+    let reply = engine
+        .run(
+            serde_json::from_value(json!({"code": code}))?,
+            None,
+            Value::Null,
+            WithheldFeatures::none(),
+        )
+        .await?;
+    assert_eq!(reply.structured_content, Some(json!({"value":true})));
+    assert!(
+        fake.count("Input.dispatchKeyEvent") > 0,
+        "input reached the browser"
+    );
+    for method in [
+        "Browser.activateTab",
+        "Browser.activateWindow",
+        "Page.bringToFront",
+        "Target.activateTarget",
+    ] {
+        assert_eq!(fake.count(method), 0, "desktop input requested {method}");
+    }
     engine.close().await?;
     Ok(())
 }
@@ -91,12 +135,7 @@ async fn embedded_takeover_refuses_writes_until_the_last_holder_leaves()
     let tab = fake.open_tab("https://example.test/", "owner");
     let other = fake.open_tab("https://other.test/", "agent");
     let engine = embed(&dir, fake).await?;
-    time::timeout(Duration::from_secs(10), async {
-        while engine.ready().is_err() {
-            time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await?;
+    wait_for_browser(&engine).await?;
     let close = async |tab: TabId| -> Result<Value, Box<dyn Error>> {
         let code = format!(
             "try {{ await context.pages().find(p => p.tabId === {}).close(); return 'closed' }} \
@@ -161,12 +200,7 @@ async fn embedded_discovers_offline_and_preserves_host_metadata() -> Result<(), 
     let content = offline.structured_content.ok_or("missing offline error")?;
     assert_eq!(content["error"]["code"], "browser_unavailable");
     fake.set_reachable(true);
-    time::timeout(Duration::from_secs(10), async {
-        while engine.ready().is_err() {
-            time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await?;
+    wait_for_browser(&engine).await?;
     assert_eq!(engine.tool(), tool);
     let reply = call().await?;
     assert_eq!(reply.structured_content, Some(json!({"value":42})));
@@ -886,12 +920,7 @@ async fn callbacks_with(
             BrowserLink::start_with(native, tabs, move || future::ready(fake.connect()))
         },
     ).await?;
-    time::timeout(Duration::from_secs(10), async {
-        while engine.ready().is_err() {
-            time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await?;
+    wait_for_browser(&engine).await?;
     Ok(engine)
 }
 
