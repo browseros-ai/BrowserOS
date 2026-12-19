@@ -12,7 +12,66 @@ import type { Root } from 'react-dom/client'
 import { StepLogDialog } from '@/components/audit/StepLogDialog'
 import { describeSteps } from '@/lib/step-sentences'
 import { type ToolDispatchRow, useRunSource } from '@/modules/api/audit.hooks'
+import { apiClientForBaseUrl } from '@/modules/api/client'
 import { TaskSteps } from './TaskSteps'
+
+const originalFetch = globalThis.fetch
+
+function createSessionSummary(
+  sessionId: string,
+  dispatches: readonly ToolDispatchRow[],
+) {
+  return {
+    sessionId,
+    slug: 'agent',
+    label: 'Agent',
+    name: `Task ${sessionId}`,
+    startedAt: 0,
+    durationMs: 2_000,
+    dispatchCount: dispatches.length,
+    toolSequence: dispatches.map((row) => row.toolName),
+    status: 'done' as const,
+    errorCount: 0,
+  }
+}
+
+async function flushQueries(ticks = 6) {
+  for (let i = 0; i < ticks; i += 1) {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+  }
+}
+
+function mockTransport(
+  handler: (url: URL, init?: RequestInit) => Response | Promise<Response>,
+) {
+  // Invalidate the cached client so the next apiClient() binds to this test's fetch.
+  apiClientForBaseUrl('http://127.0.0.1:1')
+  const requests: { path: string; credentials?: RequestCredentials }[] = []
+  const mockedFetch = Object.assign(
+    async (
+      input: Parameters<typeof globalThis.fetch>[0],
+      init?: Parameters<typeof globalThis.fetch>[1],
+    ): Promise<Response> => {
+      const url = new URL(
+        typeof input === 'string'
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url,
+      )
+      requests.push({
+        path: url.pathname,
+        credentials: init?.credentials,
+      })
+      return handler(url, init)
+    },
+    { preconnect: originalFetch.preconnect },
+  )
+  globalThis.fetch = mockedFetch
+  return requests
+}
 
 const globalDescriptors = new Map(
   [
@@ -64,9 +123,19 @@ beforeEach(async () => {
     writable: true,
     value: true,
   })
+  Object.defineProperty(dom.window, 'location', {
+    configurable: true,
+    writable: true,
+    value: { search: '' },
+  })
   // linkedom lays nothing out, so it has no scrolling; the list scrolls to the current step.
   Object.defineProperty(dom.window.HTMLElement.prototype, 'scrollTo', {
     configurable: true,
+    value: () => undefined,
+  })
+  Object.defineProperty(dom.window.HTMLElement.prototype, 'scrollIntoView', {
+    configurable: true,
+    writable: true,
     value: () => undefined,
   })
   container = dom.document.getElementById('root') as unknown as HTMLElement
@@ -76,6 +145,8 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await act(async () => root.unmount())
+  globalThis.fetch = originalFetch
+  apiClientForBaseUrl('http://127.0.0.1:1')
   for (const [name, descriptor] of globalDescriptors) {
     if (descriptor) Object.defineProperty(globalThis, name, descriptor)
     else Reflect.deleteProperty(globalThis, name)
@@ -384,5 +455,626 @@ describe('TaskSteps with catalog scripts', () => {
     ])
 
     expect(rows()).toEqual(['Read shop.example.com0:01'])
+  })
+})
+
+describe('StepLogDialog SDK child links, copy labels, errors, and state reset', () => {
+  it('links interleaved SDK children to their exact parent run without showing placeholder arrays', async () => {
+    const sessionId = 'sess-interleaved'
+    const scriptA = '  const label = "café — <ok>"\n  await page.click("#a")\n'
+    const scriptB = 'await page.click("#b")\n'
+    const copies: string[] = []
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: async (text: string) => copies.push(text) },
+    })
+
+    const dispatches: ToolDispatchRow[] = [
+      {
+        ...call('run', 1_000, {
+          args: { code: '[redacted]' },
+          meta: { isError: false, sdkRunId: 'sdk-a' },
+          durationMs: 300,
+        }),
+        dispatchId: 100,
+        sessionId,
+        dispatchKey: 'run-a',
+        url: undefined,
+      },
+      {
+        ...call('input.click', 1_050, {
+          meta: { cancelled: false, isError: false, siteHost: 'alpha.test' },
+          durationMs: 45,
+        }),
+        dispatchId: 101,
+        sessionId,
+        parentDispatchId: 'run-a',
+        argsJson: '["[redacted]"]',
+        url: undefined,
+      },
+      {
+        ...call('input.fill', 1_100, {
+          meta: { cancelled: false, isError: false, siteHost: 'alpha.test' },
+          durationMs: 30,
+        }),
+        dispatchId: 102,
+        sessionId,
+        parentDispatchId: 'run-a',
+        argsJson: '["[redacted]"]',
+        url: undefined,
+      },
+      {
+        ...call('run', 2_000, {
+          args: { code: '[redacted]' },
+          meta: { isError: false, sdkRunId: 'sdk-b' },
+          durationMs: 420,
+        }),
+        dispatchId: 200,
+        sessionId,
+        dispatchKey: 'run-b',
+        url: undefined,
+      },
+      {
+        ...call('read', 2_040, {
+          meta: { cancelled: false, isError: false, siteHost: 'beta.test' },
+          durationMs: 25,
+        }),
+        dispatchId: 201,
+        sessionId,
+        parentDispatchId: 'run-b',
+        argsJson: '["[redacted]"]',
+        url: undefined,
+      },
+      {
+        ...call('input.click', 2_080, {
+          meta: { cancelled: false, isError: false, siteHost: 'beta.test' },
+          durationMs: 40,
+        }),
+        dispatchId: 202,
+        sessionId,
+        parentDispatchId: 'run-b',
+        argsJson: '["[redacted]"]',
+        url: undefined,
+      },
+      {
+        ...call('screenshot', 2_120, {
+          meta: { cancelled: false, isError: false, siteHost: 'beta.test' },
+          durationMs: 18,
+        }),
+        dispatchId: 203,
+        sessionId,
+        parentDispatchId: 'run-b',
+        argsJson: '["[redacted]"]',
+        url: undefined,
+      },
+    ]
+
+    const requests = mockTransport((url) => {
+      if (url.pathname === `/api/v1/sessions/${sessionId}/run-source/100`) {
+        return new Response(JSON.stringify(scriptA), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      if (url.pathname === `/api/v1/sessions/${sessionId}/run-source/200`) {
+        return new Response(JSON.stringify(scriptB), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      return new Response(
+        JSON.stringify({ code: 'not_found', message: 'missing' }),
+        {
+          status: 404,
+          headers: { 'Content-Type': 'application/json' },
+        },
+      )
+    })
+
+    const scrolled: HTMLElement[] = []
+    Object.defineProperty(globalThis.HTMLElement.prototype, 'scrollIntoView', {
+      configurable: true,
+      writable: true,
+      value(this: HTMLElement) {
+        scrolled.push(this)
+      },
+    })
+
+    const client = new QueryClient()
+    await act(async () =>
+      root.render(
+        <QueryClientProvider client={client}>
+          <StepLogDialog
+            session={createSessionSummary(sessionId, dispatches)}
+            dispatches={dispatches}
+          />
+        </QueryClientProvider>,
+      ),
+    )
+
+    expect(requests).toEqual([])
+    await click(button('Show the full step log'))
+    await flushQueries()
+    expect(requests).toEqual([])
+
+    const dialog = document.querySelector('[role="dialog"]') as HTMLElement
+    expect(dialog.classList.contains('ph-no-capture')).toBe(true)
+    expect(dialog.textContent).toContain('Scripts · 2')
+
+    const triggers = Array.from(
+      dialog.querySelectorAll<HTMLButtonElement>(
+        '[data-slot="collapsible-trigger"]',
+      ),
+    )
+    // Expand children: input.click (index 5 -> 202), read (index 4 -> 201), screenshot (index 6 -> 203), input.fill (index 2 -> 102)
+    await click(triggers[5])
+    await click(triggers[4])
+    await click(triggers[6])
+    await click(triggers[2])
+    await flushQueries()
+
+    // Expanding any number of SDK children makes zero script fetches.
+    expect(requests).toEqual([])
+    // Raw placeholder array is never printed inside expanded SDK child JSON blocks.
+    expect(dialog.textContent).not.toContain('"[redacted]"')
+    expect(dialog.textContent).toContain('beta.test')
+
+    // Child metadata copy button is labeled Copy details (not Copy code) and copies only metadata.
+    const detailsCopyButtons = Array.from(
+      dialog.querySelectorAll<HTMLButtonElement>('[aria-label="Copy details"]'),
+    )
+    expect(detailsCopyButtons.length).toBeGreaterThan(0)
+    expect(dialog.querySelector('[aria-label="Copy code"]')).toBeNull()
+    await click(detailsCopyButtons[0])
+    expect(copies[0]).toContain('"siteHost"')
+    expect(copies[0]).not.toContain('[redacted]')
+
+    // Jump from child 202 (input.click under run-b) to parent 200.
+    const childB2Region = triggers[5].closest(
+      '[data-slot="collapsible"]',
+    ) as HTMLElement
+    const jumpFromB2 = Array.from(
+      childB2Region.querySelectorAll('button'),
+    ).find((b) => b.textContent?.includes('View run script'))
+    expect(jumpFromB2).toBeDefined()
+    await click(jumpFromB2)
+    await flushQueries()
+
+    expect(requests).toEqual([
+      {
+        path: `/api/v1/sessions/${sessionId}/run-source/200`,
+        credentials: 'omit',
+      },
+    ])
+    expect(triggers[3].getAttribute('aria-expanded')).toBe('true')
+    expect(triggers[0].getAttribute('aria-expanded')).toBe('false')
+    expect(document.activeElement).toBe(triggers[3])
+    expect(scrolled).toContain(triggers[3])
+    expect(dialog.textContent).toContain('await page.click("#b")')
+
+    // Jump again from hidden screenshot child 203 while parent 200 is already open: keeps open and refocuses parent 200.
+    scrolled.length = 0
+    const childB3Region = triggers[6].closest(
+      '[data-slot="collapsible"]',
+    ) as HTMLElement
+    const jumpFromB3 = Array.from(
+      childB3Region.querySelectorAll('button'),
+    ).find((b) => b.textContent?.includes('View run script'))
+    await click(jumpFromB3)
+    await flushQueries()
+    expect(triggers[3].getAttribute('aria-expanded')).toBe('true')
+    expect(document.activeElement).toBe(triggers[3])
+    expect(scrolled).toContain(triggers[3])
+    expect(requests).toHaveLength(1)
+
+    // Jump from child 102 (input.fill under run-a) to parent 100 and copy exact Unicode/whitespace script.
+    const childA2Region = triggers[2].closest(
+      '[data-slot="collapsible"]',
+    ) as HTMLElement
+    const jumpFromA2 = Array.from(
+      childA2Region.querySelectorAll('button'),
+    ).find((b) => b.textContent?.includes('View run script'))
+    await click(jumpFromA2)
+    await flushQueries()
+
+    expect(requests.map((r) => r.path)).toEqual([
+      `/api/v1/sessions/${sessionId}/run-source/200`,
+      `/api/v1/sessions/${sessionId}/run-source/100`,
+    ])
+    expect(triggers[0].getAttribute('aria-expanded')).toBe('true')
+    expect(document.activeElement).toBe(triggers[0])
+    const parentARegion = triggers[0].closest(
+      '[data-slot="collapsible"]',
+    ) as HTMLElement
+    const copyScriptA = parentARegion.querySelector<HTMLButtonElement>(
+      '[aria-label="Copy script"]',
+    )
+    expect(copyScriptA).not.toBeNull()
+    await click(copyScriptA ?? undefined)
+    expect(copies[1]).toBe(scriptA)
+
+    // Copy all stays redacted and omits script bodies.
+    const copyAll = Array.from(dialog.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Copy all'),
+    )
+    await click(copyAll)
+    expect(copies[2]).toContain('{"code":"[redacted]"}')
+    expect(copies[2]).toContain('["[redacted]"]')
+    expect(copies[2]).not.toContain('café')
+    expect(copies[2]).not.toContain('#b')
+  })
+
+  it('handles missing/duplicate parents without guessing and preserves real catalog arrays', async () => {
+    const sessionId = 'sess-edge'
+    const dispatches: ToolDispatchRow[] = [
+      {
+        ...call('input.click', 1_000, {
+          meta: { cancelled: false, isError: false, siteHost: 'orphan.test' },
+        }),
+        dispatchId: 301,
+        sessionId,
+        parentDispatchId: 'missing-parent',
+        argsJson: '["[redacted]"]',
+        url: undefined,
+      },
+      {
+        ...call('run', 2_000, {
+          args: { code: '[redacted]' },
+          meta: { isError: false, sdkRunId: 'dup-1' },
+        }),
+        dispatchId: 302,
+        sessionId,
+        dispatchKey: 'dup-key',
+        url: undefined,
+      },
+      {
+        ...call('run', 2_010, {
+          args: { code: '[redacted]' },
+          meta: { isError: false, sdkRunId: 'dup-2' },
+        }),
+        dispatchId: 303,
+        sessionId,
+        dispatchKey: 'dup-key',
+        url: undefined,
+      },
+      {
+        ...call('input.click', 2_020, {
+          meta: { cancelled: false, isError: false, siteHost: 'dup.test' },
+        }),
+        dispatchId: 304,
+        sessionId,
+        parentDispatchId: 'dup-key',
+        argsJson: '["[redacted]"]',
+        url: undefined,
+      },
+      {
+        ...call('run', 2_500, {
+          args: { code: '[redacted]' },
+          meta: { isError: false, sdkRunId: 'other-sess' },
+        }),
+        dispatchId: 305,
+        sessionId: 'other-session',
+        dispatchKey: 'cross-key',
+        url: undefined,
+      },
+      {
+        ...call('input.click', 2_510, {
+          meta: { cancelled: false, isError: false, siteHost: 'cross.test' },
+        }),
+        dispatchId: 306,
+        sessionId,
+        parentDispatchId: 'cross-key',
+        argsJson: '["[redacted]"]',
+        url: undefined,
+      },
+      {
+        ...call('input.click', 3_000, {
+          meta: { isError: false },
+        }),
+        dispatchId: 307,
+        sessionId,
+        parentDispatchId: 'catalog-run',
+        argsJson: '[3,"e12"]',
+        url: undefined,
+      },
+      {
+        ...call('input.fill', 3_010, {
+          meta: { isError: false },
+        }),
+        dispatchId: 308,
+        sessionId,
+        parentDispatchId: 'catalog-run',
+        argsJson: '["Payments.fillCard","[redacted]"]',
+        url: undefined,
+      },
+    ]
+
+    const requests = mockTransport(
+      () =>
+        new Response('null', {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+    )
+
+    const client = new QueryClient()
+    await act(async () =>
+      root.render(
+        <QueryClientProvider client={client}>
+          <StepLogDialog
+            session={createSessionSummary(sessionId, dispatches)}
+            dispatches={dispatches}
+          />
+        </QueryClientProvider>,
+      ),
+    )
+
+    await click(button('Show the full step log'))
+    const dialog = document.querySelector('[role="dialog"]') as HTMLElement
+    const triggers = Array.from(
+      dialog.querySelectorAll<HTMLButtonElement>(
+        '[data-slot="collapsible-trigger"]',
+      ),
+    )
+
+    // Expand missing parent child (0), duplicate parent child (3), cross-session child (5), catalog real args (6), partial redacted args (7).
+    await click(triggers[0])
+    await click(triggers[3])
+    await click(triggers[5])
+    await click(triggers[6])
+    await click(triggers[7])
+    await flushQueries()
+
+    expect(requests).toEqual([])
+
+    const orphanRegion = triggers[0].closest(
+      '[data-slot="collapsible"]',
+    ) as HTMLElement
+    expect(orphanRegion.textContent).not.toContain('View run script')
+    expect(orphanRegion.textContent).not.toContain('"[redacted]"')
+    expect(orphanRegion.textContent).toContain('orphan.test')
+
+    const dupRegion = triggers[3].closest(
+      '[data-slot="collapsible"]',
+    ) as HTMLElement
+    expect(dupRegion.textContent).not.toContain('View run script')
+    expect(dupRegion.textContent).not.toContain('"[redacted]"')
+    expect(dupRegion.textContent).toContain('dup.test')
+
+    const crossRegion = triggers[5].closest(
+      '[data-slot="collapsible"]',
+    ) as HTMLElement
+    expect(crossRegion.textContent).not.toContain('View run script')
+    expect(crossRegion.textContent).not.toContain('"[redacted]"')
+    expect(crossRegion.textContent).toContain('cross.test')
+
+    const catalogRegion = triggers[6].closest(
+      '[data-slot="collapsible"]',
+    ) as HTMLElement
+    expect(catalogRegion.textContent).toContain('"e12"')
+
+    const partialRegion = triggers[7].closest(
+      '[data-slot="collapsible"]',
+    ) as HTMLElement
+    expect(partialRegion.textContent).toContain('"Payments.fillCard"')
+    expect(partialRegion.textContent).toContain('"[redacted]"')
+  })
+
+  it('distinguishes 200 null, 403, and 404 responses and retries on click', async () => {
+    const sessionId = 'sess-errors'
+    const dispatches: ToolDispatchRow[] = [
+      {
+        ...call('run', 1_000, {
+          args: { code: '[redacted]' },
+          meta: { sdkRunId: 'r-null' },
+        }),
+        dispatchId: 401,
+        sessionId,
+        dispatchKey: 'r-null',
+      },
+      {
+        ...call('run', 2_000, {
+          args: { code: '[redacted]' },
+          meta: { sdkRunId: 'r-403' },
+        }),
+        dispatchId: 402,
+        sessionId,
+        dispatchKey: 'r-403',
+      },
+      {
+        ...call('run', 3_000, {
+          args: { code: '[redacted]' },
+          meta: { sdkRunId: 'r-404' },
+        }),
+        dispatchId: 403,
+        sessionId,
+        dispatchKey: 'r-404',
+      },
+    ]
+
+    let attempts404 = 0
+    mockTransport((url) => {
+      if (url.pathname.endsWith('/401')) {
+        return new Response('null', {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      if (url.pathname.endsWith('/402')) {
+        return new Response(
+          JSON.stringify({ code: 'forbidden', message: 'restricted' }),
+          { status: 403, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      if (url.pathname.endsWith('/403')) {
+        attempts404 += 1
+        if (attempts404 === 1) {
+          return new Response(
+            JSON.stringify({ code: 'not_found', message: 'missing route' }),
+            { status: 404, headers: { 'Content-Type': 'application/json' } },
+          )
+        }
+        return new Response(JSON.stringify('await page.reload()'), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      return new Response('null', { status: 200 })
+    })
+
+    const client = new QueryClient()
+    await act(async () =>
+      root.render(
+        <QueryClientProvider client={client}>
+          <StepLogDialog
+            session={createSessionSummary(sessionId, dispatches)}
+            dispatches={dispatches}
+          />
+        </QueryClientProvider>,
+      ),
+    )
+
+    await click(button('Show the full step log'))
+    const dialog = document.querySelector('[role="dialog"]') as HTMLElement
+    const triggers = Array.from(
+      dialog.querySelectorAll<HTMLButtonElement>(
+        '[data-slot="collapsible-trigger"]',
+      ),
+    )
+
+    await click(triggers[0])
+    await click(triggers[1])
+    await click(triggers[2])
+    await flushQueries()
+
+    const nullRegion = triggers[0].closest(
+      '[data-slot="collapsible"]',
+    ) as HTMLElement
+    expect(nullRegion.textContent).toContain('Script source was not saved')
+    expect(nullRegion.textContent).not.toContain('Retry')
+
+    const forbiddenRegion = triggers[1].closest(
+      '[data-slot="collapsible"]',
+    ) as HTMLElement
+    expect(forbiddenRegion.textContent).toContain('local')
+    expect(forbiddenRegion.textContent).toContain('Retry')
+
+    const missingRouteRegion = triggers[2].closest(
+      '[data-slot="collapsible"]',
+    ) as HTMLElement
+    expect(missingRouteRegion.textContent).toMatch(/server|version|restart/i)
+    const retryButton = Array.from(
+      missingRouteRegion.querySelectorAll('button'),
+    ).find((b) => b.textContent?.trim() === 'Retry')
+    expect(retryButton).toBeDefined()
+    await click(retryButton)
+    await flushQueries()
+
+    expect(attempts404).toBe(2)
+    expect(missingRouteRegion.textContent).toContain('await page.reload()')
+  })
+
+  it('clears expanded rows and script text on modal close and session switch without refetching', async () => {
+    const dispatchesA: ToolDispatchRow[] = [
+      {
+        ...call('run', 1_000, {
+          args: { code: '[redacted]' },
+          meta: { sdkRunId: 'a' },
+        }),
+        dispatchId: 500,
+        sessionId: 'session-A',
+        dispatchKey: 'run-a',
+      },
+    ]
+    const dispatchesB: ToolDispatchRow[] = [
+      {
+        ...call('run', 1_000, {
+          args: { code: '[redacted]' },
+          meta: { sdkRunId: 'b' },
+        }),
+        dispatchId: 500,
+        sessionId: 'session-B',
+        dispatchKey: 'run-b',
+      },
+    ]
+
+    const requests = mockTransport((url) => {
+      if (url.pathname === '/api/v1/sessions/session-A/run-source/500') {
+        return new Response(
+          JSON.stringify('const secretA = "session-A-only"'),
+          {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          },
+        )
+      }
+      return new Response(JSON.stringify('const secretB = "session-B-only"'), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    })
+
+    const client = new QueryClient()
+    const renderFor = async (sessionId: string, rows: ToolDispatchRow[]) => {
+      await act(async () =>
+        root.render(
+          <QueryClientProvider client={client}>
+            <StepLogDialog
+              session={createSessionSummary(sessionId, rows)}
+              dispatches={rows}
+            />
+          </QueryClientProvider>,
+        ),
+      )
+    }
+
+    await renderFor('session-A', dispatchesA)
+    await click(button('Show the full step log'))
+    let dialog = document.querySelector('[role="dialog"]') as HTMLElement
+    let trigger = dialog.querySelector<HTMLButtonElement>(
+      '[data-slot="collapsible-trigger"]',
+    )
+    await click(trigger ?? undefined)
+    await flushQueries()
+    expect(dialog.textContent).toContain('session-A-only')
+    expect(requests.map((r) => r.path)).toEqual([
+      '/api/v1/sessions/session-A/run-source/500',
+    ])
+
+    // Close modal: script text disappears and reopening does not keep row expanded or refetch.
+    await click(
+      dialog.querySelector<HTMLButtonElement>('[aria-label="Close modal"]') ??
+        undefined,
+    )
+    await flushQueries()
+    expect(document.body.textContent).not.toContain('session-A-only')
+
+    await click(button('Show the full step log'))
+    await flushQueries()
+    dialog = document.querySelector('[role="dialog"]') as HTMLElement
+    trigger = dialog.querySelector<HTMLButtonElement>(
+      '[data-slot="collapsible-trigger"]',
+    )
+    expect(trigger?.getAttribute('aria-expanded')).toBe('false')
+    expect(requests).toHaveLength(1)
+
+    // Re-expand session-A, then switch session prop to session-B (same dispatchId 500):
+    // must clear session-A script immediately and must NOT eagerly fetch session-B.
+    await click(trigger ?? undefined)
+    await flushQueries()
+    expect(dialog.textContent).toContain('session-A-only')
+    expect(requests).toHaveLength(2)
+
+    await renderFor('session-B', dispatchesB)
+    await flushQueries()
+    expect(document.body.textContent).not.toContain('session-A-only')
+    expect(document.body.textContent).not.toContain('session-B-only')
+    expect(requests.some((r) => r.path.includes('session-B'))).toBe(false)
+    const afterSwitchTrigger = document.querySelector<HTMLButtonElement>(
+      '[role="dialog"] [data-slot="collapsible-trigger"]',
+    )
+    if (afterSwitchTrigger) {
+      expect(afterSwitchTrigger.getAttribute('aria-expanded')).toBe('false')
+    }
   })
 })
