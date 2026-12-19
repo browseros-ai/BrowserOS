@@ -4,17 +4,21 @@
 import unittest
 import tempfile
 import hashlib
+import io
 import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 from bos_build.core.context import ArtifactRegistry
+from bos_build.core.planner import preflight
+from bos_build.lib.env import EnvConfig
 from bos_build.release.prepared_resources import PreparedResourcesManifest
 from bos_build.steps.package.evidence import record_package_evidence
 from bos_build.steps.package.linux_packaging import LinuxPackagingError
 from bos_build.steps.storage.upload import (
     _get_artifact_key,
+    UploadModule,
     generate_release_json,
     merge_release_metadata,
     upload_release_artifacts,
@@ -65,6 +69,130 @@ def _upload_ctx(
         get_sparkle_version=lambda: "10000.1.2.3",
         get_release_path=lambda platform: (f"releases/{product_id}/1.2.3/{platform}/"),
     )
+
+
+class _ReleaseStore:
+    exceptions = SimpleNamespace(NoSuchKey=KeyError)
+
+    def __init__(self):
+        self.objects = {}
+        self.writes = []
+        self.race_key = ""
+
+    def list_objects_v2(self, *, Bucket, Prefix, MaxKeys):
+        keys = [k for k in self.objects if k.startswith(Prefix)][:MaxKeys]
+        return {"KeyCount": len(keys), "Contents": [{"Key": k} for k in keys]}
+
+    def get_object(self, *, Bucket, Key):
+        return {"Body": io.BytesIO(self.objects[Key]), "ETag": "existing"}
+
+    def upload_file(self, path, bucket, key):
+        self.put_object(Bucket=bucket, Key=key, Body=Path(path).read_bytes())
+
+    def put_object(self, *, Bucket, Key, Body, IfNoneMatch=None, **kwargs):
+        self.writes.append((Key, IfNoneMatch))
+        if Key == self.race_key:
+            self.objects[Key] = b"other writer"
+        if IfNoneMatch == "*" and Key in self.objects:
+            raise RuntimeError("Precondition failed")
+        self.objects[Key] = Body if isinstance(Body, bytes) else Body.read()
+
+
+class MacOSStagingTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.store = _ReleaseStore()
+        self.enterContext(mock.patch.dict("os.environ", {}, clear=True))
+        self.enterContext(mock.patch("bos_build.steps.storage.upload.IS_MACOS", lambda: True))
+        self.enterContext(mock.patch("bos_build.steps.storage.upload.get_r2_client", return_value=self.store))
+        self.enterContext(mock.patch("bos_build.lib.r2.get_r2_client", return_value=self.store))
+        self.ctx = _upload_ctx(self.root)
+        self.ctx.architecture = "universal"
+        self.ctx.env.browseros_server_resource_version = "0.0.168"
+        self.ctx.env.bundled_product_extension_version = "0.0.161.0"
+        self.ctx.env.onboarding_resource_version = "0.0.2"
+        self.ctx.env.r2_cdn_base_url = EnvConfig().r2_cdn_base_url
+        self.prefix = "releases/browseros/1.2.3/macos/"
+        self.signatures = {}
+        for arch in ("arm64", "x64", "universal"):
+            path = self.root / f"BrowserOS_v1.2.3_{arch}.dmg"
+            path.write_bytes(arch.encode())
+            record_package_evidence(self.ctx, path)
+            self.signatures[path.name] = ("signature", len(arch))
+        self.ctx.artifact_registry.add("sparkle_signatures", self.signatures)
+
+    def test_stages_only_fresh_objects_and_one_complete_https_receipt_last(self):
+        self.store.objects["releases/browserclaw/1.2.3/macos/release.json"] = b"neo"
+        self.store.objects["releases/browseros/1.2.3/linux/release.json"] = b"sibling"
+        preflight(["upload"], ctx=self.ctx)
+        self.assertFalse(self.store.writes)
+        UploadModule().execute(self.ctx)
+        self.assertEqual(
+            self.store.writes,
+            [(self.prefix + name, "*") for name in [*sorted(self.signatures), "release.json"]],
+        )
+        release = json.loads(self.store.objects[self.prefix + "release.json"])
+        self.assertEqual(release, self.ctx.artifact_registry.get("release_metadata"))
+        self.assertEqual(release["component_versions"]["agent"], "0.0.161.0")
+        self.assertEqual(set(release["artifacts"]), {"arm64", "x64", "universal"})
+        for arch, item in release["artifacts"].items():
+            key = self.prefix + item["filename"]
+            self.assertEqual(item["url"], "https://cdn.browseros.com/" + key)
+            self.assertEqual(self.store.objects[key], arch.encode())
+
+    def test_preflight_and_write_both_refuse_occupied_destinations(self):
+        for prefix in (self.prefix, "releases/1.2.3/macos/"):
+            for name in ("release.json", "BrowserOS_v1.2.3_x64.dmg"):
+                with self.subTest(prefix=prefix, name=name):
+                    self.store.objects = {prefix + name: b"preserve"}
+                    with self.assertRaises(ValueError):
+                        preflight(["upload"], ctx=self.ctx)
+                    with self.assertRaises(ValueError):
+                        UploadModule().execute(self.ctx)
+                    self.assertFalse(self.store.writes)
+                    self.assertEqual(self.store.objects, {prefix + name: b"preserve"})
+
+    def test_unavailable_listing_cannot_establish_freshness(self):
+        with mock.patch.object(self.store, "list_objects_v2", side_effect=PermissionError):
+            with self.assertRaises(ValueError):
+                preflight(["upload"], ctx=self.ctx)
+            self.assertFalse(self.store.writes)
+
+    def test_concurrent_writer_wins_without_replacement(self):
+        for name in ("BrowserOS_v1.2.3_arm64.dmg", "release.json"):
+            with self.subTest(name=name):
+                self.store.objects.clear()
+                self.store.race_key = self.prefix + name
+                with self.assertRaises(RuntimeError):
+                    UploadModule().execute(self.ctx)
+                self.assertEqual(self.store.objects[self.store.race_key], b"other writer")
+                self.assertFalse(self.ctx.artifact_registry.has("release_metadata"))
+
+    def test_partial_image_set_incomplete_signatures_or_invalid_pins_never_upload(self):
+        for error in ("unsigned", "wrong length", "bad pin", "missing"):
+            with self.subTest(error=error):
+                name = "BrowserOS_v1.2.3_universal.dmg"
+                self.signatures[name] = ("signature", len("universal"))
+                self.ctx.env.onboarding_resource_version = "0.0.2"
+                if error == "unsigned":
+                    del self.signatures[name]
+                elif error == "wrong length":
+                    self.signatures[name] = ("signature", 1)
+                elif error == "bad pin":
+                    self.ctx.env.onboarding_resource_version = "latest"
+                else:
+                    (self.root / name).unlink()
+                with self.assertRaises(ValueError):
+                    UploadModule().execute(self.ctx)
+                self.assertFalse(self.store.writes)
+
+    def test_http_override_is_rejected_before_upload(self):
+        self.ctx.env.r2_cdn_base_url = "http://cdn.browseros.com"
+        with self.assertRaises(ValueError):
+            preflight(["upload"], ctx=self.ctx)
+        with self.assertRaises(ValueError):
+            UploadModule().execute(self.ctx)
+        self.assertFalse(self.store.writes)
 
 
 class UploadMetadataTest(unittest.TestCase):

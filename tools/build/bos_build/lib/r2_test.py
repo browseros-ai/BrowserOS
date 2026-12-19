@@ -8,7 +8,7 @@ from unittest import mock
 
 from botocore.exceptions import ClientError
 
-from bos_build.lib.r2 import update_json_in_r2
+from bos_build.lib.r2 import get_release_json, update_json_in_r2
 
 
 class _NoSuchKey(Exception):
@@ -62,6 +62,21 @@ def _merge_artifact(key):
         return merged
 
     return update
+
+
+class ReleaseReceiptTest(unittest.TestCase):
+    def test_only_https_artifact_links_reach_release_consumers(self):
+        env = mock.Mock(r2_bucket="bucket")
+        url = "https://cdn.browseros.com/releases/browseros/1.2.3/macos/file.dmg"
+        artifact = {"url": url}
+        receipt = {"artifacts": {"universal": artifact}}
+        store = _ConditionalStore(receipt)
+        with mock.patch("bos_build.lib.r2.get_r2_client", return_value=store):
+            self.assertEqual(get_release_json("1.2.3", "macos", env), receipt)
+            for invalid in ("http://cdn.browseros.com/file.dmg", "https:///file.dmg"):
+                artifact["url"] = invalid
+                with self.subTest(url=invalid), self.assertRaises(ValueError):
+                    get_release_json("1.2.3", "macos", env)
 
 
 @mock.patch("bos_build.lib.r2.time.sleep", lambda _seconds: None)

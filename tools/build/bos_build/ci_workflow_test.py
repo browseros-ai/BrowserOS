@@ -973,6 +973,33 @@ class ChromiumBuildWorkflowTest(unittest.TestCase):
                 self.assertFalse((new / "apps/linked/node_modules").exists())
                 self.assertEqual((old / ".env").read_text(), "preserve")
 
+    def test_macos_dispatch_validates_the_same_pins_the_build_receives(self):
+        workflow = self.load_workflow("release-macos.yml")
+        triggers = workflow.get("on", workflow.get(True))
+        inputs = triggers["workflow_dispatch"]["inputs"]
+        for key in ("server_version", "extension_version", "onboarding_version"):
+            self.assertIn(key, inputs)
+            self.assertEqual(inputs[key]["type"], "string")
+            self.assertEqual(inputs[key]["default"], "")
+        plan = workflow["jobs"]["plan"]["steps"]
+        pins = next(s for s in plan if s.get("id") == "pins")
+        patches = next(s for s in plan if s.get("id") == "patches")
+        self.assertLess(plan.index(pins), plan.index(patches))
+        self.assertIn("bos_build.scripts.macos_pins", pins["run"])
+        steps = workflow["jobs"]["build"]["steps"]
+        build = next(s for s in steps if s.get("name") == "Build selected products")
+        for product in ("browseros", "browserclaw"):
+            name = f"{product.upper()}_SERVER_RESOURCE_VERSION"
+            self.assertEqual(pins["env"][name], "${{ inputs.server_version }}")
+            self.assertIn(f"products == '{product}' && inputs.server_version", build["env"][name])
+        for name, key in (
+            ("BUNDLED_PRODUCT_EXTENSION_VERSION", "extension_version"),
+            ("ONBOARDING_RESOURCE_VERSION", "onboarding_version"),
+        ):
+            self.assertEqual(pins["env"][name], f"${{{{ inputs.{key} }}}}")
+            self.assertEqual(build["env"][name], pins["env"][name])
+        self.assertIn("updates/extensions/bundled-manifest.xml", build["env"]["BUNDLED_EXTENSIONS_MANIFEST_URL"])
+
     def test_persistent_macos_lane_uses_one_source_build(self):
         workflow = self.load_workflow("release-macos.yml")
         triggers = workflow.get("on", workflow.get(True))

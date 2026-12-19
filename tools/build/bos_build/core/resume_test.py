@@ -6,15 +6,17 @@ import os
 import subprocess
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
 from .context import Context
-from .planner import validate_package_inputs
+from .planner import load_profile, plan_runs, validate_package_inputs
 from .products import get_product_descriptor
 from .resume import (
     ResumeValidationError,
     _context_for_arch,
+    attach_resume_state,
     checkpoint_path,
     make_resume_state,
     validate_resume_before_execution,
@@ -345,6 +347,44 @@ class ResumeCheckpointTest(unittest.TestCase):
 
         with self.assertRaisesRegex(ResumeValidationError, "exact component pins"):
             validate_resume_before_execution([(resumed, ("sign_macos",))])
+
+    def test_fresh_universal_release_requires_exact_pins_before_arm64(self):
+        profile = Path(__file__).parents[1] / "profiles/release-ci.yaml"
+        switches = replace(load_profile(profile).switches, architectures=("universal",))
+        plan = plan_runs(switches, "macos")
+        runs = [
+            (
+                Context(
+                    root_dir=self.browseros.root,
+                    chromium_src=self.chromium.src,
+                    architecture=arch,
+                    plan_architectures=switches.architectures,
+                    build_type="release",
+                ),
+                steps,
+            )
+            for arch, steps in plan
+        ]
+        for override in (
+            {"BROWSEROS_SERVER_RESOURCE_VERSION": ""},
+            {"BUNDLED_PRODUCT_EXTENSION_VERSION": "1.2.3"},
+            {"ONBOARDING_RESOURCE_VERSION": "latest"},
+        ):
+            with self.subTest(override=override), mock.patch.dict(os.environ, override):
+                attach_resume_state(runs, plan, resume_from=None, strict=False)
+                with self.assertRaises(ResumeValidationError):
+                    validate_resume_before_execution(runs)
+
+        attach_resume_state(runs, plan, resume_from=None, strict=False)
+        validate_resume_before_execution(runs)
+        for ctx, _steps in runs:
+            self.assertTrue(ctx.resume_state.enabled)
+            self.assertEqual(
+                ctx.resume_state.candidate["resources"]["component_versions"],
+                {"server": "0.0.138", "agent": "0.0.132.0", "app-onboard": "0.0.36"},
+            )
+        with self.assertRaisesRegex(ResumeValidationError, "checkpoint"):
+            validate_universal_inputs(runs[-1][0], ("arm64", "x64"))
 
     def test_sliced_resume_checkpoint_records_full_plan(self):
         plan = (("x64", ("compile", "sign_macos", "package")),)
