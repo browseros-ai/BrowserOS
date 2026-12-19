@@ -1,4 +1,4 @@
-/** Live CDP overlay rewrite regressions. Run via `bun run test:browser -- bun test crates/browseros-core/tests/agent-overlay-live.test.ts`. */
+/** Live CDP overlay rewrite regressions. Run via `bun run test:browser -- bun test ./crates/browseros-core/tests/agent-overlay.live.ts`. */
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 
@@ -48,7 +48,7 @@ interface CdpResponse {
 async function openTab() {
   if (!cdpPort) {
     throw new Error(
-      'BROWSEROS_CDP_PORT is required; run via bun run test:browser -- bun test crates/browseros-core/tests/agent-overlay-live.test.ts',
+      'BROWSEROS_CDP_PORT is required; run via bun run test:browser -- bun test ./crates/browseros-core/tests/agent-overlay.live.ts',
     )
   }
   const created = (await (
