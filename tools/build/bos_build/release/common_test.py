@@ -1,14 +1,23 @@
 #!/usr/bin/env python3
 """Tests for release common helpers."""
 
+import io
+import json
+import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 from unittest import mock
 
+import requests
+
+from ..core.context import Context
 from ..core.products import get_product_descriptor
 from ..lib.env import EnvConfig
 from . import common
+from .appcast import AppcastModule
 from .common import (
     generate_release_notes,
     generate_appcast_item,
@@ -17,6 +26,10 @@ from .common import (
     list_legacy_versions,
     validate_release_metadata,
 )
+from .download import DownloadModule
+from .github import GithubModule, download_file
+from .list import ListModule
+from .publish import PublishModule
 
 ARTIFACT = {
     "url": "https://cdn.browseros.com/releases/0.31.0/win/BrowserOS_v0.31.0_x64_installer.exe",
@@ -77,6 +90,157 @@ def _release_metadata(
             for key in artifact_keys
         },
     }
+
+
+class ReceiptSelectionTest(unittest.TestCase):
+    def setUp(self):
+        self.ctx = mock.Mock(
+            spec=Context,
+            release_version="0.49.0",
+            product=get_product_descriptor("browserclaw"),
+            github_repo="owner/repo",
+            env=mock.Mock(
+                r2_bucket="bucket", r2_cdn_base_url="https://cdn.browseros.com"
+            ),
+        )
+        self.receipts = {
+            "linux": _release_metadata("linux", {"x64_appimage", "x64_deb"}),
+            "macos": _release_metadata("macos", {"arm64"}),
+            "win": _release_metadata("win", {"x64_installer", "x64_zip"}),
+        }
+        self.receipts["macos"]["artifacts"]["arm64"]["url"] = (
+            "http://cdn.browseros.com/old.dmg"
+        )
+        win = self.receipts["win"]
+        win["sparkle_version"] = "10000.0.49.0"
+        win["artifacts"]["x64_installer"].update(sparkle_signature="sig", size=5)
+        self.reads = []
+
+        def get_object(Bucket, Key):
+            self.reads.append(Key)
+            receipt = self.receipts[Key.split("/")[-2]]
+            return {"Body": io.BytesIO(json.dumps(receipt).encode())}
+
+        self.store = mock.Mock()
+        self.store.get_object.side_effect = get_object
+        self.enterContext(
+            mock.patch("bos_build.lib.r2.get_r2_client", return_value=self.store)
+        )
+
+    def test_download_reads_only_linux_and_follows_only_https_redirects(self):
+        self.receipts["linux"]["artifacts"].pop("x64_appimage")
+        url = "https://cdn.browseros.com/BrowserOS_neo_x64_deb"
+        for scheme in ("https", "http"):
+            redirect = requests.Response()
+            redirect.status_code = 302
+            redirect.url = url
+            redirect.headers["Location"] = f"{scheme}://cdn.browseros.com/redirect"
+            redirect.raw = io.BytesIO(b"")
+            body = requests.Response()
+            body.status_code = 200
+            body.raw = io.BytesIO(b"package")
+            self.reads.clear()
+            with (
+                self.subTest(scheme=scheme),
+                tempfile.TemporaryDirectory() as tmp,
+                mock.patch(
+                    "requests.adapters.HTTPAdapter.send", side_effect=[redirect, body]
+                ) as send,
+            ):
+                cmd = DownloadModule(os_filter="linux", output_dir=Path(tmp))
+                path = Path(tmp) / "0.49.0" / "BrowserOS_neo_x64_deb"
+                if scheme == "https":
+                    cmd.execute(self.ctx)
+                    self.assertEqual(path.read_bytes(), b"package")
+                else:
+                    with self.assertRaises(ValueError):
+                        cmd.execute(self.ctx)
+                    self.assertFalse(path.exists())
+                self.assertEqual(
+                    self.reads, ["releases/browserclaw/0.49.0/linux/release.json"]
+                )
+                self.assertEqual(
+                    [call.args[0].url for call in send.call_args_list],
+                    [url, redirect.headers["Location"]] if scheme == "https" else [url],
+                )
+
+    def test_selected_http_receipt_blocks_requests_and_publication(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch("requests.adapters.HTTPAdapter.send") as send,
+            mock.patch(
+                "bos_build.release.publish.get_r2_client", return_value=self.store
+            ),
+        ):
+            with self.assertRaises(ValueError):
+                DownloadModule(os_filter="macos", output_dir=Path(tmp)).execute(
+                    self.ctx
+                )
+            with self.assertRaises(ValueError):
+                PublishModule(platforms=["macos"]).execute(self.ctx)
+            send.assert_not_called()
+            self.store.copy_object.assert_not_called()
+
+    def test_promotion_reads_only_linux(self):
+        with mock.patch(
+            "bos_build.release.publish.get_r2_client", return_value=self.store
+        ):
+            PublishModule(platforms=["linux"]).execute(self.ctx)
+        self.assertEqual(self.store.copy_object.call_count, 2)
+        self.assertEqual(self.reads, ["releases/browserclaw/0.49.0/linux/release.json"])
+
+    def test_draft_reads_only_linux(self):
+        with (
+            mock.patch(
+                "bos_build.release.github.create_github_release",
+                return_value=(True, "created"),
+            ) as create,
+            mock.patch("bos_build.release.github.verify_github_release_target"),
+            mock.patch(
+                "bos_build.release.github.inspect_github_release",
+                side_effect=subprocess.CalledProcessError(
+                    1, "gh", stderr="release not found"
+                ),
+            ),
+        ):
+            GithubModule(platforms="linux", skip_upload=True).execute(self.ctx)
+        self.assertIn(
+            "https://cdn.browseros.com/BrowserOS_neo_x64_deb", create.call_args.args[3]
+        )
+        self.assertEqual(self.reads, ["releases/browserclaw/0.49.0/linux/release.json"])
+
+    def test_appcast_reads_only_selected_windows_receipt(self):
+        publisher = mock.Mock()
+        AppcastModule(
+            product_id="browserclaw", platforms="windows", publisher=publisher
+        ).execute(self.ctx)
+        self.assertIn(
+            "https://cdn.browseros.com/BrowserOS_neo_x64_installer",
+            publisher.publish.call_args.args[1],
+        )
+        self.assertEqual(self.reads, ["releases/browserclaw/0.49.0/win/release.json"])
+
+    def test_listing_retains_historical_filenames_and_omits_insecure_links(self):
+        lines = []
+        with mock.patch("bos_build.release.list.log_info", side_effect=lines.append):
+            ListModule().execute(self.ctx)
+        output = "\n".join(lines)
+        self.assertIn("BrowserOS_neo_arm64", output)
+        self.assertIn("https://cdn.browseros.com/BrowserOS_neo_x64_deb", output)
+        self.assertNotIn("http://", output)
+
+    def test_http_never_reaches_curl_notes_or_appcast_snippets(self):
+        artifact = self.receipts["macos"]["artifacts"]["arm64"]
+        with mock.patch("subprocess.run") as run:
+            self.assertFalse(download_file(artifact["url"], Path("old.dmg")))
+            run.assert_not_called()
+            self.assertTrue(download_file(ARTIFACT["url"], Path("installer.exe")))
+            command = run.call_args.args[0]
+            self.assertEqual(command[command.index("--proto-redir") + 1], "=https")
+        with self.assertRaises(ValueError):
+            generate_release_notes("0.49.0", self.receipts)
+        with self.assertRaises(ValueError):
+            generate_appcast_item(artifact, "0.49.0", "10000.0.49.0", "")
 
 
 class ReleaseContractTest(unittest.TestCase):

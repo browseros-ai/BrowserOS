@@ -36,6 +36,7 @@ from bos_build.release.lane import LaneManifest
 from bos_build.release.prepared_resources import PreparedResourcesManifest
 from bos_build.steps.package.evidence import record_package_evidence
 from bos_build.steps.package.macos import MacOSPackageModule
+from bos_build.steps.sign.sparkle import SparkleSignModule
 from bos_build.steps.storage.upload import UploadModule
 
 runner = CliRunner()
@@ -505,7 +506,9 @@ class LaneManifestCliTest(unittest.TestCase):
         def run_fixture(runs, **_):
             ctx, steps = runs[0]
             ctx.get_dist_dir = lambda: self.root
-            if steps == ["upload"]:
+            if "upload" in steps:
+                if "sparkle_sign" in steps:
+                    SparkleSignModule().execute(ctx)
                 UploadModule().execute(ctx)
                 return
             ctx.artifact_registry.add("signed_app", ctx.get_app_path())
@@ -517,21 +520,33 @@ class LaneManifestCliTest(unittest.TestCase):
 
         self.execute.side_effect = run_fixture
         args = (
-            "--chromium-src", str(self.root), "--arch", "x64",
+            "--chromium-src", str(self.root),
             "--patch-root", str(self.package.patch_root),
         )
         receipt = self.root / "release.json"
         with (
             mock.patch.dict(os.environ, {"BROWSEROS_DEFER_R2_UPLOAD": "1"}),
+            mock.patch("bos_build.core.resolver.get_platform_arch", return_value="x64"),
+            mock.patch(
+                "bos_build.steps.sign.sparkle.sparkle_sign_file",
+                return_value=("signature", len(b"fixture")),
+            ),
             mock.patch("bos_build.steps.storage.upload.IS_MACOS", return_value=True),
             mock.patch("bos_build.steps.storage.upload.get_r2_client") as client,
         ):
             for product in ("browseros", "browserclaw"):
                 product_args = (*args, "--product", product)
-                built = invoke("--preset", "release", "--no-upload", *product_args)
+                built = invoke(
+                    "--preset", "release", "--no-upload", "--arch", "x64", *product_args
+                )
                 self.assertEqual(built.exit_code, 0, combined(built))
                 self.assertFalse(receipt.exists())
                 retry = invoke("--modules", "upload", *product_args)
+                if product == "browseros":
+                    self.assertEqual(retry.exit_code, 1, combined(retry))
+                    self.assertIn("Sparkle", combined(retry))
+                    self.assertFalse(receipt.exists())
+                    retry = invoke("--modules", "sparkle_sign,upload", *product_args)
                 self.assertEqual(retry.exit_code, 0, combined(retry))
                 self.assertEqual(json.loads(receipt.read_text())["patches_sha"], first)
                 receipt.unlink()
