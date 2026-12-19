@@ -430,7 +430,7 @@ def _registry_entry(name: str, value: Any) -> dict[str, Any] | None:
             "name": name,
             "kind": "sparkle_signatures",
             "value": {
-                str(filename): [str(signature), int(length)]
+                str(filename): [signature, length]
                 for filename, (signature, length) in value.items()
             },
         }
@@ -637,7 +637,17 @@ def _validate_registry_entry(arch: str, step_name: str, entry: Any) -> None:
             step_name,
             str(entry.get("name", "artifact")),
         )
-    elif entry.get("kind") in {"json", "sparkle_signatures", "server_resources"}:
+    elif entry.get("kind") == "sparkle_signatures":
+        signatures = entry.get("value")
+        if not isinstance(signatures, dict) or any(
+            not isinstance(pair, list)
+            or len(pair) != 2
+            or not isinstance(pair[0], str)
+            or type(pair[1]) is not int
+            for pair in signatures.values()
+        ):
+            raise _mismatch(arch, step_name, "invalid Sparkle signature metadata")
+    elif entry.get("kind") in {"json", "server_resources"}:
         return
     else:
         raise _mismatch(arch, step_name, "registry entry kind is unsupported")
@@ -694,16 +704,9 @@ def _restore_registry(ctx: Context, document: Mapping[str, Any]) -> None:
         elif kind == "json":
             ctx.artifact_registry.add(name, entry.get("value"))
         elif kind == "sparkle_signatures":
-            value = entry.get("value", {})
-            if isinstance(value, dict):
-                ctx.artifact_registry.add(
-                    name,
-                    {
-                        str(filename): (str(pair[0]), int(pair[1]))
-                        for filename, pair in value.items()
-                        if isinstance(pair, list) and len(pair) == 2
-                    },
-                )
+            ctx.artifact_registry.add(
+                name, {filename: tuple(pair) for filename, pair in entry["value"].items()}
+            )
         elif kind == "server_resources":
             value = entry.get("value", {})
             if isinstance(value, dict):

@@ -35,7 +35,7 @@ class PackageEvidence:
     def record(self, ctx: Context) -> dict[str, object]:
         record = asdict(self)
         if self.filename.endswith(".dmg"):
-            record["schema"] = "browseros-verified-dmg-v1"
+            record["schema"] = "browseros-verified-dmg-v2"
             if self.resource_mode == "published":
                 record["component_versions"] = published_component_versions(
                     self.product, ctx.env
