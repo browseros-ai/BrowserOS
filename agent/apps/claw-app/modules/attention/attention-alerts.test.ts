@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'bun:test'
+import { afterEach, describe, expect, it, mock } from 'bun:test'
 import type { OpenHelp } from './attention.helpers'
 import {
   createAttentionAlerts,
@@ -37,7 +37,10 @@ function stubChrome(withNative: boolean, nativeRequests = true) {
         calls.push(`notify ${id}`)
         return id
       },
-      clear: async (id: string) => calls.push(`clear ${id}`),
+      clear: mock(async (id: string) => {
+        calls.push(`clear ${id}`)
+        return true
+      }),
     },
     tabs: { get: async () => ({ windowId: 3 }) },
     windows: {
@@ -76,7 +79,7 @@ function stubChrome(withNative: boolean, nativeRequests = true) {
     writable: true,
     value: chrome,
   })
-  return { calls, created }
+  return { calls, created, clear: chrome.notifications.clear }
 }
 
 describe('showTestNotification', () => {
@@ -103,6 +106,15 @@ describe('showTestNotification', () => {
       `clear ${TEST_NOTIFICATION_ID}`,
       `notify ${TEST_NOTIFICATION_ID}`,
     ])
+  })
+
+  it('still requests a sample if clearing the previous one fails', async () => {
+    const { calls, clear } = stubChrome(true)
+    clear.mockRejectedValueOnce(new Error('clear failed'))
+
+    await showTestNotification()
+
+    expect(calls).toEqual([`notify ${TEST_NOTIFICATION_ID}`])
   })
 })
 
