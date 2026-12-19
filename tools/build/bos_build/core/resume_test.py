@@ -248,15 +248,65 @@ class ResumeCheckpointTest(unittest.TestCase):
             with self.assertRaisesRegex(ResumeValidationError, "signed_app checksum"):
                 validate_resume_before_execution(runs)
 
+    def test_resume_checks_last_resource_copy_and_both_architecture_inputs(self):
+        plan = (
+            ("arm64", ("patches", "resources", "compile", "sign_macos")),
+            ("x64", ("resources", "compile", "sign_macos")),
+            ("universal", ("merge_universal", "sign_macos", "upload")),
+        )
+        destination = "chrome/browser/browseros/server/resources"
+        operations = []
+        inputs = []
+        for arch in ("arm64", "x64"):
+            source = f"resources/binaries/darwin-{arch}/resources"
+            server = self.browseros.root / source / "bin/browseros_server"
+            server.parent.mkdir(parents=True)
+            server.write_text(arch)
+            inputs.append(server)
+            operations.append(dict(source=source, destination=destination,
+                                   arch=[arch], managed=True, required=True,
+                                   clear_destination=True))
+        self.browseros.write_copy_config({"copy_operations": operations})
+        patched = self.chromium.add_file("patched.cc", "original")
+        base = self._release_context("browseros", plan, "merge_universal")
+        apps = []
+        for arch, steps in plan:
+            ctx = _context_for_arch(base, arch)
+            self._record_mac_inputs(ctx, steps)
+            apps.append(ctx.get_app_path())
+        live = self.chromium.src / destination / "bin/browseros_server"
+        self.assertEqual(live.read_text(), "x64")
+        for start in ("merge_universal", "upload"):
+            with self.subTest(start=start):
+                ctx = self._release_context("browseros", plan, start)
+                merge = _context_for_arch(ctx, "universal")
+                runs = [(merge, (start,))]
+                validate_resume_before_execution(runs)
+                for path in (live, *inputs, *apps[:2], patched):
+                    with self.subTest(path=path):
+                        original = path.read_bytes()
+                        path.write_bytes(b"tampered")
+                        with self.assertRaisesRegex(ResumeValidationError, "mismatch"):
+                            validate_resume_before_execution(runs)
+                        path.write_bytes(original)
+        path = checkpoint_path(_context_for_arch(base, "x64"), "resources")
+        document = json.loads(path.read_text())
+        document["snapshots"] = []
+        path.write_text(json.dumps(document))
+        with self.assertRaisesRegex(ResumeValidationError, "resource"):
+            validate_resume_before_execution(runs)
+
     def _record_mac_inputs(self, ctx, steps):
         app = ctx.get_app_path()
         app.parent.mkdir(parents=True, exist_ok=True)
         for step in steps:
-            if step == "compile":
+            if step == "resources":
+                get_step(step)().execute(ctx)
+            if step in ("compile", "merge_universal"):
                 app.write_bytes(b"compiled")
                 ctx.artifact_registry.add("built_app", app)
             if step == "sign_macos":
-                app.write_bytes(b"signed")
+                app.write_text(f"signed {ctx.architecture}")
                 ctx.artifact_registry.add("signed_app", app)
             write_step_checkpoint(ctx, get_step(step)(), steps)
 

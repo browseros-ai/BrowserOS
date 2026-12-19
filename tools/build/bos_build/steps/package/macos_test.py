@@ -188,6 +188,7 @@ class MountedDmgTest(unittest.TestCase):
         self.commands = []
         self.rejected_tool = ""
         self.rejected_path = ""
+        self.missing_execute = ""
 
     def create(self, *args):
         self.dmg.write_bytes(b"image")
@@ -219,7 +220,14 @@ class MountedDmgTest(unittest.TestCase):
             ):
                 path = app / "Contents" / rel
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.touch(mode=0o755)
+                path.touch(mode=0o644 if path.name == self.missing_execute else 0o755)
+            helper = app / "Contents" / server / "additional_helper"
+            helper.write_bytes(b"\xcf\xfa\xed\xfe")
+            helper.chmod(0o755)
+            plugin = app / "Contents/Resources/plugin.node"
+            plugin.write_bytes(b"\xca\xfe\xba\xbe")
+            plugin.chmod(0o644)
+            (app / "Contents/Resources/data.txt").write_text("data")
         elif cmd[:2] == ["hdiutil", "detach"]:
             self.assertEqual(Path(cmd[-1]), self.mount)
             shutil.rmtree(Path(cmd[-1]) / self.app.name)
@@ -248,12 +256,15 @@ class MountedDmgTest(unittest.TestCase):
             "Autoupdate",
             "browseros_server",
             "bun",
+            "additional_helper",
+            "plugin.node",
             "libtest.dylib",
         ):
             self.assertIn(name, checked)
             self.assertIn("--strict", checked[name])
             self.assertIn("--all-architectures", checked[name])
         self.assertIn("--deep", checked[self.app.name])
+        self.assertNotIn("data.txt", checked)
         mounted = checked[self.app.name][-1]
         self.assertNotEqual(mounted, str(self.app))
         self.assertIn(["xcrun", "stapler", "validate", mounted], self.commands)
@@ -267,9 +278,26 @@ class MountedDmgTest(unittest.TestCase):
             verified_package(self.ctx, self.dmg, self.ctx.patches_sha)
 
     def test_failed_verification_detaches_without_issuing_evidence(self):
-        for self.rejected_path in (".dmg", ".app", "Autoupdate", "third_party/bun"):
+        for self.rejected_path in (
+            ".dmg",
+            ".app",
+            "Autoupdate",
+            "third_party/bun",
+            "additional_helper",
+            "plugin.node",
+        ):
             with self.subTest(failure=self.rejected_path):
                 with self.assertRaises((RuntimeError, subprocess.CalledProcessError)):
+                    macos_module.MacOSPackageModule().execute(self.ctx)
+                self.assertIsNone(self.mount)
+                self.assertFalse(self.ctx.artifact_registry.has("dmg"))
+                with self.assertRaises(ValueError):
+                    verified_package(self.ctx, self.dmg, self.ctx.patches_sha)
+
+    def test_required_programs_must_be_executable_on_mount(self):
+        for self.missing_execute in ("BrowserOS", "browseros_server", "bun", "Autoupdate"):
+            with self.subTest(program=self.missing_execute):
+                with self.assertRaises(RuntimeError):
                     macos_module.MacOSPackageModule().execute(self.ctx)
                 self.assertIsNone(self.mount)
                 self.assertFalse(self.ctx.artifact_registry.has("dmg"))
