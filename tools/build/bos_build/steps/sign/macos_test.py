@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Tests for macOS app signing discovery."""
 
+import hashlib
 import os
 import plistlib
 import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from datetime import datetime
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -69,6 +71,9 @@ def _passkey_profile(
 ) -> dict:
     """Return the allowlist shape Apple embeds in a provisioning profile."""
     return {
+        "ProvisionsAllDevices": True,
+        "ExpirationDate": datetime(2099, 1, 1),
+        "DeveloperCertificates": [b"previous", b"current"],
         "Entitlements": {
             "com.apple.application-identifier": f"{team_id}.{bundle_id}",
             "com.apple.developer.team-identifier": team_id,
@@ -726,6 +731,7 @@ class BrowserPasskeySigningTest(unittest.TestCase):
                 build_type=build_type,
                 chromium_src=root / "chromium",
                 env=_env(
+                    macos_certificate_name=None,
                     macos_browseros_passkey_profile_path=None,
                     macos_browserclaw_passkey_profile_path=None,
                     macos_browserclaw_passkey_required=False,
@@ -941,6 +947,97 @@ class BrowserPasskeySigningTest(unittest.TestCase):
                         return_value=_passkey_profile(bundle_id=bundle_id),
                     ):
                         MacOSSignModule().preflight(ctx)
+
+    def _neo_with_profile(self, root: Path) -> Context:
+        profile = root / "neo.provisionprofile"
+        profile.write_bytes(b"synthetic profile")
+        profile.chmod(0o600)
+        ctx = self._context(root, product_id="browserclaw")
+        ctx.root_dir = get_browser_root()
+        ctx.env = _env(
+            macos_browserclaw_passkey_profile_path=str(profile),
+            macos_browserclaw_passkey_required=True,
+            macos_notarization_team_id=PASSKEY_TEAM_ID,
+            macos_certificate_name=hashlib.sha1(b"current").hexdigest().upper(),
+        )
+        return ctx
+
+    def test_neo_preflight_requires_current_distribution_profile_for_ci_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = self._neo_with_profile(Path(tmp))
+            profile = _passkey_profile(bundle_id=PASSKEY_BUNDLE_IDS["browserclaw"])
+            with mock.patch.object(
+                macos_module, "decode_provisioning_profile", return_value=profile
+            ) as decode:
+                MacOSSignModule().preflight(ctx)
+                for field, invalid in (
+                    ("ProvisionsAllDevices", False),
+                    ("ProvisionsAllDevices", "true"),
+                    ("ExpirationDate", datetime(2001, 1, 1)),
+                    ("ExpirationDate", "2099-01-01"),
+                    ("DeveloperCertificates", []),
+                    ("DeveloperCertificates", [b"previous"]),
+                    ("DeveloperCertificates", ["invalid"]),
+                ):
+                    with self.subTest(field=field, value=invalid):
+                        decode.return_value = {**profile, field: invalid}
+                        with self.assertRaises(macos_module.ValidationError):
+                            MacOSSignModule().preflight(ctx)
+
+    def test_neo_embeds_readable_profile_and_checks_actual_signing_leaf(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ctx = self._neo_with_profile(root)
+            ctx.env.macos_certificate_name = "Developer ID Application"
+            bundle = PASSKEY_BUNDLE_IDS["browserclaw"]
+            app = root / "Neo.app"
+            framework = ctx.product.mac_framework_name("release")
+            _write_file(
+                app
+                / "Contents"
+                / "Frameworks"
+                / framework
+                / framework.removesuffix(".framework"),
+                f"{PASSKEY_TEAM_ID}.{bundle}.webauthn",
+            )
+            _write_passkey_template(
+                ctx.chromium_src / "chrome/app/app-entitlements-browseros.plist"
+            )
+            profile = _passkey_profile(bundle_id=bundle)
+            leaf = b"current"
+
+            def run(cmd, cwd=None, check=True):
+                if cmd[:2] == ["security", "cms"]:
+                    return _completed(cmd, stdout=plistlib.dumps(profile).decode())
+                if "--entitlements" in cmd:
+                    return _completed(cmd, stdout=claims)
+                for arg in cmd:
+                    if arg.startswith("--extract-certificates=") and leaf:
+                        Path(arg.split("=", 1)[1] + "0").write_bytes(leaf)
+                return _completed(cmd, stdout=f"TeamIdentifier={PASSKEY_TEAM_ID}")
+
+            with mock.patch.object(macos_module, "run_command", run):
+                inputs = macos_module.validate_browser_passkey_signing_inputs(
+                    app, ctx, PASSKEY_TEAM_ID
+                )
+                assert inputs is not None
+                with macos_module.resolved_app_entitlements(
+                    app, root, ctx, inputs
+                ) as path:
+                    assert path is not None
+                    claims = path.read_text()
+                embedded = app / "Contents/embedded.provisionprofile"
+                self.assertEqual(embedded.read_bytes(), b"synthetic profile")
+                if os.name == "posix":
+                    with self.subTest(check="profile permissions"):
+                        self.assertEqual(inputs.profile_path.stat().st_mode & 0o777, 0o600)
+                        self.assertEqual(embedded.stat().st_mode & 0o777, 0o644)
+                macos_module.verify_browser_passkey_signature(app, ctx, PASSKEY_TEAM_ID)
+                for leaf in (b"wrong", b""):
+                    with self.subTest(leaf=leaf), self.assertRaises(RuntimeError):
+                        macos_module.verify_browser_passkey_signature(
+                            app, ctx, PASSKEY_TEAM_ID
+                        )
 
     def test_missing_profile_uses_standard_entitlements_and_removes_stale_copy(self):
         with tempfile.TemporaryDirectory() as tmp:
