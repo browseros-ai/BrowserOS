@@ -947,6 +947,84 @@ async fn legacy_or_missing_metadata_never_admits_and_popup_ids_fail_before_mutat
     Ok(())
 }
 #[tokio::test]
+async fn bound_agent_popup_commands_keep_session_admission_and_independent_input() -> TestResult {
+    let native = Native::new();
+    let scoped = view_on(Arc::clone(&native), native_version("0.54.0.1"), None).await;
+    let page = scoped.page_session(page_id(&scoped, 1).await?).await?;
+    let agent = page
+        .session
+        .clone()
+        .with_agent_popup_policy(scoped.native());
+    let params = json!({"expression":"1","userGesture":false});
+    agent.send_value("Runtime.evaluate", params.clone()).await?;
+    agent
+        .send_decoded::<_, Value>("Runtime.evaluate", &params)
+        .await?;
+    page.session
+        .send_value("Runtime.evaluate", params.clone())
+        .await?;
+    let calls = native.calls("Runtime.evaluate");
+    assert_eq!(calls.len(), 3);
+    for call in &calls[..2] {
+        assert_eq!(call.params["browserosBackgroundPopup"], true);
+        assert_eq!(call.params["userGesture"], false);
+    }
+    assert_eq!(calls[2].params, params);
+    Ok(())
+}
+
+#[tokio::test]
+async fn bound_agent_popup_raw_cdp_admits_only_the_five_supported_commands() -> TestResult {
+    let native = Native::new();
+    let scoped = view_on(Arc::clone(&native), native_version("0.54.0.1"), None).await;
+    let page = scoped.page_session(page_id(&scoped, 1).await?).await?;
+    let session = Some(&page.session_id);
+    for (method, mut params) in [
+        ("Runtime.evaluate", json!({"expression":"1"})),
+        (
+            "Runtime.callFunctionOn",
+            json!({"functionDeclaration":"function(){}"}),
+        ),
+        ("Input.dispatchKeyEvent", json!({"type":"keyUp"})),
+        (
+            "Input.dispatchMouseEvent",
+            json!({"type":"mouseReleased","x":1,"y":2}),
+        ),
+        ("Input.insertText", json!({"text":"a"})),
+    ] {
+        scoped
+            .native()
+            .apply_agent_popup_policy(method, &mut params);
+        scoped.cdp(method, params.clone(), session).await?;
+        params["browserContextId"] = json!("live-sales");
+        code(
+            scoped
+                .cdp(method, params, session)
+                .await
+                .err()
+                .ok_or("foreign parameter admitted")?,
+            "target_scope_unsupported",
+        );
+        let calls = native.calls(method);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].params["browserosBackgroundPopup"], true);
+    }
+    code(
+        scoped
+            .cdp(
+                "Runtime.enable",
+                json!({"browserosBackgroundPopup":true}),
+                session,
+            )
+            .await
+            .err()
+            .ok_or("unrelated command admitted")?,
+        "target_scope_unsupported",
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn profile_root_methods_route_only_genuine_context_and_page_raw_is_explicit() -> TestResult {
     let native = Native::new();
     let scoped = view(native.clone(), None).await;

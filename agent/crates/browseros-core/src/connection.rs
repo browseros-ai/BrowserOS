@@ -392,9 +392,10 @@ impl ProtocolSession {
         endpoint
     }
 
-    /// Opt this handle's structured sends into background popups after
-    /// admission. Clones for frame retries and owed releases carry the same
-    /// policy without changing another handle on the same target.
+    /// Opt this handle's structured sends into background popups. Admission
+    /// checks the complete outgoing parameters, including the policy field.
+    /// Clones for frame retries and owed releases carry the same policy
+    /// without changing another handle on the same target.
     #[must_use]
     pub fn with_agent_popup_policy(mut self, native: NativeCapabilities) -> Self {
         self.background_popups = native.supports(NativeFeature::BackgroundPopups);

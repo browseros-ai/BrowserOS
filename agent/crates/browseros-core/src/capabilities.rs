@@ -206,7 +206,7 @@ struct FeatureSpec {
 
 // These are parameter capabilities on existing commands. The same list drives
 // raw admission and the opt-in decoration of agent requests.
-const BACKGROUND_POPUP: &str = "browserosBackgroundPopup";
+pub(crate) const BACKGROUND_POPUP: &str = "browserosBackgroundPopup";
 const EVALUATE: &str = "Runtime.evaluate";
 const CALL_FUNCTION: &str = "Runtime.callFunctionOn";
 

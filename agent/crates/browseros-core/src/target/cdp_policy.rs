@@ -1,6 +1,7 @@
 //! Explicit method semantics for bound CDP. The parameter tables are selected from the pinned
 //! native protocol, not inferred by scanning JSON field names or allowing entire domains.
 use super::*;
+use crate::capabilities::BACKGROUND_POPUP;
 
 pub(super) fn unsupported(method: &str) -> CoreError {
     TargetError::CdpUnsupported {
@@ -41,7 +42,10 @@ fn page_parameters(method: &str) -> Option<&'static [&'static str]> {
         "Passwords.cancelOperation" | "Payments.cancelOperation" => Some(&["operationId"]),
         "Runtime.enable" => Some(&[]),
         "Runtime.disable" => Some(&[]),
+        // Both structured and raw agent calls pass through this table after
+        // the native capability check. Only the five marked commands accept it.
         "Runtime.evaluate" => Some(&[
+            BACKGROUND_POPUP,
             "expression",
             "objectGroup",
             "includeCommandLineAPI",
@@ -60,6 +64,7 @@ fn page_parameters(method: &str) -> Option<&'static [&'static str]> {
             "serializationOptions",
         ]),
         "Runtime.callFunctionOn" => Some(&[
+            BACKGROUND_POPUP,
             "functionDeclaration",
             "objectId",
             "arguments",
@@ -209,6 +214,7 @@ fn page_parameters(method: &str) -> Option<&'static [&'static str]> {
             "generateDocumentOutline",
         ]),
         "Input.dispatchKeyEvent" => Some(&[
+            BACKGROUND_POPUP,
             "type",
             "modifiers",
             "timestamp",
@@ -226,6 +232,7 @@ fn page_parameters(method: &str) -> Option<&'static [&'static str]> {
             "commands",
         ]),
         "Input.dispatchMouseEvent" => Some(&[
+            BACKGROUND_POPUP,
             "type",
             "x",
             "y",
@@ -246,7 +253,7 @@ fn page_parameters(method: &str) -> Option<&'static [&'static str]> {
         "Input.dispatchTouchEvent" => Some(&["type", "touchPoints", "modifiers", "timestamp"]),
         // Native HTML drag-and-drop: drag drives these once the browser intercepts a drag.
         "Input.cancelDragging" => Some(&[]),
-        "Input.insertText" => Some(&["text"]),
+        "Input.insertText" => Some(&["text", BACKGROUND_POPUP]),
         "Input.synthesizeScrollGesture" => Some(&[
             "x",
             "y",
