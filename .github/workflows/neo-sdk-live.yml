@@ -109,6 +109,9 @@ jobs:
           console.log(`browser.lock ${identity.lockVersion}, CDP ${identity.cdp}`);
           '
 
+      - name: Run working overlay live regressions
+        run: node tools/test-browser.mjs bun test ./crates/browseros-core/tests/agent-overlay.live.ts
+
       - name: Verify live-result coverage guard
         run: python3 -m unittest discover -s crates/neo-sdk/tests -p test_live.py
 
