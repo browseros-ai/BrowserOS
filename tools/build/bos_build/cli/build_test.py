@@ -130,6 +130,57 @@ class _ProfileMixin(_PinnedSourceTest):
 
 
 class ShowPlanPresetTest(_ProfileMixin):
+    def _mac_plan(self, *args: str, env=None) -> str:
+        with (
+            mock.patch("bos_build.core.planner.get_platform", return_value="macos"),
+            mock.patch.dict(os.environ, env or {}, clear=True),
+        ):
+            result = invoke(*args, "--show-plan")
+        self.assertEqual(result.exit_code, 0, combined(result))
+        return plain_output(result)
+
+    def test_published_universal_shows_only_selected_pin_statuses(self):
+        release = ("--profile", "release-ci", "--arch", "universal")
+        for product, sibling in (
+            ("browseros", "browserclaw"),
+            ("browserclaw", "browseros"),
+        ):
+            server = f"{product.upper()}_SERVER_RESOURCE_VERSION"
+            for start in ((), ("--from", "upload")):
+                with self.subTest(product=product, start=start):
+                    output = self._mac_plan(
+                        *release,
+                        "--product",
+                        product,
+                        *start,
+                        env={
+                            server: "private-pin-value",
+                            "BUNDLED_PRODUCT_EXTENSION_VERSION": "",
+                        },
+                    )
+                    self.assertEqual(output.count(f"{server}  ✓ set"), 1)
+                    self.assertIn(
+                        "BUNDLED_PRODUCT_EXTENSION_VERSION  ✗ MISSING", output
+                    )
+                    self.assertIn("ONBOARDING_RESOURCE_VERSION  ✗ MISSING", output)
+                    self.assertNotIn(
+                        f"{sibling.upper()}_SERVER_RESOURCE_VERSION", output
+                    )
+                    self.assertNotIn("private-pin-value", output)
+
+    def test_published_universal_pins_stay_out_of_other_plans(self):
+        release = ("--profile", "release-ci", "--arch")
+        for args in (
+            (*release, "arm64"),
+            (*release, "universal", "--resource-mode", "source"),
+            ("--modules", "compile", "--arch", "universal"),
+        ):
+            with self.subTest(args=args):
+                output = self._mac_plan(*args)
+                self.assertNotIn("SERVER_RESOURCE_VERSION", output)
+                self.assertNotIn("BUNDLED_PRODUCT_EXTENSION_VERSION", output)
+                self.assertNotIn("ONBOARDING_RESOURCE_VERSION", output)
+
     def test_exits_zero_without_chromium(self):
         with scrubbed_env():
             result = invoke("--preset", "release", "--show-plan")

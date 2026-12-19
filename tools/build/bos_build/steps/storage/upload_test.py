@@ -14,10 +14,16 @@ from unittest import mock
 from bos_build.core.context import Context
 from bos_build.core.planner import preflight
 from bos_build.core.products import get_product_descriptor
+from bos_build.core.resume import (
+    ResumeState,
+    validate_resume_before_execution,
+    write_step_checkpoint,
+)
 from bos_build.lib.env import EnvConfig
 from bos_build.release.prepared_resources import PreparedResourcesManifest
 from bos_build.steps.package.evidence import record_package_evidence
 from bos_build.steps.package.linux_packaging import LinuxPackagingError
+from bos_build.steps.sign.sparkle import SparkleSignModule
 from bos_build.steps.storage.upload import (
     _get_artifact_key,
     UploadModule,
@@ -138,6 +144,87 @@ class MacOSStagingTest(unittest.TestCase):
             key = self.prefix + item["filename"]
             self.assertEqual(item["url"], "https://cdn.browseros.com/" + key)
             self.assertEqual(self.store.objects[key], arch.encode())
+
+    def _checkpoint_signatures(self, *, legacy=False):
+        steps = ("sparkle_sign", "upload")
+        self.ctx.chromium_src = self.root
+        self.ctx.resume_state = ResumeState(
+            (("universal", steps),), "upload", {}, "candidate", strict=True
+        )
+        signer = SparkleSignModule()
+        if not legacy:
+            with mock.patch(
+                "bos_build.steps.sign.sparkle.sparkle_sign_file",
+                side_effect=lambda path, env: (
+                    hashlib.sha256(path.read_bytes()).hexdigest(),
+                    path.stat().st_size,
+                ),
+            ):
+                signer.execute(self.ctx)
+        write_step_checkpoint(self.ctx, signer, steps)
+
+    def _resume_upload(self, directory):
+        ctx = _upload_ctx(directory, architecture="universal")
+        ctx.chromium_src = self.root
+        ctx.resume_state = self.ctx.resume_state
+        validate_resume_before_execution([(ctx, ("upload",))])
+        UploadModule().execute(ctx)
+
+    def _second_release_dir(self, changed=None):
+        other = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for name in self.signatures:
+            data = (self.root / name).read_bytes()
+            (other / name).write_bytes(data.upper() if name == changed else data)
+            record_package_evidence(self.ctx, other / name)
+        return other
+
+    def test_restored_signatures_accept_original_or_identical_copies(self):
+        self._checkpoint_signatures()
+        for directory in (self.root, self._second_release_dir()):
+            with self.subTest(directory=directory):
+                self.store.objects.clear()
+                self.store.writes.clear()
+                self._resume_upload(directory)
+                self.assertEqual(len(self.store.writes), 4)
+                self.assertEqual(
+                    self.store.writes[-1], (self.prefix + "release.json", "*")
+                )
+                receipt = json.loads(self.store.objects[self.prefix + "release.json"])
+                for item in receipt["artifacts"].values():
+                    self.assertEqual(item["sparkle_signature"], item["sha256"])
+
+    def test_legacy_signatures_without_package_digests_cannot_authorize_upload(self):
+        self._checkpoint_signatures(legacy=True)
+        with self.assertRaisesRegex(ValueError, "Sparkle"):
+            self._resume_upload(self.root)
+        self.assertFalse(self.store.writes)
+        self.assertFalse((self.root / "release.json").exists())
+
+    def test_restored_signatures_reject_repackaged_image_before_deferred_receipt(self):
+        self._checkpoint_signatures()
+        path = self.root / "BrowserOS_v1.2.3_universal.dmg"
+        path.write_bytes(path.read_bytes().upper())
+        record_package_evidence(self.ctx, path)
+        with mock.patch.dict(os.environ, {"BROWSEROS_DEFER_R2_UPLOAD": "1"}):
+            with self.assertRaisesRegex(ValueError, "Sparkle"):
+                self._resume_upload(self.root)
+        self.assertFalse((self.root / "release.json").exists())
+        self.assertFalse(self.store.writes)
+
+    def test_restored_signatures_reject_changed_bytes_with_valid_new_evidence(self):
+        self._checkpoint_signatures()
+        for name in self.signatures:
+            with self.subTest(name=name):
+                self.store.objects.clear()
+                self.store.writes.clear()
+                other = self._second_release_dir(changed=name)
+                original = (self.root / name).read_bytes()
+                self.assertNotEqual((other / name).read_bytes(), original)
+                self.assertEqual((other / name).stat().st_size, len(original))
+                with self.assertRaisesRegex(ValueError, "Sparkle"):
+                    self._resume_upload(other)
+                self.assertFalse(self.store.writes)
+                self.assertFalse((other / "release.json").exists())
 
     def test_preflight_and_write_both_refuse_occupied_destinations(self):
         for prefix in (self.prefix, "releases/1.2.3/macos/"):
