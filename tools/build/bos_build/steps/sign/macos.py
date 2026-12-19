@@ -1561,6 +1561,60 @@ def verify_browser_passkey_signature(
     _validate_release_profile(embedded_profile, ctx, team_id, signed_app=app_path)
 
 
+# Thin and fat 32/64-bit headers from mach-o/loader.h and mach-o/fat.h.
+_MACH_O_MAGIC = {
+    magic.to_bytes(4, byteorder)
+    for magic in (0xFEEDFACE, 0xFEEDFACF, 0xCAFEBABE, 0xCAFEBABF)
+    for byteorder in ("big", "little")
+}
+
+
+def _components_to_verify(app_path: Path, ctx: Optional[Context]) -> Iterator[Path]:
+    """Find code independently of which binaries we choose to sign."""
+    bundles = (
+        server_bundles_for_product(ctx.product.id) if ctx else all_server_bundles()
+    )
+    server_programs = [
+        (app_path / bundle.macos_bundle_resources_root, bundle.macos_binaries)
+        for bundle in bundles
+    ]
+    app_root = app_path.resolve(strict=True)
+    pending = [app_path]
+    while pending:
+        for path in pending.pop().iterdir():
+            is_link = path.is_symlink()
+            if is_link and not path.resolve(strict=True).is_relative_to(app_root):
+                raise RuntimeError(f"Code outside app bundle: {path}")
+            if path.is_dir():
+                if not is_link:
+                    pending.append(path)
+                if path.suffix in {".app", ".framework", ".xpc"}:
+                    yield path
+                continue
+            if not path.is_file():
+                raise RuntimeError(f"Unexpected file in app bundle: {path}")
+
+            program = (
+                path.parts[-3:-1] == ("Contents", "MacOS")
+                or path.name == "Autoupdate"
+                or (path.parent.name == "Helpers" and not path.suffix)
+                or any(
+                    path.name in binaries and path.is_relative_to(root)
+                    for root, binaries in server_programs
+                )
+            )
+            if program and not os.access(path, os.X_OK):
+                raise RuntimeError(f"Program is not executable: {path}")
+            if program or path.suffix == ".dylib":
+                yield path
+                continue
+            # --deep can seal loose Mach-O files in Resources as ordinary data.
+            with path.open("rb") as stream:
+                magic = stream.read(4)
+            if magic in _MACH_O_MAGIC:
+                yield path
+
+
 def verify_signature(
     app_path: Path, ctx: Optional[Context] = None, team_id: str = ""
 ) -> bool:
@@ -1574,14 +1628,7 @@ def verify_signature(
         log_error("Signature verification failed!")
         return False
 
-    # --deep treats loose executables in Resources as data, not nested code.
-    components = find_components_to_sign(app_path, ctx)
-    paths = {component for group in components.values() for component in group}
-    paths.update((app_path / "Contents/MacOS").glob("*"))
-    app_root = app_path.resolve()
-    for component in sorted(paths):
-        if not component.resolve(strict=True).is_relative_to(app_root):
-            raise RuntimeError(f"Code outside app bundle: {component}")
+    for component in _components_to_verify(app_path, ctx):
         result = run_command([*verify, str(component)], check=False)
         if result.returncode != 0:
             log_error(f"Component signature verification failed: {component}")

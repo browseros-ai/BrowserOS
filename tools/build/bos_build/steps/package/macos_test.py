@@ -295,7 +295,12 @@ class MountedDmgTest(unittest.TestCase):
                     verified_package(self.ctx, self.dmg, self.ctx.patches_sha)
 
     def test_required_programs_must_be_executable_on_mount(self):
-        for self.missing_execute in ("BrowserOS", "browseros_server", "bun", "Autoupdate"):
+        for self.missing_execute in (
+            "BrowserOS",
+            "browseros_server",
+            "bun",
+            "Autoupdate",
+        ):
             with self.subTest(program=self.missing_execute):
                 with self.assertRaises(RuntimeError):
                     macos_module.MacOSPackageModule().execute(self.ctx)
