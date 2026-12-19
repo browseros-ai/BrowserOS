@@ -4529,6 +4529,27 @@ fi
         self.assertFalse(browseros_profile_path.exists())
         self.assertFalse(browserclaw_profile_path.exists())
 
+    def test_setup_keeps_profile_decoder_errors_private(self):
+        decoder = self.bin_dir / "base64"
+        decoder.write_text(
+            """#!/bin/sh
+value=$(cat)
+echo "decoder-output: $value" >&2
+[ "$1" = "-D" ] || exit 1
+printf '%s' "$value"
+[ "$value" = "$MACOS_CERTIFICATE_P12" ]
+"""
+        )
+        decoder.chmod(0o755)
+        result = self._run_helper(
+            "setup", PROD_MACOS_BROWSERCLAW_PASSKEY_PROFILE_B64="invalid-profile"
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("invalid-profile", result.stdout + result.stderr)
+        self.assertNotIn("decoder-output", result.stdout + result.stderr)
+        self.assertIn("::error::", result.stderr)
+        self.assertFalse(list(self.runner_temp.glob("*.provisionprofile")))
+
     def test_setup_uses_fingerprint_when_common_name_is_duplicated(self):
         result = self._run_helper("setup", CODESIGN_REJECT_COMMON_NAME="1")
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
