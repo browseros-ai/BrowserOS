@@ -6,7 +6,7 @@
 
 import type { SessionSummary } from '@browseros/claw-api'
 import { ChevronsDownUp, ChevronsUpDown, Globe, List } from 'lucide-react'
-import { useState } from 'react'
+import { lazy, Suspense, useState } from 'react'
 import { CodeBlock } from '@/components/agents/code-block'
 import { CopyButton } from '@/components/copy/CopyButton'
 import { Button } from '@/components/motion/button/base'
@@ -37,6 +37,8 @@ interface StepLogDialogProps {
 }
 
 type Filter = 'all' | 'main'
+
+const FormattedRunScript = lazy(() => import('./FormattedRunScript'))
 
 const END_LABEL: Record<SessionSummary['status'], string> = {
   live: 'Still running',
@@ -140,6 +142,7 @@ export function StepLogDialog({ session, dispatches }: StepLogDialogProps) {
               <LogRow
                 key={row.dispatchId}
                 row={row}
+                filter={filter}
                 startedAt={session.startedAt}
                 open={openIds.has(row.dispatchId)}
                 onOpenChange={(open) => setRowOpen(row.dispatchId, open)}
@@ -166,11 +169,13 @@ export function StepLogDialog({ session, dispatches }: StepLogDialogProps) {
 
 function LogRow({
   row,
+  filter,
   startedAt,
   open,
   onOpenChange,
 }: {
   row: ToolDispatchRow
+  filter: Filter
   startedAt: number
   open: boolean
   onOpenChange: (open: boolean) => void
@@ -223,7 +228,7 @@ function LogRow({
             <span className="truncate">{row.title || row.url}</span>
           </p>
         ) : null}
-        {run && open ? <RunSource row={row} /> : null}
+        {run && open ? <RunSource row={row} filter={filter} /> : null}
         {details ? (
           <CodeBlock code={details} language="json" maxHeight={280} copyable />
         ) : run ? null : (
@@ -235,18 +240,24 @@ function LogRow({
 }
 
 /** The copy action belongs to the original text, separate from the JSON metadata. */
-function RunSource({ row }: { row: ToolDispatchRow }) {
+function RunSource({ row, filter }: { row: ToolDispatchRow; filter: Filter }) {
   const { data, isPending, isError } = useRunSource({
     variables: { sessionId: row.sessionId, dispatchId: row.dispatchId },
   })
   if (data != null) {
-    return (
+    const original = (
       <CodeBlock
         filename="Browser script"
         code={data}
         language="text"
         copyable
       />
+    )
+    if (filter === 'main') return original
+    return (
+      <Suspense fallback={original}>
+        <FormattedRunScript source={data} />
+      </Suspense>
     )
   }
   return (
