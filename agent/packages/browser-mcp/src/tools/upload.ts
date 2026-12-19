@@ -1,10 +1,11 @@
 import { z } from 'zod/v4'
 import { defineTool, errorResult, textResult } from './framework'
+import { resolveUploadFiles } from './upload-policy'
 
 export const upload = defineTool({
   name: 'upload',
   description:
-    'Set local file path(s) on a file input using a ref from the last snapshot. Use for <input type="file"> upload flows; files must exist on the server filesystem.',
+    'Set local file path(s) on a file input using a ref from the last snapshot. Use for <input type="file"> upload flows; files must exist on the server filesystem, given as absolute paths. Keys, credentials and browser profile data are refused.',
   input: z
     .object({
       page: z.number().int().describe('Page id from `tabs`.'),
@@ -28,12 +29,19 @@ export const upload = defineTool({
       return errorResult('upload: provide file or files[].')
     }
 
-    await ctx.session.input(args.page).uploadFile(args.ref, files)
+    // Hand the browser the resolved paths: they are the files the policy checked.
+    let resolved: string[]
+    try {
+      resolved = await resolveUploadFiles(files)
+    } catch (error) {
+      return errorResult(error instanceof Error ? error.message : String(error))
+    }
+    await ctx.session.input(args.page).uploadFile(args.ref, resolved)
     return textResult(`Uploaded ${files.length} file(s) to ${args.ref}`, {
       page: args.page,
       ref: args.ref,
-      files,
-      uploaded: files.length,
+      files: resolved,
+      uploaded: resolved.length,
     })
   },
 })

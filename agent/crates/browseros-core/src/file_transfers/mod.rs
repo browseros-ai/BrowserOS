@@ -3,6 +3,7 @@
 //! The browser keeps download naming/history, while all local-file checks happen beside it.
 mod file_chooser_interception;
 mod state;
+mod upload_policy;
 pub use file_chooser_interception::FileChooserInterception;
 pub(crate) use state::TransferState;
 
@@ -213,7 +214,9 @@ impl FileTransfers {
         // this interface into a filesystem existence probe through its error messages.
         self.view.page(page.clone()).await?;
         // Fail before clicking or consuming a chooser, so fixing a bad path is retryable.
-        check_local_files(files).await?;
+        // From here on only the resolved paths are used: they are the files that were checked.
+        let resolved_files = upload_policy::resolve_upload_files(files).await?;
+        let files = resolved_files.as_slice();
         if let Some(reference) = reference {
             if self.pending_chooser(page.clone()).await?.is_some() {
                 return Err(CoreError::Message(
@@ -290,9 +293,9 @@ impl FileTransfers {
     /// operation.
     ///
     /// The rules are those of [`Self::upload`] with a file-input ref. Transfers on one page run
-    /// one at a time, admission comes before any local-path check, every path must be a
-    /// readable file, a single-file input refuses several files, and an empty `files` clears
-    /// the selection. It neither opens nor finishes a file chooser.
+    /// one at a time, admission comes before any local-path check, every path must resolve to a
+    /// readable file outside the protected credential and profile locations, a single-file
+    /// input refuses several files, and an empty `files` clears the selection. It neither opens nor finishes a file chooser.
     pub async fn upload_node(
         &self,
         page: PageId,
@@ -303,7 +306,8 @@ impl FileTransfers {
         let lock = self.state.operation(page.clone());
         let _operation = lock.lock_owned().await;
         self.view.page(page).await?;
-        check_local_files(files).await?;
+        let resolved_files = upload_policy::resolve_upload_files(files).await?;
+        let files = resolved_files.as_slice();
         let node = session
             .send_value("DOM.describeNode", json!({"backendNodeId":backend_node_id}))
             .await?;
@@ -385,26 +389,6 @@ impl FileTransfers {
         self.state.clear(chooser);
         Ok(())
     }
-}
-
-/// Fails unless every path names a regular file this process can open. Callers run it after
-/// admission and before touching the page.
-async fn check_local_files(files: &[String]) -> Result<(), CoreError> {
-    for file in files {
-        let path = PathBuf::from(file);
-        let metadata = tokio::fs::metadata(&path)
-            .await
-            .map_err(|error| CoreError::Message(format!("Cannot upload {file}: {error}")))?;
-        if !metadata.is_file() {
-            return Err(CoreError::Message(format!(
-                "Upload path is not a file: {file}"
-            )));
-        }
-        tokio::fs::File::open(&path).await.map_err(|error| {
-            CoreError::Message(format!("Cannot read upload file {file}: {error}"))
-        })?;
-    }
-    Ok(())
 }
 
 async fn set_files(

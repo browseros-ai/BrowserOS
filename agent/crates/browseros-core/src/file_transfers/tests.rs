@@ -124,7 +124,14 @@ impl LocalFile {
     fn new() -> std::io::Result<Self> {
         let path = std::env::temp_dir().join(format!("upload-node-{}.txt", uuid::Uuid::new_v4()));
         std::fs::write(&path, b"fixture bytes")?;
-        Ok(Self(path))
+        // Uploads hand the browser the resolved path (macOS temp is `/private/var/...`,
+        // Windows drops the `\\?\` prefix), so compare against that form.
+        let resolved = std::fs::canonicalize(&path)?;
+        let resolved = resolved
+            .to_str()
+            .and_then(|text| text.strip_prefix(r"\\?\"))
+            .map_or(resolved.clone(), PathBuf::from);
+        Ok(Self(resolved))
     }
 
     fn path(&self) -> String {
