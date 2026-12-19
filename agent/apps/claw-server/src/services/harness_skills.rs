@@ -89,7 +89,7 @@ const SKILL_PURSUE_DESCRIPTION: &str = " Start any task that clicks through a si
 #[derive(Deserialize)]
 struct SkillFrontmatter {
     name: String,
-    description: String,
+    description: serde_saphyr::Spanned<String>,
 }
 
 fn has_legacy_run_markers(content: &str) -> bool {
@@ -146,7 +146,7 @@ fn with_tab_grouping(content: String, tab_grouping: TabGrouping) -> String {
 pub fn with_ultrafast(spec: &SkillSpec) -> AppResult<SkillSpec> {
     let (run_first, pursue_first) = SKILL_RUN_FIRST;
     let mut content = spec.content().replacen(run_first, pursue_first, 1);
-    content = with_pursue_description(&content);
+    extend_description(&mut content).map_err(AppError::Internal)?;
     content = match content.find(SKILL_PURSUE_ANCHOR) {
         Some(at) => format!("{}{SKILL_PURSUE_SECTION}{}", &content[..at], &content[at..]),
         None => format!(
@@ -162,20 +162,28 @@ pub fn with_ultrafast(spec: &SkillSpec) -> AppResult<SkillSpec> {
     })
 }
 
-/// Ends the frontmatter description with the pursue sentence; the body is left as it is.
-fn with_pursue_description(content: &str) -> String {
-    const KEY: &str = "\ndescription: ";
-    let Some(start) = content.find(KEY) else {
-        return content.to_string();
+/// Edit the scalar in place so comments, other keys and Markdown survive unchanged.
+fn extend_description(content: &mut String) -> Result<(), String> {
+    let (base, header) = parse_frontmatter(content)?;
+    let description = header.description;
+    let span = description.referenced.span();
+    let start = base + span.byte_offset().ok_or("missing description offset")? as usize;
+    let end = start + span.byte_len().ok_or("missing description length")? as usize;
+    let scalar = content.get(start..end).ok_or("invalid description span")?;
+    if description.referenced != description.defined {
+        // Replace the alias, leaving its shared anchor untouched.
+        let value = description.value + SKILL_PURSUE_DESCRIPTION;
+        let quoted = serde_json::to_string(&value).map_err(|error| error.to_string())?;
+        content.replace_range(start..end, &quoted);
+        return Ok(());
+    }
+    // Quoted spans include the closing quote. Block spans include trailing newlines.
+    let at = match scalar.as_bytes() {
+        [b'"', .., b'"'] | [b'\'', .., b'\''] => end - 1,
+        _ => start + scalar.trim_end_matches(['\r', '\n']).len(),
     };
-    let line_end = content[start + 1..]
-        .find(['\r', '\n'])
-        .map_or(content.len(), |offset| start + 1 + offset);
-    format!(
-        "{}{SKILL_PURSUE_DESCRIPTION}{}",
-        &content[..line_end],
-        &content[line_end..]
-    )
+    content.insert_str(at, SKILL_PURSUE_DESCRIPTION);
+    Ok(())
 }
 
 fn parse_browserclaw_skill(mut content: String) -> Result<SkillSpec, String> {
@@ -194,34 +202,36 @@ fn parse_browserclaw_skill(mut content: String) -> Result<SkillSpec, String> {
             return Err("catalog contains obsolete run timeout advice".to_string());
         }
     }
-    let normalized = content.replace("\r\n", "\n");
-    let mut lines = normalized.lines();
-    if lines.next() != Some("---") {
-        return Err("frontmatter must begin with `---`".to_string());
-    }
-    let mut frontmatter = Vec::new();
-    let mut closed = false;
-    for line in &mut lines {
-        if line == "---" {
-            closed = true;
-            break;
-        }
-        frontmatter.push(line);
-    }
-    if !closed {
-        return Err("frontmatter is missing its closing `---`".to_string());
-    }
-    let frontmatter: SkillFrontmatter = serde_saphyr::from_str(&frontmatter.join("\n"))
-        .map_err(|error| format!("frontmatter is not valid YAML: {error}"))?;
+    let (_, frontmatter) = parse_frontmatter(&content)?;
     if frontmatter.name != SKILL_FRONTMATTER_NAME {
         return Err(format!(
             "frontmatter `name` must be `{SKILL_FRONTMATTER_NAME}`"
         ));
     }
-    if frontmatter.description.trim().is_empty() {
+    if frontmatter.description.value.trim().is_empty() {
         return Err("frontmatter requires a non-empty `description`".to_string());
     }
     SkillSpec::new(MANAGED_SKILL_DIRECTORY, content).map_err(|error| error.to_string())
+}
+
+/// Parse the original bytes so YAML offsets also work for CRLF guides.
+fn parse_frontmatter(content: &str) -> Result<(usize, SkillFrontmatter), String> {
+    let mut lines = content.split_inclusive('\n');
+    let opening = lines.next().unwrap_or_default();
+    if !matches!(opening, "---\n" | "---\r\n") {
+        return Err("frontmatter must begin with `---`".to_string());
+    }
+    let start = opening.len();
+    let mut end = start;
+    for line in lines {
+        if matches!(line, "---\n" | "---\r\n" | "---") {
+            let header = serde_saphyr::from_str(&content[start..end])
+                .map_err(|error| format!("frontmatter is not valid YAML: {error}"))?;
+            return Ok((start, header));
+        }
+        end += line.len();
+    }
+    Err("frontmatter is missing its closing `---`".to_string())
 }
 
 #[cfg(test)]
@@ -298,6 +308,46 @@ mod tests {
             let spec = super::SkillSpec::new("browseros-neo", runtime)?;
             assert!(with_ultrafast(&spec).is_err(), "{advice}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn ultrafast_extends_only_the_yaml_description() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempdir()?;
+        let dir = root.path().join("skills/browserclaw");
+        fs::create_dir_all(&dir)?;
+        for scalar in [
+            r#""Use \"neo\" here@" # comment"#,
+            "'It''s neo@'",
+            "|\n  Use neo\n  on Windows@",
+            ">-\n  Use neo\n  on Windows@",
+            "Use neo@  # comment",
+        ] {
+            let template = format!(
+                "---\nname: browseros-neo\nnote: 雪\ndescription: {scalar}\nextra: true\n---\nKeep me.\ndescription: Body\n"
+            );
+            for newline in ["\n", "\r\n"] {
+                let template = template.replace('\n', newline);
+                let raw = template.replace('@', "");
+                fs::write(dir.join("SKILL.catalog.md"), &raw)?;
+                let plain = load_browserclaw_skill(root.path(), TabGrouping::Automatic)?;
+                assert_eq!(plain.content(), raw);
+                let guide = with_ultrafast(&plain)?;
+                let expected = template.replace('@', SKILL_PURSUE_DESCRIPTION);
+                assert!(guide.content().starts_with(expected.trim_end()), "{scalar}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ultrafast_leaves_a_shared_description_anchor_intact()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let raw = "---\nname: browseros-neo\nhint: &hint 'Use neo'\ndescription: *hint\n---\nBody";
+        let spec = super::SkillSpec::new("browseros-neo", raw)?;
+        let guide = with_ultrafast(&spec)?;
+        let expected = raw.replace("*hint", &format!("\"Use neo{SKILL_PURSUE_DESCRIPTION}\""));
+        assert!(guide.content().starts_with(&expected));
         Ok(())
     }
 
