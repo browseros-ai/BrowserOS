@@ -33,6 +33,7 @@ from ...release.prepared_resources import (
 from ...release.components import normalize_component_version, validate_component_pins
 from ...products.resource_sources import (
     published_component_versions,
+    published_upload_requires_pins,
     source_resources_for_product,
 )
 from ..package.evidence import published_source_sha, verified_package
@@ -61,7 +62,7 @@ def _release_provenance(ctx: Context) -> dict[str, object]:
     provenance: dict[str, object] = {"source_sha": published_source_sha()}
     if getattr(ctx, "resource_mode", "published") == "published":
         component_versions = published_component_versions(ctx.product.id, ctx.env)
-        if ctx.product.id == "browseros" and ctx.architecture == "universal":
+        if published_upload_requires_pins(ctx.product.id, ctx.architecture):
             provenance["component_versions"] = validate_component_pins(
                 component_versions
             )

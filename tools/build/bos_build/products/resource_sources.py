@@ -54,6 +54,10 @@ def requires_published_pins(
     )
 
 
+def published_upload_requires_pins(product_id: str, architecture: str) -> bool:
+    return product_id == "browseros" and architecture == "universal"
+
+
 def published_component_env(product_id: str) -> dict[str, str]:
     source = source_resources_for_product(product_id)
     return {

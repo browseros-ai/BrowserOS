@@ -36,7 +36,12 @@ from ..core.resume import (
 from ..core.resolver import resolve_config, resolve_pipeline
 from ..lib.notify import slack_subscriber
 from ..patchkit.checkout import release_patches_sha
-from ..products.resource_sources import published_component_env, requires_published_pins
+from ..products import DEFAULT_PRODUCT_ID
+from ..products.resource_sources import (
+    published_component_env,
+    published_upload_requires_pins,
+    requires_published_pins,
+)
 from ..release.lane import write_lane_manifest
 from ..core.runner import StepExecutionError, run as run_pipeline
 from ..core.step import (
@@ -388,6 +393,9 @@ def main(
                 _PlanProjection(
                     header=header,
                     arch_plans=[(label_arch, pipeline)],
+                    plan_env=_modules_plan_env(
+                        product or DEFAULT_PRODUCT_ID, label_arch, pipeline
+                    ),
                 )
             )
             return
@@ -825,6 +833,12 @@ def _resolve_preset(
         raise typer.Exit(1)
 
 
+def _modules_plan_env(product: str, arch: str, steps: Sequence[str]) -> tuple[str, ...]:
+    if "upload" in steps and published_upload_requires_pins(product, arch):
+        return tuple(published_component_env(product).values())
+    return ()
+
+
 def _resolve_modules_profile(
     prof: Profile,
     *,
@@ -917,7 +931,12 @@ def _resolve_modules_profile(
             raise typer.Exit(1)
         return [(ctx, steps) for ctx in arch_ctxs]
 
-    return _PlanProjection(header, [(eff_arch, steps)], build_runs)
+    return _PlanProjection(
+        header,
+        [(eff_arch, steps)],
+        build_runs,
+        plan_env=_modules_plan_env(eff_product, eff_arch, steps),
+    )
 
 
 def _parse_steps_csv(value: Optional[str]) -> Tuple[str, ...]:
