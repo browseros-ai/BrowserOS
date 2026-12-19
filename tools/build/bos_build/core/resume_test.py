@@ -451,6 +451,23 @@ class ResumeCheckpointTest(unittest.TestCase):
         with self.assertRaisesRegex(ResumeValidationError, "checkpoint"):
             validate_universal_inputs(runs[-1][0], ("arm64", "x64"))
 
+    def test_upload_resume_rejects_mistyped_sparkle_metadata(self):
+        steps = ("sparkle_sign", "upload")
+        plan = (("x64", steps),)
+        ctx = self._context("upload", plan)
+        filename = ctx.get_artifact_name("dmg")
+        ctx.artifact_registry.add("sparkle_signatures", {filename: ("signature", 5)})
+        write_step_checkpoint(ctx, get_step("sparkle_sign")(), steps)
+        path = checkpoint_path(ctx, "sparkle_sign")
+        document = json.loads(path.read_text())
+        for pair in ([None, 5], ["signature", 5.1]):
+            with self.subTest(pair=pair):
+                document["registry"][0]["value"][filename] = pair
+                path.write_text(json.dumps(document))
+                resumed = self._context("upload", plan)
+                with self.assertRaisesRegex(ResumeValidationError, "Sparkle"):
+                    validate_resume_before_execution([(resumed, ("upload",))])
+
     def test_sliced_resume_checkpoint_records_full_plan(self):
         plan = (("x64", ("compile", "sign_macos", "package")),)
         ctx = self._context(resume_from="sign_macos", plan=plan)

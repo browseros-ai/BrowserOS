@@ -211,6 +211,16 @@ class MacOSStagingTest(unittest.TestCase):
                 self.assertFalse(self.store.writes)
                 self.assertFalse((self.root / "release.json").exists())
 
+    def test_retry_rejects_evidence_from_before_nested_code_verification(self):
+        sidecar = self.root / ".BrowserOS_v1.2.3_x64.dmg.build.json"
+        record = json.loads(sidecar.read_text())
+        record["schema"] = "browseros-verified-dmg-v1"
+        sidecar.write_text(json.dumps(record))
+        with self.assertRaisesRegex(ValueError, "Build evidence mismatch"):
+            UploadModule().execute(self.ctx)
+        self.assertFalse(self.store.writes)
+        self.assertFalse((self.root / "release.json").exists())
+
     def test_single_arch_upload_requires_its_own_signature_and_length(self):
         self.ctx.architecture = "x64"
         for arch in ("arm64", "universal"):
