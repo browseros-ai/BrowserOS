@@ -8,11 +8,15 @@ import type { Root } from 'react-dom/client'
 import * as _popover from '@/components/ui/popover'
 import * as _auditHooks from '@/modules/api/audit.hooks'
 import * as _cancelHooks from '@/modules/api/cancel.hooks'
-import * as _focusHooks from '@/modules/api/focus.hooks'
+import { connectToastHost } from '@/modules/toast/toast'
 import type { LiveSessionCardRecord } from '@/screens/cockpit/cockpit.helpers'
 
 const cancelCalls: Array<{ sessionId: string }> = []
-const focusCalls: Array<{ browserTabId: number }> = []
+const localActivations: number[] = []
+const watchRequests: unknown[] = []
+const errors: unknown[] = []
+let disconnect: () => void
+let status: number
 const invalidatedQueryKeys: unknown[] = []
 
 mock.module('@/modules/api/audit.hooks', () => ({
@@ -36,15 +40,6 @@ mock.module('@/modules/api/cancel.hooks', () => ({
   }),
 }))
 
-mock.module('@/modules/api/focus.hooks', () => ({
-  ..._focusHooks,
-  useFocusBrowserTab: () => ({
-    isPending: false,
-    variables: undefined,
-    mutate: (variables: { browserTabId: number }) => focusCalls.push(variables),
-  }),
-}))
-
 // Keep the tab list always open, portalled to the body as the real one is.
 mock.module('@/components/ui/popover', () => ({
   ..._popover,
@@ -64,9 +59,16 @@ mock.module('@/components/ui/popover', () => ({
 }))
 
 const globalDescriptors = new Map(
-  ['window', 'document', 'navigator', 'HTMLElement', 'Node', 'Event'].map(
-    (name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)],
-  ),
+  [
+    'window',
+    'document',
+    'navigator',
+    'HTMLElement',
+    'Node',
+    'Event',
+    'chrome',
+    'fetch',
+  ].map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)]),
 )
 
 const { RunningGrid } = await import('./RunningGrid')
@@ -113,7 +115,17 @@ let queryClient: QueryClient
 
 beforeEach(async () => {
   cancelCalls.length = 0
-  focusCalls.length = 0
+  localActivations.length = 0
+  watchRequests.length = 0
+  errors.length = 0
+  status = 204
+  disconnect = connectToastHost({
+    show(input) {
+      errors.push(input)
+      return '1'
+    },
+    update() {},
+  })
   invalidatedQueryKeys.length = 0
   const dom = parseHTML(
     '<!doctype html><html><body><div id="root"></div></body></html>',
@@ -125,6 +137,28 @@ beforeEach(async () => {
     HTMLElement: dom.window.HTMLElement,
     Node: dom.window.Node,
     Event: dom.window.Event,
+    chrome: {
+      runtime: {
+        getURL: (path: string) => `chrome-extension://fixture${path}`,
+        id: 'pjimfkbpehlcllblajnpfamdfjhhlgkc',
+      },
+      extension: { inIncognitoContext: false },
+      browserOS: {
+        getPref: (_: string, callback: (pref: { value: number }) => void) =>
+          callback({ value: 9200 }),
+      },
+      tabs: {
+        getCurrent: async () => ({ incognito: false, active: true }),
+        update: async (id: number) => {
+          localActivations.push(id)
+          throw new Error('Tab outside viewing profile')
+        },
+      },
+    },
+    fetch: async (req: Request) => {
+      watchRequests.push([req.method, req.url, await req.json()])
+      return new Response(null, { status })
+    },
   }
   for (const [name, value] of Object.entries(globals)) {
     Object.defineProperty(globalThis, name, {
@@ -133,6 +167,11 @@ beforeEach(async () => {
       value,
     })
   }
+  Object.defineProperty(navigator, 'userActivation', {
+    value: { isActive: true },
+    configurable: true,
+  })
+  document.hasFocus = () => true
   Object.defineProperty(globalThis, 'IS_REACT_ACT_ENVIRONMENT', {
     configurable: true,
     writable: true,
@@ -152,7 +191,9 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
+  disconnect()
   await act(async () => root.unmount())
+  queryClient.clear()
   for (const [name, descriptor] of globalDescriptors) {
     if (descriptor) Object.defineProperty(globalThis, name, descriptor)
     else Reflect.deleteProperty(globalThis, name)
@@ -168,6 +209,17 @@ async function render(sessions: LiveSessionCardRecord[]) {
       </QueryClientProvider>,
     ),
   )
+}
+
+async function clickWatch(selector: string, trusted = true) {
+  const button = document.querySelector(selector)
+  if (!button) throw new Error('Watch control missing')
+  const event = new window.Event('click', { bubbles: true })
+  Object.defineProperty(event, 'isTrusted', { value: trusted })
+  await act(async () => {
+    button.dispatchEvent(event)
+    while (queryClient.isMutating()) await Bun.sleep(1)
+  })
 }
 
 describe('RunningGrid', () => {
@@ -217,16 +269,39 @@ describe('RunningGrid', () => {
     expect(quiet?.textContent).toContain('Last active on Example')
   })
 
-  it('watches the tab the agent is using', async () => {
-    const selectedTab = browserTab({ browserTabId: 42 })
-    await render([session({ selectedTab, browserTabs: [selectedTab] })])
+  it('watches only the clicked session and its preview tab across profiles', async () => {
+    const target = {
+      ...browserTab({ browserTabId: 42 }),
+      watchToken: 'current',
+    }
+    await render([
+      session({ sessionId: 'other' }),
+      session({ selectedTab: target, browserTabs: [target] }),
+    ])
+    await clickWatch('[data-watch-browser-tab="42"]')
+    expect(watchRequests).toEqual([
+      [
+        'POST',
+        'http://127.0.0.1:9200/api/v1/sessions/session-live/watch',
+        { browserTabId: 42, watchToken: 'current' },
+      ],
+    ])
+    expect(localActivations).toEqual([])
+    expect(errors).toEqual([])
+  })
 
-    const watch = container.querySelector('[data-watch-browser-tab="42"]')
-    if (!watch) throw new Error('Watch button missing')
-    await act(async () => {
-      watch.dispatchEvent(new window.Event('click', { bubbles: true }))
-    })
-    expect(focusCalls).toEqual([{ browserTabId: 42 }])
+  it('reports a stale selection, refreshes the list and never retries locally', async () => {
+    status = 409
+    await render([
+      session({ browserTabs: [{ ...browserTab(), watchToken: 'stale' }] }),
+    ])
+    await clickWatch('[data-watch-browser-tab]')
+    expect(watchRequests).toHaveLength(1)
+    expect(localActivations).toEqual([])
+    expect(errors).toEqual([expect.objectContaining({ status: 'error' })])
+    expect(invalidatedQueryKeys).toContainEqual(
+      _auditHooks.useLiveSessions.getKey(),
+    )
   })
 
   it('counts the tabs only when the agent has more than one', async () => {
@@ -248,19 +323,21 @@ describe('RunningGrid', () => {
     expect(count('three-tabs')?.textContent).toBe('3 tabs')
   })
 
-  it('goes to the tab picked from the list', async () => {
-    const tabs = [
-      browserTab({ browserTabId: 1, title: 'Messaging | LinkedIn' }),
-      browserTab({ browserTabId: 2, title: 'Sales Navigator' }),
-    ]
+  it('watches the explicit secondary tab even when both URLs match', async () => {
+    const tabs = [1, 2].map((id) => ({
+      ...browserTab({ browserTabId: id }),
+      watchToken: `claim-${id}`,
+    }))
     await render([session({ browserTabs: tabs })])
-
-    const row = document.querySelector('[data-go-to-browser-tab="2"]')
-    if (!row) throw new Error('Sales Navigator row missing')
-    await act(async () => {
-      row.dispatchEvent(new window.Event('click', { bubbles: true }))
-    })
-    expect(focusCalls).toEqual([{ browserTabId: 2 }])
+    await clickWatch('[data-go-to-browser-tab="2"]')
+    expect(watchRequests).toEqual([
+      [
+        'POST',
+        'http://127.0.0.1:9200/api/v1/sessions/session-live/watch',
+        { browserTabId: 2, watchToken: 'claim-2' },
+      ],
+    ])
+    expect(localActivations).toEqual([])
   })
 
   it('names each tab and marks the one on the preview', async () => {
