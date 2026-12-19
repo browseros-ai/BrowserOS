@@ -533,11 +533,9 @@ async fn tests_that_clicks_land_in_an_agent_tab_and_in_an_adopted_tab_under_a_re
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "needs BrowserOS with CDP on BROWSEROS_CDP_PORT"]
-async fn adopted_child_focus_is_released_on_completion_and_cancellation() -> TestResult {
-    let run = LiveRun::connect().await?.without_activation();
-    // Use one cross-site leaf so only the renderer under test can take focus.
+/// One cross-site leaf with a button and a field. Keep the server alive until
+/// the last operation so a frame reload can always reach its original site.
+async fn adopted_focus_fixture(run: &LiveRun) -> TestResult<(FixtureServer, TestPage, String)> {
     let mut fixtures = nest_pages();
     fixtures.insert(
         "/nest/adopted.html".to_owned(),
@@ -550,6 +548,14 @@ async fn adopted_child_focus_is_released_on_completion_and_cancellation() -> Tes
         .open_adopted(&server.url("127.0.0.1", "/nest/adopted.html"))
         .await?;
     let child = server.url("localhost", "/nest/b3.html");
+    Ok((server, page, child))
+}
+
+#[tokio::test]
+#[ignore = "needs BrowserOS with CDP on BROWSEROS_CDP_PORT"]
+async fn adopted_child_focus_is_released_on_completion_and_cancellation() -> TestResult {
+    let run = LiveRun::connect().await?.without_activation();
+    let (_server, page, child) = adopted_focus_fixture(&run).await?;
     let button = down(&page, &["b3"], role("button"));
     let read = action("locator.textContent", &button, json!({}), 5000);
     run.invoke("locator.textContent", read).await?;
@@ -562,6 +568,9 @@ async fn adopted_child_focus_is_released_on_completion_and_cancellation() -> Tes
             r"
         document.querySelector('button').addEventListener('focus', () => {
             window.focused = document.hasFocus()
+        })
+        document.querySelector('input').addEventListener('keydown', () => {
+            window.keyFocus = document.hasFocus()
         })
         document.visibilityState
     ",
@@ -596,20 +605,7 @@ async fn adopted_child_focus_is_released_on_completion_and_cancellation() -> Tes
         .await?
     };
     wait_for_visibility("hidden").await?;
-    // Page keyboard calls have no locator. They must still reach the focused
-    // frame after the preceding focus operation has returned its lease.
-    run.frame_eval(
-        &page,
-        &child,
-        r"
-        const box = document.body.appendChild(document.createElement('input'))
-        box.id = 'typing'
-        box.addEventListener('keydown', () => { window.keyFocus = document.hasFocus() })
-        true
-        ",
-    )
-    .await?;
-    let field = down(&page, &["b3"], css("#typing"));
+    let field = down(&page, &["b3"], css("input"));
     run.invoke(
         "locator.focus",
         action("locator.focus", &field, json!({}), 5000),
@@ -630,6 +626,8 @@ async fn adopted_child_focus_is_released_on_completion_and_cancellation() -> Tes
         .await?;
         wait_for_visibility("hidden").await?;
     }
+    // Page keyboard calls have no locator. They must still reach the focused
+    // frame after the preceding focus operation has returned its lease.
     run.invoke(
         "keyboard.type",
         json!({"call":{"api":"keyboard.type","timeoutMs":5000},"page":brand(&page),"text":"a"}),
@@ -639,7 +637,7 @@ async fn adopted_child_focus_is_released_on_completion_and_cancellation() -> Tes
         run.frame_eval(
             &page,
             &child,
-            "[window.keyFocus, document.getElementById('typing').value]"
+            "[window.keyFocus, document.querySelector('input').value]"
         )
         .await?,
         json!([true, "a"]),
