@@ -11,7 +11,7 @@
     let api = window[key];
     // The isolated world survives a server update. Retire old listeners without losing
     // a takeover whose binding notification may still be in flight.
-    const version = 3;
+    const version = 4;
     if (api?.version !== version) {
       const previousReply = api?.beat(35000);
       api?.dispose();
@@ -86,6 +86,9 @@
 button { pointer-events: auto; font: inherit; font-size: 13.5px; font-weight: 700; line-height: 1; border-radius: 11px; border: 0; margin: 0; cursor: pointer; white-space: nowrap;
   padding: 9px 13px; display: inline-flex; align-items: center; gap: 7px; transition: background 0.2s; }
 button:active { background: rgba(255,255,255,0.24); }
+/* The icon and label are replaced on completion. Keep the native button
+   itself as the press target so a release still produces a click. */
+button * { pointer-events: none; }
 button svg { width: 16px; height: 16px; flex: none; }
 button:focus-visible { outline: 2px solid #7fb4ff; outline-offset: 2px; }
 .ghost { justify-content: center; background: rgba(255,255,255,0.10); color: #fff; }

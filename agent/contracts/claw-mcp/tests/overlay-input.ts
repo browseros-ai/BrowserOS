@@ -45,13 +45,12 @@ export async function exercisePage(person: Person) {
   ).toBe(true)
 }
 
-/** DevTools can measure the real button in the closed shadow tree. Put a
- * separate, identically named page action under it to catch both click-through
- * and accidental filtering by label. */
-export async function coverPageButton(person: Person) {
+/** Only DevTools has access to the native button in the closed shadow tree. */
+async function overlayButton(person: Person) {
   type Node = {
     nodeId: number
     nodeName: string
+    attributes?: string[]
     children?: Node[]
     shadowRoots?: Node[]
   }
@@ -72,6 +71,20 @@ export async function coverPageButton(person: Person) {
   const host = find(root, 'BROWSEROS-AGENT-OVERLAY')
   const button = host && find(host, 'BUTTON')
   if (!button) throw new Error('No overlay button')
+  return button
+}
+
+export async function waitForClose(person: Person) {
+  await waitUntil(async () => {
+    const { attributes = [] } = await overlayButton(person)
+    return attributes[attributes.indexOf('aria-label') + 1] === 'Close'
+  }, 'the working button to become Close')
+}
+
+/** Put an identically named page action under the real button to catch both
+ * click-through and accidental filtering by label. */
+export async function coverPageButton(person: Person) {
+  const button = await overlayButton(person)
   const { model } = (await person.send('DOM.getBoxModel', {
     nodeId: button.nodeId,
   })) as { model: { border: number[] } }

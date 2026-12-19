@@ -2,7 +2,7 @@ import { expect } from 'bun:test'
 import assert from 'node:assert/strict'
 import { apiGet, expectOk, waitUntil } from '../helpers'
 import type { McpSession, McpToolResult } from '../mcp-client'
-import { coverPageButton, exercisePage } from '../overlay-input'
+import { coverPageButton, exercisePage, waitForClose } from '../overlay-input'
 import { Person } from '../person'
 import type { CaseContext, ContractCase } from './cases'
 import { runValue } from './sdk-helpers'
@@ -488,6 +488,36 @@ export const overlayCases: ContractCase[] = [
       expectOk(await owner.callTool('run', { code: click(tab) }))
       const borrowed = await other.callTool('run', { code: click(tab) })
       expect(expectOk(borrowed)).toContain('tabs that are not yours')
+    },
+  },
+  {
+    name: 'playwright overlay: a press on the label still closes the bar when work finishes before release',
+    async run(ctx) {
+      const owner = await ctx.openSession('finish-on-press')
+      const url = ctx.fixture(`/overlay-hold.html?run=${crypto.randomUUID()}`)
+      const tab = await ctx.openPage(url, owner)
+      const person = await Person.on(ctx, url)
+      try {
+        expectOk(await owner.callTool('run', { code: click(tab) }))
+        const point = await coverPageButton(person)
+        const press = { ...point, button: 'left', clickCount: 1 }
+        await person.send('Input.dispatchMouseEvent', {
+          ...press,
+          type: 'mousePressed',
+          buttons: 1,
+        })
+        assert((await owner.close()).ok)
+        await waitForClose(person)
+        await person.send('Input.dispatchMouseEvent', {
+          ...press,
+          type: 'mouseReleased',
+        })
+        expect(
+          await person.read(`[!!${overlay}, window.behind, window.pageClicks]`),
+        ).toEqual([false, 0, 1])
+      } finally {
+        person.close()
+      }
     },
   },
   {
