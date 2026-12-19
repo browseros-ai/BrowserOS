@@ -1,15 +1,11 @@
 //! Working overlay: the "neo is working on this page" layer drawn over a tab neo acts on.
 //!
 //! All overlay state lives in the page: `assets/agent-overlay.js` keeps one layer per document
-//! under `Symbol.for('browseros.agentOverlay')`, holds the person's input with a shield while neo
-//! works, and disposes itself when the server stops sending beats. This module holds no state;
-//! every call is one bounded evaluation in BrowserOS's isolated world (`PageJs::isolated_only`),
-//! so the page can neither see the controls nor forge a take over, and a failure never fails
-//! the action it decorates.
-//!
-//! neo's own input arrives as trusted events too, so the shield would block it. Every input
-//! neo sends is wrapped in [`yield_input`] / [`resume_input`], which lower the shield for just
-//! that action.
+//! under `Symbol.for('browseros.agentOverlay')` and disposes it when beats stop. Only the
+//! button intercepts clicks. Before dispatch, move it clear of the intended point and
+//! identify agent shortcuts so they cannot trigger a handoff. A missing decoration is
+//! harmless, but a reported takeover or an occupied control must stop the write.
+//! Calls use BrowserOS's isolated world so page scripts cannot forge a takeover.
 
 use crate::{CoreError, PageJs, ProtocolSession, timeouts};
 use serde::{Deserialize, Serialize};
@@ -23,7 +19,7 @@ use std::{
 };
 use tokio::time::timeout;
 
-/// Name of the CDP binding the overlay calls for take over and reach in. It is
+/// Name of the CDP binding the overlay calls for explicit takeover. It is
 /// added with `executionContextName` set to the isolated world, so page scripts never see it.
 pub const BINDING: &str = "__browserosOverlay";
 
@@ -187,7 +183,7 @@ pub async fn install_binding(session: &ProtocolSession) -> Result<(), CoreError>
 pub enum Yield {
     /// No overlay is drawn, or it could not be reached: send input as usual.
     Absent,
-    /// The shield is down until [`resume_input`] with this id, or the page lets it lapse.
+    /// A dispatch permit lasts until [`resume_input`] with this id, or the page lets it lapse.
     Yielded(u64),
     /// The person took over on the page: neo must not send input.
     Person,
@@ -219,14 +215,13 @@ pub enum Dispatch {
     BeforeInput,
 }
 
-/// Keep the other input devices held during a Playwright dispatch.
+/// Associate a single dispatch with the agent in the isolated world.
 pub async fn yield_dispatch(session: &ProtocolSession, dispatch: Dispatch) -> Yield {
     start_yield(session, Some(dispatch)).await
 }
 
-/// Lowers the shield for neo's next input. A page that does not answer reads as no overlay,
-/// so neo is never blocked by a shield it cannot lower; the page's own safety timer raises
-/// it again.
+/// Check local takeover before a catalog action. A broad yield authorizes
+/// no keyboard shortcuts, even if the action runs for many seconds.
 pub async fn yield_input(session: &ProtocolSession) -> Yield {
     start_yield(session, None).await
 }
@@ -253,13 +248,23 @@ pub async fn resume_input(session: &ProtocolSession, id: u64) {
     let _ = call::<bool>(session, &expression).await;
 }
 
-/// Runs one input action with the shield lowered, and raises it again whatever the outcome.
-/// Refuses when the person has taken the page over.
+/// Refuse new actions after a local takeover, even before the server hears the binding.
 pub async fn with_yield<T, F>(session: &ProtocolSession, action: F) -> Result<T, CoreError>
 where
     F: Future<Output = Result<T, CoreError>>,
 {
-    match yield_input(session).await {
+    with_permit(session, None, action).await
+}
+
+async fn with_permit<T, F>(
+    session: &ProtocolSession,
+    permit: Option<Dispatch>,
+    action: F,
+) -> Result<T, CoreError>
+where
+    F: Future<Output = Result<T, CoreError>>,
+{
+    match start_yield(session, permit).await {
         Yield::Person => Err(CoreError::PersonControl),
         Yield::Absent => action.await,
         Yield::Yielded(id) => {
@@ -268,6 +273,83 @@ where
             result
         }
     }
+}
+
+/// Points are in top viewport CSS pixels before any frame shift or preview
+/// scaling. A move invalidates earlier hit tests. A busy button is not an
+/// ordinary page cover, so catalog must never attempt its DOM click fallback.
+pub async fn prepare_pointer(
+    session: &ProtocolSession,
+    points: &[crate::input::Point],
+) -> Result<bool, CoreError> {
+    let expression = format!("{API}?.prepare?.({})", json!(points));
+    match call::<String>(session, &expression).await.as_deref() {
+        Some("person") => Err(CoreError::PersonControl),
+        Some("busy") => Err(CoreError::Message(
+            "The working overlay control is in use. No press was sent.".into(),
+        )),
+        Some("moved") => Ok(true),
+        _ => Ok(false),
+    }
+}
+
+/// The catalog keyboard and both raw CDP routes share the same classification.
+/// Only control-key identities cross into the overlay, never text or arbitrary parameters.
+pub async fn with_cdp_input<T, F>(
+    session: &ProtocolSession,
+    method: &str,
+    params: &Value,
+    action: F,
+) -> Result<T, CoreError>
+where
+    F: Future<Output = Result<T, CoreError>>,
+{
+    if !enabled() {
+        return action.await;
+    }
+    let point = |p: &Value| {
+        Some(crate::input::Point {
+            x: p.get("x")?.as_f64()?,
+            y: p.get("y")?.as_f64()?,
+        })
+    };
+    let mut permit = None;
+    match method {
+        "Input.dispatchMouseEvent"
+        | "Input.emulateTouchFromMouseEvent"
+        | "Input.dispatchDragEvent" => {
+            if let Some(at) = point(params) {
+                prepare_pointer(session, &[at]).await?;
+            }
+        }
+        "Input.dispatchTouchEvent" => {
+            if let Some(touches) = params["touchPoints"].as_array() {
+                let points: Vec<_> = touches.iter().filter_map(point).collect();
+                prepare_pointer(session, &points).await?;
+            }
+        }
+        "Input.dispatchKeyEvent" => {
+            let code = match params["code"]
+                .as_str()
+                .filter(|c| !c.is_empty())
+                .or_else(|| params["key"].as_str())
+            {
+                Some("Escape") => Some("Escape"),
+                Some("Enter") => Some("Enter"),
+                Some("NumpadEnter") => Some("NumpadEnter"),
+                Some("Space" | " ") => Some("Space"),
+                Some("Tab") => Some("Tab"),
+                _ => None,
+            };
+            permit = match (params["type"].as_str(), code) {
+                (Some("keyDown" | "rawKeyDown"), Some(code)) => Some(Dispatch::KeyDown { code }),
+                (Some("keyUp"), Some(code)) => Some(Dispatch::KeyUp { code }),
+                _ => None,
+            };
+        }
+        _ => {}
+    }
+    with_permit(session, permit, action).await
 }
 
 /// Hides the overlay in the page's top document before a server screenshot, so the agent

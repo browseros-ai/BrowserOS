@@ -257,6 +257,7 @@ impl Input {
                     {
                         pointer.click_effect(&session, Point { x, y }).await;
                     }
+                    self.clear_overlay(&session, &[Point { x, y }]).await?;
                     let at = self.dispatch_point(&session, Point { x, y }).await;
                     let opts = self.dispatch_options(&session, opts).await;
                     dispatch_click_with_options(&session, at.x, at.y, opts, 0).await
@@ -275,6 +276,7 @@ impl Input {
                         .move_to(&session, PointerAction::Hover, Point { x, y })
                         .await;
                 }
+                self.clear_overlay(&session, &[Point { x, y }]).await?;
                 let at = self.dispatch_point(&session, Point { x, y }).await;
                 dispatch_hover(&session, at.x, at.y).await
             })
@@ -288,6 +290,7 @@ impl Input {
             self.with_page_session_retry(|session| {
                 let text = text.to_string();
                 async move {
+                    self.clear_overlay(&session, &[Point { x, y }]).await?;
                     let at = self.dispatch_point(&session, Point { x, y }).await;
                     dispatch_click(&session, at.x, at.y, MouseButton::Left, 1, 0).await?;
                     if clear {
@@ -304,6 +307,7 @@ impl Input {
     pub async fn drag_at(&self, from: Point, to: Point) -> Result<(), CoreError> {
         self.held(Box::pin(async {
             self.with_page_session_retry(|session| async move {
+                self.clear_overlay(&session, &[from, to]).await?;
                 let from = self.dispatch_point(&session, from).await;
                 let to = self.dispatch_point(&session, to).await;
                 dispatch_drag(&session, from, to).await
@@ -559,6 +563,7 @@ impl Input {
             scroll_into_view(&target.session, target.backend_node_id).await;
             let from = get_element_center(&source.session, source.backend_node_id).await?;
             let to = get_element_center(&target.session, target.backend_node_id).await?;
+            self.clear_overlay(&source.session, &[from, to]).await?;
             dispatch_drag(
                 &source.session,
                 self.dispatch_point(&source.session, from).await,
@@ -705,7 +710,7 @@ impl Input {
         Some(TargetHint { name, rect })
     }
 
-    /// Lowers the working overlay's shield for one input action; see `crate::overlay`.
+    /// Checks local takeover before one input action; see `crate::overlay`.
     async fn held<T>(
         &self,
         action: impl std::future::Future<Output = Result<T, CoreError>>,
@@ -740,12 +745,24 @@ impl Input {
         }
     }
 
+    async fn clear_overlay(
+        &self,
+        session: &ProtocolSession,
+        points: &[Point],
+    ) -> Result<(), CoreError> {
+        if overlay::enabled() {
+            overlay::prepare_pointer(session, points).await?;
+        }
+        Ok(())
+    }
+
     async fn check_click_point(
         &self,
         session: &ProtocolSession,
         target: &InputTarget,
         point: Point,
     ) -> Result<(), CoreError> {
+        self.clear_overlay(session, &[point]).await?;
         match click_blocker_at_point(session, target.backend_node_id, point).await {
             Ok(Some(blocker)) => Err(CoreError::ElementCovered {
                 target: Box::new(target.error_target.clone()),

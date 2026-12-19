@@ -13,7 +13,11 @@ use crate::{
 use futures_util::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::HashMap, sync::Arc, time::Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Instant,
+};
 use tokio::sync::Mutex;
 
 mod acquisition;
@@ -722,7 +726,7 @@ pub async fn resolve_ref_entry(
     let fresh = if entry.exact {
         None
     } else {
-        find_by_role_name_nth(&fetch_ax_tree(session, ax_params).await?, entry)
+        find_by_role_name_nth(&Box::pin(fetch_ax_tree(session, ax_params)).await?, entry)
     };
     let Some(fresh) = fresh else {
         return Err(CoreError::StaleRef {
@@ -821,6 +825,38 @@ fn visit_match(
     }
 }
 
+/// Prune complete AX branches, including anonymous children with no DOM id,
+/// before assigning refs or counting same-name candidates for a stale ref.
+fn omit_overlay(nodes: &mut Vec<AxNode>, ids: &HashSet<i64>) {
+    if ids.is_empty() {
+        return;
+    }
+    let children: HashMap<_, _> = nodes
+        .iter()
+        .map(|node| (&node.node_id, &node.child_ids))
+        .collect();
+    let mut pending: Vec<_> = nodes
+        .iter()
+        .filter(|node| node.backend_dom_node_id.is_some_and(|id| ids.contains(&id)))
+        .map(|node| node.node_id.clone())
+        .collect();
+    let mut omitted = HashSet::new();
+    while let Some(id) = pending.pop() {
+        if let Some(Some(branch)) = children.get(&id)
+            && !omitted.contains(&id)
+        {
+            pending.extend(branch.iter().cloned());
+        }
+        omitted.insert(id);
+    }
+    nodes.retain_mut(|node| {
+        if let Some(children) = &mut node.child_ids {
+            children.retain(|id| !omitted.contains(id));
+        }
+        !omitted.contains(&node.node_id)
+    });
+}
+
 async fn fetch_ax_tree(
     session: &ProtocolSession,
     ax_params: Value,
@@ -828,7 +864,23 @@ async fn fetch_ax_tree(
     let result: AxTreeResult = session
         .send("Accessibility.getFullAXTree", ax_params)
         .await?;
-    Ok(result.nodes)
+    let mut nodes = result.nodes;
+    if crate::overlay::enabled() {
+        // Recovery has no cached DOM scan. If identity cannot be checked, let
+        // the caller report a stale ref instead of guessing at a control.
+        let Ok(scan) = find_clickables(
+            &DomSnapshots::default(),
+            session,
+            ClickableDocument::SessionDefault,
+            &SnapshotBudget::new(),
+        )
+        .await
+        else {
+            return Ok(Vec::new());
+        };
+        omit_overlay(&mut nodes, &scan.overlay_nodes);
+    }
+    Ok(nodes)
 }
 
 fn known_main_frame_changed(before: &MainFrameState, after: &MainFrameState) -> bool {

@@ -163,7 +163,7 @@ impl PageInput {
         }
     }
 
-    /// Pointer placement and its hit tests must see the page below the shield.
+    /// Check local takeover even if placement has no point yet.
     pub(crate) async fn yield_pointer(
         &mut self,
         scope: &OpScope<'_>,
@@ -174,6 +174,38 @@ impl PageInput {
         self.yield_overlay(scope, session, overlay::Dispatch::Pointer)
             .await?;
         scope.recheck()
+    }
+
+    /// The bar lives in the root viewport even if the eventual press goes to
+    /// a child session. A placement made before relocation needs a fresh hit test.
+    pub(crate) async fn clear_control(
+        scope: &OpScope<'_>,
+        point: input::Point,
+    ) -> Result<bool, PlaywrightError> {
+        let Some(session) = scope.overlay_session() else {
+            return Ok(false);
+        };
+        let at = point.into();
+        let result = scope
+            .within(overlay::prepare_pointer(session, &[at]))
+            .await
+            .map_err(|_expired| scope.timed_out(ErrorCode::NotActionable))?;
+        scope.recheck()?;
+        match result {
+            Ok(moved) => Ok(moved),
+            Err(CoreError::PersonControl) => Err(Self::takeover()),
+            Err(error) => Err(scope.fail(ErrorCode::NotActionable, &error.to_string())),
+        }
+    }
+
+    fn takeover() -> PlaywrightError {
+        Refusal {
+            owner: ErrorOwner::Host,
+            code: "owner_has_control".to_owned(),
+            message: CoreError::PersonControl.to_string(),
+            host_code: None,
+        }
+        .into()
     }
 
     async fn yield_overlay(
@@ -199,13 +231,7 @@ impl PageInput {
                 .await
                 .map_err(|_expired| scope.timed_out(ErrorCode::NotActionable))?;
             if answer == overlay::Yield::Person {
-                return Err(Refusal {
-                    owner: ErrorOwner::Host,
-                    code: "owner_has_control".to_owned(),
-                    message: CoreError::PersonControl.to_string(),
-                    host_code: None,
-                }
-                .into());
+                return Err(Self::takeover());
             }
         }
         Ok(())
@@ -342,6 +368,12 @@ impl PageInput {
         }
     }
 
+    /// A checked click owns this lock through both halves. Keep the frame
+    /// route installed through resume and Drop, including any owed release.
+    pub(crate) fn route_mouse(&mut self, session: ProtocolSession) {
+        self.mouse_session = Some(session);
+    }
+
     /// Sends the first `count` of `steps` and keeps the rest for [`PageInput::resume`]. The rest
     /// stays the burst's: dropped before it went out, it still releases what the first part
     /// pressed. The tab's devices stay as they were until the rest goes out, so a burst given up
@@ -443,6 +475,16 @@ impl PageInput {
         let Some(session) = scope.overlay_session() else {
             return Ok(());
         };
+        // A direct mouse call can press without a move. Check its actual destination,
+        // even with a pending yield. Frame bursts were checked at their root point
+        // before shifting. Only the last interpolated move needs a geometry check.
+        if let InputEvent::Mouse(mouse) = event
+            && self.mouse_session.is_none()
+            && (matches!(mouse.hold(), Some(Hold::Press(_)))
+                || (mouse.is_move() && self.rest.len() == 1))
+        {
+            Self::clear_control(scope, mouse.at()).await?;
+        }
         let permit = match event.hold() {
             Some(Hold::Press(Held::Key(code))) => overlay::Dispatch::KeyDown { code },
             Some(Hold::Release(Held::Key(code))) => overlay::Dispatch::KeyUp { code },

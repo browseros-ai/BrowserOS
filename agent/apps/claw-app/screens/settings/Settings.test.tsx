@@ -359,7 +359,7 @@ describe('Settings screen interactions', () => {
     const description = page.getElementById(
       toggle.getAttribute('aria-describedby') ?? '',
     )
-    expect(description?.textContent).toContain('holds your clicks and typing')
+    expect(description?.textContent).toContain('You can still click and type')
   })
 
   it('tests that turning the working overlay off saves only that switch', async () => {

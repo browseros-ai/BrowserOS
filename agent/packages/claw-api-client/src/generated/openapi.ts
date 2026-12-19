@@ -1126,7 +1126,7 @@ export interface components {
       humanHelpEnabled: boolean
       /** @description Whether successful MCP tool replies include a tip to close the task's tab group when finished. */
       taskCleanupTipEnabled: boolean
-      /** @description Whether a page neo acts on shows that neo is working on it and holds the person's clicks and typing until they take over. */
+      /** @description Whether to show working status and Take over on the page. Clicks and typing remain available. */
       workingOverlayEnabled: boolean
     }
     UpdateAgentSettingsRequest: {

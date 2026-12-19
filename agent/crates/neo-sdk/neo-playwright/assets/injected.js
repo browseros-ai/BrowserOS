@@ -9683,6 +9683,14 @@ ${value.stack}`;
       return measured;
     if (arm.expectRect && !sameRect(box, arm.expectRect))
       return measured;
+    if (request.own && !own && !arm.browserMapped && coverControl(subject)) {
+      const hit = notOwnAt(subject, place.point);
+      if (hit && subject.contains(hit)) {
+        for (let at = hit;at && at !== subject; at = at.parentElement)
+          if (coverControl(at))
+            return coveredReply(world, element, place.point, output.previewNode(at));
+      }
+    }
     const interception = output.arm(subject, arm.action, arm.browserMapped ? undefined : place.point, arm.blockAll);
     if (interception === "error:notconnected")
       return { kind: "detached" };

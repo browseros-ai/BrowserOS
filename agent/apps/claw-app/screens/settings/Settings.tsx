@@ -145,7 +145,7 @@ function AgentSwitches() {
       <SettingRow
         id={WORKING_OVERLAY_ID}
         title="Show when neo is working on a page"
-        description="The page neo is using lights up and holds your clicks and typing, so you don’t bump into each other. Take over on the page whenever you need it."
+        description="See where neo is working. You can still click and type. Choose Take over to pause neo on this page."
         control={
           <Switch
             ariaLabel="Show when neo is working on a page"

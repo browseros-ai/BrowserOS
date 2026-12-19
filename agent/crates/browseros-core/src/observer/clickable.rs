@@ -135,6 +135,8 @@ impl DomSnapshots {
 /// What one frame's capture says about clicking and reading its elements.
 #[derive(Debug, Default)]
 pub struct ClickScan {
+    /// Host and closed-shadow descendants to omit from agent snapshots and ref recovery.
+    pub(super) overlay_nodes: HashSet<i64>,
     /// Clickable non-semantic elements, keyed by backend node id, each with the signals that
     /// made it one (`cursor:pointer`, `clickable`, `tabindex`).
     pub hits: HashMap<i64, Vec<String>>,
@@ -157,9 +159,42 @@ pub async fn find_clickables(
     let hits = clickables(selected, &capture.strings);
     let targets = hits.keys().copied().collect();
     Ok(ClickScan {
+        overlay_nodes: overlay_nodes(selected, &capture.strings),
         clipped_text: clipped_text(selected, &capture.strings, &targets),
         hits,
     })
+}
+
+/// The control stays accessible to people. Identify it by ancestry, never its
+/// label, which a real page button can share. Blink lists parents before children.
+fn overlay_nodes(document: &Document, strings: &[String]) -> HashSet<i64> {
+    const MARKER: &str = "data-browseros-agent-overlay";
+    let mut ids = HashSet::new();
+    let Some(marker) = strings.iter().position(|s| s == MARKER) else {
+        return ids;
+    };
+    let view = View::new(document, strings);
+    for i in 0..view.len() {
+        let Some(parent) = view.parent(i) else {
+            continue;
+        };
+        // DOMSnapshot encodes an empty attribute value as -1. Test the name
+        // directly so the marker survives even without a value string.
+        let is_host = document.nodes.attributes.get(i).is_some_and(|attrs| {
+            attrs
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .any(|pair| usize::try_from(pair[0]) == Ok(marker))
+        }) && view.name(i) == "browseros-agent-overlay"
+            && view.name(parent) == "html";
+        if (is_host || view.backend_id(parent).is_some_and(|id| ids.contains(&id)))
+            && let Some(id) = view.backend_id(i)
+        {
+            ids.insert(id);
+        }
+    }
+    ids
 }
 
 /// Elements of one frame's document that sit inside a closed shadow root, by backend node id: at

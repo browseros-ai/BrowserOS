@@ -308,7 +308,14 @@ fn get_char_text(key: &str) -> String {
 
 async fn dispatch_key(session: &ProtocolSession, params: Value) -> Result<(), CoreError> {
     let params = strip_nulls(params);
-    let _: Value = session.send("Input.dispatchKeyEvent", params).await?;
+    let method = "Input.dispatchKeyEvent";
+    let _: Value = Box::pin(crate::overlay::with_cdp_input(
+        session,
+        method,
+        &params,
+        session.send(method, &params),
+    ))
+    .await?;
     Ok(())
 }
 

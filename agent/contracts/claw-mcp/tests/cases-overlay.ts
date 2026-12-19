@@ -1,12 +1,9 @@
-/**
- * The working overlay: while neo acts on a page, the page shows it and holds the person's input
- * until they take over. A second CDP client on the page stands in for the person: its input
- * arrives as trusted events, the same as a real mouse and keyboard.
- */
-
+/** The person and neo share the page until an explicit takeover. */
+import { expect } from 'bun:test'
 import type { CaseContext, ContractCase } from './cases'
 import { expectOk, waitUntil } from './helpers'
 import { textOf } from './mcp-client'
+import { coverPageButton, exercisePage } from './overlay-input'
 import { Person } from './person'
 
 const HOST = 'browseros-agent-overlay'
@@ -22,7 +19,7 @@ function refFor(snapshot: string, needle: string): string {
 }
 
 /** Opens the fixture on its own URL so the person can find its target, and acts once on it. */
-async function heldPage(
+async function workingPage(
   ctx: CaseContext,
 ): Promise<{ page: number; url: string; cart: string; person: Person }> {
   const url = ctx.fixture(`/overlay-hold.html?run=${crypto.randomUUID()}`)
@@ -47,7 +44,7 @@ async function heldPage(
 
 export const overlayCases: ContractCase[] = [
   {
-    name: 'overlay: every act kind works while the page is held',
+    name: 'overlay: every act kind works with the overlay visible',
     async run(ctx) {
       const page = await ctx.openPage(ctx.fixture('/form.html'))
       const snapshot = expectOk(
@@ -86,26 +83,45 @@ export const overlayCases: ContractCase[] = [
     },
   },
   {
-    name: 'overlay: the person cannot click or scroll a page neo is working on',
+    name: 'overlay: the first click, edit and scroll land and neo can continue',
     async run(ctx) {
-      const { person } = await heldPage(ctx)
+      const { page, cart, person } = await workingPage(ctx)
       try {
-        const before = await person.read<number>('window.clicks')
-        await person.click(140, 150)
-        await person.send('Input.dispatchMouseEvent', {
-          type: 'mouseWheel',
-          x: 300,
-          y: 300,
-          deltaX: 0,
-          deltaY: 600,
-        })
-        await Bun.sleep(300)
-        const after = await person.read<[number, number, number]>(
-          '[window.clicks, window.pageClicks, window.scrollY]',
+        await exercisePage(person)
+        expectOk(
+          await ctx.mcp.callTool('act', { page, kind: 'click', ref: cart }),
         )
-        if (after[0] !== before || after[1] !== before || after[2] !== 0) {
-          throw new Error(`the person's input reached the page: ${after}`)
-        }
+        expect(await person.read('window.clicks')).toBe(3)
+      } finally {
+        person.close()
+      }
+    },
+  },
+  {
+    name: 'overlay: catalog finds the page button and only the person can take over',
+    async run(ctx) {
+      const { page, person } = await workingPage(ctx)
+      try {
+        const bottom = await coverPageButton(person)
+        const snapshot = expectOk(await ctx.mcp.callTool('snapshot', { page }))
+        expect(snapshot.match(/button "Take over"/g)).toHaveLength(1)
+        expectOk(
+          await ctx.mcp.callTool('act', {
+            page,
+            kind: 'click',
+            ref: refFor(snapshot, 'Take over'),
+          }),
+        )
+        expect(await person.read('window.behind')).toBe(1)
+        const top = await coverPageButton(person)
+        expect(top.y).toBeLessThan(bottom.y)
+        const before = await person.read('window.pageClicks')
+        await person.click(top.x, top.y)
+        expect(
+          await person.read(
+            `[window.behind, window.pageClicks, !!document.querySelector('${HOST}')]`,
+          ),
+        ).toEqual([1, before, false])
       } finally {
         person.close()
       }
@@ -114,7 +130,7 @@ export const overlayCases: ContractCase[] = [
   {
     name: 'overlay: neo never reads its own overlay',
     async run(ctx) {
-      const { page, person } = await heldPage(ctx)
+      const { page, person } = await workingPage(ctx)
       person.close()
       for (const [tool, args] of [
         ['snapshot', { page }],
@@ -131,7 +147,7 @@ export const overlayCases: ContractCase[] = [
   {
     name: 'overlay: Esc takes the page over and neo checks in before acting again',
     async run(ctx) {
-      const { page, cart, person } = await heldPage(ctx)
+      const { page, cart, person } = await workingPage(ctx)
       try {
         await person.press('Escape', 27)
         await waitUntil(
@@ -187,9 +203,9 @@ export const overlayCases: ContractCase[] = [
     },
   },
   {
-    name: 'overlay: a page that reloads itself is held again',
+    name: 'overlay: a page that reloads itself shows the overlay again',
     async run(ctx) {
-      const { person } = await heldPage(ctx)
+      const { person } = await workingPage(ctx)
       try {
         await person.send('Page.reload')
         await waitUntil(
@@ -205,7 +221,7 @@ export const overlayCases: ContractCase[] = [
     },
   },
   {
-    name: 'overlay: a page neo only reads is never held',
+    name: 'overlay: a page neo only reads has no overlay',
     async run(ctx) {
       const url = ctx.fixture(`/overlay-hold.html?read=${crypto.randomUUID()}`)
       const page = await ctx.openPage(url)

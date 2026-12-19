@@ -1022,17 +1022,21 @@ impl BrowserBridge {
         }
     }
 
-    /// Raw `Input.*` from a script lowers the working overlay's shield like neo's own input.
+    /// Raw input has the same control and shortcut checks as catalog actions.
     async fn held<T>(
         &self,
         page: Option<PageId>,
+        method: &str,
+        params: &Value,
         send: impl Future<Output = Result<T, browseros_core::CoreError>>,
     ) -> Result<T, browseros_core::CoreError> {
         let Some(page) = page.filter(|_| overlay::enabled()) else {
             return send.await;
         };
         match self.ctx.browser.page_session(page).await {
-            Ok(page) => overlay::with_yield(&page.session, Box::pin(send)).await,
+            Ok(page) => {
+                Box::pin(overlay::with_cdp_input(&page.session, method, params, send)).await
+            }
             Err(_) => send.await,
         }
     }
@@ -1502,8 +1506,15 @@ impl BrowserBridge {
                     }
                     _ => None,
                 };
+                let input = page_id
+                    .as_ref()
+                    .map(|_| params.clone())
+                    .unwrap_or(Value::Null);
                 let send = self.ctx.browser.cdp(&method, params, session_id.as_ref());
-                let value = self.control.race(self.held(page_id, send)).await?;
+                let value = self
+                    .control
+                    .race(self.held(page_id, &method, &input, send))
+                    .await?;
                 Ok(BrowserCallValue::Json(value))
             }
             "cdpJsonForPage" => {
@@ -1515,7 +1526,14 @@ impl BrowserBridge {
                     .ctx
                     .browser
                     .cdp_json_for_page(page_id, &method, &params_json);
-                let raw = self.control.race(self.held(held_page, send)).await?;
+                let params = held_page
+                    .as_ref()
+                    .and_then(|_| serde_json::from_str(&params_json).ok())
+                    .unwrap_or(Value::Null);
+                let raw = self
+                    .control
+                    .race(self.held(held_page, &method, &params, send))
+                    .await?;
                 let value = serde_json::from_str(&raw).map_err(|err| err.to_string())?;
                 Ok(BrowserCallValue::Json(value))
             }

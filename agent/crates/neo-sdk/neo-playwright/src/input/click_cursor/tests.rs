@@ -195,7 +195,11 @@ async fn clicks_add_only_a_glide_remeasurement_and_ripple_to_the_burst() -> Test
                 }
                 expected.push("ripple 10,20");
             }
-            expected.extend(["mouseMoved 10 0", "mousePressed 10 1", "mouseReleased 10 1"]);
+            expected.push("mouseMoved 10 0");
+            if !raw {
+                expected.push("arm");
+            }
+            expected.extend(["mousePressed 10 1", "mouseReleased 10 1"]);
             if double {
                 expected.extend(["mousePressed 10 2", "mouseReleased 10 2"]);
             }
@@ -467,6 +471,7 @@ async fn travel_is_capped_and_the_ripple_and_press_use_the_fresh_point() -> Test
         assert!(events.ends_with(&[
             format!("ripple {x},20"),
             format!("mouseMoved {x} 0"),
+            "arm".to_owned(),
             format!("mousePressed {x} 1"),
             format!("mouseReleased {x} 1")
         ]));

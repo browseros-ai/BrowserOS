@@ -242,7 +242,31 @@ impl Input {
             .any(|now| same_point(now, point)))
     }
 
+    // Only retry the read. A collision can occur in the root page or in the
+    // projection of an OOPIF into the top document. Repeat every parent check
+    // after moving the bar, without ever moving or dismissing a page cover.
     async fn observe_click(
+        &self,
+        session: &ProtocolSession,
+        target: &InputTarget,
+        at: Option<Point>,
+    ) -> Result<Observation, CoreError> {
+        let observed = self.probe_click(session, target, at).await?;
+        if crate::overlay::enabled()
+            && observed.blocker.as_deref() == Some("browseros-agent-overlay")
+            && let Some(point) = observed.blocked_point
+            && crate::overlay::prepare_pointer(
+                observed.blocker_session.as_ref().unwrap_or(session),
+                &[point],
+            )
+            .await?
+        {
+            return self.probe_click(session, target, at).await;
+        }
+        Ok(observed)
+    }
+
+    async fn probe_click(
         &self,
         session: &ProtocolSession,
         target: &InputTarget,

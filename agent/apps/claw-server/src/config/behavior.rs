@@ -26,9 +26,8 @@ pub struct Behavior {
     /// page cannot see or tamper with (`browseros_core::page_js`). Off runs every script in the
     /// page's own world, as before isolated worlds; it is the rollout's off switch.
     pub isolated_world: bool,
-    /// Whether pages neo acts on show the working overlay and hold the person's input until they
-    /// take over (`browseros_core::overlay`). The person can still turn it off in Settings; this
-    /// is the rollout's off switch.
+    /// Show status and Take over while leaving the page interactive. Settings can also
+    /// disable the overlay when this rollout switch is on.
     pub working_overlay: bool,
     /// Hard/default script budget, shared by MCP discovery, execution and saved flows.
     pub run_policy: browseros_mcp::RunPolicy,

@@ -376,9 +376,12 @@ async fn acquire_frame_data(
     // render; a cursor failure keeps the contents and is reported; document identity falls back
     // to capture-local refs.
     let (nodes, cursor_hits, document_id) = tokio::join!(ax_tree, cursor_hits, document_id);
-    let nodes = nodes?.nodes;
+    let mut nodes = nodes?.nodes;
     let (cursor_hits, clipped_text, cursor_error) = match cursor_hits {
-        Ok(scan) => (scan.hits, scan.clipped_text, None),
+        Ok(scan) => {
+            super::omit_overlay(&mut nodes, &scan.overlay_nodes);
+            (scan.hits, scan.clipped_text, None)
+        }
         Err(reason) => (HashMap::new(), HashSet::new(), Some(reason)),
     };
     let (document_id, document_outcome) =
