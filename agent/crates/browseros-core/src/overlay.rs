@@ -296,11 +296,13 @@ pub async fn prepare_pointer(
     let expression = format!("{API}?.prepare?.({})", json!(points));
     match call::<String>(session, &expression).await.as_deref() {
         Some("person") => Err(CoreError::PersonControl),
-        Some("busy") => Err(CoreError::Message(
-            "The working overlay control is in use. No press was sent.".into(),
-        )),
+        Some("clear" | "absent") => Ok(false),
         Some("moved") => Ok(true),
-        _ => Ok(false),
+        Some("busy") => Err(CoreError::OverlayBlocked),
+        // A failed or missing API can also mean a page without an overlay.
+        // Only a separate DOM check can distinguish that from a live control.
+        _ if confirmed_absent(session).await => Ok(false),
+        _ => Err(CoreError::OverlayBlocked),
     }
 }
 

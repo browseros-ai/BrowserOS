@@ -101,6 +101,9 @@ pub enum CoreError {
         "The person took over this page and is using it. Stop and check with the user before you act on it again."
     )]
     PersonControl,
+    /// A host control is busy or its position could not be verified.
+    #[error("Could not clear the working overlay control. No press was sent.")]
+    OverlayBlocked,
     #[error(transparent)]
     Cdp(#[from] CdpError),
     #[error(transparent)]

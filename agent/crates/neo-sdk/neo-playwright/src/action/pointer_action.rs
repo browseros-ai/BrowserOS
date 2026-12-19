@@ -229,6 +229,12 @@ pub(crate) struct Checkable {
     radio: bool,
 }
 
+/// The probe's cleanup token must travel with the request that arms it.
+struct PressCheck {
+    request: ProbeRequest,
+    token: u32,
+}
+
 /// One probe call's outcome, with the op's timeout and the liveness rule applied.
 enum Called {
     Reply(ProbeReply),
@@ -783,7 +789,7 @@ impl<'a> PointerRunner<'a> {
             // landed: a refused send or a missed verdict logs none, and a retry no second one.
             let mut own_note = None;
             if !action.force {
-                let (arm, token) = self.press_check(
+                let check = self.press_check(
                     located,
                     action,
                     pin,
@@ -791,7 +797,7 @@ impl<'a> PointerRunner<'a> {
                     browser_mapped,
                     arm_expiry(self.scope.timeout(), &burst),
                 );
-                match self.call(located, &arm).await? {
+                match self.call(located, &check.request).await? {
                     Called::Reply(ProbeReply::Armed {
                         point, own: press, ..
                     }) => {
@@ -803,7 +809,7 @@ impl<'a> PointerRunner<'a> {
                             .as_ref()
                             .and_then(|press| press.checked)
                             .map(|checked| (pin, checked));
-                        let armed = self.press_guard(located, token, scale);
+                        let armed = self.press_guard(located, check.token, scale);
                         // Covered-click C: the interceptor is armed on what is the target's own,
                         // at that case's point, and the input goes there (a transformed frame gets
                         // no such press).
@@ -870,16 +876,7 @@ impl<'a> PointerRunner<'a> {
                         }
                         continue;
                     }
-                    Called::Reply(ProbeReply::None { stale_ref: None } | ProbeReply::Detached) => {
-                        return self.detached_from_dom();
-                    }
-                    Called::Reply(other) => {
-                        return Err(self.subject.refused(other));
-                    }
-                    Called::Gone => {
-                        return self.subject.lost(located).map(|()| Inner::Reresolve);
-                    }
-                    Called::Expired => return Err(self.timed_out()),
+                    other => return self.interrupted_press(located, other),
                 }
                 self.scope.log(format!("  element is {}", req.waits_for()));
             }
@@ -1051,7 +1048,7 @@ impl<'a> PointerRunner<'a> {
                         }
                         Placed::At { .. } | Placed::Outside => continue,
                     }
-                    let (arm, token) = self.press_check(
+                    let check = self.press_check(
                         located,
                         action,
                         pin,
@@ -1059,9 +1056,9 @@ impl<'a> PointerRunner<'a> {
                         browser_mapped,
                         expiry_ms,
                     );
-                    match self.call(located, &arm).await? {
+                    match self.call(located, &check.request).await? {
                         Called::Reply(ProbeReply::Armed { point, own, .. }) => {
-                            guard = Some(self.press_guard(located, token, scale));
+                            guard = Some(self.press_guard(located, check.token, scale));
                             // Even a new valid label point invalidates the queued coordinates.
                             if point != destination || own != accepted_press {
                                 continue;
@@ -1076,16 +1073,7 @@ impl<'a> PointerRunner<'a> {
                         Called::Reply(ProbeReply::Measured { .. } | ProbeReply::State { .. }) => {
                             continue;
                         }
-                        Called::Reply(
-                            ProbeReply::None { stale_ref: None } | ProbeReply::Detached,
-                        ) => {
-                            return self.detached_from_dom();
-                        }
-                        Called::Reply(other) => return Err(self.subject.refused(other)),
-                        Called::Gone => {
-                            return self.subject.lost(located).map(|()| Inner::Reresolve);
-                        }
-                        Called::Expired => return Err(self.timed_out()),
+                        other => return self.interrupted_press(located, other),
                     }
                     self.scope.recheck()?;
                 }
@@ -1303,6 +1291,21 @@ impl<'a> PointerRunner<'a> {
         }
     }
 
+    fn interrupted_press(
+        &self,
+        located: &Resolved,
+        outcome: Called,
+    ) -> Result<Inner, PlaywrightError> {
+        match outcome {
+            Called::Reply(ProbeReply::None { stale_ref: None } | ProbeReply::Detached) => {
+                self.detached_from_dom()
+            }
+            Called::Reply(other) => Err(self.subject.refused(other)),
+            Called::Gone => self.subject.lost(located).map(|()| Inner::Reresolve),
+            Called::Expired => Err(self.timed_out()),
+        }
+    }
+
     /// The preliminary and final checks pin the same target and rect. Each
     /// gets a fresh token so earlier cleanup cannot disarm a later press.
     fn press_check(
@@ -1313,7 +1316,7 @@ impl<'a> PointerRunner<'a> {
         rect: Rect,
         browser_mapped: bool,
         expiry_ms: u64,
-    ) -> (ProbeRequest, u32) {
+    ) -> PressCheck {
         let token = self.page.state().next_token();
         let req = requirements(action.kind);
         let plan = ArmPlan {
@@ -1324,8 +1327,8 @@ impl<'a> PointerRunner<'a> {
             expect_rect: Some(rect),
             browser_mapped,
         };
-        (
-            self.act_request(
+        PressCheck {
+            request: self.act_request(
                 located,
                 action,
                 &req,
@@ -1334,7 +1337,7 @@ impl<'a> PointerRunner<'a> {
                 Some(plan),
             ),
             token,
-        )
+        }
     }
 
     fn press_guard(&self, located: &Resolved, token: u32, scale: f64) -> ArmGuard {

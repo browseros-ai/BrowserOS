@@ -27,7 +27,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::{fmt, mem};
 
-use browseros_core::{CoreError, ProtocolSession, input::Point as CorePoint, overlay};
+use browseros_core::input::Point as CorePoint;
+use browseros_core::{CoreError, ProtocolSession, overlay};
 use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, Shared};
 use neo_trace::ErrorOwner;
@@ -189,13 +190,23 @@ impl PageInput {
         let result = scope
             .within(overlay::prepare_pointer(session, &[at]))
             .await
-            .map_err(|_expired| scope.timed_out(ErrorCode::NotActionable))?;
+            .map_err(|_expired| Self::overlay_blocked())?;
         scope.recheck()?;
         match result {
             Ok(moved) => Ok(moved),
             Err(CoreError::PersonControl) => Err(Self::takeover()),
-            Err(error) => Err(scope.fail(ErrorCode::NotActionable, &error.to_string())),
+            Err(_) => Err(Self::overlay_blocked()),
         }
+    }
+
+    fn overlay_blocked() -> PlaywrightError {
+        Refusal {
+            owner: ErrorOwner::Host,
+            code: "overlay_blocked".to_owned(),
+            message: CoreError::OverlayBlocked.to_string(),
+            host_code: None,
+        }
+        .into()
     }
 
     fn takeover() -> PlaywrightError {

@@ -230,7 +230,9 @@ export function act(
   } as const
   if (!arm || (!arm.browserMapped && !place.inView)) return measured
   if (arm.expectRect && !sameRect(box, arm.expectRect)) return measured
-  if (request.own && !own && !arm.browserMapped) {
+  // All mouse presses can land on a newly revealed control. Only some
+  // clicks may redirect to a label or wrapper via request.own.
+  if (arm.action === 'mouse' && !own && !arm.browserMapped) {
     const nested = nestedControlAt(subject, place.point)
     if (nested)
       return coveredReply(

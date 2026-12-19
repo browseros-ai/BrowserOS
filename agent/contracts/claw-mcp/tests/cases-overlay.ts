@@ -128,6 +128,124 @@ export const overlayCases: ContractCase[] = [
     },
   },
   {
+    name: 'overlay: takeover after Shift down releases Shift without typing',
+    async run(ctx) {
+      const { page, person } = await workingPage(ctx)
+      try {
+        await person.read(`(() => {
+          window.keys = []
+          for (const t of ['keydown','keyup']) {
+            window.addEventListener(t, e => window.keys.push([t,e.key]))
+          }
+        })()`)
+        // Refuse the next dispatch synchronously after the modifier lands.
+        await person.injectOverlayFault(`
+          window.addEventListener('keydown', e => {
+            if (e.key === 'Shift') api.yieldInput = () => 'person'
+          })
+        `)
+        const response = await ctx.mcp.callTool('act', {
+          page,
+          kind: 'press',
+          key: 'Shift+A',
+          diff: 'none',
+        })
+        expect(response.isError).toBe(true)
+        await waitUntil(
+          () =>
+            person.read<boolean>("window.keys.some(([t]) => t === 'keyup')"),
+          'Shift released',
+        )
+        expect(await person.read('window.keys')).toEqual([
+          ['keydown', 'Shift'],
+          ['keyup', 'Shift'],
+        ])
+      } finally {
+        person.close()
+      }
+    },
+  },
+  ...(
+    [
+      'fill',
+      'drag to Search',
+      'drag from Search',
+      'fill with a new cover',
+    ] as const
+  ).map(
+    (scenario): ContractCase => ({
+      name: `overlay: a cross-origin frame ${scenario} checks the top-level control`,
+      async run(ctx) {
+        const { page, person } = await workingPage(ctx)
+        try {
+          const bottom = await coverPageButton(person)
+          const src = new URL(ctx.fixture('/overlay-hold.html'))
+          src.hostname = 'localhost'
+          // Aim the Search center (one frame border plus local offsets) at
+          // Take over. Leave the cart above it so drag has a clear source.
+          await person.read(`(() => {
+            for (const id of ['cart','search','behind']) document.getElementById(id).remove()
+            const frame = document.createElement('iframe')
+            frame.style = 'position:fixed;border:1px solid;left:${bottom.x - 144}px;top:${bottom.y - 238}px;width:330px;height:280px'
+            frame.src = ${JSON.stringify(src.href)}
+            document.body.append(frame)
+          })()`)
+          let tree = ''
+          await waitUntil(async () => {
+            tree = expectOk(await ctx.mcp.callTool('snapshot', { page }))
+            return tree.includes('Search') && tree.includes('Add to cart')
+          }, 'cross-origin controls')
+          expect(
+            await person.read(
+              `document.elementFromPoint(${bottom.x},${bottom.y})?.localName`,
+            ),
+          ).toBe(HOST)
+          const search = refFor(tree, 'Search')
+          const cart = refFor(tree, 'Add to cart')
+          const covered = scenario === 'fill with a new cover'
+          if (covered) {
+            // Install a foreign cover in the same turn the bar relocates.
+            // Reusing the initial child or parent checks would type through it.
+            await person.injectOverlayFault(`
+              const prepare = api.prepare
+              api.prepare = points => {
+                const result = prepare(points)
+                if (result === 'moved') {
+                  const cover = document.createElement('div')
+                  cover.style = 'position:fixed;inset:0;background:white'
+                  document.body.append(cover)
+                }
+                return result
+              }
+            `)
+          }
+          const fromSearch = scenario === 'drag from Search'
+          const action = scenario.startsWith('drag')
+            ? {
+                kind: 'drag',
+                ref: fromSearch ? search : cart,
+                targetRef: fromSearch ? cart : search,
+              }
+            : { kind: 'fill', ref: search, value: 'review' }
+          const result = await ctx.mcp.callTool('act', {
+            page,
+            ...action,
+            diff: 'none',
+          })
+          if (covered) expect(result.isError).toBe(true)
+          else expectOk(result)
+          expect((await coverPageButton(person)).y).toBeLessThan(bottom.y)
+          if (action.kind === 'fill') {
+            const after = expectOk(await ctx.mcp.callTool('snapshot', { page }))
+            expect(after.includes('review')).toBe(!covered)
+          }
+        } finally {
+          person.close()
+        }
+      },
+    }),
+  ),
+  {
     name: 'overlay: neo never reads its own overlay',
     async run(ctx) {
       const { page, person } = await workingPage(ctx)

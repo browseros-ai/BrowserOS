@@ -10,7 +10,7 @@
 
 use super::{
     Input, InputTarget, Point,
-    geometry::{focus_element_js, get_element_center, get_input_value, scroll_into_view},
+    geometry::{focus_element_js, get_input_value, scroll_into_view},
     keyboard::press_combo,
     mouse::{MouseButton, dispatch_click},
 };
@@ -47,7 +47,10 @@ impl Input {
                 clear,
             )
             .await
-            .map_err(|err| CoreError::Message(format!("Could not fill {ref_id}: {err}")))
+            .map_err(|err| match err {
+                CoreError::OverlayBlocked | CoreError::PersonControl => err,
+                _ => CoreError::Message(format!("Could not fill {ref_id}: {err}")),
+            })
         }))
         .await
     }
@@ -69,13 +72,11 @@ impl Input {
                 .await
                 .map(|()| None);
         }
-        let mut point = get_element_center(session, target.backend_node_id).await?;
-        self.check_click_point(session, &target, point).await?;
+        let mut point = self.checked_center(session, &target).await?;
         if let Some(pointer) = self.drawing_pointer().await
             && pointer.move_to(session, PointerAction::Fill, point).await
         {
-            point = get_element_center(session, target.backend_node_id).await?;
-            self.check_click_point(session, &target, point).await?;
+            point = self.checked_center(session, &target).await?;
             pointer.click_effect(session, point).await;
         }
         // Native focus delivery can be deferred on background tabs until the

@@ -71,6 +71,64 @@ impl Observation {
     }
 }
 
+/// Map a child viewport through the iframe content quad, including rotation and scale.
+/// Only hit tests and overlay placement use these points. CDP still targets the child.
+async fn project_points(
+    parent: &ProtocolSession,
+    owner: i64,
+    viewport: Option<Viewport>,
+    mapped: &[Point],
+) -> Result<Vec<Point>, CoreError> {
+    let size = viewport
+        .filter(|size| size.width > 0.0 && size.height > 0.0)
+        .ok_or_else(|| {
+            CoreError::ClickPointUnavailable("Could not read click frame viewport.".into())
+        })?;
+    let quads = geometry::get_element_quads(parent, owner).await?;
+    let quad = quads
+        .first()
+        .filter(|quad| quad.len() == 4)
+        .ok_or_else(|| {
+            CoreError::ClickPointUnavailable("Could not read click frame geometry.".into())
+        })?;
+    if (quad[2].x - quad[1].x - quad[3].x + quad[0].x).abs() > 0.5
+        || (quad[2].y - quad[1].y - quad[3].y + quad[0].y).abs() > 0.5
+    {
+        return Err(CoreError::ClickPointUnavailable(
+            "Perspective-transformed click frames are not supported. No click was sent.".into(),
+        ));
+    }
+    let projected: Vec<Point> = mapped
+        .iter()
+        .map(|point| Point {
+            x: quad[0].x
+                + (quad[1].x - quad[0].x) * point.x / size.width
+                + (quad[3].x - quad[0].x) * point.y / size.height,
+            y: quad[0].y
+                + (quad[1].y - quad[0].y) * point.x / size.width
+                + (quad[3].y - quad[0].y) * point.y / size.height,
+        })
+        .collect();
+    Ok(projected)
+}
+
+async fn frame_visibility(
+    parent: &ProtocolSession,
+    owner: i64,
+    projected: &[Point],
+) -> Result<Observation, CoreError> {
+    let visibility: Observation = PageJs::isolated(parent)
+        .call(owner, &PROBE_JS, &[json!([]), json!(projected)])
+        .await?;
+    if let Some(reason) = visibility.refused {
+        return Err(CoreError::Message(reason));
+    }
+    if let Some(reason) = visibility.unavailable {
+        return Err(CoreError::ClickPointUnavailable(reason));
+    }
+    Ok(visibility)
+}
+
 impl Input {
     pub(super) async fn click_node(
         &self,
@@ -273,11 +331,74 @@ impl Input {
         }
         let observed = self.probe_click(session, target, at).await?;
         if observed.overlay_blocks_click() {
-            return Err(CoreError::Message(
-                "The working overlay still covers the target. No press was sent.".into(),
-            ));
+            return Err(CoreError::OverlayBlocked);
         }
         Ok(observed)
+    }
+
+    /// Fill, hover and drag need every endpoint clear, unlike click which can
+    /// choose among samples. A relocation invalidates the entire measurement,
+    /// including both drag endpoints and all intervening frame transforms.
+    pub(super) async fn checked_centers<const N: usize>(
+        &self,
+        session: &ProtocolSession,
+        nodes: [i64; N],
+    ) -> Result<[Point; N], CoreError> {
+        for _ in 0..2 {
+            let mut points = [Point { x: 0.0, y: 0.0 }; N];
+            for (point, node) in points.iter_mut().zip(nodes) {
+                *point = geometry::get_element_center(session, node).await?;
+            }
+            if !crate::overlay::enabled() || !self.prepare_centers(session, &points).await? {
+                return Ok(points);
+            }
+        }
+        Err(CoreError::OverlayBlocked)
+    }
+
+    async fn prepare_centers(
+        &self,
+        session: &ProtocolSession,
+        points: &[Point],
+    ) -> Result<bool, CoreError> {
+        let root = self.page_session().await?;
+        if root.same_session(session) {
+            return crate::overlay::prepare_pointer(session, points).await;
+        }
+        let mut endpoint = session.clone();
+        let mut viewport = Some(
+            PageJs::isolated(session)
+                .eval::<Viewport>("({width:innerWidth,height:innerHeight})")
+                .await?,
+        );
+        let mut mapped = points.to_vec();
+        for _ in 0..16 {
+            let Some((parent, owner)) = self.observer.click_parent(&endpoint).await? else {
+                break;
+            };
+            mapped = project_points(&parent, owner, viewport, &mapped).await?;
+            let top = root.same_session(&parent);
+            if top && crate::overlay::prepare_pointer(&parent, &mapped).await? {
+                return Ok(true);
+            }
+            let visibility = frame_visibility(&parent, owner, &mapped).await?;
+            if visibility.points.len() != mapped.len() {
+                if visibility.blocker.as_deref() == Some("browseros-agent-overlay") {
+                    return Err(CoreError::OverlayBlocked);
+                }
+                return Err(CoreError::ClickPointUnavailable(
+                    "The frame is obstructed or outside the viewport.".into(),
+                ));
+            }
+            if top {
+                return Ok(false);
+            }
+            viewport = visibility.viewport;
+            endpoint = parent;
+        }
+        Err(CoreError::ClickPointUnavailable(
+            "Could not reach the top frame.".into(),
+        ))
     }
 
     async fn probe_click(
@@ -314,46 +435,8 @@ impl Input {
             let Some((parent, owner)) = self.observer.click_parent(&endpoint).await? else {
                 return Ok(observed);
             };
-            let size = viewport
-                .filter(|size| size.width > 0.0 && size.height > 0.0)
-                .ok_or_else(|| {
-                    CoreError::ClickPointUnavailable("Could not read click frame viewport.".into())
-                })?;
-            let quads = geometry::get_element_quads(&parent, owner).await?;
-            let quad = quads
-                .first()
-                .filter(|quad| quad.len() == 4)
-                .ok_or_else(|| {
-                    CoreError::ClickPointUnavailable("Could not read click frame geometry.".into())
-                })?;
-            if (quad[2].x - quad[1].x - quad[3].x + quad[0].x).abs() > 0.5
-                || (quad[2].y - quad[1].y - quad[3].y + quad[0].y).abs() > 0.5
-            {
-                return Err(CoreError::ClickPointUnavailable(
-                    "Perspective-transformed click frames are not supported. No click was sent."
-                        .into(),
-                ));
-            }
-            let projected: Vec<Point> = mapped
-                .iter()
-                .map(|point| Point {
-                    x: quad[0].x
-                        + (quad[1].x - quad[0].x) * point.x / size.width
-                        + (quad[3].x - quad[0].x) * point.y / size.height,
-                    y: quad[0].y
-                        + (quad[1].y - quad[0].y) * point.x / size.width
-                        + (quad[3].y - quad[0].y) * point.y / size.height,
-                })
-                .collect();
-            let visibility: Observation = PageJs::isolated(&parent)
-                .call(owner, &PROBE_JS, &[json!([]), json!(projected)])
-                .await?;
-            if let Some(reason) = visibility.refused {
-                return Err(CoreError::Message(reason));
-            }
-            if let Some(reason) = visibility.unavailable {
-                return Err(CoreError::ClickPointUnavailable(reason));
-            }
+            let projected = project_points(&parent, owner, viewport, &mapped).await?;
+            let visibility = frame_visibility(&parent, owner, &projected).await?;
             let keep: Vec<_> = projected
                 .iter()
                 .enumerate()

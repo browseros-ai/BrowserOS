@@ -33,11 +33,11 @@ export async function waitForTakeover(
   }, 'the cockpit to show the held tab')
 }
 
-function expectRefusal(result: McpToolResult) {
+function expectRefusal(result: McpToolResult, code = 'owner_has_control') {
   expect(result.isError).toBe(true)
   expect(result.structuredContent?.error).toMatchObject({
     owner: 'host',
-    code: 'owner_has_control',
+    code,
   })
 }
 
@@ -245,6 +245,46 @@ export const overlayCases: ContractCase[] = [
       }
     },
   },
+  ...(['', 'steps: 60,'] as const).map(
+    (movement): ContractCase => ({
+      name: `playwright overlay: double-click refuses a nested action after ${movement ? '60 moves' : 'default movement'}`,
+      async run(ctx) {
+        const url = ctx.fixture(
+          `/overlay-hold.html?card=${crypto.randomUUID()}`,
+        )
+        const tab = await ctx.openPage(url)
+        const person = await Person.on(ctx, url)
+        try {
+          await person.read(`(() => {
+            const card = document.createElement('div')
+            card.id = 'cart'
+            card.setAttribute('role', 'button')
+            card.textContent = 'Open item'
+            document.querySelector('#cart').replaceWith(card)
+            window.presses = 0
+            card.onmouseenter = () => {
+              const other = document.createElement('button')
+              other.style = 'position:absolute;inset:0'
+              other.textContent = 'Other'
+              other.onpointerdown = () => window.presses++
+              card.append(other)
+            }
+          })()`)
+          const result = await ctx.mcp.callTool('run', {
+            code: `await ${target(tab)}.locator('#cart').dblclick({${movement} timeout: 2500})`,
+          })
+          expect(
+            await person.read(
+              '[!!document.querySelector("#cart button"), window.presses, window.pageClicks]',
+            ),
+          ).toEqual([true, 0, 0])
+          expect(result.isError).toBe(true)
+        } finally {
+          person.close()
+        }
+      },
+    }),
+  ),
   {
     name: 'playwright overlay: input lands during active work and the same run continues',
     async run(ctx) {
@@ -285,6 +325,37 @@ export const overlayCases: ContractCase[] = [
     },
   },
   {
+    name: 'playwright overlay: preparation failure blocks a direct click until absence is confirmed',
+    async run(ctx) {
+      const url = ctx.fixture(`/overlay-hold.html?fault=${crypto.randomUUID()}`)
+      const tab = await ctx.openPage(url)
+      const person = await Person.on(ctx, url)
+      try {
+        expectOk(await ctx.mcp.callTool('run', { code: click(tab) }))
+        const { x, y } = await coverPageButton(person)
+        const direct = () =>
+          ctx.mcp.callTool('run', {
+            code: `await ${target(tab)}.mouse.click(${x},${y})`,
+          })
+        await person.injectOverlayFault(
+          "api.prepare = () => { throw Error('failed preparation') }",
+        )
+        expectRefusal(await direct(), 'overlay_blocked')
+        expect(await person.read(`[!!${overlay}, window.behind]`)).toEqual([
+          true,
+          0,
+        ])
+        await person.injectOverlayFault(
+          "api.prepare = () => { api.dispose(); throw Error('removed') }",
+        )
+        expectOk(await direct())
+        expect(await person.read('window.behind')).toBe(1)
+      } finally {
+        person.close()
+      }
+    },
+  },
+  {
     name: 'playwright overlay: locator and direct presses clear Take over, the person can still use it',
     async run(ctx) {
       const owner = await ctx.openSession('control')
@@ -314,20 +385,12 @@ export const overlayCases: ContractCase[] = [
         )
         // A CDP move with buttons=0 can clear :active before the person lets
         // go. Even then the in-flight gesture owns this point through release.
-        const press = { ...bottom, button: 'left', clickCount: 1 }
-        await person.send('Input.dispatchMouseEvent', {
-          ...press,
-          type: 'mousePressed',
-          buttons: 1,
-        })
-        const collision = await owner.callTool('run', {
-          code: `await ${target(tab)}.mouse.click(${bottom.x},${bottom.y})`,
-        })
-        expect(collision.isError).toBe(true)
-        expect(await person.read(`!!${overlay}`)).toBe(true)
-        await person.send('Input.dispatchMouseEvent', {
-          ...press,
-          type: 'mouseReleased',
+        await person.whilePressed(bottom, async () => {
+          const collision = await owner.callTool('run', {
+            code: `await ${target(tab)}.mouse.click(${bottom.x},${bottom.y})`,
+          })
+          expectRefusal(collision, 'overlay_blocked')
+          expect(await person.read(`!!${overlay}`)).toBe(true)
         })
         await waitForTakeover(ctx, owner, tab)
         expect(await person.read('[window.behind, window.pageClicks]')).toEqual(
@@ -500,17 +563,9 @@ export const overlayCases: ContractCase[] = [
       try {
         expectOk(await owner.callTool('run', { code: click(tab) }))
         const point = await coverPageButton(person)
-        const press = { ...point, button: 'left', clickCount: 1 }
-        await person.send('Input.dispatchMouseEvent', {
-          ...press,
-          type: 'mousePressed',
-          buttons: 1,
-        })
-        assert((await owner.close()).ok)
-        await waitForClose(person)
-        await person.send('Input.dispatchMouseEvent', {
-          ...press,
-          type: 'mouseReleased',
+        await person.whilePressed(point, async () => {
+          assert((await owner.close()).ok)
+          await waitForClose(person)
         })
         expect(
           await person.read(`[!!${overlay}, window.behind, window.pageClicks]`),

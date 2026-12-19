@@ -227,7 +227,8 @@ impl ErrorCode {
             | CoreError::ClickFallbackUnavailable { .. }
             | CoreError::ClickOutcomeUnknown(_)
             | CoreError::IsolatedWorldUnavailable
-            // Overlay refusals are translated at dispatch into host / owner_has_control.
+            // Dispatch translates overlay failures to host refusals.
+            | CoreError::OverlayBlocked
             | CoreError::PersonControl
             | CoreError::Message(_) => Self::Internal,
         }
