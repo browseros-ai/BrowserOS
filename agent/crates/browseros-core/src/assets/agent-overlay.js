@@ -132,12 +132,25 @@ button:focus-visible { outline: 2px solid #7fb4ff; outline-offset: 2px; }
       };
       const HELD = new Set(['working', 'between']);
       const SWALLOW = ['click', 'dblclick', 'auxclick', 'contextmenu', 'mousedown', 'mouseup', 'pointerdown', 'pointerup',
-        'pointermove', 'mousemove', 'touchstart', 'touchmove', 'touchend', 'dragstart', 'dragover', 'drop', 'wheel'];
+        'pointercancel', 'pointermove', 'mousemove', 'touchstart', 'touchmove', 'touchend', 'dragstart', 'dragover', 'drop', 'wheel'];
       const KEYS = ['keydown', 'keypress', 'keyup', 'beforeinput'];
+      const GUARD_WINDOW_MS = 1000;
+      const GUARD_LIMIT = 5;
+      const GUARD_COOLDOWN_MS = 1000;
       let host = null;
+      let shadow = null;
       let layer = null;
       let el = {};
       let state = null;
+      let mainHandler = null;
+      let pressedButton = null;
+      let pressedPointer = null;
+      let rootObserver = null;
+      let docObserver = null;
+      let hostObserver = null;
+      let observedRoot = null;
+      let restoreTimes = [];
+      let guardPausedUntil = 0;
       let label = '';
       let yielded = false;
       // The person took the page over: the overlay is gone and neo's input stays out until the
@@ -148,6 +161,7 @@ button:focus-visible { outline: 2px solid #7fb4ff; outline-offset: 2px; }
       let yieldSeq = 0;
       const syncYields = () => {
         yielded = Array.from(yields.values()).some(({ permit }) => !permit || permit.type === 'pointer');
+        if (yielded) { pressedButton = null; pressedPointer = null; }
         sync();
       };
       const clearYields = () => {
@@ -169,13 +183,103 @@ button:focus-visible { outline: 2px solid #7fb4ff; outline-offset: 2px; }
           if (typeof globalThis.__browserosOverlay === 'function') globalThis.__browserosOverlay(JSON.stringify(entry));
         } catch (_) {}
       };
-      const held = () => !!layer && HELD.has(state) && !yielded;
+      const findPointer = (root) => {
+        for (let child = root && root.lastElementChild; child; child = child.previousElementSibling) {
+          if (child.tagName && child.tagName.toLowerCase() === 'browseros-agent-pointer') return child;
+        }
+        return null;
+      };
+      const isMounted = () => {
+        const root = document.documentElement;
+        return !!host && !!layer && !!root && host.isConnected && host.parentNode === root && !host.inert && !host.hasAttribute('inert');
+      };
+      const isOrdered = (root) => {
+        if (!host || !root || host.parentNode !== root) return false;
+        const pointer = findPointer(root);
+        const next = 'nextElementSibling' in host ? host.nextElementSibling : host.nextSibling;
+        return pointer ? (pointer === root.lastElementChild && next === pointer) : next === null;
+      };
+      // Both sit at the maximum z-index, where tree order decides: neo's pointer stays on top.
+      const placeHost = (root) => {
+        if (!host || !root || isOrdered(root)) return;
+        const pointer = findPointer(root);
+        if (pointer) {
+          if (pointer !== root.lastElementChild) root.appendChild(pointer);
+          const next = 'nextElementSibling' in host ? host.nextElementSibling : host.nextSibling;
+          if (host.parentNode !== root || next !== pointer) root.insertBefore(host, pointer);
+        } else {
+          root.appendChild(host);
+        }
+      };
+      const flushGuard = () => {
+        if (rootObserver) rootObserver.takeRecords();
+        if (docObserver) docObserver.takeRecords();
+        if (hostObserver) hostObserver.takeRecords();
+      };
+      const bindRootObserver = (root) => {
+        if (!rootObserver) return;
+        rootObserver.disconnect();
+        observedRoot = root || null;
+        if (observedRoot) rootObserver.observe(observedRoot, { childList: true });
+      };
+      const repair = (force = false) => {
+        if (!host || !layer || taken) return false;
+        if (!force && !HELD.has(state)) return false;
+        const root = document.documentElement;
+        if (!root) return false;
+        if (rootObserver && root !== observedRoot) bindRootObserver(root);
+        const inert = !!(host.inert || host.hasAttribute('inert'));
+        const misplaced = !host.isConnected || host.parentNode !== root || (!captureDepth && !isOrdered(root));
+        if (!inert && !misplaced) return true;
+        const now = Date.now();
+        if (!force) {
+          if (now < guardPausedUntil) { flushGuard(); return false; }
+          restoreTimes = restoreTimes.filter((at) => now - at < GUARD_WINDOW_MS);
+          if (restoreTimes.length >= GUARD_LIMIT) {
+            guardPausedUntil = now + GUARD_COOLDOWN_MS;
+            flushGuard();
+            return false;
+          }
+          restoreTimes.push(now);
+        }
+        try {
+          if (inert) {
+            host.inert = false;
+            host.removeAttribute('inert');
+          }
+          if (misplaced) placeHost(root);
+        } catch (_) {}
+        flushGuard();
+        return isMounted();
+      };
+      const startGuard = () => {
+        if (typeof MutationObserver !== 'function' || !host) return;
+        const root = document.documentElement;
+        if (!rootObserver) {
+          rootObserver = new MutationObserver(() => { repair(false); });
+          docObserver = new MutationObserver(() => { repair(false); });
+          hostObserver = new MutationObserver(() => { repair(false); });
+          docObserver.observe(document, { childList: true });
+          hostObserver.observe(host, { attributes: true, attributeFilter: ['inert'] });
+          bindRootObserver(root);
+        } else if (root !== observedRoot) {
+          bindRootObserver(root);
+        }
+      };
+      const stopGuard = () => {
+        if (rootObserver) rootObserver.disconnect();
+        if (docObserver) docObserver.disconnect();
+        if (hostObserver) hostObserver.disconnect();
+        rootObserver = docObserver = hostObserver = observedRoot = null;
+      };
+      const held = () => isMounted() && HELD.has(state) && !yielded;
       const sync = () => {
         if (!layer) return;
+        const active = HELD.has(state) && !yielded;
         layer.dataset.state = state;
-        layer.dataset.held = held() ? 'on' : 'off';
+        layer.dataset.held = active ? 'on' : 'off';
         layer.dataset.yield = yielded ? 'on' : 'off';
-        if (!held()) layer.dataset.touch = 'off';
+        if (!active) layer.dataset.touch = 'off';
       };
       const swapText = (text) => {
         const current = el.what.querySelector('span:not([data-at="out"])');
@@ -191,9 +295,19 @@ button:focus-visible { outline: 2px solid #7fb4ff; outline-offset: 2px; }
         setTimeout(() => { if (current) current.remove(); }, 500);
       };
       const setMain = (text, iconName, handler) => {
+        mainHandler = handler;
         el.main.innerHTML = `${icon(iconName)}<span></span>`;
         el.main.querySelector('span').textContent = text;
         el.main.onclick = (event) => { if (event.isTrusted) handler(); };
+      };
+      const letFinish = () => {
+        releaseTouch();
+        emit({ type: 'let-finish' });
+      };
+      const activateButton = (button) => {
+        if (button === el.main && mainHandler) mainHandler();
+        else if (button === el.take) takeOver('button');
+        else if (button === el.let) letFinish();
       };
       const setRing = (rect) => {
         if (!rect || !(rect.width > 0) || !(rect.height > 0)) { el.ring.dataset.show = 'off'; return; }
@@ -205,7 +319,7 @@ button:focus-visible { outline: 2px solid #7fb4ff; outline-offset: 2px; }
       };
       const releaseTouch = () => { if (layer) layer.dataset.touch = 'off'; };
       const takeOver = (via) => {
-        if (!held() && !(yielded && HELD.has(state))) return;
+        if (!isMounted() || !HELD.has(state)) return;
         taken = true;
         emit({ type: 'take-over', via });
         dispose();
@@ -217,11 +331,13 @@ button:focus-visible { outline: 2px solid #7fb4ff; outline-offset: 2px; }
         if (typeof command.label === 'string' && command.label) label = command.label;
         clear('finish');
         if (next === 'working' || next === 'between') {
+          startGuard();
           el.who.textContent = COPY.working;
           swapText(next === 'between' ? (command.label || COPY.between) : label);
           if (next === 'working') setRing(command.rect); else setRing(null);
           if (previous !== 'working' && previous !== 'between') setMain('Take over', 'grab', () => takeOver('button'));
         } else if (next === 'finished') {
+          stopGuard();
           setRing(null);
           el.who.textContent = COPY.finished;
           swapText(COPY.done);
@@ -243,10 +359,10 @@ button:focus-visible { outline: 2px solid #7fb4ff; outline-offset: 2px; }
       };
       const onShield = (event) => {
         if (!event.isTrusted || !layer) return;
-        event.stopPropagation();
+        event.stopImmediatePropagation();
         if (!held()) return;
         if (event.cancelable) event.preventDefault();
-        const point = event.touches && event.touches[0] ? event.touches[0] : event;
+        const point = (event.touches && event.touches[0]) || (event.changedTouches && event.changedTouches[0]) || event;
         if (event.type === 'pointermove' || event.type === 'pointerdown' || event.type === 'touchstart') {
           el.lens.style.transform = `translate(${point.clientX}px, ${point.clientY}px)`;
           if (layer.dataset.touch !== 'on') {
@@ -260,6 +376,58 @@ button:focus-visible { outline: 2px solid #7fb4ff; outline-offset: 2px; }
           delete el.island.dataset.nudge;
           void el.island.offsetWidth;
           el.island.dataset.nudge = 'on';
+        }
+      };
+      // Detaching host in an earlier window capture listener during pointerdown cancels Blink's
+      // click, so island buttons activate on pointerup with preventDefault suppressing ghost clicks.
+      const onWindowPointer = (event) => {
+        if (!event.isTrusted || !host || !layer || !HELD.has(state) || yielded) return;
+        if (event.target !== host) {
+          if (event.type === 'pointerup' || event.type === 'pointercancel') { pressedButton = null; pressedPointer = null; }
+          return;
+        }
+        if (!isMounted() && !repair(false)) { pressedButton = null; pressedPointer = null; return; }
+        if (!held() || !shadow || typeof shadow.elementFromPoint !== 'function') return;
+        const point = (event.touches && event.touches[0]) || (event.changedTouches && event.changedTouches[0]) || event;
+        if (typeof point.clientX !== 'number' || typeof point.clientY !== 'number') return;
+        const hit = shadow.elementFromPoint(point.clientX, point.clientY);
+        if (hit === el.shield) {
+          if (event.type === 'pointerdown' || event.type === 'pointerup' || event.type === 'pointercancel') {
+            pressedButton = null;
+            pressedPointer = null;
+          }
+          onShield(event);
+          return;
+        }
+        event.stopImmediatePropagation();
+        if (event.cancelable) event.preventDefault();
+        if (!hit || !el.island.contains(hit)) {
+          if (event.type === 'pointerdown' || event.type === 'pointerup' || event.type === 'pointercancel') {
+            pressedButton = null;
+            pressedPointer = null;
+          }
+          return;
+        }
+        const button = typeof hit.closest === 'function' ? hit.closest('button') : null;
+        if (event.type === 'pointerdown') {
+          if (event.button === 0 && event.isPrimary !== false) {
+            pressedButton = button;
+            pressedPointer = event.pointerId;
+          } else {
+            pressedButton = null;
+            pressedPointer = null;
+          }
+        } else if (event.type === 'pointercancel') {
+          pressedButton = null;
+          pressedPointer = null;
+        } else if (event.type === 'pointerup') {
+          const target = pressedButton;
+          const pointerId = pressedPointer;
+          pressedButton = null;
+          pressedPointer = null;
+          if (event.button === 0 && event.isPrimary !== false && event.pointerId === pointerId && target && target === button) {
+            activateButton(target);
+          }
         }
       };
       const permitsKey = (event) => {
@@ -276,7 +444,8 @@ button:focus-visible { outline: 2px solid #7fb4ff; outline-offset: 2px; }
         return false;
       };
       const onKey = (event) => {
-        if (!event.isTrusted || !layer || !HELD.has(state) || permitsKey(event)) return;
+        if (!event.isTrusted || !host || !layer || !HELD.has(state) || permitsKey(event)) return;
+        if (!isMounted() && !repair(false)) return;
         if (event.type === 'keydown' && event.key === 'Escape') {
           event.preventDefault();
           event.stopImmediatePropagation();
@@ -300,7 +469,7 @@ button:focus-visible { outline: 2px solid #7fb4ff; outline-offset: 2px; }
           host.style.setProperty(name, value, 'important');
         }
         if (typeof host.attachShadow !== 'function') { host = null; return false; }
-        const shadow = host.attachShadow({ mode: 'closed' });
+        shadow = host.attachShadow({ mode: 'closed' });
         if (typeof CSSStyleSheet === 'function' && 'adoptedStyleSheets' in shadow) {
           // CSSOM also works on pages whose CSP forbids inline style elements.
           const sheet = new CSSStyleSheet();
@@ -323,32 +492,34 @@ button:focus-visible { outline: 2px solid #7fb4ff; outline-offset: 2px; }
         el = {
           shield: layer.querySelector('.shield'), ring: layer.querySelector('.ring'), lens: layer.querySelector('.lens'),
           island: layer.querySelector('.island'), who: layer.querySelector('.who'), what: layer.querySelector('.what'),
-          main: layer.querySelector('.main'),
+          main: layer.querySelector('.main'), take: layer.querySelector('.take'), let: layer.querySelector('.let'),
         };
         for (const type of SWALLOW) el.shield.addEventListener(type, onShield, { passive: false });
         for (const type of SWALLOW) el.island.addEventListener(type, keep);
         el.shield.addEventListener('pointerleave', (event) => { if (event.isTrusted) later('touch', 900, releaseTouch); });
-        layer.querySelector('.take').addEventListener('click', (event) => { if (event.isTrusted) takeOver('button'); });
-        layer.querySelector('.let').addEventListener('click', (event) => {
-          if (!event.isTrusted) return;
-          releaseTouch();
-          emit({ type: 'let-finish' });
-        });
+        el.take.addEventListener('click', (event) => { if (event.isTrusted) takeOver('button'); });
+        el.let.addEventListener('click', (event) => { if (event.isTrusted) letFinish(); });
         for (const type of KEYS) window.addEventListener(type, onKey, true);
         window.addEventListener('wheel', onWheel, { capture: true, passive: false });
-        // Both sit at the maximum z-index, where tree order decides: neo's pointer stays on top.
-        const pointer = document.querySelector('browseros-agent-pointer');
-        document.documentElement.insertBefore(host, pointer && pointer.parentNode === document.documentElement ? pointer : null);
+        for (const type of SWALLOW) window.addEventListener(type, onWindowPointer, { capture: true, passive: false });
+        placeHost(document.documentElement);
         return true;
       };
       const dispose = () => {
+        stopGuard();
         for (const name of Object.keys(timers)) clear(name);
         for (const type of KEYS) window.removeEventListener(type, onKey, true);
         window.removeEventListener('wheel', onWheel, true);
+        for (const type of SWALLOW) window.removeEventListener(type, onWindowPointer, true);
         try { if (host) host.remove(); } catch (_) {}
-        host = layer = null;
+        host = shadow = layer = null;
         el = {};
         state = null;
+        mainHandler = null;
+        pressedButton = null;
+        pressedPointer = null;
+        guardPausedUntil = 0;
+        restoreTimes = [];
         clearYields();
         captureDepth = 0;
       };
@@ -364,14 +535,19 @@ button:focus-visible { outline: 2px solid #7fb4ff; outline-offset: 2px; }
             taken = false;
             queue = queue.filter((event) => event.type !== 'take-over');
           }
-          if (host && !host.isConnected) { dispose(); }
+          guardPausedUntil = 0;
+          restoreTimes = [];
+          if (host && !repair(true)) { dispose(); }
           if (!host && !mount()) return { status: 'skipped', reason: 'unsupported', events: drain() };
           enter(command.phase, command);
           arm(command.expiryMs);
           return { status: 'shown', state, events: drain() };
         },
         beat(expiryMs) {
-          if (!host || !host.isConnected) return { status: taken ? 'person' : 'absent', events: drain() };
+          const root = document.documentElement;
+          if (!isMounted() || (!captureDepth && HELD.has(state) && !isOrdered(root))) {
+            return { status: taken ? 'person' : 'absent', events: drain() };
+          }
           arm(expiryMs);
           return { status: state, events: drain() };
         },
@@ -403,7 +579,10 @@ button:focus-visible { outline: 2px solid #7fb4ff; outline-offset: 2px; }
         reveal() {
           if (!layer) return false;
           captureDepth = Math.max(0, captureDepth - 1);
-          if (!captureDepth) delete layer.dataset.capture;
+          if (!captureDepth) {
+            delete layer.dataset.capture;
+            repair(false);
+          }
           return true;
         },
         dispose() { dispose(); return true; },
