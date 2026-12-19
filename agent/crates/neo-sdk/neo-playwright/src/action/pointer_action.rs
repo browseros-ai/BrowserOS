@@ -1321,6 +1321,7 @@ impl<'a> PointerRunner<'a> {
         let req = requirements(action.kind);
         let plan = ArmPlan {
             action: req.hit,
+            check_nested: matches!(action.kind, PointerKind::Click | PointerKind::Dblclick),
             block_all: action.trial,
             token,
             expiry_ms,

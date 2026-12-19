@@ -42,6 +42,47 @@ async function workingPage(
   return { page, url, cart, person }
 }
 
+/** Record the receiving document's trusted events, including in a separate
+ * frame process. A cover can appear on relocation or on the approach move. */
+async function observeDrag(person: Person, scenario: string) {
+  await person.read(`(() => {
+    window.dragEvents = []
+    for (const type of ['pointerdown', 'pointerup']) {
+      document.addEventListener(type, e => window.dragEvents.push([type, e.target.id, e.isTrusted]), true)
+    }
+    window.cover = id => {
+      const rect = document.getElementById(id).getBoundingClientRect()
+      const other = document.createElement('button')
+      other.id = 'other'
+      Object.assign(other.style, { position:'fixed', zIndex:200,
+        left:rect.left+'px', top:rect.top+'px', width:rect.width+'px', height:rect.height+'px' })
+      document.body.append(other)
+    }
+  })()`)
+  if (scenario.endsWith('covered source'))
+    await person.read("window.cover('cart')")
+  if (scenario.endsWith('covered target'))
+    await person.read("window.cover('search')")
+}
+
+async function expectDrag(
+  person: Person,
+  from: string,
+  to: string,
+  covered: boolean,
+) {
+  if (covered)
+    expect(await person.read('!!document.querySelector("#other")')).toBe(true)
+  expect(await person.read('window.dragEvents')).toEqual(
+    covered
+      ? []
+      : [
+          ['pointerdown', from, true],
+          ['pointerup', to, true],
+        ],
+  )
+}
+
 export const overlayCases: ContractCase[] = [
   {
     name: 'overlay: every act kind works with the overlay visible',
@@ -167,9 +208,68 @@ export const overlayCases: ContractCase[] = [
   },
   ...(
     [
+      'clear',
+      'covered source',
+      'covered target',
+      'covered on relocation',
+      'covered on approach',
+    ] as const
+  ).map(
+    (scenario): ContractCase => ({
+      name: `overlay: catalog drag checks both endpoints before pressing (${scenario})`,
+      async run(ctx) {
+        const { page, person } = await workingPage(ctx)
+        try {
+          const bottom = await coverPageButton(person)
+          const tree = expectOk(await ctx.mcp.callTool('snapshot', { page }))
+          const ref = refFor(tree, 'Add to cart')
+          const targetRef = refFor(tree, 'Search')
+          await person.read(`(() => {
+            document.querySelector('#behind').remove()
+            document.querySelector('#cart').style = 'position:fixed;left:${bottom.x - 100}px;top:${bottom.y - 30}px'
+          })()`)
+          await observeDrag(person, scenario)
+          if (scenario === 'covered on relocation') {
+            await person.read(
+              "window.addEventListener('relocated', () => window.cover('cart'), {once:true})",
+            )
+            await person.injectOverlayFault(`
+              const prepare = api.prepare
+              api.prepare = points => {
+                const result = prepare(points)
+                if (result === 'moved') window.dispatchEvent(new Event('relocated'))
+                return result
+              }
+            `)
+          } else if (scenario === 'covered on approach') {
+            await person.read(
+              "document.addEventListener('pointermove', () => window.cover('search'), {once:true})",
+            )
+          }
+          const response = await ctx.mcp.callTool('act', {
+            page,
+            kind: 'drag',
+            ref,
+            targetRef,
+            diff: 'none',
+          })
+          await expectDrag(person, 'cart', 'search', scenario !== 'clear')
+          if (scenario === 'clear') expectOk(response)
+          else expect(response.isError).toBe(true)
+          expect((await coverPageButton(person)).y).toBeLessThan(bottom.y)
+        } finally {
+          person.close()
+        }
+      },
+    }),
+  ),
+  ...(
+    [
       'fill',
       'drag to Search',
       'drag from Search',
+      'drag with covered source',
+      'drag with covered target',
       'fill with a new cover',
     ] as const
   ).map(
@@ -177,10 +277,12 @@ export const overlayCases: ContractCase[] = [
       name: `overlay: a cross-origin frame ${scenario} checks the top-level control`,
       async run(ctx) {
         const { page, person } = await workingPage(ctx)
+        let child: Person | undefined
         try {
           const bottom = await coverPageButton(person)
           const src = new URL(ctx.fixture('/overlay-hold.html'))
           src.hostname = 'localhost'
+          src.searchParams.set('drag', crypto.randomUUID())
           // Aim the Search center (one frame border plus local offsets) at
           // Take over. Leave the cart above it so drag has a clear source.
           await person.read(`(() => {
@@ -202,8 +304,13 @@ export const overlayCases: ContractCase[] = [
           ).toBe(HOST)
           const search = refFor(tree, 'Search')
           const cart = refFor(tree, 'Add to cart')
-          const covered = scenario === 'fill with a new cover'
-          if (covered) {
+          const covered =
+            scenario.includes('covered') || scenario === 'fill with a new cover'
+          if (scenario.startsWith('drag')) {
+            child = await Person.on(ctx, src.href, 'iframe')
+            await observeDrag(child, scenario)
+          }
+          if (scenario === 'fill with a new cover') {
             // Install a foreign cover in the same turn the bar relocates.
             // Reusing the initial child or parent checks would type through it.
             await person.injectOverlayFault(`
@@ -219,19 +326,20 @@ export const overlayCases: ContractCase[] = [
               }
             `)
           }
-          const fromSearch = scenario === 'drag from Search'
-          const action = scenario.startsWith('drag')
-            ? {
-                kind: 'drag',
-                ref: fromSearch ? search : cart,
-                targetRef: fromSearch ? cart : search,
-              }
+          const refs = { cart, search }
+          const [from, to] =
+            scenario === 'drag from Search'
+              ? (['search', 'cart'] as const)
+              : (['cart', 'search'] as const)
+          const action = child
+            ? { kind: 'drag', ref: refs[from], targetRef: refs[to] }
             : { kind: 'fill', ref: search, value: 'review' }
           const result = await ctx.mcp.callTool('act', {
             page,
             ...action,
             diff: 'none',
           })
+          if (child) await expectDrag(child, from, to, covered)
           if (covered) expect(result.isError).toBe(true)
           else expectOk(result)
           expect((await coverPageButton(person)).y).toBeLessThan(bottom.y)
@@ -240,6 +348,7 @@ export const overlayCases: ContractCase[] = [
             expect(after.includes('review')).toBe(!covered)
           }
         } finally {
+          child?.close()
           person.close()
         }
       },

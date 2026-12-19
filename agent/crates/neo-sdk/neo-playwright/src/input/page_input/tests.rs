@@ -200,6 +200,73 @@ async fn abort_during_a_replay_probe_withholds_pictures_without_sending_input() 
     Ok(())
 }
 
+/// Keep placement in flight past the op deadline. A host refusal is only
+/// meaningful if the overlay check itself has produced an answer.
+struct SlowPlacement(Notify);
+
+impl TabScript for SlowPlacement {
+    fn probe(&self, _frame: &str, _request: &Value) -> ProbeAnswer {
+        ProbeAnswer::unexpected()
+    }
+
+    fn delay(&self, method: &str, params: &Value) -> Duration {
+        if method == "Runtime.evaluate"
+            && params["expression"]
+                .as_str()
+                .is_some_and(|js| js.contains(".prepare?.("))
+        {
+            self.0.notify_one();
+            return Duration::from_secs(1);
+        }
+        Duration::ZERO
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn interrupted_placement_keeps_the_script_abort_or_op_timeout() -> TestResult {
+    for abort in [true, false] {
+        let tab = ScriptedTab::new(SlowPlacement(Notify::new()));
+        let mut run = ScriptedRun::over(&tab).await?;
+        run.env.overlay_session = Some(
+            run.playwright
+                .browser()
+                .protocol_session(tab.session_for(SCRIPTED_MAIN)),
+        );
+        let op = Op::from_name("locator.click").ok_or("missing locator.click")?;
+        let scope = OpScope::new(
+            &run.env,
+            op,
+            CallHeader {
+                timeout_ms: Some(50),
+                ..CallHeader::default()
+            },
+        );
+        let placement = PageInput::clear_control(&scope, Point { x: 5.0, y: 6.0 });
+        tokio::pin!(placement);
+        tokio::select! {
+            result = &mut placement => panic!("placement did not wait: {result:?}"),
+            () = tab.script().0.notified() => {}
+        }
+        if abort {
+            run.env.abort("cancelled during placement");
+        }
+        let error = placement
+            .await
+            .err()
+            .ok_or("placement should be interrupted")?;
+        if abort {
+            assert_eq!(error.error_code(), Some(ErrorCode::Aborted));
+            assert_eq!(error.owner(), ErrorOwner::Script);
+            assert!(error.message().contains("cancelled during placement"));
+        } else {
+            assert_eq!(error.error_code(), Some(ErrorCode::NotActionable));
+            assert!(error.message().contains("Timeout 50ms exceeded"));
+        }
+        assert_eq!(tab.sent("Input.dispatchMouseEvent"), 0);
+    }
+    Ok(())
+}
+
 /// Each recorded input event as `method type`.
 fn events(recording: &Recording) -> Vec<String> {
     recording

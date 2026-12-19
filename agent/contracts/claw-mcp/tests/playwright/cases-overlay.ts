@@ -245,9 +245,28 @@ export const overlayCases: ContractCase[] = [
       }
     },
   },
-  ...(['', 'steps: 60,'] as const).map(
-    (movement): ContractCase => ({
-      name: `playwright overlay: double-click refuses a nested action after ${movement ? '60 moves' : 'default movement'}`,
+  ...(
+    [
+      {
+        method: 'dblclick',
+        options: '',
+        name: 'double-click after default movement',
+      },
+      {
+        method: 'dblclick',
+        options: 'steps: 60,',
+        name: 'double-click after 60 moves',
+      },
+      {
+        method: 'dblclick',
+        options: 'trial: true,',
+        name: 'trial double-click',
+      },
+      { method: 'click', options: 'trial: true,', name: 'trial click' },
+    ] as const
+  ).map(
+    ({ method, options, name }): ContractCase => ({
+      name: `playwright overlay: ${name} refuses a nested action`,
       async run(ctx) {
         const url = ctx.fixture(
           `/overlay-hold.html?card=${crypto.randomUUID()}`,
@@ -271,7 +290,7 @@ export const overlayCases: ContractCase[] = [
             }
           })()`)
           const result = await ctx.mcp.callTool('run', {
-            code: `await ${target(tab)}.locator('#cart').dblclick({${movement} timeout: 2500})`,
+            code: `await ${target(tab)}.locator('#cart').${method}({${options} timeout: 2500})`,
           })
           expect(
             await person.read(
@@ -508,6 +527,58 @@ export const overlayCases: ContractCase[] = [
         await person.press('ArrowLeft', 37)
         await person.click(140, 150)
         expect(await state()).toEqual([2, 3, 3, 'bootés'])
+      } finally {
+        person.close()
+      }
+    },
+  },
+  {
+    name: 'playwright overlay: a nested button permits card drag and external drop',
+    async run(ctx) {
+      const url = ctx.fixture(`/overlay-hold.html?drop=${crypto.randomUUID()}`)
+      const tab = await ctx.openPage(url)
+      const person = await Person.on(ctx, url)
+      try {
+        await person.read(`(() => {
+          const card = document.createElement('div')
+          card.setAttribute('role', 'button')
+          card.id = 'cart'
+          card.draggable = true
+          document.querySelector('#cart').replaceWith(card)
+          const button = document.createElement('button')
+          button.id = 'nested'
+          button.style = 'position:absolute;inset:0'
+          card.append(button)
+          window.gesture = []
+          document.ondragover = event => event.preventDefault()
+          for (const type of ['pointerdown','dragstart','drop','dragend']) {
+            document.addEventListener(type, event => {
+              window.gesture.push([type, event.target.id, event.isTrusted])
+              if (type === 'drop') window.payload = event.dataTransfer.getData('text/plain')
+            })
+          }
+        })()`)
+        expectOk(
+          await ctx.mcp.callTool('run', {
+            code: `const p = ${target(tab)}
+            await p.locator('#cart').dragTo(p.locator('#search'), {timeout: 3500})`,
+          }),
+        )
+        expect(await person.read('window.gesture')).toEqual([
+          ['pointerdown', 'nested', true],
+          ['dragstart', 'cart', true],
+          ['drop', 'search', true],
+          ['dragend', 'cart', true],
+        ])
+        // External drop dispatches DataTransfer events on the pinned element.
+        expectOk(
+          await ctx.mcp.callTool('run', {
+            code: `await ${target(tab)}.locator('#cart').drop({data:{'text/plain':'sample'}}, {timeout:3500})`,
+          }),
+        )
+        expect(
+          await person.read('[window.gesture.at(-1), window.payload]'),
+        ).toEqual([['drop', 'cart', false], 'sample'])
       } finally {
         person.close()
       }

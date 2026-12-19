@@ -1,7 +1,7 @@
 // fallow-ignore-file unused-file
 // Rust embeds this function with include_str!; JavaScript imports do not reach it.
 // biome-ignore lint/correctness/noUnusedVariables: Rust embeds this function as a CDP functionDeclaration.
-function browserosProbeClick(quads, forcedPoints) {
+function browserosProbeClick(quads, forcedPoints, options) {
   // Quads and input share the session viewport: same-process frames use its top
   // document, while an OOPIF has its own coordinate basis and parent checks.
   const style = this.ownerDocument.defaultView.getComputedStyle(this)
@@ -121,6 +121,9 @@ function browserosProbeClick(quads, forcedPoints) {
   const accepts = (hit) => {
     if (!hit) return false
     if (hit === this || reaches(hit, this)) return true
+    // A label can activate a field, but cannot stand in for a drag
+    // endpoint or for the frame through which input must travel.
+    if (options?.requireDirectHit) return false
     const label = hit.closest?.('label')
     return Boolean(label && (label.control === this || label.contains(this)))
   }

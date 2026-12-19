@@ -112,13 +112,19 @@ async fn project_points(
     Ok(projected)
 }
 
-async fn frame_visibility(
-    parent: &ProtocolSession,
-    owner: i64,
-    projected: &[Point],
+/// A frame owner or a drag endpoint must receive the event itself or through
+/// its descendants. Neither has a label fallback or an alternative sample.
+async fn point_visibility(
+    session: &ProtocolSession,
+    node: i64,
+    points: &[Point],
 ) -> Result<Observation, CoreError> {
-    let visibility: Observation = PageJs::isolated(parent)
-        .call(owner, &PROBE_JS, &[json!([]), json!(projected)])
+    let visibility: Observation = PageJs::isolated(session)
+        .call(
+            node,
+            &PROBE_JS,
+            &[json!([]), json!(points), json!({"requireDirectHit":true})],
+        )
         .await?;
     if let Some(reason) = visibility.refused {
         return Err(CoreError::Message(reason));
@@ -356,6 +362,30 @@ impl Input {
         Err(CoreError::OverlayBlocked)
     }
 
+    /// A clear frame only proves the input reaches its document. Check the
+    /// exact local hits as well, including after a relocation or hover. No
+    /// press is safe if either end is obstructed or no longer measurable.
+    pub(super) async fn drag_endpoints(
+        &self,
+        session: &ProtocolSession,
+        nodes: [i64; 2],
+    ) -> Result<[Point; 2], CoreError> {
+        let points = self.checked_centers(session, nodes).await?;
+        for (node, point) in nodes.into_iter().zip(points).rev() {
+            let hit = point_visibility(session, node, &[point]).await?;
+            if hit.overlay_blocks_click() {
+                return Err(CoreError::OverlayBlocked);
+            }
+            if hit.points.is_empty() {
+                return Err(CoreError::ClickPointUnavailable(
+                    "A drag endpoint is obstructed or outside the viewport. No press was sent."
+                        .into(),
+                ));
+            }
+        }
+        Ok(points)
+    }
+
     async fn prepare_centers(
         &self,
         session: &ProtocolSession,
@@ -381,7 +411,7 @@ impl Input {
             if top && crate::overlay::prepare_pointer(&parent, &mapped).await? {
                 return Ok(true);
             }
-            let visibility = frame_visibility(&parent, owner, &mapped).await?;
+            let visibility = point_visibility(&parent, owner, &mapped).await?;
             if visibility.points.len() != mapped.len() {
                 if visibility.blocker.as_deref() == Some("browseros-agent-overlay") {
                     return Err(CoreError::OverlayBlocked);
@@ -436,7 +466,7 @@ impl Input {
                 return Ok(observed);
             };
             let projected = project_points(&parent, owner, viewport, &mapped).await?;
-            let visibility = frame_visibility(&parent, owner, &projected).await?;
+            let visibility = point_visibility(&parent, owner, &projected).await?;
             let keep: Vec<_> = projected
                 .iter()
                 .enumerate()

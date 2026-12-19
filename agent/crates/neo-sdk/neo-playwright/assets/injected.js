@@ -9694,7 +9694,7 @@ ${value.stack}`;
       return measured;
     if (arm.expectRect && !sameRect(box, arm.expectRect))
       return measured;
-    if (arm.action === "mouse" && !own && !arm.browserMapped) {
+    if (arm.checkNested && !own && !arm.browserMapped) {
       const nested = nestedControlAt(subject, place.point);
       if (nested)
         return coveredReply(world, element, place.point, output.previewNode(nested));

@@ -559,18 +559,20 @@ impl Input {
             }
             scroll_into_view(&source.session, source.backend_node_id).await;
             scroll_into_view(&target.session, target.backend_node_id).await;
-            let [from, to] = self
-                .checked_centers(
-                    &source.session,
-                    [source.backend_node_id, target.backend_node_id],
-                )
-                .await?;
-            dispatch_drag(
-                &source.session,
-                self.dispatch_point(&source.session, from).await,
-                self.dispatch_point(&source.session, to).await,
-            )
-            .await?;
+            let session = &source.session;
+            let nodes = [source.backend_node_id, target.backend_node_id];
+            let [start, _] = self.drag_endpoints(session, nodes).await?;
+            let at = self.dispatch_point(session, start).await;
+            dispatch_hover(session, at.x, at.y).await?;
+            // A mouseenter handler can move the source or cover either end.
+            // Recheck both documents and local hits before taking the button.
+            let [from, to] = self.drag_endpoints(session, nodes).await?;
+            if from != start {
+                return Err(CoreError::ClickPointUnavailable(
+                    "The drag source moved before the press.".into(),
+                ));
+            }
+            mouse::drag_at_rest(session, at, self.dispatch_point(session, to).await).await?;
             Ok(DragResult { from, to })
         }))
         .await

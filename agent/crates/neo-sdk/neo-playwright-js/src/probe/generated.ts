@@ -21,7 +21,7 @@ expectRect?: Rect,
 /**
  * Root quads own area/viewport checks; the interceptor checks actual event coordinates.
  */
-browserMapped?: boolean, };
+browserMapped?: boolean, checkNested?: boolean, };
 
 /**
  * The install's boot argument. The same shape is generated for the page's parser; epochs

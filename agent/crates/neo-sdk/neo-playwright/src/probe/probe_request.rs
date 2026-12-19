@@ -403,6 +403,12 @@ pub(crate) struct ArmPlan {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(optional, as = "Option<bool>")]
     pub(crate) browser_mapped: bool,
+    // Clicks and double-clicks must not activate a separate control within
+    // the target. Drag sources and external drops share the mouse interceptor
+    // but can legitimately use a child as the handle or drop surface.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<bool>")]
+    pub(crate) check_nested: bool,
 }
 
 /// One `selectOptions` option, as upstream's client sends it: an option matches when every

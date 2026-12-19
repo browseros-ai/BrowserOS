@@ -25,6 +25,7 @@ export class Person {
   static async on(
     ctx: { browser: BrowserHandle },
     url: string,
+    type: 'page' | 'iframe' = 'page',
   ): Promise<Person> {
     const targets = (await (
       await fetch(`http://127.0.0.1:${ctx.browser.cdpPort}/json/list`)
@@ -34,9 +35,9 @@ export class Person {
       webSocketDebuggerUrl: string
     }>
     const target = targets.find(
-      (entry) => entry.type === 'page' && entry.url === url,
+      (entry) => entry.type === type && entry.url === url,
     )
-    if (!target) throw new Error(`no page target for ${url}`)
+    if (!target) throw new Error(`no ${type} target for ${url}`)
     const ws = new WebSocket(target.webSocketDebuggerUrl)
     await new Promise<void>((resolve, reject) => {
       ws.addEventListener('open', () => resolve(), { once: true })

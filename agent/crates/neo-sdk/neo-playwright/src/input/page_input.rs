@@ -190,7 +190,7 @@ impl PageInput {
         let result = scope
             .within(overlay::prepare_pointer(session, &[at]))
             .await
-            .map_err(|_expired| Self::overlay_blocked())?;
+            .map_err(|_expired| scope.timed_out(ErrorCode::NotActionable))?;
         scope.recheck()?;
         match result {
             Ok(moved) => Ok(moved),
