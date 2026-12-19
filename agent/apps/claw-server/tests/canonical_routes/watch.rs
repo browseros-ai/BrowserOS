@@ -39,6 +39,13 @@ impl Browser {
             "Browser.getWindows" => {
                 self.window_reads.fetch_add(1, Ordering::SeqCst);
                 let mut windows = vec![window(1, "a"), window(9, "b"), window(10, "b")];
+                if let Some(profiles) = self.profiles.lock().await.as_array() {
+                    windows.retain(|w| {
+                        profiles
+                            .iter()
+                            .any(|p| p["browserProfileId"] == w["browserProfileId"])
+                    });
+                }
                 if self.duplicate_window.load(Ordering::SeqCst) {
                     windows.push(window(9, "a"));
                 }
@@ -158,6 +165,96 @@ async fn post(router: &Router, body: &Value) -> anyhow::Result<StatusCode> {
     let text = String::from_utf8(bytes)?;
     assert!(!text.contains("context-") && !text.contains("target-") && !text.contains("Team"));
     Ok(status)
+}
+
+async fn sole_profile(directory: &str) -> anyhow::Result<TestApp> {
+    let app = setup("a").await?;
+    app.state.ultrafast.set(false);
+    let browser = &app.connection.watch;
+    *browser.profiles.lock().await = json!([{
+        "browserProfileId":"a","directory":directory,"name":"Personal",
+        "loaded":true,"browserContextId":"context-a"
+    }]);
+    *browser.workers.lock().await = vec![worker("a")];
+    Ok(app)
+}
+
+#[tokio::test]
+async fn watch_sole_profile_uses_the_implicit_account_without_selecting_it() -> anyhow::Result<()> {
+    let id = SessionId::new("session-live");
+    for directory in ["Default", "Profile 2"] {
+        let app = sole_profile(directory).await?;
+        let summary = live(&app).await?;
+        assert!(
+            summary["live"]["browserTabs"][0]
+                .get("browserProfile")
+                .is_none()
+        );
+        assert_eq!(
+            post(&app.router, &click(&summary)).await?,
+            StatusCode::NO_CONTENT
+        );
+        assert!(app.state.targets.get(&id).await.is_none());
+        let calls = app.connection.watch.calls.lock().await;
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].1["targetId"], "a");
+        assert_eq!(calls[1].0, "attached-a");
+        assert!(
+            calls[1]
+                .1
+                .as_str()
+                .is_some_and(|e| e.contains("browserosWatchTab(101,1,"))
+        );
+        assert_eq!(calls[2].0, "Target.detachFromTarget");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn watch_sole_profile_does_not_authorize_an_explicit_selection() -> anyhow::Result<()> {
+    let app = sole_profile("Profile 2").await?;
+    let id = SessionId::new("session-live");
+    let mut explicit = intent();
+    explicit.browser_profile_id = "a".to_string().into();
+    app.state.targets.set(&id, explicit).await?;
+    app.state.ultrafast.set(true);
+    let body = click(&live(&app).await?);
+    app.state.ultrafast.set(false);
+    assert!(live(&app).await?["live"]["browserTabs"][0]["watchToken"].is_null());
+    assert_eq!(post(&app.router, &body).await?, StatusCode::CONFLICT);
+    assert!(app.state.targets.get(&id).await.is_some());
+    assert!(app.connection.watch.calls.lock().await.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn watch_sole_profile_loses_eligibility_when_a_second_profile_appears() -> anyhow::Result<()>
+{
+    let app = sole_profile("Profile 2").await?;
+    let body = click(&live(&app).await?);
+    let browser = &app.connection.watch;
+    let gate = Arc::new(GetTabsGate {
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    *browser.attach_gate.lock().await = Some(gate.clone());
+    let router = app.router.clone();
+    let click = body.clone();
+    let task = tokio::spawn(async move { post(&router, &click).await });
+    tokio::time::timeout(Duration::from_secs(2), gate.wait_until_entered()).await?;
+    let only = browser.profiles.lock().await[0].clone();
+    *browser.profiles.lock().await = json!([only, {
+        "browserProfileId":"b","directory":"Profile 3","name":"Second","loaded":false
+    }]);
+    gate.release();
+    assert_eq!(task.await??, StatusCode::CONFLICT);
+    assert!(live(&app).await?["live"]["browserTabs"][0]["watchToken"].is_null());
+    assert_eq!(post(&app.router, &body).await?, StatusCode::CONFLICT);
+    let calls = browser.calls.lock().await;
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].0, "Target.attachToTarget");
+    assert_eq!(calls[1].0, "Target.detachFromTarget");
+    Ok(())
 }
 
 #[tokio::test]
