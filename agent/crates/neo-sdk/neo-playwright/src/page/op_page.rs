@@ -174,10 +174,20 @@ impl<'op> OpPage<'op> {
             browser: self.pw.browser(),
             epoch: self.pw.epoch(),
         };
+        // Only the SDK's isolated world owns this clone. Its probes and any
+        // input routed to that frame use the actual frame session, while the
+        // original endpoint remains available for unrelated browser work.
+        let endpoint = Endpoint {
+            session: endpoint
+                .session
+                .clone()
+                .with_agent_popup_policy(self.scope.view().native()),
+            frame: endpoint.frame.clone(),
+        };
         let install = self.scope.begin_protocol(&endpoint.session);
         self.state
             .frames()
-            .world(installer, endpoint, place)
+            .world(installer, &endpoint, place)
             .await
             .inspect_err(|failure| install.probe_failure(failure))
     }

@@ -44,6 +44,8 @@ pub enum NativeFeature {
     /// Saved payment card metadata, card saves and native card filling, served by
     /// BrowserOS's own `Payments` CDP domain.
     PaymentCards,
+    /// An agent command can request background presentation of site popups.
+    BackgroundPopups,
 }
 
 impl NativeFeature {
@@ -52,6 +54,7 @@ impl NativeFeature {
         Self::ProfileTargeting,
         Self::Credentials,
         Self::PaymentCards,
+        Self::BackgroundPopups,
     ];
 
     /// Stable camelCase key for machine-readable surfaces such as run's feature flags.
@@ -61,6 +64,7 @@ impl NativeFeature {
             Self::ProfileTargeting => "profileTargeting",
             Self::Credentials => "credentials",
             Self::PaymentCards => "paymentCards",
+            Self::BackgroundPopups => "backgroundPopups",
         }
     }
 
@@ -78,6 +82,7 @@ impl NativeFeature {
             Self::ProfileTargeting => 1,
             Self::Credentials => 1 << 1,
             Self::PaymentCards => 1 << 2,
+            Self::BackgroundPopups => 1 << 3,
         }
     }
 
@@ -90,6 +95,7 @@ impl NativeFeature {
             }
             Self::Credentials => "saved passwords are not part of this computer's plan",
             Self::PaymentCards => "saved payment cards are not part of this computer's plan",
+            Self::BackgroundPopups => "this host has disabled background popups",
         }
     }
 
@@ -198,6 +204,12 @@ struct FeatureSpec {
     raw_params: &'static [(&'static str, &'static str)],
 }
 
+// These are parameter capabilities on existing commands. The same list drives
+// raw admission and the opt-in decoration of agent requests.
+const BACKGROUND_POPUP: &str = "browserosBackgroundPopup";
+const EVALUATE: &str = "Runtime.evaluate";
+const CALL_FUNCTION: &str = "Runtime.callFunctionOn";
+
 /// The only place feature requirements live. Keep rows in release order.
 const FEATURES: &[FeatureSpec] = &[
     FeatureSpec {
@@ -243,6 +255,21 @@ const FEATURES: &[FeatureSpec] = &[
             "Payments.cancelOperation",
         ],
         raw_params: &[],
+    },
+    FeatureSpec {
+        feature: NativeFeature::BackgroundPopups,
+        label: "background popups",
+        // 0.54.0.0 accepts unknown parameters silently. Never probe support
+        // by repeating a click, text insertion or script execution.
+        min_browseros: BrowserOsVersion::new(0, 54, 0, 1),
+        raw_methods: &[],
+        raw_params: &[
+            ("Input.dispatchMouseEvent", BACKGROUND_POPUP),
+            ("Input.dispatchKeyEvent", BACKGROUND_POPUP),
+            ("Input.insertText", BACKGROUND_POPUP),
+            (EVALUATE, BACKGROUND_POPUP),
+            (CALL_FUNCTION, BACKGROUND_POPUP),
+        ],
     },
 ];
 
@@ -314,6 +341,22 @@ impl NativeCapabilities {
             return Err(CoreError::FeatureWithheld { feature });
         }
         Ok(())
+    }
+
+    /// Apply the host's popup policy to an admitted agent command. The
+    /// caller still owns the gesture, routing and cancellation of this write.
+    /// A script cannot opt out by supplying a false value through raw CDP.
+    pub fn mark_agent_command(&self, method: &str, params: &mut Value) {
+        let feature = NativeFeature::BackgroundPopups;
+        if self.supports(feature)
+            && feature
+                .spec()
+                .raw_params
+                .contains(&(method, BACKGROUND_POPUP))
+            && let Some(fields) = params.as_object_mut()
+        {
+            fields.insert(BACKGROUND_POPUP.to_owned(), Value::Bool(true));
+        }
     }
 
     /// Refuses only raw CDP that a table row lists for an unsupported feature. Everything

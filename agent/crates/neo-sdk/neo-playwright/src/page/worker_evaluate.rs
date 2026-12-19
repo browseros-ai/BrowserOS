@@ -95,7 +95,9 @@ pub(crate) async fn evaluate(
         Script::Refused(message) => return Err(scope.fail(ErrorCode::PageError, &message)),
     };
     // After the readiness wait: a recovered endpoint may have been rebound meanwhile.
-    let session = worker.session();
+    let session = worker
+        .session()
+        .with_agent_popup_policy(scope.view().native());
     let call = call_in_worker(scope, &session, &expression, is_function, &arg);
     let reply = tokio::select! {
         biased;
