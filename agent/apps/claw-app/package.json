@@ -22,6 +22,7 @@
     "@browseros/claw-api": "workspace:*",
     "@browseros/claw-api-client": "workspace:*",
     "@browseros/diagnostics": "workspace:*",
+    "@browseros/neo-viewer": "workspace:*",
     "@browseros/shared": "workspace:*",
     "@floating-ui/dom": "^1.8.0",
     "@fontsource-variable/jetbrains-mono": "^5.3.1",
