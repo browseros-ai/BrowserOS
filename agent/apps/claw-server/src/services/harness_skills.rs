@@ -144,15 +144,24 @@ fn with_tab_grouping(content: String, tab_grouping: TabGrouping) -> String {
 /// The guide installed while ultrafast is on: pursue comes first and run picks up what it
 /// hands back. Built from the guide the server already loaded, so it keeps every adaptation.
 pub fn with_ultrafast(spec: &SkillSpec) -> AppResult<SkillSpec> {
+    let (header, body) = ultrafast_header(spec.content()).map_err(AppError::Internal)?;
     let (run_first, pursue_first) = SKILL_RUN_FIRST;
-    let mut content = spec.content().replacen(run_first, pursue_first, 1);
-    extend_description(&mut content).map_err(AppError::Internal)?;
-    content = match content.find(SKILL_PURSUE_ANCHOR) {
-        Some(at) => format!("{}{SKILL_PURSUE_SECTION}{}", &content[..at], &content[at..]),
+    let sentence = guide_sentence(run_first).map_err(AppError::Internal)?;
+    let rewritten = sentence.replace_all(body, regex::NoExpand(pursue_first));
+    // A custom guide may phrase its advice differently. Keep it and make precedence explicit.
+    let priority = if rewritten == body {
+        "When `pursue` is available, these tool choices take precedence over general advice to start with `run`.\n\n"
+    } else {
+        ""
+    };
+    let content = match rewritten.find(SKILL_PURSUE_ANCHOR) {
+        Some(at) => {
+            let (before, after) = rewritten.split_at(at);
+            format!("{header}{before}{SKILL_PURSUE_SECTION}{priority}{after}")
+        }
         None => format!(
-            "{}\n\n{}",
-            content.trim_end(),
-            SKILL_PURSUE_SECTION.trim_end()
+            "{header}{}\n\n{SKILL_PURSUE_SECTION}{priority}",
+            rewritten.trim_end()
         ),
     };
     parse_browserclaw_skill(content).map_err(|error| {
@@ -162,9 +171,11 @@ pub fn with_ultrafast(spec: &SkillSpec) -> AppResult<SkillSpec> {
     })
 }
 
-/// Edit the scalar in place so comments, other keys and Markdown survive unchanged.
-fn extend_description(content: &mut String) -> Result<(), String> {
-    let (base, header) = parse_frontmatter(content)?;
+/// Keep Markdown rewrites out of YAML, even when a field quotes the guide.
+fn ultrafast_header(raw: &str) -> Result<(String, &str), String> {
+    let (base, header, body_start) = parse_frontmatter(raw)?;
+    let (frontmatter, body) = raw.split_at(body_start);
+    let mut content = frontmatter.to_owned();
     let description = header.description;
     let span = description.referenced.span();
     let start = base + span.byte_offset().ok_or("missing description offset")? as usize;
@@ -175,7 +186,7 @@ fn extend_description(content: &mut String) -> Result<(), String> {
         let value = description.value + SKILL_PURSUE_DESCRIPTION;
         let quoted = serde_json::to_string(&value).map_err(|error| error.to_string())?;
         content.replace_range(start..end, &quoted);
-        return Ok(());
+        return Ok((content, body));
     }
     // Quoted spans include the closing quote. Block spans include trailing newlines.
     let at = match scalar.as_bytes() {
@@ -183,7 +194,12 @@ fn extend_description(content: &mut String) -> Result<(), String> {
         _ => start + scalar.trim_end_matches(['\r', '\n']).len(),
     };
     content.insert_str(at, SKILL_PURSUE_DESCRIPTION);
-    Ok(())
+    Ok((content, body))
+}
+
+fn guide_sentence(text: &str) -> Result<regex::Regex, String> {
+    let pattern = regex::escape(text).replace(' ', r"\s+");
+    regex::Regex::new(&format!(r"(?i)\b{pattern}")).map_err(|error| error.to_string())
 }
 
 fn parse_browserclaw_skill(mut content: String) -> Result<SkillSpec, String> {
@@ -191,10 +207,7 @@ fn parse_browserclaw_skill(mut content: String) -> Result<SkillSpec, String> {
     // doesn't cost the guide its other instructions. Only build patterns for old guides.
     if has_legacy_run_markers(&content) {
         for (old, current) in LEGACY_RUN_GUIDANCE {
-            let pattern = regex::escape(old).replace(' ', r"\s+");
-            let sentence = regex::Regex::new(&format!(r"(?i)\b{pattern}"))
-                .map_err(|error| error.to_string())?;
-            content = sentence
+            content = guide_sentence(old)?
                 .replace_all(&content, regex::NoExpand(current))
                 .into_owned();
         }
@@ -202,7 +215,7 @@ fn parse_browserclaw_skill(mut content: String) -> Result<SkillSpec, String> {
             return Err("catalog contains obsolete run timeout advice".to_string());
         }
     }
-    let (_, frontmatter) = parse_frontmatter(&content)?;
+    let (_, frontmatter, _) = parse_frontmatter(&content)?;
     if frontmatter.name != SKILL_FRONTMATTER_NAME {
         return Err(format!(
             "frontmatter `name` must be `{SKILL_FRONTMATTER_NAME}`"
@@ -215,7 +228,7 @@ fn parse_browserclaw_skill(mut content: String) -> Result<SkillSpec, String> {
 }
 
 /// Parse the original bytes so YAML offsets also work for CRLF guides.
-fn parse_frontmatter(content: &str) -> Result<(usize, SkillFrontmatter), String> {
+fn parse_frontmatter(content: &str) -> Result<(usize, SkillFrontmatter, usize), String> {
     let mut lines = content.split_inclusive('\n');
     let opening = lines.next().unwrap_or_default();
     if !matches!(opening, "---\n" | "---\r\n") {
@@ -227,7 +240,7 @@ fn parse_frontmatter(content: &str) -> Result<(usize, SkillFrontmatter), String>
         if matches!(line, "---\n" | "---\r\n" | "---") {
             let header = serde_saphyr::from_str(&content[start..end])
                 .map_err(|error| format!("frontmatter is not valid YAML: {error}"))?;
-            return Ok((start, header));
+            return Ok((start, header, end + line.len()));
         }
         end += line.len();
     }
@@ -338,7 +351,7 @@ mod tests {
                 let guide = with_ultrafast(&plain)?;
                 let expected = template.replace('@', SKILL_PURSUE_DESCRIPTION);
                 assert!(guide.content().starts_with(expected.trim_end()), "{scalar}");
-                let (_, header) = super::parse_frontmatter(guide.content())?;
+                let (_, header, _) = super::parse_frontmatter(guide.content())?;
                 let description = header.description.value.trim_end();
                 assert!(description.ends_with(SKILL_PURSUE_DESCRIPTION), "{scalar}");
             }
@@ -354,6 +367,45 @@ mod tests {
         let guide = with_ultrafast(&spec)?;
         let expected = raw.replace("*hint", &format!("\"Use neo{SKILL_PURSUE_DESCRIPTION}\""));
         assert!(guide.content().starts_with(&expected));
+        Ok(())
+    }
+
+    #[test]
+    fn ultrafast_rewrites_wrapped_run_first_advice_only_in_the_body()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempdir()?;
+        let dir = root.path().join("skills/browserclaw");
+        fs::create_dir_all(&dir)?;
+        let (old, current) = SKILL_RUN_FIRST;
+        let note = format!("note: '{old}'");
+        let wrapped = old.replace(' ', "\r\n  ");
+        let runtime = format!(
+            "---\r\nname: browseros-neo\r\ndescription: Test\r\n{note}\r\n---\r\n\
+             {SKILL_PURSUE_ANCHOR}\r\n\r\n{wrapped} Keep  this. {old}"
+        );
+        fs::write(dir.join("SKILL.catalog.md"), &runtime)?;
+        let plain = load_browserclaw_skill(root.path(), TabGrouping::Automatic)?;
+        assert_eq!(plain.content(), runtime);
+        let guide = with_ultrafast(&plain)?;
+        assert!(guide.content().contains(&note));
+        assert!(
+            guide
+                .content()
+                .ends_with(&format!("{current} Keep  this. {current}"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ultrafast_clarifies_tool_priority_without_guessing_at_custom_wording()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let custom = "Start every task with `run`. Keep the receipt.";
+        let raw = format!("---\nname: browseros-neo\ndescription: Test\n---\n{custom}");
+        let spec = super::SkillSpec::new("browseros-neo", raw)?;
+        let guide = with_ultrafast(&spec)?;
+        assert!(guide.content().contains(custom));
+        assert!(guide.content().contains("take precedence"));
+        assert!(guide.content().contains("use `pursue` to get there"));
         Ok(())
     }
 
@@ -466,7 +518,7 @@ mod tests {
             );
             assert!(content.contains("even if you only want to read what is at the end"));
             assert!(content.contains("do not call pursue again for that task"));
-            let (_, header) = super::parse_frontmatter(content)?;
+            let (_, header, _) = super::parse_frontmatter(content)?;
             let description = header.description.value.trim_end();
             assert!(
                 description.ends_with(SKILL_PURSUE_DESCRIPTION),
