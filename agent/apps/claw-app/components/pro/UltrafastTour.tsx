@@ -5,7 +5,7 @@
  */
 
 import { PartyPopper } from 'lucide-react'
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Button } from '@/components/motion/button/base'
 import {
   CenterMorphModal,
@@ -37,11 +37,36 @@ export function UltrafastTour({
   onClose,
 }: UltrafastTourProps) {
   const [step, setStep] = useState(startAt)
+  const contentRef = useRef<HTMLDivElement>(null)
+  const primaryActionRef = useRef<HTMLButtonElement>(null)
+  const recoverFocusForStepRef = useRef<number | null>(null)
   const last = ULTRAFAST_STEPS.length - 1
   const current = ULTRAFAST_STEPS[step] ?? ULTRAFAST_STEPS[0]
   const greeting = welcome && step === 0
   const Icon = greeting ? PartyPopper : current.icon
-  const go = (next: number) => setStep(Math.min(last, Math.max(0, next)))
+  const go = (next: number) => {
+    const clamped = Math.min(last, Math.max(0, next))
+    if (clamped === step) return
+    recoverFocusForStepRef.current = contentRef.current?.contains(
+      document.activeElement,
+    )
+      ? clamped
+      : null
+    setStep(clamped)
+  }
+
+  // When a step change unmounts the focused action (last Next or first Back),
+  // recover focus onto the tour's remaining primary action so arrow shortcuts
+  // keep working without stealing focus from surviving controls or outside.
+  useEffect(() => {
+    if (recoverFocusForStepRef.current !== step) return
+    recoverFocusForStepRef.current = null
+    const container = contentRef.current
+    if (!open || !container) return
+    const active = document.activeElement
+    if (active?.isConnected && container.contains(active)) return
+    primaryActionRef.current?.focus()
+  }, [open, step])
 
   return (
     <CenterMorphModal
@@ -57,6 +82,7 @@ export function UltrafastTour({
       >
         {/* biome-ignore lint/a11y/noStaticElementInteractions: arrow keys are a shortcut for the Back and Next buttons */}
         <div
+          ref={contentRef}
           className="flex flex-col"
           onKeyDown={(event) => {
             if (event.key === 'ArrowRight') go(step + 1)
@@ -118,6 +144,7 @@ export function UltrafastTour({
               ) : null}
               {step < last ? (
                 <Button
+                  ref={primaryActionRef}
                   size="sm"
                   onClick={() => go(step + 1)}
                   className="font-semibold"
@@ -126,7 +153,11 @@ export function UltrafastTour({
                 </Button>
               ) : (
                 <CenterMorphModalClose>
-                  <Button size="sm" className="font-semibold">
+                  <Button
+                    ref={primaryActionRef}
+                    size="sm"
+                    className="font-semibold"
+                  >
                     {on || welcome ? 'Start using ultrafast' : 'Done'}
                   </Button>
                 </CenterMorphModalClose>
