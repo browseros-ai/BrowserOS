@@ -6,6 +6,7 @@
 
 import { useQueryClient } from '@tanstack/react-query'
 import { BellRing, Monitor, Moon, Sun } from 'lucide-react'
+import { useState } from 'react'
 import { Page } from '@/components/layout/Page'
 import { PageHeader } from '@/components/layout/PageHeader'
 import { Button } from '@/components/motion/button/base'
@@ -13,6 +14,7 @@ import { Switch } from '@/components/motion/switch'
 import { Tabs, TabsList, TabsTrigger } from '@/components/motion/tabs'
 import { useTheme } from '@/components/theme-provider'
 import { normalizeTheme } from '@/lib/theme/theme-storage'
+import { cn } from '@/lib/utils'
 import { AnalyticsEvent, track } from '@/modules/analytics/events'
 import {
   useAgentSettings,
@@ -166,35 +168,54 @@ function AgentSwitches() {
   )
 }
 
-/**
- * Lets the person see what a notification looks like, which is also when
- * macOS first asks to allow them, and says plainly if the Mac blocks them.
- */
 function NotificationCheck() {
   const permission = useNotificationPermission()
+  const [state, setState] = useState<'idle' | 'sending' | 'requested'>('idle')
+
+  async function sendTest() {
+    setState('sending')
+    try {
+      await showTestNotification()
+      setState('requested')
+    } catch (error) {
+      setState('idle')
+      toastApiError('Couldn’t show a notification', error)
+    } finally {
+      void permission.refetch()
+    }
+  }
+
+  let feedback = ''
+  if (permission.data === 'denied') {
+    feedback = 'Your browser is blocking notifications for this extension.'
+  } else if (permission.data === 'unavailable') {
+    feedback = 'Notifications are unavailable in this browser.'
+  } else if (state === 'requested') {
+    feedback =
+      'Test notification requested. If you didn’t see it, check your system notification settings for BrowserOS neo and any active Focus mode.'
+  }
+
   return (
     <div className="flex flex-col items-start gap-2">
       <Button
         variant="secondary"
         size="sm"
-        onClick={() =>
-          showTestNotification()
-            .catch((error) =>
-              toastApiError('Couldn’t show a notification', error),
-            )
-            .finally(() => void permission.refetch())
-        }
+        disabled={state === 'sending' || permission.data === 'unavailable'}
+        onClick={sendTest}
         className="font-semibold"
       >
         <BellRing aria-hidden className="size-4" />
         Send a test notification
       </Button>
-      {permission.data === 'denied' ? (
-        <p role="status" className="text-[13.5px] text-amber-ink">
-          Your Mac is blocking notifications from BrowserOS. To allow them, open
-          System Settings, click Notifications, then BrowserOS.
-        </p>
-      ) : null}
+      <p
+        role="status"
+        className={cn(
+          'text-[13.5px] empty:sr-only',
+          permission.data === 'denied' ? 'text-amber-ink' : 'text-ink-2',
+        )}
+      >
+        {feedback}
+      </p>
     </div>
   )
 }
