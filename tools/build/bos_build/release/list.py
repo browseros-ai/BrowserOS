@@ -124,7 +124,9 @@ class ListModule(Step):
     def _list_version_details(self, ctx: Context) -> None:
         """List detailed artifacts for a specific version"""
         version = ctx.release_version
-        metadata = fetch_all_release_metadata(version, ctx.env, ctx.product.id)
+        metadata = fetch_all_release_metadata(
+            version, ctx.env, ctx.product.id, omit_unsafe_urls=True
+        )
 
         if not metadata:
             log_info(

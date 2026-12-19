@@ -6,7 +6,7 @@ from typing import Dict, List, Optional, Tuple
 from ..core.context import Context
 from ..core.step import Step, ValidationError
 from ..lib.utils import log_error, log_info, log_success, log_warning
-from ..lib.r2 import BOTO3_AVAILABLE, get_r2_client
+from ..lib.r2 import BOTO3_AVAILABLE, get_r2_client, require_https_release_url
 from .common import (
     PLATFORMS,
     PLATFORM_DISPLAY_NAMES,
@@ -84,7 +84,10 @@ class PublishModule(Step):
         version = context.release_version
         env = context.env
 
-        metadata = fetch_all_release_metadata(version, env, context.product.id)
+        require_https_release_url(env.r2_cdn_base_url)
+        metadata = fetch_all_release_metadata(
+            version, env, context.product.id, platforms=self.selected_platforms
+        )
         if not metadata:
             raise RuntimeError(f"No release metadata found for version {version}")
         missing_platforms = [

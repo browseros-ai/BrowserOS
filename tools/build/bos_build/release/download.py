@@ -14,6 +14,7 @@ from ..lib.utils import log_info, log_error
 from .common import (
     PLATFORMS,
     PLATFORM_DISPLAY_NAMES,
+    ReleaseSession,
     fetch_all_release_metadata,
     format_size,
 )
@@ -53,7 +54,10 @@ class DownloadModule(Step):
 
     def execute(self, ctx: Context) -> None:
         version = ctx.release_version
-        metadata = fetch_all_release_metadata(version, ctx.env, ctx.product.id)
+        platforms = [self.os_filter] if self.os_filter else PLATFORMS
+        metadata = fetch_all_release_metadata(
+            version, ctx.env, ctx.product.id, platforms=platforms
+        )
 
         if not metadata:
             log_error(f"No release metadata found for version {version}")
@@ -67,15 +71,7 @@ class DownloadModule(Step):
 
         log_info(f"\nDownloading to {download_dir}\n")
 
-        platforms_to_download = (
-            [self.os_filter] if self.os_filter else PLATFORMS
-        )
-
-        for platform in platforms_to_download:
-            if platform not in metadata:
-                continue
-
-            release = metadata[platform]
+        for platform, release in metadata.items():
             artifacts = release.get("artifacts", {})
 
             if not artifacts:
@@ -103,7 +99,8 @@ class DownloadModule(Step):
     ) -> None:
         """Download a file with progress indicator"""
         try:
-            response = requests.get(url, stream=True, timeout=30)
+            with ReleaseSession() as session:
+                response = session.get(url, stream=True, timeout=30)
             response.raise_for_status()
 
             total_size = int(response.headers.get("content-length", expected_size))

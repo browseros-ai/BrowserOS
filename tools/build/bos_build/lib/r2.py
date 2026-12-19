@@ -204,8 +204,10 @@ def get_release_json(
     platform: str,
     env: Optional[EnvConfig] = None,
     product_id: str = "browseros",
+    *,
+    omit_unsafe_urls: bool = False,
 ) -> Optional[Dict]:
-    """Fetch one platform's release.json from R2."""
+    """Fetch a receipt. Only read-only listings may omit unusable links."""
     if not BOTO3_AVAILABLE:
         log_error("boto3 not installed")
         return None
@@ -236,7 +238,12 @@ def get_release_json(
             log_error(f"Failed to fetch release.json: {e}")
             return None
         for artifact in release["artifacts"].values():
-            require_https_release_url(artifact.get("url"))
+            try:
+                require_https_release_url(artifact.get("url"))
+            except ValueError:
+                if not omit_unsafe_urls:
+                    raise
+                artifact.pop("url", None)
         return release
 
     log_warning(f"release.json not found: {keys[0]}")
