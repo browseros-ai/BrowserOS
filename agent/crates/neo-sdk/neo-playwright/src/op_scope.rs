@@ -301,6 +301,7 @@ impl<'env> OpScope<'env> {
     /// Bind an input or script endpoint to the current run's native capabilities.
     /// Frame caches and recovered workers may outlive that run, so only the owned
     /// handle (and any releases it owes) carries the operation's popup policy.
+    #[must_use]
     pub(crate) fn agent_session(&self, session: ProtocolSession) -> ProtocolSession {
         session.with_agent_popup_policy(self.view().native())
     }
