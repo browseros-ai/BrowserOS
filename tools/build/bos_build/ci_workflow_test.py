@@ -1020,12 +1020,6 @@ class ChromiumBuildWorkflowTest(unittest.TestCase):
         upload = next(
             step for step in steps if step.get("name") == "Upload lane manifest"
         )
-        stale_dmg_cleanup = next(
-            step
-            for step in steps
-            if step.get("name") == "Remove stale selected-product DMGs"
-        )
-
         self.assertEqual(inputs["arch"]["default"], "universal")
         self.assertEqual(inputs["resource_mode"]["default"], "published")
         self.assertTrue(
@@ -1042,8 +1036,6 @@ class ChromiumBuildWorkflowTest(unittest.TestCase):
         self.assertIn("git rev-parse HEAD)", sync["run"])
         self.assertEqual(download["uses"], "actions/download-artifact@v8")
         self.assertEqual(build_step["run"].count("uv run browseros build"), 1)
-        self.assertIn("-name 'BrowserOS_*.dmg'", stale_dmg_cleanup["run"])
-        self.assertIn("-name 'BrowserOS_neo_*.dmg'", stale_dmg_cleanup["run"])
         for value in (
             "--resource-mode",
             "--prepared-resources",
@@ -2456,38 +2448,41 @@ print(json.dumps({
                     )
                     self.assertEqual(deferrals, 2)
 
-    def test_macos_product_artifact_globs_do_not_overlap(self):
-        workflow = self.load_workflow("release-macos.yml")
-        upload_steps = {
-            step["name"]: step
-            for step in workflow["jobs"]["build"]["steps"]
-            if str(step.get("uses", "")).startswith("actions/upload-artifact@")
-        }
-        browseros_path = upload_steps["Upload BrowserOS DMG artifact"]["with"]["path"]
-        neo_path = upload_steps["Upload BrowserOS neo DMG artifact"]["with"]["path"]
+    def test_macos_staging_preserves_previous_runs_and_checks_r2_before_setup(self):
+        steps = self.load_workflow("release-macos.yml")["jobs"]["build"]["steps"]
+        stage = next(s for s in steps if s.get("id") == "staging")
+        workspace = next(s for s in steps if s.get("id") == "chromium_workspace")
+        self.assertLess(steps.index(stage), steps.index(workspace))
+        self.assertIn("UploadModule().preflight", stage["run"])
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "outputs"
+            previous = Path(tmp) / "previous.dmg"
+            previous.write_bytes(b"preserve")
+            for _ in range(2):
+                subprocess.run(
+                    ["bash", "-c", stage["run"]], check=True,
+                    env=dict(os.environ, RUNNER_TEMP=tmp, GITHUB_OUTPUT=str(output),
+                             UPLOAD_TO_R2="false", PRODUCTS="browseros"),
+                )
+            roots = [Path(line.removeprefix("root=")) for line in output.read_text().splitlines()]
+            self.assertEqual(len(set(roots)), 2)
+            self.assertTrue(all(r.is_dir() and r.parent == Path(tmp) for r in roots))
+            self.assertEqual(previous.read_bytes(), b"preserve")
 
-        self.assertIn("/BrowserOS_*.dmg\n!", browseros_path)
-        self.assertIn("/BrowserOS_neo_*.dmg", browseros_path)
-        self.assertTrue(neo_path.endswith("/BrowserOS_neo_*.dmg"))
-
-    def test_macos_only_uploads_after_stale_dmg_cleanup_even_if_build_fails(self):
-        jobs = self.load_workflow("release-macos.yml")["jobs"]
-        if not isinstance(jobs, dict):
-            self.fail("Expected release-macos jobs")
-        steps = jobs["build"]["steps"]
-        cleanup = next(s for s in steps if s.get("name") == "Remove stale selected-product DMGs")
+    def test_macos_uploads_only_verified_paths_after_a_successful_build(self):
+        steps = self.load_workflow("release-macos.yml")["jobs"]["build"]["steps"]
         build = next(s for s in steps if s.get("name") == "Build selected products")
-        self.assertLess(steps.index(cleanup), steps.index(build))
-        self.assertIn("set -euo pipefail", cleanup["run"])
+        self.assertEqual(build["env"]["STAGING_ROOT"], "${{ steps.staging.outputs.root }}")
+        self.assertIn('export BROWSEROS_RELEASES_DIR="$STAGING_ROOT/$product"', build["run"])
+        self.assertLess(build["run"].index("uv run browseros build"),
+                        build["run"].index("bos_build.scripts.macos_artifacts"))
         for label, product in (("BrowserOS", "browseros"), ("BrowserOS neo", "browserclaw")):
             upload = next(s for s in steps if s.get("name") == f"Upload {label} DMG artifact")
             self.assertLess(steps.index(build), steps.index(upload))
-            self.assertEqual(
-                " ".join(upload["if"].split()),
-                "always() && steps.sync.outcome == 'success' && "
-                f"steps.{cleanup['id']}.outcome == 'success' && "
-                f"(steps.inputs.outputs.products == '{product}' || steps.inputs.outputs.products == 'all')",
-            )
+            self.assertEqual(upload["if"], f"success() && steps.{build['id']}.outputs.{product} != ''")
+            self.assertEqual(upload["with"]["path"], "${{ steps." + build["id"] + ".outputs." + product + " }}")
+            self.assertEqual(upload["with"]["if-no-files-found"], "error")
+            self.assertFalse(upload["with"].get("overwrite", False))
 
     def test_macos_runner_queue_retains_pending_builds(self):
         workflow = self.load_workflow("release-macos.yml")
