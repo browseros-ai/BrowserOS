@@ -486,9 +486,9 @@ impl<'a, 't> Printer<'a, 't> {
             (!own.is_empty() && Some(own.as_str()) != name).then_some(own)
         } else if named(name).is_none() {
             // A link with no words of its own still says where it goes, unless its `/url` line
-            // does. That url is clipped in every form: it is not the page's text, and a site's
-            // long cursor urls (DoorDash's nav links) filled a text snapshot's cap before the
-            // content. `urls: true` prints each one whole.
+            // does. That url is clipped in every form, at its middle: it is not the page's text, a
+            // site's long cursor urls (DoorDash's nav links) made up a third of a text snapshot,
+            // and sibling links differ at their ends. `urls: true` prints each one whole.
             let own = own_text(node, self.inert.listed(), self.on_top);
             if !own.is_empty() {
                 Some(if text { own } else { clip(&own, OWN_TEXT_CLIP) })

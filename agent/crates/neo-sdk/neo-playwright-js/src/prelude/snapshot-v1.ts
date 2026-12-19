@@ -636,9 +636,9 @@ class Printer {
       if (own !== '' && own !== node.name) value = own
     } else if (!node.name) {
       // A link with no words of its own still says where it goes, unless its `/url` line does.
-      // That url is clipped in every form: it is not the page's text, and a site's long cursor
-      // urls (DoorDash's nav links) filled a text snapshot's cap before the content. `urls: true`
-      // prints each one whole.
+      // That url is clipped in every form, at its middle: it is not the page's text, a site's long
+      // cursor urls (DoorDash's nav links) made up a third of a text snapshot, and sibling links
+      // differ at their ends. `urls: true` prints each one whole.
       const own = ownText(node, this.inert)
       if (own !== '') value = text ? own : clip(own, OWN_TEXT_CLIP)
       else if (node.role === 'link' && !this.urls && node.url)
