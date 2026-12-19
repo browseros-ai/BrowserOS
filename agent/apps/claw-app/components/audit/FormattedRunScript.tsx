@@ -20,6 +20,7 @@ export default function FormattedRunScript({ source }: { source: string }) {
       language="text"
       wrap
       className="wrap-anywhere [&_pre]:min-w-0"
+      copyLabel="Copy script"
       onCopy={() => navigator.clipboard?.writeText(source)}
     />
   )

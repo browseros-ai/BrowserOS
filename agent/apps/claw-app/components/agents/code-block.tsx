@@ -32,6 +32,7 @@ export interface CodeBlockProps {
   maxHeight?: number;
   wrap?: boolean;
   copyable?: boolean;
+  copyLabel?: string;
   onCopy?: () => void | Promise<void>;
   className?: string;
 }
@@ -46,6 +47,7 @@ export function CodeBlock({
   maxHeight = 280,
   wrap = false,
   copyable = true,
+  copyLabel = "Copy code",
   onCopy,
   className,
 }: CodeBlockProps) {
@@ -140,8 +142,8 @@ export function CodeBlock({
         {copyable || onCopy ? (
           <motion.button
             type="button"
-            aria-label={copied ? "Copied" : "Copy code"}
-            title={copied ? "Copied" : "Copy code"}
+            aria-label={copied ? "Copied" : copyLabel}
+            title={copied ? "Copied" : copyLabel}
             onClick={handleCopy}
             whileTap={reduce ? undefined : { scale: 0.9 }}
             transition={SPRING_PRESS}

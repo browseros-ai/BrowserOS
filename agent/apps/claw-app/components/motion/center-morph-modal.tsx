@@ -13,6 +13,7 @@ import {
   useContext,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -64,13 +65,15 @@ export function CenterMorphModal({
   const controlled = controlledOpen !== undefined;
   const open = controlled ? controlledOpen : internalOpen;
 
-  const setOpen = useCallback(
-    (next: boolean) => {
-      if (!controlled) setInternalOpen(next);
-      onOpenChange?.(next);
-    },
-    [controlled, onOpenChange],
-  );
+  const openChangeRef = useRef({ controlled, onOpenChange });
+  useLayoutEffect(() => {
+    openChangeRef.current = { controlled, onOpenChange };
+  });
+
+  const setOpen = useCallback((next: boolean) => {
+    if (!openChangeRef.current.controlled) setInternalOpen(next);
+    openChangeRef.current.onOpenChange?.(next);
+  }, []);
 
   const value = useMemo<CenterMorphModalContextValue>(
     () => ({
@@ -201,24 +204,44 @@ export function CenterMorphModalContent({
   const reduce = useReducedMotion() ?? false;
   const [mounted, setMounted] = useState(false);
   const panelRef = useRef<HTMLDivElement>(null);
+  const previousActiveRef = useRef<HTMLElement | null>(null);
+  const dismissibleRef = useRef(dismissible);
+  useLayoutEffect(() => {
+    dismissibleRef.current = dismissible;
+  });
 
   useEffect(() => setMounted(true), []);
 
-  useEffect(() => {
+  // Capture focus before child useEffects (such as auto-focused rows) move it inside the modal.
+  useLayoutEffect(() => {
     if (!context.open) return;
+    if (
+      document.activeElement instanceof HTMLElement &&
+      !panelRef.current?.contains(document.activeElement)
+    ) {
+      previousActiveRef.current = document.activeElement;
+    }
+  }, [context.open]);
+
+  const { open, triggerId, setOpen } = context;
+
+  useEffect(() => {
+    if (!open) return;
 
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
 
     const focusFrame = requestAnimationFrame(() => {
+      // Preserve intentional focus already placed inside the modal panel.
+      if (panelRef.current?.contains(document.activeElement)) return;
       const [firstFocusable] = getFocusableElements(panelRef.current);
       (firstFocusable ?? panelRef.current)?.focus();
     });
 
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && dismissible) {
+      if (event.key === "Escape" && dismissibleRef.current) {
         event.preventDefault();
-        context.setOpen(false);
+        setOpen(false);
         return;
       }
 
@@ -246,9 +269,13 @@ export function CenterMorphModalContent({
       cancelAnimationFrame(focusFrame);
       window.removeEventListener("keydown", onKeyDown);
       document.body.style.overflow = previousOverflow;
-      document.getElementById(context.triggerId)?.focus();
+      const trigger = document.getElementById(triggerId);
+      const returnTarget = previousActiveRef.current;
+      previousActiveRef.current = null;
+      if (trigger) trigger.focus();
+      else if (returnTarget?.isConnected) returnTarget.focus();
     };
-  }, [context, dismissible]);
+  }, [open, triggerId, setOpen]);
 
   if (!mounted) return null;
 
