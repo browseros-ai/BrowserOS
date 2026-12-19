@@ -9,10 +9,12 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { parseHTML } from 'linkedom'
 import { act } from 'react'
 import type { Root } from 'react-dom/client'
+import { MemoryRouter, Route, Routes } from 'react-router'
 import { StepLogDialog } from '@/components/audit/StepLogDialog'
 import { describeSteps } from '@/lib/step-sentences'
 import { type ToolDispatchRow, useRunSource } from '@/modules/api/audit.hooks'
 import { apiClientForBaseUrl } from '@/modules/api/client'
+import { TaskDetailPage } from './TaskDetailPage'
 import { TaskSteps } from './TaskSteps'
 
 const originalFetch = globalThis.fetch
@@ -127,6 +129,20 @@ beforeEach(async () => {
     configurable: true,
     writable: true,
     value: { search: '' },
+  })
+  let activeElement: unknown = dom.document.body
+  Object.defineProperty(dom.document, 'activeElement', {
+    configurable: true,
+    get: () => activeElement,
+  })
+  const originalFocus = dom.window.HTMLElement.prototype.focus
+  Object.defineProperty(dom.window.HTMLElement.prototype, 'focus', {
+    configurable: true,
+    writable: true,
+    value(this: HTMLElement) {
+      activeElement = this
+      originalFocus?.call(this)
+    },
   })
   // linkedom lays nothing out, so it has no scrolling; the list scrolls to the current step.
   Object.defineProperty(dom.window.HTMLElement.prototype, 'scrollTo', {
@@ -395,8 +411,9 @@ describe('TaskSteps with SDK runs', () => {
     expect(dialog.querySelector('b')).toBeNull()
     expect(dialog.textContent).toContain('sdkRunId')
     expect(dialog.textContent).toContain('timeout')
+    expect(dialog.querySelector('[aria-label="Copy details"]')).not.toBeNull()
     await click(
-      dialog.querySelector<HTMLButtonElement>('[aria-label="Copy code"]') ??
+      dialog.querySelector<HTMLButtonElement>('[aria-label="Copy script"]') ??
         undefined,
     )
     expect(copies).toEqual([source])
@@ -620,19 +637,20 @@ describe('StepLogDialog SDK child links, copy labels, errors, and state reset', 
     expect(dialog.textContent).toContain('beta.test')
 
     // Child metadata copy button is labeled Copy details (not Copy code) and copies only metadata.
-    const detailsCopyButtons = Array.from(
-      dialog.querySelectorAll<HTMLButtonElement>('[aria-label="Copy details"]'),
-    )
-    expect(detailsCopyButtons.length).toBeGreaterThan(0)
-    expect(dialog.querySelector('[aria-label="Copy code"]')).toBeNull()
-    await click(detailsCopyButtons[0])
-    expect(copies[0]).toContain('"siteHost"')
-    expect(copies[0]).not.toContain('[redacted]')
-
-    // Jump from child 202 (input.click under run-b) to parent 200.
     const childB2Region = triggers[5].closest(
       '[data-slot="collapsible"]',
     ) as HTMLElement
+    const childDetailsCopy = childB2Region.querySelector<HTMLButtonElement>(
+      '[aria-label="Copy details"]',
+    )
+    expect(childDetailsCopy).not.toBeNull()
+    expect(dialog.querySelector('[aria-label="Copy code"]')).toBeNull()
+    await click(childDetailsCopy ?? undefined)
+    expect(copies[0]).toContain('"siteHost"')
+    expect(copies[0]).toContain('"beta.test"')
+    expect(copies[0]).not.toContain('[redacted]')
+
+    // Jump from child 202 (input.click under run-b) to parent 200.
     const jumpFromB2 = Array.from(
       childB2Region.querySelectorAll('button'),
     ).find((b) => b.textContent?.includes('View run script'))
@@ -648,8 +666,8 @@ describe('StepLogDialog SDK child links, copy labels, errors, and state reset', 
     ])
     expect(triggers[3].getAttribute('aria-expanded')).toBe('true')
     expect(triggers[0].getAttribute('aria-expanded')).toBe('false')
-    expect(document.activeElement).toBe(triggers[3])
-    expect(scrolled).toContain(triggers[3])
+    expect(document.activeElement === triggers[3]).toBe(true)
+    expect(scrolled.includes(triggers[3])).toBe(true)
     expect(dialog.textContent).toContain('await page.click("#b")')
 
     // Jump again from hidden screenshot child 203 while parent 200 is already open: keeps open and refocuses parent 200.
@@ -663,8 +681,8 @@ describe('StepLogDialog SDK child links, copy labels, errors, and state reset', 
     await click(jumpFromB3)
     await flushQueries()
     expect(triggers[3].getAttribute('aria-expanded')).toBe('true')
-    expect(document.activeElement).toBe(triggers[3])
-    expect(scrolled).toContain(triggers[3])
+    expect(document.activeElement === triggers[3]).toBe(true)
+    expect(scrolled.includes(triggers[3])).toBe(true)
     expect(requests).toHaveLength(1)
 
     // Jump from child 102 (input.fill under run-a) to parent 100 and copy exact Unicode/whitespace script.
@@ -682,7 +700,7 @@ describe('StepLogDialog SDK child links, copy labels, errors, and state reset', 
       `/api/v1/sessions/${sessionId}/run-source/100`,
     ])
     expect(triggers[0].getAttribute('aria-expanded')).toBe('true')
-    expect(document.activeElement).toBe(triggers[0])
+    expect(document.activeElement === triggers[0]).toBe(true)
     const parentARegion = triggers[0].closest(
       '[data-slot="collapsible"]',
     ) as HTMLElement
@@ -1076,5 +1094,265 @@ describe('StepLogDialog SDK child links, copy labels, errors, and state reset', 
     if (afterSwitchTrigger) {
       expect(afterSwitchTrigger.getAttribute('aria-expanded')).toBe('false')
     }
+  })
+})
+
+describe('TaskDetailPage direct script entry point', () => {
+  function mockTaskPageTransport(
+    sessionId: string,
+    dispatches: readonly ToolDispatchRow[],
+    scripts: Record<number, string | null>,
+  ) {
+    return mockTransport((url) => {
+      if (url.pathname === `/api/v1/sessions/${sessionId}`) {
+        return new Response(
+          JSON.stringify({
+            session: createSessionSummary(sessionId, dispatches),
+            dispatches,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      if (url.pathname === `/api/v1/sessions/${sessionId}/screenshots`) {
+        return new Response(JSON.stringify({ items: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      if (url.pathname === `/api/v1/sessions/${sessionId}/recording`) {
+        return new Response(
+          JSON.stringify({ code: 'not_found', message: 'no recording' }),
+          { status: 404, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      if (url.pathname === `/api/v1/sessions/${sessionId}/skill-draft`) {
+        return new Response(
+          JSON.stringify({ status: 'none', eligible: false }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      if (url.pathname === '/api/v1/settings/agent') {
+        return new Response(JSON.stringify({ humanHelpEnabled: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      const match = url.pathname.match(
+        new RegExp(`^/api/v1/sessions/${sessionId}/run-source/(\\d+)$`),
+      )
+      if (match) {
+        const id = Number(match[1])
+        return new Response(JSON.stringify(scripts[id] ?? null), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      return new Response(JSON.stringify({}), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    })
+  }
+
+  async function renderTaskPage(sessionId: string) {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    await act(async () =>
+      root.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={[`/audit/${sessionId}`]}>
+            <Routes>
+              <Route path="/audit/:sessionId" element={<TaskDetailPage />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      ),
+    )
+    await flushQueries(10)
+  }
+
+  it('opens a single hidden SDK run via View script, focuses it, and shares one dialog with Technical details', async () => {
+    const sessionId = 'sess-single'
+    const script = 'await page.locator("#submit").click()\n'
+    const dispatches: ToolDispatchRow[] = [
+      {
+        ...call('run', 1_000, {
+          args: { code: '[redacted]' },
+          meta: { isError: false, sdkRunId: 'sdk-only' },
+          durationMs: 250,
+        }),
+        dispatchId: 601,
+        sessionId,
+        dispatchKey: 'run-only',
+        url: undefined,
+      },
+      {
+        ...call('input.click', 1_050, {
+          meta: { cancelled: false, isError: false, siteHost: 'single.test' },
+          durationMs: 45,
+        }),
+        dispatchId: 602,
+        sessionId,
+        parentDispatchId: 'run-only',
+        argsJson: '["[redacted]"]',
+        url: undefined,
+      },
+    ]
+
+    const requests = mockTaskPageTransport(sessionId, dispatches, {
+      601: script,
+    })
+    await renderTaskPage(sessionId)
+
+    // Default timeline hides successful parent run and triggers zero run-source fetches on load.
+    expect(rows()).toEqual(['Clicked on the page0:01'])
+    expect(requests.filter((r) => r.path.includes('/run-source/'))).toEqual([])
+
+    const viewScriptButton = button('View script')
+    expect(viewScriptButton).toBeDefined()
+    viewScriptButton?.focus()
+    await click(viewScriptButton)
+    await flushQueries()
+    // Let CenterMorphModalContent's requestAnimationFrame settle to confirm it does not steal focus.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    })
+
+    const sourceRequests = requests.filter((r) =>
+      r.path.includes('/run-source/'),
+    )
+    expect(sourceRequests).toEqual([
+      {
+        path: `/api/v1/sessions/${sessionId}/run-source/601`,
+        credentials: 'omit',
+      },
+    ])
+
+    const dialog = document.querySelector('[role="dialog"]') as HTMLElement
+    expect(dialog.classList.contains('ph-no-capture')).toBe(true)
+    const scriptsTab = dialog.querySelector<HTMLButtonElement>(
+      '[role="tab"][data-tabs-value="scripts"]',
+    )
+    expect(scriptsTab?.getAttribute('aria-selected')).toBe('true')
+    const runTrigger = dialog.querySelector<HTMLButtonElement>(
+      '[data-slot="collapsible-trigger"]',
+    )
+    expect(runTrigger?.getAttribute('aria-expanded')).toBe('true')
+    expect(document.activeElement === runTrigger).toBe(true)
+    expect(dialog.textContent).toContain('page.locator("#submit").click()')
+
+    // Close modal: script clears immediately and focus returns to View script.
+    await click(
+      dialog.querySelector<HTMLButtonElement>('[aria-label="Close modal"]') ??
+        undefined,
+    )
+    await flushQueries()
+    expect(document.body.textContent).not.toContain('#submit')
+    expect(document.activeElement === viewScriptButton).toBe(true)
+
+    // Opening via Technical details -> Show the full step log lands on All steps collapsed with 0 new fetches.
+    await click(button('Technical details'))
+    await click(button('Show the full step log'))
+    await flushQueries()
+    const fullDialog = document.querySelector('[role="dialog"]') as HTMLElement
+    const allTab = fullDialog.querySelector<HTMLButtonElement>(
+      '[role="tab"][data-tabs-value="all"]',
+    )
+    expect(allTab?.getAttribute('aria-selected')).toBe('true')
+    const triggers = Array.from(
+      fullDialog.querySelectorAll<HTMLButtonElement>(
+        '[data-slot="collapsible-trigger"]',
+      ),
+    )
+    expect(
+      triggers.every((t) => t.getAttribute('aria-expanded') === 'false'),
+    ).toBe(true)
+    expect(
+      requests.filter((r) => r.path.includes('/run-source/')),
+    ).toHaveLength(1)
+  })
+
+  it('lists multiple runs collapsed with outcome via View scripts without eager fetching', async () => {
+    const sessionId = 'sess-multi'
+    const dispatches: ToolDispatchRow[] = [
+      {
+        ...call('run', 1_000, {
+          args: { code: '[redacted]' },
+          meta: { isError: false, sdkRunId: 'sdk-1' },
+          durationMs: 120,
+        }),
+        dispatchId: 701,
+        sessionId,
+        dispatchKey: 'run-1',
+        url: undefined,
+      },
+      {
+        ...call('run', 2_000, {
+          args: { code: '[redacted]' },
+          meta: { isError: true, sdkRunId: 'sdk-2' },
+          durationMs: 310,
+        }),
+        dispatchId: 702,
+        sessionId,
+        dispatchKey: 'run-2',
+        url: undefined,
+      },
+    ]
+
+    const requests = mockTaskPageTransport(sessionId, dispatches, {
+      701: 'await page.click("#first")',
+      702: 'await page.click("#failed")',
+    })
+    await renderTaskPage(sessionId)
+
+    const viewScriptsButton = button('View scripts')
+    expect(viewScriptsButton).toBeDefined()
+    await click(viewScriptsButton)
+    await flushQueries()
+
+    // Multi-run View scripts opens Scripts tab with all rows collapsed and 0 fetches.
+    expect(requests.filter((r) => r.path.includes('/run-source/'))).toEqual([])
+    const dialog = document.querySelector('[role="dialog"]') as HTMLElement
+    const triggers = Array.from(
+      dialog.querySelectorAll<HTMLButtonElement>(
+        '[data-slot="collapsible-trigger"]',
+      ),
+    )
+    expect(triggers).toHaveLength(2)
+    expect(
+      triggers.every((t) => t.getAttribute('aria-expanded') === 'false'),
+    ).toBe(true)
+    expect(triggers[0].textContent).toContain('0:01.00')
+    expect(triggers[1].textContent).toContain('0:02.00')
+    expect(triggers[1].textContent).toContain('Failed')
+
+    // Expanding the failed run fetches only that run.
+    await click(triggers[1])
+    await flushQueries()
+    expect(
+      requests
+        .filter((r) => r.path.includes('/run-source/'))
+        .map((r) => r.path),
+    ).toEqual([`/api/v1/sessions/${sessionId}/run-source/702`])
+    expect(dialog.textContent).toContain('#failed')
+    expect(dialog.textContent).not.toContain('#first')
+  })
+
+  it('omits View scripts on tasks without top-level run dispatches', async () => {
+    const sessionId = 'sess-plain'
+    const dispatches: ToolDispatchRow[] = [
+      {
+        ...call('act', 1_000, { args: { kind: 'click' } }),
+        dispatchId: 801,
+        sessionId,
+      },
+    ]
+
+    mockTaskPageTransport(sessionId, dispatches, {})
+    await renderTaskPage(sessionId)
+
+    expect(button('View script')).toBeUndefined()
+    expect(button('View scripts')).toBeUndefined()
   })
 })

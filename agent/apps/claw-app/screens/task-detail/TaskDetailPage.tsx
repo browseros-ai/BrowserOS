@@ -1,8 +1,9 @@
 import { useQueryClient } from '@tanstack/react-query'
-import { Lightbulb } from 'lucide-react'
+import { Lightbulb, List } from 'lucide-react'
 import { type ComponentProps, useRef, useState } from 'react'
 import { useParams } from 'react-router'
 import { StepLogDialog } from '@/components/audit/StepLogDialog'
+import { isTopLevelRun } from '@/components/audit/step-log.helpers'
 import { EmptyState } from '@/components/cockpit/EmptyState'
 import { agentIdentity } from '@/components/harness/harness.types'
 import { Page } from '@/components/layout/Page'
@@ -12,6 +13,7 @@ import {
   AlertContent,
   AlertDescription,
 } from '@/components/motion/alert'
+import { Button } from '@/components/motion/button/base'
 import { StatefulButton } from '@/components/motion/button/stateful'
 import { Skeleton } from '@/components/ui/skeleton'
 import type { DescribedStep } from '@/lib/step-sentences'
@@ -58,6 +60,13 @@ export function TaskDetailPage({ focus }: { focus?: 'player' } = {}) {
   const [fullScreen, setFullScreen] = useState(false)
   // The neo run whose ending was chosen, by its takeover's index in the step list.
   const [chosenRunEnd, setChosenRunEnd] = useState<number | null>(null)
+  // Which view of the shared StepLogDialog is open, or null while closed.
+  const [stepLogView, setStepLogView] = useState<'all' | 'scripts' | null>(null)
+  const [trackedSessionId, setTrackedSessionId] = useState(sessionId)
+  if (trackedSessionId !== sessionId) {
+    setTrackedSessionId(sessionId)
+    setStepLogView(null)
+  }
 
   if (data.isPending) {
     return (
@@ -145,6 +154,7 @@ export function TaskDetailPage({ focus }: { focus?: 'player' } = {}) {
 
   // Where neo drove, for both scrubbers.
   const neoMarks = neoRunMarks(steps, replay.plan.actions)
+  const scriptCount = dispatches.filter(isTopLevelRun).length
 
   // One step list, fed once: the page's rail and the full-screen one stay in step.
   const stepList: ComponentProps<typeof TaskSteps> = {
@@ -187,7 +197,13 @@ export function TaskDetailPage({ focus }: { focus?: 'player' } = {}) {
           fullScreen={fullScreen}
           neoMarks={neoMarks}
         />
-        <TaskSteps {...stepList} />
+        <TaskSteps
+          {...stepList}
+          scriptCount={scriptCount}
+          onViewScripts={
+            scriptCount > 0 ? () => setStepLogView('scripts') : undefined
+          }
+        />
       </div>
       {hasRecording ? (
         <ReplayTheater
@@ -216,8 +232,26 @@ export function TaskDetailPage({ focus }: { focus?: 'player' } = {}) {
         }}
       />
       <TechnicalDetails session={session} dispatchCount={dispatches.length}>
-        <StepLogDialog session={session} dispatches={dispatches} />
+        <Button
+          variant="secondary"
+          size="sm"
+          onClick={() => setStepLogView('all')}
+          className="h-[34px] font-semibold text-[13.5px]"
+        >
+          <List aria-hidden className="size-[15px]" />
+          Show the full step log
+        </Button>
       </TechnicalDetails>
+      <StepLogDialog
+        session={session}
+        dispatches={dispatches}
+        open={stepLogView !== null}
+        initialFilter={stepLogView ?? 'all'}
+        onOpenChange={(open) => {
+          if (!open) setStepLogView(null)
+        }}
+        hideTrigger
+      />
     </Page>
   )
 }

@@ -2,6 +2,7 @@ import {
   Check,
   Compass,
   Eye,
+  FileCode2,
   Hand,
   type LucideIcon,
   MousePointerClick,
@@ -38,6 +39,10 @@ interface TaskStepsProps {
   chosenRunEnd?: number | null
   /** Chooses the end of the neo run that starts at `takeover`. */
   onSelectRunEnd?: (takeover: number) => void
+  /** Number of top-level `run` dispatches in the task; enables direct script inspection. */
+  scriptCount?: number
+  /** Opens the local step log on the Scripts view. */
+  onViewScripts?: () => void
 }
 
 const VERB_ICON: Record<ReplayVerb, LucideIcon> = {
@@ -67,6 +72,8 @@ export function TaskSteps({
   agent = 'your agent',
   chosenRunEnd = null,
   onSelectRunEnd,
+  scriptCount = 0,
+  onViewScripts,
 }: TaskStepsProps) {
   const reduce = useReducedMotion() ?? false
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -96,11 +103,26 @@ export function TaskSteps({
 
   const body = (
     <>
-      <div className="flex items-baseline justify-between gap-3">
+      <div className="flex items-center justify-between gap-2">
         <h2 id={titleId} className="font-bold text-[15.5px] text-cyanotype-ink">
           What happened
         </h2>
-        <span className="text-[13px] text-ink-3 tabular-nums">{progress}</span>
+        <div className="flex items-center gap-2">
+          {onViewScripts && scriptCount > 0 ? (
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={onViewScripts}
+              className="h-7 px-2 font-semibold text-[12.5px]"
+            >
+              <FileCode2 aria-hidden className="size-3.5" />
+              {scriptCount === 1 ? 'View script' : 'View scripts'}
+            </Button>
+          ) : null}
+          <span className="text-[13px] text-ink-3 tabular-nums">
+            {progress}
+          </span>
+        </div>
       </div>
       <div
         ref={scrollRef}
