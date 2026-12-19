@@ -14,6 +14,7 @@ import { Switch } from '@/components/motion/switch'
 import { Tabs, TabsList, TabsTrigger } from '@/components/motion/tabs'
 import { useTheme } from '@/components/theme-provider'
 import { normalizeTheme } from '@/lib/theme/theme-storage'
+import { cn } from '@/lib/utils'
 import { AnalyticsEvent, track } from '@/modules/analytics/events'
 import {
   useAgentSettings,
@@ -206,7 +207,13 @@ function NotificationCheck() {
         <BellRing aria-hidden className="size-4" />
         Send a test notification
       </Button>
-      <p role="status" className="text-[13.5px] text-ink-2 empty:sr-only">
+      <p
+        role="status"
+        className={cn(
+          'text-[13.5px] empty:sr-only',
+          permission.data === 'denied' ? 'text-amber-ink' : 'text-ink-2',
+        )}
+      >
         {feedback}
       </p>
     </div>

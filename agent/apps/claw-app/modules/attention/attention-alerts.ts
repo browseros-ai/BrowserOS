@@ -130,7 +130,7 @@ export function createAttentionAlerts(): AttentionAlerts {
 /** A sample notification, so the person can see what an alert looks like. */
 export async function showTestNotification(): Promise<void> {
   // Reusing a visible notification's ID can silently replace it on macOS.
-  await chrome.notifications.clear(TEST_NOTIFICATION_ID)
+  await chrome.notifications.clear(TEST_NOTIFICATION_ID).catch(() => {})
   await chrome.notifications.create(TEST_NOTIFICATION_ID, {
     type: 'basic',
     iconUrl: iconUrl(),
