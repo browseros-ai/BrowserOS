@@ -24,6 +24,17 @@ struct Binding {
     input_tree_known: Arc<AtomicBool>,
 }
 
+impl Binding {
+    fn new(session: &ProtocolSession, state: Arc<PageState>) -> Self {
+        Self {
+            session: session.at_connection_epoch(),
+            state,
+            ready: Arc::default(),
+            input_tree_known: Arc::default(),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Root {
     page: PageId,
@@ -61,24 +72,19 @@ impl RendererBindings {
     fn remember(&self, session: &ProtocolSession, state: Arc<PageState>) -> Binding {
         let mut bindings = self.current();
         let Some(id) = session.session_id() else {
-            return Binding {
-                session: session.at_connection_epoch(),
-                state,
-                ready: Arc::new(AtomicBool::new(false)),
-                input_tree_known: Arc::default(),
-            };
+            return Binding::new(session, state);
         };
+        // An earlier walk can finish after another task has advanced this cache.
+        // Its pinned endpoint may fail its own request but must not replace a live binding.
+        if session.connection_epoch() != self.epoch.load(Ordering::Relaxed) {
+            return Binding::new(session, state);
+        }
         if let Some(binding) = bindings.sessions.get(id)
             && Arc::ptr_eq(&binding.state, &state)
         {
             return binding.clone();
         }
-        let binding = Binding {
-            session: session.at_connection_epoch(),
-            state,
-            ready: Arc::new(AtomicBool::new(false)),
-            input_tree_known: Arc::default(),
-        };
+        let binding = Binding::new(session, state);
         bindings.sessions.insert(id.clone(), binding.clone());
         binding
     }
@@ -207,7 +213,7 @@ impl RendererSessions {
         // initializer knew their parent. Reconcile once per root attachment.
         // Later children inherit the binding. Retry incomplete reads on the next burst.
         if !binding.input_tree_known.load(Ordering::Acquire) {
-            let tree = frame_tree::read(page.browser(), page.core_page(), &root).await?;
+            let tree = frame_tree::read_for_input(page.browser(), page.core_page(), &root).await?;
             for id in tree.ids() {
                 if let Some(endpoint) = tree.endpoint(id) {
                     self.remember(endpoint, Arc::clone(state));

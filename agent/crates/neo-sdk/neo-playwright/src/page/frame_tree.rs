@@ -457,6 +457,32 @@ pub(crate) async fn read(
     Ok(tree)
 }
 
+/// Raw input has no locator to verify the receiving renderer. An unread
+/// child is safe to omit only if the browser confirms the target disappeared.
+pub(crate) async fn read_for_input(
+    browser: &BrowserSession,
+    page: &PageId,
+    root: &ProtocolSession,
+) -> Result<FrameTree, CoreError> {
+    let tree = read(browser, page, root).await?;
+    if !tree.is_whole() {
+        let live = iframe_targets(browser).await?;
+        if tree.unread.iter().any(|(id, _)| live.contains(id)) {
+            return Err(CoreError::Message(
+                "could not resolve a live frame before input".into(),
+            ));
+        }
+    }
+    // Target enumeration runs on the browser socket. Even when no child
+    // replied, reject a walk that spanned a reconnect before caching it.
+    if root.connection_epoch() != browser.connection().connection_epoch() {
+        return Err(CoreError::Message(
+            "browser reconnected during input frame discovery".into(),
+        ));
+    }
+    Ok(tree)
+}
+
 /// What a read does with a cross-site frame whose own tree cannot be read.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Subtrees {

@@ -33,7 +33,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fixture_server::{FixtureServer, Page, nest_pages};
-use live_run::{EnvCall, LiveRun, TestPage, TestResult, brand};
+use live_run::{EnvCall, LiveRun, TestPage, TestResult};
 use locator::{attr, css, enter_frame, locator, role};
 use neo_playwright::{Answer, ErrorCode, PlaywrightError, Refusal};
 use neo_trace::ErrorOwner;
@@ -88,7 +88,7 @@ async fn click(run: &LiveRun, target: &Value, options: Value) -> Result<Value, P
 async fn goto(run: &LiveRun, page: &TestPage, url: &str) -> TestResult {
     run.invoke(
         "page.goto",
-        json!({ "call": { "timeoutMs": 30_000 }, "page": brand(page), "url": url,
+        json!({ "call": { "timeoutMs": 30_000 }, "page": live_run::brand(page), "url": url,
                 "waitUntil": "load" }),
     )
     .await?;
@@ -618,7 +618,7 @@ async fn adopted_child_focus_on_first_raw_key_after_the_owner_switches_tabs() ->
     agent
         .invoke(
             "keyboard.type",
-            json!({"call":{"api":"keyboard.type","timeoutMs":5000},"page":brand(page),"text":"x"}),
+            json!({"call":{"api":"keyboard.type","timeoutMs":5000},"page":live_run::brand(page),"text":"x"}),
         )
         .await?;
     hidden().await?;
@@ -730,7 +730,7 @@ async fn adopted_child_focus_is_released_on_completion_and_cancellation() -> Tes
     // frame after the preceding focus operation has returned its lease.
     run.invoke(
         "keyboard.type",
-        json!({"call":{"api":"keyboard.type","timeoutMs":5000},"page":brand(&page),"text":"a"}),
+        json!({"call":{"api":"keyboard.type","timeoutMs":5000},"page":live_run::brand(&page),"text":"a"}),
     )
     .await?;
     assert_eq!(
@@ -1061,7 +1061,8 @@ async fn device(
     page: &TestPage,
     fields: Value,
 ) -> Result<Value, PlaywrightError> {
-    let mut input = json!({ "call": { "api": op, "timeoutMs": 5000 }, "page": brand(page) });
+    let mut input =
+        json!({ "call": { "api": op, "timeoutMs": 5000 }, "page": live_run::brand(page) });
     if let (Some(input), Value::Object(fields)) = (input.as_object_mut(), fields) {
         input.extend(fields);
     }
@@ -1091,14 +1092,14 @@ async fn tests_that_a_confirm_opened_by_a_click_is_answered_and_the_click_finish
     // A listener accepts it while the click waits on it.
     run.invoke(
         "events.listen",
-        json!({ "page": brand(&page), "event": "dialog", "enabled": true, "since": now_ms()? }),
+        json!({ "page": live_run::brand(&page), "event": "dialog", "enabled": true, "since": now_ms()? }),
     )
     .await?;
     let answered = async {
         let pumped = run.invoke("events.next", json!({})).await?;
         run.invoke(
             "dialog.accept",
-            json!({ "page": brand(&page), "dialog": pumped["events"][0]["dialog"]["id"] }),
+            json!({ "page": live_run::brand(&page), "dialog": pumped["events"][0]["dialog"]["id"] }),
         )
         .await
     };
@@ -1127,7 +1128,7 @@ async fn tests_that_a_confirm_opened_by_a_click_is_answered_and_the_click_finish
     let pumped = run.invoke("events.next", json!({})).await?;
     run.invoke(
         "dialog.dismiss",
-        json!({ "page": brand(&page), "dialog": pumped["events"][0]["dialog"]["id"] }),
+        json!({ "page": live_run::brand(&page), "dialog": pumped["events"][0]["dialog"]["id"] }),
     )
     .await?;
     run.close_page(&page).await;

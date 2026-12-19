@@ -81,6 +81,13 @@ impl LeaseState {
             session: endpoint.session_id().cloned(),
             epoch: endpoint.connection_epoch(),
         };
+        if self
+            .sessions
+            .get(&id)
+            .is_some_and(|renderer| renderer.enabled)
+        {
+            return Ok(());
+        }
         // Record the cleanup obligation before the first cancellation point.
         let renderer = self
             .sessions
@@ -91,9 +98,6 @@ impl LeaseState {
                 cleanup: endpoint.cancellation_endpoint(),
                 enabled: false,
             });
-        if renderer.enabled {
-            return Ok(());
-        }
         stop_restore(&mut self.restoring, &id).await;
         endpoint
             .send_value(
