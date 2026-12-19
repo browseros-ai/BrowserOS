@@ -474,7 +474,19 @@ export const overlayCases: ContractCase[] = [
         expect(JSON.stringify(result)).not.toMatch(
           /Take over|working on this page|Let neo finish|browseros-agent-overlay/i,
         )
-        const held = await corner()
+        // The first frame after the agent's screenshot can still show the
+        // hidden overlay. Wait for the edge to repaint before sampling it.
+        // The independent post-grace capture below still checks both images.
+        assert(result && typeof result === 'object' && 'corner' in result)
+        let held: unknown
+        await waitUntil(
+          async () => {
+            held = await corner()
+            return held !== result.corner
+          },
+          'the working edge to repaint after capture',
+          { timeoutMs: 3000 },
+        )
         await person.press('ArrowLeft', 37)
         await person.click(140, 150)
         const state = () =>

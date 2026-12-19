@@ -973,8 +973,9 @@ mod tests {
         check_state: Value,
         /// The check state a mouse press leaves behind, for controls the click toggles.
         check_state_after_click: Option<Value>,
+        /// The browser receives this key down but never acknowledges it.
+        stall_key_down: Option<&'static str>,
         /// The held move (counting from 1) that never gets an answer, to cancel a drag mid-way.
-        stall_key_down: bool,
         stall_held_move: Option<usize>,
         /// The held move (counting from 1) that the browser rejects, to fail a drag mid-way.
         fail_held_move: Option<usize>,
@@ -1215,7 +1216,9 @@ mod tests {
                     "Runtime.callFunctionOn" => self.call_function(params),
                     "Input.dispatchKeyEvent"
                         if params["type"] == "keyDown"
-                            && self.state.lock().is_ok_and(|state| state.stall_key_down) =>
+                            && self.state.lock().is_ok_and(|state| {
+                                state.stall_key_down.is_some_and(|key| params["key"] == key)
+                            }) =>
                     {
                         std::future::pending().await
                     }
@@ -1479,7 +1482,7 @@ mod tests {
                 tab_target: "target-1",
                 check_state: Value::Null,
                 check_state_after_click: None,
-                stall_key_down: false,
+                stall_key_down: None,
                 stall_held_move: None,
                 fail_held_move: None,
                 held_moves: 0,
@@ -2572,13 +2575,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelling_an_unacknowledged_modifier_releases_only_that_key() -> Result<(), CoreError>
+    async fn cancelling_a_combo_releases_only_dispatched_keys_in_reverse() -> Result<(), CoreError>
     {
         let (connection, input, _) = input_harness(HitTestResponse::Clear).await?;
-        connection.configure(|state| state.stall_key_down = true)?;
+        connection.configure(|state| state.stall_key_down = Some("Shift"))?;
         connection.take_calls()?;
         assert!(
-            tokio::time::timeout(Duration::from_millis(100), input.press("Shift+A"))
+            tokio::time::timeout(Duration::from_millis(100), input.press("Control+Shift+A"))
                 .await
                 .is_err()
         );
@@ -2588,7 +2591,12 @@ mod tests {
             .collect();
         assert_eq!(
             keys,
-            [json!(["keyDown", "Shift"]), json!(["keyUp", "Shift"])]
+            [
+                json!(["keyDown", "Control"]),
+                json!(["keyDown", "Shift"]),
+                json!(["keyUp", "Shift"]),
+                json!(["keyUp", "Control"]),
+            ]
         );
         Ok(())
     }
