@@ -108,6 +108,7 @@ function LegacySingleSummary({
     'source'
 
   if (run.status === 'failed') {
+    const needsConfirmation = view.picker.requiresConfirmation
     return (
       <>
         <div className="mb-4 rounded-xl border border-amber/30 bg-amber-tint p-4">
@@ -121,6 +122,11 @@ function LegacySingleSummary({
             {run.error?.message ??
               "BrowserOS couldn't finish this import. Try again below, or refresh the profile list."}
           </div>
+          {needsConfirmation && (
+            <p className="mt-2 text-[12px] text-ink-2">
+              Confirm your profile and items before trying again.
+            </p>
+          )}
           {entry && <EntryItemIssues entry={entry} />}
           {entry?.needsManualSignIn && (
             <p className="mt-2 text-[12px] text-ink-2">
@@ -129,25 +135,39 @@ function LegacySingleSummary({
           )}
         </div>
         <div className="flex flex-wrap gap-2.5">
-          <Button
-            type="button"
-            size="lg"
-            ref={importButtonRef}
-            onClick={onRetrySingle}
-            disabled={!view.picker.canSubmit}
-          >
-            <Download className="size-4" />
-            Try again
-          </Button>
-          {run.canEditSelection && (
+          {needsConfirmation ? (
             <Button
               type="button"
               size="lg"
-              variant="outline"
+              ref={importButtonRef}
               onClick={() => onIntent({ type: 'editSelection' })}
             >
-              Change selection
+              <Download className="size-4" />
+              Review and try again
             </Button>
+          ) : (
+            <>
+              <Button
+                type="button"
+                size="lg"
+                ref={importButtonRef}
+                onClick={onRetrySingle}
+                disabled={!view.picker.canSubmit}
+              >
+                <Download className="size-4" />
+                Try again
+              </Button>
+              {run.canEditSelection && (
+                <Button
+                  type="button"
+                  size="lg"
+                  variant="outline"
+                  onClick={() => onIntent({ type: 'editSelection' })}
+                >
+                  Change selection
+                </Button>
+              )}
+            </>
           )}
           {view.picker.canRefresh && (
             <Button

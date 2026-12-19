@@ -1079,6 +1079,87 @@ describe('Scenario 13: Reload hydration skips Hi with instant bubbles', () => {
     expect(dockLabels(hydrated)).toEqual(['Continue'])
     h.unsubscribe()
   })
+
+  it('requires visible source and item confirmation on reload onto failed single C (never switching to A) and fresh managed confirmation for B', () => {
+    const h = createHarness('mac')
+    h.transport.push(
+      newNativeSnapshot({
+        sources: [SOURCE_A, SOURCE_B, SOURCE_C],
+        status: 'failed',
+        error: { code: 'import_cancelled', message: 'Import was cancelled.' },
+        results: [
+          {
+            sourceId: SOURCE_C.id,
+            displayName: SOURCE_C.displayName,
+            status: 'failed',
+          },
+        ],
+      }),
+    )
+
+    const hydrated = h.chat(initialChatNarrative)
+    expect(hydrated.progress).toBe(2)
+    expect(texts(hydrated)).toContain(
+      'Pick your profile and what to bring over before trying again.',
+    )
+    expect(dockLabels(hydrated)).toEqual(['Not now', 'Review and try again'])
+    expect(hydrated.dock[1]).toMatchObject({ action: 'editSelection' })
+    h.transport.clearSent()
+    expect(h.session.dispatch({ type: 'submitImport' })).toEqual({
+      ok: false,
+      reason: 'confirmation_required',
+    })
+    expect(h.transport.sent).toEqual([])
+
+    // Review and try again opens visible picker with C preselected (not A) and lets user restrict to bookmarks only.
+    expect(h.session.dispatch({ type: 'editSelection' })).toEqual({ ok: true })
+    const reviewing = h.chat(initialChatNarrative)
+    expect(bubbles(reviewing).some((b) => b.kind === 'profilePicker')).toBe(
+      true,
+    )
+    expect(chipsOf(reviewing).sourceId).toBe(SOURCE_C.id)
+    expect(
+      h.session.dispatch({
+        type: 'toggleItem',
+        sourceId: SOURCE_C.id,
+        item: 'history',
+      }),
+    ).toEqual({ ok: true })
+    expect(h.session.dispatch({ type: 'submitImport' })).toEqual({ ok: true })
+    expect(h.transport.sent).toEqual([
+      {
+        kind: 'START_IMPORT',
+        request: { sourceId: SOURCE_C.id, items: ['bookmarks'] },
+      },
+    ])
+    h.unsubscribe()
+
+    // Managed B failing on reload never falls back to A and requires fresh managed confirmation.
+    const hm = createHarness('mac')
+    hm.transport.push(
+      newNativeSnapshot({
+        sources: [SOURCE_A, SOURCE_B, SOURCE_C],
+        status: 'failed',
+        error: { code: 'import_cancelled', message: 'Import was cancelled.' },
+        results: [
+          {
+            sourceId: SOURCE_B.id,
+            displayName: SOURCE_B.displayName,
+            status: 'failed',
+          },
+        ],
+      }),
+    )
+    expect(hm.session.dispatch({ type: 'editSelection' })).toEqual({ ok: true })
+    expect(hm.session.getView().picker.selectedRows).toEqual([])
+    expect(
+      hm.session.dispatch({ type: 'toggleSource', sourceId: SOURCE_B.id }),
+    ).toEqual({ ok: true })
+    expect(
+      hm.session.getView().picker.pendingManagedConfirmation?.sourceId,
+    ).toBe(SOURCE_B.id)
+    hm.unsubscribe()
+  })
 })
 
 describe('Windows', () => {

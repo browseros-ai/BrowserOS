@@ -763,7 +763,7 @@ describe('Scenarios 8, 9, 10, 19, 20, 21: Cancel, partial failure, subset retry,
     unsubscribe()
   })
 
-  it('Scenarios 9 & 10: partial history failure omits sourceIds when all retryable selected and ignores unsupported non-batch items on retry', () => {
+  it('Scenarios 9 & 10: partial history failure sends explicit sourceIds even when all retryable selected and ignores unsupported non-batch items on retry', () => {
     const { session, transport, unsubscribe } = createTestHarness()
     transport.push(newNativeState())
     session.dispatch({ type: 'toggleSource', sourceId: SOURCE_D.id })
@@ -819,10 +819,12 @@ describe('Scenarios 8, 9, 10, 19, 20, 21: Cancel, partial failure, subset retry,
       recommendedAction: 'Allow',
     })
 
-    // Retrying all retryable omits `sourceIds` and never resets unsupported sensitive items to pending.
+    // Retrying always sends explicit selected eligible `sourceIds` and never resets unsupported sensitive items to pending.
     transport.clearSent()
     expect(session.dispatch({ type: 'retryImport' })).toEqual({ ok: true })
-    expect(transport.sent).toEqual([{ kind: 'RETRY_IMPORT', request: {} }])
+    expect(transport.sent).toEqual([
+      { kind: 'RETRY_IMPORT', request: { sourceIds: [SOURCE_D.id] } },
+    ])
     expect(session.getView().run?.keychainNotice.required).toBe(false)
     expect(
       session.getView().run?.entries[1]?.pendingItems.map((i) => i.item),
@@ -2456,28 +2458,240 @@ describe('binding r4 + 008.msg contract invariants', () => {
     unsub2()
   })
 
-  it('keeps picker unlocked on reload onto failed START_IMPORT, lets selected login-only rows untick in batch, honors non-login batchLimits.items, and never auto-continues 1-entry batch', () => {
-    // 1. Reload onto failed START_IMPORT on P-new keeps picker unlocked so Try again works.
-    const h1 = createTestHarness({ product: 'claw-onboard' })
-    h1.transport.push(
+  it('requires visible source and item confirmation on reload onto failed START_IMPORT (non-first C, restricted items, and fresh managed B), lets selected login-only rows untick in batch, honors non-login batchLimits.items, and never auto-continues 1-entry batch', () => {
+    // 1. Reload onto failed single C (with unmanaged A first and C second):
+    // never silently switches to A, never broadens bookmarks-only items, and requires visible picker confirmation.
+    for (const product of ['app-onboard', 'claw-onboard'] as const) {
+      const h1 = createTestHarness({ product })
+      h1.transport.push(
+        newNativeState({
+          sources: [SOURCE_A, SOURCE_C],
+          status: 'failed',
+          error: { code: 'import_cancelled', message: 'Import was cancelled.' },
+          results: [
+            {
+              sourceId: SOURCE_C.id,
+              displayName: SOURCE_C.displayName,
+              status: 'failed',
+            },
+          ],
+        }),
+      )
+      expect(h1.session.getView().hydratedFromReload).toBe(true)
+      expect(h1.session.getView().run?.wireMode).toBe('legacy-single')
+      expect(h1.session.getView().picker.requiresConfirmation).toBe(true)
+      expect(h1.session.getView().picker.canSubmit).toBe(false)
+      expect(h1.session.getView().picker.submitBlockers).toContain(
+        'confirmation_required',
+      )
+      expect(
+        h1.session.getView().picker.selectedRows.map((row) => row.sourceId),
+      ).toEqual([SOURCE_C.id])
+      h1.transport.clearSent()
+      expect(h1.session.dispatch({ type: 'submitImport' })).toEqual({
+        ok: false,
+        reason: 'confirmation_required',
+      })
+      expect(h1.transport.sent).toEqual([])
+
+      // Opening the visible picker via editSelection keeps C preselected (not A) and lets the user restrict to bookmarks only.
+      expect(h1.session.dispatch({ type: 'editSelection' })).toEqual({
+        ok: true,
+      })
+      expect(h1.session.getView().phase).toBe('picker')
+      expect(h1.session.getView().resumeRoute).toBe('import')
+      expect(h1.session.getView().picker.requiresConfirmation).toBe(false)
+      expect(h1.session.getView().picker.locked).toBe(false)
+      expect(
+        h1.session.dispatch({
+          type: 'toggleItem',
+          sourceId: SOURCE_C.id,
+          item: 'history',
+        }),
+      ).toEqual({ ok: true })
+      expect(h1.session.dispatch({ type: 'submitImport' })).toEqual({
+        ok: true,
+      })
+      expect(h1.transport.sent).toEqual([
+        {
+          kind: 'START_IMPORT',
+          request: { sourceId: SOURCE_C.id, items: ['bookmarks'] },
+        },
+      ])
+      h1.unsubscribe()
+    }
+
+    // 1b. Reload onto failed managed B never falls back to A and requires fresh managed confirmation.
+    const hManaged = createTestHarness({ product: 'app-onboard' })
+    hManaged.transport.push(
       newNativeState({
+        sources: [SOURCE_A, SOURCE_B, SOURCE_C],
         status: 'failed',
         error: { code: 'import_cancelled', message: 'Import was cancelled.' },
         results: [
           {
-            sourceId: SOURCE_A.id,
-            displayName: SOURCE_A.displayName,
+            sourceId: SOURCE_B.id,
+            displayName: SOURCE_B.displayName,
             status: 'failed',
           },
         ],
       }),
     )
-    expect(h1.session.getView().hydratedFromReload).toBe(true)
-    expect(h1.session.getView().run?.wireMode).toBe('legacy-single')
-    expect(h1.session.getView().picker.locked).toBe(false)
-    expect(h1.session.getView().picker.canSubmit).toBe(true)
-    expect(h1.session.dispatch({ type: 'submitImport' })).toEqual({ ok: true })
-    h1.unsubscribe()
+    expect(hManaged.session.getView().picker.requiresConfirmation).toBe(true)
+    expect(hManaged.session.getView().picker.selectedRows).toEqual([])
+    expect(hManaged.session.dispatch({ type: 'submitImport' })).toEqual({
+      ok: false,
+      reason: 'confirmation_required',
+    })
+    expect(hManaged.session.dispatch({ type: 'editSelection' })).toEqual({
+      ok: true,
+    })
+    expect(hManaged.session.getView().picker.selectedRows).toEqual([])
+    expect(hManaged.session.getView().picker.canSubmit).toBe(false)
+    expect(
+      hManaged.session.dispatch({
+        type: 'toggleSource',
+        sourceId: SOURCE_B.id,
+      }),
+    ).toEqual({ ok: true })
+    expect(
+      hManaged.session.getView().picker.pendingManagedConfirmation?.sourceId,
+    ).toBe(SOURCE_B.id)
+    expect(
+      hManaged.session.dispatch({
+        type: 'confirmManaged',
+        sourceId: SOURCE_B.id,
+      }),
+    ).toEqual({ ok: true })
+    hManaged.session.dispatch({
+      type: 'toggleItem',
+      sourceId: SOURCE_B.id,
+      item: 'history',
+    })
+    hManaged.transport.clearSent()
+    expect(hManaged.session.dispatch({ type: 'submitImport' })).toEqual({
+      ok: true,
+    })
+    expect(hManaged.transport.sent).toEqual([
+      {
+        kind: 'START_IMPORT',
+        request: { sourceId: SOURCE_B.id, items: ['bookmarks'] },
+      },
+    ])
+    hManaged.unsubscribe()
+
+    // 1c. Batch retry sends explicit selected eligible sourceIds even when all visible targets are selected, excluding policy refusals.
+    for (const product of ['app-onboard', 'claw-onboard'] as const) {
+      const hRetry = createTestHarness({ product })
+      const failedBatchState = newNativeState({
+        status: 'failed',
+        canStartBatch: true,
+        error: { code: 'import_failed', message: 'Failed' },
+        results: [
+          {
+            sourceId: SOURCE_D.id,
+            displayName: SOURCE_D.displayName,
+            status: 'failed',
+            destination: {
+              kind: 'current',
+              profileName: 'Personal',
+              retained: false,
+            },
+            items: [
+              {
+                item: 'history',
+                status: 'failed',
+                reason: 'source_unreadable',
+              },
+            ],
+          },
+          {
+            sourceId: SOURCE_A.id,
+            displayName: SOURCE_A.displayName,
+            status: 'failed',
+            destination: {
+              kind: 'new',
+              profileName: 'Personal',
+              retained: false,
+            },
+            error: {
+              code: 'profile_creation_not_allowed',
+              message: 'Blocked by policy.',
+            },
+            items: [
+              {
+                item: 'history',
+                status: 'failed',
+                reason: 'destination_unavailable',
+              },
+            ],
+          },
+          {
+            sourceId: SOURCE_C.id,
+            displayName: SOURCE_C.displayName,
+            status: 'failed',
+            destination: { kind: 'new', profileName: 'Work', retained: false },
+            error: { code: 'import_failed', message: 'Creation failed.' },
+            items: [
+              {
+                item: 'history',
+                status: 'failed',
+                reason: 'destination_unavailable',
+              },
+            ],
+          },
+        ],
+      })
+      hRetry.transport.push(failedBatchState)
+      expect(hRetry.session.getView().run?.summary.retryableSourceIds).toEqual([
+        SOURCE_D.id,
+        SOURCE_C.id,
+      ])
+      expect(
+        hRetry.session.getView().run?.summary.selectedRetrySourceIds,
+      ).toEqual([SOURCE_D.id, SOURCE_C.id])
+      hRetry.transport.clearSent()
+      expect(hRetry.session.dispatch({ type: 'retryImport' })).toEqual({
+        ok: true,
+      })
+      expect(hRetry.transport.sent).toEqual([
+        {
+          kind: 'RETRY_IMPORT',
+          request: { sourceIds: [SOURCE_D.id, SOURCE_C.id] },
+        },
+      ])
+
+      // Rejected retry on cancelled snapshot preserves rejectionError without flipping phase.
+      hRetry.transport.push(
+        newNativeState({
+          status: 'cancelled',
+          canStartBatch: false,
+          error: {
+            code: 'user_interaction_required',
+            message: 'Click Retry again.',
+          },
+          results: [
+            {
+              sourceId: SOURCE_C.id,
+              displayName: SOURCE_C.displayName,
+              status: 'cancelled',
+              destination: {
+                kind: 'new',
+                profileName: 'Work',
+                retained: false,
+              },
+              items: [{ item: 'history', status: 'cancelled' }],
+            },
+          ],
+        }),
+      )
+      expect(hRetry.session.getView().phase).toBe('cancelled')
+      expect(hRetry.session.getView().rejectionError).toEqual({
+        code: 'user_interaction_required',
+        message: 'Click Retry again.',
+      })
+      hRetry.unsubscribe()
+    }
 
     // 2. Selected login-only source remains untickable after transitioning to batch mode.
     const loginOnlySource: BrowserOSImportSource = {

@@ -132,6 +132,7 @@ export type SubmitBlocker =
   | 'detecting'
   | 'importing'
   | 'setup_active'
+  | 'confirmation_required'
   | 'batch_already_applied'
   | 'no_sources_selected'
   | 'empty_items'
@@ -174,6 +175,8 @@ export interface PickerView {
   readonly isDetecting: boolean
   readonly hasSources: boolean
   readonly locked: boolean
+  /** True after reloading onto a failed single import whose original source/item draft is unavailable. */
+  readonly requiresConfirmation: boolean
   /** True when submitting now uses multi-profile START_BATCH_IMPORT (excludes cookies/passwords). */
   readonly isBatchImport: boolean
   /** True when credentials and session cookies are excluded for multi-profile batch safety. */
@@ -834,6 +837,64 @@ function resolveKeptPendingManagedId(
     : null
 }
 
+function isHydratedSingleSnapshot(incoming: BrowserOSOnboardingState): boolean {
+  if (incoming.status !== 'failed' && incoming.status !== 'importing') {
+    return false
+  }
+  const results = incoming.results ?? []
+  return (
+    results.length <= 1 &&
+    !results.some((entry) => entry.destination !== undefined)
+  )
+}
+
+function pickInitialDraftEntries(
+  incoming: BrowserOSOnboardingState,
+  mode: 'single' | 'batch',
+  platform: HostPlatform,
+  policy: OnboardingSessionPolicy,
+  capabilities: DerivedCapabilities,
+): Readonly<Record<string, DraftEntry>> {
+  if (isHydratedSingleSnapshot(incoming)) {
+    const failedSourceId = incoming.results?.[0]?.sourceId
+    if (!failedSourceId) return {}
+    const matched = incoming.sources.find(
+      (source) => source.id === failedSourceId,
+    )
+    if (!matched) return {}
+    if (mode === 'batch' && matched.isManaged) return {}
+    const offered = offeredItemsFor(
+      matched,
+      platform,
+      policy,
+      capabilities,
+      null,
+    )
+    if (offered.length === 0) return {}
+    return { [matched.id]: makeDefaultDraftEntry(matched.id) }
+  }
+
+  const initial = pickInitialSource(
+    incoming.sources,
+    mode,
+    platform,
+    policy,
+    capabilities,
+  )
+  return initial ? { [initial.id]: makeDefaultDraftEntry(initial.id) } : {}
+}
+
+function isMissingSingleDraftAfterHydration(
+  model: OnboardingSessionModel,
+): boolean {
+  return (
+    !model.editingAfterTerminal &&
+    model.committedAttempt === null &&
+    model.state.status === 'failed' &&
+    resolveWireMode(model, model.state.results ?? []) === 'legacy-single'
+  )
+}
+
 function reconcileDraft(
   model: OnboardingSessionModel,
   incoming: BrowserOSOnboardingState,
@@ -866,17 +927,14 @@ function reconcileDraft(
       (Object.keys(model.draft.entries).length === 0 || prevMode !== mode))
 
   if (shouldInitialize) {
-    const initial = pickInitialSource(
-      incoming.sources,
-      mode,
-      platform,
-      model.policy,
-      capabilities,
-    )
     return {
-      entries: initial
-        ? { [initial.id]: makeDefaultDraftEntry(initial.id) }
-        : {},
+      entries: pickInitialDraftEntries(
+        incoming,
+        mode,
+        platform,
+        model.policy,
+        capabilities,
+      ),
       hasInitializedSelection: true,
       hasUserTouchedDraft: model.draft.hasUserTouchedDraft,
       pendingManagedConfirmationSourceId: null,
@@ -893,10 +951,11 @@ function reconcileDraft(
     capabilities,
   )
 
-  // If the auto-ticked source vanished before the user touched anything, re-pick cleanly.
+  // If the auto-ticked source vanished before the user touched anything on ready/detecting, re-pick cleanly.
   if (
     !model.draft.hasUserTouchedDraft &&
-    Object.keys(nextEntries).length === 0
+    Object.keys(nextEntries).length === 0 &&
+    !isHydratedSingleSnapshot(incoming)
   ) {
     const fallback = pickInitialSource(
       incoming.sources,
@@ -1117,6 +1176,7 @@ function resolveResumeRoute(
 ): OnboardingView['resumeRoute'] {
   if (setupActive) return 'setup'
   if (
+    model.editingAfterTerminal ||
     phase === 'importing' ||
     phase === 'succeeded' ||
     phase === 'partial' ||
@@ -1139,6 +1199,7 @@ function isPickerLocked(
 ): boolean {
   if (setupActive || model.state.status === 'importing') return true
   if (phase === 'picker') return false
+  if (isMissingSingleDraftAfterHydration(model)) return true
   const isSingleFailure =
     model.state.status === 'failed' &&
     (mode === 'single' ||
@@ -1158,6 +1219,7 @@ function buildPickerView(
 ): PickerView {
   const isDetecting =
     model.state.status === 'idle' || model.state.status === 'detecting'
+  const requiresConfirmation = isMissingSingleDraftAfterHydration(model)
   const locked = isPickerLocked(model, phase, mode, setupActive)
   const maxEntries =
     mode === 'batch' && model.state.batchLimits
@@ -1257,6 +1319,9 @@ function buildPickerView(
   if (isDetecting) {
     submitBlockers.push('detecting')
   }
+  if (requiresConfirmation) {
+    submitBlockers.push('confirmation_required')
+  }
   if (
     mode === 'batch' &&
     !canStartBatch &&
@@ -1321,6 +1386,7 @@ function buildPickerView(
     isDetecting,
     hasSources: rows.length > 0,
     locked,
+    requiresConfirmation,
     isBatchImport,
     sensitiveItemsExcludedForBatch: isBatchImport,
     rows,
@@ -1959,7 +2025,7 @@ export function projectOnboardingView(
         !setupActive,
       canRetrySetup: model.state.setupState === 'failed',
     },
-    ...(model.state.status === 'ready' && model.state.error
+    ...(model.state.status !== 'failed' && model.state.error
       ? { rejectionError: model.state.error }
       : {}),
   }
@@ -2498,17 +2564,10 @@ function handleRetryImport(
   const retryable = view.run.summary.retryableSourceIds
   if (retryable.length === 0) return reject(model, 'no_retryable_entries')
 
-  let targetSourceIds: string[]
-  let sendExplicitIds: boolean
-
-  if (explicitSourceIds !== undefined) {
-    const requestedSet = new Set(explicitSourceIds)
-    targetSourceIds = retryable.filter((id) => requestedSet.has(id))
-    sendExplicitIds = true
-  } else {
-    targetSourceIds = [...view.run.summary.selectedRetrySourceIds]
-    sendExplicitIds = targetSourceIds.length < retryable.length
-  }
+  const targetSourceIds =
+    explicitSourceIds !== undefined
+      ? retryable.filter((id) => new Set(explicitSourceIds).has(id))
+      : [...view.run.summary.selectedRetrySourceIds]
 
   if (targetSourceIds.length === 0) {
     return reject(model, 'no_retryable_entries')
@@ -2617,7 +2676,7 @@ function handleRetryImport(
     },
     command: {
       kind: 'RETRY_IMPORT',
-      request: sendExplicitIds ? { sourceIds: targetSourceIds } : {},
+      request: { sourceIds: targetSourceIds },
     },
     changed: true,
     shouldFlush: true,

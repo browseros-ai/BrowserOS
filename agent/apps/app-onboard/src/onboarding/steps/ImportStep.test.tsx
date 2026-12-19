@@ -390,17 +390,26 @@ describe('ImportStep — P-old-native single-profile fallback', () => {
     expect(emptyCompletedHtml).toContain('Copied 0 items from Personal.')
     expect(emptyCompletedHtml).toContain('No completed items reported')
 
-    const failedHtml = renderView(
-      projectView([
-        makeState({
-          status: 'failed',
-          error: {
-            code: 'import_failed',
-            message: 'Close Chrome before importing.',
-          },
-        }),
-      ]),
-    )
+    let inSessionModel = createSessionModel(APP_POLICY, 'mac')
+    inSessionModel = reduceSessionModel(inSessionModel, {
+      type: 'snapshotReceived',
+      state: makeState(),
+    })
+    inSessionModel = reduceSessionModel(inSessionModel, {
+      type: 'intent',
+      intent: { type: 'submitImport' },
+    })
+    inSessionModel = reduceSessionModel(inSessionModel, {
+      type: 'snapshotReceived',
+      state: makeState({
+        status: 'failed',
+        error: {
+          code: 'import_failed',
+          message: 'Close Chrome before importing.',
+        },
+      }),
+    })
+    const failedHtml = renderView(projectOnboardingView(inSessionModel))
     expect(failedHtml).toContain('Something went wrong.')
     expect(failedHtml).toContain('Close Chrome before importing.')
     expect(failedHtml).toContain('Try again')
@@ -1112,5 +1121,93 @@ describe('ImportStep — Windows matrix and reload hydration', () => {
     expect(html).toContain('Profile 2 of 2')
     expect(html).toContain('Importing History...')
     expect(html).not.toContain('If macOS asks')
+  })
+
+  it('requires visible source and item confirmation on reload onto failed single C (never switching to A) and fresh managed confirmation for B', () => {
+    const [sourceA, sourceB, sourceC] = SYNTHETIC_ONBOARDING_SOURCES
+    const transport = createFakeTransport()
+    const session = createOnboardingSession(
+      { transport, clock: createFakeClock(), fallbackPlatform: 'mac' },
+      APP_POLICY,
+    )
+    const unsub = session.subscribe(() => undefined)
+    transport.push(
+      makeBatchState({
+        sources: [sourceA, sourceB, sourceC],
+        status: 'failed',
+        error: { code: 'import_cancelled', message: 'Import was cancelled.' },
+        results: [
+          {
+            sourceId: sourceC.id,
+            displayName: sourceC.displayName,
+            status: 'failed',
+          },
+        ],
+      }),
+    )
+
+    const hydratedHtml = renderView(session.getView())
+    expect(effectiveOnboardingStep(0, session.getView().resumeRoute)).toBe(1)
+    expect(hydratedHtml).toContain('Import cancelled')
+    expect(hydratedHtml).toContain(
+      'Confirm your profile and items before trying again.',
+    )
+    expect(hydratedHtml).toContain('Review and try again')
+    expect(hydratedHtml).not.toContain('>Try again<')
+    transport.clearSent()
+    expect(session.dispatch({ type: 'submitImport' })).toEqual({
+      ok: false,
+      reason: 'confirmation_required',
+    })
+    expect(transport.sent).toEqual([])
+
+    expect(session.dispatch({ type: 'editSelection' })).toEqual({ ok: true })
+    expect(effectiveOnboardingStep(0, session.getView().resumeRoute)).toBe(1)
+    const pickerHtml = renderView(session.getView())
+    expect(pickerHtml).toContain('What to copy')
+    expect(
+      session.getView().picker.selectedRows.map((row) => row.sourceId),
+    ).toEqual([sourceC.id])
+    session.dispatch({
+      type: 'toggleItem',
+      sourceId: sourceC.id,
+      item: 'history',
+    })
+    expect(session.dispatch({ type: 'submitImport' })).toEqual({ ok: true })
+    expect(transport.sent).toEqual([
+      {
+        kind: 'START_IMPORT',
+        request: { sourceId: sourceC.id, items: ['bookmarks'] },
+      },
+    ])
+    unsub()
+
+    // Managed B failing on reload opens picker with 0 selected and triggers fresh managed confirmation.
+    const managedView = projectView(
+      [
+        makeBatchState({
+          sources: [sourceA, sourceB, sourceC],
+          status: 'failed',
+          error: { code: 'import_cancelled', message: 'Import was cancelled.' },
+          results: [
+            {
+              sourceId: sourceB.id,
+              displayName: sourceB.displayName,
+              status: 'failed',
+            },
+          ],
+        }),
+      ],
+      {
+        intents: [
+          { type: 'editSelection' },
+          { type: 'toggleSource', sourceId: sourceB.id },
+        ],
+      },
+    )
+    expect(managedView.picker.selectedRows).toEqual([])
+    expect(managedView.picker.pendingManagedConfirmation?.sourceId).toBe(
+      sourceB.id,
+    )
   })
 })

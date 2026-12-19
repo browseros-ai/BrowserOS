@@ -452,6 +452,25 @@ function addRun(
 
   if (run.status === 'failed' && run.wireMode === 'legacy-single') {
     pushFailureLines(turns, singleFailureDetail(run), flag)
+    if (view.picker.requiresConfirmation) {
+      pushNeo(turns, {
+        id: 'import-confirm-selection',
+        kind: 'text',
+        tone: 'quiet',
+        text: 'Pick your profile and what to bring over before trying again.',
+        ...flag,
+      })
+      return suppressDock
+        ? []
+        : [
+            { kind: 'quiet', label: 'Not now', action: 'skip' },
+            {
+              kind: 'primary',
+              label: 'Review and try again',
+              action: 'editSelection',
+            },
+          ]
+    }
     return suppressDock
       ? []
       : buildPickerDock(view, options.showProfileChipOnSingleFailure, true)
@@ -667,6 +686,11 @@ export function buildOnboardingChat(
             showProfileChipOnSingleFailure: false,
             instant,
           })
+  } else if (view.phase === 'picker') {
+    dock = addLogins(turns, view, narrative, {
+      includeYouStart: false,
+      instant,
+    })
   }
 
   if (narrative.exitReply) {

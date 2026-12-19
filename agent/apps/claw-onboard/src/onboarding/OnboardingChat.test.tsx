@@ -449,6 +449,37 @@ describe('ChatThread', () => {
         /\b(MCP|server|endpoint|terminal|config)\b/i,
       )
     }
+
+    // Hydrated failed single C renders confirmation prompt without jargon, then opens visible picker on editSelection.
+    let reloadedModel = createSessionModel(CLAW_POLICY, 'mac')
+    reloadedModel = reduceSessionModel(reloadedModel, {
+      type: 'snapshotReceived',
+      state: {
+        ...base,
+        sources: [SOURCE_A, SOURCE_B, SOURCE_C],
+        status: 'failed',
+        error: { code: 'import_cancelled', message: 'Import was cancelled.' },
+        results: [
+          {
+            sourceId: SOURCE_C.id,
+            displayName: SOURCE_C.displayName,
+            status: 'failed',
+          },
+        ],
+      },
+    })
+    const reloadedChat = buildOnboardingChat(
+      projectOnboardingView(reloadedModel),
+      initialChatNarrative,
+    )
+    const reloadedHtml = renderThread(reloadedChat)
+    expect(reloadedHtml).toContain(
+      'Pick your profile and what to bring over before trying again.',
+    )
+    expect(renderDock(reloadedChat)).toContain('Review and try again')
+    expect(stripTags(reloadedHtml)).not.toMatch(
+      /\b(MCP|server|endpoint|terminal|config)\b/i,
+    )
   })
 })
 
