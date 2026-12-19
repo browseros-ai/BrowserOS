@@ -402,10 +402,7 @@ async fn burst(
     let steps = build(&mut planned)
         .map_err(|unknown| scope.fail(ErrorCode::InvalidInput, &unknown.to_string()))?;
     scope
-        .within(
-            pw.renderers()
-                .include_input_frames(&page.root_session(), page.state()),
-        )
+        .within(pw.renderers().include_input_frames(&page))
         .await
         .map_err(|_expired| scope.timed_out(ErrorCode::NotActionable))?
         .map_err(|error| scope.core_error(&error))?;

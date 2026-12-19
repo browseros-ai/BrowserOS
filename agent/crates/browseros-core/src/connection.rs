@@ -342,6 +342,17 @@ impl ProtocolSession {
         self.session_id == other.session_id
     }
 
+    /// Socket incarnation for identifying a renderer alongside its session ID.
+    /// A pinned handle keeps its original epoch after reconnect. This is a cache
+    /// key only. Dispatch still checks the epoch atomically with publication.
+    #[must_use]
+    pub fn connection_epoch(&self) -> u64 {
+        self.epoch_guard.as_ref().map_or_else(
+            || self.connection.connection_epoch(),
+            |guard| guard.expected,
+        )
+    }
+
     /// Cleanup must reach the original session even after page-scope admission
     /// has been revoked (for example a moved tab). Retain the socket epoch and
     /// session identity; callers may only use this for idempotent cancellation.

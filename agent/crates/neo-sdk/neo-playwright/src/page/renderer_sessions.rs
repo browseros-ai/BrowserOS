@@ -12,7 +12,7 @@ use browseros_core::{BrowserSession, CoreError, PageId, ProtocolSession, Session
 use futures_util::future::BoxFuture;
 use serde_json::json;
 
-use crate::page::{PageState, frame_tree, media_emulation};
+use crate::page::{OpPage, PageState, frame_tree, media_emulation};
 
 /// One renderer's inherited page state and whether its initial configuration has completed.
 #[derive(Clone)]
@@ -20,6 +20,8 @@ struct Binding {
     session: ProtocolSession,
     state: Arc<PageState>,
     ready: Arc<AtomicBool>,
+    /// Only the root can certify that descendants predating its binding were found.
+    input_tree_known: Arc<AtomicBool>,
 }
 
 #[derive(Clone)]
@@ -63,6 +65,7 @@ impl RendererBindings {
                 session: session.at_connection_epoch(),
                 state,
                 ready: Arc::new(AtomicBool::new(false)),
+                input_tree_known: Arc::default(),
             };
         };
         if let Some(binding) = bindings.sessions.get(id)
@@ -74,6 +77,7 @@ impl RendererBindings {
             session: session.at_connection_epoch(),
             state,
             ready: Arc::new(AtomicBool::new(false)),
+            input_tree_known: Arc::default(),
         };
         bindings.sessions.insert(id.clone(), binding.clone());
         binding
@@ -192,16 +196,29 @@ impl RendererSessions {
     /// burst from the root to the focused or hit-tested frame, which may have
     /// returned its previous lease. Include this page's bound renderers only
     /// for the lifetime of the new input operation.
-    pub(crate) async fn include_input_frames(
-        &self,
-        root: &ProtocolSession,
-        state: &Arc<PageState>,
-    ) -> Result<(), CoreError> {
+    pub(crate) async fn include_input_frames(&self, page: &OpPage<'_>) -> Result<(), CoreError> {
+        let state = page.state();
         let Some(lease) = state.focus_lease() else {
             return Ok(());
         };
+        let root = page.root_session().at_connection_epoch();
+        let binding = self.inner.remember(&root, Arc::clone(state));
+        // An adopted tab can already have attached its children before the
+        // initializer knew their parent. Reconcile once per root attachment.
+        // Later children inherit the binding. Retry incomplete reads on the next burst.
+        if !binding.input_tree_known.load(Ordering::Acquire) {
+            let tree = frame_tree::read(page.browser(), page.core_page(), &root).await?;
+            for id in tree.ids() {
+                if let Some(endpoint) = tree.endpoint(id) {
+                    self.remember(endpoint, Arc::clone(state));
+                }
+            }
+            binding
+                .input_tree_known
+                .store(tree.is_whole(), Ordering::Release);
+        }
         for child in self.sessions(state) {
-            if child.same_session(root) {
+            if child.same_session(&root) {
                 continue;
             }
             match lease.include_child(&child).await {
@@ -403,7 +420,8 @@ mod tests {
         .await?;
         assert_eq!(
             renderers.sessions(&state)[0].session_id(),
-            root.session_id()
+            root.session_id(),
+            "detaching a child must preserve its parent for subsequent input and new frames"
         );
         assert!(
             connection.calls()?.is_empty(),

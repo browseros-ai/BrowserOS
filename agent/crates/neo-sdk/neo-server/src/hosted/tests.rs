@@ -110,7 +110,11 @@ async fn embedded_input_does_not_request_activation() -> Result<(), Box<dyn Erro
             WithheldFeatures::none(),
         )
         .await?;
-    assert_eq!(reply.structured_content, Some(json!({"value":true})));
+    assert_eq!(
+        reply.structured_content,
+        Some(json!({"value":true})),
+        "a script that failed after dispatch would not prove background input completed"
+    );
     assert!(
         fake.count("Input.dispatchKeyEvent") > 0,
         "a rejected key press would make the zero-activation assertion vacuous"

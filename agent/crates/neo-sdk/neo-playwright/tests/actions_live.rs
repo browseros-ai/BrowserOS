@@ -535,7 +535,13 @@ async fn tests_that_clicks_land_in_an_agent_tab_and_in_an_adopted_tab_under_a_re
 
 /// One cross-site leaf with a button and a field. Keep the server alive until
 /// the last operation so a frame reload can always reach its original site.
-async fn adopted_focus_fixture(run: &LiveRun) -> TestResult<(FixtureServer, TestPage, String)> {
+struct AdoptedFixture {
+    _server: FixtureServer,
+    page: TestPage,
+    child_url: String,
+}
+
+async fn adopted_focus_fixture(run: &LiveRun) -> TestResult<AdoptedFixture> {
     let mut fixtures = nest_pages();
     fixtures.insert(
         "/nest/adopted.html".to_owned(),
@@ -548,14 +554,108 @@ async fn adopted_focus_fixture(run: &LiveRun) -> TestResult<(FixtureServer, Test
         .open_adopted(&server.url("127.0.0.1", "/nest/adopted.html"))
         .await?;
     let child = server.url("localhost", "/nest/b3.html");
-    Ok((server, page, child))
+    Ok(AdoptedFixture {
+        _server: server,
+        page,
+        child_url: child,
+    })
+}
+
+/// The test client sets up a field the user already focused. Its frame reads
+/// use a separate browser connection so they cannot populate the agent's cache.
+#[tokio::test]
+#[ignore = "needs BrowserOS with CDP on BROWSEROS_CDP_PORT"]
+async fn adopted_child_focus_on_first_raw_key_after_the_owner_switches_tabs() -> TestResult {
+    let owner = LiveRun::connect().await?.without_activation();
+    // Core can have attached before the first Playwright operation binds the
+    // root. Let the browser load and auto-attach while the user owns the tab.
+    let agent = LiveRun::connect().await?.without_activation();
+    let fixture = adopted_focus_fixture(&agent).await?;
+    let page = &fixture.page;
+    let child = &fixture.child_url;
+    let sentinel = owner.open_adopted("about:blank").await?;
+    let select = async |tab: &TestPage| -> TestResult {
+        owner
+            .browser()
+            .cdp("Browser.activateTab", json!({"tabId":tab.tab.0}), None)
+            .await?;
+        Ok(())
+    };
+    select(page).await?;
+    let focused = owner
+        .frame_eval(
+            page,
+            child,
+            r"
+        const field = document.querySelector('input')
+        field.focus()
+        field.addEventListener('keydown', () => { window.keyFocus = document.hasFocus() })
+        document.activeElement === field && document.hasFocus()
+    ",
+        )
+        .await?;
+    assert_eq!(
+        focused,
+        json!(true),
+        "the user left the caret in the cross-site field"
+    );
+    select(&sentinel).await?;
+    let hidden = async || -> TestResult {
+        time::timeout(Duration::from_secs(2), async {
+            while owner
+                .frame_eval(page, child, "document.visibilityState")
+                .await?
+                != json!("hidden")
+                || owner.eval(page, "document.visibilityState").await? != json!("hidden")
+            {
+                time::sleep(Duration::from_millis(20)).await;
+            }
+            Ok(())
+        })
+        .await?
+    };
+    hidden().await?;
+    agent
+        .invoke(
+            "keyboard.type",
+            json!({"call":{"api":"keyboard.type","timeoutMs":5000},"page":brand(page),"text":"x"}),
+        )
+        .await?;
+    hidden().await?;
+    let current = owner
+        .browser()
+        .cdp("Browser.getTabInfo", json!({"tabId": sentinel.tab.0}), None)
+        .await?;
+    assert_eq!(
+        current.pointer("/tab/isActive"),
+        Some(&json!(true)),
+        "typing must leave the user's new tab selected"
+    );
+    assert_eq!(
+        owner
+            .frame_eval(
+                page,
+                child,
+                "[window.keyFocus, document.querySelector('input').value]"
+            )
+            .await?,
+        json!([true, "x"]),
+        "the first raw key must reach a focused child without a preceding locator"
+    );
+    owner.close_page(page).await;
+    owner.close_page(&sentinel).await;
+    Ok(())
 }
 
 #[tokio::test]
 #[ignore = "needs BrowserOS with CDP on BROWSEROS_CDP_PORT"]
 async fn adopted_child_focus_is_released_on_completion_and_cancellation() -> TestResult {
     let run = LiveRun::connect().await?.without_activation();
-    let (_server, page, child) = adopted_focus_fixture(&run).await?;
+    let AdoptedFixture {
+        _server,
+        page,
+        child_url: child,
+    } = adopted_focus_fixture(&run).await?;
     let button = down(&page, &["b3"], role("button"));
     let read = action("locator.textContent", &button, json!({}), 5000);
     run.invoke("locator.textContent", read).await?;

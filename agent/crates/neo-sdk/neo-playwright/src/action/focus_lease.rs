@@ -13,17 +13,18 @@
 //! ```
 //!
 //! The count is per tab, so overlapping ops (two clicks under `Promise.all`, whose waits are
-//! not serialized) keep emulation on until the last one ends. The count and the CDP call change
-//! together under one tokio mutex, so the on and off messages leave in the order the count
-//! moved and a release can never turn emulation off under an op that just acquired it.
+//! not serialized) keep emulation on until the last one ends. The mutex orders changes to the
+//! count and each renderer's handoff. Disables run independently outside the lock. Reusing a
+//! renderer cancels and joins its own outstanding restore before enabling it again.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use browseros_core::{CoreError, ProtocolSession, SessionId};
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio::runtime::Handle;
 use tokio::sync::Mutex;
+use tokio::task::{self, JoinHandle};
 
 use crate::op_scope::OpScope;
 use crate::page::OpPage;
@@ -40,7 +41,15 @@ pub(crate) struct FocusLease {
 #[derive(Debug, Default)]
 struct LeaseState {
     holders: u32,
-    sessions: HashMap<Option<SessionId>, BorrowedRenderer>,
+    sessions: HashMap<RendererId, BorrowedRenderer>,
+    restoring: HashMap<RendererId, JoinHandle<()>>,
+}
+
+/// A reconnect can reuse even a currently leased session's ID.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct RendererId {
+    session: Option<SessionId>,
+    epoch: u64,
 }
 
 /// An interrupted enable may have reached the renderer. It still needs cleanup,
@@ -51,15 +60,31 @@ struct BorrowedRenderer {
     enabled: bool,
 }
 
+/// Aborting drops a pending CDP send or its reply waiter. Joining is the
+/// fence: an old send cannot reach the socket after the following enable.
+/// Keep the handle here until joined in case the acquiring op is cancelled.
+async fn stop_restore(restoring: &mut HashMap<RendererId, JoinHandle<()>>, id: &RendererId) {
+    if let Some(task) = restoring.get_mut(id) {
+        task.abort();
+        let _stopped = task.await;
+        restoring.remove(id);
+    }
+}
+
 impl LeaseState {
     async fn include(&mut self, session: &ProtocolSession) -> Result<(), CoreError> {
         if self.holders == 0 {
             return Ok(());
         }
         let endpoint = session.at_connection_epoch();
+        let id = RendererId {
+            session: endpoint.session_id().cloned(),
+            epoch: endpoint.connection_epoch(),
+        };
+        // Record the cleanup obligation before the first cancellation point.
         let renderer = self
             .sessions
-            .entry(session.session_id().cloned())
+            .entry(id.clone())
             .or_insert_with(|| BorrowedRenderer {
                 // A page can move out of the op's scope before its guard drops. Only
                 // the idempotent restore may use this endpoint after that move.
@@ -69,8 +94,9 @@ impl LeaseState {
         if renderer.enabled {
             return Ok(());
         }
+        stop_restore(&mut self.restoring, &id).await;
         endpoint
-            .send::<_, Value>(
+            .send_value(
                 "Emulation.setFocusEmulationEnabled",
                 json!({"enabled": true}),
             )
@@ -139,8 +165,8 @@ pub(crate) async fn lease(
     }
 }
 
-/// The release is spawned: it awaits the count's lock and a CDP call, which `Drop` cannot,
-/// and it must run after a dropped op too. Without a runtime there is nothing left to restore.
+/// Release outlives a cancelled op. The task can wait for the count lock and
+/// schedule each renderer's restore, neither of which is possible in `Drop`.
 impl Drop for FocusLeaseGuard {
     fn drop(&mut self) {
         let Ok(runtime) = Handle::try_current() else {
@@ -153,22 +179,35 @@ impl Drop for FocusLeaseGuard {
 
 #[expect(
     clippy::await_holding_invalid_type,
-    reason = "the count and the CDP setting change together; see FocusLease::acquire"
+    reason = "a cancelled reacquisition can leave an aborted restore to join before replacing it"
 )]
 async fn release(lease: Arc<FocusLease>) {
     let mut state = lease.state.lock().await;
     state.holders = state.holders.saturating_sub(1);
-    if state.holders == 0 {
-        // Restore even if a child navigated away while the operation was in flight.
-        for (_, renderer) in state.sessions.drain() {
+    if state.holders != 0 {
+        return;
+    }
+    // A stalled frame must not hold up another renderer's cleanup or the
+    // next input. Keep only outstanding handles from earlier operations.
+    let LeaseState {
+        sessions,
+        restoring,
+        ..
+    } = &mut *state;
+    restoring.retain(|_, task| !task.is_finished());
+    for (id, renderer) in sessions.drain() {
+        // Only needed when a new acquisition was cancelled during stop_restore.
+        stop_restore(restoring, &id).await;
+        let restore = task::spawn(async move {
             let _restored = renderer
                 .cleanup
-                .send::<_, Value>(
+                .send_value(
                     "Emulation.setFocusEmulationEnabled",
                     json!({ "enabled": false }),
                 )
                 .await;
-        }
+        });
+        restoring.insert(id, restore);
     }
 }
 
