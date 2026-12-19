@@ -3,7 +3,8 @@
 use crate::{db::entities::session_tabs, services::sessions::TargetBindings};
 use browseros_core::{
     BrowserContextId, BrowserProfileId, BrowserProfileInfo, DEFAULT_PROFILE_DIRECTORY,
-    TargetBinding, TargetId, WindowId, WindowSelection, pages::PageInfo,
+    TargetBinding, TargetId, TargetSource, WindowId, WindowSelection, pages::PageInfo,
+    profiles::unbound_profile,
 };
 use sha2::{Digest, Sha256};
 
@@ -12,6 +13,21 @@ pub(crate) struct WatchAccess<'a> {
     pub bindings: &'a TargetBindings,
     pub sdk: bool,
     pub profile_choice: bool,
+}
+
+impl WatchAccess<'_> {
+    pub(crate) fn is_implicit(
+        &self,
+        profiles: &[BrowserProfileInfo],
+        profile: &BrowserProfileInfo,
+    ) -> bool {
+        unbound_profile(profiles, !self.profile_choice).is_some_and(|selected| {
+            selected.loaded
+                && selected.browser_profile_id == profile.browser_profile_id
+                && selected.browser_context_id == profile.browser_context_id
+                && selected.directory == profile.directory
+        })
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -66,24 +82,27 @@ impl WatchTarget {
         .then_some(profile)
     }
 
-    // SDK runs claim actual tabs without selecting a classic target. A saved
-    // selection still constrains Watch, and an unbound classic task stays in Default.
-    pub(crate) fn allowed(
+    // Only an unbound task can use core's implicit account. An SDK claim
+    // outside it needs profile choice even when it has no saved selection.
+    pub(crate) fn source(
         &self,
         access: &WatchAccess<'_>,
         binding: Option<&TargetBinding>,
-        directory: &str,
-    ) -> bool {
-        if directory != DEFAULT_PROFILE_DIRECTORY
-            && (!access.profile_choice || (binding.is_none() && !access.sdk))
-        {
-            return false;
-        }
-        binding.is_none_or(|binding| {
+        profiles: &[BrowserProfileInfo],
+        profile: &BrowserProfileInfo,
+    ) -> Option<TargetSource> {
+        if let Some(binding) = binding {
             let intent = &binding.intent;
-            intent.browser_profile_id == self.profile && intent.directory == directory
-                && !matches!(intent.window, Some(WindowSelection::Pinned { window_id }) if window_id != self.window)
-        })
+            return ((access.profile_choice || profile.directory == DEFAULT_PROFILE_DIRECTORY)
+                && intent.browser_profile_id == self.profile
+                && intent.directory == profile.directory
+                && !matches!(intent.window, Some(WindowSelection::Pinned { window_id }) if window_id != self.window))
+                .then_some(TargetSource::Explicit);
+        }
+        if access.is_implicit(profiles, profile) {
+            return Some(TargetSource::Default);
+        }
+        (access.sdk && access.profile_choice).then_some(TargetSource::Explicit)
     }
 
     pub(crate) fn token(&self, session: &str, revision: u64, directory: &str) -> Option<String> {

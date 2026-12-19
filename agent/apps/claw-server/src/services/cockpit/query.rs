@@ -253,11 +253,13 @@ impl CockpitQuery {
                     tab.browser_profile = Some(profile.name.clone());
                 }
                 let id = crate::ids::SessionId::new(ownership.session_id.clone());
-                if (original || access.profile_choice)
+                let require_unbound = !original && !access.profile_choice;
+                if (access.profile_choice || access.is_implicit(&profiles, profile))
                     && let Some(session) = self.sessions.lookup(&id).await
                     && !session.operator_stop_requested()
                     && !session.child_token().is_cancelled()
-                    && let Some(revision) = access.bindings.live_revision(&id).await
+                    && let Some(revision) =
+                        access.bindings.live_revision(&id, require_unbound).await
                 {
                     tab.watch_token = target.token(id.as_str(), revision, &profile.directory);
                 }

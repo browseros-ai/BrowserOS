@@ -171,11 +171,16 @@ impl TargetBindings {
             .is_some_and(|record| record.stopped)
     }
 
-    /// Live snapshots need only a generation for invalidating clicks after re-selection.
-    /// The saved profile and pin are read when the user clicks Watch.
-    pub(crate) async fn live_revision(&self, session: &SessionId) -> Option<u64> {
+    /// Check the generation and, for implicit access, the absence of a selection
+    /// together. Live labels never read a saved profile or pin.
+    pub(crate) async fn live_revision(
+        &self,
+        session: &SessionId,
+        require_unbound: bool,
+    ) -> Option<u64> {
         match self.records.lock().await.record(session) {
-            Some(record) => (!record.stopped).then_some(record.revision),
+            Some(record) => (!record.stopped && (!require_unbound || record.binding.is_none()))
+                .then_some(record.revision),
             None => Some(0),
         }
     }

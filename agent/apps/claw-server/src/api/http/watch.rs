@@ -18,7 +18,7 @@ use axum::{
 };
 use browseros_core::{
     BrowserSession, BrowserView, DEFAULT_PROFILE_DIRECTORY, NativeFeature, PageJs, ProtocolSession,
-    TargetBinding, TargetIntent,
+    TargetBinding, TargetIntent, TargetSource,
 };
 use claw_api::models::WatchSessionTabRequest;
 use serde_json::{Value, json};
@@ -75,24 +75,27 @@ pub(super) async fn focus(
         let pages = browser.pages.list().await.ok()?;
         let target = claimed_target(&state, &id, request.browser_tab_id, epoch, &pages).await?;
         let profile = target.saved_profile(&profiles)?;
-        if !target.allowed(&access(&state), binding.as_ref(), &profile.directory)
-            || target.token(id.as_str(), revision, &profile.directory)? != request.watch_token
+        let source = target.source(&access(&state), binding.as_ref(), &profiles, profile)?;
+        if target.token(id.as_str(), revision, &profile.directory)? != request.watch_token
             || browser.connection().connection_epoch() != epoch
         {
             return None;
         }
-        let binding = binding.unwrap_or_else(|| TargetBinding {
-            revision,
-            intent: TargetIntent {
-                browser_profile_id: profile.browser_profile_id.clone(),
-                directory: profile.directory.clone(),
-                name: profile.name.clone(),
-                window: None,
-            },
-        });
+        let binding = match source {
+            TargetSource::Default => None,
+            TargetSource::Explicit => Some(binding.unwrap_or_else(|| TargetBinding {
+                revision,
+                intent: TargetIntent {
+                    browser_profile_id: profile.browser_profile_id.clone(),
+                    directory: profile.directory.clone(),
+                    name: profile.name.clone(),
+                    window: None,
+                },
+            })),
+        };
         let view = BrowserView::capture_withholding(
             browser.clone(),
-            Some(binding),
+            binding,
             None,
             true,
             state.withheld_features(),
@@ -162,6 +165,20 @@ impl Watch {
         let windows = self.browser.windows.list().await.ok()?;
         let id = self.session.id();
         let state = &self.state;
+        let implicit = scope.source == TargetSource::Default;
+        // A second saved profile can appear while the original capture is still
+        // live. Read the catalog before checking the claim and current plan.
+        let implicit_profiles = if implicit && scope.profile.directory != DEFAULT_PROFILE_DIRECTORY
+        {
+            Some(
+                BrowserView::unbound(self.browser.clone(), None)
+                    .list_profiles()
+                    .await
+                    .ok()?,
+            )
+        } else {
+            None
+        };
         let target = claimed_target(
             state,
             id,
@@ -178,16 +195,21 @@ impl Watch {
             || owner.live_browser_context_id.as_deref() != Some(target.context.as_str())
             || target.token(id.as_str(), self.revision, &scope.profile.directory)?
                 != self.request.watch_token
-            || state.targets.live_revision(id).await? != self.revision
+            || state.targets.live_revision(id, implicit).await? != self.revision
             || !Arc::ptr_eq(&state.sessions.lookup(id).await?, &self.session)
             || self.session.operator_stop_requested()
             || self.session.child_token().is_cancelled()
             || !Arc::ptr_eq(&state.browser.session().await?, &self.browser)
             || self.browser.connection().connection_epoch() != target.epoch
-            || (scope.profile.directory != DEFAULT_PROFILE_DIRECTORY
-                && state
-                    .withheld_features()
-                    .contains(NativeFeature::ProfileTargeting))
+        {
+            return None;
+        }
+        if let Some(profiles) = implicit_profiles {
+            if !access(state).is_implicit(&profiles, &scope.profile) {
+                return None;
+            }
+        } else if scope.profile.directory != DEFAULT_PROFILE_DIRECTORY
+            && !access(state).profile_choice
         {
             return None;
         }
