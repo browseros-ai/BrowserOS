@@ -447,6 +447,7 @@ def upload_release_artifacts(
     # Verify the whole set before writing even the first object. An upload-only
     # retry has a fresh Context and may discover packages from another build.
     patches_sha = ctx.verified_patches_sha()
+    signed_digests = ctx.artifact_registry.get("sparkle_sha256")
     artifact_metadata = []
     for index, artifact_path in enumerate(artifacts):
         size, checksum = verified_package(ctx, artifact_path, patches_sha)
@@ -456,6 +457,16 @@ def upload_release_artifacts(
             "size": size,
             "sha256": checksum,
         }
+
+        if (
+            platform == "macos"
+            and signed_digests is not None
+            and signed_digests.get(artifact_path.name) != checksum
+        ):
+            raise ValueError(
+                f"Sparkle digest missing or mismatched for {artifact_path.name}. "
+                "Run sparkle_sign before upload in the same invocation."
+            )
 
         if create_only:
             metadata["release_key"] = _get_artifact_key(artifact_path.name, platform)

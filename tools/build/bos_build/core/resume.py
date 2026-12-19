@@ -415,6 +415,8 @@ def _registry_entries(ctx: Context, step: Step) -> list[dict[str, Any]]:
         value = registry.get(name)
         entry = _registry_entry(name, value)
         if entry is not None:
+            if name == "sparkle_signatures" and registry.has("sparkle_sha256"):
+                entry["sha256"] = registry.get("sparkle_sha256")
             entries.append(entry)
     return entries
 
@@ -709,6 +711,11 @@ def _restore_registry(ctx: Context, document: Mapping[str, Any]) -> None:
             ctx.artifact_registry.add(
                 name, {filename: tuple(pair) for filename, pair in entry["value"].items()}
             )
+            if any(filename.endswith(".dmg") for filename in entry["value"]):
+                digests = entry.get("sha256")
+                if not isinstance(digests, dict):
+                    digests = {}
+                ctx.artifact_registry.add("sparkle_sha256", digests)
         elif kind == "server_resources":
             value = entry.get("value", {})
             if isinstance(value, dict):
