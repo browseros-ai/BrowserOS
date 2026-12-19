@@ -72,7 +72,12 @@ function page(options: PageOptions = {}) {
       opts?: boolean | AddEventListenerOptions,
     ) => {
       const capture = typeof opts === 'boolean' ? opts : !!opts?.capture
-      if (capture) windowCapture.push({ type, fn })
+      if (
+        capture &&
+        !windowCapture.some((entry) => entry.type === type && entry.fn === fn)
+      ) {
+        windowCapture.push({ type, fn })
+      }
       window.addEventListener(type, fn as EventListener, opts)
     },
     removeEventListener: (
@@ -179,6 +184,11 @@ function page(options: PageOptions = {}) {
     if (!stopped && init.onDocument) init.onDocument(event)
     return { stopped, immediateStopped, defaultPrevented }
   }
+  const clearWindowCapture = () => {
+    for (const { type, fn } of windowCapture.splice(0)) {
+      window.removeEventListener(type, fn as EventListener, true)
+    }
+  }
   return {
     window,
     document,
@@ -188,6 +198,7 @@ function page(options: PageOptions = {}) {
     shadow,
     pressEsc,
     dispatchCapture,
+    clearWindowCapture,
   }
 }
 
@@ -745,5 +756,64 @@ describe('working overlay script', () => {
     expect(run({ op: 'beat', expiryMs: 35_000 }).status).toBe('absent')
     expect(run(show).status).toBe('shown')
     expect(host?.hasAttribute('inert')).toBe(false)
+  })
+
+  test('tests that replacing documentElement after cleared listeners restores window and shadow handlers while preserving phase, capture depth, and yield', async () => {
+    const {
+      document,
+      run,
+      api,
+      hosts,
+      shadow,
+      dispatchCapture,
+      clearWindowCapture,
+    } = page({
+      hit: (x, _y, root) =>
+        x < 500 ? root.querySelector('.shield') : root.querySelector('.main'),
+    })
+    run(show)
+    const original = hosts()[0]
+    expect(api().hide()).toBe(true)
+    const yieldId = api().yieldInput(30_000)
+    expect(typeof yieldId).toBe('number')
+
+    clearWindowCapture()
+    const mainButton = shadow()?.querySelector('.main') as unknown as {
+      onclick?: ((event: { isTrusted: boolean }) => void) | null
+    }
+    if (mainButton) mainButton.onclick = null
+    const replacement = document.createElement('html')
+    replacement.appendChild(document.createElement('head'))
+    replacement.appendChild(document.createElement('body'))
+    document.replaceChild(replacement, document.documentElement)
+    await Bun.sleep(25)
+
+    expect(hosts().length).toBe(1)
+    expect(hosts()[0] === original).toBe(true)
+    expect(hosts()[0]?.parentNode === document.documentElement).toBe(true)
+    expect(
+      shadow()?.querySelector('.layer')?.getAttribute('data-capture'),
+    ).toBe('hidden')
+    expect(shadow()?.querySelector('.layer')?.getAttribute('data-yield')).toBe(
+      'on',
+    )
+    expect(typeof mainButton?.onclick).toBe('function')
+
+    expect(api().reveal()).toBe(true)
+    expect(api().resumeInput(yieldId)).toBe(true)
+    expect(run({ op: 'beat', expiryMs: 35_000 }).status).toBe('working')
+
+    const key = dispatchCapture('keydown', { key: 'x', code: 'KeyX' })
+    expect(key.defaultPrevented).toBe(true)
+    expect(key.stopped).toBe(true)
+
+    const esc = dispatchCapture('keydown', { key: 'Escape', code: 'Escape' })
+    expect(esc.defaultPrevented).toBe(true)
+    const after = run({ op: 'beat', expiryMs: 35_000 })
+    expect(after.status).toBe('person')
+    expect(
+      after.events.filter((event) => event.type === 'take-over').length,
+    ).toBe(1)
+    expect(hosts().length).toBe(0)
   })
 })
