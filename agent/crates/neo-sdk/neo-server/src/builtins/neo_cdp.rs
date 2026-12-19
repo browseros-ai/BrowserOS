@@ -107,7 +107,7 @@ impl<const ENABLED: bool> Method for NeoCdp<ENABLED> {
         }
 
         let view = op.run().view();
-        let params = Value::Object(input.params);
+        let mut params = Value::Object(input.params);
         // Core repeats this immutable capability gate inside `cdp`. Check it here first so
         // a local deployment refusal is `not_sent`, rather than an ambiguous sent write.
         view.native()
@@ -121,6 +121,8 @@ impl<const ENABLED: bool> Method for NeoCdp<ENABLED> {
             None
         };
         protect_neo_tab(op, &input.method, &params).await?;
+        view.native()
+            .apply_agent_popup_policy(&input.method, &mut params);
         // Session lookup and the reserved-tab check can wait. Recheck at the send boundary.
         op.recheck()?;
         op.mark_sent();

@@ -286,18 +286,20 @@ impl PageInput {
         session: &ProtocolSession,
     ) -> Result<(), BurstFailure> {
         self.last = None;
-        let root = mem::replace(&mut self.session, session.clone());
+        // Private fills may replace the root with a fresh handle. Carry the
+        // operation's policy on the replacement and any releases it owes.
+        let root = mem::replace(&mut self.session, scope.agent_session(session.clone()));
         let burst = self.send_planned(sent, scope, planned, steps).await;
         // A burst that stopped part-way owes its releases on `session`, never on the root
         // session, which would hand a key-up, and the key in it, to the page around the frame.
         // If the op is dropped before this line, `Drop` still finds `session` in place.
+        let session = mem::replace(&mut self.session, root);
         if burst.is_err() {
             let owed = self.owed();
             self.tab
                 .owed
                 .extend(owed.into_iter().map(|event| (session.clone(), event)));
         }
-        self.session = root;
         burst
     }
 
@@ -320,7 +322,7 @@ impl PageInput {
         steps: Vec<InputStep>,
         session: &ProtocolSession,
     ) -> Result<(), BurstFailure> {
-        self.mouse_session = Some(session.clone());
+        self.mouse_session = Some(scope.agent_session(session.clone()));
         let burst = self.send_planned(sent, scope, planned, steps).await;
         // If the op is dropped before this line, `Drop` still finds `mouse_session` in place.
         if burst.is_err() {

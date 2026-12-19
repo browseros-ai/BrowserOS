@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use browseros_cdp::{CdpError, CdpEvent};
-use browseros_core::{CoreError, FrameId, ProtocolSession, SessionId};
+use browseros_core::{CoreError, FrameId, NativeCapabilities, ProtocolSession, SessionId};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
@@ -161,6 +161,11 @@ struct Handle {
 }
 
 impl IsolatedWorld {
+    /// Bind only the operation's clone, never the cached document.
+    pub(crate) fn set_agent_popup_policy(&mut self, native: NativeCapabilities) {
+        self.session = self.session.clone().with_agent_popup_policy(native);
+    }
+
     /// Creates (or finds, by name) the frame's `browseros-engine` world and installs the engine
     /// there, or re-keys the probe already there. `candidate` is the seq for a new
     /// document; the reply's seq wins, because a world this `Playwright` already booted keeps

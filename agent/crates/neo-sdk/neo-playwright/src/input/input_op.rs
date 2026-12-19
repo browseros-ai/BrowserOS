@@ -427,7 +427,8 @@ pub(crate) async fn hold(
 ) -> Result<PageInput, PlaywrightError> {
     scope.bring_forward(page.tab()).await;
     let scale = scope.view().pointer_scale(page.core_page());
-    let held = PageInput::hold(Arc::clone(page.state().input()), page.root_session(), scale);
+    let session = scope.agent_session(page.root_session());
+    let held = PageInput::hold(Arc::clone(page.state().input()), session, scale);
     scope
         .within(held)
         .await

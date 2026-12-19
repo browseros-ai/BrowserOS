@@ -189,7 +189,7 @@ impl ProtocolAdmission for FrameProtocol {
     ) -> BoxFuture<'a, Result<(), CoreError>> {
         Box::pin(async move {
             self.access.fresh().await?;
-            cdp_policy::page_method(method, params)?;
+            cdp_policy::page_method(&self.access.view, method, params)?;
             let owner = self
                 .parent
                 .send_value("DOM.getFrameOwner", json!({"frameId":self.frame.as_str()}))
@@ -251,7 +251,7 @@ impl ProtocolAdmission for PageProtocol {
     ) -> BoxFuture<'a, Result<(), CoreError>> {
         Box::pin(async move {
             let fresh = self.access.fresh().await?;
-            cdp_policy::page_method(method, params)?;
+            cdp_policy::page_method(&self.access.view, method, params)?;
             let owner = self
                 .access
                 .view

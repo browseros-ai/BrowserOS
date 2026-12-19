@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
+use browseros_core::{BrowserSession, BrowserSessionHooks, BrowserView, NativeCapabilities};
 use neo_trace::ErrorOwner;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Notify};
@@ -19,6 +20,17 @@ use crate::test_support::{
     ProbeAnswer, SCRIPTED_MAIN, SCRIPTED_OOPIF, ScriptedRun, ScriptedTab, TabScript, TestResult,
 };
 use crate::{ErrorCode, Refusal};
+
+fn popup_env(recording: &Arc<Recording>) -> TestEnv {
+    use browseros_core::CdpConnection;
+
+    let browser = BrowserSession::new_with_native(
+        Arc::clone(recording) as Arc<dyn CdpConnection>,
+        BrowserSessionHooks::default(),
+        NativeCapabilities::from_browseros_version(Some("0.54.0.1")),
+    );
+    TestEnv::over(BrowserView::unbound(browser, None))
+}
 
 #[derive(Clone, Copy, Debug)]
 enum Pause {
@@ -284,7 +296,7 @@ async fn tests_that_a_key_owed_by_a_burst_on_a_frames_session_is_let_go_on_that_
     let root = recording.session("tab");
     let frame = recording.session("frame");
     let tab = Arc::new(Mutex::new(TabInput::new(Platform::Linux)));
-    let env = TestEnv::new();
+    let env = popup_env(&recording);
     let op = Op::from_name("locator.click").ok_or("locator.click is an op")?;
     let header = CallHeader {
         api: None,
@@ -313,6 +325,12 @@ async fn tests_that_a_key_owed_by_a_burst_on_a_frames_session_is_let_go_on_that_
         .sent_on()
         .into_iter()
         .map(|(method, params, session)| {
+            if session.as_deref() == Some("frame") {
+                assert_eq!(
+                    params["browserosBackgroundPopup"], true,
+                    "{method} can open a popup even on a key-up owed by a stopped frame burst"
+                );
+            }
             let kind = params["type"].as_str().unwrap_or("");
             format!("{method} {kind} on {}", session.unwrap_or_default())
         })
@@ -491,7 +509,7 @@ async fn tests_that_a_burst_into_a_frame_sends_its_mouse_there_and_its_keys_on_t
     let root = recording.session("tab");
     let frame = recording.session("frame");
     let tab = Arc::new(Mutex::new(TabInput::new(Platform::Linux)));
-    let env = TestEnv::new();
+    let env = popup_env(&recording);
     let op = Op::from_name("locator.click").ok_or("locator.click is an op")?;
     let header = CallHeader {
         api: None,
@@ -531,6 +549,12 @@ async fn tests_that_a_burst_into_a_frame_sends_its_mouse_there_and_its_keys_on_t
         .sent_on()
         .into_iter()
         .map(|(method, params, session)| {
+            if session.as_deref() == Some("frame") {
+                assert_eq!(
+                    params["browserosBackgroundPopup"], true,
+                    "{method} can trigger a frame click even when its release was deferred"
+                );
+            }
             let kind = params["type"].as_str().unwrap_or("");
             format!("{method} {kind} on {}", session.unwrap_or_default())
         })

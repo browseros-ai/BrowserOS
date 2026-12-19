@@ -176,9 +176,10 @@ pub(crate) async fn resolve_binding(
 ) -> Result<Nothing, PlaywrightError> {
     scope.require(Capability::MainWorld)?;
     let admitted = scope.admit(pw.browser(), input.page.tab()).await?;
-    let session = pw
-        .browser()
-        .protocol_session(admitted.session.session_id.clone());
+    let session = scope.agent_session(
+        pw.browser()
+            .protocol_session(admitted.session.session_id.clone()),
+    );
     let sent = scope.send_effect()?;
     deliver_binding_result(&session, input.context, &input.arg, &sent).await;
     Ok(())
@@ -485,7 +486,9 @@ impl<'op> EvaluateGuard<'op> {
             self.script.leave_document();
             return Ok(Outcome::NotRun);
         };
-        let session = self.frame.endpoint.session.clone();
+        // Main-world evaluation can use a freshly resolved endpoint without
+        // going through the isolated world's session, including after a retry.
+        let session = scope.agent_session(self.frame.endpoint.session.clone());
         let group = scope.object_group(&session).to_owned();
         let script = &mut self.script;
         // Beside the document's naming, before the host's recheck, since nothing may await

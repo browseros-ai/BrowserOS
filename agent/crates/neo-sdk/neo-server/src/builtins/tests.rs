@@ -2478,6 +2478,33 @@ async fn script_cdp_round_trips_params_and_records_a_write() -> Result<(), Box<d
 }
 
 #[tokio::test]
+async fn script_cdp_marks_page_input_before_transport() -> Result<(), Box<dyn Error>> {
+    let native = NativeCapabilities::from_browseros_version(Some("0.54.0.1"));
+    let harness =
+        Harness::with_native::<true>(None, DESKTOP_MODE, Arc::new(TabRegistry::new()), native)
+            .await?;
+    let page = harness.owner_tab("https://before.example/").await?;
+    harness.fake.answer("Input.insertText", json!({}));
+    let (run, _guard) = harness.run()?;
+    let reply = harness
+        .submit(
+            &run,
+            "neo.cdp",
+            json!({
+                "method": "Input.insertText", "params": { "text": "a" },
+                "page": handle(&page),
+            }),
+        )
+        .await;
+    value(reply)?;
+    assert_eq!(
+        harness.first_params("Input.insertText")?,
+        json!({ "text": "a", "browserosBackgroundPopup": true })
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn script_cdp_native_capability_refusals_are_host_owned_and_not_sent()
 -> Result<(), Box<dyn Error>> {
     let harness = Harness::with_mode::<true>(None, DESKTOP_MODE).await?;

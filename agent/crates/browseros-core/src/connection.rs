@@ -1,4 +1,4 @@
-use crate::{CoreError, SessionId, TargetError};
+use crate::{CoreError, NativeCapabilities, NativeFeature, SessionId, TargetError};
 use browseros_cdp::{CdpClient, CdpError, CdpEvent, RawReply};
 use futures_util::future::BoxFuture;
 use serde::Serialize;
@@ -281,6 +281,9 @@ pub struct ProtocolSession {
     connection: Arc<dyn CdpConnection>,
     session_id: Option<SessionId>,
     admission: Option<Arc<dyn ProtocolAdmission>>,
+    // Local to this handle. The connection and session id may also be used
+    // for browser UI, overlay and independent DevTools commands.
+    background_popups: bool,
     epoch_guard: Option<EpochGuard>,
     /// Set once the browser answers any command sent through this handle or its clones. See
     /// [`Self::witnessed`].
@@ -312,6 +315,7 @@ impl ProtocolSession {
             connection,
             session_id: None,
             admission: None,
+            background_popups: false,
             epoch_guard: None,
             answered: None,
         }
@@ -323,6 +327,7 @@ impl ProtocolSession {
             connection,
             session_id: Some(session_id),
             admission: None,
+            background_popups: false,
             epoch_guard: None,
             answered: None,
         }
@@ -387,6 +392,16 @@ impl ProtocolSession {
         endpoint
     }
 
+    /// Opt this handle's structured sends into background popups. Admission
+    /// checks the complete outgoing parameters, including the policy field.
+    /// Clones for frame retries and owed releases carry the same policy
+    /// without changing another handle on the same target.
+    #[must_use]
+    pub fn with_agent_popup_policy(mut self, native: NativeCapabilities) -> Self {
+        self.background_popups = native.supports(NativeFeature::BackgroundPopups);
+        self
+    }
+
     pub(crate) fn with_admission(mut self, admission: Arc<dyn ProtocolAdmission>) -> Self {
         self.admission = Some(admission);
         self
@@ -429,7 +444,14 @@ impl ProtocolSession {
         serde_json::from_value(response).map_err(|err| CoreError::Message(err.to_string()))
     }
 
-    pub async fn send_value(&self, method: &str, params: Value) -> Result<Value, CoreError> {
+    fn prepare_params(&self, method: &str, params: &mut Value) {
+        if self.background_popups {
+            NativeCapabilities::request_background_popups(method, params);
+        }
+    }
+
+    pub async fn send_value(&self, method: &str, mut params: Value) -> Result<Value, CoreError> {
+        self.prepare_params(method, &mut params);
         let session = self.session_id.as_ref();
         self.dispatch(method, &params, |epoch| match epoch {
             Some(expected) => {
@@ -449,8 +471,9 @@ impl ProtocolSession {
         P: Serialize,
         R: DeserializeOwned,
     {
-        let params =
+        let mut params =
             serde_json::to_value(params).map_err(|err| CoreError::Message(err.to_string()))?;
+        self.prepare_params(method, &mut params);
         let session = self.session_id.as_ref();
         let reply = self
             .dispatch(method, &params, |epoch| match epoch {
