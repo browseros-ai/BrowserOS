@@ -263,11 +263,17 @@ class ResumeCheckpointTest(unittest.TestCase):
             server.parent.mkdir(parents=True)
             server.write_text(arch)
             inputs.append(server)
-            operations.append(dict(source=source, destination=destination,
-                                   arch=[arch], managed=True, required=True,
-                                   clear_destination=True))
+            operations.append({
+                "source": source,
+                "destination": destination,
+                "arch": [arch],
+                "managed": True,
+                "required": True,
+                "clear_destination": True,
+            })
         self.browseros.write_copy_config({"copy_operations": operations})
         patched = self.chromium.add_file("patched.cc", "original")
+        self.chromium.add_file(f"{destination}/previous", "pre-copy tree")
         base = self._release_context("browseros", plan, "merge_universal")
         apps = []
         for arch, steps in plan:
@@ -282,11 +288,18 @@ class ResumeCheckpointTest(unittest.TestCase):
                 merge = _context_for_arch(ctx, "universal")
                 runs = [(merge, (start,))]
                 validate_resume_before_execution(runs)
-                for path in (live, *inputs, *apps[:2], patched):
+                for path, error in (
+                    (live, "x64/resources: managed_resource checksum"),
+                    (inputs[0], "arm64/resources: resource_input checksum"),
+                    (inputs[1], "x64/resources: resource_input checksum"),
+                    (apps[0], "arm64/sign_macos: signed_app checksum"),
+                    (apps[1], "x64/sign_macos: signed_app checksum"),
+                    (patched, "Chromium mutation digest mismatch"),
+                ):
                     with self.subTest(path=path):
                         original = path.read_bytes()
                         path.write_bytes(b"tampered")
-                        with self.assertRaisesRegex(ResumeValidationError, "mismatch"):
+                        with self.assertRaisesRegex(ResumeValidationError, error):
                             validate_resume_before_execution(runs)
                         path.write_bytes(original)
         path = checkpoint_path(_context_for_arch(base, "x64"), "resources")
@@ -300,6 +313,8 @@ class ResumeCheckpointTest(unittest.TestCase):
         app = ctx.get_app_path()
         app.parent.mkdir(parents=True, exist_ok=True)
         for step in steps:
+            if step == "upload":
+                break
             if step == "resources":
                 get_step(step)().execute(ctx)
             if step in ("compile", "merge_universal"):

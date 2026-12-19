@@ -11,7 +11,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Iterator, Mapping, Sequence
+from typing import AbstractSet, Any, Iterator, Mapping, Sequence
 
 import yaml
 
@@ -124,18 +124,18 @@ def validate_resume_before_execution(
 
     contexts = {ctx.architecture: ctx for ctx, _steps in runs}
     base_ctx = runs[0][0]
-    for arch, completed_steps in _completed_steps_before(
-        state.full_arch_plans, state.resume_from
-    ):
+    completed = _completed_steps_before(state.full_arch_plans, state.resume_from)
+    verified_resources: set[Path] = set()
+    for arch, completed_steps in reversed(completed):
         ctx = contexts.get(arch) or _context_for_arch(base_ctx, arch)
-        checkpoints = _validated_history(ctx, state, completed_steps)
+        checkpoints = _validated_history(ctx, state, completed_steps, verified_resources)
         if arch in contexts:
             for checkpoint in checkpoints:
                 _restore_registry(contexts[arch], checkpoint)
 
 
 def _validated_history(
-    ctx: Context, state: ResumeState, steps: Sequence[str]
+    ctx: Context, state: ResumeState, steps: Sequence[str], verified_resources: set[Path]
 ) -> Iterator[Mapping[str, Any]]:
     # Signing rewrites the compiled app in place. Verify the signed bytes
     # first, then supersede only that exact path's pre-signing digest. Restore
@@ -146,10 +146,13 @@ def _validated_history(
     for name in reversed(steps):
         checkpoint = _validated_checkpoint(
             ctx, name, state, signed_app=signed_app,
+            verified_resources=verified_resources,
             validate_chromium_mutation=(
                 name == latest or name not in _CHROMIUM_MUTATION_STEPS
             ),
         )
+        if name == "resources":
+            verified_resources.update(_verified_copy_destinations(ctx, checkpoint))
         if ctx.patches_sha and name in ("sign_windows", "sign_macos"):
             key = "built_app" if name == "sign_windows" else "signed_app"
             signed_app = _require_attested_path(checkpoint, key, ctx.architecture, name)
@@ -470,8 +473,8 @@ def _step_snapshots(ctx: Context, step_name: str) -> list[dict[str, Any]]:
             if isinstance(destination, Path):
                 _append_existing_snapshot(snapshots, "server_resource", destination)
     elif step_name == "resources":
-        for path in _managed_copy_destinations(ctx):
-            _append_existing_snapshot(snapshots, "managed_resource", path)
+        for role, path in _resource_paths(ctx):
+            _append_existing_snapshot(snapshots, role, path)
     elif step_name == "bundled_extensions":
         _append_existing_snapshot(
             snapshots,
@@ -507,6 +510,7 @@ def _validated_checkpoint(
     state: ResumeState,
     *,
     signed_app: Path | None = None,
+    verified_resources: AbstractSet[Path] = frozenset(),
     validate_chromium_mutation: bool = True,
 ) -> Mapping[str, Any]:
     path = checkpoint_path(ctx, step_name)
@@ -547,6 +551,7 @@ def _validated_checkpoint(
             ctx.architecture,
             step_name,
             snapshot,
+            verified_resources=verified_resources,
             validate_chromium_mutation=validate_chromium_mutation,
         )
     return document
@@ -644,13 +649,21 @@ def _validate_snapshot(
     snapshot: Any,
     *,
     validate_chromium_mutation: bool,
+    verified_resources: AbstractSet[Path],
 ) -> None:
     if not isinstance(snapshot, dict):
         raise _mismatch(arch, step_name, "snapshot is invalid")
     if snapshot.get("kind") == "path":
+        path = Path(str(snapshot.get("path", "")))
+        if (
+            step_name == "resources"
+            and snapshot.get("role") == "managed_resource"
+            and path in verified_resources
+        ):
+            return
         _validate_attestation(
             snapshot.get("attestation"),
-            Path(str(snapshot.get("path", ""))),
+            path,
             arch,
             step_name,
             str(snapshot.get("role", "snapshot")),
@@ -660,7 +673,9 @@ def _validate_snapshot(
         if not validate_chromium_mutation:
             return
         current = _chromium_mutation_digest_for_root(
-            Path(str(snapshot.get("root", "")))
+            Path(str(snapshot.get("root", ""))),
+            verified_resources=verified_resources,
+            original_entries=snapshot.get("entries", []),
         )
         if not current or current.get("digest") != snapshot.get("digest"):
             raise _mismatch(arch, step_name, "Chromium mutation digest mismatch")
@@ -920,21 +935,45 @@ def _download_resource_paths(ctx: Context) -> list[Path]:
     return sorted(set(paths))
 
 
-def _managed_copy_destinations(ctx: Context) -> list[Path]:
+def _resource_paths(ctx: Context) -> dict[tuple[str, Path], bool]:
+    """Map each input or destination to whether the copy operation requires it."""
     config = _load_yaml_mapping(ctx.get_copy_resources_config())
     operations = config.get("copy_operations")
     if not isinstance(operations, list):
-        return []
-    paths = []
+        return {}
+    paths = {}
     for op in operations:
         if not isinstance(op, dict) or not _operation_applies(
             op, ctx, [ctx.architecture]
         ):
             continue
         destination = op.get("destination")
+        required = bool(op.get("required"))
         if isinstance(destination, str):
-            paths.append(ctx.chromium_src / destination)
-    return sorted(set(paths))
+            paths["managed_resource", ctx.chromium_src / destination] = required
+        if op.get("managed") and op.get("arch"):
+            paths["resource_input", ctx.root_dir / op["source"]] = required
+    return paths
+
+
+def _verified_copy_destinations(ctx: Context, checkpoint: Mapping[str, Any]) -> set[Path]:
+    expected = _resource_paths(ctx)
+    destinations = set()
+    for item in checkpoint.get("snapshots", []):
+        role = item.get("role")
+        path = Path(str(item.get("path", "")))
+        if (
+            item.get("kind") != "path"
+            or not isinstance(item.get("attestation"), dict)
+            or (role, path) not in expected
+        ):
+            raise _mismatch(ctx.architecture, "resources", "invalid resource snapshot")
+        del expected[role, path]
+        if role == "managed_resource":
+            destinations.add(path)
+    if any(expected.values()):
+        raise _mismatch(ctx.architecture, "resources", "missing required resource snapshot")
+    return destinations
 
 
 def _operation_applies(
@@ -975,11 +1014,31 @@ def _chromium_mutation_digest(ctx: Context) -> dict[str, Any] | None:
     return _chromium_mutation_digest_for_root(ctx.chromium_src)
 
 
-def _chromium_mutation_digest_for_root(root: Path) -> dict[str, Any] | None:
+def _chromium_mutation_digest_for_root(
+    root: Path,
+    *,
+    verified_resources: AbstractSet[Path] = frozenset(),
+    original_entries: Sequence[dict[str, Any]] = (),
+) -> dict[str, Any] | None:
     if not (root / ".git").exists():
         return None
     paths = _git_changed_paths(root, excludes=_CHROMIUM_MUTATION_EXCLUDES)
-    digest = _changed_paths_digest(root, paths)
+    if verified_resources:
+        # Reconstruct only the parts of the patch-time tree overwritten by
+        # verified copies. All other files and nested repositories stay live.
+        def overwritten(rel: str) -> bool:
+            path = root / rel
+            return path in verified_resources or any(
+                parent in verified_resources for parent in path.parents
+            )
+
+        paths = [rel for rel in paths if not overwritten(rel)]
+        entries = _changed_path_entries(root, paths)
+        entries.extend(item for item in original_entries if overwritten(item["path"]))
+        entries.sort(key=lambda item: item["path"])
+    else:
+        entries = _changed_path_entries(root, paths)
+    digest = _json_digest(entries)
     nested = {}
     v8 = root / "v8"
     if (v8 / ".git").exists():
@@ -996,7 +1055,7 @@ def _chromium_mutation_digest_for_root(root: Path) -> dict[str, Any] | None:
     return {
         "kind": "chromium_mutation",
         "root": str(root),
-        "paths": paths,
+        "entries": entries,
         "nested_repositories": nested,
         "digest": digest,
     }
@@ -1035,6 +1094,10 @@ def _git_changed_paths(
 
 
 def _changed_paths_digest(root: Path, paths: Sequence[str]) -> str:
+    return _json_digest(_changed_path_entries(root, paths))
+
+
+def _changed_path_entries(root: Path, paths: Sequence[str]) -> list[dict[str, Any]]:
     entries = []
     for rel in sorted(paths):
         path = root / rel
@@ -1056,7 +1119,7 @@ def _changed_paths_digest(root: Path, paths: Sequence[str]) -> str:
             entries.append({"type": "other", "path": rel})
         else:
             entries.append({"type": "deleted", "path": rel})
-    return _json_digest(entries)
+    return entries
 
 
 def _git_text(args: Sequence[str], cwd: Path) -> str:
