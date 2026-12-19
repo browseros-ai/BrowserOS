@@ -1,7 +1,6 @@
 /**
  * The Settings screen against a stubbed claw-server. The real react-query
- * hooks run; only the HTTP client, the analytics transport, and the switch
- * primitive are replaced.
+ * hooks run with fake browser APIs, analytics, and controls.
  */
 
 import {
@@ -27,6 +26,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { MemoryRouter } from 'react-router'
 import * as posthog from '@/modules/analytics/posthog'
 import * as api from '@/modules/api/client'
+import { connectToastHost } from '@/modules/toast/toast'
 
 const settingsOf = (overrides: Partial<AgentSettings> = {}): AgentSettings => ({
   humanHelpEnabled: true,
@@ -180,6 +180,7 @@ describe('Settings screen', () => {
 
 const globalDescriptors = new Map(
   [
+    'chrome',
     'window',
     'document',
     'navigator',
@@ -282,6 +283,98 @@ describe('Settings screen interactions', () => {
     return container.querySelector('[role="alert"]')?.textContent
   }
 
+  // StatefulButton repeats its label in hidden sizing spans.
+  function buttonNamed(text: string) {
+    const match = [...document.querySelectorAll('button')].find((el) => {
+      const label = el.textContent ?? ''
+      return label !== '' && label.split(text).join('') === ''
+    })
+    if (!match) throw new Error(`missing button: ${text}`)
+    return match
+  }
+
+  const testLabel = 'Send a test notification'
+
+  function stubNotifications(level: 'granted' | 'denied') {
+    const create = mock(async (id: string) => id)
+    Object.assign(globalThis, {
+      chrome: {
+        runtime: { getURL: (path: string) => path },
+        notifications: {
+          getPermissionLevel: (done: (value: string) => void) => done(level),
+          clear: async () => false,
+          create,
+        },
+      },
+    })
+    return create
+  }
+
+  function notificationStatus() {
+    return container.querySelector('[role="status"]')?.textContent ?? ''
+  }
+
+  async function sendTest() {
+    await act(async () => buttonNamed(testLabel).click())
+    await settle()
+  }
+
+  it('reports the request even when the desktop shows nothing', async () => {
+    const create = stubNotifications('granted')
+    await mount()
+    await sendTest()
+
+    expect(create).toHaveBeenCalledTimes(1)
+    const status = notificationStatus()
+    expect(status).toContain('Test notification requested')
+    expect(status).toContain('notification settings')
+    expect(status).toContain('Focus')
+  })
+
+  it('clears the previous result during a retry and reports a rejection', async () => {
+    const create = stubNotifications('granted')
+    const show = mock(() => 'toast')
+    const disconnect = connectToastHost({ show, update: () => {} })
+    try {
+      await mount()
+      await sendTest()
+      expect(notificationStatus()).toContain('Test notification requested')
+
+      const retry = Promise.withResolvers<string>()
+      create.mockReturnValueOnce(retry.promise)
+      await sendTest()
+      expect(notificationStatus()).not.toContain('Test notification requested')
+      expect(buttonNamed(testLabel).disabled).toBe(true)
+
+      retry.reject(new Error('test rejected'))
+      await settle()
+      expect(show).toHaveBeenCalledWith(
+        expect.objectContaining({ status: 'error' }),
+      )
+      expect(notificationStatus()).not.toContain('Test notification requested')
+      expect(buttonNamed(testLabel).disabled).toBe(false)
+    } finally {
+      disconnect()
+    }
+  })
+
+  it('identifies a browser permission denial without blaming the Mac', async () => {
+    stubNotifications('denied')
+    await mount()
+
+    const status = notificationStatus()
+    expect(status).toMatch(/browser.*block/i)
+    expect(status).not.toContain('Mac')
+  })
+
+  it('explains when the browser has no notification API', async () => {
+    Object.assign(globalThis, { chrome: {} })
+    await mount()
+
+    expect(notificationStatus()).toMatch(/unavailable/i)
+    expect(buttonNamed(testLabel).disabled).toBe(true)
+  })
+
   it('tests that cleaning up history also refreshes History’s agent list', async () => {
     // The confirm dialog animates; linkedom has no animation frames.
     Object.assign(globalThis, {
@@ -296,15 +389,6 @@ describe('Settings screen interactions', () => {
     })
     await mount()
 
-    // StatefulButton repeats its label in hidden sizing spans.
-    const buttonNamed = (text: string) => {
-      const match = [...document.querySelectorAll('button')].find((el) => {
-        const label = el.textContent ?? ''
-        return label !== '' && label.split(text).join('') === ''
-      })
-      if (!match) throw new Error(`missing button: ${text}`)
-      return match
-    }
     await act(async () => {
       buttonNamed('Clean up now').dispatchEvent(
         new window.Event('click', { bubbles: true }),
