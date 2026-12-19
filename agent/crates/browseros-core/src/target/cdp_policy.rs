@@ -10,9 +10,19 @@ pub(super) fn unsupported(method: &str) -> CoreError {
     .into()
 }
 
-pub(super) fn page_method(method: &str, params: &Value) -> Result<(), CoreError> {
+pub(super) fn page_method(
+    view: &BrowserView,
+    method: &str,
+    params: &Value,
+) -> Result<(), CoreError> {
     let allowed = page_parameters(method).ok_or_else(|| unsupported(method))?;
-    validate_parameters(method, params, allowed)
+    validate_parameters(method, params, allowed)?;
+    // A retained page or frame session can supply the field directly, bypassing
+    // BrowserView::cdp. Enforce the owning view's native and host policy here too.
+    if params.get(BACKGROUND_POPUP).is_some() {
+        view.native().check_raw(method, params)?;
+    }
+    Ok(())
 }
 fn validate_parameters(method: &str, params: &Value, allowed: &[&str]) -> Result<(), CoreError> {
     let object = params.as_object().ok_or_else(|| unsupported(method))?;
@@ -42,8 +52,6 @@ fn page_parameters(method: &str) -> Option<&'static [&'static str]> {
         "Passwords.cancelOperation" | "Payments.cancelOperation" => Some(&["operationId"]),
         "Runtime.enable" => Some(&[]),
         "Runtime.disable" => Some(&[]),
-        // Both structured and raw agent calls pass through this table after
-        // the native capability check. Only the five marked commands accept it.
         "Runtime.evaluate" => Some(&[
             BACKGROUND_POPUP,
             "expression",

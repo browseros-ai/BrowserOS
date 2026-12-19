@@ -974,6 +974,24 @@ async fn bound_agent_popup_commands_keep_session_admission_and_independent_input
 }
 
 #[tokio::test]
+async fn bound_agent_popup_parameter_cannot_override_a_host_refusal() -> TestResult {
+    let native = Native::new();
+    let capable = view_on(Arc::clone(&native), native_version("0.54.0.1"), None).await;
+    let scoped =
+        capable.withholding(crate::WithheldFeatures::none().with(NativeFeature::BackgroundPopups));
+    let page = scoped.page_session(page_id(&scoped, 1).await?).await?;
+    let params = json!({"expression":"1","browserosBackgroundPopup":true});
+    assert!(matches!(
+        page.session.send_value("Runtime.evaluate", params).await,
+        Err(CoreError::FeatureWithheld {
+            feature: NativeFeature::BackgroundPopups
+        })
+    ));
+    assert!(native.calls("Runtime.evaluate").is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn bound_agent_popup_raw_cdp_admits_only_the_five_supported_commands() -> TestResult {
     let native = Native::new();
     let scoped = view_on(Arc::clone(&native), native_version("0.54.0.1"), None).await;
@@ -992,9 +1010,9 @@ async fn bound_agent_popup_raw_cdp_admits_only_the_five_supported_commands() -> 
         ),
         ("Input.insertText", json!({"text":"a"})),
     ] {
-        scoped
-            .native()
-            .apply_agent_popup_policy(method, &mut params);
+        // This tests the bound protocol's wire format. The neo.cdp dispatcher
+        // test covers who adds the field to an agent's request.
+        params["browserosBackgroundPopup"] = json!(true);
         scoped.cdp(method, params.clone(), session).await?;
         params["browserContextId"] = json!("live-sales");
         code(
