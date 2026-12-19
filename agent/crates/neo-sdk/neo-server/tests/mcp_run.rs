@@ -378,6 +378,62 @@ fn meta_goes_into_the_trace_and_a_repeat_replays_the_first_id() -> TestResult {
 }
 
 #[test]
+fn escaped_results_keep_both_mcp_forms_and_replay_beyond_the_trace_limit() -> TestResult {
+    on_neo_runtime(async {
+        let neo = Neo::start().await?;
+        let client = neo.modern_client().await?;
+        let prefix = "🍀é\n\"\\";
+        let overhead = serde_json::to_string(prefix)?.len();
+        let trace_limit = 1024 + 2;
+        for (task, bytes) in [
+            ("at-limit", trace_limit),
+            ("over-limit", trace_limit + 1),
+            ("large-result", 256 * 1024),
+        ] {
+            let padding = bytes - overhead;
+            let code = format!(r#"return '🍀é\n"\\' + 'x'.repeat({padding});"#);
+            let args = json!({ "code": code });
+            let meta = json!({ "requestId": task, "taskId": task });
+            let first = run(&client, args.clone(), Some(meta.clone())).await?;
+            let value = format!("{prefix}{}", "x".repeat(padding));
+            let wire = serde_json::to_value(&first)?;
+            assert_eq!(
+                wire["content"],
+                json!([{"type": "text", "text": serde_json::to_string(&value)?}])
+            );
+            assert_eq!(wire["structuredContent"], json!({"value": value}));
+            let facts = outcome(&first)?;
+            assert_eq!(facts["status"], "ok");
+            assert_eq!(facts["effects"], "none");
+            assert_eq!(facts["unknown"], json!([]));
+            let recorded = neo.until_status(task, RunStatus::Ok).await?;
+            assert_eq!(facts["id"], recorded.id.to_string());
+            let trace = neo.store.run(recorded.id).await?.ok_or("missing trace")?;
+            let saved = trace
+                .result
+                .as_ref()
+                .and_then(Value::as_str)
+                .ok_or("missing text")?;
+            if bytes == trace_limit {
+                assert_eq!(saved, value);
+                assert!(!trace.result_truncated);
+            } else {
+                assert!(trace.result_truncated);
+                let (kept, marker) = saved.split_once('…').ok_or("missing truncation marker")?;
+                assert!(kept.starts_with(prefix) && value.starts_with(kept));
+                let omitted = value.len() - kept.len();
+                assert_eq!(marker, format!("[+{omitted} bytes]"));
+                assert!(serde_json::to_string(saved)?.len() <= trace_limit);
+            }
+            let replay = run(&client, args, Some(meta)).await?;
+            assert_eq!(serde_json::to_value(replay)?, wire);
+        }
+        client.cancel().await?;
+        Ok(())
+    })
+}
+
+#[test]
 fn a_script_drives_a_page_through_the_playwright_api() -> TestResult {
     on_neo_runtime(async {
         let neo = Neo::start().await?;
