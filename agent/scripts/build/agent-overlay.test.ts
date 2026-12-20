@@ -975,26 +975,49 @@ describe('working overlay script', () => {
     ).toEqual([{ text: 'Filling "Email"', at: null }])
   })
 
-  test('tests that repeated mounts remove orphaned hosts and dispose cancels pending status swaps', async () => {
+  test('tests that repeated mounts preserve a page-owned matching node and dispose cancels pending status swaps', async () => {
     const { document, run, hosts, shadow, flushRaf } = page({ manualRaf: true })
-    const orphan = document.createElement('browseros-agent-overlay')
-    orphan.setAttribute('data-browseros-agent-overlay', '')
-    document.documentElement.appendChild(orphan)
+    const pageOwned = document.createElement('browseros-agent-overlay')
+    pageOwned.setAttribute('data-browseros-agent-overlay', '')
+    const draft = document.createElement('input') as unknown as Element & {
+      id: string
+      value: string
+    }
+    draft.id = 'draft'
+    draft.value = 'synthetic'
+    pageOwned.appendChild(draft)
+    document.body.appendChild(pageOwned)
+
+    const readDraft = () =>
+      document.querySelector('#draft') as unknown as
+        | (Element & { value: string })
+        | null
 
     run({ ...show, phase: 'working', label: 'Step one' })
-    expect(hosts().length).toBe(1)
-    expect(hosts()[0] === orphan).toBe(false)
+    expect(hosts().length).toBe(2)
+    expect(pageOwned.parentNode === document.body).toBe(true)
+    expect(readDraft() === draft).toBe(true)
+    expect(readDraft()?.value).toBe('synthetic')
+    const firstOwned = Array.from(hosts()).find((node) => node !== pageOwned)
+    expect(firstOwned?.parentNode === document.documentElement).toBe(true)
 
     run({ ...show, phase: 'working', label: 'Step two' })
     expect(run({ op: 'dispose' }).status).toBe('disposed')
-    expect(hosts().length).toBe(0)
+    expect(hosts().length).toBe(1)
+    expect(hosts()[0] === pageOwned).toBe(true)
+    expect(pageOwned.parentNode === document.body).toBe(true)
+    expect(readDraft() === draft).toBe(true)
+    expect(readDraft()?.value).toBe('synthetic')
 
     run({ ...show, phase: 'working', label: 'Step three' })
     flushRaf()
     flushRaf()
     await Bun.sleep(560)
 
-    expect(hosts().length).toBe(1)
+    expect(hosts().length).toBe(2)
+    expect(pageOwned.parentNode === document.body).toBe(true)
+    expect(readDraft() === draft).toBe(true)
+    expect(readDraft()?.value).toBe('synthetic')
     const spans = Array.from(shadow()?.querySelectorAll('.what span') ?? [])
     expect(
       spans.map((span) => ({

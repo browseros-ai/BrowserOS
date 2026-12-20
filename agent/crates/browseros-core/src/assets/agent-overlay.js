@@ -558,9 +558,6 @@ button:focus-visible { outline: 2px solid #7fb4ff; outline-offset: 2px; }
           host.style.setProperty(name, value, 'important');
         }
         if (typeof host.attachShadow !== 'function') { host = null; return false; }
-        for (const stale of document.querySelectorAll('browseros-agent-overlay[data-browseros-agent-overlay]')) {
-          stale.remove();
-        }
         shadow = host.attachShadow({ mode: 'closed' });
         if (typeof CSSStyleSheet === 'function' && 'adoptedStyleSheets' in shadow) {
           // CSSOM also works on pages whose CSP forbids inline style elements.
