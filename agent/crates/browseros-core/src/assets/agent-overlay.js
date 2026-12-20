@@ -22,9 +22,11 @@
       const CSS = `
 /* An important :host rule beats every page rule and the host's inline style, so the reset and the
    stacking must both live here: a reset alone leaves the host static, under any z-indexed page content.
+   CSS all: initial excludes direction and unicode-bidi, so both are reset explicitly.
    At the maximum z-index a tie goes to tree order, and the host goes after <body>. */
 :host { all: initial !important; display: block !important; position: fixed !important; inset: 0 !important;
-  z-index: 2147483647 !important; pointer-events: none !important; contain: strict !important; }
+  z-index: 2147483647 !important; pointer-events: none !important; contain: strict !important;
+  direction: ltr !important; unicode-bidi: isolate !important; }
 @media print { :host { display: none !important; } }
 * { box-sizing: border-box; }
 .layer { position: fixed; inset: 0; pointer-events: none; font: 400 14px/1.3 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Roboto, "Helvetica Neue", Arial, sans-serif;
@@ -88,7 +90,7 @@
 .layer[data-state="finished"] .ok { transform: scale(1); }
 .copy { flex: 1; min-width: 0; }
 .who { font-size: 12px; font-weight: 600; letter-spacing: 0.01em; opacity: 0.7; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.what { position: relative; height: 19px; overflow: hidden; font-size: 15px; font-weight: 700; letter-spacing: -0.01em; line-height: 1.25; }
+.what { position: relative; height: 1.35em; overflow: hidden; font-size: 15px; font-weight: 700; letter-spacing: -0.01em; line-height: 1.35; }
 .what span { position: absolute; left: 0; top: 0; max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   transition: transform 0.45s var(--out), opacity 0.35s, filter 0.35s; }
 .what span[data-at="out"] { transform: translateY(-110%); opacity: 0; filter: blur(3px); }
@@ -119,6 +121,7 @@ button:focus-visible { outline: 2px solid #7fb4ff; outline-offset: 2px; }
 @media (prefers-reduced-motion: reduce) {
   .edge i, .orbit i, .lens, .ripple, .island[data-nudge="on"], .bloom { animation: none !important; }
   .ring, .island, .edge { transition: opacity 0.2s !important; }
+  .what span { transition: none !important; }
 }
 @media (prefers-reduced-transparency: reduce) {
   .island { background: #0c2742; -webkit-backdrop-filter: none; backdrop-filter: none; }
@@ -153,6 +156,20 @@ button:focus-visible { outline: 2px solid #7fb4ff; outline-offset: 2px; }
       let restoreTimes = [];
       let guardPausedUntil = 0;
       let label = '';
+      let activeSpan = null;
+      let swapSeq = 0;
+      let swapRaf1 = 0;
+      let swapRaf2 = 0;
+      const cancelSwapFrames = () => {
+        if (typeof cancelAnimationFrame === 'function') {
+          if (swapRaf1) cancelAnimationFrame(swapRaf1);
+          if (swapRaf2) cancelAnimationFrame(swapRaf2);
+        }
+        swapRaf1 = 0;
+        swapRaf2 = 0;
+      };
+      const reducedMotion = () =>
+        typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
       let yielded = false;
       // The person took the page over: the overlay is gone and neo's input stays out until the
       // server has heard it and draws the overlay again with resume.
@@ -309,17 +326,58 @@ button:focus-visible { outline: 2px solid #7fb4ff; outline-offset: 2px; }
         if (!active) layer.dataset.touch = 'off';
       };
       const swapText = (text) => {
-        const current = el.what.querySelector('span:not([data-at="out"])');
-        if (current && current.textContent === text) return;
+        if (!el.what) return;
+        const value = typeof text === 'string' ? text : '';
+        if (activeSpan && activeSpan.parentNode === el.what && activeSpan.textContent === value) return;
+        cancelSwapFrames();
+        clear('swap');
+        const seq = ++swapSeq;
+        let prev = null;
+        for (const child of Array.from(el.what.children)) {
+          if (!prev && !child.dataset.at) {
+            prev = child;
+          } else {
+            child.remove();
+          }
+        }
+        if (prev && prev.textContent === value) {
+          activeSpan = prev;
+          return;
+        }
         const next = document.createElement('span');
+        next.textContent = value;
+        activeSpan = next;
+        if (!prev || reducedMotion() || typeof requestAnimationFrame !== 'function') {
+          if (prev) prev.remove();
+          el.what.append(next);
+          return;
+        }
         next.dataset.at = 'in';
-        next.textContent = text;
         el.what.append(next);
-        requestAnimationFrame(() => requestAnimationFrame(() => {
+        const finalize = () => {
+          if (seq !== swapSeq || !el.what) return;
+          swapSeq += 1;
           delete next.dataset.at;
-          if (current) current.dataset.at = 'out';
-        }));
-        setTimeout(() => { if (current) current.remove(); }, 500);
+          for (const child of Array.from(el.what.children)) {
+            if (child !== next) child.remove();
+          }
+        };
+        // Browsers throttle or pause requestAnimationFrame on occluded tabs; settle by timer if frames stall.
+        later('swap', 500, () => {
+          cancelSwapFrames();
+          finalize();
+        });
+        swapRaf1 = requestAnimationFrame(() => {
+          swapRaf1 = 0;
+          if (seq !== swapSeq || !el.what) return;
+          swapRaf2 = requestAnimationFrame(() => {
+            swapRaf2 = 0;
+            if (seq !== swapSeq || !el.what) return;
+            delete next.dataset.at;
+            prev.dataset.at = 'out';
+            later('swap', 500, finalize);
+          });
+        });
       };
       const onMainClick = (event) => { if (event.isTrusted && mainHandler) mainHandler(); };
       const onShieldLeave = (event) => { if (event.isTrusted) later('touch', 900, releaseTouch); };
@@ -496,10 +554,13 @@ button:focus-visible { outline: 2px solid #7fb4ff; outline-offset: 2px; }
         host.setAttribute('data-browseros-agent-overlay', '');
         host.setAttribute('aria-hidden', 'true');
         for (const [name, value] of Object.entries({ all: 'initial', position: 'fixed', inset: '0', 'pointer-events': 'none',
-          'z-index': '2147483647', display: 'block', contain: 'strict' })) {
+          'z-index': '2147483647', display: 'block', contain: 'strict', direction: 'ltr', 'unicode-bidi': 'isolate' })) {
           host.style.setProperty(name, value, 'important');
         }
         if (typeof host.attachShadow !== 'function') { host = null; return false; }
+        for (const stale of document.querySelectorAll('browseros-agent-overlay[data-browseros-agent-overlay]')) {
+          stale.remove();
+        }
         shadow = host.attachShadow({ mode: 'closed' });
         if (typeof CSSStyleSheet === 'function' && 'adoptedStyleSheets' in shadow) {
           // CSSOM also works on pages whose CSP forbids inline style elements.
@@ -533,6 +594,9 @@ button:focus-visible { outline: 2px solid #7fb4ff; outline-offset: 2px; }
       };
       const dispose = () => {
         stopGuard();
+        cancelSwapFrames();
+        swapSeq += 1;
+        activeSpan = null;
         for (const name of Object.keys(timers)) clear(name);
         unbindWindow();
         try { if (host) host.remove(); } catch (_) {}
