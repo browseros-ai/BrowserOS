@@ -7,12 +7,13 @@ use super::super::super::StartedSession;
 use crate::api::mcp::page_naming::page_for_tab;
 use crate::{
     AppState,
-    db::audit_log::RecordToolDispatchInput,
+    db::audit_log::{DispatchPageFact, RecordToolDispatchInput},
     ids::DispatchId,
     services::{
         audit::AuditEvent,
-        neo::{OperationOutcome, RunOperation, RunOutcome},
+        neo::{OperationName, OperationOutcome, RunOperation, RunOutcome},
         screenshots::{PendingJpeg, StepPicture},
+        skill_draft::redact::sanitize_page,
     },
 };
 use browseros_core::TabId;
@@ -84,12 +85,19 @@ impl PendingSteps {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::api::mcp::service::playwright) enum PageFactRetention {
+    Retain,
+    Withhold,
+}
+
 pub(in crate::api::mcp::service::playwright) async fn prepare(
     state: &AppState,
     started: &StartedSession,
     outcome: Option<&RunOutcome>,
     operations: &[RunOperation],
     parent: &DispatchId,
+    page_facts: PageFactRetention,
 ) -> PendingSteps {
     let began = std::time::Instant::now();
     let cancel = started.session.child_token();
@@ -107,7 +115,7 @@ pub(in crate::api::mcp::service::playwright) async fn prepare(
             let _ = browser.pages.list().await;
             for tab in operations
                 .iter()
-                .filter_map(|op| op.tab_id)
+                .filter_map(|op| op.tab_id.or_else(|| op.opened_tab()))
                 .collect::<BTreeSet<_>>()
             {
                 if let Some(page) = browser.pages.get_info_by_tab(TabId(tab)).await {
@@ -129,10 +137,35 @@ pub(in crate::api::mcp::service::playwright) async fn prepare(
     };
     let events = projected_operations(operations)
         .map(|operation| {
-            let page = operation.tab_id.and_then(|tab| pages.get(&tab));
+            let lookup_tab = operation.tab_id.or_else(|| operation.opened_tab());
+            let page = lookup_tab.and_then(|tab| pages.get(&tab));
             let page_id = page.map(|(id, _)| i64::from(id.0));
-            let site_host = page.and_then(|(_, site)| site.as_deref());
-            let event = AuditEvent::without_preview(RecordToolDispatchInput {
+            let allow_page_facts = page_facts == PageFactRetention::Retain
+                && !matches!(operation.name, OperationName::Host { .. });
+            let site_host = if allow_page_facts {
+                operation
+                    .page_url()
+                    .and_then(site_host)
+                    .or_else(|| page.and_then(|(_, site)| site.clone()))
+            } else {
+                page.and_then(|(_, site)| site.clone())
+            };
+            // Derive sidecar page facts solely from the operation's own in-memory page state,
+            // never from post-run live tab lookups.
+            let page_fact = allow_page_facts
+                .then(|| {
+                    operation
+                        .page_url()
+                        .and_then(|url| sanitize_page(url, operation.page_title()))
+                })
+                .flatten()
+                .map(|sanitized| DispatchPageFact {
+                    host: sanitized.host,
+                    path: sanitized.path,
+                    title: sanitized.title,
+                    search_term: sanitized.search_term,
+                });
+            let mut event = AuditEvent::without_preview(RecordToolDispatchInput {
                 agent_id: started.session.convo_id().as_str().to_owned(),
                 slug: started.session.agent().slug().to_owned(),
                 agent_label: started.agent_label.clone(),
@@ -166,6 +199,7 @@ pub(in crate::api::mcp::service::playwright) async fn prepare(
                 tool_output_token_estimate: 0,
                 token_estimator_version: TOKEN_ESTIMATOR_VERSION,
             });
+            event.page_fact = page_fact;
             let jpeg = outcome
                 .filter(|_| page.is_some_and(|(id, _)| owned.contains(id)))
                 .and_then(|run| run.take_screenshot(&operation.id));
@@ -333,10 +367,17 @@ mod tests {
         live.collect(&mut operations);
         let state = &service.state;
         let parent = call.dispatch_id;
-        prepare(state, &started, None, &operations, &parent)
-            .await
-            .record(state, started.session.id().as_str())
-            .await;
+        prepare(
+            state,
+            &started,
+            None,
+            &operations,
+            &parent,
+            PageFactRetention::Withhold,
+        )
+        .await
+        .record(state, started.session.id().as_str())
+        .await;
         let rows = state
             .audit_log
             .dispatches_with_parent(parent.as_str())
@@ -472,7 +513,14 @@ mod tests {
         let before = tokio::time::Instant::now();
         let pending = tokio::time::timeout(
             Duration::from_secs(4),
-            prepare(&state, &started, None, &operations, &parent),
+            prepare(
+                &state,
+                &started,
+                None,
+                &operations,
+                &parent,
+                PageFactRetention::Retain,
+            ),
         )
         .await?;
         assert!(before.elapsed() >= Duration::from_secs(3));
@@ -631,6 +679,519 @@ mod tests {
             .map(|operation| operation.id.as_str())
             .collect::<Vec<_>>();
         assert_eq!(ids, ["run:1", "run:3", "run:4", "run:5", "run:6", "run:7"]);
+        Ok(())
+    }
+
+    fn operation_with_page(
+        id: &str,
+        parent_id: Option<&str>,
+        name: &str,
+        tab_id: Option<i64>,
+        started_at: i64,
+        page: serde_json::Value,
+    ) -> serde_json::Result<RunOperation> {
+        serde_json::from_value(json!({
+            "id": id,
+            "parentId": parent_id,
+            "name": name,
+            "tabId": tab_id,
+            "page": page,
+            "startedAt": started_at,
+            "durationMs": 20,
+            "outcome": "ok",
+            "effect": "write",
+            "delivery": "done",
+        }))
+    }
+
+    #[tokio::test]
+    async fn playwright_catalog_projection_persists_scrubbed_page_facts_and_feeds_digest()
+    -> anyhow::Result<()> {
+        use crate::{
+            api::mcp::{service::ClawMcpService, test_support::tool_call},
+            db::audit_log::SDK_RUN_ID_KEY,
+            services::skill_draft::digest,
+        };
+
+        let call = tool_call("run", json!({})).await?;
+        let service = ClawMcpService::new(call.state);
+        let started = service.ensure_session_started(call.session_id).await?;
+        let state = &service.state;
+        let session_id = started.session.id().as_str();
+        let parent = call.dispatch_id;
+        let base = crate::clock::now_epoch_ms();
+
+        state
+            .audit_worker
+            .submit(AuditEvent::without_preview(RecordToolDispatchInput {
+                agent_id: started.session.convo_id().as_str().to_owned(),
+                slug: started.session.agent().slug().to_owned(),
+                agent_label: started.agent_label.clone(),
+                session_id: session_id.to_owned(),
+                tool_name: "run".to_owned(),
+                page_id: None,
+                tab_id: None,
+                target_id: None,
+                url: None,
+                title: None,
+                args_json: json!({ "code": "[redacted]" }).to_string(),
+                result_meta: json!({
+                    "isError": false,
+                    "cancelled": false,
+                    (SDK_RUN_ID_KEY): "sdk-catalog-1",
+                    "contentSummary": "1 block(s)",
+                })
+                .to_string(),
+                duration_ms: 100,
+                created_at: Some(base),
+                dispatch_id: parent.clone(),
+                parent_dispatch_id: None,
+                tool_input_token_estimate: 10,
+                tool_output_token_estimate: 10,
+                token_estimator_version: TOKEN_ESTIMATOR_VERSION,
+            }))
+            .await?;
+
+        // Tab 77 is intentionally absent from `state.browser` to verify that closed-tab
+        // `siteHost` and sidecar page facts survive via `operation.page_url()`.
+        let operations = vec![
+            operation_with_page(
+                "run:1",
+                None,
+                "task.newPage",
+                None,
+                base + 10,
+                json!({ "tabId": 77, "url": "about:blank", "title": "" }),
+            )?,
+            operation_with_page(
+                "run:2",
+                None,
+                "page.goto",
+                Some(77),
+                base + 20,
+                json!({
+                    "tabId": 77,
+                    "url": "http://user:secret@127.0.0.1:4173/catalog?session=tok_abc123456789xyz012#secret-frag",
+                    "title": "Books Catalog | Order 4111 1111 1111 1111"
+                }),
+            )?,
+            operation_with_page(
+                "run:3",
+                None,
+                "locator.fill",
+                Some(77),
+                base + 30,
+                json!({
+                    "tabId": 77,
+                    "url": "http://127.0.0.1:4173/catalog",
+                    "title": "Books Catalog"
+                }),
+            )?,
+            operation_with_page(
+                "run:4",
+                None,
+                "locator.press",
+                Some(77),
+                base + 40,
+                json!({
+                    "tabId": 77,
+                    "url": "http://127.0.0.1:4173/catalog/search?q=Navigation&email=jane%40example.com",
+                    "title": "Search Results - jane@example.com"
+                }),
+            )?,
+            operation_with_page(
+                "run:5",
+                None,
+                "locator.click",
+                Some(77),
+                base + 50,
+                json!({
+                    "tabId": 77,
+                    "url": "http://127.0.0.1:4173/catalog/books/987654?token=a1b2c3d4e5f6g7h8i9j0",
+                    "title": "Book Detail"
+                }),
+            )?,
+            operation_with_page(
+                "run:6",
+                None,
+                "page.title",
+                Some(77),
+                base + 60,
+                json!({
+                    "tabId": 77,
+                    "url": "http://127.0.0.1:4173/catalog/books/987654",
+                    "title": "Book Detail"
+                }),
+            )?,
+        ];
+
+        prepare(
+            state,
+            &started,
+            None,
+            &operations,
+            &parent,
+            PageFactRetention::Retain,
+        )
+        .await
+        .record(state, session_id)
+        .await;
+        state.audit_worker.flush_session(session_id).await?;
+        state
+            .audit_log
+            .record_session_end(session_id, "closed", None)
+            .await?;
+
+        let children = state
+            .audit_log
+            .dispatches_with_parent(parent.as_str())
+            .await?;
+        assert_eq!(children.len(), 6);
+        for (idx, row) in children.iter().enumerate() {
+            assert!(row.url.is_none(), "child {idx} leaked url");
+            assert!(row.title.is_none(), "child {idx} leaked title");
+            assert_eq!(row.args_json.as_deref(), Some(r#"["[redacted]"]"#));
+            let meta: serde_json::Value =
+                serde_json::from_str(row.result_meta.as_deref().unwrap_or_default())?;
+            if idx == 0 {
+                assert!(meta["siteHost"].is_null());
+            } else {
+                assert_eq!(
+                    meta["siteHost"], "127.0.0.1",
+                    "closed tab siteHost should survive from operation page_url"
+                );
+            }
+        }
+
+        let page_facts = state.audit_log.local_dispatch_page_facts(session_id).await?;
+        assert_eq!(page_facts.len(), 5, "about:blank newPage gets no page fact");
+        assert!(!page_facts.contains_key(&children[0].id));
+        let facts_debug = format!("{page_facts:?}");
+        for leaked in [
+            "secret",
+            "tok_abc",
+            "4111",
+            "jane",
+            "987654",
+            "a1b2c3",
+            "secret-frag",
+            "user",
+        ] {
+            assert!(
+                !facts_debug.contains(leaked),
+                "{leaked} leaked into page_facts: {facts_debug}"
+            );
+        }
+
+        let task = state
+            .audit_log
+            .get_task(session_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing task"))?;
+        let draft = digest::build_with_page_facts(&task, &page_facts)
+            .ok_or_else(|| anyhow::anyhow!("missing draft"))?;
+        assert_eq!(draft.site, "127.0.0.1");
+        assert_eq!(
+            draft.steps,
+            vec![
+                "Opened Books Catalog | Order [removed]",
+                "Typed into Books Catalog",
+                "Pressed a key on Search Results - [removed]",
+                "Clicked on Book Detail",
+                "Read Book Detail",
+            ]
+        );
+        let paths: Vec<&str> = draft.pages.iter().map(|page| page.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec!["/catalog", "/catalog/search", "/catalog/books/{id}"]
+        );
+        assert_eq!(
+            draft
+                .fields
+                .first()
+                .and_then(|field| field.value.as_deref()),
+            Some("Navigation")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn withhold_and_host_operations_persist_no_page_facts() -> anyhow::Result<()> {
+        use crate::api::mcp::{service::ClawMcpService, test_support::tool_call};
+
+        let call = tool_call("run", json!({})).await?;
+        let service = ClawMcpService::new(call.state);
+        let started = service.ensure_session_started(call.session_id).await?;
+        let state = &service.state;
+        let session_id = started.session.id().as_str();
+        let parent = call.dispatch_id;
+
+        let withheld_op = operation_with_page(
+            "run:1",
+            None,
+            "page.goto",
+            Some(42),
+            1_000,
+            json!({
+                "tabId": 42,
+                "url": "https://shop.example.com/catalog?q=Navigation",
+                "title": "Catalog"
+            }),
+        )?;
+        prepare(
+            state,
+            &started,
+            None,
+            &[withheld_op],
+            &parent,
+            PageFactRetention::Withhold,
+        )
+        .await
+        .record(state, session_id)
+        .await;
+
+        let mut pursue_op = operation_with_page(
+            "run:2",
+            None,
+            "page.goto",
+            Some(42),
+            1_100,
+            json!({
+                "tabId": 42,
+                "url": "https://shop.example.com/checkout?q=books",
+                "title": "Checkout"
+            }),
+        )?;
+        pursue_op.name = OperationName::Host {
+            tool: "pursue".to_owned(),
+            browser_method: None,
+        };
+        assert!(pursue_op.page_url().is_some());
+        assert!(pursue_op.page_title().is_some());
+
+        let mut browser_host_op = operation_with_page(
+            "run:3",
+            None,
+            "page.goto",
+            Some(42),
+            1_200,
+            json!({
+                "tabId": 42,
+                "url": "https://shop.example.com/orders/12345",
+                "title": "Orders"
+            }),
+        )?;
+        browser_host_op.name = OperationName::Host {
+            tool: "windows".to_owned(),
+            browser_method: Some("neo.openWindow".to_owned()),
+        };
+
+        prepare(
+            state,
+            &started,
+            None,
+            &[pursue_op, browser_host_op],
+            &parent,
+            PageFactRetention::Retain,
+        )
+        .await
+        .record(state, session_id)
+        .await;
+        state.audit_worker.flush_session(session_id).await?;
+
+        let rows = state
+            .audit_log
+            .dispatches_with_parent(parent.as_str())
+            .await?;
+        assert_eq!(rows.len(), 3);
+        let first_meta: serde_json::Value =
+            serde_json::from_str(rows[0].result_meta.as_deref().unwrap_or_default())?;
+        assert!(
+            first_meta["siteHost"].is_null(),
+            "withheld op must not derive siteHost from operation page_url"
+        );
+
+        let facts = state.audit_log.local_dispatch_page_facts(session_id).await?;
+        assert!(
+            facts.is_empty(),
+            "withheld and Host ops must persist zero page facts, got {facts:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn every_non_other_operation_name_is_handled_by_skill_draft_digest() -> anyhow::Result<()> {
+        use crate::{
+            db::audit_log::{
+                SDK_RUN_ID_KEY, TaskDetail, TaskStatus, TaskSummary, ToolDispatchRow,
+            },
+            services::skill_draft::digest,
+        };
+        use std::collections::HashMap;
+
+        let variants = [
+            OperationName::Host {
+                tool: "pursue".to_owned(),
+                browser_method: None,
+            },
+            OperationName::Navigate,
+            OperationName::NewPage,
+            OperationName::Back,
+            OperationName::Forward,
+            OperationName::Reload,
+            OperationName::Click,
+            OperationName::MouseClick,
+            OperationName::Scroll,
+            OperationName::Drag,
+            OperationName::Check,
+            OperationName::Uncheck,
+            OperationName::DialogAccept,
+            OperationName::DialogDismiss,
+            OperationName::Upload,
+            OperationName::Pdf,
+            OperationName::Download,
+            OperationName::Captcha,
+            OperationName::Fill,
+            OperationName::Press,
+            OperationName::Hover,
+            OperationName::Select,
+            OperationName::Read,
+            OperationName::Screenshot,
+            OperationName::Close,
+        ];
+
+        for variant in variants {
+            let expects_step = match &variant {
+                OperationName::Host { .. }
+                | OperationName::Navigate
+                | OperationName::NewPage
+                | OperationName::Back
+                | OperationName::Forward
+                | OperationName::Reload
+                | OperationName::Click
+                | OperationName::MouseClick
+                | OperationName::Scroll
+                | OperationName::Drag
+                | OperationName::Check
+                | OperationName::Uncheck
+                | OperationName::DialogAccept
+                | OperationName::DialogDismiss
+                | OperationName::Upload
+                | OperationName::Pdf
+                | OperationName::Download
+                | OperationName::Captcha
+                | OperationName::Fill
+                | OperationName::Press
+                | OperationName::Hover
+                | OperationName::Select
+                | OperationName::Read => true,
+                OperationName::Screenshot | OperationName::Close => false,
+                OperationName::Other => anyhow::bail!("non-Other variants only"),
+            };
+
+            let tool_name = variant.audit_name().to_owned();
+            let parent = ToolDispatchRow {
+                id: 1,
+                created_at: 1_000,
+                agent_id: "agent".into(),
+                slug: "claude-code".into(),
+                agent_label: "Claude Code".into(),
+                session_id: "sess".into(),
+                tool_name: "run".into(),
+                page_id: None,
+                tab_id: None,
+                target_id: None,
+                url: None,
+                title: None,
+                args_json: Some(json!({ "code": "[redacted]" }).to_string()),
+                result_meta: Some(
+                    json!({
+                        "isError": false,
+                        "cancelled": false,
+                        (SDK_RUN_ID_KEY): "sdk-vocab",
+                    })
+                    .to_string(),
+                ),
+                duration_ms: Some(10),
+                tool_input_token_estimate: 0,
+                tool_output_token_estimate: 0,
+                token_estimator_version: 1,
+                dispatch_id: Some("run-vocab".into()),
+                parent_dispatch_id: None,
+                has_screenshot: false,
+            };
+            let child = ToolDispatchRow {
+                id: 2,
+                created_at: 1_010,
+                tool_name: tool_name.clone(),
+                args_json: Some(json!(["[redacted]"]).to_string()),
+                result_meta: Some(
+                    json!({
+                        "isError": false,
+                        "cancelled": false,
+                        "siteHost": "shop.example.com",
+                    })
+                    .to_string(),
+                ),
+                dispatch_id: Some("child-vocab".into()),
+                parent_dispatch_id: Some("run-vocab".into()),
+                ..parent.clone()
+            };
+            let task = TaskDetail {
+                summary: TaskSummary {
+                    session_id: "sess".into(),
+                    agent_id: "agent".into(),
+                    slug: "claude-code".into(),
+                    agent_label: "Claude Code".into(),
+                    title: "Catalog task".into(),
+                    site: Some("shop.example.com".into()),
+                    started_at: 1_000,
+                    ended_at: Some(2_000),
+                    duration_ms: 1_000,
+                    dispatch_count: 2,
+                    tool_sequence: vec![],
+                    status: TaskStatus::Done,
+                    error_count: 0,
+                    last_screenshot_dispatch_id: None,
+                    cursor_id: 1,
+                    has_screenshots: false,
+                    tool_input_token_estimate: 0,
+                    tool_output_token_estimate: 0,
+                    tokens_measured: false,
+                    task_summary: Some("Browse catalog".into()),
+                },
+                dispatches: vec![parent, child],
+                screenshot_dispatch_ids: vec![],
+                start_event: None,
+                end_event: None,
+            };
+            let facts = HashMap::from([(
+                2_i64,
+                DispatchPageFact {
+                    host: "shop.example.com".into(),
+                    path: "/catalog".into(),
+                    title: Some("Catalog".into()),
+                    search_term: None,
+                },
+            )]);
+            let draft = digest::build_with_page_facts(&task, &facts)
+                .ok_or_else(|| anyhow::anyhow!("missing digest for {tool_name}"))?;
+            if expects_step {
+                assert!(
+                    !draft.steps.is_empty()
+                        && draft.steps != vec!["Ran a script on the page".to_string()],
+                    "{tool_name} must yield a concrete digest step, got {:?}",
+                    draft.steps
+                );
+            } else {
+                assert_eq!(
+                    draft.steps,
+                    vec!["Ran a script on the page".to_string()],
+                    "{tool_name} should be ignored as behind-the-scenes"
+                );
+            }
+        }
         Ok(())
     }
 }

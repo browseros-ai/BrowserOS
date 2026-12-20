@@ -100,6 +100,7 @@ async fn execute(
     flow: Option<super::host::FlowRun>,
 ) -> ExecutedRun {
     let state = &actions.state;
+    let is_flow = flow.is_some();
     let host = std::sync::Arc::new(super::host::RunHost::new(
         actions.clone(),
         started,
@@ -158,7 +159,7 @@ async fn execute(
             () = cancel.cancelled() => Vec::new(),
             result = tokio::time::timeout(
                 std::time::Duration::from_secs(3),
-                state.neo.operations(&outcome.run_id),
+                state.neo.operations(outcome),
             ) => result.unwrap_or_else(|_| {
                 tracing::warn!("SDK run metadata read timed out");
                 Vec::new()
@@ -168,8 +169,18 @@ async fn execute(
         notes.extend(after_run::naming::apply(state, started, outcome).await);
     }
     host.collect(&mut operations);
+    let page_facts = if state.config.mode.is_hosted()
+        || is_flow
+        || input["code"].as_str().is_none_or(|code| {
+            crate::services::flow::compose::is_flow_script(code)
+                || browseros_mcp::tools::sensitive::source_may_hold_secrets(code)
+        }) {
+        after_run::steps::PageFactRetention::Withhold
+    } else {
+        after_run::steps::PageFactRetention::Retain
+    };
     let mut pending_steps =
-        after_run::steps::prepare(state, started, run, &operations, &dispatch_id).await;
+        after_run::steps::prepare(state, started, run, &operations, &dispatch_id, page_facts).await;
     let mut result = match outcome {
         Some(Ok(outcome)) => {
             let mut reply = outcome.reply;

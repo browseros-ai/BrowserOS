@@ -3,12 +3,22 @@
 //! called, the pages it was on, what neo did) and never page text, snapshots or screenshots. Every
 //! string goes through [`super::redact`], and the whole digest stays under the worker's size cap.
 
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
+
 use serde::Serialize;
 use serde_json::Value;
 
-use super::redact::{bare_host, cut, host_and_path, scrub_text, search_term};
+use super::redact::{
+    MAX_PAGE_TITLE_CHARS, REMOVED, bare_host, cut, host_and_path, sanitize_path_segments,
+    scrub_text, search_term,
+};
 use crate::db::{
-    audit_log::{TaskDetail, TaskStatus, TaskSummary, ToolDispatchRow},
+    audit_log::{
+        DispatchPageFact, SDK_RUN_ID_KEY, TaskDetail, TaskStatus, TaskSummary, ToolDispatchRow,
+    },
     pursue_runs::{PursueOutcome, PursueStepKind, pursue_run},
 };
 
@@ -20,7 +30,7 @@ const MAX_PAGES: usize = 20;
 const MAX_FIELDS: usize = 12;
 const MAX_NEO_STEPS: usize = 20;
 const MAX_GOAL_CHARS: usize = 300;
-const MAX_TITLE_CHARS: usize = 120;
+const MAX_TITLE_CHARS: usize = MAX_PAGE_TITLE_CHARS;
 const MAX_PAGE_LABEL: usize = 60;
 
 /// The body of `POST /v1/skills/draft`, in the worker's own field names.
@@ -93,12 +103,17 @@ pub fn ended_cleanly(summary: &TaskSummary) -> bool {
 /// empty for the caller to fill.
 #[must_use]
 pub fn build(task: &TaskDetail) -> Option<DraftRequest> {
+    build_with_page_facts(task, &HashMap::new())
+}
+
+/// The digest for a finished task enriched with private per-dispatch pre-scrubbed page facts.
+/// `request_id` is left empty for the caller to fill.
+#[must_use]
+pub fn build_with_page_facts(
+    task: &TaskDetail,
+    page_facts: &HashMap<i64, DispatchPageFact>,
+) -> Option<DraftRequest> {
     let summary = &task.summary;
-    let rows: Vec<&ToolDispatchRow> = task
-        .dispatches
-        .iter()
-        .filter(|row| row.parent_dispatch_id.is_none())
-        .collect();
     // Pages and searches also come from calls a script made, so a task done through scripts
     // still shows where it went; only their URLs and titles are read, never the script or input.
     let every_row: Vec<&ToolDispatchRow> = task.dispatches.iter().collect();
@@ -107,8 +122,10 @@ pub fn build(task: &TaskDetail) -> Option<DraftRequest> {
         .as_deref()
         .and_then(|site| bare_host(site.split('/').next().unwrap_or(site)))
         .or_else(|| {
-            rows.iter()
-                .find_map(|row| row.url.as_deref().and_then(host_and_path))
+            every_row
+                .iter()
+                .filter(|row| !BEHIND_THE_SCENES.contains(&row.tool_name.as_str()) && !failed(row))
+                .find_map(|row| row_host_and_path(row, page_facts))
                 .map(|(host, _)| host)
         })?;
     let goal_source = summary
@@ -125,10 +142,10 @@ pub fn build(task: &TaskDetail) -> Option<DraftRequest> {
         goal,
         outcome: "done",
         agent: agent_kind(&summary.slug),
-        steps: steps(&rows),
+        steps: steps(&task.dispatches, page_facts),
         neo: neo_part(&task.dispatches),
-        pages: pages(&every_row),
-        fields: fields(&every_row),
+        pages: pages(&every_row, page_facts),
+        fields: fields(&every_row, page_facts),
         site,
     };
     fit(&mut request).then_some(request)
@@ -151,7 +168,9 @@ fn agent_kind(slug: &str) -> &'static str {
 }
 
 /// Calls that only set up or check the agent's own state, never a step a person would take.
-const BEHIND_THE_SCENES: [&str; 20] = [
+/// Keep `"sdk.operation"` out of this list so `waitForURL` / `waitForLoadState` still feed
+/// `pages()` and `fields()` while emitting no step sentence of their own.
+const BEHIND_THE_SCENES: &[&str] = &[
     "browser_profiles",
     "browser_target",
     "name_session",
@@ -172,17 +191,63 @@ const BEHIND_THE_SCENES: [&str; 20] = [
     "run_skill",
     "report_task",
     "ask_human",
+    "request_human_help",
+    "await_human_help",
 ];
 
-/// What happened, one plain past-tense sentence per call, the same way the task page tells it.
-fn steps(rows: &[&ToolDispatchRow]) -> Vec<String> {
+fn is_sdk_run_parent(row: &ToolDispatchRow) -> bool {
+    row.tool_name == "run"
+        && row.parent_dispatch_id.is_none()
+        && row
+            .result_meta
+            .as_deref()
+            .and_then(|json| serde_json::from_str::<Value>(json).ok())
+            .is_some_and(|meta| {
+                meta.as_object()
+                    .is_some_and(|obj| obj.contains_key(SDK_RUN_ID_KEY))
+            })
+}
+
+fn step_text(row: &ToolDispatchRow, page_facts: &HashMap<i64, DispatchPageFact>) -> Option<String> {
+    let text = sentence(row, page_facts)?;
+    let scrubbed = scrub_text(&text, MAX_STEP_CHARS);
+    (!scrubbed.is_empty()).then_some(scrubbed)
+}
+
+/// What happened, one plain past-tense sentence per call, in chronological order.
+/// Expands children only for Playwright SDK `run` parents and suppresses such a parent only when
+/// at least one of its children produces a sentence; legacy non-SDK `run` and host-only / 0-child
+/// SDK `run` rows keep their parent sentence.
+fn steps(dispatches: &[ToolDispatchRow], page_facts: &HashMap<i64, DispatchPageFact>) -> Vec<String> {
+    let sdk_parents: HashSet<&str> = dispatches
+        .iter()
+        .filter(|row| is_sdk_run_parent(row))
+        .filter_map(|row| row.dispatch_id.as_deref())
+        .collect();
+    let expanded_sdk_parents: HashSet<&str> = dispatches
+        .iter()
+        .filter_map(|row| {
+            let parent = row.parent_dispatch_id.as_deref()?;
+            (sdk_parents.contains(parent) && step_text(row, page_facts).is_some()).then_some(parent)
+        })
+        .collect();
+
     let mut out: Vec<String> = Vec::new();
-    for row in rows {
-        let Some(sentence) = sentence(row) else {
+    for row in dispatches {
+        let include = match row.parent_dispatch_id.as_deref() {
+            None => !row
+                .dispatch_id
+                .as_deref()
+                .is_some_and(|id| expanded_sdk_parents.contains(id)),
+            Some(parent) => sdk_parents.contains(parent),
+        };
+        if !include {
+            continue;
+        }
+        let Some(sentence) = step_text(row, page_facts) else {
             continue;
         };
-        let sentence = scrub_text(&sentence, MAX_STEP_CHARS);
-        if sentence.is_empty() || out.last() == Some(&sentence) {
+        if out.last() == Some(&sentence) {
             continue;
         }
         out.push(sentence);
@@ -191,7 +256,7 @@ fn steps(rows: &[&ToolDispatchRow]) -> Vec<String> {
     out
 }
 
-fn sentence(row: &ToolDispatchRow) -> Option<String> {
+fn sentence(row: &ToolDispatchRow, page_facts: &HashMap<i64, DispatchPageFact>) -> Option<String> {
     let tool = row.tool_name.as_str();
     if BEHIND_THE_SCENES.contains(&tool) || failed(row) {
         return None;
@@ -203,9 +268,14 @@ fn sentence(row: &ToolDispatchRow) -> Option<String> {
             .map(str::trim)
             .filter(|value| !value.is_empty())
     };
-    let page = page_label(row).unwrap_or_else(|| "the page".to_string());
+    let label = page_label(row, page_facts);
+    let page = label.as_deref().unwrap_or("the page");
     Some(match tool {
-        "navigate" | "nav.goto" | "pages.newPage" => format!("Opened {page}"),
+        "navigate" | "nav.goto" => format!("Opened {page}"),
+        "pages.newPage" => format!("Opened {}", label.as_deref()?),
+        "nav.back" => format!("Went back to {page}"),
+        "nav.forward" => format!("Went forward to {page}"),
+        "nav.reload" => format!("Reloaded {page}"),
         "tabs" | "windows" | "tab_groups" => match text("action").unwrap_or("list") {
             "new" | "open" | "create" => format!("Opened {page}"),
             _ => return None,
@@ -222,8 +292,16 @@ fn sentence(row: &ToolDispatchRow) -> Option<String> {
         },
         "input.click" => format!("Clicked on {page}"),
         "input.fill" | "input.type" | "input.insertText" => format!("Typed into {page}"),
+        "input.press" => format!("Pressed a key on {page}"),
+        "input.hover" => format!("Moved to an item on {page}"),
+        "input.check" => format!("Ticked a box on {page}"),
+        "input.uncheck" => format!("Unticked a box on {page}"),
+        "input.drag" => format!("Dragged an item on {page}"),
         "input.selectOption" => format!("Picked an option on {page}"),
         "input.scroll" => format!("Scrolled {page}"),
+        "dialog.accept" => format!("Accepted a pop-up on {page}"),
+        "dialog.dismiss" => format!("Closed a pop-up on {page}"),
+        "solve_captcha" => format!("Checked for a CAPTCHA on {page}"),
         "snapshot" | "read" | "grep" | "diff" | "observe.snapshot" | "observe.diff" | "pdf" => {
             format!("Read {page}")
         }
@@ -238,17 +316,52 @@ fn sentence(row: &ToolDispatchRow) -> Option<String> {
     })
 }
 
-fn page_label(row: &ToolDispatchRow) -> Option<String> {
+fn page_label(row: &ToolDispatchRow, page_facts: &HashMap<i64, DispatchPageFact>) -> Option<String> {
+    row_title(row, page_facts, MAX_PAGE_LABEL)
+        .or_else(|| row_host_and_path(row, page_facts).map(|(host, _)| host))
+}
+
+fn row_host_and_path(
+    row: &ToolDispatchRow,
+    page_facts: &HashMap<i64, DispatchPageFact>,
+) -> Option<(String, String)> {
+    row.url.as_deref().and_then(host_and_path).or_else(|| {
+        let fact = page_facts.get(&row.id)?;
+        let host = bare_host(&fact.host)?;
+        let path = sanitize_path_segments(
+            fact.path
+                .split('/')
+                .filter(|segment| !segment.is_empty())
+                .map(Cow::Borrowed),
+        );
+        Some((host, path))
+    })
+}
+
+fn row_title(
+    row: &ToolDispatchRow,
+    page_facts: &HashMap<i64, DispatchPageFact>,
+    max: usize,
+) -> Option<String> {
+    let clean = |raw: &str| {
+        let title = scrub_text(raw, max);
+        (!title.is_empty() && title != REMOVED).then_some(title)
+    };
     row.title
         .as_deref()
-        .map(|title| scrub_text(title, MAX_PAGE_LABEL))
-        .filter(|title| !title.is_empty())
-        .or_else(|| {
-            row.url
-                .as_deref()
-                .and_then(host_and_path)
-                .map(|(host, _)| host)
-        })
+        .and_then(clean)
+        .or_else(|| page_facts.get(&row.id)?.title.as_deref().and_then(clean))
+}
+
+fn row_search_term(
+    row: &ToolDispatchRow,
+    page_facts: &HashMap<i64, DispatchPageFact>,
+) -> Option<String> {
+    row.url.as_deref().and_then(search_term).or_else(|| {
+        let raw = page_facts.get(&row.id)?.search_term.as_deref()?;
+        let term = scrub_text(raw, 200);
+        (!term.is_empty() && term != REMOVED).then_some(term)
+    })
 }
 
 /// What neo did when it took over: its goal, whether it handed the page back, and its steps
@@ -305,42 +418,41 @@ fn neo_part(dispatches: &[ToolDispatchRow]) -> Option<NeoPart> {
 }
 
 /// The distinct pages the task was on, in order, as host plus a cleaned path.
-fn pages(rows: &[&ToolDispatchRow]) -> Vec<Page> {
+fn pages(rows: &[&ToolDispatchRow], page_facts: &HashMap<i64, DispatchPageFact>) -> Vec<Page> {
     let mut out: Vec<Page> = Vec::new();
     for row in rows {
-        if BEHIND_THE_SCENES.contains(&row.tool_name.as_str()) {
+        if BEHIND_THE_SCENES.contains(&row.tool_name.as_str()) || failed(row) {
             continue;
         }
-        let Some((host, path)) = row.url.as_deref().and_then(host_and_path) else {
+        let Some((host, path)) = row_host_and_path(row, page_facts) else {
             continue;
         };
-        if out
-            .iter()
-            .any(|page| page.host == host && page.path == path)
+        let title = row_title(row, page_facts, MAX_TITLE_CHARS).unwrap_or_default();
+        if let Some(existing) = out
+            .iter_mut()
+            .find(|page| page.host == host && page.path == path)
         {
+            if existing.title.is_empty() && !title.is_empty() {
+                existing.title = title;
+            }
             continue;
         }
-        let title = row
-            .title
-            .as_deref()
-            .map(|title| scrub_text(title, MAX_TITLE_CHARS))
-            .unwrap_or_default();
-        out.push(Page { host, path, title });
         if out.len() == MAX_PAGES {
-            break;
+            continue;
         }
+        out.push(Page { host, path, title });
     }
     out
 }
 
 /// The searches the task ran, read from the search terms sites put in their own URLs.
-fn fields(rows: &[&ToolDispatchRow]) -> Vec<Field> {
+fn fields(rows: &[&ToolDispatchRow], page_facts: &HashMap<i64, DispatchPageFact>) -> Vec<Field> {
     let mut out: Vec<Field> = Vec::new();
     for row in rows {
-        if BEHIND_THE_SCENES.contains(&row.tool_name.as_str()) {
+        if BEHIND_THE_SCENES.contains(&row.tool_name.as_str()) || failed(row) {
             continue;
         }
-        let Some(term) = row.url.as_deref().and_then(search_term) else {
+        let Some(term) = row_search_term(row, page_facts) else {
             continue;
         };
         if out
@@ -411,7 +523,10 @@ fn failed(row: &ToolDispatchRow) -> bool {
     row.result_meta
         .as_deref()
         .and_then(|json| serde_json::from_str::<Value>(json).ok())
-        .is_some_and(|meta| meta.get("isError").and_then(Value::as_bool) == Some(true))
+        .is_some_and(|meta| {
+            meta.get("isError").and_then(Value::as_bool) == Some(true)
+                || meta.get("cancelled").and_then(Value::as_bool) == Some(true)
+        })
 }
 
 #[cfg(test)]
@@ -667,6 +782,463 @@ mod tests {
         );
         assert_eq!(digest.steps, vec!["Ran a script on Flipkart".to_string()]);
         assert!(!serde_json::to_string(&digest)?.contains("hunter2"));
+        Ok(())
+    }
+
+    fn sdk_parent(
+        id: i64,
+        created_at: i64,
+        dispatch_id: &str,
+        is_error: bool,
+        cancelled: bool,
+    ) -> ToolDispatchRow {
+        let mut r = row(id, "run", "", "", serde_json::json!({ "code": "[redacted]" }));
+        r.created_at = created_at;
+        r.url = None;
+        r.title = None;
+        r.dispatch_id = Some(dispatch_id.into());
+        r.result_meta = Some(
+            serde_json::json!({
+                "isError": is_error,
+                "cancelled": cancelled,
+                (SDK_RUN_ID_KEY): format!("sdk-{dispatch_id}"),
+                "contentSummary": "1 block(s)",
+            })
+            .to_string(),
+        );
+        r
+    }
+
+    fn sdk_child(
+        id: i64,
+        created_at: i64,
+        parent_dispatch_id: &str,
+        tool: &str,
+        is_error: bool,
+        cancelled: bool,
+    ) -> ToolDispatchRow {
+        let mut r = row(id, tool, "", "", serde_json::json!(["[redacted]"]));
+        r.created_at = created_at;
+        r.url = None;
+        r.title = None;
+        r.dispatch_id = Some(format!("child-{id}"));
+        r.parent_dispatch_id = Some(parent_dispatch_id.into());
+        r.result_meta = Some(
+            serde_json::json!({
+                "isError": is_error,
+                "cancelled": cancelled,
+                "siteHost": "127.0.0.1",
+            })
+            .to_string(),
+        );
+        r
+    }
+
+    fn page_fact(
+        host: &str,
+        path: &str,
+        title: Option<&str>,
+        search_term: Option<&str>,
+    ) -> DispatchPageFact {
+        DispatchPageFact {
+            host: host.into(),
+            path: path.into(),
+            title: title.map(str::to_string),
+            search_term: search_term.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn playwright_catalog_task_expands_sdk_children_with_page_facts() -> anyhow::Result<()> {
+        let dispatches = vec![
+            sdk_parent(1, 1_000, "run-1", false, false),
+            sdk_child(2, 1_050, "run-1", "pages.newPage", false, false),
+            sdk_child(3, 1_100, "run-1", "nav.goto", false, false),
+            sdk_child(4, 1_200, "run-1", "input.fill", false, false),
+            sdk_child(5, 1_300, "run-1", "input.press", false, false),
+            // waitForURL arrives as `sdk.operation` with empty title and search term.
+            sdk_child(6, 1_350, "run-1", "sdk.operation", false, false),
+            sdk_child(7, 1_400, "run-1", "input.click", false, true),
+            sdk_parent(8, 2_000, "run-2", false, false),
+            sdk_child(9, 2_100, "run-2", "read", false, false),
+            sdk_child(10, 2_200, "run-2", "input.click", false, false),
+            sdk_child(11, 2_300, "run-2", "read", false, false),
+            sdk_child(12, 2_400, "run-2", "pages.close", false, false),
+        ];
+
+        // Deliberately include raw personal data in one stored fact to verify defensive
+        // re-scrubbing in `digest.rs`.
+        let facts = HashMap::from([
+            (
+                3,
+                page_fact(
+                    "127.0.0.1",
+                    "/catalog",
+                    Some("Books Catalog | Order 4111 1111 1111 1111"),
+                    None,
+                ),
+            ),
+            (4, page_fact("127.0.0.1", "/catalog", Some("Books Catalog"), None)),
+            (5, page_fact("127.0.0.1", "/catalog", Some("Books Catalog"), None)),
+            (
+                6,
+                page_fact("127.0.0.1", "/catalog/search", None, Some("Navigation")),
+            ),
+            (
+                7,
+                page_fact(
+                    "127.0.0.1",
+                    "/catalog/cancelled-only",
+                    Some("Cancelled Page"),
+                    Some("cancelled-query"),
+                ),
+            ),
+            (
+                9,
+                page_fact(
+                    "127.0.0.1",
+                    "/catalog/search",
+                    Some("Search Results"),
+                    Some("jane@example.com"),
+                ),
+            ),
+            (
+                10,
+                page_fact(
+                    "127.0.0.1",
+                    "/catalog/books/987654",
+                    Some("jane.doe@example.com"),
+                    None,
+                ),
+            ),
+            (
+                11,
+                page_fact(
+                    "127.0.0.1",
+                    "/catalog/books/{id}",
+                    Some("Book Detail"),
+                    None,
+                ),
+            ),
+            (
+                12,
+                page_fact("127.0.0.1", "/catalog/closed-only", Some("Closed"), None),
+            ),
+        ]);
+
+        let mut detail = task(dispatches);
+        detail.summary.site = None;
+        detail.summary.task_summary = Some("Search catalog for Navigation books".into());
+
+        let draft = build_with_page_facts(&detail, &facts)
+            .ok_or_else(|| anyhow::anyhow!("missing Playwright digest"))?;
+        let body = serde_json::to_string(&draft)?;
+
+        assert_eq!(draft.site, "127.0.0.1");
+        assert_eq!(
+            draft.steps,
+            vec![
+                "Opened Books Catalog | Order [removed]",
+                "Typed into Books Catalog",
+                "Pressed a key on Books Catalog",
+                "Read Search Results",
+                "Clicked on 127.0.0.1",
+                "Read Book Detail",
+            ]
+        );
+        assert_eq!(
+            draft.pages,
+            vec![
+                Page {
+                    host: "127.0.0.1".into(),
+                    path: "/catalog".into(),
+                    title: "Books Catalog | Order [removed]".into(),
+                },
+                Page {
+                    host: "127.0.0.1".into(),
+                    path: "/catalog/search".into(),
+                    title: "Search Results".into(),
+                },
+                Page {
+                    host: "127.0.0.1".into(),
+                    path: "/catalog/books/{id}".into(),
+                    title: "Book Detail".into(),
+                },
+            ]
+        );
+        assert_eq!(
+            draft.fields,
+            vec![Field {
+                label: "Search".into(),
+                kind: "search",
+                value: Some("Navigation".into()),
+            }]
+        );
+        for leaked in [
+            "4111",
+            "jane",
+            "example.com",
+            "987654",
+            "cancelled-only",
+            "cancelled-query",
+            "closed-only",
+        ] {
+            assert!(!body.contains(leaked), "{leaked} leaked: {body}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn all_added_sdk_verbs_and_help_tools_are_handled() -> anyhow::Result<()> {
+        let mut dispatches = vec![sdk_parent(1, 1_000, "run-1", false, false)];
+        let verbs = [
+            ("nav.back", "Went back to Catalog"),
+            ("nav.forward", "Went forward to Catalog"),
+            ("nav.reload", "Reloaded Catalog"),
+            ("input.press", "Pressed a key on Catalog"),
+            ("input.hover", "Moved to an item on Catalog"),
+            ("input.check", "Ticked a box on Catalog"),
+            ("input.uncheck", "Unticked a box on Catalog"),
+            ("input.drag", "Dragged an item on Catalog"),
+            ("dialog.accept", "Accepted a pop-up on Catalog"),
+            ("dialog.dismiss", "Closed a pop-up on Catalog"),
+            ("solve_captcha", "Checked for a CAPTCHA on Catalog"),
+        ];
+        let mut facts = HashMap::new();
+        for (idx, (tool, _)) in verbs.iter().enumerate() {
+            let id = i64::try_from(idx + 2)?;
+            dispatches.push(sdk_child(id, 1_000 + id * 10, "run-1", tool, false, false));
+            facts.insert(
+                id,
+                page_fact("shop.example.com", "/catalog", Some("Catalog"), None),
+            );
+        }
+        for (offset, tool) in ["request_human_help", "await_human_help"].iter().enumerate() {
+            let id = i64::try_from(verbs.len() + 2 + offset)?;
+            dispatches.push(sdk_child(id, 2_000 + id * 10, "run-1", tool, false, false));
+            facts.insert(
+                id,
+                page_fact(
+                    "shop.example.com",
+                    "/help-only",
+                    Some("Help"),
+                    Some("ignored-help-search"),
+                ),
+            );
+        }
+
+        let mut detail = task(dispatches);
+        detail.summary.site = Some("shop.example.com".into());
+        let draft = build_with_page_facts(&detail, &facts)
+            .ok_or_else(|| anyhow::anyhow!("missing digest"))?;
+        let expected_steps: Vec<String> = verbs
+            .iter()
+            .map(|(_, expected)| (*expected).to_string())
+            .collect();
+        assert_eq!(draft.steps, expected_steps);
+        assert_eq!(draft.pages.len(), 1);
+        assert_eq!(draft.pages[0].path, "/catalog");
+        assert!(draft.fields.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn host_only_and_failed_or_zero_child_sdk_runs_keep_fallback_behavior() -> anyhow::Result<()> {
+        let ok_zero_child = sdk_parent(1, 1_000, "run-empty", false, false);
+        let ok_behind_scenes_only = sdk_parent(2, 2_000, "run-bts", false, false);
+        let bts_child = sdk_child(3, 2_100, "run-bts", "screenshot", false, false);
+        let failed_zero_child = sdk_parent(4, 3_000, "run-failed", true, false);
+        let cancelled_zero_child = sdk_parent(5, 4_000, "run-cancelled", false, true);
+
+        let mut detail = task(vec![
+            ok_zero_child,
+            ok_behind_scenes_only,
+            bts_child,
+            failed_zero_child,
+            cancelled_zero_child,
+        ]);
+        detail.summary.site = Some("shop.example.com".into());
+
+        let draft = build(&detail).ok_or_else(|| anyhow::anyhow!("missing fallback digest"))?;
+        assert_eq!(draft.steps, vec!["Ran a script on the page".to_string()]);
+        assert!(draft.pages.is_empty());
+
+        let mut only_failed = task(vec![sdk_parent(10, 1_000, "run-fail", true, false)]);
+        only_failed.summary.site = Some("shop.example.com".into());
+        let failed_draft =
+            build(&only_failed).ok_or_else(|| anyhow::anyhow!("missing host-only digest"))?;
+        assert!(failed_draft.steps.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn neo_pursue_inside_sdk_run_interleaves_chronologically_and_keeps_neo_part()
+    -> anyhow::Result<()> {
+        let mut pursue_child = sdk_child(3, 1_200, "run-1", "pursue", false, false);
+        pursue_child.duration_ms = Some(3_000);
+        pursue_child.result_meta = Some(
+            serde_json::json!({
+                "isError": false,
+                "cancelled": false,
+                "outcome": "completed",
+            })
+            .to_string(),
+        );
+
+        let mut pursue_click = row(
+            4,
+            "act",
+            "http://127.0.0.1:4173/catalog",
+            "Books Catalog",
+            serde_json::json!({ "kind": "click" }),
+        );
+        pursue_click.created_at = 1_500;
+
+        let mut pursue_select = row(
+            5,
+            "act",
+            "http://127.0.0.1:4173/catalog/search?q=Navigation",
+            "Search Results",
+            serde_json::json!({ "kind": "select", "value": "Navigation" }),
+        );
+        pursue_select.created_at = 2_000;
+
+        let dispatches = vec![
+            sdk_parent(1, 1_000, "run-1", false, false),
+            sdk_child(2, 1_100, "run-1", "nav.goto", false, false),
+            pursue_child,
+            pursue_click,
+            pursue_select,
+            sdk_child(6, 4_500, "run-1", "read", false, false),
+        ];
+        let facts = HashMap::from([
+            (
+                2,
+                page_fact("127.0.0.1", "/catalog", Some("Books Catalog"), None),
+            ),
+            (
+                6,
+                page_fact(
+                    "127.0.0.1",
+                    "/catalog/books/{id}",
+                    Some("Book Detail"),
+                    None,
+                ),
+            ),
+        ]);
+
+        let mut detail = task(dispatches);
+        detail.summary.site = Some("127.0.0.1".into());
+        let draft = build_with_page_facts(&detail, &facts)
+            .ok_or_else(|| anyhow::anyhow!("missing pursue-in-sdk digest"))?;
+
+        assert_eq!(
+            draft.steps,
+            vec![
+                "Opened Books Catalog",
+                "neo took over the clicking",
+                "Clicked on Books Catalog",
+                "Picked an option on Search Results",
+                "Read Book Detail",
+            ]
+        );
+        assert_eq!(
+            draft.neo,
+            Some(NeoPart {
+                goal: String::new(),
+                handed_back: false,
+                done_steps: vec!["Clicked".into(), "Picked Navigation".into()],
+            })
+        );
+        let paths: Vec<&str> = draft.pages.iter().map(|page| page.path.as_str()).collect();
+        assert_eq!(paths, vec!["/catalog", "/catalog/search", "/catalog/books/{id}"]);
+        assert_eq!(
+            draft.fields.first().and_then(|field| field.value.as_deref()),
+            Some("Navigation")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_pursue_digest_behavior_is_preserved() -> anyhow::Result<()> {
+        let mut open = row(
+            1,
+            "navigate",
+            "https://www.flipkart.com/",
+            "Flipkart",
+            serde_json::json!({ "url": "https://www.flipkart.com/" }),
+        );
+        open.created_at = 1_000;
+
+        let mut pursue = row(
+            2,
+            "pursue",
+            "https://www.flipkart.com/",
+            "Flipkart",
+            serde_json::json!({ "goal": "Find phones under 30000" }),
+        );
+        pursue.created_at = 1_100;
+        pursue.duration_ms = Some(5_000);
+        pursue.result_meta = Some(
+            serde_json::json!({
+                "isError": false,
+                "cancelled": false,
+                "outcome": "handed_back",
+            })
+            .to_string(),
+        );
+
+        let mut click = row(
+            3,
+            "act",
+            "https://www.flipkart.com/",
+            "Flipkart",
+            serde_json::json!({ "kind": "click" }),
+        );
+        click.created_at = 1_500;
+
+        let mut select = row(
+            4,
+            "act",
+            "https://www.flipkart.com/search?q=phones",
+            "Mobiles",
+            serde_json::json!({ "kind": "select", "value": "Popular" }),
+        );
+        select.created_at = 2_500;
+
+        let mut read = row(
+            5,
+            "read",
+            "https://www.flipkart.com/search?q=phones",
+            "Mobiles",
+            serde_json::json!({}),
+        );
+        read.created_at = 7_000;
+
+        let draft = build(&task(vec![open, pursue, click, select, read]))
+            .ok_or_else(|| anyhow::anyhow!("missing catalog pursue digest"))?;
+        assert_eq!(
+            draft.steps,
+            vec![
+                "Opened Flipkart",
+                "neo took over the clicking: \"Find phones under 30000\"",
+                "Clicked on Flipkart",
+                "Picked an option on Mobiles",
+                "Read Mobiles",
+            ]
+        );
+        assert_eq!(
+            draft.neo,
+            Some(NeoPart {
+                goal: "Find phones under 30000".into(),
+                handed_back: true,
+                done_steps: vec!["Clicked".into(), "Picked Popular".into()],
+            })
+        );
+        assert_eq!(
+            draft.fields.first().and_then(|field| field.value.as_deref()),
+            Some("phones")
+        );
         Ok(())
     }
 }

@@ -1,3 +1,8 @@
+#[path = "support/fake_decisions.rs"]
+mod fake_decisions;
+#[path = "support/fake_gateway.rs"]
+mod fake_gateway;
+
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -7,15 +12,22 @@ use claw_server::{
     AppState, build_router,
     config::Config,
     db::{
-        audit_log::{RecordToolDispatchInput, bounded_args_json, result_meta},
+        audit_log::{DispatchPageFact, RecordToolDispatchInput, bounded_args_json, result_meta},
         skills::RunMode,
     },
     ids::DispatchId,
-    services::skills::{CreateSkill, SkillOrigin},
+    services::{
+        audit::AuditEvent,
+        billing::{Billing, Secret},
+        decisions::Decisions,
+        skill_draft::redact::sanitize_page,
+        skills::{CreateSkill, SkillOrigin},
+    },
 };
 use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
 struct TestApp {
@@ -1060,5 +1072,407 @@ async fn editing_a_task_skill_keeps_its_summary_and_inputs() -> anyhow::Result<(
         "{body}"
     );
     assert_eq!(body.matches("## Inputs").count(), 1, "{body}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn playwright_catalog_skill_draft_retains_steps_pages_and_search_without_exposing_session_detail()
+-> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("browserclaw");
+    let config = Arc::new(Config {
+        server_port: 9200,
+        cdp_port: 49361,
+        proxy_port: None,
+        resources_dir: dir.path().join("resources"),
+        browserclaw_dir: root.clone(),
+        session_idle: Duration::from_secs(300),
+        session_complete_idle: Duration::from_secs(300),
+        mcp_transport_idle: Duration::from_secs(300),
+        session_retention: Duration::from_secs(7_200),
+        session_sweep_interval: Duration::from_secs(60),
+        replay_retention_days: 7,
+        dev_mode: false,
+        native: Default::default(),
+        mode: Default::default(),
+        behavior: claw_server::config::Behavior {
+            playwright_run: true,
+            ..Default::default()
+        },
+        behavior_ignored: Vec::new(),
+    });
+    let mut state = AppState::new_with_home(config, dir.path().join("home")).await?;
+    let gateway = fake_gateway::FakeGateway::start().await?;
+    gateway.set_plan(Some(fake_gateway::FakeGateway::active_plan()));
+    let billing = Arc::new(
+        Billing::open(Some(gateway.config()?), root, CancellationToken::new()).await,
+    );
+    billing
+        .activate(Secret::new(fake_gateway::KEY.to_string()), None)
+        .await
+        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    state.billing = billing;
+    let decisions = fake_decisions::FakeDecisions::start().await?;
+    state.decisions = Arc::new(Decisions::new(Some(decisions.url()?)));
+    state.sync_ultrafast_with_plan().await;
+    let router = build_router(state.clone());
+
+    let session_id = "pw-catalog-sess";
+    state
+        .audit_log
+        .record_session_start(
+            session_id,
+            "convo-pw",
+            "claude-code",
+            "Claude Code",
+            "claude-code",
+            "1",
+        )
+        .await?;
+    let base = fake_gateway::now_ms();
+
+    let sdk_parent_event = |dispatch_id: &DispatchId, created_at: i64, sdk_run_id: &str| {
+        AuditEvent::without_preview(RecordToolDispatchInput {
+            agent_id: "convo-pw".to_string(),
+            slug: "claude-code".to_string(),
+            agent_label: "Claude Code".to_string(),
+            session_id: session_id.to_string(),
+            tool_name: "run".to_string(),
+            page_id: None,
+            tab_id: None,
+            target_id: None,
+            url: None,
+            title: None,
+            args_json: json!({ "code": "[redacted]" }).to_string(),
+            result_meta: json!({
+                "isError": false,
+                "cancelled": false,
+                "sdkRunId": sdk_run_id,
+                "contentSummary": "1 block(s)",
+            })
+            .to_string(),
+            duration_ms: 80,
+            created_at: Some(created_at),
+            dispatch_id: dispatch_id.clone(),
+            parent_dispatch_id: None,
+            tool_input_token_estimate: 10,
+            tool_output_token_estimate: 10,
+            token_estimator_version: 1,
+        })
+    };
+
+    let sdk_child_event = |parent: &DispatchId,
+                           created_at: i64,
+                           tool_name: &str,
+                           site_host: Option<&str>,
+                           fact: Option<DispatchPageFact>| {
+        let event = AuditEvent::without_preview(RecordToolDispatchInput {
+            agent_id: "convo-pw".to_string(),
+            slug: "claude-code".to_string(),
+            agent_label: "Claude Code".to_string(),
+            session_id: session_id.to_string(),
+            tool_name: tool_name.to_string(),
+            page_id: None,
+            tab_id: Some(77),
+            target_id: None,
+            url: None,
+            title: None,
+            args_json: json!(["[redacted]"]).to_string(),
+            result_meta: json!({
+                "isError": false,
+                "cancelled": false,
+                "siteHost": site_host,
+            })
+            .to_string(),
+            duration_ms: 15,
+            created_at: Some(created_at),
+            dispatch_id: DispatchId::new(),
+            parent_dispatch_id: Some(parent.clone()),
+            tool_input_token_estimate: 0,
+            tool_output_token_estimate: 0,
+            token_estimator_version: 1,
+        });
+        match fact {
+            Some(fact) => event.with_page_fact(fact),
+            None => event,
+        }
+    };
+
+    let scrubbed = |url: &str, title: Option<&str>| -> anyhow::Result<DispatchPageFact> {
+        let page =
+            sanitize_page(url, title).ok_or_else(|| anyhow::anyhow!("rejected url {url}"))?;
+        Ok(DispatchPageFact {
+            host: page.host,
+            path: page.path,
+            title: page.title,
+            search_term: page.search_term,
+        })
+    };
+
+    let run_one = DispatchId::new();
+    state
+        .audit_worker
+        .submit(sdk_parent_event(&run_one, base + 10, "sdk-run-1"))
+        .await?;
+    state
+        .audit_worker
+        .submit(sdk_child_event(&run_one, base + 20, "pages.newPage", None, None))
+        .await?;
+    state
+        .audit_worker
+        .submit(sdk_child_event(
+            &run_one,
+            base + 30,
+            "nav.goto",
+            Some("127.0.0.1"),
+            Some(scrubbed(
+                "http://user:secret@127.0.0.1:4173/catalog?session=tok_abc123456789xyz012#secret-frag",
+                Some("Books Catalog | Order 4111 1111 1111 1111"),
+            )?),
+        ))
+        .await?;
+    state
+        .audit_worker
+        .submit(sdk_child_event(
+            &run_one,
+            base + 40,
+            "input.fill",
+            Some("127.0.0.1"),
+            Some(scrubbed(
+                "http://127.0.0.1:4173/catalog",
+                Some("Books Catalog"),
+            )?),
+        ))
+        .await?;
+    state
+        .audit_worker
+        .submit(sdk_child_event(
+            &run_one,
+            base + 50,
+            "input.press",
+            Some("127.0.0.1"),
+            Some(scrubbed(
+                "http://127.0.0.1:4173/catalog/search?q=Navigation&email=jane%40example.com",
+                Some("Search Results - jane@example.com"),
+            )?),
+        ))
+        .await?;
+    state
+        .audit_worker
+        .submit(sdk_child_event(
+            &run_one,
+            base + 60,
+            "sdk.operation",
+            Some("127.0.0.1"),
+            Some(scrubbed(
+                "http://127.0.0.1:4173/catalog/search?q=Navigation",
+                None,
+            )?),
+        ))
+        .await?;
+
+    let run_two = DispatchId::new();
+    state
+        .audit_worker
+        .submit(sdk_parent_event(&run_two, base + 100, "sdk-run-2"))
+        .await?;
+    state
+        .audit_worker
+        .submit(sdk_child_event(
+            &run_two,
+            base + 110,
+            "input.click",
+            Some("127.0.0.1"),
+            Some(scrubbed(
+                "http://127.0.0.1:4173/catalog/books/itm9876543?token=a1b2c3d4e5f6g7h8i9j0",
+                Some("Book Detail"),
+            )?),
+        ))
+        .await?;
+    state
+        .audit_worker
+        .submit(sdk_child_event(
+            &run_two,
+            base + 120,
+            "read",
+            Some("127.0.0.1"),
+            Some(scrubbed(
+                "http://127.0.0.1:4173/catalog/books/itm9876543",
+                Some("Book Detail"),
+            )?),
+        ))
+        .await?;
+    state
+        .audit_worker
+        .submit(sdk_child_event(
+            &run_two,
+            base + 130,
+            "input.fill",
+            None,
+            None,
+        ))
+        .await?;
+    state
+        .audit_worker
+        .submit(sdk_child_event(
+            &run_two,
+            base + 140,
+            "pages.close",
+            Some("127.0.0.1"),
+            None,
+        ))
+        .await?;
+
+    state.audit_worker.flush_session(session_id).await?;
+    state
+        .audit_log
+        .set_task_summary(session_id, "Search local book catalog")
+        .await?;
+    state
+        .audit_log
+        .record_session_end(session_id, "closed", None)
+        .await?;
+
+    decisions.script(
+        "/v1/skills/draft",
+        200,
+        json!({
+            "draft": {
+                "name": "catalog-book-search",
+                "title": "Search the local book catalog",
+                "description": "Searches the book catalog for a topic and opens a matching book.",
+                "site": "127.0.0.1",
+                "steps": [
+                    "Open the catalog and search for {query}.",
+                    "Open a matching book and read its details."
+                ],
+                "inputs": [{
+                    "name": "query",
+                    "label": "Search topic",
+                    "example": "Navigation",
+                    "kind": "text"
+                }],
+                "notes": [],
+                "effects": "read",
+                "confidence": "high"
+            }
+        }),
+    );
+
+    let (status, drafted) = request(
+        &router,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/skill-draft"),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{drafted}");
+    assert_eq!(drafted["status"], "ready", "{drafted}");
+    assert_eq!(drafted["draft"]["site"], "127.0.0.1");
+    assert_eq!(drafted["draft"]["name"], "catalog-book-search");
+
+    let logged = decisions.requests();
+    assert_eq!(logged.len(), 1);
+    assert_eq!(logged[0].path, "/v1/skills/draft");
+    let sent = &logged[0].body;
+    assert_eq!(sent["site"], "127.0.0.1");
+    assert_eq!(
+        sent["steps"],
+        json!([
+            "Opened Books Catalog | Order [removed]",
+            "Typed into Books Catalog",
+            "Pressed a key on Search Results - [removed]",
+            "Clicked on Book Detail",
+            "Read Book Detail",
+            "Typed into the page",
+        ])
+    );
+    assert_eq!(
+        sent["pages"],
+        json!([
+            {
+                "host": "127.0.0.1",
+                "path": "/catalog",
+                "title": "Books Catalog | Order [removed]",
+            },
+            {
+                "host": "127.0.0.1",
+                "path": "/catalog/search",
+                "title": "Search Results - [removed]",
+            },
+            {
+                "host": "127.0.0.1",
+                "path": "/catalog/books/{id}",
+                "title": "Book Detail",
+            },
+        ])
+    );
+    assert_eq!(
+        sent["fields"],
+        json!([{
+            "label": "Search",
+            "kind": "search",
+            "value": "Navigation",
+        }])
+    );
+    let mut sent_without_id = sent.clone();
+    if let Some(obj) = sent_without_id.as_object_mut() {
+        obj.remove("requestId");
+    }
+    let sent_text = sent_without_id.to_string();
+    for leaked in [
+        "secret",
+        "tok_abc",
+        "4111",
+        "jane",
+        "example.com",
+        "itm9876543",
+        "a1b2c3",
+        "secret-frag",
+        "user",
+        "await page.",
+    ] {
+        assert!(!sent_text.contains(leaked), "{leaked} leaked: {sent_text}");
+    }
+
+    let (status, detail) = request(
+        &router,
+        "GET",
+        &format!("/api/v1/sessions/{session_id}"),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    let dispatches = detail["dispatches"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("missing dispatches array"))?;
+    assert_eq!(dispatches.len(), 11);
+    for row in dispatches {
+        assert!(row["url"].is_null(), "url exposed on wire: {row}");
+        assert!(row["title"].is_null(), "title exposed on wire: {row}");
+        if row["parentDispatchId"].is_null() {
+            assert_eq!(row["toolName"], "run");
+            assert_eq!(row["argsJson"].as_str(), Some(r#"{"code":"[redacted]"}"#));
+        } else {
+            assert_eq!(row["argsJson"].as_str(), Some(r#"["[redacted]"]"#));
+        }
+    }
+    let detail_text = detail.to_string();
+    for withheld in [
+        "/catalog",
+        "Books Catalog",
+        "Search Results",
+        "Book Detail",
+        "Navigation",
+        "secret",
+        "jane",
+        "itm9876543",
+    ] {
+        assert!(
+            !detail_text.contains(withheld),
+            "{withheld} exposed in session detail: {detail_text}"
+        );
+    }
+
     Ok(())
 }
