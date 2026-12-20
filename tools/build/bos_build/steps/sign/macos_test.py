@@ -1292,6 +1292,16 @@ class VerifySignatureComponentTest(unittest.TestCase):
                 )
             )
 
+    def test_rejects_unlisted_link_outside_app(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app_path, rg = self._build_app(tmp)
+            outside = Path(tmp) / "other"
+            outside.write_bytes(b"\xcf\xfa\xed\xfe")
+            (rg.parent / "additional_helper").symlink_to(outside)
+            with mock.patch.object(macos_module, "run_command", _fake_run_command([])):
+                with self.assertRaises(RuntimeError):
+                    verify_signature(app_path)
+
 
 class HelperEntitlementsSigningTest(unittest.TestCase):
     HELPER_ENTITLEMENTS = {

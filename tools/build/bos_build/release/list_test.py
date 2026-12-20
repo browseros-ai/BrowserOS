@@ -116,7 +116,9 @@ class DetailViewTest(unittest.TestCase):
         ) as fetch:
             ListModule().execute(ctx)
 
-        fetch.assert_called_once_with("0.31.0", ctx.env, "browserclaw")
+        fetch.assert_called_once_with(
+            "0.31.0", ctx.env, "browserclaw", omit_unsafe_urls=True
+        )
 
 
 if __name__ == "__main__":

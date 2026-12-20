@@ -13,8 +13,9 @@ from typing import Callable, List, Optional, Sequence
 
 from ...lib.env import EnvConfig
 from ...lib.paths import get_package_root
-from ...lib.r2 import get_r2_client
+from ...lib.r2 import get_r2_client, require_https_release_url
 from ...lib.utils import log_error, log_info, log_success, log_warning
+from ..common import ReleaseSession
 from .render import (
     SPARKLE_NS,
     extract_appcast_item_count,
@@ -205,8 +206,9 @@ def _default_http_head(url: str) -> int:
     import requests
 
     try:
-        return requests.head(url, timeout=30, allow_redirects=True).status_code
-    except requests.RequestException as e:
+        with ReleaseSession() as session:
+            return session.head(url, timeout=30, allow_redirects=True).status_code
+    except (requests.RequestException, ValueError) as e:
         log_error(f"HEAD {url} failed: {e}")
         return 0
 
@@ -550,6 +552,11 @@ class FeedPublisher:
             return True
 
         for url in extract_enclosure_urls(content):
+            try:
+                require_https_release_url(url)
+            except ValueError as exc:
+                log_error(f"{spec.key}: {exc}")
+                return False
             status = self.http_head(url)
             if status != 200:
                 log_error(

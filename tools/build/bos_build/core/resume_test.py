@@ -6,15 +6,17 @@ import os
 import subprocess
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
 from .context import Context
-from .planner import validate_package_inputs
+from .planner import load_profile, plan_runs, validate_package_inputs
 from .products import get_product_descriptor
 from .resume import (
     ResumeValidationError,
     _context_for_arch,
+    attach_resume_state,
     checkpoint_path,
     make_resume_state,
     validate_resume_before_execution,
@@ -246,15 +248,80 @@ class ResumeCheckpointTest(unittest.TestCase):
             with self.assertRaisesRegex(ResumeValidationError, "signed_app checksum"):
                 validate_resume_before_execution(runs)
 
+    def test_resume_checks_last_resource_copy_and_both_architecture_inputs(self):
+        plan = (
+            ("arm64", ("patches", "resources", "compile", "sign_macos")),
+            ("x64", ("resources", "compile", "sign_macos")),
+            ("universal", ("merge_universal", "sign_macos", "upload")),
+        )
+        destination = "chrome/browser/browseros/server/resources"
+        operations = []
+        inputs = []
+        for arch in ("arm64", "x64"):
+            source = f"resources/binaries/darwin-{arch}/resources"
+            server = self.browseros.root / source / "bin/browseros_server"
+            server.parent.mkdir(parents=True)
+            server.write_text(arch)
+            inputs.append(server)
+            operations.append({
+                "source": source,
+                "destination": destination,
+                "arch": [arch],
+                "managed": True,
+                "required": True,
+                "clear_destination": True,
+            })
+        self.browseros.write_copy_config({"copy_operations": operations})
+        patched = self.chromium.add_file("patched.cc", "original")
+        self.chromium.add_file(f"{destination}/previous", "pre-copy tree")
+        base = self._release_context("browseros", plan, "merge_universal")
+        apps = []
+        for arch, steps in plan:
+            ctx = _context_for_arch(base, arch)
+            self._record_mac_inputs(ctx, steps)
+            apps.append(ctx.get_app_path())
+        live = self.chromium.src / destination / "bin/browseros_server"
+        self.assertEqual(live.read_text(), "x64")
+        for start in ("merge_universal", "upload"):
+            with self.subTest(start=start):
+                ctx = self._release_context("browseros", plan, start)
+                merge = _context_for_arch(ctx, "universal")
+                runs = [(merge, (start,))]
+                validate_resume_before_execution(runs)
+                for path, error in (
+                    (live, "x64/resources: managed_resource checksum"),
+                    (inputs[0], "arm64/resources: resource_input checksum"),
+                    (inputs[1], "x64/resources: resource_input checksum"),
+                    (apps[0], "arm64/sign_macos: signed_app checksum"),
+                    (apps[1], "x64/sign_macos: signed_app checksum"),
+                    (patched, "Chromium mutation digest mismatch"),
+                ):
+                    with self.subTest(path=path):
+                        original = path.read_bytes()
+                        path.write_bytes(b"tampered")
+                        with self.assertRaisesRegex(ResumeValidationError, error):
+                            validate_resume_before_execution(runs)
+                        path.write_bytes(original)
+        path = checkpoint_path(_context_for_arch(base, "x64"), "resources")
+        document = json.loads(path.read_text())
+        document["snapshots"] = []
+        path.write_text(json.dumps(document))
+        with self.assertRaisesRegex(ResumeValidationError, "resource"):
+            validate_resume_before_execution(runs)
+
     def _record_mac_inputs(self, ctx, steps):
         app = ctx.get_app_path()
         app.parent.mkdir(parents=True, exist_ok=True)
         for step in steps:
-            if step == "compile":
+            if step == "upload":
+                break
+            if step == "resources":
+                get_step(step)().execute(ctx)
+            if step in ("compile", "merge_universal"):
                 app.write_bytes(b"compiled")
                 ctx.artifact_registry.add("built_app", app)
             if step == "sign_macos":
-                app.write_bytes(b"signed")
+                app.write_text(f"signed {ctx.architecture}")
                 ctx.artifact_registry.add("signed_app", app)
             write_step_checkpoint(ctx, get_step(step)(), steps)
 
@@ -345,6 +412,61 @@ class ResumeCheckpointTest(unittest.TestCase):
 
         with self.assertRaisesRegex(ResumeValidationError, "exact component pins"):
             validate_resume_before_execution([(resumed, ("sign_macos",))])
+
+    def test_fresh_universal_release_requires_exact_pins_before_arm64(self):
+        profile = Path(__file__).parents[1] / "profiles/release-ci.yaml"
+        switches = replace(load_profile(profile).switches, architectures=("universal",))
+        plan = plan_runs(switches, "macos")
+        runs = [
+            (
+                Context(
+                    root_dir=self.browseros.root,
+                    chromium_src=self.chromium.src,
+                    architecture=arch,
+                    plan_architectures=switches.architectures,
+                    build_type="release",
+                ),
+                steps,
+            )
+            for arch, steps in plan
+        ]
+        for override in (
+            {"BROWSEROS_SERVER_RESOURCE_VERSION": ""},
+            {"BUNDLED_PRODUCT_EXTENSION_VERSION": "1.2.3"},
+            {"ONBOARDING_RESOURCE_VERSION": "latest"},
+        ):
+            with self.subTest(override=override), mock.patch.dict(os.environ, override):
+                attach_resume_state(runs, plan, resume_from=None, strict=False)
+                with self.assertRaises(ResumeValidationError):
+                    validate_resume_before_execution(runs)
+
+        attach_resume_state(runs, plan, resume_from=None, strict=False)
+        validate_resume_before_execution(runs)
+        for ctx, _steps in runs:
+            self.assertTrue(ctx.resume_state.enabled)
+            self.assertEqual(
+                ctx.resume_state.candidate["resources"]["component_versions"],
+                {"server": "0.0.138", "agent": "0.0.132.0", "app-onboard": "0.0.36"},
+            )
+        with self.assertRaisesRegex(ResumeValidationError, "checkpoint"):
+            validate_universal_inputs(runs[-1][0], ("arm64", "x64"))
+
+    def test_upload_resume_rejects_mistyped_sparkle_metadata(self):
+        steps = ("sparkle_sign", "upload")
+        plan = (("x64", steps),)
+        ctx = self._context("upload", plan)
+        filename = ctx.get_artifact_name("dmg")
+        ctx.artifact_registry.add("sparkle_signatures", {filename: ("signature", 5)})
+        write_step_checkpoint(ctx, get_step("sparkle_sign")(), steps)
+        path = checkpoint_path(ctx, "sparkle_sign")
+        document = json.loads(path.read_text())
+        for pair in ([None, 5], ["signature", 5.1]):
+            with self.subTest(pair=pair):
+                document["registry"][0]["value"][filename] = pair
+                path.write_text(json.dumps(document))
+                resumed = self._context("upload", plan)
+                with self.assertRaisesRegex(ResumeValidationError, "Sparkle"):
+                    validate_resume_before_execution([(resumed, ("upload",))])
 
     def test_sliced_resume_checkpoint_records_full_plan(self):
         plan = (("x64", ("compile", "sign_macos", "package")),)

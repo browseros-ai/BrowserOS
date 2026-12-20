@@ -4,12 +4,19 @@
 import re
 import subprocess
 from datetime import datetime
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import requests
 
 from ..lib.env import EnvConfig
 from ..lib.utils import log_warning
 from ..core.products import ProductDescriptor, default_product_descriptor
-from ..lib.r2 import get_release_json, get_r2_client, BOTO3_AVAILABLE
+from ..lib.r2 import (
+    BOTO3_AVAILABLE,
+    get_r2_client,
+    get_release_json,
+    require_https_release_url,
+)
 from ..patchkit.checkout import require_patches_sha
 
 PLATFORMS = ["macos", "win", "linux"]
@@ -25,6 +32,14 @@ _PROVENANCE_FIELDS = (
     "workflow_run_id",
     "workflow_run_attempt",
 )
+
+
+class ReleaseSession(requests.Session):
+    """Validate the prepared URL before each request, including redirects."""
+
+    def get_adapter(self, url):
+        require_https_release_url(url)
+        return super().get_adapter(url)
 
 
 def selected_release_platforms(platforms: str) -> Tuple[str, ...]:
@@ -146,6 +161,7 @@ def validate_release_metadata(
                     f"{platform} release metadata artifact {key!r} "
                     "must include filename and url"
                 )
+            require_https_release_url(artifact["url"])
 
         selected[platform] = release
 
@@ -177,15 +193,22 @@ def get_download_path_mapping(
 
 
 def fetch_all_release_metadata(
-    version: str, env: Optional[EnvConfig] = None, product_id: str = "browseros"
+    version: str,
+    env: Optional[EnvConfig] = None,
+    product_id: str = "browseros",
+    *,
+    platforms: Sequence[str] = tuple(PLATFORMS),
+    omit_unsafe_urls: bool = False,
 ) -> Dict[str, Dict]:
-    """Fetch release.json from all platforms for a version"""
+    """Read only the selected platforms' receipts for a version."""
     if env is None:
         env = EnvConfig()
 
     metadata = {}
-    for platform in PLATFORMS:
-        release_data = get_release_json(version, platform, env, product_id)
+    for platform in platforms:
+        release_data = get_release_json(
+            version, platform, env, product_id, omit_unsafe_urls=omit_unsafe_urls
+        )
         if release_data:
             metadata[platform] = release_data
 
@@ -307,6 +330,7 @@ def generate_appcast_item(
     macOS items carry a minimumSystemVersion; Windows items instead tag the
     enclosure with sparkle:os="windows" so WinSparkle accepts it.
     """
+    require_https_release_url(artifact.get("url"))
     try:
         dt = datetime.fromisoformat(build_date.replace("Z", "+00:00"))
         pub_date = dt.strftime("%a, %d %b %Y %H:%M:%S %z")
@@ -388,6 +412,7 @@ Chromium version: {chromium_version}
         notes += f"**{platform_name}:**\n"
 
         for key, artifact in metadata[platform].get("artifacts", {}).items():
+            require_https_release_url(artifact.get("url"))
             notes += f"- [{artifact['filename']}]({artifact['url']})\n"
         notes += "\n"
 

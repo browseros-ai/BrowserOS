@@ -251,8 +251,6 @@ def _plan_universal_runs(
         second_arch_tail = [*second_arch_prefix, *build_tail]
     merge_run = ["merge_universal", "sign_macos", "package_macos", "sparkle_sign"]
     if switches.upload:
-        first_arch_tail.append("upload")
-        second_arch_tail.append("upload")
         merge_run.append("upload")
 
     return [

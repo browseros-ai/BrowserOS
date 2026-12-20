@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """DMG creation and packaging module for BrowserOS"""
 
-import shutil
+import os
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,7 +17,7 @@ from ...lib.utils import (
     log_warning,
     IS_MACOS,
 )
-from .evidence import record_package_evidence
+from .evidence import clear_package_evidence, record_package_evidence
 
 
 @dataclass(frozen=True)
@@ -75,7 +75,7 @@ class MacOSPackageModule(Step):
         dmg_dir = ctx.get_dist_dir()
         dmg_name = ctx.get_artifact_name("dmg")
         dmg_path = dmg_dir / dmg_name
-        pkg_dmg_path = ctx.get_pkg_dmg_path()
+        clear_package_evidence(dmg_path)
         appearance = resolve_dmg_appearance(ctx)
         if appearance:
             log_info("  Using laid-out install window (drag to Applications)")
@@ -83,38 +83,20 @@ class MacOSPackageModule(Step):
             log_info("  Using plain disk image (no DMG art for this product)")
 
         if ctx.artifact_registry.has("signed_app"):
-            self._create_signed_notarized_dmg(
-                app_path, dmg_path, pkg_dmg_path, ctx, appearance
-            )
-        else:
-            self._create_dmg(app_path, dmg_path, pkg_dmg_path, ctx, appearance)
-
-        record_package_evidence(ctx, dmg_path)
-        ctx.artifact_registry.add("dmg", dmg_path)
-        log_success(f"DMG created: {dmg_name}")
-
-    def _create_dmg(
-        self,
-        app_path: Path,
-        dmg_path: Path,
-        pkg_dmg_path: Path,
-        ctx: Context,
-        appearance: Optional[DmgAppearance] = None,
-    ) -> None:
-        if not create_dmg(
-            app_path,
-            dmg_path,
-            ctx.product.mac.dmg_volume_name,
-            pkg_dmg_path,
-            appearance,
+            self._create_signed_notarized_dmg(app_path, dmg_path, ctx, appearance)
+            record_package_evidence(ctx, dmg_path)
+        elif not create_dmg(
+            app_path, dmg_path, ctx.product.mac.dmg_volume_name, appearance
         ):
             raise RuntimeError("Failed to create DMG")
+
+        ctx.artifact_registry.add("dmg", dmg_path)
+        log_success(f"DMG created: {dmg_name}")
 
     def _create_signed_notarized_dmg(
         self,
         app_path: Path,
         dmg_path: Path,
-        pkg_dmg_path: Path,
         ctx: Context,
         appearance: Optional[DmgAppearance] = None,
     ) -> None:
@@ -134,8 +116,8 @@ class MacOSPackageModule(Step):
             app_path,
             dmg_path,
             certificate_name,
+            ctx,
             ctx.product.mac.dmg_volume_name,
-            pkg_dmg_path,
             keychain_profile,
             keychain_path,
             env_vars,
@@ -148,14 +130,13 @@ def create_dmg(
     app_path: Path,
     dmg_path: Path,
     volume_name: str = "BrowserOS",
-    pkg_dmg_path: Optional[Path] = None,
     appearance: Optional[DmgAppearance] = None,
 ) -> bool:
     """Create a DMG package from an app bundle.
 
     With an appearance, lay out a branded install window via dmgbuild; a
     failure there is fatal rather than a silent drop to an unstyled image.
-    Without one, fall back to Chromium's pkg-dmg (products with no DMG art).
+    Plain images use a staged folder to preserve the signed app's metadata.
     """
     log_info(f"\n📀 Creating DMG package: {dmg_path.name}")
 
@@ -178,44 +159,27 @@ def create_dmg(
         log_error("DMG layout failed; refusing to fall back to an unstyled image")
         return False
 
-    # Build command
-    cmd = []
-
-    if pkg_dmg_path and pkg_dmg_path.exists():
-        # Use Chromium's pkg-dmg tool if available
-        cmd = [str(pkg_dmg_path)]
-    else:
-        # Fallback to system pkg-dmg if available
-        pkg_dmg_system = shutil.which("pkg-dmg")
-        if pkg_dmg_system:
-            cmd = [pkg_dmg_system]
-        else:
-            log_error("No pkg-dmg tool found")
-            return False
-
-    cmd.extend(
-        [
-            "--sourcefile",
-            "--source",
-            str(app_path),
-            "--target",
-            str(dmg_path),
-            "--volname",
-            volume_name,
-            "--symlink",
-            "/Applications:/Applications",
-            "--format",
-            "UDBZ",
-        ]
-    )
-
-    # Add verbosity for Chromium's pkg-dmg
-    if pkg_dmg_path:
-        cmd.extend(["--verbosity", "2"])
-
     try:
-        run_command(cmd)
-        log_success(f"DMG created: {dmg_path}")
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp)
+            run_command(["ditto", str(app_path), str(stage / app_path.name)])
+            (stage / "Applications").symlink_to("/Applications")
+            # makehybrid -hfs adds FinderInfo to signed code, even after UDBZ conversion.
+            run_command(
+                [
+                    "hdiutil",
+                    "create",
+                    "-srcfolder",
+                    str(stage),
+                    "-fs",
+                    "HFS+",
+                    "-format",
+                    "UDBZ",
+                    "-volname",
+                    volume_name,
+                    str(dmg_path),
+                ]
+            )
         return True
     except Exception as e:
         log_error(f"Failed to create DMG: {e}")
@@ -454,12 +418,53 @@ def notarize_dmg(
         return False
 
 
+def verify_mounted_dmg(dmg_path: Path, app_name: str, ctx: Context) -> None:
+    """Check the final stapled image and the code users will copy from it."""
+    from ..sign.macos import verify_signature
+
+    run_command(
+        ["codesign", "--verify", "--strict", "--all-architectures", str(dmg_path)]
+    )
+    mount = Path(tempfile.mkdtemp(prefix="browseros-dmg-")).resolve()
+    attached = False
+    try:
+        run_command(
+            [
+                "hdiutil",
+                "attach",
+                "-readonly",
+                "-nobrowse",
+                "-noautoopen",
+                "-mountpoint",
+                str(mount),
+                str(dmg_path),
+            ]
+        )
+        attached = True
+        if not os.path.ismount(mount) or not (os.statvfs(mount).f_flag & os.ST_RDONLY):
+            raise RuntimeError(f"Expected a read-only mount for {dmg_path.name}")
+        app = mount / app_name
+        if not app.is_dir() or app.is_symlink():
+            raise RuntimeError(f"Missing app on disk image: {app_name}")
+        if not verify_signature(app, ctx, ctx.env.macos_notarization_team_id or ""):
+            raise RuntimeError(
+                f"Mounted signature verification failed for {dmg_path.name}"
+            )
+        run_command(["xcrun", "stapler", "validate", str(app)])
+        run_command(["spctl", "--assess", "--type", "execute", "--verbose", str(app)])
+    finally:
+        if attached or os.path.ismount(mount):
+            run_command(["hdiutil", "detach", str(mount)])
+        if mount.exists():
+            mount.rmdir()
+
+
 def create_signed_notarized_dmg(
     app_path: Path,
     dmg_path: Path,
     certificate_name: str,
+    ctx: Context,
     volume_name: str = "BrowserOS",
-    pkg_dmg_path: Optional[Path] = None,
     keychain_profile: str = "notarytool-profile",
     keychain_path: Optional[Path] = None,
     notarization_env: Optional[Dict[str, str]] = None,
@@ -471,7 +476,7 @@ def create_signed_notarized_dmg(
     log_info("=" * 70)
 
     # Create DMG
-    if not create_dmg(app_path, dmg_path, volume_name, pkg_dmg_path, appearance):
+    if not create_dmg(app_path, dmg_path, volume_name, appearance):
         return False
 
     # Sign DMG
@@ -482,6 +487,7 @@ def create_signed_notarized_dmg(
     if not notarize_dmg(dmg_path, keychain_profile, keychain_path, notarization_env):
         return False
 
+    verify_mounted_dmg(dmg_path, app_path.name, ctx)
     log_info("=" * 70)
     log_success(f"DMG package ready: {dmg_path}")
     log_info("=" * 70)
@@ -523,8 +529,6 @@ def package_universal(contexts: List[Context]) -> bool:
     dmg_name = universal_ctx.get_artifact_name("dmg")
     dmg_path = dmg_dir / dmg_name
 
-    # Get pkg-dmg tool
-    pkg_dmg_path = contexts[0].get_pkg_dmg_path()
     appearance = resolve_dmg_appearance(universal_ctx)
 
     # Create the universal DMG
@@ -532,7 +536,6 @@ def package_universal(contexts: List[Context]) -> bool:
         universal_app_path,
         dmg_path,
         product.mac.dmg_volume_name,
-        pkg_dmg_path,
         appearance,
     ):
         log_success(f"Universal DMG created: {dmg_name}")

@@ -22,6 +22,7 @@ from ...lib.r2 import (
     BOTO3_AVAILABLE,
     get_r2_client,
     get_release_json,
+    require_https_release_url,
     update_json_in_r2,
     upload_file_to_r2,
 )
@@ -29,8 +30,12 @@ from ...release.prepared_resources import (
     PreparedResourcesManifest,
     load_prepared_resources,
 )
-from ...release.components import normalize_component_version
-from ...products.resource_sources import source_resources_for_product
+from ...release.components import normalize_component_version, validate_component_pins
+from ...products.resource_sources import (
+    published_component_versions,
+    published_upload_requires_pins,
+    source_resources_for_product,
+)
 from ..package.evidence import published_source_sha, verified_package
 from ..package.linux_packaging import require_linux_artifacts
 
@@ -56,18 +61,12 @@ def _source_manifest(ctx: Context) -> PreparedResourcesManifest:
 def _release_provenance(ctx: Context) -> dict[str, object]:
     provenance: dict[str, object] = {"source_sha": published_source_sha()}
     if getattr(ctx, "resource_mode", "published") == "published":
-        source = source_resources_for_product(ctx.product.id)
-        server_version = (
-            ctx.env.browseros_server_resource_version
-            if ctx.product.id == "browseros"
-            else ctx.env.browserclaw_server_resource_version
-        )
-        component_versions = {
-            source.server_component: server_version,
-            source.extension_component: ctx.env.bundled_product_extension_version,
-            source.onboarding_component: ctx.env.onboarding_resource_version,
-        }
-        if all(component_versions.values()):
+        component_versions = published_component_versions(ctx.product.id, ctx.env)
+        if published_upload_requires_pins(ctx.product.id, ctx.architecture):
+            provenance["component_versions"] = validate_component_pins(
+                component_versions
+            )
+        elif all(component_versions.values()):
             provenance["component_versions"] = component_versions
     if getattr(ctx, "resource_mode", "published") == "source":
         manifest = _source_manifest(ctx)
@@ -98,6 +97,27 @@ def _get_platform() -> str:
         return "linux"
 
 
+def _require_fresh_macos_release(ctx: Context, client) -> None:
+    if not client:
+        raise ValueError("Cannot check macOS release without an R2 client")
+    for prefix in (
+        ctx.get_release_path("macos"),
+        f"releases/{ctx.get_semantic_version()}/macos/",
+    ):
+        listing = client.list_objects_v2(
+            Bucket=ctx.env.r2_bucket, Prefix=prefix, MaxKeys=1
+        )
+        if (
+            listing.get("KeyCount") != 0
+            or listing.get("Contents")
+            or listing.get("IsTruncated")
+        ):
+            raise ValueError(
+                f"Cannot establish an empty R2 destination at {prefix}. "
+                "Use a fresh approved browser version."
+            )
+
+
 @step("upload", phase="upload")
 class UploadModule(Step):
     """Upload build artifacts to Cloudflare R2"""
@@ -105,6 +125,13 @@ class UploadModule(Step):
     produces = []
     requires = []
     description = "Upload build artifacts to Cloudflare R2"
+
+    def preflight(self, ctx: Context) -> None:
+        if IS_MACOS() and ctx.product.id == "browseros":
+            require_https_release_url(ctx.env.r2_cdn_base_url)
+            if os.environ.get("BROWSEROS_DEFER_R2_UPLOAD") != "1":
+                self.validate(ctx)
+                _require_fresh_macos_release(ctx, get_r2_client(ctx.env))
 
     def validate(self, ctx: Context) -> None:
         # Family nightlies persist the complete receipt in Actions first and
@@ -167,7 +194,8 @@ def generate_release_json(
     if platform in ("macos", "win"):
         release_data["sparkle_version"] = ctx.get_sparkle_version()
 
-    base_url = f"{env.r2_cdn_base_url}/{ctx.get_release_path(platform)}"
+    require_https_release_url(env.r2_cdn_base_url)
+    base_url = f"{env.r2_cdn_base_url.rstrip('/')}/{ctx.get_release_path(platform)}"
 
     for artifact in artifacts:
         filename = artifact["filename"]
@@ -182,7 +210,7 @@ def generate_release_json(
         }
 
         for key, value in artifact.items():
-            if key not in ("filename", "release_key"):
+            if key not in ("filename", "release_key", "url"):
                 artifact_data[key] = value
 
         # Linux architectures publish into one receipt from separate runners.
@@ -393,6 +421,16 @@ def upload_release_artifacts(
 
     platform = _get_platform()
     artifacts = detect_artifacts(ctx)
+    create_only = platform == "macos" and ctx.product.id == "browseros"
+    if create_only:
+        # A create-only release cannot be assembled by successive upload runs.
+        if ctx.plan_architectures and ctx.plan_architectures != (ctx.architecture,):
+            raise ValueError("Stage one macOS architecture or use --arch universal")
+        expected = set(ctx.macos_artifact_names())
+        if {path.name for path in artifacts} != expected:
+            raise ValueError(
+                f"Expected exactly these macOS artifacts: {sorted(expected)}"
+            )
     if not artifacts:
         log_info("No artifacts found to upload")
         return True, None
@@ -410,6 +448,7 @@ def upload_release_artifacts(
     # Verify the whole set before writing even the first object. An upload-only
     # retry has a fresh Context and may discover packages from another build.
     patches_sha = ctx.verified_patches_sha()
+    signed_digests = ctx.artifact_registry.get("sparkle_sha256")
     artifact_metadata = []
     for index, artifact_path in enumerate(artifacts):
         size, checksum = verified_package(ctx, artifact_path, patches_sha)
@@ -419,6 +458,32 @@ def upload_release_artifacts(
             "size": size,
             "sha256": checksum,
         }
+
+        if (
+            platform == "macos"
+            and signed_digests is not None
+            and signed_digests.get(artifact_path.name) != checksum
+        ):
+            raise ValueError(
+                f"Sparkle digest missing or mismatched for {artifact_path.name}. "
+                "Run sparkle_sign before upload in the same invocation."
+            )
+
+        if create_only:
+            metadata["release_key"] = _get_artifact_key(artifact_path.name, platform)
+            signature = metadata.get("sparkle_signature")
+            length = metadata.get("sparkle_length")
+            if (
+                not isinstance(signature, str)
+                or not signature.strip()
+                or type(length) is not int
+                or length != size
+                or size == 0
+            ):
+                raise ValueError(
+                    f"Missing or invalid Sparkle metadata for {artifact_path.name}. "
+                    "Run sparkle_sign before upload in the same invocation."
+                )
 
         if platform == "linux":
             # `detect_artifacts` returns LinuxArtifactPair.paths in this fixed
@@ -432,11 +497,11 @@ def upload_release_artifacts(
 
     release_data = generate_release_json(ctx, artifact_metadata, platform)
     release_json_path = ctx.get_dist_dir() / "release.json"
-    release_json_path.write_text(json.dumps(release_data, indent=2))
     if deferred:
         # The receipt and DMG travel together as one Actions artifact. Keeping
         # this step local prevents either product from becoming public before
         # its sibling build and the family state transaction have succeeded.
+        release_json_path.write_text(json.dumps(release_data, indent=2))
         ctx.artifact_registry.add("release_metadata", release_data)
         log_success("Prepared release receipt for deferred immutable publication")
         return True, release_data
@@ -446,29 +511,46 @@ def upload_release_artifacts(
         log_error("Failed to create R2 client")
         return False, None
 
-    for artifact_path in artifacts:
-        r2_key = f"{release_path}{artifact_path.name}"
-        if not upload_file_to_r2(client, artifact_path, r2_key, env.r2_bucket):
+    receipt_key = f"{release_path}release.json"
+    if create_only:
+        _require_fresh_macos_release(ctx, client)
+        for artifact_path in artifacts:
+            with artifact_path.open("rb") as body:
+                client.put_object(
+                    Bucket=env.r2_bucket,
+                    Key=f"{release_path}{artifact_path.name}",
+                    Body=body,
+                    IfNoneMatch="*",
+                )
+        client.put_object(
+            Bucket=env.r2_bucket,
+            Key=receipt_key,
+            Body=json.dumps(release_data, indent=2).encode(),
+            ContentType="application/json",
+            IfNoneMatch="*",
+        )
+    else:
+        for artifact_path in artifacts:
+            r2_key = f"{release_path}{artifact_path.name}"
+            if not upload_file_to_r2(client, artifact_path, r2_key, env.r2_bucket):
+                return False, None
+
+        def merge_into_receipt(existing: Optional[Dict]) -> Dict:
+            if existing is None:
+                existing = get_release_json(
+                    ctx.get_semantic_version(), platform, env, ctx.product.id
+                )
+            merged = merge_release_metadata(existing, release_data)
+            for item in merged["artifacts"].values():
+                require_https_release_url(item["url"])
+            return merged
+
+        merged = update_json_in_r2(
+            client, receipt_key, env.r2_bucket, merge_into_receipt
+        )
+        if merged is None:
             return False, None
-
-    lane_release_data = release_data
-
-    def merge_into_receipt(existing: Optional[Dict]) -> Dict:
-        if existing is None:
-            # First writer for this version: BrowserOS may still have a
-            # receipt under the pre-product legacy key to carry forward.
-            existing = get_release_json(
-                ctx.get_semantic_version(), platform, env, ctx.product.id
-            )
-        return merge_release_metadata(existing, lane_release_data)
-
-    # Linux x64 and arm64 build on separate runners and can finish together,
-    # so the shared receipt is updated with a compare-and-swap, not a blind put.
-    r2_key = f"{release_path}release.json"
-    merged = update_json_in_r2(client, r2_key, env.r2_bucket, merge_into_receipt)
-    if merged is None:
-        return False, None
-    release_data = merged
+        release_data = merged
     release_json_path.write_text(json.dumps(release_data, indent=2))
 
     log_success(f"\nSuccessfully uploaded {len(artifacts)} artifact(s) to R2")
