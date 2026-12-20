@@ -990,8 +990,16 @@ class ChromiumBuildWorkflowTest(unittest.TestCase):
         build = next(s for s in steps if s.get("name") == "Build selected products")
         for product in ("browseros", "browserclaw"):
             name = f"{product.upper()}_SERVER_RESOURCE_VERSION"
-            self.assertEqual(pins["env"][name], "${{ inputs.server_version }}")
-            self.assertIn(f"products == '{product}' && inputs.server_version", build["env"][name])
+            with self.subTest(product=product):
+                self.assertEqual(pins["env"][name], "${{ inputs.server_version }}")
+                selected = (
+                    f"steps.inputs.outputs.products == '{product}' || "
+                    "steps.inputs.outputs.products == 'all'"
+                )
+                self.assertEqual(
+                    build["env"][name],
+                    "${{ (" + selected + ") && inputs.server_version || '' }}",
+                )
         for name, key in (
             ("BUNDLED_PRODUCT_EXTENSION_VERSION", "extension_version"),
             ("ONBOARDING_RESOURCE_VERSION", "onboarding_version"),
@@ -2486,6 +2494,8 @@ print(json.dumps({
     def test_macos_uploads_only_verified_paths_after_a_successful_build(self):
         steps = self.load_workflow("release-macos.yml")["jobs"]["build"]["steps"]
         build = next(s for s in steps if s.get("name") == "Build selected products")
+        self.assertFalse(build.get("continue-on-error", False))
+        self.assertTrue(build["run"].startswith("set -euo pipefail"))
         self.assertEqual(build["env"]["STAGING_ROOT"], "${{ steps.staging.outputs.root }}")
         self.assertIn('export BROWSEROS_RELEASES_DIR="$STAGING_ROOT/$product"', build["run"])
         self.assertLess(build["run"].index("uv run browseros build"),
