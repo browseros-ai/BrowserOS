@@ -2455,18 +2455,32 @@ print(json.dumps({
         self.assertLess(steps.index(stage), steps.index(workspace))
         self.assertIn("UploadModule().preflight", stage["run"])
         with tempfile.TemporaryDirectory() as tmp:
-            output = Path(tmp) / "outputs"
-            previous = Path(tmp) / "previous.dmg"
+            cwd = Path(tmp)
+            runner_temp = cwd / "runner temp"
+            runner_temp.mkdir()
+            output = cwd / "outputs"
+            previous = runner_temp / "previous.dmg"
             previous.write_bytes(b"preserve")
+            bash = git_bash_path()
             for _ in range(2):
                 subprocess.run(
-                    ["bash", "-c", stage["run"]], check=True,
-                    env=dict(os.environ, RUNNER_TEMP=tmp, GITHUB_OUTPUT=str(output),
-                             UPLOAD_TO_R2="false", PRODUCTS="browseros"),
+                    [bash, "-c", stage["run"]],
+                    cwd=cwd,
+                    check=True,
+                    env={
+                        **os.environ,
+                        "RUNNER_TEMP": runner_temp.name,
+                        "GITHUB_OUTPUT": output.name,
+                        "UPLOAD_TO_R2": "false",
+                        "PRODUCTS": "browseros",
+                    },
                 )
-            roots = [Path(line.removeprefix("root=")) for line in output.read_text().splitlines()]
+            roots = [
+                cwd / line.removeprefix("root=")
+                for line in output.read_text(encoding="utf-8").splitlines()
+            ]
             self.assertEqual(len(set(roots)), 2)
-            self.assertTrue(all(r.is_dir() and r.parent == Path(tmp) for r in roots))
+            self.assertTrue(all(r.is_dir() and r.parent == runner_temp for r in roots))
             self.assertEqual(previous.read_bytes(), b"preserve")
 
     def test_macos_uploads_only_verified_paths_after_a_successful_build(self):
