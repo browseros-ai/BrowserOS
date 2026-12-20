@@ -144,6 +144,12 @@ interface MutableBatchEntry {
   error?: { readonly code: string; readonly message: string }
 }
 
+interface PendingMockTimer {
+  readonly fn: () => void
+  readonly delayMs: number
+  cancel: () => void
+}
+
 function makeUniqueProfileName(
   desired: string,
   usedNames: Set<string>,
@@ -211,7 +217,12 @@ export function createSyntheticMockTransport(
   const failedOnce = new Set<string>()
 
   const subscribers = new Set<(state: BrowserOSOnboardingState) => void>()
-  const activeTimers = new Set<() => void>()
+  const activeTimers = new Set<PendingMockTimer>()
+  let pausedTimers: Array<{
+    readonly fn: () => void
+    readonly delayMs: number
+  }> = []
+  let hasHadSubscriber = false
 
   let canStartBatch = true
   let batchKeptRecord = false
@@ -227,10 +238,29 @@ export function createSyntheticMockTransport(
   let setupState: BrowserOSSetupState | undefined
 
   function clearPendingTimers() {
-    for (const cancel of [...activeTimers]) {
-      cancel()
+    for (const timer of [...activeTimers]) {
+      timer.cancel()
     }
     activeTimers.clear()
+    pausedTimers = []
+  }
+
+  function pausePendingTimers() {
+    if (activeTimers.size === 0) return
+    for (const timer of [...activeTimers]) {
+      timer.cancel()
+      pausedTimers.push({ fn: timer.fn, delayMs: timer.delayMs })
+    }
+    activeTimers.clear()
+  }
+
+  function resumePendingTimers() {
+    if (pausedTimers.length === 0) return
+    const toResume = pausedTimers
+    pausedTimers = []
+    for (const timer of toResume) {
+      schedule(timer.fn, timer.delayMs)
+    }
   }
 
   function schedule(fn: () => void, delayMs: number) {
@@ -238,13 +268,21 @@ export function createSyntheticMockTransport(
       fn()
       return
     }
-    let cancelRef: (() => void) | null = null
+    if (hasHadSubscriber && subscribers.size === 0) {
+      pausedTimers.push({ fn, delayMs })
+      return
+    }
+    const entry: PendingMockTimer = {
+      fn,
+      delayMs,
+      cancel: () => undefined,
+    }
     const wrapped = () => {
-      if (cancelRef) activeTimers.delete(cancelRef)
+      activeTimers.delete(entry)
       fn()
     }
-    cancelRef = clock.setTimeout(wrapped, delayMs)
-    activeTimers.add(cancelRef)
+    entry.cancel = clock.setTimeout(wrapped, delayMs)
+    activeTimers.add(entry)
   }
 
   function baseFields(): Partial<BrowserOSOnboardingState> {
@@ -264,11 +302,15 @@ export function createSyntheticMockTransport(
     }
   }
 
-  function emit(state: BrowserOSOnboardingState) {
-    lastSnapshot = state
+  function notifySubscribers(state: BrowserOSOnboardingState) {
     for (const subscriber of [...subscribers]) {
       subscriber(state)
     }
+  }
+
+  function emit(state: BrowserOSOnboardingState) {
+    lastSnapshot = state
+    notifySubscribers(state)
   }
 
   function snapshotResults(): BrowserOSImportSourceResult[] {
@@ -575,7 +617,7 @@ export function createSyntheticMockTransport(
       ...baseFields(),
       sources: [...sources],
     }
-    emit({ ...base, error })
+    notifySubscribers({ ...base, error })
   }
 
   function handleStartBatchImport(request: BrowserOSStartBatchImportRequest) {
@@ -977,11 +1019,16 @@ export function createSyntheticMockTransport(
       }
     },
     subscribe(onSnapshot) {
+      const wasEmpty = subscribers.size === 0
+      hasHadSubscriber = true
       subscribers.add(onSnapshot)
+      if (wasEmpty) {
+        resumePendingTimers()
+      }
       return () => {
-        subscribers.delete(onSnapshot)
+        if (!subscribers.delete(onSnapshot)) return
         if (subscribers.size === 0) {
-          clearPendingTimers()
+          pausePendingTimers()
         }
       }
     },

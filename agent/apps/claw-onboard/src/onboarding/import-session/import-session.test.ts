@@ -34,6 +34,7 @@ import { type OnboardingProduct, policyForProduct } from './policy'
 import {
   createOnboardingSession,
   type OnboardingDiagnosticEvent,
+  type OnboardingTransportPort,
 } from './session'
 import {
   BROWSEROS_ONBOARDING_API_VERSION,
@@ -44,6 +45,7 @@ import {
   BrowserOSOnboardingMessage,
   type BrowserOSOnboardingState,
   type HostPlatform,
+  type OnboardingWireCommand,
 } from './wire'
 
 const [SOURCE_A, SOURCE_B, SOURCE_C, SOURCE_D] = SYNTHETIC_ONBOARDING_SOURCES
@@ -2983,5 +2985,467 @@ describe('binding r4 + 008.msg contract invariants', () => {
     expect(h4.session.getView().run?.autoContinuePending).toBe(false)
     expect(h4.transport.sent).toEqual([])
     h4.unsubscribe()
+  })
+})
+
+describe('PR #4094 mock lifecycle and Claw single-restore regressions', () => {
+  it('resumes async mock detection across StrictMode 0->1->0->1 without duplicate PAGE_READY or leaked timers', () => {
+    for (const product of ['app-onboard', 'claw-onboard'] as const) {
+      const clock = createFakeClock()
+      const baseMock = createSyntheticMockTransport(clock)
+      const sent: OnboardingWireCommand[] = []
+      const observedSnapshots: BrowserOSOnboardingState[] = []
+      const spyTransport: OnboardingTransportPort = {
+        kind: baseMock.kind,
+        send(command) {
+          sent.push(command)
+          baseMock.send(command)
+        },
+        subscribe(onSnapshot) {
+          return baseMock.subscribe((state) => {
+            observedSnapshots.push(state)
+            onSnapshot(state)
+          })
+        },
+      }
+      const session = createOnboardingSession(
+        { transport: spyTransport, clock, fallbackPlatform: 'mac' },
+        policyForProduct(product),
+      )
+
+      const unsub1 = session.subscribe(() => {})
+      expect(sent).toEqual([{ kind: 'PAGE_READY' }])
+      expect(session.getView().picker.isDetecting).toBe(true)
+      expect(session.getView().picker.canRefresh).toBe(false)
+      expect(clock.pendingCount).toBe(1)
+
+      // StrictMode detach cancels pending mock timers while detached.
+      unsub1()
+      expect(clock.pendingCount).toBe(0)
+
+      // StrictMode remount resumes detection without sending a second PAGE_READY.
+      const unsub2 = session.subscribe(() => {})
+      expect(sent).toEqual([{ kind: 'PAGE_READY' }])
+      expect(clock.pendingCount).toBe(1)
+
+      clock.runAll()
+      expect(session.getView().picker.isDetecting).toBe(false)
+      expect(session.getView().picker.canRefresh).toBe(true)
+      expect(session.getView().picker.hasSources).toBe(true)
+      expect(
+        observedSnapshots.filter((state) => state.status === 'ready'),
+      ).toHaveLength(1)
+      expect(clock.pendingCount).toBe(0)
+
+      // Detaching and resubscribing once ready schedules no duplicate work.
+      unsub2()
+      const unsub3 = session.subscribe(() => {})
+      expect(clock.pendingCount).toBe(0)
+      clock.runAll()
+      expect(sent).toEqual([{ kind: 'PAGE_READY' }])
+      expect(
+        observedSnapshots.filter((state) => state.status === 'ready'),
+      ).toHaveLength(1)
+
+      // Refresh followed by detach/resubscribe also recovers cleanly.
+      expect(session.dispatch({ type: 'refreshSources' })).toEqual({ ok: true })
+      expect(session.getView().picker.isDetecting).toBe(true)
+      expect(clock.pendingCount).toBe(1)
+      unsub3()
+      expect(clock.pendingCount).toBe(0)
+      const unsub4 = session.subscribe(() => {})
+      expect(clock.pendingCount).toBe(1)
+      clock.runAll()
+      expect(session.getView().picker.isDetecting).toBe(false)
+      expect(session.getView().picker.canRefresh).toBe(true)
+      expect(sent).toEqual([
+        { kind: 'PAGE_READY' },
+        { kind: 'REFRESH_SOURCES' },
+      ])
+      expect(clock.pendingCount).toBe(0)
+      unsub4()
+
+      // Permanent detach (immediate or after one remount) leaves zero pending timers or callbacks.
+      for (const remountBeforePermanentDetach of [false, true]) {
+        const permClock = createFakeClock()
+        const permMock = createSyntheticMockTransport(permClock)
+        let listenerCalls = 0
+        const permSession = createOnboardingSession(
+          { transport: permMock, clock: permClock, fallbackPlatform: 'mac' },
+          policyForProduct(product),
+        )
+        let off = permSession.subscribe(() => {
+          listenerCalls += 1
+        })
+        expect(permClock.pendingCount).toBe(1)
+        if (remountBeforePermanentDetach) {
+          off()
+          expect(permClock.pendingCount).toBe(0)
+          off = permSession.subscribe(() => {
+            listenerCalls += 1
+          })
+          expect(permClock.pendingCount).toBe(1)
+        }
+        const callsBeforeDetach = listenerCalls
+        off()
+        expect(permClock.pendingCount).toBe(0)
+        permClock.runAll()
+        expect(listenerCalls).toBe(callsBeforeDetach)
+        expect(permClock.pendingCount).toBe(0)
+      }
+    }
+  })
+
+  it('keeps transient rejections off accepted COMPLETE, RETRY_SETUP, and PAGE_READY replay while preserving retained results', () => {
+    // 1. Single succeeded -> rejected RETRY_IMPORT -> COMPLETE/RETRY_SETUP (mockSetupResult: failed) -> PAGE_READY replay.
+    const clock1 = createFakeClock()
+    const mock1 = createSyntheticMockTransport(clock1, {
+      mockSetupResult: 'failed',
+    })
+    const snapshots1: BrowserOSOnboardingState[] = []
+    const unsub1 = mock1.subscribe((state) => snapshots1.push(state))
+    mock1.send({ kind: 'PAGE_READY' })
+    clock1.runAll()
+    mock1.send({
+      kind: 'START_IMPORT',
+      request: { sourceId: SOURCE_A.id, items: ['history', 'bookmarks'] },
+    })
+    clock1.runAll()
+    expect(snapshots1.at(-1)?.status).toBe('succeeded')
+
+    snapshots1.length = 0
+    mock1.send({ kind: 'RETRY_IMPORT', request: { sourceIds: [SOURCE_A.id] } })
+    expect(snapshots1).toHaveLength(1)
+    expect(snapshots1[0]?.error?.code).toBe('nothing_to_retry')
+    expect(snapshots1[0]?.results?.[0]?.sourceId).toBe(SOURCE_A.id)
+
+    for (const kind of ['COMPLETE', 'RETRY_SETUP'] as const) {
+      snapshots1.length = 0
+      mock1.send({ kind })
+      expect(snapshots1).toHaveLength(2)
+      expect(snapshots1[0]?.setupState).toBe('preparing')
+      expect(snapshots1[0]?.error).toBeUndefined()
+      expect(snapshots1[0]?.results?.[0]?.sourceId).toBe(SOURCE_A.id)
+      expect(snapshots1[1]?.setupState).toBe('failed')
+      expect(snapshots1[1]?.error).toBeUndefined()
+      expect(snapshots1[1]?.results?.[0]?.sourceId).toBe(SOURCE_A.id)
+    }
+
+    snapshots1.length = 0
+    mock1.send({ kind: 'PAGE_READY' })
+    expect(snapshots1).toHaveLength(1)
+    expect(snapshots1[0]?.setupState).toBe('failed')
+    expect(snapshots1[0]?.error).toBeUndefined()
+    expect(snapshots1[0]?.results?.[0]?.sourceId).toBe(SOURCE_A.id)
+    unsub1()
+
+    // 2. Partial batch -> rejected RETRY_IMPORT -> PAGE_READY replay -> COMPLETE (mockSetupResult: ready) -> PAGE_READY replay.
+    const clock2 = createFakeClock()
+    const mock2 = createSyntheticMockTransport(clock2, {
+      timing: 'sync',
+      partialFailureSourceIds: [SOURCE_D.id],
+      mockSetupResult: 'ready',
+    })
+    const snapshots2: BrowserOSOnboardingState[] = []
+    const unsub2 = mock2.subscribe((state) => snapshots2.push(state))
+    mock2.send({ kind: 'PAGE_READY' })
+    mock2.send({
+      kind: 'START_BATCH_IMPORT',
+      request: {
+        entries: [
+          {
+            sourceId: SOURCE_A.id,
+            items: ['history', 'bookmarks'],
+            destination: { kind: 'current' },
+          },
+          {
+            sourceId: SOURCE_D.id,
+            items: ['history', 'bookmarks'],
+            destination: { kind: 'new', profileName: 'Side' },
+          },
+        ],
+      },
+    })
+    expect(snapshots2.at(-1)?.status).toBe('partial')
+
+    snapshots2.length = 0
+    mock2.send({ kind: 'RETRY_IMPORT', request: { sourceIds: [SOURCE_A.id] } })
+    expect(snapshots2).toHaveLength(1)
+    expect(snapshots2[0]?.error?.code).toBe('nothing_to_retry')
+    expect(snapshots2[0]?.results).toHaveLength(2)
+
+    snapshots2.length = 0
+    mock2.send({ kind: 'PAGE_READY' })
+    expect(snapshots2).toHaveLength(1)
+    expect(snapshots2[0]?.status).toBe('partial')
+    expect(snapshots2[0]?.error).toBeUndefined()
+    expect(snapshots2[0]?.results?.map((r) => r.destination?.retained)).toEqual(
+      [true, true],
+    )
+
+    snapshots2.length = 0
+    mock2.send({ kind: 'COMPLETE' })
+    expect(snapshots2).toHaveLength(2)
+    expect(snapshots2.map((s) => s.setupState)).toEqual(['preparing', 'ready'])
+    for (const snap of snapshots2) {
+      expect(snap.error).toBeUndefined()
+      expect(snap.results?.map((r) => r.sourceId)).toEqual([
+        SOURCE_A.id,
+        SOURCE_D.id,
+      ])
+      expect(snap.results?.map((r) => r.destination?.retained)).toEqual([
+        true,
+        true,
+      ])
+    }
+
+    snapshots2.length = 0
+    mock2.send({ kind: 'PAGE_READY' })
+    expect(snapshots2).toHaveLength(1)
+    expect(snapshots2[0]?.setupState).toBe('ready')
+    expect(snapshots2[0]?.error).toBeUndefined()
+    expect(snapshots2[0]?.results).toHaveLength(2)
+    unsub2()
+
+    // 3. Session view in both apps sees no stale rejectionError after COMPLETE / RETRY_SETUP.
+    for (const product of ['app-onboard', 'claw-onboard'] as const) {
+      const clock3 = createFakeClock()
+      const mock3 = createSyntheticMockTransport(clock3, {
+        mockSetupResult: 'failed',
+      })
+      const session3 = createOnboardingSession(
+        { transport: mock3, clock: clock3, fallbackPlatform: 'mac' },
+        policyForProduct(product),
+      )
+      const unsub3 = session3.subscribe(() => {})
+      clock3.runAll()
+      expect(session3.dispatch({ type: 'submitImport' })).toEqual({ ok: true })
+      clock3.advanceBy(900)
+      expect(session3.getView().phase).toBe('succeeded')
+
+      mock3.send({
+        kind: 'RETRY_IMPORT',
+        request: { sourceIds: [SOURCE_A.id] },
+      })
+      expect(session3.getView().rejectionError?.code).toBe('nothing_to_retry')
+
+      expect(session3.dispatch({ type: 'complete' })).toEqual({ ok: true })
+      expect(session3.getView().setup.state).toBe('failed')
+      expect(session3.getView().rejectionError).toBeUndefined()
+      expect(session3.getView().run?.entries[0]?.sourceId).toBe(SOURCE_A.id)
+
+      expect(session3.dispatch({ type: 'retrySetup' })).toEqual({ ok: true })
+      expect(session3.getView().setup.state).toBe('failed')
+      expect(session3.getView().rejectionError).toBeUndefined()
+      expect(session3.getView().run?.entries[0]?.sourceId).toBe(SOURCE_A.id)
+      unsub3()
+    }
+  })
+
+  it('preserves genuine terminal import_cancelled and import_failed errors across rejected commands, setup updates, and replay', () => {
+    // 1. Cancelled START_IMPORT before any item ended -> import_cancelled preserved across nothing_to_retry, COMPLETE, RETRY_SETUP, PAGE_READY.
+    const clock1 = createFakeClock()
+    const mock1 = createSyntheticMockTransport(clock1, {
+      timing: 'delayed',
+      mockSetupResult: 'failed',
+    })
+    const snapshots1: BrowserOSOnboardingState[] = []
+    const unsub1 = mock1.subscribe((state) => snapshots1.push(state))
+    mock1.send({ kind: 'PAGE_READY' })
+    clock1.runAll()
+    mock1.send({
+      kind: 'START_IMPORT',
+      request: { sourceId: SOURCE_A.id, items: ['history', 'bookmarks'] },
+    })
+    mock1.send({ kind: 'CANCEL_IMPORT' })
+    expect(snapshots1.at(-1)?.status).toBe('failed')
+    expect(snapshots1.at(-1)?.error?.code).toBe('import_cancelled')
+
+    snapshots1.length = 0
+    mock1.send({ kind: 'RETRY_IMPORT', request: { sourceIds: [SOURCE_A.id] } })
+    expect(snapshots1).toHaveLength(1)
+    expect(snapshots1[0]?.error?.code).toBe('nothing_to_retry')
+
+    for (const kind of ['COMPLETE', 'RETRY_SETUP'] as const) {
+      snapshots1.length = 0
+      mock1.send({ kind })
+      expect(snapshots1.map((s) => s.setupState)).toEqual([
+        'preparing',
+        'failed',
+      ])
+      for (const snap of snapshots1) {
+        expect(snap.status).toBe('failed')
+        expect(snap.error?.code).toBe('import_cancelled')
+        expect(snap.results?.[0]?.sourceId).toBe(SOURCE_A.id)
+      }
+    }
+
+    snapshots1.length = 0
+    mock1.send({ kind: 'PAGE_READY' })
+    expect(snapshots1).toHaveLength(1)
+    expect(snapshots1[0]?.error?.code).toBe('import_cancelled')
+    expect(snapshots1[0]?.results?.[0]?.sourceId).toBe(SOURCE_A.id)
+    unsub1()
+
+    // 2. Failed batch -> import_failed preserved across invalid_source rejection, COMPLETE, and PAGE_READY.
+    const clock2 = createFakeClock()
+    const mock2 = createSyntheticMockTransport(clock2, {
+      timing: 'sync',
+      partialFailureSourceIds: [SOURCE_D.id],
+      mockSetupResult: 'ready',
+    })
+    const snapshots2: BrowserOSOnboardingState[] = []
+    const unsub2 = mock2.subscribe((state) => snapshots2.push(state))
+    mock2.send({ kind: 'PAGE_READY' })
+    mock2.send({
+      kind: 'START_BATCH_IMPORT',
+      request: {
+        entries: [
+          {
+            sourceId: SOURCE_D.id,
+            items: ['history'],
+            destination: { kind: 'new', profileName: 'Side' },
+          },
+        ],
+      },
+    })
+    expect(snapshots2.at(-1)?.status).toBe('failed')
+    expect(snapshots2.at(-1)?.error?.code).toBe('import_failed')
+
+    snapshots2.length = 0
+    mock2.send({
+      kind: 'RETRY_IMPORT',
+      request: { sourceIds: ['synthetic-missing'] },
+    })
+    expect(snapshots2).toHaveLength(1)
+    expect(snapshots2[0]?.error?.code).toBe('invalid_source')
+
+    snapshots2.length = 0
+    mock2.send({ kind: 'COMPLETE' })
+    expect(snapshots2.map((s) => s.setupState)).toEqual(['preparing', 'ready'])
+    for (const snap of snapshots2) {
+      expect(snap.status).toBe('failed')
+      expect(snap.error?.code).toBe('import_failed')
+      expect(snap.results?.[0]?.sourceId).toBe(SOURCE_D.id)
+    }
+
+    snapshots2.length = 0
+    mock2.send({ kind: 'PAGE_READY' })
+    expect(snapshots2).toHaveLength(1)
+    expect(snapshots2[0]?.error?.code).toBe('import_failed')
+    expect(snapshots2[0]?.results?.[0]?.sourceId).toBe(SOURCE_D.id)
+    unsub2()
+  })
+
+  it('preserves r4 §7 item 6 Claw auto-continue on restored importing->succeeded single and skips timer on terminal-first or restored batch', () => {
+    const singleSnapshot = (status: 'importing' | 'succeeded') =>
+      newNativeState({
+        status,
+        results: [
+          {
+            sourceId: SOURCE_A.id,
+            displayName: SOURCE_A.displayName,
+            status,
+          },
+        ],
+      })
+
+    // 1. Restored running single (importing -> succeeded) with no local START_IMPORT:
+    // Claw arms 1500ms auto-continue; app-onboard does not.
+    const clawRunning = createTestHarness({ product: 'claw-onboard' })
+    clawRunning.transport.push(singleSnapshot('importing'))
+    clawRunning.transport.push(singleSnapshot('succeeded'))
+    expect(clawRunning.session.getView().run?.autoContinuePending).toBe(true)
+    clawRunning.clock.advanceBy(1499)
+    expect(clawRunning.transport.sent).toEqual([{ kind: 'PAGE_READY' }])
+    clawRunning.clock.advanceBy(1)
+    expect(clawRunning.transport.sent).toEqual([
+      { kind: 'PAGE_READY' },
+      { kind: 'COMPLETE' },
+    ])
+    expect(clawRunning.clock.pendingCount).toBe(0)
+    clawRunning.unsubscribe()
+
+    const appRunning = createTestHarness({ product: 'app-onboard' })
+    appRunning.transport.push(singleSnapshot('importing'))
+    appRunning.transport.push(singleSnapshot('succeeded'))
+    expect(appRunning.session.getView().run?.autoContinuePending).toBe(false)
+    expect(appRunning.clock.pendingCount).toBe(0)
+    appRunning.clock.advanceBy(5000)
+    expect(appRunning.transport.sent).toEqual([{ kind: 'PAGE_READY' }])
+    appRunning.unsubscribe()
+
+    // 2. Restored terminal-first single (succeeded as first snapshot): no timer in either app.
+    for (const product of ['app-onboard', 'claw-onboard'] as const) {
+      const terminalFirst = createTestHarness({ product })
+      terminalFirst.transport.push(singleSnapshot('succeeded'))
+      expect(terminalFirst.session.getView().run?.autoContinuePending).toBe(
+        false,
+      )
+      expect(terminalFirst.clock.pendingCount).toBe(0)
+      terminalFirst.clock.advanceBy(5000)
+      expect(terminalFirst.transport.sent).toEqual([{ kind: 'PAGE_READY' }])
+      terminalFirst.unsubscribe()
+    }
+
+    // 3. Restored running multi-profile batch (importing -> succeeded): no auto-continue in Claw.
+    const clawBatch = createTestHarness({ product: 'claw-onboard' })
+    clawBatch.transport.push(
+      newNativeState({
+        status: 'importing',
+        canStartBatch: false,
+        results: [
+          {
+            sourceId: SOURCE_A.id,
+            displayName: SOURCE_A.displayName,
+            status: 'succeeded',
+            destination: {
+              kind: 'current',
+              profileName: 'Personal',
+              retained: true,
+            },
+            items: [{ item: 'history', status: 'succeeded', importedCount: 5 }],
+          },
+          {
+            sourceId: SOURCE_C.id,
+            displayName: SOURCE_C.displayName,
+            status: 'importing',
+            destination: { kind: 'new', profileName: 'Work', retained: false },
+            items: [{ item: 'history', status: 'importing' }],
+          },
+        ],
+      }),
+    )
+    clawBatch.transport.push(
+      newNativeState({
+        status: 'succeeded',
+        canStartBatch: false,
+        results: [
+          {
+            sourceId: SOURCE_A.id,
+            displayName: SOURCE_A.displayName,
+            status: 'succeeded',
+            destination: {
+              kind: 'current',
+              profileName: 'Personal',
+              retained: true,
+            },
+            items: [{ item: 'history', status: 'succeeded', importedCount: 5 }],
+          },
+          {
+            sourceId: SOURCE_C.id,
+            displayName: SOURCE_C.displayName,
+            status: 'succeeded',
+            destination: { kind: 'new', profileName: 'Work', retained: true },
+            items: [{ item: 'history', status: 'succeeded', importedCount: 5 }],
+          },
+        ],
+      }),
+    )
+    expect(clawBatch.session.getView().run?.autoContinuePending).toBe(false)
+    expect(clawBatch.clock.pendingCount).toBe(0)
+    clawBatch.clock.advanceBy(5000)
+    expect(clawBatch.transport.sent).toEqual([{ kind: 'PAGE_READY' }])
+    clawBatch.unsubscribe()
   })
 })
