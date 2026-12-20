@@ -1,11 +1,13 @@
 use crate::framework::{
-    ToolCtx, ToolExecResult, ToolResult, error_result, page_json, parse_args, text_result,
+    ToolCtx, ToolExecResult, ToolResult, error_result, page_json, parse_args,
+    pending_dialog_result, text_result,
 };
 use browseros_core::{PageId, pages::NewPageOptions};
 use futures_util::future::BoxFuture;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::time::Duration;
 
 // One literal behind both the description and the exported span, so the span is always
 // exactly what the description says.
@@ -114,6 +116,55 @@ async fn group_is_open(ctx: &ToolCtx, group_id: &str) -> bool {
                 .any(|group| group.get("groupId").and_then(Value::as_str) == Some(group_id))
         })
         .unwrap_or(true)
+}
+
+/// Browser.closeTab acknowledges a request. A background beforeunload can still
+/// veto it and block input across the window. Keep the page session alive until
+/// inventory reconciliation confirms removal so the dialog remains actionable.
+async fn close_tab(ctx: &ToolCtx, page: PageId) -> ToolExecResult<ToolResult> {
+    let info = ctx.browser.page(page.clone()).await?;
+    if let Some(result) = pending_dialog_result(ctx, page.clone()) {
+        return Ok(result);
+    }
+    ctx.browser
+        .cdp(
+            "Browser.closeTab",
+            json!({"targetId": info.target_id.as_str()}),
+            None,
+        )
+        .await?;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let listing = ctx.browser.list_pages().await?;
+        if !listing.live_page_ids.contains(&page) {
+            return Ok(text_result(
+                format!("closed page {}", page.0),
+                Some(json!({ "page": page.0 })),
+            ));
+        }
+        let signals = ctx.browser.signals();
+        if let Some(dialog) = signals.pending_dialog(&page) {
+            if dialog.kind != "beforeunload" {
+                return Ok(error_result(dialog.line(&page)));
+            }
+            // Cancel leaving, never consent to discarding the user's edits.
+            let input = ctx.browser.input(page.clone()).await?;
+            input.handle_dialog(false, None).await?;
+            signals.clear_dialog(&page);
+            return Ok(error_result(format!(
+                "Page {} requested beforeunload confirmation. Canceled closing to preserve unsaved changes. Save or review the page before retrying.",
+                page.0
+            )));
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(error_result(format!(
+                "Could not confirm closure of page {}. Check the tab list before retrying.",
+                page.0
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 fn handler<'a>(
@@ -233,8 +284,7 @@ fn handler<'a>(
                 let Some(page) = args.page else {
                     return Ok(Some(error_result("tabs close: page is required.")));
                 };
-                ctx.browser.close_page(PageId(page)).await?;
-                text_result(format!("closed page {page}"), Some(json!({ "page": page })))
+                close_tab(ctx, PageId(page)).await?
             }
         };
         Ok(Some(result))
