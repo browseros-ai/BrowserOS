@@ -6,7 +6,7 @@ use std::{borrow::Cow, sync::LazyLock};
 
 use percent_encoding::percent_decode_str;
 use regex::Regex;
-use url::Url;
+use url::{Host, Url};
 
 /// What a removed value reads as in the digest, so the model knows something was there.
 pub const REMOVED: &str = "[removed]";
@@ -26,12 +26,16 @@ pub struct SanitizedPage {
 
 static EMAIL: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"(?i)[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}").ok());
-/// IBAN-like account numbers: two letters, two digits, then either a continuous 10-30 char body
-/// or space-grouped 4-char blocks totaling at least 14 chars so titles like `CS10 Fall 2024` stay intact.
+/// IBAN-like account numbers: two letters, two digits, then 10 to 30 alphanumeric body chars
+/// (continuous, uppercase grouped, or 4-char grouped without Title Case prose words).
 static IBAN: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)\b[A-Z]{2}\d{2}(?:[A-Z0-9]{10,30}| [A-Z0-9]{4}(?:(?: (?:\d[A-Z0-9]{3}|[A-Z0-9]\d[A-Z0-9]{2}|[A-Z0-9]{2}\d[A-Z0-9]|[A-Z0-9]{3}\d)){2,6}(?: \d{1,4})?| (?:\d[A-Z0-9]{3}|[A-Z0-9]\d[A-Z0-9]{2}|[A-Z0-9]{2}\d[A-Z0-9]|[A-Z0-9]{3}\d) \d{2,4}))\b",
-    )
+    Regex::new(concat!(
+        r"\b(?:",
+        r"[A-Za-z]{2}\d{2}[A-Za-z0-9]{10,30}",
+        r"|[A-Z]{2}\d{2} [A-Z0-9](?:[ ]?[A-Z0-9]){9,29}",
+        r"|[A-Za-z]{2}\d{2}(?:(?: (?:[A-Z0-9]{4}|[a-z0-9]{4})){7}(?: (?:[A-Z0-9]{1,2}|[a-z0-9]{1,2}))?|(?: (?:[A-Z0-9]{4}|[a-z0-9]{4})){3,6}(?: (?:[A-Z0-9]{1,3}|[a-z0-9]{1,3}))?|(?: (?:[A-Z0-9]{4}|[a-z0-9]{4})){2} (?:[A-Z0-9]{2,3}|[a-z0-9]{2,3}))",
+        r")\b",
+    ))
     .ok()
 });
 /// Runs of seven or more digits, with the spaces, dots and dashes phone and card numbers use.
@@ -40,6 +44,16 @@ static LONG_NUMBER: LazyLock<Option<Regex>> =
 /// Tokens, ids and keys: 20 or more letters and digits that mix both, or pure hex strings.
 static TOKEN: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"\b[A-Za-z0-9_-]{20,}\b").ok());
+
+const OPAQUE_URL_SCHEMES: &[&str] = &[
+    "about:",
+    "blob:",
+    "data:",
+    "filesystem:",
+    "javascript:",
+    "mailto:",
+    "view-source:",
+];
 
 /// Removes emails, phone and card numbers, account numbers and long tokens, collapses whitespace
 /// and cuts the result to `max` characters. Fails closed: if a pattern is unavailable the text is
@@ -54,8 +68,16 @@ pub fn scrub_text(raw: &str, max: usize) -> String {
     ) else {
         return String::new();
     };
-    let text = email.replace_all(raw, REMOVED);
-    let text = iban.replace_all(&text, REMOVED);
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text = email.replace_all(&collapsed, REMOVED);
+    let text = iban.replace_all(&text, |found: &regex::Captures| {
+        let matched = &found[0];
+        if is_iban_candidate(matched) {
+            REMOVED.to_string()
+        } else {
+            matched.to_string()
+        }
+    });
     // Run token scrubbing before long numbers so UUIDs and alphanumeric tokens containing
     // 7+ consecutive digits are scrubbed atomically rather than split into fragments.
     let text = token.replace_all(&text, |found: &regex::Captures| {
@@ -70,6 +92,111 @@ pub fn scrub_text(raw: &str, max: usize) -> String {
     });
     let text = long_number.replace_all(&text, REMOVED);
     cut(&text.split_whitespace().collect::<Vec<_>>().join(" "), max)
+}
+
+fn is_iban_candidate(matched: &str) -> bool {
+    let body = matched.get(4..).unwrap_or_default();
+    body.bytes().filter(u8::is_ascii_digit).count() >= 6
+}
+
+/// Scrubs a page title, dropping address-like titles and stripping embedded URLs or query/fragment
+/// components so URL secrets never survive through document titles.
+#[must_use]
+pub fn sanitize_title(raw: &str, max: usize) -> Option<String> {
+    let mut tokens = raw.split_whitespace();
+    let first = tokens.next()?;
+    if is_address_like_token(first) {
+        return None;
+    }
+    let mut kept = vec![first];
+    for token in tokens {
+        if is_address_like_token(token) {
+            kept.push(REMOVED);
+            if token.contains('?') || token.contains('#') {
+                // Decoded spaces inside a URL query or fragment can split secrets into
+                // trailing tokens, so drop the remainder of the embedded address.
+                break;
+            }
+        } else {
+            kept.push(token);
+        }
+    }
+    let cleaned = scrub_text(&kept.join(" "), max);
+    (!cleaned.is_empty() && cleaned != REMOVED).then_some(cleaned)
+}
+
+fn is_address_like_token(token: &str) -> bool {
+    let candidate = token
+        .trim_matches(|ch: char| {
+            matches!(
+                ch,
+                '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | ',' | ';'
+            )
+        })
+        .trim_end_matches('.');
+    if candidate.is_empty() {
+        return false;
+    }
+    if has_scheme_authority(candidate) {
+        return true;
+    }
+    let lower = candidate.to_ascii_lowercase();
+    if OPAQUE_URL_SCHEMES
+        .iter()
+        .any(|scheme| lower.starts_with(scheme) && lower.len() > scheme.len())
+    {
+        return true;
+    }
+    if candidate
+        .split_once('?')
+        .is_some_and(|(_, query)| query.contains('='))
+    {
+        return true;
+    }
+    if candidate.starts_with('/') && candidate.contains('#') {
+        return true;
+    }
+    if !candidate
+        .bytes()
+        .any(|byte| matches!(byte, b'/' | b'?' | b'#' | b':'))
+    {
+        return false;
+    }
+    let Ok(url) = Url::parse(&format!("https://{candidate}")) else {
+        return false;
+    };
+    let valid_host = match url.host() {
+        Some(Host::Ipv4(ip)) => candidate.contains(&ip.to_string()),
+        Some(Host::Ipv6(_)) => true,
+        Some(Host::Domain(domain)) => {
+            domain.eq_ignore_ascii_case("localhost")
+                || (bare_host(domain).is_some()
+                    && domain.rsplit('.').next().is_some_and(|tld| {
+                        tld.len() >= 2 && tld.bytes().all(|byte| byte.is_ascii_alphabetic())
+                    }))
+        }
+        None => false,
+    };
+    valid_host
+        && (candidate.contains('/')
+            || candidate.contains('?')
+            || candidate.contains('#')
+            || url.port().is_some()
+            || url.password().is_some())
+}
+
+fn has_scheme_authority(candidate: &str) -> bool {
+    let Some((prefix, _)) = candidate.split_once("://") else {
+        return false;
+    };
+    let scheme = prefix
+        .rsplit(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '+' | '-' | '.'))
+        .next()
+        .unwrap_or_default();
+    scheme
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphabetic)
 }
 
 /// The first `max` characters of `text`, trimmed.
@@ -144,9 +271,7 @@ pub(crate) fn sanitize_path_segments<'a>(segments: impl IntoIterator<Item = Cow<
 #[must_use]
 pub fn sanitize_page(url: &str, title: Option<&str>) -> Option<SanitizedPage> {
     let (host, path) = host_and_path(url)?;
-    let title = title
-        .map(|title| scrub_text(title, MAX_PAGE_TITLE_CHARS))
-        .filter(|title| !title.is_empty() && title != REMOVED);
+    let title = title.and_then(|title| sanitize_title(title, MAX_PAGE_TITLE_CHARS));
     let search_term = search_term(url);
     Some(SanitizedPage {
         host,
@@ -301,6 +426,156 @@ mod tests {
             scrub_text("CS10 Fall 2024 and FY24 Plan 2025", 200),
             "CS10 Fall 2024 and FY24 Plan 2025"
         );
+    }
+
+    #[test]
+    fn scrub_text_masks_grouped_ibans_with_alphabetic_and_variable_tails_while_keeping_course_labels() {
+        let cases = [
+            ("MT84 MALT 0110 0001 2345 MTLC AST0 01S", "[removed]"),
+            ("mt84 malt 0110 0001 2345 mtlc ast0 01s", "[removed]"),
+            ("Mt84 malt 0110 0001 2345 mtlc ast0 01s next", "[removed] next"),
+            ("MT84 MALT 0110 0001 2345 MTLC AST0 01S next", "[removed] next"),
+            ("SC18 SSBA 0101 0000 0000 0000 1497 VUSD", "[removed]"),
+            ("MU17 BOMM 0101 1010 3030 0200 000M UR", "[removed]"),
+            ("CH93 0076 2011 6238 5295 K done", "[removed] done"),
+            ("BE68 5390 0754 7034 done", "[removed] done"),
+            ("DE89 37040044 0532013000", "[removed]"),
+            ("GB82 west 1234 5698 7654 32 done", "[removed] done"),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(scrub_text(raw, 200), expected, "raw={raw}");
+        }
+
+        let iban = "MT84 MALT 0110 0001 2345 MTLC AST0 01S";
+        let page = sanitize_page(
+            &format!("https://catalog.test/search?q={iban}"),
+            Some(iban),
+        );
+        assert_eq!(
+            page,
+            Some(SanitizedPage {
+                host: "catalog.test".to_string(),
+                path: "/search".to_string(),
+                title: None,
+                search_term: None,
+            })
+        );
+
+        let benign_controls = [
+            "CS10 Fall 2024",
+            "FY24 Plan 2025",
+            "CS10 Fall 2024 Room 101",
+            "CS10 FALL 2024 EXAM",
+            "cs10 fall 2024 exam",
+            "FY24 PLAN 2025 Q4",
+        ];
+        for control in benign_controls {
+            assert_eq!(scrub_text(control, 200), control, "control={control}");
+            let control_page = sanitize_page(
+                &format!(
+                    "https://catalog.test/search?q={}",
+                    control.replace(' ', "+")
+                ),
+                Some(control),
+            );
+            assert_eq!(
+                control_page,
+                Some(SanitizedPage {
+                    host: "catalog.test".to_string(),
+                    path: "/search".to_string(),
+                    title: Some(control.to_string()),
+                    search_term: Some(control.to_string()),
+                }),
+                "control={control}"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitize_title_drops_address_titles_and_strips_embedded_urls_while_keeping_public_controls() {
+        let url = "https://catalog.test/search?q=Navigation&session=rosebud#private";
+        assert_eq!(
+            sanitize_page(url, Some(url)),
+            Some(SanitizedPage {
+                host: "catalog.test".to_string(),
+                path: "/search".to_string(),
+                title: None,
+                search_term: Some("Navigation".to_string()),
+            })
+        );
+
+        for dropped in [
+            "https://catalog.test/search?q=Navigation&session=rosebud#private",
+            "https://catalog.test/search?q=Navigation books&session=rosebud#private",
+            "http://user:secret@127.0.0.1:4173/catalog/search?session=rosebud#private",
+            "catalog.test/search?q=Navigation&session=rosebud#private",
+            "127.0.0.1:4173/catalog/search?session=rosebud#private",
+            "localhost:4173/search?session=rosebud#private",
+            "file:///Users/alice/secret.pdf",
+            "view-source:https://catalog.test/search?session=rosebud",
+            "?q=Navigation&session=rosebud#private",
+            "/search?q=Navigation&session=rosebud#private",
+        ] {
+            assert_eq!(
+                sanitize_title(dropped, MAX_PAGE_TITLE_CHARS),
+                None,
+                "dropped={dropped}"
+            );
+        }
+
+        let embedded_cases = [
+            (
+                "Viewing https://catalog.test/search?q=Navigation&session=rosebud#private",
+                Some("Viewing [removed]".to_string()),
+            ),
+            (
+                "Viewing https://catalog.test/search?q=Navigation books&session=rosebud#private",
+                Some("Viewing [removed]".to_string()),
+            ),
+            (
+                "Search - catalog.test/search?q=Navigation&session=rosebud#private",
+                Some("Search - [removed]".to_string()),
+            ),
+            (
+                "Error loading https://catalog.test/books/987654 (timeout)",
+                Some("Error loading [removed] (timeout)".to_string()),
+            ),
+            (
+                "jane.doe@example.com - Account",
+                Some("[removed] - Account".to_string()),
+            ),
+        ];
+        for (raw, expected) in embedded_cases {
+            let clean = sanitize_title(raw, MAX_PAGE_TITLE_CHARS);
+            assert_eq!(clean, expected, "raw={raw}");
+            assert!(
+                !clean.as_deref().unwrap_or_default().contains("rosebud"),
+                "raw={raw} clean={clean:?}"
+            );
+            assert!(
+                !clean.as_deref().unwrap_or_default().contains("private"),
+                "raw={raw} clean={clean:?}"
+            );
+        }
+
+        for public_control in [
+            "Books Catalog",
+            "CS10 Fall 2024",
+            "FY24 Plan 2025",
+            "Amazon.in",
+            "Prices 10:30 AM",
+            "Q&A: What is Rust? #1",
+            "C++/Rust Guide",
+            "v1.2/notes",
+            "Books / Fiction & Sci-Fi",
+            "Step 1: Open Catalog",
+        ] {
+            assert_eq!(
+                sanitize_title(public_control, MAX_PAGE_TITLE_CHARS).as_deref(),
+                Some(public_control),
+                "public_control={public_control}"
+            );
+        }
     }
 
     #[test]

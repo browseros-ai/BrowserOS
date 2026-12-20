@@ -1476,3 +1476,339 @@ async fn playwright_catalog_skill_draft_retains_steps_pages_and_search_without_e
 
     Ok(())
 }
+
+#[tokio::test]
+async fn playwright_skill_draft_masks_grouped_ibans_and_address_titles_with_public_controls()
+-> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("browserclaw");
+    let config = Arc::new(Config {
+        server_port: 9200,
+        cdp_port: 49361,
+        proxy_port: None,
+        resources_dir: dir.path().join("resources"),
+        browserclaw_dir: root.clone(),
+        session_idle: Duration::from_secs(300),
+        session_complete_idle: Duration::from_secs(300),
+        mcp_transport_idle: Duration::from_secs(300),
+        session_retention: Duration::from_secs(7_200),
+        session_sweep_interval: Duration::from_secs(60),
+        replay_retention_days: 7,
+        dev_mode: false,
+        native: Default::default(),
+        mode: Default::default(),
+        behavior: claw_server::config::Behavior {
+            playwright_run: true,
+            ..Default::default()
+        },
+        behavior_ignored: Vec::new(),
+    });
+    let mut state = AppState::new_with_home(config, dir.path().join("home")).await?;
+    let gateway = fake_gateway::FakeGateway::start().await?;
+    gateway.set_plan(Some(fake_gateway::FakeGateway::active_plan()));
+    let billing = Arc::new(
+        Billing::open(Some(gateway.config()?), root, CancellationToken::new()).await,
+    );
+    billing
+        .activate(Secret::new(fake_gateway::KEY.to_string()), None)
+        .await
+        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    state.billing = billing;
+    let decisions = fake_decisions::FakeDecisions::start().await?;
+    state.decisions = Arc::new(Decisions::new(Some(decisions.url()?)));
+    state.sync_ultrafast_with_plan().await;
+    let router = build_router(state.clone());
+
+    let session_id = "pw-redaction-regression-sess";
+    let base = fake_gateway::now_ms();
+    state
+        .audit_log
+        .record_session_start(
+            session_id,
+            "convo-pw-redact",
+            "claude-code",
+            "Claude Code",
+            "claude-code",
+            "1",
+        )
+        .await?;
+
+    let run_id = DispatchId::new();
+    state
+        .audit_worker
+        .submit(AuditEvent::without_preview(RecordToolDispatchInput {
+            agent_id: "convo-pw-redact".to_string(),
+            slug: "claude-code".to_string(),
+            agent_label: "Claude Code".to_string(),
+            session_id: session_id.to_string(),
+            tool_name: "run".to_string(),
+            page_id: None,
+            tab_id: None,
+            target_id: None,
+            url: None,
+            title: None,
+            args_json: json!({ "code": "[redacted]" }).to_string(),
+            result_meta: json!({
+                "isError": false,
+                "cancelled": false,
+                "sdkRunId": "sdk-redaction-1",
+                "contentSummary": "1 block(s)",
+            })
+            .to_string(),
+            duration_ms: 80,
+            created_at: Some(base),
+            dispatch_id: run_id.clone(),
+            parent_dispatch_id: None,
+            tool_input_token_estimate: 10,
+            tool_output_token_estimate: 10,
+            token_estimator_version: 1,
+        }))
+        .await?;
+
+    let child = |created_at: i64, tool_name: &str, fact: DispatchPageFact| {
+        AuditEvent::without_preview(RecordToolDispatchInput {
+            agent_id: "convo-pw-redact".to_string(),
+            slug: "claude-code".to_string(),
+            agent_label: "Claude Code".to_string(),
+            session_id: session_id.to_string(),
+            tool_name: tool_name.to_string(),
+            page_id: None,
+            tab_id: Some(91),
+            target_id: None,
+            url: None,
+            title: None,
+            args_json: json!(["[redacted]"]).to_string(),
+            result_meta: json!({
+                "isError": false,
+                "cancelled": false,
+                "siteHost": null,
+            })
+            .to_string(),
+            duration_ms: 15,
+            created_at: Some(created_at),
+            dispatch_id: DispatchId::new(),
+            parent_dispatch_id: Some(run_id.clone()),
+            tool_input_token_estimate: 0,
+            tool_output_token_estimate: 0,
+            token_estimator_version: 1,
+        })
+        .with_page_fact(fact)
+    };
+
+    let scrubbed = |url: &str, title: Option<&str>| -> anyhow::Result<DispatchPageFact> {
+        let page =
+            sanitize_page(url, title).ok_or_else(|| anyhow::anyhow!("rejected url {url}"))?;
+        Ok(DispatchPageFact {
+            host: page.host,
+            path: page.path,
+            title: page.title,
+            search_term: page.search_term,
+        })
+    };
+
+    let iban = "MT84 MALT 0110 0001 2345 MTLC AST0 01S";
+    let echoed_url = "https://catalog.test/search?q=Navigation&session=rosebud#private";
+    state
+        .audit_worker
+        .submit(child(
+            base + 10,
+            "nav.goto",
+            scrubbed(
+                &format!("https://catalog.test/account?q={iban}"),
+                Some(iban),
+            )?,
+        ))
+        .await?;
+    state
+        .audit_worker
+        .submit(child(
+            base + 20,
+            "nav.goto",
+            scrubbed(echoed_url, Some(echoed_url))?,
+        ))
+        .await?;
+    state
+        .audit_worker
+        .submit(child(
+            base + 30,
+            "input.click",
+            scrubbed(
+                "https://catalog.test/courses?q=CS10+Fall+2024",
+                Some("CS10 Fall 2024"),
+            )?,
+        ))
+        .await?;
+    // Also persist an unredacted sidecar row directly to verify draft-read defense in depth.
+    state
+        .audit_worker
+        .submit(child(
+            base + 40,
+            "read",
+            DispatchPageFact {
+                host: "catalog.test".to_string(),
+                path: "/raw-defense".to_string(),
+                title: Some("catalog.test/raw-defense?q=Navigation&session=rosebud#private".to_string()),
+                search_term: Some(iban.to_string()),
+            },
+        ))
+        .await?;
+
+    state.audit_worker.flush_session(session_id).await?;
+    state
+        .audit_log
+        .set_task_summary(session_id, "Search catalog courses")
+        .await?;
+    state
+        .audit_log
+        .record_session_end(session_id, "closed", None)
+        .await?;
+
+    let persisted = state
+        .audit_log
+        .local_dispatch_page_facts(session_id)
+        .await?;
+    let persisted_children = state
+        .audit_log
+        .dispatches_with_parent(run_id.as_str())
+        .await?;
+    assert_eq!(persisted_children.len(), 4);
+    for idx in 0..3 {
+        let fact_debug = format!("{:?}", persisted[&persisted_children[idx].id]);
+        for leaked in ["MT84", "MALT", "MTLC", "AST0", "01S", "rosebud", "private"] {
+            assert!(
+                !fact_debug.contains(leaked),
+                "{leaked} leaked into sanitized sidecar row {idx}: {fact_debug}"
+            );
+        }
+    }
+    assert_eq!(
+        persisted[&persisted_children[2].id].title.as_deref(),
+        Some("CS10 Fall 2024")
+    );
+
+    decisions.script(
+        "/v1/skills/draft",
+        200,
+        json!({
+            "draft": {
+                "name": "catalog-course-search",
+                "title": "Search catalog courses",
+                "description": "Searches the catalog for a course and opens its details.",
+                "site": "catalog.test",
+                "steps": [
+                    "Open the catalog and search for a course.",
+                    "Select the matching course and read its details."
+                ],
+                "inputs": [],
+                "notes": [],
+                "effects": "read",
+                "confidence": "high"
+            }
+        }),
+    );
+
+    let (status, drafted) = request(
+        &router,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/skill-draft"),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{drafted}");
+    assert_eq!(drafted["status"], "ready", "{drafted}");
+
+    let logged = decisions.requests();
+    assert_eq!(logged.len(), 1);
+    let sent = &logged[0].body;
+    assert_eq!(sent["site"], "catalog.test");
+    assert_eq!(
+        sent["steps"],
+        json!([
+            "Opened catalog.test",
+            "Clicked on CS10 Fall 2024",
+            "Read catalog.test",
+        ])
+    );
+    assert_eq!(
+        sent["pages"],
+        json!([
+            {
+                "host": "catalog.test",
+                "path": "/account",
+                "title": "",
+            },
+            {
+                "host": "catalog.test",
+                "path": "/search",
+                "title": "",
+            },
+            {
+                "host": "catalog.test",
+                "path": "/courses",
+                "title": "CS10 Fall 2024",
+            },
+            {
+                "host": "catalog.test",
+                "path": "/raw-defense",
+                "title": "",
+            },
+        ])
+    );
+    assert_eq!(
+        sent["fields"],
+        json!([
+            {
+                "label": "Search",
+                "kind": "search",
+                "value": "Navigation",
+            },
+            {
+                "label": "Search",
+                "kind": "search",
+                "value": "CS10 Fall 2024",
+            },
+        ])
+    );
+    let mut sent_without_id = sent.clone();
+    if let Some(obj) = sent_without_id.as_object_mut() {
+        obj.remove("requestId");
+    }
+    let sent_text = sent_without_id.to_string();
+    for leaked in [
+        "MT84",
+        "MALT",
+        "MTLC",
+        "AST0",
+        "01S",
+        "rosebud",
+        "private",
+        "session=",
+    ] {
+        assert!(!sent_text.contains(leaked), "{leaked} leaked: {sent_text}");
+    }
+
+    let (status, detail) = request(
+        &router,
+        "GET",
+        &format!("/api/v1/sessions/{session_id}"),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    let detail_text = detail.to_string();
+    for withheld in [
+        "MT84",
+        "rosebud",
+        "CS10 Fall 2024",
+        "Navigation",
+        "/courses",
+        "/raw-defense",
+    ] {
+        assert!(
+            !detail_text.contains(withheld),
+            "{withheld} exposed in session detail: {detail_text}"
+        );
+    }
+
+    Ok(())
+}

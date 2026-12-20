@@ -169,6 +169,9 @@ async fn execute(
         notes.extend(after_run::naming::apply(state, started, outcome).await);
     }
     host.collect(&mut operations);
+    // Withhold private page facts for hosted runs, replay flows (either via the flow
+    // entrypoint or a composed flow script), missing source, and scripts matching the
+    // static secret detector so only eligible desktop authoring runs persist sidecar rows.
     let page_facts = if state.config.mode.is_hosted()
         || is_flow
         || input["code"].as_str().is_none_or(|code| {

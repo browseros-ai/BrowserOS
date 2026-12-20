@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use super::redact::{
     MAX_PAGE_TITLE_CHARS, REMOVED, bare_host, cut, host_and_path, sanitize_path_segments,
-    scrub_text, search_term,
+    sanitize_title, scrub_text, search_term,
 };
 use crate::db::{
     audit_log::{
@@ -124,7 +124,7 @@ pub fn build_with_page_facts(
         .or_else(|| {
             every_row
                 .iter()
-                .filter(|row| !BEHIND_THE_SCENES.contains(&row.tool_name.as_str()) && !failed(row))
+                .filter(|row| !is_ignored(row))
                 .find_map(|row| row_host_and_path(row, page_facts))
                 .map(|(host, _)| host)
         })?;
@@ -257,10 +257,10 @@ fn steps(dispatches: &[ToolDispatchRow], page_facts: &HashMap<i64, DispatchPageF
 }
 
 fn sentence(row: &ToolDispatchRow, page_facts: &HashMap<i64, DispatchPageFact>) -> Option<String> {
-    let tool = row.tool_name.as_str();
-    if BEHIND_THE_SCENES.contains(&tool) || failed(row) {
+    if is_ignored(row) {
         return None;
     }
+    let tool = row.tool_name.as_str();
     let args = args(row);
     let text = |key: &str| {
         args.get(key)
@@ -343,14 +343,16 @@ fn row_title(
     page_facts: &HashMap<i64, DispatchPageFact>,
     max: usize,
 ) -> Option<String> {
-    let clean = |raw: &str| {
-        let title = scrub_text(raw, max);
-        (!title.is_empty() && title != REMOVED).then_some(title)
-    };
     row.title
         .as_deref()
-        .and_then(clean)
-        .or_else(|| page_facts.get(&row.id)?.title.as_deref().and_then(clean))
+        .and_then(|raw| sanitize_title(raw, max))
+        .or_else(|| {
+            page_facts
+                .get(&row.id)?
+                .title
+                .as_deref()
+                .and_then(|raw| sanitize_title(raw, max))
+        })
 }
 
 fn row_search_term(
@@ -421,7 +423,7 @@ fn neo_part(dispatches: &[ToolDispatchRow]) -> Option<NeoPart> {
 fn pages(rows: &[&ToolDispatchRow], page_facts: &HashMap<i64, DispatchPageFact>) -> Vec<Page> {
     let mut out: Vec<Page> = Vec::new();
     for row in rows {
-        if BEHIND_THE_SCENES.contains(&row.tool_name.as_str()) || failed(row) {
+        if is_ignored(row) {
             continue;
         }
         let Some((host, path)) = row_host_and_path(row, page_facts) else {
@@ -449,7 +451,7 @@ fn pages(rows: &[&ToolDispatchRow], page_facts: &HashMap<i64, DispatchPageFact>)
 fn fields(rows: &[&ToolDispatchRow], page_facts: &HashMap<i64, DispatchPageFact>) -> Vec<Field> {
     let mut out: Vec<Field> = Vec::new();
     for row in rows {
-        if BEHIND_THE_SCENES.contains(&row.tool_name.as_str()) || failed(row) {
+        if is_ignored(row) {
             continue;
         }
         let Some(term) = row_search_term(row, page_facts) else {
@@ -517,6 +519,10 @@ fn args(row: &ToolDispatchRow) -> serde_json::Map<String, Value> {
             _ => None,
         })
         .unwrap_or_default()
+}
+
+fn is_ignored(row: &ToolDispatchRow) -> bool {
+    BEHIND_THE_SCENES.contains(&row.tool_name.as_str()) || failed(row)
 }
 
 fn failed(row: &ToolDispatchRow) -> bool {
@@ -1239,6 +1245,140 @@ mod tests {
             draft.fields.first().and_then(|field| field.value.as_deref()),
             Some("phones")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn digest_rescrubs_grouped_ibans_and_address_titles_on_read_while_keeping_public_controls()
+    -> anyhow::Result<()> {
+        let iban = "MT84 MALT 0110 0001 2345 MTLC AST0 01S";
+        let echoed_url = "https://catalog.test/search?q=Navigation&session=rosebud#private";
+        let dispatches = vec![
+            sdk_parent(1, 1_000, "run-1", false, false),
+            sdk_child(2, 1_100, "run-1", "nav.goto", false, false),
+            sdk_child(3, 1_200, "run-1", "read", false, false),
+            sdk_child(4, 1_300, "run-1", "input.click", false, false),
+            sdk_child(5, 1_400, "run-1", "read", false, false),
+            // Legacy non-SDK row with echoed URL title and grouped IBAN query.
+            row(
+                6,
+                "navigate",
+                &format!("https://catalog.test/legacy?q={iban}"),
+                "catalog.test/legacy?q=Navigation&session=rosebud#private",
+                serde_json::json!({}),
+            ),
+        ];
+        // Intentionally inject unredacted facts to test defense-in-depth on draft read.
+        let facts = HashMap::from([
+            (
+                2,
+                page_fact("catalog.test", "/account", Some(iban), Some(iban)),
+            ),
+            (
+                3,
+                page_fact(
+                    "catalog.test",
+                    "/search",
+                    Some(echoed_url),
+                    Some("Navigation"),
+                ),
+            ),
+            (
+                4,
+                page_fact(
+                    "catalog.test",
+                    "/courses",
+                    Some("CS10 Fall 2024"),
+                    Some("CS10 Fall 2024"),
+                ),
+            ),
+            (
+                5,
+                page_fact(
+                    "catalog.test",
+                    "/viewer",
+                    Some("Viewing https://catalog.test/search?q=Navigation&session=rosebud#private"),
+                    None,
+                ),
+            ),
+        ]);
+
+        let mut detail = task(dispatches);
+        detail.summary.site = None;
+        detail.summary.task_summary = Some("Check catalog courses and search".into());
+
+        let draft = build_with_page_facts(&detail, &facts)
+            .ok_or_else(|| anyhow::anyhow!("missing draft"))?;
+        let body = serde_json::to_string(&draft)?;
+
+        assert_eq!(draft.site, "catalog.test");
+        assert_eq!(
+            draft.steps,
+            vec![
+                "Opened catalog.test",
+                "Read catalog.test",
+                "Clicked on CS10 Fall 2024",
+                "Read Viewing [removed]",
+                "Opened catalog.test",
+            ]
+        );
+        assert_eq!(
+            draft.pages,
+            vec![
+                Page {
+                    host: "catalog.test".into(),
+                    path: "/account".into(),
+                    title: String::new(),
+                },
+                Page {
+                    host: "catalog.test".into(),
+                    path: "/search".into(),
+                    title: String::new(),
+                },
+                Page {
+                    host: "catalog.test".into(),
+                    path: "/courses".into(),
+                    title: "CS10 Fall 2024".into(),
+                },
+                Page {
+                    host: "catalog.test".into(),
+                    path: "/viewer".into(),
+                    title: "Viewing [removed]".into(),
+                },
+                Page {
+                    host: "catalog.test".into(),
+                    path: "/legacy".into(),
+                    title: String::new(),
+                },
+            ]
+        );
+        assert_eq!(
+            draft.fields,
+            vec![
+                Field {
+                    label: "Search".into(),
+                    kind: "search",
+                    value: Some("Navigation".into()),
+                },
+                Field {
+                    label: "Search".into(),
+                    kind: "search",
+                    value: Some("CS10 Fall 2024".into()),
+                },
+            ]
+        );
+        for leaked in [
+            "MT84",
+            "MALT",
+            "MTLC",
+            "AST0",
+            "01S",
+            "rosebud",
+            "private",
+            "session=",
+        ] {
+            assert!(!body.contains(leaked), "{leaked} leaked into draft: {body}");
+        }
         Ok(())
     }
 }

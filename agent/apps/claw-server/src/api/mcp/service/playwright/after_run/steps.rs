@@ -115,7 +115,7 @@ pub(in crate::api::mcp::service::playwright) async fn prepare(
             let _ = browser.pages.list().await;
             for tab in operations
                 .iter()
-                .filter_map(|op| op.tab_id.or_else(|| op.opened_tab()))
+                .filter_map(|op| op.tab_id)
                 .collect::<BTreeSet<_>>()
             {
                 if let Some(page) = browser.pages.get_info_by_tab(TabId(tab)).await {
@@ -137,19 +137,14 @@ pub(in crate::api::mcp::service::playwright) async fn prepare(
     };
     let events = projected_operations(operations)
         .map(|operation| {
-            let lookup_tab = operation.tab_id.or_else(|| operation.opened_tab());
-            let page = lookup_tab.and_then(|tab| pages.get(&tab));
+            // Keep public `tool_dispatches` (served on CORS-* `GET /api/v1/sessions/{id}`)
+            // on the historical live-tab lookup; intermediate and closed-tab metadata stays
+            // exclusively in the private `local_dispatch_page_facts` sidecar for skill drafts.
+            let page = operation.tab_id.and_then(|tab| pages.get(&tab));
             let page_id = page.map(|(id, _)| i64::from(id.0));
+            let site_host = page.and_then(|(_, site)| site.as_deref());
             let allow_page_facts = page_facts == PageFactRetention::Retain
                 && !matches!(operation.name, OperationName::Host { .. });
-            let site_host = if allow_page_facts {
-                operation
-                    .page_url()
-                    .and_then(site_host)
-                    .or_else(|| page.and_then(|(_, site)| site.clone()))
-            } else {
-                page.and_then(|(_, site)| site.clone())
-            };
             // Derive sidecar page facts solely from the operation's own in-memory page state,
             // never from post-run live tab lookups.
             let page_fact = allow_page_facts
@@ -853,14 +848,10 @@ mod tests {
             assert_eq!(row.args_json.as_deref(), Some(r#"["[redacted]"]"#));
             let meta: serde_json::Value =
                 serde_json::from_str(row.result_meta.as_deref().unwrap_or_default())?;
-            if idx == 0 {
-                assert!(meta["siteHost"].is_null());
-            } else {
-                assert_eq!(
-                    meta["siteHost"], "127.0.0.1",
-                    "closed tab siteHost should survive from operation page_url"
-                );
-            }
+            assert!(
+                meta["siteHost"].is_null(),
+                "public tool_dispatches keeps historical live-tab siteHost lookup; closed tabs stay private"
+            );
         }
 
         let page_facts = state.audit_log.local_dispatch_page_facts(session_id).await?;
@@ -1191,6 +1182,199 @@ mod tests {
                     "{tool_name} should be ignored as behind-the-scenes"
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sidecar_masks_grouped_ibans_and_address_titles_while_keeping_public_controls()
+    -> anyhow::Result<()> {
+        use crate::api::mcp::{service::ClawMcpService, test_support::tool_call};
+        use crate::services::skill_draft::digest;
+
+        let call = tool_call("run", json!({})).await?;
+        let service = ClawMcpService::new(call.state);
+        let started = service.ensure_session_started(call.session_id).await?;
+        let state = &service.state;
+        let session_id = started.session.id().as_str();
+        let parent = call.dispatch_id;
+        let base = 5_000_i64;
+
+        let parent_event = AuditEvent::without_preview(RecordToolDispatchInput {
+            agent_id: started.session.convo_id().as_str().to_owned(),
+            slug: started.session.agent().slug().to_owned(),
+            agent_label: started.agent_label.clone(),
+            session_id: session_id.to_owned(),
+            tool_name: "run".to_owned(),
+            page_id: None,
+            tab_id: None,
+            target_id: None,
+            url: None,
+            title: None,
+            args_json: json!({ "code": "[redacted]" }).to_string(),
+            result_meta: json!({
+                "isError": false,
+                "cancelled": false,
+                "sdkRunId": "sdk-redaction-regression",
+                "contentSummary": "1 block(s)",
+            })
+            .to_string(),
+            duration_ms: 40,
+            created_at: Some(base),
+            dispatch_id: parent.clone(),
+            parent_dispatch_id: None,
+            tool_input_token_estimate: 0,
+            tool_output_token_estimate: 0,
+            token_estimator_version: TOKEN_ESTIMATOR_VERSION,
+        });
+        state.audit_worker.submit(parent_event).await?;
+        state.audit_worker.flush_session(session_id).await?;
+
+        let iban = "MT84 MALT 0110 0001 2345 MTLC AST0 01S";
+        let echoed_url = "https://catalog.test/search?q=Navigation&session=rosebud#private";
+        let operations = vec![
+            operation_with_page(
+                "run:1",
+                None,
+                "page.goto",
+                Some(88),
+                base + 10,
+                json!({
+                    "tabId": 88,
+                    "url": format!("https://catalog.test/account?q={iban}"),
+                    "title": iban
+                }),
+            )?,
+            operation_with_page(
+                "run:2",
+                None,
+                "page.goto",
+                Some(88),
+                base + 20,
+                json!({
+                    "tabId": 88,
+                    "url": echoed_url,
+                    "title": echoed_url
+                }),
+            )?,
+            operation_with_page(
+                "run:3",
+                None,
+                "locator.click",
+                Some(88),
+                base + 30,
+                json!({
+                    "tabId": 88,
+                    "url": "https://catalog.test/courses?q=CS10+Fall+2024",
+                    "title": "CS10 Fall 2024"
+                }),
+            )?,
+            operation_with_page(
+                "run:4",
+                None,
+                "page.title",
+                Some(88),
+                base + 40,
+                json!({
+                    "tabId": 88,
+                    "url": "https://catalog.test/viewer",
+                    "title": "Viewing https://catalog.test/search?q=Navigation&session=rosebud#private"
+                }),
+            )?,
+        ];
+
+        prepare(
+            state,
+            &started,
+            None,
+            &operations,
+            &parent,
+            PageFactRetention::Retain,
+        )
+        .await
+        .record(state, session_id)
+        .await;
+        state.audit_worker.flush_session(session_id).await?;
+        state
+            .audit_log
+            .record_session_end(session_id, "closed", None)
+            .await?;
+
+        let children = state
+            .audit_log
+            .dispatches_with_parent(parent.as_str())
+            .await?;
+        assert_eq!(children.len(), 4);
+        let facts = state.audit_log.local_dispatch_page_facts(session_id).await?;
+        assert_eq!(facts.len(), 4);
+
+        let account_fact = &facts[&children[0].id];
+        assert_eq!(account_fact.host, "catalog.test");
+        assert_eq!(account_fact.path, "/account");
+        assert_eq!(account_fact.title, None);
+        assert_eq!(account_fact.search_term, None);
+
+        let echo_fact = &facts[&children[1].id];
+        assert_eq!(echo_fact.host, "catalog.test");
+        assert_eq!(echo_fact.path, "/search");
+        assert_eq!(echo_fact.title, None);
+        assert_eq!(echo_fact.search_term.as_deref(), Some("Navigation"));
+
+        let control_fact = &facts[&children[2].id];
+        assert_eq!(control_fact.title.as_deref(), Some("CS10 Fall 2024"));
+        assert_eq!(control_fact.search_term.as_deref(), Some("CS10 Fall 2024"));
+
+        let embedded_fact = &facts[&children[3].id];
+        assert_eq!(embedded_fact.title.as_deref(), Some("Viewing [removed]"));
+
+        let facts_debug = format!("{facts:?}");
+        for leaked in [
+            "MT84",
+            "MALT",
+            "MTLC",
+            "AST0",
+            "01S",
+            "rosebud",
+            "private",
+            "session=",
+        ] {
+            assert!(
+                !facts_debug.contains(leaked),
+                "{leaked} leaked into sidecar: {facts_debug}"
+            );
+        }
+
+        let task = state
+            .audit_log
+            .get_task(session_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing task"))?;
+        let draft = digest::build_with_page_facts(&task, &facts)
+            .ok_or_else(|| anyhow::anyhow!("missing draft"))?;
+        let draft_json = serde_json::to_string(&draft)?;
+        assert_eq!(draft.site, "catalog.test");
+        assert_eq!(
+            draft.steps,
+            vec![
+                "Opened catalog.test",
+                "Clicked on CS10 Fall 2024",
+                "Read Viewing [removed]",
+            ]
+        );
+        for leaked in [
+            "MT84",
+            "MALT",
+            "MTLC",
+            "AST0",
+            "01S",
+            "rosebud",
+            "private",
+            "session=",
+        ] {
+            assert!(
+                !draft_json.contains(leaked),
+                "{leaked} leaked into draft: {draft_json}"
+            );
         }
         Ok(())
     }
