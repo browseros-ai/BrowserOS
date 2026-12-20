@@ -45,7 +45,34 @@ interface CdpResponse {
   error?: { message: string }
 }
 
-async function openTab() {
+interface TabOptions {
+  html?: string
+  width?: number
+  height?: number
+  deviceScaleFactor?: number
+  captureShadow?: boolean
+}
+
+interface Box {
+  left: number
+  top: number
+  right: number
+  bottom: number
+  width: number
+  height: number
+}
+
+function overlapArea(a: Box, b: Box): number {
+  const x = Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left))
+  const y = Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top))
+  return x * y
+}
+
+async function openTab(options: TabOptions = {}) {
+  const html = options.html ?? PAGE_HTML
+  const width = options.width ?? 1000
+  const height = options.height ?? 700
+  const deviceScaleFactor = options.deviceScaleFactor ?? 1
   if (!cdpPort) {
     throw new Error(
       'BROWSEROS_CDP_PORT is required; run via bun run test:browser -- bun test ./crates/browseros-core/tests/agent-overlay.live.ts',
@@ -110,13 +137,13 @@ async function openTab() {
   await send('Page.enable')
   await send('Runtime.enable')
   await send('Emulation.setDeviceMetricsOverride', {
-    width: 1000,
-    height: 700,
-    deviceScaleFactor: 1,
+    width,
+    height,
+    deviceScaleFactor,
     mobile: false,
   })
   const { frameId } = (await send('Page.navigate', {
-    url: `data:text/html,${encodeURIComponent(PAGE_HTML)}`,
+    url: `data:text/html,${encodeURIComponent(html)}`,
   })) as { frameId: string }
 
   const evalIn = async <T>(
@@ -154,6 +181,21 @@ async function openTab() {
     ).executionContextId
 
   const isoContext = await createWorld('browseros')
+  if (options.captureShadow) {
+    await evalIn(
+      `(() => {
+        const orig = Element.prototype.attachShadow;
+        Element.prototype.attachShadow = function (init) {
+          const root = orig.call(this, init);
+          if (this.tagName.toLowerCase() === 'browseros-agent-overlay') {
+            window.__overlayTestShadow = root;
+          }
+          return root;
+        };
+      })()`,
+      isoContext,
+    )
+  }
   await evalIn(WATCH_INPUT)
 
   const evalMain = <T>(expression: string) => evalIn<T>(expression)
@@ -441,6 +483,307 @@ describe('working overlay live browser regressions', () => {
       } finally {
         await tab.close()
       }
+    }
+  })
+
+  test('tests that rapid status bursts render one non-overlapping label above Take over and Let neo finish while preserving controls and isolation', async () => {
+    const tab = await openTab({ captureShadow: true })
+    try {
+      expect(
+        (
+          await tab.runOverlay({
+            ...SHOW_WORKING,
+            label: 'Clicking "Add to cart"',
+          })
+        ).status,
+      ).toBe('shown')
+      await Bun.sleep(80)
+
+      await tab.runOverlay(SHOW_BETWEEN)
+      await tab.runOverlay({
+        ...SHOW_WORKING,
+        label: 'Typing in "Shipping address"',
+      })
+      await Bun.sleep(650)
+
+      await tab.click(180, 120)
+      await Bun.sleep(300)
+
+      const snapshot = await tab.evalIso<{
+        touch: string | null
+        spans: Array<{
+          text: string | null
+          at: string | null
+          opacity: string
+          rect: Box
+        }>
+        what: { clientHeight: number; scrollHeight: number; rect: Box }
+        take: { opacity: string; rect: Box }
+        letBtn: { opacity: string; rect: Box }
+        hostShadowRootNull: boolean
+      }>(`(() => {
+        const box = (el) => {
+          const r = el.getBoundingClientRect();
+          return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
+        };
+        const root = window.__overlayTestShadow;
+        const layer = root.querySelector('.layer');
+        const what = root.querySelector('.what');
+        const take = root.querySelector('.take');
+        const letBtn = root.querySelector('.let');
+        const host = document.querySelector('browseros-agent-overlay');
+        return {
+          touch: layer.getAttribute('data-touch'),
+          spans: Array.from(what.querySelectorAll('span')).map((span) => ({
+            text: span.textContent,
+            at: span.getAttribute('data-at'),
+            opacity: getComputedStyle(span).opacity,
+            rect: box(span),
+          })),
+          what: { clientHeight: what.clientHeight, scrollHeight: what.scrollHeight, rect: box(what) },
+          take: { opacity: getComputedStyle(take).opacity, rect: box(take) },
+          letBtn: { opacity: getComputedStyle(letBtn).opacity, rect: box(letBtn) },
+          hostShadowRootNull: host.shadowRoot === null,
+        };
+      })()`)
+
+      expect(snapshot.touch).toBe('on')
+      expect(snapshot.hostShadowRootNull).toBe(true)
+      expect(snapshot.spans).toHaveLength(1)
+      expect(snapshot.spans[0]?.text).toBe('Typing in "Shipping address"')
+      expect(snapshot.spans[0]?.at).toBeNull()
+      expect(Number(snapshot.spans[0]?.opacity)).toBe(1)
+      expect(snapshot.what.scrollHeight).toBeLessThanOrEqual(
+        snapshot.what.clientHeight,
+      )
+      expect(snapshot.take.rect.width).toBeGreaterThan(60)
+      expect(snapshot.take.rect.height).toBeGreaterThan(24)
+      expect(snapshot.letBtn.rect.width).toBeGreaterThan(60)
+      expect(snapshot.letBtn.rect.height).toBeGreaterThan(24)
+      expect(overlapArea(snapshot.what.rect, snapshot.take.rect)).toBe(0)
+      expect(overlapArea(snapshot.what.rect, snapshot.letBtn.rect)).toBe(0)
+      expect(overlapArea(snapshot.take.rect, snapshot.letBtn.rect)).toBe(0)
+
+      expect(
+        await tab.evalMain<{ hasApi: boolean; shadowRootNull: boolean }>(
+          `({ hasApi: ${OVERLAY_API} !== undefined, shadowRootNull: document.querySelector('browseros-agent-overlay')?.shadowRoot === null })`,
+        ),
+      ).toEqual({ hasApi: false, shadowRootNull: true })
+
+      await tab.click(
+        Math.round(
+          (snapshot.letBtn.rect.left + snapshot.letBtn.rect.right) / 2,
+        ),
+        Math.round(
+          (snapshot.letBtn.rect.top + snapshot.letBtn.rect.bottom) / 2,
+        ),
+      )
+      await Bun.sleep(80)
+      const afterLet = await tab.runOverlay({ op: 'beat', expiryMs: 35_000 })
+      expect(afterLet.status).toBe('working')
+      expect(afterLet.events.map((event) => event.type)).toContain('let-finish')
+
+      await tab.runOverlay({
+        ...SHOW_WORKING,
+        label: 'Clicking "Place order"',
+      })
+      await Bun.sleep(650)
+      const afterSlow = await tab.evalIso<
+        Array<{ text: string | null; at: string | null; opacity: string }>
+      >(`Array.from(window.__overlayTestShadow.querySelectorAll('.what span')).map((span) => ({
+        text: span.textContent,
+        at: span.getAttribute('data-at'),
+        opacity: getComputedStyle(span).opacity,
+      }))`)
+      expect(afterSlow).toEqual([
+        { text: 'Clicking "Place order"', at: null, opacity: '1' },
+      ])
+
+      await tab.click(180, 120)
+      await Bun.sleep(300)
+      const takeBox = await tab.evalIso<Box>(`(() => {
+        const r = window.__overlayTestShadow.querySelector('.take').getBoundingClientRect();
+        return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
+      })()`)
+      await tab.click(
+        Math.round((takeBox.left + takeBox.right) / 2),
+        Math.round((takeBox.top + takeBox.bottom) / 2),
+      )
+      await Bun.sleep(80)
+      const afterTake = await tab.runOverlay({ op: 'beat', expiryMs: 35_000 })
+      expect(afterTake.status).toBe('person')
+      expect(afterTake.events.map((event) => event.type)).toContain('take-over')
+      expect(
+        await tab.evalMain<number>(
+          "document.querySelectorAll('browseros-agent-overlay').length",
+        ),
+      ).toBe(0)
+    } finally {
+      await tab.close()
+    }
+  })
+
+  test('tests that RTL hostile page styles and tall glyphs stay LTR, single-span, and unclipped', async () => {
+    const hostileHtml = `<!doctype html>
+<html dir="rtl" style="direction: rtl; unicode-bidi: bidi-override; font-size: 32px; line-height: 2.5; white-space: pre-wrap;">
+  <head><style>body { margin: 0; height: 2000px; direction: rtl; font-size: 32px; line-height: 2.5; }</style></head>
+  <body><button id="page-btn" type="button">RTL page</button></body>
+</html>`
+    const tab = await openTab({ html: hostileHtml, captureShadow: true })
+    try {
+      await tab.runOverlay({
+        ...SHOW_WORKING,
+        label: 'Clicking "Deploy gjpqy 日本語 🚀"',
+      })
+      await tab.runOverlay(SHOW_BETWEEN)
+      await tab.runOverlay({
+        ...SHOW_WORKING,
+        label: 'Reviewing "Billing gjpqy 日本語 ✅"',
+      })
+      await Bun.sleep(650)
+
+      const metrics = await tab.evalIso<{
+        hostDir: string
+        layerDir: string
+        spans: Array<{ text: string | null; opacity: string; rect: Box }>
+        what: { clientHeight: number; scrollHeight: number; rect: Box }
+        whoRect: Box
+        mainRect: Box
+      }>(`(() => {
+        const box = (el) => {
+          const r = el.getBoundingClientRect();
+          return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
+        };
+        const host = document.querySelector('browseros-agent-overlay');
+        const root = window.__overlayTestShadow;
+        const layer = root.querySelector('.layer');
+        const what = root.querySelector('.what');
+        return {
+          hostDir: getComputedStyle(host).direction,
+          layerDir: getComputedStyle(layer).direction,
+          spans: Array.from(what.querySelectorAll('span')).map((span) => ({
+            text: span.textContent,
+            opacity: getComputedStyle(span).opacity,
+            rect: box(span),
+          })),
+          what: { clientHeight: what.clientHeight, scrollHeight: what.scrollHeight, rect: box(what) },
+          whoRect: box(root.querySelector('.who')),
+          mainRect: box(root.querySelector('.main')),
+        };
+      })()`)
+
+      expect(metrics.hostDir).toBe('ltr')
+      expect(metrics.layerDir).toBe('ltr')
+      expect(metrics.spans).toHaveLength(1)
+      expect(metrics.spans[0]?.text).toBe('Reviewing "Billing gjpqy 日本語 ✅"')
+      expect(Number(metrics.spans[0]?.opacity)).toBe(1)
+      expect(metrics.what.scrollHeight).toBeLessThanOrEqual(
+        metrics.what.clientHeight,
+      )
+      expect(overlapArea(metrics.what.rect, metrics.whoRect)).toBe(0)
+      expect(overlapArea(metrics.what.rect, metrics.mainRect)).toBe(0)
+    } finally {
+      await tab.close()
+    }
+  })
+
+  test('tests that narrow high-DPI viewports with long unbreakable labels and rapid bursts keep text ellipsized and buttons legible', async () => {
+    const tab = await openTab({
+      width: 360,
+      height: 640,
+      deviceScaleFactor: 2,
+      captureShadow: true,
+    })
+    try {
+      const longLabel =
+        'Uploading "https://example.invalid/very-long-unbreakable-status-segment-1234567890-abcdefghij"'
+      await tab.runOverlay({ ...SHOW_WORKING, label: 'Opening uploader' })
+      await tab.runOverlay(SHOW_BETWEEN)
+      await tab.runOverlay({ ...SHOW_WORKING, label: longLabel })
+      await Bun.sleep(650)
+
+      await tab.click(120, 120)
+      await Bun.sleep(300)
+
+      const metrics = await tab.evalIso<{
+        spans: Array<{ text: string | null; opacity: string; rect: Box }>
+        what: { clientHeight: number; scrollHeight: number; rect: Box }
+        takeRect: Box
+        letRect: Box
+      }>(`(() => {
+        const box = (el) => {
+          const r = el.getBoundingClientRect();
+          return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
+        };
+        const root = window.__overlayTestShadow;
+        const what = root.querySelector('.what');
+        return {
+          spans: Array.from(what.querySelectorAll('span')).map((span) => ({
+            text: span.textContent,
+            opacity: getComputedStyle(span).opacity,
+            rect: box(span),
+          })),
+          what: { clientHeight: what.clientHeight, scrollHeight: what.scrollHeight, rect: box(what) },
+          takeRect: box(root.querySelector('.take')),
+          letRect: box(root.querySelector('.let')),
+        };
+      })()`)
+
+      expect(metrics.spans).toHaveLength(1)
+      expect(metrics.spans[0]?.text).toBe(longLabel)
+      expect(Number(metrics.spans[0]?.opacity)).toBe(1)
+      expect(metrics.spans[0]?.rect.width ?? 0).toBeLessThanOrEqual(
+        metrics.what.rect.width + 1,
+      )
+      expect(metrics.what.scrollHeight).toBeLessThanOrEqual(
+        metrics.what.clientHeight,
+      )
+      expect(metrics.takeRect.left).toBeGreaterThanOrEqual(0)
+      expect(metrics.takeRect.right).toBeLessThanOrEqual(360)
+      expect(metrics.letRect.left).toBeGreaterThanOrEqual(0)
+      expect(metrics.letRect.right).toBeLessThanOrEqual(360)
+      expect(overlapArea(metrics.what.rect, metrics.takeRect)).toBe(0)
+      expect(overlapArea(metrics.what.rect, metrics.letRect)).toBe(0)
+      expect(overlapArea(metrics.takeRect, metrics.letRect)).toBe(0)
+
+      await tab.evalMain("document.documentElement.style.zoom = '1.5'")
+      await tab.runOverlay(SHOW_BETWEEN)
+      await tab.runOverlay({ ...SHOW_WORKING, label: 'Confirming zoomed view' })
+      await Bun.sleep(650)
+      const zoomed = await tab.evalIso<{
+        spans: Array<{ text: string | null; opacity: string; rect: Box }>
+        what: { clientHeight: number; scrollHeight: number; rect: Box }
+        takeRect: Box
+        letRect: Box
+      }>(`(() => {
+        const box = (el) => {
+          const r = el.getBoundingClientRect();
+          return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
+        };
+        const root = window.__overlayTestShadow;
+        const what = root.querySelector('.what');
+        return {
+          spans: Array.from(what.querySelectorAll('span')).map((span) => ({
+            text: span.textContent,
+            opacity: getComputedStyle(span).opacity,
+            rect: box(span),
+          })),
+          what: { clientHeight: what.clientHeight, scrollHeight: what.scrollHeight, rect: box(what) },
+          takeRect: box(root.querySelector('.take')),
+          letRect: box(root.querySelector('.let')),
+        };
+      })()`)
+      expect(zoomed.spans).toHaveLength(1)
+      expect(zoomed.spans[0]?.text).toBe('Confirming zoomed view')
+      expect(Number(zoomed.spans[0]?.opacity)).toBe(1)
+      expect(zoomed.what.scrollHeight).toBeLessThanOrEqual(
+        zoomed.what.clientHeight,
+      )
+      expect(overlapArea(zoomed.what.rect, zoomed.takeRect)).toBe(0)
+      expect(overlapArea(zoomed.what.rect, zoomed.letRect)).toBe(0)
+      expect(overlapArea(zoomed.takeRect, zoomed.letRect)).toBe(0)
+    } finally {
+      await tab.close()
     }
   })
 })
