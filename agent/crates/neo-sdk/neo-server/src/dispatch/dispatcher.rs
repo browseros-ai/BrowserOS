@@ -21,7 +21,7 @@ use ts_rs::TS;
 
 use super::close_release::close_release;
 use super::op_ctx::{OpCore, OpState, PageChange, PageReport};
-use super::operation_guard::{Ending, OpStart, OperationGuard, StartTab};
+use super::operation_guard::{Ending, OpStart, OperationGuard, PageMetadataPolicy, StartTab};
 use super::page_target::TargetHandle;
 use super::refusal_brand::RefusalBrand;
 use super::registry::DecodedCall;
@@ -663,30 +663,17 @@ impl Dispatcher {
             effect: Effect::Read,
             ..spec
         };
-        let mut ending = if released_past_the_rules(&spec, &ending) {
-            let release = PolicyCheck {
-                method: &read,
-                ..check
-            };
-            match self.check(&run, &release) {
-                Ok(()) => ending,
-                Err(refusal) => Ending::Refused(refusal),
-            }
-        } else {
-            ending
+        let read_check = PolicyCheck {
+            method: &read,
+            ..check
         };
-        if let Some(refusal) = hidden_in_result(&run, &ending) {
-            ending = Ending::Refused(refusal);
-        }
+        let mut ending = self.release_ending(&run, &spec, &read_check, ending);
         let facts = self
             .page_facts(
                 &run,
                 page,
                 &state,
-                PolicyCheck {
-                    method: &read,
-                    ..check
-                },
+                read_check,
                 &mut ending,
                 opening_task.as_ref().map(|task| &task.id),
             )
@@ -701,7 +688,53 @@ impl Dispatcher {
         );
         run.slot::<FactTabs>().admit(&facts.pages);
         let frames = self.visible_frame_versions(&run, &spec, caller, state.id());
-        guard.finish(ending, facts.pages, default_page, facts.observed, frames);
+        let page_metadata = self.page_metadata_policy(page, &facts.pages);
+        guard.finish(
+            ending,
+            facts.pages,
+            default_page,
+            facts.observed,
+            frames,
+            page_metadata,
+        );
+    }
+
+    /// Re-checks read policy and task-scope visibility on an op's result before release.
+    fn release_ending(
+        &self,
+        run: &RunCtx,
+        spec: &MethodSpec,
+        read_check: &PolicyCheck<'_>,
+        ending: Ending,
+    ) -> Ending {
+        let ending = if released_past_the_rules(spec, &ending) {
+            match self.check(run, read_check) {
+                Ok(()) => ending,
+                Err(refusal) => Ending::Refused(refusal),
+            }
+        } else {
+            ending
+        };
+        if let Some(refusal) = hidden_in_result(run, &ending) {
+            Ending::Refused(refusal)
+        } else {
+            ending
+        }
+    }
+
+    /// Whether the settled op's recorded tab allows retaining page metadata in memory.
+    fn page_metadata_policy(
+        &self,
+        page: Option<&PageRef>,
+        pages: &[PageFact],
+    ) -> PageMetadataPolicy {
+        let recorded_tab = page
+            .map(|page| page.tab)
+            .or_else(|| pages.first().map(|fact| fact.tab));
+        match recorded_tab {
+            Some(tab) if !self.observer.withholds_page_metadata(tab) => PageMetadataPolicy::Retain,
+            Some(_) | None => PageMetadataPolicy::Withhold,
+        }
     }
 
     /// The frame versions a run's init carries (`RunInit` `frames`): of the tabs it lists,

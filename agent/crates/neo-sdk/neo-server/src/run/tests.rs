@@ -526,6 +526,7 @@ async fn run_once(
     });
     let reply = Arc::new(RunReply {
         blobs: Arc::default(),
+        page_states: Arc::default(),
         tasks: Vec::new(),
         id: handle.id(),
         status: ReplyStatus::Ok,

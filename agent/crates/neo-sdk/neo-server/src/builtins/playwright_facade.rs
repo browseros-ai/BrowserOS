@@ -284,4 +284,10 @@ impl EventLog for PlaywrightFacade {
             .get()
             .map_or_else(Vec::new, |pw| pw.frame_versions())
     }
+
+    fn withholds_page_metadata(&self, tab: TabId) -> bool {
+        self.playwright
+            .get()
+            .is_none_or(|pw| pw.took_private_text(tab) || pw.withholds_replay(tab))
+    }
 }

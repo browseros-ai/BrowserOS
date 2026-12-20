@@ -5,7 +5,10 @@ use std::sync::Arc;
 use std::{fmt, mem};
 
 use browseros_core::{NativeCapabilities, TabId, WithheldFeatures};
-use neo_trace::{BlobId, KeptFile, OperationFilter, OperationRow, ReplayRun, RunId, TaskId};
+use neo_trace::{
+    BlobId, KeptFile, OperationFilter, OperationId, OperationRow, PageState, ReplayRun, RunId,
+    TaskId,
+};
 use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool};
 use serde_json::Value;
 use tokio_util::task::AbortOnDropHandle;
@@ -35,6 +38,9 @@ pub struct EmbeddedReply {
     pub result: CallToolResult,
     /// Large byte results for a metadata-only host. Never part of the wire payload.
     pub blobs: Arc<BTreeMap<String, Vec<u8>>>,
+    /// Per-operation settled page metadata for a metadata-only host, withheld at source for
+    /// protected/host calls and sensitive tabs. Never written to `trace.db` or the wire.
+    pub page_states: Arc<BTreeMap<OperationId, PageState>>,
     /// Single-use picture readers for this run's operations.
     pub pictures: ReplayRun,
 }
@@ -44,6 +50,7 @@ impl fmt::Debug for EmbeddedReply {
         f.debug_struct("EmbeddedReply")
             .field("is_error", &self.result.is_error)
             .field("blob_count", &self.blobs.len())
+            .field("page_state_count", &self.page_states.len())
             .finish_non_exhaustive()
     }
 }
@@ -192,6 +199,7 @@ impl EmbeddedEngine {
             EmbeddedReply {
                 result,
                 blobs: Arc::clone(&reply.blobs),
+                page_states: Arc::clone(&reply.page_states),
                 pictures,
             }
         });

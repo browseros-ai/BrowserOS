@@ -22,6 +22,17 @@ use super::{
 };
 use crate::browser::PageRef;
 
+const MAX_PAGE_URL_BYTES: usize = 4096;
+const MAX_PAGE_TITLE_BYTES: usize = 1024;
+
+/// Whether a settled op's page URL and title may be retained in memory for a
+/// metadata-only host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PageMetadataPolicy {
+    Retain,
+    Withhold,
+}
+
 /// Ends one op exactly once: the trace's `op_ended`, the run's telemetry, the run's ledger, and
 /// the caller's reply. The record, the telemetry and the reply carry the same outcome, as the
 /// method produced it.
@@ -303,9 +314,18 @@ impl OperationGuard {
         default_page: Option<PageRef>,
         observed: Option<Observation>,
         frames: Vec<FrameVersion>,
+        page_metadata: PageMetadataPolicy,
     ) {
         if let Some(open) = self.open.take() {
-            settle(open, ending, pages, default_page, observed, frames);
+            settle(
+                open,
+                ending,
+                pages,
+                default_page,
+                observed,
+                frames,
+                page_metadata,
+            );
         }
     }
 
@@ -317,7 +337,14 @@ impl OperationGuard {
         default_page: Option<PageRef>,
         frames: Vec<FrameVersion>,
     ) {
-        self.finish(ending, Vec::new(), default_page, None, frames);
+        self.finish(
+            ending,
+            Vec::new(),
+            default_page,
+            None,
+            frames,
+            PageMetadataPolicy::Withhold,
+        );
     }
 }
 
@@ -329,7 +356,15 @@ impl Drop for OperationGuard {
             } else {
                 open.run.stop_reason().map_or(Ending::Lost, Ending::Stopped)
             };
-            settle(open, ending, Vec::new(), None, None, Vec::new());
+            settle(
+                open,
+                ending,
+                Vec::new(),
+                None,
+                None,
+                Vec::new(),
+                PageMetadataPolicy::Withhold,
+            );
         }
     }
 }
@@ -342,6 +377,7 @@ fn settle(
     default_page: Option<PageRef>,
     observed: Option<Observation>,
     frames: Vec<FrameVersion>,
+    page_metadata: PageMetadataPolicy,
 ) {
     let Open {
         state,
@@ -376,16 +412,16 @@ fn settle(
         | OperationKind::Next { .. }
         | OperationKind::HostCall => pages,
     };
-    let page_after = match spec.record {
-        OperationKind::Protected | OperationKind::HostCall => tab.map(|tab| PageState {
-            tab_id: Some(tab),
-            url: None,
-            title: None,
-        }),
-        OperationKind::Builtin | OperationKind::Defined | OperationKind::Next { .. } => {
-            recorded_page_state(&pages, tab)
-        }
-    };
+    let page_after = page_after_state(spec.record, &pages, tab);
+    if let Some(page) = retained_page_state(
+        trace.metadata_only(),
+        spec.record,
+        page_metadata,
+        settlement.outcome,
+        page_after.as_ref(),
+    ) {
+        run.record_page_state(id, page);
+    }
     // The op's one telemetry report, from the values its record gets. Before the reply wakes the
     // script, so a run that fails on this op's error ends after telemetry has it, and that error
     // is counted once. The URL is the record's own: telemetry never asks the browser.
@@ -490,6 +526,77 @@ fn recorded_site(spec: &MethodSpec, site: Option<CallSite>) -> Option<CallSite> 
     }
 }
 
+/// The page state attached to an operation's end record: protected and host calls keep only
+/// their tab id so sensitive addresses or titles never cross the trace boundary.
+fn page_after_state(
+    kind: OperationKind,
+    pages: &[PageFact],
+    tab: Option<TabId>,
+) -> Option<PageState> {
+    match kind {
+        OperationKind::Protected | OperationKind::HostCall => tab.map(|tab| PageState {
+            tab_id: Some(tab),
+            url: None,
+            title: None,
+        }),
+        OperationKind::Builtin | OperationKind::Defined | OperationKind::Next { .. } => {
+            recorded_page_state(pages, tab)
+        }
+    }
+}
+
+#[must_use]
+fn retained_page_state(
+    metadata_only: bool,
+    kind: OperationKind,
+    page_metadata: PageMetadataPolicy,
+    outcome: Outcome,
+    page_after: Option<&PageState>,
+) -> Option<PageState> {
+    let retain_page = match (kind, page_metadata, outcome) {
+        (
+            OperationKind::Builtin | OperationKind::Defined | OperationKind::Next { .. },
+            PageMetadataPolicy::Retain,
+            Outcome::Ok,
+        ) => metadata_only,
+        (OperationKind::Protected | OperationKind::HostCall, _, _)
+        | (_, PageMetadataPolicy::Withhold, _)
+        | (_, _, Outcome::Error | Outcome::Cancelled) => false,
+    };
+    if retain_page
+        && let Some(page) = page_after
+        && (page.url.is_some() || page.title.is_some())
+    {
+        Some(bounded_page_state(page))
+    } else {
+        None
+    }
+}
+
+#[must_use]
+fn clamp_utf8(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let cut = text.floor_char_boundary(max_bytes);
+    text.get(..cut).unwrap_or_default().to_owned()
+}
+
+#[must_use]
+fn bounded_page_state(page: &PageState) -> PageState {
+    PageState {
+        tab_id: page.tab_id,
+        url: page
+            .url
+            .as_deref()
+            .map(|url| clamp_utf8(url, MAX_PAGE_URL_BYTES)),
+        title: page
+            .title
+            .as_deref()
+            .map(|title| clamp_utf8(title, MAX_PAGE_TITLE_BYTES)),
+    }
+}
+
 /// A missing target fact must not turn a related page into the operation's trace target.
 fn recorded_page_state(pages: &[PageFact], tab: Option<TabId>) -> Option<PageState> {
     let page = match tab {
@@ -531,10 +638,14 @@ impl Unsent {
 
 #[cfg(test)]
 mod tests {
-    use neo_trace::{Delivery, Effect, ErrorOwner, Outcome};
+    use browseros_core::TabId;
+    use neo_trace::{Delivery, Effect, ErrorOwner, OperationKind, Outcome, PageState};
     use serde_json::json;
 
-    use super::{Ending, Settled, Settlement};
+    use super::{
+        Ending, MAX_PAGE_TITLE_BYTES, MAX_PAGE_URL_BYTES, PageMetadataPolicy, Settled, Settlement,
+        bounded_page_state, retained_page_state,
+    };
     use crate::dispatch::{ErrorCode, LeafError, Lifetime, MethodSpec, OperationError, StopReason};
 
     fn error() -> OperationError {
@@ -688,5 +799,136 @@ mod tests {
                 "{name}: Neo lost the pull, which is no normal end"
             );
         }
+    }
+
+    #[test]
+    fn bounded_page_state_clamps_url_and_title_on_utf8_boundaries() {
+        let long_url = format!("a{}", "é".repeat(MAX_PAGE_URL_BYTES));
+        let long_title = format!("a{}", "é".repeat(MAX_PAGE_TITLE_BYTES));
+        let page = PageState {
+            tab_id: Some(TabId(7)),
+            url: Some(long_url),
+            title: Some(long_title),
+        };
+        let bounded = bounded_page_state(&page);
+        assert_eq!(bounded.tab_id, Some(TabId(7)));
+        let url = bounded.url.as_deref().unwrap_or_default();
+        let title = bounded.title.as_deref().unwrap_or_default();
+        assert_eq!(
+            url.len(),
+            MAX_PAGE_URL_BYTES - 1,
+            "an odd prefix before two-byte UTF-8 chars stops before splitting the boundary char"
+        );
+        assert_eq!(
+            title.len(),
+            MAX_PAGE_TITLE_BYTES - 1,
+            "title clamping also stops on a valid UTF-8 character boundary"
+        );
+        assert!(url.starts_with("aé"));
+        assert!(title.starts_with("aé"));
+        assert!(
+            bounded
+                .url
+                .as_ref()
+                .is_some_and(|value| value.capacity() <= MAX_PAGE_URL_BYTES),
+            "clamping slices before allocating so huge URLs do not retain excess capacity"
+        );
+        assert!(
+            bounded
+                .title
+                .as_ref()
+                .is_some_and(|value| value.capacity() <= MAX_PAGE_TITLE_BYTES),
+            "clamping slices before allocating so huge titles do not retain excess capacity"
+        );
+    }
+
+    #[test]
+    fn retained_page_state_enforces_metadata_policy_kind_and_outcome() {
+        let page = PageState {
+            tab_id: Some(TabId(3)),
+            url: Some("https://example.test/catalog".to_owned()),
+            title: Some("Catalog".to_owned()),
+        };
+        let empty = PageState {
+            tab_id: Some(TabId(3)),
+            url: None,
+            title: None,
+        };
+        for kind in [
+            OperationKind::Builtin,
+            OperationKind::Defined,
+            OperationKind::Next { attempt: 1 },
+        ] {
+            assert_eq!(
+                retained_page_state(
+                    true,
+                    kind,
+                    PageMetadataPolicy::Retain,
+                    Outcome::Ok,
+                    Some(&page),
+                ),
+                Some(page.clone()),
+                "{kind:?} retains page metadata on Ok in metadata-only mode"
+            );
+            assert_eq!(
+                retained_page_state(
+                    false,
+                    kind,
+                    PageMetadataPolicy::Retain,
+                    Outcome::Ok,
+                    Some(&page),
+                ),
+                None,
+                "standalone traces do not duplicate page metadata in memory"
+            );
+            assert_eq!(
+                retained_page_state(
+                    true,
+                    kind,
+                    PageMetadataPolicy::Withhold,
+                    Outcome::Ok,
+                    Some(&page),
+                ),
+                None,
+                "withheld tabs never retain page metadata"
+            );
+            for outcome in [Outcome::Error, Outcome::Cancelled] {
+                assert_eq!(
+                    retained_page_state(
+                        true,
+                        kind,
+                        PageMetadataPolicy::Retain,
+                        outcome,
+                        Some(&page),
+                    ),
+                    None,
+                    "non-Ok outcome {outcome:?} never retains page metadata"
+                );
+            }
+        }
+        for kind in [OperationKind::Protected, OperationKind::HostCall] {
+            assert_eq!(
+                retained_page_state(
+                    true,
+                    kind,
+                    PageMetadataPolicy::Retain,
+                    Outcome::Ok,
+                    Some(&page),
+                ),
+                None,
+                "{kind:?} never retains page metadata"
+            );
+        }
+        assert_eq!(
+            retained_page_state(
+                true,
+                OperationKind::Builtin,
+                PageMetadataPolicy::Retain,
+                Outcome::Ok,
+                Some(&empty),
+            ),
+            None,
+            "page states without a URL or title are not stored"
+        );
     }
 }

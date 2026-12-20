@@ -79,6 +79,11 @@ pub(crate) trait EventLog: Send + Sync {
     fn frame_versions(&self) -> Vec<(TabId, u64)> {
         Vec::new()
     }
+    /// Whether page URLs and titles from `tab` must be withheld from host audit metadata
+    /// because the tab accepted sensitive input or a private fill.
+    fn withholds_page_metadata(&self, _tab: TabId) -> bool {
+        false
+    }
 }
 
 /// One tab's frame-tree version on a reply (`Envelope::Ok` `frames`).
@@ -203,6 +208,12 @@ impl Observer {
             .into_iter()
             .map(|(tab, version)| FrameVersion { tab, version })
             .collect()
+    }
+
+    /// Whether `tab`'s page URL and title must be withheld from host audit metadata.
+    #[must_use]
+    pub(crate) fn withholds_page_metadata(&self, tab: TabId) -> bool {
+        self.log.withholds_page_metadata(tab)
     }
 
     /// Groups all delivered closes by tab. Multiple target-bound subscriptions can coexist
