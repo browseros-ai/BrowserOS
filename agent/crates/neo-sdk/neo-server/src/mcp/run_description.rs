@@ -12,12 +12,21 @@
 use crate::config::Defaults;
 use crate::dispatch::{Listing, Registry};
 
-/// What a script is. True of every build and every caller.
-const USAGE: &str = r"Runs JavaScript in the user's browser and returns what the script returns.
-`code` is the body of an async function: `await` every SDK call and `return` a JSON value.
-Each run starts with fresh JavaScript; tabs stay open between runs.";
+/// Keep the limit next to `return`. The runtime checks the result after the script runs,
+/// so a rejected value can still leave the tab changed.
+#[must_use]
+fn usage() -> String {
+    let limit_kib = Defaults::MAX_RESULT_BYTES / 1024;
+    format!(
+        r"Runs JavaScript in the user's browser and returns what the script returns.
+`code` is the body of an async function: `await` every SDK call and `return` a JSON value (max {limit_kib} KiB).
+For large lists, return only needed fields in small batches with a cursor.
+On `result_too_large`, check the existing tab before repeating actions.
+Each run starts with fresh JavaScript; tabs stay open between runs."
+    )
+}
 
-/// Concise instructions for the Jev helpers, placed immediately after `USAGE` when Jev is enabled
+/// Concise instructions for the Jev helpers, placed immediately after `usage` when Jev is enabled
 /// (`neo.jevFind` is listed in the registry). Kept compact so hosts that truncate tool descriptions
 /// around 4,090 characters still show the helpers, the whole-flow example, the stopped hand-back,
 /// and the fallback look-act loop's exception.
@@ -151,14 +160,14 @@ fn loop_with_jev() -> String {
 
 /// The description, in the order a model needs it: what a script is, Jev guidance when enabled,
 /// the look-act loop with its waits and covers (once the snapshot method exists), the error model,
-/// tasks, the realm and its size limit, then the registry's listed methods: each `Own` line, and
+/// tasks, the realm, then the registry's listed methods: each `Own` line, and
 /// each `Grouped` line once (the Playwright API is one line, not 120). Built once at startup; the
 /// registry is frozen, so it never changes while Neo runs.
 #[must_use]
 pub(crate) fn run_description(registry: &Registry) -> String {
     let listed = registry.listed();
     let has_jev = listed.iter().any(|spec| spec.name == JEV_METHOD);
-    let mut lines = vec![USAGE.to_owned()];
+    let mut lines = vec![usage()];
     if has_jev {
         lines.push(JEV_AHEAD.to_owned());
     }
@@ -175,10 +184,7 @@ pub(crate) fn run_description(registry: &Registry) -> String {
     lines.push(ERRORS.to_owned());
     lines.push(READ_ONLY.to_owned());
     lines.push(TASKS.to_owned());
-    lines.push(format!(
-        "{GLOBALS}\nA reply holds at most {} KiB of JSON.",
-        Defaults::MAX_RESULT_BYTES / 1024
-    ));
+    lines.push(GLOBALS.to_owned());
     let mut methods: Vec<&str> = Vec::new();
     for spec in &listed {
         match spec.listing {
@@ -208,6 +214,7 @@ mod tests {
         run_description,
     };
     use crate::builtins;
+    use crate::config::Defaults;
     use crate::dispatch::{
         ErrorCode, LeafError, Listing, Method, MethodSpec, OpCtx, PageTarget, RegistryBuilder,
         RegistryError,
@@ -569,6 +576,30 @@ mod tests {
         })
     }
 
+    /// Hosts can truncate the method list and even the globals, so the return contract belongs
+    /// in the opening paragraph in both registry modes.
+    fn assert_result_guidance(description: &str) {
+        let usage = description.split("\n\n").next().unwrap_or_default();
+        let limit = format!("{} KiB", Defaults::MAX_RESULT_BYTES / 1024);
+        let code = ErrorCode::RESULT_TOO_LARGE.as_str();
+        let recovery = format!("On `{code}`, check the existing tab before repeating actions.");
+        assert_eq!(
+            description.matches(&limit).count(),
+            1,
+            "duplicating the limit costs context on every call"
+        );
+        for hint in [
+            limit.as_str(),
+            "small batches with a cursor",
+            recovery.as_str(),
+        ] {
+            assert!(
+                usage.contains(hint),
+                "a host may cut off {hint} if it comes after the opening paragraph"
+            );
+        }
+    }
+
     #[test]
     fn disabled_jev_leaves_the_run_description_byte_identical_to_main() -> Result<(), Box<dyn Error>>
     {
@@ -580,6 +611,7 @@ mod tests {
         ))?;
         builtins::register_jev(&mut builder, None)?;
         let with_hidden_jev = run_description(&builder.build());
+        assert_result_guidance(&with_hidden_jev);
         assert_eq!(
             with_hidden_jev, base,
             "disabled Jev helpers are hidden and must not change a single byte of the description"
@@ -623,6 +655,7 @@ mod tests {
         )));
         builtins::register_jev(&mut builder, Some(&jev))?;
         let description = run_description(&builder.build());
+        assert_result_guidance(&description);
 
         let ahead_start = description
             .find(super::JEV_AHEAD)
@@ -642,7 +675,7 @@ mod tests {
             .count();
         assert!(
             ahead_chars < 3_800,
-            "USAGE + JEV_AHEAD must finish within 3,800 characters (got {ahead_chars})"
+            "hosts that truncate descriptions must still show all Jev helpers by character 3,800 (got {ahead_chars})"
         );
         let prefix_3800: String = description.chars().take(3_800).collect();
         for needle in [
