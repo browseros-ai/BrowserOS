@@ -518,7 +518,7 @@ pub(super) async fn invoke(
         return Ok(json!({ "tab": Value::Null }));
     }
     let members = Membership::read(operation.view(), method.name, action, &params, tabs).await?;
-    let reservation = operation.reserve(&members.tabs())?;
+    let mut reservation = operation.reserve(&members.tabs())?;
     let ownership = state.sessions.ownership();
     let convo = session.convo_id();
     // Serialize explicit group changes with the first-claim worker. A person
@@ -534,9 +534,34 @@ pub(super) async fn invoke(
     } else {
         None
     };
+    if matches!(
+        action,
+        BrowserAction::CloseWindow | BrowserAction::CloseTabGroup
+    ) {
+        reservation.protect_close().await?;
+    }
     members
         .revalidate(reservation.view(), method.name, action, &params, tabs)
         .await?;
+    match action {
+        BrowserAction::CloseWindow => {
+            let window_id = params["windowId"].as_i64().ok_or_else(|| {
+                HostError::unavailable(
+                    "Could not verify every affected tab. Refresh the list and retry.".into(),
+                )
+            })?;
+            reservation.check_window_close_survivor(window_id).await?;
+        }
+        BrowserAction::CloseTabGroup => {
+            let group_id = params["groupId"].as_str().ok_or_else(|| {
+                HostError::unavailable(
+                    "Could not verify every affected tab. Refresh the list and retry.".into(),
+                )
+            })?;
+            reservation.check_tab_group_close_survivor(group_id).await?;
+        }
+        _ => {}
+    }
     let group = params["groupId"].as_str().map(str::to_owned);
     let result = reservation
         .send(command, params)

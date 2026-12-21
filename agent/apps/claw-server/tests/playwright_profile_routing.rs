@@ -51,6 +51,7 @@ struct SyntheticTab {
     tab_id: i64,
     target_id: String,
     window_id: i64,
+    group_id: Option<String>,
     url: String,
     title: String,
     is_active: bool,
@@ -60,19 +61,34 @@ struct SyntheticTab {
 }
 
 #[derive(Clone)]
+struct SyntheticGroup {
+    group_id: String,
+    window_id: i64,
+    title: String,
+}
+
+#[derive(Clone)]
 struct RecordedCall {
     method: String,
     params: Value,
+}
+
+struct MethodHold {
+    method: String,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
 }
 
 struct World {
     profiles: Vec<SyntheticProfile>,
     windows: Vec<SyntheticWindow>,
     tabs: Vec<SyntheticTab>,
+    groups: Vec<SyntheticGroup>,
     calls: Vec<RecordedCall>,
     omit_legacy_directory_on_create: bool,
     delay_next_get_profiles: Option<Duration>,
     fail_next_get_tabs: bool,
+    hold_next: Option<MethodHold>,
     next_window_id: i64,
     next_tab_id: i64,
     next_session_id: i64,
@@ -88,10 +104,12 @@ impl World {
             profiles,
             windows,
             tabs,
+            groups: Vec::new(),
             calls: Vec::new(),
             omit_legacy_directory_on_create: false,
             delay_next_get_profiles: None,
             fail_next_get_tabs: false,
+            hold_next: None,
             next_window_id: 100,
             next_tab_id: 500,
             next_session_id: 1,
@@ -154,6 +172,9 @@ impl World {
         });
         if let Some(dir) = &tab.legacy_directory {
             out["browserContextId"] = json!(dir);
+        }
+        if let Some(group_id) = &tab.group_id {
+            out["groupId"] = json!(group_id);
         }
         if let Some(profile_id) = &tab.profile_id {
             out["browserProfileId"] = json!(profile_id);
@@ -268,7 +289,10 @@ impl World {
                 let legacy_directory = if self.omit_legacy_directory_on_create {
                     None
                 } else {
-                    profile.as_ref().map(|profile| profile.directory.clone())
+                    profile
+                        .as_ref()
+                        .map(|profile| profile.directory.clone())
+                        .or_else(|| self.profiles.is_empty().then(|| "Default".to_owned()))
                 };
                 let profile_id = profile.as_ref().map(|profile| profile.id.clone());
                 let live_context_id = profile.as_ref().and_then(|profile| profile.context_id.clone());
@@ -288,6 +312,7 @@ impl World {
                     tab_id,
                     target_id,
                     window_id,
+                    group_id: None,
                     url: params["url"]
                         .as_str()
                         .unwrap_or("chrome://newtab/")
@@ -402,6 +427,7 @@ impl World {
                     tab_id,
                     target_id,
                     window_id: window.id,
+                    group_id: None,
                     url: params["url"].as_str().unwrap_or("about:blank").to_owned(),
                     title: String::new(),
                     is_active: false,
@@ -416,18 +442,25 @@ impl World {
                 });
                 Ok((json!({ "tab": self.tab_json(&tab) }), vec![event]))
             }
-            "Browser.closeTab" => {
+            "Browser.closeTab" | "Target.closeTarget" => {
                 let tab_id = params["tabId"].as_i64();
                 let target_id = params["targetId"].as_str();
                 let mut closed = None;
+                let mut closed_window = None;
                 self.tabs.retain(|tab| {
                     let hit = tab_id.is_some_and(|id| tab.tab_id == id)
                         || target_id.is_some_and(|id| tab.target_id == id);
                     if hit {
                         closed = Some(tab.target_id.clone());
+                        closed_window = Some(tab.window_id);
                     }
                     !hit
                 });
+                if let Some(window_id) = closed_window
+                    && !self.tabs.iter().any(|tab| tab.window_id == window_id)
+                {
+                    self.windows.retain(|window| window.id != window_id);
+                }
                 let events = closed
                     .into_iter()
                     .map(|target_id| {
@@ -439,7 +472,100 @@ impl World {
                     .collect();
                 Ok((json!({}), events))
             }
-            "Browser.getTabGroups" => Ok((json!({ "groups": [] }), Vec::new())),
+            "Browser.getTabGroups" => {
+                let groups: Vec<Value> = self
+                    .groups
+                    .iter()
+                    .filter_map(|group| {
+                        let tab_ids: Vec<i64> = self
+                            .tabs
+                            .iter()
+                            .filter(|tab| tab.group_id.as_deref() == Some(group.group_id.as_str()))
+                            .map(|tab| tab.tab_id)
+                            .collect();
+                        (!tab_ids.is_empty()).then(|| {
+                            json!({
+                                "groupId": group.group_id,
+                                "windowId": group.window_id,
+                                "tabIds": tab_ids,
+                                "title": group.title,
+                                "color": "blue",
+                                "collapsed": false,
+                            })
+                        })
+                    })
+                    .collect();
+                Ok((json!({ "groups": groups }), Vec::new()))
+            }
+            "Browser.createTabGroup" => {
+                let tab_ids: Vec<i64> = params["tabIds"]
+                    .as_array()
+                    .map(|items| items.iter().filter_map(Value::as_i64).collect())
+                    .unwrap_or_default();
+                let first_tab = tab_ids
+                    .first()
+                    .and_then(|id| self.tabs.iter().find(|tab| tab.tab_id == *id))
+                    .ok_or_else(|| "no tabs for group".to_owned())?;
+                let window_id = first_tab.window_id;
+                let group_id = format!("grp-{}", self.next_session_id);
+                self.next_session_id += 1;
+                let title = params["title"].as_str().unwrap_or("Group").to_owned();
+                for tab in &mut self.tabs {
+                    if tab_ids.contains(&tab.tab_id) {
+                        tab.group_id = Some(group_id.clone());
+                    }
+                }
+                self.groups.push(SyntheticGroup {
+                    group_id: group_id.clone(),
+                    window_id,
+                    title: title.clone(),
+                });
+                Ok((
+                    json!({
+                        "group": {
+                            "groupId": group_id,
+                            "windowId": window_id,
+                            "tabIds": tab_ids,
+                            "title": title,
+                            "color": "blue",
+                            "collapsed": false,
+                        }
+                    }),
+                    Vec::new(),
+                ))
+            }
+            "Browser.closeTabGroup" => {
+                let group_id = params["groupId"]
+                    .as_str()
+                    .ok_or_else(|| "missing groupId".to_owned())?;
+                let removed: Vec<(String, i64)> = self
+                    .tabs
+                    .iter()
+                    .filter(|tab| tab.group_id.as_deref() == Some(group_id))
+                    .map(|tab| (tab.target_id.clone(), tab.window_id))
+                    .collect();
+                self.tabs
+                    .retain(|tab| tab.group_id.as_deref() != Some(group_id));
+                self.groups.retain(|group| group.group_id != group_id);
+                let mut touched_windows: Vec<i64> = removed.iter().map(|(_, wid)| *wid).collect();
+                touched_windows.sort_unstable();
+                touched_windows.dedup();
+                for window_id in touched_windows {
+                    if !self.tabs.iter().any(|tab| tab.window_id == window_id) {
+                        self.windows.retain(|window| window.id != window_id);
+                    }
+                }
+                let events = removed
+                    .into_iter()
+                    .map(|(target_id, _)| {
+                        json!({
+                            "method": "Target.targetDestroyed",
+                            "params": { "targetId": target_id }
+                        })
+                    })
+                    .collect();
+                Ok((json!({}), events))
+            }
             "History.getRecent" => {
                 let context_id = params["browserContextId"].as_str();
                 let profile = if let Some(context_id) = context_id {
@@ -633,6 +759,28 @@ impl SyntheticCdp {
             .unwrap_or_else(|poison| poison.into_inner())
             .fail_next_get_tabs = fail;
     }
+
+    fn hold_next(&self, method: &str) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        self.world
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .hold_next = Some(MethodHold {
+            method: method.to_owned(),
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
+        (entered, release)
+    }
+
+    fn tabs(&self) -> Vec<SyntheticTab> {
+        self.world
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .tabs
+            .clone()
+    }
 }
 
 impl Drop for SyntheticCdp {
@@ -692,7 +840,7 @@ async fn serve_ws(
         };
         let method = request["method"].as_str().unwrap_or_default().to_owned();
         let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
-        let (delay, outcome) = {
+        let (delay, hold, outcome) = {
             let mut guard = world
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
@@ -701,9 +849,46 @@ async fn serve_ws(
             } else {
                 None
             };
-            let outcome = guard.handle(&method, &params);
-            (delay, outcome)
+            let hold = guard
+                .hold_next
+                .as_ref()
+                .is_some_and(|h| h.method == method)
+                .then(|| guard.hold_next.take())
+                .flatten();
+            let outcome = if hold.is_some() {
+                None
+            } else {
+                Some(guard.handle(&method, &params))
+            };
+            (delay, hold, outcome)
         };
+        if let Some(hold) = hold {
+            let world = Arc::clone(&world);
+            let events = events.clone();
+            let reply_tx = reply_tx.clone();
+            tokio::spawn(async move {
+                hold.entered.notify_one();
+                hold.release.notified().await;
+                let outcome = world
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .handle(&method, &params);
+                let reply = match outcome {
+                    Ok((result, emitted)) => {
+                        for event in emitted {
+                            let _ = events.send(event.to_string());
+                        }
+                        json!({ "id": id, "result": result })
+                    }
+                    Err(message) => {
+                        json!({ "id": id, "error": { "code": -32000, "message": message } })
+                    }
+                };
+                let _ = reply_tx.send(reply.to_string());
+            });
+            continue;
+        }
+        let outcome = outcome.unwrap_or_else(|| Err("missing synthetic outcome".to_owned()));
         let reply = match outcome {
             Ok((result, emitted)) => {
                 for event in emitted {
@@ -738,6 +923,14 @@ struct DesktopHarness {
 
 impl DesktopHarness {
     async fn start(world: World, ultrafast: bool) -> anyhow::Result<Self> {
+        Self::start_with_version(world, ultrafast, "0.54.0.2").await
+    }
+
+    async fn start_with_version(
+        world: World,
+        ultrafast: bool,
+        version: &str,
+    ) -> anyhow::Result<Self> {
         let cdp = SyntheticCdp::start(world).await?;
         let dir = TempDir::new()?;
         let data_dir = dir.path().join("data");
@@ -758,7 +951,7 @@ impl DesktopHarness {
             replay_retention_days: 7,
             dev_mode: false,
             native: NativeIdentity {
-                capabilities: NativeCapabilities::from_browseros_version(Some("0.54.0.2")),
+                capabilities: NativeCapabilities::from_browseros_version(Some(version)),
                 asserted: false,
             },
             mode: ServerMode::Desktop,
@@ -941,6 +1134,23 @@ fn otr_window(id: i64, legacy_directory: Option<&str>, is_active: bool) -> Synth
     }
 }
 
+fn popup_window(
+    id: i64,
+    profile_id: &str,
+    directory: Option<&str>,
+    is_active: bool,
+) -> SyntheticWindow {
+    SyntheticWindow {
+        id,
+        window_type: "popup".to_owned(),
+        is_active,
+        is_visible: true,
+        legacy_directory: directory.map(str::to_owned),
+        profile_id: Some(profile_id.to_owned()),
+        live_context_id: Some(format!("ctx-{profile_id}")),
+    }
+}
+
 fn tab(
     tab_id: i64,
     window_id: i64,
@@ -952,6 +1162,7 @@ fn tab(
         tab_id,
         target_id: format!("target-{tab_id}"),
         window_id,
+        group_id: None,
         url: url.to_owned(),
         title: format!("Tab {tab_id}"),
         is_active: true,
@@ -2042,6 +2253,600 @@ async fn run_deadline_bounds_profile_capture_and_cancels_before_writes() -> anyh
             .map(|c| &c.params)
             .collect::<Vec<_>>()
     );
+
+    harness.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn combined_scoped_page_close_matrix_default_and_explicit_one_and_two_pages()
+-> anyhow::Result<()> {
+    // 1) Two-page close in implicit Default and explicit Work uses exact Target.closeTarget with
+    //    zero Browser.closeTab and zero unnecessary survivor opens.
+    let world = World::new(
+        vec![
+            profile("prof-default", "Personal", "Default", true),
+            profile("prof-work", "Work", "Profile 2", true),
+        ],
+        vec![
+            normal_window(10, "prof-default", Some("Default"), false),
+            normal_window(20, "prof-work", Some("Profile 2"), true),
+        ],
+        vec![
+            tab(101, 10, Some("prof-default"), Some("Default"), "https://d1.synthetic.test/"),
+            tab(201, 20, Some("prof-work"), Some("Profile 2"), "https://w1.synthetic.test/"),
+        ],
+    );
+    let harness = DesktopHarness::start(world, true).await?;
+    let session = harness.connect("test-close-matrix-2p").await?;
+
+    // Implicit Default (2 pages: 101 + newly opened tab)
+    harness.cdp.clear_calls();
+    let def_two = harness
+        .run(
+            &session,
+            "const p = await context.newPage(); const id = p.tabId; await p.close(); return id;",
+        )
+        .await?;
+    assert_ne!(def_two["isError"], true, "{def_two}");
+    let closed_def_id = DesktopHarness::run_json(&def_two).as_i64().unwrap_or(0);
+    assert!(harness.cdp.tab(closed_def_id).is_none());
+    assert_eq!(harness.cdp.calls("Target.closeTarget").len(), 1);
+    assert!(harness.cdp.calls("Browser.closeTab").is_empty());
+
+    // Explicit Work (2 pages: 201 + newly opened tab)
+    let _ = harness
+        .run(&session, "return await neo.selectProfile({ name: 'Work' });")
+        .await?;
+    harness.cdp.clear_calls();
+    let work_two = harness
+        .run(
+            &session,
+            "const p = await context.newPage(); const id = p.tabId; await p.close(); return id;",
+        )
+        .await?;
+    assert_ne!(work_two["isError"], true, "{work_two}");
+    let closed_work_id = DesktopHarness::run_json(&work_two).as_i64().unwrap_or(0);
+    assert!(harness.cdp.tab(closed_work_id).is_none());
+    assert_eq!(harness.cdp.calls("Target.closeTarget").len(), 1);
+    assert!(harness.cdp.calls("Browser.closeTab").is_empty());
+
+    // Implicit Default 1 page (101) while Work window 20 survives privately -> closes 101 directly
+    // via Target.closeTarget with zero survivor newtab opened.
+    let _ = harness
+        .run(&session, "return await neo.clearProfile();")
+        .await?;
+    harness.cdp.clear_calls();
+    let def_one_with_work = harness
+        .run(
+            &session,
+            "const p = context.pages().find(x => x.tabId === 101); await p.close(); return true;",
+        )
+        .await?;
+    assert_ne!(def_one_with_work["isError"], true, "{def_one_with_work}");
+    assert!(harness.cdp.tab(101).is_none());
+    assert_eq!(harness.cdp.calls("Target.closeTarget").len(), 1);
+    assert!(harness.cdp.calls("Browser.createTab").is_empty());
+
+    // Explicit Work 1 page (201) is now the sole tab in the entire browser -> opens one
+    // chrome://newtab/ survivor in Work window 20 FIRST, then closes 201 via Target.closeTarget.
+    let _ = harness
+        .run(&session, "return await neo.selectProfile({ name: 'Work' });")
+        .await?;
+    harness.cdp.clear_calls();
+    let work_sole = harness
+        .run(
+            &session,
+            "const p = context.pages().find(x => x.tabId === 201); await p.close(); return true;",
+        )
+        .await?;
+    assert_ne!(work_sole["isError"], true, "{work_sole}");
+    assert!(harness.cdp.tab(201).is_none());
+    assert_eq!(harness.cdp.calls("Target.closeTarget").len(), 1);
+    let created = harness.cdp.calls("Browser.createTab");
+    assert_eq!(created.len(), 1);
+    assert_eq!(created[0].params["windowId"], json!(20));
+    assert_eq!(created[0].params["url"], json!("chrome://newtab/"));
+    assert_eq!(harness.cdp.tabs().len(), 1);
+    assert_eq!(harness.cdp.tabs()[0].window_id, 20);
+    harness.shutdown().await;
+
+    // 2) Implicit Default 1 page as the sole browser-wide tab -> opens one chrome://newtab/
+    //    survivor in Default window 10 before Target.closeTarget.
+    let solo_default = World::new(
+        vec![profile("prof-default", "Personal", "Default", true)],
+        vec![normal_window(10, "prof-default", Some("Default"), true)],
+        vec![tab(
+            101,
+            10,
+            Some("prof-default"),
+            Some("Default"),
+            "https://solo-default.synthetic.test/",
+        )],
+    );
+    let harness = DesktopHarness::start(solo_default, true).await?;
+    let session = harness.connect("test-close-matrix-1p-default").await?;
+    harness.cdp.clear_calls();
+    let def_sole = harness
+        .run(
+            &session,
+            "const p = context.pages().find(x => x.tabId === 101); await p.close(); return true;",
+        )
+        .await?;
+    assert_ne!(def_sole["isError"], true, "{def_sole}");
+    assert!(harness.cdp.tab(101).is_none());
+    assert_eq!(harness.cdp.calls("Target.closeTarget").len(), 1);
+    let created = harness.cdp.calls("Browser.createTab");
+    assert_eq!(created.len(), 1);
+    assert_eq!(created[0].params["windowId"], json!(10));
+    assert_eq!(created[0].params["url"], json!("chrome://newtab/"));
+    assert_eq!(harness.cdp.tabs().len(), 1);
+    assert_eq!(harness.cdp.tabs()[0].window_id, 10);
+
+    harness.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn combined_bulk_close_scoped_auth_and_private_survivor_across_profile_and_strict_pin()
+-> anyhow::Result<()> {
+    // 1) Survivor in another profile: Work has normal window 20 (group G20), Default starts
+    //    windowless so the agent opens and owns Default's sole normal window. Default cannot close
+    //    Work's window/group, yet closing Default's own group/window succeeds using Work as a
+    //    private browser-wide survivor without leaking Work metadata.
+    let mut tab201 = tab(
+        201,
+        20,
+        Some("prof-work"),
+        Some("Profile 2"),
+        "https://work-secret.synthetic.test/",
+    );
+    tab201.group_id = Some("G20".to_owned());
+    let mut world = World::new(
+        vec![
+            profile("prof-default", "Personal", "Default", true),
+            profile("prof-work", "Work", "Profile 2", true),
+        ],
+        vec![normal_window(20, "prof-work", Some("Profile 2"), true)],
+        vec![tab201],
+    );
+    world.groups = vec![SyntheticGroup {
+        group_id: "G20".to_owned(),
+        window_id: 20,
+        title: "Work Group".to_owned(),
+    }];
+    let harness = DesktopHarness::start(world, true).await?;
+    let session = harness.connect("test-bulk-cross-profile").await?;
+
+    // Open Default's sole window (owned by this session) and group its tab.
+    let opened = harness
+        .run(
+            &session,
+            "const w = (await neo.openWindow()).window; return { windowId: w.windowId, tabId: w.activeTabId };",
+        )
+        .await?;
+    assert_ne!(opened["isError"], true, "{opened}");
+    let def_tab_id = DesktopHarness::run_json(&opened)["tabId"].as_i64().unwrap_or(0);
+    let grouped = harness
+        .run(
+            &session,
+            &format!(
+                "const p = context.pages().find(x => x.tabId === {def_tab_id}); return (await neo.createTabGroup({{ pages: [p], title: 'Default Group' }})).group.groupId;"
+            ),
+        )
+        .await?;
+    assert_ne!(grouped["isError"], true, "{grouped}");
+    let def_group_id = DesktopHarness::run_json(&grouped)
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing group id: {grouped}"))?
+        .to_owned();
+    harness.cdp.clear_calls();
+
+    // Scoped authorization refuses foreign Work window 20 and group G20 from Default.
+    let foreign = harness
+        .run(
+            &session,
+            r#"
+            let winErr = null;
+            try { await neo.closeWindow(20); } catch (e) { winErr = { delivery: e.delivery, message: e.message }; }
+            let grpErr = null;
+            try { await neo.closeTabGroup('G20'); } catch (e) { grpErr = { delivery: e.delivery, message: e.message }; }
+            return { winErr, grpErr };
+            "#,
+        )
+        .await?;
+    assert_ne!(foreign["isError"], true, "{foreign}");
+    let foreign_val = DesktopHarness::run_json(&foreign);
+    assert_eq!(foreign_val["winErr"]["delivery"], json!("not_sent"), "{foreign}");
+    assert_eq!(foreign_val["grpErr"]["delivery"], json!("not_sent"), "{foreign}");
+    assert!(harness.cdp.calls("Browser.closeWindow").is_empty());
+    assert!(harness.cdp.calls("Browser.closeTabGroup").is_empty());
+
+    // Closing Default's sole group succeeds because Work window 20 survives browser-wide.
+    let closed_group = harness
+        .run(
+            &session,
+            &format!("return await neo.closeTabGroup({def_group_id:?});"),
+        )
+        .await?;
+    assert_ne!(closed_group["isError"], true, "{closed_group}");
+    let serialized = serde_json::to_string(&closed_group)?;
+    assert!(
+        !serialized.contains("work-secret") && !serialized.contains("prof-work"),
+        "foreign profile metadata leaked: {serialized}"
+    );
+    assert_eq!(harness.cdp.calls("Browser.closeTabGroup").len(), 1);
+    assert!(harness.cdp.tab(def_tab_id).is_none());
+    assert!(harness.cdp.tab(201).is_some());
+
+    // Open another Default window and close it via neo.closeWindow while Work window 20 survives.
+    let reopened = harness
+        .run(&session, "return (await neo.openWindow()).window.windowId;")
+        .await?;
+    let reopened_win = DesktopHarness::run_json(&reopened).as_i64().unwrap_or(0);
+    harness.cdp.clear_calls();
+    let closed_win = harness
+        .run(&session, &format!("return await neo.closeWindow({reopened_win});"))
+        .await?;
+    assert_ne!(closed_win["isError"], true, "{closed_win}");
+    assert_eq!(harness.cdp.calls("Browser.closeWindow").len(), 1);
+    harness.shutdown().await;
+
+    // 2) Survivor outside a strict pin: Default has user window 11 plus agent-opened window 100;
+    //    pin strictly to 100. Closing out-of-pin window 11 is refused, while closing pinned window
+    //    100 succeeds because window 11 survives outside the strict pin.
+    let pinned_world = World::new(
+        vec![profile("prof-default", "Personal", "Default", true)],
+        vec![normal_window(11, "prof-default", Some("Default"), true)],
+        vec![tab(
+            111,
+            11,
+            Some("prof-default"),
+            Some("Default"),
+            "https://pin11.synthetic.test/",
+        )],
+    );
+    let harness = DesktopHarness::start(pinned_world, true).await?;
+    let session = harness.connect("test-bulk-strict-pin").await?;
+    let opened_pin = harness
+        .run(&session, "return (await neo.openWindow()).window.windowId;")
+        .await?;
+    let pinned_win = DesktopHarness::run_json(&opened_pin).as_i64().unwrap_or(0);
+    let _ = harness
+        .run(
+            &session,
+            &format!("return await neo.selectProfile({{ windowId: {pinned_win}, strict: true }});"),
+        )
+        .await?;
+    harness.cdp.clear_calls();
+
+    let out_of_pin = harness
+        .run(
+            &session,
+            "try { await neo.closeWindow(11); return 'ok'; } catch (e) { return { delivery: e.delivery, message: e.message }; }",
+        )
+        .await?;
+    assert_eq!(
+        DesktopHarness::run_json(&out_of_pin)["delivery"],
+        json!("not_sent"),
+        "{out_of_pin}"
+    );
+    assert!(harness.cdp.calls("Browser.closeWindow").is_empty());
+
+    let close_pinned = harness
+        .run(&session, &format!("return await neo.closeWindow({pinned_win});"))
+        .await?;
+    assert_ne!(close_pinned["isError"], true, "{close_pinned}");
+    assert_eq!(harness.cdp.calls("Browser.closeWindow").len(), 1);
+    assert!(harness.cdp.tab(111).is_some());
+
+    // Subsequent run still pinned to the closed window fails pinned_window_closed.
+    let stale_pin = harness
+        .run(
+            &session,
+            "try { await context.newPage(); return 'ok'; } catch (e) { return { delivery: e.delivery, message: e.message }; }",
+        )
+        .await?;
+    let stale_val = DesktopHarness::run_json(&stale_pin);
+    assert_eq!(stale_val["delivery"], json!("not_sent"), "{stale_pin}");
+    assert!(
+        stale_val["message"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("pinned_window_closed")),
+        "{stale_pin}"
+    );
+
+    harness.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn combined_close_refuses_true_last_normal_window_popup_only_alternative_and_concurrent_close()
+-> anyhow::Result<()> {
+    // 1) True last normal window: Default opens and owns the sole normal window in the browser.
+    //    Both closeWindow and closeTabGroup must fail "last normal browser window".
+    let world = World::new(
+        vec![profile("prof-default", "Personal", "Default", true)],
+        Vec::new(),
+        Vec::new(),
+    );
+    let harness = DesktopHarness::start(world, true).await?;
+    let session = harness.connect("test-last-normal").await?;
+    let opened = harness
+        .run(
+            &session,
+            "const w = (await neo.openWindow()).window; return { windowId: w.windowId, tabId: w.activeTabId };",
+        )
+        .await?;
+    let sole_win = DesktopHarness::run_json(&opened)["windowId"].as_i64().unwrap_or(0);
+    let sole_tab = DesktopHarness::run_json(&opened)["tabId"].as_i64().unwrap_or(0);
+    let grouped = harness
+        .run(
+            &session,
+            &format!(
+                "const p = context.pages().find(x => x.tabId === {sole_tab}); return (await neo.createTabGroup({{ pages: [p], title: 'Last Group' }})).group.groupId;"
+            ),
+        )
+        .await?;
+    let sole_group = DesktopHarness::run_json(&grouped)
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing sole group id: {grouped}"))?
+        .to_owned();
+    harness.cdp.clear_calls();
+
+    let last_refused = harness
+        .run(
+            &session,
+            &format!(
+                r#"
+                let winErr = null;
+                try {{ await neo.closeWindow({sole_win}); }} catch (e) {{ winErr = {{ delivery: e.delivery, message: e.message }}; }}
+                let grpErr = null;
+                try {{ await neo.closeTabGroup({sole_group:?}); }} catch (e) {{ grpErr = {{ delivery: e.delivery, message: e.message }}; }}
+                return {{ winErr, grpErr }};
+                "#
+            ),
+        )
+        .await?;
+    assert_ne!(last_refused["isError"], true, "{last_refused}");
+    let last_val = DesktopHarness::run_json(&last_refused);
+    assert_eq!(last_val["winErr"]["delivery"], json!("not_sent"), "{last_refused}");
+    assert!(
+        last_val["winErr"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("last normal browser window")),
+        "{last_refused}"
+    );
+    assert_eq!(last_val["grpErr"]["delivery"], json!("not_sent"), "{last_refused}");
+    assert!(
+        last_val["grpErr"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("last normal browser window")),
+        "{last_refused}"
+    );
+    assert!(harness.cdp.calls("Browser.closeWindow").is_empty());
+    assert!(harness.cdp.calls("Browser.closeTabGroup").is_empty());
+    harness.shutdown().await;
+
+    // 2) Popup-only alternative: popup window 50 plus agent-owned normal Default window.
+    //    Bulk closeWindow/closeTabGroup must still refuse, and page.close() on the normal tab must
+    //    open a chrome://newtab/ survivor in the normal window rather than counting popup 50.
+    let popup_world = World::new(
+        vec![profile("prof-default", "Personal", "Default", true)],
+        vec![popup_window(50, "prof-default", Some("Default"), false)],
+        vec![tab(
+            550,
+            50,
+            Some("prof-default"),
+            Some("Default"),
+            "https://popup.synthetic.test/",
+        )],
+    );
+    let harness = DesktopHarness::start(popup_world, true).await?;
+    let session = harness.connect("test-popup-only-alt").await?;
+    let opened = harness
+        .run(
+            &session,
+            "const w = (await neo.openWindow()).window; return { windowId: w.windowId, tabId: w.activeTabId };",
+        )
+        .await?;
+    let norm_win = DesktopHarness::run_json(&opened)["windowId"].as_i64().unwrap_or(0);
+    let norm_tab = DesktopHarness::run_json(&opened)["tabId"].as_i64().unwrap_or(0);
+    let grouped = harness
+        .run(
+            &session,
+            &format!(
+                "const p = context.pages().find(x => x.tabId === {norm_tab}); return (await neo.createTabGroup({{ pages: [p], title: 'Normal Group' }})).group.groupId;"
+            ),
+        )
+        .await?;
+    let norm_group = DesktopHarness::run_json(&grouped)
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing norm group id: {grouped}"))?
+        .to_owned();
+    harness.cdp.clear_calls();
+
+    let popup_bulk = harness
+        .run(
+            &session,
+            &format!(
+                r#"
+                let winErr = null;
+                try {{ await neo.closeWindow({norm_win}); }} catch (e) {{ winErr = {{ delivery: e.delivery, message: e.message }}; }}
+                let grpErr = null;
+                try {{ await neo.closeTabGroup({norm_group:?}); }} catch (e) {{ grpErr = {{ delivery: e.delivery, message: e.message }}; }}
+                return {{ winErr, grpErr }};
+                "#
+            ),
+        )
+        .await?;
+    assert_ne!(popup_bulk["isError"], true, "{popup_bulk}");
+    let popup_val = DesktopHarness::run_json(&popup_bulk);
+    assert!(
+        popup_val["winErr"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("last normal browser window")),
+        "{popup_bulk}"
+    );
+    assert!(
+        popup_val["grpErr"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("last normal browser window")),
+        "{popup_bulk}"
+    );
+    assert!(harness.cdp.calls("Browser.closeWindow").is_empty());
+    assert!(harness.cdp.calls("Browser.closeTabGroup").is_empty());
+
+    let popup_page_close = harness
+        .run(
+            &session,
+            &format!("const p = context.pages().find(x => x.tabId === {norm_tab}); await p.close(); return true;"),
+        )
+        .await?;
+    assert_ne!(popup_page_close["isError"], true, "{popup_page_close}");
+    let created = harness.cdp.calls("Browser.createTab");
+    assert_eq!(
+        created.len(),
+        1,
+        "popup-only alternative must trigger chrome://newtab/ survivor in normal window {norm_win}"
+    );
+    assert_eq!(created[0].params["windowId"], json!(norm_win));
+    assert_eq!(created[0].params["url"], json!("chrome://newtab/"));
+    assert_eq!(harness.cdp.calls("Target.closeTarget").len(), 1);
+    assert!(harness.cdp.tabs().iter().any(|t| t.window_id == norm_win));
+    harness.shutdown().await;
+
+    // 3) Concurrent close attempts across two sessions: each session owns its own normal window,
+    //    and CloseLease serializes closes so both normal windows can never close simultaneously.
+    let concurrent_world = World::new(
+        vec![profile("prof-default", "Personal", "Default", true)],
+        Vec::new(),
+        Vec::new(),
+    );
+    let harness = DesktopHarness::start(concurrent_world, true).await?;
+    let s1 = harness.connect("test-concurrent-close-1").await?;
+    let s2 = harness.connect("test-concurrent-close-2").await?;
+    let w1 = DesktopHarness::run_json(
+        &harness
+            .run(&s1, "return (await neo.openWindow()).window.windowId;")
+            .await?,
+    )
+    .as_i64()
+    .unwrap_or(0);
+    let w2 = DesktopHarness::run_json(
+        &harness
+            .run(&s2, "return (await neo.openWindow()).window.windowId;")
+            .await?,
+    )
+    .as_i64()
+    .unwrap_or(0);
+    harness.cdp.clear_calls();
+
+    let (entered, release) = harness.cdp.hold_next("Browser.closeWindow");
+    let close_w1 = format!("return await neo.closeWindow({w1});");
+    let first = harness.run(&s1, &close_w1);
+    let second = async {
+        entered.notified().await;
+        let competing = harness
+            .run(
+                &s2,
+                &format!(
+                    "try {{ await neo.closeWindow({w2}); return {{ ok: true }}; }} catch (e) {{ return {{ ok: false, delivery: e.delivery, message: e.message }}; }}"
+                ),
+            )
+            .await?;
+        release.notify_one();
+        Ok::<Value, anyhow::Error>(competing)
+    };
+    let (r1, r2) = tokio::try_join!(first, second)?;
+    assert_ne!(r1["isError"], true, "{r1}");
+    assert_ne!(r2["isError"], true, "{r2}");
+    let r2_val = DesktopHarness::run_json(&r2);
+    assert_eq!(r2_val["ok"], json!(false), "{r2}");
+    assert_eq!(r2_val["delivery"], json!("not_sent"), "{r2}");
+    assert!(
+        r2_val["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("Cannot reserve the browser for closing tabs")),
+        "{r2}"
+    );
+    assert_eq!(harness.cdp.calls("Browser.closeWindow").len(), 1);
+    assert!(harness.cdp.tabs().iter().any(|t| t.window_id == w2));
+
+    harness.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn combined_legacy_native_bulk_close_honors_directory_consistency_and_last_window_guard()
+-> anyhow::Result<()> {
+    // Older BrowserOS (0.51.0, without ProfileTargeting) identifies tabs and windows only by
+    // legacy browserContextId directory labels.
+    let world = World::new(
+        Vec::new(),
+        vec![SyntheticWindow {
+            id: 11,
+            window_type: "normal".to_owned(),
+            is_active: true,
+            is_visible: true,
+            legacy_directory: Some("Default".to_owned()),
+            profile_id: None,
+            live_context_id: None,
+        }],
+        vec![tab(
+            111,
+            11,
+            None,
+            Some("Default"),
+            "https://legacy11.synthetic.test/",
+        )],
+    );
+    let harness = DesktopHarness::start_with_version(world, false, "0.51.0").await?;
+    let session = harness.connect("test-legacy-close").await?;
+    let w1 = DesktopHarness::run_json(
+        &harness
+            .run(&session, "return (await neo.openWindow()).window.windowId;")
+            .await?,
+    )
+    .as_i64()
+    .unwrap_or(0);
+    harness.cdp.clear_calls();
+
+    // Closing agent-owned legacy window succeeds because legacy normal window 11 survives.
+    let ok_close = harness
+        .run(&session, &format!("return await neo.closeWindow({w1});"))
+        .await?;
+    assert_ne!(ok_close["isError"], true, "{ok_close}");
+    assert_eq!(harness.cdp.calls("Browser.closeWindow").len(), 1);
+    assert!(harness.cdp.tab(111).is_some());
+
+    // Closing the sole remaining legacy normal window is refused.
+    let w2 = DesktopHarness::run_json(
+        &harness
+            .run(&session, "return (await neo.openWindow()).window.windowId;")
+            .await?,
+    )
+    .as_i64()
+    .unwrap_or(0);
+    harness.cdp.close_window(11);
+    harness.cdp.clear_calls();
+    let last_close = harness
+        .run(
+            &session,
+            &format!(
+                "try {{ await neo.closeWindow({w2}); return 'ok'; }} catch (e) {{ return {{ delivery: e.delivery, message: e.message }}; }}"
+            ),
+        )
+        .await?;
+    let last_val = DesktopHarness::run_json(&last_close);
+    assert_eq!(last_val["delivery"], json!("not_sent"), "{last_close}");
+    assert!(
+        last_val["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("last normal browser window")),
+        "{last_close}"
+    );
+    assert!(harness.cdp.calls("Browser.closeWindow").is_empty());
 
     harness.shutdown().await;
     Ok(())

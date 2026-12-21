@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use browseros_cdp::browser::{GetTabGroupsResult, GetTabsResult, GetWindowsResult, TabInfo};
-use browseros_core::{BrowserView, CoreError, TabId};
+use browseros_core::{BrowserView, CoreError, TabId, normal_windows};
 use neo_server::hosted::HostError;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -21,6 +21,9 @@ struct Placement {
     target: String,
     window: i64,
     group: Option<String>,
+    profile: Option<String>,
+    context: Option<String>,
+    directory: Option<String>,
 }
 
 fn incomplete() -> HostError {
@@ -46,6 +49,26 @@ async fn inventory<T: DeserializeOwned>(
     serde_json::from_value(value).map_err(|_| incomplete())
 }
 
+// A popup cannot keep the last normal window alive. Count only actual tabs,
+// and check the two native inventories agree before trusting any survivor.
+fn check_survivor(
+    view: &BrowserView,
+    tabs: &GetTabsResult,
+    windows: &GetWindowsResult,
+    closing: impl Fn(&TabInfo) -> bool,
+) -> Result<(), HostError> {
+    let normal = normal_windows(view, tabs, windows).ok_or_else(incomplete)?;
+    let survives = tabs.tabs.iter().any(|tab| {
+        !closing(tab) && !tab.is_hidden && tab.window_id.is_some_and(|id| normal.contains(&id))
+    });
+    if !survives {
+        return Err(HostError::unavailable(
+            "Cannot close the last normal browser window.".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl Membership {
     pub(super) async fn read(
         view: &BrowserView,
@@ -56,8 +79,25 @@ impl Membership {
     ) -> Result<Self, HostError> {
         if action.changes_group() {
             let groups = inventory(view, name, "Browser.getTabGroups").await?;
-            let tabs = inventory(view, name, "Browser.getTabs").await?;
-            Self::groups(tabs, groups, direct, params["groupId"].as_str())
+            // Profile-scoped views verify global normal-window survivors privately under the close
+            // reservation so foreign-profile or out-of-pin survivors are honored without leaking
+            // metadata; unbound views keep the inline check here.
+            let windows = if matches!(action, BrowserAction::CloseTabGroup)
+                && view.binding().is_none()
+            {
+                Some(inventory(view, name, "Browser.getWindows").await?)
+            } else {
+                None
+            };
+            let tabs: GetTabsResult = inventory(view, name, "Browser.getTabs").await?;
+            let destination = params["groupId"].as_str();
+            if let Some(windows) = windows {
+                let id = destination.ok_or_else(incomplete)?;
+                check_survivor(view, &tabs, &windows, |tab| {
+                    tab.group_id.as_deref() == Some(id)
+                })?;
+            }
+            Self::groups(tabs, groups, direct, destination)
         } else if matches!(
             action,
             BrowserAction::CloseWindow | BrowserAction::OpenTabInWindow
@@ -65,6 +105,9 @@ impl Membership {
             let id = params["windowId"].as_i64().ok_or_else(incomplete)?;
             let windows = inventory(view, name, "Browser.getWindows").await?;
             let tabs = inventory(view, name, "Browser.getTabs").await?;
+            if matches!(action, BrowserAction::CloseWindow) && view.binding().is_none() {
+                check_survivor(view, &tabs, &windows, |tab| tab.window_id == Some(id))?;
+            }
             Self::window(tabs, windows, id)
         } else {
             // The SDK already resolves and rechecks direct Page arguments.
@@ -99,6 +142,9 @@ impl Membership {
                 target: tab.target_id,
                 window: tab.window_id.ok_or_else(incomplete)?,
                 group: tab.group_id,
+                profile: tab.browser_profile_id,
+                context: tab.live_browser_context_id,
+                directory: tab.browser_context_id,
             };
             if placement.target.is_empty() || members.insert(TabId(tab.tab_id), placement).is_some()
             {
@@ -196,6 +242,104 @@ mod tests {
     fn group(tabs: &[i64]) -> Value {
         json!({"groupId":"G", "windowId":1, "tabIds":tabs, "title":"test",
                "color":"blue", "collapsed":false})
+    }
+
+    #[tokio::test]
+    async fn legacy_window_close_requires_consistent_unbound_inventory() -> anyhow::Result<()> {
+        use browseros_core::{BrowserSession, BrowserSessionHooks, NativeCapabilities};
+
+        let peer = ProfileConnection::new();
+        let view = BrowserView::unbound(
+            BrowserSession::new_with_native(
+                peer.clone(),
+                BrowserSessionHooks::default(),
+                NativeCapabilities::from_browseros_version(Some("0.51.0")),
+            ),
+            None,
+        );
+        let current = BrowserView::unbound(current_session(peer.clone()), None);
+        let action = BrowserAction::CloseWindow;
+        let window = json!({"windowId":1});
+        let read = || Membership::read(&view, "neo.closeWindow", action, &window, &[]);
+        let to_legacy = |inventory: &std::sync::Mutex<Vec<Value>>| -> anyhow::Result<()> {
+            for item in inventory
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter_mut()
+            {
+                let fields = item.as_object_mut().ok_or_else(incomplete)?;
+                let directory = fields.remove("browserProfileId").ok_or_else(incomplete)?;
+                fields.insert("browserContextId".into(), directory);
+                fields.remove("liveBrowserContextId");
+            }
+            Ok(())
+        };
+        to_legacy(&peer.windows)?;
+        assert!(read().await.is_err());
+        to_legacy(&peer.tabs)?;
+        assert!(
+            Membership::read(&current, "neo.closeWindow", action, &window, &[])
+                .await
+                .is_err()
+        );
+        let members = read().await?;
+        assert_eq!(members.tabs(), [TabId(101)]);
+        peer.windows.lock().unwrap_or_else(PoisonError::into_inner)[0]["browserContextId"] =
+            json!("other");
+        assert!(read().await.is_err());
+        peer.tabs.lock().unwrap_or_else(PoisonError::into_inner)[0]["browserContextId"] =
+            json!("other");
+        assert!(
+            members
+                .revalidate(&view, "neo.closeWindow", action, &window, &[])
+                .await
+                .is_err()
+        );
+        peer.tabs.lock().unwrap_or_else(PoisonError::into_inner)[0]["browserProfileId"] =
+            json!("partial");
+        assert!(read().await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bulk_close_requires_a_surviving_normal_window() -> anyhow::Result<()> {
+        let peer = ProfileConnection::new();
+        let view = BrowserView::unbound(current_session(peer.clone()), None);
+        let window = json!({"windowId":1});
+        let group_id = json!({"groupId":"G"});
+        peer.groups
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(group(&[101]));
+        peer.tabs.lock().unwrap_or_else(PoisonError::into_inner)[0]["groupId"] = json!("G");
+        let close_window = BrowserAction::CloseWindow;
+        let close_group = BrowserAction::CloseTabGroup;
+        let windows = Membership::read(&view, "neo.closeWindow", close_window, &window, &[]).await?;
+        let group =
+            Membership::read(&view, "neo.closeTabGroup", close_group, &group_id, &[]).await?;
+        for w in &mut peer.windows.lock().unwrap_or_else(PoisonError::into_inner)[1..] {
+            w["windowType"] = json!("popup");
+        }
+        for (members, name, action, params) in [
+            (&windows, "neo.closeWindow", close_window, &window),
+            (&group, "neo.closeTabGroup", close_group, &group_id),
+        ] {
+            assert!(
+                members
+                    .revalidate(&view, name, action, params, &[])
+                    .await
+                    .is_err_and(|err| err.to_string().contains("last normal browser window"))
+            );
+        }
+        Membership::read(
+            &view,
+            "neo.openTabInWindow",
+            BrowserAction::OpenTabInWindow,
+            &window,
+            &[],
+        )
+        .await?;
+        Ok(())
     }
 
     #[tokio::test]

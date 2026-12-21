@@ -10,7 +10,7 @@ use neo_trace::{Effect, OperationId, OperationKind, TaskId};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{HostArgs, HostedError, WriteBarrier};
+use super::{ClosePermit, DesktopClose, HostArgs, HostedError, WriteBarrier};
 use crate::browser::{PageRef, RunScope, Seen, Sight};
 use crate::builtins::{PageClaim, PageClaims};
 use crate::dispatch::{
@@ -124,6 +124,7 @@ impl HostMethod {
         self,
         registry: &mut RegistryBuilder,
         claims: &Arc<PageClaims>,
+        close: &Arc<DesktopClose>,
     ) -> Result<(), HostedError> {
         let valid = self.name.strip_prefix("neo.").is_some_and(|member| {
             member.starts_with(|c: char| c.is_ascii_alphabetic())
@@ -141,6 +142,7 @@ impl HostMethod {
             .define(Callback {
                 method: self,
                 claims: Arc::clone(claims),
+                close: Arc::clone(close),
             })
             .map_err(HostedError::from_error)
     }
@@ -149,6 +151,7 @@ impl HostMethod {
 struct Callback {
     method: HostMethod,
     claims: Arc<PageClaims>,
+    close: Arc<DesktopClose>,
 }
 
 #[derive(Deserialize)]
@@ -218,6 +221,7 @@ impl Method for Callback {
             op,
             scope: &host.scope,
             claims: &self.claims,
+            close: &self.close,
             method: self.method,
             tabs: tabs.clone(),
             task: op.run().current_task(),
@@ -236,6 +240,7 @@ pub struct HostOperation<'a> {
     op: &'a OpCtx<Callback>,
     scope: &'a RunScope,
     claims: &'a Arc<PageClaims>,
+    close: &'a DesktopClose,
     method: HostMethod,
     tabs: Vec<TabId>,
     task: Option<TaskId>,
@@ -312,6 +317,7 @@ impl<'a> HostOperation<'a> {
             seen: self.op.tabs().seen(),
             operation: self,
             _claim: claim,
+            closing: None,
         })
     }
 }
@@ -322,6 +328,7 @@ pub struct HostReservation<'a> {
     operation: HostOperation<'a>,
     seen: Seen,
     _claim: Option<PageClaim>,
+    closing: Option<ClosePermit>,
 }
 
 impl fmt::Debug for HostReservation<'_> {
@@ -333,6 +340,61 @@ impl fmt::Debug for HostReservation<'_> {
 }
 
 impl HostReservation<'_> {
+    /// Serialize a destructive window or group operation with page closes.
+    /// Acquire after any grouping lock, before the final inventory check.
+    pub async fn protect_close(&mut self) -> Result<(), HostError> {
+        let permit = self
+            .operation
+            .close
+            .reserve(self.operation.tabs.clone())
+            .await
+            .map_err(HostError)?;
+        permit
+            .lease
+            .watch_members(self.view())
+            .await
+            .map_err(|error| {
+                tracing::debug!(%error, "could not observe all closing tabs");
+                HostError::unavailable("Could not verify the tabs for a pending close.".into())
+            })?;
+        self.closing = Some(permit);
+        Ok(())
+    }
+
+    /// Under an active close reservation (`protect_close`), verifies browser-wide that closing
+    /// `window_id` leaves at least one non-hidden tab in another normal window. Returns only the
+    /// decision and never exposes foreign profile, window, or tab metadata.
+    pub async fn check_window_close_survivor(&self, window_id: i64) -> Result<(), HostError> {
+        let permit = self.closing.as_ref().ok_or_else(|| {
+            HostError::unavailable(
+                "Could not verify every affected tab. Refresh the list and retry.".into(),
+            )
+        })?;
+        permit
+            .check_bulk_survivor(self.operation.op, &self.operation.tabs, |tab| {
+                tab.window_id == Some(window_id)
+            })
+            .await
+            .map_err(HostError)
+    }
+
+    /// Under an active close reservation (`protect_close`), verifies browser-wide that closing
+    /// `group_id` leaves at least one non-hidden tab in a normal window. Returns only the
+    /// decision and never exposes foreign profile, window, or tab metadata.
+    pub async fn check_tab_group_close_survivor(&self, group_id: &str) -> Result<(), HostError> {
+        let permit = self.closing.as_ref().ok_or_else(|| {
+            HostError::unavailable(
+                "Could not verify every affected tab. Refresh the list and retry.".into(),
+            )
+        })?;
+        permit
+            .check_bulk_survivor(self.operation.op, &self.operation.tabs, |tab| {
+                tab.group_id.as_deref() == Some(group_id)
+            })
+            .await
+            .map_err(HostError)
+    }
+
     /// The reservation's view, for the final membership check.
     #[must_use]
     pub fn view(&self) -> &BrowserView {
@@ -359,8 +421,36 @@ impl HostReservation<'_> {
         method: &'static str,
         params: Value,
     ) -> Result<Result<Value, CoreError>, HostError> {
+        let op = self.operation.op;
+        let command: BoxFuture<'_, _> = if let Some(permit) = &self.closing {
+            let root = permit.root(op).map_err(HostError)?;
+            let view = self.view();
+            if view.binding().is_some() {
+                let prepare = view.prepare_close_command(method, params);
+                let send = op.race_classified(prepare).await.map_err(HostError)?;
+                match send {
+                    Ok(send) => Box::pin(send),
+                    Err(error) => return Ok(Err(error)),
+                }
+            } else {
+                view.native()
+                    .check_raw(method, &params)
+                    .map_err(|error| HostError::unavailable(error.to_string()))?;
+                Box::pin(async move { root.send_value(method, params).await })
+            }
+        } else {
+            Box::pin(self.view().cdp(method, params, None))
+        };
         let send = async {
-            let mut answer = self.view().cdp(method, params, None).await;
+            if let Some(permit) = &self.closing {
+                permit.lease.sent();
+            }
+            let mut answer = command.await;
+            if let Some(permit) = &self.closing
+                && matches!(answer, Err(CoreError::Cdp(CdpError::Protocol { .. })))
+            {
+                permit.lease.settled();
+            }
             // The timeout is rendered directly by the dispatcher. Keep the
             // registered method in its message and the original error class.
             if let Err(CoreError::Cdp(CdpError::Timeout { method: command })) = &mut answer {

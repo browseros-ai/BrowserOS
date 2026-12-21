@@ -666,11 +666,61 @@ impl BrowserView {
         params["windowId"] = json!(window.0);
         Ok(window)
     }
+    /// The default Playwright close skips beforeunload. Only a matching tab and
+    /// target can authorize that exact command. Raw Target.closeTarget stays blocked.
+    pub async fn prepare_target_close(
+        &self,
+        tab: TabId,
+        target: &crate::TargetId,
+    ) -> Result<impl Future<Output = Result<Value, CoreError>> + Send, CoreError> {
+        let method = "Target.closeTarget";
+        let params = json!({"targetId":target.as_str()});
+        self.native().check_raw(method, &params)?;
+        self.validate_live()
+            .await?
+            .ok_or_else(|| unsupported(method))?;
+        let page = self.native_tab(method, &params).await?;
+        if page.tab_id != tab || page.target_id != *target || target.as_str().is_empty() {
+            return Err(TargetError::PageTargetChanged(page.page_id).into());
+        }
+        self.admit_dispatch(&DispatchAdmission {
+            tabs: vec![page],
+            ..DispatchAdmission::default()
+        })
+        .await?;
+        Ok(self.send_at_capture(method, params, None))
+    }
+
+    /// Finish scoped admission before the host records a pending write. The
+    /// caller rechecks its reservation and polls the pinned send immediately.
+    pub async fn prepare_close_command(
+        &self,
+        method: &'static str,
+        params: Value,
+    ) -> Result<impl Future<Output = Result<Value, CoreError>> + Send, CoreError> {
+        match method {
+            "Browser.closeWindow" | "Browser.closeTabGroup" => {}
+            "Browser.createTab" if params.get("windowId").is_some() => {}
+            _ => return Err(unsupported(method)),
+        }
+        self.native().check_raw(method, &params)?;
+        let params = self.admit_root_params(method, params).await?;
+        Ok(self.dispatch_root(method, params))
+    }
+
     pub(super) async fn scoped_root_cdp(
         &self,
         method: &str,
-        mut params: Value,
+        params: Value,
     ) -> Result<Value, CoreError> {
+        let params = self.admit_root_params(method, params).await?;
+        if method == "Target.createTarget" {
+            return self.create_target(params).await;
+        }
+        self.dispatch_root(method, params).await
+    }
+
+    async fn admit_root_params(&self, method: &str, mut params: Value) -> Result<Value, CoreError> {
         self.validate_live().await?;
         let allowed = root_parameters(method).ok_or_else(|| unsupported(method))?;
         validate_parameters(method, &params, allowed)?;
@@ -829,12 +879,16 @@ impl BrowserView {
             | "Browser.setDownloadBehavior" => {
                 self.inject_context(method, &mut params)?;
             }
-            "Target.createTarget" => return self.create_target(params).await,
+            "Target.createTarget" => return Ok(params),
             _ => return Err(unsupported(method)),
         }
         // Revalidate after method-specific awaited lookups and before mutation. Native creation
         // receives genuine context + window IDs; native move guards run before any detachment.
         self.admit_dispatch(&admission).await?;
+        Ok(params)
+    }
+
+    async fn dispatch_root(&self, method: &str, params: Value) -> Result<Value, CoreError> {
         let result = self.send_at_capture(method, params, None).await?;
         let created = (method == "Browser.createTab")
             .then(|| result["tab"]["targetId"].as_str().map(str::to_owned))
