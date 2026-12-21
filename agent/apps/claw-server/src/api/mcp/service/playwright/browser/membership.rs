@@ -23,6 +23,7 @@ struct Placement {
     group: Option<String>,
     profile: Option<String>,
     context: Option<String>,
+    directory: Option<String>,
 }
 
 fn incomplete() -> HostError {
@@ -45,11 +46,12 @@ async fn inventory<T: DeserializeOwned>(
 // A popup cannot keep the last normal window alive. Count only actual tabs,
 // and check the two native inventories agree before trusting any survivor.
 fn check_survivor(
+    view: &BrowserView,
     tabs: &GetTabsResult,
     windows: &GetWindowsResult,
     closing: impl Fn(&TabInfo) -> bool,
 ) -> Result<(), HostError> {
-    let normal = normal_windows(tabs, windows).ok_or_else(incomplete)?;
+    let normal = normal_windows(view, tabs, windows).ok_or_else(incomplete)?;
     let survives = tabs.tabs.iter().any(|tab| {
         !closing(tab) && !tab.is_hidden && tab.window_id.is_some_and(|id| normal.contains(&id))
     });
@@ -79,7 +81,9 @@ impl Membership {
             let destination = params["groupId"].as_str();
             if let Some(windows) = windows {
                 let id = destination.ok_or_else(incomplete)?;
-                check_survivor(&tabs, &windows, |tab| tab.group_id.as_deref() == Some(id))?;
+                check_survivor(view, &tabs, &windows, |tab| {
+                    tab.group_id.as_deref() == Some(id)
+                })?;
             }
             Self::groups(tabs, groups, direct, destination)
         } else if matches!(
@@ -90,7 +94,7 @@ impl Membership {
             let windows = inventory(view, "Browser.getWindows").await?;
             let tabs = inventory(view, "Browser.getTabs").await?;
             if matches!(action, BrowserAction::CloseWindow) {
-                check_survivor(&tabs, &windows, |tab| tab.window_id == Some(id))?;
+                check_survivor(view, &tabs, &windows, |tab| tab.window_id == Some(id))?;
             }
             Self::window(tabs, windows, id)
         } else {
@@ -127,6 +131,7 @@ impl Membership {
                 group: tab.group_id,
                 profile: tab.browser_profile_id,
                 context: tab.live_browser_context_id,
+                directory: tab.browser_context_id,
             };
             if placement.target.is_empty() || members.insert(TabId(tab.tab_id), placement).is_some()
             {

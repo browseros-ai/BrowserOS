@@ -1,6 +1,8 @@
 //! Coordinate destructive desktop operations across clients of one local browser.
 
-use crate::{BrowserSession, BrowserView, CoreError, ProtocolSession, SessionId, TabId};
+use crate::{
+    BrowserSession, BrowserView, CoreError, NativeFeature, ProtocolSession, SessionId, TabId,
+};
 use browseros_cdp::{
     CdpEvent,
     browser::{GetTabsResult, GetWindowsResult},
@@ -211,10 +213,38 @@ impl Pending {
 
 /// Return normal windows only if the two listings agree on identities and counts.
 /// A popup is not a survivor for a window or group close.
-pub fn normal_windows(tabs: &GetTabsResult, windows: &GetWindowsResult) -> Option<BTreeSet<i64>> {
+pub fn normal_windows(
+    view: &BrowserView,
+    tabs: &GetTabsResult,
+    windows: &GetWindowsResult,
+) -> Option<BTreeSet<i64>> {
+    // Before profile targeting, browserContextId on a tab/window was a directory
+    // label. Use it only for comparison, never as a live routing handle.
+    let legacy = !view.native().implements(NativeFeature::ProfileTargeting)
+        && view.binding().is_none()
+        && view.unapplied_binding().is_none()
+        && windows
+            .windows
+            .iter()
+            .all(|w| w.browser_profile_id.is_none() && w.live_browser_context_id.is_none());
     let mut counts = BTreeMap::new();
     for window in &windows.windows {
-        if counts.insert(window.window_id, (window, 0)).is_some() {
+        let incomplete = if legacy {
+            window
+                .browser_context_id
+                .as_ref()
+                .is_none_or(String::is_empty)
+        } else {
+            window
+                .browser_profile_id
+                .as_ref()
+                .is_none_or(String::is_empty)
+                || window
+                    .live_browser_context_id
+                    .as_ref()
+                    .is_none_or(String::is_empty)
+        };
+        if incomplete || counts.insert(window.window_id, (window, 0)).is_some() {
             return None;
         }
     }
@@ -227,11 +257,7 @@ pub fn normal_windows(tabs: &GetTabsResult, windows: &GetWindowsResult) -> Optio
             || !targets.insert(&tab.target_id)
             || tab.browser_profile_id != window.browser_profile_id
             || tab.live_browser_context_id != window.live_browser_context_id
-            || tab.browser_profile_id.as_ref().is_none_or(String::is_empty)
-            || tab
-                .live_browser_context_id
-                .as_ref()
-                .is_none_or(String::is_empty)
+            || (legacy && tab.browser_context_id != window.browser_context_id)
         {
             return None;
         }

@@ -4,7 +4,6 @@ use std::sync::{Arc, OnceLock};
 
 use browseros_cdp::CdpError;
 use browseros_cdp::browser::{CreateTabResult, GetTabsResult, GetWindowsResult, TabInfo};
-use browseros_core::pages::PageInfo;
 use browseros_core::{
     BrowserSession, CloseLease, CoreError, ProtocolSession, SessionId, TabId, TargetId,
 };
@@ -89,8 +88,17 @@ impl ClosePermit {
             .send("Browser.getWindows", json!({}))
             .await
             .map_err(|error| inventory_error(&error))?;
-        let tabs = inventory(&root, &page).await?;
-        let normal = browseros_core::normal_windows(&tabs, &windows).ok_or_else(unsafe_close)?;
+        let tabs = inventory(&root).await?;
+        let normal =
+            browseros_core::normal_windows(view, &tabs, &windows).ok_or_else(unsafe_close)?;
+        let closing = listed(&tabs, page.tab_id.0, target.as_str())?;
+        if closing.window_id != Some(window)
+            || closing.browser_profile_id.as_ref() != page.browser_profile_id.as_ref().map(|p| &p.0)
+            || closing.live_browser_context_id.as_ref()
+                != page.live_browser_context_id.as_ref().map(|p| &p.0)
+        {
+            return Err(unsafe_close());
+        }
         let survivor = tabs.tabs.iter().any(|t| {
             t.tab_id != page.tab_id.0 && !t.is_hidden && !op.tabs().has_closed(TabId(t.tab_id))
         });
@@ -98,7 +106,7 @@ impl ClosePermit {
             if op.internal_root() || !normal.contains(&window) {
                 return Err(unsafe_close());
             }
-            self.open_survivor(op, &root, &page, window, &tabs.tabs)
+            self.open_survivor(op, &root, closing, window, &tabs.tabs)
                 .await?;
         }
         if let Some(session) = unload {
@@ -111,7 +119,7 @@ impl ClosePermit {
         &self,
         op: &OpCtx<M>,
         root: &ProtocolSession,
-        page: &PageInfo,
+        closing: &TabInfo,
         window: i64,
         tabs: &[TabInfo],
     ) -> Result<(), LeafError> {
@@ -149,57 +157,46 @@ impl ClosePermit {
             LeafError::ambiguous(OperationError::neo(ErrorCode::CDP_ERROR, error))
         })?;
         let opened = created.tab;
-        if !same_window(&opened, page)
+        let same_window = |tab: &TabInfo| {
+            tab.window_id == closing.window_id
+                && tab.browser_profile_id == closing.browser_profile_id
+                && tab.live_browser_context_id == closing.live_browser_context_id
+                && tab.browser_context_id == closing.browser_context_id
+        };
+        if !same_window(&opened)
             || opened.is_hidden
             || opened.is_active
             || opened.target_id.is_empty()
             || tabs
                 .iter()
                 .any(|t| t.tab_id == opened.tab_id || t.target_id == opened.target_id)
-            || !inventory(root, page).await?.tabs.iter().any(|t| {
-                t.tab_id == opened.tab_id
-                    && t.target_id == opened.target_id
-                    && same_window(t, page)
-                    && !t.is_hidden
-            })
         {
+            return Err(unsafe_close());
+        }
+        let live = inventory(root).await?;
+        let original = listed(&live, closing.tab_id, &closing.target_id)?;
+        let survivor = listed(&live, opened.tab_id, &opened.target_id)?;
+        if !same_window(original) || !same_window(survivor) || survivor.is_hidden {
             return Err(unsafe_close());
         }
         Ok(())
     }
 }
 
-fn same_window(tab: &TabInfo, page: &PageInfo) -> bool {
-    tab.window_id == page.window_id.map(|w| w.0)
-        && tab.browser_profile_id.as_deref().is_some_and(|id| {
-            !id.is_empty() && page.browser_profile_id.as_ref().is_some_and(|p| p.0 == id)
-        })
-        && tab.live_browser_context_id.as_deref().is_some_and(|id| {
-            !id.is_empty()
-                && page
-                    .live_browser_context_id
-                    .as_ref()
-                    .is_some_and(|p| p.0 == id)
-        })
+async fn inventory(root: &ProtocolSession) -> Result<GetTabsResult, LeafError> {
+    root.send("Browser.getTabs", json!({"includeHidden":true}))
+        .await
+        .map_err(|error| inventory_error(&error))
 }
 
-async fn inventory(root: &ProtocolSession, page: &PageInfo) -> Result<GetTabsResult, LeafError> {
-    let all: GetTabsResult = root
-        .send("Browser.getTabs", json!({"includeHidden":true}))
-        .await
-        .map_err(|error| inventory_error(&error))?;
+fn listed<'a>(all: &'a GetTabsResult, tab: i64, target: &str) -> Result<&'a TabInfo, LeafError> {
     let mut matches = all
         .tabs
         .iter()
-        .filter(|t| t.tab_id == page.tab_id.0 || t.target_id == page.target_id.as_str());
+        .filter(|t| t.tab_id == tab || t.target_id == target);
     let t = matches.next().ok_or_else(unsafe_close)?;
-    if matches.next().is_some()
-        || t.tab_id != page.tab_id.0
-        || t.target_id != page.target_id.as_str()
-        || t.target_id.is_empty()
-        || !same_window(t, page)
-    {
+    if matches.next().is_some() || t.tab_id != tab || t.target_id != target || target.is_empty() {
         return Err(unsafe_close());
     }
-    Ok(all)
+    Ok(t)
 }

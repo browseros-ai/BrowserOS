@@ -232,6 +232,35 @@ async fn desktop_legacy_close_checks_directory_and_preserves_the_final_window()
 }
 
 #[tokio::test]
+async fn desktop_legacy_directory_change_during_creation_cancels_the_close()
+-> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let fake = FakeCdp::new();
+    fake.use_legacy_directory("Default");
+    let original = fake.open_tab("about:blank", "Launch");
+    let engine = embed(&dir, Arc::clone(&fake)).await?;
+    wait_for_browser(&engine).await?;
+    fake.hold_next("Browser.createTab");
+    let close =
+        "try { await context.pages()[0].close(); return 'closed' } catch (e) { return e.code }";
+    let change = async {
+        fake.received("Browser.createTab").await?;
+        fake.use_legacy_directory("Profile 1");
+        fake.release_held();
+        Ok::<(), Box<dyn Error>>(())
+    };
+    let (result, ()) = time::timeout(Duration::from_secs(10), async {
+        tokio::try_join!(desktop_value(&engine, close), change)
+    })
+    .await??;
+    assert_eq!(result, "cdp_error");
+    assert!(fake.tabs().contains(&original));
+    assert_eq!(fake.count("Target.closeTarget"), 0);
+    engine.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn desktop_close_refuses_missing_inventory_create_failure_and_swapped_target()
 -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
