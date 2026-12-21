@@ -2,7 +2,8 @@ use crate::framework::{
     ToolCtx, ToolExecResult, ToolResult, error_result, page_json, parse_args,
     pending_dialog_result, text_result,
 };
-use browseros_core::{PageId, pages::NewPageOptions};
+use browseros_cdp::CdpError;
+use browseros_core::{CoreError, PageId, pages::NewPageOptions};
 use futures_util::future::BoxFuture;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -136,12 +137,23 @@ async fn close_tab(ctx: &ToolCtx, page: PageId) -> ToolExecResult<ToolResult> {
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
-        let listing = ctx.browser.list_pages().await?;
-        if !listing.live_page_ids.contains(&page) {
-            return Ok(text_result(
-                format!("closed page {}", page.0),
-                Some(json!({ "page": page.0 })),
-            ));
+        let check = ctx.browser.page_removed_after_close(&page);
+        match tokio::time::timeout_at(deadline, check).await {
+            Ok(Ok(true)) => {
+                return Ok(text_result(
+                    format!("closed page {}", page.0),
+                    Some(json!({ "page": page.0 })),
+                ));
+            }
+            // Retry only the read, never the close. Still handle dialogs between attempts.
+            Ok(
+                Ok(false)
+                | Err(CoreError::Cdp(
+                    CdpError::Protocol { .. } | CdpError::Timeout { .. } | CdpError::Transport(_),
+                )),
+            )
+            | Err(_) => {}
+            Ok(Err(err)) => return Err(err.into()),
         }
         let signals = ctx.browser.signals();
         if let Some(dialog) = signals.pending_dialog(&page) {

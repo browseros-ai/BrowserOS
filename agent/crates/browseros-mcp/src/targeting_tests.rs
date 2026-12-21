@@ -41,6 +41,8 @@ struct NativeFixture {
     /// a screenshot's viewport measurement and its capture without timing-dependent sleeps.
     after_layout_metrics: Option<FixtureChange>,
     after_interception: Option<FixtureChange>,
+    after_close: Option<FixtureChange>,
+    fail_next_listing: bool,
     /// Chromium removes a group with its last tab; this drops the named group, and ungroups
     /// its tabs, as a tab is created, after the group was checked but before the tab joins.
     drop_group_on_create: Option<String>,
@@ -120,6 +122,8 @@ impl FixtureConnection {
                 calls: Vec::new(),
                 after_layout_metrics: None,
                 after_interception: None,
+                after_close: None,
+                fail_next_listing: false,
                 drop_group_on_create: None,
             }),
         })
@@ -230,6 +234,19 @@ impl FixtureConnection {
                 Ok(json!({ "profile": saved, "loaded": loaded }))
             }
             "Browser.getWindows" => Ok(json!({ "windows": state.windows })),
+            "Browser.getTabs" if state.fail_next_listing => {
+                state.fail_next_listing = false;
+                Err(CdpError::Protocol {
+                    code: -32000,
+                    message: "temporary listing failure".into(),
+                })
+            }
+            "Browser.closeTab" => {
+                if let Some(change) = state.after_close.take() {
+                    change(&mut state);
+                }
+                Ok(json!({}))
+            }
             "Browser.getTabs" => Ok(json!({ "tabs": state.tabs })),
             "Browser.getTabInfo" => {
                 let Some(tab) = state
@@ -433,7 +450,6 @@ impl FixtureConnection {
             | "Target.setAutoAttach"
             | "Target.detachFromTarget"
             | "Page.reload"
-            | "Browser.closeTab"
             | "Browser.closeWindow" => Ok(json!({})),
             _ => Err(CdpError::Protocol {
                 code: -1,
@@ -1706,6 +1722,50 @@ impl InnerCallHook for ClosePinHook {
     fn on_page_created<'a>(&'a self, _page: u32) -> BoxFuture<'a, ()> {
         Box::pin(async {})
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn tabs_close_confirms_the_last_tab_of_a_strict_pin() -> anyhow::Result<()> {
+    for transient_failure in [false, true] {
+        let connection = FixtureConnection::new();
+        let session = BrowserSession::new_with_native(
+            connection.clone(),
+            BrowserSessionHooks::default(),
+            crate::tests::current_native(),
+        );
+        let store = Arc::new(StaticTargetStore::new());
+        let unbound = ctx(session.clone(), store.clone()).await?;
+        data(
+            call(
+                &unbound,
+                "browser_target",
+                json!({"action":"set_window","windowId":20,"strict":true}),
+            )
+            .await?,
+        )?;
+        let captured = ctx(session, store).await?;
+        let listing = data(call(&captured, "tabs", json!({})).await?)?;
+        let page = &listing["pages"][0]["page"];
+        connection.change(|state| {
+            state.after_close = Some(Box::new(move |state| {
+                state.tabs.retain(|tab| tab["windowId"] != 20);
+                state.windows.retain(|window| window["windowId"] != 20);
+                state.fail_next_listing = transient_failure;
+            }));
+        });
+        let closed = data(call(&captured, "tabs", json!({"action":"close","page":page})).await?)?;
+        assert_eq!(&closed["page"], page);
+        assert_eq!(
+            connection
+                .calls()
+                .iter()
+                .filter(|c| c.method == "Browser.closeTab")
+                .count(),
+            1
+        );
+        assert!(captured.browser.list_pages().await.is_err());
+    }
+    Ok(())
 }
 
 #[tokio::test]
