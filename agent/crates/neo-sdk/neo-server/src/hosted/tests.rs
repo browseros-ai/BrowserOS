@@ -1172,7 +1172,10 @@ impl HostHandler for HostFixture {
     ) -> BoxFuture<'a, Result<Value, HostError>> {
         Box::pin(async move {
             let id = operation.id();
-            let reservation = operation.reserve(&self.members)?;
+            let mut reservation = operation.reserve(&self.members)?;
+            if name == "neo.closeWindow" {
+                reservation.protect_close().await?;
+            }
             match (name, input.as_str()) {
                 ("neo.change" | "neo.closeWindow" | "neo.addToTabGroup", _) => {
                     if input["hold"] == true {
@@ -1242,8 +1245,17 @@ async fn callbacks_with(
     fake: Arc<FakeCdp>,
     options: EmbeddedOptions,
 ) -> Result<EmbeddedEngine, Box<dyn Error>> {
+    callbacks_on(dir, fake, options, 0).await
+}
+
+async fn callbacks_on(
+    dir: &TempDir,
+    fake: Arc<FakeCdp>,
+    options: EmbeddedOptions,
+    port: u16,
+) -> Result<EmbeddedEngine, Box<dyn Error>> {
     let engine = EmbeddedEngine::start_on(
-        0,
+        port,
         EmbeddedOptions {
             state_dir: dir.path().join("state"),
             settings: json!({"tabs":{"scope":"browser"},"trace":{"screenshots":"off","values":"on"}}),
@@ -1852,5 +1864,88 @@ async fn embedded_barrier_blocks_writes_before_resolution_in_this_run_only()
         "a new run in the same task must not inherit the closed barrier"
     );
     engine.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn desktop_bulk_veto_releases_the_second_client_only_after_every_member_settles()
+-> Result<(), Box<dyn Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let dirs = [tempfile::tempdir()?, tempfile::tempdir()?];
+    let fake = FakeCdp::new();
+    let other = fake.open_tab("about:blank", "Other");
+    let first = callbacks_on(
+        &dirs[0],
+        Arc::clone(&fake),
+        EmbeddedOptions::default(),
+        port,
+    )
+    .await?;
+    let second = embed_on(&dirs[1], Arc::clone(&fake), port).await?;
+    wait_for_browser(&second).await?;
+    let root = "alice";
+    let host = |members| {
+        Arc::new(HostFixture {
+            root,
+            members,
+            ..HostFixture::default()
+        })
+    };
+    let ids: [TabId; 2] = serde_json::from_value(
+        script(
+            &first,
+            root,
+            host(vec![]),
+            "return [(await context.newPage()).tabId, (await context.newPage()).tabId]",
+        )
+        .await?,
+    )?;
+    fake.answer("Browser.closeWindow", json!({}));
+    let close = format!(
+        "try {{ await context.pages().find(p=>p.tabId==={}).close(); return 'closed' }} catch(e) {{ return e.code }}",
+        other.0
+    );
+    assert_eq!(
+        script(
+            &first,
+            root,
+            host(ids.to_vec()),
+            "await neo.closeWindow(1); return true"
+        )
+        .await?,
+        true
+    );
+    assert_eq!(desktop_value(&second, &close).await?, "host_error");
+    assert!(fake.page_event(
+        ids[0],
+        "Page.javascriptDialogOpening",
+        json!({"type":"beforeunload","message":"Leave?"})
+    ));
+    assert!(fake.page_event(
+        ids[0],
+        "Page.javascriptDialogClosed",
+        json!({"result":false})
+    ));
+    assert_eq!(
+        desktop_value(&second, &close).await?,
+        "host_error",
+        "the other member is still pending"
+    );
+    assert!(fake.close_tab(ids[1]));
+    let result = time::timeout(Duration::from_secs(4), async {
+        loop {
+            let result = desktop_value(&second, &close).await?;
+            if result != "host_error" {
+                return Ok::<_, Box<dyn Error>>(result);
+            }
+            time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await??;
+    assert_eq!(result, "closed");
+    assert_eq!(fake.tabs(), [ids[0]]);
+    first.close().await?;
+    second.close().await?;
     Ok(())
 }
