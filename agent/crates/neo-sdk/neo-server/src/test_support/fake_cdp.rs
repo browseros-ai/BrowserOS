@@ -68,6 +68,7 @@ struct FakeState {
     connect_attempts: usize,
     /// Whether this socket asked for target events. Chromium forgets it with the socket.
     discovering: bool,
+    legacy_directory: Option<String>,
     tabs: Vec<FakeTab>,
     next_tab: i64,
     /// Numbers the targets [`FakeCdp::replace_target`] makes, so each id is new.
@@ -123,6 +124,7 @@ impl FakeCdp {
                 reachable: true,
                 connect_attempts: 0,
                 discovering: false,
+                legacy_directory: None,
                 tabs: Vec::new(),
                 next_tab: FIRST_TAB_ID,
                 replaced_targets: 0,
@@ -161,6 +163,11 @@ impl FakeCdp {
     /// Whether [`FakeCdp::connect`] succeeds.
     pub fn set_reachable(&self, reachable: bool) {
         self.lock().reachable = reachable;
+    }
+
+    /// Older BrowserOS builds report only the profile directory on windows and tabs.
+    pub fn use_legacy_directory(&self, directory: &str) {
+        self.lock().legacy_directory = Some(directory.to_owned());
     }
 
     /// How many times [`FakeCdp::connect`] was called.
@@ -575,11 +582,10 @@ impl FakeState {
     fn answer(&mut self, method: &str, params: &Value, session: Option<&SessionId>) -> Reply {
         match method {
             "Browser.getWindows" => Reply::Now(
-                Ok(json!({"windows": [{
+                Ok(json!({"windows": [with_profile(json!({
                     "windowId":WINDOW_ID, "windowType":"normal", "bounds":{},
-                    "isActive":true, "isVisible":true, "tabCount":self.tabs.len(),
-                    "browserProfileId":"profile", "liveBrowserContextId":"context"
-                }]})),
+                    "isActive":true, "isVisible":true, "tabCount":self.tabs.len()
+                }), self.legacy_directory.as_deref())]})),
                 Vec::new(),
             ),
             "Browser.getTabs" => {
@@ -588,7 +594,11 @@ impl FakeState {
                     .collect();
                 if let Some(lingering) = &mut self.lingering {
                     for entry in lingering.iter() {
-                        tabs.push(entry_json(&entry.tab, tabs.len()));
+                        tabs.push(entry_json(
+                            &entry.tab,
+                            tabs.len(),
+                            self.legacy_directory.as_deref(),
+                        ));
                     }
                     lingering.retain_mut(|entry| match &mut entry.listings {
                         None => true,
@@ -722,7 +732,11 @@ impl FakeState {
 
     /// A tab as Chromium's `Browser.TabInfo` describes it.
     fn tab_json(&self, index: usize) -> Option<Value> {
-        Some(entry_json(self.tabs.get(index)?, index))
+        Some(entry_json(
+            self.tabs.get(index)?,
+            index,
+            self.legacy_directory.as_deref(),
+        ))
     }
 
     /// `Target.targetCreated` for the tab's current page target, in Chromium's shape with the
@@ -839,8 +853,8 @@ impl CdpConnection for FakeCdp {
 }
 
 /// A tab as Chromium's `Browser.TabInfo` describes it, at `index` in the window.
-fn entry_json(entry: &FakeTab, index: usize) -> Value {
-    json!({
+fn entry_json(entry: &FakeTab, index: usize, directory: Option<&str>) -> Value {
+    let tab = json!({
         "tabId": entry.tab,
         "targetId": entry.target,
         "url": entry.url,
@@ -851,8 +865,20 @@ fn entry_json(entry: &FakeTab, index: usize) -> Value {
         "isPinned": false,
         "isHidden": false,
         "windowId": WINDOW_ID,
-        "browserProfileId": "profile",
-        "liveBrowserContextId": "context",
         "index": index,
-    })
+    });
+    with_profile(tab, directory)
+}
+
+fn with_profile(mut entry: Value, directory: Option<&str>) -> Value {
+    let Some(fields) = entry.as_object_mut() else {
+        return entry;
+    };
+    if let Some(directory) = directory {
+        fields.insert("browserContextId".into(), json!(directory));
+    } else {
+        fields.insert("browserProfileId".into(), json!("profile"));
+        fields.insert("liveBrowserContextId".into(), json!("context"));
+    }
+    entry
 }

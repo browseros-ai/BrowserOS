@@ -227,6 +227,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn legacy_window_close_requires_consistent_unbound_inventory() -> anyhow::Result<()> {
+        use browseros_core::{BrowserSession, BrowserSessionHooks, NativeCapabilities};
+
+        let peer = ProfileConnection::new();
+        let view = BrowserView::unbound(
+            BrowserSession::new_with_native(
+                peer.clone(),
+                BrowserSessionHooks::default(),
+                NativeCapabilities::from_browseros_version(Some("0.51.0")),
+            ),
+            None,
+        );
+        let current = BrowserView::unbound(current_session(peer.clone()), None);
+        let action = BrowserAction::CloseWindow;
+        let window = json!({"windowId":1});
+        let read = || Membership::read(&view, action, &window, &[]);
+        let to_legacy = |inventory: &std::sync::Mutex<Vec<Value>>| -> anyhow::Result<()> {
+            for item in inventory
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter_mut()
+            {
+                let fields = item.as_object_mut().ok_or_else(incomplete)?;
+                let directory = fields.remove("browserProfileId").ok_or_else(incomplete)?;
+                fields.insert("browserContextId".into(), directory);
+                fields.remove("liveBrowserContextId");
+            }
+            Ok(())
+        };
+        to_legacy(&peer.windows)?;
+        assert!(read().await.is_err());
+        to_legacy(&peer.tabs)?;
+        assert!(
+            Membership::read(&current, action, &window, &[])
+                .await
+                .is_err()
+        );
+        let members = read().await?;
+        assert_eq!(members.tabs(), [TabId(101)]);
+        peer.windows.lock().unwrap_or_else(PoisonError::into_inner)[0]["browserContextId"] =
+            json!("other");
+        assert!(read().await.is_err());
+        peer.tabs.lock().unwrap_or_else(PoisonError::into_inner)[0]["browserContextId"] =
+            json!("other");
+        assert!(
+            members
+                .revalidate(&view, action, &window, &[])
+                .await
+                .is_err()
+        );
+        peer.tabs.lock().unwrap_or_else(PoisonError::into_inner)[0]["browserProfileId"] =
+            json!("partial");
+        assert!(read().await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn bulk_close_requires_a_surviving_normal_window() -> anyhow::Result<()> {
         let peer = ProfileConnection::new();
         let view = BrowserView::unbound(current_session(peer.clone()), None);

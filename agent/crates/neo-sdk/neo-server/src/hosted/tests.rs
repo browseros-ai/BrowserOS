@@ -187,6 +187,51 @@ async fn desktop_only_opens_an_ordinary_new_tab_before_the_final_close()
 }
 
 #[tokio::test]
+async fn desktop_legacy_close_checks_directory_and_preserves_the_final_window()
+-> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let fake = FakeCdp::new();
+    fake.use_legacy_directory("Profile 1");
+    fake.open_tab("about:blank", "First");
+    let last = fake.open_tab("about:blank", "Second");
+    let engine = embed(&dir, Arc::clone(&fake)).await?;
+    wait_for_browser(&engine).await?;
+    let close =
+        "try { await context.pages()[0].close(); return 'closed' } catch (e) { return e.code }";
+    fake.answer(
+        "Browser.getWindows",
+        json!({"windows":[{
+            "windowId":1, "windowType":"normal", "bounds":{}, "isActive":true,
+            "isVisible":true, "tabCount":2, "browserContextId":"Default"
+        }]}),
+    );
+    assert_eq!(desktop_value(&engine, close).await?, "cdp_error");
+    fake.unanswer("Browser.getWindows");
+    fake.use_legacy_directory("");
+    assert_eq!(desktop_value(&engine, close).await?, "cdp_error");
+    assert_eq!(fake.count("Target.closeTarget"), 0);
+    fake.use_legacy_directory("Profile 1");
+    assert_eq!(desktop_value(&engine, close).await?, "closed");
+    assert_eq!(fake.tabs(), [last]);
+    assert_eq!(fake.count("Browser.createTab"), 0);
+    assert_eq!(desktop_value(&engine, close).await?, "closed");
+    assert_eq!(fake.tabs().len(), 1);
+    assert!(!fake.tabs().contains(&last));
+    let calls = fake.calls();
+    let create = calls
+        .iter()
+        .find(|c| c.method == "Browser.createTab")
+        .ok_or("missing new tab")?;
+    assert_eq!(
+        create.params,
+        json!({"windowId":1,"background":true,"url":"chrome://newtab/"})
+    );
+    assert_eq!(fake.count("Browser.getProfiles"), 0);
+    engine.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn desktop_close_refuses_missing_inventory_create_failure_and_swapped_target()
 -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
