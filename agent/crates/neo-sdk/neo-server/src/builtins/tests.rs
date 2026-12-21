@@ -2192,6 +2192,7 @@ async fn script_cdp_releases_a_sent_calls_answer_when_a_captcha_claim_begins()
     let harness = Harness::with_mode::<true>(None, DESKTOP_MODE).await?;
     let solving = harness.owner_tab("https://captcha.example/").await?;
     let mine = harness.owner_tab("https://agent.example/").await?;
+    harness.fake.answer("Browser.getWindows", json!({}));
     harness.fake.serve("https://after.example/", "After");
     let (run, _guard) = harness.run()?;
     for (method, input) in [
