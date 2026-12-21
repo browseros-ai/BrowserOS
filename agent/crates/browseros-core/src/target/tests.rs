@@ -3541,6 +3541,42 @@ async fn one_admitted_default_view_opens_at_most_one_window() -> TestResult {
 }
 
 #[tokio::test]
+async fn one_window_per_profile_across_concurrent_default_captures() -> TestResult {
+    // Two concurrent runs capture separate BrowserViews over the same BrowserSession
+    // while Default has no normal window yet (and a secondary profile is focused).
+    // They must share a single-flight lock and open at most one inactive Default window.
+    let native = default_native(true, false);
+    let session = BrowserSession::new_with_native(
+        native.clone(),
+        crate::BrowserSessionHooks::default(),
+        current_native(),
+    );
+    let first_view = BrowserView::capture(session.clone(), None, None).await;
+    let second_view = BrowserView::capture(session, None, None).await;
+    let (first, second) = tokio::join!(
+        first_view.new_page("https://one.test/", NewPageOptions::default()),
+        second_view.new_page("https://two.test/", NewPageOptions::default()),
+    );
+    let first = first?;
+    let second = second?;
+    assert_eq!(
+        native.calls("Browser.createWindow").len(),
+        1,
+        "concurrent windowless captures on the same BrowserSession must open one window"
+    );
+    assert_eq!(first.window_id, second.window_id);
+    assert_eq!(
+        first.browser_profile_id.as_ref().map(|id| id.as_str()),
+        Some("original")
+    );
+    assert_eq!(
+        second.browser_profile_id.as_ref().map(|id| id.as_str()),
+        Some("original")
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn credential_inventory_uses_selected_live_profile_without_opening_a_page() -> TestResult {
     use crate::credentials::CredentialListOptions;
     let native = Native::new();
