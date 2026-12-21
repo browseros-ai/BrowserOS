@@ -181,26 +181,45 @@ fn still_inactive(page: &PageInfo, live: &GetTabsResult) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{LiveTab, still_inactive, sweep_orphaned_tabs, tabs_to_close};
-    use crate::api::mcp::test_support::{ProfileConnection, current_session};
+    use crate::{
+        db::{DATABASE_FILENAME, Database, SessionTabLedger},
+        services::browser::{BrowserService, TabRegistry},
+    };
     use browseros_core::{
-        CloseLease, SessionId, TabId,
+        BrowserSession, BrowserSessionHooks, CloseLease, NativeCapabilities, SessionId, TabId,
         testing::{TestConnection, cdp_error},
     };
-    use serde_json::json;
-    use std::sync::PoisonError;
-    use std::time::Duration;
+    use serde_json::{Value, json};
+    use std::{sync::Arc, time::Duration};
+
+    fn tab(id: i64, window: i64, profile: &str, active: bool) -> Value {
+        json!({
+            "tabId": id, "targetId": format!("T{id}"), "windowId": window,
+            "url": "about:blank", "title": "fixture", "isActive": active,
+            "isLoading": false, "isHidden": false, "loadProgress": 1.0, "isPinned": false,
+            "browserProfileId": profile, "liveBrowserContextId": format!("ctx-{profile}")
+        })
+    }
+
+    fn browser_session(peer: Arc<TestConnection>) -> Arc<BrowserSession> {
+        BrowserSession::new_with_native(
+            peer,
+            BrowserSessionHooks::default(),
+            NativeCapabilities::from_browseros_version(Some("0.51.1.3")),
+        )
+    }
 
     #[tokio::test]
     async fn desktop_cleanup_needs_the_original_target_and_an_active_sibling() -> anyhow::Result<()>
     {
-        let peer = ProfileConnection::new();
-        let mut tabs = peer
-            .tabs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let mut tabs = [
+            tab(101, 1, "eng", true),
+            tab(102, 2, "ops", true),
+            tab(103, 3, "eng", true),
+        ];
+        let peer = TestConnection::new([("Browser.getTabs", json!({"tabs": tabs}))]);
         tabs[0]["isActive"] = json!(false);
-        let session = current_session(peer);
+        let session = browser_session(peer);
         let pages = session.pages.list().await?;
         let page = pages
             .iter()
@@ -226,24 +245,25 @@ mod tests {
     #[tokio::test]
     async fn desktop_cleanup_releases_after_a_correlated_veto_or_browser_refusal()
     -> anyhow::Result<()> {
-        let state = crate::api::mcp::test_support::tool_call("tabs", json!({}))
-            .await?
-            .state;
+        let dir = tempfile::tempdir()?;
+        let database = Database::open(dir.path().join(DATABASE_FILENAME)).await?;
+        let ledger = Arc::new(SessionTabLedger::new(database));
         let peer = TestConnection::new([]);
-        let tab = |id| {
-            json!({"tabId":id,"targetId":format!("T{id}"),"windowId":1,
-            "url":"about:blank","title":"fixture","isActive":id==102,"isLoading":false,"isHidden":false,
-            "loadProgress":1.0,"isPinned":false,"browserProfileId":"profile","liveBrowserContextId":"context"})
-        };
-        peer.always("Browser.getTabs", json!({"tabs":[tab(101),tab(102)]}))?;
-        peer.always("Browser.getActiveTab", json!({"tab":tab(102)}))?;
+        let active = tab(102, 1, "eng", true);
+        peer.always(
+            "Browser.getTabs",
+            json!({"tabs":[tab(101, 1, "eng", false), active]}),
+        )?;
+        peer.always("Browser.getActiveTab", json!({"tab":active}))?;
         peer.always("Target.attachToTarget", json!({"sessionId":"orphan"}))?;
         for method in ["Page.enable", "DOM.enable", "Browser.closeTab"] {
             peer.always(method, json!({}))?;
         }
-        let session = current_session(peer.clone());
-        state.browser.set_session_for_testing(session.clone()).await;
-        let ledger = &state.session_tabs;
+        let session = browser_session(peer.clone());
+        let ownership = Arc::default();
+        let registry = TabRegistry::new(ledger.clone(), Arc::clone(&ownership));
+        let browser = BrowserService::new(0, ownership, registry, session.native());
+        browser.set_session_for_testing(session.clone()).await;
         ledger.enqueue_claim_tab_for_session(
             101,
             Some("T101".into()),
@@ -255,8 +275,7 @@ mod tests {
         ledger.drain_writes().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
-        let sweep =
-            || sweep_orphaned_tabs(ledger, &state.browser, i64::MAX, Duration::ZERO, Some(port));
+        let sweep = || sweep_orphaned_tabs(&ledger, &browser, i64::MAX, Duration::ZERO, Some(port));
         let reserve = || CloseLease::reserve(session.clone(), port, vec![TabId(102)]);
         let veto = |id: &str| {
             peer.emit(
