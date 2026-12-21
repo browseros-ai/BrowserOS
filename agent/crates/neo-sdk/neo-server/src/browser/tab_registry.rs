@@ -376,12 +376,22 @@ impl TabRegistry {
     /// never a neighbour's. No global default is kept.
     #[must_use]
     pub(crate) fn task_page(&self, task: &TaskId) -> TaskPage {
+        self.task_page_matching(task, |_| true)
+    }
+
+    /// Like [`Self::task_page`], restricted to open tabs that satisfy `allow` (used by scoped
+    /// profile views so switching profiles skips tabs belonging to a previous profile).
+    pub(crate) fn task_page_matching(
+        &self,
+        task: &TaskId,
+        allow: impl Fn(TabId) -> bool,
+    ) -> TaskPage {
         let state = self.lock();
         let Ok(record) = state.tasks.get(task) else {
             return TaskPage::Unknown;
         };
         record
-            .page_tab(|tab| state.open.contains_key(&tab))
+            .page_tab(|tab| state.open.contains_key(&tab) && allow(tab))
             .map_or(TaskPage::NoTab, |tab| TaskPage::Tab(PageRef { tab }))
     }
 

@@ -377,6 +377,7 @@ fn meta(request: Option<&str>, task: Option<&str>) -> Result<RunMeta, TestError>
         host_data: None,
         access: None,
         withheld: browseros_core::WithheldFeatures::none(),
+        target: crate::browser::RunTarget::Unbound,
         trace: None,
     })
 }

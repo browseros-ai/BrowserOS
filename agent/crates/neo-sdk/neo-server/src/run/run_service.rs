@@ -1,6 +1,6 @@
 //! The orchestration of one run.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::sync::Arc;
 #[cfg(test)]
@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use std::{future, io, mem};
 
-use browseros_core::TabId;
+use browseros_core::{BrowserView, TabId};
 use neo_http::Settings;
 use neo_playwright::RunState;
 use neo_telemetry::{RunFacts, RunSpan, Telemetry, TraceContext};
@@ -276,7 +276,7 @@ impl RunService {
             timeout,
             meta,
         } = request;
-        let Some(view) = self.browser.view() else {
+        let Some(view) = self.browser.capture_view(&meta.target, meta.withheld).await else {
             let error = OperationError::neo(
                 ErrorCode::BROWSER_UNAVAILABLE,
                 "the browser is not connected yet; retry in a few seconds",
@@ -291,7 +291,9 @@ impl RunService {
         if let Some(holders) = &self.holders {
             holders.ready().await;
         }
-        let page = self.default_page(meta.task_id.as_ref());
+        let page = self
+            .default_page_in_view(meta.task_id.as_ref(), &view.view)
+            .await;
         if let Some(page) = &page {
             // In use from now on, so the idle-tab janitor leaves it. Starting on a tab is no act:
             // the task's page is already this tab.
@@ -300,7 +302,6 @@ impl RunService {
                 self.tabs.touched(page, seen);
             }
         }
-        let view = view.withholding(meta.withheld);
         let telemetry =
             self.start_telemetry(handle.id(), meta.task_id.as_ref(), meta.trace.as_ref());
         let (run, guard) = RunCtx::start(
@@ -511,6 +512,42 @@ impl RunService {
         match self.tabs.task_page(task?) {
             TaskPage::Tab(page) => Some(page),
             TaskPage::NoTab | TaskPage::Unknown => None,
+        }
+    }
+
+    /// Resolves the task's built-in `page` within `view`: unbound views keep the memory-only fast
+    /// path, while profile-scoped views skip tabs outside the captured profile so switching
+    /// profiles does not reuse a previous profile's tab.
+    async fn default_page_in_view(
+        &self,
+        task: Option<&TaskId>,
+        view: &BrowserView,
+    ) -> Option<PageRef> {
+        let task = task?;
+        match view.scope() {
+            Ok(None) => self.default_page(Some(task)),
+            Err(_) => None,
+            Ok(Some(_)) => {
+                // Skip the CDP listing when the task holds no open tab at all.
+                if !matches!(self.tabs.task_page(task), TaskPage::Tab(_)) {
+                    return None;
+                }
+                let admitted: HashSet<TabId> = view
+                    .list_pages()
+                    .await
+                    .ok()?
+                    .pages
+                    .into_iter()
+                    .map(|page| page.tab_id)
+                    .collect();
+                match self
+                    .tabs
+                    .task_page_matching(task, |tab| admitted.contains(&tab))
+                {
+                    TaskPage::Tab(page) => Some(page),
+                    TaskPage::NoTab | TaskPage::Unknown => None,
+                }
+            }
         }
     }
 

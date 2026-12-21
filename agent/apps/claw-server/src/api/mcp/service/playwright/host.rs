@@ -312,6 +312,7 @@ impl Drop for RunHost {
                     task: Some(task),
                     host_data: Value::Null,
                     withheld: browseros_core::WithheldFeatures::none(),
+                    target: neo_server::hosted::RunTarget::Unbound,
                 })
                 .await;
             if !result.is_ok_and(|outcome| outcome.status == RunStatus::Ok) {

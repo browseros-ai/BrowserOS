@@ -261,6 +261,7 @@ async fn census(state: &AppState) -> Result<Vec<CensusTab>, ()> {
             host_data: Value::Null,
             // The host's own census of tabs, not an agent's script.
             withheld: browseros_core::WithheldFeatures::none(),
+            target: neo_server::hosted::RunTarget::Unbound,
         })
         .await
         .map_err(|_| ())?;

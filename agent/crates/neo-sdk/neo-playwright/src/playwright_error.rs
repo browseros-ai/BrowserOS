@@ -24,7 +24,7 @@ use std::error::Error;
 use std::fmt;
 
 use browseros_cdp::CdpError;
-use browseros_core::CoreError;
+use browseros_core::{CoreError, TargetError};
 use neo_trace::ErrorOwner;
 use serde_json::Value;
 
@@ -33,6 +33,26 @@ use crate::listed_enum::listed_enum;
 
 /// Recovery guidance shared by operations and wrappers that replace their error messages.
 pub(crate) const TARGET_CRASH_MESSAGE: &str = "The tab's page crashed. Close it with page.close() and open a new page with context.newPage().";
+
+/// Formats a core target error for Playwright `run`, preserving its machine-readable prefix
+/// while pointing scripts at `neo.*` methods instead of retired standalone MCP tool names.
+#[must_use]
+pub fn format_target_error(error: &TargetError) -> String {
+    match error {
+        TargetError::DefaultProfileUnavailable(reason) => format!(
+            "default_profile_unavailable: {reason}; call neo.listProfiles() and neo.selectProfile(...), or retry"
+        ),
+        TargetError::ProfileNotLoaded(id) => format!(
+            "profile_not_loaded: {id}; call neo.loadProfile({:?})",
+            id.as_str()
+        ),
+        TargetError::NoProfileWindow(id) => {
+            format!("no_profile_window: {id}; call neo.openWindow()")
+        }
+        TargetError::NotBound => "not_bound: call neo.selectProfile(...) first".to_owned(),
+        other => other.to_string(),
+    }
+}
 
 listed_enum! {
     /// The crate's error vocabulary. [`ErrorCode::as_str`] is the stable wire name.
@@ -210,9 +230,14 @@ impl ErrorCode {
                 | CdpError::Discovery(_) => Self::BrowserDisconnected,
                 CdpError::Protocol { .. } | CdpError::Json(_) => Self::Internal,
             },
-            CoreError::UnknownPage(_) | CoreError::UnknownPageShort(_) | CoreError::Target(_) => {
-                Self::TargetClosed
-            }
+            CoreError::UnknownPage(_)
+            | CoreError::UnknownPageShort(_)
+            | CoreError::Target(
+                TargetError::PageOutOfScope(_)
+                | TargetError::PageTargetChanged(_)
+                | TargetError::ProfileGone(_),
+            ) => Self::TargetClosed,
+            CoreError::Target(_) => Self::Unsupported,
             CoreError::PageScript(_) => Self::PageError,
             CoreError::NativeFeatureUnavailable { .. } | CoreError::FeatureWithheld { .. } => {
                 Self::Unsupported
@@ -701,6 +726,18 @@ mod tests {
             (
                 CoreError::Target(TargetError::PageOutOfScope(PageId(7))),
                 ErrorCode::TargetClosed,
+            ),
+            (
+                CoreError::Target(TargetError::DefaultProfileUnavailable(
+                    "missing".to_owned(),
+                )),
+                ErrorCode::Unsupported,
+            ),
+            (
+                CoreError::Target(TargetError::ProfileWithheld {
+                    name: "Work".to_owned(),
+                }),
+                ErrorCode::Unsupported,
             ),
             (
                 CoreError::PageScript("TypeError: x is undefined".to_owned()),

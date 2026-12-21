@@ -3577,6 +3577,38 @@ async fn one_window_per_profile_across_concurrent_default_captures() -> TestResu
 }
 
 #[tokio::test]
+async fn lazy_explicit_profile_window_opens_once_across_concurrent_captures() -> TestResult {
+    let native = Native::new();
+    native.lock().windows.clear();
+    native.lock().tabs.clear();
+    let session = BrowserSession::new_with_native(
+        native.clone(),
+        crate::BrowserSessionHooks::default(),
+        current_native(),
+    );
+    let binding = binding(None);
+    let first_view = BrowserView::capture(session.clone(), Some(binding.clone()), None)
+        .await
+        .with_lazy_profile_window();
+    let second_view = BrowserView::capture(session, Some(binding), None)
+        .await
+        .with_lazy_profile_window();
+    let (first, second) = tokio::join!(
+        first_view.new_page("https://one.test/", NewPageOptions::default()),
+        second_view.new_page("https://two.test/", NewPageOptions::default()),
+    );
+    let first = first?;
+    let second = second?;
+    assert_eq!(native.calls("Browser.createWindow").len(), 1);
+    assert_eq!(first.window_id, second.window_id);
+    assert_eq!(
+        first.browser_profile_id.as_ref().map(|id| id.as_str()),
+        Some("eng")
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn credential_inventory_uses_selected_live_profile_without_opening_a_page() -> TestResult {
     use crate::credentials::CredentialListOptions;
     let native = Native::new();

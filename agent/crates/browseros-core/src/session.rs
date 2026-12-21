@@ -57,6 +57,8 @@ pub struct BrowserSession {
     pub windows: Arc<WindowManager>,
     frames: Arc<FrameRegistry>,
     observers: Mutex<HashMap<PageId, Arc<Observer>>>,
+    /// Per-profile single-flight gate for lazy normal-window creation across concurrent views.
+    profile_window_locks: std::sync::Mutex<HashMap<crate::BrowserProfileId, Arc<Mutex<()>>>>,
 }
 
 impl BrowserSession {
@@ -169,7 +171,23 @@ impl BrowserSession {
             windows,
             frames,
             observers: Mutex::new(HashMap::new()),
+            profile_window_locks: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Returns the shared single-flight lock for lazy window creation in `profile`.
+    pub(crate) fn profile_window_lock(
+        &self,
+        profile: &crate::BrowserProfileId,
+    ) -> Arc<Mutex<()>> {
+        let mut locks = self
+            .profile_window_locks
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        locks
+            .entry(profile.clone())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     #[must_use]

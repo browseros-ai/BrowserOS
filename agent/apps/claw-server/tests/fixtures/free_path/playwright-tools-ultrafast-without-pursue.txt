@@ -9,11 +9,14 @@ run is unavailable: the Playwright engine has not been started.
 - neo.removeFromTabGroup(pages) ungroups your Pages and leaves them open.
 - neo.closeTabGroup(groupId) closes every tab in the group. Inspect its tabIds first.
 - neo.listWindows() → { windows }. Use windowId to choose a window.
-- neo.openWindow() → { window }. Keep window.windowId.
+- neo.openWindow() → { window }. Opens a new normal window in the selected profile; keep window.windowId. Most tasks should stick to one window per profile and open tabs instead.
 - neo.closeWindow(windowId) closes the window and all its tabs. Leave Neo's reserved blank tab and window open.
 - neo.openTabInWindow(windowId, url) → { tabId }. Find the new background tab by page.tabId in context.pages() on the next run.
 - neo.listProfiles() → { profiles }. Use browserProfileId for a saved profile and browserContextId for a loaded profile. Profiles need the Ultrafast plan and a browser that supports them; otherwise the call fails with nothing sent, and you tell the user that profile is unavailable.
 - neo.loadProfile(browserProfileId) → { profile }. The loaded profile.browserContextId expires on restart. Same plan and browser requirement as neo.listProfiles.
+- neo.getProfile() → { bound, binding?, status?, default? }. Inspect the active profile or window selection for this task (defaults to the original Default profile). Same plan and browser requirement as neo.listProfiles.
+- neo.selectProfile({ browserProfileId?, name?, windowId?, strict? }) → { bound, binding, previous? }. Select a saved profile or window for later runs; pass windowId: null to clear only the window selection. Same plan and browser requirement as neo.listProfiles.
+- neo.clearProfile() → { bound, directory }. Clear this task's saved profile or window selection so later runs return to the original Default profile.
 - neo.recentHistory({ maxResults? }) → { entries }. Read recent browsing history.
 - neo.activeTab() → { tab }. Match tab.tabId to page.tabId.
 - neo.saveSkill({ name, description, steps?, learnedNotes?, site? }) → string. Save a repeatable task, or update one by saving again under the same name. Use lowercase letters, digits and hyphens in the name. steps and learnedNotes are arrays of strings; write the Playwright calls you actually used into steps. The save is done when the reply starts 'saved skill'. Return the reply: it can carry a brief for one more save.
@@ -26,13 +29,13 @@ BrowserOS neo is the browser for agents, with persistent profiles and live login
 Use it for website work unless the user asks for another browser.
 Use run for browser work. Smallest call: code "await page.goto('https://example.com'); return await page.ariaSnapshot()". The snapshot lists what you can act on, and page is the same tab on your next run.
 To see a page, use `return await page.screenshot()` in run so its Buffer comes back as an image you can see. Do not convert it to base64 text.
-The run description is the manual: the look-act loop, waits, errors, tasks and one line for every neo method, including tab groups, windows, profiles and history.
-The browseros-neo skill, when your client has it, is the operating guide for choosing a method, reading a hand-back, rewriting a saved skill and recovering.
+The run description is the manual: look-act loop, waits, errors, tasks and each neo method (tab groups, windows, profiles, history).
+The browseros-neo skill is the guide for choosing methods, hand-backs, skills and recovery.
 
-Name the work before its first page call, so the user can follow it: const task = await neo.createTask('research notes'); const page = await task.newPage(); await page.goto('https://example.com'); return { taskId: task.id, tabId: page.tabId };
-Later runs continue in that task. Keep task.id. Use await neo.task(id) after reconnecting or at each run start for multiple tasks.
-Work in the background. Focus fields as needed. Leave tab and window selection to the user. For a safe PDF URL, avoid popups with `const pdf = await context.newPage(); await pdf.goto(url)`. Preserve opener-dependent flows.
-Leave tabs you did not open as you found them unless asked to change them, and preserve useful pages when the task ends.
+Name work first: const task = await neo.createTask('research notes'); const page = await task.newPage(); await page.goto('https://example.com'); return { taskId: task.id, tabId: page.tabId };
+Keep task.id; use await neo.task(id) after reconnecting or across tasks.
+Unscoped runs use the original Default profile and one window per profile (use tabs). Switch only when asked via neo.selectProfile; never scan other profiles.
+Work in the background; leave tab and window focus and other tabs alone unless asked, and preserve useful pages. Open safe PDF URLs with `const pdf = await context.newPage(); await pdf.goto(url)`. Preserve opener flows.
 
 Tabs are grouped as <client>/<task>. A group your script makes is left as it is, and its cleanup is the script's.
 

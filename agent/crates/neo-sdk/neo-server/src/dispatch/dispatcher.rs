@@ -9,7 +9,8 @@ use std::time::Instant;
 use crate::browser::Seen;
 use browseros_core::pages::PageInfo;
 use browseros_core::viewport::Size;
-use browseros_core::{BrowserView, PageId, TabId};
+use browseros_core::{BrowserView, CoreError, PageId, TabId};
+use neo_playwright::format_target_error;
 use neo_trace::{
     Delivery, DiagnosticCode, Effect, OperationId, PageState, RunAccess, TaskId, TraceSink,
 };
@@ -378,10 +379,31 @@ impl Dispatcher {
         run: &Arc<RunCtx>,
     ) -> Result<PageRef, OperationError> {
         let task = self.usable_current_task(run);
-        if let Some(tab) = task
-            .as_ref()
-            .and_then(|task| task.page_tab(|tab| !run.closed_it(tab) && self.tabs.is_open(tab)))
-        {
+        let scoped_admitted: Option<HashSet<TabId>> = match run.view().scope() {
+            Err(error) => {
+                return Err(OperationError::neo(
+                    ErrorCode::UNSUPPORTED,
+                    format_target_error(&error),
+                ));
+            }
+            Ok(Some(_)) if task.is_some() => Some(
+                run.view()
+                    .list_pages()
+                    .await
+                    .map(|listing| listing.pages.into_iter().map(|page| page.tab_id).collect())
+                    .unwrap_or_default(),
+            ),
+            Ok(None | Some(_)) => None,
+        };
+        if let Some(tab) = task.as_ref().and_then(|task| {
+            task.page_tab(|tab| {
+                !run.closed_it(tab)
+                    && self.tabs.is_open(tab)
+                    && scoped_admitted
+                        .as_ref()
+                        .is_none_or(|admitted| admitted.contains(&tab))
+            })
+        }) {
             return Ok(PageRef { tab });
         }
         let opened = self
@@ -875,8 +897,8 @@ impl Dispatcher {
         }
     }
 
-    /// Checks a handle against core's cache, with no CDP call, and names the owner of a dead
-    /// one: this script if it closed the page itself, Neo otherwise.
+    /// Checks a handle against core's cache, and for profile-scoped views admits it through
+    /// the view's profile and window scope before any operation runs or updates task recency.
     async fn resolve(&self, run: &RunCtx, tab: TabId) -> Result<ResolvedPage, OperationError> {
         // Neo's blank tab keeps the browser open (`NeoTab`): no listing gives it to a script, and
         // a handle a script built for it itself is refused here, before anything reaches it.
@@ -886,14 +908,38 @@ impl Dispatcher {
         // Sample immediately before the cache read. A detach after this read invalidates the
         // registry write even if its close record was evicted before the write resumes.
         let seen = self.tabs.seen();
-        match self.browser.page(tab).await {
-            Some(info) => Ok(ResolvedPage {
-                page: PageRef::from(&info),
-                core_page: info.page_id,
-                seen,
-            }),
-            None => Err(page_closed(run, tab)),
+        let Some(info) = self.browser.page(tab).await else {
+            return Err(page_closed(run, tab));
+        };
+        match run.view().scope() {
+            Ok(None) => {}
+            Err(error) => {
+                return Err(OperationError::neo(
+                    ErrorCode::UNSUPPORTED,
+                    format_target_error(&error),
+                ));
+            }
+            Ok(Some(_)) => {
+                run.view()
+                    .page(info.page_id.clone())
+                    .await
+                    .map_err(|error| match error {
+                        CoreError::UnknownPage(_) | CoreError::UnknownPageShort(_) => {
+                            page_closed(run, tab)
+                        }
+                        CoreError::Target(target) => OperationError::neo(
+                            ErrorCode::UNSUPPORTED,
+                            format_target_error(&target),
+                        ),
+                        other => OperationError::neo(ErrorCode::CDP_ERROR, other),
+                    })?;
+            }
         }
+        Ok(ResolvedPage {
+            page: PageRef::from(&info),
+            core_page: info.page_id,
+            seen,
+        })
     }
 
     /// Whether the run sees the tab ([`sees`]), then every rule in order; the first

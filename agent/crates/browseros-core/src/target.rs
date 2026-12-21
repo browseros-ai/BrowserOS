@@ -125,11 +125,14 @@ pub struct BrowserView {
     // View clones share immutable native creation identities/epochs; global reconciliation
     // can replace a PageId's registry entry without rewriting this call's creation authority.
     creation_receipts: Arc<std::sync::RwLock<HashMap<PageId, PageCreation>>>,
-    // The window this admitted view opened for a windowless Default profile. Placement is
-    // captured once and never refreshes, so without this every page opened through the same
-    // call (Promise.all in a run) would open its own window. Shared by clones; the async lock
-    // makes creation single-flight.
+    // The window this admitted view opened for a windowless profile. Placement is captured once
+    // and never refreshes, so without this every page opened through the same call (Promise.all
+    // in a run) would open its own window. Shared by clones; coordinated with the session's
+    // per-profile lock so concurrent captures reuse the same single window.
     default_window: Arc<tokio::sync::Mutex<Option<WindowId>>>,
+    /// Allows a windowless, loaded explicit profile capture without a window pin to create one
+    /// inactive normal window lazily on first tab creation. Off by default for legacy callers.
+    lazy_explicit_window: bool,
     /// Hosted viewport modes; `None` keeps every page's geometry as it is.
     viewports: Option<Arc<crate::viewport::Viewports>>,
     /// Features the host withholds for this call (a plan limit). Every gate reads them through
@@ -234,6 +237,23 @@ fn eligible(window: &NativeWindow, profile: &BrowserProfileInfo) -> bool {
         && window.meta.browser_profile_id.as_ref() == Some(&profile.browser_profile_id)
         && profile.browser_context_id.is_some()
         && window.meta.live_browser_context_id == profile.browser_context_id
+}
+/// Deterministic eligible normal-window preference for a profile: active window first, else the
+/// highest `windowId`. Shared by initial capture and single-flight lazy window re-checks.
+fn pick_eligible_window(windows: &[NativeWindow], scope: &CapturedScope) -> Option<WindowId> {
+    windows
+        .iter()
+        .filter(|window| scope.window_matches(window))
+        .find(|window| window.info.is_active)
+        .map(|window| window.info.window_id)
+        .or_else(|| {
+            windows
+                .iter()
+                .filter(|window| scope.window_matches(window))
+                .map(|window| window.info.window_id)
+                .max()
+        })
+        .map(WindowId)
 }
 fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, CoreError> {
     serde_json::from_value(value).map_err(|err| CoreError::Message(err.to_string()))
@@ -414,6 +434,7 @@ impl BrowserView {
             expected_creation_epoch: None,
             creation_receipts: Arc::new(std::sync::RwLock::new(HashMap::new())),
             default_window: Arc::new(tokio::sync::Mutex::new(None)),
+            lazy_explicit_window: false,
             viewports: None,
             signals: session.page_signals.clone(),
             signal_windows: Arc::new(std::sync::RwLock::new(BTreeSet::new())),
@@ -434,6 +455,18 @@ impl BrowserView {
     pub fn withholding(mut self, withheld: crate::WithheldFeatures) -> Self {
         self.withheld = withheld;
         self
+    }
+    /// Allows a windowless, loaded explicit profile capture without a window pin to open one
+    /// inactive normal window lazily on first tab creation, using the same single-flight lock
+    /// as the default profile. Legacy callers keep `no_profile_window` unless they opt in.
+    #[must_use]
+    pub fn with_lazy_profile_window(mut self) -> Self {
+        self.lazy_explicit_window = true;
+        self
+    }
+    pub(super) fn can_create_profile_window(&self, scope: &CapturedScope) -> bool {
+        scope.pin().is_none()
+            && (scope.source == TargetSource::Default || self.lazy_explicit_window)
     }
     #[must_use]
     pub fn with_pointer(mut self, pointer: Pointer) -> Self {
@@ -1453,7 +1486,7 @@ impl BrowserView {
         }
         let window = match opts.window_id.or(scope.placement_window) {
             Some(window) => window,
-            None if scope.source == TargetSource::Default => self.create_default_window().await?,
+            None if self.can_create_profile_window(scope) => self.ensure_profile_window().await?,
             None => {
                 return Err(
                     TargetError::NoProfileWindow(scope.profile.browser_profile_id.clone()).into(),
@@ -1567,19 +1600,30 @@ impl BrowserView {
             load: Some(load),
         })
     }
-    /// The default profile has no normal window yet: open one (normal and inactive, in the
-    /// captured Default context) instead of failing or using another profile's window. It goes
-    /// through the scoped root policy, which validates the reply against this capture, and is
-    /// reused by every later creation through the same admitted view. The caller then creates
-    /// its tab in it with createTab, so each page is identified by its own creation reply (the
-    /// window keeps the browser's initial tab). An explicit target without a window keeps
-    /// `no_profile_window` instead.
-    pub(super) async fn create_default_window(&self) -> Result<WindowId, CoreError> {
+    /// Opens at most one inactive normal window for a windowless profile when creating a tab.
+    /// Serializes per profile on [`BrowserSession`] and re-checks live eligible windows under
+    /// the lock so concurrent runs on the same profile reuse the window the first run opened
+    /// instead of spawning duplicate windows.
+    pub(super) async fn ensure_profile_window(&self) -> Result<WindowId, CoreError> {
+        let profile_id = self
+            .scope()?
+            .ok_or_else(|| cdp_policy::unsupported("Browser.createWindow"))?
+            .profile
+            .browser_profile_id
+            .clone();
+        let profile_lock = self.session.profile_window_lock(&profile_id);
+        let _profile_guard = profile_lock.lock().await;
         let mut opened = self.default_window.lock().await;
         if let Some(window) = *opened
             && self.validate_window(window).await.is_ok()
         {
             return Ok(window);
+        }
+        if let Some(live) = self.validate_live().await?
+            && let Some(existing) = pick_eligible_window(&live.windows, &live.scope)
+        {
+            *opened = Some(existing);
+            return Ok(existing);
         }
         let created = Box::pin(self.scoped_root_cdp("Browser.createWindow", json!({}))).await?;
         let window = created["window"]["windowId"]

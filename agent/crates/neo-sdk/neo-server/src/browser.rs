@@ -38,6 +38,7 @@ mod browser_link;
 mod neo_tab;
 mod page_ref;
 mod run_scope;
+mod run_target;
 mod tab_life;
 mod tab_registry;
 mod tab_watch;
@@ -54,6 +55,10 @@ pub(crate) use neo_tab::Adopt;
 pub(crate) use neo_tab::NeoTab;
 pub(crate) use page_ref::PageRef;
 pub(crate) use run_scope::{RunScope, Sight, TabsScope};
+#[cfg(feature = "hosted-run")]
+pub use run_target::RunTarget;
+#[cfg(not(feature = "hosted-run"))]
+pub(crate) use run_target::RunTarget;
 pub(crate) use tab_life::{IntentReason, OpenFor, OpenIntent};
 pub(crate) use tab_registry::{Seen, TabRegistry, TaskPage};
 pub(crate) use tab_watch::{TabEvent, TabListing, Watched};

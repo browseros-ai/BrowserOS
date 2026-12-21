@@ -467,6 +467,23 @@ impl World {
                     .collect();
                 Ok((json!({ "targetInfos": infos }), Vec::new()))
             }
+            "Target.getTargetInfo" => {
+                let target_id = params["targetId"].as_str();
+                let info = target_id
+                    .and_then(|id| self.tabs.iter().find(|tab| tab.target_id == id))
+                    .map(|tab| self.target_info(tab))
+                    .unwrap_or_else(|| {
+                        json!({
+                            "targetId": target_id.unwrap_or_default(),
+                            "type": "page",
+                            "title": "",
+                            "url": "about:blank",
+                            "attached": false,
+                            "canAccessOpener": false,
+                        })
+                    });
+                Ok((json!({ "targetInfo": info }), Vec::new()))
+            }
             "Target.attachToTarget" => {
                 let session_id = format!("sess-{}", self.next_session_id);
                 self.next_session_id += 1;
@@ -495,7 +512,8 @@ impl World {
                 }),
                 Vec::new(),
             )),
-            "Runtime.evaluate" => Ok((
+            "Page.createIsolatedWorld" => Ok((json!({ "executionContextId": 1 }), Vec::new())),
+            "Runtime.evaluate" | "Runtime.callFunctionOn" => Ok((
                 json!({ "result": { "type": "string", "value": "synthetic" } }),
                 Vec::new(),
             )),
@@ -506,7 +524,6 @@ impl World {
 
 struct SyntheticCdp {
     world: Arc<Mutex<World>>,
-    events: broadcast::Sender<String>,
     port: u16,
     server: JoinHandle<()>,
 }
@@ -520,13 +537,12 @@ impl SyntheticCdp {
         let router = Router::new()
             .route("/json/version", get(version_handler))
             .route("/devtools/browser/synthetic", get(ws_handler))
-            .with_state((state.clone(), events.clone(), port));
+            .with_state((state.clone(), events, port));
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
         });
         Ok(Self {
             world: state,
-            events,
             port,
             server,
         })
@@ -936,22 +952,27 @@ async fn default_profile_wins_over_focused_secondary_profile_and_display_name() 
         harness.cdp.calls("Browser.createWindow").is_empty(),
         "must reuse Default's existing window without opening extra windows"
     );
-    // Extra check: Default lazy `page` must open/resolve in Default, never focused secondary profile.
+    // Extra check: Default lazy `page` must open/resolve in Default, never focused secondary profile,
+    // and targeting focused decoy window 20 directly from an unscoped Default run must refuse not_sent.
     let lazy_default = harness
         .run(
             &session,
-            "const val = await page.evaluate(() => 'ok'); return { tabId: page.tabId, val };",
+            r#"
+            await page.opener();
+            let crossWinErr = null;
+            try { await neo.openTabInWindow(20, 'https://blocked.synthetic.test/'); }
+            catch (e) { crossWinErr = { delivery: e.delivery, message: e.message }; }
+            return { tabId: page.tabId, crossWinErr };
+            "#,
         )
         .await?;
     assert_ne!(lazy_default["isError"], true, "{lazy_default}");
+    let lazy_default_val = DesktopHarness::run_json(&lazy_default);
+    assert_eq!(lazy_default_val["crossWinErr"]["delivery"], json!("not_sent"), "{lazy_default}");
     let lazy_tab = harness
         .cdp
-        .tab(
-            DesktopHarness::run_json(&lazy_default)["tabId"]
-                .as_i64()
-                .unwrap_or(0),
-        )
-        .ok_or_else(|| anyhow::anyhow!("lazy_default tab missing"))?;
+        .tab(lazy_default_val["tabId"].as_i64().unwrap_or(0))
+        .ok_or_else(|| anyhow::anyhow!("lazy_default tab missing: {lazy_default}"))?;
     assert_eq!(lazy_tab.profile_id.as_deref(), Some("prof-default"));
     assert_eq!(lazy_tab.window_id, 10);
 
@@ -963,7 +984,7 @@ async fn default_profile_wins_over_focused_secondary_profile_and_display_name() 
     let work_lazy = harness
         .run(
             &session,
-            "const val = await page.evaluate(() => 'work'); return { tabId: page.tabId, pages: context.pages().map(p => p.tabId), val };",
+            "await page.opener(); return { tabId: page.tabId, pages: context.pages().map(p => p.tabId) };",
         )
         .await?;
     assert_ne!(work_lazy["isError"], true, "{work_lazy}");
@@ -989,7 +1010,7 @@ async fn default_profile_wins_over_focused_secondary_profile_and_display_name() 
     let back_lazy = harness
         .run(
             &session,
-            "const val = await page.evaluate(() => 'back'); return { tabId: page.tabId, val };",
+            "await page.opener(); return { tabId: page.tabId };",
         )
         .await?;
     assert_ne!(back_lazy["isError"], true, "{back_lazy}");
@@ -1299,10 +1320,15 @@ async fn one_window_per_profile_across_modern_metadata_user_windows_concurrent_r
     assert_eq!(ct2.profile_id.as_deref(), Some("prof-default"));
     assert_eq!(ct1.window_id, ct2.window_id);
     assert_ne!(ct1.window_id, 20, "must never fall back to focused Work");
+    let created_windows = harness.cdp.calls("Browser.createWindow");
     assert_eq!(
-        harness.cdp.calls("Browser.createWindow").len(),
+        created_windows.len(),
         1,
         "concurrent windowless runs must open at most one Default window"
+    );
+    assert_eq!(
+        created_windows[0].params["browserContextId"],
+        json!("ctx-prof-default")
     );
     harness.shutdown().await;
     Ok(())
@@ -1559,6 +1585,17 @@ async fn free_plan_multiple_non_default_profiles_and_downgraded_binding_refuse_c
         "{downgraded}"
     );
     assert!(harness.cdp.calls("Browser.createTab").is_empty());
+
+    // Clearing the stale non-Default binding remains allowed even after downgrading to Free.
+    let cleared = harness
+        .run(&session, "return await neo.clearProfile();")
+        .await?;
+    assert_ne!(cleared["isError"], true, "{cleared}");
+    assert_eq!(
+        DesktopHarness::run_json(&cleared)["bound"],
+        json!(false),
+        "{cleared}"
+    );
 
     harness.shutdown().await;
     Ok(())

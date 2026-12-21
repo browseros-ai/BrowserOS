@@ -111,6 +111,21 @@ async fn execute(
     let created_at = crate::clock::now_epoch_ms();
     let input = Value::Object(args.clone());
     let input_tokens = estimate_tool_input_tokens("run", &input);
+    let binding = match state
+        .targets
+        .binding_for_execution(started.session.id())
+        .await
+    {
+        Ok(binding) => binding,
+        Err(error) => {
+            return ExecutedRun {
+                result: CallToolResult::error(vec![ContentBlock::text(error.to_string())]),
+                status: None,
+                input,
+                duration_ms: 0,
+            };
+        }
+    };
     let call = RunCall {
         host: Some(host.clone()),
         args,
@@ -125,6 +140,7 @@ async fn execute(
             "client": started.session.client_name(),
         }),
         withheld: state.withheld_features(),
+        target: neo_server::hosted::RunTarget::Scoped(binding),
     };
     let mut window_note = None;
     let outcome = tokio::select! {

@@ -121,6 +121,8 @@ pub struct RunCall {
     pub host_data: Value,
     /// Browser features this computer's plan keeps from the script; the engine refuses them.
     pub withheld: browseros_core::WithheldFeatures,
+    /// Profile targeting mode for this run's browser view.
+    pub target: neo_server::hosted::RunTarget,
 }
 
 /// The agent-visible reply, separated from the engine's run metadata.
@@ -322,7 +324,14 @@ impl NeoEngine {
         if let Some(sdk) = self.inner.sdk.get() {
             let task = call.task.as_ref().map(TaskKey::as_str);
             let result = sdk
-                .run_with_outputs(call.args, task, call.host_data, call.withheld, call.host)
+                .run_with_outputs(
+                    call.args,
+                    task,
+                    call.host_data,
+                    call.withheld,
+                    call.target,
+                    call.host,
+                )
                 .await
                 .map_err(|error| EngineUnavailable::new(error.to_string()))?;
             let mut outcome = outcome::outcome(reply::present(result.result, &result.blobs))?;

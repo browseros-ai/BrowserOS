@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use browseros_cdp::CdpError;
 use browseros_core::viewport::ViewportLease;
-use browseros_core::{CoreError, PageId, TabId, TargetError, TargetId};
+use browseros_core::{CoreError, PageId, TabId, TargetId};
 use neo_trace::{EpochMillis, OperationId};
 use serde_json::Value;
 use tokio::time::Instant;
@@ -368,12 +368,11 @@ impl<M> OpCtx<M> {
     ) -> Result<Result<T, CoreError>, LeafError> {
         match self.race_classified(work).await? {
             Err(
-                error @ (CoreError::Cdp(
+                error @ CoreError::Cdp(
                     CdpError::ConnectionLost
                     | CdpError::NotConnected
                     | CdpError::ConnectionEpochChanged { .. },
-                )
-                | CoreError::Target(TargetError::DefaultProfileUnavailable(_))),
+                ),
             ) => Err(LeafError::ambiguous(OperationError::neo(
                 ErrorCode::BROWSER_DISCONNECTED,
                 error,

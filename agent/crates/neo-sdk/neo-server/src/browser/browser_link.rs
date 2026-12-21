@@ -9,13 +9,13 @@ use browseros_core::pages::{PageInfo, PageManagerHooks};
 use browseros_core::viewport::Viewports;
 use browseros_core::{
     BrowserSession, BrowserSessionHooks, BrowserView, CdpConnection, NativeCapabilities, TabId,
-    TargetId, page_js,
+    TargetId, WithheldFeatures, page_js,
 };
 use serde_json::json;
 use tokio::sync::{SetOnce, broadcast, watch};
 use tokio::time;
 
-use super::{TabEvent, TabListing, TabRegistry, Watched, tab_watch};
+use super::{RunTarget, TabEvent, TabListing, TabRegistry, Watched, tab_watch};
 
 /// The first retry after a failed first connect; it doubles up to [`LAST_RETRY`].
 const FIRST_RETRY: Duration = Duration::from_secs(1);
@@ -63,7 +63,7 @@ pub(crate) struct RunView {
 impl RunView {
     /// The same view with `withheld` refused on every call the run makes through it: what the
     /// host's plan leaves out, raw CDP included.
-    pub(crate) fn withholding(self, withheld: browseros_core::WithheldFeatures) -> Self {
+    pub(crate) fn withholding(self, withheld: WithheldFeatures) -> Self {
         Self {
             view: self.view.withholding(withheld),
             ..self
@@ -162,6 +162,44 @@ impl BrowserLink {
         let view = BrowserView::unbound(Arc::clone(session), None)
             .with_viewports(Arc::clone(&self.viewports));
         Some(RunView { view, epoch })
+    }
+
+    /// Captures a run view according to `target`, withholding `withheld`.
+    ///
+    /// [`RunTarget::Unbound`] matches [`Self::view`] with zero extra CDP round trips.
+    /// [`RunTarget::Scoped`] captures a profile-scoped view (original `Default` when `None`, or
+    /// the saved binding when `Some`) with lazy single-flight window creation enabled.
+    pub(crate) async fn capture_view(
+        &self,
+        target: &RunTarget,
+        withheld: WithheldFeatures,
+    ) -> Option<RunView> {
+        match target {
+            RunTarget::Unbound => self.view().map(|view| view.withholding(withheld)),
+            RunTarget::Scoped(binding) => {
+                let session = self
+                    .session
+                    .get()
+                    .filter(|session| session.is_connected())?;
+                let initial_epoch = session.connection().connection_epoch();
+                let view = BrowserView::capture_withholding(
+                    Arc::clone(session),
+                    binding.clone(),
+                    None,
+                    false,
+                    withheld,
+                )
+                .await
+                .with_viewports(Arc::clone(&self.viewports))
+                .with_lazy_profile_window();
+                let epoch = view
+                    .scope()
+                    .ok()
+                    .flatten()
+                    .map_or(initial_epoch, |scope| scope.connection_epoch);
+                Some(RunView { view, epoch })
+            }
+        }
     }
 
     /// The current CDP epoch; `None` before the first connect. A run whose epoch differs was

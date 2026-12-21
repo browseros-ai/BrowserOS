@@ -4,7 +4,7 @@ use std::future::{self, Future};
 
 use browseros_cdp::{CdpError, CdpEvent};
 use browseros_core::pages::{NewPageOptions, PageInfo};
-use browseros_core::{CoreError, TargetId};
+use browseros_core::{CoreError, TargetError, TargetId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::broadcast::error::RecvError;
@@ -177,6 +177,18 @@ async fn new_page(
     scope: &OpScope<'_>,
     _input: NoArgs,
 ) -> Result<PageEntry, PlaywrightError> {
+    // Refuse invalid or unloaded profile captures before marking the write sent, so a missing
+    // Default profile, closed strict pin, or withheld profile choice reports delivery=not_sent.
+    if let Some(captured) = scope
+        .view()
+        .scope()
+        .map_err(|error| scope.core_error(&CoreError::Target(error)))?
+        && captured.context_id.is_none()
+    {
+        return Err(scope.core_error(&CoreError::Target(
+            TargetError::ProfileNotLoaded(captured.profile.browser_profile_id.clone()),
+        )));
+    }
     // The list of tabs open at the instance's start must be read before this tab
     // exists, or a newPage right after `Playwright::new` lands in that list and its
     // refs print from the random base (`f250e3`) instead of bare (`e3`). Measured by

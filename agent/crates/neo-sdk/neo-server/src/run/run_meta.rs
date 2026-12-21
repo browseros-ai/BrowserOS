@@ -8,6 +8,7 @@ use neo_trace::{IdError, RequestId, RunAccess, TaskId};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
+use crate::browser::RunTarget;
 use crate::config::Defaults;
 use crate::dispatch::{ErrorCode, OperationError};
 
@@ -30,6 +31,9 @@ pub(crate) struct RunMeta {
     /// Browser features the host withholds from this run though the browser has them (a plan
     /// limit): scripts meet them refused, raw CDP included, as on a browser without them.
     pub(crate) withheld: WithheldFeatures,
+    /// Profile targeting mode for this run's browser view. Only embedded Desktop hosts set
+    /// [`RunTarget::Scoped`]; MCP wire callers stay [`RunTarget::Unbound`].
+    pub(crate) target: RunTarget,
     /// The caller's W3C trace context, which the run's `neo.run` span joins: the request's
     /// `traceparent` / `tracestate` HTTP headers when their `traceparent` is valid, else this
     /// `_meta`'s pair when its is, else `None`, a trace of the run's own. Never a refusal: a
@@ -89,6 +93,7 @@ impl RunMeta {
         task: Option<&str>,
         host_data: Value,
         withheld: WithheldFeatures,
+        target: RunTarget,
     ) -> Result<Self, OperationError> {
         Ok(Self {
             task_id: task
@@ -100,6 +105,7 @@ impl RunMeta {
                 data => Some(HostData::new(data)?),
             },
             withheld,
+            target,
             ..Self::default()
         })
     }
@@ -146,6 +152,7 @@ impl RunMeta {
             host_data,
             access: wire.access,
             withheld,
+            target: RunTarget::Unbound,
             trace: TraceContext::resolve(header, meta_pair),
         })
     }

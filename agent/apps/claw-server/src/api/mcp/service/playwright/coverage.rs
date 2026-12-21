@@ -4,7 +4,10 @@
 use rmcp::model::JsonObject;
 use serde::Deserialize;
 use serde_json::Value;
-use std::{collections::BTreeMap, sync::LazyLock};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::LazyLock,
+};
 
 static LEDGER: LazyLock<BTreeMap<String, Vec<Row>>> = LazyLock::new(|| {
     serde_json::from_str(include_str!(
@@ -75,12 +78,14 @@ pub(super) fn refusal(name: &str, args: Option<&JsonObject>) -> String {
         .find(|row| Some(row.action.as_str()) == requested)
         .unwrap_or(&rows[0]);
     match &row.replacement {
-        Replacement::Reachable { example, .. } => {
+        Replacement::Reachable { example, method, .. } => {
             let mut hint = format!("Use run: `{example}`");
             if requested.is_none() {
+                let mut seen = BTreeSet::from([method.as_str()]);
                 for other in rows.iter().skip(1) {
                     if let Replacement::Reachable { method, .. } = &other.replacement
                         && method.starts_with("neo.")
+                        && seen.insert(method.as_str())
                     {
                         hint.push_str(&format!(" or `{method}(...)`"));
                     }
