@@ -450,7 +450,7 @@ export const browserCases: ContractCase[] = [
     },
   },
   {
-    name: 'browser: window closure protects the SDK blank tab',
+    name: 'browser: closing the last normal window is refused',
     async run(ctx) {
       const windows = await runValue(
         ctx,
@@ -462,7 +462,7 @@ export const browserCases: ContractCase[] = [
       const reply = await ctx.mcp.callTool('run', {
         code: `await neo.closeWindow(${id})`,
       })
-      expect(expectError(reply)).toContain("Neo's reserved blank tab")
+      expect(expectError(reply)).toContain('last normal browser window')
       expect(
         await runValue(
           ctx,

@@ -574,6 +574,14 @@ impl FakeState {
     /// The fake's behavior per method. Anything it does not model answers `{}`.
     fn answer(&mut self, method: &str, params: &Value, session: Option<&SessionId>) -> Reply {
         match method {
+            "Browser.getWindows" => Reply::Now(
+                Ok(json!({"windows": [{
+                    "windowId":WINDOW_ID, "windowType":"normal", "bounds":{},
+                    "isActive":true, "isVisible":true, "tabCount":self.tabs.len(),
+                    "browserProfileId":"profile", "liveBrowserContextId":"context"
+                }]})),
+                Vec::new(),
+            ),
             "Browser.getTabs" => {
                 let mut tabs: Vec<Value> = (0..self.tabs.len())
                     .filter_map(|index| self.tab_json(index))
@@ -843,6 +851,8 @@ fn entry_json(entry: &FakeTab, index: usize) -> Value {
         "isPinned": false,
         "isHidden": false,
         "windowId": WINDOW_ID,
+        "browserProfileId": "profile",
+        "liveBrowserContextId": "context",
         "index": index,
     })
 }

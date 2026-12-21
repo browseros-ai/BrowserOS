@@ -191,6 +191,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bulk_close_requires_a_surviving_normal_window() -> anyhow::Result<()> {
+        let peer = ProfileConnection::new();
+        let view = BrowserView::unbound(current_session(peer.clone()), None);
+        let window = json!({"windowId":1});
+        let group_id = json!({"groupId":"G"});
+        peer.groups
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(group(&[101]));
+        peer.tabs.lock().unwrap_or_else(PoisonError::into_inner)[0]["groupId"] = json!("G");
+        let close_window = BrowserAction::CloseWindow;
+        let close_group = BrowserAction::CloseTabGroup;
+        let windows = Membership::read(&view, close_window, &window, &[]).await?;
+        let group = Membership::read(&view, close_group, &group_id, &[]).await?;
+        for w in &mut peer.windows.lock().unwrap_or_else(PoisonError::into_inner)[1..] {
+            w["windowType"] = json!("popup");
+        }
+        for (members, action, params) in [
+            (&windows, close_window, &window),
+            (&group, close_group, &group_id),
+        ] {
+            assert!(
+                members
+                    .revalidate(&view, action, params, &[])
+                    .await
+                    .is_err_and(|err| err.to_string().contains("last normal browser window"))
+            );
+        }
+        Membership::read(&view, BrowserAction::OpenTabInWindow, &window, &[]).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn incomplete_or_disagreeing_inventory_is_not_authority() -> anyhow::Result<()> {
         let peer = ProfileConnection::new();
         let view = BrowserView::unbound(current_session(peer.clone()), None);
