@@ -131,6 +131,7 @@
   "packageManager": "bun@1.4.2",
   "overrides": {
     "serialize-javascript": "7.0.3",
+    "cross-spawn": "^7.1.1",
     "lodash-es": "^4.18.0",
     "shiki": "^3.23.0",
     "@vitejs/plugin-react": "^5.0.0",
