@@ -22,9 +22,9 @@ use tokio::time;
 use tokio_util::sync::CancellationToken;
 
 use super::hosted_run::Completion;
-use super::{HostMethod, HostedError, HostedOptions, HostedRun, WorkingOverlay};
+use super::{DesktopClose, HostMethod, HostedError, HostedOptions, HostedRun, WorkingOverlay};
 use crate::app_runtime::{self, HolderTracking};
-use crate::browser::{BrowserLink, OpenFor, TabRegistry};
+use crate::browser::{BrowserLink, TabRegistry};
 use crate::builtins::{
     self, BuiltinDeps, PageClaims, PicturePrivacy, PlaywrightFacade, TabJanitor,
 };
@@ -154,7 +154,6 @@ impl HostedStack {
         let tabs = Arc::new(TabRegistry::new_with_telemetry(telemetry.clone()));
         let native =
             NativeCapabilities::from_browseros_version(config.launch.browseros_version.as_deref());
-        let attach = embedded.then(|| tabs.life().expect_open(OpenFor::Neo));
         let browser = link(native, Arc::clone(&tabs));
         let front = match &host {
             Host::Embedded { .. } => AgentFront::Desktop,
@@ -208,8 +207,13 @@ impl HostedStack {
             if let Some(overlay) = overlay {
                 let _ = playwright.overlay.set(overlay);
             }
+            let close = Arc::new(DesktopClose {
+                browser: Arc::clone(&browser),
+                port: config.launch.cdp_port,
+            });
+            let _ = playwright.desktop.set(Arc::clone(&close));
             for method in registered.iter() {
-                method.register(&mut methods, &claims)?;
+                method.register(&mut methods, &claims, &close)?;
             }
         }
         let takeover = Arc::new(TakeoverLock::default());
@@ -229,21 +233,14 @@ impl HostedStack {
             Observer::new(Arc::clone(&playwright) as _),
         ));
         let shutdown = CancellationToken::new();
-        let (blank_tab, holders, feed) = if let Some(attach) = attach {
+        // Desktop keeps task ownership across restarts, but every tab belongs to the
+        // browser or a task. Only the standalone sidecar reserves a permanent blank.
+        let (holders, feed) = if embedded {
             let HolderTracking { holders, feed } =
                 app_runtime::track_holders(&config.env.trace_dir(), &browser, &tabs).await;
-            let blank = app_runtime::keep_blank_tab(
-                &browser,
-                &tabs,
-                &store,
-                &playwright,
-                &holders,
-                &shutdown,
-                attach,
-            );
-            (Some(blank), Some(holders), Some(feed))
+            (Some(holders), Some(feed))
         } else {
-            (None, None, None)
+            (None, None)
         };
         let service = RunService::new(RunServiceParts {
             dispatcher: Arc::clone(&dispatcher),
@@ -254,7 +251,7 @@ impl HostedStack {
             trace: trace.clone(),
             shutdown: shutdown.clone(),
             orphan_grace: Defaults::ORPHAN_GRACE,
-            blank_tab,
+            blank_tab: None,
             holders,
             telemetry: telemetry.clone(),
         });

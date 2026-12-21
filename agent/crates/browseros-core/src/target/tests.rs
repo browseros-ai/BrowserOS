@@ -366,6 +366,12 @@ impl Native {
                     .retain(|window| window["windowId"] != params["windowId"]);
                 json!({})
             }
+            "Target.closeTarget" => {
+                state
+                    .tabs
+                    .retain(|tab| tab["targetId"] != params["targetId"]);
+                json!({"success":true})
+            }
             "Browser.closeTab" => {
                 state.tabs.retain(|tab| {
                     tab["targetId"] != params["targetId"] && tab["tabId"] != params["tabId"]
@@ -4176,5 +4182,139 @@ async fn a_group_still_listing_a_closing_tab_is_out_of_scope_not_unsupported() -
         Err(CoreError::Target(TargetError::GroupOutOfScope(_)))
     ));
     assert!(native.calls("Browser.createTab").is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn scoped_default_close_uses_only_the_exact_target_without_exposing_raw_cdp() -> TestResult {
+    for explicit in [false, true] {
+        for count in [1, 2] {
+            let native = default_native(true, true);
+            let (profile, window_id, id) = if explicit {
+                ("eng", 11, 1)
+            } else {
+                ("original", 30, 31)
+            };
+            {
+                let mut state = native.lock();
+                state.tabs = vec![tab(id, window_id, profile)];
+                if count == 2 {
+                    state.tabs.push(tab(99, window_id, profile));
+                }
+            }
+            let scoped = if explicit {
+                view(native.clone(), None).await
+            } else {
+                default_view(native.clone()).await
+            };
+            assert_eq!(
+                scoped.target_source(),
+                Some(if explicit {
+                    TargetSource::Explicit
+                } else {
+                    TargetSource::Default
+                })
+            );
+            let page = scoped.list_pages().await?.pages.remove(0);
+            let selector = json!({"targetId":page.target_id.as_str()});
+            assert!(
+                scoped
+                    .cdp("Target.closeTarget", selector.clone(), None)
+                    .await
+                    .is_err()
+            );
+            if count == 1 {
+                scoped
+                    .cdp(
+                        "Browser.createTab",
+                        json!({"windowId":window_id,"background":true,"url":"chrome://newtab/"}),
+                        None,
+                    )
+                    .await?;
+            }
+            scoped
+                .prepare_target_close(page.tab_id, &page.target_id)
+                .await?
+                .await?;
+            let calls = native.calls("Target.closeTarget");
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].params, selector);
+            assert!(native.calls("Browser.closeTab").is_empty());
+            assert!(native.calls("Page.close").is_empty());
+            let left = scoped.list_pages().await?.pages;
+            assert_eq!(left.len(), 1);
+            assert_eq!(left[0].window_id, page.window_id);
+            assert_eq!(left[0].browser_profile_id, page.browser_profile_id);
+            assert_ne!(left[0].target_id, page.target_id);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn scoped_default_close_rejects_foreign_swapped_and_reconnected_targets() -> TestResult {
+    let native = Native::new();
+    let scoped = view(native.clone(), None).await;
+    let page = scoped.list_pages().await?.pages.remove(0);
+    for (id, target) in [(4, "target-4"), (1, "target-2"), (1, "")] {
+        assert!(
+            scoped
+                .prepare_target_close(TabId(id), &TargetId(target.into()))
+                .await
+                .is_err()
+        );
+    }
+    native.lock().tabs[0]["targetId"] = json!("swap");
+    assert!(
+        scoped
+            .prepare_target_close(page.tab_id, &page.target_id)
+            .await
+            .is_err()
+    );
+    native.lock().tabs[0]["targetId"] = json!(page.target_id);
+    let send = scoped
+        .prepare_target_close(page.tab_id, &page.target_id)
+        .await?;
+    let release = Arc::new(tokio::sync::Notify::new());
+    *native
+        .dispatch_hold
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) =
+        Some(("Target.closeTarget".into(), release.clone()));
+    let reconnect = async {
+        native.dispatch_started.notified().await;
+        native.reconnect();
+        release.notify_one();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(send, reconnect)
+    })
+    .await?;
+    assert!(matches!(
+        result,
+        Err(CoreError::Target(TargetError::ProfileGone(_)))
+    ));
+    assert!(native.calls("Target.closeTarget").is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn scoped_bulk_close_refuses_foreign_members_before_dispatch() -> TestResult {
+    let native = Native::new();
+    let scoped = view(native.clone(), None).await;
+    for (method, params) in [
+        ("Browser.closeWindow", json!({"windowId":20})),
+        ("Browser.closeTabGroup", json!({"groupId":"missing"})),
+        ("Target.closeTarget", json!({"targetId":"target-1"})),
+    ] {
+        assert!(scoped.prepare_close_command(method, params).await.is_err());
+        assert!(native.calls(method).is_empty());
+    }
+    let close = scoped
+        .prepare_close_command("Browser.closeWindow", json!({"windowId":12}))
+        .await?;
+    assert!(native.calls("Browser.closeWindow").is_empty());
+    close.await?;
+    assert_eq!(native.calls("Browser.closeWindow").len(), 1);
     Ok(())
 }

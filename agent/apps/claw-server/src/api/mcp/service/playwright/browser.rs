@@ -149,7 +149,7 @@ pub(super) async fn invoke(
 ) -> Result<Value, HostError> {
     let (command, params) = prepare(operation.view(), method.name, action, input, tabs)?;
     let members = Membership::read(operation.view(), action, &params, tabs).await?;
-    let reservation = operation.reserve(&members.tabs())?;
+    let mut reservation = operation.reserve(&members.tabs())?;
     let ownership = state.sessions.ownership();
     let convo = session.convo_id();
     // Serialize explicit group changes with the first-claim worker. A person
@@ -165,6 +165,12 @@ pub(super) async fn invoke(
     } else {
         None
     };
+    if matches!(
+        action,
+        BrowserAction::CloseWindow | BrowserAction::CloseTabGroup
+    ) {
+        reservation.protect_close().await?;
+    }
     members
         .revalidate(reservation.view(), action, &params, tabs)
         .await?;

@@ -1,5 +1,6 @@
 pub mod browser;
 pub mod capabilities;
+mod close_lease;
 pub mod connection;
 pub mod content_markdown;
 pub mod credentials;
@@ -30,6 +31,7 @@ pub mod windows;
 
 pub use browser::Browser;
 pub use capabilities::{BrowserOsVersion, NativeCapabilities, NativeFeature, WithheldFeatures};
+pub use close_lease::{CloseLease, normal_windows};
 pub use connection::{CdpConnection, ProtocolSession};
 pub use error::{CoreError, CoveredElementTarget, TargetError};
 pub use input::SENSITIVE_FIELD_PREDICATE;
