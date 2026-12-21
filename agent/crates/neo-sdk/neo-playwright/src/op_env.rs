@@ -18,7 +18,7 @@
 use std::future;
 use std::sync::Arc;
 
-use browseros_core::{BrowserView, ProtocolSession, TabId, TargetId};
+use browseros_core::{BrowserView, ProtocolSession, SessionId, TabId, TargetId};
 use futures_util::future::BoxFuture;
 use neo_trace::ErrorOwner;
 use serde_json::Value;
@@ -117,6 +117,16 @@ pub trait OpEnv: Send + Sync {
     /// right before the op's first write to the page, because the owner may have taken over
     /// while the op waited.
     fn recheck(&self) -> Result<(), Refusal>;
+
+    /// Validate the admitted close target before sending. A guarded close
+    /// must use this exact target and socket, even if the tab swaps contents.
+    fn prepare_close<'a>(
+        &'a self,
+        _target: &'a TargetId,
+        _unload: Option<&'a SessionId>,
+    ) -> BoxFuture<'a, Result<bool, Refusal>> {
+        Box::pin(future::ready(Ok(false)))
+    }
 
     /// The op is about to change the page. Write-once on the host side; delivery is derived
     /// from it. The crate calls it only from the one place it marks an op sent, right after

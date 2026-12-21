@@ -599,6 +599,17 @@ impl<'env> OpScope<'env> {
         }
     }
 
+    pub(crate) async fn prepare_close(
+        &self,
+        target: &TargetId,
+        unload: Option<&SessionId>,
+    ) -> Result<bool, PlaywrightError> {
+        self.env
+            .prepare_close(target, unload)
+            .await
+            .map_err(PlaywrightError::from)
+    }
+
     /// Re-runs the host's attempt-stage policies on the op's tab without marking the op sent:
     /// for a write's preparation that changes no document the page has now, a context init
     /// script added at the op's admission. The op's own effect still goes through

@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use browseros_core::{TabId, TargetId};
+use browseros_core::{ProtocolSession, TabId, TargetId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::time;
@@ -594,12 +594,32 @@ async fn close(
 ) -> Result<Nothing, PlaywrightError> {
     let page = input.page.tab();
     let admitted = scope.admit_target(pw.browser(), page).await?;
+    let endpoint = ProtocolSession::root(pw.browser().connection()).at_connection_epoch();
+    let guarded = scope.prepare_close(&admitted, None).await?;
     let _sent = scope.send_effect()?;
     // One deadline for everything the browser does from here, its answers included: a close
     // never waits on the browser past it, and never answers closed without the listing.
     let limit = scope.timeout().unwrap_or(CLOSE_CONFIRMATION);
     let work = async {
-        let closed = close_target(scope, page, admitted).await?;
+        let closed = if guarded {
+            // Never retry a guarded close against a different incarnation.
+            // A scoped view owns its own admission and epoch-pinned dispatch.
+            let params = json!({"targetId":admitted.as_str()});
+            let view = scope.view();
+            let method = "Target.closeTarget";
+            let result = if view.binding().is_some() {
+                view.cdp(method, params, None).await
+            } else {
+                view.native()
+                    .check_raw(method, &params)
+                    .map_err(|error| scope.core_error(&error))?;
+                endpoint.send_value(method, params).await
+            };
+            result.map_err(|error| scope.core_error(&error))?;
+            admitted
+        } else {
+            close_target(scope, page, admitted).await?
+        };
         gone(scope, page).await?;
         Ok::<TargetId, PlaywrightError>(closed)
     };
@@ -700,6 +720,15 @@ async fn run_before_unload(
     let session = pw
         .browser()
         .protocol_session(admitted.session.session_id.clone());
+    let pinned = session.at_connection_epoch();
+    let session = if scope
+        .prepare_close(&admitted.session.target_id, pinned.session_id())
+        .await?
+    {
+        pinned
+    } else {
+        session
+    };
     let _sent = scope.send_effect()?;
     let crash = scope.begin_protocol(&session);
     session

@@ -8,7 +8,9 @@
 //! popup children.
 
 use crate::{db::SessionTabLedger, error::AppResult, services::browser::BrowserService};
-use browseros_core::PageId;
+use browseros_cdp::{CdpError, browser::GetTabsResult};
+use browseros_core::{CloseLease, CoreError, ProtocolSession, pages::PageInfo};
+use serde_json::json;
 use std::{collections::HashMap, time::Duration};
 use tracing::warn;
 
@@ -40,6 +42,7 @@ pub async fn sweep_orphaned_tabs(
     browser: &BrowserService,
     now: i64,
     cleanup_grace: Duration,
+    desktop_port: Option<u16>,
 ) -> AppResult<usize> {
     let cutoff = now.saturating_sub(i64::try_from(cleanup_grace.as_millis()).unwrap_or(i64::MAX));
     let orphaned = session_tabs.list_orphaned_owned_tabs(cutoff).await?;
@@ -49,6 +52,7 @@ pub async fn sweep_orphaned_tabs(
     let Some(session) = browser.session().await else {
         return Ok(0);
     };
+    let root = ProtocolSession::root(session.connection()).at_connection_epoch();
     let pages = match session.pages.list().await {
         Ok(pages) => pages,
         Err(error) => {
@@ -63,16 +67,10 @@ pub async fn sweep_orphaned_tabs(
             is_active: page.is_active,
         })
         .collect();
-    let page_by_tab: HashMap<i64, PageId> = pages
-        .iter()
-        .map(|page| (page.tab_id.0, page.page_id.clone()))
-        .collect();
+    let page_by_tab: HashMap<i64, &PageInfo> =
+        pages.iter().map(|page| (page.tab_id.0, page)).collect();
 
-    // The candidate set is a snapshot; between it and the close a live session
-    // could reclaim a tab or the user could bring one to the foreground. Re-check
-    // both the instant before each close to shrink that window to a negligible
-    // residual (CDP has no atomic close-if-unowned-and-inactive). The freshest
-    // foreground read is a single `get_active` taken just before the loop.
+    // Desktop cleanup also rechecks each candidate under the browser close lease.
     let foreground = session
         .pages
         .get_active()
@@ -83,16 +81,54 @@ pub async fn sweep_orphaned_tabs(
 
     let mut closed = 0;
     for tab_id in tabs_to_close(&orphaned, &live) {
-        let Some(page_id) = page_by_tab.get(&tab_id) else {
+        let Some(&page) = page_by_tab.get(&tab_id) else {
             continue;
         };
         if Some(tab_id) == foreground {
             continue;
         }
+        let lease = if let Some(port) = desktop_port {
+            let Ok(lease) = CloseLease::reserve(session.clone(), port, vec![page.tab_id]) else {
+                break;
+            };
+            let Ok(list) = root
+                .send::<_, GetTabsResult>("Browser.getTabs", json!({}))
+                .await
+            else {
+                break;
+            };
+            if !still_inactive(page, &list) {
+                continue;
+            }
+            Some(lease)
+        } else {
+            None
+        };
         if session_tabs.open_owner_exists(tab_id).await? {
             continue;
         }
-        match session.pages.close(page_id.clone()).await {
+        let result = if let Some(lease) = lease {
+            lease.sent();
+            let result = root
+                .send_value(
+                    "Browser.closeTab",
+                    json!({"targetId":page.target_id.as_str()}),
+                )
+                .await;
+            if matches!(result, Err(CoreError::Cdp(CdpError::Protocol { .. })))
+                || session
+                    .pages
+                    .list()
+                    .await
+                    .is_ok_and(|pages| !pages.iter().any(|p| p.tab_id == page.tab_id))
+            {
+                lease.settled();
+            }
+            result.map(|_| ())
+        } else {
+            session.pages.close(page.page_id.clone()).await
+        };
+        match result {
             Ok(()) => closed += 1,
             Err(error) => warn!(tab_id, error = %error, "agent tab cleanup close failed"),
         }
@@ -100,9 +136,76 @@ pub async fn sweep_orphaned_tabs(
     Ok(closed)
 }
 
+fn still_inactive(page: &PageInfo, live: &GetTabsResult) -> bool {
+    let (Some(window), Some(profile), Some(context)) = (
+        page.window_id,
+        &page.browser_profile_id,
+        &page.live_browser_context_id,
+    ) else {
+        return false;
+    };
+    if profile.0.is_empty() || context.0.is_empty() || page.target_id.as_str().is_empty() {
+        return false;
+    }
+    let same_window = |t: &browseros_cdp::browser::TabInfo| {
+        t.window_id == Some(window.0)
+            && !t.is_hidden
+            && t.browser_profile_id.as_ref() == Some(&profile.0)
+            && t.live_browser_context_id.as_ref() == Some(&context.0)
+    };
+    live.tabs.iter().any(|t| {
+        same_window(t)
+            && !t.is_active
+            && t.tab_id == page.tab_id.0
+            && t.target_id == page.target_id.as_str()
+    }) && live.tabs.iter().any(|t| {
+        same_window(t)
+            && t.is_active
+            && t.tab_id != page.tab_id.0
+            && t.target_id != page.target_id.as_str()
+            && !t.target_id.is_empty()
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{LiveTab, tabs_to_close};
+    use super::{LiveTab, still_inactive, tabs_to_close};
+    use crate::api::mcp::test_support::{ProfileConnection, current_session};
+    use serde_json::json;
+    use std::sync::PoisonError;
+
+    #[tokio::test]
+    async fn desktop_cleanup_needs_the_original_target_and_an_active_sibling() -> anyhow::Result<()>
+    {
+        let peer = ProfileConnection::new();
+        let mut tabs = peer
+            .tabs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        tabs[0]["isActive"] = json!(false);
+        let session = current_session(peer);
+        let pages = session.pages.list().await?;
+        let page = pages
+            .iter()
+            .find(|p| p.tab_id.0 == 101)
+            .ok_or_else(|| anyhow::anyhow!("missing fixture page"))?;
+        let allowed = |tabs: &[serde_json::Value]| -> anyhow::Result<bool> {
+            Ok(still_inactive(
+                page,
+                &serde_json::from_value(json!({"tabs":tabs}))?,
+            ))
+        };
+        assert!(!allowed(&tabs)?);
+        tabs[2]["windowId"] = json!(1);
+        assert!(allowed(&tabs)?);
+        tabs[0]["isActive"] = json!(true);
+        assert!(!allowed(&tabs)?);
+        tabs[0]["isActive"] = json!(false);
+        tabs[0]["targetId"] = json!("replaced");
+        assert!(!allowed(&tabs)?);
+        Ok(())
+    }
 
     fn live(tab_id: i64, is_active: bool) -> LiveTab {
         LiveTab { tab_id, is_active }

@@ -10,7 +10,7 @@ use neo_trace::{Effect, OperationId, OperationKind, TaskId};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{HostArgs, HostedError, WriteBarrier};
+use super::{ClosePermit, DesktopClose, HostArgs, HostedError, WriteBarrier};
 use crate::browser::{PageRef, RunScope, Seen, Sight};
 use crate::builtins::{PageClaim, PageClaims};
 use crate::dispatch::{
@@ -124,6 +124,7 @@ impl HostMethod {
         self,
         registry: &mut RegistryBuilder,
         claims: &Arc<PageClaims>,
+        close: &Arc<DesktopClose>,
     ) -> Result<(), HostedError> {
         let valid = self.name.strip_prefix("neo.").is_some_and(|member| {
             member.starts_with(|c: char| c.is_ascii_alphabetic())
@@ -141,6 +142,7 @@ impl HostMethod {
             .define(Callback {
                 method: self,
                 claims: Arc::clone(claims),
+                close: Arc::clone(close),
             })
             .map_err(HostedError::from_error)
     }
@@ -149,6 +151,7 @@ impl HostMethod {
 struct Callback {
     method: HostMethod,
     claims: Arc<PageClaims>,
+    close: Arc<DesktopClose>,
 }
 
 #[derive(Deserialize)]
@@ -218,6 +221,7 @@ impl Method for Callback {
             op,
             scope: &host.scope,
             claims: &self.claims,
+            close: &self.close,
             method: self.method,
             tabs: tabs.clone(),
             task: op.run().current_task(),
@@ -236,6 +240,7 @@ pub struct HostOperation<'a> {
     op: &'a OpCtx<Callback>,
     scope: &'a RunScope,
     claims: &'a Arc<PageClaims>,
+    close: &'a DesktopClose,
     method: HostMethod,
     tabs: Vec<TabId>,
     task: Option<TaskId>,
@@ -312,6 +317,7 @@ impl<'a> HostOperation<'a> {
             seen: self.op.tabs().seen(),
             operation: self,
             _claim: claim,
+            closing: None,
         })
     }
 }
@@ -322,6 +328,7 @@ pub struct HostReservation<'a> {
     operation: HostOperation<'a>,
     seen: Seen,
     _claim: Option<PageClaim>,
+    closing: Option<ClosePermit>,
 }
 
 impl fmt::Debug for HostReservation<'_> {
@@ -333,6 +340,19 @@ impl fmt::Debug for HostReservation<'_> {
 }
 
 impl HostReservation<'_> {
+    /// Serialize a destructive window or group operation with page closes.
+    /// Acquire after any grouping lock, before the final inventory check.
+    pub async fn protect_close(&mut self) -> Result<(), HostError> {
+        self.closing = Some(
+            self.operation
+                .close
+                .reserve(self.operation.tabs.clone())
+                .await
+                .map_err(HostError)?,
+        );
+        Ok(())
+    }
+
     /// The reservation's view, for the final membership check.
     #[must_use]
     pub fn view(&self) -> &BrowserView {
@@ -359,8 +379,31 @@ impl HostReservation<'_> {
         method: &'static str,
         params: Value,
     ) -> Result<Result<Value, CoreError>, HostError> {
+        let op = self.operation.op;
+        let pinned = if let Some(permit) = &self.closing
+            && self.view().binding().is_none()
+        {
+            self.view()
+                .native()
+                .check_raw(method, &params)
+                .map_err(|error| HostError::unavailable(error.to_string()))?;
+            Some(permit.root(op).map_err(HostError)?)
+        } else {
+            None
+        };
         let send = async {
-            let mut answer = self.view().cdp(method, params, None).await;
+            if let Some(permit) = &self.closing {
+                permit.lease.sent();
+            }
+            let mut answer = match pinned {
+                Some(root) => root.send_value(method, params).await,
+                None => self.view().cdp(method, params, None).await,
+            };
+            if let Some(permit) = &self.closing
+                && matches!(answer, Err(CoreError::Cdp(CdpError::Protocol { .. })))
+            {
+                permit.lease.settled();
+            }
             // The timeout is rendered directly by the dispatcher. Keep the
             // registered method in its message and the original error class.
             if let Err(CoreError::Cdp(CdpError::Timeout { method: command })) = &mut answer {

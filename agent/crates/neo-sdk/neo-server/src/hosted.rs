@@ -7,6 +7,7 @@
 //! the private executor, including core's otherwise process-long browser tasks.
 //! Node leaves the camera off. An embedded engine can hand replay JPEGs to its host.
 
+mod desktop_close;
 mod embedded_engine;
 mod embedded_options;
 mod host_method;
@@ -20,6 +21,7 @@ mod tests;
 
 pub use crate::dispatch::WriteBarrier;
 pub use crate::runtime::HostArgs;
+pub(crate) use desktop_close::{ClosePermit, DesktopClose};
 pub use embedded_engine::{EmbeddedEngine, EmbeddedReply};
 pub use embedded_options::EmbeddedOptions;
 pub(crate) use host_method::HostBinding;

@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use browseros_cdp::browser::{GetTabGroupsResult, GetTabsResult, GetWindowsResult, TabInfo};
-use browseros_core::{BrowserView, TabId};
+use browseros_core::{BrowserView, TabId, normal_windows};
 use neo_server::hosted::HostError;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -21,6 +21,8 @@ struct Placement {
     target: String,
     window: i64,
     group: Option<String>,
+    profile: Option<String>,
+    context: Option<String>,
 }
 
 fn incomplete() -> HostError {
@@ -40,6 +42,25 @@ async fn inventory<T: DeserializeOwned>(
     serde_json::from_value(value).map_err(|_| incomplete())
 }
 
+// A popup cannot keep the last normal window alive. Count only actual tabs,
+// and check the two native inventories agree before trusting any survivor.
+fn check_survivor(
+    tabs: &GetTabsResult,
+    windows: &GetWindowsResult,
+    closing: impl Fn(&TabInfo) -> bool,
+) -> Result<(), HostError> {
+    let normal = normal_windows(tabs, windows).ok_or_else(incomplete)?;
+    let survives = tabs.tabs.iter().any(|tab| {
+        !closing(tab) && !tab.is_hidden && tab.window_id.is_some_and(|id| normal.contains(&id))
+    });
+    if !survives {
+        return Err(HostError::unavailable(
+            "Cannot close the last normal browser window.".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl Membership {
     pub(super) async fn read(
         view: &BrowserView,
@@ -49,8 +70,18 @@ impl Membership {
     ) -> Result<Self, HostError> {
         if action.changes_group() {
             let groups = inventory(view, "Browser.getTabGroups").await?;
-            let tabs = inventory(view, "Browser.getTabs").await?;
-            Self::groups(tabs, groups, direct, params["groupId"].as_str())
+            let windows = if matches!(action, BrowserAction::CloseTabGroup) {
+                Some(inventory(view, "Browser.getWindows").await?)
+            } else {
+                None
+            };
+            let tabs: GetTabsResult = inventory(view, "Browser.getTabs").await?;
+            let destination = params["groupId"].as_str();
+            if let Some(windows) = windows {
+                let id = destination.ok_or_else(incomplete)?;
+                check_survivor(&tabs, &windows, |tab| tab.group_id.as_deref() == Some(id))?;
+            }
+            Self::groups(tabs, groups, direct, destination)
         } else if matches!(
             action,
             BrowserAction::CloseWindow | BrowserAction::OpenTabInWindow
@@ -58,6 +89,9 @@ impl Membership {
             let id = params["windowId"].as_i64().ok_or_else(incomplete)?;
             let windows = inventory(view, "Browser.getWindows").await?;
             let tabs = inventory(view, "Browser.getTabs").await?;
+            if matches!(action, BrowserAction::CloseWindow) {
+                check_survivor(&tabs, &windows, |tab| tab.window_id == Some(id))?;
+            }
             Self::window(tabs, windows, id)
         } else {
             // The SDK already resolves and rechecks direct Page arguments.
@@ -91,6 +125,8 @@ impl Membership {
                 target: tab.target_id,
                 window: tab.window_id.ok_or_else(incomplete)?,
                 group: tab.group_id,
+                profile: tab.browser_profile_id,
+                context: tab.live_browser_context_id,
             };
             if placement.target.is_empty() || members.insert(TabId(tab.tab_id), placement).is_some()
             {

@@ -57,8 +57,16 @@ async fn finish_fixture(runtime: HostedRuntime, stage: &str) -> Result<(), Box<d
 }
 
 async fn embed(dir: &TempDir, fake: Arc<FakeCdp>) -> Result<EmbeddedEngine, Box<dyn Error>> {
+    embed_on(dir, fake, 0).await
+}
+
+async fn embed_on(
+    dir: &TempDir,
+    fake: Arc<FakeCdp>,
+    port: u16,
+) -> Result<EmbeddedEngine, Box<dyn Error>> {
     Ok(EmbeddedEngine::start_on(
-        0,
+        port,
         EmbeddedOptions {
             state_dir: dir.path().join("state"),
             script_cdp: true,
@@ -145,10 +153,14 @@ async fn desktop_only_opens_an_ordinary_new_tab_before_the_final_close()
     fake.open_tab("data:text/html,second", "Second");
     let engine = embed(&dir, Arc::clone(&fake)).await?;
     wait_for_browser(&engine).await?;
-    let close = "await context.pages()[0].close(); return context.pages().length";
-    assert_eq!(desktop_value(&engine, close).await?, 1);
+    let close = "await context.pages()[0].close(); return true";
+    assert_eq!(desktop_value(&engine, close).await?, true);
+    assert_eq!(fake.tabs().len(), 1);
     assert_eq!(fake.count("Browser.createTab"), 0, "another page survived");
-    assert_eq!(desktop_value(&engine, close).await?, 1);
+    assert_eq!(desktop_value(&engine, close).await?, true);
+    assert_eq!(fake.tabs().len(), 1);
+    // context.pages() is synchronous. A fresh run observes the new native tab.
+    assert_eq!(desktop_value(&engine, LIST_TABS).await?, json!(fake.tabs()));
     let writes: Vec<_> = fake
         .calls()
         .into_iter()
@@ -171,6 +183,243 @@ async fn desktop_only_opens_an_ordinary_new_tab_before_the_final_close()
     assert_eq!(desktop_value(&engine, LIST_TABS).await?, json!([]));
     engine.close().await?;
     assert_eq!(fake.count("Browser.createTab"), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn desktop_close_refuses_missing_inventory_create_failure_and_swapped_target()
+-> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let fake = FakeCdp::new();
+    let tab = fake.open_tab("about:blank", "Launch");
+    let engine = embed(&dir, Arc::clone(&fake)).await?;
+    wait_for_browser(&engine).await?;
+    let close =
+        "try { await context.pages()[0].close(); return 'closed' } catch (e) { return e.code }";
+    for (window, profile, context) in [
+        (2, "profile", "context"),
+        (1, "other", "context"),
+        (1, "profile", "reloaded"),
+    ] {
+        fake.answer(
+            "Browser.getWindows",
+            json!({"windows":[{
+                "windowId":window, "windowType":"normal", "bounds":{}, "isActive":true,
+                "isVisible":true, "tabCount":1, "browserProfileId":profile,
+                "liveBrowserContextId":context
+            }]}),
+        );
+        assert_eq!(desktop_value(&engine, close).await?, "cdp_error");
+        fake.unanswer("Browser.getWindows");
+    }
+    assert_eq!(fake.count("Browser.createTab"), 0);
+    for method in ["Browser.getWindows", "Browser.createTab"] {
+        fake.answer(method, json!({}));
+        assert_eq!(desktop_value(&engine, close).await?, "cdp_error");
+        fake.unanswer(method);
+        assert_eq!(fake.tabs(), [tab]);
+    }
+    fake.hold_next("Browser.createTab");
+    let swap = async {
+        fake.received_matching(|calls| {
+            (calls
+                .iter()
+                .filter(|c| c.method == "Browser.createTab")
+                .count()
+                == 2)
+                .then_some(())
+        })
+        .await?;
+        assert!(fake.replace_target(tab));
+        fake.release_held();
+        Ok::<(), Box<dyn Error>>(())
+    };
+    let (result, ()) = time::timeout(Duration::from_secs(10), async {
+        tokio::try_join!(desktop_value(&engine, close), swap)
+    })
+    .await??;
+    assert_eq!(result, "cdp_error");
+    assert_eq!(
+        fake.count("Target.closeTarget"),
+        0,
+        "a new target was never admitted"
+    );
+    assert_eq!(
+        fake.tabs().len(),
+        2,
+        "the unowned new tab might already be in use"
+    );
+    engine.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn desktop_reconnect_during_creation_cannot_close_on_the_new_socket()
+-> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let fake = FakeCdp::new();
+    let original = fake.open_tab("about:blank", "Launch");
+    let engine = embed(&dir, Arc::clone(&fake)).await?;
+    wait_for_browser(&engine).await?;
+    fake.hold_next("Browser.createTab");
+    let reconnect = async {
+        fake.received("Browser.createTab").await?;
+        fake.drop_connection();
+        fake.reconnect();
+        fake.release_held();
+        Ok::<_, Box<dyn Error>>(())
+    };
+    let close = desktop_value(&engine, "await context.pages()[0].close(); return true");
+    let (result, changed) = time::timeout(Duration::from_secs(10), async {
+        tokio::join!(close, reconnect)
+    })
+    .await?;
+    changed?;
+    assert!(result.is_err());
+    assert_eq!(fake.count("Target.closeTarget"), 0);
+    assert_eq!(fake.count("Browser.createTab"), 1);
+    assert_eq!(fake.tabs().len(), 2);
+    assert_eq!(fake.tabs()[0], original);
+    engine.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn desktop_engines_cannot_count_an_in_flight_close_as_a_survivor()
+-> Result<(), Box<dyn Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let dirs = [tempfile::tempdir()?, tempfile::tempdir()?];
+    let fake = FakeCdp::new();
+    let left = fake.open_tab("about:blank", "Left");
+    let right = fake.open_tab("about:blank", "Right");
+    let first = embed_on(&dirs[0], Arc::clone(&fake), port).await?;
+    let second = embed_on(&dirs[1], Arc::clone(&fake), port).await?;
+    for engine in [&first, &second] {
+        wait_for_browser(engine).await?;
+    }
+    let close = |tab: TabId| {
+        format!(
+            "try {{ await context.pages().find(p => p.tabId === {}).close(); return 'closed' }} catch (e) {{ return e.code }}",
+            tab.0
+        )
+    };
+    fake.hold_next("Target.closeTarget");
+    let first_close = close(left);
+    let competing = async {
+        fake.received("Target.closeTarget").await?;
+        let result = desktop_value(&second, &close(right)).await?;
+        fake.release_held();
+        Ok::<_, Box<dyn Error>>(result)
+    };
+    let (a, b) = time::timeout(Duration::from_secs(10), async {
+        tokio::try_join!(desktop_value(&first, &first_close), competing)
+    })
+    .await??;
+    assert_eq!(a, "closed");
+    assert_eq!(b, "host_error");
+    assert_eq!(fake.tabs(), [right]);
+    assert_eq!(desktop_value(&second, &close(right)).await?, "closed");
+    assert_eq!(fake.count("Browser.createTab"), 1);
+    assert_eq!(fake.tabs().len(), 1);
+    first.close().await?;
+    second.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn desktop_task_close_leaves_an_unowned_page() -> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let fake = FakeCdp::new();
+    let engine = embed(&dir, Arc::clone(&fake)).await?;
+    wait_for_browser(&engine).await?;
+    let code = "const task = await neo.createTask(); await context.newPage(); await task.close(); return true";
+    assert_eq!(desktop_value(&engine, code).await?, true);
+    assert_eq!(fake.count("Target.closeTarget"), 1);
+    assert_eq!(fake.tabs().len(), 1);
+    assert_eq!(
+        desktop_value(&engine, "return context.pages().map(p => p.taskId)").await?,
+        json!([null])
+    );
+    engine.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn desktop_unload_veto_keeps_both_pages_and_releases_close_reservation()
+-> Result<(), Box<dyn Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let dir = tempfile::tempdir()?;
+    let fake = FakeCdp::new();
+    let original = fake.open_tab("data:text/html,form", "Form");
+    let engine = embed_on(&dir, Arc::clone(&fake), listener.local_addr()?.port()).await?;
+    wait_for_browser(&engine).await?;
+    let ask = "await context.pages()[0].close({runBeforeUnload:true}); return true";
+    assert_eq!(desktop_value(&engine, ask).await?, true);
+    assert_eq!(fake.count("Page.close"), 1);
+    assert_eq!(fake.count("Browser.createTab"), 1);
+    let other = fake.tabs()[1];
+    let close =
+        "try { await context.pages()[1].close(); return 'closed' } catch(e) { return e.code }";
+    assert_eq!(desktop_value(&engine, close).await?, "host_error");
+    assert!(fake.page_event(
+        original,
+        "Page.javascriptDialogOpening",
+        json!({"type":"beforeunload","message":"Leave?"})
+    ));
+    assert!(fake.page_event(
+        original,
+        "Page.javascriptDialogClosed",
+        json!({"result":false})
+    ));
+    assert_eq!(fake.tabs(), [original, other]);
+    time::timeout(Duration::from_secs(5), async {
+        while desktop_value(&engine, close).await? == "host_error" {
+            time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<_, Box<dyn Error>>(())
+    })
+    .await??;
+    assert_eq!(fake.tabs(), [original]);
+    assert_eq!(fake.count("Browser.createTab"), 1);
+    engine.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn desktop_cancelled_creation_is_not_replayed() -> Result<(), Box<dyn Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let dir = tempfile::tempdir()?;
+    let fake = FakeCdp::new();
+    let tab = fake.open_tab("about:blank", "Original");
+    let engine = embed_on(&dir, Arc::clone(&fake), listener.local_addr()?.port()).await?;
+    wait_for_browser(&engine).await?;
+    fake.hold_next("Browser.createTab");
+    let close = "await context.pages()[0].close(); return true";
+    time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            result = desktop_value(&engine, close) => panic!("creation is still pending: {result:?}"),
+            received = fake.received("Browser.createTab") => received,
+        }
+    }).await??;
+    assert_eq!(fake.tabs().len(), 2);
+    assert_eq!(fake.tabs()[0], tab);
+    // The first call has been cancelled. A fresh run may see the browser's new tab
+    // before the first reply arrives, but must never send another creation.
+    let retry =
+        "try { await context.pages()[0].close(); return 'closed' } catch(e) { return e.code }";
+    time::timeout(Duration::from_secs(5), async {
+        while desktop_value(&engine, retry).await? == "host_error" {
+            time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<_, Box<dyn Error>>(())
+    })
+    .await??;
+    fake.release_held();
+    assert_eq!(fake.count("Browser.createTab"), 1);
+    assert_eq!(fake.count("Target.closeTarget"), 1);
+    assert_eq!(fake.tabs().len(), 1);
+    engine.close().await?;
     Ok(())
 }
 
