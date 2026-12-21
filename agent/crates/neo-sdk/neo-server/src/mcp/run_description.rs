@@ -581,17 +581,22 @@ mod tests {
     fn assert_result_guidance(description: &str) {
         let usage = description.split("\n\n").next().unwrap_or_default();
         let limit = format!("{} KiB", Defaults::MAX_RESULT_BYTES / 1024);
+        let code = ErrorCode::RESULT_TOO_LARGE.as_str();
+        let recovery = format!("On `{code}`, check the existing tab before repeating actions.");
         assert_eq!(
             description.matches(&limit).count(),
             1,
-            "state the limit once"
+            "duplicating the limit costs context on every call"
         );
         for hint in [
             limit.as_str(),
             "small batches with a cursor",
-            "On `result_too_large`, check the existing tab before repeating actions.",
+            recovery.as_str(),
         ] {
-            assert!(usage.contains(hint), "opening guidance must include {hint}");
+            assert!(
+                usage.contains(hint),
+                "a host may cut off {hint} if it comes after the opening paragraph"
+            );
         }
     }
 
@@ -670,7 +675,7 @@ mod tests {
             .count();
         assert!(
             ahead_chars < 3_800,
-            "usage + JEV_AHEAD must finish within 3,800 characters (got {ahead_chars})"
+            "hosts that truncate descriptions must still show all Jev helpers by character 3,800 (got {ahead_chars})"
         );
         let prefix_3800: String = description.chars().take(3_800).collect();
         for needle in [
