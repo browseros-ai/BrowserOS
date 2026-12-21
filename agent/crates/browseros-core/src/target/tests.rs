@@ -4246,3 +4246,115 @@ async fn a_group_still_listing_a_closing_tab_is_out_of_scope_not_unsupported() -
     assert!(native.calls("Browser.createTab").is_empty());
     Ok(())
 }
+
+#[tokio::test]
+async fn retained_profile_placement_survives_focus_changes_and_honors_explicit_precedence()
+-> TestResult {
+    let native = default_native(true, true);
+    {
+        let mut state = native.lock();
+        // Add a second user-owned normal window in Default (32) alongside existing Default window 30.
+        state.windows.push(window(32, "original", "normal", false));
+        state.tabs.push(tab(33, 32, "original"));
+    }
+    let session = BrowserSession::new_with_native(
+        native.clone(),
+        crate::BrowserSessionHooks::default(),
+        current_native(),
+    );
+
+    // Focus moves across Default 30 -> Default 32 -> Sales 20 -> Default 30.
+    // Ordinary Default captures on the same BrowserSession must keep reusing window 30.
+    let mut placements = Vec::new();
+    for focused in [30_i64, 32, 20, 30] {
+        {
+            let mut state = native.lock();
+            for win in &mut state.windows {
+                win["isActive"] = json!(win["windowId"] == focused);
+            }
+        }
+        let view = BrowserView::capture(session.clone(), None, None).await;
+        placements.push(view.scope()?.and_then(|scope| scope.placement_window));
+    }
+    assert_eq!(
+        placements,
+        vec![
+            Some(WindowId(30)),
+            Some(WindowId(30)),
+            Some(WindowId(30)),
+            Some(WindowId(30)),
+        ]
+    );
+
+    // Explicit Working and Pinned selections take precedence without clobbering ordinary retention.
+    let mut working_binding = binding(Some(WindowSelection::Working {
+        window_id: WindowId(32),
+    }));
+    working_binding.intent.browser_profile_id = BrowserProfileId("original".into());
+    working_binding.intent.directory = "Default".into();
+    let working_view = BrowserView::capture(session.clone(), Some(working_binding), None).await;
+    assert_eq!(
+        working_view
+            .scope()?
+            .and_then(|scope| scope.placement_window),
+        Some(WindowId(32))
+    );
+    let mut pinned_binding = binding(Some(WindowSelection::Pinned {
+        window_id: WindowId(32),
+    }));
+    pinned_binding.intent.browser_profile_id = BrowserProfileId("original".into());
+    pinned_binding.intent.directory = "Default".into();
+    let pinned_view = BrowserView::capture(session.clone(), Some(pinned_binding), None).await;
+    assert_eq!(
+        pinned_view.scope()?.and_then(|scope| scope.placement_window),
+        Some(WindowId(32))
+    );
+
+    // Ordinary capture still remembers window 30 after explicit selections.
+    let back_ordinary = BrowserView::capture(session.clone(), None, None).await;
+    assert_eq!(
+        back_ordinary
+            .scope()?
+            .and_then(|scope| scope.placement_window),
+        Some(WindowId(30))
+    );
+
+    // Closing retained window 30 revalidates cleanly to remaining eligible Default window 32.
+    native.lock().windows.retain(|win| win["windowId"] != 30);
+    let after_close = BrowserView::capture(session.clone(), None, None).await;
+    assert_eq!(
+        after_close.scope()?.and_then(|scope| scope.placement_window),
+        Some(WindowId(32))
+    );
+    assert!(native.calls("Browser.createWindow").is_empty());
+
+    // Closing window 32 triggers single-flight recovery across concurrent captures, and the
+    // recovered window becomes the new retained placement even if another window opens later.
+    native.lock().windows.retain(|win| win["windowId"] != 32);
+    let (v1, v2) = tokio::join!(
+        BrowserView::capture(session.clone(), None, None),
+        BrowserView::capture(session.clone(), None, None),
+    );
+    let (p1, p2) = tokio::join!(
+        v1.new_page("https://one.test/", NewPageOptions::default()),
+        v2.new_page("https://two.test/", NewPageOptions::default()),
+    );
+    let p1 = p1?;
+    let p2 = p2?;
+    assert_eq!(p1.window_id, p2.window_id);
+    let recovered = p1.window_id.ok_or("missing recovered window")?;
+    assert_eq!(native.calls("Browser.createWindow").len(), 1);
+    {
+        let mut state = native.lock();
+        state.windows.push(window(99, "original", "normal", true));
+        for win in &mut state.windows {
+            win["isActive"] = json!(win["windowId"] == 99);
+        }
+    }
+    let after_extra = BrowserView::capture(session, None, None).await;
+    assert_eq!(
+        after_extra.scope()?.and_then(|scope| scope.placement_window),
+        Some(recovered)
+    );
+    Ok(())
+}
