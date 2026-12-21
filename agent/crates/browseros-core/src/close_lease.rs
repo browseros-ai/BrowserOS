@@ -1,9 +1,9 @@
 //! Coordinate destructive desktop operations across clients of one local browser.
 
-use crate::{BrowserSession, ProtocolSession, SessionId, TabId};
+use crate::{BrowserSession, BrowserView, CoreError, ProtocolSession, SessionId, TabId};
 use browseros_cdp::{
     CdpEvent,
-    browser::{GetTabsResult, GetWindowsResult, TabInfo},
+    browser::{GetTabsResult, GetWindowsResult},
 };
 use serde_json::json;
 use std::{
@@ -24,17 +24,15 @@ pub struct CloseLease {
     socket: Option<UdpSocket>,
     tabs: Vec<TabId>,
     pending: Mutex<Option<Pending>>,
-    unload: OnceLock<Unload>,
+    sessions: OnceLock<BTreeMap<SessionId, TabId>>,
 }
 
 enum Pending {
     Opening(i64),
-    Closing,
-}
-
-struct Unload {
-    session: SessionId,
-    events: broadcast::Receiver<Arc<CdpEvent>>,
+    Closing {
+        epoch: u64,
+        events: broadcast::Receiver<Arc<CdpEvent>>,
+    },
 }
 
 impl CloseLease {
@@ -45,16 +43,36 @@ impl CloseLease {
             socket: Some(UdpSocket::bind((Ipv4Addr::LOCALHOST, port))?),
             tabs,
             pending: Mutex::default(),
-            unload: OnceLock::new(),
+            sessions: OnceLock::new(),
         })
     }
 
-    /// Subscribe before Page.close. The user can veto before its reply arrives.
+    /// A single Page.close or orphan removal may be vetoed by its own renderer.
     pub fn watch_unload(&self, session: &SessionId) {
-        let _ = self.unload.set(Unload {
-            session: session.clone(),
-            events: self.browser.cdp_events(),
-        });
+        if let [tab] = self.tabs.as_slice() {
+            let _ = self.sessions.set(BTreeMap::from([(session.clone(), *tab)]));
+        }
+    }
+
+    /// Subscribe through the admitted view before the host's final membership
+    /// read. Each member may independently veto the close or disappear.
+    pub async fn watch_members(&self, view: &BrowserView) -> Result<(), CoreError> {
+        let pages = view.list_pages().await?.pages;
+        let mut sessions = BTreeMap::new();
+        for tab in &self.tabs {
+            let page = pages
+                .iter()
+                .find(|page| page.tab_id == *tab)
+                .ok_or_else(|| CoreError::Message("Close member is no longer visible".into()))?;
+            let attached = view.page_session(page.page_id.clone()).await?;
+            if attached.target_id != page.target_id
+                || sessions.insert(attached.session_id, *tab).is_some()
+            {
+                return Err(crate::TargetError::PageTargetChanged(page.page_id.clone()).into());
+            }
+        }
+        let _ = self.sessions.set(sessions);
+        Ok(())
     }
 
     /// A late creation on a cancelled call must not be retried blindly.
@@ -64,7 +82,10 @@ impl CloseLease {
 
     /// Call immediately before dispatch. A cancelled write may still land.
     pub fn sent(&self) {
-        self.set_pending(Some(Pending::Closing));
+        self.set_pending(Some(Pending::Closing {
+            epoch: self.browser.connection().connection_epoch(),
+            events: self.browser.cdp_events(),
+        }));
     }
 
     /// The write was rejected or its effect has been observed.
@@ -92,74 +113,98 @@ impl Drop for CloseLease {
         let socket = self.socket.take();
         let browser = Arc::clone(&self.browser);
         let tabs = mem::take(&mut self.tabs);
-        let unload = self.unload.take();
+        let sessions = self.sessions.take().unwrap_or_default();
         tokio::spawn(async move {
             let _socket = socket;
-            tokio::select! {
-                () = wait_for_veto(unload) => {}
-                () = pending.reconcile(&browser, &tabs) => {}
-            }
+            pending.reconcile(&browser, tabs, sessions).await;
         });
     }
 }
 
-async fn wait_for_veto(unload: Option<Unload>) {
-    if let Some(mut dialog) = unload {
-        let mut before_unload = false;
-        while let Ok(event) = dialog.events.recv().await {
-            if event.session_id.as_ref() != Some(&dialog.session) {
-                continue;
-            }
-            match event.method.as_str() {
-                "Page.javascriptDialogOpening" => {
-                    before_unload = event.params["type"] == "beforeunload";
-                }
-                "Page.javascriptDialogClosed" if before_unload => {
-                    if event
-                        .params
-                        .get("result")
-                        .and_then(serde_json::Value::as_bool)
-                        == Some(false)
-                    {
-                        return;
-                    }
-                    before_unload = false;
-                }
-                _ => {}
-            }
-        }
-    }
-    std::future::pending::<()>().await;
-}
-
 impl Pending {
-    async fn reconcile(&self, browser: &BrowserSession, tabs: &[TabId]) {
-        let mut events = browser.cdp_events();
+    async fn reconcile(
+        self,
+        browser: &BrowserSession,
+        mut tabs: Vec<TabId>,
+        sessions: BTreeMap<SessionId, TabId>,
+    ) {
+        let (opening, epoch, mut events) = match self {
+            Self::Opening(window) => (Some(window), None, browser.cdp_events()),
+            Self::Closing { epoch, events } => (None, Some(epoch), events),
+        };
+        let mut dialogs = BTreeSet::new();
         let root = ProtocolSession::root(browser.connection());
         loop {
             let listing =
                 root.send::<_, GetTabsResult>("Browser.getTabs", json!({"includeHidden":true}));
             if let Ok(Ok(all)) = time::timeout(Duration::from_secs(5), listing).await {
-                let pending = |t: &TabInfo| tabs.contains(&TabId(t.tab_id));
-                if !all.tabs.iter().any(pending)
-                    || matches!(self, Self::Opening(id) if all.tabs.iter().any(|t| !pending(t) && !t.is_hidden && t.window_id == Some(*id)))
+                tabs.retain(|tab| all.tabs.iter().any(|t| t.tab_id == tab.0));
+                if tabs.is_empty()
+                    || opening.is_some_and(|id| {
+                        all.tabs.iter().any(|t| {
+                            !tabs.contains(&TabId(t.tab_id))
+                                && !t.is_hidden
+                                && t.window_id == Some(id)
+                        })
+                    })
                 {
                     return;
                 }
             }
-            // Reconcile on target changes, with a fallback for missed events
-            // and connections that do not subscribe to target discovery.
+            // A timeout or an unrelated dialog proves nothing. Re-list on
+            // target changes and periodically if the connection missed one.
             let _ = time::timeout(Duration::from_secs(5), async {
-                while let Ok(event) = events.recv().await {
+                loop {
+                    let event = match events.recv().await {
+                        Ok(event) => event,
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            dialogs.clear();
+                            break;
+                        }
+                        Err(broadcast::error::RecvError::Closed) => {
+                            return std::future::pending().await;
+                        }
+                    };
                     if matches!(
                         event.method.as_str(),
                         "Target.targetDestroyed" | "Target.targetCreated"
                     ) {
                         break;
                     }
+                    if epoch != Some(root.connection_epoch()) {
+                        continue;
+                    }
+                    let Some(session) = &event.session_id else {
+                        continue;
+                    };
+                    let Some(tab) = sessions.get(session) else {
+                        continue;
+                    };
+                    match event.method.as_str() {
+                        "Page.javascriptDialogOpening" => {
+                            if event.params["type"] == "beforeunload" {
+                                dialogs.insert(*tab);
+                            } else {
+                                dialogs.remove(tab);
+                            }
+                        }
+                        "Page.javascriptDialogClosed"
+                            if dialogs.remove(tab)
+                                && event.params["result"].as_bool() == Some(false) =>
+                        {
+                            tabs.retain(|id| id != tab);
+                            if tabs.is_empty() {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             })
             .await;
+            if tabs.is_empty() {
+                return;
+            }
         }
     }
 }

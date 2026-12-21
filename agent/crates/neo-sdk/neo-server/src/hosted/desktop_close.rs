@@ -7,8 +7,8 @@ use browseros_cdp::browser::{CreateTabResult, GetTabsResult, GetWindowsResult, T
 use browseros_core::pages::PageInfo;
 use browseros_core::{
     BrowserSession, CloseLease, CoreError, ProtocolSession, SessionId, TabId, TargetId,
-    normal_windows,
 };
+use futures_util::future::BoxFuture;
 use serde_json::json;
 
 use crate::browser::BrowserLink;
@@ -20,6 +20,9 @@ pub(crate) struct DesktopClose {
     pub(super) port: u16,
 }
 
+/// Held from the first survivor check through the reply. A pending write
+/// transfers its lease to reconciliation even if the caller is cancelled.
+#[must_use]
 pub(crate) struct ClosePermit {
     session: Arc<BrowserSession>,
     pub(crate) lease: CloseLease,
@@ -87,7 +90,7 @@ impl ClosePermit {
             .await
             .map_err(|error| inventory_error(&error))?;
         let tabs = inventory(&root, &page).await?;
-        let normal = normal_windows(&tabs, &windows).ok_or_else(unsafe_close)?;
+        let normal = browseros_core::normal_windows(&tabs, &windows).ok_or_else(unsafe_close)?;
         let survivor = tabs.tabs.iter().any(|t| {
             t.tab_id != page.tab_id.0 && !t.is_hidden && !op.tabs().has_closed(TabId(t.tab_id))
         });
@@ -120,14 +123,19 @@ impl ClosePermit {
         view.native()
             .check_raw(method, &params)
             .map_err(|error| inventory_error(&error))?;
+        let send: BoxFuture<'_, _> = if view.binding().is_some() {
+            Box::pin(
+                view.prepare_close_command(method, params)
+                    .await
+                    .map_err(|error| inventory_error(&error))?,
+            )
+        } else {
+            Box::pin(root.send_value(method, params))
+        };
         op.recheck()?;
         op.mark_sent();
         self.lease.opening(window);
-        let reply = if view.binding().is_some() {
-            view.cdp(method, params, None).await
-        } else {
-            root.send_value(method, params).await
-        };
+        let reply = send.await;
         if matches!(
             reply,
             Ok(_) | Err(CoreError::Cdp(CdpError::Protocol { .. }))

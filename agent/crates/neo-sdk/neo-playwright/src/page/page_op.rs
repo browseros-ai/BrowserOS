@@ -596,28 +596,33 @@ async fn close(
     let admitted = scope.admit_target(pw.browser(), page).await?;
     let endpoint = ProtocolSession::root(pw.browser().connection()).at_connection_epoch();
     let guarded = scope.prepare_close(&admitted, None).await?;
-    let _sent = scope.send_effect()?;
     // One deadline for everything the browser does from here, its answers included: a close
     // never waits on the browser past it, and never answers closed without the listing.
     let limit = scope.timeout().unwrap_or(CLOSE_CONFIRMATION);
     let work = async {
         let closed = if guarded {
-            // Never retry a guarded close against a different incarnation.
-            // A scoped view owns its own admission and epoch-pinned dispatch.
-            let params = json!({"targetId":admitted.as_str()});
+            // Preserve default close semantics. Neither branch retries against a swapped target.
             let view = scope.view();
-            let method = "Target.closeTarget";
             let result = if view.binding().is_some() {
-                view.cdp(method, params, None).await
+                let send = view
+                    .prepare_target_close(page, &admitted)
+                    .await
+                    .map_err(|error| scope.core_error(&error))?;
+                let _sent = scope.send_effect()?;
+                send.await
             } else {
+                let method = "Target.closeTarget";
+                let params = json!({"targetId":admitted.as_str()});
                 view.native()
                     .check_raw(method, &params)
                     .map_err(|error| scope.core_error(&error))?;
+                let _sent = scope.send_effect()?;
                 endpoint.send_value(method, params).await
             };
             result.map_err(|error| scope.core_error(&error))?;
             admitted
         } else {
+            let _sent = scope.send_effect()?;
             close_target(scope, page, admitted).await?
         };
         gone(scope, page).await?;

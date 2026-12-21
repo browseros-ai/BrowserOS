@@ -91,6 +91,13 @@ pub async fn sweep_orphaned_tabs(
             let Ok(lease) = CloseLease::reserve(session.clone(), port, vec![page.tab_id]) else {
                 break;
             };
+            let Ok(attached) = session.pages.get_session(page.page_id.clone()).await else {
+                continue;
+            };
+            if attached.target_id != page.target_id {
+                continue;
+            }
+            lease.watch_unload(&attached.session_id);
             let Ok(list) = root
                 .send::<_, GetTabsResult>("Browser.getTabs", json!({}))
                 .await
@@ -108,6 +115,11 @@ pub async fn sweep_orphaned_tabs(
             continue;
         }
         let result = if let Some(lease) = lease {
+            if !session.is_connected()
+                || root.connection_epoch() != session.connection().connection_epoch()
+            {
+                break;
+            }
             lease.sent();
             let result = root
                 .send_value(
@@ -116,11 +128,10 @@ pub async fn sweep_orphaned_tabs(
                 )
                 .await;
             if matches!(result, Err(CoreError::Cdp(CdpError::Protocol { .. })))
-                || session
-                    .pages
-                    .list()
+                || root
+                    .send::<_, GetTabsResult>("Browser.getTabs", json!({"includeHidden":true}))
                     .await
-                    .is_ok_and(|pages| !pages.iter().any(|p| p.tab_id == page.tab_id))
+                    .is_ok_and(|live| !live.tabs.iter().any(|t| t.tab_id == tab_id))
             {
                 lease.settled();
             }
@@ -169,10 +180,15 @@ fn still_inactive(page: &PageInfo, live: &GetTabsResult) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{LiveTab, still_inactive, tabs_to_close};
+    use super::{LiveTab, still_inactive, sweep_orphaned_tabs, tabs_to_close};
     use crate::api::mcp::test_support::{ProfileConnection, current_session};
+    use browseros_core::{
+        CloseLease, SessionId, TabId,
+        testing::{TestConnection, cdp_error},
+    };
     use serde_json::json;
     use std::sync::PoisonError;
+    use std::time::Duration;
 
     #[tokio::test]
     async fn desktop_cleanup_needs_the_original_target_and_an_active_sibling() -> anyhow::Result<()>
@@ -204,6 +220,82 @@ mod tests {
         tabs[0]["isActive"] = json!(false);
         tabs[0]["targetId"] = json!("replaced");
         assert!(!allowed(&tabs)?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn desktop_cleanup_releases_after_a_correlated_veto_or_browser_refusal()
+    -> anyhow::Result<()> {
+        let state = crate::api::mcp::test_support::tool_call("tabs", json!({}))
+            .await?
+            .state;
+        let peer = TestConnection::new([]);
+        let tab = |id| {
+            json!({"tabId":id,"targetId":format!("T{id}"),"windowId":1,
+            "url":"about:blank","title":"fixture","isActive":id==102,"isLoading":false,"isHidden":false,
+            "loadProgress":1.0,"isPinned":false,"browserProfileId":"profile","liveBrowserContextId":"context"})
+        };
+        peer.always("Browser.getTabs", json!({"tabs":[tab(101),tab(102)]}))?;
+        peer.always("Browser.getActiveTab", json!({"tab":tab(102)}))?;
+        peer.always("Target.attachToTarget", json!({"sessionId":"orphan"}))?;
+        for method in ["Page.enable", "DOM.enable", "Browser.closeTab"] {
+            peer.always(method, json!({}))?;
+        }
+        let session = current_session(peer.clone());
+        state.browser.set_session_for_testing(session.clone()).await;
+        let ledger = &state.session_tabs;
+        ledger.enqueue_claim_tab_for_session(
+            101,
+            Some("T101".into()),
+            "owner".into(),
+            "agent".into(),
+            1,
+        );
+        ledger.enqueue_release_tab_for_session(101, "owner".into());
+        ledger.drain_writes().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let sweep =
+            || sweep_orphaned_tabs(ledger, &state.browser, i64::MAX, Duration::ZERO, Some(port));
+        let reserve = || CloseLease::reserve(session.clone(), port, vec![TabId(102)]);
+        let veto = |id: &str| {
+            peer.emit(
+                "Page.javascriptDialogOpening",
+                json!({"type":"beforeunload"}),
+                Some(SessionId::from(id.to_string())),
+            );
+            peer.emit(
+                "Page.javascriptDialogClosed",
+                json!({"result":false}),
+                Some(SessionId::from(id.to_string())),
+            );
+        };
+        sweep().await?;
+        assert!(reserve().is_err());
+        veto("unrelated");
+        tokio::task::yield_now().await;
+        assert!(reserve().is_err());
+        veto("orphan");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while reserve().is_err() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        peer.always("Browser.closeTab", cdp_error("refused"))?;
+        assert_eq!(sweep().await?, 0);
+        assert!(reserve().is_ok());
+        let closes = peer
+            .calls()?
+            .into_iter()
+            .filter(|c| c.method == "Browser.closeTab")
+            .collect::<Vec<_>>();
+        assert_eq!(closes.len(), 2);
+        assert!(
+            closes
+                .iter()
+                .all(|c| c.params == json!({"targetId":"T101"}))
+        );
         Ok(())
     }
 

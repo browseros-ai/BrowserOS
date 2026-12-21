@@ -343,13 +343,21 @@ impl HostReservation<'_> {
     /// Serialize a destructive window or group operation with page closes.
     /// Acquire after any grouping lock, before the final inventory check.
     pub async fn protect_close(&mut self) -> Result<(), HostError> {
-        self.closing = Some(
-            self.operation
-                .close
-                .reserve(self.operation.tabs.clone())
-                .await
-                .map_err(HostError)?,
-        );
+        let permit = self
+            .operation
+            .close
+            .reserve(self.operation.tabs.clone())
+            .await
+            .map_err(HostError)?;
+        permit
+            .lease
+            .watch_members(self.view())
+            .await
+            .map_err(|error| {
+                tracing::debug!(%error, "could not observe all closing tabs");
+                HostError::unavailable("Could not verify the tabs for a pending close.".into())
+            })?;
+        self.closing = Some(permit);
         Ok(())
     }
 
@@ -380,25 +388,30 @@ impl HostReservation<'_> {
         params: Value,
     ) -> Result<Result<Value, CoreError>, HostError> {
         let op = self.operation.op;
-        let pinned = if let Some(permit) = &self.closing
-            && self.view().binding().is_none()
-        {
-            self.view()
-                .native()
-                .check_raw(method, &params)
-                .map_err(|error| HostError::unavailable(error.to_string()))?;
-            Some(permit.root(op).map_err(HostError)?)
+        let command: BoxFuture<'_, _> = if let Some(permit) = &self.closing {
+            let root = permit.root(op).map_err(HostError)?;
+            let view = self.view();
+            if view.binding().is_some() {
+                let prepare = view.prepare_close_command(method, params);
+                let send = op.race_classified(prepare).await.map_err(HostError)?;
+                match send {
+                    Ok(send) => Box::pin(send),
+                    Err(error) => return Ok(Err(error)),
+                }
+            } else {
+                view.native()
+                    .check_raw(method, &params)
+                    .map_err(|error| HostError::unavailable(error.to_string()))?;
+                Box::pin(async move { root.send_value(method, params).await })
+            }
         } else {
-            None
+            Box::pin(self.view().cdp(method, params, None))
         };
         let send = async {
             if let Some(permit) = &self.closing {
                 permit.lease.sent();
             }
-            let mut answer = match pinned {
-                Some(root) => root.send_value(method, params).await,
-                None => self.view().cdp(method, params, None).await,
-            };
+            let mut answer = command.await;
             if let Some(permit) = &self.closing
                 && matches!(answer, Err(CoreError::Cdp(CdpError::Protocol { .. })))
             {
