@@ -10,7 +10,6 @@ use crate::browser::Seen;
 use browseros_core::pages::PageInfo;
 use browseros_core::viewport::Size;
 use browseros_core::{BrowserView, CoreError, PageId, TabId};
-use neo_playwright::format_target_error;
 use neo_trace::{
     Delivery, DiagnosticCode, Effect, OperationId, PageState, RunAccess, TaskId, TraceSink,
 };
@@ -383,16 +382,26 @@ impl Dispatcher {
             Err(error) => {
                 return Err(OperationError::neo(
                     ErrorCode::UNSUPPORTED,
-                    format_target_error(&error),
+                    neo_playwright::format_target_error(&error),
                 ));
             }
-            Ok(Some(_)) if task.is_some() => Some(
-                run.view()
-                    .list_pages()
-                    .await
-                    .map(|listing| listing.pages.into_iter().map(|page| page.tab_id).collect())
-                    .unwrap_or_default(),
-            ),
+            Ok(Some(_)) if task.is_some() => {
+                let listing = tokio::select! {
+                    biased;
+                    () = run.cancel_token().cancelled() => {
+                        return Err(run.stop_reason().map_or_else(disconnected, super::StopReason::error));
+                    }
+                    listing = run.view().list_pages() => listing,
+                };
+                let listing = listing.map_err(|error| match error {
+                    CoreError::Target(target) => OperationError::neo(
+                        ErrorCode::UNSUPPORTED,
+                        neo_playwright::format_target_error(&target),
+                    ),
+                    other => OperationError::neo(ErrorCode::CDP_ERROR, other),
+                })?;
+                Some(listing.pages.into_iter().map(|page| page.tab_id).collect())
+            }
             Ok(None | Some(_)) => None,
         };
         if let Some(tab) = task.as_ref().and_then(|task| {
@@ -459,9 +468,30 @@ impl Dispatcher {
         if notes.is_empty() {
             return notes;
         }
-        // The script has stopped, so its cancellation token is already cancelled. Bound this
-        // final read by the teardown grace and keep cached URLs if the browser is unavailable.
-        let _listing = time::timeout(Defaults::TEARDOWN_GRACE, run.view().list_pages()).await;
+        // The script has stopped, so its cancellation token is already cancelled. Unbound views
+        // bound this final read by the teardown grace and keep cached URLs if the browser is
+        // unavailable; profile-scoped views emit only fresh admitted IDs and URLs and fail closed
+        // on timeout or error so foreign profiles never leak into reply metadata.
+        let scoped_admitted: Option<HashMap<TabId, String>> = match run.view().scope() {
+            Ok(None) => {
+                let _listing =
+                    time::timeout(Defaults::TEARDOWN_GRACE, run.view().list_pages()).await;
+                None
+            }
+            Err(_) => Some(HashMap::new()),
+            Ok(Some(_)) => {
+                let admitted =
+                    match time::timeout(Defaults::TEARDOWN_GRACE, run.view().list_pages()).await {
+                        Ok(Ok(listing)) => listing
+                            .pages
+                            .into_iter()
+                            .map(|page| (page.tab_id, page.url))
+                            .collect(),
+                        Ok(Err(_)) | Err(_) => HashMap::new(),
+                    };
+                Some(admitted)
+            }
+        };
         for note in &mut notes {
             if note.kind == TaskKind::Closed {
                 continue;
@@ -473,7 +503,14 @@ impl Dispatcher {
                 continue;
             };
             for tab in task.tabs {
-                if let Some(info) = self.browser.page(tab).await {
+                if let Some(admitted) = &scoped_admitted {
+                    if let Some(url) = admitted.get(&tab) {
+                        note.tabs.push(TabNote {
+                            tab: tab.0,
+                            url: url.clone(),
+                        });
+                    }
+                } else if let Some(info) = self.browser.page(tab).await {
                     note.tabs.push(TabNote {
                         tab: tab.0,
                         url: info.url,
@@ -628,10 +665,17 @@ impl Dispatcher {
         if !self.browser.is_current(run.epoch()) {
             return guard.end_early(Ending::Refused(disconnected()), None, Vec::new());
         }
+        let resolved = tokio::select! {
+            biased;
+            () = run.cancel_token().cancelled() => {
+                Err(run.stop_reason().map_or(Ending::Lost, Ending::Stopped))
+            }
+            resolved = self.resolve_target(&run, target.as_ref()) => resolved,
+        };
         let Resolved {
             target,
             default_page,
-        } = match self.resolve_target(&run, target.as_ref()).await {
+        } = match resolved {
             Ok(resolved) => resolved,
             Err(ending) => {
                 let frames = self.visible_frame_versions(&run, &spec, caller, state.id());
@@ -845,7 +889,10 @@ impl Dispatcher {
                 default_page: None,
             }),
             Some(TargetHandle::Page { tab }) => {
-                let target = self.resolve(run, *tab).await.map_err(Ending::Refused)?;
+                let target = self.resolve(run, *tab).await.map_err(|error| {
+                    run.stop_reason()
+                        .map_or(Ending::Refused(error), Ending::Stopped)
+                })?;
                 Ok(Resolved {
                     target: Some(target),
                     default_page: None,
@@ -916,23 +963,27 @@ impl Dispatcher {
             Err(error) => {
                 return Err(OperationError::neo(
                     ErrorCode::UNSUPPORTED,
-                    format_target_error(&error),
+                    neo_playwright::format_target_error(&error),
                 ));
             }
             Ok(Some(_)) => {
-                run.view()
-                    .page(info.page_id.clone())
-                    .await
-                    .map_err(|error| match error {
-                        CoreError::UnknownPage(_) | CoreError::UnknownPageShort(_) => {
-                            page_closed(run, tab)
-                        }
-                        CoreError::Target(target) => OperationError::neo(
-                            ErrorCode::UNSUPPORTED,
-                            format_target_error(&target),
-                        ),
-                        other => OperationError::neo(ErrorCode::CDP_ERROR, other),
-                    })?;
+                let admitted = tokio::select! {
+                    biased;
+                    () = run.cancel_token().cancelled() => {
+                        return Err(run.stop_reason().map_or_else(disconnected, super::StopReason::error));
+                    }
+                    admitted = run.view().page(info.page_id.clone()) => admitted,
+                };
+                admitted.map_err(|error| match error {
+                    CoreError::UnknownPage(_) | CoreError::UnknownPageShort(_) => {
+                        page_closed(run, tab)
+                    }
+                    CoreError::Target(target) => OperationError::neo(
+                        ErrorCode::UNSUPPORTED,
+                        neo_playwright::format_target_error(&target),
+                    ),
+                    other => OperationError::neo(ErrorCode::CDP_ERROR, other),
+                })?;
             }
         }
         Ok(ResolvedPage {

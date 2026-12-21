@@ -49,12 +49,13 @@ pub(crate) struct BrowserLink {
     watched: watch::Sender<Option<Watched>>,
 }
 
-/// The browser as one run sees it: an unbound view and the CDP connection epoch it was taken
-/// at. An unbound view silently follows a reconnect onto the new socket, so the run keeps the
+/// The browser as one run sees it: either an unbound view (`RunTarget::Unbound`) or a
+/// profile-scoped view (`RunTarget::Scoped`), paired with the CDP connection epoch it was taken
+/// at. An unbound view silently follows a reconnect onto a new socket, so every run keeps the
 /// epoch and the dispatcher refuses once it moves (`neo / browser_disconnected`). A plain data
 /// bag.
 pub(crate) struct RunView {
-    /// Every tab, with the process's viewports, and no admission round trips.
+    /// The captured view with the process's viewports (unbound or profile-scoped).
     pub(crate) view: BrowserView,
     /// The connection epoch at capture: +1 per socket the client installs.
     pub(crate) epoch: u64,

@@ -181,7 +181,7 @@ pub(crate) const METHODS: &[Method] = &[
     },
     Method {
         name: "neo.getProfile",
-        description: "() → { bound, binding?, status?, default? }. Inspect the active profile or window selection for this task (defaults to the original Default profile). Same plan and browser requirement as neo.listProfiles.",
+        description: "() → { bound, binding?, status?, default?, nextRun? }. Inspect this run's active profile or window target (defaults to the original Default profile); nextRun appears when neo.selectProfile or neo.clearProfile queued a change for the next run. Same plan and browser requirement as neo.listProfiles.",
         tool: "browser_target",
         gate: None,
         handler: Handler::Browser(BrowserAction::GetProfile),

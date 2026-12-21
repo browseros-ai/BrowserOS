@@ -254,6 +254,21 @@ impl RunReply {
         Self::failed(id, ReplyEffects::None, ReplyError::from_error(error, true))
     }
 
+    /// A call stopped by its deadline, caller departure, or shutdown during pre-start capture or
+    /// inventory: no script ran and no write was sent, so repeating it is safe.
+    #[must_use]
+    pub(crate) fn stopped_before_start(id: RunId, reason: StopReason) -> Self {
+        let status = status_of_stop(reason).map_or(ReplyStatus::Error, |(status, _)| status);
+        Self {
+            status,
+            ..Self::failed(
+                id,
+                ReplyEffects::None,
+                ReplyError::from_error(&reason.error(), true),
+            )
+        }
+    }
+
     /// The run's own task ended without a reply (it panicked). Its ops may have sent anything.
     #[must_use]
     pub(crate) fn crashed(id: RunId) -> Self {

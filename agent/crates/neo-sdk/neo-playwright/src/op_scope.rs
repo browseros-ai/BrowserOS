@@ -57,7 +57,7 @@ use crate::object_group::ObjectGroup;
 use crate::op::Op;
 use crate::op_spec::{Capability, OpSpec};
 use crate::page::{RemovalFences, TabFence};
-use crate::playwright_error::{TARGET_CRASH_MESSAGE, format_target_error};
+use crate::playwright_error::{self, TARGET_CRASH_MESSAGE};
 use crate::target::CallHeader;
 use crate::target_crashes::{TargetCrashes, TargetTicket};
 use crate::{ErrorCode, OpEnv, PlaywrightError, ReadPath, RunState, WritePath};
@@ -838,7 +838,9 @@ impl<'env> OpScope<'env> {
         let code = ErrorCode::from_core(error);
         match (code, error) {
             (ErrorCode::TargetCrashed, _) => self.fail(code, TARGET_CRASH_MESSAGE),
-            (_, CoreError::Target(target)) => self.fail(code, &format_target_error(target)),
+            (_, CoreError::Target(target)) => {
+                self.fail(code, &playwright_error::format_target_error(target))
+            }
             (ErrorCode::TargetClosed, _) => {
                 self.fail(code, "Target page, context or browser has been closed")
             }

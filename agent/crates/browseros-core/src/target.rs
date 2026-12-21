@@ -238,22 +238,50 @@ fn eligible(window: &NativeWindow, profile: &BrowserProfileInfo) -> bool {
         && profile.browser_context_id.is_some()
         && window.meta.live_browser_context_id == profile.browser_context_id
 }
-/// Deterministic eligible normal-window preference for a profile: active window first, else the
-/// highest `windowId`. Shared by initial capture and single-flight lazy window re-checks.
-fn pick_eligible_window(windows: &[NativeWindow], scope: &CapturedScope) -> Option<WindowId> {
-    windows
+/// Deterministic fallback among live eligible normal windows: active window first, else the
+/// highest `windowId`.
+fn pick_eligible_window(eligible: &[&NativeWindow]) -> Option<WindowId> {
+    eligible
         .iter()
-        .filter(|window| scope.window_matches(window))
         .find(|window| window.info.is_active)
         .map(|window| window.info.window_id)
-        .or_else(|| {
-            windows
-                .iter()
-                .filter(|window| scope.window_matches(window))
-                .map(|window| window.info.window_id)
-                .max()
-        })
+        .or_else(|| eligible.iter().map(|window| window.info.window_id).max())
         .map(WindowId)
+}
+
+/// Resolves the ordinary normal-window placement for `profile` at `epoch`: keeps the session's
+/// retained placement when it is still live and eligible for the same live context so focus
+/// changes do not bounce placement between user windows, else picks deterministically from live
+/// eligible windows and optionally retains the choice.
+fn resolve_ordinary_window(
+    session: &BrowserSession,
+    epoch: u64,
+    profile: &BrowserProfileInfo,
+    eligible: &[&NativeWindow],
+    retain: bool,
+) -> Option<WindowId> {
+    let context_id = profile.browser_context_id.as_ref()?;
+    if let Some(retained) =
+        session.retained_profile_placement(&profile.browser_profile_id, epoch, context_id)
+        && eligible
+            .iter()
+            .any(|window| window.info.window_id == retained.0)
+    {
+        return Some(retained);
+    }
+    let chosen = pick_eligible_window(eligible);
+    if retain {
+        match chosen {
+            Some(window_id) => session.retain_profile_placement(
+                &profile.browser_profile_id,
+                epoch,
+                context_id.clone(),
+                window_id,
+            ),
+            None => session.clear_profile_placement(&profile.browser_profile_id, epoch),
+        }
+    }
+    chosen
 }
 fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, CoreError> {
     serde_json::from_value(value).map_err(|err| CoreError::Message(err.to_string()))
@@ -868,13 +896,24 @@ impl BrowserView {
         binding: &TargetBinding,
         source: TargetSource,
     ) -> Result<CapturedScope, CoreError> {
+        self.capture_scope_with_retention(binding, source, true)
+            .await
+    }
+
+    async fn capture_scope_with_retention(
+        &self,
+        binding: &TargetBinding,
+        source: TargetSource,
+        retain: bool,
+    ) -> Result<CapturedScope, CoreError> {
         let epoch = self.session.connection().connection_epoch();
         let guard = crate::connection::EpochGuard {
             expected: epoch,
             invalidated: TargetError::ProfileGone(binding.intent.browser_profile_id.clone()),
         };
         let catalog = self.read_catalog(&guard).await?;
-        self.scope_in_catalog(catalog, binding, source, guard).await
+        self.scope_in_catalog(catalog, binding, source, guard, retain)
+            .await
     }
     /// Resolves the original Default profile afresh for this call. Its handles are process
     /// lifetime, so they are never saved: each capture reads the live catalog, loads Default if
@@ -923,7 +962,7 @@ impl BrowserView {
             },
             revision: 0,
         };
-        self.scope_in_catalog(catalog, &binding, TargetSource::Default, guard)
+        self.scope_in_catalog(catalog, &binding, TargetSource::Default, guard, load)
             .await
     }
     async fn scope_in_catalog(
@@ -932,6 +971,7 @@ impl BrowserView {
         binding: &TargetBinding,
         source: TargetSource,
         guard: crate::connection::EpochGuard,
+        retain: bool,
     ) -> Result<CapturedScope, CoreError> {
         let epoch = guard.expected;
         let profile = catalog
@@ -961,15 +1001,10 @@ impl BrowserView {
                 .map(|window| window.info.window_id),
             None => None,
         };
-        let placement_window = selected
-            .or_else(|| {
-                eligible
-                    .iter()
-                    .find(|window| window.info.is_active)
-                    .map(|window| window.info.window_id)
-            })
-            .or_else(|| eligible.iter().map(|window| window.info.window_id).max())
-            .map(WindowId);
+        let placement_window = match selected {
+            Some(window_id) => Some(WindowId(window_id)),
+            None => resolve_ordinary_window(&self.session, epoch, &profile, &eligible, retain),
+        };
         if epoch != self.session.connection().connection_epoch() || !self.session.is_connected() {
             return Err(TargetError::ProfileGone(binding.intent.browser_profile_id.clone()).into());
         }
@@ -1013,7 +1048,10 @@ impl BrowserView {
             }
             _ => Vec::new(),
         };
-        match self.capture_scope(binding, TargetSource::Explicit).await {
+        match self
+            .capture_scope_with_retention(binding, TargetSource::Explicit, false)
+            .await
+        {
             Ok(scope) => TargetStatus {
                 profile,
                 windows,
@@ -1619,17 +1657,38 @@ impl BrowserView {
         {
             return Ok(window);
         }
-        if let Some(live) = self.validate_live().await?
-            && let Some(existing) = pick_eligible_window(&live.windows, &live.scope)
-        {
-            *opened = Some(existing);
-            return Ok(existing);
+        if let Some(live) = self.validate_live().await? {
+            let eligible_windows: Vec<&NativeWindow> = live
+                .windows
+                .iter()
+                .filter(|window| live.scope.window_matches(window))
+                .collect();
+            if let Some(existing) = resolve_ordinary_window(
+                &self.session,
+                live.scope.connection_epoch,
+                &live.scope.profile,
+                &eligible_windows,
+                true,
+            ) {
+                *opened = Some(existing);
+                return Ok(existing);
+            }
         }
         let created = Box::pin(self.scoped_root_cdp("Browser.createWindow", json!({}))).await?;
         let window = created["window"]["windowId"]
             .as_i64()
             .map(WindowId)
             .ok_or_else(|| cdp_policy::unsupported("Browser.createWindow"))?;
+        if let Ok(Some(scope)) = self.scope()
+            && let Some(context_id) = scope.context_id.as_ref()
+        {
+            self.session.retain_profile_placement(
+                &scope.profile.browser_profile_id,
+                scope.connection_epoch,
+                context_id.clone(),
+                window,
+            );
+        }
         *opened = Some(window);
         Ok(window)
     }

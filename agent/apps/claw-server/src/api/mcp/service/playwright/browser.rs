@@ -294,16 +294,30 @@ async fn invoke_get_profile(
         .list_profiles()
         .await
         .map_err(|error| answer_error(method.name, error))?;
-    let previous = state.targets.get(session.id()).await;
-    if let Some(binding) = previous {
+    let saved = state.targets.get(session.id()).await;
+    let active_source = operation.view().target_source();
+    let active_binding = operation.view().binding().cloned();
+    // Report the frozen target this run actually executes against; label any selection changed
+    // mid-run separately under `nextRun` so scripts never mistake a queued change for the active
+    // view.
+    if active_source == Some(TargetSource::Explicit)
+        && let Some(binding) = active_binding
+    {
         let status = operation.view().status(&binding).await;
-        return Ok(json!({
+        let mut reply = json!({
             "bound": true,
             "binding": binding,
             "status": status,
-        }));
+        });
+        if saved.as_ref() != Some(&binding) {
+            reply["nextRun"] = match saved {
+                Some(next) => json!({ "bound": true, "binding": next }),
+                None => json!({ "bound": false, "directory": DEFAULT_PROFILE_DIRECTORY }),
+            };
+        }
+        return Ok(reply);
     }
-    let status = match (operation.view().target_source(), operation.view().binding()) {
+    let status = match (active_source, active_binding.as_ref()) {
         (Some(TargetSource::Default), Some(effective)) => operation.view().status(effective).await,
         _ => TargetStatus {
             profile: None,
@@ -315,10 +329,14 @@ async fn invoke_get_profile(
             )),
         },
     };
-    Ok(json!({
+    let mut reply = json!({
         "bound": false,
         "default": { "directory": DEFAULT_PROFILE_DIRECTORY, "status": status },
-    }))
+    });
+    if let Some(next) = saved {
+        reply["nextRun"] = json!({ "bound": true, "binding": next });
+    }
+    Ok(reply)
 }
 
 async fn invoke_select_profile(

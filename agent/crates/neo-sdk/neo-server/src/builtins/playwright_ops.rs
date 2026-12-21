@@ -27,7 +27,7 @@ use futures_util::future::BoxFuture;
 use neo_http::Settings;
 use neo_playwright::{
     Answer, ErrorCode as PlaywrightCode, FileAccess, Op, OpEnv, OpTarget, OverlayGuard,
-    PlaywrightError, Refusal, RunState, TimedOut, format_target_error, url_scheme,
+    PlaywrightError, Refusal, RunState, TimedOut, url_scheme,
 };
 use neo_trace::{DiagnosticCode, ErrorOwner};
 use serde::{Deserialize, Deserializer};
@@ -517,7 +517,7 @@ async fn shown_url<M>(op: &OpCtx<M>) -> Result<Option<String>, LeafError> {
         Err(CoreError::UnknownPage(_) | CoreError::UnknownPageShort(_)) => Ok(None),
         Err(CoreError::Target(target)) => Err(LeafError::definite(OperationError::neo(
             ErrorCode::UNSUPPORTED,
-            format_target_error(&target),
+            neo_playwright::format_target_error(&target),
         ))),
         Err(error) => Err(LeafError::definite(OperationError::neo(
             ErrorCode::CDP_ERROR,

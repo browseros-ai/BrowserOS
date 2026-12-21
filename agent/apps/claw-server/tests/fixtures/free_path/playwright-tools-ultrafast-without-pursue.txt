@@ -14,7 +14,7 @@ run is unavailable: the Playwright engine has not been started.
 - neo.openTabInWindow(windowId, url) → { tabId }. Find the new background tab by page.tabId in context.pages() on the next run.
 - neo.listProfiles() → { profiles }. Use browserProfileId for a saved profile and browserContextId for a loaded profile. Profiles need the Ultrafast plan and a browser that supports them; otherwise the call fails with nothing sent, and you tell the user that profile is unavailable.
 - neo.loadProfile(browserProfileId) → { profile }. The loaded profile.browserContextId expires on restart. Same plan and browser requirement as neo.listProfiles.
-- neo.getProfile() → { bound, binding?, status?, default? }. Inspect the active profile or window selection for this task (defaults to the original Default profile). Same plan and browser requirement as neo.listProfiles.
+- neo.getProfile() → { bound, binding?, status?, default?, nextRun? }. Inspect this run's active profile or window target (defaults to the original Default profile); nextRun appears when neo.selectProfile or neo.clearProfile queued a change for the next run. Same plan and browser requirement as neo.listProfiles.
 - neo.selectProfile({ browserProfileId?, name?, windowId?, strict? }) → { bound, binding, previous? }. Select a saved profile or window for later runs; pass windowId: null to clear only the window selection. Same plan and browser requirement as neo.listProfiles.
 - neo.clearProfile() → { bound, directory }. Clear this task's saved profile or window selection so later runs return to the original Default profile.
 - neo.recentHistory({ maxResults? }) → { entries }. Read recent browsing history.

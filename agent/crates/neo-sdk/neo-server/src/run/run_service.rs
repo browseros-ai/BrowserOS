@@ -6,9 +6,10 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use std::{future, io, mem};
+use std::future::{self, Future};
+use std::{io, mem};
 
-use browseros_core::{BrowserView, TabId};
+use browseros_core::{BrowserView, CoreError, TabId};
 use neo_http::Settings;
 use neo_playwright::RunState;
 use neo_telemetry::{RunFacts, RunSpan, Telemetry, TraceContext};
@@ -276,24 +277,76 @@ impl RunService {
             timeout,
             meta,
         } = request;
-        let Some(view) = self.browser.capture_view(&meta.target, meta.withheld).await else {
-            let error = OperationError::neo(
-                ErrorCode::BROWSER_UNAVAILABLE,
-                "the browser is not connected yet; retry in a few seconds",
-            );
-            let would_be = RunScope::would_be(setting, meta.task_id.as_ref());
-            ticket.release(self.refuse_as(handle.id(), code, meta, &error, would_be));
-            return;
+        // Start one budget before profile capture and task inventory so slow CDP reads cannot
+        // stretch the run past `timeout` or issue writes after the deadline.
+        let deadline = Instant::now() + timeout.get();
+        let view = match self
+            .race_prestart(
+                deadline,
+                &handle,
+                self.browser.capture_view(&meta.target, meta.withheld),
+            )
+            .await
+        {
+            Ok(Some(view)) => view,
+            Ok(None) => {
+                let error = OperationError::neo(
+                    ErrorCode::BROWSER_UNAVAILABLE,
+                    "the browser is not connected yet; retry in a few seconds",
+                );
+                let would_be = RunScope::would_be(setting, meta.task_id.as_ref());
+                ticket.release(self.refuse_as(handle.id(), code, meta, &error, would_be));
+                return;
+            }
+            Err(reason) => {
+                let would_be = RunScope::would_be(setting, meta.task_id.as_ref());
+                let reply =
+                    RunReply::stopped_before_start(handle.id(), reason).with_tabs_scope(would_be);
+                ticket.release(self.record_refused(code, meta, reply));
+                return;
+            }
         };
         // The book must hold what it held before a restart of Neo's server before a task's page
         // is chosen: otherwise the task's first run after it would open a fresh tab beside its
-        // own. Bounded by the restore's listing budget.
-        if let Some(holders) = &self.holders {
-            holders.ready().await;
+        // own. Bounded by the run budget and the restore's listing budget.
+        if let Some(holders) = &self.holders
+            && let Err(reason) = self.race_prestart(deadline, &handle, holders.ready()).await
+        {
+            let would_be = RunScope::would_be(setting, meta.task_id.as_ref());
+            let reply =
+                RunReply::stopped_before_start(handle.id(), reason).with_tabs_scope(would_be);
+            ticket.release(self.record_refused(code, meta, reply));
+            return;
         }
-        let page = self
-            .default_page_in_view(meta.task_id.as_ref(), &view.view)
-            .await;
+        let page = match self
+            .race_prestart(
+                deadline,
+                &handle,
+                self.default_page_in_view(meta.task_id.as_ref(), &view.view),
+            )
+            .await
+        {
+            Ok(Ok(page)) => page,
+            Ok(Err(error)) => {
+                let op_error = match error {
+                    CoreError::Target(target) => OperationError::neo(
+                        ErrorCode::UNSUPPORTED,
+                        neo_playwright::format_target_error(&target),
+                    ),
+                    other => OperationError::neo(ErrorCode::CDP_ERROR, other),
+                };
+                let would_be = RunScope::would_be(setting, meta.task_id.as_ref());
+                ticket.release(self.refuse_as(handle.id(), code, meta, &op_error, would_be));
+                return;
+            }
+            Err(reason) => {
+                let would_be = RunScope::would_be(setting, meta.task_id.as_ref());
+                let reply =
+                    RunReply::stopped_before_start(handle.id(), reason).with_tabs_scope(would_be);
+                ticket.release(self.record_refused(code, meta, reply));
+                return;
+            }
+        };
         if let Some(page) = &page {
             // In use from now on, so the idle-tab janitor leaves it. Starting on a tab is no act:
             // the task's page is already this tab.
@@ -313,7 +366,7 @@ impl RunService {
                 task_id: meta.task_id,
                 host_data: meta.host_data.map(HostData::into_value),
                 view,
-                deadline: Instant::now() + timeout.get(),
+                deadline,
                 default_page: page.clone(),
                 tabs_scope: setting,
                 access: meta.access,
@@ -481,6 +534,25 @@ impl RunService {
         }
     }
 
+    /// Races pre-start capture or inventory against the run's deadline, shutdown, and caller drop.
+    async fn race_prestart<F, T>(
+        &self,
+        deadline: Instant,
+        handle: &RunHandle,
+        work: F,
+    ) -> Result<T, StopReason>
+    where
+        F: Future<Output = T>,
+    {
+        tokio::select! {
+            biased;
+            () = time::sleep_until(deadline) => Err(StopReason::Deadline),
+            () = self.shutdown.cancelled() => Err(StopReason::Shutdown),
+            () = handle.orphaned() => Err(StopReason::CallerLeft),
+            value = work => Ok(value),
+        }
+    }
+
     /// Stops the run on the first of its deadline, shutdown and its callers leaving, then
     /// never resolves: the script's end ends the race.
     async fn stop_when_due(&self, run: &RunCtx, handle: &RunHandle) -> Infallible {
@@ -516,37 +588,40 @@ impl RunService {
     }
 
     /// Resolves the task's built-in `page` within `view`: unbound views keep the memory-only fast
-    /// path, while profile-scoped views skip tabs outside the captured profile so switching
-    /// profiles does not reuse a previous profile's tab.
+    /// path, while profile-scoped views skip tabs outside the captured profile and propagate live
+    /// inventory errors instead of treating a failed listing as an absent task tab.
     async fn default_page_in_view(
         &self,
         task: Option<&TaskId>,
         view: &BrowserView,
-    ) -> Option<PageRef> {
-        let task = task?;
+    ) -> Result<Option<PageRef>, CoreError> {
+        let Some(task) = task else {
+            return Ok(None);
+        };
         match view.scope() {
-            Ok(None) => self.default_page(Some(task)),
-            Err(_) => None,
+            Ok(None) => Ok(self.default_page(Some(task))),
+            Err(_) => Ok(None),
             Ok(Some(_)) => {
                 // Skip the CDP listing when the task holds no open tab at all.
                 if !matches!(self.tabs.task_page(task), TaskPage::Tab(_)) {
-                    return None;
+                    return Ok(None);
                 }
                 let admitted: HashSet<TabId> = view
                     .list_pages()
-                    .await
-                    .ok()?
+                    .await?
                     .pages
                     .into_iter()
                     .map(|page| page.tab_id)
                     .collect();
-                match self
-                    .tabs
-                    .task_page_matching(task, |tab| admitted.contains(&tab))
-                {
-                    TaskPage::Tab(page) => Some(page),
-                    TaskPage::NoTab | TaskPage::Unknown => None,
-                }
+                Ok(
+                    match self
+                        .tabs
+                        .task_page_matching(task, |tab| admitted.contains(&tab))
+                    {
+                        TaskPage::Tab(page) => Some(page),
+                        TaskPage::NoTab | TaskPage::Unknown => None,
+                    },
+                )
             }
         }
     }
