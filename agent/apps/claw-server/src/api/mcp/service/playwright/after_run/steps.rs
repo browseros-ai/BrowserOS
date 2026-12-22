@@ -1678,11 +1678,7 @@ mod tests {
                 "/catalog/q-nested",
                 "check &filters[user][email]=rosebud",
             ),
-            (
-                "page.goto",
-                "/catalog/q-repeated",
-                "check &token[]=rosebud",
-            ),
+            ("page.goto", "/catalog/q-repeated", "check &token[]=rosebud"),
             (
                 "page.goto",
                 "/catalog/q-encoded-bracket",

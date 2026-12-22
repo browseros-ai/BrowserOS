@@ -1723,6 +1723,9 @@ mod tests {
                 Some("check [removed]"),
             ),
             ("check &token[]=rosebud", Some("check [removed]")),
+            ("check &-=rosebud", Some("check [removed]")),
+            ("check #.=rosebud", Some("check [removed]")),
+            ("check &..-=rosebud", Some("check [removed]")),
             (
                 "check %26filters%5Bname%5D%3Drosebud",
                 Some("check [removed]"),
