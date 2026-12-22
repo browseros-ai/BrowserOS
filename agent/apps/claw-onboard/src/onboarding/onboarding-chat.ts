@@ -26,12 +26,30 @@ import type {
   BrowserOSStartImportRequest,
 } from './browseros-onboarding-api'
 import {
+  COMBINE_ITEMS,
+  type CombinableSource,
+  type CombineItem,
+  type CombineLimits,
+  type CombineMemory,
+  type CombineRow,
+  type CombineRun,
+  type CombineSelection,
+  combinableSources,
+  combineSupportFor,
+  planCombine,
+  readCombineRejection,
+  readCombineRun,
+  recallCombine,
+  selectionForRun,
+} from './import-combine'
+import {
   browserShortName,
   type ClientPlatform,
   defaultImportItemsForSource,
   type ImportChip,
   importChipsFor,
   importDoneLine,
+  importItemLabel,
   includesLogins,
   needsMacKeychainPermission,
   offeredSource,
@@ -50,6 +68,15 @@ export interface ChatChoices {
   items: BrowserOSImportItem[] | null
   /** Set on the import click, so the person's reply shows before native answers. */
   importRequested: boolean
+  /** Non-null: combine mode is on. Null: one-profile mode. */
+  combine: CombineSelection | null
+  /** Ticks made in combine mode, kept aside across mode switches for this page. */
+  savedCombine?: CombineSelection | null
+  /** neo asked about managed profiles and waits for a reply. */
+  managedAsk: boolean
+  cancelRequested: boolean
+  /** Snapshot whose error is hidden because the user switched mode while it was current. */
+  hiddenErrorOf: BrowserOSOnboardingState | null
 }
 
 export const initialChatChoices: ChatChoices = {
@@ -57,6 +84,22 @@ export const initialChatChoices: ChatChoices = {
   sourceId: null,
   items: null,
   importRequested: false,
+  combine: null,
+  managedAsk: false,
+  cancelRequested: false,
+  hiddenErrorOf: null,
+}
+
+export function createInitialChatChoices(
+  memory: CombineMemory | null,
+): ChatChoices {
+  const recalled = recallCombine(memory)
+  if (!recalled) return initialChatChoices
+  return {
+    ...initialChatChoices,
+    step: 'logins',
+    combine: recalled,
+  }
 }
 
 export type ChatChoicesEvent =
@@ -69,6 +112,32 @@ export type ChatChoicesEvent =
       item: BrowserOSImportItem
     }
   | { type: 'importRequested' }
+  | {
+      type: 'enterCombine'
+      preselect: string | null
+      state: BrowserOSOnboardingState
+    }
+  | { type: 'leaveCombine'; state: BrowserOSOnboardingState }
+  | { type: 'toggleCombineSource'; sourceId: string }
+  | { type: 'toggleCombineItem'; item: CombineItem; limits?: CombineLimits }
+  | { type: 'adoptRun'; run: CombineRun }
+  | { type: 'combineStarted' }
+  | { type: 'askManaged' }
+  | { type: 'declineManaged'; sourceIds: readonly string[] }
+  | { type: 'cancelRequested' }
+
+function preselectedCombine(
+  state: BrowserOSOnboardingState,
+  preselect: string | null,
+): CombineSelection {
+  if (!preselect) return { sourceIds: [], items: null }
+  const support = combineSupportFor(state)
+  if (support.kind === 'unsupported') return { sourceIds: [], items: null }
+  const match = combinableSources(state, support.limits).find(
+    (entry) => entry.source.id === preselect && !entry.managed,
+  )
+  return { sourceIds: match ? [match.source.id] : [], items: null }
+}
 
 export function chatChoicesReducer(
   choices: ChatChoices,
@@ -91,7 +160,101 @@ export function chatChoicesReducer(
     }
     case 'importRequested':
       return { ...choices, importRequested: true }
+    case 'enterCombine': {
+      const combine =
+        choices.combine ??
+        choices.savedCombine ??
+        preselectedCombine(event.state, event.preselect)
+      return {
+        ...choices,
+        step: 'logins',
+        importRequested: false,
+        combine,
+        savedCombine: null,
+        managedAsk: false,
+        hiddenErrorOf: event.state,
+      }
+    }
+    case 'leaveCombine':
+      return {
+        ...choices,
+        combine: null,
+        savedCombine: choices.combine ?? choices.savedCombine ?? null,
+        managedAsk: false,
+        hiddenErrorOf: event.state,
+      }
+    case 'toggleCombineSource': {
+      if (!choices.combine) return choices
+      const has = choices.combine.sourceIds.includes(event.sourceId)
+      const sourceIds = has
+        ? choices.combine.sourceIds.filter((id) => id !== event.sourceId)
+        : [...choices.combine.sourceIds, event.sourceId]
+      return {
+        ...choices,
+        combine: { ...choices.combine, sourceIds },
+        managedAsk: false,
+      }
+    }
+    case 'toggleCombineItem': {
+      if (!choices.combine) return choices
+      const allowed: readonly CombineItem[] = event.limits
+        ? COMBINE_ITEMS.filter((item) => event.limits?.items.includes(item))
+        : COMBINE_ITEMS
+      const current =
+        choices.combine.items === null
+          ? allowed
+          : choices.combine.items.filter((item) => allowed.includes(item))
+      const nextSet = new Set<CombineItem>(current)
+      if (nextSet.has(event.item)) {
+        nextSet.delete(event.item)
+      } else if (allowed.includes(event.item)) {
+        nextSet.add(event.item)
+      }
+      const items = COMBINE_ITEMS.filter((item) => nextSet.has(item))
+      return {
+        ...choices,
+        combine: { ...choices.combine, items },
+        managedAsk: false,
+      }
+    }
+    case 'adoptRun':
+      if (choices.combine !== null && choices.step === 'logins') return choices
+      return {
+        ...choices,
+        step: 'logins',
+        combine: choices.combine ?? selectionForRun(event.run),
+      }
+    case 'combineStarted':
+      return { ...choices, cancelRequested: false, managedAsk: false }
+    case 'askManaged':
+      return { ...choices, managedAsk: true }
+    case 'declineManaged': {
+      if (!choices.combine) {
+        return choices.managedAsk ? { ...choices, managedAsk: false } : choices
+      }
+      const removed = new Set(event.sourceIds)
+      return {
+        ...choices,
+        combine: {
+          ...choices.combine,
+          sourceIds: choices.combine.sourceIds.filter((id) => !removed.has(id)),
+        },
+        managedAsk: false,
+      }
+    }
+    case 'cancelRequested':
+      return { ...choices, cancelRequested: true }
   }
+}
+
+/** Strips a snapshot's error after a mode switch made while that snapshot was current. */
+export function visibleChatState(
+  state: BrowserOSOnboardingState,
+  choices: ChatChoices,
+): BrowserOSOnboardingState {
+  return state === choices.hiddenErrorOf
+    ? { ...state, error: undefined }
+    : state
 }
 
 function selectedSourceFor(
@@ -122,6 +285,7 @@ export type ChatBubble =
       chips: Array<ImportChip & { on: boolean }>
       editable: boolean
     }
+  | { id: string; kind: 'combine'; rows: CombineRow[] }
   | { id: string; kind: 'keychain' }
   | { id: string; kind: 'progress'; text: string; value: number }
   | { id: string; kind: 'working'; text: string }
@@ -141,6 +305,25 @@ export type ChatAction =
   | 'import'
   | 'refresh'
   | 'retrySetup'
+  | 'cancelImport'
+  | 'retryImport'
+  | 'chooseAgain'
+  | 'confirmManaged'
+  | 'declineManaged'
+  | 'continue'
+
+export interface DockCombineOption {
+  id: string
+  label: string
+  managed: boolean
+  ticked: boolean
+}
+
+export interface DockCombineMenu {
+  active: boolean
+  options: DockCombineOption[]
+  max: number
+}
 
 export type DockItem =
   | {
@@ -155,6 +338,7 @@ export type DockItem =
       kind: 'profile'
       sources: readonly BrowserOSImportSource[]
       selectedId: string
+      combine?: DockCombineMenu
     }
 
 export interface OnboardingChat {
@@ -327,9 +511,33 @@ function addLogins(turns: ChatTurn[], input: OnboardingChatInput): DockItem[] {
     addImportResult(turns, state, outcome, items)
   }
   if (locked) return []
+  const support = combineSupportFor(state)
+  const combinable =
+    support.kind === 'unsupported'
+      ? []
+      : combinableSources(state, support.limits)
+  const profileItem: Extract<DockItem, { kind: 'profile' }> = {
+    kind: 'profile',
+    sources: state.sources,
+    selectedId: source.id,
+    ...(support.kind !== 'unsupported' && combinable.length >= 2
+      ? {
+          combine: {
+            active: false,
+            options: combinable.map((entry) => ({
+              id: entry.source.id,
+              label: entry.label,
+              managed: entry.managed,
+              ticked: false,
+            })),
+            max: support.limits.maxEntries,
+          },
+        }
+      : {}),
+  }
   return [
     { kind: 'quiet', label: 'Not now', action: 'skip' },
-    { kind: 'profile', sources: state.sources, selectedId: source.id },
+    profileItem,
     {
       kind: 'primary',
       label: outcome === 'failed' ? 'Try again' : importLabel,
@@ -337,6 +545,305 @@ function addLogins(turns: ChatTurn[], input: OnboardingChatInput): DockItem[] {
       disabled: items.length === 0 || isDetecting,
     },
   ]
+}
+
+function formatSourceNames(sources: readonly CombinableSource[]): string {
+  const labels = sources.map((entry) => entry.label)
+  if (labels.length <= 1) return labels[0] ?? ''
+  if (labels.length === 2) return `${labels[0]} and ${labels[1]}`
+  return `${labels.slice(0, -1).join(', ')} and ${labels.at(-1)}`
+}
+
+function combineOutcomeLine(run: CombineRun): string {
+  switch (run.outcome) {
+    case 'succeeded':
+      return `Done. Bookmarks and history from ${run.rows.length} profiles are here.`
+    case 'partial':
+      return "Some things didn't come over."
+    case 'failed':
+      return "I couldn't bring them over."
+    case 'cancelled':
+      return 'Stopped.'
+    default:
+      return "I couldn't bring them over."
+  }
+}
+
+/** Combine run transcript built from the snapshot alone. */
+function addCombineRun(
+  turns: ChatTurn[],
+  state: BrowserOSOnboardingState,
+  choices: ChatChoices,
+  run: CombineRun,
+): DockItem[] {
+  pushYou(turns, 'you-start', 'Set me up')
+  const carried = new Set<string>()
+  for (const row of run.rows) {
+    for (const line of row.lines) {
+      carried.add(line.item)
+    }
+  }
+  const runItems = COMBINE_ITEMS.filter((item) => carried.has(item))
+  pushNeo(
+    turns,
+    {
+      id: 'logins-ask',
+      kind: 'text',
+      tone: 'display',
+      text: 'Want your Chrome things here?',
+    },
+    {
+      id: 'logins-chips',
+      kind: 'chips',
+      browser: `${run.rows.length} Chrome profiles`,
+      chips: runItems.map((item) => ({
+        item,
+        label: importItemLabel(item),
+        optional: false,
+        on: true,
+      })),
+      editable: false,
+    },
+  )
+  pushYou(turns, 'you-import', 'Bring them over')
+
+  if (run.phase === 'running') {
+    const settled = run.rows.filter(
+      (row) => row.status !== 'queued' && row.status !== 'importing',
+    ).length
+    pushNeo(
+      turns,
+      { id: 'combine-rows', kind: 'combine', rows: run.rows },
+      {
+        id: 'combine-progress',
+        kind: 'progress',
+        text: run.current
+          ? `Bringing them over… profile ${run.current.index + 1} of ${run.rows.length}`
+          : 'Bringing them over…',
+        value: run.rows.length > 0 ? Math.min(1, settled / run.rows.length) : 0,
+      },
+    )
+    return [
+      {
+        kind: 'secondary',
+        label: choices.cancelRequested ? 'Stopping…' : 'Stop',
+        action: 'cancelImport',
+        disabled: choices.cancelRequested,
+      },
+    ]
+  }
+
+  const bubbles: ChatBubble[] = [
+    { id: 'combine-rows', kind: 'combine', rows: run.rows },
+    { id: 'combine-outcome', kind: 'text', text: combineOutcomeLine(run) },
+  ]
+  const rejection = readCombineRejection(state)
+  if (rejection) {
+    bubbles.push({
+      id: 'combine-rejection',
+      kind: 'text',
+      tone: 'quiet',
+      text: rejection.text,
+    })
+  }
+  if (run.keptAnything && run.outcome !== 'succeeded') {
+    bubbles.push({
+      id: 'combine-kept',
+      kind: 'text',
+      tone: 'quiet',
+      text: 'What I already brought stays.',
+    })
+  }
+  bubbles.push(
+    {
+      id: 'combine-nothing-removed',
+      kind: 'text',
+      tone: 'quiet',
+      text: 'Nothing here was removed or replaced.',
+    },
+    {
+      id: 'combine-passwords-note',
+      kind: 'text',
+      tone: 'quiet',
+      text: "Passwords and signed-in sites weren't copied. After setup, your cockpit shows you how to bring saved passwords in with Password Manager.",
+    },
+  )
+  pushNeo(turns, ...bubbles)
+
+  const dock: DockItem[] = []
+  if (run.canChooseAgain) {
+    dock.push({ kind: 'quiet', label: 'Choose again', action: 'chooseAgain' })
+  }
+  if (run.canRetry) {
+    dock.push({ kind: 'secondary', label: 'Try again', action: 'retryImport' })
+  }
+  dock.push({ kind: 'primary', label: 'Continue', action: 'continue' })
+  return dock
+}
+
+function combinePickerNoticeBubbles(
+  plan: ReturnType<typeof planCombine>,
+  support: ReturnType<typeof combineSupportFor>,
+  chosenItems: readonly CombineItem[],
+  rejection: ReturnType<typeof readCombineRejection>,
+): ChatBubble[] {
+  const bubbles: ChatBubble[] = [
+    {
+      id: 'combine-notice',
+      kind: 'text',
+      tone: 'quiet',
+      text: "I'll bring bookmarks and history from each one. Passwords and signed-in sites stay behind, so an account saved in two profiles never gets mixed up.",
+    },
+  ]
+  if (plan.sources.length >= 2 && chosenItems.includes('bookmarks')) {
+    bubbles.push({
+      id: 'combine-order',
+      kind: 'text',
+      tone: 'quiet',
+      text: "I'll go in the order shown. Bookmarks from the first profile that has any become your bar if it's empty; the rest get a folder per profile.",
+    })
+  }
+  if (!plan.ok && plan.reason === 'profile-has-nothing') {
+    const plural = plan.without.length > 1
+    bubbles.push({
+      id: 'combine-profile-empty',
+      kind: 'text',
+      tone: 'quiet',
+      text: `${formatSourceNames(plan.without)} ${plural ? 'have' : 'has'} none of the selected data. Untick ${plural ? 'them' : 'it'}.`,
+    })
+  }
+  if (support.kind === 'closed') {
+    bubbles.push({
+      id: 'combine-closed',
+      kind: 'text',
+      tone: 'quiet',
+      text: "An import already ran in this setup, so profiles can't be combined now.",
+    })
+  }
+  if (support.kind === 'unsupported') {
+    bubbles.push({
+      id: 'combine-unsupported',
+      kind: 'text',
+      tone: 'quiet',
+      text: "This version of the browser can't combine profiles. Switch to One profile to import.",
+    })
+  }
+  if (
+    rejection &&
+    !(support.kind === 'unsupported' && rejection.kind === 'unsupported') &&
+    !(support.kind === 'closed' && rejection.kind === 'closed')
+  ) {
+    bubbles.push({
+      id: 'combine-rejection',
+      kind: 'text',
+      tone: 'quiet',
+      text: rejection.text,
+    })
+  }
+  return bubbles
+}
+
+/** Combine picker transcript and dock while combine mode is active. */
+function addCombinePicker(
+  turns: ChatTurn[],
+  input: OnboardingChatInput,
+  selection: CombineSelection,
+): DockItem[] {
+  const { state, choices } = input
+  pushYou(turns, 'you-start', 'Set me up')
+
+  const support = combineSupportFor(state)
+  const limitsItems: CombineItem[] =
+    support.kind === 'unsupported' ? [...COMBINE_ITEMS] : support.limits.items
+  const combinable =
+    support.kind === 'unsupported'
+      ? []
+      : combinableSources(state, support.limits)
+  const plan = planCombine(state, selection, { managedConfirmed: false })
+  const chosenSet = new Set<CombineItem>(
+    selection.items === null ? limitsItems : selection.items,
+  )
+  const chosenItems = limitsItems.filter((item) => chosenSet.has(item))
+  const setupActive = isSetupActive(state)
+  const askingManaged =
+    choices.managedAsk && !plan.ok && plan.reason === 'managed-unconfirmed'
+  const locked = Boolean(choices.exitReply) || setupActive || askingManaged
+  const rejection = readCombineRejection(state)
+
+  pushNeo(
+    turns,
+    {
+      id: 'logins-ask',
+      kind: 'text',
+      tone: 'display',
+      text: 'Want your Chrome things here?',
+    },
+    {
+      id: 'logins-chips',
+      kind: 'chips',
+      browser:
+        plan.sources.length >= 2
+          ? `${plan.sources.length} Chrome profiles`
+          : 'the Chrome profiles you pick',
+      chips: limitsItems.map((item) => ({
+        item,
+        label: importItemLabel(item),
+        optional: false,
+        on: chosenItems.includes(item),
+      })),
+      editable: !locked,
+    },
+    ...combinePickerNoticeBubbles(plan, support, chosenItems, rejection),
+  )
+
+  if (askingManaged) {
+    const plural = plan.managed.length > 1
+    pushNeo(turns, {
+      id: 'combine-managed-ask',
+      kind: 'text',
+      text: `${formatSourceNames(plan.managed)} ${plural ? 'are' : 'is'} managed by an organization. Bring ${plural ? 'their' : 'its'} bookmarks and history too?`,
+    })
+    if (choices.exitReply || setupActive) return []
+    return [
+      { kind: 'secondary', label: 'Leave it out', action: 'declineManaged' },
+      { kind: 'primary', label: 'Bring it too', action: 'confirmManaged' },
+    ]
+  }
+
+  if (choices.exitReply || setupActive) return []
+
+  const ticked = new Set(selection.sourceIds)
+  const canSubmit =
+    (plan.ok || (!plan.ok && plan.reason === 'managed-unconfirmed')) &&
+    state.status !== 'detecting'
+  const dock: DockItem[] = [{ kind: 'quiet', label: 'Not now', action: 'skip' }]
+  if (rejection?.code === 'invalid_source') {
+    dock.push({ kind: 'quiet', label: 'Look again', action: 'refresh' })
+  }
+  dock.push(
+    {
+      kind: 'profile',
+      sources: state.sources,
+      selectedId: selectedSourceFor(state.sources, choices)?.id ?? '',
+      combine: {
+        active: true,
+        options: combinable.map((entry) => ({
+          id: entry.source.id,
+          label: entry.label,
+          managed: entry.managed,
+          ticked: ticked.has(entry.source.id),
+        })),
+        max: support.kind === 'unsupported' ? 0 : support.limits.maxEntries,
+      },
+    },
+    {
+      kind: 'primary',
+      label: 'Bring them over',
+      action: 'import',
+      disabled: !canSubmit,
+    },
+  )
+  return dock
 }
 
 /** Counts are Chromium's import categories; native reports no site counts. */
@@ -393,19 +900,32 @@ function addSetup(turns: ChatTurn[], state: BrowserOSOnboardingState) {
 export function buildOnboardingChat(
   input: OnboardingChatInput,
 ): OnboardingChat {
-  const { state, choices } = input
-  const setupActive = isSetupActive(state)
-  const onHi = choices.step === 'hi' && !choices.exitReply && !setupActive
+  const effectiveState = visibleChatState(input.state, input.choices)
+  const effectiveInput =
+    effectiveState === input.state ? input : { ...input, state: effectiveState }
+  const { choices } = effectiveInput
+  const run = readCombineRun(effectiveState)
+  const setupActive = isSetupActive(effectiveState)
+  const onHi =
+    choices.step === 'hi' && !run && !choices.exitReply && !setupActive
   const turns: ChatTurn[] = [
     { id: 'hi', from: 'neo', bubbles: HI_BUBBLES(onHi) },
   ]
   if (onHi) return { progress: 1, turns, dock: HI_DOCK }
 
-  let dock = choices.step === 'logins' ? addLogins(turns, input) : []
+  let dock: DockItem[]
+  if (run !== null) {
+    dock = addCombineRun(turns, effectiveState, choices, run)
+  } else if (choices.combine !== null) {
+    dock = addCombinePicker(turns, effectiveInput, choices.combine)
+  } else {
+    dock = choices.step === 'logins' ? addLogins(turns, effectiveInput) : []
+  }
+
   if (choices.exitReply) {
     pushYou(turns, 'you-exit', choices.exitReply)
     dock = []
   }
-  if (setupActive) dock = addSetup(turns, state)
+  if (setupActive) dock = addSetup(turns, effectiveState)
   return { progress: setupActive ? 3 : 2, turns, dock }
 }

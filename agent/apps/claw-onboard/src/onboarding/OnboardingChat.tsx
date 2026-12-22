@@ -19,14 +19,27 @@ import {
 } from './browseros-onboarding-bridge'
 import { ChatThread } from './components/ChatThread'
 import { ReplyDock } from './components/ReplyDock'
+import {
+  COMBINE_ITEMS,
+  type CombineItem,
+  type CombineMemory,
+  combineSupportFor,
+  planCombine,
+  readCombineRun,
+  rememberCombine,
+} from './import-combine'
 import { detectPlatform } from './import-selection'
 import {
   buildOnboardingChat,
   type ChatAction,
+  type ChatChoices,
+  type ChatChoicesEvent,
   chatChoicesReducer,
   chatImportRequest,
   chatSource,
-  initialChatChoices,
+  createInitialChatChoices,
+  type OnboardingChatInput,
+  visibleChatState,
 } from './onboarding-chat'
 import { useChatReveal } from './use-chat-reveal'
 
@@ -34,6 +47,42 @@ const initialOnboardingState: BrowserOSOnboardingState = {
   apiVersion: BROWSEROS_ONBOARDING_API_VERSION,
   status: 'idle',
   sources: [],
+}
+
+export type OnboardingChatBridge = Pick<
+  BrowserOSOnboardingBridge,
+  | 'cancelImport'
+  | 'complete'
+  | 'refreshSources'
+  | 'retryImport'
+  | 'retrySetup'
+  | 'startCombine'
+  | 'startImport'
+>
+
+function getSessionMemory(): CombineMemory | null {
+  if (typeof window === 'undefined') return null
+  try {
+    return window.sessionStorage
+  } catch {
+    return null
+  }
+}
+
+function isCombineItem(item: BrowserOSImportItem): item is CombineItem {
+  return (COMBINE_ITEMS as readonly string[]).includes(item)
+}
+
+/** Auto-continue fires only for a successful single import, never for a combine run. */
+export function shouldAutoContinueImport(
+  state: BrowserOSOnboardingState,
+  choices: ChatChoices,
+): boolean {
+  return (
+    choices.importRequested &&
+    state.status === 'succeeded' &&
+    readCombineRun(state) === null
+  )
 }
 
 /**
@@ -51,6 +100,119 @@ export function startImportFromClick(
   bridge.startImport(request)
 }
 
+export function handleChatAction(
+  action: ChatAction,
+  label: string,
+  input: OnboardingChatInput,
+  bridge: OnboardingChatBridge,
+  dispatch: (event: ChatChoicesEvent) => void,
+): void {
+  const effectiveState = visibleChatState(input.state, input.choices)
+  switch (action) {
+    case 'start':
+      dispatch({ type: 'start' })
+      return
+    case 'reconnect':
+    case 'skip':
+    case 'continue':
+      dispatch({ type: 'exit', reply: label })
+      bridge.complete()
+      return
+    case 'import': {
+      if (readCombineRun(effectiveState) !== null) return
+      if (input.choices.combine === null) {
+        const request = chatImportRequest({ ...input, state: effectiveState })
+        if (request) {
+          startImportFromClick(request, bridge, () =>
+            dispatch({ type: 'importRequested' }),
+          )
+        }
+        return
+      }
+      const plan = planCombine(effectiveState, input.choices.combine, {
+        managedConfirmed: false,
+      })
+      if (plan.ok) {
+        dispatch({ type: 'combineStarted' })
+        bridge.startCombine(plan.request)
+        return
+      }
+      if (plan.reason === 'managed-unconfirmed') {
+        dispatch({ type: 'askManaged' })
+      }
+      return
+    }
+    case 'confirmManaged': {
+      if (input.choices.combine === null) return
+      if (readCombineRun(effectiveState) !== null) return
+      const plan = planCombine(effectiveState, input.choices.combine, {
+        managedConfirmed: true,
+      })
+      if (plan.ok) {
+        dispatch({ type: 'combineStarted' })
+        bridge.startCombine(plan.request)
+      }
+      return
+    }
+    case 'declineManaged': {
+      if (input.choices.combine === null) return
+      const plan = planCombine(effectiveState, input.choices.combine, {
+        managedConfirmed: false,
+      })
+      const sourceIds =
+        !plan.ok && plan.reason === 'managed-unconfirmed'
+          ? plan.managed.map((entry) => entry.source.id)
+          : []
+      dispatch({ type: 'declineManaged', sourceIds })
+      return
+    }
+    case 'retryImport': {
+      const run = readCombineRun(effectiveState)
+      if (!run?.canRetry) return
+      dispatch({ type: 'combineStarted' })
+      bridge.retryImport()
+      return
+    }
+    case 'cancelImport': {
+      if (effectiveState.status !== 'importing') return
+      dispatch({ type: 'cancelRequested' })
+      bridge.cancelImport()
+      return
+    }
+    case 'chooseAgain': {
+      const run = readCombineRun(effectiveState)
+      if (!run?.canChooseAgain) return
+      bridge.refreshSources()
+      return
+    }
+    case 'refresh':
+      bridge.refreshSources()
+      return
+    case 'retrySetup':
+      bridge.retrySetup()
+      return
+  }
+}
+
+export function handleToggleChatItem(
+  item: BrowserOSImportItem,
+  input: OnboardingChatInput,
+  dispatch: (event: ChatChoicesEvent) => void,
+): void {
+  if (input.choices.combine !== null) {
+    if (!isCombineItem(item)) return
+    const support = combineSupportFor(input.state)
+    dispatch({
+      type: 'toggleCombineItem',
+      item,
+      limits: support.kind === 'unsupported' ? undefined : support.limits,
+    })
+    return
+  }
+  const source = chatSource(input)
+  if (source) dispatch({ type: 'toggleItem', source, item })
+}
+
 /** Long enough to read neo's "Done." line before the chat hands off. */
 const HANDOFF_AFTER_IMPORT_MS = 1500
 
@@ -64,10 +226,13 @@ const HANDOFF_AFTER_IMPORT_MS = 1500
 export function OnboardingChat() {
   const [bridge] = useState(createBrowserOSOnboardingBridge)
   const [state, setState] = useState(initialOnboardingState)
-  const [choices, dispatch] = useReducer(chatChoicesReducer, initialChatChoices)
+  const [choices, dispatch] = useReducer(chatChoicesReducer, undefined, () =>
+    createInitialChatChoices(getSessionMemory()),
+  )
   const [platform] = useState(detectPlatform)
   const didNotifyPageReady = useRef(false)
-  const input = { state, choices, platform }
+  const didAdoptRun = useRef(false)
+  const input: OnboardingChatInput = { state, choices, platform }
   const chat = buildOnboardingChat(input)
   const reveal = useChatReveal(chat.turns)
 
@@ -82,8 +247,19 @@ export function OnboardingChat() {
     return cleanup
   }, [bridge])
 
-  const importSucceeded =
-    choices.importRequested && state.status === 'succeeded'
+  useEffect(() => {
+    rememberCombine(getSessionMemory(), choices.combine)
+  }, [choices.combine])
+
+  useEffect(() => {
+    if (didAdoptRun.current) return
+    const run = readCombineRun(state)
+    if (!run) return
+    didAdoptRun.current = true
+    dispatch({ type: 'adoptRun', run })
+  }, [state])
+
+  const importSucceeded = shouldAutoContinueImport(state, choices)
   useEffect(() => {
     if (!importSucceeded) return
     // COMPLETE needs no gesture; the bridge latches it, so a repeat is a no-op.
@@ -95,36 +271,11 @@ export function OnboardingChat() {
   }, [bridge, importSucceeded])
 
   function onAction(action: ChatAction, label: string) {
-    switch (action) {
-      case 'start':
-        dispatch({ type: 'start' })
-        return
-      case 'reconnect':
-      case 'skip':
-        dispatch({ type: 'exit', reply: label })
-        bridge.complete()
-        return
-      case 'import': {
-        const request = chatImportRequest(input)
-        if (request) {
-          startImportFromClick(request, bridge, () =>
-            dispatch({ type: 'importRequested' }),
-          )
-        }
-        return
-      }
-      case 'refresh':
-        bridge.refreshSources()
-        return
-      case 'retrySetup':
-        bridge.retrySetup()
-        return
-    }
+    handleChatAction(action, label, input, bridge, dispatch)
   }
 
   function onToggleItem(item: BrowserOSImportItem) {
-    const source = chatSource(input)
-    if (source) dispatch({ type: 'toggleItem', source, item })
+    handleToggleChatItem(item, input, dispatch)
   }
 
   return (
@@ -143,6 +294,17 @@ export function OnboardingChat() {
             onAction={onAction}
             onPickSource={(sourceId) =>
               dispatch({ type: 'pickSource', sourceId })
+            }
+            onEnterCombine={() =>
+              dispatch({
+                type: 'enterCombine',
+                preselect: chatSource(input)?.id ?? null,
+                state,
+              })
+            }
+            onLeaveCombine={() => dispatch({ type: 'leaveCombine', state })}
+            onToggleCombineSource={(sourceId) =>
+              dispatch({ type: 'toggleCombineSource', sourceId })
             }
           />
         </div>

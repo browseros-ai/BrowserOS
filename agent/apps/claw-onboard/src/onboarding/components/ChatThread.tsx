@@ -8,6 +8,8 @@ import { Check, LoaderCircle, Plus } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { cn } from '@/lib/utils'
 import type { BrowserOSImportItem } from '../browseros-onboarding-api'
+import { COMBINE_ITEM_LINE_TEXT } from '../import-combine'
+import { importItemLabel } from '../import-selection'
 import type { ChatBubble, ChatTurn } from '../onboarding-chat'
 import type { ChatReveal } from '../use-chat-reveal'
 import { FlightScene } from './FlightScene'
@@ -207,6 +209,8 @@ function Bubble({ bubble, lead, onToggleItem }: BubbleProps) {
           onToggleItem={onToggleItem}
         />
       )
+    case 'combine':
+      return <CombineRows bubble={bubble} className={cn(corner)} />
     case 'keychain':
       return (
         // Paper rounds this bubble on every corner: it carries a picture.
@@ -305,6 +309,63 @@ function ImportChips({ bubble, className, onToggleItem }: ImportChipsProps) {
           </div>
         ))}
       </div>
+    </div>
+  )
+}
+
+interface CombineRowsProps {
+  bubble: Extract<ChatBubble, { kind: 'combine' }>
+  className?: string
+}
+
+function CombineRows({ bubble, className }: CombineRowsProps) {
+  return (
+    <div
+      className={cn(
+        BUBBLE,
+        className,
+        'flex w-[508px] max-w-full flex-col gap-3 py-3.5',
+      )}
+    >
+      <ul className="m-0 flex list-none flex-col gap-2.5 p-0">
+        {bubble.rows.map((row) => (
+          <li
+            key={row.sourceId}
+            className="flex flex-col gap-1 rounded-xl bg-card/70 px-3.5 py-2.5"
+          >
+            <div className="font-semibold text-[16px] text-ink-deep leading-[22px]">
+              {row.label}
+            </div>
+            {row.lines.length > 0 && (
+              <ul className="m-0 flex list-none flex-col gap-1 p-0">
+                {row.lines.map((line) => (
+                  <li
+                    key={line.item}
+                    className="flex items-baseline justify-between gap-3 text-[14px] leading-[20px]"
+                  >
+                    <span className="font-medium text-ink-2">
+                      {importItemLabel(line.item)}
+                    </span>
+                    <span
+                      className={cn(
+                        'text-right',
+                        line.kind === 'copied'
+                          ? 'font-medium text-ink-deep'
+                          : line.kind === 'unreadable' ||
+                              line.kind === 'kept-part'
+                            ? 'text-ink-2'
+                            : 'text-ink-3',
+                      )}
+                    >
+                      {COMBINE_ITEM_LINE_TEXT[line.kind]}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </li>
+        ))}
+      </ul>
     </div>
   )
 }
