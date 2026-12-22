@@ -100,7 +100,7 @@ pub(crate) struct RunServiceParts {
 
 /// Result of the pre-start budget phase before a run enters the trace.
 enum Prestart {
-    Ready(RunView, Option<PageRef>),
+    Ready(Box<RunView>, Option<PageRef>),
     Refused(OperationError),
     Stopped(StopReason),
 }
@@ -288,7 +288,7 @@ impl RunService {
         // stretch the run past `timeout` or issue writes after the deadline.
         let deadline = Instant::now() + timeout.get();
         let (view, page) = match self.prepare(deadline, &handle, &meta).await {
-            Prestart::Ready(view, page) => (view, page),
+            Prestart::Ready(view, page) => (*view, page),
             Prestart::Refused(error) => {
                 let would_be = RunScope::would_be(setting, meta.task_id.as_ref());
                 ticket.release(self.refuse_as(handle.id(), code, meta, &error, would_be));
@@ -427,7 +427,7 @@ impl RunService {
                 self.tabs.touched(page, seen);
             }
         }
-        Prestart::Ready(view, page)
+        Prestart::Ready(Box::new(view), page)
     }
 
     /// Builds the caller's final reply and settles the run's snapshot baselines and delta tips

@@ -907,6 +907,25 @@ impl SyntheticCdp {
             .fail_next_update_tab_group = group_id.map(str::to_owned);
     }
 
+    fn move_group(&self, group_id: &str, dest_window_id: i64) {
+        let mut world = self
+            .world
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(group) = world
+            .groups
+            .iter_mut()
+            .find(|group| group.group_id == group_id)
+        {
+            group.window_id = dest_window_id;
+        }
+        for tab in &mut world.tabs {
+            if tab.group_id.as_deref() == Some(group_id) {
+                tab.window_id = dest_window_id;
+            }
+        }
+    }
+
     async fn wait_for_group_with_tab(&self, tab_id: i64) -> Option<SyntheticGroup> {
         for _ in 0..120 {
             let found = {
@@ -4047,5 +4066,178 @@ async fn pending_rename_stays_inside_strict_window_pin_and_retries_when_authoriz
     );
 
     harness.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn dragged_group_receives_zero_writes_from_original_strict_pin_and_keeps_controls()
+-> anyhow::Result<()> {
+    for moved in [true, false] {
+        let world = World::new(
+            vec![profile("prof-default", "Personal", "Default", true)],
+            vec![
+                normal_window(10, "prof-default", Some("Default"), true),
+                normal_window(11, "prof-default", Some("Default"), false),
+            ],
+            vec![
+                tab(
+                    101,
+                    10,
+                    Some("prof-default"),
+                    Some("Default"),
+                    "https://win10.synthetic.test/",
+                ),
+                tab(
+                    111,
+                    11,
+                    Some("prof-default"),
+                    Some("Default"),
+                    "https://win11.synthetic.test/",
+                ),
+            ],
+        );
+        let harness = DesktopHarness::start(world, true).await?;
+        let session = harness
+            .connect(if moved {
+                "test-drag-retry-moved"
+            } else {
+                "test-drag-retry-stationary"
+            })
+            .await?;
+
+        let pin10 = harness
+            .run(
+                &session,
+                "return await neo.selectProfile({ windowId: 10, strict: true });",
+            )
+            .await?;
+        assert_ne!(pin10["isError"], true, "{pin10}");
+        let first_tab = DesktopHarness::run_json(
+            &harness
+                .run(
+                    &session,
+                    "const t = await neo.createTask('First label'); return (await t.newPage()).tabId;",
+                )
+                .await?,
+        )
+        .as_i64()
+        .unwrap_or(0);
+        let original = harness
+            .cdp
+            .wait_for_group_with_tab(first_tab)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("initial group in window 10 missing"))?;
+        assert_eq!(original.window_id, 10);
+        assert!(original.title.contains("first-label"), "{}", original.title);
+
+        if moved {
+            harness.cdp.move_group(&original.group_id, 11);
+        }
+
+        let repin10 = harness
+            .run(
+                &session,
+                "return await neo.selectProfile({ windowId: 10, strict: true });",
+            )
+            .await?;
+        assert_ne!(repin10["isError"], true, "{repin10}");
+        harness.cdp.clear_calls();
+
+        // Single run creates a new named task and opens two pages in window 10.
+        let batch = harness
+            .run(
+                &session,
+                r#"
+                const t = await neo.createTask("Ten only");
+                const windows = (await neo.listWindows()).windows.map(w => w.windowId);
+                const groups = (await neo.listTabGroups()).groups.map(g => g.groupId);
+                const a = await t.newPage();
+                const b = await t.newPage();
+                return { windows, groups, tabs: [a.tabId, b.tabId] };
+                "#,
+            )
+            .await?;
+        assert_ne!(batch["isError"], true, "{batch}");
+        let val = DesktopHarness::run_json(&batch);
+        assert_eq!(val["windows"], json!([10]));
+        let tab_a = val["tabs"][0].as_i64().unwrap_or(0);
+        let tab_b = val["tabs"][1].as_i64().unwrap_or(0);
+        let group_a = harness
+            .cdp
+            .wait_for_group_with_tab(tab_a)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("tab A was not grouped (moved={moved})"))?;
+        let group_b = harness
+            .cdp
+            .wait_for_group_with_tab(tab_b)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("tab B was not grouped (moved={moved})"))?;
+        assert_eq!(group_a.group_id, group_b.group_id);
+        assert_eq!(group_a.window_id, 10);
+        assert!(group_a.title.contains("ten-only"), "{}", group_a.title);
+
+        let writes: Vec<_> = harness
+            .cdp
+            .calls("Browser.updateTabGroup")
+            .into_iter()
+            .chain(harness.cdp.calls("Browser.addTabsToGroup"))
+            .chain(harness.cdp.calls("Browser.createTabGroup"))
+            .collect();
+        let current_original = harness
+            .cdp
+            .groups()
+            .into_iter()
+            .find(|g| g.group_id == original.group_id)
+            .ok_or_else(|| anyhow::anyhow!("original group vanished"))?;
+        if moved {
+            assert_ne!(group_a.group_id, original.group_id);
+            assert!(
+                current_original.title.contains("first-label")
+                    && !current_original.title.contains("ten-only"),
+                "moved group in window 11 was renamed by strict pin 10: {}",
+                current_original.title
+            );
+            assert!(
+                !writes
+                    .iter()
+                    .any(|call| call.params["groupId"].as_str() == Some(original.group_id.as_str())),
+                "strict pin 10 wrote to moved group {}: {writes:?}",
+                original.group_id
+            );
+
+            // Once authorized in window 11, naming retitles the moved group using current placement.
+            let pin11 = harness
+                .run(
+                    &session,
+                    "return await neo.selectProfile({ windowId: 11, strict: true });",
+                )
+                .await?;
+            assert_ne!(pin11["isError"], true, "{pin11}");
+            let rename11 = harness
+                .run(&session, "return (await neo.createTask('Eleven now')).id;")
+                .await?;
+            assert_ne!(rename11["isError"], true, "{rename11}");
+            let after11 = harness
+                .cdp
+                .groups()
+                .into_iter()
+                .find(|g| g.group_id == original.group_id)
+                .ok_or_else(|| anyhow::anyhow!("moved group missing after pin 11 rename"))?;
+            assert!(
+                after11.title.contains("eleven-now"),
+                "moved group was not retitled once authorized in window 11: {}",
+                after11.title
+            );
+        } else {
+            assert_eq!(group_a.group_id, original.group_id);
+            assert!(
+                current_original.title.contains("ten-only"),
+                "stationary control was not retitled: {}",
+                current_original.title
+            );
+        }
+
+        harness.shutdown().await;
+    }
     Ok(())
 }

@@ -24,7 +24,10 @@ use browseros_mcp::{
 use futures_util::future::BoxFuture;
 use rmcp::model::ContentBlock;
 use serde_json::{Value, json};
-use std::sync::{Arc, LazyLock};
+use std::{
+    collections::HashSet,
+    sync::{Arc, LazyLock},
+};
 use tokio::{task::JoinHandle, time::timeout};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
@@ -277,7 +280,7 @@ pub(crate) async fn run_tab_group_work(call: ToolCall, created: Option<CreatedPa
         &identity.ownership_key,
         operation_cancel.child_token(),
         call.output_files.clone(),
-        None,
+        TitleSyncTarget::Unbound,
     )
     .await;
     expand_agent_tab_group_unlocked(
@@ -492,7 +495,7 @@ async fn ensure_captured_tab_group(
             &identity.ownership_key,
             cancel.child_token(),
             call.output_files.clone(),
-            effective_profile_id.as_ref().map(|id| (id, pin)),
+            TitleSyncTarget::DestinationGroup(&group_id, effective_profile_id.as_ref()),
         )
         .await;
         if group.collapsed && !group.borrowed {
@@ -611,12 +614,14 @@ async fn ensure_captured_tab_group(
         .await;
         if desired_title != title {
             if let Some(profile_id) = effective_profile_id.as_ref() {
+                let only = HashSet::from([group_id.clone()]);
                 ownership
                     .set_desired_group_title_in_scope(
                         identity.ownership_key.clone(),
                         desired_title,
                         profile_id,
                         pin,
+                        Some(&only),
                     )
                     .await;
                 sync_pending_group_title_unlocked(
@@ -626,7 +631,7 @@ async fn ensure_captured_tab_group(
                     &identity.ownership_key,
                     cancel.child_token(),
                     call.output_files.clone(),
-                    Some((profile_id, pin)),
+                    TitleSyncTarget::DestinationGroup(&group_id, Some(profile_id)),
                 )
                 .await;
             } else {
@@ -640,7 +645,7 @@ async fn ensure_captured_tab_group(
                     &identity.ownership_key,
                     cancel.child_token(),
                     call.output_files.clone(),
-                    None,
+                    TitleSyncTarget::Unbound,
                 )
                 .await;
             }
@@ -822,7 +827,7 @@ async fn ensure_agent_tab_group_unlocked(
             &identity.ownership_key,
             operation_cancel.child_token(),
             call.output_files.clone(),
-            None,
+            TitleSyncTarget::Unbound,
         )
         .await;
     }
@@ -1046,9 +1051,22 @@ pub async fn apply_agent_tab_group_title(
         key,
         cancel,
         browseros_mcp::output_file::create_browser_output_file_access(),
-        None,
+        TitleSyncTarget::Unbound,
     )
     .await;
+}
+
+/// Group IDs currently admitted by `browser`'s live profile and window scope.
+/// Returns `None` if live listing fails so callers can preserve offline/transient retry.
+async fn admitted_group_ids(browser: &BrowserView) -> Option<HashSet<String>> {
+    let reply = browser.cdp("Browser.getTabGroups", json!({}), None).await.ok()?;
+    let groups = reply.get("groups")?.as_array()?;
+    Some(
+        groups
+            .iter()
+            .filter_map(|group| group.get("groupId").and_then(Value::as_str).map(str::to_owned))
+            .collect(),
+    )
 }
 
 /// Stores the desired title and best-effort applies it only to owned native groups admitted by
@@ -1073,6 +1091,7 @@ pub async fn apply_agent_tab_group_title_in_scope(
                     title,
                     &binding.intent.browser_profile_id,
                     pinned_window(binding),
+                    None,
                 )
                 .await;
         } else {
@@ -1090,12 +1109,42 @@ pub async fn apply_agent_tab_group_title_in_scope(
         Ok(Some(scope)) => {
             let profile_id = &scope.binding.intent.browser_profile_id;
             let pin = pinned_window(&scope.binding);
-            ownership
-                .set_desired_group_title_in_scope(key.clone(), title, profile_id, pin)
-                .await;
             if scope.context_id.is_none() {
+                ownership
+                    .set_desired_group_title_in_scope(key.clone(), title, profile_id, pin, None)
+                    .await;
                 return;
             }
+            if ownership.groups(key).await.is_empty() {
+                let empty = HashSet::new();
+                ownership
+                    .set_desired_group_title_in_scope(
+                        key.clone(),
+                        title,
+                        profile_id,
+                        pin,
+                        Some(&empty),
+                    )
+                    .await;
+                return;
+            }
+            // Authorize existing-group retitles against current live placement rather than
+            // each group's original creation window so a moved group is never queued or
+            // retried from an out-of-scope strict window pin.
+            let live_groups = admitted_group_ids(&view).await;
+            ownership
+                .set_desired_group_title_in_scope(
+                    key.clone(),
+                    title,
+                    profile_id,
+                    pin,
+                    live_groups.as_ref(),
+                )
+                .await;
+            let target = match &live_groups {
+                Some(ids) => TitleSyncTarget::LiveGroups(ids),
+                None => TitleSyncTarget::Scope(profile_id, pin),
+            };
             sync_pending_group_title_unlocked(
                 cached_tab_groups_tool(),
                 &view,
@@ -1103,7 +1152,7 @@ pub async fn apply_agent_tab_group_title_in_scope(
                 key,
                 cancel,
                 browseros_mcp::output_file::create_browser_output_file_access(),
-                Some((profile_id, pin)),
+                target,
             )
             .await;
         }
@@ -1116,11 +1165,43 @@ pub async fn apply_agent_tab_group_title_in_scope(
                 key,
                 cancel,
                 browseros_mcp::output_file::create_browser_output_file_access(),
-                None,
+                TitleSyncTarget::Unbound,
             )
             .await;
         }
         Err(_) => {}
+    }
+}
+
+enum TitleSyncTarget<'a> {
+    /// Legacy/unbound groups without a saved profile identity.
+    Unbound,
+    /// Fallback profile/window match when live group listing is unavailable.
+    Scope(&'a BrowserProfileId, Option<WindowId>),
+    /// Exact group IDs revalidated against current live placement in a scoped view.
+    LiveGroups(&'a HashSet<String>),
+    /// One destination group already revalidated in its current window.
+    DestinationGroup(&'a str, Option<&'a BrowserProfileId>),
+}
+
+impl TitleSyncTarget<'_> {
+    fn admits(&self, group: &TabGroup) -> bool {
+        match *self {
+            Self::Unbound => group.matches_title_scope(None),
+            Self::Scope(profile_id, pin) => group.matches_title_scope(Some((profile_id, pin))),
+            Self::LiveGroups(ids) => {
+                !group.borrowed
+                    && group
+                        .group_ref
+                        .as_deref()
+                        .is_some_and(|id| ids.contains(id))
+            }
+            Self::DestinationGroup(dest_id, profile_id) => {
+                !group.borrowed
+                    && group.group_ref.as_deref() == Some(dest_id)
+                    && group.effective_profile_id() == profile_id
+            }
+        }
     }
 }
 
@@ -1131,10 +1212,10 @@ async fn sync_pending_group_title_unlocked(
     key: &ConvoId,
     cancel: CancellationToken,
     output_files: OutputFileAccess,
-    scope_filter: Option<(&BrowserProfileId, Option<WindowId>)>,
+    target: TitleSyncTarget<'_>,
 ) {
     for group in ownership.groups(key).await {
-        if !group.matches_title_scope(scope_filter) {
+        if !target.admits(&group) {
             continue;
         }
         let (Some(group_id), TitleSync::Pending(title)) = (group.group_ref, group.title) else {

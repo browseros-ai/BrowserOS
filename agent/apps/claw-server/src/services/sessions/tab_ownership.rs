@@ -2,7 +2,7 @@ use crate::ids::ConvoId;
 use browseros_core::{BrowserProfileId, PageId, WindowId};
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt,
     sync::{Arc, Weak},
 };
@@ -608,7 +608,8 @@ impl PageOwnership {
     }
 
     /// Records the authoritative title only for non-borrowed native groups admitted by
-    /// `profile_id` and `pinned_window`, and stores the local title for future first-group
+    /// current live placement (`live_admitted_groups`, when available) or the fallback
+    /// `(profile_id, pinned_window)` scope, and stores the local title for future first-group
     /// creation in that scope so another profile's or pinned window's groups stay isolated.
     pub(crate) async fn set_desired_group_title_in_scope(
         &self,
@@ -616,8 +617,19 @@ impl PageOwnership {
         title: String,
         profile_id: &BrowserProfileId,
         pinned_window: Option<WindowId>,
+        live_admitted_groups: Option<&HashSet<String>>,
     ) {
         let scope_filter = Some((profile_id, pinned_window));
+        let matches = |group: &TabGroup| match live_admitted_groups {
+            Some(admitted) => {
+                !group.borrowed
+                    && group
+                        .group_ref
+                        .as_deref()
+                        .is_some_and(|id| admitted.contains(id))
+            }
+            None => group.matches_title_scope(scope_filter),
+        };
         let mut inner = self.inner.write().await;
         let convo = inner.convos.entry(convo_id).or_default();
         if pinned_window.is_none() {
@@ -636,7 +648,7 @@ impl PageOwnership {
         );
         match convo.group.as_mut() {
             Some(group) if group.group_ref.is_some() => {
-                if group.matches_title_scope(scope_filter) {
+                if matches(group) {
                     group.title = TitleSync::Pending(title.clone());
                 }
             }
@@ -651,7 +663,7 @@ impl PageOwnership {
             }
         }
         for group in convo.retained_groups.values_mut() {
-            if group.matches_title_scope(scope_filter) {
+            if matches(group) {
                 group.title = TitleSync::Pending(title.clone());
             }
         }
@@ -1025,6 +1037,7 @@ mod tests {
                 "codex/default-atlas".to_string(),
                 &default,
                 None,
+                None,
             )
             .await;
         ownership
@@ -1032,6 +1045,7 @@ mod tests {
                 convo.clone(),
                 "codex/work-almanac".to_string(),
                 &work,
+                None,
                 None,
             )
             .await;
@@ -1068,6 +1082,7 @@ mod tests {
                 "codex/only-ten".to_string(),
                 &default,
                 Some(browseros_core::WindowId(10)),
+                None,
             )
             .await;
         assert_eq!(
@@ -1101,6 +1116,7 @@ mod tests {
                 convo.clone(),
                 "codex/default-fresh".to_string(),
                 &default,
+                None,
                 None,
             )
             .await;
