@@ -1615,4 +1615,202 @@ mod tests {
         assert!(draft_json.contains("phones under 30000"), "{draft_json}");
         Ok(())
     }
+
+    #[tokio::test]
+    async fn retain_mode_scrubs_detached_assignments_and_split_tails_in_sidecar_and_draft()
+    -> anyhow::Result<()> {
+        use crate::api::mcp::{service::ClawMcpService, test_support::tool_call};
+        use crate::services::skill_draft::digest;
+
+        let call = tool_call("run", json!({})).await?;
+        let service = ClawMcpService::new(call.state);
+        let started = service.ensure_session_started(call.session_id).await?;
+        let state = &service.state;
+        let session_id = started.session.id().as_str();
+        let parent = call.dispatch_id;
+        let base = 7_000_i64;
+
+        let parent_event = AuditEvent::without_preview(RecordToolDispatchInput {
+            agent_id: started.session.convo_id().as_str().to_owned(),
+            slug: started.session.agent().slug().to_owned(),
+            agent_label: started.agent_label.clone(),
+            session_id: session_id.to_owned(),
+            tool_name: "run".to_owned(),
+            page_id: None,
+            tab_id: None,
+            target_id: None,
+            url: None,
+            title: None,
+            args_json: json!({ "code": "[redacted]" }).to_string(),
+            result_meta: json!({
+                "isError": false,
+                "cancelled": false,
+                "sdkRunId": "sdk-r7-scrub",
+                "contentSummary": "1 block(s)",
+            })
+            .to_string(),
+            duration_ms: 40,
+            created_at: Some(base),
+            dispatch_id: parent.clone(),
+            parent_dispatch_id: None,
+            tool_input_token_estimate: 0,
+            tool_output_token_estimate: 0,
+            token_estimator_version: TOKEN_ESTIMATOR_VERSION,
+        });
+        state.audit_worker.submit(parent_event).await?;
+        state.audit_worker.flush_session(session_id).await?;
+
+        let make_url = |path: &str, q: &str| -> anyhow::Result<String> {
+            let mut url = url::Url::parse(&format!("http://127.0.0.1:4173{path}"))?;
+            url.query_pairs_mut().append_pair("q", q);
+            Ok(url.into())
+        };
+
+        let cases = [
+            ("page.goto", "/catalog/q-amp", "check &token=rosebud"),
+            (
+                "page.goto",
+                "/catalog/q-hash",
+                "check #access_token=rosebud",
+            ),
+            (
+                "page.goto",
+                "/catalog/q-reset",
+                "reset#access_token=rosebud",
+            ),
+            (
+                "page.goto",
+                "/catalog/q-split-assign",
+                "check https://127.0.0.1/my report#access_token=rosebud",
+            ),
+            (
+                "page.goto",
+                "/catalog/q-split-hash",
+                "check https://127.0.0.1/my report#rosebud",
+            ),
+            (
+                "page.goto",
+                "/catalog/q-split-query",
+                "check https://127.0.0.1/my report?rosebud",
+            ),
+            (
+                "page.goto",
+                "/catalog/q-triple",
+                "https%253A%252F%252F127.0.0.1%252Freset%253Ftoken%253Drosebud",
+            ),
+            ("locator.click", "/catalog/code", "C# async #1 guide"),
+            ("page.title", "/catalog/rd", "R&D &str x&=1"),
+            ("page.title", "/catalog/books", "Navigation"),
+        ];
+        let mut operations = Vec::with_capacity(cases.len());
+        for (idx, (method, path, raw)) in cases.iter().enumerate() {
+            operations.push(operation_with_page(
+                &format!("run:{}", idx + 1),
+                None,
+                method,
+                Some(93),
+                base + ((idx as i64 + 1) * 10),
+                json!({
+                    "tabId": 93,
+                    "url": make_url(path, raw)?,
+                    "title": raw,
+                }),
+            )?);
+        }
+
+        prepare(
+            state,
+            &started,
+            None,
+            &operations,
+            &parent,
+            PageFactRetention::Retain,
+        )
+        .await
+        .record(state, session_id)
+        .await;
+        state.audit_worker.flush_session(session_id).await?;
+        state
+            .audit_log
+            .record_session_end(session_id, "closed", None)
+            .await?;
+
+        let children = state
+            .audit_log
+            .dispatches_with_parent(parent.as_str())
+            .await?;
+        assert_eq!(children.len(), cases.len());
+        let facts = state
+            .audit_log
+            .local_dispatch_page_facts(session_id)
+            .await?;
+        assert_eq!(facts.len(), cases.len());
+        let facts_debug = format!("{facts:?}");
+        for leaked in ["rosebud", "access_token", "token="] {
+            assert!(
+                !facts_debug.contains(leaked),
+                "{leaked} leaked into sidecar: {facts_debug}"
+            );
+        }
+        assert_eq!(facts[&children[2].id].title, None);
+        assert_eq!(facts[&children[2].id].search_term, None);
+        assert_eq!(facts[&children[6].id].title, None);
+        assert_eq!(facts[&children[6].id].search_term, None);
+        assert_eq!(
+            facts[&children[7].id].title.as_deref(),
+            Some("C# async #1 guide")
+        );
+        assert_eq!(
+            facts[&children[8].id].search_term.as_deref(),
+            Some("R&D &str x&=1")
+        );
+
+        let task = state
+            .audit_log
+            .get_task(session_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing task"))?;
+        let draft = digest::build_with_page_facts(&task, &facts)
+            .ok_or_else(|| anyhow::anyhow!("missing draft"))?;
+        let draft_json = serde_json::to_string(&draft)?;
+        for leaked in ["rosebud", "access_token", "token="] {
+            assert!(
+                !draft_json.contains(leaked),
+                "{leaked} leaked into draft: {draft_json}"
+            );
+        }
+        assert!(
+            draft
+                .pages
+                .iter()
+                .any(|page| page.title == "C# async #1 guide"),
+            "{:?}",
+            draft.pages
+        );
+        assert!(
+            draft
+                .steps
+                .iter()
+                .any(|step| step.contains("C# async #1 guide")),
+            "{:?}",
+            draft.steps
+        );
+        assert!(
+            draft
+                .fields
+                .iter()
+                .any(|field| field.value.as_deref() == Some("R&D &str x&=1")),
+            "{:?}",
+            draft.fields
+        );
+        assert!(
+            draft
+                .fields
+                .iter()
+                .any(|field| field.value.as_deref() == Some("Navigation")),
+            "{:?}",
+            draft.fields
+        );
+        Ok(())
+    }
 }

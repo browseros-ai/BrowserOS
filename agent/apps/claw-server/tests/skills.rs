@@ -2240,3 +2240,334 @@ async fn playwright_skill_draft_strips_embedded_url_search_terms_at_write_and_re
 
     Ok(())
 }
+
+#[tokio::test]
+async fn playwright_skill_draft_scrubs_detached_assignments_and_split_tails_in_worker_payload()
+-> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("browserclaw");
+    let config = Arc::new(Config {
+        server_port: 9200,
+        cdp_port: 49361,
+        proxy_port: None,
+        resources_dir: dir.path().join("resources"),
+        browserclaw_dir: root.clone(),
+        session_idle: Duration::from_secs(300),
+        session_complete_idle: Duration::from_secs(300),
+        mcp_transport_idle: Duration::from_secs(300),
+        session_retention: Duration::from_secs(7_200),
+        session_sweep_interval: Duration::from_secs(60),
+        replay_retention_days: 7,
+        dev_mode: false,
+        native: Default::default(),
+        mode: Default::default(),
+        behavior: claw_server::config::Behavior {
+            playwright_run: true,
+            ..Default::default()
+        },
+        behavior_ignored: Vec::new(),
+    });
+    let mut state = AppState::new_with_home(config, dir.path().join("home")).await?;
+    let gateway = fake_gateway::FakeGateway::start().await?;
+    gateway.set_plan(Some(fake_gateway::FakeGateway::active_plan()));
+    let billing =
+        Arc::new(Billing::open(Some(gateway.config()?), root, CancellationToken::new()).await);
+    billing
+        .activate(Secret::new(fake_gateway::KEY.to_string()), None)
+        .await
+        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    state.billing = billing;
+    let decisions = fake_decisions::FakeDecisions::start().await?;
+    state.decisions = Arc::new(Decisions::new(Some(decisions.url()?)));
+    state.sync_ultrafast_with_plan().await;
+    let router = build_router(state.clone());
+
+    let session_id = "pw-r7-detached-scrub-sess";
+    let base = fake_gateway::now_ms();
+    state
+        .audit_log
+        .record_session_start(
+            session_id,
+            "convo-pw-r7",
+            "claude-code",
+            "Claude Code",
+            "claude-code",
+            "1",
+        )
+        .await?;
+
+    let run_id = DispatchId::new();
+    state
+        .audit_worker
+        .submit(AuditEvent::without_preview(RecordToolDispatchInput {
+            agent_id: "convo-pw-r7".to_string(),
+            slug: "claude-code".to_string(),
+            agent_label: "Claude Code".to_string(),
+            session_id: session_id.to_string(),
+            tool_name: "run".to_string(),
+            page_id: None,
+            tab_id: None,
+            target_id: None,
+            url: None,
+            title: None,
+            args_json: json!({ "code": "[redacted]" }).to_string(),
+            result_meta: json!({
+                "isError": false,
+                "cancelled": false,
+                "sdkRunId": "sdk-r7-worker",
+                "contentSummary": "1 block(s)",
+            })
+            .to_string(),
+            duration_ms: 80,
+            created_at: Some(base),
+            dispatch_id: run_id.clone(),
+            parent_dispatch_id: None,
+            tool_input_token_estimate: 10,
+            tool_output_token_estimate: 10,
+            token_estimator_version: 1,
+        }))
+        .await?;
+
+    let child = |created_at: i64, tool_name: &str, fact: DispatchPageFact| {
+        AuditEvent::without_preview(RecordToolDispatchInput {
+            agent_id: "convo-pw-r7".to_string(),
+            slug: "claude-code".to_string(),
+            agent_label: "Claude Code".to_string(),
+            session_id: session_id.to_string(),
+            tool_name: tool_name.to_string(),
+            page_id: None,
+            tab_id: Some(94),
+            target_id: None,
+            url: None,
+            title: None,
+            args_json: json!(["[redacted]"]).to_string(),
+            result_meta: json!({
+                "isError": false,
+                "cancelled": false,
+                "siteHost": null,
+            })
+            .to_string(),
+            duration_ms: 15,
+            created_at: Some(created_at),
+            dispatch_id: DispatchId::new(),
+            parent_dispatch_id: Some(run_id.clone()),
+            tool_input_token_estimate: 0,
+            tool_output_token_estimate: 0,
+            token_estimator_version: 1,
+        })
+        .with_page_fact(fact)
+    };
+
+    let scrubbed_echo = |path: &str, raw: &str| -> anyhow::Result<DispatchPageFact> {
+        let mut url = url::Url::parse(&format!("http://127.0.0.1:4173{path}"))?;
+        url.query_pairs_mut().append_pair("q", raw);
+        let page = sanitize_page(url.as_str(), Some(raw))
+            .ok_or_else(|| anyhow::anyhow!("rejected url for {raw}"))?;
+        Ok(DispatchPageFact {
+            host: page.host,
+            path: page.path,
+            title: page.title,
+            search_term: page.search_term,
+        })
+    };
+
+    let write_cases = [
+        ("nav.goto", "/catalog/amp", "check &token=rosebud"),
+        (
+            "nav.goto",
+            "/catalog/fragment",
+            "check #access_token=rosebud",
+        ),
+        (
+            "nav.goto",
+            "/catalog/split-hash",
+            "check https://127.0.0.1/my report#rosebud",
+        ),
+        (
+            "nav.goto",
+            "/catalog/split-query",
+            "check https://127.0.0.1/my report?rosebud",
+        ),
+        (
+            "nav.goto",
+            "/catalog/triple",
+            "https%253A%252F%252F127.0.0.1%252Freset%253Ftoken%253Drosebud",
+        ),
+        ("input.click", "/catalog/code", "C# async #1 guide"),
+        ("read", "/catalog/rd", "R&D &str x&=1"),
+        ("read", "/catalog/books", "Navigation"),
+    ];
+    for (idx, (tool, path, raw)) in write_cases.iter().enumerate() {
+        state
+            .audit_worker
+            .submit(child(
+                base + ((idx as i64 + 1) * 10),
+                tool,
+                scrubbed_echo(path, raw)?,
+            ))
+            .await?;
+    }
+
+    // Persist older unredacted sidecar rows directly to verify readback across title and search.
+    let older_cases = [
+        ("/catalog/older-amp", "older &token=rosebud"),
+        ("/catalog/older-hash", "reset#access_token=rosebud"),
+        (
+            "/catalog/older-split",
+            "older https://127.0.0.1/my report#access_token=rosebud",
+        ),
+    ];
+    for (idx, (path, raw)) in older_cases.iter().enumerate() {
+        state
+            .audit_worker
+            .submit(child(
+                base + 200 + ((idx as i64 + 1) * 10),
+                "read",
+                DispatchPageFact {
+                    host: "127.0.0.1".to_string(),
+                    path: (*path).to_string(),
+                    title: Some((*raw).to_string()),
+                    search_term: Some((*raw).to_string()),
+                },
+            ))
+            .await?;
+    }
+
+    state.audit_worker.flush_session(session_id).await?;
+    state
+        .audit_log
+        .set_task_summary(session_id, "Search local catalog")
+        .await?;
+    state
+        .audit_log
+        .record_session_end(session_id, "closed", None)
+        .await?;
+
+    let persisted = state
+        .audit_log
+        .local_dispatch_page_facts(session_id)
+        .await?;
+    let persisted_children = state
+        .audit_log
+        .dispatches_with_parent(run_id.as_str())
+        .await?;
+    assert_eq!(
+        persisted_children.len(),
+        write_cases.len() + older_cases.len()
+    );
+    for idx in 0..write_cases.len() {
+        let fact_debug = format!("{:?}", persisted[&persisted_children[idx].id]);
+        for leaked in ["rosebud", "access_token", "token="] {
+            assert!(
+                !fact_debug.contains(leaked),
+                "{leaked} leaked into sidecar row {idx}: {fact_debug}"
+            );
+        }
+    }
+
+    decisions.script(
+        "/v1/skills/draft",
+        200,
+        json!({
+            "draft": {
+                "name": "catalog-detached-clean",
+                "title": "Search local catalog",
+                "description": "Searches the local catalog cleanly.",
+                "site": "127.0.0.1",
+                "steps": [
+                    "Open the local catalog and enter a search term.",
+                    "Read matching catalog entries."
+                ],
+                "inputs": [],
+                "notes": [],
+                "effects": "read",
+                "confidence": "high"
+            }
+        }),
+    );
+
+    let (status, drafted) = request(
+        &router,
+        "POST",
+        &format!("/api/v1/sessions/{session_id}/skill-draft"),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{drafted}");
+    assert_eq!(drafted["status"], "ready", "{drafted}");
+
+    let logged = decisions.requests();
+    assert_eq!(logged.len(), 1);
+    let sent = &logged[0].body;
+    assert_eq!(sent["site"], "127.0.0.1");
+    assert_eq!(
+        sent["fields"],
+        json!([
+            {
+                "label": "Search",
+                "kind": "search",
+                "value": "check [removed]",
+            },
+            {
+                "label": "Search",
+                "kind": "search",
+                "value": "C# async #1 guide",
+            },
+            {
+                "label": "Search",
+                "kind": "search",
+                "value": "R&D &str x&=1",
+            },
+            {
+                "label": "Search",
+                "kind": "search",
+                "value": "Navigation",
+            },
+            {
+                "label": "Search",
+                "kind": "search",
+                "value": "older [removed]",
+            },
+        ])
+    );
+    let pages_text = sent["pages"].to_string();
+    let steps_text = sent["steps"].to_string();
+    assert!(pages_text.contains("C# async #1 guide"), "{pages_text}");
+    assert!(pages_text.contains("R&D &str x&=1"), "{pages_text}");
+    assert!(steps_text.contains("C# async #1 guide"), "{steps_text}");
+    assert!(steps_text.contains("R&D &str x&=1"), "{steps_text}");
+
+    let mut sent_without_id = sent.clone();
+    if let Some(obj) = sent_without_id.as_object_mut() {
+        obj.remove("requestId");
+    }
+    let sent_text = sent_without_id.to_string();
+    for leaked in ["rosebud", "access_token", "token="] {
+        assert!(!sent_text.contains(leaked), "{leaked} leaked: {sent_text}");
+    }
+
+    let (status, detail) = request(
+        &router,
+        "GET",
+        &format!("/api/v1/sessions/{session_id}"),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    let detail_text = detail.to_string();
+    for withheld in [
+        "rosebud",
+        "C# async #1 guide",
+        "R&D &str x&=1",
+        "Navigation",
+        "/catalog/amp",
+        "/catalog/older-amp",
+    ] {
+        assert!(
+            !detail_text.contains(withheld),
+            "{withheld} exposed in session detail: {detail_text}"
+        );
+    }
+
+    Ok(())
+}

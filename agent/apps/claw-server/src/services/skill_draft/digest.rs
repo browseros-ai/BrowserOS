@@ -1709,4 +1709,119 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn digest_scrubs_detached_assignments_and_split_tails_in_search_pages_and_steps()
+    -> anyhow::Result<()> {
+        use super::super::redact::sanitize_page;
+
+        let leaked_inputs = [
+            ("check &token=rosebud", Some("check [removed]")),
+            ("check #access_token=rosebud", Some("check [removed]")),
+            ("reset#access_token=rosebud", None),
+            (
+                "check https://127.0.0.1/my report#access_token=rosebud",
+                Some("check [removed]"),
+            ),
+            (
+                "check https://127.0.0.1/my report#rosebud",
+                Some("check [removed]"),
+            ),
+            (
+                "check https://127.0.0.1/my report?rosebud",
+                Some("check [removed]"),
+            ),
+            (
+                "https%253A%252F%252F127.0.0.1%252Freset%253Ftoken%253Drosebud",
+                None,
+            ),
+        ];
+        let mut detail = task(vec![
+            sdk_parent(1, 1_000, "run-r7", false, false),
+            sdk_child(2, 1_100, "run-r7", "nav.goto", false, false),
+            sdk_child(3, 1_200, "run-r7", "input.click", false, false),
+            sdk_child(4, 1_300, "run-r7", "read", false, false),
+        ]);
+        detail.summary.site = Some("127.0.0.1".into());
+        detail.summary.task_summary = Some("Search catalog".into());
+
+        for (raw, expected) in leaked_inputs {
+            let mut url = url::Url::parse("http://127.0.0.1:4173/catalog/search")?;
+            url.query_pairs_mut().append_pair("q", raw);
+            let sanitized = sanitize_page(url.as_str(), Some(raw))
+                .ok_or_else(|| anyhow::anyhow!("rejected url for {raw}"))?;
+            assert_eq!(sanitized.title.as_deref(), expected, "title={raw}");
+            assert_eq!(
+                sanitized.search_term.as_deref(),
+                expected,
+                "search_term={raw}"
+            );
+
+            let write_fact = page_fact(
+                "127.0.0.1",
+                "/catalog/search",
+                sanitized.title.as_deref(),
+                sanitized.search_term.as_deref(),
+            );
+            let raw_fact = page_fact("127.0.0.1", "/catalog/search", Some(raw), Some(raw));
+            for (mode, fact) in [("write", write_fact), ("readback", raw_fact)] {
+                let facts = HashMap::from([
+                    (2, fact),
+                    (
+                        3,
+                        page_fact(
+                            "127.0.0.1",
+                            "/catalog/code",
+                            Some("C# async #1 guide"),
+                            Some("C# async #1 guide"),
+                        ),
+                    ),
+                    (
+                        4,
+                        page_fact(
+                            "127.0.0.1",
+                            "/catalog/books",
+                            Some("R&D &str x&=1"),
+                            Some("Navigation"),
+                        ),
+                    ),
+                ]);
+                let draft = build_with_page_facts(&detail, &facts)
+                    .ok_or_else(|| anyhow::anyhow!("missing draft for {raw} ({mode})"))?;
+                let body = serde_json::to_string(&draft)?;
+                for leaked in ["rosebud", "access_token", "token="] {
+                    assert!(
+                        !body.contains(leaked),
+                        "{leaked} leaked for {raw} ({mode}): {body}"
+                    );
+                }
+                assert!(
+                    draft
+                        .pages
+                        .iter()
+                        .any(|page| page.title == "C# async #1 guide"),
+                    "pages ({mode}): {:?}",
+                    draft.pages
+                );
+                assert!(
+                    draft
+                        .steps
+                        .iter()
+                        .any(|step| step.contains("C# async #1 guide")
+                            || step.contains("R&D &str x&=1")),
+                    "steps ({mode}): {:?}",
+                    draft.steps
+                );
+                assert!(
+                    draft
+                        .fields
+                        .iter()
+                        .any(|field| field.value.as_deref() == Some("Navigation")),
+                    "fields ({mode}): {:?}",
+                    draft.fields
+                );
+            }
+        }
+        Ok(())
+    }
 }

@@ -15,6 +15,7 @@ pub const MAX_PAGE_TITLE_CHARS: usize = 120;
 /// Maximum scrubbed search term length kept for skill drafts and sidecar page facts.
 pub const MAX_SEARCH_TERM_CHARS: usize = 200;
 const MAX_PATH_CHARS: usize = 300;
+const MAX_PERCENT_DECODE_PASSES: usize = 4;
 
 /// Pre-scrubbed page facts derived from an in-memory operation before raw page metadata is
 /// discarded. Kept non-serializable so it cannot accidentally leak into HTTP DTOs.
@@ -478,9 +479,19 @@ fn sanitize_without_addresses(raw: &str, max: usize) -> Option<String> {
         return None;
     }
     let mut kept = vec![first];
+    let mut last_address_idx = None;
     for token in tokens {
+        if let Some(idx) = last_address_idx
+            && is_split_address_tail(token)
+        {
+            kept.truncate(idx + 1);
+            break;
+        }
         if is_address_like_token(token) {
-            kept.push(REMOVED);
+            if kept.last() != Some(&REMOVED) {
+                kept.push(REMOVED);
+            }
+            last_address_idx = Some(kept.len() - 1);
             if has_query_or_fragment(token) {
                 // Decoded spaces inside a URL query or fragment can split secrets into
                 // trailing tokens, so drop the remainder of the embedded address.
@@ -506,15 +517,34 @@ fn trim_token_wrappers(token: &str) -> &str {
         .trim_end_matches('.')
 }
 
-fn has_query_or_fragment(token: &str) -> bool {
-    if token.contains('?') || token.contains('#') {
+fn with_percent_decoded_passes(token: &str, mut predicate: impl FnMut(&str) -> bool) -> bool {
+    if predicate(token) {
         return true;
     }
-    if token.contains('%') {
-        let decoded = percent_decode_str(token).decode_utf8_lossy();
-        return decoded.contains('?') || decoded.contains('#');
+    if !token.contains('%') {
+        return false;
+    }
+    let mut current = token.to_string();
+    for _ in 0..MAX_PERCENT_DECODE_PASSES {
+        let decoded = percent_decode_str(&current).decode_utf8_lossy();
+        if decoded == current {
+            break;
+        }
+        if predicate(&decoded) {
+            return true;
+        }
+        if !decoded.contains('%') {
+            break;
+        }
+        current = decoded.into_owned();
     }
     false
+}
+
+fn has_query_or_fragment(token: &str) -> bool {
+    with_percent_decoded_passes(token, |decoded| {
+        decoded.contains('?') || decoded.contains('#') || has_query_continuation(decoded)
+    })
 }
 
 fn is_address_like_token(token: &str) -> bool {
@@ -522,23 +552,54 @@ fn is_address_like_token(token: &str) -> bool {
     if candidate.is_empty() {
         return false;
     }
-    if is_address_like_candidate(candidate) {
-        return true;
-    }
-    if candidate.contains('%') {
-        let decoded = percent_decode_str(candidate).decode_utf8_lossy();
-        let decoded_trimmed = trim_token_wrappers(decoded.trim());
-        if decoded_trimmed != candidate
-            && !decoded_trimmed.is_empty()
-            && (is_address_like_candidate(decoded_trimmed)
-                || decoded_trimmed
-                    .split_whitespace()
-                    .any(|part| is_address_like_candidate(trim_token_wrappers(part))))
-        {
+    with_percent_decoded_passes(candidate, |decoded| {
+        let trimmed = trim_token_wrappers(decoded.trim());
+        if trimmed.is_empty() {
+            return false;
+        }
+        if is_address_like_candidate(trimmed) {
             return true;
         }
+        trimmed.contains(char::is_whitespace)
+            && trimmed
+                .split_whitespace()
+                .any(|part| is_address_like_candidate(trim_token_wrappers(part)))
+    })
+}
+
+fn is_split_address_tail(token: &str) -> bool {
+    let candidate = trim_token_wrappers(token);
+    if candidate.is_empty() {
+        return false;
     }
-    false
+    with_percent_decoded_passes(candidate, |decoded| {
+        let trimmed = trim_token_wrappers(decoded.trim());
+        is_split_address_tail_candidate(trimmed)
+    })
+}
+
+fn is_split_address_tail_candidate(candidate: &str) -> bool {
+    if candidate.is_empty() || has_scheme_authority(candidate) {
+        return false;
+    }
+    let lower = candidate.to_ascii_lowercase();
+    if OPAQUE_URL_SCHEMES
+        .iter()
+        .any(|scheme| lower.starts_with(scheme) && lower.len() > scheme.len())
+    {
+        return false;
+    }
+    has_query_continuation(candidate)
+        || candidate
+            .split_once('?')
+            .is_some_and(|(_, query)| !query.is_empty())
+        || candidate.split_once('#').is_some_and(|(prefix, fragment)| {
+            !fragment.is_empty()
+                && (!prefix.is_empty()
+                    || has_param_assignment(fragment)
+                    || fragment.starts_with('/')
+                    || !fragment.bytes().all(|byte| byte.is_ascii_digit()))
+        })
 }
 
 fn is_address_like_candidate(candidate: &str) -> bool {
@@ -561,6 +622,17 @@ fn is_address_like_candidate(candidate: &str) -> bool {
     {
         return true;
     }
+    if candidate.starts_with('?')
+        && candidate
+            .as_bytes()
+            .get(1)
+            .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+    {
+        return true;
+    }
+    if has_query_continuation(candidate) || has_fragment_assignment(candidate) {
+        return true;
+    }
     if candidate.starts_with('/')
         && (candidate.contains('#')
             || candidate
@@ -576,6 +648,30 @@ fn is_address_like_candidate(candidate: &str) -> bool {
         !prefix.is_empty()
             && prefix.bytes().all(|byte| byte.is_ascii_alphabetic())
             && has_host_and_address_tail(rest)
+    })
+}
+
+fn has_query_continuation(candidate: &str) -> bool {
+    candidate
+        .split_once('&')
+        .is_some_and(|(_, after)| has_param_assignment(after))
+}
+
+fn has_fragment_assignment(candidate: &str) -> bool {
+    candidate
+        .split_once('#')
+        .is_some_and(|(_, fragment)| fragment.starts_with('/') || has_param_assignment(fragment))
+}
+
+fn has_param_assignment(text: &str) -> bool {
+    text.split(['&', ';']).any(|part| {
+        let Some((key, _)) = part.split_once('=') else {
+            return false;
+        };
+        !key.is_empty()
+            && key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
     })
 }
 
@@ -1249,34 +1345,164 @@ mod tests {
             Some("check [removed]")
         );
 
-        let benign_cases = [
+        for url in [
+            "http://127.0.0.1:4173/catalog/search?q=Navigation",
+            "http://127.0.0.1:4173/catalog/search?q=phones+under+30000",
+            "http://127.0.0.1:4173/catalog/search?q=rust+async+tokio+guide",
+            "http://127.0.0.1:4173/catalog/search?q=CS10+Fall+2024",
+            "http://127.0.0.1:4173/catalog/search?q=50%25+off+books",
+            "http://127.0.0.1:4173/catalog/search?q=site%3Acatalog.test+books",
+        ] {
+            let expected = Url::parse(url)
+                .ok()
+                .and_then(|parsed| {
+                    parsed
+                        .query_pairs()
+                        .next()
+                        .map(|(_, value)| value.into_owned())
+                })
+                .unwrap_or_default();
+            assert_eq!(
+                search_term(url).as_deref(),
+                Some(expected.as_str()),
+                "url={url}"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitize_scrubs_detached_assignments_and_split_tails_keeping_code_and_hashtags()
+    -> anyhow::Result<()> {
+        for dropped in [
+            "&token=rosebud",
+            "#access_token=rosebud",
+            "reset#access_token=rosebud",
+            "?rosebud",
+            "#/reset/rosebud",
+            "%26token%3Drosebud",
+            "%23access_token%3Drosebud",
+            "https%253A%252F%252F127.0.0.1%252Freset%253Ftoken%253Drosebud",
+            "https%25253A%25252F%25252F127.0.0.1%25252Freset%25253Ftoken%25253Drosebud",
+        ] {
+            let mut url = Url::parse("http://127.0.0.1:4173/search")?;
+            url.query_pairs_mut().append_pair("q", dropped);
+            let page = sanitize_page(url.as_str(), Some(dropped));
+            assert_eq!(
+                page.as_ref().and_then(|value| value.title.as_deref()),
+                None,
+                "dropped title={dropped}"
+            );
+            assert_eq!(
+                page.as_ref().and_then(|value| value.search_term.as_deref()),
+                None,
+                "dropped search_term={dropped}"
+            );
+            assert_eq!(
+                sanitize_title(dropped, MAX_PAGE_TITLE_CHARS),
+                None,
+                "raw title={dropped}"
+            );
+            assert_eq!(
+                sanitize_search_term(dropped),
+                None,
+                "raw search_term={dropped}"
+            );
+        }
+
+        let scrubbed_cases = [
+            ("check &token=rosebud", "check [removed]"),
+            ("check &token=hello rosebud", "check [removed]"),
+            ("check #access_token=rosebud", "check [removed]"),
+            ("check #access_token=hello rosebud", "check [removed]"),
+            ("check %26token%3Drosebud", "check [removed]"),
+            ("check %23access_token%3Drosebud", "check [removed]"),
+            ("check ?rosebud", "check [removed]"),
             (
-                "http://127.0.0.1:4173/catalog/search?q=Navigation",
-                "Navigation",
+                "check https://127.0.0.1/my report#access_token=rosebud",
+                "check [removed]",
             ),
             (
-                "http://127.0.0.1:4173/catalog/search?q=phones+under+30000",
-                "phones under 30000",
+                "check https://127.0.0.1/my report#rosebud",
+                "check [removed]",
             ),
             (
-                "http://127.0.0.1:4173/catalog/search?q=rust+async+tokio+guide",
-                "rust async tokio guide",
+                "check https://127.0.0.1/my report?rosebud",
+                "check [removed]",
             ),
             (
-                "http://127.0.0.1:4173/catalog/search?q=CS10+Fall+2024",
-                "CS10 Fall 2024",
+                "check https://127.0.0.1/my big report#rosebud extra",
+                "check [removed]",
             ),
             (
-                "http://127.0.0.1:4173/catalog/search?q=50%25+off+books",
-                "50% off books",
+                "check https://127.0.0.1/my report%23rosebud",
+                "check [removed]",
             ),
             (
-                "http://127.0.0.1:4173/catalog/search?q=site%3Acatalog.test+books",
-                "site:catalog.test books",
+                "Compare https://a.test/one and https://b.test/two?token=rosebud",
+                "Compare [removed] and [removed]",
             ),
         ];
-        for (url, expected) in benign_cases {
-            assert_eq!(search_term(url).as_deref(), Some(expected), "url={url}");
+        for (raw, expected) in scrubbed_cases {
+            let mut url = Url::parse("http://127.0.0.1:4173/search")?;
+            url.query_pairs_mut().append_pair("q", raw);
+            let page = sanitize_page(url.as_str(), Some(raw));
+            assert_eq!(
+                page.as_ref().and_then(|value| value.title.as_deref()),
+                Some(expected),
+                "write title={raw}"
+            );
+            assert_eq!(
+                page.as_ref().and_then(|value| value.search_term.as_deref()),
+                Some(expected),
+                "write search_term={raw}"
+            );
+            assert_eq!(
+                sanitize_title(raw, MAX_PAGE_TITLE_CHARS).as_deref(),
+                Some(expected),
+                "readback title={raw}"
+            );
+            assert_eq!(
+                sanitize_search_term(raw).as_deref(),
+                Some(expected),
+                "readback search_term={raw}"
+            );
         }
+
+        let preserved_controls = [
+            "Navigation",
+            "phones under 30000",
+            "50% off books",
+            "CS10 Fall 2024",
+            "#rust",
+            "Issue #123",
+            "C# async #1 guide",
+            "F# vs C# #programming",
+            "Q&A: What is Rust? #1",
+            "R&D &str &mut self x&=1 a && b",
+            "Vec#push and Option::map?",
+            "Books / Fiction & Sci-Fi",
+            "Error loading https://catalog.test/books/987654 for C# guide",
+            "Error loading https://catalog.test/books/987654 ready?",
+            "See https://catalog.test/issues #1",
+        ];
+        for control in preserved_controls {
+            let expected = control
+                .replace("https://catalog.test/books/987654", "[removed]")
+                .replace("https://catalog.test/issues", "[removed]");
+            let mut url = Url::parse("http://127.0.0.1:4173/search")?;
+            url.query_pairs_mut().append_pair("q", control);
+            let page = sanitize_page(url.as_str(), Some(control));
+            assert_eq!(
+                page.as_ref().and_then(|value| value.title.as_deref()),
+                Some(expected.as_str()),
+                "control title={control}"
+            );
+            assert_eq!(
+                page.as_ref().and_then(|value| value.search_term.as_deref()),
+                Some(expected.as_str()),
+                "control search_term={control}"
+            );
+        }
+        Ok(())
     }
 }
