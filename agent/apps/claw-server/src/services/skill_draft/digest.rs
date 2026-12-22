@@ -12,8 +12,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::redact::{
-    MAX_PAGE_TITLE_CHARS, REMOVED, bare_host, cut, host_and_path, sanitize_path_segments,
-    sanitize_title, scrub_text, search_term,
+    MAX_PAGE_TITLE_CHARS, bare_host, cut, host_and_path, sanitize_path_segments,
+    sanitize_search_term, sanitize_title, scrub_text, search_term,
 };
 use crate::db::{
     audit_log::{
@@ -366,9 +366,11 @@ fn row_search_term(
     page_facts: &HashMap<i64, DispatchPageFact>,
 ) -> Option<String> {
     row.url.as_deref().and_then(search_term).or_else(|| {
-        let raw = page_facts.get(&row.id)?.search_term.as_deref()?;
-        let term = scrub_text(raw, 200);
-        (!term.is_empty() && term != REMOVED).then_some(term)
+        page_facts
+            .get(&row.id)?
+            .search_term
+            .as_deref()
+            .and_then(sanitize_search_term)
     })
 }
 
@@ -1520,6 +1522,189 @@ mod tests {
                 }
                 assert!(body.contains("CS10 Fall 2024"), "{raw} ({mode}): {body}");
                 assert!(body.contains("Navigation"), "{raw} ({mode}): {body}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn digest_drops_and_strips_embedded_url_search_terms_at_write_and_readback()
+    -> anyhow::Result<()> {
+        use super::super::redact::sanitize_page;
+
+        let standalone_url = "http://127.0.0.1:4173/catalog/search?q=https%3A%2F%2F127.0.0.1%3A4173%2Freset%3Ftoken%3Drosebud%23private";
+        let embedded_url = "http://127.0.0.1:4173/catalog/search?q=check+https%3A%2F%2F127.0.0.1%3A4173%2Freset%3Ftoken%3Drosebud%23private";
+        let schemeless_url = "http://127.0.0.1:4173/catalog/search?q=127.0.0.1%3A4173%2Freset%3Ftoken%3Drosebud%23private";
+        let double_encoded_url = "http://127.0.0.1:4173/catalog/search?q=https%253A%252F%252F127.0.0.1%253A4173%252Freset%253Ftoken%253Drosebud%2523private";
+
+        let mut detail = task(vec![
+            sdk_parent(1, 1_000, "run-url-q", false, false),
+            sdk_child(2, 1_100, "run-url-q", "nav.goto", false, false),
+            sdk_child(3, 1_200, "run-url-q", "read", false, false),
+            sdk_child(4, 1_300, "run-url-q", "read", false, false),
+            sdk_child(5, 1_400, "run-url-q", "read", false, false),
+            sdk_child(6, 1_500, "run-url-q", "read", false, false),
+            sdk_child(7, 1_600, "run-url-q", "read", false, false),
+            row(
+                8,
+                "navigate",
+                standalone_url,
+                "Search Results",
+                serde_json::json!({}),
+            ),
+        ]);
+        detail.summary.site = Some("127.0.0.1".into());
+        detail.summary.task_summary = Some("Search local catalog".into());
+
+        let sanitized_standalone = sanitize_page(standalone_url, Some("Search"))
+            .ok_or_else(|| anyhow::anyhow!("rejected standalone url"))?;
+        let sanitized_embedded = sanitize_page(embedded_url, Some("Search"))
+            .ok_or_else(|| anyhow::anyhow!("rejected embedded url"))?;
+        let sanitized_schemeless = sanitize_page(schemeless_url, Some("Search"))
+            .ok_or_else(|| anyhow::anyhow!("rejected schemeless url"))?;
+        let sanitized_double = sanitize_page(double_encoded_url, Some("Search"))
+            .ok_or_else(|| anyhow::anyhow!("rejected double encoded url"))?;
+
+        let write_facts = HashMap::from([
+            (
+                2,
+                page_fact(
+                    "127.0.0.1",
+                    "/catalog/search",
+                    sanitized_standalone.title.as_deref(),
+                    sanitized_standalone.search_term.as_deref(),
+                ),
+            ),
+            (
+                3,
+                page_fact(
+                    "127.0.0.1",
+                    "/catalog/search",
+                    sanitized_embedded.title.as_deref(),
+                    sanitized_embedded.search_term.as_deref(),
+                ),
+            ),
+            (
+                4,
+                page_fact(
+                    "127.0.0.1",
+                    "/catalog/search",
+                    sanitized_schemeless.title.as_deref(),
+                    sanitized_schemeless.search_term.as_deref(),
+                ),
+            ),
+            (
+                5,
+                page_fact(
+                    "127.0.0.1",
+                    "/catalog/search",
+                    sanitized_double.title.as_deref(),
+                    sanitized_double.search_term.as_deref(),
+                ),
+            ),
+            (
+                6,
+                page_fact(
+                    "127.0.0.1",
+                    "/catalog/books",
+                    Some("Books"),
+                    Some("Navigation"),
+                ),
+            ),
+            (
+                7,
+                page_fact(
+                    "127.0.0.1",
+                    "/catalog/books",
+                    Some("Books"),
+                    Some("phones under 30000"),
+                ),
+            ),
+        ]);
+        let raw_readback_facts = HashMap::from([
+            (
+                2,
+                page_fact(
+                    "127.0.0.1",
+                    "/catalog/search",
+                    Some("Search"),
+                    Some("https://127.0.0.1:4173/reset?token=rosebud#private"),
+                ),
+            ),
+            (
+                3,
+                page_fact(
+                    "127.0.0.1",
+                    "/catalog/search",
+                    Some("Search"),
+                    Some("check https://127.0.0.1:4173/reset?token=rosebud#private"),
+                ),
+            ),
+            (
+                4,
+                page_fact(
+                    "127.0.0.1",
+                    "/catalog/search",
+                    Some("Search"),
+                    Some("127.0.0.1:4173/reset?token=rosebud#private"),
+                ),
+            ),
+            (
+                5,
+                page_fact(
+                    "127.0.0.1",
+                    "/catalog/search",
+                    Some("Search"),
+                    Some("https%3A%2F%2F127.0.0.1%3A4173%2Freset%3Ftoken%3Drosebud%23private"),
+                ),
+            ),
+            (
+                6,
+                page_fact(
+                    "127.0.0.1",
+                    "/catalog/books",
+                    Some("Books"),
+                    Some("Navigation"),
+                ),
+            ),
+            (
+                7,
+                page_fact(
+                    "127.0.0.1",
+                    "/catalog/books",
+                    Some("Books"),
+                    Some("phones under 30000"),
+                ),
+            ),
+        ]);
+
+        for (mode, facts) in [("write", write_facts), ("readback", raw_readback_facts)] {
+            let draft = build_with_page_facts(&detail, &facts)
+                .ok_or_else(|| anyhow::anyhow!("missing draft ({mode})"))?;
+            let body = serde_json::to_string(&draft)?;
+            assert_eq!(
+                draft.fields,
+                vec![
+                    Field {
+                        label: "Search".into(),
+                        kind: "search",
+                        value: Some("check [removed]".into()),
+                    },
+                    Field {
+                        label: "Search".into(),
+                        kind: "search",
+                        value: Some("Navigation".into()),
+                    },
+                    Field {
+                        label: "Search".into(),
+                        kind: "search",
+                        value: Some("phones under 30000".into()),
+                    },
+                ],
+                "mode={mode}"
+            );
+            for leaked in ["rosebud", "private", "token=", "/reset"] {
+                assert!(!body.contains(leaked), "{leaked} leaked ({mode}): {body}");
             }
         }
         Ok(())

@@ -12,6 +12,8 @@ use url::{Host, Url};
 pub const REMOVED: &str = "[removed]";
 /// Maximum scrubbed page title length kept for skill drafts and sidecar page facts.
 pub const MAX_PAGE_TITLE_CHARS: usize = 120;
+/// Maximum scrubbed search term length kept for skill drafts and sidecar page facts.
+pub const MAX_SEARCH_TERM_CHARS: usize = 200;
 const MAX_PATH_CHARS: usize = 300;
 
 /// Pre-scrubbed page facts derived from an in-memory operation before raw page metadata is
@@ -459,6 +461,17 @@ fn is_fallback_iban(slice: &[WordSpan<'_>], compact: &str) -> bool {
 /// components so URL secrets never survive through document titles.
 #[must_use]
 pub fn sanitize_title(raw: &str, max: usize) -> Option<String> {
+    sanitize_without_addresses(raw, max)
+}
+
+/// Scrubs a URL search term, dropping address-like values and stripping embedded URLs or
+/// query/fragment components so URL secrets never survive through search fields.
+#[must_use]
+pub fn sanitize_search_term(raw: &str) -> Option<String> {
+    sanitize_without_addresses(raw, MAX_SEARCH_TERM_CHARS)
+}
+
+fn sanitize_without_addresses(raw: &str, max: usize) -> Option<String> {
     let mut tokens = raw.split_whitespace();
     let first = tokens.next()?;
     if is_address_like_token(first) {
@@ -468,7 +481,7 @@ pub fn sanitize_title(raw: &str, max: usize) -> Option<String> {
     for token in tokens {
         if is_address_like_token(token) {
             kept.push(REMOVED);
-            if token.contains('?') || token.contains('#') {
+            if has_query_or_fragment(token) {
                 // Decoded spaces inside a URL query or fragment can split secrets into
                 // trailing tokens, so drop the remainder of the embedded address.
                 break;
@@ -478,18 +491,57 @@ pub fn sanitize_title(raw: &str, max: usize) -> Option<String> {
         }
     }
     let cleaned = scrub_text(&kept.join(" "), max);
-    (!cleaned.is_empty() && cleaned != REMOVED).then_some(cleaned)
+    (!cleaned.is_empty() && cleaned.split_whitespace().any(|token| token != REMOVED))
+        .then_some(cleaned)
 }
 
-fn is_address_like_token(token: &str) -> bool {
-    let candidate = token
+fn trim_token_wrappers(token: &str) -> &str {
+    token
         .trim_matches(|ch: char| {
             matches!(
                 ch,
                 '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | ',' | ';'
             )
         })
-        .trim_end_matches('.');
+        .trim_end_matches('.')
+}
+
+fn has_query_or_fragment(token: &str) -> bool {
+    if token.contains('?') || token.contains('#') {
+        return true;
+    }
+    if token.contains('%') {
+        let decoded = percent_decode_str(token).decode_utf8_lossy();
+        return decoded.contains('?') || decoded.contains('#');
+    }
+    false
+}
+
+fn is_address_like_token(token: &str) -> bool {
+    let candidate = trim_token_wrappers(token);
+    if candidate.is_empty() {
+        return false;
+    }
+    if is_address_like_candidate(candidate) {
+        return true;
+    }
+    if candidate.contains('%') {
+        let decoded = percent_decode_str(candidate).decode_utf8_lossy();
+        let decoded_trimmed = trim_token_wrappers(decoded.trim());
+        if decoded_trimmed != candidate
+            && !decoded_trimmed.is_empty()
+            && (is_address_like_candidate(decoded_trimmed)
+                || decoded_trimmed
+                    .split_whitespace()
+                    .any(|part| is_address_like_candidate(trim_token_wrappers(part))))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_address_like_candidate(candidate: &str) -> bool {
     if candidate.is_empty() {
         return false;
     }
@@ -509,9 +561,25 @@ fn is_address_like_token(token: &str) -> bool {
     {
         return true;
     }
-    if candidate.starts_with('/') && candidate.contains('#') {
+    if candidate.starts_with('/')
+        && (candidate.contains('#')
+            || candidate
+                .split_once('?')
+                .is_some_and(|(_, query)| !query.is_empty()))
+    {
         return true;
     }
+    if has_host_and_address_tail(candidate) {
+        return true;
+    }
+    candidate.split_once(':').is_some_and(|(prefix, rest)| {
+        !prefix.is_empty()
+            && prefix.bytes().all(|byte| byte.is_ascii_alphabetic())
+            && has_host_and_address_tail(rest)
+    })
+}
+
+fn has_host_and_address_tail(candidate: &str) -> bool {
     if !candidate
         .bytes()
         .any(|byte| matches!(byte, b'/' | b'?' | b'#' | b':'))
@@ -666,8 +734,7 @@ pub fn search_term(raw: &str) -> Option<String> {
     let url = Url::parse(raw).ok()?;
     url.query_pairs()
         .find(|(key, value)| KEYS.contains(&key.as_ref()) && !value.trim().is_empty())
-        .map(|(_, value)| scrub_text(&value, 200))
-        .filter(|value| !value.is_empty() && value != REMOVED)
+        .and_then(|(_, value)| sanitize_search_term(&value))
 }
 
 fn is_id_like(segment: &str) -> bool {
@@ -1112,6 +1179,104 @@ mod tests {
         ];
         for (raw, expected) in extra_cases {
             assert_eq!(scrub_text(raw, 200), expected, "raw={raw}");
+        }
+    }
+
+    #[test]
+    fn search_term_drops_standalone_and_strips_embedded_urls_while_keeping_benign_queries() {
+        for dropped_url in [
+            "http://127.0.0.1:4173/catalog/search?q=https%3A%2F%2F127.0.0.1%3A4173%2Freset%3Ftoken%3Drosebud%23private",
+            "http://127.0.0.1:4173/catalog/search?q=https%3A%2F%2F127.0.0.1%3A4173%2Freset%23private",
+            "http://127.0.0.1:4173/catalog/search?q=https%253A%252F%252F127.0.0.1%253A4173%252Freset%253Ftoken%253Drosebud%2523private",
+            "http://127.0.0.1:4173/catalog/search?q=127.0.0.1%3A4173%2Freset%3Ftoken%3Drosebud%23private",
+            "http://127.0.0.1:4173/catalog/search?q=catalog.test%2Freset%3Ftoken%3Drosebud%23private",
+            "http://127.0.0.1:4173/catalog/search?q=site%3A127.0.0.1%3A4173%2Freset%23private",
+            "http://127.0.0.1:4173/catalog/search?q=%3Ftoken%3Drosebud%23private",
+            "http://127.0.0.1:4173/catalog/search?q=%2Freset%3Frosebud",
+            "http://127.0.0.1:4173/catalog/search?q=check%2520https%253A%252F%252F127.0.0.1%253A4173%252Freset%253Ftoken%253Drosebud%2523private",
+            "http://127.0.0.1:4173/catalog/search?q=jane%40example.com+https%3A%2F%2F127.0.0.1%3A4173%2Freset%3Ftoken%3Drosebud",
+        ] {
+            assert_eq!(search_term(dropped_url), None, "url={dropped_url}");
+            let page = sanitize_page(dropped_url, Some("Search"));
+            assert_eq!(
+                page.as_ref().and_then(|value| value.search_term.as_deref()),
+                None,
+                "url={dropped_url}"
+            );
+        }
+
+        let embedded_cases = [
+            (
+                "http://127.0.0.1:4173/catalog/search?q=check+https%3A%2F%2F127.0.0.1%3A4173%2Freset%3Ftoken%3Drosebud%23private",
+                Some("check [removed]"),
+            ),
+            (
+                "http://127.0.0.1:4173/catalog/search?q=check+https%3A%2F%2F127.0.0.1%3A4173%2Freset%23private",
+                Some("check [removed]"),
+            ),
+            (
+                "http://127.0.0.1:4173/catalog/search?q=check+https%3A%2F%2F127.0.0.1%3A4173%2Freset%3Fq%3Dhello+world%26token%3Drosebud%23private",
+                Some("check [removed]"),
+            ),
+            (
+                "http://127.0.0.1:4173/catalog/search?q=check+https%253A%252F%252F127.0.0.1%253A4173%252Freset%253Ftoken%253Drosebud%2523private",
+                Some("check [removed]"),
+            ),
+            (
+                "http://127.0.0.1:4173/catalog/search?q=check+127.0.0.1%3A4173%2Freset%3Ftoken%3Drosebud%23private",
+                Some("check [removed]"),
+            ),
+        ];
+        for (url, expected) in embedded_cases {
+            let term = search_term(url);
+            assert_eq!(term.as_deref(), expected, "url={url}");
+            let text = term.unwrap_or_default();
+            for leaked in ["rosebud", "private", "token="] {
+                assert!(!text.contains(leaked), "{leaked} leaked: {text}");
+            }
+        }
+
+        for raw_fact in [
+            "https://127.0.0.1:4173/reset?token=rosebud#private",
+            "https%3A%2F%2F127.0.0.1%3A4173%2Freset%3Ftoken%3Drosebud%23private",
+            "127.0.0.1:4173/reset?token=rosebud#private",
+        ] {
+            assert_eq!(sanitize_search_term(raw_fact), None, "raw_fact={raw_fact}");
+        }
+        assert_eq!(
+            sanitize_search_term("check https://127.0.0.1:4173/reset?token=rosebud#private")
+                .as_deref(),
+            Some("check [removed]")
+        );
+
+        let benign_cases = [
+            (
+                "http://127.0.0.1:4173/catalog/search?q=Navigation",
+                "Navigation",
+            ),
+            (
+                "http://127.0.0.1:4173/catalog/search?q=phones+under+30000",
+                "phones under 30000",
+            ),
+            (
+                "http://127.0.0.1:4173/catalog/search?q=rust+async+tokio+guide",
+                "rust async tokio guide",
+            ),
+            (
+                "http://127.0.0.1:4173/catalog/search?q=CS10+Fall+2024",
+                "CS10 Fall 2024",
+            ),
+            (
+                "http://127.0.0.1:4173/catalog/search?q=50%25+off+books",
+                "50% off books",
+            ),
+            (
+                "http://127.0.0.1:4173/catalog/search?q=site%3Acatalog.test+books",
+                "site:catalog.test books",
+            ),
+        ];
+        for (url, expected) in benign_cases {
+            assert_eq!(search_term(url).as_deref(), Some(expected), "url={url}");
         }
     }
 }
