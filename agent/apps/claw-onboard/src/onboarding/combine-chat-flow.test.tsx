@@ -2244,4 +2244,106 @@ describe('P4: wire messages and payload credential guard', () => {
       session.dispose()
     }
   })
+
+  it('uses neutral completion wording without profile counts when contributions vary across profiles', () => {
+    // History-only: Personal copied, Side empty
+    {
+      const fake = createFakeNative({
+        sources: COMBINE_FIXTURE_SOURCES,
+        allowedItems: ['history'],
+        script: { [COMBINE_FIXTURE.D.id]: { history: 'empty' } },
+      })
+      const session = createChatSession(fake)
+      session.act('start', 'Set me up')
+      session.enterCombine()
+      session.toggleSource(COMBINE_FIXTURE.D.id)
+      session.act('import', 'Bring them over')
+      fake.finish()
+      const texts = textsOf(session.build())
+      expect(texts).toContain('Done. History is here.')
+      expect(texts.join(' ')).not.toMatch(/from \d+ profiles/i)
+      expect(texts.join(' ')).not.toMatch(/bookmarks/i)
+      session.dispose()
+    }
+
+    // Bookmarks-only: Personal copied, Side empty
+    {
+      const fake = createFakeNative({
+        sources: COMBINE_FIXTURE_SOURCES,
+        allowedItems: ['bookmarks'],
+        script: { [COMBINE_FIXTURE.D.id]: { bookmarks: 'empty' } },
+      })
+      const session = createChatSession(fake)
+      session.act('start', 'Set me up')
+      session.enterCombine()
+      session.toggleSource(COMBINE_FIXTURE.D.id)
+      session.act('import', 'Bring them over')
+      fake.finish()
+      const texts = textsOf(session.build())
+      expect(texts).toContain('Done. Bookmarks are here.')
+      expect(texts.join(' ')).not.toMatch(/from \d+ profiles/i)
+      expect(texts.join(' ')).not.toMatch(/history/i)
+      session.dispose()
+    }
+
+    // Split contributions (disjoint): Personal bookmarks only, Side history only
+    {
+      const fake = createFakeNative({
+        sources: COMBINE_FIXTURE_SOURCES,
+        script: {
+          [COMBINE_FIXTURE.A.id]: { history: 'empty' },
+          [COMBINE_FIXTURE.D.id]: { bookmarks: 'empty' },
+        },
+      })
+      const session = createChatSession(fake)
+      session.act('start', 'Set me up')
+      session.enterCombine()
+      session.toggleSource(COMBINE_FIXTURE.D.id)
+      session.act('import', 'Bring them over')
+      fake.finish()
+      const texts = textsOf(session.build())
+      expect(texts).toContain('Done. Bookmarks and history are here.')
+      expect(texts.join(' ')).not.toMatch(/from \d+ profiles/i)
+      session.dispose()
+    }
+
+    // Split contributions (asymmetric): Personal both, Side bookmarks only
+    {
+      const fake = createFakeNative({
+        sources: COMBINE_FIXTURE_SOURCES,
+        script: { [COMBINE_FIXTURE.D.id]: { history: 'empty' } },
+      })
+      const session = createChatSession(fake)
+      session.act('start', 'Set me up')
+      session.enterCombine()
+      session.toggleSource(COMBINE_FIXTURE.D.id)
+      session.act('import', 'Bring them over')
+      fake.finish()
+      const texts = textsOf(session.build())
+      expect(texts).toContain('Done. Bookmarks and history are here.')
+      expect(texts.join(' ')).not.toMatch(/from \d+ profiles/i)
+      session.dispose()
+    }
+
+    // Three profiles where Personal and Work copied both and Side was empty
+    {
+      const fake = createFakeNative({
+        sources: COMBINE_FIXTURE_SOURCES,
+        script: {
+          [COMBINE_FIXTURE.D.id]: { bookmarks: 'empty', history: 'empty' },
+        },
+      })
+      const session = createChatSession(fake)
+      session.act('start', 'Set me up')
+      session.enterCombine()
+      session.toggleSource(COMBINE_FIXTURE.C.id)
+      session.toggleSource(COMBINE_FIXTURE.D.id)
+      session.act('import', 'Bring them over')
+      fake.finish()
+      const texts = textsOf(session.build())
+      expect(texts).toContain('Done. Bookmarks and history are here.')
+      expect(texts.join(' ')).not.toMatch(/from \d+ profiles/i)
+      session.dispose()
+    }
+  })
 })

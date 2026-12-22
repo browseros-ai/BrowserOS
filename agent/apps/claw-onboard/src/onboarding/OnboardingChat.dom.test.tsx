@@ -494,4 +494,51 @@ describe('OnboardingChat mounted dock gate and motion regressions', () => {
       'Done. Bookmarks and history from 2 profiles are here.',
     )
   })
+
+  it('omits profile counts in mounted completion copy when one profile is empty or contributions split', async () => {
+    const cases: Array<{
+      allowedItems: Array<'bookmarks' | 'history'>
+      script: Record<string, Partial<Record<'bookmarks' | 'history', 'empty'>>>
+      expected: string
+    }> = [
+      {
+        allowedItems: ['history'],
+        script: { [COMBINE_FIXTURE.D.id]: { history: 'empty' } },
+        expected: 'Done. History is here.',
+      },
+      {
+        allowedItems: ['bookmarks'],
+        script: { [COMBINE_FIXTURE.D.id]: { bookmarks: 'empty' } },
+        expected: 'Done. Bookmarks are here.',
+      },
+      {
+        allowedItems: ['bookmarks', 'history'],
+        script: {
+          [COMBINE_FIXTURE.A.id]: { history: 'empty' },
+          [COMBINE_FIXTURE.D.id]: { bookmarks: 'empty' },
+        },
+        expected: 'Done. Bookmarks and history are here.',
+      },
+    ]
+
+    for (const scenario of cases) {
+      const fake = createFakeNative({
+        sources: COMBINE_FIXTURE_SOURCES,
+        allowedItems: scenario.allowedItems,
+        script: scenario.script,
+      })
+      installDom(fake)
+      await mountChat()
+      await enterCombineFromMenu()
+      await click(findOption('Side'))
+      await click(findButton('Bring them over'))
+      await act(async () => {
+        fake.finish()
+      })
+
+      expect(container.textContent).toContain(scenario.expected)
+      expect(container.textContent).not.toMatch(/from \d+ profiles/i)
+      await unmountChat()
+    }
+  })
 })

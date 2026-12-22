@@ -590,16 +590,32 @@ function combineOutcomeLine(run: CombineRun): string {
   switch (run.outcome) {
     case 'succeeded': {
       const copied = copiedCombineItems(run)
+      if (copied.length === 0) return 'Done.'
+      const allContributed =
+        run.rows.length > 1 &&
+        run.rows.every((row) =>
+          copied.every((item) =>
+            row.lines.some(
+              (line) => line.item === item && line.kind === 'copied',
+            ),
+          ),
+        )
       const hasBookmarks = copied.includes('bookmarks')
       const hasHistory = copied.includes('history')
       if (hasBookmarks && hasHistory) {
-        return `Done. Bookmarks and history from ${run.rows.length} profiles are here.`
+        return allContributed
+          ? `Done. Bookmarks and history from ${run.rows.length} profiles are here.`
+          : 'Done. Bookmarks and history are here.'
       }
       if (hasBookmarks) {
-        return `Done. Bookmarks from ${run.rows.length} profiles are here.`
+        return allContributed
+          ? `Done. Bookmarks from ${run.rows.length} profiles are here.`
+          : 'Done. Bookmarks are here.'
       }
       if (hasHistory) {
-        return `Done. History from ${run.rows.length} profiles is here.`
+        return allContributed
+          ? `Done. History from ${run.rows.length} profiles is here.`
+          : 'Done. History is here.'
       }
       return 'Done.'
     }
