@@ -229,71 +229,56 @@ fn starts_like_iban_prefix(word: &str) -> bool {
 
 fn match_iban_at(text: &str, words: &[WordSpan<'_>], start: usize) -> Option<(usize, usize)> {
     let first = words[start].text;
-    if !starts_like_iban_prefix(first) {
-        return None;
-    }
-    if (14..=34).contains(&first.len()) {
-        if is_compact_iban(first) {
-            return Some((start, words[start].end));
-        }
-        return None;
-    }
-    if first.len() != 4 {
+    if !starts_like_iban_prefix(first) || first.len() > 34 {
         return None;
     }
 
-    // Collect the full space-separated alphanumeric candidate (up to ISO 13616's 34-char max)
-    // before evaluating so mixed-case or low-digit groups are never split mid-account.
-    let mut max_end = start;
-    let mut total_len = 4;
-    while max_end + 1 < words.len() {
-        let next = &words[max_end + 1];
-        if &text[words[max_end].end..next.start] != " "
+    // Collect the entire candidate run (starting with all body chars in the first token
+    // plus any following space-separated alphanumeric groups up to ISO 13616's 34-char max)
+    // into one bounded buffer before deciding the span so missing spaces or mixed-case
+    // groups never split an account mid-span.
+    let mut compact = String::with_capacity(34);
+    compact.push_str(&first.to_ascii_uppercase());
+    let mut prefixes: Vec<(usize, usize)> = Vec::new();
+    if first.len() >= 14 {
+        prefixes.push((start, first.len()));
+    }
+
+    let mut end = start;
+    while end + 1 < words.len() {
+        let next = &words[end + 1];
+        if &text[words[end].end..next.start] != " "
             || !next.text.bytes().all(|byte| byte.is_ascii_alphanumeric())
-            || total_len + next.text.len() > 34
+            || compact.len() + next.text.len() > 34
         {
             break;
         }
-        max_end += 1;
-        total_len += next.text.len();
+        end += 1;
+        compact.push_str(&next.text.to_ascii_uppercase());
+        if compact.len() >= 14 {
+            prefixes.push((end, compact.len()));
+        }
     }
-    if max_end == start || total_len < 14 {
+    if prefixes.is_empty() {
         return None;
     }
 
-    let candidates: Vec<(usize, String)> = (start + 1..=max_end)
-        .rev()
-        .filter_map(|end| {
-            let compact = compact_upper(&words[start..=end]);
-            (14..=34).contains(&compact.len()).then_some((end, compact))
-        })
-        .collect();
-
-    for &(end, ref compact) in &candidates {
-        if is_checksum_iban(&words[start..=end], compact) {
-            return Some((end, words[end].end));
+    for &(end_idx, len) in prefixes.iter().rev() {
+        if is_checksum_iban(&words[start..=end_idx], &compact[..len]) {
+            return Some((end_idx, words[end_idx].end));
         }
     }
-    for &(end, ref compact) in &candidates {
-        if is_country_structured_iban(&words[start..=end], compact) {
-            return Some((end, words[end].end));
+    for &(end_idx, len) in prefixes.iter().rev() {
+        if is_country_structured_iban(&words[start..=end_idx], &compact[..len]) {
+            return Some((end_idx, words[end_idx].end));
         }
     }
-    for &(end, ref compact) in &candidates {
-        if is_fallback_grouped_iban(&words[start..=end], compact) {
-            return Some((end, words[end].end));
+    for &(end_idx, len) in prefixes.iter().rev() {
+        if is_fallback_iban(&words[start..=end_idx], &compact[..len]) {
+            return Some((end_idx, words[end_idx].end));
         }
     }
     None
-}
-
-fn compact_upper(slice: &[WordSpan<'_>]) -> String {
-    let total: usize = slice.iter().map(|word| word.text.len()).sum();
-    let mut compact = String::with_capacity(total);
-    for word in slice {
-        compact.push_str(&word.text.to_ascii_uppercase());
-    }
-    compact
 }
 
 fn iban_country_spec(compact: &str) -> Option<(usize, bool)> {
@@ -326,11 +311,14 @@ fn has_valid_iban_checksum(compact: &str) -> bool {
     rem == 1
 }
 
-fn is_standard_4char_grouped(slice: &[WordSpan<'_>]) -> bool {
-    let Some((last, head)) = slice.split_last() else {
+/// Every non-final group is a positive multiple of 4 chars, matching standard 4-char IBAN
+/// grouping even when one or more internal spaces were omitted.
+fn is_4char_aligned_grouping(slice: &[WordSpan<'_>]) -> bool {
+    let Some((_, head)) = slice.split_last() else {
         return false;
     };
-    head.iter().all(|word| word.text.len() == 4) && (1..=4).contains(&last.text.len())
+    head.iter()
+        .all(|word| word.text.len() >= 4 && word.text.len() % 4 == 0)
 }
 
 fn is_all_upper(slice: &[WordSpan<'_>]) -> bool {
@@ -340,7 +328,7 @@ fn is_all_upper(slice: &[WordSpan<'_>]) -> bool {
 }
 
 fn is_valid_grouping(slice: &[WordSpan<'_>]) -> bool {
-    is_standard_4char_grouped(slice) || is_all_upper(slice)
+    is_4char_aligned_grouping(slice) || is_all_upper(slice)
 }
 
 fn has_title_case_body_word(slice: &[WordSpan<'_>]) -> bool {
@@ -353,12 +341,17 @@ fn has_title_case_body_word(slice: &[WordSpan<'_>]) -> bool {
     })
 }
 
-fn has_mixed_alnum_4char_group(slice: &[WordSpan<'_>]) -> bool {
-    slice[1..].iter().any(|word| {
-        word.text.len() == 4
-            && word.text.bytes().any(|byte| byte.is_ascii_digit())
-            && word.text.bytes().any(|byte| byte.is_ascii_alphabetic())
-    })
+fn has_mixed_alnum_bban_block(compact: &str) -> bool {
+    compact
+        .as_bytes()
+        .get(4..)
+        .unwrap_or_default()
+        .chunks(4)
+        .any(|chunk| {
+            chunk.len() == 4
+                && chunk.iter().any(u8::is_ascii_digit)
+                && chunk.iter().any(u8::is_ascii_alphabetic)
+        })
 }
 
 fn body_digit_count(compact: &str) -> usize {
@@ -381,16 +374,15 @@ fn bban_matches_char_class(allows_letters: bool, compact: &str) -> bool {
             .all(u8::is_ascii_digit)
 }
 
-fn is_compact_iban(word: &str) -> bool {
+fn is_compact_iban(word: &str, compact: &str) -> bool {
     if !word.bytes().any(|byte| byte.is_ascii_lowercase()) {
         return true;
     }
-    let upper = word.to_ascii_uppercase();
-    if has_valid_iban_checksum(&upper) || body_digit_count(&upper) >= 6 {
+    if has_valid_iban_checksum(compact) || body_digit_count(compact) >= 6 {
         return true;
     }
-    iban_country_spec(&upper).is_some_and(|(expected_len, allows_letters)| {
-        upper.len() == expected_len && bban_matches_char_class(allows_letters, &upper)
+    iban_country_spec(compact).is_some_and(|(expected_len, allows_letters)| {
+        compact.len() == expected_len && bban_matches_char_class(allows_letters, compact)
     })
 }
 
@@ -403,9 +395,13 @@ fn is_checksum_iban(slice: &[WordSpan<'_>], compact: &str) -> bool {
             compact.len() == expected_len && bban_matches_char_class(allows_letters, compact)
         }
         None => {
-            is_valid_grouping(slice)
-                && !has_title_case_body_word(slice)
-                && body_digit_count(compact) >= 3
+            if slice.len() == 1 {
+                is_compact_iban(slice[0].text, compact)
+            } else {
+                is_valid_grouping(slice)
+                    && !has_title_case_body_word(slice)
+                    && body_digit_count(compact) >= 3
+            }
         }
     }
 }
@@ -414,10 +410,13 @@ fn is_country_structured_iban(slice: &[WordSpan<'_>], compact: &str) -> bool {
     let Some((expected_len, allows_letters)) = iban_country_spec(compact) else {
         return false;
     };
-    if compact.len() != expected_len
-        || !bban_matches_char_class(allows_letters, compact)
-        || !is_valid_grouping(slice)
-    {
+    if compact.len() != expected_len || !bban_matches_char_class(allows_letters, compact) {
+        return false;
+    }
+    if slice.len() == 1 {
+        return is_compact_iban(slice[0].text, compact);
+    }
+    if !is_valid_grouping(slice) {
         return false;
     }
     let digits = body_digit_count(compact);
@@ -426,32 +425,30 @@ fn is_country_structured_iban(slice: &[WordSpan<'_>], compact: &str) -> bool {
     }
     !has_title_case_body_word(slice)
         && ((is_all_upper(slice) && digits >= 1)
-            || (digits >= 3 && has_mixed_alnum_4char_group(slice)))
+            || (digits >= 3 && has_mixed_alnum_bban_block(compact)))
 }
 
-fn is_fallback_grouped_iban(slice: &[WordSpan<'_>], compact: &str) -> bool {
-    if !is_valid_grouping(slice) || has_title_case_body_word(slice) {
-        return false;
+fn is_fallback_iban(slice: &[WordSpan<'_>], compact: &str) -> bool {
+    if slice.len() == 1 {
+        return is_compact_iban(slice[0].text, compact);
     }
-    if let Some((_, allows_letters)) = iban_country_spec(compact)
-        && !bban_matches_char_class(allows_letters, compact)
-    {
+    if !is_valid_grouping(slice) || has_title_case_body_word(slice) {
         return false;
     }
     let digits = body_digit_count(compact);
     let qualifies = digits >= 6
-        || (is_all_upper(slice) && digits >= 3 && has_mixed_alnum_4char_group(slice));
+        || (is_all_upper(slice) && digits >= 3 && has_mixed_alnum_bban_block(compact));
     if !qualifies {
         return false;
     }
     // Avoid swallowing a trailing lowercase prose word (e.g. `done`, `next`) when the preceding
-    // prefix already stands on its own as a fallback grouped account.
+    // prefix already stands on its own as a conservative fallback account.
     if let Some((last, prefix)) = slice.split_last()
-        && prefix.len() >= 2
+        && !prefix.is_empty()
         && last.text.bytes().all(|byte| byte.is_ascii_lowercase())
     {
-        let prefix_compact = compact_upper(prefix);
-        if prefix_compact.len() >= 14 && body_digit_count(&prefix_compact) >= 6 {
+        let prefix_len = compact.len() - last.text.len();
+        if prefix_len >= 14 && body_digit_count(&compact[..prefix_len]) >= 6 {
             return false;
         }
     }
@@ -1045,6 +1042,77 @@ mod tests {
             "http://localhost:4173/catalog",
         ] {
             assert_eq!(sanitize_page(rejected, Some("Title")), None, "{rejected}");
+        }
+    }
+
+    #[test]
+    fn scrub_text_and_sanitize_page_mask_every_single_removed_separator_and_malformed_accounts() {
+        let grouped_fixtures = [
+            "LU46 001A BCDE FGHI JKLM",
+            "LU00 001A BCDE FGHI JKLM",
+            "lu00 001a bcde fghi jklm",
+            "GB82 WEST 1234 5698 7654 32",
+            "GB00 WEST 1234 5698 7654 32",
+            "GB00 West 1234 5698 7654 32",
+            "MT84 MALT 0110 0001 2345 MTLC AST0 01S",
+            "MT84 MALT 0110 0001 2345 mtlc ast0 01s",
+            "DE89 3704 0044 0532 0130 00",
+            "DE89 3704 0044 0532 013X 00",
+            "de89 3704 0044 0532 013x 00",
+            "NO93 8601 1117 947",
+            "BE68 5390 0754 7034",
+            "CH93 0076 2011 6238 5295 K",
+            "MU17 BOMM 0101 1010 3030 0200 000M UR",
+            "SC18 SSBA 0101 0000 0000 0000 1497 VUSD",
+        ];
+        for fixture in grouped_fixtures {
+            let space_positions: Vec<usize> = fixture
+                .char_indices()
+                .filter_map(|(idx, ch)| (ch == ' ').then_some(idx))
+                .collect();
+            assert!(!space_positions.is_empty(), "{fixture}");
+            for pos in space_positions {
+                let mut variant = String::with_capacity(fixture.len() - 1);
+                variant.push_str(&fixture[..pos]);
+                variant.push_str(&fixture[pos + 1..]);
+                assert_eq!(
+                    scrub_text(&variant, 200),
+                    "[removed]",
+                    "fixture={fixture} variant={variant}"
+                );
+                let page = sanitize_page(
+                    &format!("https://catalog.test/search?q={variant}"),
+                    Some(&variant),
+                );
+                assert_eq!(
+                    page,
+                    Some(SanitizedPage {
+                        host: "catalog.test".to_string(),
+                        path: "/search".to_string(),
+                        title: None,
+                        search_term: None,
+                    }),
+                    "fixture={fixture} variant={variant}"
+                );
+            }
+        }
+
+        let extra_cases = [
+            ("DE89 3704 0044 0532 013X 00", "[removed]"),
+            ("DE89 3704 0044 0532 013X 00 next", "[removed] next"),
+            ("DE89370400440532 013X 00", "[removed]"),
+            ("DE89370400440532013X00 next", "[removed] next"),
+            ("BE68 5390 0754 703X done", "[removed] done"),
+            ("LU46001ABCDEFGHI JKLM", "[removed]"),
+            ("LU00001ABCDEFGHI JKLM", "[removed]"),
+            ("LU46001A BCDE FGHI JKLM next", "[removed] next"),
+            ("GB82WEST12345698 7654 32", "[removed]"),
+            ("é (LU46\u{a0}001A BCDE FGHI JKLM)!", "é ([removed])!"),
+            ("CS10 Fall 2024", "CS10 Fall 2024"),
+            ("Navigation", "Navigation"),
+        ];
+        for (raw, expected) in extra_cases {
+            assert_eq!(scrub_text(raw, 200), expected, "raw={raw}");
         }
     }
 }

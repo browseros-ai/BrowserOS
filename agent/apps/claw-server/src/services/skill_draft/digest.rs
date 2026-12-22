@@ -1423,4 +1423,86 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn digest_masks_every_single_removed_separator_and_malformed_account_at_write_and_readback()
+    -> anyhow::Result<()> {
+        use super::super::redact::sanitize_page;
+
+        let mut cases: Vec<String> = vec![
+            "DE89 3704 0044 0532 013X 00".to_string(),
+            "LU46001ABCDEFGHI JKLM".to_string(),
+        ];
+        for fixture in [
+            "LU46 001A BCDE FGHI JKLM",
+            "GB82 WEST 1234 5698 7654 32",
+            "MT84 MALT 0110 0001 2345 MTLC AST0 01S",
+            "MT84 MALT 0110 0001 2345 mtlc ast0 01s",
+            "DE89 3704 0044 0532 0130 00",
+            "DE89 3704 0044 0532 013X 00",
+        ] {
+            for (pos, ch) in fixture.char_indices() {
+                if ch == ' ' {
+                    let mut variant = String::with_capacity(fixture.len() - 1);
+                    variant.push_str(&fixture[..pos]);
+                    variant.push_str(&fixture[pos + 1..]);
+                    cases.push(variant);
+                }
+            }
+        }
+
+        let mut detail = task(vec![
+            sdk_parent(1, 1_000, "run-sep", false, false),
+            sdk_child(2, 1_100, "run-sep", "nav.goto", false, false),
+            sdk_child(3, 1_200, "run-sep", "input.click", false, false),
+            sdk_child(4, 1_300, "run-sep", "read", false, false),
+        ]);
+        detail.summary.site = Some("catalog.test".into());
+        detail.summary.task_summary = Some("Catalog search".into());
+
+        for raw in cases {
+            let sanitized = sanitize_page(&format!("https://catalog.test/search?q={raw}"), Some(&raw))
+                .ok_or_else(|| anyhow::anyhow!("rejected url for {raw}"))?;
+            let sanitized_fact = page_fact(
+                "catalog.test",
+                "/search",
+                sanitized.title.as_deref(),
+                sanitized.search_term.as_deref(),
+            );
+            let raw_fact = page_fact("catalog.test", "/search", Some(&raw), Some(&raw));
+            for (mode, fact) in [("write", sanitized_fact), ("readback", raw_fact)] {
+                let facts = HashMap::from([
+                    (2, fact),
+                    (
+                        3,
+                        page_fact(
+                            "catalog.test",
+                            "/courses",
+                            Some("CS10 Fall 2024"),
+                            Some("CS10 Fall 2024"),
+                        ),
+                    ),
+                    (
+                        4,
+                        page_fact("catalog.test", "/books", Some("Books"), Some("Navigation")),
+                    ),
+                ]);
+                let draft = build_with_page_facts(&detail, &facts)
+                    .ok_or_else(|| anyhow::anyhow!("missing draft for {raw} ({mode})"))?;
+                let body = serde_json::to_string(&draft)?;
+                for leaked in [
+                    "013X", "DE89", "3704", "LU46", "001A", "JKLM", "GB82", "WEST", "MT84",
+                    "MALT", "MTLC", "mtlc", "01S", "01s",
+                ] {
+                    assert!(
+                        !body.contains(leaked),
+                        "{leaked} leaked for {raw} ({mode}): {body}"
+                    );
+                }
+                assert!(body.contains("CS10 Fall 2024"), "{raw} ({mode}): {body}");
+                assert!(body.contains("Navigation"), "{raw} ({mode}): {body}");
+            }
+        }
+        Ok(())
+    }
 }

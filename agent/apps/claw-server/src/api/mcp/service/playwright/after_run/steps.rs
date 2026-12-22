@@ -1233,6 +1233,9 @@ mod tests {
         let iban = "MT84 MALT 0110 0001 2345 MTLC AST0 01S";
         let mixed_case_iban = "MT84 MALT 0110 0001 2345 mtlc ast0 01s";
         let alpha_iban = "LU46 001A BCDE FGHI JKLM";
+        let missing_space_iban = "LU46001A BCDE FGHI JKLM";
+        let merged_prefix_iban = "LU46001ABCDEFGHI JKLM";
+        let malformed_de_iban = "DE89 3704 0044 0532 013X 00";
         let echoed_url = "https://catalog.test/search?q=Navigation&session=rosebud#private";
         let operations = vec![
             operation_with_page(
@@ -1307,6 +1310,42 @@ mod tests {
                     "title": mixed_case_iban
                 }),
             )?,
+            operation_with_page(
+                "run:7",
+                None,
+                "page.goto",
+                Some(88),
+                base + 70,
+                json!({
+                    "tabId": 88,
+                    "url": format!("https://catalog.test/missing-space?q={missing_space_iban}"),
+                    "title": missing_space_iban
+                }),
+            )?,
+            operation_with_page(
+                "run:8",
+                None,
+                "page.goto",
+                Some(88),
+                base + 80,
+                json!({
+                    "tabId": 88,
+                    "url": format!("https://catalog.test/merged-prefix?q={merged_prefix_iban}"),
+                    "title": merged_prefix_iban
+                }),
+            )?,
+            operation_with_page(
+                "run:9",
+                None,
+                "page.goto",
+                Some(88),
+                base + 90,
+                json!({
+                    "tabId": 88,
+                    "url": format!("https://catalog.test/malformed-de?q={malformed_de_iban}"),
+                    "title": malformed_de_iban
+                }),
+            )?,
         ];
 
         prepare(
@@ -1330,9 +1369,9 @@ mod tests {
             .audit_log
             .dispatches_with_parent(parent.as_str())
             .await?;
-        assert_eq!(children.len(), 6);
+        assert_eq!(children.len(), 9);
         let facts = state.audit_log.local_dispatch_page_facts(session_id).await?;
-        assert_eq!(facts.len(), 6);
+        assert_eq!(facts.len(), 9);
 
         let account_fact = &facts[&children[0].id];
         assert_eq!(account_fact.host, "catalog.test");
@@ -1353,18 +1392,24 @@ mod tests {
         let embedded_fact = &facts[&children[3].id];
         assert_eq!(embedded_fact.title.as_deref(), Some("Viewing [removed]"));
 
-        let lu_fact = &facts[&children[4].id];
-        assert_eq!(lu_fact.path, "/lu-account");
-        assert_eq!(lu_fact.title, None);
-        assert_eq!(lu_fact.search_term, None);
-
-        let mixed_fact = &facts[&children[5].id];
-        assert_eq!(mixed_fact.path, "/mixed-account");
-        assert_eq!(mixed_fact.title, None);
-        assert_eq!(mixed_fact.search_term, None);
+        for (idx, expected_path) in [
+            (4, "/lu-account"),
+            (5, "/mixed-account"),
+            (6, "/missing-space"),
+            (7, "/merged-prefix"),
+            (8, "/malformed-de"),
+        ] {
+            let fact = &facts[&children[idx].id];
+            assert_eq!(fact.path, expected_path);
+            assert_eq!(fact.title, None, "row {idx} leaked title");
+            assert_eq!(fact.search_term, None, "row {idx} leaked search_term");
+        }
 
         let facts_debug = format!("{facts:?}");
         for leaked in [
+            "DE89",
+            "3704",
+            "013X",
             "LU46",
             "001A",
             "BCDE",
@@ -1407,6 +1452,9 @@ mod tests {
             ]
         );
         for leaked in [
+            "DE89",
+            "3704",
+            "013X",
             "LU46",
             "001A",
             "BCDE",

@@ -1609,6 +1609,9 @@ async fn playwright_skill_draft_masks_grouped_ibans_and_address_titles_with_publ
     let iban = "MT84 MALT 0110 0001 2345 MTLC AST0 01S";
     let mixed_case_iban = "MT84 MALT 0110 0001 2345 mtlc ast0 01s";
     let alpha_iban = "LU46 001A BCDE FGHI JKLM";
+    let missing_space_iban = "LU46001A BCDE FGHI JKLM";
+    let merged_prefix_iban = "LU46001ABCDEFGHI JKLM";
+    let malformed_de_iban = "DE89 3704 0044 0532 013X 00";
     let echoed_url = "https://catalog.test/search?q=Navigation&session=rosebud#private";
     state
         .audit_worker
@@ -1646,7 +1649,29 @@ async fn playwright_skill_draft_masks_grouped_ibans_and_address_titles_with_publ
     state
         .audit_worker
         .submit(child(
+            base + 19,
+            "nav.goto",
+            scrubbed(
+                &format!("https://catalog.test/missing-space?q={missing_space_iban}"),
+                Some(missing_space_iban),
+            )?,
+        ))
+        .await?;
+    state
+        .audit_worker
+        .submit(child(
             base + 20,
+            "nav.goto",
+            scrubbed(
+                &format!("https://catalog.test/malformed-de?q={malformed_de_iban}"),
+                Some(malformed_de_iban),
+            )?,
+        ))
+        .await?;
+    state
+        .audit_worker
+        .submit(child(
+            base + 25,
             "nav.goto",
             scrubbed(echoed_url, Some(echoed_url))?,
         ))
@@ -1672,7 +1697,7 @@ async fn playwright_skill_draft_masks_grouped_ibans_and_address_titles_with_publ
                 host: "catalog.test".to_string(),
                 path: "/raw-defense".to_string(),
                 title: Some("catalog.test/raw-defense?q=Navigation&session=rosebud#private".to_string()),
-                search_term: Some(alpha_iban.to_string()),
+                search_term: Some(missing_space_iban.to_string()),
             },
         ))
         .await?;
@@ -1684,8 +1709,8 @@ async fn playwright_skill_draft_masks_grouped_ibans_and_address_titles_with_publ
             DispatchPageFact {
                 host: "catalog.test".to_string(),
                 path: "/raw-mixed".to_string(),
-                title: Some(mixed_case_iban.to_string()),
-                search_term: Some(mixed_case_iban.to_string()),
+                title: Some(merged_prefix_iban.to_string()),
+                search_term: Some(malformed_de_iban.to_string()),
             },
         ))
         .await?;
@@ -1708,10 +1733,13 @@ async fn playwright_skill_draft_masks_grouped_ibans_and_address_titles_with_publ
         .audit_log
         .dispatches_with_parent(run_id.as_str())
         .await?;
-    assert_eq!(persisted_children.len(), 7);
-    for idx in 0..5 {
+    assert_eq!(persisted_children.len(), 9);
+    for idx in 0..7 {
         let fact_debug = format!("{:?}", persisted[&persisted_children[idx].id]);
         for leaked in [
+            "DE89",
+            "3704",
+            "013X",
             "LU46",
             "001A",
             "BCDE",
@@ -1735,7 +1763,7 @@ async fn playwright_skill_draft_masks_grouped_ibans_and_address_titles_with_publ
         }
     }
     assert_eq!(
-        persisted[&persisted_children[4].id].title.as_deref(),
+        persisted[&persisted_children[6].id].title.as_deref(),
         Some("CS10 Fall 2024")
     );
 
@@ -1802,6 +1830,16 @@ async fn playwright_skill_draft_masks_grouped_ibans_and_address_titles_with_publ
             },
             {
                 "host": "catalog.test",
+                "path": "/missing-space",
+                "title": "",
+            },
+            {
+                "host": "catalog.test",
+                "path": "/malformed-de",
+                "title": "",
+            },
+            {
+                "host": "catalog.test",
                 "path": "/search",
                 "title": "",
             },
@@ -1843,6 +1881,9 @@ async fn playwright_skill_draft_masks_grouped_ibans_and_address_titles_with_publ
     }
     let sent_text = sent_without_id.to_string();
     for leaked in [
+        "DE89",
+        "3704",
+        "013X",
         "LU46",
         "001A",
         "BCDE",
@@ -1873,6 +1914,8 @@ async fn playwright_skill_draft_masks_grouped_ibans_and_address_titles_with_publ
     assert_eq!(status, StatusCode::OK, "{detail}");
     let detail_text = detail.to_string();
     for withheld in [
+        "DE89",
+        "013X",
         "LU46",
         "MT84",
         "rosebud",
@@ -1881,6 +1924,8 @@ async fn playwright_skill_draft_masks_grouped_ibans_and_address_titles_with_publ
         "/courses",
         "/lu-account",
         "/mixed-account",
+        "/missing-space",
+        "/malformed-de",
         "/raw-defense",
         "/raw-mixed",
     ] {
