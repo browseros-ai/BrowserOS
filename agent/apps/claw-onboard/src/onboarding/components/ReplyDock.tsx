@@ -260,6 +260,14 @@ function ProfileChip({
           <div className="shrink-0 px-3 pt-2.5 pb-2 font-medium font-mono text-[11px] text-ink-3 uppercase leading-[14px] tracking-[0.12em]">
             {combineActive ? 'Combine Chrome profiles' : 'Pick a profile'}
           </div>
+          {combineActive && combine?.limitNotice && (
+            <p
+              role="status"
+              className="shrink-0 px-3 pb-2 font-medium text-[13px] text-amber leading-[18px]"
+            >
+              {combine.limitNotice}
+            </p>
+          )}
           <div
             id={listId}
             role="listbox"

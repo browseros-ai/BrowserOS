@@ -1936,4 +1936,156 @@ describe('Flow and UI checks (F5-F18, P4)', () => {
       ).ok,
     ).toBe(true)
   })
+
+  it('aligns CombineRunCard completion headline with empty, mixed, split, and retained-failure runs', () => {
+    installWindow()
+
+    // All empty -> "Nothing to copy.", never "Combined 2 profiles."
+    {
+      const fake = createFakeNative({
+        sources: COMBINE_FIXTURE_SOURCES,
+        script: {
+          [COMBINE_FIXTURE.A.id]: { bookmarks: 'empty', history: 'empty' },
+          [COMBINE_FIXTURE.D.id]: { bookmarks: 'empty', history: 'empty' },
+        },
+      })
+      const session = createWizardSession(fake)
+      session.pageReady()
+      session.enter(COMBINE_FIXTURE.A.id)
+      session.toggleSource(COMBINE_FIXTURE.D.id)
+      session.startCombine()
+      fake.finish()
+
+      const html = session.render()
+      assertL10(html)
+      const text = decodeHtmlText(html)
+      expect(text).toContain('Nothing to copy.')
+      expect(text).not.toContain('Combined 2 profiles.')
+    }
+
+    // Mixed history (Personal copied, Side empty) -> "History copied.", no profile count
+    {
+      const fake = createFakeNative({
+        sources: COMBINE_FIXTURE_SOURCES,
+        allowedItems: ['history'],
+        script: { [COMBINE_FIXTURE.D.id]: { history: 'empty' } },
+      })
+      const session = createWizardSession(fake)
+      session.pageReady()
+      session.enter(COMBINE_FIXTURE.A.id)
+      session.toggleSource(COMBINE_FIXTURE.D.id)
+      session.startCombine()
+      fake.finish()
+
+      const html = session.render()
+      assertL10(html)
+      const text = decodeHtmlText(html)
+      expect(text).toContain('History copied.')
+      expect(text).not.toContain('Combined 2 profiles.')
+      expect(text).not.toContain('Bookmarks copied.')
+    }
+
+    // Mixed bookmarks (Personal copied, Side empty) -> "Bookmarks copied.", no profile count
+    {
+      const fake = createFakeNative({
+        sources: COMBINE_FIXTURE_SOURCES,
+        allowedItems: ['bookmarks'],
+        script: { [COMBINE_FIXTURE.D.id]: { bookmarks: 'empty' } },
+      })
+      const session = createWizardSession(fake)
+      session.pageReady()
+      session.enter(COMBINE_FIXTURE.A.id)
+      session.toggleSource(COMBINE_FIXTURE.D.id)
+      session.startCombine()
+      fake.finish()
+
+      const html = session.render()
+      assertL10(html)
+      const text = decodeHtmlText(html)
+      expect(text).toContain('Bookmarks copied.')
+      expect(text).not.toContain('Combined 2 profiles.')
+      expect(text).not.toContain('History copied.')
+    }
+
+    // Split contributions (Personal bookmarks only, Side history only) -> "Bookmarks and history copied."
+    {
+      const fake = createFakeNative({
+        sources: COMBINE_FIXTURE_SOURCES,
+        script: {
+          [COMBINE_FIXTURE.A.id]: { history: 'empty' },
+          [COMBINE_FIXTURE.D.id]: { bookmarks: 'empty' },
+        },
+      })
+      const session = createWizardSession(fake)
+      session.pageReady()
+      session.enter(COMBINE_FIXTURE.A.id)
+      session.toggleSource(COMBINE_FIXTURE.D.id)
+      session.startCombine()
+      fake.finish()
+
+      const html = session.render()
+      assertL10(html)
+      const text = decodeHtmlText(html)
+      expect(text).toContain('Bookmarks and history copied.')
+      expect(text).not.toContain('Combined 2 profiles.')
+    }
+
+    // Failed run with retained records (crash-after-records) -> never says "Nothing was copied."
+    {
+      const fake = createFakeNative({
+        sources: COMBINE_FIXTURE_SOURCES,
+        allowedItems: ['history'],
+        script: {
+          [COMBINE_FIXTURE.A.id]: { history: 'crash-after-records' },
+          [COMBINE_FIXTURE.D.id]: { history: 'crash-before-records' },
+        },
+      })
+      const session = createWizardSession(fake)
+      session.pageReady()
+      session.enter(COMBINE_FIXTURE.A.id)
+      session.toggleSource(COMBINE_FIXTURE.D.id)
+      session.startCombine()
+      fake.finish()
+
+      const run = readCombineRun(session.getState())
+      expect(run?.outcome).toBe('failed')
+      expect(run?.keptAnything).toBe(true)
+
+      const html = session.render()
+      assertL10(html)
+      const text = decodeHtmlText(html)
+      expect(text).toContain("Some things didn't copy.")
+      expect(text).toContain('What was copied stays.')
+      expect(text).toContain('Stopped part-way. What was copied stays.')
+      expect(text).not.toContain('Nothing was copied.')
+    }
+
+    // Failed run with zero retained records -> "Nothing was copied." and no "What was copied stays."
+    {
+      const fake = createFakeNative({
+        sources: COMBINE_FIXTURE_SOURCES,
+        allowedItems: ['history'],
+        script: {
+          [COMBINE_FIXTURE.A.id]: { history: 'crash-before-records' },
+          [COMBINE_FIXTURE.D.id]: { history: 'crash-before-records' },
+        },
+      })
+      const session = createWizardSession(fake)
+      session.pageReady()
+      session.enter(COMBINE_FIXTURE.A.id)
+      session.toggleSource(COMBINE_FIXTURE.D.id)
+      session.startCombine()
+      fake.finish()
+
+      const run = readCombineRun(session.getState())
+      expect(run?.outcome).toBe('failed')
+      expect(run?.keptAnything).toBe(false)
+
+      const html = session.render()
+      assertL10(html)
+      const text = decodeHtmlText(html)
+      expect(text).toContain('Nothing was copied.')
+      expect(text).not.toContain('What was copied stays.')
+    }
+  })
 })

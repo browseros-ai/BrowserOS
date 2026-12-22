@@ -9,6 +9,7 @@ import { Button } from '@/components/ui/button'
 import type { BrowserOSImportItem } from '../browseros-onboarding-api'
 import {
   COMBINE_ITEM_LINE_TEXT,
+  COMBINE_ITEMS,
   type CombineItem,
   type CombineItemLine,
   type CombineRejection,
@@ -38,16 +39,46 @@ function itemLabelFor(item: BrowserOSImportItem): string {
   return importItemLabel(item)
 }
 
+function copiedCombineItems(run: CombineRun): CombineItem[] {
+  const copied = new Set<string>()
+  for (const row of run.rows) {
+    for (const line of row.lines) {
+      if (line.kind === 'copied') copied.add(line.item)
+    }
+  }
+  return COMBINE_ITEMS.filter((item) => copied.has(item))
+}
+
 function doneHeadlineFor(run: CombineRun): string {
   switch (run.outcome) {
-    case 'succeeded':
-      return `Combined ${run.rows.length} profiles.`
+    case 'succeeded': {
+      const copied = copiedCombineItems(run)
+      if (copied.length === 0) return 'Nothing to copy.'
+      const allContributed =
+        run.rows.length > 1 &&
+        run.rows.every((row) =>
+          copied.every((item) =>
+            row.lines.some(
+              (line) => line.item === item && line.kind === 'copied',
+            ),
+          ),
+        )
+      if (allContributed) return `Combined ${run.rows.length} profiles.`
+      const hasBookmarks = copied.includes('bookmarks')
+      const hasHistory = copied.includes('history')
+      if (hasBookmarks && hasHistory) return 'Bookmarks and history copied.'
+      if (hasBookmarks) return 'Bookmarks copied.'
+      if (hasHistory) return 'History copied.'
+      return 'Nothing to copy.'
+    }
     case 'partial':
       return "Some things didn't copy."
     case 'cancelled':
       return 'Stopped.'
     default:
-      return 'Nothing was copied.'
+      return run.keptAnything
+        ? "Some things didn't copy."
+        : 'Nothing was copied.'
   }
 }
 

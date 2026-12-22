@@ -336,6 +336,7 @@ export interface DockCombineMenu {
   active: boolean
   options: DockCombineOption[]
   max: number
+  limitNotice?: string
 }
 
 export type DockItem =
@@ -622,11 +623,15 @@ function combineOutcomeLine(run: CombineRun): string {
     case 'partial':
       return "Some things didn't come over."
     case 'failed':
-      return "I couldn't bring them over."
+      return run.keptAnything
+        ? "Some things didn't come over."
+        : "I couldn't bring them over."
     case 'cancelled':
       return 'Stopped.'
     default:
-      return "I couldn't bring them over."
+      return run.keptAnything
+        ? "Some things didn't come over."
+        : "I couldn't bring them over."
   }
 }
 
@@ -743,6 +748,10 @@ function addCombineRun(
   return dock
 }
 
+function combineTooManyText(maxEntries: number): string {
+  return `Pick up to ${maxEntries} ${maxEntries === 1 ? 'profile' : 'profiles'} to combine at once.`
+}
+
 function combinePickerNoticeBubbles(
   plan: ReturnType<typeof planCombine>,
   support: ReturnType<typeof combineSupportFor>,
@@ -768,6 +777,19 @@ function combinePickerNoticeBubbles(
       kind: 'text',
       tone: 'quiet',
       text: "I'll go in the order shown. Bookmarks from the first profile that has any become your bar if it's empty; the rest get a folder per profile.",
+      instant: true,
+    })
+  }
+  if (
+    !plan.ok &&
+    plan.reason === 'too-many' &&
+    support.kind !== 'unsupported'
+  ) {
+    bubbles.push({
+      id: 'combine-too-many',
+      kind: 'text',
+      tone: 'quiet',
+      text: combineTooManyText(support.limits.maxEntries),
       instant: true,
     })
   }
@@ -886,6 +908,10 @@ function addCombinePicker(
   if (choices.exitReply || setupActive) return []
 
   const ticked = new Set(selection.sourceIds)
+  const tooManyNotice =
+    !plan.ok && plan.reason === 'too-many' && support.kind !== 'unsupported'
+      ? combineTooManyText(support.limits.maxEntries)
+      : undefined
   const canSubmit =
     (plan.ok || (!plan.ok && plan.reason === 'managed-unconfirmed')) &&
     state.status !== 'detecting'
@@ -907,6 +933,7 @@ function addCombinePicker(
           ticked: ticked.has(entry.source.id),
         })),
         max: support.kind === 'unsupported' ? 0 : support.limits.maxEntries,
+        ...(tooManyNotice ? { limitNotice: tooManyNotice } : {}),
       },
     },
     {

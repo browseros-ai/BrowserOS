@@ -126,6 +126,28 @@ function installDom(fake: FakeNative) {
     configurable: true,
     value: () => undefined,
   })
+  // Track focus with real disconnect semantics (linkedom leaves activeElement undefined).
+  let activeEl: Element | null = null
+  const origFocus = dom.window.HTMLElement.prototype.focus
+  Object.defineProperty(dom.window.HTMLElement.prototype, 'focus', {
+    configurable: true,
+    value(this: Element) {
+      if (this.isConnected) activeEl = this
+      origFocus?.call(this)
+    },
+  })
+  const origBlur = dom.window.HTMLElement.prototype.blur
+  Object.defineProperty(dom.window.HTMLElement.prototype, 'blur', {
+    configurable: true,
+    value(this: Element) {
+      if (activeEl === this) activeEl = null
+      origBlur?.call(this)
+    },
+  })
+  Object.defineProperty(dom.document, 'activeElement', {
+    configurable: true,
+    get: () => (activeEl?.isConnected ? activeEl : dom.document.body),
+  })
 
   const globals: Record<string, unknown> = {
     window: dom.window,
@@ -540,5 +562,104 @@ describe('OnboardingChat mounted dock gate and motion regressions', () => {
       expect(container.textContent).not.toMatch(/from \d+ profiles/i)
       await unmountChat()
     }
+  })
+
+  it('surfaces maxEntries immediately on over-selection, clears on deselect, and keeps the picker open and focused under normal motion', async () => {
+    const fake = createFakeNative({
+      sources: COMBINE_FIXTURE_SOURCES,
+      maxEntries: 3,
+    })
+    installDom(fake)
+    await mountChat()
+    await enterCombineFromMenu()
+
+    // Tick 2nd and 3rd profiles (up to maxEntries = 3).
+    const allOptions = () =>
+      Array.from(
+        container.querySelectorAll('button[role="option"]'),
+      ) as HTMLButtonElement[]
+    const optionFor = (name: string) =>
+      allOptions().find((btn) => btn.textContent?.includes(name))
+
+    const listboxBefore = container.querySelector('[role="listbox"]')
+    expect(listboxBefore).not.toBeNull()
+
+    await click(optionFor('Side'))
+    // Two profiles named Work exist (managed B, unmanaged C); select C first then B to go over limit.
+    const workOptions = allOptions().filter((btn) =>
+      btn.textContent?.includes('Work'),
+    )
+    expect(workOptions).toHaveLength(2)
+    const managedWork = workOptions.find((btn) =>
+      btn.textContent?.includes('Managed'),
+    )
+    const unmanagedWork = workOptions.find(
+      (btn) => !btn.textContent?.includes('Managed'),
+    )
+    expect(managedWork).toBeDefined()
+    expect(unmanagedWork).toBeDefined()
+
+    await click(unmanagedWork)
+    expect(findButton('Bring them over')?.disabled).toBe(false)
+    expect(container.textContent).not.toContain(
+      'Pick up to 3 profiles to combine at once.',
+    )
+
+    // Focus and tick the 4th profile (over maxEntries=3) with zero timer ticks.
+    managedWork?.focus()
+    await click(managedWork)
+
+    expect(findButton('Bring them over')?.disabled).toBe(true)
+    expect(container.textContent).toContain(
+      'Pick up to 3 profiles to combine at once.',
+    )
+    expect(container.querySelector('[role="status"]')?.textContent).toBe(
+      'Pick up to 3 profiles to combine at once.',
+    )
+    // Picker stayed open, mounted, and kept the same listbox + focused option DOM node.
+    expect(container.querySelector('[role="listbox"]') === listboxBefore).toBe(
+      true,
+    )
+    const managedWorkAfterOver = allOptions().find((btn) =>
+      btn.textContent?.includes('Managed'),
+    )
+    expect(managedWorkAfterOver === managedWork).toBe(true)
+    expect(document.activeElement === managedWork).toBe(true)
+
+    // Untick the 4th profile -> guidance clears immediately, submit re-enables, picker stays open and focused.
+    await click(managedWorkAfterOver)
+
+    expect(findButton('Bring them over')?.disabled).toBe(false)
+    expect(container.textContent).not.toContain(
+      'Pick up to 3 profiles to combine at once.',
+    )
+    expect(container.querySelector('[role="status"]')).toBeNull()
+    expect(container.querySelector('[role="listbox"]') === listboxBefore).toBe(
+      true,
+    )
+    expect(document.activeElement === managedWork).toBe(true)
+  })
+
+  it('shows non-contradictory copy in mounted chat when a combine run fails after retaining records', async () => {
+    const fake = createFakeNative({
+      sources: COMBINE_FIXTURE_SOURCES,
+      allowedItems: ['history'],
+      script: {
+        [COMBINE_FIXTURE.A.id]: { history: 'crash-after-records' },
+        [COMBINE_FIXTURE.D.id]: { history: 'crash-before-records' },
+      },
+    })
+    installDom(fake)
+    await mountChat()
+    await enterCombineFromMenu()
+    await click(findOption('Side'))
+    await click(findButton('Bring them over'))
+    await act(async () => {
+      fake.finish()
+    })
+
+    expect(container.textContent).toContain("Some things didn't come over.")
+    expect(container.textContent).toContain('What I already brought stays.')
+    expect(container.textContent).not.toContain("I couldn't bring them over.")
   })
 })

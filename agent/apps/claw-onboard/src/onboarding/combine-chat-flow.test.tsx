@@ -2346,4 +2346,95 @@ describe('P4: wire messages and payload credential guard', () => {
       session.dispose()
     }
   })
+
+  it('avoids contradicting retained records on failed combine runs and explains maxEntries on over-selection', () => {
+    // Failed run with retained records (crash-after-records) -> "Some things didn't come over." + "What I already brought stays."
+    {
+      const fake = createFakeNative({
+        sources: COMBINE_FIXTURE_SOURCES,
+        allowedItems: ['history'],
+        script: {
+          [COMBINE_FIXTURE.A.id]: { history: 'crash-after-records' },
+          [COMBINE_FIXTURE.D.id]: { history: 'crash-before-records' },
+        },
+      })
+      const session = createChatSession(fake)
+      session.act('start', 'Set me up')
+      session.enterCombine()
+      session.toggleSource(COMBINE_FIXTURE.D.id)
+      session.act('import', 'Bring them over')
+      fake.finish()
+
+      const run = readCombineRun(session.state)
+      expect(run?.outcome).toBe('failed')
+      expect(run?.keptAnything).toBe(true)
+
+      const texts = textsOf(session.build())
+      expect(texts).toContain("Some things didn't come over.")
+      expect(texts).toContain('What I already brought stays.')
+      expect(texts).not.toContain("I couldn't bring them over.")
+      session.dispose()
+    }
+
+    // Over-selecting past maxEntries explains the advertised limit immediately and clears on deselect
+    {
+      const fake = createFakeNative({
+        sources: COMBINE_FIXTURE_SOURCES,
+        maxEntries: 3,
+      })
+      const session = createChatSession(fake)
+      session.act('start', 'Set me up')
+      session.enterCombine()
+      session.toggleSource(COMBINE_FIXTURE.C.id)
+      session.toggleSource(COMBINE_FIXTURE.D.id)
+
+      const primaryDisabled = (chat: OnboardingChat) => {
+        const primary = chat.dock.find((d) => d.kind === 'primary')
+        return primary && primary.kind === 'primary' ? primary.disabled : null
+      }
+
+      // At limit (3 of 3): enabled, no too-many notice
+      const atLimit = session.build()
+      expect(textsOf(atLimit).join(' ')).not.toContain(
+        'Pick up to 3 profiles to combine at once.',
+      )
+      expect(primaryDisabled(atLimit)).toBe(false)
+
+      // Over limit (4 of 3): disabled, immediate notice in transcript + profile menu
+      session.toggleSource(COMBINE_FIXTURE.B.id)
+      const overLimit = session.build()
+      const tooManyBubble = overLimit.turns
+        .flatMap((turn) => turn.bubbles)
+        .find((bubble) => bubble.id === 'combine-too-many')
+      expect(tooManyBubble).toEqual({
+        id: 'combine-too-many',
+        kind: 'text',
+        tone: 'quiet',
+        text: 'Pick up to 3 profiles to combine at once.',
+        instant: true,
+      })
+      const overProfile = overLimit.dock.find((d) => d.kind === 'profile')
+      expect(
+        overProfile?.kind === 'profile'
+          ? overProfile.combine?.limitNotice
+          : undefined,
+      ).toBe('Pick up to 3 profiles to combine at once.')
+      expect(primaryDisabled(overLimit)).toBe(true)
+
+      // Deselect back within limit (3 of 3): guidance clears and Bring them over re-enables
+      session.toggleSource(COMBINE_FIXTURE.B.id)
+      const validAgain = session.build()
+      expect(textsOf(validAgain).join(' ')).not.toContain(
+        'Pick up to 3 profiles to combine at once.',
+      )
+      const validProfile = validAgain.dock.find((d) => d.kind === 'profile')
+      expect(
+        validProfile?.kind === 'profile'
+          ? validProfile.combine?.limitNotice
+          : undefined,
+      ).toBeUndefined()
+      expect(primaryDisabled(validAgain)).toBe(false)
+      session.dispose()
+    }
+  })
 })
