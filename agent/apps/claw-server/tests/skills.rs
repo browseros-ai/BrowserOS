@@ -1607,6 +1607,8 @@ async fn playwright_skill_draft_masks_grouped_ibans_and_address_titles_with_publ
     };
 
     let iban = "MT84 MALT 0110 0001 2345 MTLC AST0 01S";
+    let mixed_case_iban = "MT84 MALT 0110 0001 2345 mtlc ast0 01s";
+    let alpha_iban = "LU46 001A BCDE FGHI JKLM";
     let echoed_url = "https://catalog.test/search?q=Navigation&session=rosebud#private";
     state
         .audit_worker
@@ -1616,6 +1618,28 @@ async fn playwright_skill_draft_masks_grouped_ibans_and_address_titles_with_publ
             scrubbed(
                 &format!("https://catalog.test/account?q={iban}"),
                 Some(iban),
+            )?,
+        ))
+        .await?;
+    state
+        .audit_worker
+        .submit(child(
+            base + 15,
+            "nav.goto",
+            scrubbed(
+                &format!("https://catalog.test/lu-account?q={alpha_iban}"),
+                Some(alpha_iban),
+            )?,
+        ))
+        .await?;
+    state
+        .audit_worker
+        .submit(child(
+            base + 18,
+            "nav.goto",
+            scrubbed(
+                &format!("https://catalog.test/mixed-account?q={mixed_case_iban}"),
+                Some(mixed_case_iban),
             )?,
         ))
         .await?;
@@ -1638,7 +1662,7 @@ async fn playwright_skill_draft_masks_grouped_ibans_and_address_titles_with_publ
             )?,
         ))
         .await?;
-    // Also persist an unredacted sidecar row directly to verify draft-read defense in depth.
+    // Also persist unredacted sidecar rows directly to verify draft-read defense in depth.
     state
         .audit_worker
         .submit(child(
@@ -1648,7 +1672,20 @@ async fn playwright_skill_draft_masks_grouped_ibans_and_address_titles_with_publ
                 host: "catalog.test".to_string(),
                 path: "/raw-defense".to_string(),
                 title: Some("catalog.test/raw-defense?q=Navigation&session=rosebud#private".to_string()),
-                search_term: Some(iban.to_string()),
+                search_term: Some(alpha_iban.to_string()),
+            },
+        ))
+        .await?;
+    state
+        .audit_worker
+        .submit(child(
+            base + 50,
+            "read",
+            DispatchPageFact {
+                host: "catalog.test".to_string(),
+                path: "/raw-mixed".to_string(),
+                title: Some(mixed_case_iban.to_string()),
+                search_term: Some(mixed_case_iban.to_string()),
             },
         ))
         .await?;
@@ -1671,10 +1708,26 @@ async fn playwright_skill_draft_masks_grouped_ibans_and_address_titles_with_publ
         .audit_log
         .dispatches_with_parent(run_id.as_str())
         .await?;
-    assert_eq!(persisted_children.len(), 4);
-    for idx in 0..3 {
+    assert_eq!(persisted_children.len(), 7);
+    for idx in 0..5 {
         let fact_debug = format!("{:?}", persisted[&persisted_children[idx].id]);
-        for leaked in ["MT84", "MALT", "MTLC", "AST0", "01S", "rosebud", "private"] {
+        for leaked in [
+            "LU46",
+            "001A",
+            "BCDE",
+            "FGHI",
+            "JKLM",
+            "MT84",
+            "MALT",
+            "MTLC",
+            "mtlc",
+            "AST0",
+            "ast0",
+            "01S",
+            "01s",
+            "rosebud",
+            "private",
+        ] {
             assert!(
                 !fact_debug.contains(leaked),
                 "{leaked} leaked into sanitized sidecar row {idx}: {fact_debug}"
@@ -1682,7 +1735,7 @@ async fn playwright_skill_draft_masks_grouped_ibans_and_address_titles_with_publ
         }
     }
     assert_eq!(
-        persisted[&persisted_children[2].id].title.as_deref(),
+        persisted[&persisted_children[4].id].title.as_deref(),
         Some("CS10 Fall 2024")
     );
 
@@ -1739,6 +1792,16 @@ async fn playwright_skill_draft_masks_grouped_ibans_and_address_titles_with_publ
             },
             {
                 "host": "catalog.test",
+                "path": "/lu-account",
+                "title": "",
+            },
+            {
+                "host": "catalog.test",
+                "path": "/mixed-account",
+                "title": "",
+            },
+            {
+                "host": "catalog.test",
                 "path": "/search",
                 "title": "",
             },
@@ -1750,6 +1813,11 @@ async fn playwright_skill_draft_masks_grouped_ibans_and_address_titles_with_publ
             {
                 "host": "catalog.test",
                 "path": "/raw-defense",
+                "title": "",
+            },
+            {
+                "host": "catalog.test",
+                "path": "/raw-mixed",
                 "title": "",
             },
         ])
@@ -1775,11 +1843,19 @@ async fn playwright_skill_draft_masks_grouped_ibans_and_address_titles_with_publ
     }
     let sent_text = sent_without_id.to_string();
     for leaked in [
+        "LU46",
+        "001A",
+        "BCDE",
+        "FGHI",
+        "JKLM",
         "MT84",
         "MALT",
         "MTLC",
+        "mtlc",
         "AST0",
+        "ast0",
         "01S",
+        "01s",
         "rosebud",
         "private",
         "session=",
@@ -1797,12 +1873,16 @@ async fn playwright_skill_draft_masks_grouped_ibans_and_address_titles_with_publ
     assert_eq!(status, StatusCode::OK, "{detail}");
     let detail_text = detail.to_string();
     for withheld in [
+        "LU46",
         "MT84",
         "rosebud",
         "CS10 Fall 2024",
         "Navigation",
         "/courses",
+        "/lu-account",
+        "/mixed-account",
         "/raw-defense",
+        "/raw-mixed",
     ] {
         assert!(
             !detail_text.contains(withheld),

@@ -1231,6 +1231,8 @@ mod tests {
         state.audit_worker.flush_session(session_id).await?;
 
         let iban = "MT84 MALT 0110 0001 2345 MTLC AST0 01S";
+        let mixed_case_iban = "MT84 MALT 0110 0001 2345 mtlc ast0 01s";
+        let alpha_iban = "LU46 001A BCDE FGHI JKLM";
         let echoed_url = "https://catalog.test/search?q=Navigation&session=rosebud#private";
         let operations = vec![
             operation_with_page(
@@ -1281,6 +1283,30 @@ mod tests {
                     "title": "Viewing https://catalog.test/search?q=Navigation&session=rosebud#private"
                 }),
             )?,
+            operation_with_page(
+                "run:5",
+                None,
+                "page.goto",
+                Some(88),
+                base + 50,
+                json!({
+                    "tabId": 88,
+                    "url": format!("https://catalog.test/lu-account?q={alpha_iban}"),
+                    "title": alpha_iban
+                }),
+            )?,
+            operation_with_page(
+                "run:6",
+                None,
+                "page.goto",
+                Some(88),
+                base + 60,
+                json!({
+                    "tabId": 88,
+                    "url": format!("https://catalog.test/mixed-account?q={mixed_case_iban}"),
+                    "title": mixed_case_iban
+                }),
+            )?,
         ];
 
         prepare(
@@ -1304,9 +1330,9 @@ mod tests {
             .audit_log
             .dispatches_with_parent(parent.as_str())
             .await?;
-        assert_eq!(children.len(), 4);
+        assert_eq!(children.len(), 6);
         let facts = state.audit_log.local_dispatch_page_facts(session_id).await?;
-        assert_eq!(facts.len(), 4);
+        assert_eq!(facts.len(), 6);
 
         let account_fact = &facts[&children[0].id];
         assert_eq!(account_fact.host, "catalog.test");
@@ -1327,13 +1353,31 @@ mod tests {
         let embedded_fact = &facts[&children[3].id];
         assert_eq!(embedded_fact.title.as_deref(), Some("Viewing [removed]"));
 
+        let lu_fact = &facts[&children[4].id];
+        assert_eq!(lu_fact.path, "/lu-account");
+        assert_eq!(lu_fact.title, None);
+        assert_eq!(lu_fact.search_term, None);
+
+        let mixed_fact = &facts[&children[5].id];
+        assert_eq!(mixed_fact.path, "/mixed-account");
+        assert_eq!(mixed_fact.title, None);
+        assert_eq!(mixed_fact.search_term, None);
+
         let facts_debug = format!("{facts:?}");
         for leaked in [
+            "LU46",
+            "001A",
+            "BCDE",
+            "FGHI",
+            "JKLM",
             "MT84",
             "MALT",
             "MTLC",
+            "mtlc",
             "AST0",
+            "ast0",
             "01S",
+            "01s",
             "rosebud",
             "private",
             "session=",
@@ -1359,14 +1403,23 @@ mod tests {
                 "Opened catalog.test",
                 "Clicked on CS10 Fall 2024",
                 "Read Viewing [removed]",
+                "Opened catalog.test",
             ]
         );
         for leaked in [
+            "LU46",
+            "001A",
+            "BCDE",
+            "FGHI",
+            "JKLM",
             "MT84",
             "MALT",
             "MTLC",
+            "mtlc",
             "AST0",
+            "ast0",
             "01S",
+            "01s",
             "rosebud",
             "private",
             "session=",

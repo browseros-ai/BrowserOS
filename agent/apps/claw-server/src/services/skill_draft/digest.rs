@@ -1252,6 +1252,8 @@ mod tests {
     fn digest_rescrubs_grouped_ibans_and_address_titles_on_read_while_keeping_public_controls()
     -> anyhow::Result<()> {
         let iban = "MT84 MALT 0110 0001 2345 MTLC AST0 01S";
+        let mixed_case_iban = "MT84 MALT 0110 0001 2345 mtlc ast0 01s";
+        let alpha_iban = "LU46 001A BCDE FGHI JKLM";
         let echoed_url = "https://catalog.test/search?q=Navigation&session=rosebud#private";
         let dispatches = vec![
             sdk_parent(1, 1_000, "run-1", false, false),
@@ -1259,11 +1261,13 @@ mod tests {
             sdk_child(3, 1_200, "run-1", "read", false, false),
             sdk_child(4, 1_300, "run-1", "input.click", false, false),
             sdk_child(5, 1_400, "run-1", "read", false, false),
+            sdk_child(7, 1_450, "run-1", "nav.goto", false, false),
+            sdk_child(8, 1_480, "run-1", "read", false, false),
             // Legacy non-SDK row with echoed URL title and grouped IBAN query.
             row(
                 6,
                 "navigate",
-                &format!("https://catalog.test/legacy?q={iban}"),
+                &format!("https://catalog.test/legacy?q={alpha_iban}"),
                 "catalog.test/legacy?q=Navigation&session=rosebud#private",
                 serde_json::json!({}),
             ),
@@ -1301,6 +1305,24 @@ mod tests {
                     None,
                 ),
             ),
+            (
+                7,
+                page_fact(
+                    "catalog.test",
+                    "/lu-account",
+                    Some(alpha_iban),
+                    Some(alpha_iban),
+                ),
+            ),
+            (
+                8,
+                page_fact(
+                    "catalog.test",
+                    "/mixed-account",
+                    Some(mixed_case_iban),
+                    Some(mixed_case_iban),
+                ),
+            ),
         ]);
 
         let mut detail = task(dispatches);
@@ -1319,6 +1341,8 @@ mod tests {
                 "Read catalog.test",
                 "Clicked on CS10 Fall 2024",
                 "Read Viewing [removed]",
+                "Opened catalog.test",
+                "Read catalog.test",
                 "Opened catalog.test",
             ]
         );
@@ -1347,6 +1371,16 @@ mod tests {
                 },
                 Page {
                     host: "catalog.test".into(),
+                    path: "/lu-account".into(),
+                    title: String::new(),
+                },
+                Page {
+                    host: "catalog.test".into(),
+                    path: "/mixed-account".into(),
+                    title: String::new(),
+                },
+                Page {
+                    host: "catalog.test".into(),
                     path: "/legacy".into(),
                     title: String::new(),
                 },
@@ -1368,11 +1402,19 @@ mod tests {
             ]
         );
         for leaked in [
+            "LU46",
+            "001A",
+            "BCDE",
+            "FGHI",
+            "JKLM",
             "MT84",
             "MALT",
             "MTLC",
+            "mtlc",
             "AST0",
+            "ast0",
             "01S",
+            "01s",
             "rosebud",
             "private",
             "session=",

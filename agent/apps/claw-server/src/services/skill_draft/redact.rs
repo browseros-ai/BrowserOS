@@ -26,24 +26,106 @@ pub struct SanitizedPage {
 
 static EMAIL: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"(?i)[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}").ok());
-/// IBAN-like account numbers: two letters, two digits, then 10 to 30 alphanumeric body chars
-/// (continuous, uppercase grouped, or 4-char grouped without Title Case prose words).
-static IBAN: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"\b(?:",
-        r"[A-Za-z]{2}\d{2}[A-Za-z0-9]{10,30}",
-        r"|[A-Z]{2}\d{2} [A-Z0-9](?:[ ]?[A-Z0-9]){9,29}",
-        r"|[A-Za-z]{2}\d{2}(?:(?: (?:[A-Z0-9]{4}|[a-z0-9]{4})){7}(?: (?:[A-Z0-9]{1,2}|[a-z0-9]{1,2}))?|(?: (?:[A-Z0-9]{4}|[a-z0-9]{4})){3,6}(?: (?:[A-Z0-9]{1,3}|[a-z0-9]{1,3}))?|(?: (?:[A-Z0-9]{4}|[a-z0-9]{4})){2} (?:[A-Z0-9]{2,3}|[a-z0-9]{2,3}))",
-        r")\b",
-    ))
-    .ok()
-});
 /// Runs of seven or more digits, with the spaces, dots and dashes phone and card numbers use.
 static LONG_NUMBER: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"\+?\d(?:[ ().-]?\d){6,}").ok());
 /// Tokens, ids and keys: 20 or more letters and digits that mix both, or pure hex strings.
 static TOKEN: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"\b[A-Za-z0-9_-]{20,}\b").ok());
+
+/// Official ISO 13616 IBAN country specs: `(country_code, total_length, bban_allows_letters)`,
+/// kept strictly sorted by country code for binary search.
+const IBAN_COUNTRIES: &[([u8; 2], usize, bool)] = &[
+    (*b"AD", 24, true),
+    (*b"AE", 23, false),
+    (*b"AL", 28, true),
+    (*b"AT", 20, false),
+    (*b"AZ", 28, true),
+    (*b"BA", 20, false),
+    (*b"BE", 16, false),
+    (*b"BG", 22, true),
+    (*b"BH", 22, true),
+    (*b"BI", 27, false),
+    (*b"BR", 29, true),
+    (*b"BY", 28, true),
+    (*b"CH", 21, true),
+    (*b"CR", 22, false),
+    (*b"CY", 28, true),
+    (*b"CZ", 24, false),
+    (*b"DE", 22, false),
+    (*b"DJ", 27, false),
+    (*b"DK", 18, false),
+    (*b"DO", 28, true),
+    (*b"EE", 20, false),
+    (*b"EG", 29, false),
+    (*b"ES", 24, false),
+    (*b"FI", 18, false),
+    (*b"FK", 18, true),
+    (*b"FO", 18, false),
+    (*b"FR", 27, true),
+    (*b"GB", 22, true),
+    (*b"GE", 22, true),
+    (*b"GI", 23, true),
+    (*b"GL", 18, false),
+    (*b"GR", 27, true),
+    (*b"GT", 28, true),
+    (*b"HN", 28, true),
+    (*b"HR", 21, false),
+    (*b"HU", 28, false),
+    (*b"IE", 22, true),
+    (*b"IL", 23, false),
+    (*b"IQ", 23, true),
+    (*b"IS", 26, false),
+    (*b"IT", 27, true),
+    (*b"JO", 30, true),
+    (*b"KW", 30, true),
+    (*b"KZ", 20, true),
+    (*b"LB", 28, true),
+    (*b"LC", 32, true),
+    (*b"LI", 21, true),
+    (*b"LT", 20, false),
+    (*b"LU", 20, true),
+    (*b"LV", 21, true),
+    (*b"LY", 25, false),
+    (*b"MC", 27, true),
+    (*b"MD", 24, true),
+    (*b"ME", 22, false),
+    (*b"MK", 19, true),
+    (*b"MN", 20, false),
+    (*b"MR", 27, false),
+    (*b"MT", 31, true),
+    (*b"MU", 30, true),
+    (*b"NI", 28, true),
+    (*b"NL", 18, true),
+    (*b"NO", 15, false),
+    (*b"OM", 23, true),
+    (*b"PK", 24, true),
+    (*b"PL", 28, false),
+    (*b"PS", 29, true),
+    (*b"PT", 25, false),
+    (*b"QA", 29, true),
+    (*b"RO", 24, true),
+    (*b"RS", 22, false),
+    (*b"RU", 33, true),
+    (*b"SA", 24, true),
+    (*b"SC", 31, true),
+    (*b"SD", 18, false),
+    (*b"SE", 24, false),
+    (*b"SI", 19, false),
+    (*b"SK", 24, false),
+    (*b"SM", 27, true),
+    (*b"SO", 23, false),
+    (*b"ST", 25, false),
+    (*b"SV", 28, true),
+    (*b"TL", 23, false),
+    (*b"TN", 24, false),
+    (*b"TR", 26, true),
+    (*b"UA", 29, true),
+    (*b"VA", 22, false),
+    (*b"VG", 24, true),
+    (*b"XK", 20, false),
+    (*b"YE", 30, true),
+];
 
 const OPAQUE_URL_SCHEMES: &[&str] = &[
     "about:",
@@ -60,24 +142,14 @@ const OPAQUE_URL_SCHEMES: &[&str] = &[
 /// dropped rather than sent unscrubbed.
 #[must_use]
 pub fn scrub_text(raw: &str, max: usize) -> String {
-    let (Some(email), Some(iban), Some(long_number), Some(token)) = (
-        EMAIL.as_ref(),
-        IBAN.as_ref(),
-        LONG_NUMBER.as_ref(),
-        TOKEN.as_ref(),
-    ) else {
+    let (Some(email), Some(long_number), Some(token)) =
+        (EMAIL.as_ref(), LONG_NUMBER.as_ref(), TOKEN.as_ref())
+    else {
         return String::new();
     };
     let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     let text = email.replace_all(&collapsed, REMOVED);
-    let text = iban.replace_all(&text, |found: &regex::Captures| {
-        let matched = &found[0];
-        if is_iban_candidate(matched) {
-            REMOVED.to_string()
-        } else {
-            matched.to_string()
-        }
-    });
+    let text = scrub_ibans(&text);
     // Run token scrubbing before long numbers so UUIDs and alphanumeric tokens containing
     // 7+ consecutive digits are scrubbed atomically rather than split into fragments.
     let text = token.replace_all(&text, |found: &regex::Captures| {
@@ -94,9 +166,296 @@ pub fn scrub_text(raw: &str, max: usize) -> String {
     cut(&text.split_whitespace().collect::<Vec<_>>().join(" "), max)
 }
 
-fn is_iban_candidate(matched: &str) -> bool {
-    let body = matched.get(4..).unwrap_or_default();
-    body.bytes().filter(u8::is_ascii_digit).count() >= 6
+struct WordSpan<'a> {
+    start: usize,
+    end: usize,
+    text: &'a str,
+}
+
+fn scrub_ibans(text: &str) -> String {
+    let words = ascii_word_spans(text);
+    if words.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    let mut index = 0;
+    while index < words.len() {
+        if let Some((end_index, end_byte)) = match_iban_at(text, &words, index) {
+            out.push_str(&text[cursor..words[index].start]);
+            out.push_str(REMOVED);
+            cursor = end_byte;
+            index = end_index + 1;
+        } else {
+            index += 1;
+        }
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+fn ascii_word_spans(text: &str) -> Vec<WordSpan<'_>> {
+    let bytes = text.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            spans.push(WordSpan {
+                start,
+                end: i,
+                text: &text[start..i],
+            });
+        } else {
+            i += 1;
+        }
+    }
+    spans
+}
+
+fn starts_like_iban_prefix(word: &str) -> bool {
+    let bytes = word.as_bytes();
+    bytes.len() >= 4
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2].is_ascii_digit()
+        && bytes[3].is_ascii_digit()
+        && bytes.iter().all(u8::is_ascii_alphanumeric)
+}
+
+fn match_iban_at(text: &str, words: &[WordSpan<'_>], start: usize) -> Option<(usize, usize)> {
+    let first = words[start].text;
+    if !starts_like_iban_prefix(first) {
+        return None;
+    }
+    if (14..=34).contains(&first.len()) {
+        if is_compact_iban(first) {
+            return Some((start, words[start].end));
+        }
+        return None;
+    }
+    if first.len() != 4 {
+        return None;
+    }
+
+    // Collect the full space-separated alphanumeric candidate (up to ISO 13616's 34-char max)
+    // before evaluating so mixed-case or low-digit groups are never split mid-account.
+    let mut max_end = start;
+    let mut total_len = 4;
+    while max_end + 1 < words.len() {
+        let next = &words[max_end + 1];
+        if &text[words[max_end].end..next.start] != " "
+            || !next.text.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            || total_len + next.text.len() > 34
+        {
+            break;
+        }
+        max_end += 1;
+        total_len += next.text.len();
+    }
+    if max_end == start || total_len < 14 {
+        return None;
+    }
+
+    let candidates: Vec<(usize, String)> = (start + 1..=max_end)
+        .rev()
+        .filter_map(|end| {
+            let compact = compact_upper(&words[start..=end]);
+            (14..=34).contains(&compact.len()).then_some((end, compact))
+        })
+        .collect();
+
+    for &(end, ref compact) in &candidates {
+        if is_checksum_iban(&words[start..=end], compact) {
+            return Some((end, words[end].end));
+        }
+    }
+    for &(end, ref compact) in &candidates {
+        if is_country_structured_iban(&words[start..=end], compact) {
+            return Some((end, words[end].end));
+        }
+    }
+    for &(end, ref compact) in &candidates {
+        if is_fallback_grouped_iban(&words[start..=end], compact) {
+            return Some((end, words[end].end));
+        }
+    }
+    None
+}
+
+fn compact_upper(slice: &[WordSpan<'_>]) -> String {
+    let total: usize = slice.iter().map(|word| word.text.len()).sum();
+    let mut compact = String::with_capacity(total);
+    for word in slice {
+        compact.push_str(&word.text.to_ascii_uppercase());
+    }
+    compact
+}
+
+fn iban_country_spec(compact: &str) -> Option<(usize, bool)> {
+    let [a, b, ..] = compact.as_bytes() else {
+        return None;
+    };
+    let code = [a.to_ascii_uppercase(), b.to_ascii_uppercase()];
+    IBAN_COUNTRIES
+        .binary_search_by_key(&code, |&(entry, _, _)| entry)
+        .ok()
+        .map(|idx| (IBAN_COUNTRIES[idx].1, IBAN_COUNTRIES[idx].2))
+}
+
+fn has_valid_iban_checksum(compact: &str) -> bool {
+    if !(14..=34).contains(&compact.len()) {
+        return false;
+    }
+    let bytes = compact.as_bytes();
+    let mut rem: u32 = 0;
+    for &byte in bytes[4..].iter().chain(&bytes[..4]) {
+        if byte.is_ascii_digit() {
+            rem = (rem * 10 + u32::from(byte - b'0')) % 97;
+        } else if byte.is_ascii_alphabetic() {
+            let val = u32::from(byte.to_ascii_uppercase() - b'A') + 10;
+            rem = (rem * 100 + val) % 97;
+        } else {
+            return false;
+        }
+    }
+    rem == 1
+}
+
+fn is_standard_4char_grouped(slice: &[WordSpan<'_>]) -> bool {
+    let Some((last, head)) = slice.split_last() else {
+        return false;
+    };
+    head.iter().all(|word| word.text.len() == 4) && (1..=4).contains(&last.text.len())
+}
+
+fn is_all_upper(slice: &[WordSpan<'_>]) -> bool {
+    slice
+        .iter()
+        .all(|word| !word.text.bytes().any(|byte| byte.is_ascii_lowercase()))
+}
+
+fn is_valid_grouping(slice: &[WordSpan<'_>]) -> bool {
+    is_standard_4char_grouped(slice) || is_all_upper(slice)
+}
+
+fn has_title_case_body_word(slice: &[WordSpan<'_>]) -> bool {
+    slice[1..].iter().any(|word| {
+        let bytes = word.text.as_bytes();
+        bytes.len() >= 2
+            && bytes.iter().all(u8::is_ascii_alphabetic)
+            && bytes[0].is_ascii_uppercase()
+            && bytes[1..].iter().any(u8::is_ascii_lowercase)
+    })
+}
+
+fn has_mixed_alnum_4char_group(slice: &[WordSpan<'_>]) -> bool {
+    slice[1..].iter().any(|word| {
+        word.text.len() == 4
+            && word.text.bytes().any(|byte| byte.is_ascii_digit())
+            && word.text.bytes().any(|byte| byte.is_ascii_alphabetic())
+    })
+}
+
+fn body_digit_count(compact: &str) -> usize {
+    compact
+        .as_bytes()
+        .get(4..)
+        .unwrap_or_default()
+        .iter()
+        .filter(|byte| byte.is_ascii_digit())
+        .count()
+}
+
+fn bban_matches_char_class(allows_letters: bool, compact: &str) -> bool {
+    allows_letters
+        || compact
+            .as_bytes()
+            .get(4..)
+            .unwrap_or_default()
+            .iter()
+            .all(u8::is_ascii_digit)
+}
+
+fn is_compact_iban(word: &str) -> bool {
+    if !word.bytes().any(|byte| byte.is_ascii_lowercase()) {
+        return true;
+    }
+    let upper = word.to_ascii_uppercase();
+    if has_valid_iban_checksum(&upper) || body_digit_count(&upper) >= 6 {
+        return true;
+    }
+    iban_country_spec(&upper).is_some_and(|(expected_len, allows_letters)| {
+        upper.len() == expected_len && bban_matches_char_class(allows_letters, &upper)
+    })
+}
+
+fn is_checksum_iban(slice: &[WordSpan<'_>], compact: &str) -> bool {
+    if !has_valid_iban_checksum(compact) {
+        return false;
+    }
+    match iban_country_spec(compact) {
+        Some((expected_len, allows_letters)) => {
+            compact.len() == expected_len && bban_matches_char_class(allows_letters, compact)
+        }
+        None => {
+            is_valid_grouping(slice)
+                && !has_title_case_body_word(slice)
+                && body_digit_count(compact) >= 3
+        }
+    }
+}
+
+fn is_country_structured_iban(slice: &[WordSpan<'_>], compact: &str) -> bool {
+    let Some((expected_len, allows_letters)) = iban_country_spec(compact) else {
+        return false;
+    };
+    if compact.len() != expected_len
+        || !bban_matches_char_class(allows_letters, compact)
+        || !is_valid_grouping(slice)
+    {
+        return false;
+    }
+    let digits = body_digit_count(compact);
+    if digits >= 6 {
+        return true;
+    }
+    !has_title_case_body_word(slice)
+        && ((is_all_upper(slice) && digits >= 1)
+            || (digits >= 3 && has_mixed_alnum_4char_group(slice)))
+}
+
+fn is_fallback_grouped_iban(slice: &[WordSpan<'_>], compact: &str) -> bool {
+    if !is_valid_grouping(slice) || has_title_case_body_word(slice) {
+        return false;
+    }
+    if let Some((_, allows_letters)) = iban_country_spec(compact)
+        && !bban_matches_char_class(allows_letters, compact)
+    {
+        return false;
+    }
+    let digits = body_digit_count(compact);
+    let qualifies = digits >= 6
+        || (is_all_upper(slice) && digits >= 3 && has_mixed_alnum_4char_group(slice));
+    if !qualifies {
+        return false;
+    }
+    // Avoid swallowing a trailing lowercase prose word (e.g. `done`, `next`) when the preceding
+    // prefix already stands on its own as a fallback grouped account.
+    if let Some((last, prefix)) = slice.split_last()
+        && prefix.len() >= 2
+        && last.text.bytes().all(|byte| byte.is_ascii_lowercase())
+    {
+        let prefix_compact = compact_upper(prefix);
+        if prefix_compact.len() >= 14 && body_digit_count(&prefix_compact) >= 6 {
+            return false;
+        }
+    }
+    true
 }
 
 /// Scrubs a page title, dropping address-like titles and stripping embedded URLs or query/fragment
@@ -429,9 +788,31 @@ mod tests {
     }
 
     #[test]
+    fn iban_country_table_is_strictly_sorted() {
+        for pair in IBAN_COUNTRIES.windows(2) {
+            assert!(
+                pair[0].0 < pair[1].0,
+                "IBAN_COUNTRIES out of order: {:?} >= {:?}",
+                pair[0].0,
+                pair[1].0
+            );
+        }
+    }
+
+    #[test]
     fn scrub_text_masks_grouped_ibans_with_alphabetic_and_variable_tails_while_keeping_course_labels() {
         let cases = [
+            ("LU46 001A BCDE FGHI JKLM", "[removed]"),
+            ("LU46001ABCDEFGHIJKLM", "[removed]"),
+            ("lu46 001a bcde fghi jklm", "[removed]"),
+            ("LU46 001a BCDE fghi JKLM", "[removed]"),
+            ("LU46 001A BCDE FGHI JKLM next", "[removed] next"),
+            ("LU00 001A BCDE FGHI JKLM", "[removed]"),
+            ("lu00 001a bcde fghi jklm", "[removed]"),
             ("MT84 MALT 0110 0001 2345 MTLC AST0 01S", "[removed]"),
+            ("MT84 MALT 0110 0001 2345 mtlc ast0 01s", "[removed]"),
+            ("MT84 MALT 0110 0001 2345 Mtlc Ast0 01s", "[removed]"),
+            ("MT00 MALT 0110 0001 2345 mtlc ast0 01s", "[removed]"),
             ("mt84 malt 0110 0001 2345 mtlc ast0 01s", "[removed]"),
             ("Mt84 malt 0110 0001 2345 mtlc ast0 01s next", "[removed] next"),
             ("MT84 MALT 0110 0001 2345 MTLC AST0 01S next", "[removed] next"),
@@ -439,27 +820,40 @@ mod tests {
             ("MU17 BOMM 0101 1010 3030 0200 000M UR", "[removed]"),
             ("CH93 0076 2011 6238 5295 K done", "[removed] done"),
             ("BE68 5390 0754 7034 done", "[removed] done"),
+            ("be68 5390 0754 7034 done", "[removed] done"),
             ("DE89 37040044 0532013000", "[removed]"),
             ("GB82 west 1234 5698 7654 32 done", "[removed] done"),
+            ("gb82 west 123456 98765432", "[removed]"),
+            (
+                "DE89 3704 0044 0532 0130 00 GB82 WEST 1234 5698 7654 32",
+                "[removed] [removed]",
+            ),
         ];
         for (raw, expected) in cases {
             assert_eq!(scrub_text(raw, 200), expected, "raw={raw}");
         }
 
-        let iban = "MT84 MALT 0110 0001 2345 MTLC AST0 01S";
-        let page = sanitize_page(
-            &format!("https://catalog.test/search?q={iban}"),
-            Some(iban),
-        );
-        assert_eq!(
-            page,
-            Some(SanitizedPage {
-                host: "catalog.test".to_string(),
-                path: "/search".to_string(),
-                title: None,
-                search_term: None,
-            })
-        );
+        for iban in [
+            "MT84 MALT 0110 0001 2345 MTLC AST0 01S",
+            "MT84 MALT 0110 0001 2345 mtlc ast0 01s",
+            "LU46 001A BCDE FGHI JKLM",
+            "LU46001ABCDEFGHIJKLM",
+        ] {
+            let page = sanitize_page(
+                &format!("https://catalog.test/search?q={iban}"),
+                Some(iban),
+            );
+            assert_eq!(
+                page,
+                Some(SanitizedPage {
+                    host: "catalog.test".to_string(),
+                    path: "/search".to_string(),
+                    title: None,
+                    search_term: None,
+                }),
+                "iban={iban}"
+            );
+        }
 
         let benign_controls = [
             "CS10 Fall 2024",
@@ -468,6 +862,10 @@ mod tests {
             "CS10 FALL 2024 EXAM",
             "cs10 fall 2024 exam",
             "FY24 PLAN 2025 Q4",
+            "EE10 Fall 2024 Room 101",
+            "NO10 FALL 2024 LAB",
+            "DE24 FALL 2024 EXAM",
+            "es2024features",
         ];
         for control in benign_controls {
             assert_eq!(scrub_text(control, 200), control, "control={control}");
