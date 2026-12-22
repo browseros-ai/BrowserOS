@@ -527,6 +527,7 @@ impl ClawMcpService {
         if started.session.label().await == label {
             return;
         }
+        let title = session_group_title(started.session.as_ref(), &label);
         started.session.rename(label).await;
         let browser = self.state.browser.session().await;
         let binding = self.state.targets.get(started.session.id()).await;
@@ -534,7 +535,7 @@ impl ClawMcpService {
             browser.as_ref(),
             &self.state.sessions.ownership(),
             started.session.convo_id(),
-            started.session.as_ref(),
+            title,
             binding.as_ref(),
             self.state.withheld_features(),
             started.session.child_token(),
@@ -618,11 +619,12 @@ impl ClawMcpService {
         }
         let browser = self.state.browser.session().await;
         let binding = self.state.targets.get(started.session.id()).await;
+        let title = session_group_title(started.session.as_ref(), &started.session.label().await);
         apply_agent_tab_group_title_in_scope(
             browser.as_ref(),
             &self.state.sessions.ownership(),
             started.session.convo_id(),
-            started.session.as_ref(),
+            title,
             binding.as_ref(),
             self.state.withheld_features(),
             started.session.child_token(),

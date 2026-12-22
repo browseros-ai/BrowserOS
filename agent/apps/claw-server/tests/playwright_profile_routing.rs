@@ -92,6 +92,7 @@ struct World {
     catalog_reads: usize,
     omit_profile_on_catalog: Option<(usize, String)>,
     fail_next_get_tabs: bool,
+    fail_next_update_tab_group: Option<String>,
     hold_next: Option<MethodHold>,
     next_window_id: i64,
     next_tab_id: i64,
@@ -116,6 +117,7 @@ impl World {
             catalog_reads: 0,
             omit_profile_on_catalog: None,
             fail_next_get_tabs: false,
+            fail_next_update_tab_group: None,
             hold_next: None,
             next_window_id: 100,
             next_tab_id: 500,
@@ -549,10 +551,55 @@ impl World {
                     Vec::new(),
                 ))
             }
+            "Browser.addTabsToGroup" => {
+                let group_id = params["groupId"]
+                    .as_str()
+                    .ok_or_else(|| "missing groupId".to_owned())?;
+                let tab_ids: Vec<i64> = params["tabIds"]
+                    .as_array()
+                    .map(|items| items.iter().filter_map(Value::as_i64).collect())
+                    .unwrap_or_default();
+                let group = self
+                    .groups
+                    .iter()
+                    .find(|group| group.group_id == group_id)
+                    .cloned()
+                    .ok_or_else(|| format!("group not found: {group_id}"))?;
+                for tab in &mut self.tabs {
+                    if tab_ids.contains(&tab.tab_id) {
+                        tab.group_id = Some(group_id.to_owned());
+                    }
+                }
+                let members: Vec<i64> = self
+                    .tabs
+                    .iter()
+                    .filter(|tab| tab.group_id.as_deref() == Some(group_id))
+                    .map(|tab| tab.tab_id)
+                    .collect();
+                Ok((
+                    json!({
+                        "group": {
+                            "groupId": group_id,
+                            "windowId": group.window_id,
+                            "tabIds": members,
+                            "title": group.title,
+                            "color": "blue",
+                            "collapsed": false,
+                        }
+                    }),
+                    Vec::new(),
+                ))
+            }
             "Browser.updateTabGroup" => {
                 let group_id = params["groupId"]
                     .as_str()
                     .ok_or_else(|| "missing groupId".to_owned())?;
+                if params.get("title").is_some()
+                    && self.fail_next_update_tab_group.as_deref() == Some(group_id)
+                {
+                    self.fail_next_update_tab_group = None;
+                    return Err("synthetic transient rename failure".to_owned());
+                }
                 let group = self
                     .groups
                     .iter_mut()
@@ -851,6 +898,41 @@ impl SyntheticCdp {
             .unwrap_or_else(|poison| poison.into_inner())
             .groups
             .clone()
+    }
+
+    fn set_fail_next_update_tab_group(&self, group_id: Option<&str>) {
+        self.world
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .fail_next_update_tab_group = group_id.map(str::to_owned);
+    }
+
+    async fn wait_for_group_with_tab(&self, tab_id: i64) -> Option<SyntheticGroup> {
+        for _ in 0..120 {
+            let found = {
+                let world = self
+                    .world
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                world
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.tab_id == tab_id)
+                    .and_then(|tab| tab.group_id.as_deref())
+                    .and_then(|group_id| {
+                        world
+                            .groups
+                            .iter()
+                            .find(|group| group.group_id == group_id)
+                            .cloned()
+                    })
+            };
+            if found.is_some() {
+                return found;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        None
     }
 
     fn remove_tab(&self, tab_id: i64) {
@@ -2740,8 +2822,8 @@ async fn combined_close_refuses_true_last_normal_window_popup_only_alternative_a
     harness.shutdown().await;
 
     // 2) Popup-only alternative: popup window 50 plus agent-owned normal Default window.
-    //    Bulk closeWindow/closeTabGroup must still refuse, and page.close() on the normal tab must
-    //    open a chrome://newtab/ survivor in the normal window rather than counting popup 50.
+    //    Bulk closeWindow/closeTabGroup still refuse because no other normal window survives,
+    //    while individual page.close() closes the normal tab directly when visible popup 50 survives.
     let popup_world = World::new(
         vec![profile("prof-default", "Personal", "Default", true)],
         vec![popup_window(50, "prof-default", Some("Default"), false)],
@@ -3518,6 +3600,451 @@ async fn load_profile_disappearing_on_final_validation_reports_not_sent_with_zer
             "omit={omit_at}: unexpected Browser.loadProfile"
         );
     }
+
+    harness.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn first_group_in_other_profile_never_inherits_previous_profile_task_title()
+-> anyhow::Result<()> {
+    for from_work in [true, false] {
+        let world = World::new(
+            vec![
+                profile("prof-default", "Personal", "Default", true),
+                profile("prof-work", "Work", "Profile 2", true),
+            ],
+            vec![
+                normal_window(10, "prof-default", Some("Default"), true),
+                normal_window(20, "prof-work", Some("Profile 2"), false),
+            ],
+            vec![
+                tab(
+                    101,
+                    10,
+                    Some("prof-default"),
+                    Some("Default"),
+                    "https://default.synthetic.test/",
+                ),
+                tab(
+                    201,
+                    20,
+                    Some("prof-work"),
+                    Some("Profile 2"),
+                    "https://work.synthetic.test/",
+                ),
+            ],
+        );
+        let harness = DesktopHarness::start(world, true).await?;
+        let session = harness
+            .connect(if from_work {
+                "test-first-group-work-to-default"
+            } else {
+                "test-first-group-default-to-work"
+            })
+            .await?;
+
+        let (old_label, new_label, source_window, dest_window) = if from_work {
+            ("work-almanac", "default-atlas", 20_i64, 10_i64)
+        } else {
+            ("default-marigold", "work-globe", 10_i64, 20_i64)
+        };
+        if from_work {
+            let selected = harness
+                .run(&session, "return await neo.selectProfile({ name: 'Work' });")
+                .await?;
+            assert_ne!(selected["isError"], true, "{selected}");
+        }
+
+        let initial = harness
+            .run(
+                &session,
+                &format!(
+                    "const t = await neo.createTask({old_label:?}); return (await t.newPage()).tabId;"
+                ),
+            )
+            .await?;
+        assert_ne!(initial["isError"], true, "{initial}");
+        let initial_tab = DesktopHarness::run_json(&initial).as_i64().unwrap_or(0);
+        let source_group = harness
+            .cdp
+            .wait_for_group_with_tab(initial_tab)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("source group not created for from_work={from_work}"))?;
+        assert_eq!(source_group.window_id, source_window);
+        assert!(
+            source_group.title.contains(old_label),
+            "source group missing {old_label}: {}",
+            source_group.title
+        );
+
+        let switched = harness
+            .run(
+                &session,
+                if from_work {
+                    "return await neo.clearProfile();"
+                } else {
+                    "return await neo.selectProfile({ name: 'Work' });"
+                },
+            )
+            .await?;
+        assert_ne!(switched["isError"], true, "{switched}");
+        harness.cdp.clear_calls();
+
+        let next = harness
+            .run(&session, "return (await context.newPage()).tabId;")
+            .await?;
+        assert_ne!(next["isError"], true, "{next}");
+        let next_tab = DesktopHarness::run_json(&next).as_i64().unwrap_or(0);
+        let dest_group = harness
+            .cdp
+            .wait_for_group_with_tab(next_tab)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("dest group not created for from_work={from_work}"))?;
+        assert_eq!(dest_group.window_id, dest_window);
+        assert!(
+            !dest_group.title.contains(old_label),
+            "from_work={from_work}: first group leaked {old_label}: {}",
+            dest_group.title
+        );
+        let group_writes: Vec<_> = harness
+            .cdp
+            .calls("Browser.createTabGroup")
+            .into_iter()
+            .chain(harness.cdp.calls("Browser.updateTabGroup"))
+            .collect();
+        let writes_json = serde_json::to_string(&group_writes
+            .iter()
+            .map(|call| &call.params)
+            .collect::<Vec<_>>())?;
+        assert!(
+            !writes_json.contains(old_label),
+            "from_work={from_work}: CDP group writes leaked {old_label}: {writes_json}"
+        );
+
+        let renamed = harness
+            .run(
+                &session,
+                &format!("return (await neo.createTask({new_label:?})).id;"),
+            )
+            .await?;
+        assert_ne!(renamed["isError"], true, "{renamed}");
+        let groups = harness.cdp.groups();
+        assert!(
+            groups
+                .iter()
+                .any(|g| g.group_id == dest_group.group_id && g.title.contains(new_label)),
+            "from_work={from_work}: destination group was not retitled to {new_label}: {:?}",
+            groups.iter().map(|g| (&g.group_id, &g.title)).collect::<Vec<_>>()
+        );
+        assert!(
+            groups
+                .iter()
+                .any(|g| g.group_id == source_group.group_id && g.title.contains(old_label)),
+            "from_work={from_work}: source group lost {old_label}: {:?}",
+            groups.iter().map(|g| (&g.group_id, &g.title)).collect::<Vec<_>>()
+        );
+
+        harness.shutdown().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn resuming_named_default_task_after_work_task_excludes_work_title() -> anyhow::Result<()> {
+    let world = World::new(
+        vec![
+            profile("prof-default", "Personal", "Default", true),
+            profile("prof-work", "Work", "Profile 2", true),
+        ],
+        vec![
+            normal_window(10, "prof-default", Some("Default"), true),
+            normal_window(20, "prof-work", Some("Profile 2"), false),
+        ],
+        vec![
+            tab(
+                101,
+                10,
+                Some("prof-default"),
+                Some("Default"),
+                "https://default.synthetic.test/",
+            ),
+            tab(
+                201,
+                20,
+                Some("prof-work"),
+                Some("Profile 2"),
+                "https://work.synthetic.test/",
+            ),
+        ],
+    );
+    let harness = DesktopHarness::start(world, true).await?;
+    let session = harness.connect("test-resume-default-task-title").await?;
+
+    let def = harness
+        .run(&session, "return (await neo.createTask('Default atlas')).id;")
+        .await?;
+    assert_ne!(def["isError"], true, "{def}");
+    let def_id = DesktopHarness::run_json(&def)
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing default task id: {def}"))?
+        .to_owned();
+
+    let selected = harness
+        .run(&session, "return await neo.selectProfile({ name: 'Work' });")
+        .await?;
+    assert_ne!(selected["isError"], true, "{selected}");
+    let work = harness
+        .run(
+            &session,
+            "const t = await neo.createTask('Work almanac'); return { id: t.id, tab: (await t.newPage()).tabId };",
+        )
+        .await?;
+    assert_ne!(work["isError"], true, "{work}");
+    let work_tab = DesktopHarness::run_json(&work)["tab"].as_i64().unwrap_or(0);
+    let work_group = harness
+        .cdp
+        .wait_for_group_with_tab(work_tab)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("work group missing"))?;
+    assert_eq!(work_group.window_id, 20);
+    assert!(
+        work_group.title.contains("work-almanac"),
+        "work group missing work-almanac: {}",
+        work_group.title
+    );
+
+    let cleared = harness
+        .run(&session, "return await neo.clearProfile();")
+        .await?;
+    assert_ne!(cleared["isError"], true, "{cleared}");
+    harness.cdp.clear_calls();
+
+    let resumed = harness
+        .run(
+            &session,
+            &format!(
+                "const t = await neo.task({def_id:?}); return {{ id: t.id, tab: (await t.newPage()).tabId }};"
+            ),
+        )
+        .await?;
+    assert_ne!(resumed["isError"], true, "{resumed}");
+    let resumed_val = DesktopHarness::run_json(&resumed);
+    assert_eq!(resumed_val["id"], json!(def_id));
+    let def_tab = resumed_val["tab"].as_i64().unwrap_or(0);
+    let def_group = harness
+        .cdp
+        .wait_for_group_with_tab(def_tab)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("default group missing"))?;
+    assert_eq!(def_group.window_id, 10);
+    assert!(
+        def_group.title.contains("default-atlas"),
+        "resumed default group should keep default-atlas: {}",
+        def_group.title
+    );
+    assert!(
+        !def_group.title.contains("work-almanac"),
+        "resumed default group leaked work-almanac: {}",
+        def_group.title
+    );
+    let writes_json = serde_json::to_string(
+        &harness
+            .cdp
+            .calls("Browser.createTabGroup")
+            .into_iter()
+            .chain(harness.cdp.calls("Browser.updateTabGroup"))
+            .map(|call| call.params)
+            .collect::<Vec<_>>(),
+    )?;
+    assert!(
+        !writes_json.contains("work-almanac"),
+        "resumed default writes leaked work-almanac: {writes_json}"
+    );
+    assert!(
+        harness
+            .cdp
+            .groups()
+            .iter()
+            .any(|g| g.group_id == work_group.group_id && g.title.contains("work-almanac")),
+        "work group title must stay intact"
+    );
+
+    harness.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn pending_rename_stays_inside_strict_window_pin_and_retries_when_authorized()
+-> anyhow::Result<()> {
+    let world = World::new(
+        vec![profile("prof-default", "Personal", "Default", true)],
+        vec![
+            normal_window(10, "prof-default", Some("Default"), true),
+            normal_window(11, "prof-default", Some("Default"), false),
+        ],
+        vec![
+            tab(
+                101,
+                10,
+                Some("prof-default"),
+                Some("Default"),
+                "https://win10.synthetic.test/",
+            ),
+            tab(
+                111,
+                11,
+                Some("prof-default"),
+                Some("Default"),
+                "https://win11.synthetic.test/",
+            ),
+        ],
+    );
+    let harness = DesktopHarness::start(world, true).await?;
+    let session = harness.connect("test-strict-pin-pending-retry").await?;
+
+    // Create a group in strict pin 11, then a group in strict pin 10.
+    let pin11 = harness
+        .run(
+            &session,
+            "return await neo.selectProfile({ windowId: 11, strict: true });",
+        )
+        .await?;
+    assert_ne!(pin11["isError"], true, "{pin11}");
+    let tab11 = DesktopHarness::run_json(
+        &harness
+            .run(
+                &session,
+                "const t = await neo.createTask('Window 11'); return (await t.newPage()).tabId;",
+            )
+            .await?,
+    )
+    .as_i64()
+    .unwrap_or(0);
+    let group_b = harness
+        .cdp
+        .wait_for_group_with_tab(tab11)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("group B in window 11 missing"))?;
+    assert_eq!(group_b.window_id, 11);
+
+    let pin10 = harness
+        .run(
+            &session,
+            "return await neo.selectProfile({ windowId: 10, strict: true });",
+        )
+        .await?;
+    assert_ne!(pin10["isError"], true, "{pin10}");
+    let tab10 = DesktopHarness::run_json(
+        &harness
+            .run(
+                &session,
+                "const t = await neo.createTask('Window 10'); return (await t.newPage()).tabId;",
+            )
+            .await?,
+    )
+    .as_i64()
+    .unwrap_or(0);
+    let group_a = harness
+        .cdp
+        .wait_for_group_with_tab(tab10)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("group A in window 10 missing"))?;
+    assert_eq!(group_a.window_id, 10);
+
+    // Fail the first rename of group A so 'Only ten' remains pending on window 10.
+    harness
+        .cdp
+        .set_fail_next_update_tab_group(Some(&group_a.group_id));
+    let rename_a = harness
+        .run(&session, "return (await neo.createTask('Only ten')).id;")
+        .await?;
+    assert_ne!(rename_a["isError"], true, "{rename_a}");
+    let groups_after_fail = harness.cdp.groups();
+    assert!(
+        groups_after_fail
+            .iter()
+            .any(|g| g.group_id == group_a.group_id && !g.title.contains("only-ten")),
+        "group A rename should have failed transiently"
+    );
+
+    // Pin strictly to window 11 and open a page: group B receives the tab and group A gets zero writes.
+    let repin11 = harness
+        .run(
+            &session,
+            "return await neo.selectProfile({ windowId: 11, strict: true });",
+        )
+        .await?;
+    assert_ne!(repin11["isError"], true, "{repin11}");
+    harness.cdp.clear_calls();
+    let tab11_second = DesktopHarness::run_json(
+        &harness
+            .run(&session, "return (await context.newPage()).tabId;")
+            .await?,
+    )
+    .as_i64()
+    .unwrap_or(0);
+    let grouped_b = harness
+        .cdp
+        .wait_for_group_with_tab(tab11_second)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("second window-11 tab was not grouped"))?;
+    assert_eq!(grouped_b.group_id, group_b.group_id);
+    let pin11_writes: Vec<_> = harness
+        .cdp
+        .calls("Browser.updateTabGroup")
+        .into_iter()
+        .chain(harness.cdp.calls("Browser.addTabsToGroup"))
+        .chain(harness.cdp.calls("Browser.createTabGroup"))
+        .collect();
+    assert!(
+        pin11_writes
+            .iter()
+            .any(|call| call.params["groupId"].as_str() == Some(group_b.group_id.as_str())),
+        "expected group write on pinned window 11 group: {pin11_writes:?}"
+    );
+    assert!(
+        !pin11_writes
+            .iter()
+            .any(|call| call.params["groupId"].as_str() == Some(group_a.group_id.as_str())),
+        "strict pin 11 wrote to out-of-pin group A: {pin11_writes:?}"
+    );
+
+    // Switching back to strict pin 10 retries and delivers the preserved pending 'Only ten' title.
+    let repin10 = harness
+        .run(
+            &session,
+            "return await neo.selectProfile({ windowId: 10, strict: true });",
+        )
+        .await?;
+    assert_ne!(repin10["isError"], true, "{repin10}");
+    harness.cdp.clear_calls();
+    let tab10_second = DesktopHarness::run_json(
+        &harness
+            .run(&session, "return (await context.newPage()).tabId;")
+            .await?,
+    )
+    .as_i64()
+    .unwrap_or(0);
+    let grouped_a = harness
+        .cdp
+        .wait_for_group_with_tab(tab10_second)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("second window-10 tab was not grouped"))?;
+    assert_eq!(grouped_a.group_id, group_a.group_id);
+    assert!(
+        grouped_a.title.contains("only-ten"),
+        "pending rename did not retry once strict pin 10 ran: {}",
+        grouped_a.title
+    );
+    assert!(
+        harness
+            .cdp
+            .groups()
+            .iter()
+            .any(|g| g.group_id == group_b.group_id && g.title.contains("window-11")),
+        "window 11 group title must stay untouched"
+    );
 
     harness.shutdown().await;
     Ok(())

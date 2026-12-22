@@ -4,7 +4,7 @@
 
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
-use browseros_core::{BrowserSession, pages::PageInfo, target::BrowserView};
+use browseros_core::{BrowserSession, WindowId, pages::PageInfo, target::BrowserView};
 use browseros_mcp::output_file::create_browser_output_file_access;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -69,6 +69,7 @@ pub(in crate::api::mcp::service::playwright) async fn apply(
     started: &StartedSession,
     operations: &[RunOperation],
     run_started_at: i64,
+    pinned_window: Option<WindowId>,
 ) -> Vec<String> {
     let cancel = started.session.child_token();
     let census = tokio::select! {
@@ -182,7 +183,7 @@ pub(in crate::api::mcp::service::playwright) async fn apply(
             let newly_claimed: Vec<_> = newly_claimed.into_iter().cloned().collect();
             drop(tokio::spawn(async move {
                 for page in newly_claimed {
-                    group_new_claim(&call, &browser, &page).await;
+                    group_new_claim(&call, &browser, &page, pinned_window).await;
                 }
             }));
         }
@@ -210,7 +211,12 @@ pub(in crate::api::mcp::service::playwright) async fn apply(
 }
 
 /// Retains first-claim identity and placement through the existing group's async handoff.
-async fn group_new_claim(call: &ToolCall, browser: &Arc<BrowserSession>, page: &PageInfo) {
+async fn group_new_claim(
+    call: &ToolCall,
+    browser: &Arc<BrowserSession>,
+    page: &PageInfo,
+    pinned_window: Option<WindowId>,
+) {
     // A script can place its tab before its first claim reaches the host.
     // Refresh native placement and retain this incarnation through browser awaits.
     let Ok(Some(current)) = browser.pages.refresh(page.page_id.clone()).await else {
@@ -219,6 +225,7 @@ async fn group_new_claim(call: &ToolCall, browser: &Arc<BrowserSession>, page: &
     if current.tab_id != page.tab_id
         || current.target_id != page.target_id
         || current.group_id.is_some()
+        || pinned_window.is_some_and(|pin| current.window_id != Some(pin))
     {
         return;
     }
@@ -235,6 +242,7 @@ async fn group_new_claim(call: &ToolCall, browser: &Arc<BrowserSession>, page: &
         CreatedPageCapture {
             page: current,
             view: view.clone(),
+            pinned_window,
         },
     );
     page_call.view = Some(view);
@@ -408,7 +416,7 @@ mod tests {
         let waiting_browser = browser.clone();
         let waiting_page = page.clone();
         let work = tokio::spawn(async move {
-            group_new_claim(&waiting_call, &waiting_browser, &waiting_page).await;
+            group_new_claim(&waiting_call, &waiting_browser, &waiting_page, None).await;
         });
         tokio::time::timeout(Duration::from_secs(2), async {
             while !call

@@ -26,7 +26,7 @@ use super::request_ledger::{Admission, LedgerLimits, RunTicket};
 use super::snapshot_tips::SnapshotTips;
 use super::{HostData, RequestLedger, RunHandle, RunMeta, RunReply, RunRequest};
 use crate::browser::{
-    BrowserLink, NeoTab, PageRef, RunScope, Sight, TabRegistry, TabsScope, TaskPage,
+    BrowserLink, NeoTab, PageRef, RunScope, RunView, Sight, TabRegistry, TabsScope, TaskPage,
 };
 use crate::builtins;
 use crate::config::Defaults;
@@ -96,6 +96,13 @@ pub(crate) struct RunServiceParts {
     pub(crate) holders: Option<Arc<TabHolders>>,
     /// The process's one telemetry handle (`Telemetry::noop` in the hosted embedding).
     pub(crate) telemetry: Telemetry,
+}
+
+/// Result of the pre-start budget phase before a run enters the trace.
+enum Prestart {
+    Ready(RunView, Option<PageRef>),
+    Refused(OperationError),
+    Stopped(StopReason),
 }
 
 impl RunService {
@@ -280,25 +287,14 @@ impl RunService {
         // Start one budget before profile capture and task inventory so slow CDP reads cannot
         // stretch the run past `timeout` or issue writes after the deadline.
         let deadline = Instant::now() + timeout.get();
-        let view = match self
-            .race_prestart(
-                deadline,
-                &handle,
-                self.browser.capture_view(&meta.target, meta.withheld),
-            )
-            .await
-        {
-            Ok(Some(view)) => view,
-            Ok(None) => {
-                let error = OperationError::neo(
-                    ErrorCode::BROWSER_UNAVAILABLE,
-                    "the browser is not connected yet; retry in a few seconds",
-                );
+        let (view, page) = match self.prepare(deadline, &handle, &meta).await {
+            Prestart::Ready(view, page) => (view, page),
+            Prestart::Refused(error) => {
                 let would_be = RunScope::would_be(setting, meta.task_id.as_ref());
                 ticket.release(self.refuse_as(handle.id(), code, meta, &error, would_be));
                 return;
             }
-            Err(reason) => {
+            Prestart::Stopped(reason) => {
                 let would_be = RunScope::would_be(setting, meta.task_id.as_ref());
                 let reply =
                     RunReply::stopped_before_start(handle.id(), reason).with_tabs_scope(would_be);
@@ -306,55 +302,6 @@ impl RunService {
                 return;
             }
         };
-        // The book must hold what it held before a restart of Neo's server before a task's page
-        // is chosen: otherwise the task's first run after it would open a fresh tab beside its
-        // own. Bounded by the run budget and the restore's listing budget.
-        if let Some(holders) = &self.holders
-            && let Err(reason) = self.race_prestart(deadline, &handle, holders.ready()).await
-        {
-            let would_be = RunScope::would_be(setting, meta.task_id.as_ref());
-            let reply =
-                RunReply::stopped_before_start(handle.id(), reason).with_tabs_scope(would_be);
-            ticket.release(self.record_refused(code, meta, reply));
-            return;
-        }
-        let page = match self
-            .race_prestart(
-                deadline,
-                &handle,
-                self.default_page_in_view(meta.task_id.as_ref(), &view.view),
-            )
-            .await
-        {
-            Ok(Ok(page)) => page,
-            Ok(Err(error)) => {
-                let op_error = match error {
-                    CoreError::Target(target) => OperationError::neo(
-                        ErrorCode::UNSUPPORTED,
-                        neo_playwright::format_target_error(&target),
-                    ),
-                    other => OperationError::neo(ErrorCode::CDP_ERROR, other),
-                };
-                let would_be = RunScope::would_be(setting, meta.task_id.as_ref());
-                ticket.release(self.refuse_as(handle.id(), code, meta, &op_error, would_be));
-                return;
-            }
-            Err(reason) => {
-                let would_be = RunScope::would_be(setting, meta.task_id.as_ref());
-                let reply =
-                    RunReply::stopped_before_start(handle.id(), reason).with_tabs_scope(would_be);
-                ticket.release(self.record_refused(code, meta, reply));
-                return;
-            }
-        };
-        if let Some(page) = &page {
-            // In use from now on, so the idle-tab janitor leaves it. Starting on a tab is no act:
-            // the task's page is already this tab.
-            let seen = self.tabs.seen();
-            if self.browser.page(page.tab).await.is_some() {
-                self.tabs.touched(page, seen);
-            }
-        }
         let telemetry =
             self.start_telemetry(handle.id(), meta.task_id.as_ref(), meta.trace.as_ref());
         let (run, guard) = RunCtx::start(
@@ -418,8 +365,76 @@ impl RunService {
         builtins::remove_init_scripts(&run);
         // The run's end record is built from its reply, so the trace and a `requestId` replay keep
         // exactly what the caller got.
-        let mut reply = RunReply::build(&run, end);
-        reply.tasks = self.dispatcher.task_notes(&run).await;
+        let reply = self.build_reply(&run, end).await;
+        guard.finish(reply.trace_end(meta.request_id.as_ref()));
+        ticket.finish(reply);
+    }
+
+    /// Captures the run's view, waits for restored task holders, and picks its default page,
+    /// all under the single run deadline before the trace records `run_started`.
+    async fn prepare(&self, deadline: Instant, handle: &RunHandle, meta: &RunMeta) -> Prestart {
+        let view = match self
+            .race_prestart(
+                deadline,
+                handle,
+                self.browser.capture_view(&meta.target, meta.withheld),
+            )
+            .await
+        {
+            Ok(Some(view)) => view,
+            Ok(None) => {
+                return Prestart::Refused(OperationError::neo(
+                    ErrorCode::BROWSER_UNAVAILABLE,
+                    "the browser is not connected yet; retry in a few seconds",
+                ));
+            }
+            Err(reason) => return Prestart::Stopped(reason),
+        };
+        // The book must hold what it held before a restart of Neo's server before a task's page
+        // is chosen: otherwise the task's first run after it would open a fresh tab beside its
+        // own. Bounded by the run budget and the restore's listing budget.
+        if let Some(holders) = &self.holders
+            && let Err(reason) = self.race_prestart(deadline, handle, holders.ready()).await
+        {
+            return Prestart::Stopped(reason);
+        }
+        let page = match self
+            .race_prestart(
+                deadline,
+                handle,
+                self.default_page_in_view(meta.task_id.as_ref(), &view.view),
+            )
+            .await
+        {
+            Ok(Ok(page)) => page,
+            Ok(Err(error)) => {
+                let op_error = match error {
+                    CoreError::Target(target) => OperationError::neo(
+                        ErrorCode::UNSUPPORTED,
+                        neo_playwright::format_target_error(&target),
+                    ),
+                    other => OperationError::neo(ErrorCode::CDP_ERROR, other),
+                };
+                return Prestart::Refused(op_error);
+            }
+            Err(reason) => return Prestart::Stopped(reason),
+        };
+        if let Some(page) = &page {
+            // In use from now on, so the idle-tab janitor leaves it. Starting on a tab is no act:
+            // the task's page is already this tab.
+            let seen = self.tabs.seen();
+            if self.browser.page(page.tab).await.is_some() {
+                self.tabs.touched(page, seen);
+            }
+        }
+        Prestart::Ready(view, page)
+    }
+
+    /// Builds the caller's final reply and settles the run's snapshot baselines and delta tips
+    /// before the end record drops Playwright's per-run state.
+    async fn build_reply(&self, run: &RunCtx, end: ScriptEnd) -> Arc<RunReply> {
+        let mut reply = RunReply::build(run, end);
+        reply.tasks = self.dispatcher.task_notes(run).await;
         // Both read the run's Playwright state, before the end record drops it. A snapshot's
         // text becomes its tab's delta baseline only now, with the reply in hand: when the run
         // ended ok and what the call returned is in what the caller gets.
@@ -434,9 +449,7 @@ impl RunService {
             &playwright.full_snapshot_repeats(),
             &self.tabs,
         );
-        let reply = Arc::new(reply);
-        guard.finish(reply.trace_end(meta.request_id.as_ref()));
-        ticket.finish(reply);
+        Arc::new(reply)
     }
 
     /// The listener needs files before it replies. A private host takes its

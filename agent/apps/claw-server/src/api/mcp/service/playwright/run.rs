@@ -176,8 +176,15 @@ async fn execute(
                 Vec::new()
             }),
         };
-        notes = after_run::tabs::apply(state, started, &operations, created_at).await;
-        notes.extend(after_run::naming::apply(state, started, outcome, binding.as_ref()).await);
+        // Record the run's scoped task label before spawning first-claim tab grouping
+        // so newly created groups open directly under the originating profile's title.
+        let naming_notes = after_run::naming::apply(state, started, outcome, binding.as_ref()).await;
+        let pinned_window = binding
+            .as_ref()
+            .and_then(crate::api::mcp::effects::tab_groups::pinned_window);
+        notes =
+            after_run::tabs::apply(state, started, &operations, created_at, pinned_window).await;
+        notes.extend(naming_notes);
     }
     host.collect(&mut operations);
     let mut pending_steps =

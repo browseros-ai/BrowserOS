@@ -1,4 +1,4 @@
-//! Projects named SDK tasks onto the host session label after tab reconciliation.
+//! Projects named SDK tasks onto the host session label and scoped native tab-group titles.
 //! SDK task touches are the rename signal, including tasks created before a failed run.
 //! Desktop rename reminders live here so pursue's internal dispatches cannot consume them.
 
@@ -46,11 +46,12 @@ pub(in crate::api::mcp::service::playwright) async fn apply(
         }
         if state.config.behavior.tab_grouping.is_automatic() {
             let browser = state.browser.session().await;
+            let title = session_group_title(started.session.as_ref(), &name);
             apply_agent_tab_group_title_in_scope(
                 browser.as_ref(),
                 &state.sessions.ownership(),
                 started.session.convo_id(),
-                started.session.as_ref(),
+                title,
                 binding,
                 state.withheld_features(),
                 started.session.child_token(),

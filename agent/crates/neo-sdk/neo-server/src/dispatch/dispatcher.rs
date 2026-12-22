@@ -729,30 +729,17 @@ impl Dispatcher {
             effect: Effect::Read,
             ..spec
         };
-        let mut ending = if released_past_the_rules(&spec, &ending) {
-            let release = PolicyCheck {
-                method: &read,
-                ..check
-            };
-            match self.check(&run, &release) {
-                Ok(()) => ending,
-                Err(refusal) => Ending::Refused(refusal),
-            }
-        } else {
-            ending
+        let read_check = PolicyCheck {
+            method: &read,
+            ..check
         };
-        if let Some(refusal) = hidden_in_result(&run, &ending) {
-            ending = Ending::Refused(refusal);
-        }
+        let mut ending = self.release_ending(&run, &spec, &read_check, ending);
         let facts = self
             .page_facts(
                 &run,
                 page,
                 &state,
-                PolicyCheck {
-                    method: &read,
-                    ..check
-                },
+                read_check,
                 &mut ending,
                 opening_task.as_ref().map(|task| &task.id),
             )
@@ -768,6 +755,28 @@ impl Dispatcher {
         run.slot::<FactTabs>().admit(&facts.pages);
         let frames = self.visible_frame_versions(&run, &spec, caller, state.id());
         guard.finish(ending, facts.pages, default_page, facts.observed, frames);
+    }
+
+    /// Releases an op's answer only past the read rules and the run's hidden-tab boundary.
+    fn release_ending(
+        &self,
+        run: &RunCtx,
+        spec: &MethodSpec,
+        read_check: &PolicyCheck<'_>,
+        ending: Ending,
+    ) -> Ending {
+        let ending = if released_past_the_rules(spec, &ending) {
+            match self.check(run, read_check) {
+                Ok(()) => ending,
+                Err(refusal) => Ending::Refused(refusal),
+            }
+        } else {
+            ending
+        };
+        if let Some(refusal) = hidden_in_result(run, &ending) {
+            return Ending::Refused(refusal);
+        }
+        ending
     }
 
     /// The frame versions a run's init carries (`RunInit` `frames`): of the tabs it lists,

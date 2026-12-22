@@ -1,7 +1,10 @@
 use crate::{
     api::mcp::{
-        dispatch::{CreatedPageCapture, ToolCall, ToolEffect, ToolEffectContext, result_page_id},
-        naming::{desired_group_title, is_session_group_candidate},
+        dispatch::{
+            CreatedPageCapture, ToolCall, ToolEffect, ToolEffectContext, ToolIdentity,
+            result_page_id,
+        },
+        naming::{desired_group_title, is_session_group_candidate, session_group_title},
         timeouts::TAB_GROUP_OPERATION,
     },
     ids::ConvoId,
@@ -187,14 +190,19 @@ pub(crate) async fn created_page(call: &ToolCall, page_id: u32) -> Option<Create
     // reconnect's epoch for an unbound call. Core carries this expectation through
     // awaited admission and the final transport publication for every group write.
     let view = call.view.as_ref()?.with_expected_created_page(&info).ok()?;
+    let pinned_window = view.binding().and_then(pinned_window);
     let created = CreatedPage {
         page_id,
         window_id: info.window_id,
     };
-    call.created_page_snapshots
-        .lock()
-        .await
-        .insert(page_id, CreatedPageCapture { page: info, view });
+    call.created_page_snapshots.lock().await.insert(
+        page_id,
+        CreatedPageCapture {
+            page: info,
+            view,
+            pinned_window,
+        },
+    );
     Some(created)
 }
 
@@ -415,7 +423,12 @@ async fn ensure_captured_tab_group(
         .browser_profile_id
         .clone()
         .or_else(|| page.browser_profile_id.clone());
-    let pin = scope.and_then(|scope| pinned_window(&scope.binding));
+    let pin = scope
+        .and_then(|scope| pinned_window(&scope.binding))
+        .or(captured.pinned_window);
+    if pin.is_some_and(|pin| window_id != pin) {
+        return;
+    }
     let tab_groups = cached_tab_groups_tool();
     let mut saved = ownership.scoped_group(&identity.ownership_key, &key).await;
     if page.group_id.as_ref().is_some_and(|actual| {
@@ -516,7 +529,14 @@ async fn ensure_captured_tab_group(
     }
     // A page may already be in an explicitly requested group. Reuse its actual
     // destination without claiming other tabs or granting lifecycle ownership.
-    let title = desired_group_title(&identity.session).await;
+    let title = resolve_captured_group_title(
+        ownership,
+        identity,
+        effective_profile_id.as_ref(),
+        window_id,
+        pin,
+    )
+    .await;
     let color = color_for_slug(identity.agent.slug());
     let (group_id, borrowed) = if let Some(group_id) = page.group_id {
         let borrowed = !call
@@ -581,7 +601,14 @@ async fn ensure_captured_tab_group(
         }
         // Naming can race the native create await. Record the created group's
         // actual title first, then apply a newer task title within this profile scope.
-        let desired_title = desired_group_title(&identity.session).await;
+        let desired_title = resolve_captured_group_title(
+            ownership,
+            identity,
+            effective_profile_id.as_ref(),
+            window_id,
+            pin,
+        )
+        .await;
         if desired_title != title {
             if let Some(profile_id) = effective_profile_id.as_ref() {
                 ownership
@@ -965,11 +992,34 @@ async fn expand_group_unlocked(
     }
 }
 
-fn pinned_window(binding: &TargetBinding) -> Option<WindowId> {
+pub(crate) fn pinned_window(binding: &TargetBinding) -> Option<WindowId> {
     match binding.intent.window {
         Some(WindowSelection::Pinned { window_id }) => Some(window_id),
         _ => None,
     }
+}
+
+/// Resolves the native tab-group title for a captured page. Profile-scoped groups read
+/// only the local title recorded for their originating profile and permitted window,
+/// falling back to a neutral generated label so another profile's conversation label
+/// never leaks onto a new group. Legacy/unbound calls keep the conversation-wide title.
+async fn resolve_captured_group_title(
+    ownership: &PageOwnership,
+    identity: &ToolIdentity,
+    profile_id: Option<&BrowserProfileId>,
+    window_id: WindowId,
+    pin: Option<WindowId>,
+) -> String {
+    if let Some(profile_id) = profile_id {
+        if let Some(title) = ownership
+            .scoped_group_title(&identity.ownership_key, profile_id, window_id, pin)
+            .await
+        {
+            return title;
+        }
+        return session_group_title(&identity.session, identity.session.generated_label());
+    }
+    desired_group_title(&identity.session).await
 }
 
 /// Stores the desired title and best-effort applies it to owned unbound/legacy native groups.
@@ -1008,14 +1058,13 @@ pub async fn apply_agent_tab_group_title_in_scope(
     browser: Option<&Arc<BrowserSession>>,
     ownership: &Arc<PageOwnership>,
     key: &ConvoId,
-    session: &Session,
+    title: String,
     binding: Option<&TargetBinding>,
     withheld: WithheldFeatures,
     cancel: CancellationToken,
 ) {
     let operation_lock = ownership.group_operation_lock(key).await;
     let _guard = operation_lock.lock().await;
-    let title = desired_group_title(session).await;
     let Some(browser) = browser else {
         if let Some(binding) = binding {
             ownership
@@ -1085,24 +1134,7 @@ async fn sync_pending_group_title_unlocked(
     scope_filter: Option<(&BrowserProfileId, Option<WindowId>)>,
 ) {
     for group in ownership.groups(key).await {
-        if group.borrowed {
-            continue;
-        }
-        let matches_scope = match scope_filter {
-            Some((profile_id, pin)) => {
-                group.effective_profile_id() == Some(profile_id)
-                    && pin.is_none_or(|pin| {
-                        group
-                            .scope
-                            .as_ref()
-                            .map(|scope| scope.window_id)
-                            .or(group.window_id)
-                            == Some(pin)
-                    })
-            }
-            None => group.effective_profile_id().is_none(),
-        };
-        if !matches_scope {
+        if !group.matches_title_scope(scope_filter) {
             continue;
         }
         let (Some(group_id), TitleSync::Pending(title)) = (group.group_ref, group.title) else {
