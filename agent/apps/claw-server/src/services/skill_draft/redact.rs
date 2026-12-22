@@ -668,10 +668,12 @@ fn has_param_assignment(text: &str) -> bool {
         let Some((key, _)) = part.split_once('=') else {
             return false;
         };
-        !key.is_empty()
-            && key
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+        let trimmed = key.trim();
+        !trimmed.is_empty()
+            && !matches!(trimmed.as_bytes().last(), Some(b'!' | b'<' | b'>'))
+            && trimmed
+                .chars()
+                .any(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '[' | ']'))
     })
 }
 
@@ -1375,12 +1377,20 @@ mod tests {
     -> anyhow::Result<()> {
         for dropped in [
             "&token=rosebud",
+            "&filters[name]=rosebud",
+            "&filters[user][email]=rosebud",
+            "&token[]=rosebud",
+            "&_=rosebud",
             "#access_token=rosebud",
+            "#user[name]=rosebud",
             "reset#access_token=rosebud",
+            "reset#user[name]=rosebud",
             "?rosebud",
             "#/reset/rosebud",
             "%26token%3Drosebud",
+            "%26filters%5Bname%5D%3Drosebud",
             "%23access_token%3Drosebud",
+            "%23user%5Bname%5D%3Drosebud",
             "https%253A%252F%252F127.0.0.1%252Freset%253Ftoken%253Drosebud",
             "https%25253A%25252F%25252F127.0.0.1%25252Freset%25253Ftoken%25253Drosebud",
         ] {
@@ -1411,11 +1421,25 @@ mod tests {
 
         let scrubbed_cases = [
             ("check &token=rosebud", "check [removed]"),
+            ("check &filters[name]=rosebud", "check [removed]"),
+            ("check &filters[user][email]=rosebud", "check [removed]"),
+            ("check &token[]=rosebud", "check [removed]"),
+            ("check &_=rosebud", "check [removed]"),
             ("check &token=hello rosebud", "check [removed]"),
             ("check #access_token=rosebud", "check [removed]"),
+            ("check #user[name]=rosebud", "check [removed]"),
             ("check #access_token=hello rosebud", "check [removed]"),
             ("check %26token%3Drosebud", "check [removed]"),
+            (
+                "lookup %26filters%5Bname%5D%3Drosebud",
+                "lookup [removed]",
+            ),
+            (
+                "check %26filters%5Bfirst%20name%5D%3Drosebud",
+                "check [removed]",
+            ),
             ("check %23access_token%3Drosebud", "check [removed]"),
+            ("check %23user%5Bname%5D%3Drosebud", "check [removed]"),
             ("check ?rosebud", "check [removed]"),
             (
                 "check https://127.0.0.1/my report#access_token=rosebud",
@@ -1479,6 +1503,7 @@ mod tests {
             "F# vs C# #programming",
             "Q&A: What is Rust? #1",
             "R&D &str &mut self x&=1 a && b",
+            "a[0]&=1 mask&flag!=0 C#!=Java C#==F#",
             "Vec#push and Option::map?",
             "Books / Fiction & Sci-Fi",
             "Error loading https://catalog.test/books/987654 for C# guide",

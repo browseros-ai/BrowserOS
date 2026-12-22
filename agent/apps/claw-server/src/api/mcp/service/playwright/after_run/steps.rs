@@ -1670,8 +1670,33 @@ mod tests {
             ("page.goto", "/catalog/q-amp", "check &token=rosebud"),
             (
                 "page.goto",
+                "/catalog/q-bracket",
+                "check &filters[name]=rosebud",
+            ),
+            (
+                "page.goto",
+                "/catalog/q-nested",
+                "check &filters[user][email]=rosebud",
+            ),
+            (
+                "page.goto",
+                "/catalog/q-repeated",
+                "check &token[]=rosebud",
+            ),
+            (
+                "page.goto",
+                "/catalog/q-encoded-bracket",
+                "check %26filters%5Bname%5D%3Drosebud",
+            ),
+            (
+                "page.goto",
                 "/catalog/q-hash",
                 "check #access_token=rosebud",
+            ),
+            (
+                "page.goto",
+                "/catalog/q-hash-bracket",
+                "check #user[name]=rosebud",
             ),
             (
                 "page.goto",
@@ -1752,16 +1777,16 @@ mod tests {
                 "{leaked} leaked into sidecar: {facts_debug}"
             );
         }
-        assert_eq!(facts[&children[2].id].title, None);
-        assert_eq!(facts[&children[2].id].search_term, None);
-        assert_eq!(facts[&children[6].id].title, None);
-        assert_eq!(facts[&children[6].id].search_term, None);
+        assert_eq!(facts[&children[7].id].title, None);
+        assert_eq!(facts[&children[7].id].search_term, None);
+        assert_eq!(facts[&children[11].id].title, None);
+        assert_eq!(facts[&children[11].id].search_term, None);
         assert_eq!(
-            facts[&children[7].id].title.as_deref(),
+            facts[&children[12].id].title.as_deref(),
             Some("C# async #1 guide")
         );
         assert_eq!(
-            facts[&children[8].id].search_term.as_deref(),
+            facts[&children[13].id].search_term.as_deref(),
             Some("R&D &str x&=1")
         );
 

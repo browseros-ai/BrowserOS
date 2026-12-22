@@ -1717,7 +1717,18 @@ mod tests {
 
         let leaked_inputs = [
             ("check &token=rosebud", Some("check [removed]")),
+            ("check &filters[name]=rosebud", Some("check [removed]")),
+            (
+                "check &filters[user][email]=rosebud",
+                Some("check [removed]"),
+            ),
+            ("check &token[]=rosebud", Some("check [removed]")),
+            (
+                "check %26filters%5Bname%5D%3Drosebud",
+                Some("check [removed]"),
+            ),
             ("check #access_token=rosebud", Some("check [removed]")),
+            ("check #user[name]=rosebud", Some("check [removed]")),
             ("reset#access_token=rosebud", None),
             (
                 "check https://127.0.0.1/my report#access_token=rosebud",

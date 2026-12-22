@@ -2375,8 +2375,33 @@ async fn playwright_skill_draft_scrubs_detached_assignments_and_split_tails_in_w
         ("nav.goto", "/catalog/amp", "check &token=rosebud"),
         (
             "nav.goto",
+            "/catalog/bracket-filter",
+            "check &filters[name]=rosebud",
+        ),
+        (
+            "nav.goto",
+            "/catalog/encoded-bracket",
+            "check %26filters%5Bname%5D%3Drosebud",
+        ),
+        (
+            "nav.goto",
+            "/catalog/nested-bracket",
+            "check &filters[user][email]=rosebud",
+        ),
+        (
+            "nav.goto",
+            "/catalog/repeated-key",
+            "check &token[]=rosebud",
+        ),
+        (
+            "nav.goto",
             "/catalog/fragment",
             "check #access_token=rosebud",
+        ),
+        (
+            "nav.goto",
+            "/catalog/fragment-bracket",
+            "check #user[name]=rosebud",
         ),
         (
             "nav.goto",
@@ -2411,6 +2436,13 @@ async fn playwright_skill_draft_scrubs_detached_assignments_and_split_tails_in_w
     // Persist older unredacted sidecar rows directly to verify readback across title and search.
     let older_cases = [
         ("/catalog/older-amp", "older &token=rosebud"),
+        ("/catalog/older-bracket", "older &filters[name]=rosebud"),
+        (
+            "/catalog/older-encoded-bracket",
+            "older %26filters%5Bname%5D%3Drosebud",
+        ),
+        ("/catalog/older-repeat", "older &token[]=rosebud"),
+        ("/catalog/older-user", "older #user[name]=rosebud"),
         ("/catalog/older-hash", "reset#access_token=rosebud"),
         (
             "/catalog/older-split",
