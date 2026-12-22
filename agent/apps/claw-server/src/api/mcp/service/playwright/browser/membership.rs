@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use browseros_cdp::browser::{GetTabGroupsResult, GetTabsResult, GetWindowsResult, TabInfo};
-use browseros_core::{BrowserView, TabId, normal_windows};
+use browseros_core::{BrowserView, CoreError, TabId, normal_windows};
 use neo_server::hosted::HostError;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -34,12 +34,18 @@ fn incomplete() -> HostError {
 
 async fn inventory<T: DeserializeOwned>(
     view: &BrowserView,
+    name: &str,
     method: &'static str,
 ) -> Result<T, HostError> {
     let value = view
         .cdp(method, json!({}), None)
         .await
-        .map_err(|_| incomplete())?;
+        .map_err(|error| match error {
+            CoreError::Target(_)
+            | CoreError::FeatureWithheld { .. }
+            | CoreError::NativeFeatureUnavailable { .. } => super::answer_error(name, error),
+            _ => incomplete(),
+        })?;
     serde_json::from_value(value).map_err(|_| incomplete())
 }
 
@@ -66,18 +72,23 @@ fn check_survivor(
 impl Membership {
     pub(super) async fn read(
         view: &BrowserView,
+        name: &str,
         action: BrowserAction,
         params: &Value,
         direct: &[TabId],
     ) -> Result<Self, HostError> {
         if action.changes_group() {
-            let groups = inventory(view, "Browser.getTabGroups").await?;
-            let windows = if matches!(action, BrowserAction::CloseTabGroup) {
-                Some(inventory(view, "Browser.getWindows").await?)
-            } else {
-                None
-            };
-            let tabs: GetTabsResult = inventory(view, "Browser.getTabs").await?;
+            let groups = inventory(view, name, "Browser.getTabGroups").await?;
+            // Profile-scoped views verify global normal-window survivors privately under the close
+            // reservation so foreign-profile or out-of-pin survivors are honored without leaking
+            // metadata; unbound views keep the inline check here.
+            let windows =
+                if matches!(action, BrowserAction::CloseTabGroup) && view.binding().is_none() {
+                    Some(inventory(view, name, "Browser.getWindows").await?)
+                } else {
+                    None
+                };
+            let tabs: GetTabsResult = inventory(view, name, "Browser.getTabs").await?;
             let destination = params["groupId"].as_str();
             if let Some(windows) = windows {
                 let id = destination.ok_or_else(incomplete)?;
@@ -91,9 +102,9 @@ impl Membership {
             BrowserAction::CloseWindow | BrowserAction::OpenTabInWindow
         ) {
             let id = params["windowId"].as_i64().ok_or_else(incomplete)?;
-            let windows = inventory(view, "Browser.getWindows").await?;
-            let tabs = inventory(view, "Browser.getTabs").await?;
-            if matches!(action, BrowserAction::CloseWindow) {
+            let windows = inventory(view, name, "Browser.getWindows").await?;
+            let tabs = inventory(view, name, "Browser.getTabs").await?;
+            if matches!(action, BrowserAction::CloseWindow) && view.binding().is_none() {
                 check_survivor(view, &tabs, &windows, |tab| tab.window_id == Some(id))?;
             }
             Self::window(tabs, windows, id)
@@ -106,11 +117,12 @@ impl Membership {
     pub(super) async fn revalidate(
         &self,
         view: &BrowserView,
+        name: &str,
         action: BrowserAction,
         params: &Value,
         direct: &[TabId],
     ) -> Result<(), HostError> {
-        if *self != Self::read(view, action, params, direct).await? {
+        if *self != Self::read(view, name, action, params, direct).await? {
             return Err(HostError::unavailable(
                 "Tab membership changed. Refresh the list and retry.".into(),
             ));
@@ -247,7 +259,7 @@ mod tests {
         let current = BrowserView::unbound(current_session(peer.clone()), None);
         let action = BrowserAction::CloseWindow;
         let window = json!({"windowId":1});
-        let read = || Membership::read(&view, action, &window, &[]);
+        let read = || Membership::read(&view, "neo.closeWindow", action, &window, &[]);
         let to_legacy = |inventory: &std::sync::Mutex<Vec<Value>>| -> anyhow::Result<()> {
             for item in inventory
                 .lock()
@@ -265,7 +277,7 @@ mod tests {
         assert!(read().await.is_err());
         to_legacy(&peer.tabs)?;
         assert!(
-            Membership::read(&current, action, &window, &[])
+            Membership::read(&current, "neo.closeWindow", action, &window, &[])
                 .await
                 .is_err()
         );
@@ -278,7 +290,7 @@ mod tests {
             json!("other");
         assert!(
             members
-                .revalidate(&view, action, &window, &[])
+                .revalidate(&view, "neo.closeWindow", action, &window, &[])
                 .await
                 .is_err()
         );
@@ -301,23 +313,32 @@ mod tests {
         peer.tabs.lock().unwrap_or_else(PoisonError::into_inner)[0]["groupId"] = json!("G");
         let close_window = BrowserAction::CloseWindow;
         let close_group = BrowserAction::CloseTabGroup;
-        let windows = Membership::read(&view, close_window, &window, &[]).await?;
-        let group = Membership::read(&view, close_group, &group_id, &[]).await?;
+        let windows =
+            Membership::read(&view, "neo.closeWindow", close_window, &window, &[]).await?;
+        let group =
+            Membership::read(&view, "neo.closeTabGroup", close_group, &group_id, &[]).await?;
         for w in &mut peer.windows.lock().unwrap_or_else(PoisonError::into_inner)[1..] {
             w["windowType"] = json!("popup");
         }
-        for (members, action, params) in [
-            (&windows, close_window, &window),
-            (&group, close_group, &group_id),
+        for (members, name, action, params) in [
+            (&windows, "neo.closeWindow", close_window, &window),
+            (&group, "neo.closeTabGroup", close_group, &group_id),
         ] {
             assert!(
                 members
-                    .revalidate(&view, action, params, &[])
+                    .revalidate(&view, name, action, params, &[])
                     .await
                     .is_err_and(|err| err.to_string().contains("last normal browser window"))
             );
         }
-        Membership::read(&view, BrowserAction::OpenTabInWindow, &window, &[]).await?;
+        Membership::read(
+            &view,
+            "neo.openTabInWindow",
+            BrowserAction::OpenTabInWindow,
+            &window,
+            &[],
+        )
+        .await?;
         Ok(())
     }
 
@@ -327,7 +348,7 @@ mod tests {
         let view = BrowserView::unbound(current_session(peer.clone()), None);
         let action = BrowserAction::CloseTabGroup;
         let params = json!({"groupId":"G"});
-        let read = || Membership::read(&view, action, &params, &[]);
+        let read = || Membership::read(&view, "neo.closeTabGroup", action, &params, &[]);
         assert!(read().await.is_err());
         peer.groups
             .lock()
@@ -345,6 +366,7 @@ mod tests {
         assert!(
             Membership::read(
                 &view,
+                "neo.removeFromTabGroup",
                 BrowserAction::RemoveFromTabGroup,
                 &json!({}),
                 &[TabId(101)]
@@ -354,7 +376,15 @@ mod tests {
         );
 
         let params = json!({"windowId":1});
-        let window = || Membership::read(&view, BrowserAction::CloseWindow, &params, &[]);
+        let window = || {
+            Membership::read(
+                &view,
+                "neo.closeWindow",
+                BrowserAction::CloseWindow,
+                &params,
+                &[],
+            )
+        };
         assert_eq!(window().await?.tabs(), vec![TabId(101)]);
         peer.windows.lock().unwrap_or_else(PoisonError::into_inner)[0]["tabCount"] = json!(2);
         assert!(window().await.is_err());
@@ -376,7 +406,7 @@ mod tests {
             .unwrap_or_else(PoisonError::into_inner)
             .push(group(&[101]));
         peer.tabs.lock().unwrap_or_else(PoisonError::into_inner)[0]["groupId"] = json!("G");
-        let members = Membership::read(&view, action, &params, &pages).await?;
+        let members = Membership::read(&view, "neo.addToTabGroup", action, &params, &pages).await?;
         assert_eq!(members.tabs(), vec![TabId(101), TabId(103)]);
         peer.pause_group_lookup.store(true, Ordering::SeqCst);
         let change = async {
@@ -387,7 +417,10 @@ mod tests {
             tabs[1]["groupId"] = json!("G");
             peer.group_lookup_release.notify_one();
         };
-        let (result, ()) = tokio::join!(members.revalidate(&view, action, &params, &pages), change);
+        let (result, ()) = tokio::join!(
+            members.revalidate(&view, "neo.addToTabGroup", action, &params, &pages),
+            change
+        );
         assert!(result.is_err_and(|error| error.to_string().contains("membership changed")));
         Ok(())
     }

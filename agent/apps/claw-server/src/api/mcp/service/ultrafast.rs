@@ -238,9 +238,7 @@ impl PageActions {
         };
         let browser_session = self.state.browser.session().await;
         let binding = self
-            .state
-            .targets
-            .binding_for_execution(started.session.id())
+            .resolve_target(started.session.id())
             .await
             .map_err(|error| error.to_string())?;
         let view = match &browser_session {

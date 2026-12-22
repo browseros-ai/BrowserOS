@@ -9,7 +9,7 @@ use std::time::Instant;
 use crate::browser::Seen;
 use browseros_core::pages::PageInfo;
 use browseros_core::viewport::Size;
-use browseros_core::{BrowserView, PageId, TabId};
+use browseros_core::{BrowserView, CoreError, PageId, TabId};
 use neo_trace::{
     Delivery, DiagnosticCode, Effect, OperationId, PageState, RunAccess, TaskId, TraceSink,
 };
@@ -378,10 +378,41 @@ impl Dispatcher {
         run: &Arc<RunCtx>,
     ) -> Result<PageRef, OperationError> {
         let task = self.usable_current_task(run);
-        if let Some(tab) = task
-            .as_ref()
-            .and_then(|task| task.page_tab(|tab| !run.closed_it(tab) && self.tabs.is_open(tab)))
-        {
+        let scoped_admitted: Option<HashSet<TabId>> = match run.view().scope() {
+            Err(error) => {
+                return Err(OperationError::neo(
+                    ErrorCode::UNSUPPORTED,
+                    neo_playwright::format_target_error(&error),
+                ));
+            }
+            Ok(Some(_)) if task.is_some() => {
+                let listing = tokio::select! {
+                    biased;
+                    () = run.cancel_token().cancelled() => {
+                        return Err(run.stop_reason().map_or_else(disconnected, super::StopReason::error));
+                    }
+                    listing = run.view().list_pages() => listing,
+                };
+                let listing = listing.map_err(|error| match error {
+                    CoreError::Target(target) => OperationError::neo(
+                        ErrorCode::UNSUPPORTED,
+                        neo_playwright::format_target_error(&target),
+                    ),
+                    other => OperationError::neo(ErrorCode::CDP_ERROR, other),
+                })?;
+                Some(listing.pages.into_iter().map(|page| page.tab_id).collect())
+            }
+            Ok(None | Some(_)) => None,
+        };
+        if let Some(tab) = task.as_ref().and_then(|task| {
+            task.page_tab(|tab| {
+                !run.closed_it(tab)
+                    && self.tabs.is_open(tab)
+                    && scoped_admitted
+                        .as_ref()
+                        .is_none_or(|admitted| admitted.contains(&tab))
+            })
+        }) {
             return Ok(PageRef { tab });
         }
         let opened = self
@@ -437,9 +468,30 @@ impl Dispatcher {
         if notes.is_empty() {
             return notes;
         }
-        // The script has stopped, so its cancellation token is already cancelled. Bound this
-        // final read by the teardown grace and keep cached URLs if the browser is unavailable.
-        let _listing = time::timeout(Defaults::TEARDOWN_GRACE, run.view().list_pages()).await;
+        // The script has stopped, so its cancellation token is already cancelled. Unbound views
+        // bound this final read by the teardown grace and keep cached URLs if the browser is
+        // unavailable; profile-scoped views emit only fresh admitted IDs and URLs and fail closed
+        // on timeout or error so foreign profiles never leak into reply metadata.
+        let scoped_admitted: Option<HashMap<TabId, String>> = match run.view().scope() {
+            Ok(None) => {
+                let _listing =
+                    time::timeout(Defaults::TEARDOWN_GRACE, run.view().list_pages()).await;
+                None
+            }
+            Err(_) => Some(HashMap::new()),
+            Ok(Some(_)) => {
+                let admitted =
+                    match time::timeout(Defaults::TEARDOWN_GRACE, run.view().list_pages()).await {
+                        Ok(Ok(listing)) => listing
+                            .pages
+                            .into_iter()
+                            .map(|page| (page.tab_id, page.url))
+                            .collect(),
+                        Ok(Err(_)) | Err(_) => HashMap::new(),
+                    };
+                Some(admitted)
+            }
+        };
         for note in &mut notes {
             if note.kind == TaskKind::Closed {
                 continue;
@@ -451,7 +503,14 @@ impl Dispatcher {
                 continue;
             };
             for tab in task.tabs {
-                if let Some(info) = self.browser.page(tab).await {
+                if let Some(admitted) = &scoped_admitted {
+                    if let Some(url) = admitted.get(&tab) {
+                        note.tabs.push(TabNote {
+                            tab: tab.0,
+                            url: url.clone(),
+                        });
+                    }
+                } else if let Some(info) = self.browser.page(tab).await {
                     note.tabs.push(TabNote {
                         tab: tab.0,
                         url: info.url,
@@ -606,10 +665,17 @@ impl Dispatcher {
         if !self.browser.is_current(run.epoch()) {
             return guard.end_early(Ending::Refused(disconnected()), None, Vec::new());
         }
+        let resolved = tokio::select! {
+            biased;
+            () = run.cancel_token().cancelled() => {
+                Err(run.stop_reason().map_or(Ending::Lost, Ending::Stopped))
+            }
+            resolved = self.resolve_target(&run, target.as_ref()) => resolved,
+        };
         let Resolved {
             target,
             default_page,
-        } = match self.resolve_target(&run, target.as_ref()).await {
+        } = match resolved {
             Ok(resolved) => resolved,
             Err(ending) => {
                 let frames = self.visible_frame_versions(&run, &spec, caller, state.id());
@@ -663,30 +729,17 @@ impl Dispatcher {
             effect: Effect::Read,
             ..spec
         };
-        let mut ending = if released_past_the_rules(&spec, &ending) {
-            let release = PolicyCheck {
-                method: &read,
-                ..check
-            };
-            match self.check(&run, &release) {
-                Ok(()) => ending,
-                Err(refusal) => Ending::Refused(refusal),
-            }
-        } else {
-            ending
+        let read_check = PolicyCheck {
+            method: &read,
+            ..check
         };
-        if let Some(refusal) = hidden_in_result(&run, &ending) {
-            ending = Ending::Refused(refusal);
-        }
+        let mut ending = self.release_ending(&run, &spec, &read_check, ending);
         let facts = self
             .page_facts(
                 &run,
                 page,
                 &state,
-                PolicyCheck {
-                    method: &read,
-                    ..check
-                },
+                read_check,
                 &mut ending,
                 opening_task.as_ref().map(|task| &task.id),
             )
@@ -702,6 +755,28 @@ impl Dispatcher {
         run.slot::<FactTabs>().admit(&facts.pages);
         let frames = self.visible_frame_versions(&run, &spec, caller, state.id());
         guard.finish(ending, facts.pages, default_page, facts.observed, frames);
+    }
+
+    /// Releases an op's answer only past the read rules and the run's hidden-tab boundary.
+    fn release_ending(
+        &self,
+        run: &RunCtx,
+        spec: &MethodSpec,
+        read_check: &PolicyCheck<'_>,
+        ending: Ending,
+    ) -> Ending {
+        let ending = if released_past_the_rules(spec, &ending) {
+            match self.check(run, read_check) {
+                Ok(()) => ending,
+                Err(refusal) => Ending::Refused(refusal),
+            }
+        } else {
+            ending
+        };
+        if let Some(refusal) = hidden_in_result(run, &ending) {
+            return Ending::Refused(refusal);
+        }
+        ending
     }
 
     /// The frame versions a run's init carries (`RunInit` `frames`): of the tabs it lists,
@@ -823,7 +898,10 @@ impl Dispatcher {
                 default_page: None,
             }),
             Some(TargetHandle::Page { tab }) => {
-                let target = self.resolve(run, *tab).await.map_err(Ending::Refused)?;
+                let target = self.resolve(run, *tab).await.map_err(|error| {
+                    run.stop_reason()
+                        .map_or(Ending::Refused(error), Ending::Stopped)
+                })?;
                 Ok(Resolved {
                     target: Some(target),
                     default_page: None,
@@ -875,8 +953,8 @@ impl Dispatcher {
         }
     }
 
-    /// Checks a handle against core's cache, with no CDP call, and names the owner of a dead
-    /// one: this script if it closed the page itself, Neo otherwise.
+    /// Checks a handle against core's cache, and for profile-scoped views admits it through
+    /// the view's profile and window scope before any operation runs or updates task recency.
     async fn resolve(&self, run: &RunCtx, tab: TabId) -> Result<ResolvedPage, OperationError> {
         // Neo's blank tab keeps the browser open (`NeoTab`): no listing gives it to a script, and
         // a handle a script built for it itself is refused here, before anything reaches it.
@@ -886,14 +964,42 @@ impl Dispatcher {
         // Sample immediately before the cache read. A detach after this read invalidates the
         // registry write even if its close record was evicted before the write resumes.
         let seen = self.tabs.seen();
-        match self.browser.page(tab).await {
-            Some(info) => Ok(ResolvedPage {
-                page: PageRef::from(&info),
-                core_page: info.page_id,
-                seen,
-            }),
-            None => Err(page_closed(run, tab)),
+        let Some(info) = self.browser.page(tab).await else {
+            return Err(page_closed(run, tab));
+        };
+        match run.view().scope() {
+            Ok(None) => {}
+            Err(error) => {
+                return Err(OperationError::neo(
+                    ErrorCode::UNSUPPORTED,
+                    neo_playwright::format_target_error(&error),
+                ));
+            }
+            Ok(Some(_)) => {
+                let admitted = tokio::select! {
+                    biased;
+                    () = run.cancel_token().cancelled() => {
+                        return Err(run.stop_reason().map_or_else(disconnected, super::StopReason::error));
+                    }
+                    admitted = run.view().page(info.page_id.clone()) => admitted,
+                };
+                admitted.map_err(|error| match error {
+                    CoreError::UnknownPage(_) | CoreError::UnknownPageShort(_) => {
+                        page_closed(run, tab)
+                    }
+                    CoreError::Target(target) => OperationError::neo(
+                        ErrorCode::UNSUPPORTED,
+                        neo_playwright::format_target_error(&target),
+                    ),
+                    other => OperationError::neo(ErrorCode::CDP_ERROR, other),
+                })?;
+            }
         }
+        Ok(ResolvedPage {
+            page: PageRef::from(&info),
+            core_page: info.page_id,
+            seen,
+        })
     }
 
     /// Whether the run sees the tab ([`sees`]), then every rule in order; the first

@@ -3547,6 +3547,74 @@ async fn one_admitted_default_view_opens_at_most_one_window() -> TestResult {
 }
 
 #[tokio::test]
+async fn one_window_per_profile_across_concurrent_default_captures() -> TestResult {
+    // Two concurrent runs capture separate BrowserViews over the same BrowserSession
+    // while Default has no normal window yet (and a secondary profile is focused).
+    // They must share a single-flight lock and open at most one inactive Default window.
+    let native = default_native(true, false);
+    let session = BrowserSession::new_with_native(
+        native.clone(),
+        crate::BrowserSessionHooks::default(),
+        current_native(),
+    );
+    let first_view = BrowserView::capture(session.clone(), None, None).await;
+    let second_view = BrowserView::capture(session, None, None).await;
+    let (first, second) = tokio::join!(
+        first_view.new_page("https://one.test/", NewPageOptions::default()),
+        second_view.new_page("https://two.test/", NewPageOptions::default()),
+    );
+    let first = first?;
+    let second = second?;
+    assert_eq!(
+        native.calls("Browser.createWindow").len(),
+        1,
+        "concurrent windowless captures on the same BrowserSession must open one window"
+    );
+    assert_eq!(first.window_id, second.window_id);
+    assert_eq!(
+        first.browser_profile_id.as_ref().map(|id| id.as_str()),
+        Some("original")
+    );
+    assert_eq!(
+        second.browser_profile_id.as_ref().map(|id| id.as_str()),
+        Some("original")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn lazy_explicit_profile_window_opens_once_across_concurrent_captures() -> TestResult {
+    let native = Native::new();
+    native.lock().windows.clear();
+    native.lock().tabs.clear();
+    let session = BrowserSession::new_with_native(
+        native.clone(),
+        crate::BrowserSessionHooks::default(),
+        current_native(),
+    );
+    let binding = binding(None);
+    let first_view = BrowserView::capture(session.clone(), Some(binding.clone()), None)
+        .await
+        .with_lazy_profile_window();
+    let second_view = BrowserView::capture(session, Some(binding), None)
+        .await
+        .with_lazy_profile_window();
+    let (first, second) = tokio::join!(
+        first_view.new_page("https://one.test/", NewPageOptions::default()),
+        second_view.new_page("https://two.test/", NewPageOptions::default()),
+    );
+    let first = first?;
+    let second = second?;
+    assert_eq!(native.calls("Browser.createWindow").len(), 1);
+    assert_eq!(first.window_id, second.window_id);
+    assert_eq!(
+        first.browser_profile_id.as_ref().map(|id| id.as_str()),
+        Some("eng")
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn credential_inventory_uses_selected_live_profile_without_opening_a_page() -> TestResult {
     use crate::credentials::CredentialListOptions;
     let native = Native::new();
@@ -4186,6 +4254,124 @@ async fn a_group_still_listing_a_closing_tab_is_out_of_scope_not_unsupported() -
 }
 
 #[tokio::test]
+async fn retained_profile_placement_survives_focus_changes_and_honors_explicit_precedence()
+-> TestResult {
+    let native = default_native(true, true);
+    {
+        let mut state = native.lock();
+        // Add a second user-owned normal window in Default (32) alongside existing Default window 30.
+        state.windows.push(window(32, "original", "normal", false));
+        state.tabs.push(tab(33, 32, "original"));
+    }
+    let session = BrowserSession::new_with_native(
+        native.clone(),
+        crate::BrowserSessionHooks::default(),
+        current_native(),
+    );
+
+    // Focus moves across Default 30 -> Default 32 -> Sales 20 -> Default 30.
+    // Ordinary Default captures on the same BrowserSession must keep reusing window 30.
+    let mut placements = Vec::new();
+    for focused in [30_i64, 32, 20, 30] {
+        {
+            let mut state = native.lock();
+            for win in &mut state.windows {
+                win["isActive"] = json!(win["windowId"] == focused);
+            }
+        }
+        let view = BrowserView::capture(session.clone(), None, None).await;
+        placements.push(view.scope()?.and_then(|scope| scope.placement_window));
+    }
+    assert_eq!(
+        placements,
+        vec![
+            Some(WindowId(30)),
+            Some(WindowId(30)),
+            Some(WindowId(30)),
+            Some(WindowId(30)),
+        ]
+    );
+
+    // Explicit Working and Pinned selections take precedence without clobbering ordinary retention.
+    let mut working_binding = binding(Some(WindowSelection::Working {
+        window_id: WindowId(32),
+    }));
+    working_binding.intent.browser_profile_id = BrowserProfileId("original".into());
+    working_binding.intent.directory = "Default".into();
+    let working_view = BrowserView::capture(session.clone(), Some(working_binding), None).await;
+    assert_eq!(
+        working_view
+            .scope()?
+            .and_then(|scope| scope.placement_window),
+        Some(WindowId(32))
+    );
+    let mut pinned_binding = binding(Some(WindowSelection::Pinned {
+        window_id: WindowId(32),
+    }));
+    pinned_binding.intent.browser_profile_id = BrowserProfileId("original".into());
+    pinned_binding.intent.directory = "Default".into();
+    let pinned_view = BrowserView::capture(session.clone(), Some(pinned_binding), None).await;
+    assert_eq!(
+        pinned_view
+            .scope()?
+            .and_then(|scope| scope.placement_window),
+        Some(WindowId(32))
+    );
+
+    // Ordinary capture still remembers window 30 after explicit selections.
+    let back_ordinary = BrowserView::capture(session.clone(), None, None).await;
+    assert_eq!(
+        back_ordinary
+            .scope()?
+            .and_then(|scope| scope.placement_window),
+        Some(WindowId(30))
+    );
+
+    // Closing retained window 30 revalidates cleanly to remaining eligible Default window 32.
+    native.lock().windows.retain(|win| win["windowId"] != 30);
+    let after_close = BrowserView::capture(session.clone(), None, None).await;
+    assert_eq!(
+        after_close
+            .scope()?
+            .and_then(|scope| scope.placement_window),
+        Some(WindowId(32))
+    );
+    assert!(native.calls("Browser.createWindow").is_empty());
+
+    // Closing window 32 triggers single-flight recovery across concurrent captures, and the
+    // recovered window becomes the new retained placement even if another window opens later.
+    native.lock().windows.retain(|win| win["windowId"] != 32);
+    let (v1, v2) = tokio::join!(
+        BrowserView::capture(session.clone(), None, None),
+        BrowserView::capture(session.clone(), None, None),
+    );
+    let (p1, p2) = tokio::join!(
+        v1.new_page("https://one.test/", NewPageOptions::default()),
+        v2.new_page("https://two.test/", NewPageOptions::default()),
+    );
+    let p1 = p1?;
+    let p2 = p2?;
+    assert_eq!(p1.window_id, p2.window_id);
+    let recovered = p1.window_id.ok_or("missing recovered window")?;
+    assert_eq!(native.calls("Browser.createWindow").len(), 1);
+    {
+        let mut state = native.lock();
+        state.windows.push(window(99, "original", "normal", true));
+        for win in &mut state.windows {
+            win["isActive"] = json!(win["windowId"] == 99);
+        }
+    }
+    let after_extra = BrowserView::capture(session, None, None).await;
+    assert_eq!(
+        after_extra
+            .scope()?
+            .and_then(|scope| scope.placement_window),
+        Some(recovered)
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn scoped_default_close_uses_only_the_exact_target_without_exposing_raw_cdp() -> TestResult {
     for explicit in [false, true] {
         for count in [1, 2] {
@@ -4316,5 +4502,91 @@ async fn scoped_bulk_close_refuses_foreign_members_before_dispatch() -> TestResu
     assert!(native.calls("Browser.closeWindow").is_empty());
     close.await?;
     assert_eq!(native.calls("Browser.closeWindow").len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn deferred_default_capture_loads_lazily_on_first_work_not_management() -> TestResult {
+    let native = default_native(false, false);
+    let session = BrowserSession::new_with_native(
+        native.clone(),
+        crate::BrowserSessionHooks::default(),
+        current_native(),
+    );
+    let (v1, v2) = tokio::join!(
+        BrowserView::capture_deferred_default(
+            session.clone(),
+            None,
+            None,
+            crate::WithheldFeatures::none(),
+        ),
+        BrowserView::capture_deferred_default(session, None, None, crate::WithheldFeatures::none(),),
+    );
+    assert!(v1.needs_default_load());
+    assert!(v2.needs_default_load());
+    assert!(native.calls("Browser.loadProfile").is_empty());
+    assert!(!v1.list_profiles().await?.is_empty());
+    assert!(v1.list_pages().await?.pages.is_empty());
+    assert!(v1.list_windows().await?.is_empty());
+    assert!(native.calls("Browser.loadProfile").is_empty());
+
+    // Concurrent first browser work loads Default once and opens one shared window.
+    let (p1, p2) = tokio::join!(
+        v1.new_page("https://one.test/", NewPageOptions::default()),
+        v2.new_page("https://two.test/", NewPageOptions::default()),
+    );
+    let p1 = p1?;
+    let p2 = p2?;
+    assert_eq!(native.calls("Browser.loadProfile").len(), 1);
+    assert_eq!(native.calls("Browser.createWindow").len(), 1);
+    assert_eq!(p1.window_id, p2.window_id);
+    assert!(!v1.needs_default_load());
+    assert_eq!(v1.placement_window().await, p1.window_id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn prepare_load_profile_validates_before_send_and_preserves_transport_errors() -> TestResult {
+    let native = default_native(true, false);
+    let session = BrowserSession::new_with_native(
+        native.clone(),
+        crate::BrowserSessionHooks::default(),
+        current_native(),
+    );
+    let view =
+        BrowserView::capture_deferred_default(session, None, None, crate::WithheldFeatures::none())
+            .await;
+    let missing = view
+        .prepare_load_profile(&BrowserProfileId("absent".into()))
+        .await
+        .err()
+        .ok_or("missing profile should fail before returning send")?;
+    code(missing, "profile_not_found");
+    assert!(native.calls("Browser.loadProfile").is_empty());
+
+    // Add an unloaded profile, validate it, then remove it before polling the send future so
+    // the mock emits a non-Protocol transport error (`CdpError::SessionGone`).
+    native.lock().profiles.push(json!({
+        "browserProfileId": "ops",
+        "name": "Ops",
+        "directory": "Profile 3",
+        "loaded": false,
+    }));
+    let send = view
+        .prepare_load_profile(&BrowserProfileId("ops".into()))
+        .await?;
+    assert!(native.calls("Browser.loadProfile").is_empty());
+    native
+        .lock()
+        .profiles
+        .retain(|profile| profile["browserProfileId"] != "ops");
+    let err = send
+        .await
+        .err()
+        .ok_or("transport error during load should fail")?;
+    assert!(
+        matches!(err, CoreError::Cdp(CdpError::SessionGone)),
+        "expected raw transport error for ambiguity, got {err:?}"
+    );
     Ok(())
 }

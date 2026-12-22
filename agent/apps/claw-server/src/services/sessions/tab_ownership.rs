@@ -2,7 +2,7 @@ use crate::ids::ConvoId;
 use browseros_core::{BrowserProfileId, PageId, WindowId};
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt,
     sync::{Arc, Weak},
 };
@@ -69,9 +69,20 @@ struct ConvoTabs {
     group: Option<TabGroup>,
     /// Stable placement for each captured profile/window, independent of rebind revision.
     scoped_groups: HashMap<ScopedGroupKey, String>,
+    /// Native tab-group titles keyed by originating profile and optional strict window pin,
+    /// separate from the conversation-wide cockpit label so another profile's first group
+    /// never inherits an unrelated profile's or pinned window's task name.
+    scoped_titles: HashMap<TitleScope, String>,
     /// Keep every native group independently of placement pointers. Explicitly
     /// borrowing another group in the same window must not orphan an earlier owned one.
     retained_groups: BTreeMap<String, TabGroup>,
+}
+
+/// Originating profile and optional strict window pin for a native tab-group title.
+#[derive(Debug, Clone, Eq, PartialEq, Hash)]
+pub(crate) struct TitleScope {
+    pub browser_profile_id: BrowserProfileId,
+    pub pinned_window: Option<WindowId>,
 }
 
 /// Native group identity within a conversation: saved profile and actual window.
@@ -96,6 +107,9 @@ pub struct TabGroup {
     /// Borrowed groups are never closed by retained-task cleanup.
     pub borrowed: bool,
     pub(crate) scope: Option<ScopedGroupKey>,
+    /// Native profile that actually owns this group's window/tabs, retained even when first-claim
+    /// grouping ran through an unbound view so profile-scoped naming never crosses profiles.
+    pub(crate) profile_id: Option<BrowserProfileId>,
 }
 
 /// Desired browser group-title state. `Pending` survives disconnects until the
@@ -124,6 +138,38 @@ impl TitleSync {
 }
 
 impl TabGroup {
+    pub(crate) fn effective_profile_id(&self) -> Option<&BrowserProfileId> {
+        self.scope
+            .as_ref()
+            .and_then(|scope| scope.browser_profile_id.as_ref())
+            .or(self.profile_id.as_ref())
+    }
+
+    pub(crate) fn effective_window_id(&self) -> Option<WindowId> {
+        self.scope
+            .as_ref()
+            .map(|scope| scope.window_id)
+            .or(self.window_id)
+    }
+
+    /// Whether this native group belongs to `scope_filter` for title updates and pending
+    /// retries. Borrowed groups are never retitled.
+    pub(crate) fn matches_title_scope(
+        &self,
+        scope_filter: Option<(&BrowserProfileId, Option<WindowId>)>,
+    ) -> bool {
+        if self.borrowed {
+            return false;
+        }
+        match scope_filter {
+            Some((profile_id, pinned_window)) => {
+                self.effective_profile_id() == Some(profile_id)
+                    && pinned_window.is_none_or(|pin| self.effective_window_id() == Some(pin))
+            }
+            None => self.effective_profile_id().is_none(),
+        }
+    }
+
     fn is_empty(&self) -> bool {
         self.group_ref.is_none()
             && self.color.is_none()
@@ -533,22 +579,122 @@ impl PageOwnership {
         })
     }
 
-    /// Records the authoritative title before any best-effort browser update.
+    /// Records the authoritative title before any best-effort browser update for unbound/legacy
+    /// groups without a saved profile identity.
     pub async fn set_desired_group_title(&self, convo_id: ConvoId, title: String) {
-        self.update_group(&convo_id, |group| {
-            group.title = if group.group_ref.is_some() {
-                TitleSync::Pending(title.clone())
-            } else {
-                TitleSync::Synced(title.clone())
-            };
-        })
-        .await;
         let mut inner = self.inner.write().await;
-        if let Some(convo) = inner.convos.get_mut(&convo_id) {
-            for group in convo.retained_groups.values_mut() {
+        let convo = inner.convos.entry(convo_id).or_default();
+        match convo.group.as_mut() {
+            Some(group) if group.group_ref.is_some() => {
+                if group.matches_title_scope(None) {
+                    group.title = TitleSync::Pending(title.clone());
+                }
+            }
+            Some(group) => {
+                group.title = TitleSync::Synced(title.clone());
+            }
+            None => {
+                convo.group = Some(TabGroup {
+                    title: TitleSync::Synced(title.clone()),
+                    ..TabGroup::default()
+                });
+            }
+        }
+        for group in convo.retained_groups.values_mut() {
+            if group.matches_title_scope(None) {
                 group.title = TitleSync::Pending(title.clone());
             }
         }
+    }
+
+    /// Records the authoritative title only for non-borrowed native groups admitted by
+    /// current live placement (`live_admitted_groups`, when available) or the fallback
+    /// `(profile_id, pinned_window)` scope, and stores the local title for future first-group
+    /// creation in that scope so another profile's or pinned window's groups stay isolated.
+    pub(crate) async fn set_desired_group_title_in_scope(
+        &self,
+        convo_id: ConvoId,
+        title: String,
+        profile_id: &BrowserProfileId,
+        pinned_window: Option<WindowId>,
+        live_admitted_groups: Option<&HashSet<String>>,
+    ) {
+        let scope_filter = Some((profile_id, pinned_window));
+        let matches = |group: &TabGroup| match live_admitted_groups {
+            Some(admitted) => {
+                !group.borrowed
+                    && group
+                        .group_ref
+                        .as_deref()
+                        .is_some_and(|id| admitted.contains(id))
+            }
+            None => group.matches_title_scope(scope_filter),
+        };
+        let mut inner = self.inner.write().await;
+        let convo = inner.convos.entry(convo_id).or_default();
+        if pinned_window.is_none() {
+            // An unpinned profile-wide rename supersedes earlier single-window titles
+            // inside that same profile without touching any other profile.
+            convo
+                .scoped_titles
+                .retain(|scope, _| scope.browser_profile_id != *profile_id);
+        }
+        convo.scoped_titles.insert(
+            TitleScope {
+                browser_profile_id: profile_id.clone(),
+                pinned_window,
+            },
+            title.clone(),
+        );
+        match convo.group.as_mut() {
+            Some(group) if group.group_ref.is_some() => {
+                if matches(group) {
+                    group.title = TitleSync::Pending(title.clone());
+                }
+            }
+            Some(group) => {
+                group.title = TitleSync::Synced(title.clone());
+            }
+            None => {
+                convo.group = Some(TabGroup {
+                    title: TitleSync::Synced(title.clone()),
+                    ..TabGroup::default()
+                });
+            }
+        }
+        for group in convo.retained_groups.values_mut() {
+            if matches(group) {
+                group.title = TitleSync::Pending(title.clone());
+            }
+        }
+    }
+
+    /// Resolves a local native tab-group title for `profile_id` and `window_id` under
+    /// `pinned_window`, preferring an exact window-pinned title and falling back only to an
+    /// unpinned title for the same profile. Never reads another profile's or pinned window's title.
+    pub(crate) async fn scoped_group_title(
+        &self,
+        convo_id: &ConvoId,
+        profile_id: &BrowserProfileId,
+        window_id: WindowId,
+        pinned_window: Option<WindowId>,
+    ) -> Option<String> {
+        let inner = self.inner.read().await;
+        let convo = inner.convos.get(convo_id)?;
+        let exact_window = pinned_window.unwrap_or(window_id);
+        convo
+            .scoped_titles
+            .get(&TitleScope {
+                browser_profile_id: profile_id.clone(),
+                pinned_window: Some(exact_window),
+            })
+            .or_else(|| {
+                convo.scoped_titles.get(&TitleScope {
+                    browser_profile_id: profile_id.clone(),
+                    pinned_window: None,
+                })
+            })
+            .cloned()
     }
 
     pub async fn pending_group_title(&self, convo_id: &ConvoId) -> Option<(String, String)> {
@@ -589,6 +735,9 @@ impl PageOwnership {
         for (scope, group_ref) in moved.scoped_groups {
             successor.scoped_groups.entry(scope).or_insert(group_ref);
         }
+        for (scope, title) in moved.scoped_titles {
+            successor.scoped_titles.entry(scope).or_insert(title);
+        }
         for (group_ref, group) in moved.retained_groups {
             successor.retained_groups.entry(group_ref).or_insert(group);
         }
@@ -610,7 +759,10 @@ impl PageOwnership {
 impl Inner {
     fn remove_empty_convos(&mut self) {
         self.convos.retain(|_, convo| {
-            !convo.pages.is_empty() || convo.group.is_some() || !convo.retained_groups.is_empty()
+            !convo.pages.is_empty()
+                || convo.group.is_some()
+                || !convo.retained_groups.is_empty()
+                || !convo.scoped_titles.is_empty()
         });
     }
 }
@@ -869,6 +1021,134 @@ mod tests {
                 .tab_group_state(&codex)
                 .await
                 .is_some_and(|state| !state.title_sync_pending)
+        );
+    }
+
+    #[tokio::test]
+    async fn scoped_titles_isolate_profiles_and_strict_window_pins() {
+        let ownership = PageOwnership::new();
+        let convo = ConvoId::new("codex");
+        let default = browseros_core::BrowserProfileId::from("prof-default".to_string());
+        let work = browseros_core::BrowserProfileId::from("prof-work".to_string());
+
+        ownership
+            .set_desired_group_title_in_scope(
+                convo.clone(),
+                "codex/default-atlas".to_string(),
+                &default,
+                None,
+                None,
+            )
+            .await;
+        ownership
+            .set_desired_group_title_in_scope(
+                convo.clone(),
+                "codex/work-almanac".to_string(),
+                &work,
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(
+            ownership
+                .scoped_group_title(&convo, &default, browseros_core::WindowId(10), None)
+                .await
+                .as_deref(),
+            Some("codex/default-atlas")
+        );
+        assert_eq!(
+            ownership
+                .scoped_group_title(&convo, &work, browseros_core::WindowId(20), None)
+                .await
+                .as_deref(),
+            Some("codex/work-almanac")
+        );
+        assert_eq!(
+            ownership
+                .scoped_group_title(
+                    &convo,
+                    &browseros_core::BrowserProfileId::from("prof-other".to_string()),
+                    browseros_core::WindowId(30),
+                    None,
+                )
+                .await,
+            None
+        );
+
+        // A strict window pin stores locally without leaking to another window in the same profile.
+        ownership
+            .set_desired_group_title_in_scope(
+                convo.clone(),
+                "codex/only-ten".to_string(),
+                &default,
+                Some(browseros_core::WindowId(10)),
+                None,
+            )
+            .await;
+        assert_eq!(
+            ownership
+                .scoped_group_title(
+                    &convo,
+                    &default,
+                    browseros_core::WindowId(10),
+                    Some(browseros_core::WindowId(10)),
+                )
+                .await
+                .as_deref(),
+            Some("codex/only-ten")
+        );
+        assert_eq!(
+            ownership
+                .scoped_group_title(
+                    &convo,
+                    &default,
+                    browseros_core::WindowId(11),
+                    Some(browseros_core::WindowId(11)),
+                )
+                .await
+                .as_deref(),
+            Some("codex/default-atlas")
+        );
+
+        // An unpinned profile-wide rename supersedes earlier pinned titles in that profile only.
+        ownership
+            .set_desired_group_title_in_scope(
+                convo.clone(),
+                "codex/default-fresh".to_string(),
+                &default,
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(
+            ownership
+                .scoped_group_title(
+                    &convo,
+                    &default,
+                    browseros_core::WindowId(10),
+                    Some(browseros_core::WindowId(10)),
+                )
+                .await
+                .as_deref(),
+            Some("codex/default-fresh")
+        );
+        assert_eq!(
+            ownership
+                .scoped_group_title(&convo, &work, browseros_core::WindowId(20), None)
+                .await
+                .as_deref(),
+            Some("codex/work-almanac")
+        );
+
+        // Transfer preserves scoped titles for the successor conversation.
+        let successor = ConvoId::new("codex-next");
+        ownership.transfer(&convo, &successor).await;
+        assert_eq!(
+            ownership
+                .scoped_group_title(&successor, &work, browseros_core::WindowId(20), None)
+                .await
+                .as_deref(),
+            Some("codex/work-almanac")
         );
     }
 }

@@ -24,7 +24,7 @@ use super::run_reply::{ReplyDelivery, ReplyEffects, ReplyStatus};
 use super::{
     ReplyError, RequestLedger, RunHandle, RunMeta, RunReply, RunRequest, RunService, RunTimeout,
 };
-use crate::browser::{TabsScope, TaskPage};
+use crate::browser::{RunTarget, TabsScope, TaskPage};
 use crate::config::Defaults;
 use crate::dispatch::{ErrorCode, OperationError, TEXT_CHARS, TaskKind};
 use crate::test_rig::{ManualClock, TestError, TestRig, on_neo_runtime, within};
@@ -377,6 +377,7 @@ fn meta(request: Option<&str>, task: Option<&str>) -> Result<RunMeta, TestError>
         host_data: None,
         access: None,
         withheld: browseros_core::WithheldFeatures::none(),
+        target: RunTarget::Unbound,
         trace: None,
     })
 }

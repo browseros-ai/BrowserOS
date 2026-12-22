@@ -1,14 +1,15 @@
 //! The orchestration of one run.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
+use std::future::{self, Future};
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use std::{future, io, mem};
+use std::{io, mem};
 
-use browseros_core::TabId;
+use browseros_core::{BrowserView, CoreError, TabId};
 use neo_http::Settings;
 use neo_playwright::RunState;
 use neo_telemetry::{RunFacts, RunSpan, Telemetry, TraceContext};
@@ -25,7 +26,7 @@ use super::request_ledger::{Admission, LedgerLimits, RunTicket};
 use super::snapshot_tips::SnapshotTips;
 use super::{HostData, RequestLedger, RunHandle, RunMeta, RunReply, RunRequest};
 use crate::browser::{
-    BrowserLink, NeoTab, PageRef, RunScope, Sight, TabRegistry, TabsScope, TaskPage,
+    BrowserLink, NeoTab, PageRef, RunScope, RunView, Sight, TabRegistry, TabsScope, TaskPage,
 };
 use crate::builtins;
 use crate::config::Defaults;
@@ -95,6 +96,13 @@ pub(crate) struct RunServiceParts {
     pub(crate) holders: Option<Arc<TabHolders>>,
     /// The process's one telemetry handle (`Telemetry::noop` in the hosted embedding).
     pub(crate) telemetry: Telemetry,
+}
+
+/// Result of the pre-start budget phase before a run enters the trace.
+enum Prestart {
+    Ready(Box<RunView>, Option<PageRef>),
+    Refused(OperationError),
+    Stopped(StopReason),
 }
 
 impl RunService {
@@ -276,31 +284,24 @@ impl RunService {
             timeout,
             meta,
         } = request;
-        let Some(view) = self.browser.view() else {
-            let error = OperationError::neo(
-                ErrorCode::BROWSER_UNAVAILABLE,
-                "the browser is not connected yet; retry in a few seconds",
-            );
-            let would_be = RunScope::would_be(setting, meta.task_id.as_ref());
-            ticket.release(self.refuse_as(handle.id(), code, meta, &error, would_be));
-            return;
-        };
-        // The book must hold what it held before a restart of Neo's server before a task's page
-        // is chosen: otherwise the task's first run after it would open a fresh tab beside its
-        // own. Bounded by the restore's listing budget.
-        if let Some(holders) = &self.holders {
-            holders.ready().await;
-        }
-        let page = self.default_page(meta.task_id.as_ref());
-        if let Some(page) = &page {
-            // In use from now on, so the idle-tab janitor leaves it. Starting on a tab is no act:
-            // the task's page is already this tab.
-            let seen = self.tabs.seen();
-            if self.browser.page(page.tab).await.is_some() {
-                self.tabs.touched(page, seen);
+        // Start one budget before profile capture and task inventory so slow CDP reads cannot
+        // stretch the run past `timeout` or issue writes after the deadline.
+        let deadline = Instant::now() + timeout.get();
+        let (view, page) = match self.prepare(deadline, &handle, &meta).await {
+            Prestart::Ready(view, page) => (*view, page),
+            Prestart::Refused(error) => {
+                let would_be = RunScope::would_be(setting, meta.task_id.as_ref());
+                ticket.release(self.refuse_as(handle.id(), code, meta, &error, would_be));
+                return;
             }
-        }
-        let view = view.withholding(meta.withheld);
+            Prestart::Stopped(reason) => {
+                let would_be = RunScope::would_be(setting, meta.task_id.as_ref());
+                let reply =
+                    RunReply::stopped_before_start(handle.id(), reason).with_tabs_scope(would_be);
+                ticket.release(self.record_refused(code, meta, reply));
+                return;
+            }
+        };
         let telemetry =
             self.start_telemetry(handle.id(), meta.task_id.as_ref(), meta.trace.as_ref());
         let (run, guard) = RunCtx::start(
@@ -312,7 +313,7 @@ impl RunService {
                 task_id: meta.task_id,
                 host_data: meta.host_data.map(HostData::into_value),
                 view,
-                deadline: Instant::now() + timeout.get(),
+                deadline,
                 default_page: page.clone(),
                 tabs_scope: setting,
                 access: meta.access,
@@ -364,8 +365,76 @@ impl RunService {
         builtins::remove_init_scripts(&run);
         // The run's end record is built from its reply, so the trace and a `requestId` replay keep
         // exactly what the caller got.
-        let mut reply = RunReply::build(&run, end);
-        reply.tasks = self.dispatcher.task_notes(&run).await;
+        let reply = self.build_reply(&run, end).await;
+        guard.finish(reply.trace_end(meta.request_id.as_ref()));
+        ticket.finish(reply);
+    }
+
+    /// Captures the run's view, waits for restored task holders, and picks its default page,
+    /// all under the single run deadline before the trace records `run_started`.
+    async fn prepare(&self, deadline: Instant, handle: &RunHandle, meta: &RunMeta) -> Prestart {
+        let view = match self
+            .race_prestart(
+                deadline,
+                handle,
+                self.browser.capture_view(&meta.target, meta.withheld),
+            )
+            .await
+        {
+            Ok(Some(view)) => view,
+            Ok(None) => {
+                return Prestart::Refused(OperationError::neo(
+                    ErrorCode::BROWSER_UNAVAILABLE,
+                    "the browser is not connected yet; retry in a few seconds",
+                ));
+            }
+            Err(reason) => return Prestart::Stopped(reason),
+        };
+        // The book must hold what it held before a restart of Neo's server before a task's page
+        // is chosen: otherwise the task's first run after it would open a fresh tab beside its
+        // own. Bounded by the run budget and the restore's listing budget.
+        if let Some(holders) = &self.holders
+            && let Err(reason) = self.race_prestart(deadline, handle, holders.ready()).await
+        {
+            return Prestart::Stopped(reason);
+        }
+        let page = match self
+            .race_prestart(
+                deadline,
+                handle,
+                self.default_page_in_view(meta.task_id.as_ref(), &view.view),
+            )
+            .await
+        {
+            Ok(Ok(page)) => page,
+            Ok(Err(error)) => {
+                let op_error = match error {
+                    CoreError::Target(target) => OperationError::neo(
+                        ErrorCode::UNSUPPORTED,
+                        neo_playwright::format_target_error(&target),
+                    ),
+                    other => OperationError::neo(ErrorCode::CDP_ERROR, other),
+                };
+                return Prestart::Refused(op_error);
+            }
+            Err(reason) => return Prestart::Stopped(reason),
+        };
+        if let Some(page) = &page {
+            // In use from now on, so the idle-tab janitor leaves it. Starting on a tab is no act:
+            // the task's page is already this tab.
+            let seen = self.tabs.seen();
+            if self.browser.page(page.tab).await.is_some() {
+                self.tabs.touched(page, seen);
+            }
+        }
+        Prestart::Ready(Box::new(view), page)
+    }
+
+    /// Builds the caller's final reply and settles the run's snapshot baselines and delta tips
+    /// before the end record drops Playwright's per-run state.
+    async fn build_reply(&self, run: &RunCtx, end: ScriptEnd) -> Arc<RunReply> {
+        let mut reply = RunReply::build(run, end);
+        reply.tasks = self.dispatcher.task_notes(run).await;
         // Both read the run's Playwright state, before the end record drops it. A snapshot's
         // text becomes its tab's delta baseline only now, with the reply in hand: when the run
         // ended ok and what the call returned is in what the caller gets.
@@ -380,9 +449,7 @@ impl RunService {
             &playwright.full_snapshot_repeats(),
             &self.tabs,
         );
-        let reply = Arc::new(reply);
-        guard.finish(reply.trace_end(meta.request_id.as_ref()));
-        ticket.finish(reply);
+        Arc::new(reply)
     }
 
     /// The listener needs files before it replies. A private host takes its
@@ -480,6 +547,25 @@ impl RunService {
         }
     }
 
+    /// Races pre-start capture or inventory against the run's deadline, shutdown, and caller drop.
+    async fn race_prestart<F, T>(
+        &self,
+        deadline: Instant,
+        handle: &RunHandle,
+        work: F,
+    ) -> Result<T, StopReason>
+    where
+        F: Future<Output = T>,
+    {
+        tokio::select! {
+            biased;
+            () = time::sleep_until(deadline) => Err(StopReason::Deadline),
+            () = self.shutdown.cancelled() => Err(StopReason::Shutdown),
+            () = handle.orphaned() => Err(StopReason::CallerLeft),
+            value = work => Ok(value),
+        }
+    }
+
     /// Stops the run on the first of its deadline, shutdown and its callers leaving, then
     /// never resolves: the script's end ends the race.
     async fn stop_when_due(&self, run: &RunCtx, handle: &RunHandle) -> Infallible {
@@ -511,6 +597,47 @@ impl RunService {
         match self.tabs.task_page(task?) {
             TaskPage::Tab(page) => Some(page),
             TaskPage::NoTab | TaskPage::Unknown => None,
+        }
+    }
+
+    /// Resolves the task's built-in `page` within `view`: unbound views keep the memory-only fast
+    /// path, while profile-scoped views skip tabs outside the captured profile and propagate live
+    /// inventory errors instead of treating a failed listing as an absent task tab.
+    async fn default_page_in_view(
+        &self,
+        task: Option<&TaskId>,
+        view: &BrowserView,
+    ) -> Result<Option<PageRef>, CoreError> {
+        let Some(task) = task else {
+            return Ok(None);
+        };
+        match view.scope() {
+            Ok(None) => Ok(self.default_page(Some(task))),
+            // Failed admission still allows profile management methods to recover; browser ops
+            // refuse through the view's own admission error with nothing sent.
+            Err(_) => Ok(None),
+            Ok(Some(_)) => {
+                // Skip the CDP listing when the task holds no open tab at all.
+                if !matches!(self.tabs.task_page(task), TaskPage::Tab(_)) {
+                    return Ok(None);
+                }
+                let admitted: HashSet<TabId> = view
+                    .list_pages()
+                    .await?
+                    .pages
+                    .into_iter()
+                    .map(|page| page.tab_id)
+                    .collect();
+                Ok(
+                    match self
+                        .tabs
+                        .task_page_matching(task, |tab| admitted.contains(&tab))
+                    {
+                        TaskPage::Tab(page) => Some(page),
+                        TaskPage::NoTab | TaskPage::Unknown => None,
+                    },
+                )
+            }
         }
     }
 
