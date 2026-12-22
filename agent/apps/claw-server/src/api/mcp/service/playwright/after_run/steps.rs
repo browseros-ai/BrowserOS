@@ -854,7 +854,10 @@ mod tests {
             );
         }
 
-        let page_facts = state.audit_log.local_dispatch_page_facts(session_id).await?;
+        let page_facts = state
+            .audit_log
+            .local_dispatch_page_facts(session_id)
+            .await?;
         assert_eq!(page_facts.len(), 5, "about:blank newPage gets no page fact");
         assert!(!page_facts.contains_key(&children[0].id));
         let facts_debug = format!("{page_facts:?}");
@@ -1003,7 +1006,10 @@ mod tests {
             "withheld op must not derive siteHost from operation page_url"
         );
 
-        let facts = state.audit_log.local_dispatch_page_facts(session_id).await?;
+        let facts = state
+            .audit_log
+            .local_dispatch_page_facts(session_id)
+            .await?;
         assert!(
             facts.is_empty(),
             "withheld and Host ops must persist zero page facts, got {facts:?}"
@@ -1014,9 +1020,7 @@ mod tests {
     #[test]
     fn every_non_other_operation_name_is_handled_by_skill_draft_digest() -> anyhow::Result<()> {
         use crate::{
-            db::audit_log::{
-                SDK_RUN_ID_KEY, TaskDetail, TaskStatus, TaskSummary, ToolDispatchRow,
-            },
+            db::audit_log::{SDK_RUN_ID_KEY, TaskDetail, TaskStatus, TaskSummary, ToolDispatchRow},
             services::skill_draft::digest,
         };
         use std::collections::HashMap;
@@ -1370,7 +1374,10 @@ mod tests {
             .dispatches_with_parent(parent.as_str())
             .await?;
         assert_eq!(children.len(), 9);
-        let facts = state.audit_log.local_dispatch_page_facts(session_id).await?;
+        let facts = state
+            .audit_log
+            .local_dispatch_page_facts(session_id)
+            .await?;
         assert_eq!(facts.len(), 9);
 
         let account_fact = &facts[&children[0].id];
@@ -1407,25 +1414,8 @@ mod tests {
 
         let facts_debug = format!("{facts:?}");
         for leaked in [
-            "DE89",
-            "3704",
-            "013X",
-            "LU46",
-            "001A",
-            "BCDE",
-            "FGHI",
-            "JKLM",
-            "MT84",
-            "MALT",
-            "MTLC",
-            "mtlc",
-            "AST0",
-            "ast0",
-            "01S",
-            "01s",
-            "rosebud",
-            "private",
-            "session=",
+            "DE89", "3704", "013X", "LU46", "001A", "BCDE", "FGHI", "JKLM", "MT84", "MALT", "MTLC",
+            "mtlc", "AST0", "ast0", "01S", "01s", "rosebud", "private", "session=",
         ] {
             assert!(
                 !facts_debug.contains(leaked),
@@ -1452,25 +1442,8 @@ mod tests {
             ]
         );
         for leaked in [
-            "DE89",
-            "3704",
-            "013X",
-            "LU46",
-            "001A",
-            "BCDE",
-            "FGHI",
-            "JKLM",
-            "MT84",
-            "MALT",
-            "MTLC",
-            "mtlc",
-            "AST0",
-            "ast0",
-            "01S",
-            "01s",
-            "rosebud",
-            "private",
-            "session=",
+            "DE89", "3704", "013X", "LU46", "001A", "BCDE", "FGHI", "JKLM", "MT84", "MALT", "MTLC",
+            "mtlc", "AST0", "ast0", "01S", "01s", "rosebud", "private", "session=",
         ] {
             assert!(
                 !draft_json.contains(leaked),

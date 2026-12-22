@@ -871,8 +871,8 @@ mod tests {
     }
 
     #[test]
-    fn retained_page_state_enforces_metadata_policy_kind_and_outcome()
-    -> Result<(), Box<dyn Error>> {
+    fn retained_page_state_enforces_metadata_policy_kind_and_outcome() -> Result<(), Box<dyn Error>>
+    {
         let page = PageState {
             tab_id: Some(TabId(3)),
             url: Some("https://example.test/catalog".to_owned()),

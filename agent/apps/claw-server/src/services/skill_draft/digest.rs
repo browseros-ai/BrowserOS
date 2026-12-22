@@ -218,7 +218,10 @@ fn step_text(row: &ToolDispatchRow, page_facts: &HashMap<i64, DispatchPageFact>)
 /// Expands children only for Playwright SDK `run` parents and suppresses such a parent only when
 /// at least one of its children produces a sentence; legacy non-SDK `run` and host-only / 0-child
 /// SDK `run` rows keep their parent sentence.
-fn steps(dispatches: &[ToolDispatchRow], page_facts: &HashMap<i64, DispatchPageFact>) -> Vec<String> {
+fn steps(
+    dispatches: &[ToolDispatchRow],
+    page_facts: &HashMap<i64, DispatchPageFact>,
+) -> Vec<String> {
     let sdk_parents: HashSet<&str> = dispatches
         .iter()
         .filter(|row| is_sdk_run_parent(row))
@@ -316,7 +319,10 @@ fn sentence(row: &ToolDispatchRow, page_facts: &HashMap<i64, DispatchPageFact>) 
     })
 }
 
-fn page_label(row: &ToolDispatchRow, page_facts: &HashMap<i64, DispatchPageFact>) -> Option<String> {
+fn page_label(
+    row: &ToolDispatchRow,
+    page_facts: &HashMap<i64, DispatchPageFact>,
+) -> Option<String> {
     row_title(row, page_facts, MAX_PAGE_LABEL)
         .or_else(|| row_host_and_path(row, page_facts).map(|(host, _)| host))
 }
@@ -798,7 +804,13 @@ mod tests {
         is_error: bool,
         cancelled: bool,
     ) -> ToolDispatchRow {
-        let mut r = row(id, "run", "", "", serde_json::json!({ "code": "[redacted]" }));
+        let mut r = row(
+            id,
+            "run",
+            "",
+            "",
+            serde_json::json!({ "code": "[redacted]" }),
+        );
         r.created_at = created_at;
         r.url = None;
         r.title = None;
@@ -884,8 +896,14 @@ mod tests {
                     None,
                 ),
             ),
-            (4, page_fact("127.0.0.1", "/catalog", Some("Books Catalog"), None)),
-            (5, page_fact("127.0.0.1", "/catalog", Some("Books Catalog"), None)),
+            (
+                4,
+                page_fact("127.0.0.1", "/catalog", Some("Books Catalog"), None),
+            ),
+            (
+                5,
+                page_fact("127.0.0.1", "/catalog", Some("Books Catalog"), None),
+            ),
             (
                 6,
                 page_fact("127.0.0.1", "/catalog/search", None, Some("Navigation")),
@@ -1019,7 +1037,10 @@ mod tests {
                 page_fact("shop.example.com", "/catalog", Some("Catalog"), None),
             );
         }
-        for (offset, tool) in ["request_human_help", "await_human_help"].iter().enumerate() {
+        for (offset, tool) in ["request_human_help", "await_human_help"]
+            .iter()
+            .enumerate()
+        {
             let id = i64::try_from(verbs.len() + 2 + offset)?;
             dispatches.push(sdk_child(id, 2_000 + id * 10, "run-1", tool, false, false));
             facts.insert(
@@ -1157,9 +1178,15 @@ mod tests {
             })
         );
         let paths: Vec<&str> = draft.pages.iter().map(|page| page.path.as_str()).collect();
-        assert_eq!(paths, vec!["/catalog", "/catalog/search", "/catalog/books/{id}"]);
         assert_eq!(
-            draft.fields.first().and_then(|field| field.value.as_deref()),
+            paths,
+            vec!["/catalog", "/catalog/search", "/catalog/books/{id}"]
+        );
+        assert_eq!(
+            draft
+                .fields
+                .first()
+                .and_then(|field| field.value.as_deref()),
             Some("Navigation")
         );
         Ok(())
@@ -1242,7 +1269,10 @@ mod tests {
             })
         );
         assert_eq!(
-            draft.fields.first().and_then(|field| field.value.as_deref()),
+            draft
+                .fields
+                .first()
+                .and_then(|field| field.value.as_deref()),
             Some("phones")
         );
         Ok(())
@@ -1301,7 +1331,9 @@ mod tests {
                 page_fact(
                     "catalog.test",
                     "/viewer",
-                    Some("Viewing https://catalog.test/search?q=Navigation&session=rosebud#private"),
+                    Some(
+                        "Viewing https://catalog.test/search?q=Navigation&session=rosebud#private",
+                    ),
                     None,
                 ),
             ),
@@ -1402,22 +1434,8 @@ mod tests {
             ]
         );
         for leaked in [
-            "LU46",
-            "001A",
-            "BCDE",
-            "FGHI",
-            "JKLM",
-            "MT84",
-            "MALT",
-            "MTLC",
-            "mtlc",
-            "AST0",
-            "ast0",
-            "01S",
-            "01s",
-            "rosebud",
-            "private",
-            "session=",
+            "LU46", "001A", "BCDE", "FGHI", "JKLM", "MT84", "MALT", "MTLC", "mtlc", "AST0", "ast0",
+            "01S", "01s", "rosebud", "private", "session=",
         ] {
             assert!(!body.contains(leaked), "{leaked} leaked into draft: {body}");
         }
@@ -1461,8 +1479,9 @@ mod tests {
         detail.summary.task_summary = Some("Catalog search".into());
 
         for raw in cases {
-            let sanitized = sanitize_page(&format!("https://catalog.test/search?q={raw}"), Some(&raw))
-                .ok_or_else(|| anyhow::anyhow!("rejected url for {raw}"))?;
+            let sanitized =
+                sanitize_page(&format!("https://catalog.test/search?q={raw}"), Some(&raw))
+                    .ok_or_else(|| anyhow::anyhow!("rejected url for {raw}"))?;
             let sanitized_fact = page_fact(
                 "catalog.test",
                 "/search",
@@ -1491,8 +1510,8 @@ mod tests {
                     .ok_or_else(|| anyhow::anyhow!("missing draft for {raw} ({mode})"))?;
                 let body = serde_json::to_string(&draft)?;
                 for leaked in [
-                    "013X", "DE89", "3704", "LU46", "001A", "JKLM", "GB82", "WEST", "MT84",
-                    "MALT", "MTLC", "mtlc", "01S", "01s",
+                    "013X", "DE89", "3704", "LU46", "001A", "JKLM", "GB82", "WEST", "MT84", "MALT",
+                    "MTLC", "mtlc", "01S", "01s",
                 ] {
                     assert!(
                         !body.contains(leaked),

@@ -436,8 +436,8 @@ fn is_fallback_iban(slice: &[WordSpan<'_>], compact: &str) -> bool {
         return false;
     }
     let digits = body_digit_count(compact);
-    let qualifies = digits >= 6
-        || (is_all_upper(slice) && digits >= 3 && has_mixed_alnum_bban_block(compact));
+    let qualifies =
+        digits >= 6 || (is_all_upper(slice) && digits >= 3 && has_mixed_alnum_bban_block(compact));
     if !qualifies {
         return false;
     }
@@ -592,7 +592,9 @@ pub fn host_and_path(raw: &str) -> Option<(String, String)> {
 
 /// Scrubs path segments, skips segments that collapse to empty after scrubbing, and enforces
 /// the path character cap on whole segments so `{id}` and `[removed]` are never sliced mid-token.
-pub(crate) fn sanitize_path_segments<'a>(segments: impl IntoIterator<Item = Cow<'a, str>>) -> String {
+pub(crate) fn sanitize_path_segments<'a>(
+    segments: impl IntoIterator<Item = Cow<'a, str>>,
+) -> String {
     let mut path = String::from("/");
     let mut chars = 1;
     for segment in segments {
@@ -757,10 +759,7 @@ mod tests {
             "Key [removed] ready"
         );
         assert_eq!(
-            scrub_text(
-                "Digest abcdefabcdefabcdefab on internationalization",
-                200
-            ),
+            scrub_text("Digest abcdefabcdefabcdefab on internationalization", 200),
             "Digest [removed] on internationalization"
         );
         assert_eq!(
@@ -774,10 +773,7 @@ mod tests {
             scrub_text("gb82 west 1234 5698 7654 32 done", 200),
             "[removed] done"
         );
-        assert_eq!(
-            scrub_text("NO93 8601 1117 947 done", 200),
-            "[removed] done"
-        );
+        assert_eq!(scrub_text("NO93 8601 1117 947 done", 200), "[removed] done");
         assert_eq!(
             scrub_text("CS10 Fall 2024 and FY24 Plan 2025", 200),
             "CS10 Fall 2024 and FY24 Plan 2025"
@@ -797,7 +793,8 @@ mod tests {
     }
 
     #[test]
-    fn scrub_text_masks_grouped_ibans_with_alphabetic_and_variable_tails_while_keeping_course_labels() {
+    fn scrub_text_masks_grouped_ibans_with_alphabetic_and_variable_tails_while_keeping_course_labels()
+     {
         let cases = [
             ("LU46 001A BCDE FGHI JKLM", "[removed]"),
             ("LU46001ABCDEFGHIJKLM", "[removed]"),
@@ -811,8 +808,14 @@ mod tests {
             ("MT84 MALT 0110 0001 2345 Mtlc Ast0 01s", "[removed]"),
             ("MT00 MALT 0110 0001 2345 mtlc ast0 01s", "[removed]"),
             ("mt84 malt 0110 0001 2345 mtlc ast0 01s", "[removed]"),
-            ("Mt84 malt 0110 0001 2345 mtlc ast0 01s next", "[removed] next"),
-            ("MT84 MALT 0110 0001 2345 MTLC AST0 01S next", "[removed] next"),
+            (
+                "Mt84 malt 0110 0001 2345 mtlc ast0 01s next",
+                "[removed] next",
+            ),
+            (
+                "MT84 MALT 0110 0001 2345 MTLC AST0 01S next",
+                "[removed] next",
+            ),
             ("SC18 SSBA 0101 0000 0000 0000 1497 VUSD", "[removed]"),
             ("MU17 BOMM 0101 1010 3030 0200 000M UR", "[removed]"),
             ("CH93 0076 2011 6238 5295 K done", "[removed] done"),
@@ -836,10 +839,7 @@ mod tests {
             "LU46 001A BCDE FGHI JKLM",
             "LU46001ABCDEFGHIJKLM",
         ] {
-            let page = sanitize_page(
-                &format!("https://catalog.test/search?q={iban}"),
-                Some(iban),
-            );
+            let page = sanitize_page(&format!("https://catalog.test/search?q={iban}"), Some(iban));
             assert_eq!(
                 page,
                 Some(SanitizedPage {
@@ -887,7 +887,8 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_title_drops_address_titles_and_strips_embedded_urls_while_keeping_public_controls() {
+    fn sanitize_title_drops_address_titles_and_strips_embedded_urls_while_keeping_public_controls()
+    {
         let url = "https://catalog.test/search?q=Navigation&session=rosebud#private";
         assert_eq!(
             sanitize_page(url, Some(url)),
@@ -984,9 +985,8 @@ mod tests {
         // matching the 16+ pure-hex ID detector.
         let long_a = "g".repeat(59);
         let near_cap = "h".repeat(57);
-        let id_url = format!(
-            "https://example.com/{long_a}/{long_a}/{long_a}/{long_a}/{near_cap}/987654"
-        );
+        let id_url =
+            format!("https://example.com/{long_a}/{long_a}/{long_a}/{long_a}/{near_cap}/987654");
         let (_, id_path) = host_and_path(&id_url).unwrap_or_default();
         assert_eq!(id_path.chars().count(), 298);
         assert!(id_path.ends_with(&near_cap), "{id_path}");
@@ -1000,9 +1000,8 @@ mod tests {
         assert!(!email_path.contains("[r"), "{email_path}");
 
         let exact_fit = "h".repeat(54);
-        let fit_url = format!(
-            "https://example.com/{long_a}/{long_a}/{long_a}/{long_a}/{exact_fit}/987654"
-        );
+        let fit_url =
+            format!("https://example.com/{long_a}/{long_a}/{long_a}/{long_a}/{exact_fit}/987654");
         let (_, fit_path) = host_and_path(&fit_url).unwrap_or_default();
         assert_eq!(fit_path.chars().count(), MAX_PATH_CHARS);
         assert!(fit_path.ends_with("/{id}"), "{fit_path}");

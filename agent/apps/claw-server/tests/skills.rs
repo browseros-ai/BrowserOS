@@ -1104,9 +1104,8 @@ async fn playwright_catalog_skill_draft_retains_steps_pages_and_search_without_e
     let mut state = AppState::new_with_home(config, dir.path().join("home")).await?;
     let gateway = fake_gateway::FakeGateway::start().await?;
     gateway.set_plan(Some(fake_gateway::FakeGateway::active_plan()));
-    let billing = Arc::new(
-        Billing::open(Some(gateway.config()?), root, CancellationToken::new()).await,
-    );
+    let billing =
+        Arc::new(Billing::open(Some(gateway.config()?), root, CancellationToken::new()).await);
     billing
         .activate(Secret::new(fake_gateway::KEY.to_string()), None)
         .await
@@ -1216,7 +1215,13 @@ async fn playwright_catalog_skill_draft_retains_steps_pages_and_search_without_e
         .await?;
     state
         .audit_worker
-        .submit(sdk_child_event(&run_one, base + 20, "pages.newPage", None, None))
+        .submit(sdk_child_event(
+            &run_one,
+            base + 20,
+            "pages.newPage",
+            None,
+            None,
+        ))
         .await?;
     state
         .audit_worker
@@ -1506,9 +1511,8 @@ async fn playwright_skill_draft_masks_grouped_ibans_and_address_titles_with_publ
     let mut state = AppState::new_with_home(config, dir.path().join("home")).await?;
     let gateway = fake_gateway::FakeGateway::start().await?;
     gateway.set_plan(Some(fake_gateway::FakeGateway::active_plan()));
-    let billing = Arc::new(
-        Billing::open(Some(gateway.config()?), root, CancellationToken::new()).await,
-    );
+    let billing =
+        Arc::new(Billing::open(Some(gateway.config()?), root, CancellationToken::new()).await);
     billing
         .activate(Secret::new(fake_gateway::KEY.to_string()), None)
         .await
@@ -1696,7 +1700,9 @@ async fn playwright_skill_draft_masks_grouped_ibans_and_address_titles_with_publ
             DispatchPageFact {
                 host: "catalog.test".to_string(),
                 path: "/raw-defense".to_string(),
-                title: Some("catalog.test/raw-defense?q=Navigation&session=rosebud#private".to_string()),
+                title: Some(
+                    "catalog.test/raw-defense?q=Navigation&session=rosebud#private".to_string(),
+                ),
                 search_term: Some(missing_space_iban.to_string()),
             },
         ))
@@ -1737,24 +1743,8 @@ async fn playwright_skill_draft_masks_grouped_ibans_and_address_titles_with_publ
     for idx in 0..7 {
         let fact_debug = format!("{:?}", persisted[&persisted_children[idx].id]);
         for leaked in [
-            "DE89",
-            "3704",
-            "013X",
-            "LU46",
-            "001A",
-            "BCDE",
-            "FGHI",
-            "JKLM",
-            "MT84",
-            "MALT",
-            "MTLC",
-            "mtlc",
-            "AST0",
-            "ast0",
-            "01S",
-            "01s",
-            "rosebud",
-            "private",
+            "DE89", "3704", "013X", "LU46", "001A", "BCDE", "FGHI", "JKLM", "MT84", "MALT", "MTLC",
+            "mtlc", "AST0", "ast0", "01S", "01s", "rosebud", "private",
         ] {
             assert!(
                 !fact_debug.contains(leaked),
@@ -1881,25 +1871,8 @@ async fn playwright_skill_draft_masks_grouped_ibans_and_address_titles_with_publ
     }
     let sent_text = sent_without_id.to_string();
     for leaked in [
-        "DE89",
-        "3704",
-        "013X",
-        "LU46",
-        "001A",
-        "BCDE",
-        "FGHI",
-        "JKLM",
-        "MT84",
-        "MALT",
-        "MTLC",
-        "mtlc",
-        "AST0",
-        "ast0",
-        "01S",
-        "01s",
-        "rosebud",
-        "private",
-        "session=",
+        "DE89", "3704", "013X", "LU46", "001A", "BCDE", "FGHI", "JKLM", "MT84", "MALT", "MTLC",
+        "mtlc", "AST0", "ast0", "01S", "01s", "rosebud", "private", "session=",
     ] {
         assert!(!sent_text.contains(leaked), "{leaked} leaked: {sent_text}");
     }
