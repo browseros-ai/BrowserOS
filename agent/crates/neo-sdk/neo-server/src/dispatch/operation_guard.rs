@@ -654,8 +654,6 @@ impl Unsent {
 
 #[cfg(test)]
 mod tests {
-    use std::error::Error;
-
     use browseros_core::TabId;
     use neo_trace::{Delivery, Effect, ErrorOwner, OperationKind, Outcome, PageState};
     use serde_json::json;
@@ -820,8 +818,7 @@ mod tests {
     }
 
     #[test]
-    fn bounded_page_state_drops_overlong_url_and_title_instead_of_splitting()
-    -> Result<(), Box<dyn Error>> {
+    fn bounded_page_state_drops_overlong_url_and_title_instead_of_splitting() {
         let padded_email = format!(
             "{}jane@example.test",
             " ".repeat(MAX_PAGE_TITLE_BYTES - "jane@example".len())
@@ -867,12 +864,10 @@ mod tests {
         let kept = super::bounded_page_state(&exact);
         assert_eq!(kept.url.as_deref(), Some(exact_url.as_str()));
         assert_eq!(kept.title.as_deref(), Some(exact_title.as_str()));
-        Ok(())
     }
 
     #[test]
-    fn retained_page_state_enforces_metadata_policy_kind_and_outcome() -> Result<(), Box<dyn Error>>
-    {
+    fn retained_page_state_enforces_metadata_policy_kind_and_outcome() {
         let page = PageState {
             tab_id: Some(TabId(3)),
             url: Some("https://example.test/catalog".to_owned()),
@@ -959,6 +954,5 @@ mod tests {
             None,
             "page states without a URL or title are not stored"
         );
-        Ok(())
     }
 }
