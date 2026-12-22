@@ -1,5 +1,6 @@
 //! Desktop engines leave ordinary tabs alone. Only an automated close can need a new tab.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
 
 use browseros_cdp::CdpError;
@@ -202,7 +203,10 @@ impl ClosePermit {
         reserved_tabs: &[TabId],
         closing: impl Fn(&TabInfo) -> bool,
     ) -> Result<(), LeafError> {
-        let root = self.root(op).map_err(|_| bulk_incomplete())?;
+        let root = self.root(op).map_err(|error| {
+            drop(error);
+            bulk_incomplete()
+        })?;
         let view = op.run().view();
         let windows: GetWindowsResult = op
             .race_classified(root.send("Browser.getWindows", json!({})))
@@ -214,8 +218,8 @@ impl ClosePermit {
             .map_err(|error| bulk_inventory_error(&error))?;
         let normal =
             browseros_core::normal_windows(view, &tabs, &windows).ok_or_else(bulk_incomplete)?;
-        let mut all_closing = std::collections::BTreeSet::new();
-        let mut visible_closing = std::collections::BTreeSet::new();
+        let mut all_closing = BTreeSet::new();
+        let mut visible_closing = BTreeSet::new();
         for tab in &tabs.tabs {
             if closing(tab) {
                 let id = TabId(tab.tab_id);
@@ -225,7 +229,7 @@ impl ClosePermit {
                 }
             }
         }
-        let reserved: std::collections::BTreeSet<TabId> = reserved_tabs.iter().copied().collect();
+        let reserved: BTreeSet<TabId> = reserved_tabs.iter().copied().collect();
         if !reserved.is_subset(&all_closing) || !visible_closing.is_subset(&reserved) {
             return Err(LeafError::definite(OperationError::host(
                 ErrorCode::UNSUPPORTED,
