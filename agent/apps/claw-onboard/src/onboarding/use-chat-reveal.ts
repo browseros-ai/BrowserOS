@@ -58,7 +58,10 @@ export function revealPlan(
   for (const turn of turns) {
     for (const bubble of turn.bubbles) {
       const instant =
-        reducedMotion || turn.from === 'you' || bubble.kind === 'keychain'
+        reducedMotion ||
+        turn.from === 'you' ||
+        bubble.kind === 'keychain' ||
+        Boolean('instant' in bubble && bubble.instant)
       if (typed.has(bubble.id) || (instant && !next)) {
         shown.add(bubble.id)
         continue
@@ -75,12 +78,31 @@ export function revealPlan(
  * every Chromium snapshot; only this pacing is stateful, keyed by bubble id, so
  * a bubble whose text changes in place (import progress) never re-types.
  */
-export function useChatReveal(turns: readonly ChatTurn[]): ChatReveal {
+export function useChatReveal(
+  turns: readonly ChatTurn[],
+  immediate = false,
+): ChatReveal {
   const reducedMotion = usePrefersReducedMotion()
   const [typed, setTyped] = useState<ReadonlySet<string>>(() => new Set())
   const [typing, setTyping] = useState(false)
-  const { shown, next } = revealPlan(turns, typed, reducedMotion)
+  const { shown, next } = revealPlan(turns, typed, reducedMotion || immediate)
   const nextId = next?.id
+
+  // Record immediately revealed bubbles (such as a reloaded combine run) so
+  // leaving the run via "Choose again" does not replay earlier turns.
+  const immediatePendingKey = immediate
+    ? [...shown].filter((id) => !typed.has(id)).join('\0')
+    : ''
+
+  useEffect(() => {
+    if (!immediatePendingKey) return
+    const ids = immediatePendingKey.split('\0')
+    setTyped((prev) => {
+      const merged = new Set(prev)
+      for (const id of ids) merged.add(id)
+      return merged
+    })
+  }, [immediatePendingKey])
 
   useEffect(() => {
     if (!nextId) return

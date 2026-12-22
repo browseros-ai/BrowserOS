@@ -39,9 +39,10 @@ import {
   chatSource,
   createInitialChatChoices,
   type OnboardingChatInput,
+  type OnboardingChat as OnboardingChatModel,
   visibleChatState,
 } from './onboarding-chat'
-import { useChatReveal } from './use-chat-reveal'
+import { type ChatReveal, useChatReveal } from './use-chat-reveal'
 
 const initialOnboardingState: BrowserOSOnboardingState = {
   apiVersion: BROWSEROS_ONBOARDING_API_VERSION,
@@ -82,6 +83,23 @@ export function shouldAutoContinueImport(
     choices.importRequested &&
     state.status === 'succeeded' &&
     readCombineRun(state) === null
+  )
+}
+
+/**
+ * Keeps the dock mounted for live combine controls: Stop stays usable at 0 ms
+ * on start, retry, and reload regardless of transcript motion, and an active
+ * combine profile menu stays mounted when picker notices toggle.
+ */
+export function isDockVisible(
+  chat: OnboardingChatModel,
+  reveal: Pick<ChatReveal, 'settled'>,
+): boolean {
+  if (reveal.settled) return true
+  return chat.dock.some(
+    (item) =>
+      (item.kind === 'profile' && Boolean(item.combine?.active)) ||
+      (item.kind !== 'profile' && item.action === 'cancelImport'),
   )
 }
 
@@ -234,7 +252,7 @@ export function OnboardingChat() {
   const didAdoptRun = useRef(false)
   const input: OnboardingChatInput = { state, choices, platform }
   const chat = buildOnboardingChat(input)
-  const reveal = useChatReveal(chat.turns)
+  const reveal = useChatReveal(chat.turns, readCombineRun(state) !== null)
 
   useEffect(() => {
     // Install first: pageReady may synchronously restore an in-flight setup
@@ -290,7 +308,7 @@ export function OnboardingChat() {
           />
           <ReplyDock
             items={chat.dock}
-            visible={reveal.settled}
+            visible={isDockVisible(chat, reveal)}
             onAction={onAction}
             onPickSource={(sourceId) =>
               dispatch({ type: 'pickSource', sourceId })

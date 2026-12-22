@@ -2122,4 +2122,126 @@ describe('P4: wire messages and payload credential guard', () => {
       'Bring them over',
     ])
   })
+
+  it('uses accurate picker, managed-prompt, and completion wording for one-item policies, user deselection, and empty outcomes', () => {
+    // History-only policy (including managed prompt)
+    {
+      const fake = createFakeNative({
+        sources: COMBINE_FIXTURE_SOURCES,
+        allowedItems: ['history'],
+      })
+      const session = createChatSession(fake)
+      session.act('start', 'Set me up')
+      session.enterCombine()
+      session.toggleSource(COMBINE_FIXTURE.B.id)
+      const pickerTexts = textsOf(session.build()).join(' ')
+      expect(pickerTexts).toContain("I'll bring history from each one.")
+      expect(pickerTexts).not.toMatch(/bookmarks/i)
+
+      session.act('import', 'Bring them over')
+      const managedTexts = textsOf(session.build()).join(' ')
+      expect(managedTexts).toContain(
+        'Work is managed by an organization. Bring its history too?',
+      )
+      expect(managedTexts).not.toMatch(/bookmarks/i)
+
+      session.act('confirmManaged', 'Bring it too')
+      fake.finish()
+      const doneTexts = textsOf(session.build()).join(' ')
+      expect(doneTexts).toContain('Done. History from 2 profiles is here.')
+      expect(doneTexts).not.toMatch(/bookmarks/i)
+      session.dispose()
+    }
+
+    // Bookmarks-only policy (including managed prompt)
+    {
+      const fake = createFakeNative({
+        sources: COMBINE_FIXTURE_SOURCES,
+        allowedItems: ['bookmarks'],
+      })
+      const session = createChatSession(fake)
+      session.act('start', 'Set me up')
+      session.enterCombine()
+      session.toggleSource(COMBINE_FIXTURE.B.id)
+      const pickerTexts = textsOf(session.build()).join(' ')
+      expect(pickerTexts).toContain("I'll bring bookmarks from each one.")
+      expect(pickerTexts).not.toMatch(/history/i)
+
+      session.act('import', 'Bring them over')
+      const managedTexts = textsOf(session.build()).join(' ')
+      expect(managedTexts).toContain(
+        'Work is managed by an organization. Bring its bookmarks too?',
+      )
+      expect(managedTexts).not.toMatch(/history/i)
+
+      session.act('confirmManaged', 'Bring it too')
+      fake.finish()
+      const doneTexts = textsOf(session.build()).join(' ')
+      expect(doneTexts).toContain('Done. Bookmarks from 2 profiles are here.')
+      expect(doneTexts).not.toMatch(/history/i)
+      session.dispose()
+    }
+
+    // User deselection of history -> bookmarks-only copy
+    {
+      const fake = createFakeNative({ sources: COMBINE_FIXTURE_SOURCES })
+      const session = createChatSession(fake)
+      session.act('start', 'Set me up')
+      session.enterCombine()
+      session.toggleSource(COMBINE_FIXTURE.D.id)
+      session.toggleItem('history')
+      expect(textsOf(session.build())).toContain(
+        "I'll bring bookmarks from each one. Passwords and signed-in sites stay behind, so an account saved in two profiles never gets mixed up.",
+      )
+      session.act('import', 'Bring them over')
+      fake.finish()
+      expect(textsOf(session.build())).toContain(
+        'Done. Bookmarks from 2 profiles are here.',
+      )
+      session.dispose()
+    }
+
+    // Both requested, bookmarks empty across all rows, history copied -> history-only done line
+    {
+      const fake = createFakeNative({
+        sources: COMBINE_FIXTURE_SOURCES,
+        script: {
+          [COMBINE_FIXTURE.A.id]: { bookmarks: 'empty' },
+          [COMBINE_FIXTURE.D.id]: { bookmarks: 'empty' },
+        },
+      })
+      const session = createChatSession(fake)
+      session.act('start', 'Set me up')
+      session.enterCombine()
+      session.toggleSource(COMBINE_FIXTURE.D.id)
+      session.act('import', 'Bring them over')
+      fake.finish()
+      expect(textsOf(session.build())).toContain(
+        'Done. History from 2 profiles is here.',
+      )
+      session.dispose()
+    }
+
+    // All items empty -> neutral Done.
+    {
+      const fake = createFakeNative({
+        sources: COMBINE_FIXTURE_SOURCES,
+        script: {
+          [COMBINE_FIXTURE.A.id]: { bookmarks: 'empty', history: 'empty' },
+          [COMBINE_FIXTURE.D.id]: { bookmarks: 'empty', history: 'empty' },
+        },
+      })
+      const session = createChatSession(fake)
+      session.act('start', 'Set me up')
+      session.enterCombine()
+      session.toggleSource(COMBINE_FIXTURE.D.id)
+      session.act('import', 'Bring them over')
+      fake.finish()
+      expect(textsOf(session.build())).toContain('Done.')
+      expect(textsOf(session.build())).not.toContain(
+        'Done. Bookmarks and history from 2 profiles are here.',
+      )
+      session.dispose()
+    }
+  })
 })

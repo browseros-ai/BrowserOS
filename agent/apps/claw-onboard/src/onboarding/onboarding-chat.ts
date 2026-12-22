@@ -277,7 +277,14 @@ function selectedItemsFor(
 export type ChatBubble =
   | { id: string; kind: 'hero' }
   | { id: string; kind: 'scene'; live: boolean }
-  | { id: string; kind: 'text'; text: string; tone?: 'display' | 'quiet' }
+  | {
+      id: string
+      kind: 'text'
+      text: string
+      tone?: 'display' | 'quiet'
+      /** Live hints and combine status render immediately without hiding the dock. */
+      instant?: boolean
+    }
   | {
       id: string
       kind: 'chips'
@@ -285,9 +292,15 @@ export type ChatBubble =
       chips: Array<ImportChip & { on: boolean }>
       editable: boolean
     }
-  | { id: string; kind: 'combine'; rows: CombineRow[] }
+  | { id: string; kind: 'combine'; rows: CombineRow[]; instant?: boolean }
   | { id: string; kind: 'keychain' }
-  | { id: string; kind: 'progress'; text: string; value: number }
+  | {
+      id: string
+      kind: 'progress'
+      text: string
+      value: number
+      instant?: boolean
+    }
   | { id: string; kind: 'working'; text: string }
 
 export interface ChatTurn {
@@ -554,10 +567,42 @@ function formatSourceNames(sources: readonly CombinableSource[]): string {
   return `${labels.slice(0, -1).join(', ')} and ${labels.at(-1)}`
 }
 
+function combineItemsPhrase(items: readonly CombineItem[]): string | null {
+  const hasBookmarks = items.includes('bookmarks')
+  const hasHistory = items.includes('history')
+  if (hasBookmarks && hasHistory) return 'bookmarks and history'
+  if (hasBookmarks) return 'bookmarks'
+  if (hasHistory) return 'history'
+  return null
+}
+
+function copiedCombineItems(run: CombineRun): CombineItem[] {
+  const copied = new Set<string>()
+  for (const row of run.rows) {
+    for (const line of row.lines) {
+      if (line.kind === 'copied') copied.add(line.item)
+    }
+  }
+  return COMBINE_ITEMS.filter((item) => copied.has(item))
+}
+
 function combineOutcomeLine(run: CombineRun): string {
   switch (run.outcome) {
-    case 'succeeded':
-      return `Done. Bookmarks and history from ${run.rows.length} profiles are here.`
+    case 'succeeded': {
+      const copied = copiedCombineItems(run)
+      const hasBookmarks = copied.includes('bookmarks')
+      const hasHistory = copied.includes('history')
+      if (hasBookmarks && hasHistory) {
+        return `Done. Bookmarks and history from ${run.rows.length} profiles are here.`
+      }
+      if (hasBookmarks) {
+        return `Done. Bookmarks from ${run.rows.length} profiles are here.`
+      }
+      if (hasHistory) {
+        return `Done. History from ${run.rows.length} profiles is here.`
+      }
+      return 'Done.'
+    }
     case 'partial':
       return "Some things didn't come over."
     case 'failed':
@@ -613,7 +658,7 @@ function addCombineRun(
     ).length
     pushNeo(
       turns,
-      { id: 'combine-rows', kind: 'combine', rows: run.rows },
+      { id: 'combine-rows', kind: 'combine', rows: run.rows, instant: true },
       {
         id: 'combine-progress',
         kind: 'progress',
@@ -621,6 +666,7 @@ function addCombineRun(
           ? `Bringing them over… profile ${run.current.index + 1} of ${run.rows.length}`
           : 'Bringing them over…',
         value: run.rows.length > 0 ? Math.min(1, settled / run.rows.length) : 0,
+        instant: true,
       },
     )
     return [
@@ -634,7 +680,7 @@ function addCombineRun(
   }
 
   const bubbles: ChatBubble[] = [
-    { id: 'combine-rows', kind: 'combine', rows: run.rows },
+    { id: 'combine-rows', kind: 'combine', rows: run.rows, instant: true },
     { id: 'combine-outcome', kind: 'text', text: combineOutcomeLine(run) },
   ]
   const rejection = readCombineRejection(state)
@@ -687,12 +733,17 @@ function combinePickerNoticeBubbles(
   chosenItems: readonly CombineItem[],
   rejection: ReturnType<typeof readCombineRejection>,
 ): ChatBubble[] {
+  const dataPhrase = combineItemsPhrase(chosenItems)
+  const lead = dataPhrase
+    ? `I'll bring ${dataPhrase} from each one.`
+    : 'Pick what to bring from each one.'
   const bubbles: ChatBubble[] = [
     {
       id: 'combine-notice',
       kind: 'text',
       tone: 'quiet',
-      text: "I'll bring bookmarks and history from each one. Passwords and signed-in sites stay behind, so an account saved in two profiles never gets mixed up.",
+      text: `${lead} Passwords and signed-in sites stay behind, so an account saved in two profiles never gets mixed up.`,
+      instant: true,
     },
   ]
   if (plan.sources.length >= 2 && chosenItems.includes('bookmarks')) {
@@ -701,6 +752,7 @@ function combinePickerNoticeBubbles(
       kind: 'text',
       tone: 'quiet',
       text: "I'll go in the order shown. Bookmarks from the first profile that has any become your bar if it's empty; the rest get a folder per profile.",
+      instant: true,
     })
   }
   if (!plan.ok && plan.reason === 'profile-has-nothing') {
@@ -710,6 +762,7 @@ function combinePickerNoticeBubbles(
       kind: 'text',
       tone: 'quiet',
       text: `${formatSourceNames(plan.without)} ${plural ? 'have' : 'has'} none of the selected data. Untick ${plural ? 'them' : 'it'}.`,
+      instant: true,
     })
   }
   if (support.kind === 'closed') {
@@ -718,6 +771,7 @@ function combinePickerNoticeBubbles(
       kind: 'text',
       tone: 'quiet',
       text: "An import already ran in this setup, so profiles can't be combined now.",
+      instant: true,
     })
   }
   if (support.kind === 'unsupported') {
@@ -726,6 +780,7 @@ function combinePickerNoticeBubbles(
       kind: 'text',
       tone: 'quiet',
       text: "This version of the browser can't combine profiles. Switch to One profile to import.",
+      instant: true,
     })
   }
   if (
@@ -738,6 +793,7 @@ function combinePickerNoticeBubbles(
       kind: 'text',
       tone: 'quiet',
       text: rejection.text,
+      instant: true,
     })
   }
   return bubbles
@@ -798,10 +854,11 @@ function addCombinePicker(
 
   if (askingManaged) {
     const plural = plan.managed.length > 1
+    const dataPhrase = combineItemsPhrase(chosenItems) ?? 'selected data'
     pushNeo(turns, {
       id: 'combine-managed-ask',
       kind: 'text',
-      text: `${formatSourceNames(plan.managed)} ${plural ? 'are' : 'is'} managed by an organization. Bring ${plural ? 'their' : 'its'} bookmarks and history too?`,
+      text: `${formatSourceNames(plan.managed)} ${plural ? 'are' : 'is'} managed by an organization. Bring ${plural ? 'their' : 'its'} ${dataPhrase} too?`,
     })
     if (choices.exitReply || setupActive) return []
     return [
