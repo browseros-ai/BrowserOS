@@ -1,5 +1,8 @@
 use crate::{
-    db::{AuditLog, audit_log::RecordToolDispatchInput},
+    db::{
+        AuditLog,
+        audit_log::{AuditSidecar, DispatchPageFact, RecordToolDispatchInput},
+    },
     error::{AppError, AppResult},
     ids::DispatchId,
 };
@@ -23,6 +26,7 @@ pub struct AuditEvent {
     pub input: RecordToolDispatchInput,
     pub preview: Option<AuditPreview>,
     pub(crate) run_source: Option<String>,
+    pub(crate) page_fact: Option<DispatchPageFact>,
 }
 
 impl AuditEvent {
@@ -32,7 +36,14 @@ impl AuditEvent {
             input,
             preview: None,
             run_source: None,
+            page_fact: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_page_fact(mut self, page_fact: DispatchPageFact) -> Self {
+        self.page_fact = Some(page_fact);
+        self
     }
 }
 
@@ -40,7 +51,7 @@ trait AuditStore: Send + Sync {
     fn append(
         &self,
         input: RecordToolDispatchInput,
-        source: Option<String>,
+        sidecar: AuditSidecar,
     ) -> BoxFuture<'_, AppResult<i64>>;
     fn mark_screenshot(&self, dispatch_id: i64) -> BoxFuture<'_, AppResult<()>>;
     fn refresh_task<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, AppResult<()>>;
@@ -50,9 +61,9 @@ impl AuditStore for AuditLog {
     fn append(
         &self,
         input: RecordToolDispatchInput,
-        source: Option<String>,
+        sidecar: AuditSidecar,
     ) -> BoxFuture<'_, AppResult<i64>> {
-        Box::pin(self.append_with_source(input, source))
+        Box::pin(self.append_with_sidecar(input, sidecar))
     }
 
     fn mark_screenshot(&self, dispatch_id: i64) -> BoxFuture<'_, AppResult<()>> {
@@ -260,7 +271,17 @@ impl AuditActor {
                 let event = *event;
                 let session_id = event.input.session_id.clone();
                 let dispatch_id = event.input.dispatch_id.clone();
-                match self.store.append(event.input, event.run_source).await {
+                match self
+                    .store
+                    .append(
+                        event.input,
+                        AuditSidecar {
+                            run_source: event.run_source,
+                            page_fact: event.page_fact,
+                        },
+                    )
+                    .await
+                {
                     Ok(row_id) => {
                         if let Some(receipt) = receipt {
                             let _ = receipt.send(row_id);
@@ -504,7 +525,7 @@ pub(crate) mod tests {
         fn append(
             &self,
             input: RecordToolDispatchInput,
-            _source: Option<String>,
+            _sidecar: AuditSidecar,
         ) -> BoxFuture<'_, AppResult<i64>> {
             Box::pin(async move {
                 self.append_started.notify_waiters();

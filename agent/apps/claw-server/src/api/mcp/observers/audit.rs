@@ -210,6 +210,7 @@ async fn build_event(
         } else {
             None
         },
+        page_fact: None,
     })
 }
 

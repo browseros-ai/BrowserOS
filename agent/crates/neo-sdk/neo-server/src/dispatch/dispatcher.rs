@@ -21,7 +21,7 @@ use ts_rs::TS;
 
 use super::close_release::close_release;
 use super::op_ctx::{OpCore, OpState, PageChange, PageReport};
-use super::operation_guard::{Ending, OpStart, OperationGuard, StartTab};
+use super::operation_guard::{Ending, OpStart, OperationGuard, PageMetadataPolicy, StartTab};
 use super::page_target::TargetHandle;
 use super::refusal_brand::RefusalBrand;
 use super::registry::DecodedCall;
@@ -665,17 +665,10 @@ impl Dispatcher {
         if !self.browser.is_current(run.epoch()) {
             return guard.end_early(Ending::Refused(disconnected()), None, Vec::new());
         }
-        let resolved = tokio::select! {
-            biased;
-            () = run.cancel_token().cancelled() => {
-                Err(run.stop_reason().map_or(Ending::Lost, Ending::Stopped))
-            }
-            resolved = self.resolve_target(&run, target.as_ref()) => resolved,
-        };
         let Resolved {
             target,
             default_page,
-        } = match resolved {
+        } = match self.resolve_target_or_stop(&run, target.as_ref()).await {
             Ok(resolved) => resolved,
             Err(ending) => {
                 let frames = self.visible_frame_versions(&run, &spec, caller, state.id());
@@ -754,7 +747,15 @@ impl Dispatcher {
         );
         run.slot::<FactTabs>().admit(&facts.pages);
         let frames = self.visible_frame_versions(&run, &spec, caller, state.id());
-        guard.finish(ending, facts.pages, default_page, facts.observed, frames);
+        let page_metadata = self.page_metadata_policy(page, &facts.pages);
+        guard.finish(
+            ending,
+            facts.pages,
+            default_page,
+            facts.observed,
+            frames,
+            page_metadata,
+        );
     }
 
     /// Releases an op's answer only past the read rules and the run's hidden-tab boundary.
@@ -777,6 +778,21 @@ impl Dispatcher {
             return Ending::Refused(refusal);
         }
         ending
+    }
+
+    /// Whether the settled op's recorded tab allows retaining page metadata in memory.
+    fn page_metadata_policy(
+        &self,
+        page: Option<&PageRef>,
+        pages: &[PageFact],
+    ) -> PageMetadataPolicy {
+        let recorded_tab = page
+            .map(|page| page.tab)
+            .or_else(|| pages.first().map(|fact| fact.tab));
+        match recorded_tab {
+            Some(tab) if !self.observer.withholds_page_metadata(tab) => PageMetadataPolicy::Retain,
+            Some(_) | None => PageMetadataPolicy::Withhold,
+        }
     }
 
     /// The frame versions a run's init carries (`RunInit` `frames`): of the tabs it lists,
@@ -885,6 +901,21 @@ impl Dispatcher {
             return self.usable_current_task(run);
         }
         None
+    }
+
+    /// Resolves `target` while racing against run cancellation so a stopped run never waits.
+    async fn resolve_target_or_stop(
+        self: &Arc<Self>,
+        run: &Arc<RunCtx>,
+        target: Option<&PageTarget>,
+    ) -> Result<Resolved, Ending> {
+        tokio::select! {
+            biased;
+            () = run.cancel_token().cancelled() => {
+                Err(run.stop_reason().map_or(Ending::Lost, Ending::Stopped))
+            }
+            resolved = self.resolve_target(run, target) => resolved,
+        }
     }
 
     async fn resolve_target(

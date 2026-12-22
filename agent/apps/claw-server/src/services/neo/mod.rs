@@ -26,6 +26,7 @@ use tokio::sync::watch;
 
 use crate::{config::Config, ids::ConvoId};
 
+pub(crate) use operation::OperationName;
 pub use operation::{OperationOutcome, RunOperation};
 pub use session_tasks::TaskKey;
 
@@ -137,6 +138,8 @@ pub struct RunOutcome {
     pub effects: Effects,
     pub tasks: Vec<TaskTouch>,
     pub(crate) pictures: Option<neo_trace::ReplayRun>,
+    pub(crate) page_states:
+        Arc<std::collections::BTreeMap<neo_trace::OperationId, neo_trace::PageState>>,
 }
 
 impl RunOutcome {
@@ -336,6 +339,7 @@ impl NeoEngine {
                 .map_err(|error| EngineUnavailable::new(error.to_string()))?;
             let mut outcome = outcome::outcome(reply::present(result.result, &result.blobs))?;
             outcome.pictures = Some(result.pictures);
+            outcome.page_states = result.page_states;
             return Ok(outcome);
         }
         Err(EngineUnavailable::new(match self.state() {
@@ -347,12 +351,20 @@ impl NeoEngine {
         }))
     }
 
-    pub async fn operations(&self, run_id: &str) -> Vec<RunOperation> {
+    pub async fn operations(&self, outcome: &RunOutcome) -> Vec<RunOperation> {
         if let Some(sdk) = self.inner.sdk.get()
-            && let Ok(id) = run_id.parse()
+            && let Ok(id) = outcome.run_id.parse()
         {
             match sdk.operations(id).await {
-                Ok(rows) => return rows.into_iter().map(RunOperation::from).collect(),
+                Ok(rows) => {
+                    return rows
+                        .into_iter()
+                        .map(|row| {
+                            let page = outcome.page_states.get(&row.id);
+                            RunOperation::from_trace(row, page)
+                        })
+                        .collect();
+                }
                 Err(error) => tracing::warn!(%error, "SDK run metadata projection skipped"),
             }
         }

@@ -16,7 +16,10 @@ use browseros_cdp::CdpError;
 use browseros_core::{CoreError, TabId, WithheldFeatures};
 use futures_util::future::BoxFuture;
 use neo_telemetry::Telemetry;
-use neo_trace::{Delivery, OperationId, OperationKind, RunId, RunStatus, TaskId, TraceStore};
+use neo_trace::{
+    Delivery, OperationId, OperationKind, OperationRow, Outcome, PageState, RunId, RunStatus,
+    TaskId, TraceStore,
+};
 use rmcp::model::JsonObject;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -24,11 +27,12 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio::time;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 
 use super::hosted_stack::HostedStack;
 use super::{
-    EmbeddedEngine, EmbeddedOptions, HostArgs, HostError, HostHandler, HostMethod, HostOperation,
-    HostedOptions, HostedRuntime, WriteBarrier,
+    EmbeddedEngine, EmbeddedOptions, EmbeddedReply, HostArgs, HostError, HostHandler, HostMethod,
+    HostOperation, HostedOptions, HostedRuntime, RunTarget, WriteBarrier,
 };
 use crate::browser::BrowserLink;
 use crate::config::HostedMode;
@@ -2021,5 +2025,286 @@ async fn desktop_bulk_veto_releases_the_second_client_only_after_every_member_se
     assert_eq!(fake.tabs(), [ids[0]]);
     first.close().await?;
     second.close().await?;
+    Ok(())
+}
+
+struct ServedPage {
+    url: &'static str,
+    title: &'static str,
+}
+
+/// Emits commit and load events on `tab` for each subsequent `Page.navigate` call observed on
+/// `fake`, so `page.goto` settles against `FakeCdp::serve`.
+fn spawn_navigation_responder(fake: Arc<FakeCdp>, tab: TabId) -> AbortOnDropHandle<()> {
+    let target = format!("target-{}", tab.0);
+    let mut seen = fake.calls().len();
+    AbortOnDropHandle::new(tokio::spawn(async move {
+        while let Ok((next_seen, url)) = fake
+            .received_matching(|calls| {
+                let slice = calls.get(seen..)?;
+                slice.iter().enumerate().find_map(|(offset, call)| {
+                    (call.method == "Page.navigate").then(|| {
+                        let url = call
+                            .params
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        (seen + offset + 1, url)
+                    })
+                })
+            })
+            .await
+        {
+            seen = next_seen;
+            let loader = format!("loader-{seen}");
+            let _ = fake.page_event(
+                tab,
+                "Page.frameNavigated",
+                json!({ "frame": { "id": target, "url": url, "loaderId": loader } }),
+            );
+            let _ = fake.page_event(
+                tab,
+                "Page.lifecycleEvent",
+                json!({ "frameId": target, "loaderId": loader, "name": "load" }),
+            );
+        }
+    }))
+}
+
+fn assert_metadata_only_page_states(
+    reply: &EmbeddedReply,
+    rows: &[OperationRow],
+    tab: TabId,
+    catalog: &ServedPage,
+    search: &ServedPage,
+    secret: &ServedPage,
+) -> Result<(), Box<dyn Error>> {
+    let debug = format!("{reply:?}");
+    for forbidden in [
+        catalog.url,
+        catalog.title,
+        search.url,
+        search.title,
+        secret.url,
+        secret.title,
+    ] {
+        assert!(
+            !debug.contains(forbidden),
+            "Debug output must not leak {forbidden}: {debug}"
+        );
+    }
+    let gotos: Vec<_> = rows.iter().filter(|row| row.name == "page.goto").collect();
+    assert_eq!(
+        gotos.len(),
+        4,
+        "expected two retained, one failed, and one withheld page.goto"
+    );
+    assert_eq!(
+        reply.page_states.get(&gotos[0].id),
+        Some(&PageState {
+            tab_id: Some(tab),
+            url: Some(catalog.url.to_owned()),
+            title: Some(catalog.title.to_owned()),
+        }),
+        "intermediate navigation retains its own URL and title"
+    );
+    assert_eq!(
+        reply.page_states.get(&gotos[1].id),
+        Some(&PageState {
+            tab_id: Some(tab),
+            url: Some(search.url.to_owned()),
+            title: Some(search.title.to_owned()),
+        }),
+        "subsequent navigation retains its own URL and title"
+    );
+    assert_eq!(gotos[2].outcome, Some(Outcome::Error));
+    assert!(
+        !reply.page_states.contains_key(&gotos[2].id),
+        "failed navigation must not retain page metadata"
+    );
+    assert_eq!(gotos[3].outcome, Some(Outcome::Ok));
+    assert!(
+        !reply.page_states.contains_key(&gotos[3].id),
+        "navigation after replay-protected input must be withheld even with screenshots off"
+    );
+    for name in ["neo.signal", "neo.visit", "keyboard.press"] {
+        let op = rows
+            .iter()
+            .find(|row| row.name == name)
+            .ok_or_else(|| format!("missing {name} row"))?;
+        assert_eq!(op.outcome, Some(Outcome::Ok), "{name} should succeed");
+        assert!(
+            !reply.page_states.contains_key(&op.id),
+            "{name} must not retain page metadata"
+        );
+    }
+    assert!(
+        reply.page_states.values().all(|page| {
+            !page
+                .url
+                .as_deref()
+                .is_some_and(|url| url.contains("/secret"))
+                && !page
+                    .title
+                    .as_deref()
+                    .is_some_and(|title| title.contains(secret.title))
+        }),
+        "withheld tab metadata must never appear on any op: {:?}",
+        reply.page_states
+    );
+    for row in rows {
+        assert_eq!(
+            row.page.url, None,
+            "stored row URL must stay None in metadata-only mode: {}",
+            row.name
+        );
+        assert_eq!(
+            row.page.title, None,
+            "stored row title must stay None in metadata-only mode: {}",
+            row.name
+        );
+    }
+    Ok(())
+}
+
+fn assert_trace_files_omit(wal: &[u8], db: &[u8], needles: &[&str]) {
+    for (label, bytes) in [("trace.db-wal", wal), ("trace.db", db)] {
+        for needle in needles {
+            assert!(
+                !bytes
+                    .windows(needle.len())
+                    .any(|part| part == needle.as_bytes()),
+                "{label} leaked {needle:?}"
+            );
+        }
+    }
+}
+
+/// Opens a page in task `"test"` and seeds `Page.getFrameTree` / `Target.getTargets` so
+/// `page.goto` can settle on `fake`.
+async fn prepare_navigable_tab(
+    engine: &EmbeddedEngine,
+    fake: &FakeCdp,
+    host: Arc<HostFixture>,
+) -> Result<TabId, Box<dyn Error>> {
+    let tab: TabId = serde_json::from_value(
+        script(
+            engine,
+            "test",
+            host,
+            "return (await context.newPage()).tabId",
+        )
+        .await?,
+    )?;
+    fake.answer(
+        "Page.getFrameTree",
+        json!({ "frameTree": { "frame": {
+            "id": format!("target-{}", tab.0),
+            "url": "about:blank",
+            "loaderId": "initial",
+        } } }),
+    );
+    fake.answer("Target.getTargets", json!({ "targetInfos": [] }));
+    Ok(tab)
+}
+
+#[tokio::test]
+async fn embedded_metadata_only_retains_page_states_and_withholds_sensitive_ops()
+-> Result<(), Box<dyn Error>> {
+    let catalog = ServedPage {
+        url: "http://127.0.0.1:4123/catalog",
+        title: "Synthetic Library Catalog",
+    };
+    let search = ServedPage {
+        url: "http://127.0.0.1:4123/catalog/search?q=Navigation",
+        title: "Search Results: Navigation",
+    };
+    let secret = ServedPage {
+        url: "http://127.0.0.1:4123/secret?q=Sensitive",
+        title: "Secret Echo",
+    };
+
+    let dir = tempfile::tempdir()?;
+    let fake = FakeCdp::new();
+    for page in [&catalog, &search, &secret] {
+        fake.serve(page.url, page.title);
+    }
+    let engine = callbacks_with(
+        &dir,
+        Arc::clone(&fake),
+        EmbeddedOptions {
+            metadata_only: true,
+            ..EmbeddedOptions::default()
+        },
+    )
+    .await?;
+    let host = Arc::new(HostFixture {
+        root: "test",
+        ..HostFixture::default()
+    });
+    let tab = prepare_navigable_tab(&engine, &fake, Arc::clone(&host)).await?;
+    let tab_id = tab.0;
+    let responder = spawn_navigation_responder(Arc::clone(&fake), tab);
+    let catalog_url = catalog.url;
+    let search_url = search.url;
+    let secret_url = secret.url;
+    let code = format!(
+        r"
+        const target = context.pages().find(p => p.tabId === {tab_id})
+        if (!target) throw new Error('missing target page')
+        await target.goto('{catalog_url}')
+        await target.goto('{search_url}')
+        await neo.signal('ok')
+        await neo.visit(target)
+        try {{ await target.goto('file:///etc/passwd') }} catch {{}}
+        await target.keyboard.press('a')
+        await target.goto('{secret_url}')
+        return 'done'
+    "
+    );
+    let handler: Arc<dyn HostHandler> = host;
+    let reply = engine
+        .run_with_outputs(
+            serde_json::from_value(json!({ "code": code, "timeout": 10000 }))?,
+            Some("test"),
+            Value::Null,
+            WithheldFeatures::none(),
+            RunTarget::Unbound,
+            Some(handler),
+        )
+        .await?;
+    drop(responder);
+    assert!(
+        !reply.result.is_error.unwrap_or(false),
+        "script failed: {:?}",
+        reply.result
+    );
+    assert_eq!(
+        reply.result.structured_content,
+        Some(json!({"value": "done"}))
+    );
+    let meta = reply.result.meta.as_ref().ok_or("missing run metadata")?;
+    let id = RunId::from_str(meta.0[RUN_META_KEY]["id"].as_str().ok_or("missing id")?)?;
+    let rows = engine.operations(id).await?;
+    assert_metadata_only_page_states(&reply, &rows, tab, &catalog, &search, &secret)?;
+
+    // operations flushes the run; SQLite can remove the WAL as soon as the engine closes.
+    let path = dir.path().join("state/claw-sdk");
+    let wal = fs::read(path.join("trace.db-wal"))?;
+    assert!(!wal.is_empty(), "expected non-empty trace WAL before close");
+    engine.close().await?;
+    let db = fs::read(path.join("trace.db"))?;
+    assert_trace_files_omit(
+        &wal,
+        &db,
+        &[
+            "/catalog",
+            catalog.title,
+            "Navigation",
+            "/secret",
+            secret.title,
+        ],
+    );
     Ok(())
 }

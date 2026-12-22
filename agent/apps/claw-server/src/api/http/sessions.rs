@@ -322,7 +322,12 @@ pub(super) async fn draft_skill(
             .map_err(|source| internal(&request_id, source))?;
         return Ok(Json(status));
     }
-    let request = digest::build(&task);
+    let page_facts = state
+        .audit_log
+        .local_dispatch_page_facts(&session_id)
+        .await
+        .map_err(|source| internal(&request_id, source))?;
+    let request = digest::build_with_page_facts(&task, &page_facts);
     let drafter = state.decisions.skill_drafter(state.billing.clone());
     let drafts = state.skill_drafts.clone();
     let id = session_id.clone();

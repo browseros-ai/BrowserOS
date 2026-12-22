@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use neo_trace::{
-    Delivery, DiagnosticCode, ErrorOwner, ErrorRecord, OperationId, RequestId, RunAccess,
-    RunEffects, RunId, RunStatus, RunTabsScope,
+    Delivery, DiagnosticCode, ErrorOwner, ErrorRecord, OperationId, PageState, RequestId,
+    RunAccess, RunEffects, RunId, RunStatus, RunTabsScope,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -36,6 +36,10 @@ pub(crate) struct RunReply {
     /// nor a stored request replay may serialize this side channel.
     #[serde(skip)]
     pub(crate) blobs: Arc<BTreeMap<String, Vec<u8>>>,
+    /// Per-operation settled page metadata for a metadata-only host. Neither MCP
+    /// nor a stored request replay may serialize this side channel.
+    #[serde(skip)]
+    pub(crate) page_states: Arc<BTreeMap<OperationId, PageState>>,
     /// The script's return value.
     #[serde(default)]
     pub(crate) value: Value,
@@ -199,6 +203,7 @@ impl RunReply {
                     .map(|blob| (blob.id.to_string(), blob.bytes))
                     .collect(),
             ),
+            page_states: Arc::new(run.take_page_states()),
             id: run.id(),
             status,
             effects,
@@ -324,6 +329,7 @@ impl RunReply {
             status: ReplyStatus::Error,
             effects,
             blobs: Arc::default(),
+            page_states: Arc::default(),
             value: Value::Null,
             error: Some(error),
             logs: Vec::new(),

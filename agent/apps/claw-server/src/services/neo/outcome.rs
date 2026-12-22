@@ -40,6 +40,7 @@ pub(super) fn outcome(reply: CallToolResult) -> Result<RunOutcome, EngineUnavail
     })?;
     Ok(RunOutcome {
         pictures: None,
+        page_states: std::sync::Arc::default(),
         reply,
         run_id: meta.id,
         status: meta.status,

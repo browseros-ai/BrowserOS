@@ -39,6 +39,7 @@ impl MigratorTrait for Migrator {
             Box::new(m0030_add_inputs_json_to_skills::Migration),
             Box::new(m0031_index_source_session_id_on_skills::Migration),
             Box::new(m0032_local_run_sources::Migration),
+            Box::new(m0033_local_dispatch_page_facts::Migration),
         ]
     }
 }
@@ -3273,6 +3274,47 @@ mod m0032_local_run_sources {
             manager
                 .get_connection()
                 .execute_unprepared("DROP TABLE IF EXISTS local_run_sources")
+                .await?;
+            Ok(())
+        }
+    }
+}
+
+mod m0033_local_dispatch_page_facts {
+    use super::*;
+
+    pub struct Migration;
+
+    impl MigrationName for Migration {
+        fn name(&self) -> &str {
+            "m0033_local_dispatch_page_facts"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl MigrationTrait for Migration {
+        async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+            // Keep pre-scrubbed Playwright page facts off the serializable dispatch model.
+            // Deleting audit history cascades here even on a client unaware of this table.
+            manager
+                .get_connection()
+                .execute_unprepared(
+                    "CREATE TABLE IF NOT EXISTS local_dispatch_page_facts (
+                        dispatch_id INTEGER PRIMARY KEY REFERENCES tool_dispatches(id) ON DELETE CASCADE,
+                        host TEXT NOT NULL,
+                        path TEXT NOT NULL,
+                        title TEXT,
+                        search_term TEXT
+                    )",
+                )
+                .await?;
+            Ok(())
+        }
+
+        async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+            manager
+                .get_connection()
+                .execute_unprepared("DROP TABLE IF EXISTS local_dispatch_page_facts")
                 .await?;
             Ok(())
         }

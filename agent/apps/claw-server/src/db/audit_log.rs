@@ -66,6 +66,23 @@ pub struct AuditLog {
     db: Database,
 }
 
+/// Pre-scrubbed page facts for one dispatch, stored in the private sidecar table and read
+/// only when building a skill-draft digest. Kept non-serializable so it stays off wire DTOs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DispatchPageFact {
+    pub host: String,
+    pub path: String,
+    pub title: Option<String>,
+    pub search_term: Option<String>,
+}
+
+/// Private local sidecars persisted atomically alongside one dispatch row.
+#[derive(Default)]
+pub(crate) struct AuditSidecar {
+    pub(crate) run_source: Option<String>,
+    pub(crate) page_fact: Option<DispatchPageFact>,
+}
+
 #[derive(Debug, Clone)]
 pub struct RecordToolDispatchInput {
     pub agent_id: String,
@@ -327,6 +344,23 @@ impl AuditLog {
         input: RecordToolDispatchInput,
         source: Option<String>,
     ) -> AppResult<i64> {
+        self.append_with_sidecar(
+            input,
+            AuditSidecar {
+                run_source: source,
+                page_fact: None,
+            },
+        )
+        .await
+    }
+
+    /// Publish a dispatch and any private desktop sidecar rows atomically in one transaction,
+    /// avoiding a transaction altogether when neither sidecar is present.
+    pub(crate) async fn append_with_sidecar(
+        &self,
+        input: RecordToolDispatchInput,
+        sidecar: AuditSidecar,
+    ) -> AppResult<i64> {
         let insert = ToolDispatches::insert(tool_dispatches::ActiveModel {
             id: NotSet,
             created_at: Set(input.created_at.unwrap_or_else(now_epoch_ms)),
@@ -350,19 +384,70 @@ impl AuditLog {
             parent_dispatch_id: Set(input.parent_dispatch_id.map(DispatchId::into_inner)),
             has_screenshot: Set(false),
         });
-        let Some(code) = source else {
+        if sidecar.run_source.is_none() && sidecar.page_fact.is_none() {
             return Ok(insert.exec(self.db.connection()).await?.last_insert_id);
-        };
+        }
         let txn = self.db.connection().begin().await?;
         let id = insert.exec(&txn).await?.last_insert_id;
-        txn.execute(Statement::from_sql_and_values(
-            DbBackend::Sqlite,
-            "INSERT INTO local_run_sources (dispatch_id, code) VALUES (?, ?)",
-            [id.into(), code.into()],
-        ))
-        .await?;
+        if let Some(code) = sidecar.run_source {
+            txn.execute(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "INSERT INTO local_run_sources (dispatch_id, code) VALUES (?, ?)",
+                [id.into(), code.into()],
+            ))
+            .await?;
+        }
+        if let Some(fact) = sidecar.page_fact {
+            txn.execute(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "INSERT INTO local_dispatch_page_facts (dispatch_id, host, path, title, search_term) VALUES (?, ?, ?, ?, ?)",
+                [
+                    id.into(),
+                    fact.host.into(),
+                    fact.path.into(),
+                    fact.title.into(),
+                    fact.search_term.into(),
+                ],
+            ))
+            .await?;
+        }
         txn.commit().await?;
         Ok(id)
+    }
+
+    /// Reads pre-scrubbed per-dispatch page facts for one session, keyed by dispatch row id.
+    /// Used only by skill-draft digest construction so `get_task` and session APIs stay unchanged.
+    pub async fn local_dispatch_page_facts(
+        &self,
+        session_id: &str,
+    ) -> AppResult<HashMap<i64, DispatchPageFact>> {
+        let statement = Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "SELECT p.dispatch_id, p.host, p.path, p.title, p.search_term
+             FROM local_dispatch_page_facts p
+             JOIN tool_dispatches d ON d.id = p.dispatch_id
+             WHERE d.session_id = ?",
+            [session_id.into()],
+        );
+        let rows = self.db.connection().query_all(statement).await?;
+        let mut facts = HashMap::with_capacity(rows.len());
+        for row in rows {
+            let dispatch_id: i64 = row.try_get("", "dispatch_id")?;
+            let host: String = row.try_get("", "host")?;
+            let path: String = row.try_get("", "path")?;
+            let title: Option<String> = row.try_get("", "title")?;
+            let search_term: Option<String> = row.try_get("", "search_term")?;
+            facts.insert(
+                dispatch_id,
+                DispatchPageFact {
+                    host,
+                    path,
+                    title,
+                    search_term,
+                },
+            );
+        }
+        Ok(facts)
     }
 
     /// Only the desktop step log reads source. Check ownership against the parent
@@ -1633,8 +1718,8 @@ fn truncate_utf8(value: &str, max_bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        AuditLog, ListTasksQuery, RecordToolDispatchInput, SDK_RUN_ID_KEY, TaskStatus,
-        bounded_args_json, redacted_args_json, result_meta,
+        AuditLog, AuditSidecar, DispatchPageFact, ListTasksQuery, RecordToolDispatchInput,
+        SDK_RUN_ID_KEY, TaskStatus, bounded_args_json, redacted_args_json, result_meta,
     };
     use crate::db::{DATABASE_FILENAME, Database};
     use browseros_mcp::AuditHints;
@@ -1867,6 +1952,92 @@ mod tests {
             ))
             .await?;
         assert!(retained.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_dispatch_page_facts_survive_reopen_and_expire_with_their_dispatch()
+    -> anyhow::Result<()> {
+        use sea_orm::{ConnectionTrait, DbBackend, Statement};
+        let dir = tempdir()?;
+        let path = dir.path().join(DATABASE_FILENAME);
+        let audit = AuditLog::new(Database::open(&path).await?);
+
+        let mut plain = dispatch("session", "", false);
+        plain.url = None;
+        plain.title = None;
+        let legacy = audit.append_tool_dispatch(plain.clone()).await?;
+
+        let fact = DispatchPageFact {
+            host: "127.0.0.1".to_string(),
+            path: "/catalog/search".to_string(),
+            title: Some("Search Results".to_string()),
+            search_term: Some("Navigation".to_string()),
+        };
+        plain.dispatch_id = crate::ids::DispatchId::new();
+        let id = audit
+            .append_with_sidecar(
+                plain,
+                AuditSidecar {
+                    run_source: None,
+                    page_fact: Some(fact.clone()),
+                },
+            )
+            .await?;
+
+        let mut other = dispatch("other-session", "", false);
+        other.url = None;
+        other.title = None;
+        let other_fact = DispatchPageFact {
+            host: "shop.example.com".to_string(),
+            path: "/items/{id}".to_string(),
+            title: None,
+            search_term: None,
+        };
+        let other_id = audit
+            .append_with_sidecar(
+                other,
+                AuditSidecar {
+                    run_source: None,
+                    page_fact: Some(other_fact.clone()),
+                },
+            )
+            .await?;
+        audit.db.close().await?;
+
+        let audit = AuditLog::new(Database::open(&path).await?);
+        let session_facts = audit.local_dispatch_page_facts("session").await?;
+        assert_eq!(session_facts.len(), 1);
+        assert!(!session_facts.contains_key(&legacy));
+        assert!(!session_facts.contains_key(&other_id));
+        assert_eq!(session_facts.get(&id), Some(&fact));
+
+        let other_facts = audit.local_dispatch_page_facts("other-session").await?;
+        assert_eq!(other_facts.len(), 1);
+        assert_eq!(other_facts.get(&other_id), Some(&other_fact));
+
+        audit.delete_sessions(&["session".into()]).await?;
+        let retained_for_session = audit
+            .db
+            .connection()
+            .query_one(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "SELECT 1 FROM local_dispatch_page_facts WHERE dispatch_id = ?",
+                [id.into()],
+            ))
+            .await?;
+        assert!(retained_for_session.is_none());
+
+        audit.delete_sessions(&["other-session".into()]).await?;
+        let retained_any = audit
+            .db
+            .connection()
+            .query_one(Statement::from_string(
+                DbBackend::Sqlite,
+                "SELECT 1 FROM local_dispatch_page_facts".to_string(),
+            ))
+            .await?;
+        assert!(retained_any.is_none());
         Ok(())
     }
 

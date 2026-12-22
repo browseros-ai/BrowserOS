@@ -1,7 +1,7 @@
 //! One run as the door sees it, and the exactly-once end of its record.
 
 use std::any::{Any, TypeId};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::mem;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -11,8 +11,8 @@ use browseros_core::{BrowserView, TabId};
 use neo_takeover::LockId;
 use neo_telemetry::{RunSpan, RunTelemetry};
 use neo_trace::{
-    Delivery, Effect, EpochMillis, ErrorRecord, OperationId, Outcome, RequestId, RunAccess,
-    RunEffects, RunEnded, RunId, RunStarted, RunStatus, TaskId, TraceSink,
+    Delivery, Effect, EpochMillis, ErrorRecord, OperationId, Outcome, PageState, RequestId,
+    RunAccess, RunEffects, RunEnded, RunId, RunStarted, RunStatus, TaskId, TraceSink,
 };
 use serde_json::Value;
 use tokio::sync::OnceCell;
@@ -189,6 +189,9 @@ struct RunLedger {
     closed_by_run: HashSet<TabId>,
     /// Tabs this run's own opens named, for task reach and close permission ([`RunCtx::opened`]).
     opened_by_run: HashSet<TabId>,
+    /// Per-operation settled page metadata captured for a metadata-only embedded host.
+    /// Empty when `trace.metadata_only()` is false (standalone sidecar).
+    page_states: BTreeMap<OperationId, PageState>,
 }
 
 /// The run's op tasks. Closed at teardown; a closed set admits nothing.
@@ -490,6 +493,12 @@ impl RunCtx {
         }
     }
 
+    /// Moves every retained per-operation page state out once all ops have drained.
+    #[must_use]
+    pub(crate) fn take_page_states(&self) -> BTreeMap<OperationId, PageState> {
+        mem::take(&mut self.lock_ledger().page_states)
+    }
+
     /// Teardown: refuses new ops and hands back the running ones, to drain with a grace and
     /// then drop. Dropping the set aborts what is left, and each aborted op settles itself.
     #[must_use]
@@ -615,6 +624,11 @@ impl RunCtx {
             (false, true) => ledger.not_awaited.push(line),
             (false, false) => {}
         }
+    }
+
+    /// Records one operation's settled page metadata for a metadata-only host.
+    pub(super) fn record_page_state(&self, operation: OperationId, page: PageState) {
+        self.lock_ledger().page_states.insert(operation, page);
     }
 
     /// This run closed `page`.

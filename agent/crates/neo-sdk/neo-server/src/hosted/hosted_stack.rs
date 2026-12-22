@@ -159,12 +159,14 @@ impl HostedStack {
             Host::Embedded { .. } => AgentFront::Desktop,
             Host::Node(_) => AgentFront::Isolated,
         };
+        // Enable replay protection for every embedded host even when screenshots are off, so
+        // sensitive-field probing always gates in-memory page metadata withholding.
         let playwright = PlaywrightFacade::start(
             Arc::clone(&browser),
             matches!(&config.env.hosted_mode, HostedMode::On),
             Arc::new(front),
             file_access,
-            jobs.as_ref().map(|_| PicturePrivacy::Replay),
+            embedded.then_some(PicturePrivacy::Replay),
         );
         if let Some(jobs) = jobs {
             let link = Arc::clone(&browser);

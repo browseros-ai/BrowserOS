@@ -30,6 +30,10 @@ pub struct RunOperation {
 #[serde(rename_all = "camelCase")]
 struct OperationPage {
     tab_id: Option<i64>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -127,6 +131,67 @@ impl RunOperation {
             self.page.as_ref()?.tab_id
         } else {
             None
+        }
+    }
+
+    #[must_use]
+    pub fn page_url(&self) -> Option<&str> {
+        self.page.as_ref()?.url.as_deref()
+    }
+
+    #[must_use]
+    pub fn page_title(&self) -> Option<&str> {
+        self.page.as_ref()?.title.as_deref()
+    }
+
+    pub(super) fn from_trace(
+        row: neo_trace::OperationRow,
+        page_state: Option<&neo_trace::PageState>,
+    ) -> Self {
+        use neo_trace::{Delivery, Effect, Outcome};
+        let started_at = row.started_at.millis();
+        // Keep `tab_id` sourced strictly from `row.page.tab_id` so `opened_tab()` is never
+        // fabricated from sidecar `page_state`.
+        let page_tab_id = row.page.tab_id.map(|tab| tab.0);
+        let page_url = page_state.and_then(|state| state.url.clone());
+        let page_title = page_state.and_then(|state| state.title.clone());
+        let page = (page_tab_id.is_some() || page_url.is_some() || page_title.is_some()).then_some(
+            OperationPage {
+                tab_id: page_tab_id,
+                url: page_url,
+                title: page_title,
+            },
+        );
+        Self {
+            id: row.id.to_string(),
+            parent_id: row.parent.map(|id| id.to_string()),
+            host_meta: None,
+            page_tokens: None,
+            name: match super::methods::by_name(&row.name) {
+                Some(method) => OperationName::host(method),
+                None => OperationName::deserialize(serde_json::Value::String(row.name))
+                    .unwrap_or(OperationName::Other),
+            },
+            tab_id: row.tab.map(|tab| tab.0),
+            page,
+            started_at,
+            duration_ms: row
+                .ended_at
+                .map(|end| end.millis().saturating_sub(started_at)),
+            outcome: row.outcome.map(|outcome| match outcome {
+                Outcome::Ok => OperationOutcome::Ok,
+                Outcome::Error => OperationOutcome::Error,
+                Outcome::Cancelled => OperationOutcome::Cancelled,
+            }),
+            effect: match row.effect {
+                Effect::Write => OperationEffect::Write,
+                Effect::Read => OperationEffect::Read,
+            },
+            delivery: row.delivery.map(|delivery| match delivery {
+                Delivery::Done => OperationDelivery::Done,
+                Delivery::Unknown => OperationDelivery::Unknown,
+                Delivery::NotSent => OperationDelivery::Other,
+            }),
         }
     }
 
@@ -301,40 +366,6 @@ pub enum OperationOutcome {
 
 impl From<neo_trace::OperationRow> for RunOperation {
     fn from(row: neo_trace::OperationRow) -> Self {
-        use neo_trace::{Delivery, Effect, Outcome};
-        let started_at = row.started_at.millis();
-        Self {
-            id: row.id.to_string(),
-            parent_id: row.parent.map(|id| id.to_string()),
-            host_meta: None,
-            page_tokens: None,
-            name: match super::methods::by_name(&row.name) {
-                Some(method) => OperationName::host(method),
-                None => OperationName::deserialize(serde_json::Value::String(row.name))
-                    .unwrap_or(OperationName::Other),
-            },
-            tab_id: row.tab.map(|tab| tab.0),
-            page: row.page.tab_id.map(|tab| OperationPage {
-                tab_id: Some(tab.0),
-            }),
-            started_at,
-            duration_ms: row
-                .ended_at
-                .map(|end| end.millis().saturating_sub(started_at)),
-            outcome: row.outcome.map(|outcome| match outcome {
-                Outcome::Ok => OperationOutcome::Ok,
-                Outcome::Error => OperationOutcome::Error,
-                Outcome::Cancelled => OperationOutcome::Cancelled,
-            }),
-            effect: match row.effect {
-                Effect::Write => OperationEffect::Write,
-                Effect::Read => OperationEffect::Read,
-            },
-            delivery: row.delivery.map(|delivery| match delivery {
-                Delivery::Done => OperationDelivery::Done,
-                Delivery::Unknown => OperationDelivery::Unknown,
-                Delivery::NotSent => OperationDelivery::Other,
-            }),
-        }
+        Self::from_trace(row, None)
     }
 }
