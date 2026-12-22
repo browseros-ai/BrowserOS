@@ -15,6 +15,10 @@ import type {
   BrowserOSImportSource,
   BrowserOSOnboardingState,
 } from '../browseros-onboarding-api'
+import { type CombineDraft, isStoppingCombine } from '../combine-draft'
+import { CombineModeSwitch } from '../components/CombineModeSwitch'
+import { CombinePicker } from '../components/CombinePicker'
+import { CombineRunCard } from '../components/CombineRunCard'
 import { DisplayHeading, Em, StepCopy } from '../components/DisplayHeading'
 import { ImportedSummaryCard } from '../components/ImportedSummaryCard'
 import { ImportItemChecklist } from '../components/ImportItemChecklist'
@@ -22,7 +26,19 @@ import { ImportingProgressCard } from '../components/ImportingProgressCard'
 import { ImportSourceTile } from '../components/ImportSourceTile'
 import { MacKeychainDialog } from '../components/MacKeychainDialog'
 import { MacKeychainReminder } from '../components/MacKeychainNotice'
+import { ManagedProfilesDialog } from '../components/ManagedProfilesDialog'
 import { StepWrap } from '../components/StepWrap'
+import {
+  type CombinableSource,
+  type CombineItem,
+  type CombineLimits,
+  type CombinePlan,
+  combinableSources,
+  combineSupportFor,
+  planCombine,
+  readCombineRejection,
+  readCombineRun,
+} from '../import-combine'
 import {
   completedImportItemCount,
   defaultImportItemsForSource,
@@ -37,6 +53,18 @@ import {
 import type { OnboardingFormValues } from '../onboarding-v2.schemas'
 import type { ImportPhase } from '../onboarding-v2.types'
 
+export interface ImportStepCombineProps {
+  draft: CombineDraft
+  onEnter: (preselect: string | null) => void
+  onLeave: () => void
+  onToggleSource: (sourceId: string) => void
+  onToggleItem: (item: CombineItem, limits: CombineLimits) => void
+  onStart: (options?: { managedConfirmed?: boolean }) => CombinePlan
+  onRetry: () => void
+  onCancel: () => void
+  onChooseAgain: () => void
+}
+
 interface ImportStepProps {
   phase: ImportPhase
   state: BrowserOSOnboardingState
@@ -44,6 +72,7 @@ interface ImportStepProps {
   onImport: () => void
   onRefresh: () => void
   onContinue: () => void
+  combine?: ImportStepCombineProps
 }
 
 function importButtonLabelFor(
@@ -59,6 +88,16 @@ function importButtonLabelFor(
   return `Copy from ${browserName.replace(/^Google /, '')}`
 }
 
+function importedItemSummaryFor(
+  progress: BrowserOSOnboardingState['progress'],
+): string {
+  if (!progress) return 'No item details reported'
+  const importedItems = progress.completedItems ?? []
+  return importedItems.length
+    ? importItemListLabel(importedItems)
+    : 'No completed items reported'
+}
+
 /** Collapsing the list must not hide the profile whose data will be copied. */
 function visibleProfiles(
   sources: readonly BrowserOSImportSource[],
@@ -72,6 +111,89 @@ function visibleProfiles(
   return visible
 }
 
+/** Renders combine mode (switch, multi-profile picker, and managed confirmation dialog). */
+function CombineModeView({
+  state,
+  combine,
+  support,
+  sources,
+  onRefresh,
+  onContinue,
+}: {
+  state: BrowserOSOnboardingState
+  combine: ImportStepCombineProps
+  support: ReturnType<typeof combineSupportFor>
+  sources: readonly CombinableSource[]
+  onRefresh: () => void
+  onContinue: () => void
+}) {
+  const [managedDialog, setManagedDialog] = useState<{
+    open: boolean
+    managed: readonly CombinableSource[]
+  }>({ open: false, managed: [] })
+  const combineStartButtonRef = useRef<HTMLButtonElement>(null)
+  const isDetecting = state.status === 'detecting'
+  const combinePlan = planCombine(state, combine.draft.selection, {
+    managedConfirmed: false,
+  })
+
+  function requestCombineStart() {
+    if (isDetecting) return
+    const plan = combine.onStart()
+    if (!plan.ok && plan.reason === 'managed-unconfirmed') {
+      setManagedDialog({ open: true, managed: plan.managed })
+    }
+  }
+
+  function confirmManagedCombine() {
+    setManagedDialog({ open: false, managed: [] })
+    combine.onStart({ managedConfirmed: true })
+  }
+
+  return (
+    <StepWrap className="max-w-[800px]">
+      <DisplayHeading>
+        Bring <Em>everything</Em> with you
+      </DisplayHeading>
+      <StepCopy>
+        Copy bookmarks and history from several Chrome profiles into this one.
+        Everything stays on this machine.
+      </StepCopy>
+      <CombineModeSwitch
+        active
+        onSelectSingle={combine.onLeave}
+        onSelectCombine={() => undefined}
+      />
+      <CombinePicker
+        state={state}
+        draft={combine.draft}
+        support={support}
+        sources={sources}
+        plan={combinePlan}
+        onToggleSource={combine.onToggleSource}
+        onToggleItem={(item) => {
+          if (support.kind !== 'unsupported') {
+            combine.onToggleItem(item, support.limits)
+          }
+        }}
+        onRefresh={onRefresh}
+        onStart={requestCombineStart}
+        onContinue={onContinue}
+        startButtonRef={combineStartButtonRef}
+      />
+      <ManagedProfilesDialog
+        open={managedDialog.open}
+        managed={managedDialog.managed}
+        onOpenChange={(open) => {
+          if (!open) setManagedDialog((prev) => ({ ...prev, open: false }))
+        }}
+        onConfirm={confirmManagedCombine}
+        returnFocus={combineStartButtonRef}
+      />
+    </StepWrap>
+  )
+}
+
 export function ImportStep({
   phase,
   state,
@@ -79,7 +201,82 @@ export function ImportStep({
   onImport,
   onRefresh,
   onContinue,
+  combine,
 }: ImportStepProps) {
+  const combineRun = readCombineRun(state)
+  const combineSupport = combineSupportFor(state)
+  const combinable =
+    combineSupport.kind === 'unsupported'
+      ? []
+      : combinableSources(state, combineSupport.limits)
+
+  if (combineRun) {
+    return (
+      <StepWrap className="max-w-[800px]">
+        <DisplayHeading>
+          Bring <Em>everything</Em> with you
+        </DisplayHeading>
+        <StepCopy>
+          Copy bookmarks and history from several Chrome profiles into this one.
+          Everything stays on this machine.
+        </StepCopy>
+        <CombineRunCard
+          run={combineRun}
+          rejection={readCombineRejection(state)}
+          stopping={combine ? isStoppingCombine(state, combine.draft) : false}
+          onCancel={() => combine?.onCancel()}
+          onRetry={() => combine?.onRetry()}
+          onChooseAgain={() => combine?.onChooseAgain()}
+          onContinue={onContinue}
+        />
+      </StepWrap>
+    )
+  }
+
+  if (combine?.draft.active) {
+    return (
+      <CombineModeView
+        state={state}
+        combine={combine}
+        support={combineSupport}
+        sources={combinable}
+        onRefresh={onRefresh}
+        onContinue={onContinue}
+      />
+    )
+  }
+
+  return (
+    <SingleImportStepView
+      phase={phase}
+      state={state}
+      form={form}
+      onImport={onImport}
+      onRefresh={onRefresh}
+      onContinue={onContinue}
+      onEnterCombine={
+        combine &&
+        phase === 'picker' &&
+        combineSupport.kind !== 'unsupported' &&
+        combinable.length >= 2
+          ? combine.onEnter
+          : undefined
+      }
+    />
+  )
+}
+
+function SingleImportStepView({
+  phase,
+  state,
+  form,
+  onImport,
+  onRefresh,
+  onContinue,
+  onEnterCombine,
+}: Omit<ImportStepProps, 'combine'> & {
+  onEnterCombine?: (preselect: string | null) => void
+}) {
   const [permissionOpen, setPermissionOpen] = useState(false)
   const [showAllProfiles, setShowAllProfiles] = useState(false)
   const importButtonRef = useRef<HTMLButtonElement>(null)
@@ -121,12 +318,7 @@ export function ImportStep({
     ? importItemLabel(state.progress.currentItem)
     : undefined
   const currentSourceLabel = state.progress?.currentSourceName
-  const importedItems = state.progress?.completedItems ?? []
-  const importedItemSummary = state.progress
-    ? importedItems.length
-      ? importItemListLabel(importedItems)
-      : 'No completed items reported'
-    : 'No item details reported'
+  const importedItemSummary = importedItemSummaryFor(state.progress)
   const importButtonLabel = importButtonLabelFor(
     Boolean(selectedSource),
     hasSupportedItems,
@@ -177,6 +369,13 @@ export function ImportStep({
 
       {phase === 'picker' && (
         <>
+          {onEnterCombine && (
+            <CombineModeSwitch
+              active={false}
+              onSelectSingle={() => undefined}
+              onSelectCombine={() => onEnterCombine(selectedSourceId || null)}
+            />
+          )}
           <div className="mb-2.5 flex items-center justify-between gap-3">
             <div className="font-bold text-[12.5px] text-ink-2">
               {isDetecting ? 'Looking for profiles' : 'Pick a profile'}
