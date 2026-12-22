@@ -482,8 +482,7 @@ impl Method for Close {
     async fn call(&self, op: &OpCtx<Self>, _input: OnPage) -> Result<Value, LeafError> {
         let page = op.page()?;
         send(op)?;
-        op.race(op.run().view().close_page(op.core_page()?.clone()))
-            .await?;
+        Box::pin(op.race(op.run().view().close_page(op.core_page()?.clone()))).await?;
         op.report_page(page, PageChange::Closed);
         Ok(json!({}))
     }
