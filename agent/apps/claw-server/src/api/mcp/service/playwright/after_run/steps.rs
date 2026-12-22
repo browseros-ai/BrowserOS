@@ -1675,6 +1675,12 @@ mod tests {
             ),
             (
                 "page.goto",
+                "/catalog/q-spaced-bracket",
+                "check &filters[first name]=rosebud",
+            ),
+            ("page.goto", "/catalog/q-bang", "check &key!=rosebud"),
+            (
+                "page.goto",
                 "/catalog/q-nested",
                 "check &filters[user][email]=rosebud",
             ),
@@ -1773,18 +1779,34 @@ mod tests {
                 "{leaked} leaked into sidecar: {facts_debug}"
             );
         }
-        assert_eq!(facts[&children[7].id].title, None);
-        assert_eq!(facts[&children[7].id].search_term, None);
-        assert_eq!(facts[&children[11].id].title, None);
-        assert_eq!(facts[&children[11].id].search_term, None);
+        assert_eq!(facts[&children[9].id].title, None);
+        assert_eq!(facts[&children[9].id].search_term, None);
+        assert_eq!(facts[&children[13].id].title, None);
+        assert_eq!(facts[&children[13].id].search_term, None);
         assert_eq!(
-            facts[&children[12].id].title.as_deref(),
+            facts[&children[14].id].title.as_deref(),
             Some("C# async #1 guide")
         );
         assert_eq!(
-            facts[&children[13].id].search_term.as_deref(),
+            facts[&children[15].id].search_term.as_deref(),
             Some("R&D &str x&=1")
         );
+
+        let db_path = state
+            .config
+            .browserclaw_dir
+            .join(crate::db::DATABASE_FILENAME);
+        let reopened_db = crate::db::Database::open(&db_path).await?;
+        let reopened_audit = crate::db::audit_log::AuditLog::new(reopened_db);
+        let reopened_facts = reopened_audit.local_dispatch_page_facts(session_id).await?;
+        assert_eq!(reopened_facts.len(), cases.len());
+        let reopened_debug = format!("{reopened_facts:?}");
+        for leaked in ["rosebud", "access_token", "token=", "first name", "&key!="] {
+            assert!(
+                !reopened_debug.contains(leaked),
+                "{leaked} persisted after SQLite reopen: {reopened_debug}"
+            );
+        }
 
         let task = state
             .audit_log

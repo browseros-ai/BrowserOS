@@ -1719,6 +1719,12 @@ mod tests {
             ("check &token=rosebud", Some("check [removed]")),
             ("check &filters[name]=rosebud", Some("check [removed]")),
             (
+                "lookup &filters[first name]=rosebud",
+                Some("lookup [removed]"),
+            ),
+            ("check &key!=rosebud", Some("check [removed]")),
+            ("check #user[first name]=rosebud", Some("check [removed]")),
+            (
                 "check &filters[user][email]=rosebud",
                 Some("check [removed]"),
             ),

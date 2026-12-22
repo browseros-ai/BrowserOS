@@ -473,7 +473,7 @@ pub fn sanitize_search_term(raw: &str) -> Option<String> {
 }
 
 fn sanitize_without_addresses(raw: &str, max: usize) -> Option<String> {
-    let mut tokens = raw.split_whitespace();
+    let mut tokens = split_address_tokens(raw).into_iter();
     let first = tokens.next()?;
     if is_address_like_token(first) {
         return None;
@@ -504,6 +504,69 @@ fn sanitize_without_addresses(raw: &str, max: usize) -> Option<String> {
     let cleaned = scrub_text(&kept.join(" "), max);
     (!cleaned.is_empty() && cleaned.split_whitespace().any(|token| token != REMOVED))
         .then_some(cleaned)
+}
+
+fn split_address_tokens(raw: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let mut iter = raw.char_indices().peekable();
+    while let Some(&(start, ch)) = iter.peek() {
+        if ch.is_whitespace() {
+            iter.next();
+            continue;
+        }
+        let mut end = start;
+        while let Some(&(idx, ch)) = iter.peek() {
+            if ch.is_whitespace() {
+                break;
+            }
+            if ch == '['
+                && idx > start
+                && let Some(after_brackets) = bracketed_assignment_end(raw, idx)
+            {
+                end = after_brackets;
+                while let Some(&(next_idx, _)) = iter.peek() {
+                    if next_idx >= end {
+                        break;
+                    }
+                    iter.next();
+                }
+                continue;
+            }
+            iter.next();
+            end = idx + ch.len_utf8();
+        }
+        tokens.push(&raw[start..end]);
+    }
+    tokens
+}
+
+/// If `raw[bracket_start..]` consists of one or more balanced `[...]` groups immediately followed
+/// by `=` or `!=`, returns the byte index right after the closing `]` so spaces inside a
+/// bracketed form key stay attached to the assignment token.
+fn bracketed_assignment_end(raw: &str, bracket_start: usize) -> Option<usize> {
+    let mut pos = bracket_start;
+    let mut matched = false;
+    while raw[pos..].starts_with('[') {
+        let mut depth: usize = 0;
+        let mut closed_at = None;
+        for (offset, ch) in raw[pos..].char_indices() {
+            match ch {
+                '[' => depth += 1,
+                ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        closed_at = Some(pos + offset + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        pos = closed_at?;
+        matched = true;
+    }
+    let tail = &raw[pos..];
+    (matched && (tail.starts_with('=') || tail.starts_with("!="))).then_some(pos)
 }
 
 fn trim_token_wrappers(token: &str) -> &str {
@@ -561,8 +624,8 @@ fn is_address_like_token(token: &str) -> bool {
             return true;
         }
         trimmed.contains(char::is_whitespace)
-            && trimmed
-                .split_whitespace()
+            && split_address_tokens(trimmed)
+                .into_iter()
                 .any(|part| is_address_like_candidate(trim_token_wrappers(part)))
     })
 }
@@ -596,7 +659,7 @@ fn is_split_address_tail_candidate(candidate: &str) -> bool {
         || candidate.split_once('#').is_some_and(|(prefix, fragment)| {
             !fragment.is_empty()
                 && (!prefix.is_empty()
-                    || has_param_assignment(fragment)
+                    || has_param_assignment(fragment, true)
                     || fragment.starts_with('/')
                     || !fragment.bytes().all(|byte| byte.is_ascii_digit()))
         })
@@ -654,23 +717,25 @@ fn is_address_like_candidate(candidate: &str) -> bool {
 fn has_query_continuation(candidate: &str) -> bool {
     candidate
         .split_once('&')
-        .is_some_and(|(_, after)| has_param_assignment(after))
+        .is_some_and(|(before, after)| has_param_assignment(after, before.is_empty()))
 }
 
 fn has_fragment_assignment(candidate: &str) -> bool {
-    candidate
-        .split_once('#')
-        .is_some_and(|(_, fragment)| fragment.starts_with('/') || has_param_assignment(fragment))
+    candidate.split_once('#').is_some_and(|(before, fragment)| {
+        fragment.starts_with('/') || has_param_assignment(fragment, before.is_empty())
+    })
 }
 
-fn has_param_assignment(text: &str) -> bool {
+fn has_param_assignment(text: &str, allow_bang_key: bool) -> bool {
     text.split(['&', ';']).any(|part| {
         let Some((key, _)) = part.split_once('=') else {
             return false;
         };
         let trimmed = key.trim();
+        let ends_comparison = matches!(trimmed.as_bytes().last(), Some(b'<' | b'>'))
+            || (!allow_bang_key && trimmed.ends_with('!'));
         !trimmed.is_empty()
-            && !matches!(trimmed.as_bytes().last(), Some(b'!' | b'<' | b'>'))
+            && !ends_comparison
             && trimmed
                 .chars()
                 .any(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '[' | ']'))
@@ -1378,7 +1443,13 @@ mod tests {
         for dropped in [
             "&token=rosebud",
             "&filters[name]=rosebud",
+            "&filters[first name]=rosebud",
+            "&filters[first name][last name]=rosebud",
+            "&filters[first name]!=rosebud",
             "&filters[user][email]=rosebud",
+            "&key!=rosebud",
+            "#key!=rosebud",
+            "#user[first name]=rosebud",
             "&token[]=rosebud",
             "&_=rosebud",
             "&-=rosebud",
@@ -1425,7 +1496,21 @@ mod tests {
         let scrubbed_cases = [
             ("check &token=rosebud", "check [removed]"),
             ("check &filters[name]=rosebud", "check [removed]"),
+            ("check &filters[first name]=rosebud", "check [removed]"),
+            (
+                "lookup &filters[first name]=hello rosebud",
+                "lookup [removed]",
+            ),
+            (
+                "check &filters[first name][last name]=rosebud",
+                "check [removed]",
+            ),
+            ("check &filters[first name]!=rosebud", "check [removed]"),
             ("check &filters[user][email]=rosebud", "check [removed]"),
+            ("check &key!=rosebud", "check [removed]"),
+            ("check #key!=rosebud", "check [removed]"),
+            ("check #user[first name]=rosebud", "check [removed]"),
+            ("check %26key%21%3Drosebud", "check [removed]"),
             ("check &token[]=rosebud", "check [removed]"),
             ("check &_=rosebud", "check [removed]"),
             ("check &-=rosebud", "check [removed]"),
@@ -1506,7 +1591,9 @@ mod tests {
             "F# vs C# #programming",
             "Q&A: What is Rust? #1",
             "R&D &str &mut self x&=1 a && b",
-            "a[0]&=1 x&=-1 mask&flag!=0 mask&flag<=0 C#!=Java C#==F#",
+            "a[0]&=1 x&=-1 mask&flag!=0 mask&flag<=0 mask&flag>=0 C#!=Java C#==F#",
+            "[Books Catalog] Navigation",
+            "a[i + 1]&=1 arr[first index]=42",
             "Vec#push and Option::map?",
             "Books / Fiction & Sci-Fi",
             "Error loading https://catalog.test/books/987654 for C# guide",
