@@ -55,6 +55,7 @@ struct SyntheticTab {
     url: String,
     title: String,
     is_active: bool,
+    is_hidden: bool,
     legacy_directory: Option<String>,
     profile_id: Option<String>,
     live_context_id: Option<String>,
@@ -67,7 +68,7 @@ struct SyntheticGroup {
     title: String,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct RecordedCall {
     method: String,
     params: Value,
@@ -87,6 +88,9 @@ struct World {
     calls: Vec<RecordedCall>,
     omit_legacy_directory_on_create: bool,
     delay_next_get_profiles: Option<Duration>,
+    delay_next_load_profile: Option<Duration>,
+    catalog_reads: usize,
+    omit_profile_on_catalog: Option<(usize, String)>,
     fail_next_get_tabs: bool,
     hold_next: Option<MethodHold>,
     next_window_id: i64,
@@ -108,6 +112,9 @@ impl World {
             calls: Vec::new(),
             omit_legacy_directory_on_create: false,
             delay_next_get_profiles: None,
+            delay_next_load_profile: None,
+            catalog_reads: 0,
+            omit_profile_on_catalog: None,
             fail_next_get_tabs: false,
             hold_next: None,
             next_window_id: 100,
@@ -167,7 +174,7 @@ impl World {
             "isLoading": false,
             "loadProgress": 1.0,
             "isPinned": false,
-            "isHidden": false,
+            "isHidden": tab.is_hidden,
             "index": 0,
         });
         if let Some(dir) = &tab.legacy_directory {
@@ -215,9 +222,15 @@ impl World {
                 Vec::new(),
             )),
             "Browser.getProfiles" => {
+                self.catalog_reads += 1;
+                let omitted = self
+                    .omit_profile_on_catalog
+                    .as_ref()
+                    .and_then(|(at, id)| (*at == self.catalog_reads).then_some(id.as_str()));
                 let profiles: Vec<Value> = self
                     .profiles
                     .iter()
+                    .filter(|profile| omitted != Some(profile.id.as_str()))
                     .map(|profile| {
                         let mut row = json!({
                             "browserProfileId": profile.id,
@@ -319,6 +332,7 @@ impl World {
                         .to_owned(),
                     title: "New Tab".to_owned(),
                     is_active: true,
+                    is_hidden: false,
                     legacy_directory,
                     profile_id,
                     live_context_id,
@@ -431,6 +445,7 @@ impl World {
                     url: params["url"].as_str().unwrap_or("about:blank").to_owned(),
                     title: String::new(),
                     is_active: false,
+                    is_hidden: false,
                     legacy_directory: window.legacy_directory.clone(),
                     profile_id: window.profile_id.clone(),
                     live_context_id: window.live_context_id.clone(),
@@ -520,6 +535,40 @@ impl World {
                     window_id,
                     title: title.clone(),
                 });
+                Ok((
+                    json!({
+                        "group": {
+                            "groupId": group_id,
+                            "windowId": window_id,
+                            "tabIds": tab_ids,
+                            "title": title,
+                            "color": "blue",
+                            "collapsed": false,
+                        }
+                    }),
+                    Vec::new(),
+                ))
+            }
+            "Browser.updateTabGroup" => {
+                let group_id = params["groupId"]
+                    .as_str()
+                    .ok_or_else(|| "missing groupId".to_owned())?;
+                let group = self
+                    .groups
+                    .iter_mut()
+                    .find(|group| group.group_id == group_id)
+                    .ok_or_else(|| format!("group not found: {group_id}"))?;
+                if let Some(title) = params["title"].as_str() {
+                    group.title = title.to_owned();
+                }
+                let window_id = group.window_id;
+                let title = group.title.clone();
+                let tab_ids: Vec<i64> = self
+                    .tabs
+                    .iter()
+                    .filter(|tab| tab.group_id.as_deref() == Some(group_id))
+                    .map(|tab| tab.tab_id)
+                    .collect();
                 Ok((
                     json!({
                         "group": {
@@ -753,6 +802,65 @@ impl SyntheticCdp {
             .delay_next_get_profiles = delay;
     }
 
+    fn set_delay_next_load_profile(&self, delay: Option<Duration>) {
+        self.world
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .delay_next_load_profile = delay;
+    }
+
+    fn set_omit_profile_on_catalog(&self, omit: Option<(usize, &str)>) {
+        let mut world = self
+            .world
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        world.catalog_reads = 0;
+        world.omit_profile_on_catalog = omit.map(|(at, id)| (at, id.to_owned()));
+    }
+
+    fn set_profile_unloaded(&self, profile_id: &str) {
+        let mut world = self
+            .world
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(profile) = world.profiles.iter_mut().find(|p| p.id == profile_id) {
+            profile.loaded = false;
+            profile.context_id = None;
+        }
+        world
+            .windows
+            .retain(|w| w.profile_id.as_deref() != Some(profile_id));
+        world
+            .tabs
+            .retain(|t| t.profile_id.as_deref() != Some(profile_id));
+    }
+
+    fn profile_loaded(&self, profile_id: &str) -> bool {
+        self.world
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .is_some_and(|p| p.loaded)
+    }
+
+    fn groups(&self) -> Vec<SyntheticGroup> {
+        self.world
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .groups
+            .clone()
+    }
+
+    fn remove_tab(&self, tab_id: i64) {
+        self.world
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .tabs
+            .retain(|tab| tab.tab_id != tab_id);
+    }
+
     fn set_fail_next_get_tabs(&self, fail: bool) {
         self.world
             .lock()
@@ -846,6 +954,8 @@ async fn serve_ws(
                 .unwrap_or_else(|poison| poison.into_inner());
             let delay = if method == "Browser.getProfiles" {
                 guard.delay_next_get_profiles.take()
+            } else if method == "Browser.loadProfile" {
+                guard.delay_next_load_profile.take()
             } else {
                 None
             };
@@ -1166,6 +1276,7 @@ fn tab(
         url: url.to_owned(),
         title: format!("Tab {tab_id}"),
         is_active: true,
+        is_hidden: false,
         legacy_directory: directory.map(str::to_owned),
         profile_id: profile_id.map(str::to_owned),
         live_context_id: profile_id.map(|id| format!("ctx-{id}")),
@@ -2704,16 +2815,13 @@ async fn combined_close_refuses_true_last_normal_window_popup_only_alternative_a
         )
         .await?;
     assert_ne!(popup_page_close["isError"], true, "{popup_page_close}");
-    let created = harness.cdp.calls("Browser.createTab");
-    assert_eq!(
-        created.len(),
-        1,
-        "popup-only alternative must trigger chrome://newtab/ survivor in normal window {norm_win}"
+    assert!(
+        harness.cdp.calls("Browser.createTab").is_empty(),
+        "visible popup tab must satisfy individual page.close() without creating chrome://newtab/"
     );
-    assert_eq!(created[0].params["windowId"], json!(norm_win));
-    assert_eq!(created[0].params["url"], json!("chrome://newtab/"));
     assert_eq!(harness.cdp.calls("Target.closeTarget").len(), 1);
-    assert!(harness.cdp.tabs().iter().any(|t| t.window_id == norm_win));
+    assert!(harness.cdp.tab(norm_tab).is_none());
+    assert!(harness.cdp.tab(550).is_some());
     harness.shutdown().await;
 
     // 3) Concurrent close attempts across two sessions: each session owns its own normal window,
@@ -2847,6 +2955,569 @@ async fn combined_legacy_native_bulk_close_honors_directory_consistency_and_last
         "{last_close}"
     );
     assert!(harness.cdp.calls("Browser.closeWindow").is_empty());
+
+    harness.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn individual_page_close_honors_visible_popup_survivor_across_default_work_and_legacy()
+-> anyhow::Result<()> {
+    for (mode, legacy, select_work) in [
+        ("Default", false, false),
+        ("Work", false, true),
+        ("legacy", true, false),
+    ] {
+        for other in ["popup", "hidden_popup", "none"] {
+            let home = if select_work { 20 } else { 10 };
+            let alternate = if select_work { 10 } else { 20 };
+            let profiles = if legacy {
+                Vec::new()
+            } else {
+                vec![
+                    profile("prof-default", "Personal", "Default", true),
+                    profile("prof-work", "Work", "Profile 2", true),
+                ]
+            };
+            let mut windows = vec![SyntheticWindow {
+                id: home,
+                window_type: "normal".to_owned(),
+                is_active: true,
+                is_visible: true,
+                legacy_directory: Some(
+                    if select_work { "Profile 2" } else { "Default" }.to_owned(),
+                ),
+                profile_id: (!legacy).then(|| {
+                    if select_work {
+                        "prof-work"
+                    } else {
+                        "prof-default"
+                    }
+                    .to_owned()
+                }),
+                live_context_id: (!legacy).then(|| {
+                    if select_work {
+                        "ctx-prof-work"
+                    } else {
+                        "ctx-prof-default"
+                    }
+                    .to_owned()
+                }),
+            }];
+            let mut tabs = vec![tab(
+                home * 10 + 1,
+                home,
+                (!legacy).then_some(if select_work {
+                    "prof-work"
+                } else {
+                    "prof-default"
+                }),
+                Some(if select_work { "Profile 2" } else { "Default" }),
+                "https://home.synthetic.test/",
+            )];
+            if other != "none" {
+                windows.push(SyntheticWindow {
+                    id: alternate,
+                    window_type: "popup".to_owned(),
+                    is_active: false,
+                    is_visible: true,
+                    legacy_directory: Some(
+                        if select_work { "Default" } else { "Profile 2" }.to_owned(),
+                    ),
+                    profile_id: (!legacy).then(|| {
+                        if select_work {
+                            "prof-default"
+                        } else {
+                            "prof-work"
+                        }
+                        .to_owned()
+                    }),
+                    live_context_id: (!legacy).then(|| {
+                        if select_work {
+                            "ctx-prof-default"
+                        } else {
+                            "ctx-prof-work"
+                        }
+                        .to_owned()
+                    }),
+                });
+                let mut alt_tab = tab(
+                    alternate * 10 + 1,
+                    alternate,
+                    (!legacy).then_some(if select_work {
+                        "prof-default"
+                    } else {
+                        "prof-work"
+                    }),
+                    Some(if select_work { "Default" } else { "Profile 2" }),
+                    "https://popup.synthetic.test/",
+                );
+                alt_tab.is_hidden = other == "hidden_popup";
+                tabs.push(alt_tab);
+            }
+            let version = if legacy { "0.51.0" } else { "0.54.0.2" };
+            let harness = DesktopHarness::start_with_version(
+                World::new(profiles, windows, tabs),
+                !legacy,
+                version,
+            )
+            .await?;
+            let session = harness.connect(&format!("close-{mode}-{other}")).await?;
+            if select_work {
+                let sel = harness
+                    .run(&session, "return await neo.selectProfile({ name: 'Work' });")
+                    .await?;
+                assert_ne!(sel["isError"], true, "{sel}");
+            }
+            let opened = harness
+                .run(&session, "return (await context.newPage()).tabId;")
+                .await?;
+            assert_ne!(opened["isError"], true, "{opened}");
+            let tab_id = DesktopHarness::run_json(&opened).as_i64().unwrap_or(0);
+            harness.cdp.remove_tab(home * 10 + 1);
+            harness.cdp.clear_calls();
+
+            let closed = harness
+                .run(
+                    &session,
+                    &format!(
+                        "const p = context.pages().find(x => x.tabId === {tab_id}); await p.close(); return true;"
+                    ),
+                )
+                .await?;
+            assert_ne!(closed["isError"], true, "{mode}/{other}: {closed}");
+            let needs_safety = other != "popup";
+            let creates = harness.cdp.calls("Browser.createTab");
+            assert_eq!(
+                creates.len(),
+                usize::from(needs_safety),
+                "{mode}/{other}: creates={creates:?}"
+            );
+            if needs_safety {
+                assert_eq!(creates[0].params["windowId"], json!(home));
+                assert_eq!(creates[0].params["url"], json!("chrome://newtab/"));
+                assert_eq!(creates[0].params["background"], json!(true));
+            }
+            assert_eq!(harness.cdp.calls("Target.closeTarget").len(), 1);
+            assert!(harness.cdp.tab(tab_id).is_none());
+            if legacy {
+                assert!(harness.cdp.calls("Browser.getProfiles").is_empty());
+            }
+            harness.shutdown().await;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn nested_skill_execution_stays_frozen_to_active_outer_profile_in_both_directions()
+-> anyhow::Result<()> {
+    let world = World::new(
+        vec![
+            profile("prof-default", "Personal", "Default", true),
+            profile("prof-work", "Work", "Profile 2", true),
+        ],
+        vec![
+            normal_window(10, "prof-default", Some("Default"), false),
+            normal_window(20, "prof-work", Some("Profile 2"), true),
+        ],
+        vec![
+            tab(
+                101,
+                10,
+                Some("prof-default"),
+                Some("Default"),
+                "https://default.synthetic.test/",
+            ),
+            tab(
+                201,
+                20,
+                Some("prof-work"),
+                Some("Profile 2"),
+                "https://work.synthetic.test/",
+            ),
+        ],
+    );
+    let harness = DesktopHarness::start(world, true).await?;
+    let session = harness.connect("test-nested-skill").await?;
+
+    let saved = harness
+        .run(
+            &session,
+            r#"return await neo.saveSkill({
+                name: 'test-nested-tabs',
+                description: 'Read synthetic tab IDs',
+                steps: ['Read synthetic tab IDs.']
+            });"#,
+        )
+        .await?;
+    assert_ne!(saved["isError"], true, "{saved}");
+
+    let verified = harness
+        .run(
+            &session,
+            r#"return await neo.saveSkill({
+                name: 'test-nested-tabs',
+                inputs: { tag: 'string' },
+                output: { tabs: 'string' },
+                examples: [{ tag: 'A' }, { tag: 'B' }, { tag: 'C' }],
+                effects: 'read',
+                flow: [{
+                    step: 1,
+                    fn: 'async ({ context, inputs }) => ({ tabs: inputs.tag + ":" + context.pages().map(p => p.tabId).join(",") })'
+                }]
+            });"#,
+        )
+        .await?;
+    assert_ne!(verified["isError"], true, "{verified}");
+    assert!(
+        DesktopHarness::run_json(&verified)
+            .as_str()
+            .is_some_and(|s| s.contains("verified")),
+        "{verified}"
+    );
+
+    let replay_code = "const res = await neo.runSkill({ name: 'test-nested-tabs', inputs: { tag: 'tabs' } }); return { outer: context.pages().map(p => p.tabId), inner: res.output?.tabs, status: res.status };";
+
+    // Default outer queues Work then runs skill in the same run -> skill must stay on Default (101).
+    let queued_work = harness
+        .run(
+            &session,
+            &format!("await neo.selectProfile({{ name: 'Work' }}); {replay_code}"),
+        )
+        .await?;
+    assert_ne!(queued_work["isError"], true, "{queued_work}");
+    let queued_work_val = DesktopHarness::run_json(&queued_work);
+    assert_eq!(queued_work_val["status"], json!("done"), "{queued_work}");
+    assert_eq!(queued_work_val["outer"], json!([101]), "{queued_work}");
+    assert_eq!(
+        queued_work_val["inner"],
+        json!("tabs:101"),
+        "{queued_work}"
+    );
+
+    // Next outer run is Work, clears back to Default then runs skill -> skill must stay on Work (201).
+    let queued_clear = harness
+        .run(&session, &format!("await neo.clearProfile(); {replay_code}"))
+        .await?;
+    assert_ne!(queued_clear["isError"], true, "{queued_clear}");
+    let queued_clear_val = DesktopHarness::run_json(&queued_clear);
+    assert_eq!(queued_clear_val["status"], json!("done"), "{queued_clear}");
+    assert_eq!(queued_clear_val["outer"], json!([201]), "{queued_clear}");
+    assert_eq!(
+        queued_clear_val["inner"],
+        json!("tabs:201"),
+        "{queued_clear}"
+    );
+
+    // Cleared outer run is back on Default (101).
+    let cleared = harness.run(&session, replay_code).await?;
+    assert_ne!(cleared["isError"], true, "{cleared}");
+    let cleared_val = DesktopHarness::run_json(&cleared);
+    assert_eq!(cleared_val["outer"], json!([101]), "{cleared}");
+    assert_eq!(cleared_val["inner"], json!("tabs:101"), "{cleared}");
+
+    harness.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn automatic_group_naming_stays_within_profile_and_never_replays_foreign_titles()
+-> anyhow::Result<()> {
+    let world = World::new(
+        vec![
+            profile("prof-default", "Personal", "Default", true),
+            profile("prof-work", "Work", "Profile 2", true),
+        ],
+        vec![
+            normal_window(10, "prof-default", Some("Default"), false),
+            normal_window(20, "prof-work", Some("Profile 2"), true),
+        ],
+        vec![
+            tab(
+                101,
+                10,
+                Some("prof-default"),
+                Some("Default"),
+                "https://default.synthetic.test/",
+            ),
+            tab(
+                201,
+                20,
+                Some("prof-work"),
+                Some("Profile 2"),
+                "https://work.synthetic.test/",
+            ),
+        ],
+    );
+    let harness = DesktopHarness::start(world, true).await?;
+    let session = harness.connect("Codex").await?;
+
+    let sel = harness
+        .run(&session, "return await neo.selectProfile({ name: 'Work' });")
+        .await?;
+    assert_ne!(sel["isError"], true, "{sel}");
+    let opened = harness
+        .run(
+            &session,
+            "const t = await neo.createTask('Work setup'); return { task: t.id, tab: (await t.newPage()).tabId };",
+        )
+        .await?;
+    assert_ne!(opened["isError"], true, "{opened}");
+    let work_group_id = {
+        let mut found = None;
+        for _ in 0..50 {
+            if let Some(group) = harness.cdp.groups().into_iter().find(|g| g.window_id == 20) {
+                found = Some(group.group_id);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        found.ok_or_else(|| anyhow::anyhow!("Work automatic tab group was not created"))?
+    };
+
+    // Same-profile rename updates Work's group title.
+    let same = harness
+        .run(&session, "return (await neo.createTask('Work control')).id;")
+        .await?;
+    assert_ne!(same["isError"], true, "{same}");
+    let work_title = harness
+        .cdp
+        .groups()
+        .into_iter()
+        .find(|g| g.group_id == work_group_id)
+        .map(|g| g.title)
+        .unwrap_or_default();
+    assert!(work_title.contains("work-control"), "title={work_title}");
+
+    // Switching to Default and naming a Default task must never retitle Work's group.
+    let clear = harness
+        .run(&session, "return await neo.clearProfile();")
+        .await?;
+    assert_ne!(clear["isError"], true, "{clear}");
+    harness.cdp.clear_calls();
+    let default_rename = harness
+        .run(
+            &session,
+            "await neo.createTask('Default project'); return (await neo.listTabGroups()).groups.map(g => g.groupId);",
+        )
+        .await?;
+    assert_ne!(default_rename["isError"], true, "{default_rename}");
+    let updates = harness.cdp.calls("Browser.updateTabGroup");
+    assert!(
+        !updates.iter().any(|c| c.params["groupId"] == work_group_id),
+        "Default rename wrote to Work group: {updates:?}"
+    );
+    let title_after_default = harness
+        .cdp
+        .groups()
+        .into_iter()
+        .find(|g| g.group_id == work_group_id)
+        .map(|g| g.title)
+        .unwrap_or_default();
+    assert!(
+        title_after_default.contains("work-control"),
+        "title={title_after_default}"
+    );
+
+    // Switching back to Work and opening another tab must not replay Default's title onto Work's group.
+    let reselect = harness
+        .run(&session, "return await neo.selectProfile({ name: 'Work' });")
+        .await?;
+    assert_ne!(reselect["isError"], true, "{reselect}");
+    harness.cdp.clear_calls();
+    let work_second = harness
+        .run(&session, "return (await context.newPage()).tabId;")
+        .await?;
+    assert_ne!(work_second["isError"], true, "{work_second}");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let replay_updates = harness.cdp.calls("Browser.updateTabGroup");
+    assert!(
+        !replay_updates
+            .iter()
+            .any(|c| c.params["groupId"] == work_group_id && c.params.get("title").is_some()),
+        "later Work sync replayed out-of-scope title: {replay_updates:?}"
+    );
+    let final_title = harness
+        .cdp
+        .groups()
+        .into_iter()
+        .find(|g| g.group_id == work_group_id)
+        .map(|g| g.title)
+        .unwrap_or_default();
+    assert!(
+        final_title.contains("work-control") && !final_title.contains("default-project"),
+        "final_title={final_title}"
+    );
+
+    harness.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unloaded_default_defers_load_for_management_and_accounts_timeout_effects()
+-> anyhow::Result<()> {
+    let world = World::new(
+        vec![
+            profile("prof-default", "Personal", "Default", false),
+            profile("prof-work", "Work", "Profile 2", true),
+        ],
+        vec![normal_window(20, "prof-work", Some("Profile 2"), true)],
+        vec![tab(
+            201,
+            20,
+            Some("prof-work"),
+            Some("Profile 2"),
+            "https://work.synthetic.test/",
+        )],
+    );
+    let harness = DesktopHarness::start(world, true).await?;
+    let session = harness.connect("test-deferred-default").await?;
+    harness.cdp.clear_calls();
+
+    // Management reads and selection must not load an unloaded Default.
+    let listed = harness
+        .run(&session, "return (await neo.listProfiles()).profiles.length;")
+        .await?;
+    assert_ne!(listed["isError"], true, "{listed}");
+    assert_eq!(DesktopHarness::run_json(&listed), json!(2));
+    assert!(harness.cdp.calls("Browser.loadProfile").is_empty());
+    assert!(!harness.cdp.profile_loaded("prof-default"));
+
+    harness
+        .cdp
+        .set_delay_next_load_profile(Some(Duration::from_millis(1_600)));
+    let selected = harness
+        .run_with_timeout(
+            &session,
+            "return await neo.selectProfile({ name: 'Work' });",
+            1_000,
+        )
+        .await?;
+    assert_ne!(selected["isError"], true, "{selected}");
+    assert!(harness.cdp.calls("Browser.loadProfile").is_empty());
+    assert!(!harness.cdp.profile_loaded("prof-default"));
+    harness.cdp.set_delay_next_load_profile(None);
+
+    // Clear back to Default; ordinary browser work loads Default lazily, opens one window,
+    // and immediately exposes the active tab in that same run.
+    let cleared = harness
+        .run(&session, "return await neo.clearProfile();")
+        .await?;
+    assert_ne!(cleared["isError"], true, "{cleared}");
+    harness.cdp.clear_calls();
+    let lazy = harness
+        .run(
+            &session,
+            r#"
+            const p = await context.newPage();
+            const w = (await neo.listWindows()).windows[0];
+            const active = (await neo.activeTab()).tab;
+            return { tab: p.tabId, windowId: w.windowId, listedActive: w.activeTabId, active: active?.tabId ?? null };
+            "#,
+        )
+        .await?;
+    assert_ne!(lazy["isError"], true, "{lazy}");
+    let lazy_val = DesktopHarness::run_json(&lazy);
+    assert_eq!(harness.cdp.calls("Browser.loadProfile").len(), 1);
+    assert_eq!(
+        harness.cdp.calls("Browser.loadProfile")[0].params["browserProfileId"],
+        json!("prof-default")
+    );
+    assert_eq!(harness.cdp.calls("Browser.createWindow").len(), 1);
+    assert_eq!(lazy_val["active"], lazy_val["listedActive"], "{lazy}");
+    assert!(lazy_val["active"].is_i64(), "{lazy}");
+
+    // A delayed Default load that times out after Browser.loadProfile was dispatched must report
+    // non-none effects and retryable=false.
+    harness.cdp.set_profile_unloaded("prof-default");
+    harness.cdp.clear_calls();
+    harness
+        .cdp
+        .set_delay_next_load_profile(Some(Duration::from_millis(1_600)));
+    let timed = harness
+        .run_with_timeout(&session, "return (await context.newPage()).tabId;", 1_000)
+        .await?;
+    let meta = &timed["_meta"]["com.browseros.neo/run"];
+    assert_eq!(meta["status"], json!("timeout"), "{timed}");
+    assert_eq!(
+        harness.cdp.calls("Browser.loadProfile").len(),
+        1,
+        "loadProfile should have been dispatched before timeout: {timed}"
+    );
+    assert_ne!(meta["effects"], json!("none"), "{timed}");
+    assert_eq!(meta["error"]["retryable"], json!(false), "{timed}");
+
+    harness.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn load_profile_disappearing_on_final_validation_reports_not_sent_with_zero_loads()
+-> anyhow::Result<()> {
+    let world = World::new(
+        vec![
+            profile("prof-default", "Personal", "Default", true),
+            profile("prof-work", "Work", "Profile 2", true),
+            profile("prof-ops", "Operations", "Profile 3", false),
+        ],
+        vec![normal_window(20, "prof-work", Some("Profile 2"), true)],
+        vec![tab(
+            201,
+            20,
+            Some("prof-work"),
+            Some("Profile 2"),
+            "https://work.synthetic.test/",
+        )],
+    );
+    let harness = DesktopHarness::start(world, true).await?;
+    let session = harness.connect("test-load-delivery").await?;
+    let code = "try { const r = await neo.loadProfile('prof-ops'); return { loaded: r.profile.loaded }; } catch (e) { return { message: e.message, delivery: e.delivery }; }";
+
+    harness.cdp.set_omit_profile_on_catalog(None);
+    harness.cdp.clear_calls();
+    let control = harness.run(&session, code).await?;
+    assert_ne!(control["isError"], true, "{control}");
+    assert_eq!(DesktopHarness::run_json(&control)["loaded"], json!(true));
+    let calls = harness
+        .cdp
+        .world
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .calls
+        .clone();
+    let load_idx = calls
+        .iter()
+        .position(|c| c.method == "Browser.loadProfile")
+        .ok_or_else(|| anyhow::anyhow!("control did not send Browser.loadProfile"))?;
+    let catalog_reads_before_load = calls[..load_idx]
+        .iter()
+        .filter(|c| c.method == "Browser.getProfiles")
+        .count();
+    assert!(
+        catalog_reads_before_load >= 2,
+        "{catalog_reads_before_load}"
+    );
+
+    for omit_at in [catalog_reads_before_load - 1, catalog_reads_before_load] {
+        harness.cdp.set_profile_unloaded("prof-ops");
+        harness
+            .cdp
+            .set_omit_profile_on_catalog(Some((omit_at, "prof-ops")));
+        harness.cdp.clear_calls();
+        let missing = harness.run(&session, code).await?;
+        assert_ne!(missing["isError"], true, "omit={omit_at}: {missing}");
+        let val = DesktopHarness::run_json(&missing);
+        assert_eq!(
+            val["delivery"],
+            json!("not_sent"),
+            "omit={omit_at}: {missing}"
+        );
+        assert!(
+            harness.cdp.calls("Browser.loadProfile").is_empty(),
+            "omit={omit_at}: unexpected Browser.loadProfile"
+        );
+    }
 
     harness.shutdown().await;
     Ok(())
