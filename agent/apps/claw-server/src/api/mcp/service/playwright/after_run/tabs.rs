@@ -155,8 +155,8 @@ pub(in crate::api::mcp::service::playwright) async fn apply(
     if !newly_claimed.is_empty() {
         let catalog = Arc::new(browseros_mcp::catalog());
         if let Some(index) = catalog.iter().position(|tool| tool.name == "tab_groups") {
-            // SDK run deliberately ignores legacy saved browser targets. This view
-            // follows the SDK's actual tabs, through the existing grouping effect.
+            // Follow the SDK's actual created tabs without extra background catalog reads;
+            // TabGroup::profile_id records each group's actual profile for scoped naming.
             let call = ToolCall::new(
                 catalog,
                 index,

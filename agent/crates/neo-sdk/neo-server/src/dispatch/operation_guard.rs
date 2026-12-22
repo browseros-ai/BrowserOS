@@ -347,7 +347,7 @@ fn settle(
         state,
         tab,
         unsent,
-        spec,
+        mut spec,
         site,
         run,
         trace,
@@ -363,6 +363,9 @@ fn settle(
     let id = state.id();
     let sent_at = state.sent_at();
     let pumped = state.after_pump();
+    if state.has_side_effect() {
+        spec.effect = Effect::Write;
+    }
     let settlement = Settlement::decide(sent_at.is_some(), &spec, ending);
     log_notes(&trace, &state, &spec, id, tab);
     let (result, error) = settlement.recorded_answer(spec.record, id);

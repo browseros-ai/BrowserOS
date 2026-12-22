@@ -2,11 +2,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
+use std::future::{self, Future};
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use std::future::{self, Future};
 use std::{io, mem};
 
 use browseros_core::{BrowserView, CoreError, TabId};
@@ -600,6 +600,8 @@ impl RunService {
         };
         match view.scope() {
             Ok(None) => Ok(self.default_page(Some(task))),
+            // Failed admission still allows profile management methods to recover; browser ops
+            // refuse through the view's own admission error with nothing sent.
             Err(_) => Ok(None),
             Ok(Some(_)) => {
                 // Skip the CDP listing when the task holds no open tab at all.

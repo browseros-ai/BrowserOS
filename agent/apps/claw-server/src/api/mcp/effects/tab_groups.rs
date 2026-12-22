@@ -10,7 +10,10 @@ use crate::{
         sessions::{PageOwnership, ScopedGroupKey, Session, TabGroup, TitleSync},
     },
 };
-use browseros_core::{BrowserSession, PageId, WindowId, target::BrowserView};
+use browseros_core::{
+    BrowserProfileId, BrowserSession, NativeFeature, PageId, WindowId, WithheldFeatures,
+    target::{BrowserView, TargetBinding, WindowSelection},
+};
 use browseros_mcp::{
     BrowserToolDefaults, BrowserToolOptions, OutputFileAccess, ToolCtx, ToolDef, ToolResult,
     execute_tool,
@@ -266,6 +269,7 @@ pub(crate) async fn run_tab_group_work(call: ToolCall, created: Option<CreatedPa
         &identity.ownership_key,
         operation_cancel.child_token(),
         call.output_files.clone(),
+        None,
     )
     .await;
     expand_agent_tab_group_unlocked(
@@ -407,6 +411,11 @@ async fn ensure_captured_tab_group(
         browser_profile_id: scope.map(|scope| scope.binding.intent.browser_profile_id.clone()),
         window_id,
     };
+    let effective_profile_id = key
+        .browser_profile_id
+        .clone()
+        .or_else(|| page.browser_profile_id.clone());
+    let pin = scope.and_then(|scope| pinned_window(&scope.binding));
     let tab_groups = cached_tab_groups_tool();
     let mut saved = ownership.scoped_group(&identity.ownership_key, &key).await;
     if page.group_id.as_ref().is_some_and(|actual| {
@@ -470,6 +479,7 @@ async fn ensure_captured_tab_group(
             &identity.ownership_key,
             cancel.child_token(),
             call.output_files.clone(),
+            effective_profile_id.as_ref().map(|id| (id, pin)),
         )
         .await;
         if group.collapsed && !group.borrowed {
@@ -537,13 +547,14 @@ async fn ensure_captured_tab_group(
     ownership
         .remember_scoped_group(
             &identity.ownership_key,
-            key,
+            key.clone(),
             TabGroup {
                 group_ref: Some(group_id.clone()),
                 window_id: Some(window_id),
                 color: Some(color),
                 title: TitleSync::Synced(title.clone()),
                 borrowed,
+                profile_id: effective_profile_id.clone(),
                 ..TabGroup::default()
             },
         )
@@ -569,21 +580,43 @@ async fn ensure_captured_tab_group(
             warn!(%error, "captured tab group color update failed");
         }
         // Naming can race the native create await. Record the created group's
-        // actual title first, then apply a newer task title to all owned groups.
+        // actual title first, then apply a newer task title within this profile scope.
         let desired_title = desired_group_title(&identity.session).await;
         if desired_title != title {
-            ownership
-                .set_desired_group_title(identity.ownership_key.clone(), desired_title)
+            if let Some(profile_id) = effective_profile_id.as_ref() {
+                ownership
+                    .set_desired_group_title_in_scope(
+                        identity.ownership_key.clone(),
+                        desired_title,
+                        profile_id,
+                        pin,
+                    )
+                    .await;
+                sync_pending_group_title_unlocked(
+                    tab_groups,
+                    browser,
+                    ownership,
+                    &identity.ownership_key,
+                    cancel.child_token(),
+                    call.output_files.clone(),
+                    Some((profile_id, pin)),
+                )
                 .await;
-            sync_pending_group_title_unlocked(
-                tab_groups,
-                browser,
-                ownership,
-                &identity.ownership_key,
-                cancel.child_token(),
-                call.output_files.clone(),
-            )
-            .await;
+            } else {
+                ownership
+                    .set_desired_group_title(identity.ownership_key.clone(), desired_title)
+                    .await;
+                sync_pending_group_title_unlocked(
+                    tab_groups,
+                    browser,
+                    ownership,
+                    &identity.ownership_key,
+                    cancel.child_token(),
+                    call.output_files.clone(),
+                    None,
+                )
+                .await;
+            }
         }
     }
 }
@@ -762,6 +795,7 @@ async fn ensure_agent_tab_group_unlocked(
             &identity.ownership_key,
             operation_cancel.child_token(),
             call.output_files.clone(),
+            None,
         )
         .await;
     }
@@ -931,7 +965,15 @@ async fn expand_group_unlocked(
     }
 }
 
-/// Stores the desired title and best-effort applies it to every owned native group.
+fn pinned_window(binding: &TargetBinding) -> Option<WindowId> {
+    match binding.intent.window {
+        Some(WindowSelection::Pinned { window_id }) => Some(window_id),
+        _ => None,
+    }
+}
+
+/// Stores the desired title and best-effort applies it to owned unbound/legacy native groups.
+/// Profile-aware callers use [`apply_agent_tab_group_title_in_scope`].
 pub async fn apply_agent_tab_group_title(
     browser: Option<&Arc<BrowserSession>>,
     ownership: &Arc<PageOwnership>,
@@ -947,16 +989,90 @@ pub async fn apply_agent_tab_group_title(
         return;
     };
     let view = BrowserView::unbound(browser.clone(), None);
-    let browser = &view;
     sync_pending_group_title_unlocked(
         cached_tab_groups_tool(),
-        browser,
+        &view,
         ownership,
         key,
         cancel,
         browseros_mcp::output_file::create_browser_output_file_access(),
+        None,
     )
     .await;
+}
+
+/// Stores the desired title and best-effort applies it only to owned native groups admitted by
+/// `binding` (or the original Default profile when `None` on a profile-targeting browser).
+/// Uses management capture so an unloaded Default is never loaded as a side effect.
+pub async fn apply_agent_tab_group_title_in_scope(
+    browser: Option<&Arc<BrowserSession>>,
+    ownership: &Arc<PageOwnership>,
+    key: &ConvoId,
+    session: &Session,
+    binding: Option<&TargetBinding>,
+    withheld: WithheldFeatures,
+    cancel: CancellationToken,
+) {
+    let operation_lock = ownership.group_operation_lock(key).await;
+    let _guard = operation_lock.lock().await;
+    let title = desired_group_title(session).await;
+    let Some(browser) = browser else {
+        if let Some(binding) = binding {
+            ownership
+                .set_desired_group_title_in_scope(
+                    key.clone(),
+                    title,
+                    &binding.intent.browser_profile_id,
+                    pinned_window(binding),
+                )
+                .await;
+        } else {
+            ownership.set_desired_group_title(key.clone(), title).await;
+        }
+        return;
+    };
+    let view = if browser.native().implements(NativeFeature::ProfileTargeting) {
+        BrowserView::capture_withholding(browser.clone(), binding.cloned(), None, true, withheld)
+            .await
+    } else {
+        BrowserView::unbound(browser.clone(), None)
+    };
+    match view.scope() {
+        Ok(Some(scope)) => {
+            let profile_id = &scope.binding.intent.browser_profile_id;
+            let pin = pinned_window(&scope.binding);
+            ownership
+                .set_desired_group_title_in_scope(key.clone(), title, profile_id, pin)
+                .await;
+            if scope.context_id.is_none() {
+                return;
+            }
+            sync_pending_group_title_unlocked(
+                cached_tab_groups_tool(),
+                &view,
+                ownership,
+                key,
+                cancel,
+                browseros_mcp::output_file::create_browser_output_file_access(),
+                Some((profile_id, pin)),
+            )
+            .await;
+        }
+        Ok(None) => {
+            ownership.set_desired_group_title(key.clone(), title).await;
+            sync_pending_group_title_unlocked(
+                cached_tab_groups_tool(),
+                &view,
+                ownership,
+                key,
+                cancel,
+                browseros_mcp::output_file::create_browser_output_file_access(),
+                None,
+            )
+            .await;
+        }
+        Err(_) => {}
+    }
 }
 
 async fn sync_pending_group_title_unlocked(
@@ -966,9 +1082,27 @@ async fn sync_pending_group_title_unlocked(
     key: &ConvoId,
     cancel: CancellationToken,
     output_files: OutputFileAccess,
+    scope_filter: Option<(&BrowserProfileId, Option<WindowId>)>,
 ) {
     for group in ownership.groups(key).await {
         if group.borrowed {
+            continue;
+        }
+        let matches_scope = match scope_filter {
+            Some((profile_id, pin)) => {
+                group.effective_profile_id() == Some(profile_id)
+                    && pin.is_none_or(|pin| {
+                        group
+                            .scope
+                            .as_ref()
+                            .map(|scope| scope.window_id)
+                            .or(group.window_id)
+                            == Some(pin)
+                    })
+            }
+            None => group.effective_profile_id().is_none(),
+        };
+        if !matches_scope {
             continue;
         }
         let (Some(group_id), TitleSync::Pending(title)) = (group.group_ref, group.title) else {

@@ -195,12 +195,12 @@ pub(super) fn answer_error(name: &str, error: CoreError) -> HostError {
 /// unloaded profiles, withheld plans, and strict window pins fail with `delivery: "not_sent"`.
 fn preflight_scope(name: &str, view: &BrowserView, action: BrowserAction) -> Result<(), HostError> {
     let Some(scope) = view
-        .scope()
+        .active_scope()
         .map_err(|error| answer_error(name, CoreError::Target(error)))?
     else {
         return Ok(());
     };
-    if scope.context_id.is_none() {
+    if scope.context_id.is_none() && !view.needs_default_load() {
         return Err(answer_error(
             name,
             CoreError::Target(TargetError::ProfileNotLoaded(
@@ -270,11 +270,9 @@ async fn invoke_load_profile(
     browseros_core::resolve_profile(&profiles, &ProfileSelector::Id(id.clone()))
         .map_err(|error| answer_error(method.name, error.into()))?;
     let reservation = operation.reserve(&[])?;
-    reservation.mark_sent()?;
     let outcome = reservation
-        .view()
         .load_profile(&id)
-        .await
+        .await?
         .map_err(|error| answer_error(method.name, error))?;
     serde_json::to_value(outcome).map_err(|error| HostError::from(error.to_string()))
 }
@@ -512,8 +510,8 @@ pub(super) async fn invoke(
     let (command, params) = prepare(operation.view(), method.name, action, input, tabs)?;
     preflight_scope(method.name, operation.view(), action)?;
     if matches!(action, BrowserAction::ActiveTab)
-        && let Ok(Some(scope)) = operation.view().scope()
-        && scope.placement_window.is_none()
+        && operation.view().scope().ok().flatten().is_some()
+        && operation.view().placement_window().await.is_none()
     {
         return Ok(json!({ "tab": Value::Null }));
     }

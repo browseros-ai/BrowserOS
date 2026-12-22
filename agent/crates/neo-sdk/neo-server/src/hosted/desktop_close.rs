@@ -112,10 +112,7 @@ impl ClosePermit {
             return Err(unsafe_close());
         }
         let survivor = tabs.tabs.iter().any(|t| {
-            t.tab_id != page.tab_id.0
-                && !t.is_hidden
-                && !op.tabs().has_closed(TabId(t.tab_id))
-                && t.window_id.is_some_and(|id| normal.contains(&id))
+            t.tab_id != page.tab_id.0 && !t.is_hidden && !op.tabs().has_closed(TabId(t.tab_id))
         });
         if !survivor {
             if op.internal_root() || !normal.contains(&window) {

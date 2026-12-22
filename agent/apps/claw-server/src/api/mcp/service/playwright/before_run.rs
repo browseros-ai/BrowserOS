@@ -47,7 +47,7 @@ async fn ensure_browser_window(browser: Arc<BrowserSession>) -> Result<Option<St
     let view = BrowserView::capture(browser, None, None).await;
     if let Err(error) = view.create_window().await {
         tracing::debug!(%error, "window creation failed; using page creation");
-        // Keep the blank tab for the SDK to adopt as its keeper instead of closing it underneath.
+        // Keep the blank tab open for the legacy browser window precondition instead of closing it.
         view.new_page(
             "about:blank",
             NewPageOptions {

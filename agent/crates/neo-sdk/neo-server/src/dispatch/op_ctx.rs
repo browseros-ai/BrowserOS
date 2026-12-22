@@ -92,6 +92,8 @@ pub(super) struct OpState {
     /// When the op, or one of its children, marked itself sent. Write-once: the first mark
     /// wins, and nothing unsets it.
     sent_at: OnceLock<EpochMillis>,
+    /// Whether a read op upgraded to a browser write (for example, lazily loading Default).
+    side_effect: AtomicBool,
     /// Whether the op sent script into a page's main world, for its trace record. Set-once,
     /// like the sent flag, and the op's own: a child op that ran the script has its own record
     /// saying so, and the parent's effect is not script of its own.
@@ -234,6 +236,14 @@ impl<M> OpCtx<M> {
     /// The side effect may happen from now on. Write-once, and it marks every ancestor too:
     /// a parent's effect happened through its child.
     pub(crate) fn mark_sent(&self) {
+        self.core.state.mark_sent(EpochMillis::now());
+    }
+
+    /// Marks a read-classified operation as having dispatched a browser write (such as lazily
+    /// loading an unloaded Default profile), so cancellation/timeout accounts effects accurately.
+    #[cfg(feature = "hosted-run")]
+    pub(crate) fn mark_side_effect_sent(&self) {
+        self.core.state.mark_side_effect();
         self.core.state.mark_sent(EpochMillis::now());
     }
 
@@ -477,6 +487,7 @@ impl OpState {
             parent,
             abort,
             sent_at: OnceLock::new(),
+            side_effect: AtomicBool::new(false),
             main_world: AtomicBool::new(false),
             frames_incomplete: AtomicBool::new(false),
             refusal: Mutex::new(None),
@@ -510,6 +521,11 @@ impl OpState {
     /// When the op, or one of its children, marked itself sent.
     pub(super) fn sent_at(&self) -> Option<EpochMillis> {
         self.sent_at.get().copied()
+    }
+
+    /// Whether a read op upgraded to a browser write.
+    pub(super) fn has_side_effect(&self) -> bool {
+        self.side_effect.load(Ordering::Acquire)
     }
 
     /// Whether the op marked itself main-world ([`OpCtx::mark_main_world`]).
@@ -549,6 +565,15 @@ impl OpState {
         let mut op = Some(self);
         while let Some(state) = op {
             let _ = state.sent_at.set(at);
+            op = state.parent.as_deref();
+        }
+    }
+
+    #[cfg(feature = "hosted-run")]
+    fn mark_side_effect(&self) {
+        let mut op = Some(self);
+        while let Some(state) = op {
+            state.side_effect.store(true, Ordering::Release);
             op = state.parent.as_deref();
         }
     }

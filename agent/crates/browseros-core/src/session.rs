@@ -66,6 +66,8 @@ pub struct BrowserSession {
     observers: Mutex<HashMap<PageId, Arc<Observer>>>,
     /// Per-profile single-flight gate for lazy normal-window creation across concurrent views.
     profile_window_locks: std::sync::Mutex<HashMap<crate::BrowserProfileId, Arc<Mutex<()>>>>,
+    /// Per-profile single-flight gate for deferred Default loading across concurrent views.
+    profile_load_locks: std::sync::Mutex<HashMap<crate::BrowserProfileId, Arc<Mutex<()>>>>,
     /// Retained ordinary normal window per profile so focus changes do not bounce placement.
     profile_placements: std::sync::Mutex<HashMap<crate::BrowserProfileId, RetainedProfilePlacement>>,
 }
@@ -181,6 +183,7 @@ impl BrowserSession {
             frames,
             observers: Mutex::new(HashMap::new()),
             profile_window_locks: std::sync::Mutex::new(HashMap::new()),
+            profile_load_locks: std::sync::Mutex::new(HashMap::new()),
             profile_placements: std::sync::Mutex::new(HashMap::new()),
         }
     }
@@ -192,6 +195,18 @@ impl BrowserSession {
     ) -> Arc<Mutex<()>> {
         let mut locks = self
             .profile_window_locks
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        locks
+            .entry(profile.clone())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    /// Returns the shared single-flight lock for deferred Default loading of `profile`.
+    pub(crate) fn profile_load_lock(&self, profile: &crate::BrowserProfileId) -> Arc<Mutex<()>> {
+        let mut locks = self
+            .profile_load_locks
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         locks

@@ -96,6 +96,9 @@ pub struct TabGroup {
     /// Borrowed groups are never closed by retained-task cleanup.
     pub borrowed: bool,
     pub(crate) scope: Option<ScopedGroupKey>,
+    /// Native profile that actually owns this group's window/tabs, retained even when first-claim
+    /// grouping ran through an unbound view so profile-scoped naming never crosses profiles.
+    pub(crate) profile_id: Option<BrowserProfileId>,
 }
 
 /// Desired browser group-title state. `Pending` survives disconnects until the
@@ -124,6 +127,13 @@ impl TitleSync {
 }
 
 impl TabGroup {
+    pub(crate) fn effective_profile_id(&self) -> Option<&BrowserProfileId> {
+        self.scope
+            .as_ref()
+            .and_then(|scope| scope.browser_profile_id.as_ref())
+            .or(self.profile_id.as_ref())
+    }
+
     fn is_empty(&self) -> bool {
         self.group_ref.is_none()
             && self.color.is_none()
@@ -533,19 +543,78 @@ impl PageOwnership {
         })
     }
 
-    /// Records the authoritative title before any best-effort browser update.
+    /// Records the authoritative title before any best-effort browser update for unbound/legacy
+    /// groups without a saved profile identity.
     pub async fn set_desired_group_title(&self, convo_id: ConvoId, title: String) {
-        self.update_group(&convo_id, |group| {
-            group.title = if group.group_ref.is_some() {
-                TitleSync::Pending(title.clone())
-            } else {
-                TitleSync::Synced(title.clone())
-            };
-        })
-        .await;
+        let is_unbound =
+            |group: &TabGroup| !group.borrowed && group.effective_profile_id().is_none();
         let mut inner = self.inner.write().await;
-        if let Some(convo) = inner.convos.get_mut(&convo_id) {
-            for group in convo.retained_groups.values_mut() {
+        let convo = inner.convos.entry(convo_id).or_default();
+        match convo.group.as_mut() {
+            Some(group) if group.group_ref.is_some() => {
+                if is_unbound(group) {
+                    group.title = TitleSync::Pending(title.clone());
+                }
+            }
+            Some(group) => {
+                group.title = TitleSync::Synced(title.clone());
+            }
+            None => {
+                convo.group = Some(TabGroup {
+                    title: TitleSync::Synced(title.clone()),
+                    ..TabGroup::default()
+                });
+            }
+        }
+        for group in convo.retained_groups.values_mut() {
+            if is_unbound(group) {
+                group.title = TitleSync::Pending(title.clone());
+            }
+        }
+    }
+
+    /// Records the authoritative title only for non-borrowed native groups admitted by
+    /// `profile_id` and `pinned_window`, so another profile's retained groups stay untouched
+    /// and never receive an out-of-scope pending rename on a later sync.
+    pub(crate) async fn set_desired_group_title_in_scope(
+        &self,
+        convo_id: ConvoId,
+        title: String,
+        profile_id: &BrowserProfileId,
+        pinned_window: Option<WindowId>,
+    ) {
+        let matches = |group: &TabGroup| {
+            !group.borrowed
+                && group.effective_profile_id() == Some(profile_id)
+                && pinned_window.is_none_or(|pin| {
+                    group
+                        .scope
+                        .as_ref()
+                        .map(|scope| scope.window_id)
+                        .or(group.window_id)
+                        == Some(pin)
+                })
+        };
+        let mut inner = self.inner.write().await;
+        let convo = inner.convos.entry(convo_id).or_default();
+        match convo.group.as_mut() {
+            Some(group) if group.group_ref.is_some() => {
+                if matches(group) {
+                    group.title = TitleSync::Pending(title.clone());
+                }
+            }
+            Some(group) => {
+                group.title = TitleSync::Synced(title.clone());
+            }
+            None => {
+                convo.group = Some(TabGroup {
+                    title: TitleSync::Synced(title.clone()),
+                    ..TabGroup::default()
+                });
+            }
+        }
+        for group in convo.retained_groups.values_mut() {
+            if matches(group) {
                 group.title = TitleSync::Pending(title.clone());
             }
         }

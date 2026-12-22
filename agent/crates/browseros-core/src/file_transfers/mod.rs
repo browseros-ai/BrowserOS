@@ -54,10 +54,13 @@ impl FileTransfers {
     /// Observe without changing Chrome's destination or collision handling. Enabling events
     /// is connection/context setup, serialized across callers rather than toggled per click.
     async fn enable_downloads(&self) -> Result<(), CoreError> {
-        let scope = self.view.scope()?;
+        let scope = self.view.effective_scope()?;
         let key = (
-            scope.map_or(self.state.epoch(), |scope| scope.connection_epoch),
             scope
+                .as_ref()
+                .map_or(self.state.epoch(), |scope| scope.connection_epoch),
+            scope
+                .as_ref()
                 .and_then(|scope| scope.context_id.as_ref())
                 .map(|id| id.as_str().to_owned()),
         );

@@ -183,11 +183,10 @@ impl BrowserLink {
                     .get()
                     .filter(|session| session.is_connected())?;
                 let initial_epoch = session.connection().connection_epoch();
-                let view = BrowserView::capture_withholding(
+                let view = BrowserView::capture_deferred_default(
                     Arc::clone(session),
                     binding.clone(),
                     None,
-                    false,
                     withheld,
                 )
                 .await

@@ -4,7 +4,7 @@ use std::fmt;
 use std::sync::{Arc, OnceLock};
 
 use browseros_cdp::CdpError;
-use browseros_core::{BrowserView, CoreError, TabId};
+use browseros_core::{BrowserProfileId, BrowserView, CoreError, LoadProfileOutcome, TabId};
 use futures_util::future::BoxFuture;
 use neo_trace::{Effect, OperationId, OperationKind, TaskId};
 use serde::Deserialize;
@@ -459,7 +459,38 @@ impl HostReservation<'_> {
             answer
         };
         self.mark_sent()?;
+        let loads_default = !self.operation.method.writes
+            && method == "History.getRecent"
+            && self.view().needs_default_load();
+        if loads_default {
+            op.mark_side_effect_sent();
+        }
         self.operation.op.race_answer(send).await.map_err(HostError)
+    }
+
+    /// Validates and loads `id`, marking the operation sent only after final catalog validation
+    /// and racing the send with the run's stop so transport failures preserve ambiguity.
+    pub async fn load_profile(
+        &self,
+        id: &BrowserProfileId,
+    ) -> Result<Result<LoadProfileOutcome, CoreError>, HostError> {
+        let op = self.operation.op;
+        let prepare = self.view().prepare_load_profile(id);
+        let prepared = op.race_classified(prepare).await.map_err(HostError)?;
+        let send = match prepared {
+            Ok(send) => send,
+            Err(error) => return Ok(Err(error)),
+        };
+        self.mark_sent()?;
+        let method_name = self.operation.method.name;
+        let send = async move {
+            let mut answer = send.await;
+            if let Err(CoreError::Cdp(CdpError::Timeout { method })) = &mut answer {
+                method_name.clone_into(method);
+            }
+            answer
+        };
+        op.race_answer(send).await.map_err(HostError)
     }
 
     /// Join a newly created tab to the task selected when the operation began.

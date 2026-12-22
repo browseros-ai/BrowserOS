@@ -100,22 +100,12 @@ async fn execute(
     flow: Option<super::host::FlowRun>,
 ) -> ExecutedRun {
     let state = &actions.state;
-    let host = std::sync::Arc::new(super::host::RunHost::new(
-        actions.clone(),
-        started,
-        cancel.clone(),
-        flow,
-    ));
     let journal_enabled = state.ultrafast_enabled();
     let began = Instant::now();
     let created_at = crate::clock::now_epoch_ms();
     let input = Value::Object(args.clone());
     let input_tokens = estimate_tool_input_tokens("run", &input);
-    let binding = match state
-        .targets
-        .binding_for_execution(started.session.id())
-        .await
-    {
+    let binding = match actions.resolve_target(started.session.id()).await {
         Ok(binding) => binding,
         Err(error) => {
             return ExecutedRun {
@@ -126,6 +116,12 @@ async fn execute(
             };
         }
     };
+    let host = std::sync::Arc::new(super::host::RunHost::new(
+        actions.with_frozen_target(binding.clone()),
+        started,
+        cancel.clone(),
+        flow,
+    ));
     let call = RunCall {
         host: Some(host.clone()),
         args,
@@ -140,7 +136,7 @@ async fn execute(
             "client": started.session.client_name(),
         }),
         withheld: state.withheld_features(),
-        target: neo_server::hosted::RunTarget::Scoped(binding),
+        target: neo_server::hosted::RunTarget::Scoped(binding.clone()),
     };
     let mut window_note = None;
     let outcome = tokio::select! {
@@ -181,7 +177,7 @@ async fn execute(
             }),
         };
         notes = after_run::tabs::apply(state, started, &operations, created_at).await;
-        notes.extend(after_run::naming::apply(state, started, outcome).await);
+        notes.extend(after_run::naming::apply(state, started, outcome, binding.as_ref()).await);
     }
     host.collect(&mut operations);
     let mut pending_steps =

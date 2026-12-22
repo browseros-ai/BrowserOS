@@ -181,13 +181,16 @@ async fn new_page(
     // Default profile, closed strict pin, or withheld profile choice reports delivery=not_sent.
     if let Some(captured) = scope
         .view()
-        .scope()
+        .active_scope()
         .map_err(|error| scope.core_error(&CoreError::Target(error)))?
         && captured.context_id.is_none()
+        && !scope.view().needs_default_load()
     {
-        return Err(scope.core_error(&CoreError::Target(
-            TargetError::ProfileNotLoaded(captured.profile.browser_profile_id.clone()),
-        )));
+        return Err(
+            scope.core_error(&CoreError::Target(TargetError::ProfileNotLoaded(
+                captured.profile.browser_profile_id.clone(),
+            ))),
+        );
     }
     // The list of tabs open at the instance's start must be read before this tab
     // exists, or a newPage right after `Playwright::new` lands in that list and its

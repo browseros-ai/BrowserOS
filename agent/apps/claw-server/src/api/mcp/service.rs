@@ -5,7 +5,7 @@ use crate::{
             ToolCall, ToolIdentity, dispatch_tool_call, linked_cancel_token,
             operator_cancellation_result,
         },
-        effects::tab_groups::apply_agent_tab_group_title,
+        effects::tab_groups::apply_agent_tab_group_title_in_scope,
         hosted,
         naming::{SESSION_NAME_INPUT_MAX_LEN, normalize_small_name, session_group_title},
         observers::audit::{LocalToolDispatch, record_local_tool_dispatch},
@@ -241,11 +241,21 @@ impl HostGates {
     }
 }
 
+/// Where a nested action gets its profile target: top-level MCP calls read the session's
+/// saved binding, while nested flows and handoffs stay frozen to their active outer run.
+#[derive(Clone, Default)]
+enum ExecutionTarget {
+    #[default]
+    LiveSession,
+    Frozen(Option<browseros_core::target::TargetBinding>),
+}
+
 /// The page actions shared by the catalog and SDK. A run can hold these resources
 /// without retaining the MCP connection, its lifecycle or its session resolver.
 #[derive(Clone)]
 struct PageActions {
     sdk_task: Option<crate::services::neo::TaskKey>,
+    execution_target: ExecutionTarget,
     state: AppState,
     catalog: Arc<Vec<ToolDef>>,
     output_files: OutputFileAccess,
@@ -253,6 +263,24 @@ struct PageActions {
 }
 
 impl PageActions {
+    async fn resolve_target(
+        &self,
+        session_id: &SessionId,
+    ) -> AppResult<Option<browseros_core::target::TargetBinding>> {
+        match &self.execution_target {
+            ExecutionTarget::LiveSession => {
+                self.state.targets.binding_for_execution(session_id).await
+            }
+            ExecutionTarget::Frozen(binding) => Ok(binding.clone()),
+        }
+    }
+
+    fn with_frozen_target(&self, binding: Option<browseros_core::target::TargetBinding>) -> Self {
+        Self {
+            execution_target: ExecutionTarget::Frozen(binding),
+            ..self.clone()
+        }
+    }
     async fn open_help(
         &self,
         started: &StartedSession,
@@ -400,6 +428,7 @@ impl ClawMcpService {
     fn page_actions(&self) -> PageActions {
         PageActions {
             sdk_task: None,
+            execution_target: ExecutionTarget::LiveSession,
             state: self.state.clone(),
             catalog: self.catalog.clone(),
             output_files: self.output_files.clone(),
@@ -500,11 +529,14 @@ impl ClawMcpService {
         }
         started.session.rename(label).await;
         let browser = self.state.browser.session().await;
-        apply_agent_tab_group_title(
+        let binding = self.state.targets.get(started.session.id()).await;
+        apply_agent_tab_group_title_in_scope(
             browser.as_ref(),
             &self.state.sessions.ownership(),
             started.session.convo_id(),
             started.session.as_ref(),
+            binding.as_ref(),
+            self.state.withheld_features(),
             started.session.child_token(),
         )
         .await;
@@ -585,11 +617,14 @@ impl ClawMcpService {
             warn!(error = %error, "failed to store task summary");
         }
         let browser = self.state.browser.session().await;
-        apply_agent_tab_group_title(
+        let binding = self.state.targets.get(started.session.id()).await;
+        apply_agent_tab_group_title_in_scope(
             browser.as_ref(),
             &self.state.sessions.ownership(),
             started.session.convo_id(),
             started.session.as_ref(),
+            binding.as_ref(),
+            self.state.withheld_features(),
             started.session.child_token(),
         )
         .await;

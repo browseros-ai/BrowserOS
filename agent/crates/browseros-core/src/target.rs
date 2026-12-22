@@ -133,6 +133,13 @@ pub struct BrowserView {
     /// Allows a windowless, loaded explicit profile capture without a window pin to create one
     /// inactive normal window lazily on first tab creation. Off by default for legacy callers.
     lazy_explicit_window: bool,
+    /// Loaded Default scope published once a deferred Default capture loads on first browser
+    /// operation. Shared across clones of the same view so every operation in the run reuses
+    /// the same frozen live context.
+    resolved_default: Arc<std::sync::RwLock<Option<CapturedScope>>>,
+    /// Allows an unloaded Default capture to load lazily on first browser operation that needs
+    /// a live context. Explicit unloaded bindings never auto-load.
+    lazy_default_load: bool,
     /// Hosted viewport modes; `None` keeps every page's geometry as it is.
     viewports: Option<Arc<crate::viewport::Viewports>>,
     /// Features the host withholds for this call (a plan limit). Every gate reads them through
@@ -315,6 +322,13 @@ fn default_capture_error(error: CoreError) -> TargetError {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DefaultLoadPolicy {
+    Eager,
+    Never,
+    Deferred,
+}
+
 impl BrowserView {
     /// Admits one call. Precedence: an explicit saved binding, then (with no binding) the
     /// browser's original Default profile; both run through the same scoped execution. Natives
@@ -329,7 +343,7 @@ impl BrowserView {
             session,
             binding,
             unbound_default_window,
-            true,
+            DefaultLoadPolicy::Eager,
             crate::WithheldFeatures::none(),
         )
         .await
@@ -346,11 +360,30 @@ impl BrowserView {
         manages_target: bool,
         withheld: crate::WithheldFeatures,
     ) -> Self {
+        let policy = if manages_target {
+            DefaultLoadPolicy::Never
+        } else {
+            DefaultLoadPolicy::Eager
+        };
+        Self::capture_with(session, binding, unbound_default_window, policy, withheld).await
+    }
+    /// Captures a run view without eagerly loading an unloaded Default profile.
+    ///
+    /// Profile management (discovery, inspection, selection, and loading) runs with zero side
+    /// effects on an unloaded Default. Ordinary Default browser operations lazily load the
+    /// frozen Default profile on first use, serialized per profile on the session, while
+    /// explicit unloaded bindings keep strict refusal.
+    pub async fn capture_deferred_default(
+        session: Arc<BrowserSession>,
+        binding: Option<TargetBinding>,
+        unbound_default_window: Option<WindowId>,
+        withheld: crate::WithheldFeatures,
+    ) -> Self {
         Self::capture_with(
             session,
             binding,
             unbound_default_window,
-            !manages_target,
+            DefaultLoadPolicy::Deferred,
             withheld,
         )
         .await
@@ -367,7 +400,7 @@ impl BrowserView {
             session,
             binding,
             unbound_default_window,
-            false,
+            DefaultLoadPolicy::Never,
             crate::WithheldFeatures::none(),
         )
         .await
@@ -376,7 +409,7 @@ impl BrowserView {
         session: Arc<BrowserSession>,
         binding: Option<TargetBinding>,
         unbound_default_window: Option<WindowId>,
-        load_default: bool,
+        load_policy: DefaultLoadPolicy,
         withheld: crate::WithheldFeatures,
     ) -> Self {
         let mut view = Self::unbound(session, unbound_default_window);
@@ -422,8 +455,16 @@ impl BrowserView {
             }
             None => {
                 view.source = Some(TargetSource::Default);
-                match view.capture_default(load_default).await {
-                    Ok(scope) => (Some(scope.binding.clone()), Ok(Some(scope))),
+                let eager_load = load_policy == DefaultLoadPolicy::Eager;
+                let retain = load_policy != DefaultLoadPolicy::Never;
+                match view.capture_default(eager_load, retain).await {
+                    Ok(scope) => {
+                        if load_policy == DefaultLoadPolicy::Deferred && scope.context_id.is_none()
+                        {
+                            view.lazy_default_load = true;
+                        }
+                        (Some(scope.binding.clone()), Ok(Some(scope)))
+                    }
                     // No silent fallback to the focused window or another profile: ordinary
                     // calls fail admission, while profile management stays usable.
                     Err(err) => (None, Err(default_capture_error(err))),
@@ -432,14 +473,20 @@ impl BrowserView {
         };
         view.capture = capture;
         view.binding = binding;
-        let scope = view.scope().ok().flatten().cloned();
+        let initial_scope = view.scope().ok().flatten().cloned();
+        let resolved_default = view.resolved_default.clone();
         let pages = view.session.pages.clone();
         let connection = view.session.connection();
         let windows = view.signal_windows.clone();
         view.signals = PageSignals::scoped(
             &view.session.page_signals,
             Arc::new(move |page| {
-                let Some(scope) = &scope else {
+                let scope = resolved_default
+                    .read()
+                    .ok()
+                    .and_then(|guard| guard.clone())
+                    .or_else(|| initial_scope.clone());
+                let Some(scope) = scope else {
                     return false;
                 };
                 connection.is_connected()
@@ -447,7 +494,7 @@ impl BrowserView {
                     && windows
                         .read()
                         .ok()
-                        .is_some_and(|windows| pages.admitted_cached(page, scope, &windows))
+                        .is_some_and(|windows| pages.admitted_cached(page, &scope, &windows))
             }),
         );
         if view.scope().ok().flatten().is_some() {
@@ -463,6 +510,8 @@ impl BrowserView {
             creation_receipts: Arc::new(std::sync::RwLock::new(HashMap::new())),
             default_window: Arc::new(tokio::sync::Mutex::new(None)),
             lazy_explicit_window: false,
+            resolved_default: Arc::new(std::sync::RwLock::new(None)),
+            lazy_default_load: false,
             viewports: None,
             signals: session.page_signals.clone(),
             signal_windows: Arc::new(std::sync::RwLock::new(BTreeSet::new())),
@@ -601,6 +650,121 @@ impl BrowserView {
             .map(Option::as_ref)
             .map_err(Clone::clone)
     }
+    /// Returns the active scope for this view, including a deferred Default profile once loaded
+    /// during this run.
+    pub fn active_scope(&self) -> Result<Option<CapturedScope>, TargetError> {
+        self.effective_scope()
+    }
+    /// Internal helper returning the active scope (including a deferred Default once loaded).
+    pub(crate) fn effective_scope(&self) -> Result<Option<CapturedScope>, TargetError> {
+        match &self.capture {
+            Err(error) => Err(error.clone()),
+            Ok(None) => Ok(None),
+            Ok(Some(initial)) => {
+                if initial.context_id.is_none()
+                    && self.lazy_default_load
+                    && let Some(loaded) = self
+                        .resolved_default
+                        .read()
+                        .ok()
+                        .and_then(|guard| guard.clone())
+                {
+                    return Ok(Some(loaded));
+                }
+                Ok(Some(initial.clone()))
+            }
+        }
+    }
+    /// Whether this view deferred loading an unloaded Default profile until the first browser
+    /// operation that requires a live context. Explicit unloaded bindings always return `false`.
+    #[must_use]
+    pub fn needs_default_load(&self) -> bool {
+        self.lazy_default_load
+            && matches!(
+                self.effective_scope(),
+                Ok(Some(scope))
+                    if scope.source == TargetSource::Default && scope.context_id.is_none()
+            )
+    }
+    /// The effective placement window for this view, including a window opened lazily during
+    /// this run for a windowless profile.
+    pub async fn placement_window(&self) -> Option<WindowId> {
+        let scope = self.effective_scope().ok().flatten()?;
+        if let Some(window) = scope.placement_window {
+            return Some(window);
+        }
+        *self.default_window.lock().await
+    }
+    /// Lazily loads a deferred unloaded Default profile on first browser operation that needs
+    /// a live browser context. Serialized per profile on the session; preserves the frozen
+    /// Default handle, directory, and connection epoch. Explicit unloaded bindings are untouched.
+    pub async fn ensure_default_loaded(&self) -> Result<(), CoreError> {
+        if !self.needs_default_load() {
+            return Ok(());
+        }
+        let Some(initial) = self.scope()? else {
+            return Ok(());
+        };
+        let profile_lock = self
+            .session
+            .profile_load_lock(&initial.profile.browser_profile_id);
+        let _profile_guard = profile_lock.lock().await;
+        if self
+            .resolved_default
+            .read()
+            .ok()
+            .is_some_and(|guard| guard.is_some())
+        {
+            return Ok(());
+        }
+        self.check_epoch(initial)?;
+        let guard = crate::connection::EpochGuard {
+            expected: initial.connection_epoch,
+            invalidated: initial.gone(),
+        };
+        let mut catalog = self.read_catalog(&guard).await?;
+        let profile = catalog
+            .iter()
+            .find(|profile| {
+                profile.browser_profile_id == initial.profile.browser_profile_id
+                    && profile.directory == initial.binding.intent.directory
+            })
+            .cloned()
+            .ok_or_else(|| initial.gone())?;
+        if !profile.loaded || profile.browser_context_id.is_none() {
+            crate::ProtocolSession::root(self.session.connection())
+                .with_epoch_guard(Some(guard.clone()))
+                .send_value(
+                    "Browser.loadProfile",
+                    json!({"browserProfileId": initial.profile.browser_profile_id.as_str()}),
+                )
+                .await
+                .map_err(|err| match err {
+                    CoreError::Cdp(CdpError::Protocol { .. }) => {
+                        TargetError::DefaultProfileUnavailable(format!(
+                            "loading the Default profile failed: {err}"
+                        ))
+                        .into()
+                    }
+                    other => other,
+                })?;
+            catalog = self.read_catalog(&guard).await?;
+        }
+        let loaded = self
+            .scope_in_catalog(catalog, &initial.binding, TargetSource::Default, guard, true)
+            .await?;
+        if loaded.context_id.is_none() {
+            return Err(TargetError::DefaultProfileUnavailable(
+                "loading the Default profile returned no live browser context".into(),
+            )
+            .into());
+        }
+        if let Ok(mut slot) = self.resolved_default.write() {
+            *slot = Some(loaded);
+        }
+        let _ = self.validate_live().await;
+        Ok(())
+    }
     pub fn admission_error(&self) -> Option<&TargetError> {
         self.capture.as_ref().err()
     }
@@ -637,9 +801,9 @@ impl BrowserView {
         if created.window_id.is_none() {
             return Err(TargetError::PageOutOfScope(created.page_id.clone()).into());
         }
-        if let Some(scope) = self.scope()? {
+        if let Some(scope) = self.effective_scope()? {
             scope.context()?;
-            self.check_epoch(scope)?;
+            self.check_epoch(&scope)?;
             if created.browser_profile_id.as_ref() != Some(&scope.profile.browser_profile_id)
                 || created.live_browser_context_id != scope.context_id
                 || scope
@@ -702,7 +866,7 @@ impl BrowserView {
     }
 
     pub(super) fn epoch_guard(&self) -> Result<Option<crate::connection::EpochGuard>, CoreError> {
-        if let Some(scope) = self.scope()? {
+        if let Some(scope) = self.effective_scope()? {
             return Ok(Some(crate::connection::EpochGuard {
                 expected: scope.connection_epoch,
                 invalidated: scope.gone(),
@@ -772,36 +936,54 @@ impl BrowserView {
             .map_err(native_missing)?;
         Ok(decode::<Reply>(value)?.profiles)
     }
-    pub async fn load_profile(
+    /// Validates `id` against the live profile catalog and returns the send future for
+    /// `Browser.loadProfile`. Hosts finish validation before recording a write as sent so a
+    /// vanished profile reports `not_sent` while transport errors preserve ambiguity.
+    pub async fn prepare_load_profile(
         &self,
         id: &BrowserProfileId,
-    ) -> Result<LoadProfileOutcome, CoreError> {
+    ) -> Result<impl Future<Output = Result<LoadProfileOutcome, CoreError>> + Send + '_, CoreError>
+    {
         // Management deliberately ignores the view's capture. A stale view must be recoverable,
         // but loading it does not refresh that already admitted execution into a new context.
         crate::resolve_profile(
             &self.list_profiles().await?,
             &ProfileSelector::Id(id.clone()),
         )?;
-        let value = self
-            .session
-            .cdp(
-                "Browser.loadProfile",
-                json!({"browserProfileId":id.as_str()}),
-                None,
-            )
-            .await
-            .map_err(|err| TargetError::ProfileLoadFailed(err.to_string()))?;
-        let outcome: LoadProfileOutcome = decode(value)?;
-        if outcome.profile.browser_profile_id != *id
-            || !outcome.profile.loaded
-            || outcome.profile.browser_context_id.is_none()
-        {
-            return Err(TargetError::ProfileLoadFailed(
-                "native returned an inconsistent loaded profile".into(),
-            )
-            .into());
-        }
-        Ok(outcome)
+        let session = Arc::clone(&self.session);
+        let expected = id.clone();
+        Ok(async move {
+            let value = session
+                .cdp(
+                    "Browser.loadProfile",
+                    json!({"browserProfileId": expected.as_str()}),
+                    None,
+                )
+                .await
+                .map_err(|err| match err {
+                    CoreError::Cdp(CdpError::Protocol { .. }) => {
+                        TargetError::ProfileLoadFailed(err.to_string()).into()
+                    }
+                    other => other,
+                })?;
+            let outcome: LoadProfileOutcome = decode(value)?;
+            if outcome.profile.browser_profile_id != expected
+                || !outcome.profile.loaded
+                || outcome.profile.browser_context_id.is_none()
+            {
+                return Err(TargetError::ProfileLoadFailed(
+                    "native returned an inconsistent loaded profile".into(),
+                )
+                .into());
+            }
+            Ok(outcome)
+        })
+    }
+    pub async fn load_profile(
+        &self,
+        id: &BrowserProfileId,
+    ) -> Result<LoadProfileOutcome, CoreError> {
+        self.prepare_load_profile(id).await?.await
     }
     async fn read_windows(&self) -> Result<Vec<NativeWindow>, CoreError> {
         self.read_windows_with_epoch(None).await
@@ -919,7 +1101,7 @@ impl BrowserView {
     /// lifetime, so they are never saved: each capture reads the live catalog, loads Default if
     /// needed and allowed (an existing profile only; loading opens no window), and then
     /// captures it like an explicit binding, including placement and the epoch guard.
-    async fn capture_default(&self, load: bool) -> Result<CapturedScope, CoreError> {
+    async fn capture_default(&self, load: bool, retain: bool) -> Result<CapturedScope, CoreError> {
         let epoch = self.session.connection().connection_epoch();
         let guard = crate::connection::EpochGuard {
             expected: epoch,
@@ -962,7 +1144,7 @@ impl BrowserView {
             },
             revision: 0,
         };
-        self.scope_in_catalog(catalog, &binding, TargetSource::Default, guard, load)
+        self.scope_in_catalog(catalog, &binding, TargetSource::Default, guard, retain)
             .await
     }
     async fn scope_in_catalog(
@@ -1067,14 +1249,14 @@ impl BrowserView {
         }
     }
     async fn validate_live(&self) -> Result<Option<LiveScope>, CoreError> {
-        let Some(scope) = self.scope()? else {
+        let Some(scope) = self.effective_scope()? else {
             self.validate_expected_created_page().await?;
             return Ok(None);
         };
         if let Ok(mut windows) = self.signal_windows.write() {
             windows.clear();
         }
-        self.check_epoch(scope)?;
+        self.check_epoch(&scope)?;
         let catalog = self
             .send_at_capture("Browser.getProfiles", json!({}), None)
             .await
@@ -1088,10 +1270,17 @@ impl BrowserView {
             .ok_or_else(|| scope.gone())?;
         // Catalog discovery is an async handoff. A restart invalidates the saved identity
         // even when its returned handle/directory happen to match an unloaded capture.
-        self.check_epoch(scope)?;
+        self.check_epoch(&scope)?;
         // Live identity is never refreshed in place. Even a successful load in this run requires
         // a fresh call to capture the new context; old sessions cannot start using it silently.
-        if current.browser_context_id != scope.context_id || current.loaded != scope.profile.loaded
+        // A deferred Default that has not been loaded by this run yet keeps its unloaded
+        // read-only view even if another run loaded Default concurrently.
+        let deferred_unloaded = self.lazy_default_load
+            && scope.source == TargetSource::Default
+            && scope.context_id.is_none();
+        if !deferred_unloaded
+            && (current.browser_context_id != scope.context_id
+                || current.loaded != scope.profile.loaded)
         {
             // Loading does not remove the saved profile: this call still lacks a captured
             // live context. Preserve that recovery error instead of misclassifying it as gone.
@@ -1110,7 +1299,7 @@ impl BrowserView {
         {
             return Err(TargetError::PinnedWindowClosed(pin).into());
         }
-        self.check_epoch(scope)?;
+        self.check_epoch(&scope)?;
         self.validate_expected_created_page().await?;
         if let Ok(mut signal_windows) = self.signal_windows.write() {
             *signal_windows = windows
@@ -1119,10 +1308,7 @@ impl BrowserView {
                 .map(|window| WindowId(window.info.window_id))
                 .collect();
         }
-        Ok(Some(LiveScope {
-            scope: scope.clone(),
-            windows,
-        }))
+        Ok(Some(LiveScope { scope, windows }))
     }
     fn check_epoch(&self, scope: &CapturedScope) -> Result<(), CoreError> {
         if !self.session.is_connected()
@@ -1442,7 +1628,7 @@ impl BrowserView {
     }
 
     pub async fn active_page(&self) -> Result<Option<PageInfo>, CoreError> {
-        let Some(scope) = self.scope()? else {
+        let Some(scope) = self.effective_scope()? else {
             if self.expected_created_page.is_some() {
                 let result = self.cdp("Browser.getActiveTab", json!({}), None).await?;
                 let target = result["tab"]["targetId"].as_str();
@@ -1456,9 +1642,12 @@ impl BrowserView {
             return self.session.pages.get_active().await;
         };
         scope.context()?;
-        let window = scope.placement_window.ok_or_else(|| {
-            TargetError::NoProfileWindow(scope.profile.browser_profile_id.clone())
-        })?;
+        let window = match scope.placement_window {
+            Some(window) => window,
+            None => (*self.default_window.lock().await).ok_or_else(|| {
+                TargetError::NoProfileWindow(scope.profile.browser_profile_id.clone())
+            })?,
+        };
         let result = self
             .cdp("Browser.getActiveTab", json!({"windowId":window.0}), None)
             .await?;
@@ -1497,7 +1686,10 @@ impl BrowserView {
         if opts.browser_context_id.is_some() {
             self.require(NativeFeature::ProfileTargeting)?;
         }
-        let Some(scope) = self.scope()? else {
+        if self.needs_default_load() {
+            self.ensure_default_loaded().await?;
+        }
+        let Some(scope) = self.effective_scope()? else {
             if self.expected_created_page.is_some() {
                 return Err(cdp_policy::unsupported("Browser.createTab"));
             }
@@ -1524,7 +1716,7 @@ impl BrowserView {
         }
         let window = match opts.window_id.or(scope.placement_window) {
             Some(window) => window,
-            None if self.can_create_profile_window(scope) => self.ensure_profile_window().await?,
+            None if self.can_create_profile_window(&scope) => self.ensure_profile_window().await?,
             None => {
                 return Err(
                     TargetError::NoProfileWindow(scope.profile.browser_profile_id.clone()).into(),
@@ -1644,11 +1836,10 @@ impl BrowserView {
     /// instead of spawning duplicate windows.
     pub(super) async fn ensure_profile_window(&self) -> Result<WindowId, CoreError> {
         let profile_id = self
-            .scope()?
+            .effective_scope()?
             .ok_or_else(|| cdp_policy::unsupported("Browser.createWindow"))?
             .profile
-            .browser_profile_id
-            .clone();
+            .browser_profile_id;
         let profile_lock = self.session.profile_window_lock(&profile_id);
         let _profile_guard = profile_lock.lock().await;
         let mut opened = self.default_window.lock().await;
@@ -1679,7 +1870,7 @@ impl BrowserView {
             .as_i64()
             .map(WindowId)
             .ok_or_else(|| cdp_policy::unsupported("Browser.createWindow"))?;
-        if let Ok(Some(scope)) = self.scope()
+        if let Ok(Some(scope)) = self.effective_scope()
             && let Some(context_id) = scope.context_id.as_ref()
         {
             self.session.retain_profile_placement(

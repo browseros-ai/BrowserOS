@@ -728,9 +728,7 @@ mod tests {
                 ErrorCode::TargetClosed,
             ),
             (
-                CoreError::Target(TargetError::DefaultProfileUnavailable(
-                    "missing".to_owned(),
-                )),
+                CoreError::Target(TargetError::DefaultProfileUnavailable("missing".to_owned())),
                 ErrorCode::Unsupported,
             ),
             (

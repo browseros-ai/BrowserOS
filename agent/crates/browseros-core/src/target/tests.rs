@@ -4498,3 +4498,98 @@ async fn scoped_bulk_close_refuses_foreign_members_before_dispatch() -> TestResu
     assert_eq!(native.calls("Browser.closeWindow").len(), 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn deferred_default_capture_loads_lazily_on_first_work_not_management() -> TestResult {
+    let native = default_native(false, false);
+    let session = BrowserSession::new_with_native(
+        native.clone(),
+        crate::BrowserSessionHooks::default(),
+        current_native(),
+    );
+    let (v1, v2) = tokio::join!(
+        BrowserView::capture_deferred_default(
+            session.clone(),
+            None,
+            None,
+            crate::WithheldFeatures::none(),
+        ),
+        BrowserView::capture_deferred_default(
+            session,
+            None,
+            None,
+            crate::WithheldFeatures::none(),
+        ),
+    );
+    assert!(v1.needs_default_load());
+    assert!(v2.needs_default_load());
+    assert!(native.calls("Browser.loadProfile").is_empty());
+    assert!(!v1.list_profiles().await?.is_empty());
+    assert!(v1.list_pages().await?.pages.is_empty());
+    assert!(v1.list_windows().await?.is_empty());
+    assert!(native.calls("Browser.loadProfile").is_empty());
+
+    // Concurrent first browser work loads Default once and opens one shared window.
+    let (p1, p2) = tokio::join!(
+        v1.new_page("https://one.test/", NewPageOptions::default()),
+        v2.new_page("https://two.test/", NewPageOptions::default()),
+    );
+    let p1 = p1?;
+    let p2 = p2?;
+    assert_eq!(native.calls("Browser.loadProfile").len(), 1);
+    assert_eq!(native.calls("Browser.createWindow").len(), 1);
+    assert_eq!(p1.window_id, p2.window_id);
+    assert!(!v1.needs_default_load());
+    assert_eq!(v1.placement_window().await, p1.window_id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn prepare_load_profile_validates_before_send_and_preserves_transport_errors() -> TestResult {
+    let native = default_native(true, false);
+    let session = BrowserSession::new_with_native(
+        native.clone(),
+        crate::BrowserSessionHooks::default(),
+        current_native(),
+    );
+    let view = BrowserView::capture_deferred_default(
+        session,
+        None,
+        None,
+        crate::WithheldFeatures::none(),
+    )
+    .await;
+    let missing = view
+        .prepare_load_profile(&BrowserProfileId("absent".into()))
+        .await
+        .err()
+        .ok_or("missing profile should fail before returning send")?;
+    code(missing, "profile_not_found");
+    assert!(native.calls("Browser.loadProfile").is_empty());
+
+    // Add an unloaded profile, validate it, then remove it before polling the send future so
+    // the mock emits a non-Protocol transport error (`CdpError::SessionGone`).
+    native.lock().profiles.push(json!({
+        "browserProfileId": "ops",
+        "name": "Ops",
+        "directory": "Profile 3",
+        "loaded": false,
+    }));
+    let send = view
+        .prepare_load_profile(&BrowserProfileId("ops".into()))
+        .await?;
+    assert!(native.calls("Browser.loadProfile").is_empty());
+    native
+        .lock()
+        .profiles
+        .retain(|profile| profile["browserProfileId"] != "ops");
+    let err = send
+        .await
+        .err()
+        .ok_or("transport error during load should fail")?;
+    assert!(
+        matches!(err, CoreError::Cdp(CdpError::SessionGone)),
+        "expected raw transport error for ambiguity, got {err:?}"
+    );
+    Ok(())
+}
