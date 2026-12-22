@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from ...core.products import get_product_descriptor
+from ...lib.r2 import require_https_release_url
 from ...lib.utils import log_error, log_info
 from .spec import (
     CDN_BASE_URL,
@@ -135,6 +136,7 @@ def render_browser_appcast(
             "sparkle_length/size — refusing to ship length=\"0\" to clients"
         )
 
+    require_https_release_url(artifact.get("url"))
     product = get_product_descriptor(spec.product)
     os_attr = '\n    sparkle:os="windows"' if spec.platform == "win" else ""
     footer = (

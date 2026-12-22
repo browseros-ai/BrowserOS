@@ -4,17 +4,29 @@
 import unittest
 import tempfile
 import hashlib
+import io
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from bos_build.core.context import ArtifactRegistry
+from bos_build.core.context import Context
+from bos_build.core.planner import preflight
+from bos_build.core.products import get_product_descriptor
+from bos_build.core.resume import (
+    ResumeState,
+    validate_resume_before_execution,
+    write_step_checkpoint,
+)
+from bos_build.lib.env import EnvConfig
 from bos_build.release.prepared_resources import PreparedResourcesManifest
 from bos_build.steps.package.evidence import record_package_evidence
 from bos_build.steps.package.linux_packaging import LinuxPackagingError
+from bos_build.steps.sign.sparkle import SparkleSignModule
 from bos_build.steps.storage.upload import (
     _get_artifact_key,
+    UploadModule,
     generate_release_json,
     merge_release_metadata,
     upload_release_artifacts,
@@ -30,44 +42,347 @@ def _upload_ctx(
     dist_dir: Path,
     *,
     product_id: str = "browseros",
-    display_name: str = "BrowserOS",
-    artifact_prefix: str = "BrowserOS",
-) -> SimpleNamespace:
-    return SimpleNamespace(
-        env=SimpleNamespace(
-            onboarding_resource_version=None,
-            browserclaw_server_resource_version=None,
-            browseros_server_resource_version=None,
-            bundled_product_extension_version=None,
-            r2_bucket="browseros",
-            r2_cdn_base_url="https://cdn.browseros.com",
-            has_r2_config=lambda: True,
-        ),
-        artifact_registry=ArtifactRegistry(),
-        product=SimpleNamespace(
-            id=product_id,
-            display_name=display_name,
-            artifact_prefix=artifact_prefix,
-        ),
-        architecture="x64",
-        resource_mode="published",
+    architecture: str = "x64",
+) -> Context:
+    ctx = Context(
+        artifact_only=True,
+        product=get_product_descriptor(product_id),
+        architecture=architecture,
+        semantic_version="1.2.3",
+        browseros_version_parts=(1, 2, 3, 0),
         patches_sha="c" * 40,
-        verified_patches_sha=lambda: "c" * 40,
-        chromium_version="136.0.0.0",
-        browseros_chromium_version="136.0.0.0.1",
-        get_dist_dir=lambda: dist_dir,
-        get_semantic_version=lambda: "1.2.3",
-        get_artifact_name=lambda kind: (
-            f"{artifact_prefix}_v1.2.3_x64.AppImage"
-            if kind == "appimage"
-            else f"{artifact_prefix}_v1.2.3_amd64.deb"
-        ),
-        get_sparkle_version=lambda: "10000.1.2.3",
-        get_release_path=lambda platform: (f"releases/{product_id}/1.2.3/{platform}/"),
     )
+    ctx.verified_patches_sha = lambda: ctx.patches_sha
+    ctx.get_dist_dir = lambda: dist_dir
+    return ctx
+
+
+class _ReleaseStore:
+    exceptions = SimpleNamespace(NoSuchKey=KeyError)
+
+    def __init__(self):
+        self.objects = {}
+        self.writes = []
+        self.race_key = ""
+
+    def list_objects_v2(self, *, Bucket, Prefix, MaxKeys):
+        keys = [k for k in self.objects if k.startswith(Prefix)][:MaxKeys]
+        return {"KeyCount": len(keys), "Contents": [{"Key": k} for k in keys]}
+
+    def get_object(self, *, Bucket, Key):
+        return {"Body": io.BytesIO(self.objects[Key]), "ETag": "existing"}
+
+    def upload_file(self, path, bucket, key):
+        self.put_object(Bucket=bucket, Key=key, Body=Path(path).read_bytes())
+
+    def put_object(self, *, Bucket, Key, Body, IfNoneMatch=None, **kwargs):
+        self.writes.append((Key, IfNoneMatch))
+        if Key == self.race_key:
+            self.objects[Key] = b"other writer"
+        if IfNoneMatch == "*" and Key in self.objects:
+            raise RuntimeError("Precondition failed")
+        self.objects[Key] = Body if isinstance(Body, bytes) else Body.read()
+
+
+class MacOSStagingTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.store = _ReleaseStore()
+        self.enterContext(
+            mock.patch.dict(
+                os.environ,
+                {
+                    "BROWSEROS_SERVER_RESOURCE_VERSION": "0.0.168",
+                    "BUNDLED_PRODUCT_EXTENSION_VERSION": "0.0.161.0",
+                    "ONBOARDING_RESOURCE_VERSION": "0.0.2",
+                },
+                clear=True,
+            )
+        )
+        self.enterContext(
+            mock.patch.object(EnvConfig, "has_r2_config", return_value=True)
+        )
+        self.enterContext(
+            mock.patch("bos_build.steps.storage.upload.IS_MACOS", lambda: True)
+        )
+        self.enterContext(
+            mock.patch(
+                "bos_build.steps.storage.upload.get_r2_client", return_value=self.store
+            )
+        )
+        self.enterContext(
+            mock.patch("bos_build.lib.r2.get_r2_client", return_value=self.store)
+        )
+        self.ctx = _upload_ctx(self.root, architecture="universal")
+        self.prefix = "releases/browseros/1.2.3/macos/"
+        self.signatures = {}
+        for arch in ("arm64", "x64", "universal"):
+            path = self.root / f"BrowserOS_v1.2.3_{arch}.dmg"
+            path.write_bytes(arch.encode())
+            record_package_evidence(self.ctx, path)
+            self.signatures[path.name] = ("signature", len(arch))
+        self.ctx.artifact_registry.add("sparkle_signatures", self.signatures)
+
+    def test_stages_only_fresh_objects_and_one_complete_https_receipt_last(self):
+        self.store.objects["releases/browserclaw/1.2.3/macos/release.json"] = b"neo"
+        self.store.objects["releases/browseros/1.2.3/linux/release.json"] = b"sibling"
+        preflight(["upload"], ctx=self.ctx)
+        self.assertFalse(self.store.writes)
+        UploadModule().execute(self.ctx)
+        self.assertEqual(
+            self.store.writes,
+            [
+                (self.prefix + name, "*")
+                for name in [*sorted(self.signatures), "release.json"]
+            ],
+        )
+        release = json.loads(self.store.objects[self.prefix + "release.json"])
+        self.assertEqual(release, self.ctx.artifact_registry.get("release_metadata"))
+        self.assertEqual(release["component_versions"]["agent"], "0.0.161.0")
+        self.assertEqual(set(release["artifacts"]), {"arm64", "x64", "universal"})
+        for arch, item in release["artifacts"].items():
+            key = self.prefix + item["filename"]
+            self.assertEqual(item["url"], "https://cdn.browseros.com/" + key)
+            self.assertEqual(self.store.objects[key], arch.encode())
+
+    def _checkpoint_signatures(self, *, legacy=False):
+        steps = ("sparkle_sign", "upload")
+        self.ctx.chromium_src = self.root
+        self.ctx.resume_state = ResumeState(
+            (("universal", steps),), "upload", {}, "candidate", strict=True
+        )
+        signer = SparkleSignModule()
+        if not legacy:
+            with mock.patch(
+                "bos_build.steps.sign.sparkle.sparkle_sign_file",
+                side_effect=lambda path, env: (
+                    hashlib.sha256(path.read_bytes()).hexdigest(),
+                    path.stat().st_size,
+                ),
+            ):
+                signer.execute(self.ctx)
+        write_step_checkpoint(self.ctx, signer, steps)
+
+    def _resume_upload(self, directory):
+        ctx = _upload_ctx(directory, architecture="universal")
+        ctx.chromium_src = self.root
+        ctx.resume_state = self.ctx.resume_state
+        validate_resume_before_execution([(ctx, ("upload",))])
+        UploadModule().execute(ctx)
+
+    def _second_release_dir(self, changed=None):
+        other = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for name in self.signatures:
+            data = (self.root / name).read_bytes()
+            (other / name).write_bytes(data.upper() if name == changed else data)
+            record_package_evidence(self.ctx, other / name)
+        return other
+
+    def test_restored_signatures_accept_original_or_identical_copies(self):
+        self._checkpoint_signatures()
+        for directory in (self.root, self._second_release_dir()):
+            with self.subTest(directory=directory):
+                self.store.objects.clear()
+                self.store.writes.clear()
+                self._resume_upload(directory)
+                self.assertEqual(len(self.store.writes), 4)
+                self.assertEqual(
+                    self.store.writes[-1], (self.prefix + "release.json", "*")
+                )
+                receipt = json.loads(self.store.objects[self.prefix + "release.json"])
+                for item in receipt["artifacts"].values():
+                    self.assertEqual(item["sparkle_signature"], item["sha256"])
+
+    def test_legacy_signatures_without_package_digests_cannot_authorize_upload(self):
+        self._checkpoint_signatures(legacy=True)
+        with self.assertRaisesRegex(ValueError, "Sparkle"):
+            self._resume_upload(self.root)
+        self.assertFalse(self.store.writes)
+        self.assertFalse((self.root / "release.json").exists())
+
+    def test_restored_signatures_reject_repackaged_image_before_deferred_receipt(self):
+        self._checkpoint_signatures()
+        path = self.root / "BrowserOS_v1.2.3_universal.dmg"
+        path.write_bytes(path.read_bytes().upper())
+        record_package_evidence(self.ctx, path)
+        with mock.patch.dict(os.environ, {"BROWSEROS_DEFER_R2_UPLOAD": "1"}):
+            with self.assertRaisesRegex(ValueError, "Sparkle"):
+                self._resume_upload(self.root)
+        self.assertFalse((self.root / "release.json").exists())
+        self.assertFalse(self.store.writes)
+
+    def test_restored_signatures_reject_changed_bytes_with_valid_new_evidence(self):
+        self._checkpoint_signatures()
+        for name in self.signatures:
+            with self.subTest(name=name):
+                self.store.objects.clear()
+                self.store.writes.clear()
+                other = self._second_release_dir(changed=name)
+                original = (self.root / name).read_bytes()
+                self.assertNotEqual((other / name).read_bytes(), original)
+                self.assertEqual((other / name).stat().st_size, len(original))
+                with self.assertRaisesRegex(ValueError, "Sparkle"):
+                    self._resume_upload(other)
+                self.assertFalse(self.store.writes)
+                self.assertFalse((other / "release.json").exists())
+
+    def test_preflight_and_write_both_refuse_occupied_destinations(self):
+        for prefix in (self.prefix, "releases/1.2.3/macos/"):
+            for name in ("release.json", "BrowserOS_v1.2.3_x64.dmg"):
+                with self.subTest(prefix=prefix, name=name):
+                    self.store.objects = {prefix + name: b"preserve"}
+                    with self.assertRaises(ValueError):
+                        preflight(["upload"], ctx=self.ctx)
+                    with self.assertRaises(ValueError):
+                        UploadModule().execute(self.ctx)
+                    self.assertFalse(self.store.writes)
+                    self.assertEqual(self.store.objects, {prefix + name: b"preserve"})
+
+    def test_unavailable_listing_cannot_establish_freshness(self):
+        with mock.patch.object(
+            self.store, "list_objects_v2", side_effect=PermissionError
+        ):
+            with self.assertRaises(ValueError):
+                preflight(["upload"], ctx=self.ctx)
+            self.assertFalse(self.store.writes)
+
+    def test_concurrent_writer_wins_without_replacement(self):
+        for name in ("BrowserOS_v1.2.3_arm64.dmg", "release.json"):
+            with self.subTest(name=name):
+                self.store.objects.clear()
+                self.store.race_key = self.prefix + name
+                with self.assertRaises(RuntimeError):
+                    UploadModule().execute(self.ctx)
+                self.assertEqual(
+                    self.store.objects[self.store.race_key], b"other writer"
+                )
+                self.assertFalse(self.ctx.artifact_registry.has("release_metadata"))
+
+    def test_universal_upload_requires_all_images(self):
+        (self.root / "BrowserOS_v1.2.3_universal.dmg").unlink()
+        with self.assertRaises(ValueError):
+            UploadModule().execute(self.ctx)
+        self.assertFalse(self.store.writes)
+
+    def test_optional_metadata_cannot_collapse_the_universal_receipt(self):
+        metadata = {
+            name: {
+                "sparkle_signature": signature,
+                "sparkle_length": length,
+                "release_key": "arm64",
+            }
+            for name, (signature, length) in self.signatures.items()
+        }
+        upload_release_artifacts(self.ctx, metadata)
+        release = json.loads(self.store.objects[self.prefix + "release.json"])
+        self.assertEqual(set(release["artifacts"]), {"arm64", "x64", "universal"})
+
+    def test_single_arch_upload_rejects_mixed_or_unrequested_signed_images(self):
+        self.ctx.architecture = "arm64"
+        for present in (
+            ("arm64", "x64", "universal"),
+            ("arm64", "universal"),
+            ("arm64", "x64"),
+            ("x64",),
+            (),
+        ):
+            with self.subTest(present=present):
+                for arch in ("arm64", "x64", "universal"):
+                    path = self.root / f"BrowserOS_v1.2.3_{arch}.dmg"
+                    if arch in present:
+                        path.write_bytes(arch.encode())
+                    else:
+                        path.unlink(missing_ok=True)
+                with self.assertRaises(ValueError):
+                    UploadModule().execute(self.ctx)
+                self.assertFalse(self.store.writes)
+                self.assertFalse((self.root / "release.json").exists())
+
+    def test_retry_rejects_evidence_from_before_nested_code_verification(self):
+        sidecar = self.root / ".BrowserOS_v1.2.3_x64.dmg.build.json"
+        record = json.loads(sidecar.read_text())
+        record["schema"] = "browseros-verified-dmg-v1"
+        sidecar.write_text(json.dumps(record))
+        with self.assertRaisesRegex(ValueError, "Build evidence mismatch"):
+            UploadModule().execute(self.ctx)
+        self.assertFalse(self.store.writes)
+        self.assertFalse((self.root / "release.json").exists())
+
+    def test_single_arch_upload_requires_its_own_signature_and_length(self):
+        self.ctx.architecture = "x64"
+        for arch in ("arm64", "universal"):
+            (self.root / f"BrowserOS_v1.2.3_{arch}.dmg").unlink()
+        name = "BrowserOS_v1.2.3_x64.dmg"
+        del self.signatures[name]
+        for invalid in (
+            None,
+            ("", 3),
+            ("   ", 3),
+            (1, 3),
+            ("signature", 2),
+            ("signature", 3.0),
+        ):
+            with self.subTest(invalid=invalid):
+                if invalid:
+                    self.signatures[name] = invalid
+                with self.assertRaises(ValueError):
+                    UploadModule().execute(self.ctx)
+                self.assertFalse(self.store.writes)
+                self.assertFalse((self.root / "release.json").exists())
+        self.signatures[name] = ("signature", 3)
+        UploadModule().execute(self.ctx)
+        self.assertEqual(
+            self.store.writes,
+            [(self.prefix + name, "*"), (self.prefix + "release.json", "*")],
+        )
+
+    def test_multi_arch_plan_cannot_stage_only_its_first_run(self):
+        self.ctx.architecture = "arm64"
+        for arch in ("x64", "universal"):
+            (self.root / f"BrowserOS_v1.2.3_{arch}.dmg").unlink()
+        for plan in (("arm64", "x64"), ("universal",)):
+            with self.subTest(plan=plan):
+                self.ctx.plan_architectures = plan
+                with self.assertRaises(ValueError):
+                    UploadModule().execute(self.ctx)
+                self.assertFalse(self.store.writes)
+
+    def test_universal_upload_requires_complete_sparkle_signatures(self):
+        name = "BrowserOS_v1.2.3_universal.dmg"
+        del self.signatures[name]
+        with self.assertRaises(ValueError):
+            UploadModule().execute(self.ctx)
+        self.signatures[name] = ("signature", 1)
+        with self.assertRaises(ValueError):
+            UploadModule().execute(self.ctx)
+        self.assertFalse(self.store.writes)
+
+    def test_published_universal_receipt_rejects_missing_or_mutable_versions(self):
+        for invalid in ("latest", ""):
+            with self.subTest(version=invalid):
+                os.environ["ONBOARDING_RESOURCE_VERSION"] = invalid
+                with self.assertRaises(ValueError):
+                    generate_release_json(self.ctx, [], "macos")
+                with self.assertRaises(ValueError):
+                    UploadModule().execute(self.ctx)
+                self.assertFalse(self.store.writes)
+
+    def test_http_override_is_rejected_before_upload(self):
+        os.environ["R2_CDN_BASE_URL"] = "http://cdn.browseros.com"
+        with self.assertRaises(ValueError):
+            preflight(["upload"], ctx=self.ctx)
+        with self.assertRaises(ValueError):
+            UploadModule().execute(self.ctx)
+        self.assertFalse(self.store.writes)
 
 
 class UploadMetadataTest(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(mock.patch.dict(os.environ, clear=True))
+        self.enterContext(
+            mock.patch.object(EnvConfig, "has_r2_config", return_value=True)
+        )
+
     def test_unverified_repackage_cannot_inherit_an_earlier_record(self):
         with (
             tempfile.TemporaryDirectory() as tmp,
@@ -75,73 +390,95 @@ class UploadMetadataTest(unittest.TestCase):
             mock.patch("bos_build.steps.storage.upload.IS_MACOS", return_value=True),
         ):
             root = Path(tmp)
-            ctx = _upload_ctx(root)
+            ctx = _upload_ctx(root, architecture="arm64")
             package = root / "BrowserOS_v1.2.3_arm64.dmg"
             package.write_bytes(b"same bytes")
             record_package_evidence(ctx, package)
             ctx.patches_sha = ""
             record_package_evidence(ctx, package)
-            with self.assertRaisesRegex(ValueError, "Missing or invalid build evidence"):
-                upload_release_artifacts(_upload_ctx(root))
+            with self.assertRaisesRegex(
+                ValueError, "Missing or invalid build evidence"
+            ):
+                upload_release_artifacts(_upload_ctx(root, architecture="arm64"))
             self.assertFalse((root / "release.json").exists())
 
     def test_retry_requires_the_original_build_pin_and_bytes_before_any_upload(self):
-        for product, prefix in (("browseros", "BrowserOS"), ("browserclaw", "BrowserOS_neo")):
+        for product, prefix in (
+            ("browseros", "BrowserOS"),
+            ("browserclaw", "BrowserOS_neo"),
+        ):
+            store = _ReleaseStore()
             with (
                 self.subTest(product=product),
                 tempfile.TemporaryDirectory() as tmp,
                 mock.patch.dict("os.environ", {"BROWSEROS_DEFER_R2_UPLOAD": "0"}),
                 mock.patch("bos_build.steps.storage.upload.BOTO3_AVAILABLE", True),
-                mock.patch("bos_build.steps.storage.upload.IS_MACOS", return_value=True),
-                mock.patch("bos_build.steps.storage.upload.get_r2_client") as client,
-                mock.patch("bos_build.steps.storage.upload.upload_file_to_r2") as upload,
-                mock.patch("bos_build.steps.storage.upload.get_release_json", return_value=None),
                 mock.patch(
-                    "bos_build.steps.storage.upload.update_json_in_r2",
-                    side_effect=_first_receipt_write,
-                ) as update,
+                    "bos_build.steps.storage.upload.IS_MACOS", return_value=True
+                ),
+                mock.patch(
+                    "bos_build.steps.storage.upload.get_r2_client", return_value=store
+                ) as client,
+                mock.patch("bos_build.lib.r2.get_r2_client", return_value=store),
             ):
                 root = Path(tmp)
-                build = _upload_ctx(root, product_id=product, artifact_prefix=prefix)
+                build = _upload_ctx(root, product_id=product, architecture="universal")
+                os.environ.update(
+                    BROWSEROS_SERVER_RESOURCE_VERSION="0.0.168",
+                    BUNDLED_PRODUCT_EXTENSION_VERSION="0.0.161.0",
+                    ONBOARDING_RESOURCE_VERSION="0.0.2",
+                )
                 first = root / f"{prefix}_v1.2.3_arm64.dmg"
+                middle = root / f"{prefix}_v1.2.3_universal.dmg"
                 last = root / f"{prefix}_v1.2.3_x64.dmg"
                 first.write_bytes(b"arm64")
+                middle.write_bytes(b"universal")
                 last.write_bytes(b"built")
-                record_package_evidence(build, first)
+                record_package_evidence(build, first, middle)
 
-                # A new process discovers both files. Even the valid first
-                # file must stay local if the last one cannot be verified.
-                retry = _upload_ctx(root, product_id=product, artifact_prefix=prefix)
-                with self.assertRaisesRegex(ValueError, "Missing or invalid build evidence"):
-                    upload_release_artifacts(retry)
+                retry = _upload_ctx(root, product_id=product, architecture="universal")
+                metadata = {
+                    path.name: {
+                        "sparkle_signature": "signature",
+                        "sparkle_length": path.stat().st_size,
+                    }
+                    for path in (first, middle, last)
+                }
+                with self.assertRaisesRegex(
+                    ValueError, "Missing or invalid build evidence"
+                ):
+                    upload_release_artifacts(retry, metadata)
                 record_package_evidence(build, last)
                 retry.verified_patches_sha = lambda: "d" * 40
                 with self.assertRaisesRegex(ValueError, "Build evidence mismatch"):
-                    upload_release_artifacts(retry)
+                    upload_release_artifacts(retry, metadata)
                 retry.verified_patches_sha = build.verified_patches_sha
                 last.write_bytes(b"swaps")
                 with self.assertRaisesRegex(ValueError, "Build evidence mismatch"):
-                    upload_release_artifacts(retry)
+                    upload_release_artifacts(retry, metadata)
                 last.write_bytes(b"built")
                 with (
-                    mock.patch.dict("os.environ", {"BROWSEROS_BUILD_SOURCE_SHA": "f" * 40}),
+                    mock.patch.dict(
+                        "os.environ", {"BROWSEROS_BUILD_SOURCE_SHA": "f" * 40}
+                    ),
                     self.assertRaisesRegex(ValueError, "Build evidence mismatch"),
                 ):
-                    upload_release_artifacts(retry)
+                    upload_release_artifacts(retry, metadata)
                 client.assert_not_called()
-                upload.assert_not_called()
-                update.assert_not_called()
+                self.assertFalse(store.writes)
                 self.assertFalse((root / "release.json").exists())
 
-                ok, receipt = upload_release_artifacts(retry)
+                ok, receipt = upload_release_artifacts(retry, metadata)
                 self.assertTrue(ok)
                 self.assertEqual(receipt["patches_sha"], build.patches_sha)
                 self.assertEqual(
                     receipt["artifacts"]["x64"]["sha256"],
                     hashlib.sha256(b"built").hexdigest(),
                 )
-                self.assertEqual(upload.call_count, 2)
-                update.assert_called_once()
+                self.assertEqual(
+                    [Path(key).name for key, _ in store.writes],
+                    [first.name, middle.name, last.name, "release.json"],
+                )
 
     def test_deferred_linux_upload_rejects_partial_registered_pair(self) -> None:
         with (
@@ -223,9 +560,10 @@ class UploadMetadataTest(unittest.TestCase):
             root = Path(tmp)
             filename = "BrowserOS_v1.2.3_arm64.dmg"
             (root / filename).write_bytes(b"signed-dmg")
-            ctx = _upload_ctx(root)
+            ctx = _upload_ctx(root, architecture="arm64")
             record_package_evidence(ctx, root / filename)
 
+            preflight(["upload"], ctx=ctx)
             success, release = upload_release_artifacts(
                 ctx,
                 {filename: {"sparkle_signature": "SIG==", "sparkle_length": 10}},
@@ -288,9 +626,11 @@ class UploadMetadataTest(unittest.TestCase):
     def test_published_release_json_records_exact_component_versions(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ctx = _upload_ctx(Path(tmp))
-            ctx.env.browseros_server_resource_version = "0.0.129"
-            ctx.env.bundled_product_extension_version = "0.0.125.0"
-            ctx.env.onboarding_resource_version = "0.0.15"
+            os.environ.update(
+                BROWSEROS_SERVER_RESOURCE_VERSION="0.0.129",
+                BUNDLED_PRODUCT_EXTENSION_VERSION="0.0.125.0",
+                ONBOARDING_RESOURCE_VERSION="0.0.15",
+            )
 
             release = generate_release_json(
                 ctx,
@@ -309,15 +649,12 @@ class UploadMetadataTest(unittest.TestCase):
 
     def test_browserclaw_release_json_records_its_exact_components(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            ctx = _upload_ctx(
-                Path(tmp),
-                product_id="browserclaw",
-                display_name="BrowserOS neo",
-                artifact_prefix="BrowserOS_neo",
+            ctx = _upload_ctx(Path(tmp), product_id="browserclaw")
+            os.environ.update(
+                BROWSERCLAW_SERVER_RESOURCE_VERSION="0.0.29",
+                BUNDLED_PRODUCT_EXTENSION_VERSION="0.2.2.0",
+                ONBOARDING_RESOURCE_VERSION="0.0.15",
             )
-            ctx.env.browserclaw_server_resource_version = "0.0.29"
-            ctx.env.bundled_product_extension_version = "0.2.2.0"
-            ctx.env.onboarding_resource_version = "0.0.15"
 
             release = generate_release_json(
                 ctx,
@@ -417,24 +754,14 @@ class UploadMetadataTest(unittest.TestCase):
             mock.patch("bos_build.steps.storage.upload.IS_MACOS", lambda: True),
             mock.patch("bos_build.steps.storage.upload.IS_WINDOWS", lambda: False),
             mock.patch(
-                "bos_build.steps.storage.upload.get_r2_client", return_value=object()
-            ),
-            mock.patch(
-                "bos_build.steps.storage.upload.get_release_json", return_value=None
-            ),
-            mock.patch(
-                "bos_build.steps.storage.upload.update_json_in_r2",
-                side_effect=_first_receipt_write,
-            ),
-            mock.patch(
-                "bos_build.steps.storage.upload.upload_file_to_r2",
-                return_value=True,
+                "bos_build.steps.storage.upload.get_r2_client",
+                return_value=_ReleaseStore(),
             ),
         ):
             dist_dir = Path(tmp)
             dmg_name = "BrowserOS_v1.2.3_arm64.dmg"
             (dist_dir / dmg_name).write_bytes(b"dmg")
-            ctx = _upload_ctx(dist_dir)
+            ctx = _upload_ctx(dist_dir, architecture="arm64")
             record_package_evidence(ctx, dist_dir / dmg_name)
 
             success, release = upload_release_artifacts(
@@ -454,21 +781,18 @@ class UploadMetadataTest(unittest.TestCase):
         cases = [
             (
                 "browserclaw",
-                "BrowserOS neo",
-                "BrowserOS_neo",
                 "BrowserOS_neo_v1.2.3_arm64.dmg",
                 "BrowserOS_v1.2.3_arm64.dmg",
             ),
             (
                 "browseros",
-                "BrowserOS",
-                "BrowserOS",
                 "BrowserOS_v1.2.3_arm64.dmg",
                 "BrowserOS_neo_v1.2.3_arm64.dmg",
             ),
         ]
 
-        for product_id, display_name, prefix, selected_name, stale_name in cases:
+        for product_id, selected_name, stale_name in cases:
+            store = _ReleaseStore()
             with (
                 self.subTest(product_id=product_id),
                 tempfile.TemporaryDirectory() as tmp,
@@ -476,46 +800,33 @@ class UploadMetadataTest(unittest.TestCase):
                 mock.patch("bos_build.steps.storage.upload.IS_MACOS", lambda: True),
                 mock.patch("bos_build.steps.storage.upload.IS_WINDOWS", lambda: False),
                 mock.patch(
-                    "bos_build.steps.storage.upload.get_r2_client",
-                    return_value=object(),
+                    "bos_build.steps.storage.upload.get_r2_client", return_value=store
                 ),
-                mock.patch(
-                    "bos_build.steps.storage.upload.get_release_json",
-                    return_value=None,
-                ),
-                mock.patch(
-                    "bos_build.steps.storage.upload.update_json_in_r2",
-                    side_effect=_first_receipt_write,
-                ) as update_receipt,
-                mock.patch(
-                    "bos_build.steps.storage.upload.upload_file_to_r2",
-                    return_value=True,
-                ) as upload_file,
+                mock.patch("bos_build.lib.r2.get_r2_client", return_value=store),
             ):
                 dist_dir = Path(tmp)
                 (dist_dir / selected_name).write_bytes(b"selected")
                 (dist_dir / stale_name).write_bytes(b"stale")
-                ctx = _upload_ctx(
-                    dist_dir,
-                    product_id=product_id,
-                    display_name=display_name,
-                    artifact_prefix=prefix,
-                )
+                ctx = _upload_ctx(dist_dir, product_id=product_id, architecture="arm64")
                 record_package_evidence(ctx, dist_dir / selected_name)
 
-                success, release = upload_release_artifacts(ctx)
+                success, release = upload_release_artifacts(
+                    ctx,
+                    {
+                        selected_name: {
+                            "sparkle_signature": "SIG==",
+                            "sparkle_length": 8,
+                        }
+                    },
+                )
 
                 self.assertTrue(success)
                 self.assertEqual(
                     release["artifacts"]["arm64"]["filename"], selected_name
                 )
-                uploaded_names = [
-                    Path(call.args[1]).name for call in upload_file.call_args_list
-                ]
-                self.assertEqual(uploaded_names, [selected_name])
+                path = f"releases/{product_id}/1.2.3/macos/"
                 self.assertEqual(
-                    update_receipt.call_args.args[1],
-                    f"releases/{product_id}/1.2.3/macos/release.json",
+                    list(store.objects), [path + selected_name, path + "release.json"]
                 )
 
     def test_upload_keeps_same_product_macos_arch_artifacts(self) -> None:
@@ -548,12 +859,7 @@ class UploadMetadataTest(unittest.TestCase):
             for name in product_names:
                 (dist_dir / name).write_bytes(name.encode())
             (dist_dir / "BrowserOS_v1.2.3_arm64.dmg").write_bytes(b"stale")
-            ctx = _upload_ctx(
-                dist_dir,
-                product_id="browserclaw",
-                display_name="BrowserOS neo",
-                artifact_prefix="BrowserOS_neo",
-            )
+            ctx = _upload_ctx(dist_dir, product_id="browserclaw")
             record_package_evidence(ctx, *(dist_dir / name for name in product_names))
 
             success, release = upload_release_artifacts(ctx)

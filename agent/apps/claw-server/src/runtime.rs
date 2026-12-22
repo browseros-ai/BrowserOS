@@ -89,6 +89,7 @@ impl AppRuntime {
                                         &state.browser,
                                         crate::clock::now_epoch_ms(),
                                         state.config.session_retention,
+                                        state.config.serves_playwright_run().then_some(state.config.cdp_port),
                                     )
                                     .await
                                     {

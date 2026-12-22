@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Sparkle/WinSparkle Ed25519 signing module for auto-update"""
 
+import hashlib
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -87,14 +88,22 @@ def sign_files_with_sparkle(
         Dict mapping filename to (signature, length) tuple
     """
     signatures = {}
+    dmg_digests = {}
+    checkpointing = ctx.resume_state is not None and ctx.resume_state.enabled
 
     for file_path in files:
         log_info(f"🔐 Signing {file_path.name}...")
         sig, length = sparkle_sign_file(file_path, ctx.env)
         if sig:
             signatures[file_path.name] = (sig, length)
+            if checkpointing and file_path.suffix == ".dmg":
+                with file_path.open("rb") as stream:
+                    digest = hashlib.file_digest(stream, "sha256")
+                dmg_digests[file_path.name] = digest.hexdigest()
             log_success(f"✓ Signed {file_path.name}")
 
+    if dmg_digests:
+        ctx.artifact_registry.add("sparkle_sha256", dmg_digests)
     return signatures
 
 

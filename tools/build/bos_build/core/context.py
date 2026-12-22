@@ -8,6 +8,7 @@ descriptor on access, version data is parsed by lib.versions, and the
 artifact registry is the only artifact channel.
 """
 
+import os
 import time
 from pathlib import Path
 from dataclasses import dataclass, field
@@ -228,10 +229,6 @@ class Context:
         """Get entitlements directory"""
         return join_paths(self.root_dir, "entitlements")
 
-    def get_pkg_dmg_path(self) -> Path:
-        """Get pkg-dmg tool path (macOS only)"""
-        return join_paths(self.chromium_src, "chrome", "installer", "mac", "pkg-dmg")
-
     def get_dmg_assets_dir(self) -> Path:
         """Get product DMG appearance assets (background art), if any."""
         return join_paths(self.root_dir, "products", self.product.id, "dmg")
@@ -274,6 +271,17 @@ class Context:
             artifact_type, self.semantic_version, self.architecture
         )
 
+    def macos_artifact_names(self) -> tuple[str, ...]:
+        archs = (
+            ("arm64", "x64", "universal")
+            if self.architecture == "universal"
+            else (self.architecture,)
+        )
+        return tuple(
+            self.product.artifact_filename("dmg", self.semantic_version, arch)
+            for arch in archs
+        )
+
     def get_browseros_chromium_version(self) -> str:
         """Get browseros chromium version string"""
         return self.browseros_chromium_version
@@ -310,7 +318,8 @@ class Context:
 
     def get_dist_dir(self) -> Path:
         """Get distribution output directory with semantic version"""
-        return join_paths(self.root_dir, "releases", self.semantic_version)
+        root = os.environ.get("BROWSEROS_RELEASES_DIR") or self.root_dir / "releases"
+        return join_paths(root, self.semantic_version)
 
     # Dev CLI specific methods
     def get_patch_root(self) -> Path:

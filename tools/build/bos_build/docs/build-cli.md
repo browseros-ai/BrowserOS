@@ -55,7 +55,8 @@ checks the full plan against saved checkpoints, then starts at the
 requested step. For example, keep `--arch universal` and add
 `--from merge_universal` to retry the merge without recompiling.
 
-To resume with published resources, pin the exact versions on both runs.
+Published universal macOS builds require exact component versions before
+the first architecture starts. Keep the same pins when you resume.
 Set `BUNDLED_PRODUCT_EXTENSION_VERSION`, `ONBOARDING_RESOURCE_VERSION`
 and the product's server version (`BROWSEROS_SERVER_RESOURCE_VERSION` or
 `BROWSERCLAW_SERVER_RESOURCE_VERSION`). A preview with `--show-plan`

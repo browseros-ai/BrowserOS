@@ -36,6 +36,7 @@ from bos_build.release.lane import LaneManifest
 from bos_build.release.prepared_resources import PreparedResourcesManifest
 from bos_build.steps.package.evidence import record_package_evidence
 from bos_build.steps.package.macos import MacOSPackageModule
+from bos_build.steps.sign.sparkle import SparkleSignModule
 from bos_build.steps.storage.upload import UploadModule
 
 runner = CliRunner()
@@ -129,6 +130,112 @@ class _ProfileMixin(_PinnedSourceTest):
 
 
 class ShowPlanPresetTest(_ProfileMixin):
+    def _mac_plan(self, *args: str, env=None) -> str:
+        with (
+            mock.patch("bos_build.core.planner.get_platform", return_value="macos"),
+            mock.patch.dict(os.environ, env or {}, clear=True),
+        ):
+            result = invoke(*args, "--show-plan")
+        self.assertEqual(result.exit_code, 0, combined(result))
+        return plain_output(result)
+
+    def test_published_universal_shows_only_selected_pin_statuses(self):
+        release = ("--profile", "release-ci", "--arch", "universal")
+        for product, sibling in (
+            ("browseros", "browserclaw"),
+            ("browserclaw", "browseros"),
+        ):
+            server = f"{product.upper()}_SERVER_RESOURCE_VERSION"
+            for start in ((), ("--from", "upload")):
+                with self.subTest(product=product, start=start):
+                    output = self._mac_plan(
+                        *release,
+                        "--product",
+                        product,
+                        *start,
+                        env={
+                            server: "private-pin-value",
+                            "BUNDLED_PRODUCT_EXTENSION_VERSION": "",
+                        },
+                    )
+                    self.assertEqual(output.count(f"{server}  ✓ set"), 1)
+                    self.assertIn(
+                        "BUNDLED_PRODUCT_EXTENSION_VERSION  ✗ MISSING", output
+                    )
+                    self.assertIn("ONBOARDING_RESOURCE_VERSION  ✗ MISSING", output)
+                    self.assertNotIn(
+                        f"{sibling.upper()}_SERVER_RESOURCE_VERSION", output
+                    )
+                    self.assertNotIn("private-pin-value", output)
+
+    def test_published_universal_pins_stay_out_of_other_plans(self):
+        release = ("--profile", "release-ci", "--arch")
+        for args in (
+            (*release, "arm64"),
+            (*release, "universal", "--resource-mode", "source"),
+            ("--modules", "compile", "--arch", "universal"),
+        ):
+            with self.subTest(args=args):
+                output = self._mac_plan(*args)
+                self.assertNotIn("SERVER_RESOURCE_VERSION", output)
+                self.assertNotIn("BUNDLED_PRODUCT_EXTENSION_VERSION", output)
+                self.assertNotIn("ONBOARDING_RESOURCE_VERSION", output)
+
+    def test_universal_upload_preview_shows_pin_statuses_in_both_module_modes(self):
+        profile = self._profile(
+            "product: browseros\narch: universal\nbuild_type: release\n"
+            "modules: [sparkle_sign, upload]\n"
+        )
+        pins = (
+            "BROWSEROS_SERVER_RESOURCE_VERSION",
+            "BUNDLED_PRODUCT_EXTENSION_VERSION",
+            "ONBOARDING_RESOURCE_VERSION",
+        )
+        direct = ("--modules", "sparkle_sign,upload", "--build-type", "release")
+        for args in (
+            (*direct, "--arch", "universal", "--product", "browseros"),
+            ("--profile", str(profile)),
+        ):
+            for present in (False, True):
+                with self.subTest(args=args, present=present):
+                    env = {"ARCH": "x64", "SPARKLE_PRIVATE_KEY": "hidden-key"}
+                    if present:
+                        env.update(dict.fromkeys(pins, "hidden-pin"))
+                    output = self._mac_plan(*args, env=env)
+                    self.assertEqual(plan_lines(output), ["sparkle_sign", "upload"])
+                    self.assertIn("SPARKLE_PRIVATE_KEY  ✓ set", output)
+                    marker = "✓ set" if present else "✗ MISSING"
+                    for pin in pins:
+                        self.assertEqual(output.count(f"{pin}  {marker}"), 1)
+                    self.assertNotIn("BROWSERCLAW_SERVER_RESOURCE_VERSION", output)
+                    self.assertNotIn("hidden-", output)
+
+    def test_upload_preview_uses_effective_product_architecture_and_steps(self):
+        upload = self._profile("product: browserclaw\narch: arm64\nmodules: [upload]\n")
+        profile = ("--profile", str(upload))
+        universal = ("--arch", "universal")
+        env = {"ARCH": "universal"}
+        for args in (
+            ("--modules", "upload"),
+            (*profile, *universal, "--product", "browseros"),
+        ):
+            with self.subTest(args=args):
+                output = self._mac_plan(*args, env=env)
+                self.assertIn("BROWSEROS_SERVER_RESOURCE_VERSION  ✗ MISSING", output)
+        for args in (
+            ("--modules", "upload", "--arch", "x64"),
+            ("--modules", "upload", "--product", "browserclaw"),
+            ("--modules", "sparkle_sign"),
+            (*profile, *universal),
+            (*profile, "--product", "browseros"),
+            ("--profile", str(self._profile("arch: universal\nmodules: [compile]\n"))),
+        ):
+            with self.subTest(args=args):
+                output = self._mac_plan(*args, env=env)
+                self.assertNotIn("SERVER_RESOURCE_VERSION", output)
+                self.assertNotIn("BUNDLED_PRODUCT_EXTENSION_VERSION", output)
+                self.assertNotIn("ONBOARDING_RESOURCE_VERSION", output)
+
     def test_exits_zero_without_chromium(self):
         with scrubbed_env():
             result = invoke("--preset", "release", "--show-plan")
@@ -505,34 +612,47 @@ class LaneManifestCliTest(unittest.TestCase):
         def run_fixture(runs, **_):
             ctx, steps = runs[0]
             ctx.get_dist_dir = lambda: self.root
-            if steps == ["upload"]:
+            if "upload" in steps:
+                if "sparkle_sign" in steps:
+                    SparkleSignModule().execute(ctx)
                 UploadModule().execute(ctx)
                 return
-            # Preserve the real packaging handoff. Only the native DMG
-            # creator is replaced with inert bytes in this temporary root.
+            ctx.artifact_registry.add("signed_app", ctx.get_app_path())
             with mock.patch.object(
-                MacOSPackageModule, "_create_dmg",
+                MacOSPackageModule, "_create_signed_notarized_dmg",
                 side_effect=lambda app, path, *_: path.write_bytes(b"fixture"),
             ):
                 MacOSPackageModule().execute(ctx)
 
         self.execute.side_effect = run_fixture
         args = (
-            "--chromium-src", str(self.root), "--arch", "x64",
+            "--chromium-src", str(self.root),
             "--patch-root", str(self.package.patch_root),
         )
         receipt = self.root / "release.json"
         with (
             mock.patch.dict(os.environ, {"BROWSEROS_DEFER_R2_UPLOAD": "1"}),
+            mock.patch("bos_build.core.resolver.get_platform_arch", return_value="x64"),
+            mock.patch(
+                "bos_build.steps.sign.sparkle.sparkle_sign_file",
+                return_value=("signature", len(b"fixture")),
+            ),
             mock.patch("bos_build.steps.storage.upload.IS_MACOS", return_value=True),
             mock.patch("bos_build.steps.storage.upload.get_r2_client") as client,
         ):
             for product in ("browseros", "browserclaw"):
                 product_args = (*args, "--product", product)
-                built = invoke("--preset", "release", "--no-upload", *product_args)
+                built = invoke(
+                    "--preset", "release", "--no-upload", "--arch", "x64", *product_args
+                )
                 self.assertEqual(built.exit_code, 0, combined(built))
                 self.assertFalse(receipt.exists())
                 retry = invoke("--modules", "upload", *product_args)
+                if product == "browseros":
+                    self.assertEqual(retry.exit_code, 1, combined(retry))
+                    self.assertIn("Sparkle", combined(retry))
+                    self.assertFalse(receipt.exists())
+                    retry = invoke("--modules", "sparkle_sign,upload", *product_args)
                 self.assertEqual(retry.exit_code, 0, combined(retry))
                 self.assertEqual(json.loads(receipt.read_text())["patches_sha"], first)
                 receipt.unlink()
@@ -624,6 +744,7 @@ class ResumeValidationCliTest(_PinnedSourceTest):
             semantic_version="0.31.0",
             chromium_version="137.0.7151.69",
             browseros_build_offset="80",
+            resource_mode="published",
             resume_state=resume_state,
         )
 

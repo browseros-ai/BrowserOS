@@ -12,6 +12,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import requests
+
 from .publisher import FeedPublisher
 from .render import (
     ExistingAppcast,
@@ -644,6 +646,38 @@ class PublisherTestCase(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(self.client.calls, [])
         self.assertIn(url, self.head_calls)
+
+    def test_http_enclosure_is_rejected_before_render_head_or_put(self):
+        url = _artifact()["url"].replace("https://", "http://")
+        spec = feed_by_key("appcast.xml")
+        publisher = self._publisher()
+        content = _mac_appcast().replace(_artifact()["url"], url)
+        self.assertFalse(publisher.publish(spec, content, publish=True))
+        self.assertEqual(self.head_calls, [])
+        self.assertEqual(self.client.calls, [])
+        with self.assertRaises(ValueError):
+            render_browser_appcast(
+                spec, _artifact(url), "0.47.0.2", "10000.0.47.0.2", ""
+            )
+
+    def test_http_redirect_blocks_head_and_publication(self):
+        client = FakeR2Client()
+        publisher = FeedPublisher(r2_client=client, staging_root=self.staging_root)
+        redirect = requests.Response()
+        redirect.url = _artifact()["url"]
+        redirect.status_code = 302
+        redirect.headers["Location"] = "http://cdn.browseros.com/old.dmg"
+        redirect.raw = io.BytesIO()
+        with mock.patch(
+            "requests.adapters.HTTPAdapter.send", return_value=redirect
+        ) as send:
+            self.assertFalse(
+                publisher.publish(
+                    feed_by_key("appcast.xml"), _mac_appcast(), publish=True
+                )
+            )
+        self.assertEqual([c.args[0].url for c in send.call_args_list], [redirect.url])
+        self.assertEqual(client.calls, [])
 
     def test_failed_backup_blocks_the_put(self):
         publisher = self._publisher(

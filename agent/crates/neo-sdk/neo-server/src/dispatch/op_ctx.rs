@@ -212,6 +212,13 @@ impl<M> OpCtx<M> {
         }
     }
 
+    /// An internal root close is a cleanup sweep. A script's task.close is
+    /// also implemented by Neo, but runs as a child of the script operation.
+    #[cfg(feature = "hosted-run")]
+    pub(crate) fn internal_root(&self) -> bool {
+        self.core.caller == Caller::Neo && self.core.state.parent_id().is_none()
+    }
+
     /// The door's rules for this op as if it acted on `tab`: for a result that carries another
     /// tab's data, such as an event pull, which hands back what every page the run listens to
     /// did. Unlike [`OpCtx::recheck`], a refusal here is not the op's standing error: the method

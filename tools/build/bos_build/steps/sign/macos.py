@@ -1561,33 +1561,74 @@ def verify_browser_passkey_signature(
     _validate_release_profile(embedded_profile, ctx, team_id, signed_app=app_path)
 
 
+# Thin and fat 32/64-bit headers from mach-o/loader.h and mach-o/fat.h.
+_MACH_O_MAGIC = {
+    magic.to_bytes(4, byteorder)
+    for magic in (0xFEEDFACE, 0xFEEDFACF, 0xCAFEBABE, 0xCAFEBABF)
+    for byteorder in ("big", "little")
+}
+
+
+def _components_to_verify(app_path: Path, ctx: Optional[Context]) -> Iterator[Path]:
+    bundles = (
+        server_bundles_for_product(ctx.product.id) if ctx else all_server_bundles()
+    )
+    server_programs = [
+        (app_path / bundle.macos_bundle_resources_root, bundle.macos_binaries)
+        for bundle in bundles
+    ]
+    app_root = app_path.resolve(strict=True)
+    pending = [app_path]
+    while pending:
+        for path in pending.pop().iterdir():
+            is_link = path.is_symlink()
+            if is_link and not path.resolve(strict=True).is_relative_to(app_root):
+                raise RuntimeError(f"Code outside app bundle: {path}")
+            if path.is_dir():
+                if not is_link:
+                    pending.append(path)
+                if path.suffix in {".app", ".framework", ".xpc"}:
+                    yield path
+                continue
+            if not path.is_file():
+                raise RuntimeError(f"Unexpected file in app bundle: {path}")
+
+            program = (
+                path.parts[-3:-1] == ("Contents", "MacOS")
+                or path.name == "Autoupdate"
+                or (path.parent.name == "Helpers" and not path.suffix)
+                or any(
+                    path.name in binaries and path.is_relative_to(root)
+                    for root, binaries in server_programs
+                )
+            )
+            if program and not os.access(path, os.X_OK):
+                raise RuntimeError(f"Program is not executable: {path}")
+            if program or path.suffix == ".dylib":
+                yield path
+                continue
+            # --deep can seal loose Mach-O files in Resources as ordinary data.
+            with path.open("rb") as stream:
+                magic = stream.read(4)
+            if magic in _MACH_O_MAGIC:
+                yield path
+
+
 def verify_signature(
     app_path: Path, ctx: Optional[Context] = None, team_id: str = ""
 ) -> bool:
     """Verify application signature"""
     log_info("\n🔍 Verifying application signature integrity...")
 
-    result = run_command(
-        ["codesign", "--verify", "--deep", "--strict", "--verbose=2", str(app_path)],
-        check=False,
-    )
+    verify = ["codesign", "--verify", "--strict", "--all-architectures", "--verbose=2"]
+    result = run_command([*verify, "--deep", str(app_path)], check=False)
 
     if result.returncode != 0:
         log_error("Signature verification failed!")
         return False
 
-    # --deep seals plain executables under Resources/ as files without
-    # validating their own signatures (Apple's notary does, per slice) —
-    # verify each file-type component directly so a bad slice fails here
-    # instead of after a multi-minute notarization round-trip. Helpers,
-    # frameworks, and XPC services are proper sub-bundles --deep already
-    # recurses into.
-    components = find_components_to_sign(app_path, ctx)
-    for component in components["executables"] + components["dylibs"]:
-        result = run_command(
-            ["codesign", "--verify", "--verbose=2", str(component)],
-            check=False,
-        )
+    for component in _components_to_verify(app_path, ctx):
+        result = run_command([*verify, str(component)], check=False)
         if result.returncode != 0:
             log_error(f"Component signature verification failed: {component}")
             return False
@@ -1818,16 +1859,13 @@ def sign_app(ctx: Context, create_dmg: bool = True) -> bool:
 
             from ..package.macos import create_signed_notarized_dmg
 
-            # Find pkg-dmg tool
-            pkg_dmg_path = ctx.get_pkg_dmg_path()
-
             # Create, sign, and notarize DMG
             if dmg_path and not create_signed_notarized_dmg(
                 app_path=app_path,
                 dmg_path=dmg_path,
                 certificate_name=env_vars["certificate_name"],
                 volume_name=ctx.product.mac.dmg_volume_name,
-                pkg_dmg_path=pkg_dmg_path,
+                ctx=ctx,
                 keychain_profile=env_vars["keychain_profile"],
                 keychain_path=keychain_path,
                 notarization_env=env_vars,

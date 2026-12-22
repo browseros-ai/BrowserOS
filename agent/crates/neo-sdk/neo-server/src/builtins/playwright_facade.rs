@@ -13,6 +13,8 @@ use tokio::time;
 use crate::browser::{BrowserLink, NeoTab};
 use crate::dispatch::{EventLog, WorkerFact};
 use crate::host::{AgentFront, FilledTabs, LiveTab};
+#[cfg(feature = "hosted-run")]
+use crate::hosted::DesktopClose;
 
 pub(crate) enum PicturePrivacy {
     /// Restore the host's filled tabs before serving the first op (ruling R45).
@@ -31,6 +33,8 @@ pub(crate) enum PicturePrivacy {
 /// that comes first builds it itself, through the same cell, so there is still exactly one.
 pub(crate) struct PlaywrightFacade {
     pub(crate) overlay: SetOnce<Arc<dyn WorkingOverlay>>,
+    #[cfg(feature = "hosted-run")]
+    pub(crate) desktop: SetOnce<Arc<DesktopClose>>,
     link: Arc<BrowserLink>,
     /// Frozen startup mode, passed through each op's environment. Only hosted BrowserOS
     /// suppresses console/page-error events; ordinary desktop connections keep their waits.
@@ -40,8 +44,7 @@ pub(crate) struct PlaywrightFacade {
     /// Required by the SDK constructor so neither startup mode can omit filesystem policy.
     file_access: Arc<FileAccess>,
     playwright: OnceCell<Arc<Playwright>>,
-    /// Neo's blank tab, made sure of before every close; unset in the Node-hosted embedding,
-    /// whose host launched the browser itself.
+    /// Only a standalone sidecar reserves a blank across operations.
     blank_tab: SetOnce<Arc<NeoTab>>,
     privacy: Option<PicturePrivacy>,
     /// The host's `fill.pictures` is `never` (ruling R58), from its settings at start and on every
@@ -61,6 +64,8 @@ impl PlaywrightFacade {
     ) -> Arc<Self> {
         let facade = Arc::new(Self {
             overlay: SetOnce::new(),
+            #[cfg(feature = "hosted-run")]
+            desktop: SetOnce::new(),
             link,
             hosted,
             front,

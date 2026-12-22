@@ -34,6 +34,8 @@ interface PageOptions {
   frame?: boolean
   mutationObserver?: boolean
   hit?: (x: number, y: number, shadow: Element) => Element | null
+  manualRaf?: boolean
+  reducedMotion?: boolean
 }
 
 /** The overlay script in a page of its own, the way the isolated world runs it. */
@@ -63,6 +65,30 @@ function page(options: PageOptions = {}) {
   }) as typeof document.createElement
 
   const windowCapture: Array<{ type: string; fn: (event: Event) => void }> = []
+  let nextRafId = 1
+  const rafQueue = new Map<number, () => void>()
+  const requestAnimationFrame = options.manualRaf
+    ? (run: () => void) => {
+        const id = nextRafId++
+        rafQueue.set(id, run)
+        return id
+      }
+    : (run: () => void) => setTimeout(run, 0)
+  const cancelAnimationFrame = options.manualRaf
+    ? (id: number) => {
+        rafQueue.delete(id)
+      }
+    : undefined
+  const flushRaf = () => {
+    const batch = Array.from(rafQueue.entries())
+    rafQueue.clear()
+    for (const [, fn] of batch) fn()
+  }
+  const matchMedia = options.reducedMotion
+    ? (query: string) => ({
+        matches: query === '(prefers-reduced-motion: reduce)',
+      })
+    : undefined
   // linkedom's window falls back to the global object, so each page gets a window of its own
   // for the script's state.
   const world: Record<string | symbol, unknown> = {
@@ -94,7 +120,9 @@ function page(options: PageOptions = {}) {
       }
       window.removeEventListener(type, fn as EventListener, opts)
     },
-    requestAnimationFrame: (run: () => void) => setTimeout(run, 0),
+    requestAnimationFrame,
+    ...(cancelAnimationFrame ? { cancelAnimationFrame } : {}),
+    ...(matchMedia ? { matchMedia } : {}),
   }
   world.top = options.frame ? {} : world
   const run = (command: Record<string, unknown>): Reply =>
@@ -112,7 +140,8 @@ function page(options: PageOptions = {}) {
             : window.MutationObserver,
         setTimeout,
         clearTimeout,
-        requestAnimationFrame: world.requestAnimationFrame,
+        requestAnimationFrame,
+        ...(cancelAnimationFrame ? { cancelAnimationFrame } : {}),
       },
     )
   const api = () =>
@@ -196,6 +225,7 @@ function page(options: PageOptions = {}) {
     api,
     hosts,
     shadow,
+    flushRaf,
     pressEsc,
     dispatchCapture,
     clearWindowCapture,
@@ -815,5 +845,199 @@ describe('working overlay script', () => {
       after.events.filter((event) => event.type === 'take-over').length,
     ).toBe(1)
     expect(hosts().length).toBe(0)
+  })
+
+  test('tests that rapid status bursts settle to one visible label and stay single-span across later updates', async () => {
+    const { run, shadow } = page()
+    run({ ...show, phase: 'working', label: 'Clicking "Add to cart"' })
+    run({
+      ...show,
+      phase: 'between',
+      label: 'Working out the next step',
+      rect: null,
+    })
+    run({
+      ...show,
+      phase: 'working',
+      label: 'Typing in "Shipping address"',
+    })
+    await Bun.sleep(650)
+
+    const spansAfterBurst = Array.from(
+      shadow()?.querySelectorAll('.what span') ?? [],
+    )
+    expect(
+      spansAfterBurst.map((span) => ({
+        text: span.textContent,
+        at: span.getAttribute('data-at'),
+      })),
+    ).toEqual([{ text: 'Typing in "Shipping address"', at: null }])
+
+    run({ ...show, phase: 'working', label: 'Clicking "Place order"' })
+    await Bun.sleep(650)
+
+    const spansAfterSlow = Array.from(
+      shadow()?.querySelectorAll('.what span') ?? [],
+    )
+    expect(
+      spansAfterSlow.map((span) => ({
+        text: span.textContent,
+        at: span.getAttribute('data-at'),
+      })),
+    ).toEqual([{ text: 'Clicking "Place order"', at: null }])
+  })
+
+  test('tests that a rapid A -> B -> A status bounce keeps A instead of revealing stale B', async () => {
+    const { run, shadow, flushRaf } = page({ manualRaf: true })
+    run({ ...show, phase: 'working', label: 'Opening settings' })
+    flushRaf()
+    flushRaf()
+
+    run({
+      ...show,
+      phase: 'between',
+      label: 'Working out the next step',
+      rect: null,
+    })
+    run({ ...show, phase: 'working', label: 'Opening settings' })
+    flushRaf()
+    flushRaf()
+    await Bun.sleep(600)
+
+    const spans = Array.from(shadow()?.querySelectorAll('.what span') ?? [])
+    expect(
+      spans.map((span) => ({
+        text: span.textContent,
+        at: span.getAttribute('data-at'),
+      })),
+    ).toEqual([{ text: 'Opening settings', at: null }])
+  })
+
+  test('tests that superseding an in-flight swap after one animation frame never resurrects the stale label', async () => {
+    const { run, shadow, flushRaf } = page({ manualRaf: true })
+    run({ ...show, phase: 'working', label: 'First step' })
+    flushRaf()
+    flushRaf()
+
+    run({
+      ...show,
+      phase: 'between',
+      label: 'Working out the next step',
+      rect: null,
+    })
+    flushRaf()
+    run({ ...show, phase: 'working', label: 'Final step' })
+    flushRaf()
+    flushRaf()
+    await Bun.sleep(600)
+
+    const spans = Array.from(shadow()?.querySelectorAll('.what span') ?? [])
+    expect(
+      spans.map((span) => ({
+        text: span.textContent,
+        at: span.getAttribute('data-at'),
+      })),
+    ).toEqual([{ text: 'Final step', at: null }])
+  })
+
+  test('tests that stalled animation frames recover via timeout without blanking or resurrecting old labels', async () => {
+    const { run, shadow, flushRaf } = page({ manualRaf: true })
+    run({ ...show, phase: 'working', label: 'Loading summary' })
+    run({
+      ...show,
+      phase: 'between',
+      label: 'Working out the next step',
+      rect: null,
+    })
+    run({ ...show, phase: 'working', label: 'Filling "Email"' })
+
+    await Bun.sleep(560)
+    const afterTimeout = Array.from(
+      shadow()?.querySelectorAll('.what span') ?? [],
+    )
+    expect(
+      afterTimeout.map((span) => ({
+        text: span.textContent,
+        at: span.getAttribute('data-at'),
+      })),
+    ).toEqual([{ text: 'Filling "Email"', at: null }])
+
+    flushRaf()
+    flushRaf()
+    const afterLateFlush = Array.from(
+      shadow()?.querySelectorAll('.what span') ?? [],
+    )
+    expect(
+      afterLateFlush.map((span) => ({
+        text: span.textContent,
+        at: span.getAttribute('data-at'),
+      })),
+    ).toEqual([{ text: 'Filling "Email"', at: null }])
+  })
+
+  test('tests that repeated mounts preserve a page-owned matching node and dispose cancels pending status swaps', async () => {
+    const { document, run, hosts, shadow, flushRaf } = page({ manualRaf: true })
+    const pageOwned = document.createElement('browseros-agent-overlay')
+    pageOwned.setAttribute('data-browseros-agent-overlay', '')
+    const draft = document.createElement('input') as unknown as Element & {
+      id: string
+      value: string
+    }
+    draft.id = 'draft'
+    draft.value = 'synthetic'
+    pageOwned.appendChild(draft)
+    document.body.appendChild(pageOwned)
+
+    const readDraft = () =>
+      document.querySelector('#draft') as unknown as
+        | (Element & { value: string })
+        | null
+
+    run({ ...show, phase: 'working', label: 'Step one' })
+    expect(hosts().length).toBe(2)
+    expect(pageOwned.parentNode === document.body).toBe(true)
+    expect(readDraft() === draft).toBe(true)
+    expect(readDraft()?.value).toBe('synthetic')
+    const firstOwned = Array.from(hosts()).find((node) => node !== pageOwned)
+    expect(firstOwned?.parentNode === document.documentElement).toBe(true)
+
+    run({ ...show, phase: 'working', label: 'Step two' })
+    expect(run({ op: 'dispose' }).status).toBe('disposed')
+    expect(hosts().length).toBe(1)
+    expect(hosts()[0] === pageOwned).toBe(true)
+    expect(pageOwned.parentNode === document.body).toBe(true)
+    expect(readDraft() === draft).toBe(true)
+    expect(readDraft()?.value).toBe('synthetic')
+
+    run({ ...show, phase: 'working', label: 'Step three' })
+    flushRaf()
+    flushRaf()
+    await Bun.sleep(560)
+
+    expect(hosts().length).toBe(2)
+    expect(pageOwned.parentNode === document.body).toBe(true)
+    expect(readDraft() === draft).toBe(true)
+    expect(readDraft()?.value).toBe('synthetic')
+    const spans = Array.from(shadow()?.querySelectorAll('.what span') ?? [])
+    expect(
+      spans.map((span) => ({
+        text: span.textContent,
+        at: span.getAttribute('data-at'),
+      })),
+    ).toEqual([{ text: 'Step three', at: null }])
+  })
+
+  test('tests that prefers-reduced-motion swaps status labels immediately in place', () => {
+    const { run, shadow } = page({ manualRaf: true, reducedMotion: true })
+    run({ ...show, phase: 'working', label: 'First action' })
+    run({ ...show, phase: 'working', label: 'Second action' })
+
+    const spans = Array.from(shadow()?.querySelectorAll('.what span') ?? [])
+    expect(
+      spans.map((span) => ({
+        text: span.textContent,
+        at: span.getAttribute('data-at'),
+      })),
+    ).toEqual([{ text: 'Second action', at: null }])
   })
 })

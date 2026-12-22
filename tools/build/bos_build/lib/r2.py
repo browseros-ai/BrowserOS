@@ -6,6 +6,7 @@ import random
 import time
 from pathlib import Path
 from typing import Callable, Dict, Optional
+from urllib.parse import urlsplit
 
 from .env import EnvConfig
 from .utils import log_info, log_error, log_success, log_warning
@@ -183,13 +184,30 @@ def download_from_r2(
     return download_file_from_r2(client, r2_key, dest_path, bucket)
 
 
+def require_https_release_url(url: object) -> None:
+    """Refuse insecure release links before a consumer can request or publish one."""
+    if not isinstance(url, str) or not url.isprintable():
+        raise ValueError("Release URL must be an HTTPS URL")
+    parsed = urlsplit(url)
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username is not None
+        or "\\" in url
+        or any(char.isspace() for char in url)
+    ):
+        raise ValueError("Release URLs must use HTTPS with a host and no credentials")
+
+
 def get_release_json(
     version: str,
     platform: str,
     env: Optional[EnvConfig] = None,
     product_id: str = "browseros",
+    *,
+    omit_unsafe_urls: bool = False,
 ) -> Optional[Dict]:
-    """Fetch one platform's release.json from R2."""
+    """Fetch a receipt. Only read-only listings may omit unusable links."""
     if not BOTO3_AVAILABLE:
         log_error("boto3 not installed")
         return None
@@ -213,12 +231,20 @@ def get_release_json(
         try:
             response = client.get_object(Bucket=env.r2_bucket, Key=r2_key)
             content = response["Body"].read().decode("utf-8")
-            return json.loads(content)
+            release = json.loads(content)
         except client.exceptions.NoSuchKey:
             continue
         except Exception as e:
             log_error(f"Failed to fetch release.json: {e}")
             return None
+        for artifact in release["artifacts"].values():
+            try:
+                require_https_release_url(artifact.get("url"))
+            except ValueError:
+                if not omit_unsafe_urls:
+                    raise
+                artifact.pop("url", None)
+        return release
 
     log_warning(f"release.json not found: {keys[0]}")
     return None

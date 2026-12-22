@@ -43,8 +43,10 @@ use crate::dispatch::{
 };
 use crate::host::AgentFront;
 #[cfg(feature = "hosted-run")]
-use crate::hosted::HostBinding;
+use crate::hosted::{ClosePermit, HostBinding};
 use crate::navigation_scheme;
+#[cfg(feature = "hosted-run")]
+use browseros_core::SessionId;
 
 /// neo-playwright's prelude, which the agent realm evaluates after its bootstrap: the
 /// `page`, `context`, `browser` and `expect` parameters of the agent's function, over these ops.
@@ -261,17 +263,8 @@ impl Method for PlaywrightOp {
         if ruled && let Some(refusal) = refused_page(op, self.spec.name, self.pages).await? {
             return Err(LeafError::definite(refusal));
         }
-        // Neo's blank tab first, then the close (either variant): a script's last tab, a task's
-        // tabs or the janitor's idle tab never take the browser's last tab with them (`NeoTab`).
-        // A close Neo cannot make safe is refused before anything is sent.
-        if let Some(closing) = page.filter(|_| self.closes_tab())
-            && !self.facade.keep_blank_tab(closing.tab).await
-        {
-            return Err(LeafError::definite(OperationError::neo(
-                ErrorCode::CDP_ERROR,
-                "Neo could not open its blank tab, and this tab may be the browser's last: \
-                 closing it would quit the browser; try again",
-            )));
+        if let Some(closing) = page.filter(|_| self.closes_tab()) {
+            env.protect_close(&self.facade, closing.tab).await?;
         }
         env.overlay = self.enter_overlay(op, page).await?;
         let input = input.resolved(page);
@@ -314,6 +307,17 @@ impl Method for PlaywrightOp {
         // SDK readiness → method facts → OpReply → runtime; the bridge never reads SDK state.
         op.report_publications(env.run_state().completed_navigation_loads());
         let result = result?;
+        #[cfg(feature = "hosted-run")]
+        if let Some(permit) = &mut env.close {
+            if let Some(error) = permit.failure.take() {
+                return Err(error);
+            }
+            if (result.is_ok() && self.pages == PageEffect::Closes)
+                || matches!(&result, Err(error) if error.answer() == Answer::Definite)
+            {
+                permit.lease.settled();
+            }
+        }
         self.pages.report(op, page, &result);
         // Only a navigation the browser was sent: a refusal before it navigated nothing, and the
         // run's stop returned above.
@@ -722,6 +726,8 @@ pub(super) struct OpCtxEnv<'a, M> {
     /// The engine marked the op sent (`OpEnv::mark_sent`): its write may have reached the
     /// browser, so a close intent stays.
     sent: AtomicBool,
+    #[cfg(feature = "hosted-run")]
+    close: Option<ClosePermit>,
 }
 
 impl<'a, M> OpCtxEnv<'a, M> {
@@ -743,7 +749,31 @@ impl<'a, M> OpCtxEnv<'a, M> {
             settings: None,
             opening: Mutex::new(None),
             sent: AtomicBool::new(false),
+            #[cfg(feature = "hosted-run")]
+            close: None,
         }
+    }
+
+    // The sidecar protects its own blank. Desktop checks the admitted
+    // target after Playwright has resolved the page or session.
+    async fn protect_close(
+        &mut self,
+        facade: &PlaywrightFacade,
+        tab: TabId,
+    ) -> Result<(), LeafError> {
+        #[cfg(feature = "hosted-run")]
+        if let Some(desktop) = facade.desktop.get() {
+            self.close = Some(desktop.reserve(vec![tab]).await?);
+            return Ok(());
+        }
+        if !facade.keep_blank_tab(tab).await {
+            return Err(LeafError::definite(OperationError::neo(
+                ErrorCode::CDP_ERROR,
+                "Neo could not open its blank tab, and this tab may be the browser's last: \
+                 closing it would quit the browser; try again",
+            )));
+        }
+        Ok(())
     }
 
     /// Whether the engine marked the op sent.
@@ -828,7 +858,30 @@ impl<M> OpEnv for OpCtxEnv<'_, M> {
             .map_err(|refused| refusal(refused.error()))
     }
 
+    #[cfg(feature = "hosted-run")]
+    fn prepare_close<'a>(
+        &'a self,
+        target: &'a TargetId,
+        unload: Option<&'a SessionId>,
+    ) -> BoxFuture<'a, Result<bool, Refusal>> {
+        Box::pin(async move {
+            let Some(permit) = &self.close else {
+                return Ok(false);
+            };
+            if let Err(error) = permit.prepare(self.op, target, unload).await {
+                let refused = refusal(error.error());
+                let _ = permit.failure.set(error);
+                return Err(refused);
+            }
+            Ok(true)
+        })
+    }
+
     fn mark_sent(&self) {
+        #[cfg(feature = "hosted-run")]
+        if let Some(permit) = &self.close {
+            permit.lease.sent();
+        }
         self.sent.store(true, Ordering::Relaxed);
         self.op.mark_sent();
     }

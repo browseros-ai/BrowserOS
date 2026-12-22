@@ -12,7 +12,7 @@ from urllib.parse import quote
 from ..core.context import Context
 from ..core.step import Step, ValidationError
 from ..lib.utils import log_info, log_error, log_success, log_warning
-from ..lib.r2 import BOTO3_AVAILABLE
+from ..lib.r2 import BOTO3_AVAILABLE, require_https_release_url
 from .common import (
     PLATFORMS,
     PLATFORM_DISPLAY_NAMES,
@@ -22,6 +22,7 @@ from .common import (
     get_repo_from_git,
     check_gh_cli,
     require_receipt_patches_sha,
+    selected_release_platforms,
     validate_release_metadata,
 )
 
@@ -310,8 +311,22 @@ def create_github_release(
 def download_file(url: str, dest: Path) -> bool:
     """Download file from URL using curl"""
     try:
+        require_https_release_url(url)
         subprocess.run(
-            ["curl", "--fail", "--show-error", "-L", "-o", str(dest), url],
+            [
+                "curl",
+                "--disable",
+                "--fail",
+                "--show-error",
+                "-L",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "-o",
+                str(dest),
+                url,
+            ],
             check=True,
             capture_output=True,
         )
@@ -662,7 +677,12 @@ class GithubModule(Step):
         tag = github_release_tag(tag_version, ctx.product.id)
         repo = ctx.github_repo
 
-        metadata = fetch_all_release_metadata(version, ctx.env, ctx.product.id)
+        metadata = fetch_all_release_metadata(
+            version,
+            ctx.env,
+            ctx.product.id,
+            platforms=selected_release_platforms(self.release_platforms or "all"),
+        )
         if not metadata:
             raise RuntimeError(f"No release metadata found for version {version}")
         expected_assets: Optional[set[str]] = None

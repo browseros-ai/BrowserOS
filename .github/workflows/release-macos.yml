@@ -30,6 +30,18 @@ on:
         description: "Use main or its dispatch SHA"
         type: string
         default: ""
+      server_version:
+        description: "Published server version (x.y.z, required for universal)"
+        type: string
+        default: ""
+      extension_version:
+        description: "Published product extension version (x.y.z.w, required for universal)"
+        type: string
+        default: ""
+      onboarding_version:
+        description: "Published onboarding version (x.y.z, required for universal)"
+        type: string
+        default: ""
       notify:
         description: "Send Slack build notifications"
         type: boolean
@@ -157,8 +169,27 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: .github/scripts/resolve-chromium-patches.sh
+          sparse-checkout: |
+            .github/scripts/resolve-chromium-patches.sh
+            tools/build/
+            updates/extensions/bundled-manifest.xml
           sparse-checkout-cone-mode: false
+
+      - uses: astral-sh/setup-uv@v8.3.2
+
+      - name: Validate published macOS component pins
+        id: pins
+        working-directory: tools/build
+        env:
+          ARCH: ${{ inputs.arch }}
+          PRODUCTS: ${{ inputs.products }}
+          RESOURCE_MODE: ${{ inputs.resource_mode }}
+          DIRECT_DISPATCH: ${{ github.workflow_ref == 'browseros-ai/BrowserOS/.github/workflows/release-macos.yml@refs/heads/main' }}
+          BROWSEROS_SERVER_RESOURCE_VERSION: ${{ inputs.server_version }}
+          BROWSERCLAW_SERVER_RESOURCE_VERSION: ${{ inputs.server_version }}
+          BUNDLED_PRODUCT_EXTENSION_VERSION: ${{ inputs.extension_version }}
+          ONBOARDING_RESOURCE_VERSION: ${{ inputs.onboarding_version }}
+        run: uv run --frozen --no-dev python -m bos_build.scripts.macos_pins
 
       - name: Validate the caller's pin or resolve a standalone dispatch
         id: patches
@@ -186,6 +217,8 @@ jobs:
     timeout-minutes: 1200
     env:
       BROWSEROS_REPO: ${{ vars.BROWSEROS_REPO_PATH }}
+      BROWSEROS_DEFER_R2_UPLOAD: "0"
+      R2_CDN_BASE_URL: https://cdn.browseros.com
       CHROMIUM_SRC: ${{ vars.BROWSEROS_CHROMIUM_SRC }}
     steps:
       - name: Resolve build inputs
@@ -196,9 +229,6 @@ jobs:
           PREPARED_ARTIFACT: ${{ inputs.prepared_resources_artifact }}
           PRODUCTS: ${{ inputs.products }}
           RESOURCE_MODE: ${{ inputs.resource_mode }}
-          SERVER_VERSION: ${{ inputs.server_version }}
-          EXTENSION_VERSION: ${{ inputs.extension_version }}
-          ONBOARDING_VERSION: ${{ inputs.onboarding_version }}
           UPLOAD_TO_R2: ${{ inputs.upload_to_r2 }}
         run: |
           set -euo pipefail
@@ -244,13 +274,7 @@ jobs:
               ;;
           esac
           case "$resource_mode" in
-            published)
-              if { [ -n "$SERVER_VERSION" ] || [ -n "$EXTENSION_VERSION" ] || [ -n "$ONBOARDING_VERSION" ]; } && \
-                { [ -z "$SERVER_VERSION" ] || [ -z "$EXTENSION_VERSION" ] || [ -z "$ONBOARDING_VERSION" ]; }; then
-                echo "::error::published component pins require server, extension, and onboarding versions"
-                exit 1
-              fi
-              ;;
+            published) ;;
             source)
               if [[ ! "$CANDIDATE_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
                 echo "::error::source mode requires a full candidate_sha"
@@ -314,6 +338,29 @@ jobs:
 
       - uses: astral-sh/setup-uv@v8.3.2
 
+      - name: Prepare fresh macOS staging
+        id: staging
+        working-directory: ${{ steps.inputs.outputs.browseros_repo }}/tools/build
+        env:
+          PRODUCTS: ${{ steps.inputs.outputs.products }}
+          UPLOAD_TO_R2: ${{ steps.inputs.outputs.upload_to_r2 }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          if [ "$UPLOAD_TO_R2" = true ] && [ "$PRODUCTS" != browserclaw ]; then
+            uv run --frozen python - <<'PY'
+          from bos_build.core.context import Context
+          from bos_build.steps.storage.upload import UploadModule
+
+          UploadModule().preflight(Context(artifact_only=True))
+          PY
+          fi
+          root="$(mktemp -d "$RUNNER_TEMP/browseros-release.XXXXXXXX")"
+          echo "root=$root" >> "$GITHUB_OUTPUT"
+
       - name: Ensure pinned Chromium patches in the persistent build repo
         working-directory: ${{ steps.inputs.outputs.browseros_repo }}/tools/build
         shell: bash
@@ -368,31 +415,6 @@ jobs:
           version="$(uv run python bos_build/scripts/bump_version.py --mode none)"
           echo "value=$version" >> "$GITHUB_OUTPUT"
 
-      - name: Remove stale selected-product DMGs
-        id: clear_dmgs
-        env:
-          BROWSEROS_REPO: ${{ steps.inputs.outputs.browseros_repo }}
-          PRODUCT_IDS: ${{ steps.inputs.outputs.product_ids }}
-          VERSION: ${{ steps.version.outputs.value }}
-        run: |
-          set -euo pipefail
-          release_dir="$BROWSEROS_REPO/browser/releases/$VERSION"
-          if [ ! -d "$release_dir" ]; then
-            exit 0
-          fi
-          for product in $PRODUCT_IDS; do
-            case "$product" in
-              browseros)
-                find "$release_dir" -maxdepth 1 -type f \
-                  -name 'BrowserOS_*.dmg' ! -name 'BrowserOS_neo_*.dmg' -delete
-                ;;
-              browserclaw)
-                find "$release_dir" -maxdepth 1 -type f \
-                  -name 'BrowserOS_neo_*.dmg' -delete
-                ;;
-            esac
-          done
-
       - name: Import macOS signing certificate
         id: macos_signing
         working-directory: ${{ steps.inputs.outputs.browseros_repo }}
@@ -407,13 +429,18 @@ jobs:
         run: bash .github/scripts/macos-signing-keychain.sh setup
 
       - name: Build selected products
+        id: packages
         working-directory: ${{ steps.inputs.outputs.browseros_repo }}/tools/build
         env:
+          STAGING_ROOT: ${{ steps.staging.outputs.root }}
+          ARCH: ${{ steps.inputs.outputs.arch }}
+          RESOURCE_MODE: ${{ steps.inputs.outputs.resource_mode }}
+          PATCHES_SHA: ${{ needs.plan.outputs.patches_sha }}
           BROWSEROS_BUILD_SOURCE_SHA: ${{ steps.sync.outputs.source_sha }}
           BROWSEROS_CHROMIUM_SRC: ${{ steps.chromium_workspace.outputs.browseros_chromium_src }}
           BROWSERCLAW_CHROMIUM_SRC: ${{ steps.chromium_workspace.outputs.browserclaw_chromium_src }}
-          BROWSEROS_SERVER_RESOURCE_VERSION: ${{ steps.inputs.outputs.products == 'browseros' && inputs.server_version || '' }}
-          BROWSERCLAW_SERVER_RESOURCE_VERSION: ${{ steps.inputs.outputs.products == 'browserclaw' && inputs.server_version || '' }}
+          BROWSEROS_SERVER_RESOURCE_VERSION: ${{ (steps.inputs.outputs.products == 'browseros' || steps.inputs.outputs.products == 'all') && inputs.server_version || '' }}
+          BROWSERCLAW_SERVER_RESOURCE_VERSION: ${{ (steps.inputs.outputs.products == 'browserclaw' || steps.inputs.outputs.products == 'all') && inputs.server_version || '' }}
           ONBOARDING_RESOURCE_VERSION: ${{ inputs.onboarding_version }}
           BROWSEROS_CONFIG_URL: ${{ secrets.BROWSEROS_CONFIG_URL }}
           BUNDLED_EXTENSIONS_MANIFEST_URL: ${{ inputs.extension_version && format('{0}/updates/extensions/bundled-manifest.xml', steps.inputs.outputs.browseros_repo) || '' }}
@@ -443,6 +470,7 @@ jobs:
             # variables already set, and treats an empty webhook as disabled.
             export SLACK_WEBHOOK_URL=""
           fi
+          test -d "$STAGING_ROOT"
           for product in ${{ steps.inputs.outputs.product_ids }}; do
             case "$product" in
               browseros) chromium_src="$BROWSEROS_CHROMIUM_SRC" ;;
@@ -474,7 +502,9 @@ jobs:
                 --toolchain-id "workflow-run=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
               )
             fi
+            export BROWSEROS_RELEASES_DIR="$STAGING_ROOT/$product"
             uv run browseros build "${args[@]}"
+            uv run python -m bos_build.scripts.macos_artifacts "$product"
           done
 
       # Clean up even on cancellation after sync. A failed sync can leave
@@ -511,34 +541,23 @@ jobs:
           overwrite: true
           retention-days: 30
 
-      # Sync validates the checkout but preserves ignored releases. Require
-      # stale DMG removal before either upload, then keep completed artifacts
-      # even if another product or a later step fails.
       - name: Upload BrowserOS DMG artifact
-        if: >-
-          always() && steps.sync.outcome == 'success' && steps.clear_dmgs.outcome == 'success' &&
-          (steps.inputs.outputs.products == 'browseros' || steps.inputs.outputs.products == 'all')
+        if: success() && (steps.inputs.outputs.products == 'browseros' || steps.inputs.outputs.products == 'all')
         uses: actions/upload-artifact@v7
         with:
           name: BrowserOS_v${{ steps.version.outputs.value }}_${{ steps.inputs.outputs.arch }}
-          path: |
-            ${{ steps.inputs.outputs.browseros_repo }}/browser/releases/${{ steps.version.outputs.value }}/BrowserOS_*.dmg
-            !${{ steps.inputs.outputs.browseros_repo }}/browser/releases/${{ steps.version.outputs.value }}/BrowserOS_neo_*.dmg
+          path: ${{ steps.packages.outputs.browseros }}
           retention-days: 14
-          if-no-files-found: warn
-          overwrite: true
+          if-no-files-found: error
 
       - name: Upload BrowserOS neo DMG artifact
-        if: >-
-          always() && steps.sync.outcome == 'success' && steps.clear_dmgs.outcome == 'success' &&
-          (steps.inputs.outputs.products == 'browserclaw' || steps.inputs.outputs.products == 'all')
+        if: success() && (steps.inputs.outputs.products == 'browserclaw' || steps.inputs.outputs.products == 'all')
         uses: actions/upload-artifact@v7
         with:
           name: BrowserOS_neo_v${{ steps.version.outputs.value }}_${{ steps.inputs.outputs.arch }}
-          path: ${{ steps.inputs.outputs.browseros_repo }}/browser/releases/${{ steps.version.outputs.value }}/BrowserOS_neo_*.dmg
+          path: ${{ steps.packages.outputs.browserclaw }}
           retention-days: 14
-          if-no-files-found: warn
-          overwrite: true
+          if-no-files-found: error
 
       - name: Slack failure ping
         if: failure() && inputs.notify
