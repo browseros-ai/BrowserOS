@@ -178,7 +178,8 @@ async fn execute(
         };
         // Record the run's scoped task label before spawning first-claim tab grouping
         // so newly created groups open directly under the originating profile's title.
-        let naming_notes = after_run::naming::apply(state, started, outcome, binding.as_ref()).await;
+        let naming_notes =
+            after_run::naming::apply(state, started, outcome, binding.as_ref()).await;
         let pinned_window = binding
             .as_ref()
             .and_then(crate::api::mcp::effects::tab_groups::pinned_window);

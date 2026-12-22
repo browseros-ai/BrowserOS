@@ -209,7 +209,10 @@ fn preflight_scope(name: &str, view: &BrowserView, action: BrowserAction) -> Res
         ));
     }
     if matches!(action, BrowserAction::OpenWindow)
-        && matches!(scope.binding.intent.window, Some(WindowSelection::Pinned { .. }))
+        && matches!(
+            scope.binding.intent.window,
+            Some(WindowSelection::Pinned { .. })
+        )
     {
         return Err(answer_error(
             name,
@@ -407,9 +410,7 @@ async fn invoke_select_profile(
         (None, Some(None)) => {
             let mut intent = previous
                 .as_ref()
-                .ok_or_else(|| {
-                    answer_error(method.name, CoreError::Target(TargetError::NotBound))
-                })?
+                .ok_or_else(|| answer_error(method.name, CoreError::Target(TargetError::NotBound)))?
                 .intent
                 .clone();
             // Clearing a window pin must work even after the pinned window closed.

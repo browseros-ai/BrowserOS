@@ -751,7 +751,13 @@ impl BrowserView {
             catalog = self.read_catalog(&guard).await?;
         }
         let loaded = self
-            .scope_in_catalog(catalog, &initial.binding, TargetSource::Default, guard, true)
+            .scope_in_catalog(
+                catalog,
+                &initial.binding,
+                TargetSource::Default,
+                guard,
+                true,
+            )
             .await?;
         if loaded.context_id.is_none() {
             return Err(TargetError::DefaultProfileUnavailable(

@@ -1059,12 +1059,20 @@ pub async fn apply_agent_tab_group_title(
 /// Group IDs currently admitted by `browser`'s live profile and window scope.
 /// Returns `None` if live listing fails so callers can preserve offline/transient retry.
 async fn admitted_group_ids(browser: &BrowserView) -> Option<HashSet<String>> {
-    let reply = browser.cdp("Browser.getTabGroups", json!({}), None).await.ok()?;
+    let reply = browser
+        .cdp("Browser.getTabGroups", json!({}), None)
+        .await
+        .ok()?;
     let groups = reply.get("groups")?.as_array()?;
     Some(
         groups
             .iter()
-            .filter_map(|group| group.get("groupId").and_then(Value::as_str).map(str::to_owned))
+            .filter_map(|group| {
+                group
+                    .get("groupId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
             .collect(),
     )
 }

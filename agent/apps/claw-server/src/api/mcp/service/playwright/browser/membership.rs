@@ -82,13 +82,12 @@ impl Membership {
             // Profile-scoped views verify global normal-window survivors privately under the close
             // reservation so foreign-profile or out-of-pin survivors are honored without leaking
             // metadata; unbound views keep the inline check here.
-            let windows = if matches!(action, BrowserAction::CloseTabGroup)
-                && view.binding().is_none()
-            {
-                Some(inventory(view, name, "Browser.getWindows").await?)
-            } else {
-                None
-            };
+            let windows =
+                if matches!(action, BrowserAction::CloseTabGroup) && view.binding().is_none() {
+                    Some(inventory(view, name, "Browser.getWindows").await?)
+                } else {
+                    None
+                };
             let tabs: GetTabsResult = inventory(view, name, "Browser.getTabs").await?;
             let destination = params["groupId"].as_str();
             if let Some(windows) = windows {
@@ -314,7 +313,8 @@ mod tests {
         peer.tabs.lock().unwrap_or_else(PoisonError::into_inner)[0]["groupId"] = json!("G");
         let close_window = BrowserAction::CloseWindow;
         let close_group = BrowserAction::CloseTabGroup;
-        let windows = Membership::read(&view, "neo.closeWindow", close_window, &window, &[]).await?;
+        let windows =
+            Membership::read(&view, "neo.closeWindow", close_window, &window, &[]).await?;
         let group =
             Membership::read(&view, "neo.closeTabGroup", close_group, &group_id, &[]).await?;
         for w in &mut peer.windows.lock().unwrap_or_else(PoisonError::into_inner)[1..] {

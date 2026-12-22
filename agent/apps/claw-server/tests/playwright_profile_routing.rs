@@ -310,13 +310,12 @@ impl World {
                         .or_else(|| self.profiles.is_empty().then(|| "Default".to_owned()))
                 };
                 let profile_id = profile.as_ref().map(|profile| profile.id.clone());
-                let live_context_id = profile.as_ref().and_then(|profile| profile.context_id.clone());
+                let live_context_id = profile
+                    .as_ref()
+                    .and_then(|profile| profile.context_id.clone());
                 let window = SyntheticWindow {
                     id: window_id,
-                    window_type: params["windowType"]
-                        .as_str()
-                        .unwrap_or("normal")
-                        .to_owned(),
+                    window_type: params["windowType"].as_str().unwrap_or("normal").to_owned(),
                     is_active: false,
                     is_visible: true,
                     legacy_directory: legacy_directory.clone(),
@@ -689,11 +688,7 @@ impl World {
                 ))
             }
             "Target.getTargets" => {
-                let infos: Vec<Value> = self
-                    .tabs
-                    .iter()
-                    .map(|tab| self.target_info(tab))
-                    .collect();
+                let infos: Vec<Value> = self.tabs.iter().map(|tab| self.target_info(tab)).collect();
                 Ok((json!({ "targetInfos": infos }), Vec::new()))
             }
             "Target.getTargetInfo" => {
@@ -1017,11 +1012,7 @@ async fn ws_handler(ws: WebSocketUpgrade, State(state): State<CdpState>) -> impl
 /// Protocol boundary: JSON-RPC replies go only to the requesting socket over its private channel
 /// so concurrent CDP connections that reuse numeric request IDs never cross-deliver responses,
 /// while CDP target lifecycle events broadcast to every connected socket.
-async fn serve_ws(
-    socket: WebSocket,
-    world: Arc<Mutex<World>>,
-    events: broadcast::Sender<String>,
-) {
+async fn serve_ws(socket: WebSocket, world: Arc<Mutex<World>>, events: broadcast::Sender<String>) {
     let (mut sink, mut stream) = socket.split();
     let (reply_tx, mut reply_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let mut event_rx = events.subscribe();
@@ -1050,9 +1041,7 @@ async fn serve_ws(
         let method = request["method"].as_str().unwrap_or_default().to_owned();
         let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
         let (delay, hold, outcome) = {
-            let mut guard = world
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
+            let mut guard = world.lock().unwrap_or_else(|poison| poison.into_inner());
             let delay = if method == "Browser.getProfiles" {
                 guard.delay_next_get_profiles.take()
             } else if method == "Browser.loadProfile" {
@@ -1401,9 +1390,27 @@ async fn default_profile_wins_over_focused_secondary_profile_and_display_name() 
             normal_window(30, "prof-ops", Some("Profile 3"), false),
         ],
         vec![
-            tab(101, 10, Some("prof-default"), Some("Default"), "https://default.synthetic.test/"),
-            tab(201, 20, Some("prof-decoy"), Some("Profile 2"), "https://decoy.synthetic.test/"),
-            tab(301, 30, Some("prof-ops"), Some("Profile 3"), "https://ops.synthetic.test/"),
+            tab(
+                101,
+                10,
+                Some("prof-default"),
+                Some("Default"),
+                "https://default.synthetic.test/",
+            ),
+            tab(
+                201,
+                20,
+                Some("prof-decoy"),
+                Some("Profile 2"),
+                "https://decoy.synthetic.test/",
+            ),
+            tab(
+                301,
+                30,
+                Some("prof-ops"),
+                Some("Profile 3"),
+                "https://ops.synthetic.test/",
+            ),
         ],
     );
     let harness = DesktopHarness::start(world, true).await?;
@@ -1469,7 +1476,11 @@ async fn default_profile_wins_over_focused_secondary_profile_and_display_name() 
         .await?;
     assert_ne!(lazy_default["isError"], true, "{lazy_default}");
     let lazy_default_val = DesktopHarness::run_json(&lazy_default);
-    assert_eq!(lazy_default_val["crossWinErr"]["delivery"], json!("not_sent"), "{lazy_default}");
+    assert_eq!(
+        lazy_default_val["crossWinErr"]["delivery"],
+        json!("not_sent"),
+        "{lazy_default}"
+    );
     let lazy_tab = harness
         .cdp
         .tab(lazy_default_val["tabId"].as_i64().unwrap_or(0))
@@ -1480,7 +1491,10 @@ async fn default_profile_wins_over_focused_secondary_profile_and_display_name() 
     // Direct cross-profile tab handle check: select Work, capture its page tabId, switch back to
     // Default, and ensure the Default run cannot see or reuse the Work tab via lazy `page` or pages().
     let _ = harness
-        .run(&session, "return await neo.selectProfile({ browserProfileId: 'prof-decoy' });")
+        .run(
+            &session,
+            "return await neo.selectProfile({ browserProfileId: 'prof-decoy' });",
+        )
         .await?;
     let work_lazy = harness
         .run(
@@ -1507,7 +1521,9 @@ async fn default_profile_wins_over_focused_secondary_profile_and_display_name() 
             .contains(&json!(101)),
         "Default tab 101 must not appear when Work is selected"
     );
-    let _ = harness.run(&session, "return await neo.clearProfile();").await?;
+    let _ = harness
+        .run(&session, "return await neo.clearProfile();")
+        .await?;
     let back_lazy = harness
         .run(
             &session,
@@ -1548,8 +1564,20 @@ async fn unavailable_default_refuses_ordinary_work_without_touching_focused_prof
             normal_window(30, "prof-ops", Some("Profile 3"), false),
         ],
         vec![
-            tab(201, 20, Some("prof-work"), Some("Profile 2"), "https://work.synthetic.test/"),
-            tab(301, 30, Some("prof-ops"), Some("Profile 3"), "https://ops.synthetic.test/"),
+            tab(
+                201,
+                20,
+                Some("prof-work"),
+                Some("Profile 2"),
+                "https://work.synthetic.test/",
+            ),
+            tab(
+                301,
+                30,
+                Some("prof-ops"),
+                Some("Profile 3"),
+                "https://ops.synthetic.test/",
+            ),
         ],
     );
     let harness = DesktopHarness::start(world, true).await?;
@@ -1577,14 +1605,16 @@ async fn unavailable_default_refuses_ordinary_work_without_touching_focused_prof
     assert!(
         value["openErr"]["message"]
             .as_str()
-            .is_some_and(|msg| msg.contains("default_profile_unavailable") && !msg.contains("browser_target")),
+            .is_some_and(|msg| msg.contains("default_profile_unavailable")
+                && !msg.contains("browser_target")),
         "unexpected openErr: {value}"
     );
     assert_eq!(value["activeErr"]["delivery"], json!("not_sent"));
     assert!(
         value["activeErr"]["message"]
             .as_str()
-            .is_some_and(|msg| msg.contains("default_profile_unavailable") && !msg.contains("browser_target")),
+            .is_some_and(|msg| msg.contains("default_profile_unavailable")
+                && !msg.contains("browser_target")),
         "unexpected activeErr: {value}"
     );
     assert_eq!(value["profiles"], json!(["prof-work", "prof-ops"]));
@@ -1628,7 +1658,13 @@ async fn free_plan_sole_non_default_profile_runs_cleanly_and_blocks_profile_choi
     let world = World::new(
         vec![profile("prof-only", "Work Only", "Profile 1", true)],
         vec![normal_window(20, "prof-only", Some("Profile 1"), true)],
-        vec![tab(201, 20, Some("prof-only"), Some("Profile 1"), "https://only.synthetic.test/")],
+        vec![tab(
+            201,
+            20,
+            Some("prof-only"),
+            Some("Profile 1"),
+            "https://only.synthetic.test/",
+        )],
     );
     let harness = DesktopHarness::start(world, false).await?;
     let session = harness.connect("test-free-sole").await?;
@@ -1680,7 +1716,13 @@ async fn otr_focused_window_stays_isolated_even_with_legacy_default_label() -> a
     let world = World::new(
         vec![profile("prof-default", "Personal", "Default", true)],
         vec![otr_window(98, Some("Default"), true)],
-        vec![tab(901, 98, None, Some("Default"), "https://private.synthetic.test/")],
+        vec![tab(
+            901,
+            98,
+            None,
+            Some("Default"),
+            "https://private.synthetic.test/",
+        )],
     );
     let harness = DesktopHarness::start(world, true).await?;
     let session = harness.connect("test-otr").await?;
@@ -1702,8 +1744,16 @@ async fn otr_focused_window_stays_isolated_even_with_legacy_default_label() -> a
         .await?;
     assert_ne!(result["isError"], true, "{result}");
     let value = DesktopHarness::run_json(&result);
-    assert_eq!(value["pages"], json!([]), "OTR tab must never leak into context.pages()");
-    assert_eq!(value["windows"], json!([]), "OTR window must never appear in neo.listWindows()");
+    assert_eq!(
+        value["pages"],
+        json!([]),
+        "OTR tab must never leak into context.pages()"
+    );
+    assert_eq!(
+        value["windows"],
+        json!([]),
+        "OTR window must never appear in neo.listWindows()"
+    );
     assert_eq!(value["selectErr"]["delivery"], json!("not_sent"));
     assert!(
         value["selectErr"]["message"]
@@ -1718,7 +1768,10 @@ async fn otr_focused_window_stays_isolated_even_with_legacy_default_label() -> a
         .cdp
         .tab(tab_id)
         .ok_or_else(|| anyhow::anyhow!("tab missing"))?;
-    assert_ne!(created.window_id, 98, "agent tab must never open inside OTR window 98");
+    assert_ne!(
+        created.window_id, 98,
+        "agent tab must never open inside OTR window 98"
+    );
     assert_eq!(created.profile_id.as_deref(), Some("prof-default"));
     assert_eq!(harness.cdp.calls("Browser.createWindow").len(), 1);
     harness.shutdown().await;
@@ -1741,9 +1794,27 @@ async fn one_window_per_profile_across_modern_metadata_user_windows_concurrent_r
             normal_window(20, "prof-work", None, true),
         ],
         vec![
-            tab(101, 10, Some("prof-default"), None, "https://default10.synthetic.test/"),
-            tab(111, 11, Some("prof-default"), None, "https://default11.synthetic.test/"),
-            tab(201, 20, Some("prof-work"), None, "https://work.synthetic.test/"),
+            tab(
+                101,
+                10,
+                Some("prof-default"),
+                None,
+                "https://default10.synthetic.test/",
+            ),
+            tab(
+                111,
+                11,
+                Some("prof-default"),
+                None,
+                "https://default11.synthetic.test/",
+            ),
+            tab(
+                201,
+                20,
+                Some("prof-work"),
+                None,
+                "https://work.synthetic.test/",
+            ),
         ],
     );
     world.omit_legacy_directory_on_create = true;
@@ -1784,7 +1855,10 @@ async fn one_window_per_profile_across_modern_metadata_user_windows_concurrent_r
         .ok_or_else(|| anyhow::anyhow!("t2 missing: {r2}"))?;
     assert_eq!(t1.profile_id.as_deref(), Some("prof-default"));
     assert_eq!(t2.profile_id.as_deref(), Some("prof-default"));
-    assert_eq!(t1.window_id, t2.window_id, "both runs must reuse one Default window");
+    assert_eq!(
+        t1.window_id, t2.window_id,
+        "both runs must reuse one Default window"
+    );
     assert_eq!(harness.cdp.calls("Browser.createWindow").len(), 0);
     // Both user windows (10 and 11) must still exist untouched.
     let default_windows: Vec<i64> = harness
@@ -1845,7 +1919,13 @@ async fn explicit_profile_load_lazy_window_strict_pin_and_clear_round_trip() -> 
             profile("prof-dup-b", "Shared", "Profile 4", true),
         ],
         vec![normal_window(10, "prof-default", Some("Default"), true)],
-        vec![tab(101, 10, Some("prof-default"), Some("Default"), "https://default.synthetic.test/")],
+        vec![tab(
+            101,
+            10,
+            Some("prof-default"),
+            Some("Default"),
+            "https://default.synthetic.test/",
+        )],
     );
     let harness = DesktopHarness::start(world, true).await?;
     let session = harness.connect("test-explicit").await?;
@@ -1869,10 +1949,17 @@ async fn explicit_profile_load_lazy_window_strict_pin_and_clear_round_trip() -> 
 
     // Select unloaded Work profile -> next run refuses profile_not_loaded without touching Default.
     let sel = harness
-        .run(&session, "return await neo.selectProfile({ name: 'Work' });")
+        .run(
+            &session,
+            "return await neo.selectProfile({ name: 'Work' });",
+        )
         .await?;
     assert_ne!(sel["isError"], true, "{sel}");
-    assert_eq!(DesktopHarness::run_json(&sel)["binding"]["revision"], json!(1), "{sel}");
+    assert_eq!(
+        DesktopHarness::run_json(&sel)["binding"]["revision"],
+        json!(1),
+        "{sel}"
+    );
     let unloaded = harness
         .run(
             &session,
@@ -1938,7 +2025,11 @@ async fn explicit_profile_load_lazy_window_strict_pin_and_clear_round_trip() -> 
         )
         .await?;
     let pinned_open_val = DesktopHarness::run_json(&pinned_open);
-    assert_eq!(pinned_open_val["delivery"], json!("not_sent"), "{pinned_open}");
+    assert_eq!(
+        pinned_open_val["delivery"],
+        json!("not_sent"),
+        "{pinned_open}"
+    );
     assert!(
         pinned_open_val["message"]
             .as_str()
@@ -1953,7 +2044,11 @@ async fn explicit_profile_load_lazy_window_strict_pin_and_clear_round_trip() -> 
         )
         .await?;
     let closed_pin_val = DesktopHarness::run_json(&closed_pin);
-    assert_eq!(closed_pin_val["delivery"], json!("not_sent"), "{closed_pin}");
+    assert_eq!(
+        closed_pin_val["delivery"],
+        json!("not_sent"),
+        "{closed_pin}"
+    );
     assert!(
         closed_pin_val["message"]
             .as_str()
@@ -1963,24 +2058,45 @@ async fn explicit_profile_load_lazy_window_strict_pin_and_clear_round_trip() -> 
 
     // Clear window pin while keeping Work, then clearProfile to return to Default.
     let cleared_win = harness
-        .run(&session, "return await neo.selectProfile({ windowId: null });")
+        .run(
+            &session,
+            "return await neo.selectProfile({ windowId: null });",
+        )
         .await?;
     assert_ne!(cleared_win["isError"], true, "{cleared_win}");
-    let profile_info = harness.run(&session, "return await neo.getProfile();").await?;
+    let profile_info = harness
+        .run(&session, "return await neo.getProfile();")
+        .await?;
     let profile_info_val = DesktopHarness::run_json(&profile_info);
     assert_eq!(profile_info_val["bound"], json!(true), "{profile_info}");
-    assert!(profile_info_val["binding"]["window"].is_null(), "{profile_info}");
-    assert_eq!(profile_info_val["binding"]["revision"], json!(3), "{profile_info}");
+    assert!(
+        profile_info_val["binding"]["window"].is_null(),
+        "{profile_info}"
+    );
+    assert_eq!(
+        profile_info_val["binding"]["revision"],
+        json!(3),
+        "{profile_info}"
+    );
 
-    let cleared = harness.run(&session, "return await neo.clearProfile();").await?;
+    let cleared = harness
+        .run(&session, "return await neo.clearProfile();")
+        .await?;
     assert_ne!(cleared["isError"], true, "{cleared}");
     let back_default = harness
-        .run(&session, "const p = await context.newPage(); return p.tabId;")
+        .run(
+            &session,
+            "const p = await context.newPage(); return p.tabId;",
+        )
         .await?;
     assert_ne!(back_default["isError"], true, "{back_default}");
     let def_tab = harness
         .cdp
-        .tab(DesktopHarness::run_json(&back_default).as_i64().unwrap_or(0))
+        .tab(
+            DesktopHarness::run_json(&back_default)
+                .as_i64()
+                .unwrap_or(0),
+        )
         .ok_or_else(|| anyhow::anyhow!("def_tab missing: {back_default}"))?;
     assert_eq!(def_tab.profile_id.as_deref(), Some("prof-default"));
     assert_eq!(def_tab.window_id, 10);
@@ -2039,8 +2155,20 @@ async fn free_plan_multiple_non_default_profiles_and_downgraded_binding_refuse_c
             normal_window(30, "prof-ops", Some("Profile 3"), false),
         ],
         vec![
-            tab(201, 20, Some("prof-work"), Some("Profile 2"), "https://work.synthetic.test/"),
-            tab(301, 30, Some("prof-ops"), Some("Profile 3"), "https://ops.synthetic.test/"),
+            tab(
+                201,
+                20,
+                Some("prof-work"),
+                Some("Profile 2"),
+                "https://work.synthetic.test/",
+            ),
+            tab(
+                301,
+                30,
+                Some("prof-ops"),
+                Some("Profile 3"),
+                "https://ops.synthetic.test/",
+            ),
         ],
     );
     let harness = DesktopHarness::start(world, false).await?;
@@ -2066,7 +2194,10 @@ async fn free_plan_multiple_non_default_profiles_and_downgraded_binding_refuse_c
     //    while clearProfile stays available or Default works once cleared.
     harness.state.ultrafast.set(true);
     let selected = harness
-        .run(&session, "return await neo.selectProfile({ browserProfileId: 'prof-work' });")
+        .run(
+            &session,
+            "return await neo.selectProfile({ browserProfileId: 'prof-work' });",
+        )
         .await?;
     assert_ne!(selected["isError"], true, "{selected}");
     harness.state.ultrafast.set(false);
@@ -2078,7 +2209,11 @@ async fn free_plan_multiple_non_default_profiles_and_downgraded_binding_refuse_c
         )
         .await?;
     let downgraded_val = DesktopHarness::run_json(&downgraded);
-    assert_eq!(downgraded_val["delivery"], json!("not_sent"), "{downgraded}");
+    assert_eq!(
+        downgraded_val["delivery"],
+        json!("not_sent"),
+        "{downgraded}"
+    );
     assert!(
         downgraded_val["message"]
             .as_str()
@@ -2135,7 +2270,10 @@ async fn scoped_task_reply_metadata_omits_foreign_tabs_and_inventory_error_fails
     let session = harness.connect("test-scoped-task-meta").await?;
 
     let _ = harness
-        .run(&session, "return await neo.selectProfile({ name: 'Work' });")
+        .run(
+            &session,
+            "return await neo.selectProfile({ name: 'Work' });",
+        )
         .await?;
     let created = harness
         .run(
@@ -2347,9 +2485,27 @@ async fn window_reuse_stays_stable_across_focus_changes_and_honors_explicit_prec
             normal_window(20, "prof-work", Some("Profile 2"), false),
         ],
         vec![
-            tab(101, 10, Some("prof-default"), Some("Default"), "https://d10.synthetic.test/"),
-            tab(111, 11, Some("prof-default"), Some("Default"), "https://d11.synthetic.test/"),
-            tab(201, 20, Some("prof-work"), Some("Profile 2"), "https://work.synthetic.test/"),
+            tab(
+                101,
+                10,
+                Some("prof-default"),
+                Some("Default"),
+                "https://d10.synthetic.test/",
+            ),
+            tab(
+                111,
+                11,
+                Some("prof-default"),
+                Some("Default"),
+                "https://d11.synthetic.test/",
+            ),
+            tab(
+                201,
+                20,
+                Some("prof-work"),
+                Some("Profile 2"),
+                "https://work.synthetic.test/",
+            ),
         ],
     );
     let harness = DesktopHarness::start(world, true).await?;
@@ -2425,8 +2581,20 @@ async fn run_deadline_bounds_profile_capture_and_cancels_before_writes() -> anyh
             normal_window(20, "prof-work", Some("Profile 2"), true),
         ],
         vec![
-            tab(101, 10, Some("prof-default"), Some("Default"), "https://personal.synthetic.test/"),
-            tab(201, 20, Some("prof-work"), Some("Profile 2"), "https://work.synthetic.test/"),
+            tab(
+                101,
+                10,
+                Some("prof-default"),
+                Some("Default"),
+                "https://personal.synthetic.test/",
+            ),
+            tab(
+                201,
+                20,
+                Some("prof-work"),
+                Some("Profile 2"),
+                "https://work.synthetic.test/",
+            ),
         ],
     );
     let harness = DesktopHarness::start(world, true).await?;
@@ -2485,8 +2653,20 @@ async fn combined_scoped_page_close_matrix_default_and_explicit_one_and_two_page
             normal_window(20, "prof-work", Some("Profile 2"), true),
         ],
         vec![
-            tab(101, 10, Some("prof-default"), Some("Default"), "https://d1.synthetic.test/"),
-            tab(201, 20, Some("prof-work"), Some("Profile 2"), "https://w1.synthetic.test/"),
+            tab(
+                101,
+                10,
+                Some("prof-default"),
+                Some("Default"),
+                "https://d1.synthetic.test/",
+            ),
+            tab(
+                201,
+                20,
+                Some("prof-work"),
+                Some("Profile 2"),
+                "https://w1.synthetic.test/",
+            ),
         ],
     );
     let harness = DesktopHarness::start(world, true).await?;
@@ -2508,7 +2688,10 @@ async fn combined_scoped_page_close_matrix_default_and_explicit_one_and_two_page
 
     // Explicit Work (2 pages: 201 + newly opened tab)
     let _ = harness
-        .run(&session, "return await neo.selectProfile({ name: 'Work' });")
+        .run(
+            &session,
+            "return await neo.selectProfile({ name: 'Work' });",
+        )
         .await?;
     harness.cdp.clear_calls();
     let work_two = harness
@@ -2543,7 +2726,10 @@ async fn combined_scoped_page_close_matrix_default_and_explicit_one_and_two_page
     // Explicit Work 1 page (201) is now the sole tab in the entire browser -> opens one
     // chrome://newtab/ survivor in Work window 20 FIRST, then closes 201 via Target.closeTarget.
     let _ = harness
-        .run(&session, "return await neo.selectProfile({ name: 'Work' });")
+        .run(
+            &session,
+            "return await neo.selectProfile({ name: 'Work' });",
+        )
         .await?;
     harness.cdp.clear_calls();
     let work_sole = harness
@@ -2638,7 +2824,9 @@ async fn combined_bulk_close_scoped_auth_and_private_survivor_across_profile_and
         )
         .await?;
     assert_ne!(opened["isError"], true, "{opened}");
-    let def_tab_id = DesktopHarness::run_json(&opened)["tabId"].as_i64().unwrap_or(0);
+    let def_tab_id = DesktopHarness::run_json(&opened)["tabId"]
+        .as_i64()
+        .unwrap_or(0);
     let grouped = harness
         .run(
             &session,
@@ -2669,8 +2857,16 @@ async fn combined_bulk_close_scoped_auth_and_private_survivor_across_profile_and
         .await?;
     assert_ne!(foreign["isError"], true, "{foreign}");
     let foreign_val = DesktopHarness::run_json(&foreign);
-    assert_eq!(foreign_val["winErr"]["delivery"], json!("not_sent"), "{foreign}");
-    assert_eq!(foreign_val["grpErr"]["delivery"], json!("not_sent"), "{foreign}");
+    assert_eq!(
+        foreign_val["winErr"]["delivery"],
+        json!("not_sent"),
+        "{foreign}"
+    );
+    assert_eq!(
+        foreign_val["grpErr"]["delivery"],
+        json!("not_sent"),
+        "{foreign}"
+    );
     assert!(harness.cdp.calls("Browser.closeWindow").is_empty());
     assert!(harness.cdp.calls("Browser.closeTabGroup").is_empty());
 
@@ -2698,7 +2894,10 @@ async fn combined_bulk_close_scoped_auth_and_private_survivor_across_profile_and
     let reopened_win = DesktopHarness::run_json(&reopened).as_i64().unwrap_or(0);
     harness.cdp.clear_calls();
     let closed_win = harness
-        .run(&session, &format!("return await neo.closeWindow({reopened_win});"))
+        .run(
+            &session,
+            &format!("return await neo.closeWindow({reopened_win});"),
+        )
         .await?;
     assert_ne!(closed_win["isError"], true, "{closed_win}");
     assert_eq!(harness.cdp.calls("Browser.closeWindow").len(), 1);
@@ -2746,7 +2945,10 @@ async fn combined_bulk_close_scoped_auth_and_private_survivor_across_profile_and
     assert!(harness.cdp.calls("Browser.closeWindow").is_empty());
 
     let close_pinned = harness
-        .run(&session, &format!("return await neo.closeWindow({pinned_win});"))
+        .run(
+            &session,
+            &format!("return await neo.closeWindow({pinned_win});"),
+        )
         .await?;
     assert_ne!(close_pinned["isError"], true, "{close_pinned}");
     assert_eq!(harness.cdp.calls("Browser.closeWindow").len(), 1);
@@ -2790,8 +2992,12 @@ async fn combined_close_refuses_true_last_normal_window_popup_only_alternative_a
             "const w = (await neo.openWindow()).window; return { windowId: w.windowId, tabId: w.activeTabId };",
         )
         .await?;
-    let sole_win = DesktopHarness::run_json(&opened)["windowId"].as_i64().unwrap_or(0);
-    let sole_tab = DesktopHarness::run_json(&opened)["tabId"].as_i64().unwrap_or(0);
+    let sole_win = DesktopHarness::run_json(&opened)["windowId"]
+        .as_i64()
+        .unwrap_or(0);
+    let sole_tab = DesktopHarness::run_json(&opened)["tabId"]
+        .as_i64()
+        .unwrap_or(0);
     let grouped = harness
         .run(
             &session,
@@ -2822,14 +3028,22 @@ async fn combined_close_refuses_true_last_normal_window_popup_only_alternative_a
         .await?;
     assert_ne!(last_refused["isError"], true, "{last_refused}");
     let last_val = DesktopHarness::run_json(&last_refused);
-    assert_eq!(last_val["winErr"]["delivery"], json!("not_sent"), "{last_refused}");
+    assert_eq!(
+        last_val["winErr"]["delivery"],
+        json!("not_sent"),
+        "{last_refused}"
+    );
     assert!(
         last_val["winErr"]["message"]
             .as_str()
             .is_some_and(|m| m.contains("last normal browser window")),
         "{last_refused}"
     );
-    assert_eq!(last_val["grpErr"]["delivery"], json!("not_sent"), "{last_refused}");
+    assert_eq!(
+        last_val["grpErr"]["delivery"],
+        json!("not_sent"),
+        "{last_refused}"
+    );
     assert!(
         last_val["grpErr"]["message"]
             .as_str()
@@ -2862,8 +3076,12 @@ async fn combined_close_refuses_true_last_normal_window_popup_only_alternative_a
             "const w = (await neo.openWindow()).window; return { windowId: w.windowId, tabId: w.activeTabId };",
         )
         .await?;
-    let norm_win = DesktopHarness::run_json(&opened)["windowId"].as_i64().unwrap_or(0);
-    let norm_tab = DesktopHarness::run_json(&opened)["tabId"].as_i64().unwrap_or(0);
+    let norm_win = DesktopHarness::run_json(&opened)["windowId"]
+        .as_i64()
+        .unwrap_or(0);
+    let norm_tab = DesktopHarness::run_json(&opened)["tabId"]
+        .as_i64()
+        .unwrap_or(0);
     let grouped = harness
         .run(
             &session,
@@ -3166,7 +3384,10 @@ async fn individual_page_close_honors_visible_popup_survivor_across_default_work
             let session = harness.connect(&format!("close-{mode}-{other}")).await?;
             if select_work {
                 let sel = harness
-                    .run(&session, "return await neo.selectProfile({ name: 'Work' });")
+                    .run(
+                        &session,
+                        "return await neo.selectProfile({ name: 'Work' });",
+                    )
                     .await?;
                 assert_ne!(sel["isError"], true, "{sel}");
             }
@@ -3291,15 +3512,14 @@ async fn nested_skill_execution_stays_frozen_to_active_outer_profile_in_both_dir
     let queued_work_val = DesktopHarness::run_json(&queued_work);
     assert_eq!(queued_work_val["status"], json!("done"), "{queued_work}");
     assert_eq!(queued_work_val["outer"], json!([101]), "{queued_work}");
-    assert_eq!(
-        queued_work_val["inner"],
-        json!("tabs:101"),
-        "{queued_work}"
-    );
+    assert_eq!(queued_work_val["inner"], json!("tabs:101"), "{queued_work}");
 
     // Next outer run is Work, clears back to Default then runs skill -> skill must stay on Work (201).
     let queued_clear = harness
-        .run(&session, &format!("await neo.clearProfile(); {replay_code}"))
+        .run(
+            &session,
+            &format!("await neo.clearProfile(); {replay_code}"),
+        )
         .await?;
     assert_ne!(queued_clear["isError"], true, "{queued_clear}");
     let queued_clear_val = DesktopHarness::run_json(&queued_clear);
@@ -3355,7 +3575,10 @@ async fn automatic_group_naming_stays_within_profile_and_never_replays_foreign_t
     let session = harness.connect("Codex").await?;
 
     let sel = harness
-        .run(&session, "return await neo.selectProfile({ name: 'Work' });")
+        .run(
+            &session,
+            "return await neo.selectProfile({ name: 'Work' });",
+        )
         .await?;
     assert_ne!(sel["isError"], true, "{sel}");
     let opened = harness
@@ -3379,7 +3602,10 @@ async fn automatic_group_naming_stays_within_profile_and_never_replays_foreign_t
 
     // Same-profile rename updates Work's group title.
     let same = harness
-        .run(&session, "return (await neo.createTask('Work control')).id;")
+        .run(
+            &session,
+            "return (await neo.createTask('Work control')).id;",
+        )
         .await?;
     assert_ne!(same["isError"], true, "{same}");
     let work_title = harness
@@ -3423,7 +3649,10 @@ async fn automatic_group_naming_stays_within_profile_and_never_replays_foreign_t
 
     // Switching back to Work and opening another tab must not replay Default's title onto Work's group.
     let reselect = harness
-        .run(&session, "return await neo.selectProfile({ name: 'Work' });")
+        .run(
+            &session,
+            "return await neo.selectProfile({ name: 'Work' });",
+        )
         .await?;
     assert_ne!(reselect["isError"], true, "{reselect}");
     harness.cdp.clear_calls();
@@ -3478,7 +3707,10 @@ async fn unloaded_default_defers_load_for_management_and_accounts_timeout_effect
 
     // Management reads and selection must not load an unloaded Default.
     let listed = harness
-        .run(&session, "return (await neo.listProfiles()).profiles.length;")
+        .run(
+            &session,
+            "return (await neo.listProfiles()).profiles.length;",
+        )
         .await?;
     assert_ne!(listed["isError"], true, "{listed}");
     assert_eq!(DesktopHarness::run_json(&listed), json!(2));
@@ -3670,7 +3902,10 @@ async fn first_group_in_other_profile_never_inherits_previous_profile_task_title
         };
         if from_work {
             let selected = harness
-                .run(&session, "return await neo.selectProfile({ name: 'Work' });")
+                .run(
+                    &session,
+                    "return await neo.selectProfile({ name: 'Work' });",
+                )
                 .await?;
             assert_ne!(selected["isError"], true, "{selected}");
         }
@@ -3732,10 +3967,12 @@ async fn first_group_in_other_profile_never_inherits_previous_profile_task_title
             .into_iter()
             .chain(harness.cdp.calls("Browser.updateTabGroup"))
             .collect();
-        let writes_json = serde_json::to_string(&group_writes
-            .iter()
-            .map(|call| &call.params)
-            .collect::<Vec<_>>())?;
+        let writes_json = serde_json::to_string(
+            &group_writes
+                .iter()
+                .map(|call| &call.params)
+                .collect::<Vec<_>>(),
+        )?;
         assert!(
             !writes_json.contains(old_label),
             "from_work={from_work}: CDP group writes leaked {old_label}: {writes_json}"
@@ -3754,14 +3991,20 @@ async fn first_group_in_other_profile_never_inherits_previous_profile_task_title
                 .iter()
                 .any(|g| g.group_id == dest_group.group_id && g.title.contains(new_label)),
             "from_work={from_work}: destination group was not retitled to {new_label}: {:?}",
-            groups.iter().map(|g| (&g.group_id, &g.title)).collect::<Vec<_>>()
+            groups
+                .iter()
+                .map(|g| (&g.group_id, &g.title))
+                .collect::<Vec<_>>()
         );
         assert!(
             groups
                 .iter()
                 .any(|g| g.group_id == source_group.group_id && g.title.contains(old_label)),
             "from_work={from_work}: source group lost {old_label}: {:?}",
-            groups.iter().map(|g| (&g.group_id, &g.title)).collect::<Vec<_>>()
+            groups
+                .iter()
+                .map(|g| (&g.group_id, &g.title))
+                .collect::<Vec<_>>()
         );
 
         harness.shutdown().await;
@@ -3801,7 +4044,10 @@ async fn resuming_named_default_task_after_work_task_excludes_work_title() -> an
     let session = harness.connect("test-resume-default-task-title").await?;
 
     let def = harness
-        .run(&session, "return (await neo.createTask('Default atlas')).id;")
+        .run(
+            &session,
+            "return (await neo.createTask('Default atlas')).id;",
+        )
         .await?;
     assert_ne!(def["isError"], true, "{def}");
     let def_id = DesktopHarness::run_json(&def)
@@ -3810,7 +4056,10 @@ async fn resuming_named_default_task_after_work_task_excludes_work_title() -> an
         .to_owned();
 
     let selected = harness
-        .run(&session, "return await neo.selectProfile({ name: 'Work' });")
+        .run(
+            &session,
+            "return await neo.selectProfile({ name: 'Work' });",
+        )
         .await?;
     assert_ne!(selected["isError"], true, "{selected}");
     let work = harness

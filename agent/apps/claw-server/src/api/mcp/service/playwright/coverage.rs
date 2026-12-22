@@ -78,7 +78,9 @@ pub(super) fn refusal(name: &str, args: Option<&JsonObject>) -> String {
         .find(|row| Some(row.action.as_str()) == requested)
         .unwrap_or(&rows[0]);
     match &row.replacement {
-        Replacement::Reachable { example, method, .. } => {
+        Replacement::Reachable {
+            example, method, ..
+        } => {
             let mut hint = format!("Use run: `{example}`");
             if requested.is_none() {
                 let mut seen = BTreeSet::from([method.as_str()]);

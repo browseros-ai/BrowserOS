@@ -4312,7 +4312,9 @@ async fn retained_profile_placement_survives_focus_changes_and_honors_explicit_p
     pinned_binding.intent.directory = "Default".into();
     let pinned_view = BrowserView::capture(session.clone(), Some(pinned_binding), None).await;
     assert_eq!(
-        pinned_view.scope()?.and_then(|scope| scope.placement_window),
+        pinned_view
+            .scope()?
+            .and_then(|scope| scope.placement_window),
         Some(WindowId(32))
     );
 
@@ -4329,7 +4331,9 @@ async fn retained_profile_placement_survives_focus_changes_and_honors_explicit_p
     native.lock().windows.retain(|win| win["windowId"] != 30);
     let after_close = BrowserView::capture(session.clone(), None, None).await;
     assert_eq!(
-        after_close.scope()?.and_then(|scope| scope.placement_window),
+        after_close
+            .scope()?
+            .and_then(|scope| scope.placement_window),
         Some(WindowId(32))
     );
     assert!(native.calls("Browser.createWindow").is_empty());
@@ -4359,7 +4363,9 @@ async fn retained_profile_placement_survives_focus_changes_and_honors_explicit_p
     }
     let after_extra = BrowserView::capture(session, None, None).await;
     assert_eq!(
-        after_extra.scope()?.and_then(|scope| scope.placement_window),
+        after_extra
+            .scope()?
+            .and_then(|scope| scope.placement_window),
         Some(recovered)
     );
     Ok(())
@@ -4514,12 +4520,7 @@ async fn deferred_default_capture_loads_lazily_on_first_work_not_management() ->
             None,
             crate::WithheldFeatures::none(),
         ),
-        BrowserView::capture_deferred_default(
-            session,
-            None,
-            None,
-            crate::WithheldFeatures::none(),
-        ),
+        BrowserView::capture_deferred_default(session, None, None, crate::WithheldFeatures::none(),),
     );
     assert!(v1.needs_default_load());
     assert!(v2.needs_default_load());
@@ -4552,13 +4553,9 @@ async fn prepare_load_profile_validates_before_send_and_preserves_transport_erro
         crate::BrowserSessionHooks::default(),
         current_native(),
     );
-    let view = BrowserView::capture_deferred_default(
-        session,
-        None,
-        None,
-        crate::WithheldFeatures::none(),
-    )
-    .await;
+    let view =
+        BrowserView::capture_deferred_default(session, None, None, crate::WithheldFeatures::none())
+            .await;
     let missing = view
         .prepare_load_profile(&BrowserProfileId("absent".into()))
         .await
