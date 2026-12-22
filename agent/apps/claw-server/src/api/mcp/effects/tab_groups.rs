@@ -10,7 +10,7 @@ use crate::{
     ids::ConvoId,
     services::{
         browser::color_for_slug,
-        sessions::{PageOwnership, ScopedGroupKey, Session, TabGroup, TitleSync},
+        sessions::{PageOwnership, ScopedGroupKey, TabGroup, TitleSync},
     },
 };
 use browseros_core::{
@@ -1027,35 +1027,6 @@ async fn resolve_captured_group_title(
     desired_group_title(&identity.session).await
 }
 
-/// Stores the desired title and best-effort applies it to owned unbound/legacy native groups.
-/// Profile-aware callers use [`apply_agent_tab_group_title_in_scope`].
-pub async fn apply_agent_tab_group_title(
-    browser: Option<&Arc<BrowserSession>>,
-    ownership: &Arc<PageOwnership>,
-    key: &ConvoId,
-    session: &Session,
-    cancel: CancellationToken,
-) {
-    let operation_lock = ownership.group_operation_lock(key).await;
-    let _guard = operation_lock.lock().await;
-    let title = desired_group_title(session).await;
-    ownership.set_desired_group_title(key.clone(), title).await;
-    let Some(browser) = browser else {
-        return;
-    };
-    let view = BrowserView::unbound(browser.clone(), None);
-    sync_pending_group_title_unlocked(
-        cached_tab_groups_tool(),
-        &view,
-        ownership,
-        key,
-        cancel,
-        browseros_mcp::output_file::create_browser_output_file_access(),
-        TitleSyncTarget::Unbound,
-    )
-    .await;
-}
-
 /// Group IDs currently admitted by `browser`'s live profile and window scope.
 /// Returns `None` if live listing fails so callers can preserve offline/transient retry.
 async fn admitted_group_ids(browser: &BrowserView) -> Option<HashSet<String>> {
@@ -1328,7 +1299,7 @@ mod tests {
         db::{AuditLog, DATABASE_FILENAME, Database, SessionTabLedger},
         identity::{ClientIdentity, ConversationIdentity},
         ids::SessionId as AppSessionId,
-        services::sessions::{RetainedGroupAction, Sessions},
+        services::sessions::{RetainedGroupAction, Session, Sessions},
     };
     use browseros_cdp::{CdpError, CdpEvent, TargetedEvents};
     use browseros_core::{CdpConnection, SessionId};
@@ -2586,10 +2557,18 @@ mod tests {
         })
     }
 
+    fn legacy_session(connection: Arc<dyn CdpConnection>) -> Arc<BrowserSession> {
+        BrowserSession::new_with_native(
+            connection,
+            browseros_core::BrowserSessionHooks::default(),
+            browseros_core::NativeCapabilities::from_browseros_version(Some("0.51.0")),
+        )
+    }
+
     async fn connected_call(
         recorder: Arc<GroupDispatchRecorder>,
     ) -> anyhow::Result<(ToolCall, Arc<BrowserSession>)> {
-        let browser = crate::api::mcp::test_support::current_session(recorder);
+        let browser = legacy_session(recorder);
         assert_eq!(browser.pages.list().await?.len(), 2);
         let mut call =
             crate::api::mcp::test_support::tool_call("tabs", json!({ "action": "new" })).await?;
@@ -3546,11 +3525,14 @@ mod tests {
 
         for label in ["invoice-processing", "quarterly-reporting"] {
             identity.session.rename(label.to_string()).await;
-            apply_agent_tab_group_title(
+            let title = desired_group_title(identity.session.as_ref()).await;
+            apply_agent_tab_group_title_in_scope(
                 Some(&browser),
                 &ownership,
                 &identity.ownership_key,
-                identity.session.as_ref(),
+                title,
+                None,
+                WithheldFeatures::none(),
                 identity.session.child_token(),
             )
             .await;
@@ -3594,11 +3576,14 @@ mod tests {
         identity.session.rename("newest-rename".to_string()).await;
 
         for _ in 0..2 {
-            apply_agent_tab_group_title(
+            let title = desired_group_title(identity.session.as_ref()).await;
+            apply_agent_tab_group_title_in_scope(
                 Some(&browser),
                 &ownership,
                 &identity.ownership_key,
-                identity.session.as_ref(),
+                title,
+                None,
+                WithheldFeatures::none(),
                 identity.session.child_token(),
             )
             .await;
@@ -3647,11 +3632,14 @@ mod tests {
             .await;
         recorder.release_group_creation();
         creation.await?;
-        apply_agent_tab_group_title(
+        let title = desired_group_title(identity.session.as_ref()).await;
+        apply_agent_tab_group_title_in_scope(
             Some(&browser),
             &call.state.sessions.ownership(),
             &identity.ownership_key,
-            identity.session.as_ref(),
+            title,
+            None,
+            WithheldFeatures::none(),
             identity.session.child_token(),
         )
         .await;
@@ -3685,11 +3673,14 @@ mod tests {
             .session
             .rename("disconnected-rename".to_string())
             .await;
-        apply_agent_tab_group_title(
+        let title = desired_group_title(identity.session.as_ref()).await;
+        apply_agent_tab_group_title_in_scope(
             None,
             &ownership,
             &identity.ownership_key,
-            identity.session.as_ref(),
+            title,
+            None,
+            WithheldFeatures::none(),
             identity.session.child_token(),
         )
         .await;
@@ -3707,11 +3698,14 @@ mod tests {
 
         recorder.fail_title_updates(true);
         identity.session.rename("retry-title".to_string()).await;
-        apply_agent_tab_group_title(
+        let title = desired_group_title(identity.session.as_ref()).await;
+        apply_agent_tab_group_title_in_scope(
             Some(&browser),
             &ownership,
             &identity.ownership_key,
-            identity.session.as_ref(),
+            title,
+            None,
+            WithheldFeatures::none(),
             identity.session.child_token(),
         )
         .await;
@@ -3729,6 +3723,320 @@ mod tests {
             .ok_or_else(|| anyhow::anyhow!("group state missing"))?;
         assert_eq!(state.desired_title.as_deref(), Some("codex/retry-title"));
         assert!(!state.title_sync_pending);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scoped_title_update_retitles_only_the_admitted_profile_group() -> anyhow::Result<()> {
+        use crate::api::mcp::test_support::{ProfileConnection, current_session, tool_call};
+        let transport = ProfileConnection::new();
+        let browser = current_session(transport.clone());
+        browser.pages.list().await?;
+        let eng = ProfileConnection::binding("eng", 1, 1);
+        let ops = ProfileConnection::binding("ops", 2, 2);
+
+        let mut call = tool_call("tabs", json!({ "action": "new" })).await?;
+        call.browser_session = Some(browser.clone());
+        call.view = Some(BrowserView::capture(browser.clone(), Some(eng.clone()), None).await);
+        let identity = call
+            .identity
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("identity missing"))?;
+        let key = identity.ownership_key.clone();
+        let ownership = call.state.sessions.ownership();
+
+        let eng_page = created_page(&call, 1).await;
+        run_tab_group_work(call.clone(), eng_page).await;
+
+        let mut ops_call = call.clone();
+        ops_call.view = Some(BrowserView::capture(browser.clone(), Some(ops.clone()), None).await);
+        let ops_page = created_page(&ops_call, 2).await;
+        run_tab_group_work(ops_call, ops_page).await;
+
+        let calls_before = transport
+            .calls
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .len();
+
+        apply_agent_tab_group_title_in_scope(
+            Some(&browser),
+            &ownership,
+            &key,
+            "codex/eng-only".to_string(),
+            Some(&eng),
+            WithheldFeatures::none(),
+            identity.session.child_token(),
+        )
+        .await;
+
+        let groups = transport
+            .groups
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        assert_eq!(groups.len(), 2);
+        assert!(
+            groups
+                .iter()
+                .any(|group| group["windowId"] == 1 && group["title"] == "codex/eng-only"),
+            "eng group was not retitled: {groups:?}"
+        );
+        let ops_group = groups
+            .iter()
+            .find(|group| group["windowId"] == 2)
+            .ok_or_else(|| anyhow::anyhow!("ops group missing: {groups:?}"))?;
+        assert_eq!(ops_group["title"], "codex/agile-alpaca");
+        let ops_group_id = ops_group["groupId"].as_str();
+        let calls = transport
+            .calls
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        let new_calls = &calls[calls_before..];
+        assert!(
+            !new_calls.iter().any(|(method, params)| {
+                method == "Browser.updateTabGroup" && params["groupId"].as_str() == ops_group_id
+            }),
+            "ops group received an out-of-scope update: {new_calls:?}"
+        );
+        assert_eq!(
+            ownership
+                .scoped_group_title(&key, &eng.intent.browser_profile_id, WindowId(1), None)
+                .await
+                .as_deref(),
+            Some("codex/eng-only")
+        );
+        assert_eq!(
+            ownership
+                .scoped_group_title(&key, &ops.intent.browser_profile_id, WindowId(2), None)
+                .await,
+            None
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn disconnected_scoped_title_update_retries_only_matching_profile_group()
+    -> anyhow::Result<()> {
+        use crate::api::mcp::test_support::{ProfileConnection, current_session, tool_call};
+        let transport = ProfileConnection::new();
+        let browser = current_session(transport.clone());
+        browser.pages.list().await?;
+        let eng = ProfileConnection::binding("eng", 1, 1);
+        let ops = ProfileConnection::binding("ops", 2, 2);
+
+        let mut call = tool_call("tabs", json!({ "action": "new" })).await?;
+        call.browser_session = Some(browser.clone());
+        call.view = Some(BrowserView::capture(browser.clone(), Some(eng.clone()), None).await);
+        let identity = call
+            .identity
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("identity missing"))?;
+        let key = identity.ownership_key.clone();
+        let ownership = call.state.sessions.ownership();
+
+        let eng_page = created_page(&call, 1).await;
+        run_tab_group_work(call.clone(), eng_page).await;
+
+        let mut ops_call = call.clone();
+        ops_call.view = Some(BrowserView::capture(browser.clone(), Some(ops.clone()), None).await);
+        let ops_page = created_page(&ops_call, 2).await;
+        run_tab_group_work(ops_call.clone(), ops_page).await;
+
+        let calls_before = transport
+            .calls
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .len();
+
+        apply_agent_tab_group_title_in_scope(
+            None,
+            &ownership,
+            &key,
+            "codex/eng-offline".to_string(),
+            Some(&eng),
+            WithheldFeatures::none(),
+            identity.session.child_token(),
+        )
+        .await;
+
+        assert_eq!(
+            transport
+                .calls
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .len(),
+            calls_before
+        );
+        assert_eq!(
+            ownership
+                .scoped_group_title(&key, &eng.intent.browser_profile_id, WindowId(1), None)
+                .await
+                .as_deref(),
+            Some("codex/eng-offline")
+        );
+        assert_eq!(
+            ownership
+                .scoped_group_title(&key, &ops.intent.browser_profile_id, WindowId(2), None)
+                .await,
+            None
+        );
+
+        let root = BrowserView::unbound(browser.clone(), None);
+        root.cdp(
+            "Browser.createTab",
+            json!({ "url": "https://synthetic.test/ops-2", "windowId": 2 }),
+            None,
+        )
+        .await?;
+        browser.pages.list().await?;
+        let ops_second = created_page(&ops_call, 4).await;
+        run_tab_group_work(ops_call, ops_second).await;
+
+        let groups_after_ops = transport
+            .groups
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        assert!(
+            groups_after_ops
+                .iter()
+                .any(|group| group["windowId"] == 1 && group["title"] == "codex/agile-alpaca"),
+            "ops work should not sync eng pending title: {groups_after_ops:?}"
+        );
+        assert!(
+            groups_after_ops
+                .iter()
+                .any(|group| group["windowId"] == 2 && group["title"] == "codex/agile-alpaca"),
+            "ops group should keep its own title: {groups_after_ops:?}"
+        );
+
+        root.cdp(
+            "Browser.createTab",
+            json!({ "url": "https://synthetic.test/eng-2", "windowId": 1 }),
+            None,
+        )
+        .await?;
+        browser.pages.list().await?;
+        let eng_second = created_page(&call, 5).await;
+        run_tab_group_work(call, eng_second).await;
+
+        let groups = transport
+            .groups
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        assert!(
+            groups
+                .iter()
+                .any(|group| group["windowId"] == 1 && group["title"] == "codex/eng-offline"),
+            "eng group did not sync offline title on retry: {groups:?}"
+        );
+        let ops_group = groups
+            .iter()
+            .find(|group| group["windowId"] == 2)
+            .ok_or_else(|| anyhow::anyhow!("ops group missing: {groups:?}"))?;
+        assert_eq!(ops_group["title"], "codex/agile-alpaca");
+        let ops_group_id = ops_group["groupId"].as_str();
+        let calls = transport
+            .calls
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        let new_calls = &calls[calls_before..];
+        assert!(
+            !new_calls.iter().any(|(method, params)| {
+                method == "Browser.updateTabGroup" && params["groupId"].as_str() == ops_group_id
+            }),
+            "ops group received an out-of-scope update: {new_calls:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unloaded_default_title_update_skips_profile_load_and_foreign_groups()
+    -> anyhow::Result<()> {
+        use crate::api::mcp::test_support::{ProfileConnection, current_session, tool_call};
+        let transport = ProfileConnection::new();
+        transport
+            .profiles
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push(json!({
+                "browserProfileId": "default",
+                "name": "Personal",
+                "directory": "Default",
+                "loaded": false
+            }));
+        let browser = current_session(transport.clone());
+        browser.pages.list().await?;
+        let ops = ProfileConnection::binding("ops", 2, 2);
+
+        let mut call = tool_call("tabs", json!({ "action": "new" })).await?;
+        call.browser_session = Some(browser.clone());
+        call.view = Some(BrowserView::capture(browser.clone(), Some(ops.clone()), None).await);
+        let identity = call
+            .identity
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("identity missing"))?;
+        let key = identity.ownership_key.clone();
+        let ownership = call.state.sessions.ownership();
+
+        let ops_page = created_page(&call, 2).await;
+        run_tab_group_work(call.clone(), ops_page).await;
+
+        let calls_before = transport
+            .calls
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .len();
+
+        apply_agent_tab_group_title_in_scope(
+            Some(&browser),
+            &ownership,
+            &key,
+            "codex/default-deferred".to_string(),
+            None,
+            WithheldFeatures::none(),
+            identity.session.child_token(),
+        )
+        .await;
+
+        let calls = transport
+            .calls
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        let new_calls = &calls[calls_before..];
+        assert!(
+            !new_calls.iter().any(|(method, _)| {
+                method == "Browser.loadProfile" || method == "Browser.updateTabGroup"
+            }),
+            "unloaded Default rename caused unexpected side effects: {new_calls:?}"
+        );
+        let groups = transport
+            .groups
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0]["windowId"], 2);
+        assert_eq!(groups[0]["title"], "codex/agile-alpaca");
+        let default_profile = BrowserProfileId::from("default".to_string());
+        assert_eq!(
+            ownership
+                .scoped_group_title(&key, &default_profile, WindowId(4), None)
+                .await
+                .as_deref(),
+            Some("codex/default-deferred")
+        );
+        assert_eq!(
+            ownership
+                .scoped_group_title(&key, &ops.intent.browser_profile_id, WindowId(2), None)
+                .await,
+            None
+        );
         Ok(())
     }
 
