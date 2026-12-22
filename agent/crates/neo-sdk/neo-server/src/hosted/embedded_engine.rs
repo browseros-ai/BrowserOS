@@ -18,7 +18,7 @@ use super::{
     EmbeddedOptions, HostBinding, HostHandler, HostLock, HostMethod, HostedError, HostedRuntime,
 };
 use crate::app_runtime;
-use crate::browser::{BrowserLink, RunScope, TabRegistry};
+use crate::browser::{BrowserLink, RunScope, RunTarget, TabRegistry};
 use crate::dispatch::ErrorCode;
 use crate::mcp::{self, RunTool};
 use crate::run::RunMeta;
@@ -143,9 +143,16 @@ impl EmbeddedEngine {
         host_data: Value,
         withheld: WithheldFeatures,
     ) -> Result<CallToolResult, HostedError> {
-        self.run_with_outputs(arguments, task, host_data, withheld, None)
-            .await
-            .map(|reply| reply.result)
+        self.run_with_outputs(
+            arguments,
+            task,
+            host_data,
+            withheld,
+            RunTarget::Unbound,
+            None,
+        )
+        .await
+        .map(|reply| reply.result)
     }
 
     /// Runs with the embedding application's methods, bound to this call alone.
@@ -157,9 +164,16 @@ impl EmbeddedEngine {
         withheld: WithheldFeatures,
         host: Arc<dyn HostHandler>,
     ) -> Result<CallToolResult, HostedError> {
-        self.run_with_outputs(arguments, task, host_data, withheld, Some(host))
-            .await
-            .map(|reply| reply.result)
+        self.run_with_outputs(
+            arguments,
+            task,
+            host_data,
+            withheld,
+            RunTarget::Unbound,
+            Some(host),
+        )
+        .await
+        .map(|reply| reply.result)
     }
 
     /// Run with optional host methods and deliver private output bytes to this caller only.
@@ -169,6 +183,7 @@ impl EmbeddedEngine {
         task: Option<&str>,
         host_data: Value,
         withheld: WithheldFeatures,
+        target: RunTarget,
         host: Option<Arc<dyn HostHandler>>,
     ) -> Result<EmbeddedReply, HostedError> {
         self.ensure_running()?;
@@ -185,7 +200,7 @@ impl EmbeddedEngine {
         let pictures = self.runtime.stack.pictures.start();
         let id = pictures.id();
         let stack = Arc::clone(&self.runtime.stack);
-        let meta = RunMeta::embedded(task, host_data, withheld);
+        let meta = RunMeta::embedded(task, host_data, withheld, target);
         let waiter = self.runtime.handle().spawn(async move {
             let reply =
                 mcp::run_tool(&stack.service, Some(arguments), meta, Some((id, binding))).await;

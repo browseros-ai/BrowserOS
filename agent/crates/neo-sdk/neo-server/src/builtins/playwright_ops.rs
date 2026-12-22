@@ -519,6 +519,10 @@ async fn shown_url<M>(op: &OpCtx<M>) -> Result<Option<String>, LeafError> {
     {
         Ok(shown) => Ok(Some(shown.url)),
         Err(CoreError::UnknownPage(_) | CoreError::UnknownPageShort(_)) => Ok(None),
+        Err(CoreError::Target(target)) => Err(LeafError::definite(OperationError::neo(
+            ErrorCode::UNSUPPORTED,
+            neo_playwright::format_target_error(&target),
+        ))),
         Err(error) => Err(LeafError::definite(OperationError::neo(
             ErrorCode::CDP_ERROR,
             error,

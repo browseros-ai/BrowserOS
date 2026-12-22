@@ -262,12 +262,7 @@ impl super::PageActions {
                 "that tab is no longer open; find it with context.pages() in run",
             );
         };
-        let binding = match self
-            .state
-            .targets
-            .binding_for_execution(started.session.id())
-            .await
-        {
+        let binding = match self.resolve_target(started.session.id()).await {
             Ok(binding) => binding,
             Err(error) => return not_started(page, &error.to_string()),
         };

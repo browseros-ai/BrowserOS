@@ -43,6 +43,13 @@ pub struct BrowserSessionHooks {
     pub page_manager: PageManagerHooks,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RetainedProfilePlacement {
+    pub(crate) epoch: u64,
+    pub(crate) context_id: crate::BrowserContextId,
+    pub(crate) window_id: crate::WindowId,
+}
+
 /// Shared process runtime and global page/frame registries. Hosts use this for infrastructure;
 /// task execution receives a BrowserView so capture and admission cannot be bypassed.
 pub struct BrowserSession {
@@ -57,6 +64,13 @@ pub struct BrowserSession {
     pub windows: Arc<WindowManager>,
     frames: Arc<FrameRegistry>,
     observers: Mutex<HashMap<PageId, Arc<Observer>>>,
+    /// Per-profile single-flight gate for lazy normal-window creation across concurrent views.
+    profile_window_locks: std::sync::Mutex<HashMap<crate::BrowserProfileId, Arc<Mutex<()>>>>,
+    /// Per-profile single-flight gate for deferred Default loading across concurrent views.
+    profile_load_locks: std::sync::Mutex<HashMap<crate::BrowserProfileId, Arc<Mutex<()>>>>,
+    /// Retained ordinary normal window per profile so focus changes do not bounce placement.
+    profile_placements:
+        std::sync::Mutex<HashMap<crate::BrowserProfileId, RetainedProfilePlacement>>,
 }
 
 impl BrowserSession {
@@ -169,6 +183,87 @@ impl BrowserSession {
             windows,
             frames,
             observers: Mutex::new(HashMap::new()),
+            profile_window_locks: std::sync::Mutex::new(HashMap::new()),
+            profile_load_locks: std::sync::Mutex::new(HashMap::new()),
+            profile_placements: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Returns the shared single-flight lock for lazy window creation in `profile`.
+    pub(crate) fn profile_window_lock(&self, profile: &crate::BrowserProfileId) -> Arc<Mutex<()>> {
+        let mut locks = self
+            .profile_window_locks
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        locks
+            .entry(profile.clone())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    /// Returns the shared single-flight lock for deferred Default loading of `profile`.
+    pub(crate) fn profile_load_lock(&self, profile: &crate::BrowserProfileId) -> Arc<Mutex<()>> {
+        let mut locks = self
+            .profile_load_locks
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        locks
+            .entry(profile.clone())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    /// Returns the retained ordinary placement window for `profile` when it matches the live
+    /// connection `epoch` and `context_id`. Callers must still revalidate it against live windows.
+    pub(crate) fn retained_profile_placement(
+        &self,
+        profile: &crate::BrowserProfileId,
+        epoch: u64,
+        context_id: &crate::BrowserContextId,
+    ) -> Option<crate::WindowId> {
+        let placements = self
+            .profile_placements
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        placements.get(profile).and_then(|retained| {
+            (retained.epoch == epoch && &retained.context_id == context_id)
+                .then_some(retained.window_id)
+        })
+    }
+
+    /// Records the ordinary placement window for `profile` at `epoch` and `context_id`.
+    pub(crate) fn retain_profile_placement(
+        &self,
+        profile: &crate::BrowserProfileId,
+        epoch: u64,
+        context_id: crate::BrowserContextId,
+        window_id: crate::WindowId,
+    ) {
+        let mut placements = self
+            .profile_placements
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        placements.insert(
+            profile.clone(),
+            RetainedProfilePlacement {
+                epoch,
+                context_id,
+                window_id,
+            },
+        );
+    }
+
+    /// Drops a stale ordinary placement for `profile` recorded at or before `epoch`.
+    pub(crate) fn clear_profile_placement(&self, profile: &crate::BrowserProfileId, epoch: u64) {
+        let mut placements = self
+            .profile_placements
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if placements
+            .get(profile)
+            .is_some_and(|retained| retained.epoch <= epoch)
+        {
+            placements.remove(profile);
         }
     }
 

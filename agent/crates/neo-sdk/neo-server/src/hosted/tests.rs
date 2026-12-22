@@ -32,7 +32,7 @@ use tokio_util::task::AbortOnDropHandle;
 use super::hosted_stack::HostedStack;
 use super::{
     EmbeddedEngine, EmbeddedOptions, EmbeddedReply, HostArgs, HostError, HostHandler, HostMethod,
-    HostOperation, HostedOptions, HostedRuntime, WriteBarrier,
+    HostOperation, HostedOptions, HostedRuntime, RunTarget, WriteBarrier,
 };
 use crate::browser::BrowserLink;
 use crate::config::HostedMode;
@@ -2270,6 +2270,7 @@ async fn embedded_metadata_only_retains_page_states_and_withholds_sensitive_ops(
             Some("test"),
             Value::Null,
             WithheldFeatures::none(),
+            RunTarget::Unbound,
             Some(handler),
         )
         .await?;

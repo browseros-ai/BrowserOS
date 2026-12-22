@@ -29,6 +29,9 @@ pub(crate) enum BrowserAction {
     OpenTabInWindow,
     ListProfiles,
     LoadProfile,
+    GetProfile,
+    SelectProfile,
+    ClearProfile,
     RecentHistory,
     ActiveTab,
 }
@@ -138,7 +141,7 @@ pub(crate) const METHODS: &[Method] = &[
     },
     Method {
         name: "neo.openWindow",
-        description: "() → { window }. Keep window.windowId.",
+        description: "() → { window }. Opens a new normal window in the selected profile; keep window.windowId. Most tasks should stick to one window per profile and open tabs instead.",
         tool: "windows",
         gate: None,
         handler: Handler::Browser(BrowserAction::OpenWindow),
@@ -174,6 +177,30 @@ pub(crate) const METHODS: &[Method] = &[
         tool: "browser_profiles",
         gate: None,
         handler: Handler::Browser(BrowserAction::LoadProfile),
+        writes: true,
+    },
+    Method {
+        name: "neo.getProfile",
+        description: "() → { bound, binding?, status?, default?, nextRun? }. Inspect this run's active profile or window target (defaults to the original Default profile); nextRun appears when neo.selectProfile or neo.clearProfile queued a change for the next run. Same plan and browser requirement as neo.listProfiles.",
+        tool: "browser_target",
+        gate: None,
+        handler: Handler::Browser(BrowserAction::GetProfile),
+        writes: false,
+    },
+    Method {
+        name: "neo.selectProfile",
+        description: "({ browserProfileId?, name?, windowId?, strict? }) → { bound, binding, previous? }. Select a saved profile or window for later runs; pass windowId: null to clear only the window selection. Same plan and browser requirement as neo.listProfiles.",
+        tool: "browser_target",
+        gate: None,
+        handler: Handler::Browser(BrowserAction::SelectProfile),
+        writes: true,
+    },
+    Method {
+        name: "neo.clearProfile",
+        description: "() → { bound, directory }. Clear this task's saved profile or window selection so later runs return to the original Default profile.",
+        tool: "browser_target",
+        gate: None,
+        handler: Handler::Browser(BrowserAction::ClearProfile),
         writes: true,
     },
     Method {
@@ -237,7 +264,8 @@ impl Handler {
                 AddToTabGroup => HostArgs::ValuePages,
                 UpdateTabGroup | OpenTabInWindow => HostArgs::Pair,
                 ListTabGroups | CloseTabGroup | ListWindows | OpenWindow | CloseWindow
-                | ListProfiles | LoadProfile | RecentHistory | ActiveTab => HostArgs::Value,
+                | ListProfiles | LoadProfile | GetProfile | SelectProfile | ClearProfile
+                | RecentHistory | ActiveTab => HostArgs::Value,
             },
         }
     }

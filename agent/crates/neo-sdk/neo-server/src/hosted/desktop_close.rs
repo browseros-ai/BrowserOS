@@ -1,5 +1,6 @@
 //! Desktop engines leave ordinary tabs alone. Only an automated close can need a new tab.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
 
 use browseros_cdp::CdpError;
@@ -39,6 +40,18 @@ fn unsafe_close() -> LeafError {
 fn inventory_error(error: &CoreError) -> LeafError {
     tracing::debug!(%error, "could not verify browser inventory before close");
     unsafe_close()
+}
+
+fn bulk_incomplete() -> LeafError {
+    LeafError::definite(OperationError::host(
+        ErrorCode::UNSUPPORTED,
+        "Could not verify every affected tab. Refresh the list and retry.",
+    ))
+}
+
+fn bulk_inventory_error(error: &CoreError) -> LeafError {
+    tracing::debug!(%error, "could not verify global browser inventory before bulk close");
+    bulk_incomplete()
 }
 
 impl DesktopClose {
@@ -178,6 +191,62 @@ impl ClosePermit {
         let survivor = listed(&live, opened.tab_id, &opened.target_id)?;
         if !same_window(original) || !same_window(survivor) || survivor.is_hidden {
             return Err(unsafe_close());
+        }
+        Ok(())
+    }
+
+    /// Checks browser-wide normal-window liveness privately under an active close lease for a
+    /// bulk window or group close without exposing foreign profile, window, or tab metadata.
+    pub(crate) async fn check_bulk_survivor<M>(
+        &self,
+        op: &OpCtx<M>,
+        reserved_tabs: &[TabId],
+        closing: impl Fn(&TabInfo) -> bool,
+    ) -> Result<(), LeafError> {
+        let root = self.root(op).map_err(|error| {
+            drop(error);
+            bulk_incomplete()
+        })?;
+        let view = op.run().view();
+        let windows: GetWindowsResult = op
+            .race_classified(root.send("Browser.getWindows", json!({})))
+            .await?
+            .map_err(|error| bulk_inventory_error(&error))?;
+        let tabs: GetTabsResult = op
+            .race_classified(root.send("Browser.getTabs", json!({"includeHidden": true})))
+            .await?
+            .map_err(|error| bulk_inventory_error(&error))?;
+        let normal =
+            browseros_core::normal_windows(view, &tabs, &windows).ok_or_else(bulk_incomplete)?;
+        let mut all_closing = BTreeSet::new();
+        let mut visible_closing = BTreeSet::new();
+        for tab in &tabs.tabs {
+            if closing(tab) {
+                let id = TabId(tab.tab_id);
+                all_closing.insert(id);
+                if !tab.is_hidden {
+                    visible_closing.insert(id);
+                }
+            }
+        }
+        let reserved: BTreeSet<TabId> = reserved_tabs.iter().copied().collect();
+        if !reserved.is_subset(&all_closing) || !visible_closing.is_subset(&reserved) {
+            return Err(LeafError::definite(OperationError::host(
+                ErrorCode::UNSUPPORTED,
+                "Tab membership changed. Refresh the list and retry.",
+            )));
+        }
+        let survives = tabs.tabs.iter().any(|tab| {
+            !closing(tab)
+                && !tab.is_hidden
+                && !op.tabs().has_closed(TabId(tab.tab_id))
+                && tab.window_id.is_some_and(|id| normal.contains(&id))
+        });
+        if !survives {
+            return Err(LeafError::definite(OperationError::host(
+                ErrorCode::UNSUPPORTED,
+                "Cannot close the last normal browser window.",
+            )));
         }
         Ok(())
     }

@@ -5,7 +5,7 @@
 //!     │           reconnects by itself (KeepTrying, no retry limit)
 //!     │  on the first success, once: the BrowserSession (isolated
 //!     │  world on), core's detach hook ─▶ TabRegistry::closed, and the tab_watch task
-//!     ├─ view() ─▶ RunView: an unbound BrowserView with the viewports, and its CDP epoch
+//!     ├─ view() / capture_view() ─▶ RunView: unbound or profile-scoped BrowserView + CDP epoch
 //!     ├─ status() / is_ready() / is_current(epoch) ─▶ health, readiness, the door's gates
 //!     └─ linked() / viewports() / tab_events() / watched_listing() ─▶ the host API, once the
 //!        first connect lands
@@ -27,17 +27,18 @@
 //!             by intents (the newPage and page.close wrappers, the janitor, NeoTab)
 //! ```
 //!
-//! Views are unbound. On BrowserOS 0.51.1.3 and later a bound capture costs 4 to 6 CDP round
-//! trips per run and hides other profiles' tabs, and hosted Neo has one profile. An unbound view
-//! silently follows a reconnect, so each run keeps the epoch its view was taken at and the
-//! dispatcher refuses once it moves. Handles carry only the browser tab id; no handle outlives
-//! its run, and the run cannot cross a connection epoch.
+//! Runs capture either an unbound view (`RunTarget::Unbound`, used by hosted Neo and internal
+//! maintenance with zero admission round trips) or a profile-scoped view (`RunTarget::Scoped`,
+//! used by embedded Desktop hosts to enforce Default-first and explicit profile routing). Each run
+//! keeps the CDP connection epoch its view was taken at so the dispatcher refuses once the socket
+//! changes; handles carry only the browser tab id and never outlive their run.
 
 mod book_change;
 mod browser_link;
 mod neo_tab;
 mod page_ref;
 mod run_scope;
+mod run_target;
 mod tab_life;
 mod tab_registry;
 mod tab_watch;
@@ -54,6 +55,10 @@ pub(crate) use neo_tab::Adopt;
 pub(crate) use neo_tab::NeoTab;
 pub(crate) use page_ref::PageRef;
 pub(crate) use run_scope::{RunScope, Sight, TabsScope};
+#[cfg(feature = "hosted-run")]
+pub use run_target::RunTarget;
+#[cfg(not(feature = "hosted-run"))]
+pub(crate) use run_target::RunTarget;
 pub(crate) use tab_life::{IntentReason, OpenFor, OpenIntent};
 pub(crate) use tab_registry::{Seen, TabRegistry, TaskPage};
 pub(crate) use tab_watch::{TabEvent, TabListing, Watched};

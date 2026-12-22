@@ -97,7 +97,7 @@ impl BrowserView {
             .await
             .map_err(|error| domain.code(error))?;
         let scope = self
-            .scope()
+            .effective_scope()
             .map_err(|error| domain.code(error.into()))?
             .ok_or_else(|| "operation_not_allowed".to_owned())?;
         // Captured regular contexts remain loaded without opening a page. Reuse
@@ -126,7 +126,7 @@ impl BrowserView {
             params["documentId"] = json!(document);
         } else {
             let scope = self
-                .scope()
+                .effective_scope()
                 .map_err(|error| domain.code(error.into()))?
                 .ok_or_else(|| "operation_not_allowed".to_owned())?;
             params["browserContextId"] =

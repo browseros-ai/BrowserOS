@@ -1,4 +1,4 @@
-//! Projects named SDK tasks onto the host session label after tab reconciliation.
+//! Projects named SDK tasks onto the host session label and scoped native tab-group titles.
 //! SDK task touches are the rename signal, including tasks created before a failed run.
 //! Desktop rename reminders live here so pursue's internal dispatches cannot consume them.
 
@@ -6,11 +6,12 @@ use super::super::super::StartedSession;
 use crate::{
     AppState,
     api::mcp::{
-        effects::tab_groups::apply_agent_tab_group_title,
+        effects::tab_groups::apply_agent_tab_group_title_in_scope,
         naming::{normalize_small_name, session_group_title},
     },
     services::neo::{RunOutcome, RunStatus, TaskTouchKind},
 };
+use browseros_core::target::TargetBinding;
 
 /// Live naming and the parent audit row share one declaration rule so History
 /// retains the same label, including when task creation precedes a run failure.
@@ -30,6 +31,7 @@ pub(in crate::api::mcp::service::playwright) async fn apply(
     state: &AppState,
     started: &StartedSession,
     outcome: &RunOutcome,
+    binding: Option<&TargetBinding>,
 ) -> Vec<String> {
     if let Some(name) = created_task_name(outcome) {
         started.session.apply_sdk_label(name.clone()).await;
@@ -44,11 +46,14 @@ pub(in crate::api::mcp::service::playwright) async fn apply(
         }
         if state.config.behavior.tab_grouping.is_automatic() {
             let browser = state.browser.session().await;
-            apply_agent_tab_group_title(
+            let title = session_group_title(started.session.as_ref(), &name);
+            apply_agent_tab_group_title_in_scope(
                 browser.as_ref(),
                 &state.sessions.ownership(),
                 started.session.convo_id(),
-                started.session.as_ref(),
+                title,
+                binding,
+                state.withheld_features(),
                 started.session.child_token(),
             )
             .await;
@@ -152,6 +157,7 @@ mod tests {
                 RunStatus::Ok,
                 vec![task(TaskTouchKind::Created, Some("fresh errand"))?],
             ),
+            None,
         )
         .await;
         assert!(started.session.pursue_handed_back());
@@ -173,6 +179,7 @@ mod tests {
                 RunStatus::Ok,
                 vec![task(TaskTouchKind::Fetched, Some("invoice processing"))?],
             ),
+            None,
         )
         .await;
         assert!(started.session.pursue_handed_back());
@@ -193,7 +200,7 @@ mod tests {
                 task(TaskTouchKind::Created, Some("later task"))?,
             ],
         );
-        assert!(apply(&state, &started, &result).await.is_empty());
+        assert!(apply(&state, &started, &result, None).await.is_empty());
         assert_eq!(started.session.label().await, "invoice-processing");
         let summary = state
             .audit_log
@@ -214,7 +221,7 @@ mod tests {
             Some("codex/invoice-processing")
         );
         assert!(
-            apply(&state, &started, &outcome(RunStatus::Ok, Vec::new()))
+            apply(&state, &started, &outcome(RunStatus::Ok, Vec::new()), None)
                 .await
                 .is_empty()
         );
@@ -229,7 +236,7 @@ mod tests {
             RunStatus::Ok,
             vec![task(TaskTouchKind::Created, Some("flight search"))?],
         );
-        assert!(apply(&state, &started, &result).await.is_empty());
+        assert!(apply(&state, &started, &result, None).await.is_empty());
         assert_eq!(started.session.label().await, "flight-search");
         assert!(
             state
@@ -248,14 +255,14 @@ mod tests {
         let (state, started) = fixture(TabGrouping::Automatic).await?;
         for status in [RunStatus::Error, RunStatus::Cancelled, RunStatus::Timeout] {
             assert!(
-                apply(&state, &started, &outcome(status, Vec::new()))
+                apply(&state, &started, &outcome(status, Vec::new()), None)
                     .await
                     .is_empty()
             );
         }
         let result = outcome(RunStatus::Ok, Vec::new());
         for _ in 0..5 {
-            let notes = apply(&state, &started, &result).await;
+            let notes = apply(&state, &started, &result, None).await;
             assert_eq!(notes.len(), 1);
             assert!(notes[0].contains("neo.createTask("), "{}", notes[0]);
             assert_eq!(
@@ -265,7 +272,7 @@ mod tests {
                 notes[0]
             );
         }
-        assert!(apply(&state, &started, &result).await.is_empty());
+        assert!(apply(&state, &started, &result, None).await.is_empty());
         Ok(())
     }
 }

@@ -518,28 +518,38 @@
   "browser_target": [
     {
       "action": "get",
-      "status": "dropped",
-      "reason": "A run does not keep a selected profile or window. Choose the target explicitly for each operation."
+      "status": "host-method",
+      "method": "neo.getProfile",
+      "snippet": "get-profile",
+      "example": "return await neo.getProfile()"
     },
     {
       "action": "set",
-      "status": "dropped",
-      "reason": "A run does not keep a selected profile or window. Choose the target explicitly for each operation."
+      "status": "host-method",
+      "method": "neo.selectProfile",
+      "snippet": "select-profile",
+      "example": "return await neo.selectProfile({ browserProfileId })"
     },
     {
       "action": "set_window",
-      "status": "dropped",
-      "reason": "A run does not keep a selected profile or window. Choose the target explicitly for each operation."
+      "status": "host-method",
+      "method": "neo.selectProfile",
+      "snippet": "select-profile-window",
+      "example": "return await neo.selectProfile({ windowId, strict: false })"
     },
     {
       "action": "clear_window",
-      "status": "dropped",
-      "reason": "A run does not keep a selected profile or window. Choose the target explicitly for each operation."
+      "status": "host-method",
+      "method": "neo.selectProfile",
+      "snippet": "clear-profile-window",
+      "example": "return await neo.selectProfile({ windowId: null })"
     },
     {
       "action": "clear",
-      "status": "dropped",
-      "reason": "A run does not keep a selected profile or window. Choose the target explicitly for each operation."
+      "status": "host-method",
+      "method": "neo.clearProfile",
+      "snippet": "clear-profile",
+      "example": "return await neo.clearProfile()"
     }
   ],
   "read_output": [

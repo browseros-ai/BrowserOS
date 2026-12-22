@@ -82,7 +82,9 @@ pub use op::{Op, OverlayOp};
 pub use op_env::{OpEnv, OverlayGuard, Refusal, WorkingOverlay};
 pub use op_spec::{Capability, OpLifetime, OpSpec, OpTarget};
 pub use playwright::Playwright;
-pub use playwright_error::{Answer, ErrorCode, NetFailure, PlaywrightError, TimedOut};
+pub use playwright_error::{
+    Answer, ErrorCode, NetFailure, PlaywrightError, TimedOut, format_target_error,
+};
 pub use prelude_source::PRELUDE_JS;
 pub use private_entry::{
     BoxFact, BoxFacts, BoxLook, BoxSpec, Compared, CoverIn, Drawing, Entry, EntryCode, EntryError,

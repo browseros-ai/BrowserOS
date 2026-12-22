@@ -39,6 +39,17 @@ enum TraceMode {
     MetadataOnly,
 }
 
+impl TraceMode {
+    #[must_use]
+    fn of(trace: &TraceSink) -> Self {
+        if trace.metadata_only() {
+            Self::MetadataOnly
+        } else {
+            Self::Full
+        }
+    }
+}
+
 /// Ends one op exactly once: the trace's `op_ended`, the run's telemetry, the run's ledger, and
 /// the caller's reply. The record, the telemetry and the reply carry the same outcome, as the
 /// method produced it.
@@ -389,7 +400,7 @@ fn settle(
         state,
         tab,
         unsent,
-        spec,
+        mut spec,
         site,
         run,
         trace,
@@ -405,6 +416,9 @@ fn settle(
     let id = state.id();
     let sent_at = state.sent_at();
     let pumped = state.after_pump();
+    if state.has_side_effect() {
+        spec.effect = Effect::Write;
+    }
     let settlement = Settlement::decide(sent_at.is_some(), &spec, ending);
     log_notes(&trace, &state, &spec, id, tab);
     let (result, error) = settlement.recorded_answer(spec.record, id);
@@ -419,13 +433,8 @@ fn settle(
         | OperationKind::HostCall => pages,
     };
     let page_after = page_after_state(spec.record, &pages, tab);
-    let trace_mode = if trace.metadata_only() {
-        TraceMode::MetadataOnly
-    } else {
-        TraceMode::Full
-    };
     if let Some(page) = retained_page_state(
-        trace_mode,
+        TraceMode::of(&trace),
         spec.record,
         page_metadata,
         settlement.outcome,

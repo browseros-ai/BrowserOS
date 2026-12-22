@@ -6,7 +6,7 @@ use crate::{
     services::sessions::Session,
 };
 use browseros_core::{
-    BrowserSession, PageId, pages::PageInfo, pointer::Pointer, target::BrowserView,
+    BrowserSession, PageId, WindowId, pages::PageInfo, pointer::Pointer, target::BrowserView,
 };
 use browseros_mcp::{
     BrowserToolDefaults, BrowserToolOptions, OutputFileAccess, TargetStore, ToolCtx, ToolDef,
@@ -49,6 +49,9 @@ pub struct ToolIdentity {
 pub(crate) struct CreatedPageCapture {
     pub page: PageInfo,
     pub view: BrowserView,
+    /// Strict window pin from the originating run when `view` is unbound (such as
+    /// first-claim Playwright grouping), so pending title retries stay inside that pin.
+    pub pinned_window: Option<WindowId>,
 }
 
 #[derive(Clone)]

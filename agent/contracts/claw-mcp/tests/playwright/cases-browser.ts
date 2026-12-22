@@ -129,6 +129,131 @@ function profileCheck(method: string): BrowserCheck {
   }
 }
 
+function profileTargetCheck(
+  snippet:
+    | 'get-profile'
+    | 'select-profile'
+    | 'select-profile-window'
+    | 'clear-profile-window'
+    | 'clear-profile',
+): BrowserCheck {
+  return async (ctx, example) => {
+    const server = await startRustServer(ctx.browser.cdpPort, {
+      env: {
+        CLAW_NATIVE_BROWSEROS_VERSION: '0.51.1.3',
+        CLAW_SERVER_ULTRAFAST: '1',
+      },
+    })
+    try {
+      const mcp = await McpSession.connect(server.baseUrl, 'browser-target')
+      try {
+        await waitUntil(async () => {
+          const response = await mcp.callTool('run', { code: 'return true' })
+          return !response.isError && response.structuredContent?.value === true
+        }, 'profile target attachment')
+        const probe = await mcp.callTool('run', {
+          code: 'return await neo.listProfiles()',
+        })
+        if (probe.isError) {
+          await assert.rejects(
+            privateBrowserCommand(ctx.browser.cdpPort, 'Browser.getProfiles'),
+            /"code":-32601/,
+          )
+          if (snippet === 'get-profile') {
+            const unsupported = await mcp.callTool('run', { code: example })
+            expect(expectError(unsupported)).toContain(
+              'neo.getProfile is unavailable in this browser',
+            )
+          } else if (snippet === 'select-profile') {
+            const unsupported = await mcp.callTool('run', {
+              code: `const browserProfileId = 'unsupported-profile-probe'; ${example}`,
+            })
+            expect(expectError(unsupported)).toContain(
+              'neo.selectProfile is unavailable in this browser',
+            )
+          }
+          expect(await runValue({ mcp }, 'return true')).toBe(true)
+          return
+        }
+        const value = probe.structuredContent?.value
+        assert(
+          value &&
+            typeof value === 'object' &&
+            'profiles' in value &&
+            Array.isArray(value.profiles),
+        )
+        const id: unknown = value.profiles.find(
+          (profile) => profile.loaded,
+        )?.browserProfileId
+        assert(typeof id === 'string')
+        if (snippet === 'get-profile') {
+          expect(await runValue({ mcp }, example)).toMatchObject({
+            bound: false,
+            default: { directory: 'Default' },
+          })
+          return
+        }
+        if (snippet === 'select-profile') {
+          expect(
+            await runValue(
+              { mcp },
+              `const browserProfileId = ${JSON.stringify(id)}; ${example}`,
+            ),
+          ).toMatchObject({
+            bound: true,
+            binding: { browserProfileId: id },
+          })
+          return
+        }
+        if (snippet === 'select-profile-window') {
+          const windows = await runValue(
+            { mcp },
+            'return await neo.listWindows()',
+          )
+          assert(
+            windows &&
+              typeof windows === 'object' &&
+              'windows' in windows &&
+              Array.isArray(windows.windows),
+          )
+          const windowId: unknown = windows.windows[0]?.windowId
+          assert(typeof windowId === 'number')
+          expect(
+            await runValue({ mcp }, `const windowId = ${windowId}; ${example}`),
+          ).toMatchObject({
+            bound: true,
+            binding: { window: { mode: 'working', windowId } },
+          })
+          return
+        }
+        if (snippet === 'clear-profile-window') {
+          await runValue(
+            { mcp },
+            `return await neo.selectProfile({ browserProfileId: ${JSON.stringify(id)} })`,
+          )
+          expect(await runValue({ mcp }, example)).toMatchObject({
+            bound: true,
+            binding: { browserProfileId: id },
+          })
+          return
+        }
+        await runValue(
+          { mcp },
+          `return await neo.selectProfile({ browserProfileId: ${JSON.stringify(id)} })`,
+        )
+        expect(await runValue({ mcp }, example)).toMatchObject({
+          bound: false,
+          directory: 'Default',
+        })
+      } finally {
+        await mcp.close()
+      }
+    } finally {
+      await server.stop()
+    }
+  }
+}
+
 export const browserScenarios = new Map<string, BrowserCheck>([
   [
     'list-groups',
@@ -285,6 +410,11 @@ export const browserScenarios = new Map<string, BrowserCheck>([
   ],
   ['list-profiles', profileCheck('neo.listProfiles')],
   ['load-profile', profileCheck('neo.loadProfile')],
+  ['get-profile', profileTargetCheck('get-profile')],
+  ['select-profile', profileTargetCheck('select-profile')],
+  ['select-profile-window', profileTargetCheck('select-profile-window')],
+  ['clear-profile-window', profileTargetCheck('clear-profile-window')],
+  ['clear-profile', profileTargetCheck('clear-profile')],
   [
     'recent-history',
     async (ctx, example) => {

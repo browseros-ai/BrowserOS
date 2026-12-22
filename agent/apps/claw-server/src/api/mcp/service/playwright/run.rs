@@ -101,17 +101,28 @@ async fn execute(
 ) -> ExecutedRun {
     let state = &actions.state;
     let is_flow = flow.is_some();
-    let host = std::sync::Arc::new(super::host::RunHost::new(
-        actions.clone(),
-        started,
-        cancel.clone(),
-        flow,
-    ));
     let journal_enabled = state.ultrafast_enabled();
     let began = Instant::now();
     let created_at = crate::clock::now_epoch_ms();
     let input = Value::Object(args.clone());
     let input_tokens = estimate_tool_input_tokens("run", &input);
+    let binding = match actions.resolve_target(started.session.id()).await {
+        Ok(binding) => binding,
+        Err(error) => {
+            return ExecutedRun {
+                result: CallToolResult::error(vec![ContentBlock::text(error.to_string())]),
+                status: None,
+                input,
+                duration_ms: 0,
+            };
+        }
+    };
+    let host = std::sync::Arc::new(super::host::RunHost::new(
+        actions.with_frozen_target(binding.clone()),
+        started,
+        cancel.clone(),
+        flow,
+    ));
     let call = RunCall {
         host: Some(host.clone()),
         args,
@@ -126,6 +137,7 @@ async fn execute(
             "client": started.session.client_name(),
         }),
         withheld: state.withheld_features(),
+        target: neo_server::hosted::RunTarget::Scoped(binding.clone()),
     };
     let mut window_note = None;
     let outcome = tokio::select! {
@@ -165,8 +177,16 @@ async fn execute(
                 Vec::new()
             }),
         };
-        notes = after_run::tabs::apply(state, started, &operations, created_at).await;
-        notes.extend(after_run::naming::apply(state, started, outcome).await);
+        // Record the run's scoped task label before spawning first-claim tab grouping
+        // so newly created groups open directly under the originating profile's title.
+        let naming_notes =
+            after_run::naming::apply(state, started, outcome, binding.as_ref()).await;
+        let pinned_window = binding
+            .as_ref()
+            .and_then(crate::api::mcp::effects::tab_groups::pinned_window);
+        notes =
+            after_run::tabs::apply(state, started, &operations, created_at, pinned_window).await;
+        notes.extend(naming_notes);
     }
     host.collect(&mut operations);
     // Withhold private page facts for hosted runs, replay flows (either via the flow

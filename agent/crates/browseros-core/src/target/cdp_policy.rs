@@ -643,7 +643,7 @@ impl BrowserView {
         Ok(group)
     }
     fn inject_context(&self, method: &str, params: &mut Value) -> Result<(), CoreError> {
-        let scope = self.scope()?.ok_or_else(|| unsupported(method))?;
+        let scope = self.effective_scope()?.ok_or_else(|| unsupported(method))?;
         let context = scope.context()?;
         if params
             .get("browserContextId")
@@ -655,12 +655,15 @@ impl BrowserView {
         Ok(())
     }
     async fn placement(&self, method: &str, params: &mut Value) -> Result<WindowId, CoreError> {
-        let scope = self.scope()?.ok_or_else(|| unsupported(method))?;
+        let scope = self.effective_scope()?.ok_or_else(|| unsupported(method))?;
         let window = match params.get("windowId") {
             Some(id) => WindowId(id.as_i64().ok_or_else(|| unsupported(method))?),
-            None => scope.placement_window.ok_or_else(|| {
-                TargetError::NoProfileWindow(scope.profile.browser_profile_id.clone())
-            })?,
+            None => match scope.placement_window {
+                Some(window) => window,
+                None => (*self.default_window.lock().await).ok_or_else(|| {
+                    TargetError::NoProfileWindow(scope.profile.browser_profile_id.clone())
+                })?,
+            },
         };
         self.validate_window(window).await?;
         params["windowId"] = json!(window.0);
@@ -721,6 +724,27 @@ impl BrowserView {
     }
 
     async fn admit_root_params(&self, method: &str, mut params: Value) -> Result<Value, CoreError> {
+        if self.needs_default_load()
+            && matches!(
+                method,
+                "Browser.createTab"
+                    | "Browser.createWindow"
+                    | "Target.createTarget"
+                    | "History.search"
+                    | "History.getRecent"
+                    | "History.deleteUrl"
+                    | "History.deleteRange"
+                    | "Storage.getCookies"
+                    | "Storage.setCookies"
+                    | "Storage.clearCookies"
+                    | "Browser.setPermission"
+                    | "Browser.grantPermissions"
+                    | "Browser.resetPermissions"
+                    | "Browser.setDownloadBehavior"
+            )
+        {
+            self.ensure_default_loaded().await?;
+        }
         self.validate_live().await?;
         let allowed = root_parameters(method).ok_or_else(|| unsupported(method))?;
         validate_parameters(method, &params, allowed)?;
@@ -777,13 +801,13 @@ impl BrowserView {
             }
             "Browser.createTab" => {
                 self.inject_context(method, &mut params)?;
-                let scope = self.scope()?.ok_or_else(|| unsupported(method))?;
+                let scope = self.effective_scope()?.ok_or_else(|| unsupported(method))?;
                 if params.get("windowId").is_none()
                     && scope.placement_window.is_none()
-                    && scope.source == super::TargetSource::Default
+                    && self.can_create_profile_window(&scope)
                 {
                     // Supply only the placement; every other argument the caller passed stays.
-                    params["windowId"] = json!(Box::pin(self.create_default_window()).await?.0);
+                    params["windowId"] = json!(Box::pin(self.ensure_profile_window()).await?.0);
                 }
                 admission
                     .windows
@@ -791,7 +815,7 @@ impl BrowserView {
                 params["background"] = json!(true);
             }
             "Browser.createWindow" => {
-                let scope = self.scope()?.ok_or_else(|| unsupported(method))?;
+                let scope = self.effective_scope()?.ok_or_else(|| unsupported(method))?;
                 if scope.pin().is_some() {
                     return Err(TargetError::PinnedRestricts.into());
                 }
@@ -1016,7 +1040,7 @@ impl BrowserView {
                     return Ok(result);
                 }
                 let listing = self.list_pages().await?;
-                let scope = self.scope()?.ok_or_else(|| unsupported(method))?;
+                let scope = self.effective_scope()?.ok_or_else(|| unsupported(method))?;
                 if !listing.pages.iter().any(|page| {
                     result["tab"]["targetId"] == page.target_id.as_str()
                         && result["tab"]["tabId"] == page.tab_id.0
@@ -1036,6 +1060,23 @@ impl BrowserView {
                     .map(WindowId)
                     .ok_or_else(|| unsupported(method))?;
                 self.validate_window(window).await?;
+                if let Ok(Some(scope)) = self.effective_scope()
+                    && scope.placement_window.is_none()
+                {
+                    if let Ok(mut opened) = self.default_window.try_lock()
+                        && opened.is_none()
+                    {
+                        *opened = Some(window);
+                    }
+                    if let Some(context_id) = scope.context_id.as_ref() {
+                        self.session.retain_profile_placement(
+                            &scope.profile.browser_profile_id,
+                            scope.connection_epoch,
+                            context_id.clone(),
+                            window,
+                        );
+                    }
+                }
             }
             "Browser.createTabGroup"
             | "Browser.addTabsToGroup"
@@ -1052,7 +1093,7 @@ impl BrowserView {
     }
     async fn create_target(&self, params: Value) -> Result<Value, CoreError> {
         const METHOD: &str = "Target.createTarget";
-        let scope = self.scope()?.ok_or_else(|| unsupported(METHOD))?;
+        let scope = self.effective_scope()?.ok_or_else(|| unsupported(METHOD))?;
         if params.get("hidden").is_some_and(|value| value != false)
             || params.get("forTab").is_some_and(|value| value != false)
             || params
