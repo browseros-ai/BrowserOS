@@ -2,6 +2,7 @@
 //! The catalog formats its own tool replies, while scripts keep the native result fields.
 
 mod membership;
+mod page_read;
 
 use browseros_cdp::CdpError;
 use browseros_core::{
@@ -91,6 +92,9 @@ impl BrowserAction {
 
     fn command(self, input: Value, tabs: &[TabId]) -> Result<(&'static str, Value), String> {
         Ok(match self {
+            Self::ReadMarkdown | Self::ConsoleHistory => {
+                return Err("Page reads require a page session".into());
+            }
             Self::CreateTabGroup => {
                 let CreateGroup { title } = decode(input)?;
                 (
@@ -495,6 +499,9 @@ pub(super) async fn invoke(
     operation: HostOperation<'_>,
 ) -> Result<Value, HostError> {
     match action {
+        BrowserAction::ReadMarkdown | BrowserAction::ConsoleHistory => {
+            return page_read::invoke(method, action, input, tabs, operation).await;
+        }
         BrowserAction::ListProfiles => return invoke_list_profiles(method, input, operation).await,
         BrowserAction::LoadProfile => return invoke_load_profile(method, input, operation).await,
         BrowserAction::GetProfile => {

@@ -129,6 +129,8 @@ impl ScreenshotFixture {
 
 pub(super) struct World {
     pub(super) screenshot: Option<ScreenshotFixture>,
+    pub(super) evaluation: Option<(String, String)>,
+    pub(super) console_history: Vec<Value>,
     profiles: Vec<SyntheticProfile>,
     windows: Vec<SyntheticWindow>,
     tabs: Vec<SyntheticTab>,
@@ -155,6 +157,8 @@ impl World {
     ) -> Self {
         Self {
             screenshot: None,
+            evaluation: None,
+            console_history: Vec::new(),
             profiles,
             windows,
             tabs,
@@ -791,6 +795,15 @@ impl World {
                 Vec::new(),
             )),
             "Page.createIsolatedWorld" => Ok((json!({ "executionContextId": 1 }), Vec::new())),
+            "Runtime.evaluate"
+                if let Some((expression, value)) = &self.evaluation
+                    && params["expression"] == *expression =>
+            {
+                Ok((
+                    json!({ "result": { "type": "string", "value": value } }),
+                    Vec::new(),
+                ))
+            }
             "Runtime.evaluate" | "Runtime.callFunctionOn" => Ok((
                 json!({ "result": { "type": "string", "value": "synthetic" } }),
                 Vec::new(),
@@ -1099,6 +1112,14 @@ async fn serve_ws(socket: WebSocket, world: Arc<Mutex<World>>, events: broadcast
         let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
         let (delay, hold, outcome) = {
             let mut guard = world.lock().unwrap_or_else(|poison| poison.into_inner());
+            // Chromium replays stored console events on the requesting session before
+            // acknowledging enable. Use the same ordered queue as the reply.
+            if method == "Runtime.enable" {
+                for mut event in guard.console_history.iter().cloned() {
+                    event["sessionId"] = request["sessionId"].clone();
+                    let _ = reply_tx.send(event.to_string());
+                }
+            }
             let delay = if method == "Browser.getProfiles" {
                 guard.delay_next_get_profiles.take()
             } else if method == "Browser.loadProfile" {

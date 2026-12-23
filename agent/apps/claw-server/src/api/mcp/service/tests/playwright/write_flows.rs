@@ -1,5 +1,6 @@
 //! A verified row from an older release must not authorize an unchecked click.
 use super::*;
+use crate::api::mcp::test_support;
 use crate::services::{
     flow::{FlowStatus, new_row, store},
     skills::{CreateSkill, SkillOrigin},
