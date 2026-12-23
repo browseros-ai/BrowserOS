@@ -24,7 +24,7 @@ const _: ToolGuard = guard;
 pub(crate) mod tests {
     use super::*;
     use crate::{
-        api::mcp::test_support::tool_call,
+        api::mcp::test_support::hosted_tool_call,
         config::ServerMode,
         services::captcha::{
             CaptchaService,
@@ -61,7 +61,7 @@ pub(crate) mod tests {
             ("screenshot", false),
             ("wait", false),
         ] {
-            let mut call = tool_call(tool, json!({"page":42, "action":"close"})).await?;
+            let mut call = hosted_tool_call(tool, json!({"page":42, "action":"close"})).await?;
             enable_captcha(&mut call)?;
             let service = call
                 .state

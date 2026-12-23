@@ -88,7 +88,7 @@ async fn report(state: &AppState, input: &Value, error: &str, duration_ms: i64) 
 mod tests {
     use super::*;
     use crate::{
-        api::mcp::test_support::tool_call,
+        api::mcp::test_support::desktop_playwright_call,
         db::{Database, run_error_budget::RunErrorBudgetRepository},
         services::error_reporting::{
             Delivery, ErrorReporter, ErrorSink, GeneralErrorEvent, RunFailureEvent,
@@ -115,7 +115,7 @@ mod tests {
             "code": "await page.locator('#private').fill('typed-secret'); throw new TypeError('visible-secret');",
             "session": "session-secret",
         });
-        let mut state = tool_call("run", input.clone()).await?.state;
+        let mut state = desktop_playwright_call("run", input.clone()).await?.state;
         let dir = tempfile::tempdir()?;
         let db = Database::open(dir.path().join("budget.sqlite")).await?;
         let (tx, rx) = mpsc::channel();

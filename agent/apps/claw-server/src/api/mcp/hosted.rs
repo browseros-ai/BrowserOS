@@ -171,6 +171,7 @@ mod tests {
         AWAIT_HELP_TOOL_NAME,
     ];
 
+    // legacy-desktop-surface: The desktop catalog allows all local tools through the hosted filter.
     #[test]
     fn desktop_refuses_nothing() {
         for tool in HIDDEN.into_iter().chain(["tabs", "run"]) {
@@ -243,13 +244,10 @@ mod tests {
         assert_eq!(schema["required"], Value::Null);
     }
 
+    mod legacy_desktop;
+
     #[test]
-    fn the_tip_names_the_channel_each_mode_offers() {
-        let desktop = rename_tip(ServerMode::Desktop, "codex/agile-alpaca");
-        assert_eq!(
-            desktop,
-            "Tip: this session is \"codex/agile-alpaca\" — rename it with name_session name=\"<2-3 word task label>\""
-        );
+    fn the_hosted_tip_names_the_task_argument() {
         let hosted = rename_tip(ServerMode::Hosted, "codex/agile-alpaca");
         assert!(hosted.contains("taskName=\""), "{hosted}");
         assert!(!hosted.contains("name_session"), "{hosted}");

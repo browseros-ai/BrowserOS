@@ -273,6 +273,7 @@ mod tests {
 
     /// The ultrafast sentence is a string replace, so a reword of the save paragraph would
     /// silently drop it.
+    // legacy-desktop-surface: Only the desktop catalog advertises save_skill and run_skill.
     #[test]
     fn ultrafast_extends_the_save_paragraph_only_when_on() {
         assert_eq!(
@@ -331,6 +332,7 @@ mod tests {
         crate::free_path::assert_unchanged("instructions.txt", &all)
     }
 
+    // legacy-desktop-surface: The catalog teaches the standalone pursue tool only on desktop.
     #[test]
     fn pursue_is_taught_only_where_it_is_offered() {
         let plain = mcp_instructions(
@@ -359,8 +361,8 @@ mod tests {
     #[test]
     fn prompt_uses_tabs_not_windows_for_parallel_work() {
         let instructions = mcp_instructions(
-            ServerMode::Desktop,
-            HumanHelp::On,
+            ServerMode::Hosted,
+            HumanHelp::Off,
             false,
             current(),
             TabGrouping::Automatic,
@@ -377,8 +379,8 @@ mod tests {
     #[test]
     fn prompt_orders_the_reclaim_flow_and_points_it_at_the_right_place() {
         let instructions = mcp_instructions(
-            ServerMode::Desktop,
-            HumanHelp::On,
+            ServerMode::Hosted,
+            HumanHelp::Off,
             false,
             current(),
             TabGrouping::Automatic,
@@ -396,6 +398,7 @@ mod tests {
         assert!(instructions.contains("prefix is shared"));
     }
 
+    // legacy-desktop-surface: The save_skill paragraph is desktop-only.
     #[test]
     fn prompt_nudges_saving_repeatable_tasks_as_skills() {
         let instructions = mcp_instructions(
@@ -419,6 +422,7 @@ mod tests {
         "the user in your chat what you need. Do not keep retrying the block on your own."
     );
 
+    // legacy-desktop-surface: Only the desktop catalog teaches the two standalone help tools.
     #[test]
     fn tests_that_instructions_with_human_help_on_offer_the_help_tools() {
         let instructions = mcp_instructions(
@@ -435,7 +439,7 @@ mod tests {
     #[test]
     fn tests_that_instructions_with_human_help_off_name_neither_help_tool() {
         let instructions = mcp_instructions(
-            ServerMode::Desktop,
+            ServerMode::Hosted,
             HumanHelp::Off,
             false,
             current(),
@@ -449,7 +453,7 @@ mod tests {
     fn tests_that_instructions_with_human_help_off_say_to_ask_in_chat() {
         assert!(
             mcp_instructions(
-                ServerMode::Desktop,
+                ServerMode::Hosted,
                 HumanHelp::Off,
                 false,
                 current(),
@@ -459,6 +463,7 @@ mod tests {
         );
     }
 
+    // legacy-desktop-surface: The desktop catalog switches between help tools and asking in chat.
     #[test]
     fn tests_that_the_setting_swaps_only_the_help_paragraph() {
         let on = mcp_instructions(
@@ -494,7 +499,7 @@ mod tests {
     fn tests_that_instructions_end_with_the_page_content_guard() {
         for human_help in [HumanHelp::On, HumanHelp::Off] {
             let instructions = mcp_instructions(
-                ServerMode::Desktop,
+                ServerMode::Hosted,
                 human_help,
                 false,
                 current(),
@@ -510,8 +515,8 @@ mod tests {
     #[test]
     fn profile_guidance_is_offered_only_to_capable_natives() {
         let capable = mcp_instructions(
-            ServerMode::Desktop,
-            HumanHelp::On,
+            ServerMode::Hosted,
+            HumanHelp::Off,
             false,
             current(),
             TabGrouping::Automatic,
@@ -525,8 +530,8 @@ mod tests {
             NativeCapabilities::default(),
         ] {
             let instructions = mcp_instructions(
-                ServerMode::Desktop,
-                HumanHelp::On,
+                ServerMode::Hosted,
+                HumanHelp::Off,
                 false,
                 older,
                 TabGrouping::Automatic,

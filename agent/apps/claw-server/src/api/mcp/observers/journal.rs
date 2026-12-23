@@ -87,6 +87,7 @@ mod tests {
         .await
     }
 
+    // legacy-desktop-surface: Hosted never journals catalog scripts for ultrafast skills.
     #[tokio::test]
     async fn run_scripts_are_kept_only_while_ultrafast_is_on() -> anyhow::Result<()> {
         let call = crate::api::mcp::test_support::tool_call(
