@@ -292,7 +292,7 @@ mod tests {
     fn run(code: &str, value: Option<&str>, calls: Vec<CallTrace>) -> RunTrace {
         RunTrace {
             entry: JournalEntry {
-                dialect: None,
+                dialect: Some(Dialect::Playwright),
                 dispatch_id: "d".into(),
                 at: 0,
                 duration_ms: 100,
@@ -306,9 +306,10 @@ mod tests {
         }
     }
 
+    // legacy-desktop-surface: Only catalog journals infer golden runs and hints from tool results.
     #[test]
     fn the_brief_tags_golden_runs_and_points_at_lost_time() {
-        let runs = vec![
+        let mut runs = vec![
             run(
                 "const p = await browser.open('http://shop/s?k=x'); return p.id",
                 Some("7"),
@@ -331,6 +332,9 @@ mod tests {
                 )],
             ),
         ];
+        for run in &mut runs {
+            run.entry.dialect = None;
+        }
         let brief = build(Some("shop add"), &["Open".into(), "Add".into()], &runs);
         let tags: Vec<&str> = brief["runs"]
             .as_array()
@@ -347,7 +351,7 @@ mod tests {
 
     #[test]
     fn an_empty_journal_still_explains_the_format() {
-        let brief = build(None, &["Open".into()], &[]);
+        let brief = build_playwright(None, &["Open".into()], &[]);
         assert_eq!(brief["journal"], "missing");
         assert!(
             brief["template"]
@@ -370,6 +374,9 @@ mod tests {
             &[prior, failed, run(code, None, vec![])],
         );
         assert_eq!(brief["runs"][2]["code"], code);
+        assert_eq!(brief["runs"][0]["tag"], "golden");
+        assert_eq!(brief["runs"][1]["tag"], "explore");
+        assert_eq!(brief["steps"][0]["step"], 1);
         assert_eq!(brief["journal"], "ok");
         let text = brief.to_string();
         for required in [
@@ -393,6 +400,6 @@ mod tests {
         let runs: Vec<RunTrace> = (0..40)
             .map(|_| run(&"x".repeat(2_000), None, vec![]))
             .collect();
-        assert!(build(None, &[], &runs).to_string().len() <= MAX_BRIEF_BYTES);
+        assert!(build_playwright(None, &[], &runs).to_string().len() <= MAX_BRIEF_BYTES);
     }
 }

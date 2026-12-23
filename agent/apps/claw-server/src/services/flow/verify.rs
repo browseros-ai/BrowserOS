@@ -478,9 +478,12 @@ pub async fn verify(
 
 #[cfg(test)]
 mod tests {
+    // legacy-desktop-surface: Checks specific to the catalog verifier.
+    mod catalog;
     use super::*;
     use crate::services::flow::{
-        outcome::{Committed, Handover},
+        cart_flow,
+        outcome::{self, Committed, Handover},
         store::{Example, FlowMeta, FlowStep},
     };
     use futures_util::future::BoxFuture;
@@ -505,7 +508,7 @@ mod tests {
     fn doc(effects: Effects, steps: Vec<(&str, bool)>) -> FlowDoc {
         FlowDoc {
             meta: FlowMeta {
-                dialect: Default::default(),
+                dialect: Dialect::Playwright,
                 name: "neo-x".to_string(),
                 flow_version: 0,
                 effects,
@@ -533,9 +536,10 @@ mod tests {
         }
     }
 
-    const OPEN: &str = "async ({ browser, inputs, state }) => { state.page = await browser.open('http://shop/s?k=' + inputs.query) }";
-    const READ: &str = "async ({ state, handBack }) => { const ok = await state.page.waitForSelector('[data-result]'); if (!ok.matched) handBack('wait_timeout'); return { price: '1' } }";
-    const CLICK: &str = "async ({ state }) => { await state.page.click(state.card.ref) }";
+    const OPEN: &str =
+        "async ({ page, inputs }) => page.goto('https://shop.test/?q=' + inputs.query)";
+    const READ: &str =
+        "async ({ page }) => ({ price: await page.locator('[data-result]').innerText() })";
 
     fn labels(n: usize) -> Vec<String> {
         (0..n).map(|i| format!("step {i}")).collect()
@@ -549,7 +553,7 @@ mod tests {
     }
 
     #[test]
-    fn good_flows_pass_the_static_rules() {
+    fn good_flows_pass_the_static_rules() -> anyhow::Result<()> {
         assert!(
             static_check(
                 &doc(Effects::Read, vec![(OPEN, false), (READ, false)]),
@@ -557,25 +561,13 @@ mod tests {
             )
             .is_ok()
         );
-        assert!(
-            static_check(
-                &doc(Effects::Write, vec![(OPEN, false), (CLICK, true)]),
-                &labels(2)
-            )
-            .is_ok()
-        );
+        assert_eq!(static_check(&cart_flow("Add to cart")?, &labels(3)), Ok(()));
+        Ok(())
     }
 
     #[test]
-    fn playwright_uses_the_supplied_page_and_locators() {
-        let open = "async ({ page, inputs }) => { await page.goto(inputs.query) }";
-        let write = "async ({ page, commit, inputs }) => commit(page.getByRole('button'), { identifiedBy: [inputs.query] })";
-        let mut flow = doc(
-            Effects::Write,
-            vec![(open, false), (write, true), ("async () => []", false)],
-        );
-        flow.steps[2].confirm = true;
-        flow.meta.dialect = Dialect::Playwright;
+    fn playwright_uses_the_supplied_page_and_locators() -> anyhow::Result<()> {
+        let mut flow = cart_flow("Add to cart")?;
         assert_eq!(static_check(&flow, &labels(3)), Ok(()));
         for (bad, message) in [
             ("await page.waitForTimeout(1001)", "fixed pause"),
@@ -587,94 +579,34 @@ mod tests {
             flow.steps[1].src = format!("async ({{ page }}) => {{ {bad} }}");
             assert!(static_message(&flow, 3).contains(message), "{bad}");
         }
+        Ok(())
     }
 
     #[test]
-    fn each_static_rule_catches_its_mistake() {
-        let literal = doc(
-            Effects::Read,
-            vec![
-                (OPEN, false),
-                (
-                    "async ({ state }) => { await state.page.click('e12') }",
-                    false,
-                ),
-            ],
-        );
-        assert!(static_message(&literal, 2).contains("literal ref"));
-        let pause = doc(
-            Effects::Read,
-            vec![(OPEN, false), ("async () => { await sleep(4000) }", false)],
-        );
-        assert!(static_message(&pause, 2).contains("fixed pause of 4000"));
-        let bare = doc(
-            Effects::Read,
-            vec![
-                (OPEN, false),
-                (
-                    "async ({ state }) => {\n  await state.page.waitForText('Added')\n}",
-                    false,
-                ),
-            ],
-        );
-        assert!(static_message(&bare, 2).contains("ignored"));
-        let generated = doc(
-            Effects::Read,
-            vec![
-                (OPEN, false),
-                (
-                    "async ({ state }) => { const ok = await state.page.waitForSelector('.a-x7f3'); return ok }",
-                    false,
-                ),
-            ],
-        );
-        assert!(static_message(&generated, 2).contains("generated CSS class"));
+    fn each_static_rule_catches_its_mistake() -> anyhow::Result<()> {
+        for (source, reason) in [
+            ("page.getByRef('e12')", "literal ref"),
+            ("page.waitForTimeout(4000)", "fixed pause of 4000"),
+            ("page.locator('.a-x7f3')", "generated CSS class"),
+        ] {
+            let step = format!("async ({{ page }}) => {source}");
+            let invalid = doc(Effects::Read, vec![(OPEN, false), (&step, false)]);
+            assert!(static_message(&invalid, 2).contains(reason), "{source}");
+        }
         let stable = doc(
             Effects::Read,
             vec![
                 (OPEN, false),
                 (
-                    "async ({ state, handBack }) => { const ok = await state.page.waitForSelector('.s-result-item'); if (!ok.matched) handBack('x'); return { price: '1' } }",
+                    "async ({ page }) => page.locator('.s-result-item').waitFor()",
                     false,
                 ),
             ],
         );
-        assert!(static_check(&stable, &labels(2)).is_ok());
-        let outside = doc(
-            Effects::Write,
-            vec![
-                (OPEN, false),
-                (
-                    "async ({ state }) => { await state.raw.click(state.ref) }",
-                    true,
-                ),
-            ],
-        );
-        assert!(static_message(&outside, 2).contains("only through state.page"));
-        let evaluated = doc(
-            Effects::Write,
-            vec![
-                (OPEN, false),
-                (
-                    "async ({ state }) => { await state.page.evaluateInPage(() => document.forms[0].submit()) }",
-                    true,
-                ),
-            ],
-        );
-        assert!(static_message(&evaluated, 2).contains("calls evaluateInPage"));
-        let keyboard = doc(
-            Effects::Write,
-            vec![
-                (OPEN, false),
-                (
-                    "async ({ state }) => { await state.page.press('Enter') }",
-                    true,
-                ),
-            ],
-        );
-        assert!(static_check(&keyboard, &labels(2)).is_ok());
-        let two_commits = doc(Effects::Write, vec![(OPEN, true), (CLICK, true)]);
-        assert!(static_message(&two_commits, 2).contains("exactly one step"));
+        assert_eq!(static_check(&stable, &labels(2)), Ok(()));
+        let mut two_commits = cart_flow("Add to cart")?;
+        two_commits.steps[0].commit = true;
+        assert!(static_message(&two_commits, 3).contains("exactly one step"));
         let missing = doc(Effects::Read, vec![(OPEN, false)]);
         assert!(static_message(&missing, 2).contains("one step per numbered step"));
         let mut samey = doc(Effects::Read, vec![(OPEN, false), (READ, false)]);
@@ -684,19 +616,25 @@ mod tests {
         let mut few = doc(Effects::Read, vec![(OPEN, false), (READ, false)]);
         few.meta.examples.truncate(1);
         assert!(static_message(&few, 2).contains("at least 3 examples"));
+        Ok(())
     }
 
-    /// Plays back one outcome per call: parse first, then one per example.
+    /// The script supplies parse and replay outcomes. Writes also read records before each dry run.
     struct Script(Mutex<Vec<Outcome>>);
 
     impl FlowExec for Script {
         fn exec<'a>(
             &'a self,
-            _doc: &'a FlowDoc,
+            doc: &'a FlowDoc,
             _inputs: &'a Map<String, Value>,
-            _mode: Mode,
+            mode: Mode,
             _stop_after: Option<u32>,
         ) -> BoxFuture<'a, Outcome> {
+            assert_eq!(doc.meta.dialect, Dialect::Playwright);
+            if mode == Mode::Confirm {
+                assert!(doc.has_write_steps());
+                return Box::pin(async { outcome::parse(&json!({"status":"done","output":[]})) });
+            }
             let next = self
                 .0
                 .lock()
@@ -768,27 +706,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_write_flow_must_reach_its_commit() {
-        let flow = doc(Effects::Write, vec![(OPEN, false), (CLICK, true)]);
-        let reached = || Outcome::VerifiedToCommit {
-            dry: json!([{ "method": "click" }]),
+    async fn a_write_flow_must_reach_its_commit() -> anyhow::Result<()> {
+        let flow = cart_flow("Add to cart")?;
+        let reached = |item: &str| Outcome::VerifiedToCommit {
+            dry: json!({"identifiedBy": [item]}),
             duration_ms: Some(400),
         };
         let script = Script(Mutex::new(vec![
             Outcome::Parsed,
-            reached(),
-            reached(),
-            reached(),
+            reached("Mint"),
+            reached("Soap"),
+            reached("Brush"),
         ]));
-        assert!(verify(&script, &flow, &labels(2)).await.is_ok());
+        assert!(verify(&script, &flow, &labels(3)).await.is_ok());
         let script = Script(Mutex::new(vec![Outcome::Parsed, done(json!("1"))]));
-        assert_eq!(
-            verify(&script, &flow, &labels(2))
-                .await
-                .err()
-                .map(|f| f.gate),
-            Some(Gate::Replay)
-        );
+        let failure = verify(&script, &flow, &labels(3)).await.err();
+        assert_eq!(failure.as_ref().map(|f| f.gate), Some(Gate::Replay));
+        assert!(failure.is_some_and(|f| f.message.contains("unexpected outcome Done")));
+        Ok(())
     }
 
     #[tokio::test]

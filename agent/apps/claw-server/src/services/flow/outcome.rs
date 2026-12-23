@@ -280,7 +280,7 @@ mod tests {
         assert_eq!(parse(&json!({ "status": "parsed" })), Outcome::Parsed);
         assert!(matches!(parse(&json!({})), Outcome::RunFailed(_)));
         assert!(matches!(
-            parse(&json!({ "status": "verified_to_commit", "dry": [] })),
+            parse(&json!({ "status": "verified_to_commit", "dry": {"identifiedBy": ["Mint"]} })),
             Outcome::VerifiedToCommit { .. }
         ));
     }
@@ -306,6 +306,7 @@ mod tests {
             "Open the search.".to_string(),
             "Find the card.".to_string(),
             "Add it.".to_string(),
+            "Check the cart.".to_string(),
         ];
         let packet = packet(
             &handover(json!(false), 2),
@@ -320,7 +321,8 @@ mod tests {
             packet["failed"]["message"],
             "not_found: {\"query\":\"unicorn\"}"
         );
-        assert_eq!(packet["remaining"].as_array().map(Vec::len), Some(2));
+        assert_eq!(packet["remaining"].as_array().map(Vec::len), Some(3));
+        assert_eq!(packet["remaining"][2]["text"], "Check the cart.");
         assert_eq!(packet["page"]["owned"], true);
         assert_eq!(packet["page"]["id"], 7);
         assert_eq!(packet["effects"]["committed"], false);

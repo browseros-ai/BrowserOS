@@ -358,7 +358,7 @@ mod tests {
         };
         FlowDoc {
             meta: FlowMeta {
-                dialect: Default::default(),
+                dialect: Dialect::Playwright,
                 name: "neo-shop-add".to_string(),
                 flow_version: 3,
                 effects: Effects::Write,
@@ -378,14 +378,20 @@ mod tests {
                     n: 1,
                     confirm: false,
                     commit: false,
-                    src: "async ({ browser, inputs, state }) => {\n  state.page = await browser.open(`http://x/s?k=${inputs.query}`)\n}".to_string(),
+                    src: "async ({ page, inputs }) => {\n  await page.goto(`http://x/s?k=${inputs.query}`)\n}".to_string(),
                 },
                 FlowStep {
                     n: 2,
                     confirm: false,
                     commit: true,
-                    src: "async ({ state }) => {\n```\n  await state.page.click(state.ref)\n}"
+                    src: "async ({ page, inputs, commit }) => {\n/*\n```\n*/\n  await commit(page.getByRole('button'), { identifiedBy: [inputs.query] })\n}"
                         .to_string(),
+                },
+                FlowStep {
+                    n: 3,
+                    confirm: true,
+                    commit: false,
+                    src: "async ({ page }) => page.getByRole('listitem').allInnerTexts()".into(),
                 },
             ],
         }
@@ -402,8 +408,7 @@ mod tests {
 
     #[test]
     fn only_unmarked_flows_default_to_the_catalog() -> anyhow::Result<()> {
-        let mut doc = sample();
-        doc.meta.dialect = Dialect::Playwright;
+        let doc = sample();
         let file = render(&doc);
         assert_eq!(parse(&file).map_err(anyhow::Error::msg)?, doc);
         let legacy = file.replace("dialect: \"playwright\"\n", "");
@@ -476,12 +481,13 @@ mod tests {
         let mut doc = sample();
         doc.patch_step(
             2,
-            "async ({ state }) => { await state.page.click(state.other) }",
+            "async ({ page, inputs, commit }) => commit(page.locator('#other'), { identifiedBy: [inputs.query] })",
         )
         .map_err(anyhow::Error::msg)?;
-        assert!(doc.steps[1].src.contains("state.other"));
+        assert!(doc.steps[1].src.contains("#other"));
         assert!(doc.steps[1].commit);
         assert_eq!(doc.steps[0], sample().steps[0]);
+        assert_eq!(doc.steps[2], sample().steps[2]);
         assert!(doc.patch_step(9, "x").is_err());
         assert!(doc.patch_step(1, "  ").is_err());
         Ok(())
