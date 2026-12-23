@@ -1,4 +1,4 @@
-//! A private Playwright contract server with a signed test plan. Keep the test
+//! A private desktop contract server with a signed test plan. Keep the test
 //! gateway and its signing key out of the desktop executable.
 
 #[path = "../tests/support/fake_gateway.rs"]
@@ -20,6 +20,9 @@ struct Fixture {
     config: PathBuf,
     #[arg(long)]
     worker_port: u16,
+    // legacy-desktop-surface: explicitly opt into the catalog for paired shop cases.
+    #[arg(long)]
+    catalog: bool,
 }
 
 #[tokio::main]
@@ -29,10 +32,17 @@ async fn main() -> anyhow::Result<()> {
         .config
         .parent()
         .ok_or_else(|| anyhow::anyhow!("missing contract root"))?;
-    let config = Arc::new(Config::load(&fixture.config)?);
+    let mut config = Config::load(&fixture.config)?;
+    anyhow::ensure!(!config.mode.is_hosted());
+    // legacy-desktop-surface: use the contract server's ordinary catalog path.
+    if fixture.catalog {
+        config.behavior.playwright_run = false;
+    } else {
+        anyhow::ensure!(config.serves_playwright_run());
+    }
+    let config = Arc::new(config);
     browseros_core::page_js::set_isolated_world_enabled(config.behavior.isolated_world);
     browseros_core::overlay::set_enabled(config.behavior.working_overlay);
-    anyhow::ensure!(config.serves_playwright_run());
     anyhow::ensure!(config.browserclaw_dir == root.join("browserclaw"));
     // Refuse to open any existing state, even when invoked outside the suite.
     tokio::fs::create_dir(&config.browserclaw_dir).await?;

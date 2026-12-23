@@ -16,8 +16,10 @@ bun run test:claw-mcp-contract
 bun run test:claw-mcp-smoke
 ```
 
-Choose one surface per invocation. Pull-request CI runs the first two as
-separate jobs whenever the MCP contracts are selected.
+Choose one surface per invocation. Pull-request CI runs each surface as a
+separate job whenever the MCP contracts are selected. The two desktop jobs
+pair the same shop cases under names beginning with `parity:`. Each leg
+checks its own synthetic cart, order list and write requests.
 
 | Surface | Server and cases |
 | --- | --- |
@@ -50,7 +52,15 @@ files restart their private browser and server.
 | `BROWSEROS_TEST_HEADLESS=false` | Run headed. |
 | `BROWSEROS_TEST_EXTRA_ARGS` | Add browser process arguments. |
 | `BROWSEROS_TEST_DEBUG=true` | Stream browser output. |
+| `CLAW_MCP_DECISIONS_PORT=<port>` | Direct Pursue shop and input cases to an existing HTTP decisions worker on `127.0.0.1` (port 1–65535). Leave unset to use the scripted worker. |
 | `CLAW_MCP_CAPTURE_DIR=<dir>` | Refresh raw CDP capture fixtures. |
+
+For a manual shop replay, select `CLAW_MCP_ONLY=pursue` and set
+`CLAW_MCP_DECISIONS_PORT` to the port of a test worker that accepts
+`POST /v1/jev/systemone`. Supply only the port number. The suite never
+starts or stops an external worker. Its responses can change the result.
+The busy, takeover and cancellation probes always use their own scripted
+worker because they pause and resume requests.
 
 On Linux, the repeated screenshot case runs headed. The CI browser wrapper
 starts Xvfb for it.
@@ -59,7 +69,19 @@ Run the surface selection, skill seeding, synthetic shop, fixture server,
 journal privacy and MCP client tests without a browser.
 
 ```bash
-bun test contracts/claw-mcp/tests/{catalog-skills,fixture-server,journal-source,mcp-client,surface,ultrafast-shop}.test.ts
+bun test contracts/claw-mcp/tests/{catalog-skills,fixture-server,journal-source,mcp-client,surface,ultrafast-shop,write-parity}.test.ts
+```
+
+## Check write safety without a browser
+
+From `agent`, run the saved-flow comparison and the Pursue comparison
+separately. Each prints the synthetic records at reply and after pending
+writes settle. The Pursue comparison also reads the immutable
+`fixtures/pursue-before.json` capture.
+
+```bash
+cargo test -p claw-server --lib saved_flow_parity -- --nocapture --test-threads=1
+cargo test -p browseros-decide -p claw-server --lib --test write_safety -- --nocapture --test-threads=1 every_loop_guard shared_table_first_calls every_server_guard_and_shared_rerun catalog_pursue_without_proof
 ```
 
 ## Add a case

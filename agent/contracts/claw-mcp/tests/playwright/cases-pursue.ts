@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { apiGet, expectError, waitUntil } from '../helpers'
 import { McpSession } from '../mcp-client'
 import { Person } from '../person'
-import { startPursueServer } from '../rust-server'
+import { decisionsPort, startPursueServer } from '../rust-server'
 import type { CaseContext, ContractCase } from './cases'
 import { openRequest } from './cases-help'
 import { checkHostChild, openHostPage, runValue } from './sdk-helpers'
@@ -123,8 +123,11 @@ async function runPursueInput(
   start: 'links' | 'form',
   code: string,
 ) {
-  await using worker = decisions(start)
-  const server = await startPursueServer(ctx.browser.cdpPort, worker.port)
+  const port = decisionsPort(process.env)
+  await using worker = port === undefined ? decisions(start) : undefined
+  const workerPort = worker?.port ?? port
+  assert(workerPort)
+  const server = await startPursueServer(ctx.browser.cdpPort, workerPort)
   try {
     await waitUntil(
       async () => (await apiGet(server, '/system/ready')).ok,
@@ -191,6 +194,7 @@ export const pursueInputCases: ContractCase[] = [
 ]
 
 export async function pursue(ctx: CaseContext, example: string) {
+  // The timing probes need /waiting, /resume and cancellation on the same worker.
   await using worker = decisions()
   const server = await startPursueServer(ctx.browser.cdpPort, worker.port)
   const sessions: McpSession[] = []

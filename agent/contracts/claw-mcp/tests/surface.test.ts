@@ -2,6 +2,7 @@ import { expect, test } from 'bun:test'
 import { catalogCases } from './cases'
 import { nameSessionCases } from './cases-claw-layer'
 import { ultrafastCases } from './cases-ultrafast'
+import { catalogParityCases } from './cases-write-parity'
 import { selectSurface, serverSurface, surfaceEnv } from './surface'
 
 test('the runner defaults to Playwright and honors the desktop fallback', () => {
@@ -49,7 +50,7 @@ test('a missing, unknown or repeated surface is rejected before launch', () => {
   }
 })
 
-test('hosted runs the catalog in order except for desktop naming and skill cases', () => {
+test('hosted runs the catalog in order except for desktop-only cases', () => {
   const hosted = catalogCases('hosted')
   const desktop = catalogCases('catalog')
   const names = hosted.map((entry) => entry.name)
@@ -58,8 +59,12 @@ test('hosted runs the catalog in order except for desktop naming and skill cases
     smoke: true,
   })
   expect(names.at(-1)).toStartWith('browser-down:')
-  // legacy-desktop-surface: the desktop fallback adds only these two families.
-  const excluded = [...ultrafastCases, ...nameSessionCases]
+  // legacy-desktop-surface: the desktop fallback adds these families.
+  const excluded = [
+    ...ultrafastCases,
+    ...nameSessionCases,
+    ...catalogParityCases,
+  ]
   for (const entry of excluded) {
     expect(desktop).toContain(entry)
     expect(names).not.toContain(entry.name)

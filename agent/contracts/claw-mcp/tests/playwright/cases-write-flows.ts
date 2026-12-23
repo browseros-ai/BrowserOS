@@ -12,12 +12,7 @@ import { approve } from './cases-ultrafast'
 import { checkLateWrite, lateWrite } from './cases-write-repeat'
 import { runValue } from './sdk-helpers'
 
-export const writeFlowCases: ContractCase[] = [
-  'reorder-rotated',
-  'nowrite-toast-only',
-  'delay-1000',
-  lateWrite,
-].map((id) => ({
+export const writeFlowCase = (id: string): ContractCase => ({
   name: `skills: verify the cart write for ${id}`,
   async run(ctx) {
     const scenario = cases.find((entry) => entry.id === id)
@@ -65,6 +60,7 @@ export const writeFlowCases: ContractCase[] = [
         const state = await fetch(shop.url('/admin/state'))
         assert(state.ok)
         const truth = await state.json()
+        expect(shop.writeRequests).toBe(1)
         if (scenario.set === 'nothing-written') {
           expect(truth).toMatchObject({ cart: [], orders: [] })
           expect(reply).toMatchObject({
@@ -89,4 +85,11 @@ export const writeFlowCases: ContractCase[] = [
       await shop.stop()
     }
   },
-}))
+})
+
+export const writeFlowCases: ContractCase[] = [
+  'reorder-rotated',
+  'nowrite-toast-only',
+  'delay-1000',
+  lateWrite,
+].map(writeFlowCase)

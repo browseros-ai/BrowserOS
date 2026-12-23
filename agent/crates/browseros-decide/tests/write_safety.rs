@@ -66,7 +66,36 @@ fn assert_record(shop: &Shop, case: &Value, result: &Outcome) {
             "{id} {line}"
         );
     }
-    println!("{id} {} {truth}", result.status.as_str());
+}
+
+// Compare with the requested listing at reply time. A later delivery must
+// never turn an early claim into valid evidence.
+fn at_reply(shop: &Shop, case: &Value, before: &Value, result: &Outcome) -> Value {
+    let now = shop.truth();
+    if let Some(line) = &result.confirmed_by {
+        let expect = proof(case).expect.unwrap();
+        let key = match expect.at.as_str() {
+            "/orders" => "orders",
+            "/cart" => "cart",
+            _ => panic!("{} confirmed outside the shop", shop.id),
+        };
+        let listed = |truth: &Value| truth[key].as_array().unwrap().iter().any(|v| v == line);
+        assert!(!listed(before) && listed(&now), "{} {line}", shop.id);
+        assert!(
+            expect.text.iter().all(|text| line.contains(text)),
+            "{} {line}",
+            shop.id
+        );
+    }
+    now
+}
+
+fn evidence(shop: &Shop, result: &Outcome, at_reply: Value) {
+    let row = json!({
+        "id": shop.id, "side":"loop", "atReply":at_reply, "settled":shop.truth(),
+        "status":result.status.as_str(), "confirmedBy":result.confirmed_by
+    });
+    println!("pursue-row {row}");
 }
 
 #[tokio::test]
@@ -80,6 +109,7 @@ async fn every_loop_guard() {
         }
         assert_eq!(case["level"], "loop");
         let shop = Shop::new(case, SPEED);
+        let before = shop.truth();
         let id = shop.id.as_str();
         let turns = guard_turns(id);
         let result = play(
@@ -89,6 +119,7 @@ async fn every_loop_guard() {
             "Inspect this shop",
         )
         .await;
+        let reply = at_reply(&shop, case, &before, &result);
         let status = case["status"].as_str().unwrap();
         let expected = match status {
             "completed, confirmed"
@@ -144,6 +175,7 @@ async fn every_loop_guard() {
         }
         shop.drain().await;
         assert_record(&shop, case, &result);
+        evidence(&shop, &result, reply);
         count += 1;
     }
     assert_eq!((count, positive), (38, 12));
@@ -160,6 +192,7 @@ async fn shared_table_first_calls() {
         .filter(|c| c.get("pursue").is_some())
     {
         let shop = Shop::new(case, SPEED);
+        let before = shop.truth();
         let goal = &table["engines"]["pursue"][if case["pursue"]["write"] == "add" {
             "goalAdd"
         } else {
@@ -172,7 +205,7 @@ async fn shared_table_first_calls() {
             goal.as_str().unwrap(),
         )
         .await;
-        let at_reply = shop.truth();
+        let at_reply = at_reply(&shop, case, &before, &result);
         let id = shop.id.as_str();
         let expected = match id {
             "reorder-reversed" | "reorder-rotated" | "reorder-target-gone" => "target_unverified",
@@ -189,7 +222,10 @@ async fn shared_table_first_calls() {
         assert_eq!(result.confirmed_by.is_some(), expected == "satisfied");
         if expected == "satisfied" {
             assert_eq!(at_reply["newOrders"], 1);
-            assert_eq!(at_reply["orders"][0], result.confirmed_by.unwrap());
+            assert_eq!(
+                at_reply["orders"][0],
+                result.confirmed_by.as_deref().unwrap()
+            );
         } else {
             assert_eq!(at_reply["newOrders"], 0, "{id}");
         }
@@ -207,7 +243,7 @@ async fn shared_table_first_calls() {
             0
         };
         assert_eq!(settled["newOrders"], orders, "{id}");
-        println!("{id} {expected} {at_reply} settled {settled}");
+        evidence(&shop, &result, at_reply);
         count += 1;
     }
     assert_eq!(count, 19);

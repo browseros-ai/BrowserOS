@@ -17,6 +17,15 @@ use tokio::sync::Notify;
 mod shop;
 use shop::{DONE, SITE, Script, Shop, TARGET, click};
 
+// legacy-desktop-surface: exercise the no-proof tool with the recorded shop scripts.
+mod legacy;
+
+// Emit only the synthetic ledger when running the table with --nocapture.
+#[allow(clippy::print_stdout)]
+fn evidence(row: Value) {
+    println!("pursue-row {row}");
+}
+
 const SPEED: u32 = 20;
 struct Browser {
     shop: Shop,
@@ -58,8 +67,8 @@ async fn invoke(
     args: &Value,
     used: bool,
     script: Script,
+    naming: PageNaming,
 ) -> anyhow::Result<Value> {
-    let naming = PageNaming::NativeTab;
     let call = Call {
         store,
         page: 7,
@@ -75,7 +84,10 @@ async fn invoke(
             browser,
             &script,
             None::<&NoWriter>,
-            Run::new("Place the order", Default::default()),
+            Run::new(
+                args["goal"].as_str().unwrap_or("Place the order"),
+                Default::default(),
+            ),
         )
         .await
     {
@@ -119,15 +131,25 @@ async fn exercise(case: &Value) -> anyhow::Result<()> {
         // dispatched click. There is no opportunity for post-act persistence.
         tokio::select! {
             _ = stop.notified() => {},
-            _ = invoke(&store, &browser, &first, false, order()) => panic!("the act did not start"),
+            _ = invoke(&store, &browser, &first, false, order(), PageNaming::NativeTab) => panic!("the act did not start"),
         }
         browser.interrupted = None;
     } else {
-        let reply = invoke(&store, &browser, &first, false, order()).await?;
+        let reply = invoke(
+            &store,
+            &browser,
+            &first,
+            false,
+            order(),
+            PageNaming::NativeTab,
+        )
+        .await?;
         assert_eq!(reply["status"], "unconfirmed", "{id} {reply}");
         assert_eq!(reply["confirmed"], false);
     }
-    assert_eq!(browser.shop.truth()["actsSent"], 1);
+    let first_truth = browser.shop.truth();
+    assert_eq!(first_truth["actsSent"], 1, "{id}");
+    assert_eq!(first_truth["newOrders"], 0, "{id}");
     let mut second = if shared {
         first.clone()
     } else {
@@ -165,7 +187,16 @@ async fn exercise(case: &Value) -> anyhow::Result<()> {
         "dup-rerun-at-once" => used = true,
         _ => panic!("missing server script {id}"),
     }
-    let result = invoke(&store, &browser, &second, used, script).await?;
+    let result = invoke(
+        &store,
+        &browser,
+        &second,
+        used,
+        script,
+        PageNaming::NativeTab,
+    )
+    .await?;
+    let at_reply = browser.shop.truth();
     let expected = match id {
         "dup-rerun-at-once" => "write_unresolved",
         "dup-rerun-after-late-write" => "already_present",
@@ -185,7 +216,8 @@ async fn exercise(case: &Value) -> anyhow::Result<()> {
     );
     if result["confirmed"] == true {
         assert_eq!(result["confirmedBy"], format!("Order #1: {TARGET}"));
-        assert_eq!(browser.shop.truth()["newOrders"], 1);
+        assert_eq!(at_reply["newOrders"], 1, "{id}");
+        assert_eq!(at_reply["orders"][0], result["confirmedBy"], "{id}");
         let scope = store.site("Default".into(), SITE.into());
         assert!(scope.previous().await?.is_none());
     }
@@ -201,6 +233,10 @@ async fn exercise(case: &Value) -> anyhow::Result<()> {
         assert_eq!(&truth["newOrders"], orders, "{id}");
     }
     assert!(truth["newOrders"].as_u64().context("order count")? <= 1);
+    evidence(json!({
+        "id":id, "side":"server", "first":first_truth, "atReply":at_reply,
+        "status":result["status"], "confirmedBy":result["confirmedBy"], "settled":truth
+    }));
     Ok(())
 }
 

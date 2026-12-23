@@ -74,6 +74,8 @@ import { snapshotConcurrencyCases } from './cases-snapshot-concurrency'
 import { tabsCases } from './cases-tabs'
 import { catalogToolsCase, transportCases } from './cases-transport'
 import { ultrafastCases } from './cases-ultrafast'
+// legacy-desktop-surface: the catalog half of the paired shop cases.
+import { catalogParityCases } from './cases-write-parity'
 
 // Order is load-bearing: clawLayerCases ends with the browser-kill case,
 // which must be the final case per server run — it poisons the browser.
@@ -104,7 +106,9 @@ export function catalogCases(surface: 'hosted' | 'catalog'): ContractCase[] {
     ...sdkReadEvalCases,
     ...screenshotScaleCases,
     // legacy-desktop-surface: hosted refuses skill and session naming tools.
-    ...(surface === 'catalog' ? [...ultrafastCases, ...nameSessionCases] : []),
+    ...(surface === 'catalog'
+      ? [...ultrafastCases, ...nameSessionCases, ...catalogParityCases]
+      : []),
     ...clawLayerCases,
   ]
 }

@@ -23,7 +23,8 @@ if (!process.env.BROWSEROS_BINARY) {
   process.exit(0)
 }
 
-buildRustServer(surface === 'playwright')
+// legacy-desktop-surface: both desktop registries exercise Pursue.
+buildRustServer(surface !== 'hosted')
 
 const env = surfaceEnv(surface, process.env)
 if (args.includes('--smoke')) env.CLAW_MCP_SMOKE = '1'

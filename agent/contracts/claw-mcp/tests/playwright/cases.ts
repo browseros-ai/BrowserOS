@@ -38,6 +38,7 @@ export interface ContractCase {
   run(ctx: CaseContext): Promise<void>
 }
 
+import { runParityCases } from '../cases-write-parity'
 import { backgroundCases } from './cases-background'
 import { browserCases } from './cases-browser'
 import { browserTakeover } from './cases-browser-takeover'
@@ -74,5 +75,6 @@ export const contractCases: ContractCase[] = [
   ...desktopCases,
   ...pursueInputCases,
   ...pursueWriteCases,
+  ...runParityCases,
   ...coverageCases,
 ]

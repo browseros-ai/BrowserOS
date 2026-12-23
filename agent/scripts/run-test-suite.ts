@@ -64,6 +64,7 @@ const testSuites = {
         'contracts/claw-mcp/tests/playwright/coverage.test.ts',
         'contracts/claw-mcp/tests/surface.test.ts',
         'contracts/claw-mcp/tests/ultrafast-shop.test.ts',
+        'contracts/claw-mcp/tests/write-parity.test.ts',
       ],
     },
     {

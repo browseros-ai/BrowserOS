@@ -1,5 +1,7 @@
 //! Run authored steps against a scripted shop. Resolution is deliberately mutable:
 //! once a handle is pinned the locator would resolve to a different item.
+mod parity;
+
 use super::*;
 use crate::services::flow::{
     FlowExec,
@@ -106,7 +108,7 @@ const SHOP: &str = r#"
     }
     const context = { newPage: async () => ({
         goto: async url => events.push(url),
-        locator: () => ({ allInnerTexts: async () => [] }),
+        locator: () => ({ allInnerTexts: async () => records }),
         close: async () => events.push('closed')
     }) }
 "#;
@@ -118,11 +120,22 @@ async fn scripted(
     rows: &Value,
     own: bool,
 ) -> anyhow::Result<Value> {
+    scripted_cart(doc, inputs, mode, rows, own, &json!([])).await
+}
+
+async fn scripted_cart(
+    doc: &FlowDoc,
+    inputs: &Map<String, Value>,
+    mode: Mode,
+    rows: &Value,
+    own: bool,
+    records: &Value,
+) -> anyhow::Result<Value> {
     let script = compose(doc, inputs, mode, None, browseros_mcp::RunPolicy::default());
     let read = mode == Mode::Confirm;
     execute(&format!(
         r#"(async () => {{
-        const rows = {rows}, ownName = {own}, readOnly = {read}
+        const rows = {rows}, records = {records}, ownName = {own}, readOnly = {read}
         {SHOP}
         const result = await (async () => {{ {script} }})()
         return JSON.stringify({{result,events}})

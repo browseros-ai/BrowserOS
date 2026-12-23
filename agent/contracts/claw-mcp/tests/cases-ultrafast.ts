@@ -62,7 +62,7 @@ async function closeMyPages(session: McpSession): Promise<void> {
 }
 
 /** Saves the shop add-to-cart skill as an ultrafast skill and answers "without you" for its click. */
-async function savedShopSkill(
+export async function savedShopSkill(
   ctx: CaseContext,
   session: McpSession,
   shop: UltrafastShop,
@@ -127,7 +127,7 @@ async function withUltrafastServer(
   }
 }
 
-async function withShop(
+export async function withShop(
   ctx: CaseContext,
   body: (
     shop: UltrafastShop,

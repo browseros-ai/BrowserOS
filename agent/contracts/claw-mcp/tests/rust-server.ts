@@ -211,10 +211,29 @@ export function buildRustServer(withPursue = false): void {
   }
 }
 
-export async function startPursueServer(cdpPort: number, workerPort: number) {
+/** The contract executable fixes the host to 127.0.0.1. Never accept a URL. */
+export function decisionsPort(env: NodeJS.ProcessEnv): number | undefined {
+  const port = env.CLAW_MCP_DECISIONS_PORT
+  if (port === undefined) return undefined
+  if (!/^[1-9]\d{0,4}$/.test(port) || Number(port) > 65535)
+    throw new Error('CLAW_MCP_DECISIONS_PORT must be a port from 1 to 65535')
+  return Number(port)
+}
+
+export async function startPursueServer(
+  cdpPort: number,
+  workerPort: number,
+  surface: 'playwright' | 'catalog' = 'playwright',
+) {
   if (!(await Bun.file(PURSUE_BINARY).exists())) buildRustServer(true)
   return startServer(
-    [PURSUE_BINARY, '--worker-port', String(workerPort)],
+    [
+      PURSUE_BINARY,
+      '--worker-port',
+      String(workerPort),
+      // legacy-desktop-surface: the harness sets CLAW_PLAYWRIGHT_RUN=0 only on this leg.
+      ...(surface === 'catalog' ? ['--catalog'] : []),
+    ],
     cdpPort,
     'claw-mcp-pursue-',
   )
