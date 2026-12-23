@@ -13,6 +13,7 @@ import { awaitHelp, requestHelp } from './cases-help'
 import { pursue } from './cases-pursue'
 import { markSkillRun, saveSkill } from './cases-skills'
 import { runSkill } from './cases-ultrafast'
+import { writeFlowCases } from './cases-write-flows'
 import { runValue } from './sdk-helpers'
 
 /** Setup binds variables for the ledger example. The observation can read
@@ -270,6 +271,7 @@ function protocolName(text: string) {
 }
 
 export const coverageCases: ContractCase[] = [
+  ...writeFlowCases,
   {
     name: 'coverage: desktop discovery never teaches protocol commands',
     async run({ mcp }) {

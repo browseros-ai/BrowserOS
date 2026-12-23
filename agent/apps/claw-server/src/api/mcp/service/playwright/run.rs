@@ -347,6 +347,13 @@ pub(in crate::api::mcp::service) async fn flow(
     )
     .await
     .result;
+    if mode == Mode::Confirm
+        && let Some(method) = barrier.refused()
+    {
+        return Outcome::RunFailed(format!(
+            "confirm is read-only. {method} was refused before sending."
+        ));
+    }
     if reply.is_error == Some(true) {
         return Outcome::RunFailed(
             "the Playwright run stopped before reporting its outcome".into(),
@@ -356,9 +363,11 @@ pub(in crate::api::mcp::service) async fn flow(
     let outcome = outcome::parse(&value["value"]);
     if matches!(mode, Mode::Verify | Mode::Triage)
         && matches!(outcome, Outcome::VerifiedToCommit { .. })
-        && barrier.refused().is_none()
+        && barrier.refused() != Some("locator.click")
     {
-        return Outcome::RunFailed("no write was refused at the commit step".into());
+        return Outcome::RunFailed(
+            "no write was refused through commit() at the commit step".into(),
+        );
     }
     outcome
 }

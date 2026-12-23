@@ -45,7 +45,7 @@ async function _runPlaywrightFlow(
   let step
   let workingPage
   let committed = false
-  let readOnly = false
+  let dry
   let held = false
   function compile() {
     // Compile the wrapper only. Even an expression that constructs a step
@@ -63,6 +63,173 @@ async function _runPlaywrightFlow(
         handBack('syntax', { message: String(error) })
       }
     }
+  }
+
+  const normalize = (text) => text.trim().replace(/\s+/g, ' ').toLowerCase()
+  const itemSelector =
+    'xpath=ancestor-or-self::*[self::li or self::tr or self::article or self::fieldset or self::form or self::dialog or @role="listitem" or @role="row" or @role="article" or @role="group" or @role="form" or @role="dialog" or @role="alertdialog"][1]'
+
+  // evaluate() is itself a write under the SDK barrier. Use only handle reads
+  // here, so verification inspects exactly the node a live run would click.
+  async function itemText(element) {
+    const item = await element.$(itemSelector)
+    if (item) return item.innerText()
+    if (await element.getAttribute('aria-labelledby')) {
+      const labels = await element.$$('xpath=id(@aria-labelledby)')
+      if (labels.length)
+        return (
+          await Promise.all(labels.map((label) => label.innerText()))
+        ).join(' ')
+    }
+    return (
+      (await element.getAttribute('aria-label')) ||
+      (await element.innerText()) ||
+      (await element.getAttribute('alt')) ||
+      ((await element.$(
+        'xpath=self::input[@type="submit" or @type="button" or @type="reset"]',
+      )) &&
+        (await element.getAttribute('value'))) ||
+      (await element.getAttribute('title')) ||
+      ''
+    )
+  }
+
+  // The author chooses a locator. Only the runner gets the underlying handle
+  // and performs the click, after the step has returned without handing back.
+  async function runCommit(fn, ctx) {
+    const targets = new WeakMap()
+    const selectors = new Set([
+      'locator',
+      'frameLocator',
+      'getByRole',
+      'getByText',
+      'getByLabel',
+      'getByPlaceholder',
+      'getByAltText',
+      'getByTitle',
+      'getByTestId',
+      'filter',
+      'and',
+      'or',
+      'nth',
+      'first',
+      'last',
+    ])
+    const reads = new Set([
+      'count',
+      'getAttribute',
+      'isVisible',
+      'isHidden',
+      'isEnabled',
+      'isDisabled',
+      'isChecked',
+      'innerText',
+      'textContent',
+      'inputValue',
+      'allTextContents',
+      'allInnerTexts',
+      'url',
+      'title',
+      'ariaSnapshot',
+    ])
+    const invalid = () =>
+      handBack('commit_required', {
+        message:
+          'The commit step must write only through await commit(locator, { identifiedBy }).',
+      })
+    // Keep raw page and locator methods out of the author's commit step,
+    // including locators passed in from preparation through state.
+    function selection(value) {
+      if (!value || typeof value !== 'object') return value
+      const proxy = new Proxy(Object.create(null), {
+        get(_, key) {
+          if (key === 'then') return undefined
+          if (String(key).startsWith('_')) return invalid
+          if (typeof value[key] !== 'function') return selection(value[key])
+          if (selectors.has(key))
+            return (...args) =>
+              selection(
+                value[key](...args.map((arg) => targets.get(arg) ?? arg)),
+              )
+          if (reads.has(key)) return (...args) => value[key](...args)
+          return invalid
+        },
+      })
+      targets.set(proxy, value)
+      return proxy
+    }
+
+    let target
+    let identity
+    function commit(locator, { identifiedBy } = {}) {
+      if (target) invalid()
+      const raw = targets.get(locator)
+      if (!raw || typeof raw.elementHandles !== 'function') invalid()
+      if (
+        !Array.isArray(identifiedBy) ||
+        !identifiedBy.length ||
+        Array.from(identifiedBy).some(
+          (s) => typeof s !== 'string' || !normalize(s),
+        )
+      )
+        handBack('target_mismatch', {
+          message: 'identifiedBy needs non-empty strings naming this item.',
+        })
+      identity = identifiedBy.map(normalize)
+      target = raw
+    }
+    let output
+    try {
+      output = await fn(
+        {
+          page: selection(ctx.page),
+          state: selection(state),
+          inputs: options.inputs,
+          handBack,
+          firstOf,
+          commit,
+        },
+        setTimeout,
+        clearTimeout,
+        console,
+      )
+    } catch (error) {
+      // Only the runner's own click below can establish a dry run.
+      if (error?.code === 'read_only_run') invalid()
+      throw error
+    }
+    if (!target) invalid()
+
+    const matches = await target.elementHandles()
+    if (matches.length !== 1)
+      handBack('target_ambiguous', {
+        message: 'commit() needs exactly one matching control.',
+      })
+    const element = matches[0]
+    const text = normalize(await itemText(element))
+    if (!identity.every((part) => text.includes(part)))
+      handBack('target_mismatch', {
+        message: 'The item containing the control does not match identifiedBy.',
+      })
+    if (Date.now() >= deadline) handBack('time_cap')
+    if (live) committed = 'unknown'
+    try {
+      await element.click()
+    } catch (error) {
+      if (error?.delivery === 'not_sent') {
+        committed = false
+        if (!live && error.code === 'read_only_run') {
+          dry = { identifiedBy: identity }
+          return
+        }
+      }
+      throw error
+    }
+    if (!live)
+      handBack('commit_required', {
+        message: 'The SDK did not refuse the commit() click.',
+      })
+    return output
   }
 
   async function runStep(fn, ctx) {
@@ -101,37 +268,31 @@ async function _runPlaywrightFlow(
       if (options.stopAfter != null && step.n > options.stopAfter)
         return { status: 'reached', done }
       const before = Date.now()
-      if (step.commit && !live) {
-        await beginReadOnly()
-        readOnly = true
-      } else if (step.commit) committed = 'unknown'
-      try {
-        output = await runStep(step.fn, ctx)
-      } catch (error) {
-        if (
-          readOnly &&
-          error?.code === 'read_only_run' &&
-          error.delivery === 'not_sent'
-        ) {
+      if (step.commit && !live) await beginReadOnly()
+      if (options.mode === 'confirm') {
+        output = await runStep(step.fn, {
+          page,
+          context,
+          inputs: options.inputs,
+        })
+      } else if (step.commit) {
+        output = await runStep(() => runCommit(step.fn, ctx), ctx)
+        if (dry) {
           done.push({ n: step.n, ms: Date.now() - before, dryRun: true })
           return {
             status: 'verified_to_commit',
+            dry,
             done,
             durationMs: Date.now() - started,
           }
         }
-        throw error
+      } else {
+        output = await runStep(step.fn, ctx)
       }
-      if (readOnly)
-        handBack('commit_outside_page', {
-          message:
-            'The commit step must await a write and let its refusal propagate.',
-        })
-      if (step.commit) committed = true
       done.push({ n: step.n, ms: Date.now() - before })
     }
     return {
-      status: 'done',
+      status: committed === 'unknown' ? 'submitted' : 'done',
       output: output ?? null,
       done,
       durationMs: Date.now() - started,

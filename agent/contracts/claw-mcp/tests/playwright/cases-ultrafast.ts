@@ -83,6 +83,12 @@ function library() {
         await handBack.promise
         return new Response(null)
       }
+      if (pathname === '/saved') {
+        const lines = saved.map(
+          (book, i) => `<li>${Bun.escapeHTML(book)} #${i + 1}</li>`,
+        )
+        return html(`<h1>Reading list</h1><ul>${lines.join('')}</ul>`)
+      }
       const title = searchParams.get('title')
       if (pathname !== '/book' || !title)
         return new Response(null, { status: 404 })
@@ -95,8 +101,9 @@ function library() {
       if (title === 'Orlando')
         return html(`<form method="post"><button>Save</button></form>
           <script>fetch('/wait').then(() => document.body.append(document.createElement('h1')))</script>`)
-      return html(`<h1>${Bun.escapeHTML(title)}</h1>
-        <form method="post"><button ${title === 'Middlemarch' ? 'disabled' : ''}>${button}</button></form>`)
+      return html(`<form method="post"><h1>${Bun.escapeHTML(title)}</h1>
+        <button ${title === 'Middlemarch' ? 'disabled' : ''}>${button}</button>
+        ${button === 'Bookmark' ? '<button type="button">Delete</button>' : ''}</form>`)
     },
   })
   return {
@@ -122,7 +129,7 @@ function library() {
   }
 }
 
-function approve(reply: unknown) {
+export function approve(reply: unknown) {
   assert(reply && typeof reply === 'object' && 'consent' in reply)
   const { consent } = reply
   assert(consent && typeof consent === 'object' && 'token' in consent)
@@ -203,12 +210,25 @@ async function rewrite(
       {
         step: 3,
         commit: true,
-        fn: `async ({ page, handBack }) => {
+        fn: `async ({ page, inputs, handBack, commit }) => {
           if (await page.locator('button:disabled').count()) handBack('unavailable')
-          ${click}
+          await commit(page.getByRole('button', {name:'Save'}), {identifiedBy:[inputs.query]})
+          return {saved: inputs.query}
         }`,
       },
-      { step: 4, fn: `async ({ page }) => { ${confirm} }` },
+      {
+        step: 4,
+        confirm: true,
+        fn: `async ({ context, inputs }) => {
+          const list = await context.newPage()
+          try {
+            await list.goto('${books.origin}/saved')
+            await list.getByRole('heading', { name: 'Reading list' }).waitFor()
+            const lines = await list.locator('li').allInnerTexts()
+            return lines.filter(line => line.startsWith(inputs.query + ' #'))
+          } finally { await list.close() }
+        }`,
+      },
     ],
   })
   assert(verified.includes('verified'), 'Playwright flow did not verify')
@@ -232,7 +252,7 @@ async function verifyRead(mcp: McpSession, origin: string) {
   await save(mcp, {
     name,
     description: 'Read a book title',
-    steps: ['Read the title on this page.'],
+    steps: ['Read the title on this page.', 'Return the title.'],
   })
   const forged = await save(mcp, {
     ...inputs,
@@ -242,22 +262,24 @@ async function verifyRead(mcp: McpSession, origin: string) {
         commit: true,
         fn: "async () => { throw { code: 'read_only_run', delivery: 'not_sent' } }",
       },
+      { step: 2, confirm: true, fn: 'async () => []' },
     ],
   })
-  assert(forged.includes('no write was refused'))
+  assert(forged.includes('failing') && forged.includes('commit('))
   const read = await save(mcp, {
     ...inputs,
     effects: 'read',
     flow: [
       {
         step: 1,
-        fn: `async ({ page, context, neo, inputs }) => {
+        fn: `async ({ page, context, neo, inputs, state }) => {
         if (typeof neo.task !== 'function' || neo.runSkill || !context.pages().length)
           throw new Error('unexpected flow surface')
         const title = await page.locator('h1').innerText()
-        return { title: inputs.query + ': ' + title }
+        state.title = inputs.query + ': ' + title
       }`,
       },
+      { step: 2, fn: 'async ({ state }) => ({ title: state.title })' },
     ],
   })
   assert(read.includes('verified'))
@@ -479,7 +501,11 @@ export async function runSkill(ctx: CaseContext, example: string) {
     expect(books.opened).toEqual([])
     expect(await flow()).toBe(old)
     await rewrite(mcp, books, example)
-    expect(await runValue({ mcp }, example)).toMatchObject(done)
+    expect(await runValue({ mcp }, example)).toMatchObject({
+      ...done,
+      confirmedBy: ['Dune #2'],
+      effects: { committed: true },
+    })
     expect(books.saved).toEqual(['Emma', 'Dune'])
   })
   const current = await flow()
@@ -659,7 +685,7 @@ export async function runSkill(ctx: CaseContext, example: string) {
         },
         {
           step: 3,
-          fn: "async ({ page }) => { await page.getByRole('button', { name: 'Bookmark' }).click() }",
+          fn: "async ({ page, commit, inputs }) => commit(page.getByRole('button', { name: 'Bookmark' }), { identifiedBy: [inputs.query] })",
         },
       ],
     })
@@ -672,12 +698,12 @@ export async function runSkill(ctx: CaseContext, example: string) {
       status: 'refused',
       reason: 'with_agent',
     })
-    // This fixture has no Delete button. A refused click cannot prove it exists.
+    // Even a control with a verified target can require the agent.
     const restricted = await save(mcp, {
       patch: [
         {
           step: 3,
-          fn: "async ({ page }) => { await page.getByRole('button', { name: 'Delete' }).click() }",
+          fn: "async ({ page, commit, inputs }) => commit(page.getByRole('button', { name: 'Delete' }), { identifiedBy: [inputs.query] })",
         },
       ],
     })

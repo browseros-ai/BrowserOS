@@ -135,11 +135,13 @@ fn write_flow(commit_src: &str) -> FlowDoc {
         steps: vec![
             FlowStep {
                 n: 1,
+                confirm: false,
                 commit: false,
                 src: "async (s) => { await s.page.goto('https://www.amazon.in') }".to_string(),
             },
             FlowStep {
                 n: 2,
+                confirm: false,
                 commit: true,
                 src: commit_src.to_string(),
             },

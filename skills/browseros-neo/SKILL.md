@@ -60,9 +60,9 @@ Work comes back as a `neo.pursue` or `neo.runSkill` reply, an error, or a person
 
 ## Saved skills
 
-When you follow a saved skill's steps yourself, start with `return await neo.markSkillRun({ name })`, then use Playwright. To save a repeatable task, call `await neo.saveSkill({ name, description, steps })` with the calls you used.
-An older skill was saved for the earlier tools, and its `neo.markSkillRun` reply asks once for a rewrite. Follow the intent of its steps with Playwright and report the result. Then save the steps you actually used under the same name with `neo.saveSkill`. The save reply starts with `saved skill`. Check that the next `neo.markSkillRun` reply says `recording this run` without asking you to rewrite the old steps. It may still ask you to repair the flow.
-A flow comes second, when `neo.runSkill` is listed. That steps save returns a brief: write the flow from it and save again with `{ name, flow, inputs, output, effects, examples }`. The flow is done when the reply says `verified`; when it says `failing`, fix what it names and save again. A flow saved before the steps leaves the old steps in place.
+Before following a saved skill yourself, run `return await neo.markSkillRun({ name })`. Use Playwright and report the result. To save a task or rewrite older steps when asked, call `await neo.saveSkill({ name, description, steps })` under the same name with the calls you used. Check for `saved skill`, then `recording this run` on the next run. A flow may still need repair.
+A flow comes second when `neo.runSkill` is listed. A flow saved before the steps leaves the old steps in place. Follow the brief and save `{ name, flow, inputs, output, effects, examples }` again. Fix any `failing` step until `verified`. Preparation runs during verification. Put the write in the next-to-last step marked `commit: true`. Use `await commit(locator, { identifiedBy: [inputs.title] })`. Pick one control and give text from its item that varies across examples. A mismatch or ambiguous match stops the click.
+Mark the last step `confirm: true`. It runs separately with read access and only `{ page, context, inputs }`. Read the site's HTTP(S) record list in a new tab and close it in `finally`. Return matching lines with quantities or record numbers as short strings in an array, or `[]`. A success message proves nothing. The landing page alone can show stale results. Report the new records in `confirmedBy`. If `unconfirmed`, check the records and avoid repeating the write while uncertain.
 
 ## Human help
 

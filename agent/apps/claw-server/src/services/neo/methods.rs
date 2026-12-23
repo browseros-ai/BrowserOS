@@ -231,7 +231,7 @@ pub(crate) const METHODS: &[Method] = &[
     },
     Method {
         name: "neo.saveSkill",
-        description: "({ name, description, steps?, learnedNotes?, site? }) → string. Save a repeatable task, or update one by saving again under the same name. Use lowercase letters, digits and hyphens in the name. steps and learnedNotes are arrays of strings; write the Playwright calls you actually used into steps. The save is done when the reply starts 'saved skill'. Return the reply: it can carry a brief for one more save.",
+        description: "({ name, description, steps?, learnedNotes?, site? }) → string. Save a repeatable task, or update one by saving again under the same name. Use lowercase letters, digits and hyphens in the name. steps and learnedNotes are arrays of strings; write the Playwright calls you actually used into steps. The save is done when the reply starts 'saved skill'. Return the reply. If it gives a flow brief, follow it for the second save. End write flows with commit: true using await commit(locator, { identifiedBy: [inputs.title] }), then confirm: true returning a list of matching records under read access.",
         tool: SAVE_SKILL_TOOL_NAME,
         gate: None,
         handler: Handler::SaveSkill,
@@ -239,7 +239,7 @@ pub(crate) const METHODS: &[Method] = &[
     },
     Method {
         name: "neo.runSkill",
-        description: "({ name, inputs? }) → { status, ... }. Ultrafast: replay a saved skill's verified flow with new inputs, with no page reading by you. Try it first for a saved skill. done: report output. needs_agent: the flow stopped at a step, so follow next from the page it names; a write with effects.committed true is done, and one marked unknown is unconfirmed, so read the page before repeating it. refused: nothing ran, so follow next; for needs_consent ask the user its question first. To create a flow, save the skill's steps under its name first, then follow the brief that save returns and save again with { name, flow, inputs, output, effects, examples }; it is done when the reply says verified.",
+        description: "({ name, inputs? }) → { status, ... }. Try the saved skill's verified flow first. For writes, commit checks one control against identifiedBy and confirm reads the site's records before and after the click. On done report output and the new records in confirmedBy. On needs_agent follow next. A target_mismatch or target_ambiguous means nothing was sent. An unconfirmed write has effects.committed unknown. Check the records and never repeat it while uncertain. On refused follow next and ask the user first for needs_consent. To create a flow, save the steps first, then follow the brief and save { name, flow, inputs, output, effects, examples } until verified.",
         tool: RUN_SKILL_TOOL_NAME,
         gate: Some(Gate::Ultrafast),
         handler: Handler::RunSkill,

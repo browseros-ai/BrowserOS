@@ -43,7 +43,11 @@ fn hit_a_wall(handover: &Handover) -> bool {
 }
 
 pub async fn cause(exec: &dyn FlowExec, doc: &FlowDoc, handover: &Handover) -> Cause {
-    if matches!(handover.kind.as_str(), "time_cap" | "owner_has_control") || hit_a_wall(handover) {
+    if matches!(
+        handover.kind.as_str(),
+        "time_cap" | "owner_has_control" | "unconfirmed" | "confirmation_unavailable"
+    ) || hit_a_wall(handover)
+    {
         return Cause::Transient;
     }
     let failed = handover.step.unwrap_or(1);
@@ -76,7 +80,7 @@ pub async fn cause(exec: &dyn FlowExec, doc: &FlowDoc, handover: &Handover) -> C
         }
         Outcome::NeedsAgent(_) => Cause::SiteChanged,
         // The browser could not even run the replay; that says nothing about the site.
-        Outcome::RunFailed(_) | Outcome::Parsed => Cause::Transient,
+        Outcome::RunFailed(_) | Outcome::Parsed | Outcome::Submitted { .. } => Cause::Transient,
     }
 }
 
@@ -148,6 +152,7 @@ mod tests {
             steps: (1..=4)
                 .map(|n| FlowStep {
                     n,
+                    confirm: false,
                     commit: n == 3,
                     src: String::new(),
                 })

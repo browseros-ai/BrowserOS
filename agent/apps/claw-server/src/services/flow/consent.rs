@@ -376,11 +376,13 @@ mod tests {
             steps: vec![
                 store::FlowStep {
                     n: 1,
+                    confirm: false,
                     commit: false,
                     src: "async (s) => { await s.page.goto('https://amazon.in') }".to_string(),
                 },
                 store::FlowStep {
                     n: 2,
+                    confirm: false,
                     commit: true,
                     src: commit_label_src.to_string(),
                 },

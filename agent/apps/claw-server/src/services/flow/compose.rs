@@ -1,6 +1,6 @@
-//! Builds the one `run` script that carries a flow: the prelude, then a call into it with the
-//! step sources and inputs as JSON data. Sources are compiled inside the engine, one step at a
-//! time, so nothing here has to parse JavaScript.
+//! Builds each flow invocation from a prelude, step sources and inputs as JSON data.
+//! Confirmation runs separately. Sources are compiled inside the engine, one step
+//! at a time, so nothing here has to parse JavaScript.
 
 use super::store::{Dialect, FlowDoc};
 use serde_json::{Map, Value, json};
@@ -15,6 +15,8 @@ const VIEW_BYTES: usize = 8 * 1024;
 pub enum Mode {
     /// The real run: writes happen.
     Live,
+    /// An isolated read of the records visible before or after a write.
+    Confirm,
     /// Verification refuses writes from the commit step on.
     Verify,
     /// Compile every step and return, to report syntax errors per step.
@@ -27,6 +29,7 @@ impl Mode {
     fn as_str(self) -> &'static str {
         match self {
             Self::Live => "live",
+            Self::Confirm => "confirm",
             Self::Verify => "verify",
             Self::Parse => "parse",
             Self::Triage => "triage",
@@ -50,6 +53,11 @@ pub fn compose(
     let steps: Vec<Value> = doc
         .steps
         .iter()
+        .filter(|step| match mode {
+            Mode::Parse => true,
+            Mode::Confirm => step.confirm,
+            _ => !step.confirm || doc.meta.dialect == Dialect::Catalog,
+        })
         .map(|step| json!({ "n": step.n, "src": step.src, "commit": step.commit }))
         .collect();
     // Derive handback from the exact policy used by the underlying run dispatch.
@@ -74,6 +82,7 @@ pub fn compose(
 
 #[cfg(test)]
 mod tests {
+    mod write_flows;
     use super::*;
     use crate::services::flow::store::{Effects, FlowMeta, FlowStep};
 
@@ -105,6 +114,7 @@ mod tests {
             Dialect::Catalog,
             vec![FlowStep {
                 n: 1,
+                confirm: false,
                 commit: false,
                 src: "async () => `</script>${'\"'}`".to_string(),
             }],
@@ -253,6 +263,15 @@ mod tests {
           if (blocked) throw { code: 'read_only_run', delivery: 'not_sent' }
           events.push(['click', value])
         },
+        getByRole: () => ({
+          elementHandles: async () => [{
+            $: async () => ({ innerText: async () => 'The book' }),
+            click: async () => {
+              if (blocked) throw { code: 'read_only_run', delivery: 'not_sent' }
+              events.push(['click', 'book'])
+            },
+          }],
+        }),
         isClosed: () => false,
         url: () => 'http://shop/',
         title: async () => { events.push('title'); return 'Shop' },
@@ -269,6 +288,7 @@ mod tests {
             vec![
                 FlowStep {
                     n: 1,
+                    confirm: false,
                     commit: false,
                     src: r#"async ({ page, inputs, state, neo }) => {
                         neo.beginReadOnly = () => {}
@@ -280,6 +300,7 @@ mod tests {
                 },
                 FlowStep {
                     n: 2,
+                    confirm: false,
                     commit: true,
                     src: commit.into(),
                 },
@@ -308,15 +329,29 @@ mod tests {
         let parsed = playwright(Mode::Parse, None, commit).await?;
         assert_eq!(parsed["result"]["status"], "parsed");
         assert_eq!(parsed["events"], json!([]));
+        for mode in [Mode::Live, Mode::Verify, Mode::Triage] {
+            let result = playwright(mode, None, commit).await?;
+            assert_eq!(result["result"]["kind"], "commit_required");
+            assert_eq!(result["events"].as_array().map(Vec::len), Some(2));
+        }
+        let commit = r#"async ({ page, commit, state }) => {
+            await commit(page.getByRole('button'), { identifiedBy: ['the BOOK'] })
+            return state.id
+        }"#;
         let live = playwright(Mode::Live, None, commit).await?;
+        assert_eq!(live["result"]["status"], "submitted");
         assert_eq!(live["result"]["output"], 1);
         assert_eq!(
             live["events"],
-            json!([[1, "http://shop/"], ["click", "factory"]])
+            json!([[1, "http://shop/"], ["click", "book"]])
         );
         for (mode, tab) in [(Mode::Verify, 1), (Mode::Triage, 2)] {
             let outcome = playwright(mode, None, commit).await?;
             assert_eq!(outcome["result"]["status"], "verified_to_commit");
+            assert_eq!(
+                outcome["result"]["dry"]["identifiedBy"],
+                json!(["the book"])
+            );
             assert_eq!(outcome["events"], json!([[tab, "http://shop/"]]));
         }
         let early = playwright(Mode::Triage, Some(1), commit).await?;
@@ -342,7 +377,7 @@ mod tests {
         .await?;
         assert_eq!(failed["result"]["kind"], "not_found");
         assert_eq!(failed["result"]["step"], 2);
-        assert_eq!(failed["result"]["committed"], "unknown");
+        assert_eq!(failed["result"]["committed"], false);
         assert_eq!(failed["result"]["page"]["pageId"], 1);
         assert_eq!(failed["result"]["view"], "- button \"Save\"");
         assert_eq!(failed["events"], json!([[1, "http://shop/"], "title"]));

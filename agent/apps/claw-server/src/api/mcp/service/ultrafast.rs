@@ -25,7 +25,7 @@ use crate::{
             outcome::{self, Outcome},
             prose,
             store::{self, Dialect, Effects, FlowDoc},
-            triage, verify,
+            triage, verify, write,
         },
         sessions::ClawTargetStore,
         skills::{Publish, RunItFast, SkillMd, neo_prefixed},
@@ -162,6 +162,10 @@ pub(super) struct SessionFlowExec<'s> {
 impl FlowExec for SessionFlowExec<'_> {
     fn run_policy(&self) -> browseros_mcp::RunPolicy {
         self.service.state.config.behavior.run_policy
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
     }
 
     fn exec<'a>(
@@ -452,9 +456,12 @@ impl PageActions {
             .map_or(FlowStatus::None, |row| FlowStatus::parse(&row.status));
         let stored = store::read(&self.state.skills.skill_dir(&name));
         if let Ok(Some(doc)) = &stored
-            && doc.meta.dialect != self.dialect()
+            && doc.needs_rewrite(self.dialect())
         {
             let detail = match self.dialect() {
+                Dialect::Playwright if doc.playwright_write() => {
+                    "Rewrite this write flow with commit(locator, { identifiedBy }) and a final confirm step."
+                }
                 Dialect::Playwright => {
                     "This flow uses the old tools and must be written again with Playwright."
                 }
@@ -561,8 +568,9 @@ impl PageActions {
         if let Err(error) = before_write() {
             return ToolResult::error(error.to_string());
         }
-        match exec.exec(&doc, &inputs, Mode::Live, None).await {
+        match write::live(&exec, &doc, &inputs, write::CONFIRM_BUDGET, write::INTERVAL).await {
             Outcome::Done {
+                confirmed_by,
                 output,
                 done,
                 duration_ms,
@@ -570,12 +578,16 @@ impl PageActions {
                 self.record_mark(&session_id, &name, &RunMode::ultrafast())
                     .await;
                 self.apply_event(&name, Event::RunDone, Some(&doc)).await;
-                let structured = json!({
+                let mut structured = json!({
                     "status": "done",
                     "output": output,
                     "steps": done,
                     "durationMs": duration_ms,
                 });
+                if !confirmed_by.is_empty() {
+                    structured["confirmedBy"] = json!(confirmed_by);
+                    structured["effects"] = json!({ "committed": true });
+                }
                 ToolResult::text(
                     format!(
                         "done in {} ms\n{}",
@@ -735,6 +747,8 @@ fn candidate_flow(
                 .ok_or_else(|| format!("flow step {n} needs fn, the step's function source"))?;
             Ok(store::FlowStep {
                 n,
+                confirm: dialect == Dialect::Playwright
+                    && entry.get("confirm").and_then(Value::as_bool) == Some(true),
                 commit: entry
                     .get("commit")
                     .and_then(Value::as_bool)
@@ -1057,7 +1071,7 @@ impl PageActions {
             .map(str::trim)
             .and_then(|name| crate::services::skills::normalized_skill_name(name).ok())
             && let Ok(Some(current)) = store::read(&self.state.skills.skill_dir(&name))
-            && current.meta.dialect != self.dialect()
+            && current.needs_rewrite(self.dialect())
             && (self.dialect() == Dialect::Catalog
                 || raw_args.get("patch").is_some()
                 || raw_args.get("consent").is_some())
@@ -1261,7 +1275,7 @@ impl PageActions {
                     return ToolResult::error(format!("the flow file is unreadable: {error}"));
                 }
             };
-            if doc.meta.dialect != self.dialect() {
+            if doc.needs_rewrite(self.dialect()) {
                 return ToolResult::error(rewrite_guidance(self.dialect(), &name));
             }
             for (step, src) in &patches {
@@ -1402,8 +1416,9 @@ impl PageActions {
                     pass.p50_ms,
                     match self.dialect() {
                         Dialect::Catalog => "Writes were not performed while verifying.",
-                        Dialect::Playwright =>
-                            "Preparation steps ran. Verification blocks writes from the commit step on and does not prove the target exists.",
+                        Dialect::Playwright if doc.playwright_write() =>
+                            "Preparation ran. Each target matched, the click was blocked and confirm returned a list under read access.",
+                        Dialect::Playwright => "The read flow returned the expected output.",
                     },
                 );
                 let mut structured = json!({
@@ -1669,7 +1684,7 @@ impl PageActions {
             .flatten();
         if existing
             .as_ref()
-            .is_some_and(|doc| doc.meta.dialect != self.dialect())
+            .is_some_and(|doc| doc.needs_rewrite(self.dialect()))
         {
             // Saving Playwright steps returns the writing brief and marks the
             // flow pending. The old file stays until its replacement verifies.
@@ -1870,11 +1885,13 @@ mod consent_tests {
             steps: vec![
                 FlowStep {
                     n: 1,
+                    confirm: false,
                     commit: false,
                     src: "async (s) => { await s.page.goto('https://www.amazon.in') }".to_string(),
                 },
                 FlowStep {
                     n: 2,
+                    confirm: false,
                     commit: true,
                     src: commit_src.to_string(),
                 },
@@ -2169,6 +2186,7 @@ mod tests {
             steps: (1..=4)
                 .map(|n| store::FlowStep {
                     n,
+                    confirm: false,
                     commit: Some(n) == commit,
                     src: "async () => {}".to_string(),
                 })
