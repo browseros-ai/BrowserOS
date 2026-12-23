@@ -8,12 +8,12 @@ use browseros_core::{BrowserView, CoreError, TabId, normal_windows};
 use neo_server::hosted::HostError;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use tokio::sync::OwnedMutexGuard;
 
 use crate::{
     ids::ConvoId,
     services::{neo::methods::BrowserAction, sessions::PageOwnership},
 };
-use tokio::sync::OwnedMutexGuard;
 
 /// Include placement and target identity in the comparison. The same IDs
 /// can move between groups, or point at a replaced target, while we wait.
@@ -74,6 +74,9 @@ fn check_survivor(
 }
 
 impl Membership {
+    /// Finish any automatic placement before discovering the tabs to reserve.
+    /// The caller holds the lock through dispatch and still revalidates the
+    /// snapshot because other clients and the user can move tabs independently.
     pub(super) async fn begin(
         ownership: &PageOwnership,
         convo: &ConvoId,
@@ -83,7 +86,6 @@ impl Membership {
         params: &Value,
         direct: &[TabId],
     ) -> Result<(Self, Option<OwnedMutexGuard<()>>), HostError> {
-        let members = Self::read(view, name, action, params, direct).await?;
         let guard = if action.changes_group() {
             Some(
                 ownership
@@ -95,6 +97,7 @@ impl Membership {
         } else {
             None
         };
+        let members = Self::read(view, name, action, params, direct).await?;
         Ok((members, guard))
     }
 
