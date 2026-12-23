@@ -60,6 +60,7 @@ const testSuites = {
         'contracts/claw-mcp/tests/fixture-server.test.ts',
         'contracts/claw-mcp/tests/journal-source.test.ts',
         'contracts/claw-mcp/tests/mcp-client.test.ts',
+        'contracts/claw-mcp/tests/ultrafast-shop.test.ts',
       ],
     },
     {
