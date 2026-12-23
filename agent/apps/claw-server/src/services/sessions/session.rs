@@ -43,8 +43,18 @@ pub struct Session {
     task_declared: AtomicBool,
     pursue_handed_back: AtomicBool,
     explicit_placements: Mutex<BTreeSet<TabId>>,
+    // An overlapping script can count a new tab before its opener's worker runs.
+    // Publish creation proof synchronously so either worker uses the same start.
+    script_tabs: std::sync::Mutex<BTreeMap<TabId, ScriptTab>>,
     cancel: CancellationToken,
     last_activity: Mutex<Instant>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ScriptTab {
+    Opened(i64),
+    // Cleanup is asynchronous. Other runs can still see this page after replay ends.
+    Replay,
 }
 
 struct DispatchState {
@@ -54,6 +64,26 @@ struct DispatchState {
 }
 
 impl Session {
+    pub(crate) fn remember_script_tab(&self, tab: TabId, kind: ScriptTab) {
+        self.script_tabs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(tab)
+            .or_insert(kind);
+    }
+
+    /// Called under the conversation's admission lock, once the tab is resolvable.
+    pub(crate) fn take_script_tab(&self, tab: TabId) -> Option<ScriptTab> {
+        let mut tabs = self
+            .script_tabs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(tabs.get(&tab), Some(ScriptTab::Replay)) {
+            return Some(ScriptTab::Replay);
+        }
+        tabs.remove(&tab)
+    }
+
     /// A script can ungroup a tab before its first ownership census. A native
     /// group lookup cannot distinguish that choice from a newly opened tab.
     pub(crate) async fn record_explicit_placement(&self, tabs: &[TabId]) {
@@ -116,6 +146,7 @@ impl Session {
             task_declared: AtomicBool::new(false),
             pursue_handed_back: AtomicBool::new(false),
             explicit_placements: Mutex::default(),
+            script_tabs: std::sync::Mutex::default(),
             cancel: CancellationToken::new(),
             last_activity: Mutex::new(now),
         })

@@ -5,6 +5,7 @@ mod before_run;
 mod browser;
 mod coverage;
 mod dialect;
+mod events;
 mod host;
 mod journal;
 mod prompt;

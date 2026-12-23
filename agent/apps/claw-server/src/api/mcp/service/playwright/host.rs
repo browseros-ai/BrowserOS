@@ -17,6 +17,7 @@ use super::super::{
     HELP_WAIT_CHUNK, HUMAN_HELP_OFF_MESSAGE, HostGates, PageActions, StartedSession,
     mark_skill_run, pursue, save_skill, skill_run_reply,
 };
+use super::events::RunEvents;
 use crate::{
     error::{AppError, AppResult},
     services::{
@@ -51,6 +52,7 @@ pub(super) struct RunHost {
     actions: PageActions,
     started: StartedSession,
     family: TaskKey,
+    pub(super) events: RunEvents,
     cancel: CancellationToken,
     steps: Mutex<BTreeMap<String, RunOperation>>,
     flow: Option<FlowRun>,
@@ -62,8 +64,10 @@ impl RunHost {
         started: &StartedSession,
         cancel: CancellationToken,
         flow: Option<FlowRun>,
+        started_at: i64,
     ) -> Self {
         Self {
+            events: RunEvents::new(actions.clone(), started.clone(), started_at),
             actions,
             started: started.clone(),
             family: TaskKey::for_session(started.session.convo_id()),
@@ -340,9 +344,15 @@ impl HostHandler for RunHost {
     fn tab_opened(&self, tab: TabId) {
         // The triage prelude opens exactly one scratch page before any step
         // executes. Never close a later tab opened by a step or supplied by JS.
-        if let Some(replay) = self.flow.as_ref().and_then(|flow| flow.replay.as_ref()) {
-            let _ = replay.set(tab);
+        if let Some(replay) = self.flow.as_ref().and_then(|flow| flow.replay.as_ref())
+            && replay.set(tab).is_ok()
+        {
+            self.started
+                .session
+                .remember_script_tab(tab, crate::services::sessions::ScriptTab::Replay);
+            return;
         }
+        self.events.opened(&self.started.session, tab);
     }
 
     fn write_barrier(&self) -> Option<Arc<WriteBarrier>> {
@@ -549,6 +559,7 @@ mod tests {
                 &started,
                 CancellationToken::new(),
                 None,
+                crate::clock::now_epoch_ms(),
             )
         };
         let first = run();
