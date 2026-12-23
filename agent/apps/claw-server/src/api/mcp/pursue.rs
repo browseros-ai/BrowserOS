@@ -4,6 +4,8 @@
 //! handlers. Bind those handlers independently of what the agent can discover,
 //! but dispatch each move normally for guards, the working overlay and audit.
 
+mod evidence;
+
 use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
@@ -347,6 +349,18 @@ impl Driver for PageDriver {
         // measurement does.
         view.budget_text(PageView::TEXT_BUDGET);
         Ok(view)
+    }
+
+    async fn describe(
+        &self,
+        reference: &str,
+        enter: bool,
+    ) -> Option<browseros_decide::drive::ControlFacts> {
+        evidence::describe(&self.view, PageId(self.page), reference, enter).await
+    }
+
+    async fn lines_at(&self, address: &str) -> Result<Vec<String>, String> {
+        evidence::read(&self.view, PageId(self.page), address, &self.cancel).await
     }
 
     async fn perform(&self, act: &Move) -> Result<Performed, ActError> {

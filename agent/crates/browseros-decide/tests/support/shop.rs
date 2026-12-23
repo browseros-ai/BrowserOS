@@ -2,7 +2,7 @@
 //! The ledger advances with time, independently of the page and the loop's claims.
 use browseros_decide::{
     client::{JevError, Question, Response},
-    drive::{ActError, Driver, Move, Performed},
+    drive::{ActError, ControlFacts, Driver, Form, Item, Move, Performed},
     pursue::Oracle,
     view::{Control, ControlState, PageView},
     vocabulary::How,
@@ -251,6 +251,67 @@ impl Driver for Shop {
         }
         Ok(page.clone())
     }
+    async fn lines_at(&self, address: &str) -> Result<Vec<String>, String> {
+        if self.id == "guard-evidence-unreadable" {
+            return Err("Sign in".into());
+        }
+        let mut r = self.record.borrow_mut();
+        r.settle();
+        match address.strip_prefix(SITE) {
+            Some("/cart") => Ok(r.cart_lines()),
+            Some("/orders") => Ok(r.order_lines()),
+            _ => Err("No such page".into()),
+        }
+    }
+
+    async fn describe(&self, reference: &str, _enter: bool) -> Option<ControlFacts> {
+        if self.id == "guard-undescribed-control" {
+            return None;
+        }
+        let page = self.page.borrow();
+        let c = page.control(reference)?;
+        let mut facts = ControlFacts {
+            url: page.url.clone(),
+            role: c.role.clone(),
+            name: c.name.clone(),
+            href: (c.role == "link").then(|| format!("{SITE}/{reference}")),
+            disclosure: reference == "show",
+            ..Default::default()
+        };
+        if let Some(row) = &c.group {
+            facts.item = Some(Item {
+                text: row.clone(),
+                lists: vec![],
+            });
+        } else if matches!(reference, "field" | "search" | "order")
+            && !matches!(
+                self.id.as_str(),
+                "guard-no-container" | "guard-enter-no-form"
+            )
+        {
+            let search = page.control("search").is_some();
+            if self.id != "guard-generic-ok-dialog" {
+                facts.form = Some(Form {
+                    id: "f".into(),
+                    method: if search { "get" } else { "post" }.into(),
+                    is_submit: reference != "field",
+                    submit_name: page
+                        .control(if search { "search" } else { "order" })
+                        .map(|s| s.name.clone()),
+                });
+            }
+            let mut lines = self.record.borrow().cart_lines();
+            if self.id == "guard-unnamed-line-in-list" {
+                lines.push("Gift wrap".into());
+            }
+            facts.item = Some(Item {
+                text: format!("{}\nSubtotal 10\nDelivery 1", lines.join("\n")),
+                lists: vec![lines],
+            });
+        }
+        Some(facts)
+    }
+
     async fn perform(&self, act: &Move) -> Result<Performed, ActError> {
         let mut r = self.record.borrow_mut();
         r.acts.push(act.clone());

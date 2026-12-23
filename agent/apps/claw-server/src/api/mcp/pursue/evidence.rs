@@ -1,0 +1,106 @@
+//! Independent observations for Pursue. Use the admitted view, its profile
+//! and isolated DOM reads even when page-world evaluation is enabled elsewhere.
+use browseros_core::{BrowserView, PageId, PageJs, Ref, pages::NewPageOptions};
+use browseros_decide::drive::ControlFacts;
+use serde_json::json;
+use tokio_util::sync::CancellationToken;
+use url::Url;
+
+pub(super) async fn describe(
+    view: &BrowserView,
+    page: PageId,
+    reference: &str,
+    enter: bool,
+) -> Option<ControlFacts> {
+    let observer = view.observe(page).await.ok()?;
+    let el = observer.resolve_ref(&Ref(reference.into())).await.ok()?;
+    let mut js = PageJs::isolated_only(&el.session);
+    if let Some(frame) = &el.entry.frame_id {
+        js = js.in_frame(frame);
+    }
+    js.call(
+        el.backend_node_id,
+        include_str!("control.js"),
+        &[json!(el.entry.role), json!(el.entry.name), json!(enter)],
+    )
+    .await
+    .ok()
+}
+
+#[derive(serde::Deserialize)]
+struct Reading {
+    url: String,
+    login: bool,
+    lines: Vec<String>,
+}
+const READ: &str = r#"(() => ({
+  url: location.href,
+  login: /(?:^|\/)(?:sign[-_]?in|log[-_]?in|auth)(?:\/|$)/i.test(location.pathname)
+    || /^(sign in|log in|login)\b/i.test(document.title.trim())
+    || !!document.querySelector('input[type=password]')
+    || /^(sign in|log in|login)\b/i.test(document.querySelector('h1')?.innerText?.trim() || ''),
+  lines: document.body.innerText.split(/\r?\n/)
+}))()"#;
+
+async fn load(view: &BrowserView, page: PageId, address: &Url) -> Option<Vec<String>> {
+    let nav = view.nav(page.clone()).await.ok()?;
+    let result = nav.goto(address.as_str()).await.ok()?;
+    if result.download || result.status.is_some_and(|status| status >= 400) {
+        return None;
+    }
+    let session = view.page_session(page).await.ok()?;
+    let reading: Reading = PageJs::isolated_only(&session.session)
+        .eval(READ)
+        .await
+        .ok()?;
+    let landed = Url::parse(&reading.url).ok()?;
+    (!reading.login && landed.origin() == address.origin()).then_some(reading.lines)
+}
+
+pub(super) async fn read(
+    view: &BrowserView,
+    working: PageId,
+    address: &str,
+    cancel: &CancellationToken,
+) -> Result<Vec<String>, String> {
+    let address = Url::parse(address).map_err(|_| "invalid evidence address")?;
+    let working = view
+        .page(working)
+        .await
+        .map_err(|_| "working page unavailable")?;
+    let options = NewPageOptions {
+        background: Some(true),
+        window_id: working.window_id,
+        ..Default::default()
+    };
+    let view = view.clone();
+    let cancel = cancel.clone();
+    let (mut send, receive) = tokio::sync::oneshot::channel();
+    // A caller can drop the future while createTab is in flight, before we
+    // know the id. Keep ownership in a task through creation and cleanup.
+    tokio::spawn(async move {
+        let Ok(page) = view.new_page("about:blank", options).await else {
+            return;
+        };
+        let result = tokio::select! {
+            biased;
+            _=send.closed()=>None,
+            _=cancel.cancelled()=>None,
+            value=async {
+              let pinned=view.with_expected_created_page(&page).ok()?;
+              load(&pinned,page.page_id.clone(),&address).await
+            }=>value,
+        };
+        if view.close_page(page.page_id).await.is_ok() {
+            let _ = send.send(result);
+        }
+    });
+    receive
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(|| "could not read the evidence page".into())
+}
+
+#[cfg(test)]
+mod tests;
