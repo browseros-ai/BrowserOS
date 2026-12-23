@@ -55,10 +55,7 @@ async fn test_app() -> anyhow::Result<TestApp> {
         dev_mode: false,
         native: Default::default(),
         mode: Default::default(),
-        behavior: claw_server::config::Behavior {
-            playwright_run: false,
-            ..Default::default()
-        },
+        behavior: Default::default(),
         behavior_ignored: Vec::new(),
     });
     let state = AppState::new_with_home(config, dir.path().join("home")).await?;
@@ -482,7 +479,7 @@ async fn skill_create_namespaces_a_bare_name_under_neo() -> anyhow::Result<()> {
     let skill_md = app.root.join("skills").join("neo-weather").join("SKILL.md");
     let content = std::fs::read_to_string(&skill_md)?;
     assert!(content.contains("name: neo-weather"));
-    assert!(content.contains("mark_skill_run tool with name: neo-weather"));
+    assert!(content.contains("neo.markSkillRun({ name: 'neo-weather' })"));
     assert!(!app.root.join("skills").join("weather").exists());
 
     // The read path is exact: the prefixed name resolves, the bare one does not.
@@ -932,7 +929,7 @@ async fn a_skill_saved_from_a_task_is_kept_once_and_linked_to_it() -> anyhow::Re
         body.contains("- {budget}: Highest price (number), for example 30000"),
         "{body}"
     );
-    assert!(body.contains("mark_skill_run"), "{body}");
+    assert!(body.contains("neo.markSkillRun"), "{body}");
 
     // Saving the same task again, under any name, returns the skill already saved.
     let mut again = task_skill("hist-sess");
@@ -1095,10 +1092,7 @@ async fn playwright_catalog_skill_draft_retains_steps_pages_and_search_without_e
         dev_mode: false,
         native: Default::default(),
         mode: Default::default(),
-        behavior: claw_server::config::Behavior {
-            playwright_run: true,
-            ..Default::default()
-        },
+        behavior: Default::default(),
         behavior_ignored: Vec::new(),
     });
     let mut state = AppState::new_with_home(config, dir.path().join("home")).await?;
@@ -1502,10 +1496,7 @@ async fn playwright_skill_draft_masks_grouped_ibans_and_address_titles_with_publ
         dev_mode: false,
         native: Default::default(),
         mode: Default::default(),
-        behavior: claw_server::config::Behavior {
-            playwright_run: true,
-            ..Default::default()
-        },
+        behavior: Default::default(),
         behavior_ignored: Vec::new(),
     });
     let mut state = AppState::new_with_home(config, dir.path().join("home")).await?;
@@ -1931,10 +1922,7 @@ async fn playwright_skill_draft_strips_embedded_url_search_terms_at_write_and_re
         dev_mode: false,
         native: Default::default(),
         mode: Default::default(),
-        behavior: claw_server::config::Behavior {
-            playwright_run: true,
-            ..Default::default()
-        },
+        behavior: Default::default(),
         behavior_ignored: Vec::new(),
     });
     let mut state = AppState::new_with_home(config, dir.path().join("home")).await?;
@@ -2261,10 +2249,7 @@ async fn playwright_skill_draft_scrubs_detached_assignments_and_split_tails_in_w
         dev_mode: false,
         native: Default::default(),
         mode: Default::default(),
-        behavior: claw_server::config::Behavior {
-            playwright_run: true,
-            ..Default::default()
-        },
+        behavior: Default::default(),
         behavior_ignored: Vec::new(),
     });
     let mut state = AppState::new_with_home(config, dir.path().join("home")).await?;
@@ -2626,10 +2611,7 @@ async fn playwright_skill_draft_reopens_sqlite_and_scrubs_spaced_brackets_and_le
             dev_mode: false,
             native: Default::default(),
             mode: Default::default(),
-            behavior: claw_server::config::Behavior {
-                playwright_run: true,
-                ..Default::default()
-            },
+            behavior: Default::default(),
             behavior_ignored: Vec::new(),
         })
     };

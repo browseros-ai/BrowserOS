@@ -1827,6 +1827,9 @@ fn now_ms() -> i64 {
 
 #[cfg(test)]
 mod tests {
+    // legacy-desktop-surface: Rollback and tool-specific text are only available on the desktop fallback.
+    mod desktop_fallback;
+
     use super::{
         RunItFast, SkillMd, keep_hand_written, neo_prefixed, normalized_skill_name,
         render_skill_markdown, sync_flow_guidance,
@@ -1834,12 +1837,12 @@ mod tests {
     use crate::services::flow::prose::{learned_notes, prose_steps};
 
     #[test]
-    fn a_prose_skill_renders_exactly_as_before() {
+    fn a_prose_skill_teaches_run_and_numbers_only_task_steps() {
         let steps = vec!["Open the search.".to_string(), "Add it.".to_string()];
         let notes = vec!["The grid fills late.".to_string()];
         assert_eq!(
-            render_skill_markdown("neo-shop", "Add to cart", &steps, &notes, false),
-            "---\nname: neo-shop\ndescription: \"Add to cart\"\ntools: browseros-neo\n---\n\n## Steps\n1. Call the mark_skill_run tool with name: neo-shop so this run is recorded.\n2. Open the search.\n3. Add it.\n\n## Learned from past runs\n- The grid fills late.\n"
+            render_skill_markdown("neo-shop", "Add to cart", &steps, &notes, true),
+            "---\nname: neo-shop\ndescription: \"Add to cart\"\ntools: browseros-neo\nbrowseros-run: playwright\n---\n\n## Steps\nTo record this run, send `return await neo.markSkillRun({ name: 'neo-shop' })` to `run`. To update the skill, call `neo.saveSkill` with the same name, a description and the steps you used.\n\n1. Open the search.\n2. Add it.\n\n## Learned from past runs\n- The grid fills late.\n"
         );
     }
 
@@ -1854,13 +1857,12 @@ mod tests {
                 ("match".to_string(), "string".to_string()),
             ],
         };
-        let plain = render_skill_markdown("neo-shop", "Add to cart", &steps, &notes, false);
-        let body = sync_flow_guidance("neo-shop", &plain, SkillMd::Fast(&fast), false);
+        let plain = render_skill_markdown("neo-shop", "Add to cart", &steps, &notes, true);
+        let body = sync_flow_guidance("neo-shop", &plain, SkillMd::Fast(&fast), true);
         assert!(body.contains("ultrafast: verified\n"));
-        assert!(body.contains(
-            "Call the run_skill tool with name: neo-shop and inputs { query: string, match: string }."
-        ));
-        assert!(body.contains("call the mark_skill_run tool with name: neo-shop, then follow"));
+        assert!(body.contains("neo.runSkill({ name: 'neo-shop', inputs })"));
+        assert!(body.contains("{ query: string, match: string }"));
+        assert!(body.contains("neo.markSkillRun({ name: 'neo-shop' })` to `run`, then follow"));
         assert!(body.contains("## Steps\n1. Open the search.\n2. Add it.\n"));
         // Steps and notes survive a round trip, so the skill can drop back to plain prose.
         assert_eq!(prose_steps(&body), steps);
@@ -1876,8 +1878,8 @@ mod tests {
             status: "verified",
             inputs: vec![("query".to_string(), "string".to_string())],
         };
-        let original = render_skill_markdown("neo-shop", "Add to cart", &steps, &notes, false);
-        let generated = sync_flow_guidance("neo-shop", &original, SkillMd::Fast(&fast), false);
+        let original = render_skill_markdown("neo-shop", "Add to cart", &steps, &notes, true);
+        let generated = sync_flow_guidance("neo-shop", &original, SkillMd::Fast(&fast), true);
         let body = keep_hand_written("neo-shop", &generated, existing);
         assert!(body.starts_with("---\nname: neo-shop\n"), "{body}");
         assert!(body.contains("ultrafast: verified\nlicense: MIT\nmetadata:\n  owner: shop-team\n---\n\nUse the India store.\n\n<!-- browseros:flow:start -->\n## Run it fast\n"), "{body}");
@@ -1891,7 +1893,7 @@ mod tests {
         // Dropping back to plain prose removes only what rendering owns, and is stable.
         let plain = keep_hand_written(
             "neo-shop",
-            &render_skill_markdown("neo-shop", "Add to cart", &steps, &notes, false),
+            &render_skill_markdown("neo-shop", "Add to cart", &steps, &notes, true),
             &body,
         );
         assert!(!plain.contains("ultrafast:"), "{plain}");
@@ -1903,19 +1905,20 @@ mod tests {
         );
         let again = keep_hand_written(
             "neo-shop",
-            &render_skill_markdown("neo-shop", "Add to cart", &steps, &notes, false),
+            &render_skill_markdown("neo-shop", "Add to cart", &steps, &notes, true),
             &plain,
         );
         assert_eq!(again, plain);
 
-        let untouched = render_skill_markdown("neo-shop", "Add to cart", &steps, &notes, false);
+        let untouched = render_skill_markdown("neo-shop", "Add to cart", &steps, &notes, true);
         assert_eq!(
             keep_hand_written("neo-shop", &generated, &untouched),
             generated
         );
 
         let quoted = "---\nname: neo-shop\ndescription: \"Add to cart\"\ntools: browseros-neo\n\"license\": MIT\n'version': 2\n\"tools\": other\nbrowseros-run: playwright\n---\n\n## Steps\n1. Open the search.\n";
-        let body = keep_hand_written("neo-shop", &untouched, quoted);
+        let unmarked = untouched.replace("browseros-run: playwright\n", "");
+        let body = keep_hand_written("neo-shop", &unmarked, quoted);
         assert!(
             body.contains("\"license\": MIT\n'version': 2\n---"),
             "{body}"
@@ -1988,34 +1991,35 @@ mod tests {
             root.join("workspace"),
             root.join("home"),
         ));
-        Ok(super::SkillService::new(
-            SkillsRepository::new(db),
-            harness,
-            root.join("skills"),
-        ))
+        Ok(
+            super::SkillService::new(SkillsRepository::new(db), harness, root.join("skills"))
+                .with_playwright_run(true),
+        )
     }
 
-    #[tokio::test]
-    async fn a_surface_switch_leaves_a_personal_recording_instruction_alone() -> anyhow::Result<()>
-    {
-        let dir = tempfile::tempdir()?;
-        let service = skill_service(dir.path()).await?.with_playwright_run(true);
-        let name = "neo-shop";
-        let view = service
-            .upsert(create(name, 1, super::SkillOrigin::Agent))
-            .await?;
-        let personal = service
-            .get(name)
+    // Install the historical document verbatim, including the database row and harness links.
+    // Rendering it with today's template would mark it as already migrated.
+    async fn seed_old_skill(
+        service: &super::SkillService,
+        body: &str,
+    ) -> anyhow::Result<super::SkillView> {
+        let model = service.new_skill_model(
+            "neo-shop",
+            "Find phones under a budget".into(),
+            None,
+            super::SkillOrigin::Agent,
+            None,
+        );
+        service
+            .try_install_new("neo-shop", body, model, prose_steps(body).len())
             .await?
-            .body
-            .replace("To record this run", "After checkout");
-        tokio::fs::write(&view.model.body_path, &personal).await?;
-        let catalog = service.with_playwright_run(false);
-        catalog.sync_run_instructions().await?;
-        let current = catalog.get(name).await?;
-        assert_eq!(current.body, personal);
-        assert_eq!(current.view.model.version, view.model.version);
-        Ok(())
+            .ok_or_else(|| anyhow::anyhow!("duplicate skill fixture"))
+    }
+
+    fn old_skill(step: &str) -> String {
+        format!(
+            "---\nname: neo-shop\ndescription: \"Find phones under a budget\"\ntools: browseros-neo\n---\n\n## Steps\n1. Call the mark_skill_run tool with name: neo-shop so this run is recorded.\n2. {step}\n"
+        )
     }
 
     #[test]
@@ -2483,12 +2487,9 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let name = "neo-shop";
         let service = skill_service(dir.path()).await?;
-        let view = service
-            .upsert(create(name, 1, super::SkillOrigin::Agent))
-            .await?;
+        let original = old_skill("Step 1.");
+        let view = seed_old_skill(&service, &original).await?;
         let path = &view.model.body_path;
-        let original = tokio::fs::read_to_string(path).await?;
-        let service = service.with_playwright_run(true);
         let ambiguous = [
             "## Learned from past runs\n- A\n## Custom\nKeep.\n## Learned from past runs\n- B\n",
             "## Learned from past runs\n- A\n~~~md\n## Steps\n1. Keep.\n",
@@ -2571,15 +2572,12 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let name = "neo-shop";
         let service = skill_service(dir.path()).await?;
-        let mut skill = create(name, 1, super::SkillOrigin::Agent);
-        skill.steps =
-            vec!["Call browser.read.\n   Keep both lines.\nbrowseros-run: playwright".into()];
-        service.upsert(skill).await?;
+        let original =
+            old_skill("Call browser.read.\n   Keep both lines.\nbrowseros-run: playwright");
+        seed_old_skill(&service, &original).await?;
         service
             .put_flow_row(new_row(name, FlowStatus::Broken))
             .await?;
-        let original = service.get(name).await?.body;
-        let service = service.with_playwright_run(true);
         service.sync_run_instructions().await?;
         service.sync_skill_md(true).await?;
         assert!(service.needs_playwright_resave(name).await?);
@@ -2624,16 +2622,13 @@ mod tests {
 
     const OLD_FLOW: &str = "---\nname: neo-shop\nflowVersion: 1\neffects: read\ninputs: {query: string}\n---\n\n### step 1\n\n```js\nasync ({ browser }) => browser.read()\n```\n";
 
-    #[tokio::test]
-    async fn personal_lines_survive_legacy_guidance_resave_and_rollback() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
+    const PERSONAL_NOTES: &str = "- Check the delivery date.\n### Local store\n- Ask about pickup.";
+
+    async fn resave_with_personal_notes(
+        service: &super::SkillService,
+    ) -> anyhow::Result<RunItFast> {
         let name = "neo-shop";
-        let service = skill_service(dir.path()).await?;
-        let view = service
-            .upsert(create(name, 1, super::SkillOrigin::Agent))
-            .await?;
-        let path = &view.model.body_path;
-        let notes = "- Check the delivery date.\n### Local store\n- Ask about pickup.";
+        let notes = PERSONAL_NOTES;
         let legacy = format!(
             "---\nname: neo-shop\nmetadata:\n  owner: shop\nultrafast: verified\n---\n\n## Run it fast\n\
              Call the run_skill tool with name: neo-shop and inputs {{ query: string }}. It records the run.\n\
@@ -2641,8 +2636,8 @@ mod tests {
              - refused, or run_skill is not available: call the mark_skill_run tool with name: neo-shop, then follow the steps below.\n\
              {notes}\n\n## Steps\n1. Check the stock.\n"
         );
-        tokio::fs::write(path, legacy).await?;
-        let service = service.with_playwright_run(true);
+        let view = seed_old_skill(service, &legacy).await?;
+        let path = &view.model.body_path;
         service.rerender(name, SkillMd::Rewrite).await?;
         let rewrite = service.get(name).await?.body;
         assert!(rewrite.contains(notes) && rewrite.contains("new Playwright flow"));
@@ -2667,12 +2662,20 @@ mod tests {
             "- done: report its output.\n- done: keep the receipt.",
         );
         tokio::fs::write(path, edited).await?;
-        let service = service.with_playwright_run(false);
+        Ok(fast)
+    }
+
+    #[tokio::test]
+    async fn personal_lines_survive_legacy_guidance_resave_and_plan_changes() -> anyhow::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let name = "neo-shop";
+        let service = skill_service(dir.path()).await?;
+        let fast = resave_with_personal_notes(&service).await?;
         service.rerender(name, SkillMd::Plain).await?;
         let plain = service.get(name).await?.body;
         assert!(!plain.contains("neo.runSkill") && !plain.contains("store: string"));
         assert!(!plain.contains("browseros:flow") && !plain.contains("Make it fast again"));
-        let service = service.with_playwright_run(true);
         service.rerender(name, SkillMd::Fast(&fast)).await?;
         let again = service.get(name).await?.body;
         assert!(again.contains("neo.runSkill") && again.contains("store: string"));
@@ -2680,7 +2683,7 @@ mod tests {
         assert_eq!(service.get(name).await?.body, again);
         for body in [plain, again] {
             for personal in [
-                notes,
+                PERSONAL_NOTES,
                 "- Confirm the price.",
                 "- done: keep the receipt.",
                 "metadata:\n  owner: shop",
@@ -2695,18 +2698,22 @@ mod tests {
 
     #[test]
     fn a_personal_heading_next_to_generated_guidance_survives_sync() {
-        let original = "---\nname: neo-shop\n---\n\n## Run it fast\n- Use the express lane.\n\n## Steps\n1. Call the mark_skill_run tool with name: neo-shop so this run is recorded.\n2. Shop.\n";
+        let original = render_skill_markdown("neo-shop", "Shop", &["Shop.".into()], &[], true)
+            .replace(
+                "## Steps",
+                "## Run it fast\n- Use the express lane.\n\n## Steps",
+            );
         let fast = RunItFast {
             status: "verified",
             inputs: vec![],
         };
-        let body = sync_flow_guidance("neo-shop", original, SkillMd::Fast(&fast), false);
+        let body = sync_flow_guidance("neo-shop", &original, SkillMd::Fast(&fast), true);
         assert_eq!(
-            sync_flow_guidance("neo-shop", &body, SkillMd::Fast(&fast), false),
+            sync_flow_guidance("neo-shop", &body, SkillMd::Fast(&fast), true),
             body
         );
         assert_eq!(
-            sync_flow_guidance("neo-shop", &body, SkillMd::Plain, false),
+            sync_flow_guidance("neo-shop", &body, SkillMd::Plain, true),
             original
         );
     }
@@ -2732,19 +2739,9 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let name = "neo-shop";
         let service = skill_service(dir.path()).await?;
-        let mut skill = create(name, 1, super::SkillOrigin::Agent);
-        skill.steps = vec!["Call browser.read.\n   Keep this continuation.".into()];
-        service.upsert(skill).await?;
+        seed_old_flow(&service).await?;
         let path = store::flow_path(&service.skill_dir(name));
-        tokio::fs::write(&path, OLD_FLOW).await?;
-        service
-            .put_flow_row(new_row(name, FlowStatus::Verified))
-            .await?;
-        service.sync_skill_md(true).await?;
-        let catalog = service.get(name).await?.body;
-        assert!(catalog.contains("Call the run_skill tool"));
-
-        let service = service.with_playwright_run(true);
+        let original = tokio::fs::read(&path).await?;
         service.sync_run_instructions().await?;
         for status in [FlowStatus::Verified, FlowStatus::Broken] {
             service.put_flow_row(new_row(name, status)).await?;
@@ -2765,25 +2762,29 @@ mod tests {
                 service.get(name).await?.view.model.version,
                 skill.view.model.version
             );
-            assert_eq!(tokio::fs::read_to_string(&path).await?, OLD_FLOW);
+            assert_eq!(tokio::fs::read(&path).await?, original);
         }
-        service
-            .put_flow_row(new_row(name, FlowStatus::Verified))
-            .await?;
-        let service = service.with_playwright_run(false);
-        service.sync_run_instructions().await?;
-        service.sync_skill_md(true).await?;
-        assert_eq!(service.get(name).await?.body, catalog);
         Ok(())
     }
 
-    #[tokio::test]
-    async fn playwright_flow_guidance_survives_plan_changes_and_rollback() -> anyhow::Result<()> {
+    async fn seed_old_flow(service: &super::SkillService) -> anyhow::Result<()> {
         use crate::services::flow::{FlowStatus, new_row, store};
+        seed_old_skill(
+            service,
+            &old_skill("Call browser.read.\n   Keep this continuation."),
+        )
+        .await?;
+        let doc = store::parse(OLD_FLOW).map_err(anyhow::Error::msg)?;
+        store::write(&service.skill_dir("neo-shop"), &doc)?;
+        let mut row = new_row("neo-shop", FlowStatus::Verified);
+        row.flow_version = doc.meta.flow_version;
+        service.put_flow_row(row).await?;
+        Ok(())
+    }
 
-        let dir = tempfile::tempdir()?;
+    async fn seed_playwright_flow(service: &super::SkillService) -> anyhow::Result<String> {
+        use crate::services::flow::store;
         let name = "neo-shop";
-        let service = skill_service(dir.path()).await?.with_playwright_run(true);
         let mut skill = create(name, 1, super::SkillOrigin::Agent);
         skill.steps = vec!["Read the page.\n   Keep this continuation.".into()];
         skill.learned_notes = vec!["Take care.\n   Keep this too.".into()];
@@ -2793,12 +2794,19 @@ mod tests {
             "metadata:\n  owner: shop\n---\n\nUse the local store.\n\n## Steps",
         ) + "\n## Inputs\n- Query\n";
         tokio::fs::write(&view.model.body_path, &original).await?;
-        let mut flow = store::parse(OLD_FLOW).map_err(anyhow::Error::msg)?;
-        flow.meta.dialect = store::Dialect::Playwright;
-        flow.patch_step(1, "async ({ page }) => page.title()")
-            .map_err(anyhow::Error::msg)?;
+        let flow = store::parse("---\nname: neo-shop\ndialect: playwright\nflowVersion: 1\neffects: read\ninputs: {query: string}\n---\n\n### step 1\n\n```js\nasync ({ page }) => page.title()\n```\n").map_err(anyhow::Error::msg)?;
         store::write(&service.skill_dir(name), &flow)?;
-        let mut service = service;
+        Ok(original)
+    }
+
+    #[tokio::test]
+    async fn playwright_flow_guidance_survives_plan_changes() -> anyhow::Result<()> {
+        use crate::services::flow::{FlowStatus, new_row};
+
+        let dir = tempfile::tempdir()?;
+        let name = "neo-shop";
+        let service = skill_service(dir.path()).await?;
+        let original = seed_playwright_flow(&service).await?;
         for status in [FlowStatus::Verified, FlowStatus::Broken] {
             service.put_flow_row(new_row(name, status)).await?;
             service.sync_skill_md(true).await?;
@@ -2816,21 +2824,6 @@ mod tests {
                 assert!(saved.contains("## Make it fast again") && saved.contains("patch:"));
                 assert!(!saved.contains("neo.runSkill"));
             }
-            service = service.with_playwright_run(false);
-            service.sync_run_instructions().await?;
-            service.sync_skill_md(true).await?;
-            let rollback = service.get(name).await?.body;
-            assert!(rollback.contains("mark_skill_run") && rollback.contains("owner: shop"));
-            assert!(rollback.contains("1. Read the page.\n   Keep this continuation."));
-            assert!(!rollback.contains("run_skill") && !rollback.contains("neo."));
-            assert!(!rollback.contains("save_skill"));
-            assert!(!rollback.contains("Make it fast again"));
-            assert!(!service.needs_playwright_resave(name).await?);
-
-            service = service.with_playwright_run(true);
-            service.sync_run_instructions().await?;
-            service.sync_skill_md(true).await?;
-            assert_eq!(service.get(name).await?.body, saved);
             service.sync_skill_md(false).await?;
             assert_eq!(service.get(name).await?.body, original);
             assert!(!service.needs_playwright_resave(name).await?);

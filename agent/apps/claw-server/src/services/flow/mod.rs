@@ -140,6 +140,12 @@ pub fn new_row(skill_name: &str, status: FlowStatus) -> skill_flows::Model {
 }
 
 #[cfg(test)]
+pub(crate) fn cart_flow(button: &str) -> anyhow::Result<FlowDoc> {
+    let fixture = include_str!("../../../tests/fixtures/cart-flow.md");
+    store::parse(&fixture.replace("Add to cart", button)).map_err(anyhow::Error::msg)
+}
+
+#[cfg(test)]
 mod tests {
     use super::FlowStatus;
 

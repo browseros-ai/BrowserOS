@@ -1895,20 +1895,20 @@ impl ClawMcpService {
 mod consent_tests {
     use super::*;
     use crate::services::{
-        flow::{new_row, store::FlowStep},
+        flow::new_row,
         skills::{CreateSkill, SkillOrigin},
     };
 
     const SKILL: &str = "neo-shop-add";
 
     struct Setup {
-        service: ClawMcpService,
+        actions: PageActions,
         started: StartedSession,
         state: crate::AppState,
     }
 
-    async fn setup(last_step: &str, commit_src: &str) -> anyhow::Result<Setup> {
-        let call = crate::api::mcp::test_support::tool_call("tabs", json!({})).await?;
+    async fn setup(click: &str, button: &str) -> anyhow::Result<Setup> {
+        let call = crate::api::mcp::test_support::desktop_playwright_call("run", json!({})).await?;
         let session = call
             .identity
             .as_ref()
@@ -1920,42 +1920,21 @@ mod consent_tests {
             .skills
             .create(CreateSkill {
                 name: SKILL.to_string(),
-                description: "Add a product to the Amazon cart".to_string(),
-                site: Some("amazon.in".to_string()),
-                steps: vec!["Open Amazon.".to_string(), last_step.to_string()],
+                description: "Add a product to the cart".to_string(),
+                site: Some("shop.test".to_string()),
+                steps: vec![
+                    "Open the shop.".into(),
+                    click.into(),
+                    "Check the cart.".into(),
+                ],
                 learned_notes: vec![],
                 origin: SkillOrigin::Agent,
                 source_session_id: None,
             })
             .await?;
-        let doc = FlowDoc {
-            meta: store::FlowMeta {
-                dialect: Default::default(),
-                name: SKILL.to_string(),
-                flow_version: 1,
-                effects: Effects::Write,
-                hosts: vec!["www.amazon.in".to_string()],
-                inputs: Default::default(),
-                output: Default::default(),
-                examples: vec![],
-                source_session: None,
-                prose_hash: None,
-            },
-            steps: vec![
-                FlowStep {
-                    n: 1,
-                    confirm: false,
-                    commit: false,
-                    src: "async (s) => { await s.page.goto('https://www.amazon.in') }".to_string(),
-                },
-                FlowStep {
-                    n: 2,
-                    confirm: false,
-                    commit: true,
-                    src: commit_src.to_string(),
-                },
-            ],
-        };
+        let doc = flow::cart_flow(button)?;
+        assert_eq!(doc.meta.dialect, Dialect::Playwright);
+        assert!(doc.has_write_steps());
         store::write(&state.skills.skill_dir(SKILL), &doc)?;
         let mut row = new_row(SKILL, FlowStatus::Verified);
         row.effects = Some("write".to_string());
@@ -1963,7 +1942,7 @@ mod consent_tests {
         row.p50_ms = Some(2_100);
         state.skills.put_flow_row(row).await?;
         Ok(Setup {
-            service: ClawMcpService::new(state.clone()),
+            actions: ClawMcpService::new(state.clone()).page_actions(),
             started: StartedSession {
                 session,
                 agent_label: "Claude Code".to_string(),
@@ -1972,7 +1951,7 @@ mod consent_tests {
         })
     }
 
-    const ADD_TO_CART: &str = "async (s) => { await s.page.click({ name: 'Add to cart' }) }";
+    const ADD_TO_CART: &str = "Add to cart";
 
     fn structured(result: &CallToolResult) -> Value {
         result.structured_content.clone().unwrap_or(Value::Null)
@@ -1989,23 +1968,27 @@ mod consent_tests {
 
     impl Setup {
         async fn run_skill(&self) -> CallToolResult {
-            self.service
-                .call_run_skill(
+            self.actions
+                .run_skill(
                     &self.started,
-                    &json!({ "name": SKILL }),
+                    &json!({ "name": SKILL, "inputs": { "query": "Mint" } }),
                     CancellationToken::new(),
+                    || Ok(()),
                 )
                 .await
+                .into_call_tool_result()
         }
 
         async fn answer(&self, consent: Value) -> CallToolResult {
-            self.service
-                .call_save_skill(
+            self.actions
+                .save_skill_ultrafast(
                     &self.started,
                     &json!({ "name": SKILL, "consent": consent }),
                     CancellationToken::new(),
+                    || Ok(()),
                 )
                 .await
+                .into_call_tool_result()
         }
 
         async fn token(&self) -> String {
@@ -2025,12 +2008,13 @@ mod consent_tests {
         assert_eq!(body["status"], "refused", "{body}");
         assert_eq!(body["reason"], "needs_consent");
         assert_eq!(body["consent"]["click"], "Add it to the cart.");
-        assert_eq!(body["consent"]["site"], "amazon.in");
+        assert_eq!(body["consent"]["site"], "shop.test");
         assert_eq!(body["consent"]["fastSeconds"], 3);
         assert_eq!(body["consent"]["reask"], false);
         let guidance = text(&asked);
         assert!(guidance.contains("with me or without me?"), "{guidance}");
         assert!(guidance.contains("Never answer for the user"), "{guidance}");
+        assert!(guidance.contains("neo.saveSkill") && guidance.contains("neo.runSkill"));
         assert!(
             !guidance.contains("BrowserOS, Skills"),
             "no pointer to the app: {guidance}"
@@ -2132,7 +2116,7 @@ mod consent_tests {
         assert_eq!(body["reason"], "with_agent", "{body}");
         assert!(body.get("consent").is_none(), "no second question: {body}");
         let skill_md = setup.state.skills.get(SKILL).await?.body;
-        assert!(!skill_md.contains("run_skill"), "{skill_md}");
+        assert!(!skill_md.contains("neo.runSkill"), "{skill_md}");
         Ok(())
     }
 
@@ -2158,11 +2142,7 @@ mod consent_tests {
 
     #[tokio::test]
     async fn an_order_always_runs_with_the_agent_whatever_the_answer() -> anyhow::Result<()> {
-        let setup = setup(
-            "Place the order.",
-            "async (s) => { await s.page.click({ name: 'Place your order' }) }",
-        )
-        .await?;
+        let setup = setup("Place the order.", "Place your order").await?;
         let refused = setup.run_skill().await;
         let body = structured(&refused);
         assert_eq!(body["reason"], "always_with_agent", "{body}");
@@ -2210,8 +2190,7 @@ mod consent_tests {
             .await;
         let mut doc = store::read(&setup.state.skills.skill_dir(SKILL))?
             .ok_or_else(|| anyhow::anyhow!("flow"))?;
-        doc.steps[1].src =
-            "async (s) => { await s.page.click({ name: 'Add to basket' }) }".to_string();
+        doc.steps[1].src = doc.steps[1].src.replace(ADD_TO_CART, "Add to basket");
         store::write(&setup.state.skills.skill_dir(SKILL), &doc)?;
 
         let asked = setup.run_skill().await;
@@ -2228,44 +2207,23 @@ mod consent_tests {
 mod tests {
     use super::*;
 
-    fn flow(effects: Effects, commit: Option<u32>) -> FlowDoc {
-        FlowDoc {
-            meta: store::FlowMeta {
-                dialect: Default::default(),
-                name: "neo-shop-add".to_string(),
-                flow_version: 1,
-                effects,
-                hosts: vec![],
-                inputs: Default::default(),
-                output: Default::default(),
-                examples: vec![],
-                source_session: None,
-                prose_hash: None,
-            },
-            steps: (1..=4)
-                .map(|n| store::FlowStep {
-                    n,
-                    confirm: false,
-                    commit: Some(n) == commit,
-                    src: "async () => {}".to_string(),
-                })
-                .collect(),
-        }
-    }
-
     #[test]
-    fn a_failed_write_flow_says_the_write_may_have_happened() {
-        let text = run_failed_next(&flow(Effects::Write, Some(3)), "neo-shop-add", "timed out");
+    fn a_failed_write_flow_says_the_write_may_have_happened() -> anyhow::Result<()> {
+        let mut doc = flow::cart_flow("Add to cart")?;
+        let text = run_failed_next(&doc, "neo-shop-add", "timed out");
         assert!(
-            text.contains("its write (step 3) may already have happened"),
+            text.contains("its write (step 2) may already have happened"),
             "{text}"
         );
         assert!(text.contains("never repeat that write"), "{text}");
         assert!(!text.contains("follow the skill's steps"), "{text}");
 
-        let text = run_failed_next(&flow(Effects::Read, None), "neo-shop-add", "timed out");
+        doc.meta.effects = Effects::Read;
+        doc.steps.truncate(1);
+        let text = run_failed_next(&doc, "neo-shop-add", "timed out");
         assert!(text.contains("follow the skill's steps"), "{text}");
         assert!(!text.contains("write"), "{text}");
+        Ok(())
     }
 
     #[test]
@@ -2286,7 +2244,7 @@ mod tests {
             Refusal::AlwaysWithAgent,
         ] {
             let result = refused(
-                Dialect::Catalog,
+                Dialect::Playwright,
                 reason,
                 "neo-shop-add",
                 "the flow file is unreadable: /private",
@@ -2297,7 +2255,7 @@ mod tests {
                 crate::analytics::events::RUN_SKILL_REFUSED
                     .sanitize(&json!({ "reason": reported, "client_name": "Codex" }))
                     .is_some(),
-                "{reported:?} should be a catalog token"
+                "{reported:?} should be an allowed analytics reason"
             );
         }
         let consent = ToolResult::text(

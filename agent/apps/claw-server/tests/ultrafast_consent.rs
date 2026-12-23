@@ -16,7 +16,7 @@ use claw_server::{
         billing::Billing,
         flow::{
             self, FlowStatus,
-            store::{Effects, FlowDoc, FlowMeta, FlowStep},
+            store::{Effects, FlowDoc},
         },
         skills::{CreateSkill, SkillOrigin},
     },
@@ -94,10 +94,7 @@ fn config_for(dir: &Path) -> Arc<Config> {
         dev_mode: false,
         native: Default::default(),
         mode: Default::default(),
-        behavior: claw_server::config::Behavior {
-            playwright_run: false,
-            ..Default::default()
-        },
+        behavior: Default::default(),
         behavior_ignored: Vec::new(),
     })
 }
@@ -118,52 +115,29 @@ async fn app(ultrafast: bool, gateway: Option<&FakeGateway>) -> anyhow::Result<A
     })
 }
 
-fn write_flow(commit_src: &str) -> FlowDoc {
-    FlowDoc {
-        meta: FlowMeta {
-            dialect: Default::default(),
-            name: SKILL.to_string(),
-            flow_version: 1,
-            effects: Effects::Write,
-            hosts: vec!["www.amazon.in".to_string()],
-            inputs: Default::default(),
-            output: Default::default(),
-            examples: vec![],
-            source_session: None,
-            prose_hash: None,
-        },
-        steps: vec![
-            FlowStep {
-                n: 1,
-                confirm: false,
-                commit: false,
-                src: "async (s) => { await s.page.goto('https://www.amazon.in') }".to_string(),
-            },
-            FlowStep {
-                n: 2,
-                confirm: false,
-                commit: true,
-                src: commit_src.to_string(),
-            },
-        ],
-    }
+fn write_flow(button: &str) -> anyhow::Result<FlowDoc> {
+    flow::store::parse(&include_str!("fixtures/cart-flow.md").replace("Add to cart", button))
+        .map_err(anyhow::Error::msg)
 }
 
-/// A saved skill whose verified flow ends in one click that changes something.
-async fn write_skill(state: &AppState, last_step: &str, commit_src: &str) -> anyhow::Result<()> {
+async fn write_skill(state: &AppState, click: &str, button: &str) -> anyhow::Result<()> {
     state
         .skills
         .create(CreateSkill {
             name: SKILL.to_string(),
-            description: "Add a product to the Amazon cart".to_string(),
-            site: Some("amazon.in".to_string()),
-            steps: vec!["Open Amazon.".to_string(), last_step.to_string()],
+            description: "Add a product to the cart".to_string(),
+            site: Some("shop.test".to_string()),
+            steps: vec![
+                "Open the shop.".into(),
+                click.into(),
+                "Check the cart.".into(),
+            ],
             learned_notes: vec![],
             origin: SkillOrigin::Agent,
             source_session_id: None,
         })
         .await?;
-    flow::store::write(&state.skills.skill_dir(SKILL), &write_flow(commit_src))?;
+    flow::store::write(&state.skills.skill_dir(SKILL), &write_flow(button)?)?;
     let mut row = flow::new_row(SKILL, FlowStatus::Verified);
     row.effects = Some("write".to_string());
     row.flow_version = 1;
@@ -172,7 +146,7 @@ async fn write_skill(state: &AppState, last_step: &str, commit_src: &str) -> any
     Ok(())
 }
 
-const ADD_TO_CART: &str = "async (s) => { await s.page.click({ name: 'Add to cart' }) }";
+const ADD_TO_CART: &str = "Add to cart";
 
 #[tokio::test]
 async fn a_write_skill_runs_with_the_agent_until_the_user_chooses_for_its_click()
@@ -188,7 +162,7 @@ async fn a_write_skill_runs_with_the_agent_until_the_user_chooses_for_its_click(
     assert_eq!(runs["chosen"], false);
     assert_eq!(runs["reask"], false);
     assert_eq!(runs["click"], "Add it to the cart.");
-    assert_eq!(runs["site"], "amazon.in");
+    assert_eq!(runs["site"], "shop.test");
 
     let (status, skill) = app
         .call(
@@ -217,8 +191,8 @@ async fn a_write_skill_runs_with_the_agent_until_the_user_chooses_for_its_click(
     assert_eq!(skill["ultrafast"]["runs"]["chosen"], true);
     let body = app.state.skills.get(SKILL).await?.body;
     assert!(
-        !body.contains("## Run it fast"),
-        "a skill that runs with the agent never points it at run_skill: {body}"
+        !body.contains("## Run it fast") && !body.contains("neo.runSkill"),
+        "a skill that runs with the agent never points it at neo.runSkill: {body}"
     );
 
     // Choose "without" again, then the click changes: the answer no longer covers it.
@@ -230,7 +204,7 @@ async fn a_write_skill_runs_with_the_agent_until_the_user_chooses_for_its_click(
     .await?;
     flow::store::write(
         &app.state.skills.skill_dir(SKILL),
-        &write_flow("async (s) => { await s.page.click({ name: 'Add to basket' }) }"),
+        &write_flow("Add to basket")?,
     )?;
     let runs = app.runs().await?["runs"].clone();
     assert_eq!(runs["mode"], "with_agent", "{runs}");
@@ -244,9 +218,8 @@ async fn a_write_skill_runs_with_the_agent_until_the_user_chooses_for_its_click(
         None,
     )
     .await?;
-    let basket = "async (s) => { await s.page.click({ name: 'Add to basket' }) }";
     assert_eq!(app.runs().await?["runs"]["mode"], "without_agent");
-    let mut moved = write_flow(basket);
+    let mut moved = write_flow("Add to basket")?;
     moved.steps[0].src =
         "async (s) => { await s.page.goto('https://shop.example.com') }".to_string();
     flow::store::write(&app.state.skills.skill_dir(SKILL), &moved)?;
@@ -260,12 +233,7 @@ async fn a_write_skill_runs_with_the_agent_until_the_user_chooses_for_its_click(
 #[tokio::test]
 async fn a_skill_that_places_an_order_always_runs_with_the_agent() -> anyhow::Result<()> {
     let app = app(true, None).await?;
-    write_skill(
-        &app.state,
-        "Place the order.",
-        "async (s) => { await s.page.click({ name: 'Place your order' }) }",
-    )
-    .await?;
+    write_skill(&app.state, "Place the order.", "Place your order").await?;
 
     let (status, body) = app
         .call(
@@ -293,9 +261,12 @@ async fn a_skill_that_places_an_order_always_runs_with_the_agent() -> anyhow::Re
 async fn a_read_only_skill_has_nothing_to_choose() -> anyhow::Result<()> {
     let app = app(true, None).await?;
     write_skill(&app.state, "Add it to the cart.", ADD_TO_CART).await?;
-    let mut read = write_flow("async (s) => { return 1 }");
+    let mut read = write_flow(ADD_TO_CART)?;
     read.meta.effects = Effects::Read;
     read.steps[1].commit = false;
+    read.steps[1].src = "async ({ page }) => page.title()".into();
+    read.steps[2].confirm = false;
+    read.steps[2].src = "async ({ page }) => page.getByRole('listitem').allInnerTexts()".into();
     flow::store::write(&app.state.skills.skill_dir(SKILL), &read)?;
 
     let ultrafast = app.runs().await?;
@@ -420,7 +391,7 @@ async fn the_plan_turns_ultrafast_on_and_an_ended_plan_locks_running_without_the
     assert_eq!(ultrafast["runs"]["mode"], "with_agent");
     let body = app.state.skills.get(SKILL).await?.body;
     assert!(
-        !body.contains("run_skill"),
+        !body.contains("neo.runSkill"),
         "with the plan ended the skill runs with the agent: {body}"
     );
     let (status, _) = app

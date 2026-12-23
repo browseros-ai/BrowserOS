@@ -204,31 +204,42 @@ async fn only_definite_pre_commit_handbacks_release_the_write() -> anyhow::Resul
     Ok(())
 }
 
-#[tokio::test]
-async fn lost_replies_leave_only_playwright_writes_open() -> anyhow::Result<()> {
+async fn check_lost_reply(doc: &FlowDoc, stays_open: bool) -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let store = OpenWrites::new(Database::open(dir.path().join(DATABASE_FILENAME)).await?);
     let exec = Script(Outcome::RunFailed("stopped".into()));
     let inputs = Map::new();
-    for (dialect, effect) in [
-        (store::Dialect::Playwright, store::Effects::Read),
-        (store::Dialect::Catalog, store::Effects::Write),
-        (store::Dialect::Playwright, store::Effects::Write),
-    ] {
-        let mut doc = flow()?;
-        doc.meta.effects = effect;
-        doc.meta.dialect = dialect;
-        let guard = Guard {
-            store: &store,
-            name: "neo-test",
-            after_check: false,
-        };
-        let result = live(&exec, &doc, &inputs, guard, CONFIRM_BUDGET, INTERVAL).await?;
-        assert!(matches!(result, Live::Ran(Outcome::RunFailed(_))));
-        assert_eq!(
-            store.try_begin("neo-test", &inputs, false).await?.is_none(),
-            doc.playwright_write()
-        );
-    }
+    let guard = Guard {
+        store: &store,
+        name: "neo-test",
+        after_check: false,
+    };
+    let result = live(&exec, doc, &inputs, guard, CONFIRM_BUDGET, INTERVAL).await?;
+    assert!(matches!(result, Live::Ran(Outcome::RunFailed(_))));
+    assert_eq!(
+        store.try_begin("neo-test", &inputs, false).await?.is_none(),
+        stays_open
+    );
     Ok(())
+}
+
+#[tokio::test]
+async fn lost_replies_leave_only_playwright_writes_open() -> anyhow::Result<()> {
+    let mut doc = flow()?;
+    check_lost_reply(&doc, true).await?;
+    doc.meta.effects = store::Effects::Read;
+    doc.steps.truncate(1);
+    doc.steps[0].commit = false;
+    doc.steps[0].src = "async ({ page }) => page.title()".into();
+    check_lost_reply(&doc, false).await
+}
+
+// legacy-desktop-surface: The catalog executor does not reserve writes for confirmation.
+#[tokio::test]
+async fn a_lost_catalog_reply_leaves_no_open_write() -> anyhow::Result<()> {
+    let mut doc = flow()?;
+    doc.meta.dialect = store::Dialect::Catalog;
+    doc.steps.truncate(1);
+    doc.steps[0].src = "async ({ state }) => state.page.click(state.ref)".into();
+    check_lost_reply(&doc, false).await
 }

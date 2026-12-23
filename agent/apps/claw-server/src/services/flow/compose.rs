@@ -111,7 +111,7 @@ mod tests {
     #[test]
     fn sources_and_inputs_travel_as_data() -> anyhow::Result<()> {
         let doc = flow(
-            Dialect::Catalog,
+            Dialect::Playwright,
             vec![FlowStep {
                 n: 1,
                 confirm: false,
@@ -132,7 +132,7 @@ mod tests {
         );
         assert!(is_flow_script(&script));
         let tail = script
-            .rsplit_once("__ultrafast.run(browser, ")
+            .rsplit_once("console }, ")
             .map(|(_, tail)| tail.trim_end().trim_end_matches(");"))
             .unwrap_or_default();
         let options: Value = serde_json::from_str(tail)?;
@@ -148,7 +148,7 @@ mod tests {
             );
             let script = compose(&doc, &inputs, Mode::Live, None, policy);
             let tail = script
-                .rsplit_once("__ultrafast.run(browser, ")
+                .rsplit_once("console }, ")
                 .map(|(_, tail)| tail.trim_end().trim_end_matches(");"))
                 .unwrap_or_default();
             let options: Value = serde_json::from_str(tail)?;
@@ -159,6 +159,7 @@ mod tests {
 
     // Runs the prelude against a fake browser on a fake clock, letting every pending timer
     // fire after the run returns, the way a step that outlives its verification keeps going.
+    // legacy-desktop-surface: Scripted catalog browser for the old commit proxy.
     const LINGERING_COMMITS: &str = r#"(async () => {
   let now = 0
   const timers = []
@@ -232,6 +233,7 @@ mod tests {
         Ok(serde_json::from_str(&report)?)
     }
 
+    // legacy-desktop-surface: The catalog prelude intercepts writes on reopened pages and late timers.
     #[tokio::test]
     async fn a_commit_step_still_running_after_verification_never_writes() -> anyhow::Result<()> {
         let report = execute(&format!("{PRELUDE}\n;{LINGERING_COMMITS}")).await?;
@@ -303,6 +305,12 @@ mod tests {
                     confirm: false,
                     commit: true,
                     src: commit.into(),
+                },
+                FlowStep {
+                    n: 3,
+                    confirm: true,
+                    commit: false,
+                    src: "async ({ page }) => page.getByRole('listitem').allInnerTexts()".into(),
                 },
             ],
         );

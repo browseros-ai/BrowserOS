@@ -357,56 +357,29 @@ pub fn fast_seconds(p50_ms: Option<i64>) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::flow::{FlowStatus, new_row, store};
-
-    fn doc(commit_label_src: &str) -> FlowDoc {
-        FlowDoc {
-            meta: store::FlowMeta {
-                dialect: Default::default(),
-                name: "neo-shop-add".to_string(),
-                flow_version: 1,
-                effects: Effects::Write,
-                hosts: vec![],
-                inputs: Default::default(),
-                output: Default::default(),
-                examples: vec![],
-                source_session: None,
-                prose_hash: None,
-            },
-            steps: vec![
-                store::FlowStep {
-                    n: 1,
-                    confirm: false,
-                    commit: false,
-                    src: "async (s) => { await s.page.goto('https://amazon.in') }".to_string(),
-                },
-                store::FlowStep {
-                    n: 2,
-                    confirm: false,
-                    commit: true,
-                    src: commit_label_src.to_string(),
-                },
-            ],
-        }
-    }
+    use crate::services::flow::{FlowStatus, cart_flow, new_row};
 
     fn labels(second: &str) -> Vec<String> {
-        vec!["Open Amazon.".to_string(), second.to_string()]
+        vec![
+            "Open the shop.".into(),
+            second.into(),
+            "Check the cart.".into(),
+        ]
     }
 
     #[test]
-    fn classifies_clicks_that_always_stay_with_the_agent() {
-        let cart = doc("async (s) => { await s.page.click({ name: 'Add to cart' }) }");
+    fn classifies_clicks_that_always_stay_with_the_agent() -> anyhow::Result<()> {
+        let cart = cart_flow("Add to cart")?;
         assert_eq!(
             always_with_agent(&cart, &labels("Add it to the cart.")),
             None
         );
-        let order = doc("async (s) => { await s.page.click({ name: 'Place your order' }) }");
+        let order = cart_flow("Place your order")?;
         assert_eq!(
             always_with_agent(&order, &labels("Confirm the purchase.")),
             Some(AlwaysWith::Order)
         );
-        let send = doc("async (s) => { await s.page.press('Enter') }");
+        let send = cart_flow("Continue")?;
         assert_eq!(
             always_with_agent(&send, &labels("Send the message.")),
             Some(AlwaysWith::Send)
@@ -417,11 +390,12 @@ mod tests {
             "no substring matches"
         );
         assert_eq!(classify("Delete the draft"), Some(AlwaysWith::Delete));
+        Ok(())
     }
 
     #[test]
     fn an_answer_covers_only_the_click_it_was_given_for() -> anyhow::Result<()> {
-        let cart = doc("async (s) => { await s.page.click({ name: 'Add to cart' }) }");
+        let cart = cart_flow("Add to cart")?;
         let cart_labels = labels("Add it to the cart.");
         let fingerprint =
             commit_fingerprint(&cart, &cart_labels).ok_or_else(|| anyhow::anyhow!("write flow"))?;
@@ -443,7 +417,7 @@ mod tests {
             Decision::WithoutAgent
         );
 
-        let basket = doc("async (s) => { await s.page.click({ name: 'Add to basket' }) }");
+        let basket = cart_flow("Add to basket")?;
         assert_eq!(
             decision(Some(&row), &basket, &cart_labels),
             Decision::Undecided
@@ -467,8 +441,7 @@ mod tests {
 
     #[test]
     fn moving_an_earlier_step_to_another_site_needs_a_new_answer() -> anyhow::Result<()> {
-        let click = "async (s) => { await s.page.click({ name: 'Add to cart' }) }";
-        let cart = doc(click);
+        let cart = cart_flow("Add to cart")?;
         let cart_labels = labels("Add it to the cart.");
         let fingerprint =
             commit_fingerprint(&cart, &cart_labels).ok_or_else(|| anyhow::anyhow!("write flow"))?;
@@ -479,7 +452,7 @@ mod tests {
         let mut same_site = cart.clone();
         same_site.patch_step(
             1,
-            "async (s) => { await s.page.goto('https://www.amazon.in/gp/cart'); await s.wait(500) }",
+            "async ({ page }) => { await page.goto('https://www.shop.test/cart'); await page.getByRole('article').first().waitFor() }",
         )
         .map_err(anyhow::Error::msg)?;
         assert_eq!(
@@ -546,12 +519,13 @@ mod tests {
         let question = Question {
             name: "neo-shop-add",
             click: "Add it to the cart.",
-            site: "amazon.in",
+            site: "shop.test",
             fast_seconds: 2,
             token: "c_1",
             reask: false,
         };
-        let text = question.guidance(Dialect::Catalog);
+        let text = question.guidance(Dialect::Playwright);
+        assert!(text.contains("neo.saveSkill") && text.contains("neo.markSkillRun"));
         assert!(text.contains("about 2 seconds"), "{text}");
         assert!(text.contains("with me or without me?"), "{text}");
         assert!(text.contains("Never answer for the user"), "{text}");
@@ -565,7 +539,7 @@ mod tests {
                 reask: true,
                 ..question
             }
-            .guidance(Dialect::Catalog)
+            .guidance(Dialect::Playwright)
             .starts_with("Their earlier choice covered a different click")
         );
         assert_eq!(fast_seconds(Some(1_180)), 2);
