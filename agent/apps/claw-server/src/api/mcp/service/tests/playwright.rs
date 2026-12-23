@@ -1,53 +1,15 @@
 use super::*;
 use crate::api::mcp::service::playwright::surface;
-use crate::{
-    api::mcp::{dispatch::ToolCall, test_support},
-    config::Behavior,
-};
+use crate::api::mcp::test_support::desktop_playwright_call;
 use serde_json::json;
 
-async fn desktop_playwright_call(tool: &str, args: Value) -> anyhow::Result<ToolCall> {
-    test_support::tool_call_with_behavior(
-        tool,
-        args,
-        ServerMode::Desktop,
-        Behavior {
-            playwright_run: true,
-            ..Behavior::default()
-        },
-    )
-    .await
-}
-
 async fn viewport_test_service(mode: ServerMode) -> anyhow::Result<ClawMcpService> {
-    if mode.is_hosted() {
-        return super::viewport_test_service(mode).await;
-    }
-    let call = desktop_playwright_call("tabs", json!({})).await?;
-    call.state
-        .browser
-        .set_session_for_testing(test_support::current_session(
-            test_support::ProfileConnection::new().with_default_profile(),
-        ))
-        .await;
-    Ok(ClawMcpService::new(call.state))
-}
-
-async fn playwright_captcha_test_service(enabled: bool) -> anyhow::Result<ClawMcpService> {
-    use crate::services::captcha::{CaptchaService, config};
-    let mut call = desktop_playwright_call("tabs", json!({})).await?;
-    let config = if enabled {
-        let key = tempfile::NamedTempFile::new()?;
-        std::fs::write(key.path(), "dummy-test-key")?;
-        config::CaptchaConfig::from_lookup(|name| {
-            (name == config::CAPSOLVER_KEY_FILE_ENV)
-                .then(|| key.path().to_string_lossy().into_owned())
-        })
+    let call = if mode.is_hosted() {
+        hosted_tool_call("tabs", json!({})).await?
     } else {
-        config::CaptchaConfig::default()
+        desktop_playwright_call("tabs", json!({})).await?
     };
-    call.state.captcha = CaptchaService::from_config(config, ServerMode::Desktop);
-    Ok(ClawMcpService::new(call.state))
+    Ok(super::viewport_test_service(call).await)
 }
 
 async fn assert_solve_captcha_is_absent(service: ClawMcpService) -> anyhow::Result<()> {
@@ -84,18 +46,17 @@ async fn assert_solve_captcha_is_absent(service: ClawMcpService) -> anyhow::Resu
 
 #[tokio::test]
 async fn tests_that_desktop_solve_captcha_is_absent_with_a_key() -> anyhow::Result<()> {
-    assert_solve_captcha_is_absent(playwright_captcha_test_service(true).await?).await
+    let call = desktop_playwright_call("tabs", json!({})).await?;
+    assert_solve_captcha_is_absent(captcha_test_service(true, call)?).await
 }
 
 #[tokio::test]
 async fn tests_that_unkeyed_solve_captcha_is_absent_in_both_modes() -> anyhow::Result<()> {
-    for mode in [ServerMode::Desktop, ServerMode::Hosted] {
-        let service = if mode.is_hosted() {
-            captcha_test_service(false, mode).await?
-        } else {
-            playwright_captcha_test_service(false).await?
-        };
-        assert_solve_captcha_is_absent(service).await?;
+    for call in [
+        desktop_playwright_call("tabs", json!({})).await?,
+        hosted_tool_call("tabs", json!({})).await?,
+    ] {
+        assert_solve_captcha_is_absent(captcha_test_service(false, call)?).await?;
     }
     Ok(())
 }

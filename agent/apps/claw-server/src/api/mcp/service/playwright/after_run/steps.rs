@@ -321,13 +321,13 @@ mod tests {
     async fn live_flow_reads_save_only_their_token_estimates() -> anyhow::Result<()> {
         use super::super::super::host::{FlowRun, RunHost};
         use crate::{
-            api::mcp::{service::ClawMcpService, test_support::tool_call},
+            api::mcp::{service::ClawMcpService, test_support::desktop_playwright_call},
             services::flow::compose::Mode,
         };
         use neo_server::hosted::HostHandler;
         use neo_trace::{OperationId, RunId};
 
-        let call = tool_call("run", json!({})).await?;
+        let call = desktop_playwright_call("run", json!({})).await?;
         let service = ClawMcpService::new(call.state);
         let started = service.ensure_session_started(call.session_id).await?;
         let host = |mode| {
@@ -403,10 +403,12 @@ mod tests {
 
     #[tokio::test]
     async fn replay_publishes_before_capture_and_checks_session_ownership() -> anyhow::Result<()> {
-        use crate::{api::mcp::test_support::tool_call, services::audit::tests::event};
+        use crate::{
+            api::mcp::test_support::desktop_playwright_call, services::audit::tests::event,
+        };
         use tokio::time::timeout;
 
-        let state = tool_call("run", json!({})).await?.state;
+        let state = desktop_playwright_call("run", json!({})).await?.state;
         let parent = DispatchId::new();
         let child = |name| {
             let mut row = event("s1", name);
@@ -463,13 +465,13 @@ mod tests {
         use crate::{
             api::mcp::{
                 observers::audit::{LocalToolDispatch, record_local_tool_dispatch},
-                test_support::{ProfileConnection, current_session, tool_call},
+                test_support::{ProfileConnection, current_session, desktop_playwright_call},
             },
             db::audit_log::ListDispatchesQuery,
         };
         use std::{sync::atomic::Ordering, time::Duration};
 
-        let call = tool_call("run", json!({})).await?;
+        let call = desktop_playwright_call("run", json!({})).await?;
         let state = call.state;
         let identity = call
             .identity
@@ -704,12 +706,12 @@ mod tests {
     async fn playwright_catalog_projection_persists_scrubbed_page_facts_and_feeds_digest()
     -> anyhow::Result<()> {
         use crate::{
-            api::mcp::{service::ClawMcpService, test_support::tool_call},
+            api::mcp::{service::ClawMcpService, test_support::desktop_playwright_call},
             db::audit_log::SDK_RUN_ID_KEY,
             services::skill_draft::digest,
         };
 
-        let call = tool_call("run", json!({})).await?;
+        let call = desktop_playwright_call("run", json!({})).await?;
         let service = ClawMcpService::new(call.state);
         let started = service.ensure_session_started(call.session_id).await?;
         let state = &service.state;
@@ -913,9 +915,9 @@ mod tests {
 
     #[tokio::test]
     async fn withhold_and_host_operations_persist_no_page_facts() -> anyhow::Result<()> {
-        use crate::api::mcp::{service::ClawMcpService, test_support::tool_call};
+        use crate::api::mcp::{service::ClawMcpService, test_support::desktop_playwright_call};
 
-        let call = tool_call("run", json!({})).await?;
+        let call = desktop_playwright_call("run", json!({})).await?;
         let service = ClawMcpService::new(call.state);
         let started = service.ensure_session_started(call.session_id).await?;
         let state = &service.state;
@@ -1194,10 +1196,10 @@ mod tests {
     #[tokio::test]
     async fn sidecar_masks_grouped_ibans_and_address_titles_while_keeping_public_controls()
     -> anyhow::Result<()> {
-        use crate::api::mcp::{service::ClawMcpService, test_support::tool_call};
+        use crate::api::mcp::{service::ClawMcpService, test_support::desktop_playwright_call};
         use crate::services::skill_draft::digest;
 
-        let call = tool_call("run", json!({})).await?;
+        let call = desktop_playwright_call("run", json!({})).await?;
         let service = ClawMcpService::new(call.state);
         let started = service.ensure_session_started(call.session_id).await?;
         let state = &service.state;
@@ -1457,10 +1459,10 @@ mod tests {
     #[tokio::test]
     async fn retain_mode_strips_embedded_url_search_terms_before_sidecar_storage()
     -> anyhow::Result<()> {
-        use crate::api::mcp::{service::ClawMcpService, test_support::tool_call};
+        use crate::api::mcp::{service::ClawMcpService, test_support::desktop_playwright_call};
         use crate::services::skill_draft::digest;
 
-        let call = tool_call("run", json!({})).await?;
+        let call = desktop_playwright_call("run", json!({})).await?;
         let service = ClawMcpService::new(call.state);
         let started = service.ensure_session_started(call.session_id).await?;
         let state = &service.state;
@@ -1620,10 +1622,10 @@ mod tests {
     #[tokio::test]
     async fn retain_mode_scrubs_detached_assignments_and_split_tails_in_sidecar_and_draft()
     -> anyhow::Result<()> {
-        use crate::api::mcp::{service::ClawMcpService, test_support::tool_call};
+        use crate::api::mcp::{service::ClawMcpService, test_support::desktop_playwright_call};
         use crate::services::skill_draft::digest;
 
-        let call = tool_call("run", json!({})).await?;
+        let call = desktop_playwright_call("run", json!({})).await?;
         let service = ClawMcpService::new(call.state);
         let started = service.ensure_session_started(call.session_id).await?;
         let state = &service.state;

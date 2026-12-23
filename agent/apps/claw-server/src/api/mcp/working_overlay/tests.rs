@@ -2,7 +2,7 @@ use crate::{
     AppState,
     api::mcp::{
         guards::person_control,
-        test_support::{tool_call, tool_call_with_behavior},
+        test_support::{hosted_tool_call, tool_call_with_behavior},
     },
     config::{Behavior, ServerMode},
     ids::{DispatchId, SessionId},
@@ -16,11 +16,11 @@ use serde_json::json;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
+// Hosted deployments can enable the overlay even though it defaults to off.
 fn behavior_with_overlay() -> Behavior {
     Behavior {
         working_overlay: true,
-        playwright_run: false,
-        ..Behavior::defaults(ServerMode::Desktop)
+        ..Behavior::defaults(ServerMode::Hosted)
     }
 }
 
@@ -28,7 +28,7 @@ async fn state_with_overlay() -> anyhow::Result<AppState> {
     let call = tool_call_with_behavior(
         "act",
         json!({ "page": 1, "kind": "click", "ref": "e1" }),
-        ServerMode::Desktop,
+        ServerMode::Hosted,
         behavior_with_overlay(),
     )
     .await?;
@@ -56,13 +56,8 @@ async fn the_rollout_switch_and_the_setting_both_gate_the_overlay() -> anyhow::R
     )
     .await?;
     assert!(!off.state.page_hold.enabled());
-    let hosted = tool_call_with_behavior(
-        "act",
-        json!({ "page": 1, "kind": "click", "ref": "e1" }),
-        ServerMode::Hosted,
-        Behavior::defaults(ServerMode::Hosted),
-    )
-    .await?;
+    let hosted =
+        hosted_tool_call("act", json!({ "page": 1, "kind": "click", "ref": "e1" })).await?;
     assert!(!hosted.state.page_hold.enabled());
 
     let state = state_with_overlay().await?;
@@ -166,7 +161,7 @@ async fn a_taken_over_page_refuses_one_change_and_never_a_read() -> anyhow::Resu
     let act = tool_call_with_behavior(
         "act",
         json!({ "page": 4, "kind": "click", "ref": "e1" }),
-        ServerMode::Desktop,
+        ServerMode::Hosted,
         behavior_with_overlay(),
     )
     .await?;
@@ -180,7 +175,7 @@ async fn a_taken_over_page_refuses_one_change_and_never_a_read() -> anyhow::Resu
         .handle_event(&PageId(4), OverlayEvent::TakeOver { via: Via::Esc })
         .await;
 
-    let mut snapshot = tool_call("snapshot", json!({ "page": 4 })).await?;
+    let mut snapshot = hosted_tool_call("snapshot", json!({ "page": 4 })).await?;
     snapshot.state = act.state.clone();
     assert!(person_control::guard(&snapshot).await.is_none());
     let refusal = person_control::guard(&act)
@@ -378,7 +373,7 @@ async fn sdk_input_uses_the_desktop_overlay_preference() -> anyhow::Result<()> {
         ServerMode::Desktop,
         Behavior {
             playwright_run: true,
-            ..behavior_with_overlay()
+            ..Behavior::defaults(ServerMode::Desktop)
         },
     )
     .await?;

@@ -493,7 +493,7 @@ mod tests {
     #[tokio::test]
     async fn browser_calls_keep_the_plan_gate_and_reject_extra_native_arguments()
     -> anyhow::Result<()> {
-        let call = test_support::tool_call("run", json!({})).await?;
+        let call = test_support::desktop_playwright_call("run", json!({})).await?;
         let peer = ProfileConnection::new();
         let view = || {
             BrowserView::unbound(current_session(peer.clone()), None)

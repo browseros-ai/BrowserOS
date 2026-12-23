@@ -60,6 +60,7 @@ mod tests {
         assert_eq!(actual.structured_content, expected.structured_content);
     }
 
+    // legacy-desktop-surface: playwright::appends_exactly_five_trailing_tips_and_preserves_image_content covers hosted taskName tips.
     #[tokio::test]
     async fn appends_exactly_five_trailing_tips_and_preserves_image_content() -> anyhow::Result<()>
     {
@@ -92,6 +93,7 @@ mod tests {
         Ok(())
     }
 
+    // legacy-desktop-surface: playwright::errors_do_not_consume_a_nudge_and_rename_stops_tips covers hosted taskName tips.
     #[tokio::test]
     async fn errors_do_not_consume_a_nudge_and_rename_stops_tips() -> anyhow::Result<()> {
         let call =
@@ -113,12 +115,9 @@ mod tests {
 
     #[tokio::test]
     async fn hosted_tips_point_at_the_task_name_argument() -> anyhow::Result<()> {
-        let call = crate::api::mcp::test_support::tool_call_in_mode(
-            "tabs",
-            json!({ "action": "list" }),
-            crate::config::ServerMode::Hosted,
-        )
-        .await?;
+        let call =
+            crate::api::mcp::test_support::hosted_tool_call("tabs", json!({ "action": "list" }))
+                .await?;
         let result = apply_result(&call, &ToolResult::text("ok", None)).await?;
         let tip = result
             .content
@@ -131,6 +130,7 @@ mod tests {
         Ok(())
     }
 
+    // legacy-desktop-surface: playwright::separate_sessions_have_independent_nudge_budgets covers hosted taskName tips.
     #[tokio::test]
     async fn separate_sessions_have_independent_nudge_budgets() -> anyhow::Result<()> {
         let first =

@@ -1,7 +1,7 @@
 use crate::{
     AppState,
     api::mcp::dispatch::{ToolCall, ToolIdentity, linked_cancel_token},
-    config::{Behavior, Config, ServerMode},
+    config::{Behavior, Config, ServerMode, TabGrouping},
     identity::{ClientIdentity, ConversationIdentity},
     ids::SessionId,
     services::sessions::{ClawTargetStore, Session},
@@ -29,6 +29,35 @@ pub(crate) fn current_session(
 
 pub async fn tool_call(tool_name: &str, raw_args: Value) -> anyhow::Result<ToolCall> {
     tool_call_in_mode(tool_name, raw_args, ServerMode::Desktop).await
+}
+
+/// Catalog tests use the hosted server, which keeps the catalog independently of desktop rollout.
+pub async fn hosted_tool_call(tool_name: &str, raw_args: Value) -> anyhow::Result<ToolCall> {
+    let mode = ServerMode::Hosted;
+    tool_call_with_behavior(tool_name, raw_args, mode, Behavior::defaults(mode)).await
+}
+
+/// Hosted defaults to explicit placement. A host can opt in to automatic session groups.
+pub async fn grouped_hosted_tool_call(
+    tool_name: &str,
+    raw_args: Value,
+) -> anyhow::Result<ToolCall> {
+    tool_call_with_behavior(
+        tool_name,
+        raw_args,
+        ServerMode::Hosted,
+        Behavior {
+            tab_grouping: TabGrouping::Automatic,
+            ..Behavior::defaults(ServerMode::Hosted)
+        },
+    )
+    .await
+}
+
+/// Provides desktop SDK state for host tests. The ToolCall itself is still a catalog call.
+pub async fn desktop_playwright_call(tool_name: &str, raw_args: Value) -> anyhow::Result<ToolCall> {
+    let mode = ServerMode::Desktop;
+    tool_call_with_behavior(tool_name, raw_args, mode, Behavior::defaults(mode)).await
 }
 
 pub async fn tool_call_in_mode(
@@ -93,7 +122,7 @@ pub async fn tool_call_with_behavior(
         tokio::time::Instant::now(),
     );
     state.sessions.insert_for_testing(session.clone()).await;
-    let catalog = Arc::new(browseros_mcp::catalog());
+    let catalog = Arc::new(super::hosted::catalog(mode));
     let tool_index = catalog
         .iter()
         .position(|tool| tool.name == tool_name)

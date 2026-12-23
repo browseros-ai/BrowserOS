@@ -211,7 +211,7 @@ mod tests {
     /// note has to say it can take it back.
     #[tokio::test]
     async fn an_own_earlier_session_is_named_as_reclaimable() -> anyhow::Result<()> {
-        let call = crate::api::mcp::test_support::tool_call(
+        let call = crate::api::mcp::test_support::grouped_hosted_tool_call(
             "evaluate_in_page",
             serde_json::json!({ "page": 7, "code": "return 1" }),
         )
@@ -230,12 +230,9 @@ mod tests {
     /// attribution and drops the way back through one.
     #[tokio::test]
     async fn an_own_earlier_session_names_no_group_under_explicit_grouping() -> anyhow::Result<()> {
-        use crate::config::{Behavior, ServerMode};
-        let call = crate::api::mcp::test_support::tool_call_with_behavior(
+        let call = crate::api::mcp::test_support::hosted_tool_call(
             "evaluate_in_page",
             serde_json::json!({ "page": 7, "code": "return 1" }),
-            ServerMode::Hosted,
-            Behavior::defaults(ServerMode::Hosted),
         )
         .await?;
         let text = note_on_own_earlier_page(&call).await?;
@@ -285,7 +282,7 @@ mod tests {
     /// attribution left is the slug on the conversation id.
     #[tokio::test]
     async fn an_own_retired_session_is_still_named_as_reclaimable() -> anyhow::Result<()> {
-        let call = crate::api::mcp::test_support::tool_call(
+        let call = crate::api::mcp::test_support::grouped_hosted_tool_call(
             "evaluate_in_page",
             serde_json::json!({ "page": 7, "code": "return 1" }),
         )
@@ -325,7 +322,8 @@ mod tests {
     #[tokio::test]
     async fn another_conversations_page_is_usable_and_labelled() -> anyhow::Result<()> {
         let call =
-            crate::api::mcp::test_support::tool_call("navigate", json!({ "page": 7 })).await?;
+            crate::api::mcp::test_support::hosted_tool_call("navigate", json!({ "page": 7 }))
+                .await?;
         call.state
             .sessions
             .ownership()
@@ -348,7 +346,8 @@ mod tests {
     #[tokio::test]
     async fn a_user_tab_is_usable_and_identified_as_theirs() -> anyhow::Result<()> {
         let call =
-            crate::api::mcp::test_support::tool_call("navigate", json!({ "page": 3 })).await?;
+            crate::api::mcp::test_support::hosted_tool_call("navigate", json!({ "page": 3 }))
+                .await?;
         let ok = ToolResult::text("navigated", None);
 
         let annotated = run(&call, &ok)
@@ -364,7 +363,8 @@ mod tests {
     #[tokio::test]
     async fn your_own_page_is_not_annotated() -> anyhow::Result<()> {
         let call =
-            crate::api::mcp::test_support::tool_call("navigate", json!({ "page": 9 })).await?;
+            crate::api::mcp::test_support::hosted_tool_call("navigate", json!({ "page": 9 }))
+                .await?;
         let owner = call
             .identity
             .as_ref()
@@ -387,7 +387,8 @@ mod tests {
     #[tokio::test]
     async fn a_run_script_reports_the_foreign_pages_it_touched() -> anyhow::Result<()> {
         let call =
-            crate::api::mcp::test_support::tool_call("run", json!({ "code": "return 1" })).await?;
+            crate::api::mcp::test_support::hosted_tool_call("run", json!({ "code": "return 1" }))
+                .await?;
         {
             let mut pages = call
                 .foreign_pages
@@ -416,7 +417,8 @@ mod tests {
     #[tokio::test]
     async fn a_run_script_in_its_own_tabs_is_quiet() -> anyhow::Result<()> {
         let call =
-            crate::api::mcp::test_support::tool_call("run", json!({ "code": "return 1" })).await?;
+            crate::api::mcp::test_support::hosted_tool_call("run", json!({ "code": "return 1" }))
+                .await?;
         let ok = ToolResult::text("script returned 1", None);
         assert!(run(&call, &ok).await.is_none());
         Ok(())
@@ -427,7 +429,8 @@ mod tests {
     #[tokio::test]
     async fn a_failed_call_is_left_untouched() -> anyhow::Result<()> {
         let call =
-            crate::api::mcp::test_support::tool_call("navigate", json!({ "page": 7 })).await?;
+            crate::api::mcp::test_support::hosted_tool_call("navigate", json!({ "page": 7 }))
+                .await?;
         call.state
             .sessions
             .ownership()
