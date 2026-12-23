@@ -5,15 +5,15 @@ use crate::{
 };
 use browseros_core::TabId;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
 use tokio::{
-    sync::{Mutex, Notify},
+    sync::{Mutex, MutexGuard, Notify, RwLock, watch},
     time::Instant,
 };
 use tokio_util::sync::CancellationToken;
@@ -41,18 +41,24 @@ pub struct Session {
     dispatches_drained: Notify,
     operator_stop_requested: AtomicBool,
     task_declared: AtomicBool,
+    sdk_name_version: AtomicU64,
+    sdk_name_write: Mutex<()>,
     pursue_handed_back: AtomicBool,
     explicit_placements: Mutex<BTreeSet<TabId>>,
     // An overlapping script can count a new tab before its opener's worker runs.
     // Publish creation proof synchronously so either worker uses the same start.
     script_tabs: std::sync::Mutex<BTreeMap<TabId, ScriptTab>>,
+    // Keep exclusions alive until any in-flight SDK snapshots have filtered them.
+    pub(crate) script_census: RwLock<()>,
     cancel: CancellationToken,
     last_activity: Mutex<Instant>,
 }
 
-#[derive(Clone, Copy)]
 pub(crate) enum ScriptTab {
-    Opened(i64),
+    Opened {
+        started_at: i64,
+        name_pending: Option<watch::Receiver<()>>,
+    },
     // Cleanup is asynchronous. Other runs can still see this page after replay ends.
     Replay,
 }
@@ -73,6 +79,34 @@ impl DispatchState {
 }
 
 impl Session {
+    /// A declaration is ordered when the SDK makes it. Its worker can be
+    /// delayed behind an earlier tab opening while a later run names the session.
+    pub(crate) fn declare_sdk_name(&self) -> u64 {
+        self.sdk_name_version.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub(crate) async fn begin_sdk_name_write(&self, version: u64) -> Option<MutexGuard<'_, ()>> {
+        let guard = self.sdk_name_write.lock().await;
+        (self.sdk_name_version.load(Ordering::Relaxed) == version).then_some(guard)
+    }
+
+    pub(crate) fn replay_tabs(&self) -> HashSet<i64> {
+        self.script_tabs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter_map(|(tab, kind)| matches!(kind, ScriptTab::Replay).then_some(tab.0))
+            .collect()
+    }
+
+    pub(crate) async fn replay_tab_closed(&self, tab: TabId) {
+        let _guard = self.script_census.write().await;
+        self.script_tabs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&tab);
+    }
+
     pub(crate) fn remember_script_tab(&self, tab: TabId, kind: ScriptTab) {
         self.script_tabs
             .lock()
@@ -154,9 +188,12 @@ impl Session {
             dispatches_drained: Notify::new(),
             operator_stop_requested: AtomicBool::new(false),
             task_declared: AtomicBool::new(false),
+            sdk_name_version: AtomicU64::new(0),
+            sdk_name_write: Mutex::new(()),
             pursue_handed_back: AtomicBool::new(false),
             explicit_placements: Mutex::default(),
             script_tabs: std::sync::Mutex::default(),
+            script_census: RwLock::new(()),
             cancel: CancellationToken::new(),
             last_activity: Mutex::new(now),
         })

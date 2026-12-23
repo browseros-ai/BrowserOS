@@ -617,7 +617,6 @@ async fn session_shutdown_during_discovery_stops_add() -> anyhow::Result<()> {
 #[tokio::test]
 async fn closed_replay_tabs_release_their_exclusions() -> anyhow::Result<()> {
     let mut f = Fixture::new(TabGrouping::Automatic).await?;
-    let mut retained = Vec::new();
     for id in [101, 103] {
         let replay = f.host(Some(FlowRun::new(Mode::Triage, Default::default())));
         replay.tab_opened(TabId(id));
@@ -632,15 +631,64 @@ async fn closed_replay_tabs_release_their_exclusions() -> anyhow::Result<()> {
             .unwrap_or_else(|p| p.into_inner())
             .retain(|tab| tab["tabId"] != id);
         assert!(reply.send(outcome(RunStatus::Ok, json!(true))).is_ok());
-        tokio::task::yield_now().await;
-        if f.started.session.take_script_tab(TabId(id)).is_some() {
-            retained.push(id);
-        }
     }
+    timeout(WAIT, async {
+        while !f.started.session.replay_tabs().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    assert!(f.writes().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_census_in_flight_at_close_cannot_adopt_the_scratch_tab() -> anyhow::Result<()> {
+    let mut f = Fixture::new(TabGrouping::Automatic).await?;
+    let replay = f.host(Some(FlowRun::new(Mode::Triage, Default::default())));
+    replay.tab_opened(TabId(101));
+    drop(replay);
+    let (call, close) = f.request().await?;
+
+    let other = f.host(None);
+    let state = f.service.state.clone();
+    let started = f.started.clone();
+    let count = tokio::spawn(async move {
+        let notes = apply(&state, &started, &[], &other.events).await;
+        other.events.drained().await;
+        notes
+    });
+    let (_, census) = f.request().await?;
+    // The snapshot has already seen the tab, but the SDK reply arrives late.
+    assert!(close.send(outcome(RunStatus::Ok, json!(true))).is_ok());
+    tokio::task::yield_now().await;
     assert!(
-        retained.is_empty(),
-        "closed replay tabs retained {retained:?}"
+        census
+            .send(outcome(
+                RunStatus::Ok,
+                json!([{"tabId":101,"taskId":call.task}])
+            ))
+            .is_ok()
     );
+    assert!(timeout(WAIT, count).await??.is_empty());
+    assert!(f.intervals().await?.is_empty());
+    assert!(f.activity().await.is_empty());
+    assert!(f.writes().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn unconfirmed_replay_close_keeps_the_exclusion() -> anyhow::Result<()> {
+    let mut f = Fixture::new(TabGrouping::Automatic).await?;
+    for (id, status) in [(101, RunStatus::Ok), (103, RunStatus::Error)] {
+        let replay = f.host(Some(FlowRun::new(Mode::Triage, Default::default())));
+        replay.tab_opened(TabId(id));
+        drop(replay);
+        let (_, close) = f.request().await?;
+        assert!(close.send(outcome(status, json!(false))).is_ok());
+    }
+    finish(&f.host(None), &[101, 103]).await?;
+    assert!(f.activity().await.is_empty());
     assert!(f.writes().is_empty());
     Ok(())
 }

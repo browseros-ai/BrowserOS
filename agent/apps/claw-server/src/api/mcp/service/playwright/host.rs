@@ -281,6 +281,7 @@ impl Drop for RunHost {
         };
         let state = &self.actions.state;
         let neo = state.neo.clone();
+        let session = self.started.session.clone();
         let mut changes = state.help.subscribe();
         let task = self
             .actions
@@ -300,7 +301,11 @@ impl Drop for RunHost {
                 }
             }
             let code = format!(
-                "const p = context.pages().find(p => p.tabId === {} && p.taskId === {}); if (p) await p.close()",
+                "const p = context.pages().find(p => p.tabId === {});
+                 if (!p) return true;
+                 if (p.taskId !== {}) return false;
+                 await p.close();
+                 return true",
                 tab.0,
                 json!(task),
             );
@@ -319,7 +324,15 @@ impl Drop for RunHost {
                     target: neo_server::hosted::RunTarget::Unbound,
                 })
                 .await;
-            if !result.is_ok_and(|outcome| outcome.status == RunStatus::Ok) {
+            if result.is_ok_and(|outcome| {
+                outcome.status == RunStatus::Ok
+                    && outcome
+                        .reply
+                        .structured_content
+                        .is_some_and(|reply| reply["value"] == true)
+            }) {
+                session.replay_tab_closed(tab).await;
+            } else {
                 tracing::warn!("Could not close the temporary flow replay tab");
             }
         });
@@ -368,7 +381,7 @@ impl HostHandler for RunHost {
     fn task_created(&self, name: Option<&str>) {
         self.started.session.reset_pursue_handoff();
         if let Some(name) = name {
-            self.events.named(name);
+            self.events.named(&self.started.session, name);
         }
     }
 

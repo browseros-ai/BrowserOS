@@ -34,8 +34,12 @@ pub(in crate::api::mcp::service::playwright) async fn apply_name(
     state: &AppState,
     started: &StartedSession,
     name: String,
+    version: u64,
     binding: Option<&TargetBinding>,
 ) {
+    let Some(_write) = started.session.begin_sdk_name_write(version).await else {
+        return;
+    };
     started.session.apply_sdk_label(name.clone()).await;
     // Keep search metadata bounded to the same local label as the cockpit.
     // The script and its return value remain redacted in the run's audit row.
@@ -69,7 +73,8 @@ pub(in crate::api::mcp::service::playwright) async fn apply(
     binding: Option<&TargetBinding>,
 ) -> Vec<String> {
     if let Some(name) = created_task_name(outcome) {
-        apply_name(state, started, name, binding).await;
+        let version = started.session.declare_sdk_name();
+        apply_name(state, started, name, version, binding).await;
     }
     // A failed script can still have created a named task, but should not spend a
     // reminder from an unnamed session while the agent is handling that failure.

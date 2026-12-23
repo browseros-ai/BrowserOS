@@ -29,10 +29,16 @@ use crate::{
 /// an observed open, derived from the SDK's operation trace.
 enum Event {
     Opened(TabId),
-    Named(String),
+    Named {
+        name: String,
+        version: u64,
+        pending: watch::Sender<()>,
+    },
     Census(Vec<(TabId, i64)>),
 }
 
+/// The reply waits for admission only. Placing includes waiting for another
+/// run's lock or a name. In either case the worker finishes independently.
 #[derive(Clone, Copy, PartialEq)]
 enum Progress {
     Admitting,
@@ -40,11 +46,16 @@ enum Progress {
     Reconciled,
 }
 
+struct Placement {
+    page: PageInfo,
+    name_pending: Option<watch::Receiver<()>>,
+}
+
 /// The synchronous sender lives on RunHost. Its receiver owns no reference
 /// back to the host, so a cancelled script can still drain and drop cleanly.
 pub(super) struct RunEvents {
     pub(super) started_at: i64,
-    task_name: OnceLock<String>,
+    task_name: OnceLock<(String, watch::Receiver<()>)>,
     sender: mpsc::UnboundedSender<Event>,
     progress: watch::Receiver<Progress>,
 }
@@ -64,22 +75,33 @@ impl RunEvents {
 
     /// Reserve the first usable name at enqueue time. The script can finish
     /// while an earlier open is still waiting on a native group write.
-    pub(super) fn named(&self, raw: &str) {
+    pub(super) fn named(&self, session: &Session, raw: &str) {
         if let Some(name) = naming::task_label(raw) {
             self.task_name.get_or_init(|| {
-                let _ = self.sender.send(Event::Named(name.clone()));
-                name
+                let (pending, ready) = watch::channel(());
+                let _ = self.sender.send(Event::Named {
+                    name: name.clone(),
+                    version: session.declare_sdk_name(),
+                    pending,
+                });
+                (name, ready)
             });
         }
     }
 
     pub(super) fn task_name(&self) -> Option<&str> {
-        self.task_name.get().map(String::as_str)
+        self.task_name.get().map(|(name, _)| name.as_str())
     }
 
     pub(super) fn opened(&self, session: &Session, tab: TabId) {
         // A native opening is proof even if newPage subsequently fails to settle.
-        session.remember_script_tab(tab, ScriptTab::Opened(self.started_at));
+        session.remember_script_tab(
+            tab,
+            ScriptTab::Opened {
+                started_at: self.started_at,
+                name_pending: self.task_name.get().map(|(_, ready)| ready.clone()),
+            },
+        );
         let _ = self.sender.send(Event::Opened(tab));
     }
 
@@ -125,9 +147,14 @@ async fn process(
             },
         };
         let (mut tabs, census) = match event {
-            Event::Named(name) => {
+            Event::Named {
+                name,
+                version,
+                pending,
+            } => {
                 progress.send_replace(Progress::Placing);
-                naming::apply_name(&actions.state, &started, name, binding).await;
+                naming::apply_name(&actions.state, &started, name, version, binding).await;
+                drop(pending);
                 progress.send_replace(Progress::Admitting);
                 continue;
             }
@@ -148,7 +175,15 @@ async fn process(
                 progress.send_replace(Progress::Placing);
             }
             let pin = binding.and_then(tab_groups::pinned_window);
-            for page in pages {
+            for Placement { page, name_pending } in pages {
+                // A concurrent census can win admission. Wait outside the
+                // group lock for the opener to publish its scoped title.
+                if let Some(mut pending) = name_pending {
+                    tokio::select! {
+                        () = cancel.cancelled() => return,
+                        _ = pending.changed() => {}
+                    }
+                }
                 if cancel.is_cancelled() {
                     return;
                 }
@@ -171,7 +206,7 @@ async fn admit(
     tabs: Vec<(TabId, i64)>,
     counted: &mut HashSet<TabId>,
     progress: &watch::Sender<Progress>,
-) -> Option<(ToolCall, Arc<BrowserSession>, Vec<PageInfo>)> {
+) -> Option<(ToolCall, Arc<BrowserSession>, Vec<Placement>)> {
     let state = &actions.state;
     let browser = state.browser.session().await?;
     let pages = resolve(&browser, tabs).await;
@@ -198,10 +233,13 @@ async fn admit(
     };
     let mut place = Vec::new();
     for (page, fallback) in pages {
-        let claimed_at = match session.take_script_tab(page.tab_id) {
+        let (claimed_at, name_pending) = match session.take_script_tab(page.tab_id) {
             Some(ScriptTab::Replay) => continue,
-            Some(ScriptTab::Opened(start)) => start,
-            None => fallback,
+            Some(ScriptTab::Opened {
+                started_at,
+                name_pending,
+            }) => (started_at, name_pending),
+            None => (fallback, None),
         };
         if !counted.insert(page.tab_id) {
             continue;
@@ -235,7 +273,7 @@ async fn admit(
             .await;
         }
         if page.group_id.is_none() {
-            place.push(page);
+            place.push(Placement { page, name_pending });
         }
     }
     drop(guard);

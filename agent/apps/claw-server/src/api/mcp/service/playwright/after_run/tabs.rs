@@ -26,9 +26,8 @@ struct CensusTab {
 }
 
 /// Only the session's current task holders are eligible for reconciliation.
-fn plan_claims(census: &[CensusTab], tasks: &[TaskKey], claimed: &HashSet<i64>) -> Vec<i64> {
+fn plan_claims(census: &[CensusTab], tasks: &[TaskKey], mut seen: HashSet<i64>) -> Vec<i64> {
     let tasks: HashSet<_> = tasks.iter().collect();
-    let mut seen = claimed.clone();
     census
         .iter()
         .filter(|tab| {
@@ -61,7 +60,7 @@ pub(in crate::api::mcp::service::playwright) async fn apply(
     let census = tokio::select! {
         biased;
         () = cancel.cancelled() => return Vec::new(),
-        census = tokio::time::timeout(CENSUS_WAIT, census(state)) => census,
+        census = tokio::time::timeout(CENSUS_WAIT, census(state, started)) => census,
     };
     let census = match census {
         Ok(Ok(census)) => census,
@@ -70,9 +69,8 @@ pub(in crate::api::mcp::service::playwright) async fn apply(
             return vec!["note: tab ownership could not be refreshed; it will be retried after the next run.".to_owned()];
         }
     };
-    let tasks = state.neo.session_tasks(started.session.convo_id());
     let now = crate::clock::now_epoch_ms();
-    let held = plan_claims(&census, &tasks, &HashSet::new())
+    let held = census
         .into_iter()
         .map(|tab| {
             (
@@ -85,7 +83,10 @@ pub(in crate::api::mcp::service::playwright) async fn apply(
     Vec::new()
 }
 
-async fn census(state: &AppState) -> Result<Vec<CensusTab>, ()> {
+async fn census(state: &AppState, started: &StartedSession) -> Result<Vec<i64>, ()> {
+    // Cleanup can confirm a close after the SDK took its snapshot. Filter
+    // scratch tabs before releasing the snapshot or queuing any claims.
+    let _snapshot = started.session.script_census.read().await;
     let outcome = state
         .neo
         .run(RunCall {
@@ -110,7 +111,9 @@ async fn census(state: &AppState) -> Result<Vec<CensusTab>, ()> {
         .structured_content
         .and_then(|mut content| content.get_mut("value").map(Value::take))
         .ok_or(())?;
-    serde_json::from_value(value).map_err(|_| ())
+    let tabs: Vec<CensusTab> = serde_json::from_value(value).map_err(|_| ())?;
+    let tasks = state.neo.session_tasks(started.session.convo_id());
+    Ok(plan_claims(&tabs, &tasks, started.session.replay_tabs()))
 }
 
 #[cfg(test)]
@@ -296,7 +299,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            plan_claims(&census, &[host, explicit], &HashSet::new()),
+            plan_claims(&census, &[host, explicit], HashSet::new()),
             vec![1, 2]
         );
     }
@@ -319,10 +322,10 @@ mod tests {
             },
         ];
         assert_eq!(
-            plan_claims(&census, std::slice::from_ref(&host), &HashSet::from([1])),
+            plan_claims(&census, std::slice::from_ref(&host), HashSet::from([1])),
             vec![2]
         );
-        assert!(plan_claims(&census, &[host], &HashSet::from([1, 2])).is_empty());
+        assert!(plan_claims(&census, &[host], HashSet::from([1, 2])).is_empty());
     }
 
     #[test]
@@ -332,7 +335,7 @@ mod tests {
             tab_id: 1,
             task_id: Some(task),
         }];
-        assert!(plan_claims(&census, &[], &HashSet::new()).is_empty());
+        assert!(plan_claims(&census, &[], HashSet::new()).is_empty());
     }
 }
 
