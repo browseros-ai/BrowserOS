@@ -2,7 +2,7 @@
 //! Creation callbacks and the final task list use the same naming rule, even on failure.
 //! Desktop rename reminders live here so pursue's internal dispatches cannot consume them.
 
-use super::super::super::StartedSession;
+use super::super::super::{StartedSession, task_description};
 use crate::{
     AppState,
     api::mcp::{
@@ -41,13 +41,7 @@ pub(in crate::api::mcp::service::playwright) async fn apply_name(
         return;
     };
     started.session.apply_sdk_label(name.clone()).await;
-    // Keep search metadata bounded to the same local label as the cockpit.
-    // The script and its return value remain redacted in the run's audit row.
-    if let Err(error) = state
-        .audit_log
-        .set_task_summary(started.session.id().as_str(), &name)
-        .await
-    {
+    if let Err(error) = task_description::store_fallback(state, &started.session, &name).await {
         tracing::warn!(%error, "failed to store SDK task summary");
     }
     if state.config.behavior.tab_grouping.is_automatic() {

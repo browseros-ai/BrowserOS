@@ -787,10 +787,11 @@ async fn desktop_cached_tools_are_refused_before_a_stateless_session_starts() ->
         ),
         ("read", json!({"format":"markdown"}), "Markdown"),
         ("read", json!({"format":"console"}), "console history"),
+        ("name_session", json!({"name":"demo"}), "neo.createTask"),
         (
             "name_session",
             json!({"name":"demo","summary":"demo","category":"other"}),
-            "neo.createTask",
+            "neo.describeTask",
         ),
         (
             "credentials",

@@ -344,13 +344,17 @@
     },
     {
       "action": "category",
-      "status": "dropped",
-      "reason": "Tasks in run store a name without a category."
+      "status": "host-method",
+      "method": "neo.describeTask",
+      "snippet": "name_session-category",
+      "example": "return await neo.describeTask({ category: 'research' })"
     },
     {
       "action": "summary",
-      "status": "dropped",
-      "reason": "Tasks in run store a name without a summary."
+      "status": "host-method",
+      "method": "neo.describeTask",
+      "snippet": "name_session-summary",
+      "example": "return await neo.describeTask({ summary: 'Compare telescope specifications' })"
     }
   ],
   "solve_captcha": [

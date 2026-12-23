@@ -64,7 +64,7 @@ impl Playwright {
     }
 
     pub(super) fn get_tool(&self, host: &ClawMcpService, name: &str) -> Option<Tool> {
-        (name == "run").then(|| self.run_tool(host))
+        (name == "run").then(|| tab_grouping::tool(self.run_tool(host), host.tab_grouping()))
     }
 
     fn run_tool(&self, host: &ClawMcpService) -> Tool {

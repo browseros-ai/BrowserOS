@@ -8,6 +8,7 @@ import { McpSession } from '../mcp-client'
 import { startRustServer } from '../rust-server'
 import type { CaseContext, ContractCase } from './cases'
 import { browserScenarios } from './cases-browser'
+import { describeCategory, describeSummary } from './cases-describe-task'
 import { awaitHelp, requestHelp } from './cases-help'
 import { pursue } from './cases-pursue'
 import { markSkillRun, saveSkill } from './cases-skills'
@@ -302,6 +303,8 @@ export const coverageCases: ContractCase[] = [
 
 const hostScenarios = new Map([
   ...browserScenarios,
+  ['name_session-category', describeCategory],
+  ['name_session-summary', describeSummary],
   ['request_human_help', requestHelp],
   ['await_human_help', awaitHelp],
   ['pursue', pursue],
