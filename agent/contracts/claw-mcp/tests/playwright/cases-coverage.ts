@@ -11,6 +11,7 @@ import { annotatedScreenshot } from './cases-annotated-screenshot'
 import { browserScenarios } from './cases-browser'
 import { describeCategory, describeSummary } from './cases-describe-task'
 import { awaitHelp, requestHelp } from './cases-help'
+import { consoleHistory, readMarkdown } from './cases-page-reads'
 import { pursue } from './cases-pursue'
 import { markSkillRun, saveSkill } from './cases-skills'
 import { runSkill } from './cases-ultrafast'
@@ -309,6 +310,8 @@ const hostScenarios = new Map([
   ['name_session-category', describeCategory],
   ['name_session-summary', describeSummary],
   ['screenshot-annotate', annotatedScreenshot],
+  ['read-markdown', readMarkdown],
+  ['read-console', consoleHistory],
   ['request_human_help', requestHelp],
   ['await_human_help', awaitHelp],
   ['pursue', pursue],

@@ -785,8 +785,8 @@ async fn desktop_cached_tools_are_refused_before_a_stateless_session_starts() ->
             json!({"annotate":true}),
             "return await neo.annotatedScreenshot({ page })",
         ),
-        ("read", json!({"format":"markdown"}), "Markdown"),
-        ("read", json!({"format":"console"}), "console history"),
+        ("read", json!({"format":"markdown"}), "neo.readMarkdown"),
+        ("read", json!({"format":"console"}), "neo.consoleHistory"),
         ("name_session", json!({"name":"demo"}), "neo.createTask"),
         (
             "name_session",

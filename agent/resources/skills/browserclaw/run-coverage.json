@@ -215,13 +215,17 @@
     },
     {
       "action": "markdown",
-      "status": "dropped",
-      "reason": "Playwright returns text or snapshots in run. It does not convert pages to Markdown."
+      "status": "host-method",
+      "method": "neo.readMarkdown",
+      "snippet": "read-markdown",
+      "example": "return await neo.readMarkdown({ page })"
     },
     {
       "action": "console",
-      "status": "dropped",
-      "reason": "The browser keeps no console history for run. Listen for new messages with page.on('console', listener)."
+      "status": "host-method",
+      "method": "neo.consoleHistory",
+      "snippet": "read-console",
+      "example": "return await neo.consoleHistory({ page })"
     }
   ],
   "grep": [

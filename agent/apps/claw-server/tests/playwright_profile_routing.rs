@@ -6,6 +6,8 @@
 mod annotated_screenshot;
 #[path = "support/desktop.rs"]
 mod desktop;
+#[path = "playwright/page_reads.rs"]
+mod page_reads;
 
 use desktop::*;
 use serde_json::{Value, json};
