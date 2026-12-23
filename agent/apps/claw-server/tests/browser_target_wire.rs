@@ -6,7 +6,10 @@ use browseros_cdp::{CdpError, CdpEvent, TargetedEvents};
 use browseros_core::{
     BrowserSession, BrowserSessionHooks, CdpConnection, NativeCapabilities, SessionId,
 };
-use claw_server::{AppState, build_router, config::Config};
+use claw_server::{
+    AppState, build_router,
+    config::{Behavior, Config, ServerMode},
+};
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 use std::{
@@ -181,21 +184,14 @@ struct HttpPeer {
 }
 
 impl HttpPeer {
-    /// A desktop computer on ultrafast: choosing a browser profile comes with it.
-    async fn start() -> anyhow::Result<Self> {
-        Self::start_with(|_| {}, true).await
+    /// Profile choice belongs to the hosted catalog regardless of the desktop plan.
+    async fn hosted() -> anyhow::Result<Self> {
+        Self::start_configured(|_| {}).await
     }
 
     async fn start_configured(configure: impl FnOnce(&mut Config)) -> anyhow::Result<Self> {
-        Self::start_with(configure, false).await
-    }
-
-    async fn start_with(
-        configure: impl FnOnce(&mut Config),
-        ultrafast: bool,
-    ) -> anyhow::Result<Self> {
         let dir = tempfile::tempdir()?;
-        let config = Arc::new(Config {
+        let mut config = Config {
             server_port: 9200,
             cdp_port: 49337,
             proxy_port: None,
@@ -212,17 +208,12 @@ impl HttpPeer {
                 capabilities: current_native(),
                 asserted: false,
             },
-            mode: Default::default(),
-            behavior: claw_server::config::Behavior {
-                playwright_run: false,
-                ..Default::default()
-            },
+            mode: ServerMode::Hosted,
+            behavior: Behavior::defaults(ServerMode::Hosted),
             behavior_ignored: Vec::new(),
-        });
-        let mut config = config;
-        configure(Arc::make_mut(&mut config));
-        let state = AppState::new_with_home(config, dir.path().join("home")).await?;
-        state.ultrafast.set(ultrafast);
+        };
+        configure(&mut config);
+        let state = AppState::new_with_home(Arc::new(config), dir.path().join("home")).await?;
         let native = NativeProfiles::new();
         state
             .browser
@@ -344,7 +335,7 @@ fn structured(result: &Value) -> anyhow::Result<Value> {
 #[tokio::test]
 async fn browser_target_http_roundtrip_preserves_window_revision_and_native_status()
 -> anyhow::Result<()> {
-    let peer = HttpPeer::start().await?;
+    let peer = HttpPeer::hosted().await?;
     let unbound = peer
         .call("browser_target", json!({"action":"get"}), None)
         .await?;
@@ -442,7 +433,7 @@ async fn browser_target_http_roundtrip_preserves_window_revision_and_native_stat
 #[tokio::test]
 async fn browser_profiles_http_roundtrip_preserves_descriptors_and_load_outcome()
 -> anyhow::Result<()> {
-    let peer = HttpPeer::start().await?;
+    let peer = HttpPeer::hosted().await?;
     let first = peer
         .call("browser_profiles", json!({"action":"list"}), None)
         .await?;

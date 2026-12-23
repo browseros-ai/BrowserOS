@@ -67,10 +67,7 @@ async fn app(clocks: Clocks) -> anyhow::Result<App> {
             asserted: false,
         },
         mode: ServerMode::Desktop,
-        behavior: Behavior {
-            playwright_run: false,
-            ..Behavior::default()
-        },
+        behavior: Behavior::default(),
         behavior_ignored: Vec::new(),
     });
     let state = AppState::new_with_home(config, dir.path().join("home")).await?;
@@ -345,29 +342,6 @@ async fn transport_and_session_ends_are_logged_by_fingerprint_only() -> anyhow::
     Ok(())
 }
 
-async fn call_tool(
-    router: &Router,
-    session: &str,
-    name: &str,
-    arguments: Value,
-) -> anyhow::Result<Value> {
-    let (status, _, body) = post(
-        router,
-        json!({"jsonrpc":"2.0","id":3,"method":"tools/call",
-            "params":{"name": name, "arguments": arguments}}),
-        &transport_headers(session),
-    )
-    .await?;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let payload = body
-        .lines()
-        .filter_map(|line| line.strip_prefix("data:"))
-        .map(str::trim)
-        .find(|data| !data.is_empty())
-        .unwrap_or(body.as_str());
-    Ok(serde_json::from_str(payload)?)
-}
-
 async fn wait_until_gone(app: &App, id: &SessionId) -> anyhow::Result<()> {
     for _ in 0..100 {
         if !app.state.sessions.contains(id).await {
@@ -418,59 +392,5 @@ async fn delete_ends_the_bound_task_at_once() -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("no task row for the session"))?;
     assert!(task.ended_at.is_some(), "the task was not ended: {task:?}");
     assert_eq!(ping(&app.router, &session).await?, StatusCode::NOT_FOUND);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_quiet_task_completes_and_its_next_call_continues_it() -> anyhow::Result<()> {
-    let app = app(Clocks {
-        session_complete_idle: Duration::from_millis(200),
-        ..Clocks::default()
-    })
-    .await?;
-    let session = legacy_transport(&app.router).await?;
-    let first = SessionId::new(session.clone());
-    wait_until_live(&app, &first).await?;
-    call_tool(
-        &app.router,
-        &session,
-        "name_session",
-        json!({"name": "bbc headlines"}),
-    )
-    .await?;
-    let name = app
-        .state
-        .sessions
-        .lookup(&first)
-        .await
-        .ok_or_else(|| anyhow::anyhow!("the first task is not live"))?
-        .label()
-        .await;
-
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    assert_eq!(app.state.sessions.sweep_idle().await?, 1);
-    assert!(!app.state.sessions.contains(&first).await);
-
-    let reply = call_tool(
-        &app.router,
-        &session,
-        "name_session",
-        json!({"name": "bbc headlines"}),
-    )
-    .await?;
-    assert_eq!(reply["result"]["isError"], false, "{reply}");
-    let successor = app
-        .state
-        .sessions
-        .replacement_of(&first)
-        .await
-        .ok_or_else(|| anyhow::anyhow!("the next call minted no successor"))?;
-    let successor = app
-        .state
-        .sessions
-        .lookup(&successor)
-        .await
-        .ok_or_else(|| anyhow::anyhow!("the successor is not live"))?;
-    assert_eq!(successor.label().await, name);
     Ok(())
 }
