@@ -48,6 +48,7 @@ pub(crate) enum Handler {
     Browser(BrowserAction),
     DescribeTask,
     AnnotatedScreenshot,
+    ReadOutput,
     RunSkill,
     RequestHelp,
     AwaitHelp,
@@ -293,6 +294,14 @@ pub(crate) const METHODS: &[Method] = &[
         writes: true,
     },
     Method {
+        name: "neo.readOutput",
+        description: "({ outputId, part?, offset?, limit?, encoding? }) → a saved chunk. For large text use return Buffer.from(text), then in another run in this task use return await neo.readOutput({ outputId, part, encoding: 'text' }). Omit part to list output.parts. Follow nextOffset in bytes until null (limit defaults to 16384, clamped to 4–65536). Text returns text, base64 returns data, image returns an image Buffer (up to 4 MiB, no offset or limit). Outputs expire after 24 hours. Sensitive runs do not save bytes.",
+        tool: "read_output",
+        gate: None,
+        handler: Handler::ReadOutput,
+        writes: false,
+    },
+    Method {
         name: "neo.recentHistory",
         description: "({ maxResults? }) → { entries }. Read recent browsing history.",
         tool: "history",
@@ -348,6 +357,7 @@ impl Handler {
                 HostArgs::PageField("page")
             }
             Self::DescribeTask
+            | Self::ReadOutput
             | Self::AwaitHelp
             | Self::SaveSkill
             | Self::MarkSkillRun

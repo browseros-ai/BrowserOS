@@ -443,15 +443,23 @@ fn settle(json: &str, bridge: &Bridge, blobs: &mut Vec<ResultBlob>) -> ScriptOut
                     *blobs = kept;
                     ScriptOutcome::Returned(value)
                 }
-                Err(size) => ScriptOutcome::Failed(OperationError::script(
-                    ErrorCode::RESULT_TOO_LARGE,
-                    format_args!(
-                        "the script returned {size} bytes of JSON; a run returns at most {} KiB, so return \
-                     less (a summary, or the fields you need). Bytes (a Buffer) over the limit come \
-                     back as blobs the host reads, so return large text as Buffer.from(text)",
-                        Defaults::MAX_RESULT_BYTES / 1024
-                    ),
-                )),
+                Err(size) => {
+                    let advice = "Bytes (a Buffer) over the limit come back as blobs the host reads, so return large text as Buffer.from(text)";
+                    #[cfg(feature = "hosted-run")]
+                    let advice = if bridge.offers_host_method("neo.readOutput") {
+                        "For large text in a non-sensitive run, return Buffer.from(text). In the next run, use the returned outputId and part with await neo.readOutput({ outputId, part, encoding: 'text' }) and follow nextOffset."
+                    } else {
+                        advice
+                    };
+                    ScriptOutcome::Failed(OperationError::script(
+                        ErrorCode::RESULT_TOO_LARGE,
+                        format_args!(
+                            "the script returned {size} bytes of JSON; a run returns at most {} KiB, so return \
+                             less (a summary, or the fields you need). {advice}",
+                            Defaults::MAX_RESULT_BYTES / 1024
+                        ),
+                    ))
+                }
             }
         }
         Ok(Settled::Ok(value)) => ScriptOutcome::Returned(value),

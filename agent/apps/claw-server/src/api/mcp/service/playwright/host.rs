@@ -29,7 +29,7 @@ use crate::{
         flow::compose::Mode,
         help::HelpWaitOutcome,
         neo::{
-            RunCall, RunOperation, RunStatus, TaskKey,
+            RunCall, RunOperation, RunOutputs, RunStatus, TaskKey,
             methods::{self, Gate, Handler, Method},
         },
     },
@@ -60,6 +60,7 @@ pub(super) struct RunHost {
     started: StartedSession,
     family: TaskKey,
     pub(super) events: RunEvents,
+    pub(super) outputs: RunOutputs,
     cancel: CancellationToken,
     steps: Mutex<BTreeMap<String, RunOperation>>,
     sensitive: AtomicBool,
@@ -76,6 +77,7 @@ impl RunHost {
     ) -> Self {
         Self {
             events: RunEvents::new(actions.clone(), started.clone(), started_at),
+            outputs: RunOutputs::new(actions.output_files.begin_call()),
             actions,
             started: started.clone(),
             family: TaskKey::for_session(started.session.convo_id()),
@@ -145,6 +147,7 @@ impl RunHost {
                 })?;
                 return Ok(Value::Bool(true));
             }
+            Handler::ReadOutput => return self.outputs.read(input).await,
             Handler::RunSkill => {
                 let result = for_task()
                     .run_skill(

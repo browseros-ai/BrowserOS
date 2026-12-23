@@ -433,6 +433,16 @@ impl OutputStore {
     /// Publishes only calls that produced stored content. `result.json` retains the primary
     /// typed result; a large run may have written its complete value there before clipping.
     pub async fn finish(&self, primary: &Value) -> io::Result<Option<OutputReference>> {
+        self.publish(Some(primary)).await
+    }
+
+    /// A host that only spills byte values has no primary file. Keep the
+    /// surrounding script value out of storage and publish the parts alone.
+    pub async fn finish_parts(&self) -> io::Result<Option<OutputReference>> {
+        self.publish(None).await
+    }
+
+    async fn publish(&self, primary: Option<&Value>) -> io::Result<Option<OutputReference>> {
         let (empty, has_primary, incomplete) = {
             let collected = self.collected.lock().await;
             if let Some(output) = &collected.published {
@@ -455,12 +465,15 @@ impl OutputStore {
         }
         let mut warnings = Vec::new();
         if self.collected.lock().await.incomplete {
-            warnings.push(
+            let warning = if primary.is_some() {
                 "Some output parts could not be retained; use read_output for the available parts."
-                    .to_string(),
-            );
+            } else {
+                "Some output parts could not be retained."
+            };
+            warnings.push(warning.to_owned());
         }
         if !has_primary
+            && let Some(primary) = primary
             && let Err(error) = self
                 .write_part("result", "json", &serde_json::to_vec(primary)?)
                 .await
