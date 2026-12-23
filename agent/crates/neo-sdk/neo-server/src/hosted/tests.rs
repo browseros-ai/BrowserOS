@@ -1453,7 +1453,7 @@ async fn task_callbacks_keep_hosts_without_name_support() -> Result<(), Box<dyn 
     struct LegacyHost(AtomicUsize);
 
     impl HostHandler for LegacyHost {
-        fn task_family(&self) -> &str {
+        fn task_family(&self) -> &'static str {
             "test"
         }
 
@@ -1483,7 +1483,7 @@ async fn task_callbacks_keep_hosts_without_name_support() -> Result<(), Box<dyn 
             Some("test"),
             Value::Null,
             WithheldFeatures::none(),
-            host.clone(),
+            Arc::<LegacyHost>::clone(&host),
         )
         .await?;
     assert_eq!(host.0.load(Ordering::Relaxed), 2);
