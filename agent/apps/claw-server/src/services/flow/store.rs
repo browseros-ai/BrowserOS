@@ -103,6 +103,7 @@ pub struct FlowMeta {
 pub struct FlowStep {
     pub n: u32,
     pub commit: bool,
+    pub confirm: bool,
     pub src: String,
 }
 
@@ -113,6 +114,25 @@ pub struct FlowDoc {
 }
 
 impl FlowDoc {
+    #[must_use]
+    pub fn playwright_write(&self) -> bool {
+        self.meta.dialect == Dialect::Playwright && self.meta.effects == Effects::Write
+    }
+
+    /// Old Playwright files have no confirm marker. Keep them for a full rewrite,
+    /// just as we keep a file saved for the other engine.
+    #[must_use]
+    pub fn needs_rewrite(&self, dialect: Dialect) -> bool {
+        self.meta.dialect != dialect || (self.playwright_write() && !self.has_write_steps())
+    }
+
+    #[must_use]
+    pub fn has_write_steps(&self) -> bool {
+        matches!(self.steps.as_slice(), [prep @ .., write, confirm]
+            if prep.iter().all(|step| !step.commit && !step.confirm)
+                && write.commit && !write.confirm && confirm.confirm && !confirm.commit)
+    }
+
     #[must_use]
     pub fn commit_step(&self) -> Option<u32> {
         self.steps
@@ -208,7 +228,13 @@ pub fn render(doc: &FlowDoc) -> String {
     }
     out.push_str("---\n");
     for step in &doc.steps {
-        let marker = if step.commit { " (commit)" } else { "" };
+        let marker = if step.commit {
+            " (commit)"
+        } else if step.confirm {
+            " (confirm)"
+        } else {
+            ""
+        };
         let fence = fence_for(&step.src);
         out.push_str(&format!(
             "\n### step {}{marker}\n\n{fence}js\n{}\n{fence}\n",
@@ -234,7 +260,7 @@ pub fn parse(content: &str) -> Result<FlowDoc, String> {
     let mut heading = String::new();
     let mut code = String::new();
     let (mut in_meta, mut in_heading, mut in_js) = (false, false, false);
-    let mut current: Option<(u32, bool)> = None;
+    let mut current: Option<(u32, bool, bool)> = None;
     let mut steps = Vec::new();
     for event in parser {
         match event {
@@ -256,9 +282,10 @@ pub fn parse(content: &str) -> Result<FlowDoc, String> {
             }
             Event::End(TagEnd::CodeBlock) if in_js => {
                 in_js = false;
-                if let Some((n, commit)) = current.take() {
+                if let Some((n, commit, confirm)) = current.take() {
                     steps.push(FlowStep {
                         n,
+                        confirm,
                         commit,
                         src: code.trim().to_string(),
                     });
@@ -282,13 +309,13 @@ pub fn parse(content: &str) -> Result<FlowDoc, String> {
     Ok(FlowDoc { meta, steps })
 }
 
-fn parse_step_heading(text: &str) -> Option<(u32, bool)> {
+fn parse_step_heading(text: &str) -> Option<(u32, bool, bool)> {
     let rest = text.trim().strip_prefix("step ")?;
     let (number, tail) = rest
         .split_once(char::is_whitespace)
         .map_or((rest, ""), |(number, tail)| (number, tail));
     let n = number.parse().ok()?;
-    Some((n, tail.trim() == "(commit)"))
+    Some((n, tail.trim() == "(commit)", tail.trim() == "(confirm)"))
 }
 
 pub fn read(skill_dir: &Path) -> io::Result<Option<FlowDoc>> {
@@ -349,11 +376,13 @@ mod tests {
             steps: vec![
                 FlowStep {
                     n: 1,
+                    confirm: false,
                     commit: false,
                     src: "async ({ browser, inputs, state }) => {\n  state.page = await browser.open(`http://x/s?k=${inputs.query}`)\n}".to_string(),
                 },
                 FlowStep {
                     n: 2,
+                    confirm: false,
                     commit: true,
                     src: "async ({ state }) => {\n```\n  await state.page.click(state.ref)\n}"
                         .to_string(),

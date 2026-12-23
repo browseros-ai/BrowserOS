@@ -31,6 +31,7 @@ use crate::{
 };
 
 pub(super) struct FlowRun {
+    confirm: bool,
     barrier: Arc<WriteBarrier>,
     replay: Option<OnceLock<TabId>>,
     // Only a live replay saves the agent a page read. Join concurrent results
@@ -42,6 +43,7 @@ impl FlowRun {
     pub(super) fn new(mode: Mode, barrier: Arc<WriteBarrier>) -> Self {
         Self {
             barrier,
+            confirm: mode == Mode::Confirm,
             replay: (mode == Mode::Triage).then(OnceLock::new),
             reads: (mode == Mode::Live).then(Mutex::default),
         }
@@ -366,6 +368,10 @@ impl HostHandler for RunHost {
             return;
         }
         self.events.opened(&self.started.session, tab);
+    }
+
+    fn read_only(&self) -> bool {
+        self.flow.as_ref().is_some_and(|flow| flow.confirm)
     }
 
     fn write_barrier(&self) -> Option<Arc<WriteBarrier>> {

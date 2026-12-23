@@ -11,6 +11,7 @@ use super::{
 use regex::Regex;
 use serde_json::{Map, Value};
 use std::{
+    collections::BTreeSet,
     sync::LazyLock,
     time::{Duration, Instant},
 };
@@ -147,6 +148,12 @@ pub fn static_check(doc: &FlowDoc, labels: &[String]) -> Result<(), Failure> {
                     .to_string(),
             );
         }
+    }
+    if doc.playwright_write() && !doc.has_write_steps() {
+        return fail(doc.commit_step(), "only a final confirm: true step may follow commit: true. Use commit(locator, { identifiedBy }) for the write.".into());
+    }
+    if doc.meta.effects == Effects::Read && doc.steps.iter().any(|step| step.confirm) {
+        return fail(None, "only a write flow has a confirm step".into());
     }
     if doc.meta.examples.len() < MIN_EXAMPLES {
         return fail(
@@ -359,6 +366,7 @@ pub async fn verify(
         }
     }
     let mut durations = Vec::new();
+    let mut identities = BTreeSet::new();
     for (index, example) in doc.meta.examples.iter().enumerate() {
         let gate = if index == 0 {
             Gate::Replay
@@ -366,20 +374,46 @@ pub async fn verify(
             Gate::Variety
         };
         let run_started = Instant::now();
-        let outcome = exec.exec(doc, &example.input, Mode::Verify, None).await;
-        let elapsed = run_started.elapsed();
         let with_example = |mut failure: Failure| {
             failure.example = Some(example.input.clone());
             failure
         };
+        if doc.playwright_write() {
+            super::write::records(exec, doc, &example.input)
+                .await
+                .map_err(|message| {
+                    with_example(Failure::new(
+                        gate,
+                        doc.steps.last().map(|step| step.n),
+                        message,
+                    ))
+                })?;
+        }
+        let outcome = exec.exec(doc, &example.input, Mode::Verify, None).await;
+        let elapsed = run_started.elapsed();
         match outcome {
             Outcome::Done { output, .. } if doc.meta.effects == Effects::Read => {
                 check_output(doc, &output)
                     .map_err(|message| with_example(Failure::new(gate, None, message)))?;
             }
+            Outcome::VerifiedToCommit { dry, .. } if doc.playwright_write() => {
+                let identity =
+                    serde_json::from_value::<BTreeSet<String>>(dry["identifiedBy"].clone())
+                        .ok()
+                        .filter(|items| !items.is_empty() && !items.contains(""))
+                        .ok_or_else(|| {
+                            with_example(Failure::new(
+                                gate,
+                                doc.commit_step(),
+                                "use commit(locator, { identifiedBy }) with the item's name",
+                            ))
+                        })?;
+                identities.insert(identity);
+            }
             Outcome::VerifiedToCommit { .. } if doc.meta.effects == Effects::Write => {}
             Outcome::NeedsAgent(handover)
-                if index > 0
+                if !doc.playwright_write()
+                    && index > 0
                     && example.expect == "either"
                     && matches!(
                         handover.kind.as_str(),
@@ -427,6 +461,13 @@ pub async fn verify(
                 ),
             ));
         }
+    }
+    if doc.playwright_write() && !doc.meta.inputs.is_empty() && identities.len() < 2 {
+        return Err(Failure::new(
+            Gate::Variety,
+            doc.commit_step(),
+            "identifiedBy must vary across examples. Use the item's identity from inputs.",
+        ));
     }
     durations.sort_unstable();
     Ok(Pass {
@@ -484,6 +525,7 @@ mod tests {
                 .enumerate()
                 .map(|(index, (src, commit))| FlowStep {
                     n: u32::try_from(index + 1).unwrap_or(1),
+                    confirm: false,
                     commit,
                     src: src.to_string(),
                 })
@@ -527,10 +569,14 @@ mod tests {
     #[test]
     fn playwright_uses_the_supplied_page_and_locators() {
         let open = "async ({ page, inputs }) => { await page.goto(inputs.query) }";
-        let write = "async ({ page }) => {\n await page.waitForSelector('button')\n await page.getByRole('button').click() }";
-        let mut flow = doc(Effects::Write, vec![(open, false), (write, true)]);
+        let write = "async ({ page, commit, inputs }) => commit(page.getByRole('button'), { identifiedBy: [inputs.query] })";
+        let mut flow = doc(
+            Effects::Write,
+            vec![(open, false), (write, true), ("async () => []", false)],
+        );
+        flow.steps[2].confirm = true;
         flow.meta.dialect = Dialect::Playwright;
-        assert_eq!(static_check(&flow, &labels(2)), Ok(()));
+        assert_eq!(static_check(&flow, &labels(3)), Ok(()));
         for (bad, message) in [
             ("await page.waitForTimeout(1001)", "fixed pause"),
             ("setTimeout(() => {}, 4000)", "fixed pause"),
@@ -539,7 +585,7 @@ mod tests {
             ("page.locator('.css-x1234')", "generated CSS"),
         ] {
             flow.steps[1].src = format!("async ({{ page }}) => {{ {bad} }}");
-            assert!(static_message(&flow, 2).contains(message), "{bad}");
+            assert!(static_message(&flow, 3).contains(message), "{bad}");
         }
     }
 
@@ -663,6 +709,7 @@ mod tests {
 
     fn done(price: Value) -> Outcome {
         Outcome::Done {
+            confirmed_by: vec![],
             output: json!({ "price": price }),
             done: json!([]),
             duration_ms: Some(500),

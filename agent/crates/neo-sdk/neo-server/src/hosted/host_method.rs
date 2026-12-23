@@ -35,6 +35,12 @@ pub trait HostHandler: Send + Sync + 'static {
     /// The immutable root task id of the session, independent of any script task selection.
     fn task_family(&self) -> &str;
 
+    /// Restrict this invocation to SDK reads and opening, navigating over HTTP(S) and
+    /// closing its own new tabs. Selected by the embedder before the script starts.
+    fn read_only(&self) -> bool {
+        false
+    }
+
     /// Optional write barrier for this invocation only. Install a fresh one per run.
     fn write_barrier(&self) -> Option<Arc<WriteBarrier>> {
         None
@@ -106,7 +112,12 @@ impl HostBinding {
     }
 
     pub(crate) fn install(self, run: &RunCtx) {
-        if let Some(barrier) = self.handler.write_barrier() {
+        let barrier = self.handler.write_barrier();
+        if run.access().is_some() {
+            // The barrier distinguishes embedded reads from ordinary MCP reads, even
+            // when the host does not need to inspect the first refused operation.
+            run.install_write_barrier(barrier.unwrap_or_default());
+        } else if let Some(barrier) = barrier {
             run.install_write_barrier(barrier);
         }
         let _ = run.slot::<OnceLock<Self>>().set(self);
@@ -200,7 +211,7 @@ impl Method for Callback {
                 "this run has no host handler",
             ))
         })?;
-        if !host.handler.allows_method(self.method.name) {
+        if op.run().access().is_some() || !host.handler.allows_method(self.method.name) {
             return Err(LeafError::definite(OperationError::host(
                 ErrorCode::METHOD_UNAVAILABLE,
                 "this run does not offer that host method",

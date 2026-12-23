@@ -311,12 +311,13 @@ impl SkillService {
         let doc = store::read(&self.skill_dir(name)).ok().flatten();
         // The other dialect cannot run or patch this file. Keep the flow and row intact
         // so a rollback and re-enable never cost another rewrite.
-        match (
-            self.playwright_guidance,
-            doc.as_ref().map(|doc| doc.meta.dialect),
-        ) {
-            (true, Some(Dialect::Catalog)) => return self.rerender(name, SkillMd::Rewrite).await,
-            (false, Some(Dialect::Playwright)) => return self.rerender(name, SkillMd::Plain).await,
+        match (self.playwright_guidance, doc.as_ref()) {
+            (true, Some(doc)) if doc.needs_rewrite(Dialect::Playwright) => {
+                return self.rerender(name, SkillMd::Rewrite).await;
+            }
+            (false, Some(doc)) if doc.needs_rewrite(Dialect::Catalog) => {
+                return self.rerender(name, SkillMd::Plain).await;
+            }
             (true, None) if status == FlowStatus::Broken => return Ok(()),
             _ if status == FlowStatus::Broken => return self.rerender(name, SkillMd::Repair).await,
             _ => {}

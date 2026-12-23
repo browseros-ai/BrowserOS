@@ -6,8 +6,8 @@ use std::{fmt, mem};
 
 use browseros_core::{NativeCapabilities, TabId, WithheldFeatures};
 use neo_trace::{
-    BlobId, KeptFile, OperationFilter, OperationId, OperationRow, PageState, ReplayRun, RunId,
-    TaskId,
+    BlobId, KeptFile, OperationFilter, OperationId, OperationRow, PageState, ReplayRun, RunAccess,
+    RunId, TaskId,
 };
 use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool};
 use serde_json::Value;
@@ -187,7 +187,7 @@ impl EmbeddedEngine {
         host: Option<Arc<dyn HostHandler>>,
     ) -> Result<EmbeddedReply, HostedError> {
         self.ensure_running()?;
-        let binding = if let Some(handler) = host {
+        let mut binding = if let Some(handler) = host {
             let root = TaskId::parse(handler.task_family()).map_err(HostedError::from_error)?;
             Some(HostBinding {
                 handler,
@@ -200,7 +200,17 @@ impl EmbeddedEngine {
         let pictures = self.runtime.stack.pictures.start();
         let id = pictures.id();
         let stack = Arc::clone(&self.runtime.stack);
-        let meta = RunMeta::embedded(task, host_data, withheld, target);
+        let mut meta = RunMeta::embedded(task, host_data, withheld, target);
+        if let Some(host) = &mut binding
+            && host.handler.read_only()
+        {
+            // Use the same admission and tracing as a read-only MCP call. Never
+            // expose application callbacks, including ones labelled as reads.
+            host.methods = Arc::from([]);
+            if let Ok(meta) = &mut meta {
+                meta.access = Some(RunAccess::Read);
+            }
+        }
         let waiter = self.runtime.handle().spawn(async move {
             let reply =
                 mcp::run_tool(&stack.service, Some(arguments), meta, Some((id, binding))).await;

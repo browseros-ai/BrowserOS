@@ -240,6 +240,7 @@ fn two_step_flow() -> flow::store::FlowDoc {
         steps: (1..=2)
             .map(|n| FlowStep {
                 n,
+                confirm: false,
                 commit: false,
                 src: "async () => {}".to_string(),
             })

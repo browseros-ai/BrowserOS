@@ -599,7 +599,15 @@ impl Dispatcher {
             #[cfg(feature = "hosted-run")]
             run.check_write_barrier(&spec)?;
             if run.access().is_some() {
-                read_only_admission(run, &spec, &input, decoded.target().as_ref(), &self.tabs)?;
+                let allowed =
+                    read_only_admission(run, &spec, &input, decoded.target().as_ref(), &self.tabs);
+                #[cfg(feature = "hosted-run")]
+                if allowed.is_err()
+                    && let Some(barrier) = run.read_barrier()
+                {
+                    barrier.record_refusal(&spec);
+                }
+                allowed?;
             }
             Ok(decoded)
         });
@@ -1348,6 +1356,15 @@ fn read_only_admission(
             .and_then(Value::as_str)
             .and_then(navigation_scheme::navigation_scheme)
             .is_some_and(|scheme| matches!(scheme.as_str(), "http" | "https"));
+        // Embedded readers must prove this invocation opened the tab. A lazy
+        // default, a popup and another run's task tab cannot establish that.
+        #[cfg(feature = "hosted-run")]
+        if run.read_barrier().is_some() && !tab.is_some_and(|tab| run.opened_it(tab)) {
+            return Err(OperationError::script(
+                ErrorCode::READ_ONLY_RUN,
+                "a read-only embedded run may navigate only a tab it opened itself",
+            ));
+        }
         // adoptable reads origin and holder together. Early naming proves this run's new tab
         // before readiness updates its origin or holder; without that evidence it would look
         // like the owner's during a concurrent open. Restored task-held Found tabs also pass.

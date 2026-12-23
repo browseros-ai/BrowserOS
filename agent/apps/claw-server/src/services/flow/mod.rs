@@ -11,6 +11,7 @@ pub mod store;
 pub mod switch;
 pub mod triage;
 pub mod verify;
+pub mod write;
 
 /// Write flows run with the agent until the user says otherwise for that click (see `consent`).
 pub const WRITES_ALLOWED_BY_DEFAULT: bool = false;
@@ -30,6 +31,12 @@ pub trait FlowExec: Send + Sync {
         browseros_mcp::RunPolicy::default()
     }
 
+    /// Stop polling when the parent dispatch ends or the owner takes over.
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+
+    /// Mode::Confirm runs only the final record reader, under SDK read access.
     fn exec<'a>(
         &'a self,
         doc: &'a FlowDoc,
