@@ -229,7 +229,7 @@ impl AppState {
         let analytics = Arc::new(
             AnalyticsService::new(&config.browserclaw_dir, config.mode)
                 .await?
-                .with_playwright_run(config.serves_playwright_run()),
+                .with_playwright_run(config.mode.is_desktop()),
         );
         let analytics_sink: Arc<dyn AnalyticsSink> = analytics.clone();
         // Shares the analytics install id, so a failure report and a product event are
@@ -279,7 +279,6 @@ impl AppState {
                 harness.clone(),
                 config.browserclaw_dir.join("skills"),
             )
-            .with_playwright_run(config.serves_playwright_run())
             .with_analytics(analytics_sink.clone()),
         );
         if !config.mode.is_hosted()
@@ -369,7 +368,8 @@ impl AppState {
         let captcha = crate::services::captcha::CaptchaService::from_env(config.mode);
         let help = Arc::new(crate::services::help::HelpRegistry::new(HELP_MAX_WAIT));
         let takeovers = config
-            .serves_playwright_run()
+            .mode
+            .is_desktop()
             .then(|| register_takeovers(&sessions, help.clone()));
         let page_hold = PageHoldService::new(
             config.behavior.working_overlay,

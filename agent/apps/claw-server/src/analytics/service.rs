@@ -148,7 +148,7 @@ impl AnalyticsService {
         })
     }
 
-    /// Adds `playwright_run: true` to product events when startup enables the rollout.
+    /// Adds `playwright_run: true` to product events on desktop.
     #[must_use]
     pub fn with_playwright_run(mut self, enabled: bool) -> Self {
         self.report_playwright_run = enabled;

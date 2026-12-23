@@ -1342,10 +1342,7 @@ impl DesktopHarness {
                 asserted: false,
             },
             mode: ServerMode::Desktop,
-            behavior: Behavior {
-                playwright_run: true,
-                ..Behavior::defaults(ServerMode::Desktop)
-            },
+            behavior: Behavior::defaults(ServerMode::Desktop),
             behavior_ignored: Vec::new(),
         };
         let mut state = AppState::new_with_home(Arc::new(config), dir.path().join("home")).await?;

@@ -110,7 +110,6 @@ mod tests {
             ServerMode::Desktop,
             Behavior {
                 tab_grouping: grouping,
-                playwright_run: true,
                 ..Behavior::default()
             },
         )

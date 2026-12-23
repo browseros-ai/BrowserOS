@@ -371,10 +371,7 @@ async fn sdk_input_uses_the_desktop_overlay_preference() -> anyhow::Result<()> {
         "act",
         json!({ "page": 1, "kind": "click", "ref": "e1" }),
         ServerMode::Desktop,
-        Behavior {
-            playwright_run: true,
-            ..Behavior::defaults(ServerMode::Desktop)
-        },
+        Behavior::defaults(ServerMode::Desktop),
     )
     .await?;
     assert!(call.state.page_hold.enabled());

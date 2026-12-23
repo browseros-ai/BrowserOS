@@ -190,22 +190,20 @@ impl PageDriver {
     async fn run(&self, tool: &ToolDef, args: Value) -> Result<(), ActError> {
         // The SDK admits Pursue once. A person can take over while the
         // decisions worker is answering, or between focusing and clicking.
-        if self.state.config.serves_playwright_run() {
-            let page = PageId(self.page);
-            self.state
-                .page_hold
-                .drain_overlay_events(&self.session, &page)
-                .await;
-            let tab = self
-                .session
-                .pages
-                .get_tab_id(page)
-                .await
-                .ok_or(ActError::NotSent("the page is no longer open"))?;
-            if self.state.neo.owner_has_control(tab) {
-                self.cancel.cancel();
-                return Err(ActError::NotSent(PERSON_TOOK_OVER));
-            }
+        let page = PageId(self.page);
+        self.state
+            .page_hold
+            .drain_overlay_events(&self.session, &page)
+            .await;
+        let tab = self
+            .session
+            .pages
+            .get_tab_id(page)
+            .await
+            .ok_or(ActError::NotSent("the page is no longer open"))?;
+        if self.state.neo.owner_has_control(tab) {
+            self.cancel.cancel();
+            return Err(ActError::NotSent(PERSON_TOOK_OVER));
         }
         if self.stopped() {
             return Err(ActError::NotSent("the run was stopped"));
@@ -213,13 +211,9 @@ impl PageDriver {
         let call = self.call_to(tool, args);
         // The SDK can drop its handler mid-action. Let the cancelled dispatch finish
         // its observers and release the session registration even after that drop.
-        let (stage, result) = if self.state.config.serves_playwright_run() {
-            tokio::spawn(dispatch_with_stage(call))
-                .await
-                .map_err(|error| ActError::Unreachable(error.to_string()))?
-        } else {
-            dispatch_with_stage(call).await
-        };
+        let (stage, result) = tokio::spawn(dispatch_with_stage(call))
+            .await
+            .map_err(|error| ActError::Unreachable(error.to_string()))?;
         action_result(stage, result)
     }
 
@@ -446,42 +440,6 @@ fn covered_or_gone(reason: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // legacy-desktop-surface: catalog Pursue gets takeover notices from the dispatch guard.
-    #[tokio::test]
-    async fn a_takeover_before_dispatch_does_not_count_as_an_attempt() -> anyhow::Result<()> {
-        use crate::api::mcp::test_support::tool_call_with_behavior;
-        use crate::config::{Behavior, ServerMode};
-        use crate::services::page_hold::HoldPhase;
-        use browseros_core::overlay::{OverlayEvent, Via};
-
-        let call = tool_call_with_behavior(
-            "act",
-            json!({ "page": 4, "kind": "click", "ref": "e1" }),
-            ServerMode::Desktop,
-            Behavior {
-                working_overlay: true,
-                playwright_run: false,
-                ..Behavior::defaults(ServerMode::Desktop)
-            },
-        )
-        .await?;
-        call.state
-            .page_hold
-            .seed(PageId(4), &call.session_id, HoldPhase::Between, &[])
-            .await;
-        call.state
-            .page_hold
-            .handle_event(&PageId(4), OverlayEvent::TakeOver { via: Via::Esc })
-            .await;
-
-        let (stage, result) = dispatch_with_stage(call).await;
-        assert_eq!(
-            action_result(stage, result),
-            Err(ActError::NotSent("a person took over the page"))
-        );
-        Ok(())
-    }
 
     #[test]
     fn an_error_after_dispatch_never_proves_the_action_was_not_sent() {

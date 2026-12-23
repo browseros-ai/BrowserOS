@@ -322,11 +322,6 @@ const EFFECTS: &[NamedToolEffect] = &[
 // auto-distill. Re-add a NamedToolObserver for `distill::distill` to re-enable.
 const OBSERVERS: &[NamedToolObserver] = &[
     NamedToolObserver {
-        // Reads the script before anything is redacted; writes only a local file.
-        name: "journal",
-        run: observers::journal::apply,
-    },
-    NamedToolObserver {
         name: "audit",
         run: observers::audit::apply,
     },
@@ -1516,93 +1511,6 @@ mod tests {
         Ok(())
     }
 
-    /// Choosing a browser profile comes with ultrafast. When the plan no longer has it, a task
-    /// bound to another profile stops on its next call instead of running in Default, its
-    /// profile tools are refused, and the binding stays for when ultrafast comes back.
-    // legacy-desktop-surface: Hosted catalog calls retain profile choice on every plan.
-    #[tokio::test]
-    async fn a_task_bound_to_a_profile_stops_when_the_plan_drops_profile_choice()
-    -> anyhow::Result<()> {
-        use crate::api::mcp::{
-            service::capture_view,
-            test_support::{ProfileConnection, tool_call},
-        };
-        let transport = ProfileConnection::new();
-        let browser = crate::api::mcp::test_support::current_session(transport.clone());
-        browser.pages.list().await?;
-        let mut call = tool_call("tabs", json!({"action":"list"})).await?;
-        call.state.ultrafast.set(true);
-        let binding = call
-            .state
-            .targets
-            .set(
-                &call.session_id,
-                ProfileConnection::binding("eng", 1, 1).intent,
-            )
-            .await?;
-        call.browser_session = Some(browser.clone());
-        call.view =
-            Some(capture_view(&call.state, browser.clone(), Some(binding.clone()), false).await);
-        let DispatchExecution::Completed(outcome) = execute_with_cancellation(&call).await else {
-            anyhow::bail!("unexpected cancellation")
-        };
-        assert!(
-            !outcome.result.is_error,
-            "{:?}",
-            dispatch_error_text(&outcome.result)
-        );
-
-        // The plan ends: the next call stops, says why, and sends no profile CDP.
-        call.state.ultrafast.set(false);
-        let profiles_sent = || {
-            transport
-                .calls
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .iter()
-                .filter(|(method, _)| method == "Browser.getProfiles")
-                .count()
-        };
-        let before = profiles_sent();
-        call.view =
-            Some(capture_view(&call.state, browser.clone(), Some(binding.clone()), false).await);
-        let DispatchExecution::Completed(outcome) = execute_with_cancellation(&call).await else {
-            anyhow::bail!("unexpected cancellation")
-        };
-        assert!(outcome.result.is_error);
-        let text = dispatch_error_text(&outcome.result).unwrap_or_default();
-        assert!(
-            text.contains("plan_feature_unavailable: choosing a browser profile is part of ultrafast, which is off on this computer. This task was set to the eng profile, so it stopped instead of switching accounts"),
-            "{text}"
-        );
-        assert_eq!(profiles_sent(), before);
-
-        // Management is refused too, so the agent cannot pick another profile on Free.
-        call.tool_index = call
-            .catalog
-            .iter()
-            .position(|tool| tool.name == "browser_profiles")
-            .ok_or_else(|| anyhow::anyhow!("browser_profiles missing"))?;
-        call.raw_args = json!({"action":"list"});
-        call.view =
-            Some(capture_view(&call.state, browser.clone(), Some(binding.clone()), true).await);
-        let DispatchExecution::Completed(outcome) = execute_with_cancellation(&call).await else {
-            anyhow::bail!("unexpected cancellation")
-        };
-        assert!(outcome.result.is_error);
-        assert!(
-            dispatch_error_text(&outcome.result)
-                .is_some_and(|text| text.contains("plan_feature_unavailable")),
-            "{:?}",
-            dispatch_error_text(&outcome.result)
-        );
-        assert_eq!(
-            call.state.targets.get(&call.session_id).await,
-            Some(binding)
-        );
-        Ok(())
-    }
-
     #[tokio::test]
     async fn stale_binding_blocks_execution_while_management_recovers() -> anyhow::Result<()> {
         use crate::api::mcp::test_support::{ProfileConnection, hosted_tool_call};
@@ -2279,73 +2187,6 @@ mod tests {
         Ok(())
     }
 
-    // legacy-desktop-surface: playwright::terminal_audit_counts_the_final_wire_content_once covers both modes.
-    #[tokio::test]
-    async fn terminal_audit_counts_the_final_wire_content_once() -> anyhow::Result<()> {
-        let call =
-            crate::api::mcp::test_support::tool_call("tabs", json!({ "action": "list" })).await?;
-        let initial = ToolResult::text("initial", Some(json!({ "internal": true })));
-        let final_result = run_effects(
-            ToolEffectContext {
-                call: &call,
-                result: &initial,
-                cancelled: false,
-                duration_ms: 1,
-            },
-            &[
-                NamedToolEffect {
-                    name: "replace",
-                    run: replacement_effect,
-                },
-                NamedToolEffect {
-                    name: "session-naming",
-                    run: effects::session_naming::apply,
-                },
-            ],
-        )
-        .await;
-        run_observers(
-            ToolObserverContext {
-                call: &call,
-                result: &final_result,
-                cancelled: false,
-                duration_ms: 1,
-            },
-            &[NamedToolObserver {
-                name: "audit",
-                run: observers::audit::apply,
-            }],
-        )
-        .await;
-        call.state
-            .audit_worker
-            .flush_session(call.session_id.as_str())
-            .await?;
-        let wire = wire_result(final_result.clone(), true);
-        assert_eq!(wire.content.len(), 2);
-        assert_eq!(wire.structured_content, final_result.structured_content);
-
-        let row = call
-            .state
-            .audit_log
-            .list_dispatches(ListDispatchesQuery::default())
-            .await?
-            .rows
-            .into_iter()
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("dispatch missing"))?;
-        assert_eq!(row.token_estimator_version, TOKEN_ESTIMATOR_VERSION);
-        assert_eq!(
-            row.tool_input_token_estimate,
-            estimate_tool_input_tokens(call.tool().name, &call.raw_args)
-        );
-        assert_eq!(
-            row.tool_output_token_estimate,
-            estimate_tool_output_tokens(&wire.content)
-        );
-        Ok(())
-    }
-
     #[tokio::test]
     async fn guard_rejection_skips_effects() -> anyhow::Result<()> {
         EFFECT_CALLS.store(0, Ordering::SeqCst);
@@ -2562,7 +2403,7 @@ mod tests {
                 .iter()
                 .map(|observer| observer.name)
                 .collect::<Vec<_>>(),
-            ["journal", "audit", "run_failure"]
+            ["audit", "run_failure"]
         );
     }
 
@@ -2757,6 +2598,5 @@ mod tests {
         Ok(())
     }
 
-    mod legacy_desktop;
     mod playwright;
 }

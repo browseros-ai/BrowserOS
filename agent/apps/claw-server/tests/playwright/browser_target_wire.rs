@@ -9,10 +9,7 @@ async fn desktop_targeting_tools_are_unlisted_and_refused_without_starting_a_tas
 -> anyhow::Result<()> {
     let peer = HttpPeer::start_configured(|config| {
         config.mode = ServerMode::Desktop;
-        config.behavior = Behavior {
-            playwright_run: true,
-            ..Behavior::defaults(ServerMode::Desktop)
-        };
+        config.behavior = Behavior::defaults(ServerMode::Desktop);
     })
     .await?;
     let tools = peer.request("tools/list", json!({})).await?;

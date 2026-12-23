@@ -20,7 +20,7 @@ pub(crate) fn managed_skills(
     config: &crate::config::Config,
 ) -> AppResult<ManagedSkills> {
     let tab_grouping = config.behavior.tab_grouping;
-    if config.serves_playwright_run() {
+    if config.mode.is_desktop() {
         return playwright::skills(tab_grouping);
     }
     let plain = load_browserclaw_skill(resources_dir, tab_grouping)?;

@@ -7,7 +7,7 @@
 //! server does not offer them. Naming moves off the `name_session` tool onto an optional
 //! `taskName` argument that rides on any call, so naming a task costs no extra round trip.
 //!
-//! Desktop is untouched: it lists the same tools as before and never advertises `taskName`.
+//! Desktop lists only `run` and never advertises `taskName`.
 //! Both modes still accept and strip `taskName`, because a catalog tool rejects unknown fields
 //! and a stray one would otherwise fail the call it rode on.
 
@@ -41,11 +41,9 @@ const HUMAN_HELP_REFUSAL: &str = "Human help is not available on this hosted Bro
 /// The browser tools this mode offers. Hosted adds `setViewport`, whose per-tab device
 /// emulation only makes sense where the browser is infrastructure.
 #[must_use]
-pub fn catalog(mode: ServerMode) -> Vec<ToolDef> {
+pub fn catalog() -> Vec<ToolDef> {
     let mut tools = browseros_mcp::catalog();
-    if mode.is_hosted() {
-        tools.push(browseros_mcp::tools::viewport::definition());
-    }
+    tools.push(browseros_mcp::tools::viewport::definition());
     tools
 }
 
@@ -79,9 +77,7 @@ pub fn with_viewport_sdk_note(mut tool: Tool) -> Tool {
 
 /// Why the server refuses `tool` in `mode`, or `None` when the mode offers it.
 ///
-/// Listing filters on this, and calls are refused with the returned text. Hidden tools stay
-/// callable by name so an agent working from a cached tool list or an old skill learns what
-/// to do instead, rather than getting a bare method-not-found.
+/// Give agents using a cached tool list or an old skill a specific explanation.
 #[must_use]
 pub fn refusal(mode: ServerMode, tool: &str) -> Option<&'static str> {
     if !mode.is_hosted() {
@@ -148,15 +144,10 @@ pub fn take_task_name(args: &mut Value) -> Result<Option<String>, &'static str> 
 
 /// The reminder appended to tool results while a session still carries its generated name.
 #[must_use]
-pub fn rename_tip(mode: ServerMode, title: &str) -> String {
-    match mode {
-        ServerMode::Desktop => format!(
-            "Tip: this session is \"{title}\" — rename it with name_session name=\"<2-3 word task label>\""
-        ),
-        ServerMode::Hosted => format!(
-            "Tip: this session is \"{title}\" — name it by passing taskName=\"<2-3 word task label>\" on your next call"
-        ),
-    }
+pub fn rename_tip(title: &str) -> String {
+    format!(
+        "Tip: this session is \"{title}\" — name it by passing taskName=\"<2-3 word task label>\" on your next call"
+    )
 }
 
 #[cfg(test)]
@@ -170,14 +161,6 @@ mod tests {
         REQUEST_HELP_TOOL_NAME,
         AWAIT_HELP_TOOL_NAME,
     ];
-
-    // legacy-desktop-surface: The desktop catalog allows all local tools through the hosted filter.
-    #[test]
-    fn desktop_refuses_nothing() {
-        for tool in HIDDEN.into_iter().chain(["tabs", "run"]) {
-            assert_eq!(refusal(ServerMode::Desktop, tool), None, "{tool}");
-        }
-    }
 
     #[test]
     fn hosted_refuses_the_server_tools_and_keeps_the_browser_ones() {
@@ -244,11 +227,9 @@ mod tests {
         assert_eq!(schema["required"], Value::Null);
     }
 
-    mod legacy_desktop;
-
     #[test]
     fn the_hosted_tip_names_the_task_argument() {
-        let hosted = rename_tip(ServerMode::Hosted, "codex/agile-alpaca");
+        let hosted = rename_tip("codex/agile-alpaca");
         assert!(hosted.contains("taskName=\""), "{hosted}");
         assert!(!hosted.contains("name_session"), "{hosted}");
     }

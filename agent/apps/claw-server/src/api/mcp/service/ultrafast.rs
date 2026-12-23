@@ -1,19 +1,11 @@
-//! Ultrafast skills on the MCP surface: `run_skill`, and the one internal `run` dispatch that
-//! carries a flow. That dispatch goes down the same path an agent's own `run` takes, so it gets
-//! the same guards, tab ownership and audit record; the tabs it opens belong to the caller.
+//! Desktop saved skills run inside the calling SDK task. Older flows are readable for
+//! migration but must be rewritten and verified before any script can run.
 
-use super::{
-    ClawMcpService, PageActions, StartedSession, finish_local_dispatch, hosted, session_handle,
-};
+use super::{PageActions, StartedSession};
 use crate::{
-    api::mcp::{
-        dispatch::{ToolCall, ToolIdentity, dispatch_tool_call, linked_cancel_token},
-        observers::audit::{LocalToolDispatch, record_local_tool_dispatch},
-    },
     clock::now_epoch_ms,
     db::skills::RunMode,
     error::AppResult,
-    ids::DispatchId,
     services::{
         flow::{
             self, FlowExec, FlowStatus,
@@ -27,43 +19,16 @@ use crate::{
             store::{self, Dialect, Effects, FlowDoc},
             triage, verify, write,
         },
-        sessions::ClawTargetStore,
         skills::{Publish, RunItFast, SkillMd, neo_prefixed},
     },
 };
-use browseros_core::target::BrowserView;
-use browseros_mcp::{TargetStore, ToolResult};
+use browseros_mcp::ToolResult;
 use futures_util::future::BoxFuture;
-use rmcp::model::{CallToolResult, Tool, ToolAnnotations};
 use serde_json::{Map, Value, json};
-use std::{sync::Arc, time::Instant as StdInstant};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
-pub(in crate::api::mcp) use crate::services::neo::methods::RUN_SKILL_TOOL_NAME;
-const RUN_SKILL_DESCRIPTION: &str = "Run a saved BrowserOS neo skill's verified ultrafast flow with new inputs. Use it first whenever a skill's SKILL.md says \"Run it fast\". Returns one of three statuses. done: the task is finished; report the output. needs_agent: the flow stopped at a step; you now own the page it left open, and the reply has a compact view of it, whether the write already happened (effects.committed: never redo a write that is true, check the page when it is \"unknown\"), and the steps still to do. Continue from there with your normal tools, and follow its repair note if it has one. refused: nothing ran; follow its next note. With reason needs_consent, ask the user the question it gives you before anything else.";
-
-pub(super) fn run_skill_tool() -> Tool {
-    let Value::Object(input_schema) = json!({
-        "type": "object",
-        "properties": {
-            "name": { "type": "string", "pattern": "^[a-z0-9-]+$", "description": "The skill name, e.g. neo-shop-add-to-cart." },
-            "inputs": { "type": "object", "description": "The flow's inputs, as listed in the skill's Run it fast section." }
-        },
-        "required": ["name"]
-    }) else {
-        unreachable!();
-    };
-    Tool::new(RUN_SKILL_TOOL_NAME, RUN_SKILL_DESCRIPTION, input_schema).with_annotations(
-        ToolAnnotations::with_title("Run skill")
-            .read_only(false)
-            .destructive(false)
-            .idempotent(false)
-            .open_world(true),
-    )
-}
-
-/// Why `run_skill` declined before running anything.
+/// Why `neo.runSkill` declined before running anything.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Refusal {
     NoFlow,
@@ -91,22 +56,20 @@ impl Refusal {
     }
 }
 
-fn refused(dialect: Dialect, reason: Refusal, name: &str, detail: &str) -> ToolResult {
-    let mark = dialect.mark();
-    let run = dialect.run();
+fn refused(reason: Refusal, name: &str, detail: &str) -> ToolResult {
     let next = match reason {
-        Refusal::DialectMismatch => rewrite_guidance(dialect, name),
+        Refusal::DialectMismatch => rewrite_guidance(name),
         Refusal::WithAgent | Refusal::AlwaysWithAgent => format!(
-            "It runs with you. Call {mark} with name {name} and follow the skill's steps, reading each page as you go."
+            "It runs with you. Call neo.markSkillRun with name {name} and follow the skill's steps, reading each page as you go."
         ),
         Refusal::WriteUnconfirmed => format!(
-            "Look for the earlier result first. {detail} Only if you checked and it did not happen, call {run} again with the same name and inputs and afterCheck: true."
+            "Look for the earlier result first. {detail} Only if you checked and it did not happen, call neo.runSkill again with the same name and inputs and afterCheck: true."
         ),
         Refusal::InputsInvalid => format!(
-            "Fix the inputs ({detail}) and call {run} again, or call {mark} with name {name} and follow the skill's steps."
+            "Fix the inputs ({detail}) and call neo.runSkill again, or call neo.markSkillRun with name {name} and follow the skill's steps."
         ),
         Refusal::NoFlow | Refusal::FlowBroken => {
-            format!("Call {mark} with name {name} and follow the skill's steps.")
+            format!("Call neo.markSkillRun with name {name} and follow the skill's steps.")
         }
     };
     let structured = json!({
@@ -121,15 +84,10 @@ fn refused(dialect: Dialect, reason: Refusal, name: &str, detail: &str) -> ToolR
     )
 }
 
-fn rewrite_guidance(dialect: Dialect, name: &str) -> String {
-    match dialect {
-        Dialect::Playwright => format!(
-            "Call neo.markSkillRun with name {name}. Do the task with the steps using Playwright and report the result first. Then call neo.saveSkill with the same name and the steps you used; that reply starts \"saved skill\" and carries a brief. Write the flow again from the brief and save it under the same name. The flow is rewritten when that reply says verified."
-        ),
-        Dialect::Catalog => format!(
-            "Call mark_skill_run with name {name} and follow the steps with your agent. Keep the Playwright flow for when Playwright is enabled again."
-        ),
-    }
+fn rewrite_guidance(name: &str) -> String {
+    format!(
+        "Call neo.markSkillRun with name {name}. Do the task with the steps using Playwright and report the result first. Then call neo.saveSkill with the same name and the steps you used; that reply starts \"saved skill\" and carries a brief. Write the flow again from the brief and save it under the same name. The flow is rewritten when that reply says verified."
+    )
 }
 
 /// Whether a run that is still going caused a flow change. Its run is recorded only when its
@@ -149,7 +107,7 @@ impl InFlight {
     }
 }
 
-/// The reason a `run_skill` result refused to run, read back from its structured reply.
+/// The reason a `neo.runSkill` result refused to run, read back from its structured reply.
 fn refusal_reason(result: &ToolResult) -> Option<&str> {
     let structured = result.structured_content.as_ref()?;
     (structured.get("status").and_then(Value::as_str) == Some("refused"))
@@ -181,234 +139,24 @@ impl FlowExec for SessionFlowExec<'_> {
         stop_after: Option<u32>,
     ) -> BoxFuture<'a, Outcome> {
         Box::pin(async move {
-            if doc.meta.dialect != self.service.dialect() {
+            if doc.meta.dialect != Dialect::Playwright {
                 return Outcome::RunFailed("flow dialect does not match this engine".into());
             }
             let code = compose::compose(doc, inputs, mode, stop_after, self.run_policy());
-            match doc.meta.dialect {
-                Dialect::Catalog => match self
-                    .service
-                    .internal_run(self.started, code, self.cancel.clone())
-                    .await
-                {
-                    Ok(value) => outcome::parse(&value),
-                    Err(message) => Outcome::RunFailed(message),
-                },
-                Dialect::Playwright => {
-                    let outcome = super::playwright::run::flow(
-                        self.service,
-                        self.started,
-                        code,
-                        mode,
-                        self.cancel.clone(),
-                    )
-                    .await;
-                    if matches!(&outcome, Outcome::NeedsAgent(handover) if handover.kind == "owner_has_control")
-                    {
-                        self.cancel.cancel();
-                    }
-                    outcome
-                }
-            }
-        })
-    }
-}
-
-impl ClawMcpService {
-    pub(super) fn ultrafast(&self) -> bool {
-        self.state.ultrafast_enabled()
-    }
-
-    pub(super) fn run_skill_offer(&self) -> Option<Tool> {
-        self.ultrafast()
-            .then(|| session_handle::offer(run_skill_tool()))
-    }
-}
-
-impl PageActions {
-    fn dialect(&self) -> Dialect {
-        if self.state.config.serves_playwright_run() {
-            Dialect::Playwright
-        } else {
-            Dialect::Catalog
-        }
-    }
-
-    /// Dispatches one `run` call for the session, exactly as the agent's own call would go,
-    /// and returns the value the script returned.
-    pub(super) async fn internal_run(
-        &self,
-        started: &StartedSession,
-        code: String,
-        client_cancel: CancellationToken,
-    ) -> Result<Value, String> {
-        let Some(tool_index) = self.catalog.iter().position(|tool| tool.name == "run") else {
-            return Err("this browser does not offer the run tool".to_string());
-        };
-        let browser_session = self.state.browser.session().await;
-        let binding = self
-            .resolve_target(started.session.id())
-            .await
-            .map_err(|error| error.to_string())?;
-        let view = match &browser_session {
-            Some(browser) => {
-                Some(super::capture_view(&self.state, browser.clone(), binding, false).await)
-            }
-            None => None,
-        }
-        .map(|view| hosted::with_viewports(view, self.state.viewports.as_ref()));
-        let target_store: Arc<dyn TargetStore> = Arc::new(ClawTargetStore {
-            bindings: self.state.targets.clone(),
-            session: started.session.id().clone(),
-        });
-        let ownership_key = started.session.convo_id().clone();
-        let ownership = self.state.sessions.ownership();
-        let default_tab_group_id = match view.as_ref().map(BrowserView::scope) {
-            Some(Ok(Some(scope))) => ownership
-                .group_for_capture(
-                    &ownership_key,
-                    &scope.binding.intent.browser_profile_id,
-                    scope.placement_window,
-                    scope.binding.revision,
-                )
-                .await
-                .and_then(|group| group.group_ref),
-            Some(Err(_)) => None,
-            _ => ownership.tab_group_ref(&ownership_key).await,
-        };
-        // Fresh tokens per call: dispatch cancels its own tokens when the call ends, and the
-        // caller's token must outlive this call (see PageDriver::call_to).
-        let dispatch_cancel = CancellationToken::new();
-        let cancel = linked_cancel_token(
-            started.session.child_token(),
-            client_cancel.child_token(),
-            dispatch_cancel.clone(),
-        );
-        let identity = ToolIdentity {
-            session: started.session.clone(),
-            agent: started.session.agent().clone(),
-            ownership_key,
-            agent_label: started.agent_label.clone(),
-        };
-        let call = ToolCall::new(
-            self.catalog.clone(),
-            tool_index,
-            json!({ "code": code }),
-            started.session.id().clone(),
-            Some(identity),
-            browser_session,
-            view,
-            target_store,
-            cancel,
-            client_cancel.child_token(),
-            dispatch_cancel,
-            default_tab_group_id,
-            self.state.clone(),
-            self.output_files.clone(),
-        );
-        let result: CallToolResult = dispatch_tool_call(call)
-            .await
-            .map_err(|error| error.to_string())?;
-        let mut structured = result.structured_content.clone().unwrap_or(Value::Null);
-        if result.is_error.unwrap_or(false) {
-            let message = structured
-                .get("error")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .or_else(|| {
-                    result
-                        .content
-                        .first()
-                        .and_then(|block| block.as_text())
-                        .map(|text| text.text.clone())
-                })
-                .unwrap_or_else(|| "the flow's run call failed".to_string());
-            return Err(message);
-        }
-        if structured.get("writtenToFile").and_then(Value::as_bool) == Some(true) {
-            // Internal flows consume the complete typed value, not the model's preview.
-            // Recover it from the same saved call rather than rerunning browser effects
-            // or silently turning an oversized successful return into null.
-            let id = structured
-                .pointer("/output/id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "the flow's complete output could not be published".to_string())?;
-            let task = self
-                .state
-                .targets
-                .canonical_task(started.session.id())
-                .await;
-            let store = self.output_files.for_session(task.as_str());
-            let mut bytes = Vec::new();
-            let mut offset = 0;
-            loop {
-                let chunk = store
-                    .read_bytes(
-                        id,
-                        "result.json",
-                        offset,
-                        browseros_mcp::output_store::MAX_READ_BYTES,
-                    )
-                    .await
-                    .map_err(|error| error.to_string())?;
-                bytes.extend(chunk.bytes);
-                match chunk.next_offset {
-                    Some(next) => offset = next,
-                    None => break,
-                }
-            }
-            let complete: Value =
-                serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-            structured = complete
-                .get("structuredContent")
-                .cloned()
-                .ok_or_else(|| "the flow's saved output has no typed result".to_string())?;
-        }
-        Ok(structured.get("value").cloned().unwrap_or(Value::Null))
-    }
-}
-
-impl ClawMcpService {
-    pub(super) async fn call_run_skill(
-        &self,
-        started: &StartedSession,
-        raw_args: &Value,
-        client_cancel: CancellationToken,
-    ) -> CallToolResult {
-        let dispatch_id = DispatchId::new();
-        if !started
-            .session
-            .try_register_dispatch(dispatch_id.clone(), CancellationToken::new())
-            .await
-        {
-            return CallToolResult::error(vec![rmcp::model::ContentBlock::text(
-                "BrowserOS neo session is no longer live",
-            )]);
-        }
-        let started_at = StdInstant::now();
-        let result = self
-            .page_actions()
-            .run_skill(started, raw_args, client_cancel, || Ok(()))
+            let outcome = super::playwright::run::flow(
+                self.service,
+                self.started,
+                code,
+                mode,
+                self.cancel.clone(),
+            )
             .await;
-        if let Err(error) = record_local_tool_dispatch(
-            &self.state,
-            LocalToolDispatch {
-                session: &started.session,
-                agent_label: &started.agent_label,
-                tool_name: RUN_SKILL_TOOL_NAME,
-                raw_args,
-                result: &result,
-                duration_ms: i64::try_from(started_at.elapsed().as_millis()).unwrap_or(i64::MAX),
-                dispatch_id: dispatch_id.clone(),
-            },
-        )
-        .await
-        {
-            warn!(error = %error, "local tool audit submission failed");
-        }
-        finish_local_dispatch(started.session.as_ref(), &dispatch_id, result)
-            .await
-            .into_call_tool_result()
+            if matches!(&outcome, Outcome::NeedsAgent(handover) if handover.kind == "owner_has_control")
+            {
+                self.cancel.cancel();
+            }
+            outcome
+        })
     }
 }
 
@@ -445,12 +193,7 @@ impl PageActions {
         };
         let name = neo_prefixed(raw_name.trim());
         let Ok(detail) = self.state.skills.get(&name).await else {
-            return refused(
-                self.dialect(),
-                Refusal::NoFlow,
-                &name,
-                "no skill has that name",
-            );
+            return refused(Refusal::NoFlow, &name, "no skill has that name");
         };
         let row = match self.state.skills.flow_row(&name).await {
             Ok(row) => row,
@@ -461,48 +204,32 @@ impl PageActions {
             .map_or(FlowStatus::None, |row| FlowStatus::parse(&row.status));
         let stored = store::read(&self.state.skills.skill_dir(&name));
         if let Ok(Some(doc)) = &stored
-            && doc.needs_rewrite(self.dialect())
+            && doc.needs_rewrite()
         {
-            let detail = match self.dialect() {
-                Dialect::Playwright if doc.playwright_write() => {
-                    "Rewrite this write flow with commit(locator, { identifiedBy }) and a final confirm step."
-                }
-                Dialect::Playwright => {
-                    "This flow uses the old tools and must be written again with Playwright."
-                }
-                Dialect::Catalog => "This flow requires Playwright, which is off.",
+            let detail = if doc.playwright_write() {
+                "Rewrite this write flow with commit(locator, { identifiedBy }) and a final confirm step."
+            } else {
+                "This flow uses the old tools and must be written again with Playwright."
             };
-            return refused(self.dialect(), Refusal::DialectMismatch, &name, detail);
+            return refused(Refusal::DialectMismatch, &name, detail);
         }
         if status == FlowStatus::Broken {
             return refused(
-                self.dialect(),
                 Refusal::FlowBroken,
                 &name,
                 "the flow kept failing and is switched off until it is repaired",
             );
         }
         if !status.runs() {
-            return refused(
-                self.dialect(),
-                Refusal::NoFlow,
-                &name,
-                "the skill has no verified flow",
-            );
+            return refused(Refusal::NoFlow, &name, "the skill has no verified flow");
         }
         let doc = match stored {
             Ok(Some(doc)) => doc,
             Ok(None) => {
-                return refused(
-                    self.dialect(),
-                    Refusal::NoFlow,
-                    &name,
-                    "the skill has no flow file",
-                );
+                return refused(Refusal::NoFlow, &name, "the skill has no flow file");
             }
             Err(error) => {
                 return refused(
-                    self.dialect(),
                     Refusal::NoFlow,
                     &name,
                     &format!("the flow file is unreadable: {error}"),
@@ -513,7 +240,7 @@ impl PageActions {
         {
             Ok(inputs) => inputs,
             Err(message) => {
-                return refused(self.dialect(), Refusal::InputsInvalid, &name, &message);
+                return refused(Refusal::InputsInvalid, &name, &message);
             }
         };
         let labels = prose::prose_steps(&detail.body);
@@ -521,19 +248,13 @@ impl PageActions {
             Decision::WithoutAgent => {}
             Decision::WithAgent => {
                 return refused(
-                    self.dialect(),
                     Refusal::WithAgent,
                     &name,
                     "the user chose to run this skill with you",
                 );
             }
             Decision::AlwaysWith(kind) => {
-                return refused(
-                    self.dialect(),
-                    Refusal::AlwaysWithAgent,
-                    &name,
-                    kind.reason(),
-                );
+                return refused(Refusal::AlwaysWithAgent, &name, kind.reason());
             }
             Decision::Undecided => {
                 // A consent question mints a single-use token even though the flow won't run.
@@ -601,7 +322,6 @@ impl PageActions {
                     .map(String::as_str)
                     .unwrap_or("Check the site's records.");
                 return refused(
-                    self.dialect(),
                     Refusal::WriteUnconfirmed,
                     &name,
                     &format!("A write may still take effect on {site}. {page}"),
@@ -673,10 +393,9 @@ impl PageActions {
                     .and_then(|n| doc.step(n))
                     .map(|step| step.src.as_str());
                 let repair = (cause == Cause::SiteChanged).then(|| {
-                    let save = self.dialect().save();
                     let after_write = doc.commit_step().is_some_and(|commit| step > commit);
                     let mut note = format!(
-                        "The site changed at step {step}. Tell the user the result first, then call {save} with name {name} and patch [{{ step: {step}, fn }}] holding a fixed version of that step. laterSources has the current source of this step and every later one; if the change reaches them too, put each fixed step in the same patch list."
+                        "The site changed at step {step}. Tell the user the result first, then call neo.saveSkill with name {name} and patch [{{ step: {step}, fn }}] holding a fixed version of that step. laterSources has the current source of this step and every later one; if the change reaches them too, put each fixed step in the same patch list."
                     );
                     if after_write {
                         note.push_str(" If the page simply had not updated yet, skip the patch.");
@@ -719,18 +438,17 @@ impl PageActions {
 /// What the agent does after a flow run failed without reporting how far it got. A write flow
 /// may have finished its write before the failure, so redoing every step could repeat it.
 fn run_failed_next(doc: &FlowDoc, name: &str, message: &str) -> String {
-    let mark = doc.meta.dialect.mark();
     let mut text = format!("the flow could not run: {message}.");
     if let Some(commit) = doc
         .commit_step()
         .filter(|_| doc.meta.effects == Effects::Write)
     {
         text.push_str(&format!(
-            " It stopped without reporting how far it got, so its write (step {commit}) may already have happened. Check the page or the site's own record first, and never repeat that write if it took effect. Then call {mark} with name {name} and finish whatever steps are still undone."
+            " It stopped without reporting how far it got, so its write (step {commit}) may already have happened. Check the page or the site's own record first, and never repeat that write if it took effect. Then call neo.markSkillRun with name {name} and finish whatever steps are still undone."
         ));
     } else {
         text.push_str(&format!(
-            " Call {mark} with name {name} and follow the skill's steps."
+            " Call neo.markSkillRun with name {name} and follow the skill's steps."
         ));
     }
     text
@@ -779,13 +497,8 @@ fn parse_patches(patch: &Value) -> Result<Vec<(u32, String)>, String> {
         .collect()
 }
 
-/// Reads `save_skill`'s second-call arguments into a candidate flow.
-fn candidate_flow(
-    dialect: Dialect,
-    raw_args: &Value,
-    name: &str,
-    session: &str,
-) -> Result<FlowDoc, String> {
+/// Reads `neo.saveSkill`'s second-call arguments into a candidate flow.
+fn candidate_flow(raw_args: &Value, name: &str, session: &str) -> Result<FlowDoc, String> {
     let steps = raw_args
         .get("flow")
         .and_then(Value::as_array)
@@ -806,8 +519,7 @@ fn candidate_flow(
                 .ok_or_else(|| format!("flow step {n} needs fn, the step's function source"))?;
             Ok(store::FlowStep {
                 n,
-                confirm: dialect == Dialect::Playwright
-                    && entry.get("confirm").and_then(Value::as_bool) == Some(true),
+                confirm: entry.get("confirm").and_then(Value::as_bool) == Some(true),
                 commit: entry
                     .get("commit")
                     .and_then(Value::as_bool)
@@ -873,7 +585,7 @@ fn candidate_flow(
     let hosts = flow_hosts(&steps);
     Ok(FlowDoc {
         meta: store::FlowMeta {
-            dialect,
+            dialect: Dialect::Playwright,
             name: name.to_string(),
             flow_version: 0,
             effects,
@@ -965,7 +677,7 @@ impl PageActions {
             reask: consent::is_reask(row, doc, labels),
         };
         ConsentQuestion {
-            guidance: question.guidance(self.dialect()),
+            guidance: question.guidance(),
             structured: json!({
                 "token": token,
                 "expiresInSec": consent::TOKEN_TTL_MS / 1000,
@@ -993,7 +705,6 @@ impl PageActions {
         else {
             return ToolResult::error("name must be a skill name");
         };
-        let run = self.dialect().run();
         let consent_args = &raw_args["consent"];
         let Some(allow) = consent_args.get("allow").and_then(Value::as_bool) else {
             return ToolResult::error(
@@ -1041,7 +752,7 @@ impl PageActions {
         match token {
             None if allow => {
                 return ToolResult::error(format!(
-                    "running without you needs the user's answer to the question: call {run} with name {name} to get it, ask them, then send their answer with that token"
+                    "running without you needs the user's answer to the question: call neo.runSkill with name {name} to get it, ask them, then send their answer with that token"
                 ));
             }
             None => {
@@ -1056,7 +767,7 @@ impl PageActions {
                     Ok(Some(pending)) => pending,
                     Ok(None) => {
                         return ToolResult::error(format!(
-                            "that token is used up or has expired. Call {run} with name {name} to get a new question, and ask the user again."
+                            "that token is used up or has expired. Call neo.runSkill with name {name} to get a new question, and ask the user again."
                         ));
                     }
                 };
@@ -1067,7 +778,7 @@ impl PageActions {
                     || pending.commit != fingerprint
                 {
                     return ToolResult::error(format!(
-                        "that token was for a different question. Call {run} with name {name} to get the current one, and ask the user again."
+                        "that token was for a different question. Call neo.runSkill with name {name} to get the current one, and ask the user again."
                     ));
                 }
                 if allow && answer.is_none() {
@@ -1115,7 +826,7 @@ impl PageActions {
         }
     }
 
-    /// `save_skill` while ultrafast skills are on. The first call saves the prose exactly as
+    /// `neo.saveSkill` while ultrafast skills are on. The first call saves the prose exactly as
     /// before and returns a trace brief; a second call with `flow` compiles and verifies it.
     pub(super) async fn save_skill_ultrafast(
         &self,
@@ -1130,12 +841,10 @@ impl PageActions {
             .map(str::trim)
             .and_then(|name| crate::services::skills::normalized_skill_name(name).ok())
             && let Ok(Some(current)) = store::read(&self.state.skills.skill_dir(&name))
-            && current.needs_rewrite(self.dialect())
-            && (self.dialect() == Dialect::Catalog
-                || raw_args.get("patch").is_some()
-                || raw_args.get("consent").is_some())
+            && current.needs_rewrite()
+            && (raw_args.get("patch").is_some() || raw_args.get("consent").is_some())
         {
-            return ToolResult::error(rewrite_guidance(self.dialect(), &name));
+            return ToolResult::error(rewrite_guidance(&name));
         }
         if raw_args.get("consent").is_some()
             && raw_args.get("flow").is_none()
@@ -1193,10 +902,9 @@ impl PageActions {
         if let Err(error) = self.state.skills.put_flow_row(row).await {
             return ToolResult::error(error.to_string());
         }
-        let save = self.dialect().save();
         let brief = self.trace_brief(&session_id, &steps).await;
         let text = format!(
-            "saved skill /{name}\nultrafast: pending. To make it ultrafast, call {save} again with name {name} and a flow, following the brief below. If this task needs judgement on every run, call {save} with name {name}, ultrafast: \"skip\" and a reason instead.\n{}",
+            "saved skill /{name}\nultrafast: pending. To make it ultrafast, call neo.saveSkill again with name {name} and a flow, following the brief below. If this task needs judgement on every run, call neo.saveSkill with name {name}, ultrafast: \"skip\" and a reason instead.\n{}",
             serde_json::to_string_pretty(&brief).unwrap_or_default()
         );
         ToolResult::text(
@@ -1210,7 +918,7 @@ impl PageActions {
         let entries = run_journal::read(&dir, session_id);
         let mut runs = Vec::with_capacity(entries.len());
         for entry in entries {
-            if entry.dialect.unwrap_or_default() != self.dialect() {
+            if entry.dialect != Some(Dialect::Playwright) {
                 continue;
             }
             let children = self
@@ -1228,12 +936,11 @@ impl PageActions {
                         .and_then(|meta| serde_json::from_str::<Value>(meta).ok())
                         .and_then(|meta| meta.get("isError").and_then(Value::as_bool))
                         .unwrap_or(false);
-                    CallTrace::from_row(
-                        row.tool_name,
-                        row.duration_ms.unwrap_or(0),
+                    CallTrace {
+                        method: row.tool_name,
+                        ms: row.duration_ms.unwrap_or(0),
                         error,
-                        row.args_json.as_deref(),
-                    )
+                    }
                 })
                 .collect();
             runs.push(RunTrace { entry, calls });
@@ -1246,10 +953,7 @@ impl PageActions {
             .ok()
             .flatten()
             .map(|task| task.title);
-        match self.dialect() {
-            Dialect::Catalog => brief::build(goal.as_deref(), steps, &runs),
-            Dialect::Playwright => brief::build_playwright(goal.as_deref(), steps, &runs),
-        }
+        brief::build(goal.as_deref(), steps, &runs)
     }
 
     async fn skip_ultrafast(
@@ -1265,10 +969,9 @@ impl PageActions {
             return ToolResult::error("name must be a skill name");
         };
         if self.state.skills.get(&name).await.is_err() {
-            return ToolResult::error(format!(
-                "save the skill first: call {} with name, description and steps",
-                self.dialect().save()
-            ));
+            return ToolResult::error(
+                "save the skill first: call neo.saveSkill with name, description and steps",
+            );
         }
         let reason = raw_args
             .get("reason")
@@ -1311,10 +1014,9 @@ impl PageActions {
             return ToolResult::error("name must be a skill name");
         };
         let Ok(detail) = self.state.skills.get(&name).await else {
-            return ToolResult::error(format!(
-                "save the skill first: call {} with name, description and steps, then send the flow",
-                self.dialect().save()
-            ));
+            return ToolResult::error(
+                "save the skill first: call neo.saveSkill with name, description and steps, then send the flow",
+            );
         };
         let session_id = started.session.id().as_str().to_string();
         let is_patch = raw_args.get("patch").is_some();
@@ -1334,8 +1036,8 @@ impl PageActions {
                     return ToolResult::error(format!("the flow file is unreadable: {error}"));
                 }
             };
-            if doc.needs_rewrite(self.dialect()) {
-                return ToolResult::error(rewrite_guidance(self.dialect(), &name));
+            if doc.needs_rewrite() {
+                return ToolResult::error(rewrite_guidance(&name));
             }
             for (step, src) in &patches {
                 if let Err(message) = doc.patch_step(*step, src) {
@@ -1344,7 +1046,7 @@ impl PageActions {
             }
             doc
         } else {
-            match candidate_flow(self.dialect(), raw_args, &name, &session_id) {
+            match candidate_flow(raw_args, &name, &session_id) {
                 Ok(doc) => doc,
                 Err(message) => return ToolResult::error(message),
             }
@@ -1388,7 +1090,6 @@ impl PageActions {
             Ok(row) => row.unwrap_or_else(|| flow::new_row(name, FlowStatus::Pending)),
             Err(error) => return ToolResult::error(error.to_string()),
         };
-        let save = self.dialect().save();
         let before = FlowStatus::parse(&row.status);
         let state = lifecycle::State {
             status: before,
@@ -1437,9 +1138,9 @@ impl PageActions {
                         }
                     }
                     Ok(Publish::StepsChanged) => {
-                        return ToolResult::error(format!(
-                            "ultrafast: the skill's steps were edited while this flow was being verified, so it was not saved. Read the skill again and call {save} with a flow for its current steps.",
-                        ));
+                        return ToolResult::error(
+                            "ultrafast: the skill's steps were edited while this flow was being verified, so it was not saved. Read the skill again and call neo.saveSkill with a flow for its current steps.",
+                        );
                     }
                     Err(error) => {
                         return ToolResult::error(format!("saving the flow failed: {error}"));
@@ -1473,11 +1174,10 @@ impl PageActions {
                     pass.runs,
                     tried.join(", "),
                     pass.p50_ms,
-                    match self.dialect() {
-                        Dialect::Catalog => "Writes were not performed while verifying.",
-                        Dialect::Playwright if doc.playwright_write() =>
-                            "Preparation ran. Each target matched, the click was blocked and confirm returned a list under read access.",
-                        Dialect::Playwright => "The read flow returned the expected output.",
+                    if doc.playwright_write() {
+                        "Preparation ran. Each target matched, the click was blocked and confirm returned a list under read access."
+                    } else {
+                        "The read flow returned the expected output."
                     },
                 );
                 let mut structured = json!({
@@ -1489,7 +1189,7 @@ impl PageActions {
                 });
                 match decision {
                     Decision::WithoutAgent => {
-                        text.push_str(&format!(" /{name} runs through {}.", self.dialect().run()));
+                        text.push_str(&format!(" /{name} runs through neo.runSkill."));
                         if doc.meta.effects == Effects::Write {
                             structured["runs"] = json!("without_agent");
                         }
@@ -1567,7 +1267,9 @@ impl PageActions {
                     _ if is_patch => format!(
                         "A failed patch is not saved, so send every step you changed together in your next call: patch [{{ step, fn }}, ...]. {left} attempts left."
                     ),
-                    _ => format!("Fix the flow and call {save} again; {left} attempts left."),
+                    _ => {
+                        format!("Fix the flow and call neo.saveSkill again; {left} attempts left.")
+                    }
                 };
                 let failing_source = failure
                     .step
@@ -1677,7 +1379,7 @@ impl PageActions {
         }
     }
 
-    /// Counts a `run_skill` call that ran nothing, by the reason it gave the agent.
+    /// Counts a `neo.runSkill` call that ran nothing, by the reason it gave the agent.
     fn report_refused(&self, started: &StartedSession, reason: &str) {
         self.state.analytics.capture(
             crate::analytics::events::RUN_SKILL_REFUSED,
@@ -1728,7 +1430,7 @@ impl PageActions {
         );
     }
 
-    /// What `mark_skill_run` adds for a skill that has no working flow: repairing it is part of
+    /// What `neo.markSkillRun` adds for a skill that has no working flow: repairing it is part of
     /// running it, so the user's saved skill gets fast again without being asked twice.
     pub(super) async fn upgrade_nudge(&self, name: &str) -> Option<String> {
         if !self.state.ultrafast_enabled() {
@@ -1741,16 +1443,13 @@ impl PageActions {
         let existing = store::read(&self.state.skills.skill_dir(name))
             .ok()
             .flatten();
-        if existing
-            .as_ref()
-            .is_some_and(|doc| doc.needs_rewrite(self.dialect()))
-        {
+        if existing.as_ref().is_some_and(|doc| doc.needs_rewrite()) {
             // Saving Playwright steps returns the writing brief and marks the
             // flow pending. The old file stays until its replacement verifies.
-            if self.dialect() == Dialect::Playwright && status == FlowStatus::Pending {
+            if status == FlowStatus::Pending {
                 return None;
             }
-            return Some(rewrite_guidance(self.dialect(), name));
+            return Some(rewrite_guidance(name));
         }
         let skipped = row
             .as_ref()
@@ -1779,7 +1478,6 @@ impl PageActions {
         {
             return None;
         }
-        let save = self.dialect().save();
         Some(match (status, existing) {
             (FlowStatus::Broken, Some(doc)) => {
                 let sources: Map<String, Value> = doc
@@ -1788,12 +1486,12 @@ impl PageActions {
                     .map(|step| (step.n.to_string(), json!(step.src)))
                     .collect();
                 format!(
-                    "Its ultrafast flow is paused because the site changed. Repairing it is part of running this skill: do the task by hand first, tell the user the result, then call {save} with name {name} and patch [{{ step, fn }}, ...] holding every step that needs the change. The current step sources: {}",
+                    "Its ultrafast flow is paused because the site changed. Repairing it is part of running this skill: do the task by hand first, tell the user the result, then call neo.saveSkill with name {name} and patch [{{ step, fn }}, ...] holding every step that needs the change. The current step sources: {}",
                     Value::Object(sources)
                 )
             }
             _ => format!(
-                "It has no ultrafast flow yet. Making it fast is part of running this skill: do the task by hand first, tell the user the result, then call {save} with name {name} and a flow (one step function per numbered step, inputs, output, effects and at least 3 example inputs that each change every input)."
+                "It has no ultrafast flow yet. Making it fast is part of running this skill: do the task by hand first, tell the user the result, then call neo.saveSkill with name {name} and a flow (one step function per numbered step, inputs, output, effects and at least 3 example inputs that each change every input)."
             ),
         })
     }
@@ -1802,102 +1500,15 @@ impl PageActions {
 /// Keeps a pasted essay from filling the stored answer.
 const MAX_ANSWER_CHARS: usize = 500;
 
-const SAVE_SKILL_ULTRAFAST_NOTE: &str = " With ultrafast skills on, saving takes two calls. The first (name, description, steps) saves the skill exactly as before and returns a trace brief of this session's run scripts. Answer it with a second call carrying the same name and a flow: one step function per numbered step, inputs, output, effects, and at least 3 example inputs, the first being this run's. The server verifies the flow on every example without performing writes, and the skill then runs in about a second through run_skill. Send the same call again to repair a flow. Send ultrafast: \"skip\" with a reason when the task needs judgement on every run. When a skill changes something, a reply may ask you to put a question to the user; send their answer back with consent, exactly as that reply says.";
-
-/// `save_skill` as listed while ultrafast skills are on: the same tool, with the second call's
-/// fields, and `description` required only by the first call (checked by the server).
-pub(super) fn ultrafast_save_skill_tool(base: &Tool) -> Tool {
-    let mut tool = base.clone();
-    let mut schema = tool.input_schema.as_ref().clone();
-    if let Some(Value::Object(properties)) = schema.get_mut("properties") {
-        properties.insert(
-            "flow".to_string(),
-            json!({
-                "type": "array",
-                "description": "Second call: one entry per numbered step, { step, fn, commit? }. fn is the step's async function source; commit: true marks the single irreversible step of a write flow.",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "step": { "type": "integer", "minimum": 1 },
-                        "fn": { "type": "string" },
-                        "commit": { "type": "boolean" }
-                    },
-                    "required": ["step", "fn"]
-                }
-            }),
-        );
-        properties.insert(
-            "inputs".to_string(),
-            json!({ "type": "object", "description": "Second call: input name to type (string, number or boolean)." }),
-        );
-        properties.insert(
-            "output".to_string(),
-            json!({ "type": "object", "description": "Second call: output field to type." }),
-        );
-        properties.insert(
-            "effects".to_string(),
-            json!({ "type": "string", "enum": ["read", "write"] }),
-        );
-        properties.insert(
-            "examples".to_string(),
-            json!({ "type": "array", "items": { "type": "object" }, "description": "Second call: at least 3 input objects; the first is this session's input." }),
-        );
-        properties.insert(
-            "ultrafast".to_string(),
-            json!({ "type": "string", "enum": ["skip"], "description": "Skip the flow for a task that needs judgement on every run." }),
-        );
-        properties.insert("reason".to_string(), json!({ "type": "string" }));
-        properties.insert(
-            "consent".to_string(),
-            json!({
-                "type": "object",
-                "description": "Only after you asked the user the question a save_skill or run_skill reply gave you. token from that reply; allow: true means run without you, false means with you; answer is their exact words. { allow: false } alone switches an earlier choice back to running with you.",
-                "properties": {
-                    "token": { "type": "string" },
-                    "allow": { "type": "boolean" },
-                    "answer": { "type": "string" }
-                },
-                "required": ["allow"]
-            }),
-        );
-        properties.insert(
-            "patch".to_string(),
-            json!({
-                "type": "array",
-                "description": "Repair a saved flow after a handover asked for it: the fixed steps, [{ step, fn }, ...], applied together. The whole flow is verified again; a failed patch is not saved.",
-                "items": {
-                    "type": "object",
-                    "properties": { "step": { "type": "integer", "minimum": 1 }, "fn": { "type": "string" } },
-                    "required": ["step", "fn"]
-                }
-            }),
-        );
-    }
-    schema.insert("required".to_string(), json!(["name"]));
-    tool.input_schema = Arc::new(schema);
-    if let Some(description) = tool.description.as_deref() {
-        tool.description = Some(format!("{description}{SAVE_SKILL_ULTRAFAST_NOTE}").into());
-    }
-    tool
-}
-
-impl ClawMcpService {
-    pub(super) fn save_skill_offer(&self) -> Tool {
-        if self.ultrafast() {
-            ultrafast_save_skill_tool(&self.save_skill_tool)
-        } else {
-            self.save_skill_tool.clone()
-        }
-    }
-}
-
 #[cfg(test)]
 mod consent_tests {
+    use super::super::ClawMcpService;
     use super::*;
     use crate::services::{
         flow::new_row,
         skills::{CreateSkill, SkillOrigin},
     };
+    use rmcp::model::CallToolResult;
 
     const SKILL: &str = "neo-shop-add";
 
@@ -2244,7 +1855,6 @@ mod tests {
             Refusal::AlwaysWithAgent,
         ] {
             let result = refused(
-                Dialect::Playwright,
                 reason,
                 "neo-shop-add",
                 "the flow file is unreadable: /private",

@@ -8,7 +8,7 @@ use crate::{
     services::{
         flow::{
             self,
-            store::{Dialect, Example, FlowDoc},
+            store::{Example, FlowDoc},
         },
         harness::HarnessService,
     },
@@ -133,7 +133,6 @@ pub struct SkillService {
     repo: SkillsRepository,
     harness: Arc<HarnessService>,
     skills_dir: PathBuf,
-    playwright_guidance: bool,
     /// Serializes mutations so the disk, the harness, and the row stay
     /// consistent, and so a get-then-create decision cannot race a
     /// concurrent create of the same new name.
@@ -151,17 +150,10 @@ impl SkillService {
             repo,
             harness,
             skills_dir,
-            playwright_guidance: false,
             mutate: Mutex::new(()),
             flow_writes: Mutex::new(()),
             analytics: Arc::new(NoopAnalyticsSink),
         }
-    }
-
-    #[must_use]
-    pub(crate) fn with_playwright_run(mut self, enabled: bool) -> Self {
-        self.playwright_guidance = enabled;
-        self
     }
 
     /// Reports every newly saved skill to `analytics`.
@@ -264,7 +256,7 @@ impl SkillService {
     }
 
     /// Sync only the generated flow instructions. The prose and its explicit save marker
-    /// survive switching the plan or the run dialect.
+    /// survive plan changes.
     pub async fn rerender(&self, name: &str, mode: SkillMd<'_>) -> AppResult<()> {
         let _guard = self.mutate.lock().await;
         let model = self.require(name).await?;
@@ -272,7 +264,7 @@ impl SkillService {
         if flow::prose::prose_steps(&body).is_empty() {
             return Ok(());
         }
-        let content = sync_flow_guidance(name, &body, mode, self.playwright_guidance);
+        let content = sync_flow_guidance(name, &body, mode);
         if content == body {
             return Ok(());
         }
@@ -309,16 +301,10 @@ impl SkillService {
             return Ok(());
         }
         let doc = store::read(&self.skill_dir(name)).ok().flatten();
-        // The other dialect cannot run or patch this file. Keep the flow and row intact
-        // so a rollback and re-enable never cost another rewrite.
-        match (self.playwright_guidance, doc.as_ref()) {
-            (true, Some(doc)) if doc.needs_rewrite(Dialect::Playwright) => {
-                return self.rerender(name, SkillMd::Rewrite).await;
-            }
-            (false, Some(doc)) if doc.needs_rewrite(Dialect::Catalog) => {
-                return self.rerender(name, SkillMd::Plain).await;
-            }
-            (true, None) if status == FlowStatus::Broken => return Ok(()),
+        // Keep the original file and row until a replacement verifies.
+        match doc.as_ref() {
+            Some(doc) if doc.needs_rewrite() => return self.rerender(name, SkillMd::Rewrite).await,
+            None if status == FlowStatus::Broken => return Ok(()),
             _ if status == FlowStatus::Broken => return self.rerender(name, SkillMd::Repair).await,
             _ => {}
         }
@@ -398,8 +384,8 @@ impl SkillService {
         self.skills_dir.join(name)
     }
 
-    /// A desktop rollback changes only the generated instruction. The marker records the
-    /// explicit save, so the next Playwright start can restore the line without another prompt.
+    /// Older builds could leave a catalog recording line on an explicitly saved
+    /// Playwright skill. Only migrate that exact generated line, never personal edits.
     pub(crate) async fn sync_run_instructions(&self) -> AppResult<()> {
         let _guard = self.mutate.lock().await;
         for model in self.repo.all().await? {
@@ -417,16 +403,11 @@ impl SkillService {
             let Some(previous) = steps.lines().next() else {
                 continue;
             };
-            if previous != skill_run_instruction(name, !self.playwright_guidance)
-                && !(self.playwright_guidance && previous == catalog_recording(name))
-            {
+            if !is_catalog_instruction(name, previous) {
                 continue;
             }
             let start = body.len() - steps.len();
-            body.replace_range(
-                start..start + previous.len(),
-                &skill_run_instruction(name, self.playwright_guidance),
-            );
+            body.replace_range(start..start + previous.len(), &skill_run_instruction(name));
             let update = UpdateSkill {
                 description: None,
                 site: None,
@@ -498,13 +479,7 @@ impl SkillService {
             origin,
             source_session_id,
         } = input;
-        let content = render_skill_markdown(
-            &name,
-            &description,
-            &steps,
-            &learned_notes,
-            self.playwright_guidance,
-        );
+        let content = render_skill_markdown(&name, &description, &steps, &learned_notes);
         let model = self.new_skill_model(&name, description, site, origin, source_session_id);
         self.try_install_new(&name, &content, model, steps.len())
             .await?
@@ -542,13 +517,7 @@ impl SkillService {
         // rename one, so a taken name moves on to the next free `-2`, `-3` form.
         for name in name_candidates(&base) {
             let content = with_task_sections(
-                &render_skill_markdown(
-                    &name,
-                    &description,
-                    &steps,
-                    &learned_notes,
-                    self.playwright_guidance,
-                ),
+                &render_skill_markdown(&name, &description, &steps, &learned_notes),
                 from.summary.as_deref(),
                 &from.inputs,
             );
@@ -747,7 +716,6 @@ impl SkillService {
                 &effective_description,
                 &steps.unwrap_or_default(),
                 &learned_notes.unwrap_or_default(),
-                self.playwright_guidance,
             );
             let current = self.read_body(&body_path).await;
             Some(keep_hand_written(name, &generated, &current))
@@ -828,16 +796,15 @@ impl SkillService {
             &input.description,
             &input.steps,
             &input.learned_notes,
-            self.playwright_guidance,
         );
         // Validate notes edits and conversions against the locked file before dispatch.
-        let existing = if self.playwright_guidance && (supplied.learned_notes || supplied.steps) {
+        let existing = if supplied.learned_notes || supplied.steps {
             self.repo.get(&name).await?
         } else {
             None
         };
         let (path, before_update) = if let Some(existing) = existing {
-            (Some(existing.body_path), Some(before_write))
+            (existing.body_path, Some(before_write))
         } else {
             let model = self.new_skill_model(
                 &name,
@@ -858,19 +825,10 @@ impl SkillService {
                     runs: Vec::new(),
                 });
             }
-            let path = if self.playwright_guidance {
-                Some(self.require(&name).await?.body_path)
-            } else {
-                None
-            };
-            (path, None)
+            (self.require(&name).await?.body_path, None)
         };
-        let content = if let Some(path) = path {
-            let current = tokio::fs::read_to_string(&path).await.with_path(&path)?;
-            merge_playwright_save(&name, content, &current, &input, supplied)?
-        } else {
-            content
-        };
+        let current = tokio::fs::read_to_string(&path).await.with_path(&path)?;
+        let content = merge_playwright_save(&name, content, &current, &input, supplied)?;
         if let Some(dispatch) = before_update {
             dispatch()?;
         }
@@ -1153,7 +1111,7 @@ fn verify_conversion_steps(name: &str, body: &str, steps: &[String]) -> AppResul
         ))
     };
     let mut section = step_lines(body);
-    let instruction = skill_run_instruction(name, true);
+    let instruction = skill_run_instruction(name);
     if section.next().map(str::trim_end) != Some(instruction.as_str())
         || section.next().is_none_or(|line| !line.trim().is_empty())
     {
@@ -1218,7 +1176,6 @@ fn keep_hand_written(name: &str, generated: &str, existing: &str) -> String {
     let (front, rest) = split_frontmatter(existing);
     let rest = without_flow_guidance(name, &rest);
     let (generated_front, generated_rest) = split_frontmatter(generated);
-    let playwright = generated_front.contains(&PLAYWRIGHT_MARKER);
     let mut extra_keys = Vec::new();
     let mut keep_key = false;
     for line in front {
@@ -1233,7 +1190,7 @@ fn keep_hand_written(name: &str, generated: &str, existing: &str) -> String {
                 .trim_matches(['"', '\'']);
             keep_key = !GENERATED_KEYS.contains(&key);
         }
-        if keep_key || (playwright && line.trim_start().starts_with('#')) {
+        if keep_key || line.trim_start().starts_with('#') {
             extra_keys.push(line);
         }
     }
@@ -1266,12 +1223,12 @@ fn keep_hand_written(name: &str, generated: &str, existing: &str) -> String {
         out.push_str(preamble);
         out.push_str("\n\n");
     }
-    let crlf = playwright && existing.contains("\r\n");
+    let crlf = existing.contains("\r\n");
     if crlf {
         out = out.replace('\n', "\r\n");
     }
     // Generated steps can have different line endings from the old examples.
-    if playwright && let Some((_, body)) = generated.split_once("\n---\n") {
+    if let Some((_, body)) = generated.split_once("\n---\n") {
         out.push_str(body.trim_matches('\n'));
     } else {
         out.push_str(generated_rest.join("\n").trim_matches('\n'));
@@ -1309,7 +1266,7 @@ pub enum SkillMd<'a> {
 }
 
 impl SkillMd<'_> {
-    fn section(&self, name: &str, playwright: bool) -> String {
+    fn section(&self, name: &str) -> String {
         match self {
             Self::Fast(fast) => {
                 let inputs = fast
@@ -1318,16 +1275,13 @@ impl SkillMd<'_> {
                     .map(|(input, kind)| format!("{input}: {kind}"))
                     .collect::<Vec<_>>()
                     .join(", ");
-                fast_section(name, &inputs, playwright)
+                fast_section(name, &inputs)
             }
             Self::Rewrite => format!(
                 "## Make it fast again\nThe old flow cannot run with Playwright. Follow the intent of the steps below with `run` and report the result first. Then call `neo.saveSkill` with name `{name}`, a description and the steps you used. Include your Playwright calls. Follow the returned brief and call `neo.saveSkill` again with the same name and a new Playwright flow.\nThe rewrite is done when that second reply says `verified`."
             ),
-            Self::Repair if playwright => format!(
-                "## Make it fast again\nThis skill's flow is paused because the site changed. Follow the steps below and report the result first. Use the step sources in the `neo.markSkillRun` reply to repair the flow. Call `neo.saveSkill` with name `{name}` and `patch: [{{ step, fn }}, ...]` for all changed steps."
-            ),
             Self::Repair => format!(
-                "## Make it fast again\nThis skill's ultrafast flow is paused because the site changed. Do the task with the steps below and report the result first. Then repair the flow: the mark_skill_run reply lists its current step sources, so call the save_skill tool with name: {name} and patch [{{ step, fn }}, ...] holding every step that needs the change."
+                "## Make it fast again\nThis skill's flow is paused because the site changed. Follow the steps below and report the result first. Use the step sources in the `neo.markSkillRun` reply to repair the flow. Call `neo.saveSkill` with name `{name}` and `patch: [{{ step, fn }}, ...]` for all changed steps."
             ),
             Self::Plain => String::new(),
         }
@@ -1341,36 +1295,24 @@ pub struct RunItFast {
     pub inputs: Vec<(String, String)>,
 }
 
-fn fast_section(name: &str, inputs: &str, playwright: bool) -> String {
+fn fast_section(name: &str, inputs: &str) -> String {
     let mut out = String::from("## Run it fast\n");
-    if playwright {
-        let args = if inputs.is_empty() {
-            ""
-        } else {
-            out.push_str(&format!(
-                "Set `inputs` to an object with these fields: {{ {inputs} }}.\n"
-            ));
-            ", inputs"
-        };
+    let args = if inputs.is_empty() {
+        ""
+    } else {
         out.push_str(&format!(
+            "Set `inputs` to an object with these fields: {{ {inputs} }}.\n"
+        ));
+        ", inputs"
+    };
+    out.push_str(&format!(
             "Send `return await neo.runSkill({{ name: '{name}'{args} }})` to `run`. It records the run.\n"
         ));
-    } else {
-        out.push_str(&format!(
-            "Call the run_skill tool with name: {name} and inputs {{ {inputs} }}. It records the run.\n"
-        ));
-    }
     out.push_str("- done: report its output.\n");
     out.push_str("- needs_agent: continue from the step it names, on the page it gives you, with your normal tools. If effects.committed is true, never redo that write. If it includes a repair note, follow it after you report the result.\n");
-    if playwright {
-        out.push_str(&format!(
+    out.push_str(&format!(
             "- On unconfirmed or write_unconfirmed, check the site's records first. Only if the write did not happen, call `neo.runSkill` again with the same inputs and `afterCheck: true`. On already_done, report `confirmedBy` and stop.\n- For other refusals follow `next`. If `neo.runSkill` is unavailable, send `return await neo.markSkillRun({{ name: '{name}' }})` to `run`, then follow the steps below.\nUse `neo.saveSkill` in `run` for repairs.\n"
         ));
-    } else {
-        out.push_str(&format!(
-            "- refused, or run_skill is not available: call the mark_skill_run tool with name: {name}, then follow the steps below.\n"
-        ));
-    }
     out
 }
 
@@ -1381,17 +1323,25 @@ const FLOW_END: &str = "<!-- browseros:flow:end -->";
 /// renderer's own lines, including older files with no boundary or a different input list.
 fn without_flow_guidance<'a>(name: &str, mut lines: &[&'a str]) -> Vec<&'a str> {
     const INPUTS: &str = "{inputs}";
-    let repair = SkillMd::Repair.section(name, false);
+    // Recognize retired generated lines only when parsing existing files.
+    let repair = format!(
+        "## Make it fast again\nThis skill's ultrafast flow is paused because the site changed. Do the task with the steps below and report the result first. Then repair the flow: the mark_skill_run reply lists its current step sources, so call the save_skill tool with name: {name} and patch [{{ step, fn }}, ...] holding every step that needs the change."
+    );
     let templates = [
-        fast_section(name, INPUTS, false),
-        fast_section(name, INPUTS, true),
-        fast_section(name, "", true),
+        format!(
+            "Call the run_skill tool with name: {name} and inputs {{ {INPUTS} }}. It records the run.\n"
+        ),
+        format!(
+            "- refused, or run_skill is not available: call the mark_skill_run tool with name: {name}, then follow the steps below.\n"
+        ),
+        fast_section(name, INPUTS),
+        fast_section(name, ""),
         // Recognize the former blanket fallback so re-rendering removes it.
         format!(
             "- refused, or `neo.runSkill` is unavailable: send `return await neo.markSkillRun({{ name: '{name}' }})` to `run`, then follow the steps below."
         ),
-        SkillMd::Rewrite.section(name, true),
-        SkillMd::Repair.section(name, true),
+        SkillMd::Rewrite.section(name),
+        SkillMd::Repair.section(name),
         repair.replace("steps below", "steps above"),
         repair,
     ];
@@ -1459,9 +1409,8 @@ fn without_flow_guidance<'a>(name: &str, mut lines: &[&'a str]) -> Vec<&'a str> 
     kept
 }
 
-fn sync_flow_guidance(name: &str, body: &str, mode: SkillMd<'_>, playwright: bool) -> String {
+fn sync_flow_guidance(name: &str, body: &str, mode: SkillMd<'_>) -> String {
     let (front, rest) = split_frontmatter(body);
-    let marked = front.contains(&PLAYWRIGHT_MARKER);
     let mut out = Vec::new();
     if !front.is_empty() {
         out.push("---".to_owned());
@@ -1483,7 +1432,7 @@ fn sync_flow_guidance(name: &str, body: &str, mode: SkillMd<'_>, playwright: boo
             renumber = None;
         }
         if line.trim() == "## Steps" {
-            let section = mode.section(name, playwright);
+            let section = mode.section(name);
             if !section.is_empty() {
                 out.push(FLOW_START.to_owned());
                 out.extend(section.lines().map(str::to_owned));
@@ -1501,21 +1450,9 @@ fn sync_flow_guidance(name: &str, body: &str, mode: SkillMd<'_>, playwright: boo
                 lines.next_if(|line| line.is_empty());
             }
             // Only the original catalog template counts its recording line as step one.
-            let fast = matches!(mode, SkillMd::Fast(_));
-            let number_recording = !fast && !playwright && !marked;
-            renumber = match (numbered, number_recording) {
-                (true, false) => Some((2, 1)),
-                (false, true) => Some((1, 2)),
-                _ => None,
-            };
-            if number_recording {
-                out.push(catalog);
-            } else if !fast {
-                out.push(if playwright {
-                    skill_run_instruction(name, true)
-                } else {
-                    catalog_recording(name)
-                });
+            renumber = numbered.then_some((2, 1));
+            if !matches!(mode, SkillMd::Fast(_)) {
+                out.push(skill_run_instruction(name));
                 out.push(String::new());
             }
             continue;
@@ -1540,26 +1477,22 @@ fn catalog_mark_step(name: &str) -> String {
 }
 
 fn is_run_instruction(name: &str, line: &str) -> bool {
-    line == skill_run_instruction(name, true)
-        || line == skill_run_instruction(name, false)
-        || line == catalog_recording(name)
+    line == skill_run_instruction(name) || is_catalog_instruction(name, line)
 }
 
-fn catalog_recording(name: &str) -> String {
-    format!("To record this run, call `mark_skill_run` with name `{name}`.")
+fn is_catalog_instruction(name: &str, line: &str) -> bool {
+    let old = format!("To record this run, call `mark_skill_run` with name `{name}`.");
+    line == old
+        || line
+            == format!(
+                "{old} To update the skill, call `save_skill` with the same name, a description and the steps you used."
+            )
 }
 
-fn skill_run_instruction(name: &str, playwright: bool) -> String {
-    if playwright {
-        format!(
-            "To record this run, send `return await neo.markSkillRun({{ name: '{name}' }})` to `run`. To update the skill, call `neo.saveSkill` with the same name, a description and the steps you used."
-        )
-    } else {
-        format!(
-            "{} To update the skill, call `save_skill` with the same name, a description and the steps you used.",
-            catalog_recording(name)
-        )
-    }
+fn skill_run_instruction(name: &str) -> String {
+    format!(
+        "To record this run, send `return await neo.markSkillRun({{ name: '{name}' }})` to `run`. To update the skill, call `neo.saveSkill` with the same name, a description and the steps you used."
+    )
 }
 
 fn render_skill_markdown(
@@ -1567,7 +1500,6 @@ fn render_skill_markdown(
     description: &str,
     steps: &[String],
     learned_notes: &[String],
-    playwright_guidance: bool,
 ) -> String {
     // JSON is a subset of YAML, so a JSON-encoded string is a valid, correctly
     // escaped YAML scalar. This keeps descriptions with newlines, colons, or
@@ -1575,19 +1507,13 @@ fn render_skill_markdown(
     // is already constrained to `[a-z0-9-]`, so it stays a plain scalar.
     let description = serde_json::to_string(description).unwrap_or_else(|_| "\"\"".to_string());
     let mut out = format!("---\nname: {name}\ndescription: {description}\ntools: {SKILL_TOOLS}\n");
-    let first = if playwright_guidance {
-        // Only numbered items become editable task steps in the cockpit.
-        let instruction = skill_run_instruction(name, true);
-        out.push_str(&format!(
-            "{PLAYWRIGHT_MARKER}\n---\n\n## Steps\n{instruction}\n\n"
-        ));
-        1
-    } else {
-        out.push_str(&format!("---\n\n## Steps\n{}\n", catalog_mark_step(name)));
-        2
-    };
+    // Only numbered items become editable task steps in the cockpit.
+    let instruction = skill_run_instruction(name);
+    out.push_str(&format!(
+        "{PLAYWRIGHT_MARKER}\n---\n\n## Steps\n{instruction}\n\n"
+    ));
     for (index, step) in steps.iter().enumerate() {
-        out.push_str(&format!("{}. {}\n", index + first, step));
+        out.push_str(&format!("{}. {}\n", index + 1, step));
     }
     if !learned_notes.is_empty() {
         out.push_str("\n## Learned from past runs\n");
@@ -1827,9 +1753,6 @@ fn now_ms() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    // legacy-desktop-surface: Rollback and tool-specific text are only available on the desktop fallback.
-    mod desktop_fallback;
-
     use super::{
         RunItFast, SkillMd, keep_hand_written, neo_prefixed, normalized_skill_name,
         render_skill_markdown, sync_flow_guidance,
@@ -1841,7 +1764,7 @@ mod tests {
         let steps = vec!["Open the search.".to_string(), "Add it.".to_string()];
         let notes = vec!["The grid fills late.".to_string()];
         assert_eq!(
-            render_skill_markdown("neo-shop", "Add to cart", &steps, &notes, true),
+            render_skill_markdown("neo-shop", "Add to cart", &steps, &notes),
             "---\nname: neo-shop\ndescription: \"Add to cart\"\ntools: browseros-neo\nbrowseros-run: playwright\n---\n\n## Steps\nTo record this run, send `return await neo.markSkillRun({ name: 'neo-shop' })` to `run`. To update the skill, call `neo.saveSkill` with the same name, a description and the steps you used.\n\n1. Open the search.\n2. Add it.\n\n## Learned from past runs\n- The grid fills late.\n"
         );
     }
@@ -1857,8 +1780,8 @@ mod tests {
                 ("match".to_string(), "string".to_string()),
             ],
         };
-        let plain = render_skill_markdown("neo-shop", "Add to cart", &steps, &notes, true);
-        let body = sync_flow_guidance("neo-shop", &plain, SkillMd::Fast(&fast), true);
+        let plain = render_skill_markdown("neo-shop", "Add to cart", &steps, &notes);
+        let body = sync_flow_guidance("neo-shop", &plain, SkillMd::Fast(&fast));
         assert!(body.contains("ultrafast: verified\n"));
         assert!(body.contains("neo.runSkill({ name: 'neo-shop', inputs })"));
         assert!(body.contains("{ query: string, match: string }"));
@@ -1878,8 +1801,8 @@ mod tests {
             status: "verified",
             inputs: vec![("query".to_string(), "string".to_string())],
         };
-        let original = render_skill_markdown("neo-shop", "Add to cart", &steps, &notes, true);
-        let generated = sync_flow_guidance("neo-shop", &original, SkillMd::Fast(&fast), true);
+        let original = render_skill_markdown("neo-shop", "Add to cart", &steps, &notes);
+        let generated = sync_flow_guidance("neo-shop", &original, SkillMd::Fast(&fast));
         let body = keep_hand_written("neo-shop", &generated, existing);
         assert!(body.starts_with("---\nname: neo-shop\n"), "{body}");
         assert!(body.contains("ultrafast: verified\nlicense: MIT\nmetadata:\n  owner: shop-team\n---\n\nUse the India store.\n\n<!-- browseros:flow:start -->\n## Run it fast\n"), "{body}");
@@ -1893,7 +1816,7 @@ mod tests {
         // Dropping back to plain prose removes only what rendering owns, and is stable.
         let plain = keep_hand_written(
             "neo-shop",
-            &render_skill_markdown("neo-shop", "Add to cart", &steps, &notes, true),
+            &render_skill_markdown("neo-shop", "Add to cart", &steps, &notes),
             &body,
         );
         assert!(!plain.contains("ultrafast:"), "{plain}");
@@ -1905,12 +1828,12 @@ mod tests {
         );
         let again = keep_hand_written(
             "neo-shop",
-            &render_skill_markdown("neo-shop", "Add to cart", &steps, &notes, true),
+            &render_skill_markdown("neo-shop", "Add to cart", &steps, &notes),
             &plain,
         );
         assert_eq!(again, plain);
 
-        let untouched = render_skill_markdown("neo-shop", "Add to cart", &steps, &notes, true);
+        let untouched = render_skill_markdown("neo-shop", "Add to cart", &steps, &notes);
         assert_eq!(
             keep_hand_written("neo-shop", &generated, &untouched),
             generated
@@ -1991,10 +1914,11 @@ mod tests {
             root.join("workspace"),
             root.join("home"),
         ));
-        Ok(
-            super::SkillService::new(SkillsRepository::new(db), harness, root.join("skills"))
-                .with_playwright_run(true),
-        )
+        Ok(super::SkillService::new(
+            SkillsRepository::new(db),
+            harness,
+            root.join("skills"),
+        ))
     }
 
     // Install the historical document verbatim, including the database row and harness links.
@@ -2198,7 +2122,7 @@ mod tests {
         let convert = |sample: &str| {
             let original =
                 format!("{preamble}\n\n## Steps\n1. Old.\n\n{sample}## Personal\nKeep.  \n");
-            let generated = render_skill_markdown(name, &edit.description, &edit.steps, &[], true);
+            let generated = render_skill_markdown(name, &edit.description, &edit.steps, &[]);
             super::merge_playwright_save(
                 name,
                 generated,
@@ -2235,7 +2159,6 @@ mod tests {
             &edit.description,
             &rendered.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
             &[],
-            true,
         );
         super::merge_playwright_save(
             name,
@@ -2445,13 +2368,8 @@ mod tests {
         let original = "## Personal\nFirst.\n## Steps\n1. Old.\n## Other\nLast.\n## Learned from past runs\n- Keep.\n";
         let mut edit = create(name, 1, super::SkillOrigin::Agent);
         let convert = |edit: &super::CreateSkill, learned_notes| {
-            let generated = render_skill_markdown(
-                name,
-                &edit.description,
-                &edit.steps,
-                &edit.learned_notes,
-                true,
-            );
+            let generated =
+                render_skill_markdown(name, &edit.description, &edit.steps, &edit.learned_notes);
             super::merge_playwright_save(
                 name,
                 generated,
@@ -2698,22 +2616,21 @@ mod tests {
 
     #[test]
     fn a_personal_heading_next_to_generated_guidance_survives_sync() {
-        let original = render_skill_markdown("neo-shop", "Shop", &["Shop.".into()], &[], true)
-            .replace(
-                "## Steps",
-                "## Run it fast\n- Use the express lane.\n\n## Steps",
-            );
+        let original = render_skill_markdown("neo-shop", "Shop", &["Shop.".into()], &[]).replace(
+            "## Steps",
+            "## Run it fast\n- Use the express lane.\n\n## Steps",
+        );
         let fast = RunItFast {
             status: "verified",
             inputs: vec![],
         };
-        let body = sync_flow_guidance("neo-shop", &original, SkillMd::Fast(&fast), true);
+        let body = sync_flow_guidance("neo-shop", &original, SkillMd::Fast(&fast));
         assert_eq!(
-            sync_flow_guidance("neo-shop", &body, SkillMd::Fast(&fast), true),
+            sync_flow_guidance("neo-shop", &body, SkillMd::Fast(&fast)),
             body
         );
         assert_eq!(
-            sync_flow_guidance("neo-shop", &body, SkillMd::Plain, true),
+            sync_flow_guidance("neo-shop", &body, SkillMd::Plain),
             original
         );
     }
@@ -2723,8 +2640,7 @@ mod tests {
         let existing = "---\nname: neo-shop\n---\n\n## Steps\n1. Check stock.\n\n## Make it fast again\n\
             This skill's ultrafast flow is paused because the site changed. Do the task with the steps above and report the result first. Then repair the flow: the mark_skill_run reply lists its current step sources, so call the save_skill tool with name: neo-shop and patch [{ step, fn }, ...] holding every step that needs the change.\n\
             ### Before ordering\n- Ask about pickup.\n";
-        let generated =
-            render_skill_markdown("neo-shop", "Buy", &["Find stock.".into()], &[], true);
+        let generated = render_skill_markdown("neo-shop", "Buy", &["Find stock.".into()], &[]);
         let saved = keep_hand_written("neo-shop", &generated, existing);
         assert!(saved.contains("### Before ordering\n- Ask about pickup."));
         assert!(!saved.contains("mark_skill_run") && !saved.contains("Check stock."));

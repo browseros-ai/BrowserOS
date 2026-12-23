@@ -102,14 +102,13 @@ fn browser() -> anyhow::Result<Arc<TestConnection>> {
     Ok(peer)
 }
 
-async fn driver(peer: Arc<TestConnection>, playwright_run: bool) -> anyhow::Result<PageDriver> {
+async fn driver(peer: Arc<TestConnection>) -> anyhow::Result<PageDriver> {
     // Reuse only the session and dispatch resources from the server fixture.
     let call = tool_call_with_behavior(
         "run",
         json!({}),
         ServerMode::Desktop,
         Behavior {
-            playwright_run,
             working_overlay: false,
             ..Behavior::default()
         },
@@ -157,7 +156,7 @@ fn destination(url: &str) -> Move {
 #[tokio::test]
 async fn page_moves_preserve_input_and_audit() -> anyhow::Result<()> {
     let peer = browser()?;
-    let driver = driver(peer.clone(), true).await?;
+    let driver = driver(peer.clone()).await?;
     let page = driver.page();
     let view = driver.observe().await.map_err(anyhow::Error::msg)?;
     let button = &view.controls[0].reference;
@@ -285,7 +284,7 @@ async fn page_moves_preserve_input_and_audit() -> anyhow::Result<()> {
 #[tokio::test]
 async fn rejected_navigation_and_cancellation_send_no_input() -> anyhow::Result<()> {
     let peer = browser()?;
-    let driver = driver(peer.clone(), true).await?;
+    let driver = driver(peer.clone()).await?;
     assert_eq!(
         driver
             .perform(&destination("data:text/plain,example"))
@@ -308,27 +307,10 @@ async fn rejected_navigation_and_cancellation_send_no_input() -> anyhow::Result<
     Ok(())
 }
 
-// legacy-desktop-surface: the rollback path dispatches inline on the catalog server.
-#[tokio::test]
-async fn desktop_fallback_uses_the_same_page_driver() -> anyhow::Result<()> {
-    let peer = browser()?;
-    let driver = driver(peer.clone(), false).await?;
-    assert_eq!(
-        driver.perform(&destination(URL)).await,
-        Ok(Performed::Moved)
-    );
-    assert!(
-        peer.calls()?
-            .iter()
-            .any(|c| c.method == "Page.navigate" && c.params["url"] == URL)
-    );
-    Ok(())
-}
-
 #[tokio::test]
 async fn tab_switch_is_refused_before_dispatch() -> anyhow::Result<()> {
     let peer = browser()?;
-    let driver = driver(peer.clone(), true).await?;
+    let driver = driver(peer.clone()).await?;
     let before = peer.calls()?;
     assert_eq!(
         driver.perform(&Move::Travel(Journey::Tab(102))).await,

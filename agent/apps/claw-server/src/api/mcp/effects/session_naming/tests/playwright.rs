@@ -75,10 +75,7 @@ async fn desktop_internal_dispatches_preserve_the_run_reminder_budget() -> anyho
         "tabs",
         json!({ "action": "list" }),
         ServerMode::Desktop,
-        Behavior {
-            playwright_run: true,
-            ..Behavior::default()
-        },
+        Behavior::default(),
     )
     .await?;
     let success = ToolResult::text("ok", None);

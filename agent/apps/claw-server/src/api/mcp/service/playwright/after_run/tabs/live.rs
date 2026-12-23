@@ -43,7 +43,6 @@ impl Fixture {
             json!({}),
             ServerMode::Desktop,
             Behavior {
-                playwright_run: true,
                 tab_grouping,
                 ..Behavior::default()
             },

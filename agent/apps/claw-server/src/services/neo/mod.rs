@@ -74,7 +74,7 @@ impl EngineLaunch {
     /// A launch exists only on a host that will advertise the SDK's tool.
     #[must_use]
     pub fn from_config(config: &Config, config_path: &Path) -> Option<Self> {
-        config.serves_playwright_run().then(|| Self {
+        config.mode.is_desktop().then(|| Self {
             state_dir: config.browserclaw_dir.clone(),
             resources_dir: config.resources_dir.clone(),
             config_path: config_path.to_path_buf(),

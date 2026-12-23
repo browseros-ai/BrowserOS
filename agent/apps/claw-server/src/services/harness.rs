@@ -204,6 +204,13 @@ impl ManagedSkill {
 }
 
 impl HarnessService {
+    #[cfg(test)]
+    pub(crate) fn startup_guide(&self) -> Option<&str> {
+        self.managed_skill
+            .as_ref()
+            .map(|skill| skill.current_spec().content())
+    }
+
     #[must_use]
     pub fn new(workspace_dir: PathBuf, home_dir: PathBuf) -> Self {
         Self::new_with_analytics(workspace_dir, home_dir, Arc::new(NoopAnalyticsSink))

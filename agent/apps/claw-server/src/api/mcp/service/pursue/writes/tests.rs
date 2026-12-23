@@ -17,9 +17,6 @@ use tokio::sync::Notify;
 mod shop;
 use shop::{DONE, SITE, Script, Shop, TARGET, click};
 
-// legacy-desktop-surface: exercise the no-proof tool with the recorded shop scripts.
-mod legacy;
-
 // Emit only the synthetic ledger when running the table with --nocapture.
 #[allow(clippy::print_stdout)]
 fn evidence(row: Value) {
@@ -67,16 +64,14 @@ async fn invoke(
     args: &Value,
     used: bool,
     script: Script,
-    naming: PageNaming,
 ) -> anyhow::Result<Value> {
     let call = Call {
         store,
         page: 7,
-        naming,
         profile: "Default".into(),
         url: browser.url.clone(),
         used,
-        options: parse(args, naming).map_err(anyhow::Error::msg)?,
+        options: parse(args).map_err(anyhow::Error::msg)?,
         budget: CONFIRM_BUDGET / SPEED,
     };
     let reply = match call
@@ -131,19 +126,11 @@ async fn exercise(case: &Value) -> anyhow::Result<()> {
         // dispatched click. There is no opportunity for post-act persistence.
         tokio::select! {
             _ = stop.notified() => {},
-            _ = invoke(&store, &browser, &first, false, order(), PageNaming::NativeTab) => panic!("the act did not start"),
+            _ = invoke(&store, &browser, &first, false, order()) => panic!("the act did not start"),
         }
         browser.interrupted = None;
     } else {
-        let reply = invoke(
-            &store,
-            &browser,
-            &first,
-            false,
-            order(),
-            PageNaming::NativeTab,
-        )
-        .await?;
+        let reply = invoke(&store, &browser, &first, false, order()).await?;
         assert_eq!(reply["status"], "unconfirmed", "{id} {reply}");
         assert_eq!(reply["confirmed"], false);
     }
@@ -187,15 +174,7 @@ async fn exercise(case: &Value) -> anyhow::Result<()> {
         "dup-rerun-at-once" => used = true,
         _ => panic!("missing server script {id}"),
     }
-    let result = invoke(
-        &store,
-        &browser,
-        &second,
-        used,
-        script,
-        PageNaming::NativeTab,
-    )
-    .await?;
+    let result = invoke(&store, &browser, &second, used, script).await?;
     let at_reply = browser.shop.truth();
     let expected = match id {
         "dup-rerun-at-once" => "write_unresolved",
@@ -280,10 +259,9 @@ fn malformed_arguments_fail_before_the_loop() {
         json!({"afterCheck":"true"}),
         json!({"afterCheck":null}),
     ] {
-        assert!(parse(&args, PageNaming::NativeTab).is_err(), "{args}");
+        assert!(parse(&args).is_err(), "{args}");
     }
     let valid =
         json!({"identifiedBy":"item","expect":{"at":"/orders","text":"item"},"afterCheck":true});
-    assert!(parse(&valid, PageNaming::NativeTab).is_ok());
-    assert!(parse(&valid, PageNaming::HostPage).is_err());
+    assert!(parse(&valid).is_ok());
 }
