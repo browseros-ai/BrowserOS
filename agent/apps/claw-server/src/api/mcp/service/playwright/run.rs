@@ -281,7 +281,17 @@ async fn execute(
         tool_output_token_estimate: estimate_tool_output_tokens(&result.content),
         token_estimator_version: TOKEN_ESTIMATOR_VERSION,
     });
-    event.run_source = local_run_source(state.config.mode, &input);
+    // A raw summary can also appear as a literal in the local source copy.
+    // Check entered callbacks for indirect calls and source for scripts that failed early.
+    if !operations
+        .iter()
+        .any(|op| op.name.audit_name() == super::super::NAME_SESSION_TOOL_NAME)
+        && !input["code"]
+            .as_str()
+            .is_some_and(|code| code.contains("describeTask"))
+    {
+        event.run_source = local_run_source(state.config.mode, &input);
+    }
     match state.audit_worker.submit(event).await {
         Ok(()) => {
             pending_steps

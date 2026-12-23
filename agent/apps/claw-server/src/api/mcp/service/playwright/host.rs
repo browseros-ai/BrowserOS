@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::super::{
     HELP_WAIT_CHUNK, HUMAN_HELP_OFF_MESSAGE, HostGates, PageActions, StartedSession,
-    mark_skill_run, pursue, save_skill, skill_run_reply,
+    mark_skill_run, pursue, save_skill, skill_run_reply, task_description,
 };
 use super::events::RunEvents;
 use crate::{
@@ -120,6 +120,15 @@ impl RunHost {
         }
         let entry = match method.handler {
             Handler::Browser(_) => return Err("Expected a handoff method".into()),
+            Handler::DescribeTask => {
+                let description = task_description::Description::parse(&input)?;
+                before_write().map_err(|error| error.to_string())?;
+                description.record(state, session).await.map_err(|error| {
+                    tracing::warn!(%error, "failed to store task summary");
+                    "Could not store the task summary".to_owned()
+                })?;
+                return Ok(Value::Bool(true));
+            }
             Handler::RunSkill => {
                 let result = for_task()
                     .run_skill(
@@ -461,6 +470,9 @@ impl HostHandler for RunHost {
         })
     }
 }
+
+#[cfg(test)]
+mod describe_task;
 
 #[cfg(test)]
 mod tests {

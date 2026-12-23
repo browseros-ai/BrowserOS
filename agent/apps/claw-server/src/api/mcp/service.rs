@@ -57,7 +57,6 @@ use ulid::Ulid;
 
 const SERVER_NAME: &str = "browseros-neo";
 const SERVER_TITLE: &str = "BrowserOS neo";
-pub(super) const NAME_SESSION_TOOL_NAME: &str = "name_session";
 const NAME_SESSION_DESCRIPTION: &str = "Name this browser session at the start of a task: a small lowercase 2-3 word label for what it is doing, e.g. \"invoice processing\", a `category` for the kind of task, and a short `summary`. Tabs are grouped as <client>/<name>; the label stays on this machine, the summary powers audit search and is also recorded for analytics, and the category is used for anonymous aggregate analytics. Call again to update.";
 const NAME_SESSION_CATEGORY_DESCRIPTION: &str = "The kind of task, for anonymous aggregate analytics only; the free-form name is never sent. Pick the closest fit from the list.";
 const NAME_SESSION_SUMMARY_DESCRIPTION: &str = "One or two short lines saying what this task is, phrased so you can find it again by searching later. No names, emails, URLs, file paths, or account numbers.";
@@ -73,11 +72,12 @@ const AGENT_NAME_TASK_SENTENCE: &str = "Put your task name in name_session, not 
 const HOSTED_AGENT_NAME_TASK_SENTENCE: &str = "Put your task name in taskName, not here.";
 mod playwright;
 mod pursue;
+mod task_description;
 mod ultrafast;
 
 pub(super) use crate::services::neo::methods::{
-    AWAIT_HELP_TOOL_NAME, MARK_SKILL_RUN_TOOL_NAME, PURSUE_TOOL_NAME, REQUEST_HELP_TOOL_NAME,
-    SAVE_SKILL_TOOL_NAME,
+    AWAIT_HELP_TOOL_NAME, MARK_SKILL_RUN_TOOL_NAME, NAME_SESSION_TOOL_NAME, PURSUE_TOOL_NAME,
+    REQUEST_HELP_TOOL_NAME, SAVE_SKILL_TOOL_NAME,
 };
 pub(super) use ultrafast::RUN_SKILL_TOOL_NAME;
 const SAVE_SKILL_DESCRIPTION: &str = "When you finish a repeatable browser task the user is likely to run again, save it as a BrowserOS neo skill so it can be re-run by name later; save genuinely repeatable, user-valuable tasks, not one-offs. Give a lowercase-hyphen name, a one-line description, the ordered steps, and any shortcuts learned this run. In the steps, name the exact browser SDK calls you actually used this session (e.g. browser.wait, browser.read, browser.pages.newPage) so a later run reuses them verbatim; never invent, rename, or guess a method that is not in the run tool's SDK (there is no browser.waitFor, for example). The skill is saved and linked into your agents under a neo- prefix (neo-<name>) so it never clobbers your own skills and you can list them all by typing /neo; a name given without the prefix is namespaced automatically. Call again with the same name to update it in place.";
@@ -572,50 +572,9 @@ impl ClawMcpService {
                 .into_call_tool_result();
             }
         };
-        // Scrub structural PII from any provided summary before it is stored, indexed for
-        // search, or recorded on the task-declared analytics event. Last write wins locally.
-        let scrubbed_summary = raw_args
-            .get("summary")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|summary| !summary.is_empty())
-            .map(scrub_summary);
-        if let Some(category) = raw_args
-            .get("category")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|category| !category.is_empty())
-        {
-            // At most once per session: a later name_session rename must not
-            // re-declare and overcount the category mix or the declaration rate.
-            if started.session.try_mark_task_declared() {
-                let mut properties = json!({
-                    "task_category": category,
-                    "client_name": started.session.client_name(),
-                });
-                // The scrubbed summary rides along with the category declaration; the
-                // analytics layer bounds it defensively before it leaves the machine.
-                if let Some(summary) = scrubbed_summary
-                    .as_deref()
-                    .filter(|summary| !summary.is_empty())
-                {
-                    properties["task_summary"] = Value::String(summary.to_string());
-                }
-                self.state.analytics.capture(
-                    crate::analytics::events::AGENT_SESSION_TASK_DECLARED,
-                    properties,
-                );
-            }
-        }
-        if let Some(clean) = scrubbed_summary.as_deref()
-            && !clean.is_empty()
-            && let Err(error) = self
-                .state
-                .audit_log
-                .set_task_summary(started.session.id().as_str(), clean)
-                .await
-        {
-            warn!(error = %error, "failed to store task summary");
+        let description = task_description::Description::from_args(raw_args);
+        if let Err(error) = description.record(&self.state, &started.session).await {
+            warn!(%error, "failed to store task summary");
         }
         let browser = self.state.browser.session().await;
         let binding = self.state.targets.get(started.session.id()).await;
@@ -633,7 +592,7 @@ impl ClawMcpService {
         let result = ToolResult::text(rename.response, None);
         // The audit dispatch persists the raw tool arguments; substitute the scrubbed
         // summary so the unsanitized text never reaches the audit detail timeline.
-        let dispatch_args = match scrubbed_summary.as_deref() {
+        let dispatch_args = match description.summary.as_deref() {
             Some(clean) => with_scrubbed_summary(raw_args, clean),
             None => raw_args.clone(),
         };
