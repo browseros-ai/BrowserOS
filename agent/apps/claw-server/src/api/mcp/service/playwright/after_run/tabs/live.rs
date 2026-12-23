@@ -517,3 +517,130 @@ async fn session_shutdown_discards_queued_placement() -> anyhow::Result<()> {
     assert_eq!(f.activity().await, [(101, 1)]);
     Ok(())
 }
+
+#[tokio::test]
+async fn earlier_queued_name_cannot_replace_a_later_declaration() -> anyhow::Result<()> {
+    let f = Fixture::new(TabGrouping::Automatic).await?;
+    f.peer.clone().with_default_profile();
+    let first = f.host(None);
+    f.peer.pause_group_create.store(true, Ordering::SeqCst);
+    first.tab_opened(TabId(104));
+    timeout(WAIT, f.peer.group_create_entered.notified()).await?;
+    first.task_created(Some("Earlier"));
+    timeout(WAIT, first.events.reconcile(vec![])).await?;
+
+    let second = f.host(None);
+    second.task_created(Some("Later"));
+    let session = &f.started.session;
+    timeout(WAIT, async {
+        while session.label().await != "later"
+            || f.service
+                .state
+                .audit_log
+                .get_task_summary(session.id().as_str())
+                .await?
+                .and_then(|row| row.task_summary)
+                .as_deref()
+                != Some("later")
+        {
+            tokio::task::yield_now().await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    f.peer.group_create_release.notify_one();
+    finish(&second, &[]).await?;
+    timeout(WAIT, first.events.drained()).await?;
+    let stored = f
+        .service
+        .state
+        .audit_log
+        .get_task_summary(session.id().as_str())
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("missing summary"))?;
+    let title = f.peer.groups.lock().unwrap_or_else(|p| p.into_inner())[0]["title"].clone();
+    assert_eq!(
+        (session.label().await, stored.task_summary, title),
+        (
+            "later".to_owned(),
+            Some("later".to_owned()),
+            json!("codex/later")
+        )
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn overlapping_census_respects_the_name_before_the_open() -> anyhow::Result<()> {
+    use sea_orm::TransactionTrait;
+    let f = Fixture::new(TabGrouping::Automatic).await?;
+    f.peer.clone().with_default_profile();
+    f.browser.pages.list().await?;
+    let opener = f.host(None);
+    let other = f.host(None);
+    // Hold the single database connection between the label and summary writes.
+    let txn = f.service.state.session_tabs.connection().begin().await?;
+    opener.task_created(Some("Price Check"));
+    opener.tab_opened(TabId(104));
+    timeout(WAIT, async {
+        while f.started.session.label().await != "price-check" {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    timeout(WAIT, other.events.reconcile(vec![(TabId(104), 300)])).await?;
+    txn.rollback().await?;
+    finish(&opener, &[104]).await?;
+    timeout(WAIT, other.events.drained()).await?;
+    let writes = f.writes();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].1["title"], "codex/price-check");
+    assert_eq!(f.activity().await, [(104, 2)]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_shutdown_during_discovery_stops_add() -> anyhow::Result<()> {
+    let f = Fixture::new(TabGrouping::Automatic).await?;
+    finish(&f.host(None), &[101]).await?;
+    let host = f.host(None);
+    f.peer.pause_group_lookup.store(true, Ordering::SeqCst);
+    host.tab_opened(TabId(103));
+    timeout(WAIT, f.peer.group_lookup_entered.notified()).await?;
+    f.started.session.cancel();
+    f.peer.group_lookup_release.notify_one();
+    timeout(WAIT, host.events.drained()).await?;
+    assert_eq!(f.writes().len(), 1, "{:?}", f.writes());
+    Ok(())
+}
+
+#[tokio::test]
+async fn closed_replay_tabs_release_their_exclusions() -> anyhow::Result<()> {
+    let mut f = Fixture::new(TabGrouping::Automatic).await?;
+    let mut retained = Vec::new();
+    for id in [101, 103] {
+        let replay = f.host(Some(FlowRun::new(Mode::Triage, Default::default())));
+        replay.tab_opened(TabId(id));
+        drop(replay);
+        let (_, reply) = f.request().await?;
+        finish(&f.host(None), &[id]).await?;
+        assert!(f.activity().await.is_empty());
+
+        f.peer
+            .tabs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|tab| tab["tabId"] != id);
+        assert!(reply.send(outcome(RunStatus::Ok, json!(true))).is_ok());
+        tokio::task::yield_now().await;
+        if f.started.session.take_script_tab(TabId(id)).is_some() {
+            retained.push(id);
+        }
+    }
+    assert!(
+        retained.is_empty(),
+        "closed replay tabs retained {retained:?}"
+    );
+    assert!(f.writes().is_empty());
+    Ok(())
+}
