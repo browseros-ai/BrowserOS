@@ -1,5 +1,8 @@
-//! A verified row from an older release must not authorize an unchecked click.
+//! Saved writes with the desktop SDK transport intercepted at each invocation.
+mod repeat;
+
 use super::*;
+use crate::api::mcp::test_support;
 use crate::services::{
     flow::{FlowStatus, new_row, store},
     skills::{CreateSkill, SkillOrigin},
@@ -64,20 +67,9 @@ async ({ page }) => page.getByRole('button').click()
     Ok(())
 }
 
-#[tokio::test]
-async fn only_the_two_record_reads_get_restricted_hosts_and_prove_the_reply() -> anyhow::Result<()>
-{
-    use crate::services::{
-        flow::{consent, prose},
-        neo::{Effects, RunOutcome, RunStatus},
-    };
-    let mut state = desktop_playwright_call("run", json!({})).await?.state;
-    state.ultrafast.set(true);
-    let browser = test_support::current_session(
-        test_support::ProfileConnection::new().with_default_profile(),
-    );
-    state.browser.set_session_for_testing(browser).await;
-    let mut runs = state.neo.intercept_runs();
+async fn saved_cart() -> anyhow::Result<crate::AppState> {
+    use crate::services::flow::{consent, prose};
+    let state = desktop_playwright_call("run", json!({})).await?.state;
     let name = "neo-cart";
     state
         .skills
@@ -115,33 +107,45 @@ async ({page}) => page.locator('li').allInnerTexts()
     row.approved_commit = consent::commit_fingerprint(&doc, &labels);
     store::write(&state.skills.skill_dir(name), &doc)?;
     state.skills.put_flow_row(row).await?;
-    let service = ClawMcpService::new(state);
+    Ok(state)
+}
+
+type Runs = tokio::sync::mpsc::UnboundedReceiver<crate::services::neo::TestRun>;
+
+async fn attach(mut state: crate::AppState) -> (ClawMcpService, Runs) {
+    state.ultrafast.set(true);
+    let browser = test_support::current_session(
+        test_support::ProfileConnection::new().with_default_profile(),
+    );
+    state.browser.set_session_for_testing(browser).await;
+    let runs = state.neo.intercept_runs();
+    (ClawMcpService::new(state), runs)
+}
+
+/// Returning None from the interceptor drops the caller with the run still in flight.
+async fn run_cart(
+    service: &ClawMcpService,
+    runs: &mut Runs,
+    input: Value,
+    mut intercept: impl FnMut(bool) -> Option<Value>,
+) -> anyhow::Result<Option<Value>> {
+    use crate::services::neo::{Effects, RunOutcome, RunStatus};
     let started = service
         .ensure_session_started(SessionId::new("cart-write"))
         .await?;
     let actions = service.page_actions();
-    let input = json!({"name":name});
     let result = actions.run_skill(&started, &input, CancellationToken::new(), || Ok(()));
     tokio::pin!(result);
-    let mut expected = [
-        (true, json!({"status":"done","output":["Book x1"]})),
-        (
-            false,
-            json!({"status":"submitted","output":{"item":"Book"},"done":[{"n":1}]}),
-        ),
-        (true, json!({"status":"done","output":["Book x2"]})),
-    ]
-    .into_iter();
     let reply = loop {
         tokio::select! {
             reply = &mut result => break reply,
             Some((call, sender)) = runs.recv() => {
                 let value = if let Some(host) = call.host {
-                    let (read, value) = expected.next().ok_or_else(|| anyhow::anyhow!("extra invocation"))?;
-                    assert_eq!(host.read_only(), read);
+                    let read = host.read_only();
                     let code = call.args["code"].as_str().unwrap_or_default();
                     assert_eq!(code.contains("page.locator('li')"), read);
                     assert_eq!(code.contains("commit(page.getByRole"), !read);
+                    let Some(value) = intercept(read) else { return Ok(None) };
                     value
                 } else {
                     json!([]) // SDK tab census
@@ -155,7 +159,29 @@ async ({page}) => page.locator('li').allInnerTexts()
             }
         }
     };
-    let packet = reply.structured_content.unwrap_or_default();
+    Ok(Some(reply.structured_content.unwrap_or_default()))
+}
+
+#[tokio::test]
+async fn only_the_two_record_reads_get_restricted_hosts_and_prove_the_reply() -> anyhow::Result<()>
+{
+    let (service, mut runs) = attach(saved_cart().await?).await;
+    let mut expected = [
+        (true, json!({"status":"done","output":["Book x1"]})),
+        (
+            false,
+            json!({"status":"submitted","output":{"item":"Book"},"done":[{"n":1}]}),
+        ),
+        (true, json!({"status":"done","output":["Book x2"]})),
+    ]
+    .into_iter();
+    let packet = run_cart(&service, &mut runs, json!({"name":"neo-cart"}), |read| {
+        let (expected_read, value) = expected.next()?;
+        assert_eq!(read, expected_read);
+        Some(value)
+    })
+    .await?
+    .ok_or_else(|| anyhow::anyhow!("extra invocation"))?;
     assert_eq!(packet["status"], "done", "{packet}");
     assert!(expected.next().is_none());
     assert_eq!(packet["confirmedBy"], json!(["Book x2"]));

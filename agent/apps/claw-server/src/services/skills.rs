@@ -1364,7 +1364,7 @@ fn fast_section(name: &str, inputs: &str, playwright: bool) -> String {
     out.push_str("- needs_agent: continue from the step it names, on the page it gives you, with your normal tools. If effects.committed is true, never redo that write. If it includes a repair note, follow it after you report the result.\n");
     if playwright {
         out.push_str(&format!(
-            "- refused, or `neo.runSkill` is unavailable: send `return await neo.markSkillRun({{ name: '{name}' }})` to `run`, then follow the steps below.\nUse `neo.saveSkill` in `run` for repairs.\n"
+            "- On unconfirmed or write_unconfirmed, check the site's records first. Only if the write did not happen, call `neo.runSkill` again with the same inputs and `afterCheck: true`. On already_done, report `confirmedBy` and stop.\n- For other refusals follow `next`. If `neo.runSkill` is unavailable, send `return await neo.markSkillRun({{ name: '{name}' }})` to `run`, then follow the steps below.\nUse `neo.saveSkill` in `run` for repairs.\n"
         ));
     } else {
         out.push_str(&format!(
@@ -1386,6 +1386,10 @@ fn without_flow_guidance<'a>(name: &str, mut lines: &[&'a str]) -> Vec<&'a str> 
         fast_section(name, INPUTS, false),
         fast_section(name, INPUTS, true),
         fast_section(name, "", true),
+        // Recognize the former blanket fallback so re-rendering removes it.
+        format!(
+            "- refused, or `neo.runSkill` is unavailable: send `return await neo.markSkillRun({{ name: '{name}' }})` to `run`, then follow the steps below."
+        ),
         SkillMd::Rewrite.section(name, true),
         SkillMd::Repair.section(name, true),
         repair.replace("steps below", "steps above"),

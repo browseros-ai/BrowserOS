@@ -70,6 +70,7 @@ enum Refusal {
     FlowBroken,
     DialectMismatch,
     InputsInvalid,
+    WriteUnconfirmed,
     /// The user chose to run this write skill with their agent.
     WithAgent,
     /// The click pays, orders, sends or deletes, so it never runs without the agent.
@@ -83,6 +84,7 @@ impl Refusal {
             Self::DialectMismatch => "dialect_mismatch",
             Self::FlowBroken => "flow_broken",
             Self::InputsInvalid => "inputs_invalid",
+            Self::WriteUnconfirmed => "write_unconfirmed",
             Self::WithAgent => "with_agent",
             Self::AlwaysWithAgent => "always_with_agent",
         }
@@ -96,6 +98,9 @@ fn refused(dialect: Dialect, reason: Refusal, name: &str, detail: &str) -> ToolR
         Refusal::DialectMismatch => rewrite_guidance(dialect, name),
         Refusal::WithAgent | Refusal::AlwaysWithAgent => format!(
             "It runs with you. Call {mark} with name {name} and follow the skill's steps, reading each page as you go."
+        ),
+        Refusal::WriteUnconfirmed => format!(
+            "Look for the earlier result first. {detail} Only if you checked and it did not happen, call {run} again with the same name and inputs and afterCheck: true."
         ),
         Refusal::InputsInvalid => format!(
             "Fix the inputs ({detail}) and call {run} again, or call {mark} with name {name} and follow the skill's steps."
@@ -568,7 +573,61 @@ impl PageActions {
         if let Err(error) = before_write() {
             return ToolResult::error(error.to_string());
         }
-        match write::live(&exec, &doc, &inputs, write::CONFIRM_BUDGET, write::INTERVAL).await {
+        let guard = write::Guard {
+            store: &self.state.open_skill_writes,
+            name: &name,
+            after_check: raw_args.get("afterCheck").and_then(Value::as_bool) == Some(true),
+        };
+        let result = write::live(
+            &exec,
+            &doc,
+            &inputs,
+            guard,
+            write::CONFIRM_BUDGET,
+            write::INTERVAL,
+        )
+        .await;
+        let outcome = match result {
+            Err(error) => {
+                warn!(%error, "could not track the saved write");
+                return ToolResult::error(
+                    "Cannot safely track this write. Check the site's records before continuing. Do not repeat the write while its result is unknown.",
+                );
+            }
+            Ok(write::Live::Refused) => {
+                let site = consent::site_label(&doc, detail.view.model.site.as_deref());
+                let page = labels
+                    .last()
+                    .map(String::as_str)
+                    .unwrap_or("Check the site's records.");
+                return refused(
+                    self.dialect(),
+                    Refusal::WriteUnconfirmed,
+                    &name,
+                    &format!("A write may still take effect on {site}. {page}"),
+                );
+            }
+            Ok(write::Live::AlreadyDone(records)) => {
+                // Only the record reader ran. Do not report another execution or
+                // triage this as a site failure.
+                return handover_result(json!({
+                    "status": "needs_agent",
+                    "failed": {
+                        "step": doc.steps.last().map(|step| step.n),
+                        "label": labels.last(),
+                        "kind": "already_done",
+                        "message": "The earlier write was confirmed. No new write was sent."
+                    },
+                    "confirmedBy": records,
+                    "effects": { "committed": true },
+                    "done": [],
+                    "remaining": [],
+                    "next": "Report the earlier result in confirmedBy. Do not repeat the write."
+                }));
+            }
+            Ok(write::Live::Ran(outcome)) => outcome,
+        };
+        match outcome {
             Outcome::Done {
                 confirmed_by,
                 output,
