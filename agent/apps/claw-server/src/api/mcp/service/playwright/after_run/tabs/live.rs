@@ -526,11 +526,11 @@ async fn earlier_queued_name_cannot_replace_a_later_declaration() -> anyhow::Res
     f.peer.pause_group_create.store(true, Ordering::SeqCst);
     first.tab_opened(TabId(104));
     timeout(WAIT, f.peer.group_create_entered.notified()).await?;
-    first.task_created(Some("Earlier"));
+    first.task_created_with_name(Some("Earlier"));
     timeout(WAIT, first.events.reconcile(vec![])).await?;
 
     let second = f.host(None);
-    second.task_created(Some("Later"));
+    second.task_created_with_name(Some("Later"));
     let session = &f.started.session;
     timeout(WAIT, async {
         while session.label().await != "later"
@@ -579,7 +579,7 @@ async fn overlapping_census_respects_the_name_before_the_open() -> anyhow::Resul
     let other = f.host(None);
     // Hold the single database connection between the label and summary writes.
     let pause = f.service.state.audit_log.hold_writes().await?;
-    opener.task_created(Some("Price Check"));
+    opener.task_created_with_name(Some("Price Check"));
     opener.tab_opened(TabId(104));
     timeout(WAIT, async {
         while f.started.session.label().await != "price-check" {

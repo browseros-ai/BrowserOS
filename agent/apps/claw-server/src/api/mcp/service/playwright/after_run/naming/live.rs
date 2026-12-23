@@ -170,7 +170,7 @@ async fn name_before_open_never_writes_a_generated_title() -> anyhow::Result<()>
             ProfileConnection::binding("eng", 1, 1).intent,
         )
         .await?;
-    live.host.task_created(Some("Price Check!"));
+    live.host.task_created_with_name(Some("Price Check!"));
     live.host.tab_opened(TAB);
     timeout(WAIT, live.peer.group_created.notified()).await?;
     live.assert_live("price-check", "codex/price-check").await?;
@@ -192,7 +192,7 @@ async fn queued_name_survives_a_script_finishing_during_group_creation() -> anyh
     peer.pause_group_create.store(true, Ordering::SeqCst);
     live.host.tab_opened(TAB);
     timeout(WAIT, peer.group_create_entered.notified()).await?;
-    live.host.task_created(Some("Price Check!"));
+    live.host.task_created_with_name(Some("Price Check!"));
     // The outcome must neither block on the in-flight create nor spend a tip.
     let result = live
         .finish(outcome(
@@ -221,10 +221,10 @@ async fn first_usable_name_retitles_in_place_and_survives_failure() -> anyhow::R
     live.host.tab_opened(TAB);
     timeout(WAIT, live.peer.group_created.notified()).await?;
     assert_eq!(title_writes(&live.peer), ["codex/agile-alpaca"]);
-    live.host.task_created(None);
-    live.host.task_created(Some("!!!"));
-    live.host.task_created(Some("Price Check!"));
-    live.host.task_created(Some("Later"));
+    live.host.task_created_with_name(None);
+    live.host.task_created_with_name(Some("!!!"));
+    live.host.task_created_with_name(Some("Price Check!"));
+    live.host.task_created_with_name(Some("Later"));
     live.assert_live("price-check", "codex/price-check").await?;
     assert_eq!(
         title_writes(&live.peer),
@@ -260,8 +260,8 @@ async fn explicit_group_keeps_its_title_when_the_card_is_named() -> anyhow::Resu
         )
         .await?;
     live.host.tab_opened(TAB);
-    live.host.task_created(Some("Price Check!"));
-    live.host.task_created(Some("Later"));
+    live.host.task_created_with_name(Some("Price Check!"));
+    live.host.task_created_with_name(Some("Later"));
     live.assert_live("price-check", "Agent choice").await?;
     assert_eq!(title_writes(&live.peer), ["Agent choice"]);
     live.finish(outcome(
@@ -280,8 +280,8 @@ async fn explicit_group_keeps_its_title_when_the_card_is_named() -> anyhow::Resu
 #[tokio::test]
 async fn unnamed_creation_and_fetch_keep_the_generated_title_and_tip() -> anyhow::Result<()> {
     let live = LiveRun::start(TabGrouping::Automatic).await?;
-    live.host.task_created(None);
-    live.host.task_created(Some("!!!"));
+    live.host.task_created_with_name(None);
+    live.host.task_created_with_name(Some("!!!"));
     live.host.tab_opened(TAB);
     timeout(WAIT, live.peer.group_created.notified()).await?;
     assert_eq!(title_writes(&live.peer), ["codex/agile-alpaca"]);

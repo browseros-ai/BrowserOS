@@ -1233,7 +1233,7 @@ impl HostHandler for HostFixture {
         self.barrier.is_none() || name == "neo.signal"
     }
 
-    fn task_created(&self, name: Option<&str>) {
+    fn task_created_with_name(&self, name: Option<&str>) {
         self.created
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1445,6 +1445,49 @@ async fn private_host_return_stays_live_through_later_calls_and_errors()
                 .any(|part| part == host.note.as_bytes())
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn task_callbacks_keep_hosts_without_name_support() -> Result<(), Box<dyn Error>> {
+    struct LegacyHost(AtomicUsize);
+
+    impl HostHandler for LegacyHost {
+        fn task_family(&self) -> &str {
+            "test"
+        }
+
+        fn task_created(&self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn call<'a>(
+            &'a self,
+            _: &'static str,
+            _: Value,
+            _: Vec<TabId>,
+            _: HostOperation<'a>,
+        ) -> BoxFuture<'a, Result<Value, HostError>> {
+            Box::pin(async { Err("unexpected host call".into()) })
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let engine = callbacks(&dir).await?;
+    let host = Arc::new(LegacyHost(AtomicUsize::new(0)));
+    engine
+        .run_with_host(
+            serde_json::from_value(
+                json!({"code":"await neo.createTask('named'); await neo.createTask()"}),
+            )?,
+            Some("test"),
+            Value::Null,
+            WithheldFeatures::none(),
+            host.clone(),
+        )
+        .await?;
+    assert_eq!(host.0.load(Ordering::Relaxed), 2);
+    engine.close().await?;
     Ok(())
 }
 

@@ -53,9 +53,14 @@ pub trait HostHandler: Send + Sync + 'static {
         true
     }
 
-    /// A new task was picked. Its name is trimmed, or absent for an unnamed task.
     /// Reset task-local host state before the script resumes.
-    fn task_created(&self, _name: Option<&str>) {}
+    fn task_created(&self) {}
+
+    /// The new task's trimmed name, or none for an unnamed task. Hosts that
+    /// only need the creation signal continue to receive it once.
+    fn task_created_with_name(&self, _name: Option<&str>) {
+        self.task_created();
+    }
 
     /// The browser has identified a tab created by this run's own open operation.
     /// The operation can still be interrupted before the script receives its page.
@@ -96,7 +101,7 @@ impl HostBinding {
 
     pub(crate) fn task_created(run: &RunCtx, name: Option<&str>) {
         if let Some(host) = run.slot::<OnceLock<Self>>().get() {
-            host.handler.task_created(name);
+            host.handler.task_created_with_name(name);
         }
     }
 
