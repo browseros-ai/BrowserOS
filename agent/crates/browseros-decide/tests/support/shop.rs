@@ -418,3 +418,86 @@ pub fn shared_script(case: &Value) -> Script {
     turns.push(DONE);
     Script(turns.into())
 }
+
+pub fn proof(case: &Value) -> browseros_decide::proof::Proof {
+    use browseros_decide::proof::{Expect, Proof};
+    let strings = |values: &Value| {
+        values
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect()
+    };
+    if let Some(call) = case.get("pursue") {
+        return Proof {
+            identified_by: vec![TARGET.into()],
+            expect: Some(Expect {
+                at: if call["write"] == "add" {
+                    "/cart"
+                } else {
+                    "/orders"
+                }
+                .into(),
+                text: strings(&call["expect"]["text"]),
+            }),
+        };
+    }
+    let call = &case["call"];
+    Proof {
+        identified_by: strings(&call["identifiedBy"]),
+        expect: call
+            .get("expect")
+            .map(|e| serde_json::from_value(e.clone()).unwrap()),
+    }
+}
+
+pub fn guard_turns(id: &str) -> Vec<Turn> {
+    let enter = ("ACT", "PRESS", "field", "Enter");
+    let fill = ("ACT", "FILL", "field", "query");
+    let order = click("order");
+    let mut turns = match id {
+        "guard-wrong-row" => vec![click("row1")],
+        "guard-right-row"
+        | "guard-unique-add"
+        | "guard-unique-add-wrong-page"
+        | "guard-unique-add-right-page" => vec![click("row0")],
+        "guard-generic-go-button" => vec![click("go")],
+        "guard-toggle-without-proof" => vec![("ACT", "CHECK", "tick", "")],
+        "guard-expensive-link" => vec![click("remove")],
+        "guard-extra-item-enter" | "guard-enter-post-form" | "guard-enter-no-form" => vec![enter],
+        "guard-enter-submits" => vec![order, enter],
+        "guard-reload-after-submit" => vec![order, ("RELOAD", "", "", "")],
+        "guard-evidence-unreadable" | "guard-evidence-off-site" => return vec![],
+        "guard-read-journey" => vec![
+            ("ACT", "SCROLL", "", ""),
+            click("product"),
+            ("BACK", "", "", ""),
+        ],
+        "guard-get-form-enter" => vec![fill, enter],
+        "guard-get-form-button" => vec![fill, click("search")],
+        "guard-paging-links" => vec![click("next"), click("product")],
+        "guard-disclosure" => vec![click("show")],
+        "guard-typing-only" => vec![fill],
+        "guard-wrong-cart"
+        | "guard-no-identity"
+        | "guard-no-container"
+        | "guard-generic-continue"
+        | "guard-generic-ok-dialog"
+        | "guard-generic-wrong-set"
+        | "guard-generic-right-set"
+        | "guard-undescribed-control"
+        | "guard-extra-item-in-cart"
+        | "guard-extra-item-generic-label"
+        | "guard-both-items-intended"
+        | "guard-unnamed-line-in-list"
+        | "guard-totals-outside-list"
+        | "guard-no-expect"
+        | "guard-stale-same-item"
+        | "guard-message-names-item"
+        | "guard-second-order" => vec![order],
+        _ => panic!("missing script for {id}"),
+    };
+    turns.push(DONE);
+    turns
+}

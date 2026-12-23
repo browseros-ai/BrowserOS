@@ -203,7 +203,7 @@ const HIGH_STAKES: &[&str] = &[
 /// run refuse to open any of them. The same mistake was waiting in
 /// "marketplace" and "recorder" for "place" and "order", which appear on
 /// ordinary shopping pages constantly.
-fn names_something_expensive(name: &str) -> bool {
+pub(crate) fn names_something_expensive(name: &str) -> bool {
     name.split(|character: char| !character.is_alphanumeric())
         .filter(|word| !word.is_empty())
         .any(|word| HIGH_STAKES.contains(&word.to_lowercase().as_str()))
