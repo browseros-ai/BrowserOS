@@ -565,18 +565,24 @@
   "read_output": [
     {
       "action": "text",
-      "status": "dropped",
-      "reason": "A run does not page through stored output. Slice results in the script or save large files by path."
+      "status": "host-method",
+      "method": "neo.readOutput",
+      "snippet": "read-output-text",
+      "example": "return await neo.readOutput({ outputId, part, encoding: 'text' })"
     },
     {
       "action": "image",
-      "status": "dropped",
-      "reason": "A run does not page through stored output. Slice results in the script or save large files by path."
+      "status": "host-method",
+      "method": "neo.readOutput",
+      "snippet": "read-output-image",
+      "example": "return await neo.readOutput({ outputId, part, encoding: 'image' })"
     },
     {
       "action": "base64",
-      "status": "dropped",
-      "reason": "A run does not page through stored output. Slice results in the script or save large files by path."
+      "status": "host-method",
+      "method": "neo.readOutput",
+      "snippet": "read-output-base64",
+      "example": "return await neo.readOutput({ outputId, part, encoding: 'base64' })"
     }
   ],
   "credentials": [

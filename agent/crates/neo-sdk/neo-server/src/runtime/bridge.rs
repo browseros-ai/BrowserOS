@@ -359,6 +359,13 @@ impl Bridge {
         self.dispatcher.registry().is_listed("neo.jevFind")
     }
 
+    /// Recovery advice must match the methods offered to this particular script.
+    #[cfg(feature = "hosted-run")]
+    pub(super) fn offers_host_method(&self, name: &str) -> bool {
+        HostBinding::methods(&self.run)
+            .is_some_and(|methods| methods.iter().any(|(method, _)| *method == name))
+    }
+
     /// The bootstrap's abort of the op it keyed `key`: `{"key", "reason"}`. An op that already
     /// answered has left the table, and an input the bootstrap never sends aborts nothing.
     fn abort(&self, input: &Value) {

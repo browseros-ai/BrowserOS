@@ -3,6 +3,8 @@
 //! retain the SDK's form. The SDK supplies blobs with the live reply. This adapter owns
 //! MIME detection, image blocks and the matching text/structured markers.
 
+pub(super) mod stored;
+
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::Value;
@@ -10,60 +12,68 @@ use std::collections::BTreeMap;
 
 use super::AgentReply;
 
-const BLOB_NOTE: &str = "Returned output was too large to inline. Blob bytes are not available in this reply; for a picture, use page.screenshot({ path }) or a smaller clip.";
+const BLOB_NOTE: &str = "Blob bytes are not available for an unmatched marker in this reply.";
 
-/// Preserve inline indices. Present large images only if this run supplied every
-/// requested blob at the declared size and their combined size fits the budget.
+/// Preserve the indices of inline pictures when adding previews of large ones.
 pub(super) fn present(reply: AgentReply, blobs: &BTreeMap<String, Vec<u8>>) -> AgentReply {
-    const MAX_BLOB_BYTES: u64 = 16 * 1024 * 1024;
     let reply = shape(reply);
-    if blobs.is_empty() {
-        return reply;
+    if can_preview(&reply, blobs) {
+        shape_with_blobs(reply, blobs)
+    } else {
+        reply
     }
-    let Some(requests) = blob_requests(&reply) else {
-        return reply;
+}
+
+/// The preview budget counts unique blobs. It never limits what can be saved.
+fn can_preview(reply: &AgentReply, blobs: &BTreeMap<String, Vec<u8>>) -> bool {
+    const MAX_BLOB_BYTES: u64 = 16 * 1024 * 1024;
+    if blobs.is_empty() {
+        return false;
+    }
+    let Some(requests) = blob_requests(reply) else {
+        return false;
     };
     let mut remaining = MAX_BLOB_BYTES;
     for (id, size) in requests {
         let Some(left) = remaining.checked_sub(size) else {
-            return reply;
+            return false;
         };
         if blobs
             .get(&id)
             .is_none_or(|bytes| bytes.len() as u64 != size)
         {
-            return reply;
+            return false;
         }
         remaining = left;
     }
-    shape_with_blobs(reply, blobs)
+    true
 }
 
 fn shape(reply: CallToolResult) -> AgentReply {
     shape_with_blobs(reply, &BTreeMap::new())
 }
 
+// Match the SDK's JSON value exactly before changing either channel. Console
+// messages and operation notes after it must never turn into pictures or files.
+fn returned_value(reply: &AgentReply) -> Option<(&Value, &str)> {
+    let value = reply.structured_content.as_ref()?.get("value")?;
+    let text = reply.content.first()?.as_text()?;
+    let suffix = text.text.strip_prefix(&value.to_string())?;
+    (suffix.is_empty() || suffix.starts_with('\n')).then_some((value, suffix))
+}
+
+fn replace_value(reply: &mut AgentReply, value: Value, suffix: &str) {
+    if let Some(ContentBlock::Text(first)) = reply.content.first_mut() {
+        first.text = format!("{value}{suffix}");
+    }
+    if let Some(structured) = reply.structured_content.as_mut() {
+        structured["value"] = value;
+    }
+}
+
 /// The first pass already shaped inline bytes, so their content indices stay fixed.
 fn shape_with_blobs(mut reply: CallToolResult, blobs: &BTreeMap<String, Vec<u8>>) -> AgentReply {
-    let Some(value) = reply
-        .structured_content
-        .as_ref()
-        .and_then(|structured| structured.get("value"))
-    else {
-        return reply;
-    };
-    let Some(ContentBlock::Text(text)) = reply.content.first() else {
-        return reply;
-    };
-    let original = value.to_string();
-    // The SDK puts the JSON value first, then console lines and operation notes.
-    // Match that boundary before replacing anything, so neither arbitrary text
-    // nor a console message can be mistaken for the returned value.
-    let Some(suffix) = text
-        .text
-        .strip_prefix(&original)
-        .filter(|suffix| suffix.is_empty() || suffix.starts_with('\n'))
-    else {
+    let Some((value, suffix)) = returned_value(&reply) else {
         return reply;
     };
     let value = value.clone();
@@ -77,17 +87,7 @@ fn shape_with_blobs(mut reply: CallToolResult, blobs: &BTreeMap<String, Vec<u8>>
     if presentation.images.is_empty() && !presentation.has_blobs {
         return reply;
     }
-    let text = format!("{}{suffix}", presentation.value);
-    if let Some(ContentBlock::Text(first)) = reply.content.first_mut() {
-        first.text = text;
-    }
-    if let Some(value) = reply
-        .structured_content
-        .as_mut()
-        .and_then(|structured| structured.get_mut("value"))
-    {
-        *value = presentation.value;
-    }
+    replace_value(&mut reply, presentation.value, &suffix);
     reply.content.extend(presentation.images);
     if presentation.has_blobs {
         reply.content.push(ContentBlock::text(BLOB_NOTE));

@@ -117,8 +117,13 @@ async fn execute(
             };
         }
     };
+    // Bind both reads and reply publication to the same logical MCP task as
+    // catalog dispatch, even when a reconnect replaces the live session id.
+    let task = state.targets.canonical_task(started.session.id()).await;
+    let mut run_actions = actions.with_frozen_target(binding.clone());
+    run_actions.output_files = actions.output_files.for_session(task.as_str());
     let host = std::sync::Arc::new(super::host::RunHost::new(
-        actions.with_frozen_target(binding.clone()),
+        run_actions,
         started,
         cancel.clone(),
         flow,
@@ -140,13 +145,18 @@ async fn execute(
         withheld: state.withheld_features(),
         target: neo_server::hosted::RunTarget::Scoped(binding.clone()),
     };
+    let source_sensitive = input["code"]
+        .as_str()
+        .is_some_and(browseros_mcp::tools::sensitive::source_may_hold_secrets);
     let mut window_note = None;
     let mut outcome = tokio::select! {
         biased;
         () = cancel.cancelled() => None,
         outcome = async {
             window_note = before_run::ensure_window(state).await;
-            state.neo.run(call).await
+            state.neo.run_with_store(call, (!is_flow).then_some(&host.outputs), || {
+                source_sensitive || host.sensitive() || cancel.is_cancelled()
+            }).await
         } => Some(outcome),
     };
     let status = match &outcome {
@@ -201,11 +211,7 @@ async fn execute(
     host.collect(&mut operations);
     // The bridge observes computed names before validation. A dropped SDK
     // waiter can race that notification, so never retain a cancelled script.
-    let sensitive = host.sensitive()
-        || cancelled
-        || input["code"]
-            .as_str()
-            .is_some_and(browseros_mcp::tools::sensitive::source_may_hold_secrets);
+    let sensitive = host.sensitive() || cancelled || source_sensitive;
     // Withhold private page facts for hosted runs, replay flows (either via the flow
     // entrypoint or a composed flow script), missing source, and scripts matching the
     // static secret detector so only eligible desktop authoring runs persist sidecar rows.

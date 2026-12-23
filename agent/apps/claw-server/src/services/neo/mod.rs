@@ -28,6 +28,7 @@ use crate::{config::Config, ids::ConvoId};
 
 pub(crate) use operation::OperationName;
 pub use operation::{OperationOutcome, RunOperation};
+pub(crate) use reply::stored::RunOutputs;
 pub use session_tasks::TaskKey;
 
 #[cfg(test)]
@@ -339,6 +340,17 @@ impl NeoEngine {
     }
 
     pub async fn run(&self, call: RunCall) -> Result<RunOutcome, EngineUnavailable> {
+        self.run_with_store(call, None, || false).await
+    }
+
+    /// Only an admitted desktop call has a task store. Internal tab management
+    /// scripts never publish agent outputs.
+    pub(crate) async fn run_with_store(
+        &self,
+        call: RunCall,
+        store: Option<&RunOutputs>,
+        sensitive: impl FnOnce() -> bool,
+    ) -> Result<RunOutcome, EngineUnavailable> {
         #[cfg(test)]
         if let Some(runs) = &self.test_runs {
             let (reply, receive) = tokio::sync::oneshot::channel();
@@ -361,7 +373,17 @@ impl NeoEngine {
                 )
                 .await
                 .map_err(|error| EngineUnavailable::new(error.to_string()))?;
-            let mut outcome = outcome::outcome(reply::present(result.result, &result.blobs))?;
+            let reply = match store {
+                // Computed native method names can mark the run sensitive while it
+                // executes. Consult the host after the script settles and before any I/O.
+                Some(store) => {
+                    store
+                        .present(result.result, &result.blobs, sensitive())
+                        .await
+                }
+                None => reply::present(result.result, &result.blobs),
+            };
+            let mut outcome = outcome::outcome(reply)?;
             outcome.pictures = Some(result.pictures);
             outcome.page_states = result.page_states;
             return Ok(outcome);

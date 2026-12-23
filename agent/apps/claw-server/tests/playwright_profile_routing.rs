@@ -10,6 +10,8 @@ mod desktop;
 mod page_reads;
 #[path = "playwright/saved.rs"]
 mod saved;
+#[path = "playwright/stored_output.rs"]
+mod stored_output;
 
 use desktop::*;
 use serde_json::{Value, json};
