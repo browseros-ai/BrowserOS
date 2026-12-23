@@ -2,6 +2,8 @@
 //! Playwright `run`. Uses an in-process synthetic CDP server on 127.0.0.1:0 with zero live
 //! profiles, zero live browser access, and zero personal data.
 
+#[path = "playwright/annotated_screenshot.rs"]
+mod annotated_screenshot;
 #[path = "support/desktop.rs"]
 mod desktop;
 

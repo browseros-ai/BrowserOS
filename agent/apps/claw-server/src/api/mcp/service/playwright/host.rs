@@ -1,6 +1,8 @@
 //! A callback belongs to one admitted run. Only the SDK can supply its resolved tab.
 //! The script cannot select a session, register a dispatch or supply audit metadata.
 
+mod annotated_screenshot;
+
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, OnceLock},
@@ -121,7 +123,9 @@ impl RunHost {
                 .insert("page".into(), json!(id));
         }
         let entry = match method.handler {
-            Handler::Browser(_) => return Err("Expected a handoff method".into()),
+            Handler::Browser(_) | Handler::AnnotatedScreenshot => {
+                return Err("Expected a handoff method".into());
+            }
             Handler::DescribeTask => {
                 let description = task_description::Description::parse(&input)?;
                 before_write().map_err(|error| error.to_string())?;
@@ -424,6 +428,11 @@ impl HostHandler for RunHost {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(id.clone(), step);
             let result = match method.handler {
+                Handler::AnnotatedScreenshot => tokio::select! {
+                    biased;
+                    () = self.cancel.cancelled() => Err(HostError::from("Run cancelled")),
+                    reply = annotated_screenshot::capture(name, input, &tabs, operation) => reply,
+                },
                 Handler::Browser(action) => {
                     super::browser::invoke(
                         &self.actions.state,

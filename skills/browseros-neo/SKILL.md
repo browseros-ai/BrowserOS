@@ -29,7 +29,7 @@ Preserve useful pages when the task ends. Use `task.close()` only when its tabs 
 
 ## Playwright in run
 
-To see a page, use `return await page.screenshot()` in run so its Buffer comes back as an image you can see. Do not convert it to base64 text. Return `await page.pdf()` for PDF bytes.
+To see a page, use `return await page.screenshot()` in run so its Buffer comes back as an image you can see. Do not convert it to base64 text. For numbered controls, use `return await neo.annotatedScreenshot({ page })`. Match the image number to `n` in `labels`, then click the box centre with `await page.mouse.click(x + width / 2, y + height / 2)` or use `await page.getByRole(role, { name }).click()`. Label numbers are not `getByRef` refs. Return `await page.pdf()` for PDF bytes.
 Use `download.path()` or `download.saveAs(path)` for downloads. Path uploads must be inside the host's allowed folders, Downloads by default; buffer payloads need no local file.
 The realm is QuickJS, with no Node imports, fetch, or DOM globals. `page.evaluate()` runs inside the page, where site scripts can observe it.
 

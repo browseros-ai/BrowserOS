@@ -268,8 +268,10 @@
     },
     {
       "action": "annotate",
-      "status": "dropped",
-      "reason": "Screenshots in run have no numbered annotations. Use page.ariaSnapshot() for refs."
+      "status": "host-method",
+      "method": "neo.annotatedScreenshot",
+      "snippet": "screenshot-annotate",
+      "example": "return await neo.annotatedScreenshot({ page })"
     }
   ],
   "pdf": [
