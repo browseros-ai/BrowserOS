@@ -100,6 +100,12 @@ pub struct TargetBindings {
 }
 
 impl TargetBindings {
+    /// Hold a run at target resolution, after dispatch registration but before SDK entry.
+    #[cfg(test)]
+    pub(crate) async fn pause_resolution_for_testing(&self) -> impl Send + '_ {
+        self.records.lock().await
+    }
+
     pub async fn load(store: JsonStore) -> AppResult<Arc<Self>> {
         let records = match store.read_json(FILE).await {
             Ok(records) => records,

@@ -5,6 +5,7 @@
 //! keeps historical session reads on the audit path and prevents stale page or target identities
 //! from becoming public API.
 
+use super::activity::ACTIVE_WINDOW;
 use crate::{
     db::audit_log::TaskSummary,
     error::AppResult,
@@ -122,6 +123,9 @@ impl CockpitQuery {
         let mut projected = Vec::with_capacity(sessions.len());
 
         for session in sessions {
+            if session.is_ephemeral() {
+                continue;
+            }
             let Some(task) = self
                 .audit_log
                 .get_task_summary(session.id().as_str())
@@ -129,7 +133,10 @@ impl CockpitQuery {
             else {
                 continue;
             };
-            if task.dispatch_count <= 0 {
+            // A first call can run for minutes before its audit row or any tab
+            // activity exists. Keep this signal even if browser reconciliation fails.
+            let busy = session.has_dispatch_activity(ACTIVE_WINDOW).await;
+            if task.dispatch_count <= 0 && !busy {
                 continue;
             }
             let profile = matched_profile(&session, &profiles);
@@ -143,7 +150,11 @@ impl CockpitQuery {
                 color: hex_for_slug(session.agent().slug()).to_string(),
                 task,
                 live: LiveStateProjection {
-                    state: LiveActivityState::Idle,
+                    state: if busy {
+                        LiveActivityState::Active
+                    } else {
+                        LiveActivityState::Idle
+                    },
                     browser_tabs: Vec::new(),
                 },
             };
@@ -303,11 +314,9 @@ impl CockpitQuery {
                 let candidates = tabs_by_session
                     .remove(&projected.task.session_id)
                     .unwrap_or_default();
-                projected.live.state = if candidates.iter().any(|candidate| candidate.active) {
-                    LiveActivityState::Active
-                } else {
-                    LiveActivityState::Idle
-                };
+                if candidates.iter().any(|candidate| candidate.active) {
+                    projected.live.state = LiveActivityState::Active;
+                }
                 projected.live.browser_tabs = candidates
                     .into_iter()
                     .map(|candidate| candidate.tab)

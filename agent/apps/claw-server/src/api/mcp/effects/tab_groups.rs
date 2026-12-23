@@ -240,9 +240,6 @@ pub(crate) async fn run_tab_group_work(call: ToolCall, created: Option<CreatedPa
     if session_cancel.is_cancelled() {
         return;
     }
-    // Session teardown gates queued work above; once browser mutation starts, let it
-    // finish so any created group can be recorded.
-    let operation_cancel = CancellationToken::new();
     let current_group = ownership.group(&identity.ownership_key).await;
     let has_creation_snapshot = match created {
         Some(page) if page.window_id.is_some() => call
@@ -269,10 +266,11 @@ pub(crate) async fn run_tab_group_work(call: ToolCall, created: Option<CreatedPa
         // A late run may belong to an earlier revision/window, including an unbound
         // capture. Recover its actual destination independently of the current pointer.
         if let Some(created) = created {
-            ensure_captured_tab_group(&call, &ownership, &operation_cancel, created).await;
+            ensure_captured_tab_group(&call, &ownership, &session_cancel, created).await;
         }
         return;
     }
+    let operation_cancel = CancellationToken::new();
     sync_pending_group_title_unlocked(
         tab_groups,
         browser,
@@ -378,7 +376,7 @@ pub(crate) async fn run_tab_group_work(call: ToolCall, created: Option<CreatedPa
 async fn ensure_captured_tab_group(
     call: &ToolCall,
     ownership: &Arc<PageOwnership>,
-    cancel: &CancellationToken,
+    session_cancel: &CancellationToken,
     created: CreatedPage,
 ) {
     let Some(identity) = &call.identity else {
@@ -475,7 +473,7 @@ async fn ensure_captured_tab_group(
     let Ok(current) = browser.page(PageId(created.page_id)).await else {
         return;
     };
-    if current.window_id != Some(window_id) {
+    if session_cancel.is_cancelled() || current.window_id != Some(window_id) {
         return;
     }
     if current.group_id != page.group_id {
@@ -485,6 +483,9 @@ async fn ensure_captured_tab_group(
         saved = None;
     }
     page = current;
+    // Check shutdown before dispatch. Once sent, let a mutation finish so
+    // the host can record any group the browser created.
+    let cancel = CancellationToken::new();
     if let Some(group) = saved
         && let Some(group_id) = group.group_ref
     {
@@ -498,7 +499,7 @@ async fn ensure_captured_tab_group(
             TitleSyncTarget::DestinationGroup(&group_id, effective_profile_id.as_ref()),
         )
         .await;
-        if group.collapsed && !group.borrowed {
+        if group.collapsed && !group.borrowed && !session_cancel.is_cancelled() {
             expand_group_unlocked(
                 tab_groups,
                 browser,
@@ -509,6 +510,9 @@ async fn ensure_captured_tab_group(
                 call.output_files.clone(),
             )
             .await;
+        }
+        if session_cancel.is_cancelled() {
+            return;
         }
         if let Err(error) = dispatch_tab_groups(
             tab_groups,
@@ -549,6 +553,9 @@ async fn ensure_captured_tab_group(
             .await;
         (group_id, borrowed)
     } else {
+        if session_cancel.is_cancelled() {
+            return;
+        }
         let result = dispatch_tab_groups(
             tab_groups,
             browser,
@@ -590,6 +597,9 @@ async fn ensure_captured_tab_group(
             .await
         {
             warn!(%error, "tab group task correlation persistence failed");
+        }
+        if session_cancel.is_cancelled() {
+            return;
         }
         if let Err(error) = dispatch_tab_groups(
             tab_groups,

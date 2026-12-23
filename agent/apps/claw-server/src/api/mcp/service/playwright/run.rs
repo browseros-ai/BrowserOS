@@ -122,6 +122,7 @@ async fn execute(
         started,
         cancel.clone(),
         flow,
+        created_at,
     ));
     let call = RunCall {
         host: Some(host.clone()),
@@ -155,7 +156,12 @@ async fn execute(
     };
     let cancelled = status == Some(RunStatus::Cancelled);
     let run = outcome.as_ref().and_then(|result| result.as_ref().ok());
-    let task_name = run.and_then(after_run::naming::created_task_name);
+    // A later close can replace a creation in the final task list. Keep the
+    // first live declaration for History even when that happens.
+    let live_name = host.events.task_name();
+    let task_name = live_name
+        .map(str::to_owned)
+        .or_else(|| run.and_then(after_run::naming::created_task_name));
     let sdk_run_id = run.map(|run| run.run_id.clone());
     let mut operations = Vec::new();
     let mut notes = Vec::new();
@@ -163,9 +169,7 @@ async fn execute(
         state
             .neo
             .observe_tasks(started.session.convo_id(), &outcome.tasks);
-        // Ownership and audit projection share one bounded SDK snapshot.
-        // Resolve it before claim admission so a created tab's checkpoint
-        // remains inside its ownership window without reading page contents.
+        // The census fallback and audit projection share one bounded SDK snapshot.
         operations = tokio::select! {
             biased;
             () = cancel.cancelled() => Vec::new(),
@@ -177,15 +181,14 @@ async fn execute(
                 Vec::new()
             }),
         };
-        // Record the run's scoped task label before spawning first-claim tab grouping
-        // so newly created groups open directly under the originating profile's title.
-        let naming_notes =
-            after_run::naming::apply(state, started, outcome, binding.as_ref()).await;
-        let pinned_window = binding
-            .as_ref()
-            .and_then(crate::api::mcp::effects::tab_groups::pinned_window);
-        notes =
-            after_run::tabs::apply(state, started, &operations, created_at, pinned_window).await;
+        // A queued rename already owns the title write. Do not race it or
+        // spend an unnamed-session reminder while it waits for placement.
+        let naming_notes = if live_name.is_some() {
+            Vec::new()
+        } else {
+            after_run::naming::apply(state, started, outcome, binding.as_ref()).await
+        };
+        notes = after_run::tabs::apply(state, started, &operations, &host.events).await;
         notes.extend(naming_notes);
     }
     host.collect(&mut operations);

@@ -63,9 +63,17 @@ struct Inner {
     convos: HashMap<ConvoId, ConvoTabs>,
 }
 
+/// Popup inheritance records ownership before the SDK census can check placement.
+/// Keep that one remaining check with the page through transfer, pruning and close.
+#[derive(Debug, PartialEq, Eq)]
+enum Placement {
+    PendingPopup,
+    Handled,
+}
+
 #[derive(Debug, Default)]
 struct ConvoTabs {
-    pages: BTreeSet<PageId>,
+    pages: BTreeMap<PageId, Placement>,
     group: Option<TabGroup>,
     /// Stable placement for each captured profile/window, independent of rebind revision.
     scoped_groups: HashMap<ScopedGroupKey, String>,
@@ -222,11 +230,11 @@ impl PageOwnership {
             .entry(convo_id)
             .or_default()
             .pages
-            .insert(page_id);
+            .insert(page_id, Placement::Handled);
         inner.remove_empty_convos();
     }
 
-    /// Claims `page_id` for `convo_id` unless a conversation already owns it.
+    /// Inherit a popup from its opener only if no conversation already owns it.
     pub async fn claim_page_if_unowned(&self, convo_id: ConvoId, page_id: PageId) {
         let mut inner = self.inner.write().await;
         if inner.page_owners.contains_key(&page_id) {
@@ -238,7 +246,21 @@ impl PageOwnership {
             .entry(convo_id)
             .or_default()
             .pages
-            .insert(page_id);
+            .insert(page_id, Placement::PendingPopup);
+    }
+
+    /// Consume the popup's placement opportunity even when the browser has
+    /// already grouped it. A later ungrouping must survive the next census.
+    pub(crate) async fn take_popup_placement(&self, convo_id: &ConvoId, page_id: &PageId) -> bool {
+        let mut inner = self.inner.write().await;
+        let Some(placement) = inner
+            .convos
+            .get_mut(convo_id)
+            .and_then(|tabs| tabs.pages.get_mut(page_id))
+        else {
+            return false;
+        };
+        std::mem::replace(placement, Placement::Handled) == Placement::PendingPopup
     }
 
     pub async fn remove_page(&self, page_id: &PageId) -> Option<ConvoId> {
@@ -276,7 +298,7 @@ impl PageOwnership {
             .await
             .convos
             .get(convo_id)
-            .map(|convo| convo.pages.clone())
+            .map(|convo| convo.pages.keys().cloned().collect())
             .unwrap_or_default()
     }
 
@@ -722,7 +744,7 @@ impl PageOwnership {
         let Some(moved) = inner.convos.remove(from) else {
             return;
         };
-        for page_id in &moved.pages {
+        for page_id in moved.pages.keys() {
             if inner.page_owners.get(page_id) == Some(from) {
                 inner.page_owners.insert(page_id.clone(), to.clone());
             }
@@ -747,7 +769,7 @@ impl PageOwnership {
     pub async fn forget(&self, convo_id: &ConvoId) {
         let mut inner = self.inner.write().await;
         if let Some(convo) = inner.convos.remove(convo_id) {
-            for page_id in convo.pages {
+            for page_id in convo.pages.into_keys() {
                 if inner.page_owners.get(&page_id) == Some(convo_id) {
                     inner.page_owners.remove(&page_id);
                 }

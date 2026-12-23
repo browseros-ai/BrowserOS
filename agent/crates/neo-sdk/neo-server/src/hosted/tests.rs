@@ -4,7 +4,7 @@ use std::error::Error;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
 use std::{fs, future, io};
@@ -1216,7 +1216,7 @@ async fn hosted_composition_enables_jev_and_rotates_key_on_401() -> Result<(), B
 struct HostFixture {
     barrier: Option<Arc<WriteBarrier>>,
     note: String,
-    created: AtomicUsize,
+    created: Mutex<Vec<Option<String>>>,
     root: &'static str,
     members: Vec<TabId>,
     entered: CancellationToken,
@@ -1233,8 +1233,11 @@ impl HostHandler for HostFixture {
         self.barrier.is_none() || name == "neo.signal"
     }
 
-    fn task_created(&self) {
-        self.created.fetch_add(1, Ordering::Relaxed);
+    fn task_created_with_name(&self, name: Option<&str>) {
+        self.created
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(name.map(str::to_owned));
     }
 
     fn task_family(&self) -> &str {
@@ -1290,7 +1293,7 @@ impl HostHandler for HostFixture {
                     reservation.mark_sent()?;
                     Ok(
                         json!({ "tab":tabs.first(), "tabs": tabs, "input":input, "op":id, "caller": self.root,
-                        "created": self.created.load(Ordering::Relaxed) }),
+                        "created": self.created.lock().unwrap_or_else(PoisonError::into_inner).len() }),
                     )
                 }
                 ("neo.signal", Some("readOnly")) => {
@@ -1442,6 +1445,79 @@ async fn private_host_return_stays_live_through_later_calls_and_errors()
                 .any(|part| part == host.note.as_bytes())
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn task_callbacks_keep_hosts_without_name_support() -> Result<(), Box<dyn Error>> {
+    struct LegacyHost(AtomicUsize);
+
+    impl HostHandler for LegacyHost {
+        fn task_family(&self) -> &'static str {
+            "test"
+        }
+
+        fn task_created(&self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn call<'a>(
+            &'a self,
+            _: &'static str,
+            _: Value,
+            _: Vec<TabId>,
+            _: HostOperation<'a>,
+        ) -> BoxFuture<'a, Result<Value, HostError>> {
+            Box::pin(async { Err("unexpected host call".into()) })
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let engine = callbacks(&dir).await?;
+    let host = Arc::new(LegacyHost(AtomicUsize::new(0)));
+    engine
+        .run_with_host(
+            serde_json::from_value(
+                json!({"code":"await neo.createTask('named'); await neo.createTask()"}),
+            )?,
+            Some("test"),
+            Value::Null,
+            WithheldFeatures::none(),
+            Arc::<LegacyHost>::clone(&host),
+        )
+        .await?;
+    assert_eq!(host.0.load(Ordering::Relaxed), 2);
+    engine.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn task_callbacks_report_trimmed_names_only_on_creation() -> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let engine = callbacks(&dir).await?;
+    let host = Arc::new(HostFixture {
+        root: "test",
+        ..HostFixture::default()
+    });
+    script(
+        &engine,
+        "test",
+        Arc::clone(&host),
+        r"
+        const task = await neo.createTask('  Price Check!  ')
+        await neo.createTask()
+        await neo.createTask('   ')
+        await neo.task(task.id)
+        return true
+    ",
+    )
+    .await?;
+    assert_eq!(
+        *host.created.lock().unwrap_or_else(PoisonError::into_inner),
+        [Some("Price Check!".to_owned()), None, None],
+        "fetching a task must not replay its creation"
+    );
+    engine.close().await?;
     Ok(())
 }
 

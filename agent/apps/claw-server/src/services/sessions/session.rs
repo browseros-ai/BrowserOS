@@ -5,15 +5,15 @@ use crate::{
 };
 use browseros_core::TabId;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
 use tokio::{
-    sync::{Mutex, Notify},
+    sync::{Mutex, MutexGuard, Notify, RwLock, watch},
     time::Instant,
 };
 use tokio_util::sync::CancellationToken;
@@ -41,19 +41,92 @@ pub struct Session {
     dispatches_drained: Notify,
     operator_stop_requested: AtomicBool,
     task_declared: AtomicBool,
+    sdk_name_version: AtomicU64,
+    sdk_name_write: Mutex<()>,
     pursue_handed_back: AtomicBool,
     explicit_placements: Mutex<BTreeSet<TabId>>,
+    // An overlapping script can count a new tab before its opener's worker runs.
+    // Publish creation proof synchronously so either worker uses the same start.
+    script_tabs: std::sync::Mutex<BTreeMap<TabId, ScriptTab>>,
+    // Keep exclusions alive until any in-flight SDK snapshots have filtered them.
+    pub(crate) script_census: RwLock<()>,
     cancel: CancellationToken,
     last_activity: Mutex<Instant>,
+}
+
+pub(crate) enum ScriptTab {
+    Opened {
+        started_at: i64,
+        name_pending: Option<watch::Receiver<()>>,
+    },
+    // Cleanup is asynchronous. Other runs can still see this page after replay ends.
+    Replay,
 }
 
 struct DispatchState {
     accepting: bool,
     active: BTreeMap<DispatchId, CancellationToken>,
+    last_finished_at: Option<Instant>,
     pending_operator_audits: BTreeSet<DispatchId>,
 }
 
+impl DispatchState {
+    fn finish(&mut self, dispatch_id: &DispatchId) {
+        if self.active.remove(dispatch_id).is_some() {
+            self.last_finished_at = Some(Instant::now());
+        }
+    }
+}
+
 impl Session {
+    /// A declaration is ordered when the SDK makes it. Its worker can be
+    /// delayed behind an earlier tab opening while a later run names the session.
+    pub(crate) fn declare_sdk_name(&self) -> u64 {
+        self.sdk_name_version.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub(crate) async fn begin_sdk_name_write(&self, version: u64) -> Option<MutexGuard<'_, ()>> {
+        let guard = self.sdk_name_write.lock().await;
+        (self.sdk_name_version.load(Ordering::Relaxed) == version).then_some(guard)
+    }
+
+    pub(crate) fn replay_tabs(&self) -> HashSet<i64> {
+        self.script_tabs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter_map(|(tab, kind)| matches!(kind, ScriptTab::Replay).then_some(tab.0))
+            .collect()
+    }
+
+    pub(crate) async fn replay_tab_closed(&self, tab: TabId) {
+        let _guard = self.script_census.write().await;
+        self.script_tabs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&tab);
+    }
+
+    pub(crate) fn remember_script_tab(&self, tab: TabId, kind: ScriptTab) {
+        self.script_tabs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(tab)
+            .or_insert(kind);
+    }
+
+    /// Called under the conversation's admission lock, once the tab is resolvable.
+    pub(crate) fn take_script_tab(&self, tab: TabId) -> Option<ScriptTab> {
+        let mut tabs = self
+            .script_tabs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(tabs.get(&tab), Some(ScriptTab::Replay)) {
+            return Some(ScriptTab::Replay);
+        }
+        tabs.remove(&tab)
+    }
+
     /// A script can ungroup a tab before its first ownership census. A native
     /// group lookup cannot distinguish that choice from a newly opened tab.
     pub(crate) async fn record_explicit_placement(&self, tabs: &[TabId]) {
@@ -109,13 +182,18 @@ impl Session {
             dispatches: Mutex::new(DispatchState {
                 accepting: true,
                 active: BTreeMap::new(),
+                last_finished_at: None,
                 pending_operator_audits: BTreeSet::new(),
             }),
             dispatches_drained: Notify::new(),
             operator_stop_requested: AtomicBool::new(false),
             task_declared: AtomicBool::new(false),
+            sdk_name_version: AtomicU64::new(0),
+            sdk_name_write: Mutex::new(()),
             pursue_handed_back: AtomicBool::new(false),
             explicit_placements: Mutex::default(),
+            script_tabs: std::sync::Mutex::default(),
+            script_census: RwLock::new(()),
             cancel: CancellationToken::new(),
             last_activity: Mutex::new(now),
         })
@@ -298,7 +376,7 @@ impl Session {
             if !state.accepting {
                 return false;
             }
-            state.active.remove(dispatch_id);
+            state.finish(dispatch_id);
             state.active.is_empty()
         };
         if drained {
@@ -310,7 +388,7 @@ impl Session {
     pub async fn finish_interrupted_dispatch(&self, dispatch_id: &DispatchId) {
         let drained = {
             let mut state = self.dispatches.lock().await;
-            state.active.remove(dispatch_id);
+            state.finish(dispatch_id);
             if self.operator_stop_requested() {
                 state.pending_operator_audits.insert(dispatch_id.clone());
             }
@@ -348,6 +426,16 @@ impl Session {
 
     pub async fn active_dispatch_count(&self) -> usize {
         self.dispatches.lock().await.active.len()
+    }
+
+    /// Read both signals under the same lock so a poll cannot miss the transition
+    /// from running to finished while the audit writer is still catching up.
+    pub(crate) async fn has_dispatch_activity(&self, window: Duration) -> bool {
+        let state = self.dispatches.lock().await;
+        !state.active.is_empty()
+            || state
+                .last_finished_at
+                .is_some_and(|at| at.elapsed() < window)
     }
 
     pub async fn stop_dispatches(&self) -> usize {
@@ -404,7 +492,7 @@ mod tests {
         identity::{ClientIdentity, ConversationIdentity},
         ids::{DispatchId, SessionId},
     };
-    use tokio::time::Instant;
+    use tokio::time::{Duration, Instant, advance};
     use tokio_util::sync::CancellationToken;
 
     fn test_session(id: &str) -> std::sync::Arc<Session> {
@@ -486,6 +574,32 @@ mod tests {
         assert_eq!(session.stop_dispatches().await, 0);
         let late = CancellationToken::new();
         assert!(!session.try_register_dispatch(DispatchId::new(), late).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dispatch_activity_lasts_until_one_window_after_the_last_call() {
+        let session = test_session("overlapping-calls");
+        let window = Duration::from_secs(60);
+        let first = DispatchId::new();
+        let last = DispatchId::new();
+        assert!(!session.has_dispatch_activity(window).await);
+        for id in [&first, &last] {
+            assert!(
+                session
+                    .try_register_dispatch(id.clone(), CancellationToken::new())
+                    .await
+            );
+        }
+        assert!(session.finish_dispatch(&first).await);
+        advance(window).await;
+        assert!(session.has_dispatch_activity(window).await);
+
+        assert!(session.interrupt_dispatch(&last).await);
+        assert!(session.finish_dispatch(&last).await);
+        advance(window - Duration::from_millis(1)).await;
+        assert!(session.has_dispatch_activity(window).await);
+        advance(Duration::from_millis(1)).await;
+        assert!(!session.has_dispatch_activity(window).await);
     }
 
     #[tokio::test]

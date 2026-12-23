@@ -17,6 +17,7 @@ use super::super::{
     HELP_WAIT_CHUNK, HUMAN_HELP_OFF_MESSAGE, HostGates, PageActions, StartedSession,
     mark_skill_run, pursue, save_skill, skill_run_reply,
 };
+use super::events::RunEvents;
 use crate::{
     error::{AppError, AppResult},
     services::{
@@ -51,6 +52,7 @@ pub(super) struct RunHost {
     actions: PageActions,
     started: StartedSession,
     family: TaskKey,
+    pub(super) events: RunEvents,
     cancel: CancellationToken,
     steps: Mutex<BTreeMap<String, RunOperation>>,
     flow: Option<FlowRun>,
@@ -62,8 +64,10 @@ impl RunHost {
         started: &StartedSession,
         cancel: CancellationToken,
         flow: Option<FlowRun>,
+        started_at: i64,
     ) -> Self {
         Self {
+            events: RunEvents::new(actions.clone(), started.clone(), started_at),
             actions,
             started: started.clone(),
             family: TaskKey::for_session(started.session.convo_id()),
@@ -277,6 +281,7 @@ impl Drop for RunHost {
         };
         let state = &self.actions.state;
         let neo = state.neo.clone();
+        let session = self.started.session.clone();
         let mut changes = state.help.subscribe();
         let task = self
             .actions
@@ -296,7 +301,11 @@ impl Drop for RunHost {
                 }
             }
             let code = format!(
-                "const p = context.pages().find(p => p.tabId === {} && p.taskId === {}); if (p) await p.close()",
+                "const p = context.pages().find(p => p.tabId === {});
+                 if (!p) return true;
+                 if (p.taskId !== {}) return false;
+                 await p.close();
+                 return true",
                 tab.0,
                 json!(task),
             );
@@ -315,7 +324,15 @@ impl Drop for RunHost {
                     target: neo_server::hosted::RunTarget::Unbound,
                 })
                 .await;
-            if !result.is_ok_and(|outcome| outcome.status == RunStatus::Ok) {
+            if result.is_ok_and(|outcome| {
+                outcome.status == RunStatus::Ok
+                    && outcome
+                        .reply
+                        .structured_content
+                        .is_some_and(|reply| reply["value"] == true)
+            }) {
+                session.replay_tab_closed(tab).await;
+            } else {
                 tracing::warn!("Could not close the temporary flow replay tab");
             }
         });
@@ -340,9 +357,15 @@ impl HostHandler for RunHost {
     fn tab_opened(&self, tab: TabId) {
         // The triage prelude opens exactly one scratch page before any step
         // executes. Never close a later tab opened by a step or supplied by JS.
-        if let Some(replay) = self.flow.as_ref().and_then(|flow| flow.replay.as_ref()) {
-            let _ = replay.set(tab);
+        if let Some(replay) = self.flow.as_ref().and_then(|flow| flow.replay.as_ref())
+            && replay.set(tab).is_ok()
+        {
+            self.started
+                .session
+                .remember_script_tab(tab, crate::services::sessions::ScriptTab::Replay);
+            return;
         }
+        self.events.opened(&self.started.session, tab);
     }
 
     fn write_barrier(&self) -> Option<Arc<WriteBarrier>> {
@@ -355,8 +378,11 @@ impl HostHandler for RunHost {
         self.flow.is_some() == (name == methods::BEGIN_READ_ONLY)
     }
 
-    fn task_created(&self) {
+    fn task_created_with_name(&self, name: Option<&str>) {
         self.started.session.reset_pursue_handoff();
+        if let Some(name) = name {
+            self.events.named(&self.started.session, name);
+        }
     }
 
     fn task_family(&self) -> &str {
@@ -549,11 +575,12 @@ mod tests {
                 &started,
                 CancellationToken::new(),
                 None,
+                crate::clock::now_epoch_ms(),
             )
         };
         let first = run();
         started.session.mark_pursue_handed_back();
-        first.task_created();
+        first.task_created_with_name(None);
         assert!(!started.session.pursue_handed_back());
         let input = json!({"reason":"sign in", "session":"other-session"});
         let stopped = || Err(AppError::forbidden("control changed"));

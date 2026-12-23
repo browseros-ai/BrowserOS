@@ -8,8 +8,12 @@ use browseros_core::{BrowserView, CoreError, TabId, normal_windows};
 use neo_server::hosted::HostError;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use tokio::sync::OwnedMutexGuard;
 
-use crate::services::neo::methods::BrowserAction;
+use crate::{
+    ids::ConvoId,
+    services::{neo::methods::BrowserAction, sessions::PageOwnership},
+};
 
 /// Include placement and target identity in the comparison. The same IDs
 /// can move between groups, or point at a replaced target, while we wait.
@@ -70,7 +74,34 @@ fn check_survivor(
 }
 
 impl Membership {
-    pub(super) async fn read(
+    /// Finish any automatic placement before discovering the tabs to reserve.
+    /// The caller holds the lock through dispatch and still revalidates the
+    /// snapshot because other clients and the user can move tabs independently.
+    pub(super) async fn begin(
+        ownership: &PageOwnership,
+        convo: &ConvoId,
+        view: &BrowserView,
+        name: &str,
+        action: BrowserAction,
+        params: &Value,
+        direct: &[TabId],
+    ) -> Result<(Self, Option<OwnedMutexGuard<()>>), HostError> {
+        let guard = if action.changes_group() {
+            Some(
+                ownership
+                    .group_operation_lock(convo)
+                    .await
+                    .lock_owned()
+                    .await,
+            )
+        } else {
+            None
+        };
+        let members = Self::read(view, name, action, params, direct).await?;
+        Ok((members, guard))
+    }
+
+    async fn read(
         view: &BrowserView,
         name: &str,
         action: BrowserAction,
@@ -390,6 +421,58 @@ mod tests {
         assert!(window().await.is_err());
         peer.fail_inventory.store(true, Ordering::SeqCst);
         assert!(window().await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn explicit_grouping_waits_for_automatic_placement_before_reserving() -> anyhow::Result<()>
+    {
+        for (name, action, params) in [
+            (
+                "neo.createTabGroup",
+                BrowserAction::CreateTabGroup,
+                json!({"title":"choice"}),
+            ),
+            (
+                "neo.addToTabGroup",
+                BrowserAction::AddToTabGroup,
+                json!({"groupId":"G"}),
+            ),
+        ] {
+            let peer = ProfileConnection::new();
+            peer.groups
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(group(&[101]));
+            {
+                let mut tabs = peer.tabs.lock().unwrap_or_else(PoisonError::into_inner);
+                tabs[0]["groupId"] = json!("G");
+                tabs[2]["windowId"] = json!(1);
+            }
+            let view = BrowserView::unbound(current_session(peer), None);
+            let ownership = PageOwnership::new();
+            let convo = ConvoId::new("same-run");
+            let lock = ownership.group_operation_lock(&convo).await;
+            let placing = lock.lock().await;
+            let pages = [TabId(103)];
+            let pending =
+                Membership::begin(&ownership, &convo, &view, name, action, &params, &pages);
+            tokio::pin!(pending);
+            assert!(futures_util::poll!(&mut pending).is_pending());
+
+            // The worker has already sent its write when the script requests the move.
+            view.cdp(
+                "Browser.createTabGroup",
+                json!({"title":"automatic","tabIds":[103]}),
+                None,
+            )
+            .await?;
+            drop(placing);
+            let (members, _guard) = pending.await?;
+            members
+                .revalidate(&view, name, action, &params, &pages)
+                .await?;
+        }
         Ok(())
     }
 

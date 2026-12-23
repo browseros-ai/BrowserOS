@@ -595,6 +595,12 @@ impl AuditLog {
         Ok(())
     }
 
+    /// Hold the test database's single connection until the guard is dropped.
+    #[cfg(test)]
+    pub(crate) async fn hold_writes(&self) -> AppResult<impl Drop> {
+        Ok(self.db.connection().begin().await?)
+    }
+
     /// Stores the agent-declared, already-scrubbed task summary and refreshes the
     /// FTS5 search index for the session. Last write wins.
     pub async fn set_task_summary(&self, session_id: &str, summary: &str) -> AppResult<()> {

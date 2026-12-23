@@ -99,7 +99,7 @@ impl Method for CreateTask {
                 .map(|task| {
                     op.run().picked_task(&task, TaskKind::Created);
                     #[cfg(feature = "hosted-run")]
-                    HostBinding::task_created(op.run());
+                    HostBinding::task_created(op.run(), task.name.as_deref());
                     TaskPages {
                         id: task.id,
                         pages: Vec::new(),

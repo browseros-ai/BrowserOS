@@ -2,27 +2,16 @@
 //! The SDK is authoritative. Its implicit host task is absent from run metadata, so a
 //! read-only, unbound census supplies holders even when the agent returned no task touches.
 
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{collections::HashSet, time::Duration};
 
-use browseros_core::{BrowserSession, WindowId, pages::PageInfo, target::BrowserView};
-use browseros_mcp::output_file::create_browser_output_file_access;
+use browseros_core::TabId;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio_util::sync::CancellationToken;
 
-use super::super::super::StartedSession;
-use crate::api::mcp::{
-    dispatch::{CreatedPageCapture, ToolCall, ToolIdentity},
-    effects::{ownership_claims, tab_groups},
-    page_naming::page_for_tab,
-};
+use super::super::{super::StartedSession, events::RunEvents};
 use crate::{
     AppState,
-    services::{
-        cockpit::RecordToolInput,
-        neo::{RunCall, RunOperation, RunStatus, TaskKey},
-        sessions::ClawTargetStore,
-    },
+    services::neo::{RunCall, RunOperation, RunStatus, TaskKey},
 };
 
 const CENSUS_CODE: &str = "return context.pages().map(p => ({ tabId: p.tabId, taskId: p.taskId }))";
@@ -36,11 +25,9 @@ struct CensusTab {
     task_id: Option<TaskKey>,
 }
 
-/// Only first claims trigger grouping. Keeping this decision independent of browser
-/// writes prevents a later run from undoing the agent's own group placement.
-fn plan_claims(census: &[CensusTab], tasks: &[TaskKey], claimed: &HashSet<i64>) -> Vec<i64> {
+/// Only the session's current task holders are eligible for reconciliation.
+fn plan_claims(census: &[CensusTab], tasks: &[TaskKey], mut seen: HashSet<i64>) -> Vec<i64> {
     let tasks: HashSet<_> = tasks.iter().collect();
-    let mut seen = claimed.clone();
     census
         .iter()
         .filter(|tab| {
@@ -52,9 +39,8 @@ fn plan_claims(census: &[CensusTab], tasks: &[TaskKey], claimed: &HashSet<i64>) 
         .collect()
 }
 
-/// Only a successful opener proves the tab did not exist before this run.
-/// Keep replay's exact ownership filter by moving that tab's first claim to
-/// the opener's start, before its initial recorder checkpoint can be emitted.
+/// Without a live open event, only a successful opener in the trace can
+/// backdate the claim to include the tab's first recorder checkpoint.
 fn claim_start(tab_id: i64, operations: &[RunOperation], run_started_at: i64, now: i64) -> i64 {
     operations
         .iter()
@@ -68,14 +54,13 @@ pub(in crate::api::mcp::service::playwright) async fn apply(
     state: &AppState,
     started: &StartedSession,
     operations: &[RunOperation],
-    run_started_at: i64,
-    pinned_window: Option<WindowId>,
+    events: &RunEvents,
 ) -> Vec<String> {
     let cancel = started.session.child_token();
     let census = tokio::select! {
         biased;
         () = cancel.cancelled() => return Vec::new(),
-        census = tokio::time::timeout(CENSUS_WAIT, census(state)) => census,
+        census = tokio::time::timeout(CENSUS_WAIT, census(state, started)) => census,
     };
     let census = match census {
         Ok(Ok(census)) => census,
@@ -84,179 +69,24 @@ pub(in crate::api::mcp::service::playwright) async fn apply(
             return vec!["note: tab ownership could not be refreshed; it will be retried after the next run.".to_owned()];
         }
     };
-    let Some(browser) = state.browser.session().await else {
-        return Vec::new();
-    };
-    let convo = started.session.convo_id();
-    let tasks = state.neo.session_tasks(convo);
-    let held = plan_claims(&census, &tasks, &HashSet::new());
-    let mut pages = Vec::new();
-    let mut missing = Vec::new();
-    for tab in held {
-        match resolve_page(state, &browser, tab).await {
-            Some(page) => pages.push(page),
-            None => missing.push(tab),
-        }
-    }
-    // The SDK and host learn tabs through separate CDP connections. Reconcile once
-    // if the SDK's census beat the host's registry, then leave later arrivals for
-    // the next run rather than inventing a PageId or retrying without a bound.
-    if !missing.is_empty() && browser.pages.list().await.is_ok() {
-        for tab in missing {
-            if let Some(page) = resolve_page(state, &browser, tab).await {
-                pages.push(page);
-            }
-        }
-    }
-    let identity = ToolIdentity {
-        session: started.session.clone(),
-        agent: started.session.agent().clone(),
-        ownership_key: convo.clone(),
-        agent_label: started.agent_label.clone(),
-    };
-    let ownership = state.sessions.ownership();
-    let operation_lock = ownership.group_operation_lock(convo).await;
-    let mut claimed = HashSet::new();
-    let mut newly_claimed = Vec::new();
-    {
-        // Claim admission shares the conversation's group lock so overlapping
-        // runs cannot both schedule first grouping for the same native tab.
-        // The grouper takes this lock itself, after claim admission releases it.
-        let _guard = operation_lock.lock().await;
-        if cancel.is_cancelled() {
-            return Vec::new();
-        }
-        let owned = ownership.owned_pages(convo).await;
-        for page in &pages {
-            if owned.contains(&page.page_id) {
-                claimed.insert(page.tab_id.0);
-            }
-        }
-        let additions = plan_claims(&census, &tasks, &claimed);
-        for page in &pages {
-            if additions.contains(&page.tab_id.0) {
-                ownership_claims::record_new_page(
-                    state,
-                    &identity,
-                    Some(&browser),
-                    started.session.id().as_str(),
-                    page.page_id.0,
-                    claim_start(
-                        page.tab_id.0,
-                        operations,
-                        run_started_at,
-                        crate::clock::now_epoch_ms(),
-                    ),
-                )
-                .await;
-                newly_claimed.push(page);
-            }
-        }
-    }
-    if !newly_claimed.is_empty() {
-        let catalog = Arc::new(browseros_mcp::catalog());
-        if let Some(index) = catalog.iter().position(|tool| tool.name == "tab_groups") {
-            // Follow the SDK's actual created tabs without extra background catalog reads;
-            // TabGroup::profile_id records each group's actual profile for scoped naming.
-            let call = ToolCall::new(
-                catalog,
-                index,
-                json!({}),
-                started.session.id().clone(),
-                Some(identity),
-                Some(browser.clone()),
-                Some(BrowserView::unbound(browser.clone(), None)),
-                Arc::new(ClawTargetStore {
-                    bindings: state.targets.clone(),
-                    session: started.session.id().clone(),
-                }),
-                cancel.clone(),
-                CancellationToken::new(),
-                CancellationToken::new(),
-                None,
-                state.clone(),
-                create_browser_output_file_access(),
-            );
-            // Cosmetic browser work must not hold an SDK result behind slow group
-            // operations. Each page retains its census incarnation, and the group
-            // effect rechecks placement and session cancellation after admission.
-            let newly_claimed: Vec<_> = newly_claimed.into_iter().cloned().collect();
-            drop(tokio::spawn(async move {
-                for page in newly_claimed {
-                    group_new_claim(&call, &browser, &page, pinned_window).await;
-                }
-            }));
-        }
-    }
-    // The shared first-claim helper already records the tab's creation activity.
-    // Only previously held tabs need a separate run event, or one run counts twice.
-    for page in pages
+    let now = crate::clock::now_epoch_ms();
+    let held = census
         .into_iter()
-        .filter(|page| claimed.contains(&page.tab_id.0))
-    {
-        state
-            .tab_activity
-            .record_tool(RecordToolInput {
-                target_id: page.target_id,
-                tab_id: page.tab_id.0,
-                page_id: page.page_id.0,
-                session_id: started.session.id().as_str().to_owned(),
-                agent_id: convo.as_str().to_owned(),
-                slug: started.session.agent().slug().to_owned(),
-                tool_name: "run".to_owned(),
-            })
-            .await;
-    }
+        .map(|tab| {
+            (
+                TabId(tab),
+                claim_start(tab, operations, events.started_at, now),
+            )
+        })
+        .collect();
+    events.reconcile(held).await;
     Vec::new()
 }
 
-/// Retains first-claim identity and placement through the existing group's async handoff.
-async fn group_new_claim(
-    call: &ToolCall,
-    browser: &Arc<BrowserSession>,
-    page: &PageInfo,
-    pinned_window: Option<WindowId>,
-) {
-    // A script can place its tab before its first claim reaches the host.
-    // Refresh native placement and retain this incarnation through browser awaits.
-    let Ok(Some(current)) = browser.pages.refresh(page.page_id.clone()).await else {
-        return;
-    };
-    if current.tab_id != page.tab_id
-        || current.target_id != page.target_id
-        || current.group_id.is_some()
-        || pinned_window.is_some_and(|pin| current.window_id != Some(pin))
-    {
-        return;
-    }
-    let Ok(view) = BrowserView::unbound(browser.clone(), None).with_expected_created_page(&current)
-    else {
-        return;
-    };
-    // The captured path rechecks placement after taking its operation lock.
-    // The legacy path can overwrite an explicit group placed while it waits.
-    let window_id = current.window_id;
-    let mut page_call = call.clone();
-    page_call.created_page_snapshots.lock().await.insert(
-        page.page_id.0,
-        CreatedPageCapture {
-            page: current,
-            view: view.clone(),
-            pinned_window,
-        },
-    );
-    page_call.view = Some(view);
-    tab_groups::run_tab_group_work(
-        page_call,
-        Some(tab_groups::CreatedPage {
-            page_id: page.page_id.0,
-            window_id,
-        }),
-    )
-    .await;
-}
-
-async fn census(state: &AppState) -> Result<Vec<CensusTab>, ()> {
+async fn census(state: &AppState, started: &StartedSession) -> Result<Vec<i64>, ()> {
+    // Cleanup can confirm a close after the SDK took its snapshot. Filter
+    // scratch tabs before releasing the snapshot or queuing any claims.
+    let _snapshot = started.session.script_census.read().await;
     let outcome = state
         .neo
         .run(RunCall {
@@ -281,23 +111,18 @@ async fn census(state: &AppState) -> Result<Vec<CensusTab>, ()> {
         .structured_content
         .and_then(|mut content| content.get_mut("value").map(Value::take))
         .ok_or(())?;
-    serde_json::from_value(value).map_err(|_| ())
-}
-
-async fn resolve_page(state: &AppState, browser: &BrowserSession, tab_id: i64) -> Option<PageInfo> {
-    let page = page_for_tab(state, tab_id).await?;
-    browser
-        .pages
-        .get_info(page)
-        .await
-        .filter(|page| page.tab_id.0 == tab_id)
+    let tabs: Vec<CensusTab> = serde_json::from_value(value).map_err(|_| ())?;
+    let tasks = state.neo.session_tasks(started.session.convo_id());
+    Ok(plan_claims(&tabs, &tasks, started.session.replay_tabs()))
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::events::group_new_claim;
     use super::*;
     use crate::api::mcp::test_support::{ProfileConnection, current_session, tool_call};
     use crate::ids::ConvoId;
+    use browseros_core::target::BrowserView;
 
     #[test]
     fn first_claim_uses_only_proven_creation_within_the_host_run() -> anyhow::Result<()> {
@@ -474,7 +299,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            plan_claims(&census, &[host, explicit], &HashSet::new()),
+            plan_claims(&census, &[host, explicit], HashSet::new()),
             vec![1, 2]
         );
     }
@@ -497,10 +322,10 @@ mod tests {
             },
         ];
         assert_eq!(
-            plan_claims(&census, std::slice::from_ref(&host), &HashSet::from([1])),
+            plan_claims(&census, std::slice::from_ref(&host), HashSet::from([1])),
             vec![2]
         );
-        assert!(plan_claims(&census, &[host], &HashSet::from([1, 2])).is_empty());
+        assert!(plan_claims(&census, &[host], HashSet::from([1, 2])).is_empty());
     }
 
     #[test]
@@ -510,6 +335,9 @@ mod tests {
             tab_id: 1,
             task_id: Some(task),
         }];
-        assert!(plan_claims(&census, &[], &HashSet::new()).is_empty());
+        assert!(plan_claims(&census, &[], HashSet::new()).is_empty());
     }
 }
+
+#[cfg(test)]
+mod live;

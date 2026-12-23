@@ -336,6 +336,7 @@ mod tests {
                 &started,
                 started.session.child_token(),
                 Some(FlowRun::new(mode, Default::default())),
+                crate::clock::now_epoch_ms(),
             )
         };
         for mode in [Mode::Verify, Mode::Triage, Mode::Parse] {

@@ -101,6 +101,47 @@ async fn tests_that_unkeyed_solve_captcha_is_absent_in_both_modes() -> anyhow::R
 }
 
 #[tokio::test]
+async fn live_projection_shows_first_run_before_it_returns_without_a_browser() -> anyhow::Result<()>
+{
+    use crate::services::cockpit::{LiveActivityState, LiveSessionFilters};
+
+    let call = desktop_playwright_call("run", json!({})).await?;
+    let service = ClawMcpService::new(call.state.clone());
+    let started = service
+        .ensure_session_started(SessionId::new("first-run"))
+        .await?;
+    let filters = LiveSessionFilters::default();
+    assert!(call.state.cockpit.list(&filters).await?.is_empty());
+
+    let gate = call.state.targets.pause_resolution_for_testing().await;
+    let run = super::super::playwright::run::call(
+        &service,
+        &started,
+        serde_json::from_value(json!({"code": "return 1"}))?,
+        CancellationToken::new(),
+    );
+    tokio::pin!(run);
+    assert!(futures_util::poll!(&mut run).is_pending());
+    assert_eq!(started.session.active_dispatch_count().await, 1);
+    let rows = call.state.cockpit.list(&filters).await?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].task.session_id, started.session.id().as_str());
+    assert_eq!(rows[0].task.dispatch_count, 0);
+    assert_eq!(rows[0].live.state, LiveActivityState::Active);
+    assert!(rows[0].live.browser_tabs.is_empty());
+
+    // The disabled engine returns an error, with no tab activity to keep the card active.
+    drop(gate);
+    assert_eq!(run.await.is_error, Some(true));
+    assert_eq!(started.session.active_dispatch_count().await, 0);
+    assert_eq!(
+        call.state.cockpit.list(&filters).await?[0].live.state,
+        LiveActivityState::Active
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn desktop_run_keeps_sdk_arguments_and_host_session_decorators() -> anyhow::Result<()> {
     let call = desktop_playwright_call("tabs", json!({})).await?;
     let service = ClawMcpService::new(call.state);

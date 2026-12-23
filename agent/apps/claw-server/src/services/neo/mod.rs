@@ -30,9 +30,14 @@ pub(crate) use operation::OperationName;
 pub use operation::{OperationOutcome, RunOperation};
 pub use session_tasks::TaskKey;
 
+#[cfg(test)]
+pub(crate) type TestRun = (RunCall, tokio::sync::oneshot::Sender<RunOutcome>);
+
 #[derive(Clone)]
 pub struct NeoEngine {
     inner: Arc<Inner>,
+    #[cfg(test)]
+    test_runs: Option<tokio::sync::mpsc::UnboundedSender<TestRun>>,
 }
 
 struct Inner {
@@ -202,6 +207,8 @@ impl NeoEngine {
     #[must_use]
     pub fn disabled(why: &'static str) -> Self {
         Self {
+            #[cfg(test)]
+            test_runs: None,
             inner: Arc::new(Inner {
                 state: watch::channel(EngineState::Disabled(why)).0,
                 stopped: AtomicBool::new(false),
@@ -323,7 +330,25 @@ impl NeoEngine {
             .is_some_and(|sdk| sdk.owner_has_control(tab))
     }
 
+    /// Let a host test drive callbacks and finish SDK calls independently, including
+    /// a script whose census never replies. Each fixture owns its own engine.
+    #[cfg(test)]
+    pub(crate) fn intercept_runs(&mut self) -> tokio::sync::mpsc::UnboundedReceiver<TestRun> {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        self.test_runs = Some(sender);
+        receiver
+    }
+
     pub async fn run(&self, call: RunCall) -> Result<RunOutcome, EngineUnavailable> {
+        #[cfg(test)]
+        if let Some(runs) = &self.test_runs {
+            let (reply, receive) = tokio::sync::oneshot::channel();
+            runs.send((call, reply))
+                .map_err(|_| EngineUnavailable::new("test engine closed"))?;
+            return receive
+                .await
+                .map_err(|_| EngineUnavailable::new("test call dropped"));
+        }
         if let Some(sdk) = self.inner.sdk.get() {
             let task = call.task.as_ref().map(TaskKey::as_str);
             let result = sdk

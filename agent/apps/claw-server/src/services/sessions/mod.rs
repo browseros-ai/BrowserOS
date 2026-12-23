@@ -6,6 +6,7 @@ mod transport_log;
 mod usage;
 
 pub use manager::{RetainedGroupAction, RetainedGroupHook, RetirementCause, Sessions};
+pub(crate) use session::ScriptTab;
 pub use session::Session;
 pub(crate) use tab_ownership::ScopedGroupKey;
 pub use tab_ownership::{PageOwnership, TabGroup, TabGroupColor, TabGroupState, TitleSync};
