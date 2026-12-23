@@ -122,6 +122,7 @@ async fn execute(
         started,
         cancel.clone(),
         flow,
+        created_at,
     ));
     let call = RunCall {
         host: Some(host.clone()),
@@ -163,9 +164,7 @@ async fn execute(
         state
             .neo
             .observe_tasks(started.session.convo_id(), &outcome.tasks);
-        // Ownership and audit projection share one bounded SDK snapshot.
-        // Resolve it before claim admission so a created tab's checkpoint
-        // remains inside its ownership window without reading page contents.
+        // The census fallback and audit projection share one bounded SDK snapshot.
         operations = tokio::select! {
             biased;
             () = cancel.cancelled() => Vec::new(),
@@ -177,15 +176,10 @@ async fn execute(
                 Vec::new()
             }),
         };
-        // Record the run's scoped task label before spawning first-claim tab grouping
-        // so newly created groups open directly under the originating profile's title.
+        // Retitle groups already created during the script before counting remaining tabs.
         let naming_notes =
             after_run::naming::apply(state, started, outcome, binding.as_ref()).await;
-        let pinned_window = binding
-            .as_ref()
-            .and_then(crate::api::mcp::effects::tab_groups::pinned_window);
-        notes =
-            after_run::tabs::apply(state, started, &operations, created_at, pinned_window).await;
+        notes = after_run::tabs::apply(state, started, &operations, &host.events).await;
         notes.extend(naming_notes);
     }
     host.collect(&mut operations);
