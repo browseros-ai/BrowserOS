@@ -5,10 +5,23 @@ use crate::services::flow::{lifecycle::Cause, outcome, store, triage};
 use futures_util::future::BoxFuture;
 use std::sync::{Mutex, MutexGuard};
 
+mod repeat;
+
 const TABLE: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../contracts/claw-mcp/fixtures/write-safety-cases.json"
 ));
+
+async fn run_once(shop: &Shop, doc: &FlowDoc, budget: Duration, interval: Duration) -> Outcome {
+    // The timed browser phases use a paused clock. Repeat cases below exercise
+    // the complete durable path with real SQLite timeouts.
+    let inputs = Map::new();
+    let run = WriteRun::new(shop, doc, &inputs);
+    match run.baseline().await {
+        Some(baseline) => run.submit(&baseline, budget, interval).await,
+        None => run.unavailable(false),
+    }
+}
 
 fn flow() -> anyhow::Result<FlowDoc> {
     store::parse(
@@ -33,7 +46,9 @@ async () => []
 
 #[derive(Default)]
 struct State {
-    submitted: Option<Instant>,
+    attempts: usize,
+    // Schedule every accepted click separately so a duplicate increases quantity.
+    additions: Vec<Instant>,
     reads: usize,
     fail_read: Option<usize>,
 }
@@ -79,13 +94,12 @@ impl Shop {
 
     fn quantity(&self) -> u32 {
         self.initial
-            + u32::from(
-                self.behaviour == "ok"
-                    && self
-                        .state()
-                        .submitted
-                        .is_some_and(|t| t.elapsed() >= self.delay),
-            )
+            + self
+                .state()
+                .additions
+                .iter()
+                .filter(|due| **due <= Instant::now())
+                .count() as u32
     }
 
     fn records(&self) -> Vec<String> {
@@ -123,21 +137,20 @@ impl FlowExec for Shop {
                             return Outcome::RunFailed("could not load the list".into());
                         }
                     }
-                    if self.behaviour == "slow_confirm" && self.state().submitted.is_some() {
+                    if self.behaviour == "slow_confirm" && self.state().attempts > 0 {
                         sleep(Duration::from_secs(30)).await;
                     }
                     outcome::parse(&json!({"status":"done", "output":self.records()}))
                 }
                 Mode::Live => {
                     let mut state = self.state();
-                    assert_eq!(
-                        state.reads, 1,
-                        "must read exactly one baseline before writing"
-                    );
-                    assert!(
-                        state.submitted.replace(Instant::now()).is_none(),
-                        "single submission"
-                    );
+                    if state.attempts == 0 {
+                        assert_eq!(state.reads, 1, "read one baseline before writing");
+                    }
+                    state.attempts += 1;
+                    if self.behaviour == "ok" {
+                        state.additions.push(Instant::now() + self.delay);
+                    }
                     // The click can show a convincing message without writing a record.
                     Outcome::Submitted {
                         output: json!({"message":"Added to cart!"}),
@@ -171,7 +184,8 @@ async fn nothing_written_and_delayed_completion_require_a_fresh_record() -> anyh
         count += 1;
         let shop = Shop::new(&table, case, 0);
         let start = Instant::now();
-        let result = live(&shop, &doc, &Map::new(), budget, interval).await;
+        let result = run_once(&shop, &doc, budget, interval).await;
+        assert_eq!(shop.state().attempts, 1);
         if case["set"] == "nothing-written" || case["id"] == "delay-past-budget" {
             let Outcome::NeedsAgent(why) = result else {
                 anyhow::bail!("{case}: {result:?}")
@@ -219,7 +233,7 @@ async fn unchanged_target_is_stale_but_quantity_increase_counts() -> anyhow::Res
         if behaviour == "ok" {
             shop.state().fail_read = Some(2);
         }
-        let result = live(&shop, &doc, &Map::new(), CONFIRM_BUDGET, INTERVAL).await;
+        let result = run_once(&shop, &doc, CONFIRM_BUDGET, INTERVAL).await;
         match (behaviour, result) {
             ("ok", Outcome::Done { confirmed_by, .. }) => {
                 assert_eq!(shop.quantity(), 2);
@@ -227,7 +241,7 @@ async fn unchanged_target_is_stale_but_quantity_increase_counts() -> anyhow::Res
                 assert_eq!(confirmed_by, shop.records());
             }
             ("unreadable", Outcome::NeedsAgent(why)) => {
-                assert!(shop.state().submitted.is_none());
+                assert_eq!(shop.state().attempts, 0);
                 assert_eq!(why.committed, Committed::No);
             }
             ("noop" | "slow_confirm", Outcome::NeedsAgent(why)) => {
@@ -248,7 +262,7 @@ async fn slow_confirmation_cannot_outlive_the_flow_deadline() -> anyhow::Result<
         std::num::NonZeroU32::new(1).ok_or_else(|| anyhow::anyhow!("invalid budget"))?,
     );
     let start = Instant::now();
-    let result = live(&shop, &flow()?, &Map::new(), CONFIRM_BUDGET, INTERVAL).await;
+    let result = run_once(&shop, &flow()?, CONFIRM_BUDGET, INTERVAL).await;
     let Outcome::NeedsAgent(why) = result else {
         anyhow::bail!("{result:?}")
     };

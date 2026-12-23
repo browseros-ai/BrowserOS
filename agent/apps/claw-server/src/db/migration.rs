@@ -40,6 +40,7 @@ impl MigratorTrait for Migrator {
             Box::new(m0031_index_source_session_id_on_skills::Migration),
             Box::new(m0032_local_run_sources::Migration),
             Box::new(m0033_local_dispatch_page_facts::Migration),
+            Box::new(m0035_open_skill_writes::Migration),
         ]
     }
 }
@@ -3315,6 +3316,44 @@ mod m0033_local_dispatch_page_facts {
             manager
                 .get_connection()
                 .execute_unprepared("DROP TABLE IF EXISTS local_dispatch_page_facts")
+                .await?;
+            Ok(())
+        }
+    }
+}
+
+mod m0035_open_skill_writes {
+    use super::*;
+
+    pub struct Migration;
+
+    impl MigrationName for Migration {
+        fn name(&self) -> &str {
+            "m0035_open_skill_writes"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl MigrationTrait for Migration {
+        async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+            // A repair or a new session must not erase an unresolved write.
+            manager
+                .get_connection()
+                .execute_unprepared(
+                    "CREATE TABLE IF NOT EXISTS open_skill_writes (
+                        write_key TEXT PRIMARY KEY NOT NULL,
+                        baseline_json TEXT NOT NULL,
+                        opened_at_ms INTEGER NOT NULL
+                    )",
+                )
+                .await?;
+            Ok(())
+        }
+
+        async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+            manager
+                .get_connection()
+                .execute_unprepared("DROP TABLE IF EXISTS open_skill_writes")
                 .await?;
             Ok(())
         }

@@ -9,12 +9,14 @@ import { cartFlow, cartSkill } from '../playwright-shop-flows'
 import type { ContractCase } from './cases'
 import { skillServer } from './cases-skills'
 import { approve } from './cases-ultrafast'
+import { checkLateWrite, lateWrite } from './cases-write-repeat'
 import { runValue } from './sdk-helpers'
 
 export const writeFlowCases: ContractCase[] = [
   'reorder-rotated',
   'nowrite-toast-only',
   'delay-1000',
+  lateWrite,
 ].map((id) => ({
   name: `skills: verify the cart write for ${id}`,
   async run(ctx) {
@@ -35,10 +37,10 @@ export const writeFlowCases: ContractCase[] = [
           )
         const flow = cartFlow(shop.origin)
         const { name } = flow
-        const run = () =>
+        const run = (afterCheck?: boolean) =>
           runValue(
             { mcp },
-            `return await neo.runSkill(${JSON.stringify({ name, inputs: flow.examples[0] })})`,
+            `return await neo.runSkill(${JSON.stringify({ name, inputs: flow.examples[0], afterCheck })})`,
           )
         expect(await save(cartSkill)).toContain('saved skill')
         expect(await save(flow)).toContain('verified on')
@@ -58,6 +60,7 @@ export const writeFlowCases: ContractCase[] = [
         })
         assert(config.ok)
         expect(await config.json()).toMatchObject(scenario.shop)
+        if (id === lateWrite) return checkLateWrite(shop, run)
         const reply = await run()
         const state = await fetch(shop.url('/admin/state'))
         assert(state.ok)
