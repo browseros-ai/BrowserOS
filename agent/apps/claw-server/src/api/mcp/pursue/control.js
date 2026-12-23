@@ -16,7 +16,9 @@ function _describeControl(role, name, enter) {
   const containers =
     'li,tr,article,form,dialog,[role=listitem],[role=row],[role=article],[role=dialog],[role=form]'
   let box =
-    enter && this.matches('input,textarea,[contenteditable]')
+    enter &&
+    (this.matches('input,textarea,[contenteditable]') ||
+      ['searchbox', 'textbox', 'combobox', 'spinbutton'].includes(role))
       ? form
       : this.parentElement?.closest(containers)
   let item = null
@@ -56,10 +58,11 @@ function _describeControl(role, name, enter) {
       ? {
           id:
             form.id ||
-            form.action + '#' + Array.from(document.forms).indexOf(form),
-          method: submit?.hasAttribute('formmethod')
-            ? submit.formMethod
-            : form.method,
+            `${form.action}#${Array.from(document.forms).indexOf(form)}`,
+          method:
+            (enter || submits(this)) && submit?.hasAttribute('formmethod')
+              ? submit.formMethod
+              : form.method,
           isSubmit: submits(this),
           submitName: submit ? label(submit) : null,
         }

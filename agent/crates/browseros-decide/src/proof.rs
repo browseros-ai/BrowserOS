@@ -136,7 +136,8 @@ fn read_only(facts: &ControlFacts, enter: bool, how: How) -> bool {
         }
         if get
             && (matches!(facts.role.as_str(), "checkbox" | "radio" | "option")
-                || how == How::Select)
+                || (how == How::Select
+                    && matches!(facts.role.as_str(), "combobox" | "listbox" | "select")))
         {
             return true;
         }
@@ -226,6 +227,20 @@ impl Guard {
         let facts = driver.describe(reference, enter).await;
         let c = view.control(reference);
         let name = c.map_or(reference, |c| c.name.as_str());
+        let name = if name.is_empty() {
+            decision.key.as_deref().unwrap_or("unnamed control")
+        } else {
+            name
+        };
+        if enter
+            && let Some(form) = facts.as_ref().and_then(|f| f.form.as_ref())
+            && self
+                .sent
+                .iter()
+                .any(|prev| prev.form.as_ref() == Some(&form.id))
+        {
+            return Err(repeat());
+        }
         if facts.as_ref().is_some_and(|f| read_only(f, enter, how))
             && !names_something_expensive(name)
         {
@@ -258,7 +273,7 @@ impl Guard {
         };
         if self.sent.iter().any(|prev| {
             (prev.role == activation.role && compact(&prev.name) == compact(&activation.name))
-                || ((enter || prev.enter) && prev.form.is_some() && prev.form == activation.form)
+                || (prev.enter && prev.form.is_some() && prev.form == activation.form)
         }) {
             return Err(repeat());
         }
@@ -340,3 +355,6 @@ impl Guard {
         None
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -5,6 +5,7 @@ mod migration;
 pub(crate) mod open_writes;
 pub(crate) mod profile_marks;
 pub mod pursue_runs;
+pub(crate) mod pursue_writes;
 pub mod recording_index;
 pub mod run_error_budget;
 pub mod session_efficiency_stats;
@@ -340,6 +341,7 @@ mod tests {
             "tool_dispatches",
             "local_run_sources",
             "local_dispatch_page_facts",
+            "pursue_open_writes",
             "agent_session_starts",
             "agent_session_ends",
             "tasks",
@@ -458,7 +460,16 @@ mod tests {
                 "SELECT version FROM seaql_migrations".to_string(),
             ))
             .await?;
-        assert_eq!(migrations.len(), 34);
+        assert_eq!(migrations.len(), Migrator::migrations().len());
+        for name in ["m0035_open_skill_writes", "m0036_pursue_open_writes"] {
+            assert!(
+                migrations.iter().any(|row| {
+                    row.try_get::<String>("", "version")
+                        .is_ok_and(|v| v == name)
+                }),
+                "missing migration {name}"
+            );
+        }
         assert_eq!(
             migrations[0].try_get::<String>("", "version")?,
             "m0001_baseline"
@@ -682,6 +693,7 @@ mod tests {
         assert!(unknown.contains(&"m0020_add_feedback_invite_snooze".to_string()));
         assert!(unknown.contains(&"m0022_add_mode_to_skill_runs".to_string()));
         assert!(unknown.contains(&"m0035_open_skill_writes".to_string()));
+        assert!(unknown.contains(&"m0036_pursue_open_writes".to_string()));
         conn.close().await?;
 
         // The database is left intact: no backup was made and it still carries every migration.
@@ -690,7 +702,7 @@ mod tests {
         let migration_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM seaql_migrations")
             .fetch_one(&mut conn)
             .await?;
-        assert_eq!(migration_count, 34);
+        assert_eq!(migration_count, Migrator::migrations().len() as i64);
         conn.close().await?;
         Ok(())
     }
@@ -799,7 +811,7 @@ mod tests {
                 "SELECT version FROM seaql_migrations ORDER BY version".to_string(),
             ))
             .await?;
-        assert_eq!(migrations.len(), 34);
+        assert_eq!(migrations.len(), Migrator::migrations().len());
         assert_eq!(
             migrations
                 .iter()
@@ -822,7 +834,7 @@ mod tests {
             .await?
             .ok_or_else(|| anyhow::anyhow!("migration count missing"))?
             .try_get::<i64>("", "count")?;
-        assert_eq!(migration_count, 34);
+        assert_eq!(migration_count, Migrator::migrations().len() as i64);
         Ok(())
     }
 
@@ -958,7 +970,7 @@ mod tests {
                 "SELECT version FROM seaql_migrations".to_string(),
             ))
             .await?;
-        assert_eq!(migrations.len(), 34);
+        assert_eq!(migrations.len(), Migrator::migrations().len());
         Ok(())
     }
 
@@ -1016,7 +1028,7 @@ mod tests {
                 .await?;
             assert_eq!(
                 migrations.len(),
-                34,
+                Migrator::migrations().len(),
                 "doctor pass {attempt} was not repaired"
             );
 

@@ -1062,6 +1062,11 @@ async fn search_or_confirm(
         },
         answer = &mut question => answer,
     };
+    // DONE starts its own full polling window now. Its first read is
+    // after the decision and also covers the outstanding activation.
+    if matches!(&answer, Ok(proposal) if proposal.decision.operation == Operation::Done) {
+        return Continue(answer);
+    }
     if let Ok(ref proposal) = answer
         && let Some(next) = resolve(&proposal.decision, run, &None)
         && matches!(

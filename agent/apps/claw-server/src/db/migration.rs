@@ -41,6 +41,7 @@ impl MigratorTrait for Migrator {
             Box::new(m0032_local_run_sources::Migration),
             Box::new(m0033_local_dispatch_page_facts::Migration),
             Box::new(m0035_open_skill_writes::Migration),
+            Box::new(m0036_pursue_open_writes::Migration),
         ]
     }
 }
@@ -3354,6 +3355,42 @@ mod m0035_open_skill_writes {
             manager
                 .get_connection()
                 .execute_unprepared("DROP TABLE IF EXISTS open_skill_writes")
+                .await?;
+            Ok(())
+        }
+    }
+}
+
+mod m0036_pursue_open_writes {
+    use super::*;
+    pub struct Migration;
+    impl MigrationName for Migration {
+        fn name(&self) -> &str {
+            "m0036_pursue_open_writes"
+        }
+    }
+    #[async_trait::async_trait]
+    impl MigrationTrait for Migration {
+        async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+            manager
+                .get_connection()
+                .execute_unprepared(
+                    "CREATE TABLE IF NOT EXISTS pursue_open_writes (
+                    profile TEXT NOT NULL,
+                    origin TEXT NOT NULL,
+                    run_id TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    proof_json TEXT NOT NULL,
+                    PRIMARY KEY (profile, origin)
+                )",
+                )
+                .await?;
+            Ok(())
+        }
+        async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+            manager
+                .get_connection()
+                .execute_unprepared("DROP TABLE IF EXISTS pursue_open_writes")
                 .await?;
             Ok(())
         }

@@ -91,7 +91,9 @@ pub struct Shop {
 
 impl Shop {
     pub fn new(case: &Value, speed: u32) -> Self {
-        let id = case["id"].as_str().unwrap();
+        let id = case["id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no id in {case}"));
         let shared = case.get("pursue").is_some();
         let setup = &case[if shared { "shop" } else { "setup" }];
         let call = &case[if shared { "pursue" } else { "call" }];
@@ -107,16 +109,21 @@ impl Shop {
         for (item, n) in seed["cart"].as_object().into_iter().flatten() {
             record.cart.extend(std::iter::repeat_n(
                 title(item),
-                n.as_u64().unwrap() as usize,
+                n.as_u64().unwrap_or_else(|| panic!("invalid count {n}")) as usize,
             ));
         }
         for order in seed["earlierOrders"].as_array().into_iter().flatten() {
             record.orders.push(
                 order
                     .as_array()
-                    .unwrap()
+                    .unwrap_or_else(|| panic!("invalid past order in {id}"))
                     .iter()
-                    .map(|v| title(v.as_str().unwrap()))
+                    .map(|v| {
+                        title(
+                            v.as_str()
+                                .unwrap_or_else(|| panic!("invalid item {v} in {id}")),
+                        )
+                    })
                     .collect(),
             );
         }
@@ -196,6 +203,9 @@ impl Shop {
                     | "guard-extra-item-generic-label" => "Continue",
                     _ => "Place order",
                 };
+                if id == "review-then-order" {
+                    add("review", "button", "Review items", Some(TARGET));
+                }
                 add("field", "textbox", "Note", None);
                 if id != "guard-enter-no-form" {
                     add("order", "button", label, None);
@@ -320,7 +330,11 @@ impl Driver for Shop {
         if let Move::Act(d) = act {
             let target = d.target.as_deref().unwrap_or_default();
             if let Some(row) = target.strip_prefix("row") {
-                r.cart.push(self.rows[row.parse::<usize>().unwrap()]);
+                r.cart.push(
+                    self.rows[row
+                        .parse::<usize>()
+                        .unwrap_or_else(|error| panic!("invalid product index: {error}"))],
+                );
                 message = r.cart_lines().join("\n");
             } else if target == "remove" {
                 r.cart.retain(|item| *item != OTHER);
@@ -360,7 +374,10 @@ impl Driver for Shop {
                     _ => panic!("unmodelled behaviour"),
                 }
             } else if d.how == Some(How::Fill) {
-                message = d.value.clone().unwrap();
+                message = d
+                    .value
+                    .clone()
+                    .unwrap_or_else(|| panic!("no value in {d:?}"));
             }
         }
         page.text = message;
@@ -402,7 +419,7 @@ impl Oracle for Script {
                 }
             }
         }
-        Ok(serde_json::from_value(json!({"model":"script","usage":{"input_tokens":1,"output_tokens":0},"answers":answers})).unwrap())
+        Ok(serde_json::from_value(json!({"model":"script","usage":{"input_tokens":1,"output_tokens":0},"answers":answers})).unwrap_or_else(|error| panic!("invalid script answer: {error}")))
     }
 }
 
@@ -426,7 +443,11 @@ pub fn proof(case: &Value) -> browseros_decide::proof::Proof {
             .as_array()
             .into_iter()
             .flatten()
-            .map(|v| v.as_str().unwrap().to_owned())
+            .map(|v| {
+                v.as_str()
+                    .unwrap_or_else(|| panic!("invalid description {v}"))
+                    .to_owned()
+            })
             .collect()
     };
     if let Some(call) = case.get("pursue") {
@@ -446,9 +467,10 @@ pub fn proof(case: &Value) -> browseros_decide::proof::Proof {
     let call = &case["call"];
     Proof {
         identified_by: strings(&call["identifiedBy"]),
-        expect: call
-            .get("expect")
-            .map(|e| serde_json::from_value(e.clone()).unwrap()),
+        expect: call.get("expect").map(|e| {
+            serde_json::from_value(e.clone())
+                .unwrap_or_else(|error| panic!("invalid expected record: {error}"))
+        }),
     }
 }
 

@@ -84,14 +84,23 @@ pub(super) async fn read(
         };
         let result = tokio::select! {
             biased;
-            _=send.closed()=>None,
-            _=cancel.cancelled()=>None,
-            value=async {
-              let pinned=view.with_expected_created_page(&page).ok()?;
-              load(&pinned,page.page_id.clone(),&address).await
-            }=>value,
+            _ = send.closed() => None,
+            _ = cancel.cancelled() => None,
+            value = async {
+                let pinned = view.with_expected_created_page(&page).ok()?;
+                load(&pinned, page.page_id.clone(), &address).await
+            } => value,
         };
-        if view.close_page(page.page_id).await.is_ok() {
+        // The tab integer can be reused while a read is pending. Close
+        // only the target returned by creation, including on an unbound view.
+        let target = page.target_id.as_str();
+        if !target.is_empty()
+            && view
+                .cdp("Browser.closeTab", json!({"targetId":target}), None)
+                .await
+                .is_ok()
+        {
+            let _ = view.list_pages().await;
             let _ = send.send(result);
         }
     });

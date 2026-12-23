@@ -3,7 +3,13 @@ use crate::api::mcp::test_support::current_session;
 use browseros_core::testing::{TestConnection, cdp_error, cdp_pending};
 use serde_json::Value;
 
-async fn exercise(answer: Value, cancel_read: bool) -> anyhow::Result<Result<Vec<String>, String>> {
+enum Mode {
+    Read,
+    DropReader,
+    MissingTabInfo,
+}
+
+async fn exercise(answer: Value, mode: Mode) -> anyhow::Result<Result<Vec<String>, String>> {
     let tab = |id: u32| json!({"tabId":id,"targetId":format!("tab-{id}"),"windowId":1,"index":0,"url":"https://shop.test/","title":"Shop","isActive":id==1,"isLoading":false,"loadProgress":1.0,"isPinned":false,"isHidden":false});
     let ready =
         json!({"result":{"value":{"n":0,"installed":false,"showing":true,"complete":true}}});
@@ -15,7 +21,13 @@ async fn exercise(answer: Value, cancel_read: bool) -> anyhow::Result<Result<Vec
         ("Runtime.evaluate", answer),
     ]);
     peer.always("Browser.getTabs", json!({"tabs":[tab(1),tab(2)]}))?;
-    peer.always("Browser.getTabInfo", json!({"tab":tab(2)}))?;
+    peer.always(
+        "Browser.getTabInfo",
+        match mode {
+            Mode::MissingTabInfo => cdp_error("unavailable"),
+            _ => json!({"tab":tab(2)}),
+        },
+    )?;
     peer.always("Browser.createTab", json!({"tab":tab(2)}))?;
     peer.always("Page.getFrameTree",json!({"frameTree":{"frame":{"id":"main","loaderId":"L","url":"https://shop.test/orders"}}}))?;
     peer.always("Page.createIsolatedWorld", json!({"executionContextId":7}))?;
@@ -39,27 +51,18 @@ async fn exercise(answer: Value, cancel_read: bool) -> anyhow::Result<Result<Vec
     let cancel = CancellationToken::new();
     let task =
         tokio::spawn(async move { read(&view, page, "https://shop.test/orders", &cancel).await });
-    if cancel_read {
+    if matches!(mode, Mode::DropReader) {
         tokio::time::timeout(std::time::Duration::from_secs(4), async {
-            while !peer
-                .calls()
-                .unwrap()
-                .iter()
-                .any(|c| c.params["expression"] == READ)
-            {
+            while !peer.calls()?.iter().any(|c| c.params["expression"] == READ) {
                 tokio::task::yield_now().await;
             }
             task.abort();
-            while !peer
-                .calls()
-                .unwrap()
-                .iter()
-                .any(|c| c.method == "Browser.closeTab")
-            {
+            while !peer.calls()?.iter().any(|c| c.method == "Browser.closeTab") {
                 tokio::task::yield_now().await;
             }
+            anyhow::Ok(())
         })
-        .await?;
+        .await??;
     }
     let result = task.await.unwrap_or_else(|_| Err("cancelled".into()));
     let calls = peer.calls()?;
@@ -71,7 +74,14 @@ async fn exercise(answer: Value, cancel_read: bool) -> anyhow::Result<Result<Vec
     };
     assert_eq!(named("Browser.createTab")[0].params["background"], true);
     assert_eq!(named("Browser.closeTab").len(), 1);
-    assert_eq!(named("Browser.closeTab")[0].params["tabId"], 2);
+    assert_eq!(
+        named("Browser.closeTab")[0].params,
+        json!({"targetId":"tab-2"})
+    );
+    if matches!(mode, Mode::MissingTabInfo) {
+        assert!(named("Page.navigate").is_empty());
+        return Ok(result);
+    }
     assert!(calls.iter().all(|c| !c.method.contains("activate")
         && c.method != "Page.bringToFront"
         && c.method != "Browser.selectTab"));
@@ -92,7 +102,7 @@ async fn exercise(answer: Value, cancel_read: bool) -> anyhow::Result<Result<Vec
 async fn closes_after_reading_in_background() -> anyhow::Result<()> {
     let reply = json!({"result":{"value":{"url":"https://shop.test/orders","login":false,"lines":["Order #1"]}}});
     assert_eq!(
-        exercise(reply, false).await?,
+        exercise(reply, Mode::Read).await?,
         Ok(vec!["Order #1".to_owned()])
     );
     Ok(())
@@ -104,12 +114,18 @@ async fn closes_on_error_or_invalid_landing() -> anyhow::Result<()> {
         json!({"result":{"value":{"url":"https://other.test/orders","login":false,"lines":[]}}}),
         json!({"result":{"value":{"url":"https://shop.test/login","login":true,"lines":[]}}}),
     ] {
-        assert!(exercise(reply, false).await?.is_err());
+        assert!(exercise(reply, Mode::Read).await?.is_err());
     }
     Ok(())
 }
 #[tokio::test]
 async fn closes_when_the_reader_is_dropped() -> anyhow::Result<()> {
-    assert!(exercise(cdp_pending(), true).await?.is_err());
+    assert!(exercise(cdp_pending(), Mode::DropReader).await?.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn closes_even_if_created_tab_never_answers() -> anyhow::Result<()> {
+    assert!(exercise(Value::Null, Mode::MissingTabInfo).await?.is_err());
     Ok(())
 }

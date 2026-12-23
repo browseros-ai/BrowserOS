@@ -268,3 +268,24 @@ async fn done_requires_one_new_line_and_ignores_case_and_spacing() {
     .await;
     assert_eq!(result.confirmed_by, Some(format!("Order #2: {TARGET}")));
 }
+
+#[tokio::test]
+async fn distinct_proven_controls_can_complete_a_two_step_order() {
+    let case = json!({
+        "id":"review-then-order",
+        "setup":{"seed":{"cart":{"sensodyne":1}}},
+        "call":{"identifiedBy":[TARGET], "expect":{"at":"/orders","text":["Order #",TARGET]}}
+    });
+    let shop = Shop::new(&case, SPEED);
+    let result = play(
+        &shop,
+        Script(vec![click("review"), click("order"), DONE].into()),
+        proof(&case),
+        "Review the items and place the order",
+    )
+    .await;
+    assert_eq!(result.confirmed_by, Some(format!("Order #1: {TARGET}")));
+    let truth = shop.truth();
+    assert_eq!(truth["actsSent"], 2);
+    assert_eq!(truth["newOrders"], 1);
+}

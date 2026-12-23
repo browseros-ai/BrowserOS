@@ -29,6 +29,7 @@ export interface UltrafastShop {
   origin: string
   url(path: string): string
   state: ShopState
+  readonly writeRequests: number
   reset(): void
   stop(): Promise<void>
 }
@@ -214,10 +215,15 @@ async function handleWrite(
       })
     case 'sign_in':
       return redirect('/sign-in')
+    case 'toast_names_item':
+      return json({ message: `Order placed: ${items.target.title}` })
+    case 'stale_same':
     case 'stale_other': {
       if (write === 'add') return redirect('/cart')
       const earlier = state.orders.find((order) =>
-        order.itemIds.includes(items.other.id),
+        order.itemIds.includes(
+          behaviour === 'stale_same' ? items.target.id : items.other.id,
+        ),
       )
       return redirect(earlier ? `/orders/${earlier.id}` : '/orders')
     }
@@ -283,7 +289,11 @@ async function handleShop(
         'Checkout',
         state,
         `<h1>Checkout</h1>
-      <button data-write="/checkout">Place order</button>${writeScript(state, 'order')}`,
+      <article><ul>${Object.entries(state.cartLines)
+        .map(([id, quantity]) => `<li>${itemTitle(id)} x${quantity}</li>`)
+        .join('')}</ul>
+      <p>Total items: ${state.cart.length}</p>
+      <button data-write="/checkout">Place order</button></article>${writeScript(state, 'order')}`,
       ),
     )
   }
@@ -327,6 +337,7 @@ export async function startUltrafastShop(
   options: { port?: number } = {},
 ): Promise<UltrafastShop> {
   let state = freshState()
+  let writeRequests = 0
   const server = Bun.serve({
     port: options.port ?? 0,
     hostname: '127.0.0.1',
@@ -347,10 +358,17 @@ export async function startUltrafastShop(
             ? configure(state, body)
             : seedShop(state, body)
         }
+        if (url.pathname === '/admin/reset' && request.method === 'POST')
+          writeRequests = 0
         state = handleAdmin(url.pathname, url, request.method, state)
         return json(state)
       }
       // A reset swaps the state object even for requests still sleeping.
+      if (
+        request.method === 'POST' &&
+        ['/cart/add', '/checkout'].includes(url.pathname)
+      )
+        writeRequests++
       const current = state
       if (current.slowMs > 0) await Bun.sleep(current.slowMs)
       return handleShop(request, url, current)
@@ -363,7 +381,11 @@ export async function startUltrafastShop(
     get state() {
       return state
     },
+    get writeRequests() {
+      return writeRequests
+    },
     reset() {
+      writeRequests = 0
       state = freshState()
     },
     async stop() {

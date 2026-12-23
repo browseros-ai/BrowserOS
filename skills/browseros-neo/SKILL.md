@@ -45,10 +45,10 @@ The realm is QuickJS, with no Node imports, fetch, or DOM globals. `page.evaluat
 
 ## Optional Pursue and Ultrafast
 
-Choose by the path, among the methods the `run` description lists. With the address in hand or the page open, use Playwright.
-If the `run` description lists `neo.pursue`, use it when reaching the result means clicking through a site, such as a search with filters or a booking. Open or find your Playwright Page, then give it the whole outcome and any known text: `return await neo.pursue({ page, goal: 'Open the seat map for the 7 pm show', values: { city: 'Lisbon' } })`.
-If it lists `neo.runSkill`, try a saved skill's flow first: `return await neo.runSkill({ name, inputs })`.
-Without `neo.pursue` or `neo.runSkill` in the `run` description, skip this section.
+- If the `run` description lists `neo.pursue`, give it the whole goal for a click-through journey. With the page or address in hand, use Playwright. Without proof, Pursue follows ordinary links, submits GET forms, scrolls, types and opens declared disclosures. Other buttons cause a hand-back that uses up Pursue for the task.
+- For a change, name each intended item, including any quantity or option that matters. For example, `return await neo.pursue({ page, goal: 'Add the blue mug to the cart', identifiedBy: ['Blue mug'], expect: { at: '/cart', text: ['In cart', 'Blue mug'] } })`. Use one string per item. `confirmed: true` requires a new line on that same-origin record page containing all the requested text. Check `confirmedBy`.
+- After `unconfirmed`, `unconfirmed_write` or `write_unresolved`, check the result yourself. Pass `afterCheck: true` only if you found nothing. `already_present` means the earlier write landed. Protection lasts 24 hours for this profile on this server and does not cover your own scripts.
+- If it lists `neo.runSkill`, try a saved skill's flow first with `return await neo.runSkill({ name, inputs })`. Without `neo.pursue` or `neo.runSkill` in the `run` description, skip this section.
 
 ## When work comes back to you
 

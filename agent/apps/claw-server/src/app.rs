@@ -57,6 +57,7 @@ pub struct AppState {
     /// Single-use answers to the "with your agent or without" question, minted per write flow.
     pub consent_tokens: Arc<crate::services::flow::consent::ConsentTokens>,
     pub(crate) open_skill_writes: Arc<crate::db::open_writes::OpenWrites>,
+    pub(crate) pursue_writes: Arc<crate::db::pursue_writes::Store>,
     pub analytics: Arc<AnalyticsService>,
     pub error_reporter: Arc<crate::services::error_reporting::ErrorReporter>,
     pub feedback_cohort: Arc<crate::services::feedback_cohort::FeedbackCohort>,
@@ -241,6 +242,7 @@ impl AppState {
             crate::db::tool_calls_daily::ToolCallsDailyRepository::new(database.clone()),
         );
         let open_skill_writes = Arc::new(crate::db::open_writes::OpenWrites::new(database.clone()));
+        let pursue_writes = Arc::new(crate::db::pursue_writes::Store::new(database.clone()));
         let ultrafast_ledger = Arc::new(crate::db::ultrafast_ledger::UltrafastLedger::new(
             database.clone(),
         ));
@@ -417,6 +419,7 @@ impl AppState {
             ultrafast: Arc::default(),
             consent_tokens: Arc::default(),
             open_skill_writes,
+            pursue_writes,
             analytics,
             error_reporter,
             feedback_cohort,

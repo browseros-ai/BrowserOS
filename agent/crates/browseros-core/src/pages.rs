@@ -576,8 +576,19 @@ impl PageManager {
             }
             sleep(timeouts::NEW_PAGE_READY_POLL).await;
         }
-        let mut tab = tab
-            .ok_or_else(|| CoreError::Message(format!("Tab {tab_id} not found after creation")))?;
+        let Some(mut tab) = tab else {
+            // No caller received a page to close. Release only the target
+            // we created, even if the native tab id has since been reused.
+            let _: Result<Value, _> = root
+                .send(
+                    "Browser.closeTab",
+                    json!({"targetId": creation.original.target_id.as_str()}),
+                )
+                .await;
+            return Err(CoreError::Message(format!(
+                "Tab {tab_id} not found after creation"
+            )));
+        };
 
         if let Some(group_id) = opts.tab_group_id {
             // The readiness loop can await registry locks and sleeps. Refresh the ORIGINAL

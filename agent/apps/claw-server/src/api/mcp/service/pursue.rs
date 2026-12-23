@@ -2,6 +2,8 @@
 //! through the decisions worker. Every move goes down the same dispatch path an agent's own call
 //! takes, and the run is recorded as one local dispatch beside the actions it made.
 
+mod writes;
+
 use super::{ClawMcpService, PageNaming, StartedSession, finish_local_dispatch, hosted};
 use crate::{
     api::mcp::{
@@ -15,7 +17,7 @@ use crate::{
 };
 use browseros_decide::{
     offer::{Destination, NamedValue},
-    pursue::{Status, advance_writing},
+    pursue::{CONFIRM_BUDGET, Status},
     report::{StoryKind, Told, tell},
     run::{Budget, Offered, Run},
     vocabulary::Operation,
@@ -34,10 +36,7 @@ const MAX_STEPS: u64 = 40;
 const MAX_SECONDS: u64 = 120;
 
 const PURSUE_DESCRIPTION: &str = "\
-Start here for any task that does something on a site: filling a form, searching and narrowing \
-results, adding to a cart, working through a checkout or sign-up step. Open or find the page, then \
-give neo that page and the whole outcome, not a single step: \"add Sensodyne Fresh Mint 150g to \
-the cart\", not \"click the search box\". neo chooses each step and reports what happened. Use it even when \
+Start here for any task that does something on a site by reading and navigating. This tool follows ordinary links, submits GET forms, scrolls and types. It hands back before other buttons and writes. Give it the page and the whole destination. Use it even when \
 you only want to read what is at the end of a flow: give the destination (\"open the seat map for \
 tonight's 7 pm show\", not \"are any corner seats free?\"), then read the page with run. Use run \
 instead only for a page you already have or for extraction across known urls. Put text you \
@@ -93,6 +92,8 @@ pub(super) fn pursue_tool() -> Tool {
         "type": "object",
         "properties": {
             "outcome": { "type": "string", "enum": ["completed", "handed_back", "cancelled"] },
+            "confirmed": { "type": "boolean" },
+            "confirmedBy": { "type": "string" },
             "said": { "type": "string", "description": "One sentence, true of what happened." },
             "continueWith": { "type": "string", "description": "Present on a hand back: the tool to finish the task with." },
             "page": { "type": "integer" },
@@ -107,7 +108,7 @@ pub(super) fn pursue_tool() -> Tool {
             "pagesRead": { "type": "integer", "description": "Page states neo read itself, none of which went to you." },
             "pageTokens": { "type": "integer", "description": "Estimated tokens of the page text neo read itself." }
         },
-        "required": ["outcome", "said", "page", "status"]
+        "required": ["outcome", "said", "page", "status", "confirmed"]
     }) else {
         unreachable!("the pursue output schema is an object")
     };
@@ -224,9 +225,10 @@ impl super::PageActions {
         let Some(page) = naming.pursue_page(raw_args) else {
             return ToolResult::error("pursue needs the page to work on");
         };
-        if started.session.pursue_handed_back() {
-            return already_handed_back(page, naming);
-        }
+        let options = match writes::parse(raw_args, naming) {
+            Ok(options) => options,
+            Err(why) => return ToolResult::error(why),
+        };
         let Some(goal) = raw_args
             .get("goal")
             .and_then(Value::as_str)
@@ -242,6 +244,9 @@ impl super::PageActions {
                 .has_feature(crate::services::billing::ULTRAFAST_FEATURE)
                 .await
         {
+            if started.session.pursue_handed_back() {
+                return already_handed_back(page, naming);
+            }
             return not_started(page, "fast browsing is not on this plan");
         }
         let Some(oracle) = self
@@ -301,6 +306,9 @@ impl super::PageActions {
             ownership_key,
             agent_label: started.agent_label.clone(),
         };
+        let Some((profile, url)) = writes::site(&view, host_page.clone()).await else {
+            return not_started(page, "the browser profile or page could not be verified");
+        };
         let driver = PageDriver::new(
             browser_session,
             host_page.0,
@@ -336,13 +344,33 @@ impl super::PageActions {
         if let Err(error) = before_write() {
             return ToolResult::error(error.to_string());
         }
-        let outcome = advance_writing(&oracle, &driver, writer.as_ref(), run).await;
+        let call = writes::Call {
+            store: &self.state.pursue_writes,
+            page,
+            naming,
+            profile,
+            url,
+            used: started.session.pursue_handed_back(),
+            options,
+            budget: CONFIRM_BUDGET,
+        };
+        let outcome = match call.run(&driver, &oracle, writer.as_ref(), run).await {
+            Ok(outcome) => outcome,
+            Err(reply) => return reply,
+        };
         let told = tell(&outcome);
         let ending = Ending::of(&outcome.status);
         if uses_up_pursue(ending, outcome.decisions) {
             started.session.mark_pursue_handed_back();
         }
-        finished(page, ending, &told, outcome.writes, driver.reads())
+        finished(
+            page,
+            ending,
+            &told,
+            outcome.writes,
+            driver.reads(),
+            outcome.confirmed_by.as_deref(),
+        )
     }
 }
 
@@ -367,6 +395,7 @@ pub(super) fn already_handed_back(page: i64, naming: PageNaming) -> ToolResult {
             "page": page,
             "story": [],
             "remaining": null,
+            "confirmed":false,
             "status": "already_handed_back",
             "actions": 0,
             "decisions": 0,
@@ -394,6 +423,7 @@ pub(super) fn not_started(page: i64, why: &str) -> ToolResult {
             "page": page,
             "story": [],
             "remaining": null,
+            "confirmed":false,
             "status": "not_started",
             "actions": 0,
             "decisions": 0,
@@ -403,7 +433,14 @@ pub(super) fn not_started(page: i64, why: &str) -> ToolResult {
     )
 }
 
-fn finished(page: i64, ending: Ending, told: &Told, writes: u32, reads: PageReads) -> ToolResult {
+fn finished(
+    page: i64,
+    ending: Ending,
+    told: &Told,
+    writes: u32,
+    reads: PageReads,
+    confirmed_by: Option<&str>,
+) -> ToolResult {
     let text = match ending {
         Ending::Completed => format!("{}\nRead page {page} to confirm.", told.said),
         Ending::Cancelled => told.said.clone(),
@@ -423,6 +460,7 @@ fn finished(page: i64, ending: Ending, told: &Told, writes: u32, reads: PageRead
         "story": told.story,
         "remaining": told.try_next,
         "status": told.status,
+        "confirmed":confirmed_by.is_some(),
         "actions": told.actions,
         "decisions": told.decisions,
         "jevTokens": told.input_tokens,
@@ -430,6 +468,9 @@ fn finished(page: i64, ending: Ending, told: &Told, writes: u32, reads: PageRead
         "pagesRead": reads.pages,
         "pageTokens": reads.tokens,
     });
+    if let Some(line) = confirmed_by {
+        body["confirmedBy"] = json!(line);
+    }
     if ending == Ending::HandedBack {
         body["continueWith"] = json!("run");
     }
