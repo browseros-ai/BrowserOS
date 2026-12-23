@@ -156,7 +156,12 @@ async fn execute(
     };
     let cancelled = status == Some(RunStatus::Cancelled);
     let run = outcome.as_ref().and_then(|result| result.as_ref().ok());
-    let task_name = run.and_then(after_run::naming::created_task_name);
+    // A later close can replace a creation in the final task list. Keep the
+    // first live declaration for History even when that happens.
+    let live_name = host.events.task_name();
+    let task_name = live_name
+        .map(str::to_owned)
+        .or_else(|| run.and_then(after_run::naming::created_task_name));
     let sdk_run_id = run.map(|run| run.run_id.clone());
     let mut operations = Vec::new();
     let mut notes = Vec::new();
@@ -176,9 +181,13 @@ async fn execute(
                 Vec::new()
             }),
         };
-        // Retitle groups already created during the script before counting remaining tabs.
-        let naming_notes =
-            after_run::naming::apply(state, started, outcome, binding.as_ref()).await;
+        // A queued rename already owns the title write. Do not race it or
+        // spend an unnamed-session reminder while it waits for placement.
+        let naming_notes = if live_name.is_some() {
+            Vec::new()
+        } else {
+            after_run::naming::apply(state, started, outcome, binding.as_ref()).await
+        };
         notes = after_run::tabs::apply(state, started, &operations, &host.events).await;
         notes.extend(naming_notes);
     }

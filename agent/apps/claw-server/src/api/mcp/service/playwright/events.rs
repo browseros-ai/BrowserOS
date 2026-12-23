@@ -1,8 +1,11 @@
 //! The SDK calls the host synchronously on its own runtime. One worker on the
 //! host runtime handles each run's events in order, including the final census.
-//! Dropping a script drains its opens. Only session shutdown cancels that work.
+//! Dropping a script drains its events. Only session shutdown cancels that work.
 
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::HashSet,
+    sync::{Arc, OnceLock},
+};
 
 use browseros_core::{BrowserSession, TabId, WindowId, pages::PageInfo, target::BrowserView};
 use serde_json::json;
@@ -10,6 +13,7 @@ use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::super::{ExecutionTarget, PageActions, StartedSession};
+use super::after_run::naming;
 use crate::{
     api::mcp::{
         dispatch::{CreatedPageCapture, ToolCall, ToolIdentity},
@@ -25,6 +29,7 @@ use crate::{
 /// an observed open, derived from the SDK's operation trace.
 enum Event {
     Opened(TabId),
+    Named(String),
     Census(Vec<(TabId, i64)>),
 }
 
@@ -39,6 +44,7 @@ enum Progress {
 /// back to the host, so a cancelled script can still drain and drop cleanly.
 pub(super) struct RunEvents {
     pub(super) started_at: i64,
+    task_name: OnceLock<String>,
     sender: mpsc::UnboundedSender<Event>,
     progress: watch::Receiver<Progress>,
 }
@@ -50,9 +56,25 @@ impl RunEvents {
         tokio::spawn(process(actions, started, started_at, receiver, report));
         Self {
             started_at,
+            task_name: OnceLock::new(),
             sender,
             progress,
         }
+    }
+
+    /// Reserve the first usable name at enqueue time. The script can finish
+    /// while an earlier open is still waiting on a native group write.
+    pub(super) fn named(&self, raw: &str) {
+        if let Some(name) = naming::task_label(raw) {
+            self.task_name.get_or_init(|| {
+                let _ = self.sender.send(Event::Named(name.clone()));
+                name
+            });
+        }
+    }
+
+    pub(super) fn task_name(&self) -> Option<&str> {
+        self.task_name.get().map(String::as_str)
     }
 
     pub(super) fn opened(&self, session: &Session, tab: TabId) {
@@ -88,6 +110,10 @@ async fn process(
     progress: watch::Sender<Progress>,
 ) {
     let cancel = started.session.child_token();
+    let binding = match &actions.execution_target {
+        ExecutionTarget::Frozen(binding) => binding.as_ref(),
+        ExecutionTarget::LiveSession => None,
+    };
     let mut counted = HashSet::new();
     loop {
         let event = tokio::select! {
@@ -99,6 +125,12 @@ async fn process(
             },
         };
         let (mut tabs, census) = match event {
+            Event::Named(name) => {
+                progress.send_replace(Progress::Placing);
+                naming::apply_name(&actions.state, &started, name, binding).await;
+                progress.send_replace(Progress::Admitting);
+                continue;
+            }
             Event::Opened(tab) => (vec![(tab, started_at)], false),
             Event::Census(held) => (held, true),
         };
@@ -115,10 +147,7 @@ async fn process(
             if !census {
                 progress.send_replace(Progress::Placing);
             }
-            let pin = match &actions.execution_target {
-                ExecutionTarget::Frozen(Some(binding)) => tab_groups::pinned_window(binding),
-                _ => None,
-            };
+            let pin = binding.and_then(tab_groups::pinned_window);
             for page in pages {
                 if cancel.is_cancelled() {
                     return;

@@ -1,5 +1,5 @@
 //! Projects named SDK tasks onto the host session label and scoped native tab-group titles.
-//! SDK task touches are the rename signal, including tasks created before a failed run.
+//! Creation callbacks and the final task list use the same naming rule, even on failure.
 //! Desktop rename reminders live here so pursue's internal dispatches cannot consume them.
 
 use super::super::super::StartedSession;
@@ -13,8 +13,11 @@ use crate::{
 };
 use browseros_core::target::TargetBinding;
 
-/// Live naming and the parent audit row share one declaration rule so History
-/// retains the same label, including when task creation precedes a run failure.
+pub(in crate::api::mcp::service::playwright) fn task_label(raw: &str) -> Option<String> {
+    let name = normalize_small_name(raw);
+    (!name.is_empty()).then_some(name)
+}
+
 pub(in crate::api::mcp::service::playwright) fn created_task_name(
     outcome: &RunOutcome,
 ) -> Option<String> {
@@ -23,8 +26,40 @@ pub(in crate::api::mcp::service::playwright) fn created_task_name(
         .iter()
         .filter(|task| task.kind == TaskTouchKind::Created)
         .filter_map(|task| task.name.as_deref())
-        .map(normalize_small_name)
-        .find(|name| !name.is_empty())
+        .find_map(task_label)
+}
+
+/// Both the live event and the outcome fallback use the run's original target.
+pub(in crate::api::mcp::service::playwright) async fn apply_name(
+    state: &AppState,
+    started: &StartedSession,
+    name: String,
+    binding: Option<&TargetBinding>,
+) {
+    started.session.apply_sdk_label(name.clone()).await;
+    // Keep search metadata bounded to the same local label as the cockpit.
+    // The script and its return value remain redacted in the run's audit row.
+    if let Err(error) = state
+        .audit_log
+        .set_task_summary(started.session.id().as_str(), &name)
+        .await
+    {
+        tracing::warn!(%error, "failed to store SDK task summary");
+    }
+    if state.config.behavior.tab_grouping.is_automatic() {
+        let browser = state.browser.session().await;
+        let title = session_group_title(started.session.as_ref(), &name);
+        apply_agent_tab_group_title_in_scope(
+            browser.as_ref(),
+            &state.sessions.ownership(),
+            started.session.convo_id(),
+            title,
+            binding,
+            state.withheld_features(),
+            started.session.child_token(),
+        )
+        .await;
+    }
 }
 
 pub(in crate::api::mcp::service::playwright) async fn apply(
@@ -34,30 +69,7 @@ pub(in crate::api::mcp::service::playwright) async fn apply(
     binding: Option<&TargetBinding>,
 ) -> Vec<String> {
     if let Some(name) = created_task_name(outcome) {
-        started.session.apply_sdk_label(name.clone()).await;
-        // Keep search metadata bounded to the same local label as the cockpit.
-        // The script and its return value remain redacted in the run's audit row.
-        if let Err(error) = state
-            .audit_log
-            .set_task_summary(started.session.id().as_str(), &name)
-            .await
-        {
-            tracing::warn!(%error, "failed to store SDK task summary");
-        }
-        if state.config.behavior.tab_grouping.is_automatic() {
-            let browser = state.browser.session().await;
-            let title = session_group_title(started.session.as_ref(), &name);
-            apply_agent_tab_group_title_in_scope(
-                browser.as_ref(),
-                &state.sessions.ownership(),
-                started.session.convo_id(),
-                title,
-                binding,
-                state.withheld_features(),
-                started.session.child_token(),
-            )
-            .await;
-        }
+        apply_name(state, started, name, binding).await;
     }
     // A failed script can still have created a named task, but should not spend a
     // reminder from an unnamed session while the agent is handling that failure.
@@ -77,6 +89,9 @@ pub(in crate::api::mcp::service::playwright) async fn apply(
 }
 
 #[cfg(test)]
+mod live;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
@@ -87,7 +102,9 @@ mod tests {
     use rmcp::model::CallToolResult;
     use serde_json::json;
 
-    async fn fixture(grouping: TabGrouping) -> anyhow::Result<(AppState, StartedSession)> {
+    pub(super) async fn fixture(
+        grouping: TabGrouping,
+    ) -> anyhow::Result<(AppState, StartedSession)> {
         let call = test_support::tool_call_with_behavior(
             "run",
             json!({}),
@@ -121,7 +138,7 @@ mod tests {
         Ok((call.state, started))
     }
 
-    fn outcome(status: RunStatus, tasks: Vec<TaskTouch>) -> RunOutcome {
+    pub(super) fn outcome(status: RunStatus, tasks: Vec<TaskTouch>) -> RunOutcome {
         RunOutcome {
             pictures: None,
             page_states: Default::default(),
@@ -133,7 +150,7 @@ mod tests {
         }
     }
 
-    fn task(kind: TaskTouchKind, name: Option<&str>) -> anyhow::Result<TaskTouch> {
+    pub(super) fn task(kind: TaskTouchKind, name: Option<&str>) -> anyhow::Result<TaskTouch> {
         Ok(TaskTouch {
             id: serde_json::from_value(json!("task-id"))?,
             name: name.map(str::to_string),

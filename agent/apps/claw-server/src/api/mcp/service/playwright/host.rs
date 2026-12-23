@@ -365,8 +365,11 @@ impl HostHandler for RunHost {
         self.flow.is_some() == (name == methods::BEGIN_READ_ONLY)
     }
 
-    fn task_created(&self) {
+    fn task_created(&self, name: Option<&str>) {
         self.started.session.reset_pursue_handoff();
+        if let Some(name) = name {
+            self.events.named(name);
+        }
     }
 
     fn task_family(&self) -> &str {
@@ -564,7 +567,7 @@ mod tests {
         };
         let first = run();
         started.session.mark_pursue_handed_back();
-        first.task_created();
+        first.task_created(None);
         assert!(!started.session.pursue_handed_back());
         let input = json!({"reason":"sign in", "session":"other-session"});
         let stopped = || Err(AppError::forbidden("control changed"));
