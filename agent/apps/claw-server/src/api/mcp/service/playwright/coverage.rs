@@ -1,41 +1,12 @@
 //! The desktop migration table is shared with the live contract suite. The host
 //! returns the same example the suite runs, before resolving a cached caller's session.
 
+use super::ledger::{self, Ledger, Replacement};
 use rmcp::model::JsonObject;
-use serde::Deserialize;
 use serde_json::Value;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::LazyLock,
-};
+use std::{collections::BTreeSet, sync::LazyLock};
 
-static LEDGER: LazyLock<BTreeMap<String, Vec<Row>>> = LazyLock::new(|| {
-    serde_json::from_str(include_str!(
-        "../../../../../../../resources/skills/browserclaw/run-coverage.json"
-    ))
-    .unwrap_or_else(|error| panic!("invalid embedded run coverage ledger: {error}"))
-});
-
-#[derive(Deserialize)]
-struct Row {
-    action: String,
-    #[serde(flatten)]
-    replacement: Replacement,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "status", rename_all = "kebab-case")]
-enum Replacement {
-    #[serde(rename = "playwright", alias = "built-in", alias = "host-method")]
-    Reachable {
-        example: String,
-        method: String,
-        #[cfg(test)]
-        snippet: String,
-    },
-    #[serde(alias = "off-for-now")]
-    Dropped { reason: String },
-}
+static LEDGER: LazyLock<Ledger> = LazyLock::new(ledger::embedded);
 
 #[cfg(test)]
 pub(super) fn tools() -> impl Iterator<Item = &'static str> {
@@ -77,38 +48,32 @@ pub(super) fn refusal(name: &str, args: Option<&JsonObject>) -> String {
         .iter()
         .find(|row| Some(row.action.as_str()) == requested)
         .unwrap_or(&rows[0]);
-    match &row.replacement {
-        Replacement::Reachable {
-            example, method, ..
-        } => {
-            let mut hint = format!("Use run: `{example}`");
-            if requested.is_none() {
-                let mut seen = BTreeSet::from([method.as_str()]);
-                for other in rows.iter().skip(1) {
-                    if let Replacement::Reachable { method, .. } = &other.replacement
-                        && method.starts_with("neo.")
-                        && seen.insert(method.as_str())
-                    {
-                        hint.push_str(&format!(" or `{method}(...)`"));
-                    }
-                }
-            }
-            for row in rows {
-                if let Replacement::Dropped { reason } = &row.replacement {
-                    hint.push(' ');
-                    hint.push_str(reason);
-                }
-            }
-            hint
-        }
-        Replacement::Dropped { reason } => reason.clone(),
+    if let Replacement::Policy { reason } = &row.replacement {
+        return format!("{reason} Use run: `{}`", row.example);
     }
+    let mut hint = format!("Use run: `{}`", row.example);
+    if requested.is_none() {
+        let mut seen = BTreeSet::from([&row.method]);
+        for other in rows.iter().skip(1) {
+            if matches!(other.replacement, Replacement::Reachable)
+                && other.method.starts_with("neo.")
+                && seen.insert(&other.method)
+            {
+                hint.push_str(&format!(" or `{}(...)`", other.method));
+            }
+        }
+        for other in rows {
+            if let Replacement::Policy { reason } = &other.replacement {
+                hint.push_str(&format!(" {reason} Use run: `{}`", other.example));
+            }
+        }
+    }
+    hint
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeSet;
 
     #[test]
     fn retired_host_tools_point_to_their_registered_methods() {
@@ -129,48 +94,5 @@ mod tests {
         assert_eq!(default, refusal("read", Some(&args)));
         assert!(default.contains("Markdown"));
         assert_ne!(default, general);
-    }
-
-    #[test]
-    fn covers_the_frozen_desktop_catalog() -> anyhow::Result<()> {
-        let frozen: BTreeMap<String, Vec<String>> = serde_json::from_str(include_str!(
-            "../../../../../tests/fixtures/desktop-actions.json"
-        ))?;
-        assert_eq!(frozen.len(), 30);
-        assert_eq!(
-            tools().collect::<Vec<_>>(),
-            frozen.keys().collect::<Vec<_>>()
-        );
-        for (tool, actions) in frozen {
-            let rows = &LEDGER[&tool];
-            let mut seen = BTreeSet::new();
-            for row in rows {
-                assert!(seen.insert(&row.action), "duplicate {tool}.{}", row.action);
-                match &row.replacement {
-                    Replacement::Reachable {
-                        example,
-                        method,
-                        snippet,
-                    } => {
-                        assert!(
-                            !method.is_empty() && example.contains(method),
-                            "{tool}: {example}"
-                        );
-                        assert!(
-                            !example.contains('\n') && !snippet.trim().is_empty(),
-                            "{tool}"
-                        );
-                    }
-                    Replacement::Dropped { reason } => {
-                        assert!(!reason.trim().is_empty(), "{tool}");
-                        assert!(refusal(&tool, None).contains(reason), "{tool}: {reason}");
-                    }
-                }
-            }
-            for action in actions {
-                assert!(seen.contains(&action), "missing {tool}.{action}");
-            }
-        }
-        Ok(())
     }
 }

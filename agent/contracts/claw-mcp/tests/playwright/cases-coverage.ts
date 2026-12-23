@@ -16,6 +16,7 @@ import { pursue } from './cases-pursue'
 import { outputScenarios } from './cases-read-output'
 import { savedScenarios } from './cases-saved'
 import { markSkillRun, saveSkill } from './cases-skills'
+import { tabsFocus } from './cases-tabs-focus'
 import { runSkill } from './cases-ultrafast'
 import { writeFlowCases } from './cases-write-flows'
 import { runValue } from './sdk-helpers'
@@ -309,6 +310,7 @@ export const coverageCases: ContractCase[] = [
 
 const hostScenarios = new Map([
   ...browserScenarios,
+  ['tabs-focus', tabsFocus],
   ['name_session-category', describeCategory],
   ['name_session-summary', describeSummary],
   ['screenshot-annotate', annotatedScreenshot],
@@ -326,13 +328,15 @@ const hostScenarios = new Map([
 
 for (const [tool, rows] of Object.entries(ledger)) {
   for (const row of rows) {
-    if (['dropped', 'off-for-now'].includes(row.status)) {
-      if ('snippet' in row) {
-        throw new Error(`Unreachable snippet for ${tool}.${row.action}`)
-      }
-      continue
-    }
-    if (!('snippet' in row) || !row.snippet || !row.method || !row.example) {
+    if (
+      !['playwright', 'built-in', 'host-method', 'policy'].includes(
+        row.status,
+      ) ||
+      (row.status === 'policy' && !('reason' in row && row.reason?.trim())) ||
+      !row.snippet ||
+      !row.method ||
+      !row.example
+    ) {
       throw new Error(`Incomplete run coverage for ${tool}.${row.action}`)
     }
     const { snippet, method, example } = row
@@ -345,7 +349,11 @@ for (const [tool, rows] of Object.entries(ledger)) {
       continue
     }
     const scenario = scenarios[snippet]
-    if (!scenario) throw new Error(`Missing run scenario for ${snippet}`)
+    if (!Object.hasOwn(scenarios, snippet) || !scenario) {
+      throw new Error(
+        `Missing run scenario for ${tool}.${row.action} (${snippet})`,
+      )
+    }
     coverageCases.push({
       name: `coverage: ${tool} ${row.action} via ${method}`,
       async run(ctx) {

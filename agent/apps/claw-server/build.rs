@@ -1,4 +1,10 @@
+#[path = "src/api/mcp/service/playwright/ledger.rs"]
+mod ledger;
+
 fn main() {
+    // Validate the same embedded data the server loads, even in builds that skip tests.
+    ledger::embedded();
+
     println!("cargo:rerun-if-env-changed=CLAW_PLAYWRIGHT_RUN");
     let value = match std::env::var("CLAW_PLAYWRIGHT_RUN") {
         Ok(value) => value,

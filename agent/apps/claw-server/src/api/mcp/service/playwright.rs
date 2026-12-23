@@ -8,6 +8,7 @@ mod dialect;
 mod events;
 mod host;
 mod journal;
+mod ledger;
 mod prompt;
 pub(super) mod run;
 mod saved;

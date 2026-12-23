@@ -327,8 +327,11 @@
     },
     {
       "action": "focus",
-      "status": "dropped",
-      "reason": "The user chooses the active tab. Work on the Page in the background."
+      "status": "policy",
+      "reason": "The legacy tabs tool has no focus action. Agents leave the user's active tab unchanged. Work on the Page in the background. If a person needs to see it, ask for help.",
+      "method": "neo.requestHelp",
+      "snippet": "tabs-focus",
+      "example": "return await neo.requestHelp({ page, reason: 'Please review this page' })"
     }
   ],
   "run": [

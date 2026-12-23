@@ -6,6 +6,8 @@
 mod desktop;
 #[path = "support/fake_decisions.rs"]
 mod fake_decisions;
+#[path = "playwright/tabs_focus.rs"]
+mod tabs_focus;
 
 use claw_server::{db::run_error_budget::utc_day, ids::SessionId, services::sessions::Session};
 use desktop::{DesktopHarness, DesktopOptions, World, normal_window, parse_mcp_body, profile, tab};

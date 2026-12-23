@@ -139,10 +139,7 @@ async fn default_desktop_lists_only_run_and_refuses_cached_calls_at_every_gate()
                     ledger.iter().filter(|(name, _)| *name != "run").enumerate()
                 {
                     assert!(stdio.server.service().get_tool(tool).is_none(), "{tool}");
-                    let hint = rows[0]["example"]
-                        .as_str()
-                        .or_else(|| rows[0]["reason"].as_str())
-                        .context("missing replacement or reason")?;
+                    let hint = rows[0]["example"].as_str().context("missing run example")?;
                     let params = json!({"name":tool, "arguments":{}});
                     let call = json!({"jsonrpc":"2.0", "id":100*(index+1)+offset, "method":"tools/call", "params":params});
                     let modern =
@@ -159,12 +156,17 @@ async fn default_desktop_lists_only_run_and_refuses_cached_calls_at_every_gate()
                     for refusal in [modern, legacy, stdio.request(&call).await?] {
                         let result = &refusal["result"];
                         assert_eq!(result["isError"], true, "{refusal}");
-                        assert!(
-                            result["content"][0]["text"]
-                                .as_str()
-                                .is_some_and(|text| text.contains(hint)),
-                            "{tool}: {refusal}"
-                        );
+                        let text = result["content"][0]["text"]
+                            .as_str()
+                            .context("missing hint")?;
+                        assert!(text.contains(hint), "{tool}: {refusal}");
+                        for policy in rows.iter().filter(|row| row["status"] == "policy") {
+                            for field in ["reason", "example"] {
+                                let advice =
+                                    policy[field].as_str().context("missing policy advice")?;
+                                assert!(text.contains(advice), "{tool}: {refusal}");
+                            }
+                        }
                         assert!(
                             result["_meta"]["com.browseros.neo/session"].is_null(),
                             "{refusal}"
