@@ -516,23 +516,19 @@ pub(super) async fn invoke(
     {
         return Ok(json!({ "tab": Value::Null }));
     }
-    let members = Membership::read(operation.view(), method.name, action, &params, tabs).await?;
-    let mut reservation = operation.reserve(&members.tabs())?;
     let ownership = state.sessions.ownership();
     let convo = session.convo_id();
-    // Serialize explicit group changes with the first-claim worker. A person
-    // or another client can still change the membership while this call waits.
-    let _guard = if action.changes_group() {
-        Some(
-            ownership
-                .group_operation_lock(convo)
-                .await
-                .lock_owned()
-                .await,
-        )
-    } else {
-        None
-    };
+    let (members, _guard) = Membership::begin(
+        &ownership,
+        convo,
+        operation.view(),
+        method.name,
+        action,
+        &params,
+        tabs,
+    )
+    .await?;
+    let mut reservation = operation.reserve(&members.tabs())?;
     if matches!(
         action,
         BrowserAction::CloseWindow | BrowserAction::CloseTabGroup
