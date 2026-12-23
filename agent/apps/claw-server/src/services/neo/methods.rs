@@ -41,6 +41,7 @@ pub(crate) enum BrowserAction {
 pub(crate) enum Handler {
     Browser(BrowserAction),
     DescribeTask,
+    AnnotatedScreenshot,
     RunSkill,
     RequestHelp,
     AwaitHelp,
@@ -92,6 +93,14 @@ pub(crate) const METHODS: &[Method] = &[
         gate: Some(Gate::Pursue),
         handler: Handler::Pursue,
         writes: true,
+    },
+    Method {
+        name: "neo.annotatedScreenshot",
+        description: "({ page }) → { image, labels: [{ n, role, name, x, y, width, height }] }. Return the result to see the numbered viewport. Match a number to n, then use await page.mouse.click(x + width / 2, y + height / 2) in viewport CSS pixels or await page.getByRole(role, { name }).click(). Labels are not getByRef refs. Capture again after scrolling or page changes.",
+        tool: "screenshot",
+        gate: None,
+        handler: Handler::AnnotatedScreenshot,
+        writes: false,
     },
     Method {
         name: "neo.listTabGroups",
@@ -264,7 +273,9 @@ impl Handler {
         use BrowserAction::*;
         use neo_server::hosted::HostArgs;
         match self {
-            Self::RequestHelp | Self::Pursue => HostArgs::PageField("page"),
+            Self::RequestHelp | Self::Pursue | Self::AnnotatedScreenshot => {
+                HostArgs::PageField("page")
+            }
             Self::DescribeTask
             | Self::AwaitHelp
             | Self::SaveSkill

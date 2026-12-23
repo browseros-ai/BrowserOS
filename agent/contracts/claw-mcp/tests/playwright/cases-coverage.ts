@@ -7,6 +7,7 @@ import { waitUntil } from '../helpers'
 import { McpSession } from '../mcp-client'
 import { startRustServer } from '../rust-server'
 import type { CaseContext, ContractCase } from './cases'
+import { annotatedScreenshot } from './cases-annotated-screenshot'
 import { browserScenarios } from './cases-browser'
 import { describeCategory, describeSummary } from './cases-describe-task'
 import { awaitHelp, requestHelp } from './cases-help'
@@ -305,6 +306,7 @@ const hostScenarios = new Map([
   ...browserScenarios,
   ['name_session-category', describeCategory],
   ['name_session-summary', describeSummary],
+  ['screenshot-annotate', annotatedScreenshot],
   ['request_human_help', requestHelp],
   ['await_human_help', awaitHelp],
   ['pursue', pursue],

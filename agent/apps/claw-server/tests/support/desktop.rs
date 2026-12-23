@@ -82,7 +82,53 @@ struct MethodHold {
     release: Arc<tokio::sync::Notify>,
 }
 
+pub(super) const SCREENSHOT_OVERLAY: &str = "data-browseros-screenshot-annotation";
+
+pub(super) struct ScreenshotFixture {
+    pub(super) picture: Result<String, String>,
+    pub(super) scroll_y: f64,
+}
+
+impl ScreenshotFixture {
+    fn reply(&mut self, method: &str, params: &Value) -> Option<Result<Value, String>> {
+        let expression = params["expression"].as_str().unwrap_or_default();
+        let value = match method {
+            "Accessibility.getFullAXTree" => json!({"nodes": [
+                {"nodeId":"root", "role":{"type":"role","value":"RootWebArea"}, "childIds":["button"]},
+                {"nodeId":"button", "role":{"type":"role","value":"button"},
+                 "name":{"type":"computedString","value":"Apply"}, "backendDOMNodeId":42}
+            ]}),
+            "DOMSnapshot.captureSnapshot" => {
+                json!({"documents":[{"nodes":{"backendNodeId":[1]}}],"strings":[]})
+            }
+            "DOM.resolveNode" => json!({"object":{"objectId":"button"}}),
+            "Input.dispatchMouseEvent" if params["type"] == "mouseWheel" => {
+                self.scroll_y += params["deltaY"].as_f64()?;
+                json!({})
+            }
+            "Runtime.callFunctionOn" if params["objectId"] == "button" => json!({
+                "result": {"type":"object","value":{"x":23.5,"y":70.0-self.scroll_y,"width":100,"height":28}}
+            }),
+            "Runtime.evaluate" if expression.contains("window.innerWidth") => json!({
+                "result": {"type":"object","value":{"x":0,"y":0,"width":640,"height":480}}
+            }),
+            "Runtime.evaluate" if expression == "window.devicePixelRatio" => {
+                json!({"result":{"type":"number","value":2}})
+            }
+            "Runtime.evaluate" if expression.contains(SCREENSHOT_OVERLAY) => {
+                json!({"result":{"type":"boolean","value":true}})
+            }
+            "Page.captureScreenshot" if params["format"] == "png" => {
+                return Some(self.picture.clone().map(|data| json!({"data":data})));
+            }
+            _ => return None,
+        };
+        Some(Ok(value))
+    }
+}
+
 pub(super) struct World {
+    pub(super) screenshot: Option<ScreenshotFixture>,
     profiles: Vec<SyntheticProfile>,
     windows: Vec<SyntheticWindow>,
     tabs: Vec<SyntheticTab>,
@@ -108,6 +154,7 @@ impl World {
         tabs: Vec<SyntheticTab>,
     ) -> Self {
         Self {
+            screenshot: None,
             profiles,
             windows,
             tabs,
@@ -216,6 +263,11 @@ impl World {
             method: method.to_owned(),
             params: params.clone(),
         });
+        if let Some(fixture) = &mut self.screenshot
+            && let Some(reply) = fixture.reply(method, params)
+        {
+            return reply.map(|value| (value, Vec::new()));
+        }
         match method {
             "Browser.getVersion" => Ok((
                 json!({

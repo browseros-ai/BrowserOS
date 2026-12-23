@@ -783,7 +783,7 @@ async fn desktop_cached_tools_are_refused_before_a_stateless_session_starts() ->
         (
             "screenshot",
             json!({"annotate":true}),
-            "no numbered annotations",
+            "return await neo.annotatedScreenshot({ page })",
         ),
         ("read", json!({"format":"markdown"}), "Markdown"),
         ("read", json!({"format":"console"}), "console history"),
