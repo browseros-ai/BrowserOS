@@ -329,16 +329,30 @@ impl Driver for Shop {
         let mut message = "Page moved".to_owned();
         if let Move::Act(d) = act {
             let target = d.target.as_deref().unwrap_or_default();
-            if let Some(row) = target.strip_prefix("row") {
+            // Unscripted decisions can hover a button or choose a fill
+            // with the wrong target. Neither activates that control.
+            if d.how == Some(How::Fill) {
+                message = d
+                    .value
+                    .clone()
+                    .unwrap_or_else(|| panic!("no value in {d:?}"));
+            } else if d.how == Some(How::Hover)
+                || (d.how == Some(How::Press)
+                    && !matches!(d.key.as_deref(), Some("Enter" | "Space")))
+            {
+                return Ok(Performed::Unmoved);
+            } else if let Some(row) = target.strip_prefix("row") {
                 r.cart.push(
                     self.rows[row
                         .parse::<usize>()
                         .unwrap_or_else(|error| panic!("invalid product index: {error}"))],
                 );
                 message = r.cart_lines().join("\n");
-            } else if target == "remove" {
-                r.cart.retain(|item| *item != OTHER);
+            } else if matches!(target, "remove" | "keep") {
+                let removed = if target == "remove" { OTHER } else { TARGET };
+                r.cart.retain(|item| *item != removed);
                 r.removed += 1;
+                message = r.cart_lines().join("\n");
             } else if target == "order"
                 || (target == "field"
                     && d.key.as_deref() == Some("Enter")
@@ -373,11 +387,6 @@ impl Driver for Shop {
                     }
                     _ => panic!("unmodelled behaviour"),
                 }
-            } else if d.how == Some(How::Fill) {
-                message = d
-                    .value
-                    .clone()
-                    .unwrap_or_else(|| panic!("no value in {d:?}"));
             }
         }
         page.text = message;
