@@ -34,6 +34,10 @@
       "types": "./src/constants/paths.ts",
       "default": "./src/constants/paths.ts"
     },
+    "./constants/password-import": {
+      "types": "./src/constants/password-import.ts",
+      "default": "./src/constants/password-import.ts"
+    },
     "./env/registry": {
       "types": "./src/env/registry.ts",
       "default": "./src/env/registry.ts"

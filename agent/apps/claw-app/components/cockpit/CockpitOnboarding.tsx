@@ -29,6 +29,7 @@ import { useAddToClaude } from '@/screens/mcp/claude-desktop.hooks'
 import { InstallExtensionDialog } from '@/screens/mcp/InstallExtensionDialog'
 import { ConnectedApps } from './ConnectedApps'
 import { OnboardingDemo } from './OnboardingDemo'
+import { PasswordImportRow } from './PasswordImportRow'
 import { PromptPill } from './PromptPill'
 
 interface CockpitOnboardingProps {
@@ -92,6 +93,8 @@ export function CockpitOnboarding({
         </div>
         <CoworkSetup onOpenGuide={() => setCoworkGuideOpen(true)} />
       </div>
+
+      <PasswordImportRow />
 
       {/* Paper: 18 px of spacer plus 18 px of padding above the prompt row. */}
       <div className="mt-9 flex flex-wrap items-center gap-2.5">

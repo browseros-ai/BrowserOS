@@ -5,7 +5,7 @@
  */
 
 import { motion, useReducedMotion } from 'motion/react'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useReducer, useRef, useState } from 'react'
 import { useForm } from 'react-hook-form'
 import { Form } from '@/components/ui/form'
 import {
@@ -14,12 +14,21 @@ import {
   type BrowserOSOnboardingState,
 } from './browseros-onboarding-api'
 import { createBrowserOSOnboardingBridge } from './browseros-onboarding-bridge'
-import { OnboardingShell } from './components/OnboardingShell'
 import {
-  importSourceSelectionChangeFor,
-  selectedSourceById,
-  startImportRequestFor,
-} from './onboarding-v2.helpers'
+  cancelCombineFromClick,
+  chooseAgainFromClick,
+  combineDraftReducer,
+  createInitialCombineDraft,
+  initialWizardStepFor,
+  resumeWizardOnCombineRun,
+  retryCombineFromClick,
+  startCombineFromClick,
+  startSingleImportFromClick,
+  visibleCombineState,
+} from './combine-draft'
+import { OnboardingShell } from './components/OnboardingShell'
+import { type CombineMemory, rememberCombine } from './import-combine'
+import { importSourceSelectionChangeFor } from './onboarding-v2.helpers'
 import {
   type OnboardingFormValues,
   onboardingFormDefaults,
@@ -39,6 +48,15 @@ const initialOnboardingState: BrowserOSOnboardingState = {
   sources: [],
 }
 
+function getSessionMemory(): CombineMemory | null {
+  try {
+    if (typeof window === 'undefined') return null
+    return window.sessionStorage ?? null
+  } catch {
+    return null
+  }
+}
+
 /** Maps Chromium importer status into the local three-step onboarding screen state. */
 export function importPhaseFor(status: BrowserOSImportStatus): ImportPhase {
   if (status === 'importing') return 'importing'
@@ -56,12 +74,24 @@ export function Onboarding() {
     mode: 'onChange',
   })
 
-  const [step, setStep] = useState<Step>(0)
   const direction = useRef(1)
   const [bridge] = useState(() => createBrowserOSOnboardingBridge())
   const [onboardingState, setOnboardingState] =
     useState<BrowserOSOnboardingState>(initialOnboardingState)
+  const [sessionMemory] = useState<CombineMemory | null>(() =>
+    getSessionMemory(),
+  )
+  const [combineDraft, dispatchCombine] = useReducer(
+    combineDraftReducer,
+    sessionMemory,
+    createInitialCombineDraft,
+  )
+  const [step, setStep] = useState<Step>(() =>
+    initialWizardStepFor(combineDraft),
+  )
   const didNotifyPageReady = useRef(false)
+  const didResumeCombineRun = useRef(false)
+  const visibleState = visibleCombineState(onboardingState, combineDraft)
   const importPhase = importPhaseFor(onboardingState.status)
   const isFinishing = Boolean(
     onboardingState.setupState && onboardingState.setupState !== 'idle',
@@ -82,6 +112,23 @@ export function Onboarding() {
     }
     return cleanup
   }, [bridge])
+
+  useEffect(() => {
+    rememberCombine(
+      sessionMemory,
+      combineDraft.active ? combineDraft.selection : null,
+    )
+  }, [sessionMemory, combineDraft.active, combineDraft.selection])
+
+  useEffect(() => {
+    didResumeCombineRun.current = resumeWizardOnCombineRun(
+      onboardingState,
+      step,
+      didResumeCombineRun.current,
+      dispatchCombine,
+      setStep,
+    )
+  }, [onboardingState, step])
 
   // Sync the picker form to whatever profiles the native side reports. This is a
   // subscription to an external source (the chrome.send bridge), so it stays an
@@ -110,17 +157,13 @@ export function Onboarding() {
   }, [form, onboardingState.sources])
 
   function startImport() {
-    const source = selectedSourceById(
-      onboardingState.sources,
+    startSingleImportFromClick(
+      onboardingState,
+      combineDraft,
       form.getValues('selectedSourceId'),
-    )
-    if (!source) return
-    const request = startImportRequestFor(
-      source,
       form.getValues('selectedItems'),
+      bridge,
     )
-    if (!request) return
-    bridge.startImport(request)
   }
 
   // The bridge publishes preparing before sending the finish request and
@@ -169,11 +212,51 @@ export function Onboarding() {
               {step === 1 && (
                 <ImportStep
                   phase={importPhase}
-                  state={onboardingState}
+                  state={visibleState}
                   form={form}
                   onImport={startImport}
                   onRefresh={() => bridge.refreshSources()}
                   onContinue={() => goTo(2)}
+                  combine={{
+                    draft: combineDraft,
+                    onEnter: (preselect) =>
+                      dispatchCombine({
+                        type: 'enter',
+                        preselect,
+                        state: onboardingState,
+                      }),
+                    onLeave: () =>
+                      dispatchCombine({
+                        type: 'leave',
+                        state: onboardingState,
+                      }),
+                    onToggleSource: (sourceId) =>
+                      dispatchCombine({ type: 'toggleSource', sourceId }),
+                    onToggleItem: (item, limits) =>
+                      dispatchCombine({ type: 'toggleItem', item, limits }),
+                    onStart: (options) =>
+                      startCombineFromClick(
+                        visibleState,
+                        combineDraft,
+                        bridge,
+                        dispatchCombine,
+                        options,
+                      ),
+                    onRetry: () =>
+                      retryCombineFromClick(
+                        visibleState,
+                        bridge,
+                        dispatchCombine,
+                      ),
+                    onCancel: () =>
+                      cancelCombineFromClick(
+                        visibleState,
+                        bridge,
+                        dispatchCombine,
+                      ),
+                    onChooseAgain: () =>
+                      chooseAgainFromClick(visibleState, bridge),
+                  }}
                 />
               )}
               {step === 2 && <SetupAgentStep onSetup={finishOnboarding} />}

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'bun:test'
 import type {
   BrowserOSOnboardingState,
+  BrowserOSStartBatchImportRequest,
   BrowserOSStartImportRequest,
 } from './browseros-onboarding-api'
 import { BrowserOSOnboardingMessage } from './browseros-onboarding-api'
@@ -384,5 +385,271 @@ describe('native import handoff', () => {
     bridge.startImport({ sourceId: 'source-0', items: ['cookies'] })
     expect(states.map((state) => state.status)).toEqual(['importing', 'failed'])
     expect(states.at(-1)?.error?.message).toBe('Import denied')
+  })
+})
+
+describe('native combine handoff (F1-F3)', () => {
+  const twoEntryRequest: BrowserOSStartBatchImportRequest = {
+    entries: [
+      {
+        sourceId: MOCK_BROWSEROS_IMPORT_SOURCES[0].id,
+        items: ['bookmarks', 'history'],
+        destination: { kind: 'current' },
+        managedConfirmed: true,
+      },
+      {
+        sourceId: MOCK_BROWSEROS_IMPORT_SOURCES[1].id,
+        items: ['bookmarks'],
+        destination: { kind: 'current' },
+      },
+    ],
+  }
+
+  function readySnapshot(
+    overrides: Partial<BrowserOSOnboardingState> = {},
+  ): BrowserOSOnboardingState {
+    return {
+      apiVersion: 1,
+      status: 'ready',
+      sources: [...MOCK_BROWSEROS_IMPORT_SOURCES],
+      capabilities: [
+        'cancelImport',
+        'combineImport',
+        'retryImport',
+        'itemOutcomes',
+      ],
+      currentProfile: { name: 'Profile 1' },
+      canStartBatch: true,
+      batchLimits: { maxEntries: 8, items: ['bookmarks', 'history'] },
+      ...overrides,
+    }
+  }
+
+  it('F1: publishes optimistic combine snapshot before sending once, ignores <2 entries and duplicate calls while importing', () => {
+    installWindow()
+    const sent: Array<[string, unknown[] | undefined]> = []
+    const states: BrowserOSOnboardingState[] = []
+    let statusDuringSend: string | undefined
+    const bridge = createBrowserOSOnboardingBridge({
+      chrome: {
+        send(message, args) {
+          statusDuringSend = states.at(-1)?.status
+          sent.push([message, args])
+        },
+      },
+    })
+    bridge.registerReceiver((state) => states.push(state))
+    window.browserosOnboarding?.receiveState(readySnapshot())
+    states.length = 0
+
+    bridge.startCombine({ entries: [] })
+    bridge.startCombine({ entries: [twoEntryRequest.entries[0]] })
+    expect(sent).toEqual([])
+    expect(states).toEqual([])
+
+    bridge.startCombine(twoEntryRequest)
+    bridge.startCombine(twoEntryRequest)
+
+    expect(statusDuringSend).toBe('importing')
+    expect(sent).toEqual([
+      [BrowserOSOnboardingMessage.START_BATCH_IMPORT, [twoEntryRequest]],
+    ])
+    expect(states).toHaveLength(1)
+    expect(states[0]).toMatchObject({
+      status: 'importing',
+      error: undefined,
+      canStartBatch: false,
+      progress: {
+        completedItems: [],
+        totalItems: 3,
+        completedSources: 0,
+        totalSources: 2,
+      },
+      results: [
+        {
+          sourceId: MOCK_BROWSEROS_IMPORT_SOURCES[0].id,
+          displayName: MOCK_BROWSEROS_IMPORT_SOURCES[0].displayName,
+          status: 'queued',
+          destination: {
+            kind: 'current',
+            profileName: 'Profile 1',
+            retained: false,
+          },
+          items: [
+            { item: 'bookmarks', status: 'pending' },
+            { item: 'history', status: 'pending' },
+          ],
+        },
+        {
+          sourceId: MOCK_BROWSEROS_IMPORT_SOURCES[1].id,
+          displayName: MOCK_BROWSEROS_IMPORT_SOURCES[1].displayName,
+          status: 'queued',
+          destination: {
+            kind: 'current',
+            profileName: 'Profile 1',
+            retained: false,
+          },
+          items: [{ item: 'bookmarks', status: 'pending' }],
+        },
+      ],
+    })
+  })
+
+  it('F2: replaces the optimistic snapshot on a synchronous refusal', () => {
+    installWindow()
+    const states: BrowserOSOnboardingState[] = []
+    const bridge = createBrowserOSOnboardingBridge({
+      chrome: {
+        send() {
+          window.browserosOnboarding?.receiveState(
+            readySnapshot({
+              error: {
+                code: 'user_interaction_required',
+                message: 'Click again',
+              },
+            }),
+          )
+        },
+      },
+    })
+    bridge.registerReceiver((state) => states.push(state))
+    window.browserosOnboarding?.receiveState(readySnapshot())
+    states.length = 0
+
+    bridge.startCombine(twoEntryRequest)
+    expect(states.map((s) => s.status)).toEqual(['importing', 'ready'])
+    expect(states.at(-1)?.error?.code).toBe('user_interaction_required')
+  })
+
+  it('F3: guards cancelImport, retryImport, and blocks both startCombine and retryImport after complete()', () => {
+    installWindow()
+    const sent: Array<[string, unknown[] | undefined]> = []
+    const states: BrowserOSOnboardingState[] = []
+    const bridge = createBrowserOSOnboardingBridge({
+      chrome: {
+        send(message, args) {
+          sent.push([message, args])
+        },
+      },
+    })
+    bridge.registerReceiver((state) => states.push(state))
+    window.browserosOnboarding?.receiveState(readySnapshot())
+    states.length = 0
+
+    bridge.cancelImport()
+    expect(sent).toEqual([])
+    expect(states).toEqual([])
+
+    bridge.retryImport()
+    window.browserosOnboarding?.receiveState(
+      readySnapshot({
+        status: 'failed',
+        results: [
+          {
+            sourceId: MOCK_BROWSEROS_IMPORT_SOURCES[0].id,
+            displayName: MOCK_BROWSEROS_IMPORT_SOURCES[0].displayName,
+            status: 'failed',
+          },
+        ],
+      }),
+    )
+    bridge.retryImport()
+    expect(sent).toEqual([])
+
+    window.browserosOnboarding?.receiveState(readySnapshot())
+    bridge.startCombine(twoEntryRequest)
+    const statesAfterStart = states.length
+    bridge.cancelImport()
+    expect(states.length).toBe(statesAfterStart)
+    expect(sent.at(-1)).toEqual([
+      BrowserOSOnboardingMessage.CANCEL_IMPORT,
+      undefined,
+    ])
+
+    const partialBatch = readySnapshot({
+      status: 'partial',
+      canStartBatch: false,
+      error: { code: 'some_error', message: 'stale' },
+      results: [
+        {
+          sourceId: MOCK_BROWSEROS_IMPORT_SOURCES[0].id,
+          displayName: MOCK_BROWSEROS_IMPORT_SOURCES[0].displayName,
+          status: 'succeeded',
+          destination: {
+            kind: 'current',
+            profileName: 'Profile 1',
+            retained: true,
+          },
+          items: [{ item: 'bookmarks', status: 'succeeded', importedCount: 1 }],
+        },
+        {
+          sourceId: MOCK_BROWSEROS_IMPORT_SOURCES[1].id,
+          displayName: MOCK_BROWSEROS_IMPORT_SOURCES[1].displayName,
+          status: 'failed',
+          destination: {
+            kind: 'current',
+            profileName: 'Profile 1',
+            retained: false,
+          },
+          items: [{ item: 'bookmarks', status: 'failed', importedCount: 0 }],
+        },
+      ],
+    })
+    window.browserosOnboarding?.receiveState(partialBatch)
+    sent.length = 0
+    states.length = 0
+
+    bridge.retryImport()
+    bridge.retryImport()
+    expect(sent).toEqual([[BrowserOSOnboardingMessage.RETRY_IMPORT, undefined]])
+    expect(states).toHaveLength(1)
+    expect(states[0]).toMatchObject({
+      status: 'importing',
+      error: undefined,
+      canStartBatch: false,
+      results: partialBatch.results,
+    })
+
+    window.browserosOnboarding?.receiveState(partialBatch)
+    bridge.complete()
+    sent.length = 0
+    bridge.retryImport()
+    window.browserosOnboarding?.receiveState(readySnapshot())
+    bridge.startCombine(twoEntryRequest)
+    expect(sent).toEqual([])
+  })
+
+  it('plays a scripted combine and settles cancelImport in mock preview mode', () => {
+    installWindow()
+    const states: BrowserOSOnboardingState[] = []
+    const bridge = createBrowserOSOnboardingBridge({
+      chrome: null,
+      mockTiming: 'sync',
+    })
+    bridge.registerReceiver((state) => states.push(state))
+    bridge.pageReady()
+    expect(states.at(-1)?.capabilities).toContain('combineImport')
+
+    states.length = 0
+    bridge.startCombine(twoEntryRequest)
+    expect(states.at(-1)?.status).toBe('succeeded')
+    expect(states.at(-1)?.results?.every((r) => r.destination?.retained)).toBe(
+      true,
+    )
+
+    const delayedStates: BrowserOSOnboardingState[] = []
+    const delayedBridge = createBrowserOSOnboardingBridge({
+      chrome: null,
+      mockTiming: 'delayed',
+    })
+    delayedBridge.registerReceiver((state) => delayedStates.push(state))
+    delayedBridge.startCombine(twoEntryRequest)
+    expect(delayedStates.at(-1)?.status).toBe('importing')
+    delayedBridge.cancelImport()
+    expect(delayedStates.at(-1)?.status).toBe('cancelled')
+
+    const countBeforeRetry = delayedStates.length
+    delayedBridge.retryImport()
+    expect(delayedStates.length).toBe(countBeforeRetry + 1)
   })
 })
