@@ -796,13 +796,9 @@ async fn desktop_cached_tools_are_refused_before_a_stateless_session_starts() ->
         (
             "credentials",
             json!({"action":"fill"}),
-            "Saved passwords are not available through run yet.",
+            "neo.fillCredential",
         ),
-        (
-            "payment_cards",
-            json!({}),
-            "Payment cards are not available through run yet.",
-        ),
+        ("payment_cards", json!({}), "neo.listPaymentCards"),
         (
             "browser_profiles",
             json!({"action":"load"}),

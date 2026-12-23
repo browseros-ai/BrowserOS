@@ -66,7 +66,7 @@ pub struct EngineLaunch {
     resources_dir: PathBuf,
     config_path: PathBuf,
     cdp_port: u16,
-    browseros_version: Option<String>,
+    capabilities: browseros_core::NativeCapabilities,
 }
 
 impl EngineLaunch {
@@ -78,11 +78,7 @@ impl EngineLaunch {
             resources_dir: config.resources_dir.clone(),
             config_path: config_path.to_path_buf(),
             cdp_port: config.cdp_port,
-            browseros_version: config
-                .native
-                .capabilities
-                .browseros_version()
-                .map(|version| version.to_string()),
+            capabilities: config.native.capabilities,
         })
     }
 }
@@ -222,6 +218,7 @@ impl NeoEngine {
         &self,
         launch: Option<EngineLaunch>,
         overlay: Arc<dyn neo_server::hosted::WorkingOverlay>,
+        native_holds: Arc<browseros_core::capture_holds::CaptureHolds>,
         attach: impl AsyncFnOnce(&Arc<EmbeddedEngine>),
     ) {
         if let Some(launch) = launch {
@@ -236,7 +233,9 @@ impl NeoEngine {
             }) {
                 return;
             }
-            let result = embedded::start(launch, overlay).await.map(Arc::new);
+            let result = embedded::start(launch, overlay, native_holds)
+                .await
+                .map(Arc::new);
             if let Ok(sdk) = &result {
                 attach(sdk).await;
             }

@@ -31,6 +31,7 @@ const EXPECTED_PAGES = [
   'overlay-hold.html',
   'overlay.html',
   'replay-frame.html',
+  'saved-login.html',
   'script-isolation.html',
   'scroll.html',
   'sdk-drag.html',

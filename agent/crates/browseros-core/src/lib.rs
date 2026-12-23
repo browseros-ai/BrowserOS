@@ -1,5 +1,6 @@
 pub mod browser;
 pub mod capabilities;
+pub mod capture_holds;
 mod close_lease;
 pub mod connection;
 pub mod content_markdown;

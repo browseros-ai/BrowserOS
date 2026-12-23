@@ -218,6 +218,7 @@ pub(in crate::api::mcp) async fn capture_view(
 
 /// Both help lines in a tools/list response must see the same setting.
 struct HostGates {
+    native: browseros_core::NativeCapabilities,
     ultrafast: bool,
     help: bool,
     pursue: bool,
@@ -226,6 +227,11 @@ struct HostGates {
 impl HostGates {
     fn read(state: &AppState) -> Self {
         Self {
+            native: state
+                .config
+                .native
+                .capabilities
+                .withholding(state.withheld_features()),
             ultrafast: state.ultrafast_enabled(),
             help: state.agent_settings.human_help().is_enabled(),
             pursue: state.ultrafast_enabled() && state.decisions.url().is_some(),
@@ -234,6 +240,7 @@ impl HostGates {
 
     fn enabled(&self, gate: Gate) -> bool {
         match gate {
+            Gate::Native(feature) => self.native.supports(feature),
             Gate::Ultrafast => self.ultrafast,
             Gate::HumanHelp => self.help,
             Gate::Pursue => self.pursue,

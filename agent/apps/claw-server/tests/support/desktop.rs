@@ -127,7 +127,71 @@ impl ScreenshotFixture {
     }
 }
 
+pub(super) struct SavedFixture {
+    pub(super) loader: Option<&'static str>,
+    pub(super) malformed: bool,
+}
+
+impl SavedFixture {
+    fn reply(&self, method: &str, params: &Value) -> Option<Result<Value, String>> {
+        let login = json!({"credentialId":"login-id","username":"example","site":"https://example.test","stores":["profile"]});
+        let card = json!({"cardId":"card-id","network":"visa","lastFour":"1111","expiryMonth":12,"expiryYear":2040,"expired":false,"name":"Test","kind":"local","cvcSaved":true});
+        let mut result = match method {
+            "Page.getFrameTree" => {
+                return Some(Ok(json!({"frameTree":{"frame":{
+                    "id":"main","loaderId":self.loader,"url":"about:blank","securityOrigin":"://","mimeType":"text/html"
+                }}})));
+            }
+            // Deliberately allow the ordinary typing probe. Native holds must
+            // protect even a form the probe does not recognize.
+            "Runtime.evaluate"
+                if params["expression"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("canShowDocument")) =>
+            {
+                return Some(Ok(json!({"result":{"type":"boolean","value":true}})));
+            }
+            "Page.captureScreenshot" => return Some(Ok(json!({"data":"cGl4ZWxz"}))),
+            "Passwords.getContext" | "Payments.getContext" => {
+                return Some(Ok(json!({"context":{"documentId":"native-document"}})));
+            }
+            "Passwords.listCredentials" => json!({"credentials":[login],"total":1}),
+            "Payments.listCards" => json!({"cards":[card]}),
+            "Passwords.addCredential" => json!({"credential":login,"status":"saved"}),
+            "Payments.addCard" => json!({"card":card,"status":"saved"}),
+            "Passwords.fillCredential" => {
+                json!({"status":"filled","filledFields":["username","password"]})
+            }
+            "Payments.fillCard" if params["cardId"] == "locked" => {
+                return Some(Err("payments:reauth_required".into()));
+            }
+            "Payments.fillCard" => {
+                json!({"status":"filled","network":"visa","lastFour":"1111","source":if params["cardId"].is_string() {"saved"} else {"supplied"},"filledFields":["number","expiry"],"missingFields":["cvc"]})
+            }
+            "Payments.cancelOperation" | "Passwords.cancelOperation" => return Some(Ok(json!({}))),
+            _ => return None,
+        };
+        if self.malformed {
+            match method {
+                "Passwords.listCredentials" => {
+                    result["credentials"][0]["password"] = json!("synthetic-password-only")
+                }
+                "Payments.listCards" => result["cards"][0]["lastFour"] = json!("4111111111111111"),
+                _ => {}
+            }
+        }
+        result["browserProfileId"] = json!("default");
+        if params["documentId"] == "native-document" {
+            result["origin"] = json!("https://example.test");
+        } else if params["browserContextId"] != "ctx-default" {
+            return Some(Err("invalid scope".into()));
+        }
+        Some(Ok(json!({"result":result})))
+    }
+}
+
 pub(super) struct World {
+    pub(super) saved: Option<SavedFixture>,
     pub(super) screenshot: Option<ScreenshotFixture>,
     pub(super) evaluation: Option<(String, String)>,
     pub(super) console_history: Vec<Value>,
@@ -156,6 +220,7 @@ impl World {
         tabs: Vec<SyntheticTab>,
     ) -> Self {
         Self {
+            saved: None,
             screenshot: None,
             evaluation: None,
             console_history: Vec::new(),
@@ -263,6 +328,16 @@ impl World {
     }
 
     fn handle(&mut self, method: &str, params: &Value) -> Result<(Value, Vec<Value>), String> {
+        // A native request can carry private form values. Record only its method.
+        if let Some(fixture) = &self.saved
+            && let Some(reply) = fixture.reply(method, params)
+        {
+            self.calls.push(RecordedCall {
+                method: method.to_owned(),
+                params: Value::Null,
+            });
+            return reply.map(|result| (result, Vec::new()));
+        }
         self.calls.push(RecordedCall {
             method: method.to_owned(),
             params: params.clone(),

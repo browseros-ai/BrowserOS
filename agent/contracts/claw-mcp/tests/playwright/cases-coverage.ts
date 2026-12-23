@@ -13,6 +13,7 @@ import { describeCategory, describeSummary } from './cases-describe-task'
 import { awaitHelp, requestHelp } from './cases-help'
 import { consoleHistory, readMarkdown } from './cases-page-reads'
 import { pursue } from './cases-pursue'
+import { savedScenarios } from './cases-saved'
 import { markSkillRun, saveSkill } from './cases-skills'
 import { runSkill } from './cases-ultrafast'
 import { writeFlowCases } from './cases-write-flows'
@@ -312,6 +313,7 @@ const hostScenarios = new Map([
   ['screenshot-annotate', annotatedScreenshot],
   ['read-markdown', readMarkdown],
   ['read-console', consoleHistory],
+  ...savedScenarios,
   ['request_human_help', requestHelp],
   ['await_human_help', awaitHelp],
   ['pursue', pursue],

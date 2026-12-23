@@ -155,9 +155,14 @@ fn register_takeovers(
 impl AppState {
     pub async fn start_neo(&self, launch: Option<EngineLaunch>) {
         self.neo
-            .start(launch, self.page_hold.clone(), async |sdk| {
-                self.help.attach_engine(sdk).await;
-            })
+            .start(
+                launch,
+                self.page_hold.clone(),
+                self.visuals.native_holds.clone(),
+                async |sdk| {
+                    self.help.attach_engine(sdk).await;
+                },
+            )
             .await;
     }
 

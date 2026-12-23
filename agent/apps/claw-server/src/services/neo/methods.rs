@@ -1,6 +1,8 @@
 //! Desktop extensions to the SDK registry. Registration is fixed at launch.
 //! Discovery and dispatch both read the current gate, including for cached scripts.
 
+use browseros_core::NativeFeature;
+
 pub(crate) const NAME_SESSION_TOOL_NAME: &str = "name_session";
 pub(crate) const REQUEST_HELP_TOOL_NAME: &str = "request_human_help";
 pub(crate) const AWAIT_HELP_TOOL_NAME: &str = "await_human_help";
@@ -11,6 +13,7 @@ pub(crate) const MARK_SKILL_RUN_TOOL_NAME: &str = "mark_skill_run";
 
 #[derive(Clone, Copy)]
 pub(crate) enum Gate {
+    Native(NativeFeature),
     Ultrafast,
     HumanHelp,
     Pursue,
@@ -41,6 +44,7 @@ pub(crate) enum BrowserAction {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Handler {
+    Saved(&'static str),
     Browser(BrowserAction),
     DescribeTask,
     AnnotatedScreenshot,
@@ -119,6 +123,54 @@ pub(crate) const METHODS: &[Method] = &[
         gate: None,
         handler: Handler::Browser(BrowserAction::ConsoleHistory),
         writes: false,
+    },
+    Method {
+        name: "neo.listCredentials",
+        description: "({ page?, query?, limit?, cursor? }) → { credentials, total, nextCursor?, ... }. List account metadata for this site or, without page, the selected profile. Prefer saved ids. Never return or log a secret.",
+        tool: "credentials",
+        gate: Some(Gate::Native(NativeFeature::Credentials)),
+        handler: Handler::Saved("list"),
+        writes: false,
+    },
+    Method {
+        name: "neo.addCredential",
+        description: "({ page, username, password }) → { status, credential, ... }. Save only when asked, for this Page’s site. Prefer saved ids. Never return or log a secret.",
+        tool: "credentials",
+        gate: Some(Gate::Native(NativeFeature::Credentials)),
+        handler: Handler::Saved("add"),
+        writes: true,
+    },
+    Method {
+        name: "neo.fillCredential",
+        description: "({ page, credentialId }) → { status, filledFields, ... }. Fill without submitting. Instead of credentialId, username and password fill without saving. Prefer saved ids. Never return or log a secret.",
+        tool: "credentials",
+        gate: Some(Gate::Native(NativeFeature::Credentials)),
+        handler: Handler::Saved("fill"),
+        writes: true,
+    },
+    Method {
+        name: "neo.listPaymentCards",
+        description: "({ page? }) → { cards, ... }. List selected profile card metadata with last four digits only. Prefer saved ids. Never return or log a secret.",
+        tool: "payment_cards",
+        gate: Some(Gate::Native(NativeFeature::PaymentCards)),
+        handler: Handler::Saved("list"),
+        writes: false,
+    },
+    Method {
+        name: "neo.addPaymentCard",
+        description: "({ page?, card }) → { status, card, ... }. Save only when asked. Supply card as { number, expiryMonth, expiryYear, name?, cvc? }. Prefer saved ids. Never return or log a secret.",
+        tool: "payment_cards",
+        gate: Some(Gate::Native(NativeFeature::PaymentCards)),
+        handler: Handler::Saved("add"),
+        writes: true,
+    },
+    Method {
+        name: "neo.fillPaymentCard",
+        description: "({ page, cardId }) → { status, filledFields, missingFields, ... }. Fill without paying. Instead of cardId, card fills without saving. Leave verification and missing fields to the person. Prefer saved ids. Never return or log a secret.",
+        tool: "payment_cards",
+        gate: Some(Gate::Native(NativeFeature::PaymentCards)),
+        handler: Handler::Saved("fill"),
+        writes: true,
     },
     Method {
         name: "neo.listTabGroups",
@@ -291,6 +343,7 @@ impl Handler {
         use BrowserAction::*;
         use neo_server::hosted::HostArgs;
         match self {
+            Self::Saved(_) => HostArgs::OptionalPageField("page"),
             Self::RequestHelp | Self::Pursue | Self::AnnotatedScreenshot => {
                 HostArgs::PageField("page")
             }

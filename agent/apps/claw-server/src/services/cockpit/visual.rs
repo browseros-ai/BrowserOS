@@ -150,6 +150,9 @@ pub struct SessionVisualService {
     /// Every capture path (audit rows, script steps, live previews) passes the
     /// candidate page through this before shooting it.
     card_documents: CardDocuments,
+    /// Desktop script calls reach native on the SDK's own connection, so
+    /// both cameras share these holds by TabId, independent of local PageIds.
+    pub(crate) native_holds: Arc<browseros_core::capture_holds::CaptureHolds>,
 }
 
 impl SessionVisualService {
@@ -169,6 +172,7 @@ impl SessionVisualService {
             viewports,
             in_flight: Arc::new(InFlightCaptures::default()),
             card_documents: CardDocuments::default(),
+            native_holds: Arc::default(),
         })
     }
 
@@ -276,6 +280,18 @@ impl SessionVisualService {
                 return Ok(None);
             }
         }
+        let Ok(Some(permit)) = timeout(
+            CAPTURE_TIMEOUT,
+            self.native_holds.permit(
+                &browser,
+                browseros_core::TabId(candidate.tab_id),
+                PageId(candidate.page_id),
+            ),
+        )
+        .await
+        else {
+            return Ok(None);
+        };
         if !self.in_flight.begin(candidate.page_id).await {
             return Ok(None);
         }
@@ -327,7 +343,8 @@ impl SessionVisualService {
             .map_err(|error| AppError::Internal(format!("invalid screenshot data: {error}")))?;
         // A fill that started while the screenshot was taken holds the page
         // before it dispatches, so the image may show its card.
-        if bytes.is_empty() || self.card_documents.holds(candidate.page_id).await {
+        if !permit.valid() || bytes.is_empty() || self.card_documents.holds(candidate.page_id).await
+        {
             return Ok(None);
         }
 

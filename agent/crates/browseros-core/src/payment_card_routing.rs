@@ -14,9 +14,9 @@ const PAYMENTS: NativeDomain = NativeDomain {
     error_prefix: "payments",
 };
 
-impl BrowserView {
+impl NativeActions<'_> {
     pub async fn list_payment_cards(
-        &self,
+        &mut self,
         page: Option<PageId>,
     ) -> Result<PaymentCardInventory, PaymentCardFailure> {
         self.native_request(&PAYMENTS, page, "listCards", json!({}), false)
@@ -24,7 +24,7 @@ impl BrowserView {
             .map_err(|code| PaymentCardFailure::new(&code))
     }
     pub async fn add_payment_card(
-        &self,
+        &mut self,
         page: Option<PageId>,
         card: SuppliedCard,
     ) -> Result<PaymentCardAddOutcome, PaymentCardFailure> {
@@ -33,7 +33,7 @@ impl BrowserView {
             .map_err(|code| PaymentCardFailure::new(&code))
     }
     pub async fn fill_payment_card(
-        &self,
+        &mut self,
         page: PageId,
         source: PaymentCardSource,
     ) -> Result<PaymentCardFillOutcome, PaymentCardFailure> {
@@ -44,5 +44,30 @@ impl BrowserView {
         self.native_request(&PAYMENTS, Some(page), "fillCard", params, false)
             .await
             .map_err(|code| PaymentCardFailure::new(&code))
+    }
+}
+
+impl BrowserView {
+    pub async fn list_payment_cards(
+        &self,
+        page: Option<PageId>,
+    ) -> Result<PaymentCardInventory, PaymentCardFailure> {
+        self.native_actions().list_payment_cards(page).await
+    }
+
+    pub async fn add_payment_card(
+        &self,
+        page: Option<PageId>,
+        card: SuppliedCard,
+    ) -> Result<PaymentCardAddOutcome, PaymentCardFailure> {
+        self.native_actions().add_payment_card(page, card).await
+    }
+
+    pub async fn fill_payment_card(
+        &self,
+        page: PageId,
+        source: PaymentCardSource,
+    ) -> Result<PaymentCardFillOutcome, PaymentCardFailure> {
+        self.native_actions().fill_payment_card(page, source).await
     }
 }

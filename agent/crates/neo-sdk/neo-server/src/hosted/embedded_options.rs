@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use super::{HostMethod, HostedError};
 use crate::config::{AppConfig, LaunchConfig};
+use browseros_core::capture_holds::CaptureHolds;
 
 /// A listener-free host supplies its own paths, browser identity and provider configuration.
 /// No process settings, signal handlers or logging subscribers are installed by the engine.
@@ -15,6 +16,8 @@ pub struct EmbeddedOptions {
     /// Omit values, page text and output files regardless of saved trace preferences.
     /// Use `EmbeddedEngine::run_with_outputs` to receive large results in memory.
     pub metadata_only: bool,
+    /// Document holds shared with the host's preview camera.
+    pub native_holds: Arc<CaptureHolds>,
     /// Extra methods for runs with an authenticated host callback.
     pub host_methods: Vec<HostMethod>,
     /// Absolute path to the private directory for the trace, task book and run outputs.

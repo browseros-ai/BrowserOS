@@ -5,7 +5,10 @@ mod annotated_screenshot;
 
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -59,6 +62,7 @@ pub(super) struct RunHost {
     pub(super) events: RunEvents,
     cancel: CancellationToken,
     steps: Mutex<BTreeMap<String, RunOperation>>,
+    sensitive: AtomicBool,
     flow: Option<FlowRun>,
 }
 
@@ -77,8 +81,13 @@ impl RunHost {
             family: TaskKey::for_session(started.session.convo_id()),
             cancel,
             steps: Mutex::default(),
+            sensitive: AtomicBool::new(false),
             flow,
         }
+    }
+
+    pub(super) fn sensitive(&self) -> bool {
+        self.sensitive.load(Ordering::Acquire)
     }
 
     async fn handoff(
@@ -100,6 +109,7 @@ impl RunHost {
             && !HostGates::read(state).enabled(gate)
         {
             return Err(match gate {
+                Gate::Native(_) => format!("{} is unavailable in this browser", method.name),
                 Gate::Ultrafast => {
                     "Ultrafast skills are off. Use neo.markSkillRun and follow the steps."
                         .to_owned()
@@ -123,7 +133,7 @@ impl RunHost {
                 .insert("page".into(), json!(id));
         }
         let entry = match method.handler {
-            Handler::Browser(_) | Handler::AnnotatedScreenshot => {
+            Handler::Saved(_) | Handler::Browser(_) | Handler::AnnotatedScreenshot => {
                 return Err("Expected a handoff method".into());
             }
             Handler::DescribeTask => {
@@ -355,6 +365,15 @@ impl Drop for RunHost {
 }
 
 impl HostHandler for RunHost {
+    fn method_submitted(&self, name: &str) {
+        if matches!(
+            methods::by_name(name).map(|m| m.handler),
+            Some(Handler::Saved(_))
+        ) {
+            self.sensitive.store(true, Ordering::Release);
+        }
+    }
+
     fn measures_read(&self, method: &str) -> bool {
         self.reads().is_some() && RunOperation::is_page_read(method)
     }
@@ -433,6 +452,17 @@ impl HostHandler for RunHost {
                     () = self.cancel.cancelled() => Err(HostError::from("Run cancelled")),
                     reply = annotated_screenshot::capture(name, input, &tabs, operation) => reply,
                 },
+                Handler::Saved(action) => {
+                    super::saved::invoke(
+                        &self.actions.state,
+                        method,
+                        action,
+                        input,
+                        &tabs,
+                        operation,
+                    )
+                    .await
+                }
                 Handler::Browser(action) => {
                     super::browser::invoke(
                         &self.actions.state,
@@ -479,7 +509,10 @@ impl HostHandler for RunHost {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get_mut(&id)
             {
-                step.finish_host(result.as_ref().ok());
+                // Native refusals retain the catalog's structured error in JS.
+                step.finish_host(result.as_ref().ok().filter(|data| {
+                    !matches!(method.handler, Handler::Saved(_)) || data["status"] != "error"
+                }));
             }
             result
         })

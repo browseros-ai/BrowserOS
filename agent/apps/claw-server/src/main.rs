@@ -582,9 +582,14 @@ mod tests {
         let states = state.neo.watch();
         state
             .neo
-            .start(Some(launch), state.page_hold.clone(), async |_| {
-                panic!("attached an SDK after shutdown");
-            })
+            .start(
+                Some(launch),
+                state.page_hold.clone(),
+                Arc::default(),
+                async |_| {
+                    panic!("attached an SDK after shutdown");
+                },
+            )
             .await;
         assert!(!states.has_changed()?);
         Ok(())
@@ -600,6 +605,7 @@ mod tests {
             .start(
                 Some(desktop_launch(&state)?),
                 state.page_hold.clone(),
+                Arc::default(),
                 async |_| {
                     assert!(matches!(engine.state(), EngineState::Starting));
                     engine.shutdown().await;

@@ -48,6 +48,7 @@ use crate::limits::{
 use crate::private_tabs::PrivateTabs;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use browseros_core::capture_holds::CaptureHolds;
 use browseros_core::screenshot::{ScreenshotCaptureOptions, ScreenshotFormat};
 use browseros_core::viewport::Viewports;
 use browseros_core::{BrowserSession, BrowserView, TabId};
@@ -62,6 +63,7 @@ pub fn spawn_replay_camera(
     browser: Arc<BrowserSession>,
     viewports: Arc<Viewports>,
     jobs: ShotJobs,
+    native_holds: Arc<CaptureHolds>,
     withheld: crate::TookPrivateText,
 ) {
     let private = Arc::new(PrivateTabs::default());
@@ -69,6 +71,7 @@ pub fn spawn_replay_camera(
     Camera {
         browser,
         viewports,
+        native_holds,
         private,
     }
     .spawn(jobs);
@@ -78,6 +81,7 @@ pub fn spawn_replay_camera(
 pub(crate) struct Camera {
     pub(crate) browser: Arc<BrowserSession>,
     pub(crate) viewports: Arc<Viewports>,
+    pub(crate) native_holds: Arc<CaptureHolds>,
     /// The tabs not pictured: those that took a host's private typing, while the host's
     /// `fill.pictures` is `never` (`private_tabs`, ruling R58).
     pub(crate) private: Arc<PrivateTabs>,
@@ -160,6 +164,7 @@ impl Camera {
             let mut running = tokio::spawn(attempt(
                 Arc::clone(&self.browser),
                 Arc::clone(&self.viewports),
+                Arc::clone(&self.native_holds),
                 tab,
                 replay,
             ));
@@ -256,6 +261,7 @@ impl Missed {
 async fn attempt(
     browser: Arc<BrowserSession>,
     viewports: Arc<Viewports>,
+    native_holds: Arc<CaptureHolds>,
     tab: TabId,
     replay: bool,
 ) -> Result<Vec<u8>, Missed> {
@@ -275,6 +281,12 @@ async fn attempt(
     if browser.page_signals.pending_dialog(&page).is_some() {
         return Err(Missed::Dialog);
     }
+    // Recheck each attempt, including retries. A hold survives cancellation
+    // and only this tab's next known document can release it.
+    let permit = native_holds
+        .permit(&browser, tab, page.clone())
+        .await
+        .ok_or(Missed::Private)?;
     // Shared with the agent's operations on the tab and exclusive of a viewport change, so the
     // capture never sees a half-applied mode.
     let _held = BrowserView::unbound(Arc::clone(&browser), None)
@@ -298,6 +310,9 @@ async fn attempt(
     if let Some(input) = guard
         && !input.allows_replay_picture().await
     {
+        return Err(Missed::Private);
+    }
+    if !permit.valid() {
         return Err(Missed::Private);
     }
     let jpeg = STANDARD

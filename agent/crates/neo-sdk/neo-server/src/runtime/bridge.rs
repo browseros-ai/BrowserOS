@@ -257,7 +257,7 @@ impl Bridge {
         }
         let site = CallSite::parse(site);
         #[cfg(feature = "hosted-run")]
-        let meter = HostBinding::read_meter(&self.run, &name);
+        let meter = HostBinding::begin_call(&self.run, &name);
         let publication;
         let (call, abort_key) = match abortable(input) {
             Ok((key, input)) => {
