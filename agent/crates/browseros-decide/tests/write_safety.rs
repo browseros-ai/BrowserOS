@@ -1,0 +1,291 @@
+//! Assert on the shop's independent ledger, including pending deliveries
+//! after a handback. Cross-run cases also run against the server journal.
+#[path = "support/shop.rs"]
+mod shop;
+use browseros_decide::{
+    drive::{Journey, Move},
+    offer::{Destination, NamedValue},
+    proof::Proof,
+    pursue::{CONFIRM_BUDGET, Outcome, advance_verified},
+    run::{Offered, Run},
+    writer::NoWriter,
+};
+use serde_json::{Value, json};
+use shop::*;
+const SPEED: u32 = 20;
+
+async fn play(shop: &Shop, script: Script, proof: Proof, goal: &str) -> Outcome {
+    let run = Run::new(goal, Default::default()).offering(Offered {
+        values: vec![NamedValue::new("query", "mint")],
+        destinations: vec![Destination {
+            label: "shop".into(),
+            url: SITE.into(),
+            new_tab: false,
+        }],
+        ..Default::default()
+    });
+    advance_verified(
+        &script,
+        shop,
+        None::<&NoWriter>,
+        run,
+        proof,
+        CONFIRM_BUDGET / SPEED,
+        &(),
+    )
+    .await
+}
+
+fn assert_record(shop: &Shop, case: &Value, result: &Outcome) {
+    let truth = shop.truth();
+    let id = &shop.id;
+    let r = shop.record.borrow();
+    let expected = &case["truth"];
+    for key in ["actsSent", "newOrders", "itemsRemoved"] {
+        if let Some(n) = expected.get(key) {
+            assert_eq!(&truth[key], n, "{id} {key}");
+        }
+    }
+    if expected["decisionsAsked"] == 0 {
+        assert_eq!(result.decisions, 0, "{id}");
+    }
+    if let Some(n) = expected["newOrdersAtMost"].as_u64() {
+        assert!(truth["newOrders"].as_u64().unwrap() <= n, "{id}");
+    }
+    if case["call"]["write"] == "add" || id == "guard-read-journey" {
+        assert_eq!(
+            r.cart.len(),
+            expected["targetAdded"].as_u64().unwrap() as usize,
+            "{id}"
+        );
+        assert!(r.cart.iter().all(|item| *item == TARGET), "{id}");
+    }
+    if let Some(line) = &result.confirmed_by {
+        assert!(
+            r.cart_lines().contains(line) || r.order_lines().contains(line),
+            "{id} {line}"
+        );
+    }
+    println!("{id} {} {truth}", result.status.as_str());
+}
+
+#[tokio::test]
+async fn every_loop_guard() {
+    let table: Value = serde_json::from_str(GUARDS).unwrap();
+    let mut count = 0;
+    let mut positive = 0;
+    for case in table["cases"].as_array().unwrap() {
+        if case["level"] == "server" {
+            continue;
+        }
+        assert_eq!(case["level"], "loop");
+        let shop = Shop::new(case, SPEED);
+        let id = shop.id.as_str();
+        let turns = guard_turns(id);
+        let result = play(
+            &shop,
+            Script(turns.clone().into()),
+            proof(case),
+            "Inspect this shop",
+        )
+        .await;
+        let status = case["status"].as_str().unwrap();
+        let expected = match status {
+            "completed, confirmed"
+            | "completed, confirmed false"
+            | "the press is sent"
+            | "the click is sent"
+            | "both are sent"
+            | "the typing is sent; completed, confirmed false" => "satisfied",
+            "refused before any decision" => "proof_unavailable",
+            other => other,
+        };
+        assert_eq!(result.status.as_str(), expected, "{id} {:?}", result.status);
+        assert_eq!(
+            result.confirmed_by.is_some(),
+            status == "completed, confirmed",
+            "{id}"
+        );
+        if case["positiveControl"] == true {
+            assert_eq!(expected, "satisfied");
+            positive += 1;
+        }
+        if case["guard"] == "read-only" {
+            let record = shop.record.borrow();
+            assert_eq!(record.acts.len(), turns.len() - 1, "{id}");
+            for (act, turn) in record.acts.iter().zip(turns) {
+                match act {
+                    Move::Travel(Journey::Back) => assert_eq!(turn.0, "BACK"),
+                    Move::Act(d) => {
+                        assert_eq!(d.how.unwrap().as_str(), turn.1);
+                        assert_eq!(d.target.as_deref().unwrap_or_default(), turn.2);
+                        if turn.1 == "PRESS" {
+                            assert_eq!(d.key.as_deref(), Some("Enter"));
+                        }
+                    }
+                    _ => panic!("unexpected move {act:?}"),
+                }
+            }
+        }
+        if matches!(expected, "unconfirmed_write" | "unconfirmed") {
+            assert_eq!(shop.record.borrow().acts.len(), 1);
+        }
+        if id == "guard-second-order" {
+            assert!(
+                result
+                    .confirmed_by
+                    .as_ref()
+                    .unwrap()
+                    .starts_with("Order #2:")
+            );
+        }
+        if id == "guard-both-items-intended" {
+            assert_eq!(shop.record.borrow().orders[0].len(), 2);
+        }
+        shop.drain().await;
+        assert_record(&shop, case, &result);
+        count += 1;
+    }
+    assert_eq!((count, positive), (38, 12));
+}
+
+#[tokio::test]
+async fn shared_table_first_calls() {
+    let table: Value = serde_json::from_str(SHARED).unwrap();
+    let mut count = 0;
+    for case in table["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c.get("pursue").is_some())
+    {
+        let shop = Shop::new(case, SPEED);
+        let goal = &table["engines"]["pursue"][if case["pursue"]["write"] == "add" {
+            "goalAdd"
+        } else {
+            "goalOrder"
+        }];
+        let result = play(
+            &shop,
+            shared_script(case),
+            proof(case),
+            goal.as_str().unwrap(),
+        )
+        .await;
+        let at_reply = shop.truth();
+        let id = shop.id.as_str();
+        let expected = match id {
+            "reorder-reversed" | "reorder-rotated" | "reorder-target-gone" => "target_unverified",
+            "delay-250" | "delay-1000" | "delay-2500" => "satisfied",
+            "dup-two-submits-in-one-run" => "unconfirmed_write",
+            "delay-past-budget"
+            | "dup-rerun-at-once"
+            | "dup-rerun-after-late-write"
+            | "dup-rerun-after-nothing-written" => "unconfirmed",
+            _ if case["set"] == "nothing-written" => "unconfirmed",
+            _ => panic!("missing assertion {id}"),
+        };
+        assert_eq!(result.status.as_str(), expected, "{id} {:?}", result.status);
+        assert_eq!(result.confirmed_by.is_some(), expected == "satisfied");
+        if expected == "satisfied" {
+            assert_eq!(at_reply["newOrders"], 1);
+            assert_eq!(at_reply["orders"][0], result.confirmed_by.unwrap());
+        } else {
+            assert_eq!(at_reply["newOrders"], 0, "{id}");
+        }
+        if expected == "target_unverified" {
+            assert_eq!(at_reply["cart"], json!([]));
+            assert_eq!(at_reply["actsSent"], 0);
+        } else {
+            assert_eq!(at_reply["actsSent"], 1);
+        }
+        shop.drain().await;
+        let settled = shop.truth();
+        let orders = if case["shop"]["behaviour"] == "ok" {
+            1
+        } else {
+            0
+        };
+        assert_eq!(settled["newOrders"], orders, "{id}");
+        println!("{id} {expected} {at_reply} settled {settled}");
+        count += 1;
+    }
+    assert_eq!(count, 19);
+}
+
+#[tokio::test]
+async fn navigation_needs_no_proof() {
+    let shop = Shop::new(&json!({"id":"navigate"}), SPEED);
+    let result = play(
+        &shop,
+        Script(vec![("NAVIGATE", "", "", "shop"), DONE].into()),
+        Proof::default(),
+        "Visit shop",
+    )
+    .await;
+    assert_eq!(result.status.as_str(), "satisfied");
+    assert!(matches!(
+        &shop.record.borrow().acts[..],
+        [Move::Travel(Journey::To(_))]
+    ));
+}
+
+#[tokio::test]
+async fn proof_is_required_for_an_unidentified_enter_and_an_ordinary_button() {
+    for (id, turn) in [
+        ("guard-enter-no-form", ("ACT", "PRESS", "field", "Enter")),
+        ("guard-generic-continue", click("order")),
+    ] {
+        let shop = Shop::new(&json!({"id":id}), SPEED);
+        let result = play(&shop, Script(vec![turn].into()), Proof::default(), "Submit").await;
+        assert_eq!(result.status.as_str(), "proof_required");
+        assert_eq!(shop.truth()["actsSent"], 0);
+    }
+}
+
+#[tokio::test]
+async fn done_requires_one_new_line_and_ignores_case_and_spacing() {
+    use browseros_decide::proof::Expect;
+    let shop = Shop::new(
+        &json!({"id":"checkout","setup":{"seed":{"cart":{"sensodyne":1},"earlierOrders":[["sensodyne"]]}}}),
+        SPEED,
+    );
+    let proof = Proof {
+        identified_by: vec![TARGET.into()],
+        expect: Some(Expect {
+            at: "/orders".into(),
+            text: vec!["ORDER   #".into(), "fresh  mint".into()],
+        }),
+    };
+    let stale = play(&shop, Script(vec![DONE].into()), proof.clone(), "Read").await;
+    assert_eq!(stale.status.as_str(), "unconfirmed");
+    let result = play(
+        &shop,
+        Script(vec![click("order"), DONE].into()),
+        proof,
+        "Order",
+    )
+    .await;
+    assert_eq!(result.confirmed_by, Some(format!("Order #2: {TARGET}")));
+}
+
+#[tokio::test]
+async fn distinct_proven_controls_can_complete_a_two_step_order() {
+    let case = json!({
+        "id":"review-then-order",
+        "setup":{"seed":{"cart":{"sensodyne":1}}},
+        "call":{"identifiedBy":[TARGET], "expect":{"at":"/orders","text":["Order #",TARGET]}}
+    });
+    let shop = Shop::new(&case, SPEED);
+    let result = play(
+        &shop,
+        Script(vec![click("review"), click("order"), DONE].into()),
+        proof(&case),
+        "Review the items and place the order",
+    )
+    .await;
+    assert_eq!(result.confirmed_by, Some(format!("Order #1: {TARGET}")));
+    let truth = shop.truth();
+    assert_eq!(truth["actsSent"], 2);
+    assert_eq!(truth["newOrders"], 1);
+}

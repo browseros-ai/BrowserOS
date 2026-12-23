@@ -19,6 +19,7 @@ pub mod drive;
 pub mod gate;
 pub mod kind;
 pub mod offer;
+pub mod proof;
 pub mod pursue;
 pub mod questions;
 pub mod relevance;

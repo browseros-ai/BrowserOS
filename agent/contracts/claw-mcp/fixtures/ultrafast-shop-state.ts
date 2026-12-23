@@ -16,6 +16,8 @@ const BEHAVIOURS = [
   'toast_only',
   'sign_in',
   'stale_other',
+  'stale_same',
+  'toast_names_item',
   'stall',
 ] as const
 

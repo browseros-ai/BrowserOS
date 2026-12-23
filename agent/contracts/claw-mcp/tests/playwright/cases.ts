@@ -50,6 +50,7 @@ import { neoRunCases } from './cases-neo-run'
 import { overlayCases } from './cases-overlay'
 import { playwrightRunCases } from './cases-playwright-run'
 import { pursueInputCases } from './cases-pursue'
+import { pursueWriteCases } from './cases-pursue-writes'
 import { resaveCases } from './cases-skill-resave'
 import { skillCases } from './cases-skills'
 import { transportCases } from './cases-transport'
@@ -72,5 +73,6 @@ export const contractCases: ContractCase[] = [
   ...playwrightRunCases,
   ...desktopCases,
   ...pursueInputCases,
+  ...pursueWriteCases,
   ...coverageCases,
 ]

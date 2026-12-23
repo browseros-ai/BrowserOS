@@ -48,6 +48,8 @@ const SKILL_PURSUE_SECTION: &str = "## Tool choice with ultrafast: pick by the p
 2. **You already have a url that shows the data**, or you are extracting across many known pages: use Playwright in `run` straight away.
 3. **A saved skill**: try its flow before its steps with `return await neo.runSkill({ name, inputs })`.
 
+Without proof, Pursue follows ordinary links, submits GET forms, scrolls, types and opens declared disclosures. Expect a hand-back at other buttons. For a change, include `identifiedBy` with one string per intended item and `expect: { at, text }` with a same-origin record page and text to match on one new line. Check `confirmed` and `confirmedBy`. After `unconfirmed`, `unconfirmed_write` or `write_unresolved`, look for the result yourself. Use `afterCheck: true` only if it is missing. An `already_present` result means the earlier write landed.
+
 Read the reply before the page, as \"When work comes back to you\" says. After a hand back, finish that task in `run`; a new task from `neo.createTask` offers Pursue again. If the page draws what you need on a canvas, read it with a screenshot.
 
 If a method is missing from the `run` description, skip its line.

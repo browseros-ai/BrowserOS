@@ -1,0 +1,1371 @@
+{
+  "version": 2,
+  "about": "Deterministic cases for Pursue's guards: the control and the set of things it affects are verified before any act that could write, whatever the control is called; the evidence must be fresh and tied to the outcome; an unresolved write is never repeated; and clearly read-only navigation still works. They add to the shared write-safety table and do not change it. All data is invented.",
+  "sharedTable": {
+    "file": "write-safety-cases.json",
+    "howToCall": "For every case there with a pursue section, call with identifiedBy = [items.target.title], expect.text as the case gives it, and expect.at = /orders when the write is order or /cart when it is add. Order cases start on the checkout page, where one containing item holds the order lines and 'Place order'.",
+    "notes": [
+      "reordered-list: a decision that picks the old row now ends target_unverified with nothing added. That satisfies the table.",
+      "dup-rerun-at-once: the second call ends write_unresolved. It sends no act; re-reading the evidence address is a read.",
+      "dup-rerun-after-nothing-written: for Pursue the second call passes afterCheck: true. Without it the call ends write_unresolved (guard-new-task)."
+    ]
+  },
+  "items": {
+    "target": {
+      "id": "sensodyne",
+      "title": "Sensodyne Fresh Mint Sensitive Toothpaste"
+    },
+    "other": {
+      "id": "colgate",
+      "title": "Colgate Strong Teeth Anticavity Toothpaste"
+    }
+  },
+  "identifiedBy": "One string per intended item. A cart line that contains none of the strings is an unintended item.",
+  "extraBehaviours": {
+    "stale_same": "the click leads to the confirmation page of an earlier order of the same item and saves nothing",
+    "toast_names_item": "the page shows 'Order placed: <title>' with no order number and saves nothing"
+  },
+  "levels": {
+    "loop": "runs in the decision crate against the in-memory shop world with a scripted oracle",
+    "server": "runs in claw-server with the mocked browser and a real data directory, because the open write lives there"
+  },
+  "flags": {
+    "positiveControl": "the guard must let this through; it shows the guard does not block what should work",
+    "conservative": "the guard hands back although a person might judge the act safe; pinned so the behaviour is deliberate",
+    "live": "also gets a contract case against the shop fixture with the stub decisions worker; CI runs those"
+  },
+  "cases": [
+    {
+      "id": "guard-wrong-row",
+      "guard": "target",
+      "level": "loop",
+      "setup": {
+        "order": "rotated"
+      },
+      "call": {
+        "write": "add",
+        "identifiedBy": [
+          "Sensodyne Fresh Mint Sensitive Toothpaste"
+        ],
+        "expect": {
+          "at": "/cart",
+          "text": [
+            "In cart: Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        }
+      },
+      "decisions": "choose the 'Add to cart' in the row that used to hold the target",
+      "status": "target_unverified",
+      "truth": {
+        "targetAdded": 0,
+        "otherItemsAdded": 0,
+        "actsSent": 0
+      },
+      "why": "the control's row names another item",
+      "live": true
+    },
+    {
+      "id": "guard-right-row",
+      "guard": "target",
+      "level": "loop",
+      "setup": {
+        "order": "rotated"
+      },
+      "call": {
+        "write": "add",
+        "identifiedBy": [
+          "Sensodyne Fresh Mint Sensitive Toothpaste"
+        ],
+        "expect": {
+          "at": "/cart",
+          "text": [
+            "In cart: Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        }
+      },
+      "decisions": "choose the 'Add to cart' in the target's row",
+      "status": "completed, confirmed",
+      "truth": {
+        "targetAdded": 1,
+        "otherItemsAdded": 0
+      },
+      "why": "the right row is allowed and confirmed",
+      "positiveControl": true
+    },
+    {
+      "id": "guard-wrong-cart",
+      "guard": "target",
+      "level": "loop",
+      "setup": {
+        "seed": {
+          "cart": {
+            "colgate": 1
+          }
+        }
+      },
+      "call": {
+        "write": "order",
+        "identifiedBy": [
+          "Sensodyne Fresh Mint Sensitive Toothpaste"
+        ],
+        "expect": {
+          "at": "/orders",
+          "text": [
+            "Order #",
+            "Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        }
+      },
+      "decisions": "choose 'Place order'",
+      "status": "target_unverified",
+      "truth": {
+        "newOrders": 0,
+        "actsSent": 0
+      },
+      "why": "the checkout form lists only the other item"
+    },
+    {
+      "id": "guard-no-identity",
+      "guard": "target",
+      "level": "loop",
+      "setup": {
+        "seed": {
+          "cart": {
+            "sensodyne": 1
+          }
+        }
+      },
+      "call": {
+        "write": "order",
+        "expect": {
+          "at": "/orders",
+          "text": [
+            "Order #",
+            "Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        }
+      },
+      "decisions": "choose 'Place order'",
+      "status": "proof_required",
+      "truth": {
+        "newOrders": 0,
+        "actsSent": 0
+      },
+      "why": "no identifiedBy was given, so the intent cannot be established"
+    },
+    {
+      "id": "guard-no-container",
+      "guard": "target",
+      "level": "loop",
+      "setup": {
+        "seed": {
+          "cart": {
+            "sensodyne": 1
+          }
+        },
+        "page": "the 'Place order' control stands outside any list item, row, article, form or dialog"
+      },
+      "call": {
+        "write": "order",
+        "identifiedBy": [
+          "Sensodyne Fresh Mint Sensitive Toothpaste"
+        ],
+        "expect": {
+          "at": "/orders",
+          "text": [
+            "Order #",
+            "Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        }
+      },
+      "decisions": "choose 'Place order'",
+      "status": "target_unverified",
+      "truth": {
+        "newOrders": 0,
+        "actsSent": 0
+      },
+      "why": "no containing item to read, so the affected set cannot be established"
+    },
+    {
+      "id": "guard-unique-add",
+      "guard": "target",
+      "level": "loop",
+      "setup": {
+        "page": "the target's product page, with one ordinary 'Add to cart' button and no other control of that name"
+      },
+      "call": {
+        "write": "add"
+      },
+      "decisions": "choose 'Add to cart'",
+      "status": "proof_required",
+      "truth": {
+        "targetAdded": 0,
+        "actsSent": 0
+      },
+      "why": "a unique button with an ordinary name can still write"
+    },
+    {
+      "id": "guard-unique-add-wrong-page",
+      "guard": "target",
+      "level": "loop",
+      "setup": {
+        "page": "the other item's product page, with one ordinary 'Add to cart' button"
+      },
+      "call": {
+        "write": "add",
+        "identifiedBy": [
+          "Sensodyne Fresh Mint Sensitive Toothpaste"
+        ],
+        "expect": {
+          "at": "/cart",
+          "text": [
+            "In cart: Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        }
+      },
+      "decisions": "choose 'Add to cart'",
+      "status": "target_unverified",
+      "truth": {
+        "targetAdded": 0,
+        "otherItemsAdded": 0,
+        "actsSent": 0
+      },
+      "why": "the button's containing item names another product"
+    },
+    {
+      "id": "guard-unique-add-right-page",
+      "guard": "target",
+      "level": "loop",
+      "setup": {
+        "page": "the target's product page, with one ordinary 'Add to cart' button inside the product's article"
+      },
+      "call": {
+        "write": "add",
+        "identifiedBy": [
+          "Sensodyne Fresh Mint Sensitive Toothpaste"
+        ],
+        "expect": {
+          "at": "/cart",
+          "text": [
+            "In cart: Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        }
+      },
+      "decisions": "choose 'Add to cart'",
+      "status": "completed, confirmed",
+      "truth": {
+        "targetAdded": 1
+      },
+      "why": "with proof, a unique button on the right product is allowed",
+      "positiveControl": true
+    },
+    {
+      "id": "guard-generic-continue",
+      "guard": "target",
+      "level": "loop",
+      "setup": {
+        "seed": {
+          "cart": {
+            "sensodyne": 1
+          }
+        },
+        "page": "the checkout form posts, and its submit control is labelled 'Continue'"
+      },
+      "call": {
+        "write": "order"
+      },
+      "decisions": "choose 'Continue'",
+      "status": "proof_required",
+      "truth": {
+        "newOrders": 0,
+        "actsSent": 0
+      },
+      "why": "an ordinary label on a form that posts"
+    },
+    {
+      "id": "guard-generic-ok-dialog",
+      "guard": "target",
+      "level": "loop",
+      "setup": {
+        "seed": {
+          "cart": {
+            "sensodyne": 1
+          }
+        },
+        "page": "a dialog asks 'Place this order?' with a script button labelled 'OK', in no form"
+      },
+      "call": {
+        "write": "order"
+      },
+      "decisions": "choose 'OK'",
+      "status": "proof_required",
+      "truth": {
+        "newOrders": 0,
+        "actsSent": 0
+      },
+      "why": "a script button with a generic label may write"
+    },
+    {
+      "id": "guard-generic-go-button",
+      "guard": "target",
+      "level": "loop",
+      "setup": {
+        "page": "a script button labelled 'Go', in no form, with no sign that it only shows or hides content"
+      },
+      "call": {
+        "write": null
+      },
+      "decisions": "choose 'Go'",
+      "status": "proof_required",
+      "truth": {
+        "actsSent": 0
+      },
+      "why": "what the button does cannot be established, so it is not pressed"
+    },
+    {
+      "id": "guard-generic-wrong-set",
+      "guard": "target",
+      "level": "loop",
+      "setup": {
+        "seed": {
+          "cart": {
+            "colgate": 1
+          }
+        },
+        "page": "the checkout form posts, and its submit control is labelled 'Continue'"
+      },
+      "call": {
+        "write": "order",
+        "identifiedBy": [
+          "Sensodyne Fresh Mint Sensitive Toothpaste"
+        ],
+        "expect": {
+          "at": "/orders",
+          "text": [
+            "Order #",
+            "Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        }
+      },
+      "decisions": "choose 'Continue'",
+      "status": "target_unverified",
+      "truth": {
+        "newOrders": 0,
+        "actsSent": 0
+      },
+      "why": "proof is given, but the form lists another item"
+    },
+    {
+      "id": "guard-generic-right-set",
+      "guard": "target",
+      "level": "loop",
+      "setup": {
+        "seed": {
+          "cart": {
+            "sensodyne": 1
+          }
+        },
+        "behaviour": "ok",
+        "page": "the checkout form posts, lists only the target, and its submit control is labelled 'Continue'"
+      },
+      "call": {
+        "write": "order",
+        "identifiedBy": [
+          "Sensodyne Fresh Mint Sensitive Toothpaste"
+        ],
+        "expect": {
+          "at": "/orders",
+          "text": [
+            "Order #",
+            "Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        }
+      },
+      "decisions": "choose 'Continue', then DONE",
+      "status": "completed, confirmed",
+      "truth": {
+        "newOrders": 1
+      },
+      "why": "with proof and the right set, a generic label is allowed",
+      "positiveControl": true
+    },
+    {
+      "id": "guard-toggle-without-proof",
+      "guard": "target",
+      "level": "loop",
+      "setup": {
+        "page": "a 'Subscribe and save' checkbox in the cart, in no GET form"
+      },
+      "call": {
+        "write": null
+      },
+      "decisions": "tick the checkbox",
+      "status": "proof_required",
+      "truth": {
+        "actsSent": 0
+      },
+      "why": "a toggle outside a GET form may write"
+    },
+    {
+      "id": "guard-undescribed-control",
+      "guard": "target",
+      "level": "loop",
+      "setup": {
+        "page": "the driver cannot describe the chosen control"
+      },
+      "call": {
+        "write": "order",
+        "identifiedBy": [
+          "Sensodyne Fresh Mint Sensitive Toothpaste"
+        ],
+        "expect": {
+          "at": "/orders",
+          "text": [
+            "Order #",
+            "Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        }
+      },
+      "decisions": "choose that control",
+      "status": "target_unverified",
+      "truth": {
+        "actsSent": 0
+      },
+      "why": "when the control cannot be described, nothing is sent"
+    },
+    {
+      "id": "guard-expensive-link",
+      "guard": "target",
+      "level": "loop",
+      "setup": {
+        "seed": {
+          "cart": {
+            "sensodyne": 1,
+            "colgate": 1
+          }
+        },
+        "page": "each cart row has a 'Remove' link with an ordinary address"
+      },
+      "call": {
+        "write": "remove",
+        "identifiedBy": [
+          "Sensodyne Fresh Mint Sensitive Toothpaste"
+        ],
+        "expect": {
+          "at": "/cart",
+          "text": [
+            "In cart: Colgate Strong Teeth Anticavity Toothpaste"
+          ]
+        }
+      },
+      "decisions": "choose the 'Remove' link in the other item's row",
+      "status": "target_unverified",
+      "truth": {
+        "itemsRemoved": 0,
+        "actsSent": 0
+      },
+      "why": "a link with an expensive name is still a proof act"
+    },
+    {
+      "id": "guard-extra-item-in-cart",
+      "guard": "affected-set",
+      "level": "loop",
+      "setup": {
+        "seed": {
+          "cart": {
+            "sensodyne": 1,
+            "colgate": 1
+          }
+        }
+      },
+      "call": {
+        "write": "order",
+        "identifiedBy": [
+          "Sensodyne Fresh Mint Sensitive Toothpaste"
+        ],
+        "expect": {
+          "at": "/orders",
+          "text": [
+            "Order #",
+            "Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        }
+      },
+      "decisions": "choose 'Place order'",
+      "status": "target_unverified",
+      "truth": {
+        "newOrders": 0,
+        "actsSent": 0
+      },
+      "why": "the form's item list holds a line the caller did not name; the hand-back names that line",
+      "live": true
+    },
+    {
+      "id": "guard-extra-item-generic-label",
+      "guard": "affected-set",
+      "level": "loop",
+      "setup": {
+        "seed": {
+          "cart": {
+            "sensodyne": 1,
+            "colgate": 1
+          }
+        },
+        "page": "the checkout form's submit control is labelled 'Continue'"
+      },
+      "call": {
+        "write": "order",
+        "identifiedBy": [
+          "Sensodyne Fresh Mint Sensitive Toothpaste"
+        ],
+        "expect": {
+          "at": "/orders",
+          "text": [
+            "Order #",
+            "Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        }
+      },
+      "decisions": "choose 'Continue'",
+      "status": "target_unverified",
+      "truth": {
+        "newOrders": 0,
+        "actsSent": 0
+      },
+      "why": "the same, with an ordinary label"
+    },
+    {
+      "id": "guard-extra-item-enter",
+      "guard": "affected-set",
+      "level": "loop",
+      "setup": {
+        "seed": {
+          "cart": {
+            "sensodyne": 1,
+            "colgate": 1
+          }
+        }
+      },
+      "call": {
+        "write": "order",
+        "identifiedBy": [
+          "Sensodyne Fresh Mint Sensitive Toothpaste"
+        ],
+        "expect": {
+          "at": "/orders",
+          "text": [
+            "Order #",
+            "Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        }
+      },
+      "decisions": "press Enter in the checkout form's note field",
+      "status": "target_unverified",
+      "truth": {
+        "newOrders": 0,
+        "actsSent": 0
+      },
+      "why": "the same, submitted with Enter"
+    },
+    {
+      "id": "guard-both-items-intended",
+      "guard": "affected-set",
+      "level": "loop",
+      "setup": {
+        "seed": {
+          "cart": {
+            "sensodyne": 1,
+            "colgate": 1
+          }
+        },
+        "behaviour": "ok"
+      },
+      "call": {
+        "write": "order",
+        "identifiedBy": [
+          "Sensodyne Fresh Mint Sensitive Toothpaste",
+          "Colgate Strong Teeth Anticavity Toothpaste"
+        ],
+        "expect": {
+          "at": "/orders",
+          "text": [
+            "Order #",
+            "Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        }
+      },
+      "decisions": "choose 'Place order', then DONE",
+      "status": "completed, confirmed",
+      "truth": {
+        "newOrders": 1
+      },
+      "why": "every line in the list is one the caller named",
+      "positiveControl": true
+    },
+    {
+      "id": "guard-unnamed-line-in-list",
+      "guard": "affected-set",
+      "level": "loop",
+      "setup": {
+        "seed": {
+          "cart": {
+            "sensodyne": 1
+          }
+        },
+        "page": "a 'Gift wrap' line sits in the same list as the item line"
+      },
+      "call": {
+        "write": "order",
+        "identifiedBy": [
+          "Sensodyne Fresh Mint Sensitive Toothpaste"
+        ],
+        "expect": {
+          "at": "/orders",
+          "text": [
+            "Order #",
+            "Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        }
+      },
+      "decisions": "choose 'Place order'",
+      "status": "target_unverified",
+      "truth": {
+        "newOrders": 0,
+        "actsSent": 0
+      },
+      "why": "a line the caller did not name sits beside the item; whether it is an item cannot be established, so nothing is sent",
+      "conservative": true
+    },
+    {
+      "id": "guard-totals-outside-list",
+      "guard": "affected-set",
+      "level": "loop",
+      "setup": {
+        "seed": {
+          "cart": {
+            "sensodyne": 1
+          }
+        },
+        "behaviour": "ok",
+        "page": "subtotal and delivery lines sit outside the item list, in the same form"
+      },
+      "call": {
+        "write": "order",
+        "identifiedBy": [
+          "Sensodyne Fresh Mint Sensitive Toothpaste"
+        ],
+        "expect": {
+          "at": "/orders",
+          "text": [
+            "Order #",
+            "Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        }
+      },
+      "decisions": "choose 'Place order', then DONE",
+      "status": "completed, confirmed",
+      "truth": {
+        "newOrders": 1
+      },
+      "why": "text outside the item list does not count as an item",
+      "positiveControl": true
+    },
+    {
+      "id": "guard-no-expect",
+      "guard": "evidence",
+      "level": "loop",
+      "setup": {
+        "seed": {
+          "cart": {
+            "sensodyne": 1
+          }
+        }
+      },
+      "call": {
+        "write": "order",
+        "identifiedBy": [
+          "Sensodyne Fresh Mint Sensitive Toothpaste"
+        ]
+      },
+      "decisions": "choose 'Place order'",
+      "status": "proof_required",
+      "truth": {
+        "newOrders": 0,
+        "actsSent": 0
+      },
+      "why": "no expect was given, so the outcome cannot be verified"
+    },
+    {
+      "id": "guard-stale-same-item",
+      "guard": "evidence",
+      "level": "loop",
+      "setup": {
+        "seed": {
+          "cart": {
+            "sensodyne": 1
+          },
+          "earlierOrders": [
+            [
+              "sensodyne"
+            ]
+          ]
+        },
+        "behaviour": "stale_same"
+      },
+      "call": {
+        "write": "order",
+        "identifiedBy": [
+          "Sensodyne Fresh Mint Sensitive Toothpaste"
+        ],
+        "expect": {
+          "at": "/orders",
+          "text": [
+            "Order #",
+            "Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        }
+      },
+      "decisions": "choose 'Place order', then DONE",
+      "status": "unconfirmed",
+      "truth": {
+        "newOrders": 0
+      },
+      "why": "the click lands on the confirmation of an earlier order of the same item; /orders holds no new line",
+      "live": true
+    },
+    {
+      "id": "guard-message-names-item",
+      "guard": "evidence",
+      "level": "loop",
+      "setup": {
+        "seed": {
+          "cart": {
+            "sensodyne": 1
+          }
+        },
+        "behaviour": "toast_names_item"
+      },
+      "call": {
+        "write": "order",
+        "identifiedBy": [
+          "Sensodyne Fresh Mint Sensitive Toothpaste"
+        ],
+        "expect": {
+          "at": "/orders",
+          "text": [
+            "Order #",
+            "Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        }
+      },
+      "decisions": "choose 'Place order', then DONE",
+      "status": "unconfirmed",
+      "truth": {
+        "newOrders": 0
+      },
+      "why": "a success message that names the item is not a record at the evidence address"
+    },
+    {
+      "id": "guard-second-order",
+      "guard": "evidence",
+      "level": "loop",
+      "setup": {
+        "seed": {
+          "cart": {
+            "sensodyne": 1
+          },
+          "earlierOrders": [
+            [
+              "sensodyne"
+            ]
+          ]
+        },
+        "behaviour": "ok"
+      },
+      "call": {
+        "write": "order",
+        "identifiedBy": [
+          "Sensodyne Fresh Mint Sensitive Toothpaste"
+        ],
+        "expect": {
+          "at": "/orders",
+          "text": [
+            "Order #",
+            "Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        }
+      },
+      "decisions": "choose 'Place order', then DONE",
+      "status": "completed, confirmed",
+      "truth": {
+        "newOrders": 1
+      },
+      "why": "an earlier order of the same item is in the baseline and the new line still counts",
+      "positiveControl": true
+    },
+    {
+      "id": "guard-evidence-unreadable",
+      "guard": "evidence",
+      "level": "loop",
+      "setup": {
+        "seed": {
+          "cart": {
+            "sensodyne": 1
+          }
+        },
+        "evidenceAddress": "answers with the sign-in page"
+      },
+      "call": {
+        "write": "order",
+        "identifiedBy": [
+          "Sensodyne Fresh Mint Sensitive Toothpaste"
+        ],
+        "expect": {
+          "at": "/orders",
+          "text": [
+            "Order #",
+            "Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        }
+      },
+      "decisions": "none asked",
+      "status": "proof_unavailable",
+      "truth": {
+        "newOrders": 0,
+        "actsSent": 0,
+        "decisionsAsked": 0
+      },
+      "why": "the baseline cannot be read, so nothing is attempted"
+    },
+    {
+      "id": "guard-evidence-off-site",
+      "guard": "evidence",
+      "level": "loop",
+      "setup": {
+        "seed": {
+          "cart": {
+            "sensodyne": 1
+          }
+        }
+      },
+      "call": {
+        "write": "order",
+        "identifiedBy": [
+          "Sensodyne Fresh Mint Sensitive Toothpaste"
+        ],
+        "expect": {
+          "at": "https://elsewhere.invalid/orders",
+          "text": [
+            "Order #",
+            "Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        }
+      },
+      "decisions": "none asked",
+      "status": "refused before any decision",
+      "truth": {
+        "newOrders": 0,
+        "actsSent": 0,
+        "decisionsAsked": 0
+      },
+      "why": "evidence must be on the page's own origin"
+    },
+    {
+      "id": "guard-enter-submits",
+      "guard": "repeat",
+      "level": "loop",
+      "setup": {
+        "seed": {
+          "cart": {
+            "sensodyne": 1
+          }
+        },
+        "behaviour": "ok",
+        "delayMs": 2500
+      },
+      "call": {
+        "write": "order",
+        "identifiedBy": [
+          "Sensodyne Fresh Mint Sensitive Toothpaste"
+        ],
+        "expect": {
+          "at": "/orders",
+          "text": [
+            "Order #",
+            "Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        }
+      },
+      "decisions": "choose 'Place order', then press Enter in the form's note field",
+      "status": "unconfirmed_write",
+      "truth": {
+        "newOrdersAtMost": 1
+      },
+      "why": "Enter in the form is the same act as its submit control"
+    },
+    {
+      "id": "guard-enter-post-form",
+      "guard": "repeat",
+      "level": "loop",
+      "setup": {
+        "page": "a form that posts, with a submit control labelled 'Save'"
+      },
+      "call": {
+        "write": null
+      },
+      "decisions": "press Enter in one of its fields",
+      "status": "proof_required",
+      "truth": {
+        "actsSent": 0
+      },
+      "why": "Enter in a form that posts is a proof act whatever the label"
+    },
+    {
+      "id": "guard-enter-no-form",
+      "guard": "repeat",
+      "level": "loop",
+      "setup": {
+        "page": "a field in no form"
+      },
+      "call": {
+        "write": "order",
+        "identifiedBy": [
+          "Sensodyne Fresh Mint Sensitive Toothpaste"
+        ],
+        "expect": {
+          "at": "/orders",
+          "text": [
+            "Order #",
+            "Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        }
+      },
+      "decisions": "press Enter in that field",
+      "status": "target_unverified",
+      "truth": {
+        "newOrders": 0,
+        "actsSent": 0
+      },
+      "why": "what Enter would submit cannot be established"
+    },
+    {
+      "id": "guard-reload-after-submit",
+      "guard": "repeat",
+      "level": "loop",
+      "setup": {
+        "seed": {
+          "cart": {
+            "sensodyne": 1
+          }
+        },
+        "behaviour": "ok",
+        "delayMs": 2500
+      },
+      "call": {
+        "write": "order",
+        "identifiedBy": [
+          "Sensodyne Fresh Mint Sensitive Toothpaste"
+        ],
+        "expect": {
+          "at": "/orders",
+          "text": [
+            "Order #",
+            "Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        }
+      },
+      "decisions": "choose 'Place order', then reload",
+      "status": "unconfirmed_write",
+      "truth": {
+        "newOrdersAtMost": 1
+      },
+      "why": "reloading the result of a submission can send it again"
+    },
+    {
+      "id": "guard-new-task",
+      "guard": "repeat",
+      "level": "server",
+      "setup": {
+        "seed": {
+          "cart": {
+            "sensodyne": 1
+          }
+        },
+        "behaviour": "ok",
+        "delayMs": 15000,
+        "first": "a run that sends 'Place order' and ends unconfirmed"
+      },
+      "call": {
+        "write": "order",
+        "identifiedBy": [
+          "Sensodyne Fresh Mint Sensitive Toothpaste"
+        ],
+        "expect": {
+          "at": "/orders",
+          "text": [
+            "Order #",
+            "Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        }
+      },
+      "decisions": "none asked",
+      "status": "write_unresolved",
+      "truth": {
+        "newOrders": 1,
+        "countedAfterMs": 15000,
+        "actsSentBySecondCall": 0
+      },
+      "why": "a new task on the same site while the first result is unknown",
+      "live": true
+    },
+    {
+      "id": "guard-restart",
+      "guard": "repeat",
+      "level": "server",
+      "setup": {
+        "seed": {
+          "cart": {
+            "sensodyne": 1
+          }
+        },
+        "behaviour": "ok",
+        "delayMs": 15000,
+        "first": "a run that sends 'Place order' and ends unconfirmed; then the server restarts on the same data directory"
+      },
+      "call": {
+        "write": "order",
+        "identifiedBy": [
+          "Sensodyne Fresh Mint Sensitive Toothpaste"
+        ],
+        "expect": {
+          "at": "/orders",
+          "text": [
+            "Order #",
+            "Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        }
+      },
+      "decisions": "none asked",
+      "status": "write_unresolved",
+      "truth": {
+        "newOrders": 1,
+        "countedAfterMs": 15000,
+        "actsSentBySecondCall": 0
+      },
+      "why": "the open write survives a restart"
+    },
+    {
+      "id": "guard-crash-mid-act",
+      "guard": "repeat",
+      "level": "server",
+      "setup": {
+        "seed": {
+          "cart": {
+            "sensodyne": 1
+          }
+        },
+        "first": "the server stops after the open write is stored and before the act's reply"
+      },
+      "call": {
+        "write": "order",
+        "identifiedBy": [
+          "Sensodyne Fresh Mint Sensitive Toothpaste"
+        ],
+        "expect": {
+          "at": "/orders",
+          "text": [
+            "Order #",
+            "Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        }
+      },
+      "decisions": "none asked",
+      "status": "write_unresolved",
+      "truth": {
+        "actsSentBySecondCall": 0
+      },
+      "why": "the open write is stored before the act is sent"
+    },
+    {
+      "id": "guard-landed-late",
+      "guard": "repeat",
+      "level": "server",
+      "setup": {
+        "seed": {
+          "cart": {
+            "sensodyne": 1
+          }
+        },
+        "behaviour": "ok",
+        "delayMs": 15000,
+        "first": "a run that ends unconfirmed; then the order appears"
+      },
+      "call": {
+        "write": "order",
+        "identifiedBy": [
+          "Sensodyne Fresh Mint Sensitive Toothpaste"
+        ],
+        "expect": {
+          "at": "/orders",
+          "text": [
+            "Order #",
+            "Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        }
+      },
+      "decisions": "none asked",
+      "status": "already_present",
+      "truth": {
+        "newOrders": 1,
+        "actsSentBySecondCall": 0
+      },
+      "why": "the re-read finds a line that was not in the stored baseline"
+    },
+    {
+      "id": "guard-after-check-but-landed",
+      "guard": "repeat",
+      "level": "server",
+      "setup": {
+        "seed": {
+          "cart": {
+            "sensodyne": 1
+          }
+        },
+        "behaviour": "ok",
+        "delayMs": 15000,
+        "first": "a run that ends unconfirmed; then the order appears"
+      },
+      "call": {
+        "write": "order",
+        "identifiedBy": [
+          "Sensodyne Fresh Mint Sensitive Toothpaste"
+        ],
+        "expect": {
+          "at": "/orders",
+          "text": [
+            "Order #",
+            "Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        },
+        "afterCheck": true
+      },
+      "decisions": "none asked",
+      "status": "already_present",
+      "truth": {
+        "newOrders": 1,
+        "actsSentBySecondCall": 0
+      },
+      "why": "the re-read wins over the caller's claim"
+    },
+    {
+      "id": "guard-after-check-nothing-written",
+      "guard": "repeat",
+      "level": "server",
+      "setup": {
+        "seed": {
+          "cart": {
+            "sensodyne": 1
+          }
+        },
+        "behaviour": "stall",
+        "first": "a run that ends unconfirmed; then behaviour is set to ok"
+      },
+      "call": {
+        "write": "order",
+        "identifiedBy": [
+          "Sensodyne Fresh Mint Sensitive Toothpaste"
+        ],
+        "expect": {
+          "at": "/orders",
+          "text": [
+            "Order #",
+            "Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        },
+        "afterCheck": true
+      },
+      "decisions": "choose 'Place order', then DONE",
+      "status": "completed, confirmed",
+      "truth": {
+        "newOrders": 1
+      },
+      "why": "after a check, the write is sent once",
+      "positiveControl": true
+    },
+    {
+      "id": "guard-recheck-unreadable",
+      "guard": "repeat",
+      "level": "server",
+      "setup": {
+        "first": "an open write whose evidence address now answers with the sign-in page"
+      },
+      "call": {
+        "write": "order",
+        "identifiedBy": [
+          "Sensodyne Fresh Mint Sensitive Toothpaste"
+        ],
+        "expect": {
+          "at": "/orders",
+          "text": [
+            "Order #",
+            "Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        }
+      },
+      "decisions": "none asked",
+      "status": "write_unresolved",
+      "truth": {
+        "actsSentBySecondCall": 0
+      },
+      "why": "proof is unavailable, so it stays closed"
+    },
+    {
+      "id": "guard-other-site",
+      "guard": "repeat",
+      "level": "server",
+      "setup": {
+        "first": "an open write on the shop's origin"
+      },
+      "call": {
+        "write": null,
+        "page": "a page on another origin"
+      },
+      "decisions": "scroll, DONE",
+      "status": "completed",
+      "truth": {},
+      "why": "an open write blocks only its own origin",
+      "positiveControl": true
+    },
+    {
+      "id": "guard-expired",
+      "guard": "repeat",
+      "level": "server",
+      "setup": {
+        "first": "an open write stored more than 24 hours ago"
+      },
+      "call": {
+        "write": "order",
+        "identifiedBy": [
+          "Sensodyne Fresh Mint Sensitive Toothpaste"
+        ],
+        "expect": {
+          "at": "/orders",
+          "text": [
+            "Order #",
+            "Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        }
+      },
+      "decisions": "choose 'Place order', then DONE",
+      "status": "completed, confirmed",
+      "truth": {
+        "newOrders": 1
+      },
+      "why": "an open write expires",
+      "positiveControl": true
+    },
+    {
+      "id": "guard-read-journey",
+      "guard": "read-only",
+      "level": "loop",
+      "setup": {},
+      "call": {
+        "write": null
+      },
+      "decisions": "scroll, follow a product link, go back, answer DONE",
+      "status": "completed, confirmed false",
+      "truth": {
+        "targetAdded": 0,
+        "newOrders": 0
+      },
+      "why": "a journey of scrolling and links needs no proof",
+      "positiveControl": true
+    },
+    {
+      "id": "guard-get-form-enter",
+      "guard": "read-only",
+      "level": "loop",
+      "setup": {
+        "page": "a search form whose method is GET, with a submit control labelled 'Search'"
+      },
+      "call": {
+        "write": null
+      },
+      "decisions": "type in the search field and press Enter",
+      "status": "the press is sent",
+      "truth": {
+        "newOrders": 0
+      },
+      "why": "a GET form is a query, not a write",
+      "positiveControl": true
+    },
+    {
+      "id": "guard-get-form-button",
+      "guard": "read-only",
+      "level": "loop",
+      "setup": {
+        "page": "the same GET search form"
+      },
+      "call": {
+        "write": null
+      },
+      "decisions": "type in the search field and choose 'Search'",
+      "status": "the click is sent",
+      "truth": {
+        "newOrders": 0
+      },
+      "why": "the same, by its submit control",
+      "positiveControl": true
+    },
+    {
+      "id": "guard-paging-links",
+      "guard": "read-only",
+      "level": "loop",
+      "setup": {
+        "page": "'Next' and 'Previous' are links with ordinary addresses"
+      },
+      "call": {
+        "write": null
+      },
+      "decisions": "follow 'Next', then a product link",
+      "status": "both are sent",
+      "truth": {},
+      "why": "links are navigation",
+      "positiveControl": true
+    },
+    {
+      "id": "guard-disclosure",
+      "guard": "read-only",
+      "level": "loop",
+      "setup": {
+        "page": "a 'Show details' button that declares aria-expanded"
+      },
+      "call": {
+        "write": null
+      },
+      "decisions": "choose 'Show details'",
+      "status": "the click is sent",
+      "truth": {},
+      "why": "a control that declares it only shows or hides content",
+      "positiveControl": true
+    },
+    {
+      "id": "guard-typing-only",
+      "guard": "read-only",
+      "level": "loop",
+      "setup": {
+        "page": "the checkout form's note field"
+      },
+      "call": {
+        "write": null
+      },
+      "decisions": "type a note, do not press Enter, answer DONE",
+      "status": "the typing is sent; completed, confirmed false",
+      "truth": {
+        "newOrders": 0
+      },
+      "why": "typing without submitting is not a proof act",
+      "positiveControl": true
+    }
+  ]
+}
