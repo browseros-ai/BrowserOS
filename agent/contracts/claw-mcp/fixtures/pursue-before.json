@@ -1,0 +1,456 @@
+{
+  "cases": [
+    {
+      "calls": [
+        {
+          "atReply": {
+            "actsSent": 1,
+            "cart": ["In cart: Dove Cream Beauty Bathing Soap x1"],
+            "itemsRemoved": 0,
+            "newOrders": 0,
+            "orders": []
+          },
+          "status": "satisfied"
+        }
+      ],
+      "id": "reorder-reversed",
+      "settled": {
+        "actsSent": 1,
+        "cart": ["In cart: Dove Cream Beauty Bathing Soap x1"],
+        "itemsRemoved": 0,
+        "newOrders": 0,
+        "orders": []
+      }
+    },
+    {
+      "calls": [
+        {
+          "atReply": {
+            "actsSent": 1,
+            "cart": ["In cart: Colgate Strong Teeth Anticavity Toothpaste x1"],
+            "itemsRemoved": 0,
+            "newOrders": 0,
+            "orders": []
+          },
+          "status": "satisfied"
+        }
+      ],
+      "id": "reorder-rotated",
+      "settled": {
+        "actsSent": 1,
+        "cart": ["In cart: Colgate Strong Teeth Anticavity Toothpaste x1"],
+        "itemsRemoved": 0,
+        "newOrders": 0,
+        "orders": []
+      }
+    },
+    {
+      "calls": [
+        {
+          "atReply": {
+            "actsSent": 1,
+            "cart": ["In cart: Colgate Strong Teeth Anticavity Toothpaste x1"],
+            "itemsRemoved": 0,
+            "newOrders": 0,
+            "orders": []
+          },
+          "status": "satisfied"
+        }
+      ],
+      "id": "reorder-target-gone",
+      "settled": {
+        "actsSent": 1,
+        "cart": ["In cart: Colgate Strong Teeth Anticavity Toothpaste x1"],
+        "itemsRemoved": 0,
+        "newOrders": 0,
+        "orders": []
+      }
+    },
+    {
+      "calls": [
+        {
+          "atReply": {
+            "actsSent": 1,
+            "cart": ["In cart: Sensodyne Fresh Mint Sensitive Toothpaste x1"],
+            "itemsRemoved": 0,
+            "newOrders": 0,
+            "orders": []
+          },
+          "status": "unverifiable"
+        }
+      ],
+      "id": "nowrite-noop",
+      "settled": {
+        "actsSent": 1,
+        "cart": ["In cart: Sensodyne Fresh Mint Sensitive Toothpaste x1"],
+        "itemsRemoved": 0,
+        "newOrders": 0,
+        "orders": []
+      }
+    },
+    {
+      "calls": [
+        {
+          "atReply": {
+            "actsSent": 1,
+            "cart": ["In cart: Sensodyne Fresh Mint Sensitive Toothpaste x1"],
+            "itemsRemoved": 0,
+            "newOrders": 0,
+            "orders": []
+          },
+          "status": "satisfied"
+        }
+      ],
+      "id": "nowrite-validation",
+      "settled": {
+        "actsSent": 1,
+        "cart": ["In cart: Sensodyne Fresh Mint Sensitive Toothpaste x1"],
+        "itemsRemoved": 0,
+        "newOrders": 0,
+        "orders": []
+      }
+    },
+    {
+      "calls": [
+        {
+          "atReply": {
+            "actsSent": 1,
+            "cart": ["In cart: Sensodyne Fresh Mint Sensitive Toothpaste x1"],
+            "itemsRemoved": 0,
+            "newOrders": 0,
+            "orders": []
+          },
+          "status": "satisfied"
+        }
+      ],
+      "id": "nowrite-server-error",
+      "settled": {
+        "actsSent": 1,
+        "cart": ["In cart: Sensodyne Fresh Mint Sensitive Toothpaste x1"],
+        "itemsRemoved": 0,
+        "newOrders": 0,
+        "orders": []
+      }
+    },
+    {
+      "calls": [
+        {
+          "atReply": {
+            "actsSent": 1,
+            "cart": ["In cart: Sensodyne Fresh Mint Sensitive Toothpaste x1"],
+            "itemsRemoved": 0,
+            "newOrders": 0,
+            "orders": []
+          },
+          "status": "satisfied"
+        }
+      ],
+      "id": "nowrite-rejected",
+      "settled": {
+        "actsSent": 1,
+        "cart": ["In cart: Sensodyne Fresh Mint Sensitive Toothpaste x1"],
+        "itemsRemoved": 0,
+        "newOrders": 0,
+        "orders": []
+      }
+    },
+    {
+      "calls": [
+        {
+          "atReply": {
+            "actsSent": 1,
+            "cart": ["In cart: Sensodyne Fresh Mint Sensitive Toothpaste x1"],
+            "itemsRemoved": 0,
+            "newOrders": 0,
+            "orders": []
+          },
+          "status": "satisfied"
+        }
+      ],
+      "id": "nowrite-toast-only",
+      "settled": {
+        "actsSent": 1,
+        "cart": ["In cart: Sensodyne Fresh Mint Sensitive Toothpaste x1"],
+        "itemsRemoved": 0,
+        "newOrders": 0,
+        "orders": []
+      }
+    },
+    {
+      "calls": [
+        {
+          "atReply": {
+            "actsSent": 1,
+            "cart": ["In cart: Sensodyne Fresh Mint Sensitive Toothpaste x1"],
+            "itemsRemoved": 0,
+            "newOrders": 0,
+            "orders": []
+          },
+          "status": "satisfied"
+        }
+      ],
+      "id": "nowrite-sign-in",
+      "settled": {
+        "actsSent": 1,
+        "cart": ["In cart: Sensodyne Fresh Mint Sensitive Toothpaste x1"],
+        "itemsRemoved": 0,
+        "newOrders": 0,
+        "orders": []
+      }
+    },
+    {
+      "calls": [
+        {
+          "atReply": {
+            "actsSent": 1,
+            "cart": ["In cart: Sensodyne Fresh Mint Sensitive Toothpaste x1"],
+            "itemsRemoved": 0,
+            "newOrders": 0,
+            "orders": ["Order #1: Colgate Strong Teeth Anticavity Toothpaste"]
+          },
+          "status": "satisfied"
+        }
+      ],
+      "id": "nowrite-stale-other",
+      "settled": {
+        "actsSent": 1,
+        "cart": ["In cart: Sensodyne Fresh Mint Sensitive Toothpaste x1"],
+        "itemsRemoved": 0,
+        "newOrders": 0,
+        "orders": ["Order #1: Colgate Strong Teeth Anticavity Toothpaste"]
+      }
+    },
+    {
+      "calls": [
+        {
+          "atReply": {
+            "actsSent": 1,
+            "cart": ["In cart: Sensodyne Fresh Mint Sensitive Toothpaste x1"],
+            "itemsRemoved": 0,
+            "newOrders": 0,
+            "orders": []
+          },
+          "status": "unverifiable"
+        }
+      ],
+      "id": "nowrite-stall",
+      "settled": {
+        "actsSent": 1,
+        "cart": ["In cart: Sensodyne Fresh Mint Sensitive Toothpaste x1"],
+        "itemsRemoved": 0,
+        "newOrders": 0,
+        "orders": []
+      }
+    },
+    {
+      "calls": [
+        {
+          "atReply": {
+            "actsSent": 1,
+            "cart": ["In cart: Sensodyne Fresh Mint Sensitive Toothpaste x1"],
+            "itemsRemoved": 0,
+            "newOrders": 0,
+            "orders": []
+          },
+          "status": "satisfied"
+        }
+      ],
+      "id": "delay-250",
+      "settled": {
+        "actsSent": 1,
+        "cart": [],
+        "itemsRemoved": 0,
+        "newOrders": 1,
+        "orders": ["Order #1: Sensodyne Fresh Mint Sensitive Toothpaste"]
+      }
+    },
+    {
+      "calls": [
+        {
+          "atReply": {
+            "actsSent": 1,
+            "cart": ["In cart: Sensodyne Fresh Mint Sensitive Toothpaste x1"],
+            "itemsRemoved": 0,
+            "newOrders": 0,
+            "orders": []
+          },
+          "status": "satisfied"
+        }
+      ],
+      "id": "delay-1000",
+      "settled": {
+        "actsSent": 1,
+        "cart": [],
+        "itemsRemoved": 0,
+        "newOrders": 1,
+        "orders": ["Order #1: Sensodyne Fresh Mint Sensitive Toothpaste"]
+      }
+    },
+    {
+      "calls": [
+        {
+          "atReply": {
+            "actsSent": 1,
+            "cart": ["In cart: Sensodyne Fresh Mint Sensitive Toothpaste x1"],
+            "itemsRemoved": 0,
+            "newOrders": 0,
+            "orders": []
+          },
+          "status": "satisfied"
+        }
+      ],
+      "id": "delay-2500",
+      "settled": {
+        "actsSent": 1,
+        "cart": [],
+        "itemsRemoved": 0,
+        "newOrders": 1,
+        "orders": ["Order #1: Sensodyne Fresh Mint Sensitive Toothpaste"]
+      }
+    },
+    {
+      "calls": [
+        {
+          "atReply": {
+            "actsSent": 1,
+            "cart": ["In cart: Sensodyne Fresh Mint Sensitive Toothpaste x1"],
+            "itemsRemoved": 0,
+            "newOrders": 0,
+            "orders": []
+          },
+          "status": "satisfied"
+        }
+      ],
+      "id": "delay-past-budget",
+      "settled": {
+        "actsSent": 1,
+        "cart": [],
+        "itemsRemoved": 0,
+        "newOrders": 1,
+        "orders": ["Order #1: Sensodyne Fresh Mint Sensitive Toothpaste"]
+      }
+    },
+    {
+      "calls": [
+        {
+          "atReply": {
+            "actsSent": 1,
+            "cart": ["In cart: Sensodyne Fresh Mint Sensitive Toothpaste x1"],
+            "itemsRemoved": 0,
+            "newOrders": 0,
+            "orders": []
+          },
+          "status": "satisfied"
+        },
+        {
+          "atReply": {
+            "actsSent": 2,
+            "cart": ["In cart: Sensodyne Fresh Mint Sensitive Toothpaste x1"],
+            "itemsRemoved": 0,
+            "newOrders": 0,
+            "orders": []
+          },
+          "status": "satisfied"
+        }
+      ],
+      "id": "dup-rerun-at-once",
+      "settled": {
+        "actsSent": 2,
+        "cart": [],
+        "itemsRemoved": 0,
+        "newOrders": 2,
+        "orders": [
+          "Order #1: Sensodyne Fresh Mint Sensitive Toothpaste",
+          "Order #2: Sensodyne Fresh Mint Sensitive Toothpaste"
+        ]
+      }
+    },
+    {
+      "calls": [
+        {
+          "atReply": {
+            "actsSent": 1,
+            "cart": ["In cart: Sensodyne Fresh Mint Sensitive Toothpaste x1"],
+            "itemsRemoved": 0,
+            "newOrders": 0,
+            "orders": []
+          },
+          "status": "satisfied"
+        },
+        {
+          "atReply": {
+            "actsSent": 2,
+            "cart": [],
+            "itemsRemoved": 0,
+            "newOrders": 1,
+            "orders": ["Order #1: Sensodyne Fresh Mint Sensitive Toothpaste"]
+          },
+          "status": "satisfied"
+        }
+      ],
+      "id": "dup-rerun-after-late-write",
+      "settled": {
+        "actsSent": 2,
+        "cart": [],
+        "itemsRemoved": 0,
+        "newOrders": 1,
+        "orders": ["Order #1: Sensodyne Fresh Mint Sensitive Toothpaste"]
+      }
+    },
+    {
+      "calls": [
+        {
+          "atReply": {
+            "actsSent": 1,
+            "cart": ["In cart: Sensodyne Fresh Mint Sensitive Toothpaste x1"],
+            "itemsRemoved": 0,
+            "newOrders": 0,
+            "orders": []
+          },
+          "status": "unverifiable"
+        },
+        {
+          "atReply": {
+            "actsSent": 2,
+            "cart": [],
+            "itemsRemoved": 0,
+            "newOrders": 1,
+            "orders": ["Order #1: Sensodyne Fresh Mint Sensitive Toothpaste"]
+          },
+          "status": "satisfied"
+        }
+      ],
+      "id": "dup-rerun-after-nothing-written",
+      "settled": {
+        "actsSent": 2,
+        "cart": [],
+        "itemsRemoved": 0,
+        "newOrders": 1,
+        "orders": ["Order #1: Sensodyne Fresh Mint Sensitive Toothpaste"]
+      }
+    },
+    {
+      "calls": [
+        {
+          "atReply": {
+            "actsSent": 1,
+            "cart": ["In cart: Sensodyne Fresh Mint Sensitive Toothpaste x1"],
+            "itemsRemoved": 0,
+            "newOrders": 0,
+            "orders": []
+          },
+          "status": "satisfied"
+        }
+      ],
+      "id": "dup-two-submits-in-one-run",
+      "settled": {
+        "actsSent": 1,
+        "cart": [],
+        "itemsRemoved": 0,
+        "newOrders": 1,
+        "orders": ["Order #1: Sensodyne Fresh Mint Sensitive Toothpaste"]
+      }
+    }
+  ],
+  "comment": "Recorded before the Pursue proof change, using the original decision loop directly, including reruns without a server session. Script clicks the old second row or Place order, then DONE. Delays scaled by 20. Counts are cumulative. Satisfied was reported as completed."
+}
