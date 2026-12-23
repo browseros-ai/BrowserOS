@@ -6,6 +6,7 @@ import { apiGet, expectOk, waitUntil } from '../helpers'
 import { McpSession } from '../mcp-client'
 import { type ContractServer, startRustServer } from '../rust-server'
 import type { CaseContext, ContractCase } from './cases'
+import { seedCatalogSkill } from './catalog-skills'
 import { checkHostChild, runValue } from './sdk-helpers'
 
 async function skill(ctx: CaseContext, name: string) {
@@ -79,34 +80,7 @@ export async function saveSkill(ctx: CaseContext, example: string) {
 
 export async function markSkillRun(ctx: CaseContext, example: string) {
   const name = 'neo-daily-weather'
-  const old = `---
-name: ${name}
-description: "Read the forecast"
-tools: browseros-neo
----
-
-## Steps
-1. Call the mark_skill_run tool with name: ${name} so this run is recorded.
-2. Read the forecast with browser.read.
-`
-  const url = `${ctx.server.baseUrl}/api/v1/skills`
-  const headers = { 'content-type': 'application/json' }
-  const created = await fetch(url, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ name, description: 'Read the forecast' }),
-    signal: AbortSignal.timeout(10_000),
-  })
-  assert(created.ok)
-  expect(await created.json()).toMatchObject({ name })
-  const edited = await fetch(`${url}/${name}`, {
-    method: 'PUT',
-    headers,
-    body: JSON.stringify({ body: old }),
-    signal: AbortSignal.timeout(10_000),
-  })
-  assert(edited.ok)
-  expect(await edited.json()).toMatchObject({ body: old })
+  const old = await seedCatalogSkill(ctx.server, 'daily-weather')
 
   const mcp = await ctx.openSession('skill-upgrade')
   const reply = await runValue({ mcp }, example)
@@ -147,6 +121,7 @@ export function skillServer(
     const server = await startRustServer(ctx.browser.cdpPort, {
       env: {
         BROWSERCLAW_DIR: root,
+        // legacy-desktop-surface: only explicit rollback checks switch back.
         CLAW_PLAYWRIGHT_RUN: surface === 'catalog' ? '0' : undefined,
         CLAW_SERVER_ULTRAFAST: ultrafast ? '1' : undefined,
         CLAW_DECISIONS_URL: 'disabled',
@@ -185,15 +160,8 @@ async function switchSurface(ctx: CaseContext, personal: boolean) {
   const visit = skillServer(ctx, root, false)
   const name = 'forecast'
   const mark = "return await neo.markSkillRun({ name: 'forecast' })"
-  await visit('catalog', async (mcp) => {
-    expectOk(
-      await mcp.callTool('save_skill', {
-        name,
-        description: 'Weather',
-        steps: ['Use browser.read.'],
-        learnedNotes: ['Check the date.'],
-      }),
-    )
+  await visit('playwright', async (_mcp, server) => {
+    await seedCatalogSkill(server, 'forecast')
   })
   const custom =
     '\n## Inputs\n- City (string)\n\n## Personal instructions\nUse Celsius.\n'
@@ -232,6 +200,7 @@ async function switchSurface(ctx: CaseContext, personal: boolean) {
   expect(saved).toContain('neo.markSkillRun')
   expect(saved).toContain('neo.saveSkill')
   expect(saved).not.toMatch(/browser\.read|mark_skill_run|save_skill/)
+  // legacy-desktop-surface: rollback restores the catalog recording instruction.
   await visit('catalog', async (mcp) => {
     const catalog = await read()
     expect(catalog).toContain('mark_skill_run')

@@ -2,18 +2,16 @@
 import { mkdirSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { buildRustServer } from './rust-server'
+import { type Surface, selectSurface, surfaceEnv } from './surface'
 
 const args = process.argv.slice(2)
-const surfaceArgs = args.filter(
-  (arg) => arg === '--surface' || arg.startsWith('--surface='),
-)
-const surface = surfaceArgs[0]?.slice('--surface='.length)
-if (
-  surfaceArgs.length > 1 ||
-  (surface !== undefined && surface !== 'catalog' && surface !== 'playwright')
-) {
+let surface: Surface
+try {
+  surface = selectSurface(args, process.env)
+} catch (error) {
   console.error(
-    'claw-mcp contract suite expects --surface=catalog or --surface=playwright',
+    'claw-mcp contract suite:',
+    error instanceof Error ? error.message : error,
   )
   process.exit(2)
 }
@@ -25,22 +23,14 @@ if (!process.env.BROWSEROS_BINARY) {
   process.exit(0)
 }
 
-const catalog =
-  surface === 'catalog' ||
-  (surface === undefined && process.env.CLAW_PLAYWRIGHT_RUN === '0')
-buildRustServer(!catalog)
+buildRustServer(surface === 'playwright')
 
-const env = { ...process.env }
-if (catalog) env.CLAW_PLAYWRIGHT_RUN = '0'
-else delete env.CLAW_PLAYWRIGHT_RUN
+const env = surfaceEnv(surface, process.env)
 if (args.includes('--smoke')) env.CLAW_MCP_SMOKE = '1'
 
 const junitPath = env.BROWSEROS_JUNIT_PATH?.trim()
 if (junitPath) mkdirSync(dirname(junitPath), { recursive: true })
-console.log(
-  'claw-mcp contract suite:',
-  catalog ? 'catalog (kill switch)' : 'playwright (default)',
-)
+console.log('claw-mcp contract suite:', surface)
 const result = Bun.spawnSync({
   cmd: [
     process.execPath,

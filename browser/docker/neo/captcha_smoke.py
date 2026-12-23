@@ -32,7 +32,11 @@ def verify(origin: str, hosted: bool, keyed: bool = True) -> None:
     client.notify("notifications/initialized")
     names = {tool["name"] for tool in client.tools()}
     print(json.dumps(sorted(names)))
-    if "tabs" not in names or ("solve_captcha" in names) != (hosted and keyed):
+    # The catalog also offers run. Only the desktop surface offers it alone.
+    correct_surface = "tabs" in names if hosted else names == {"run"}
+    if not correct_surface:
+        raise VerificationError(f"Incorrect MCP tool surface (hosted={int(hosted)})")
+    if ("solve_captcha" in names) != (hosted and keyed):
         raise VerificationError(f"Incorrect CAPTCHA availability (hosted={int(hosted)}, keyed={int(keyed)})")
 
 

@@ -134,13 +134,23 @@ describe('computeAffectedSuites', () => {
   it('maps any affected Rust crate to all Rust suites', () => {
     expect(
       suiteNames([pkg('@browseros/unrelated-rust', 'crates/unrelated')]),
-    ).toEqual(['claw-server', 'claw-server-quality', 'claw-mcp'])
+    ).toEqual([
+      'claw-server',
+      'claw-server-quality',
+      'claw-mcp',
+      'claw-mcp-hosted',
+    ])
   })
 
   it('treats the Rust server app path as a Rust package', () => {
     expect(
       suiteNames([pkg('@browseros/claw-server', 'apps/claw-server')]),
-    ).toEqual(['claw-server', 'claw-server-quality', 'claw-mcp'])
+    ).toEqual([
+      'claw-server',
+      'claw-server-quality',
+      'claw-mcp',
+      'claw-mcp-hosted',
+    ])
   })
 
   it('does not select SDK fixtures for a claw-server-only change', () => {
@@ -162,6 +172,7 @@ describe('computeAffectedSuites', () => {
       'claw-server',
       'claw-server-quality',
       'claw-mcp',
+      'claw-mcp-hosted',
       'sdk-desktop-fixtures',
     ])
   })
@@ -217,6 +228,7 @@ describe('computeAffectedSuites', () => {
       'claw-server-quality',
       'claw-sdk-quality',
       'claw-mcp',
+      'claw-mcp-hosted',
       'sdk-desktop-fixtures',
     ])
   })
@@ -259,12 +271,21 @@ describe('computeAffectedSuites', () => {
     ).toEqual(['build'])
   })
 
-  it('adds claw-mcp when the claw-api or claw-mcp contract changes', () => {
+  it('runs both MCP surfaces when the claw-api or claw-mcp contract changes', () => {
+    expect(SUITES['claw-mcp-hosted']).toEqual({
+      suite: 'claw-mcp-hosted',
+      command: 'bun run test:claw-mcp-contract --surface=hosted',
+      junit_path: 'test-results/claw-mcp-hosted.xml',
+      needs_browser: true,
+      needs_rust: true,
+    })
     expect(suiteNames([], ['agent/contracts/claw-api/openapi.yaml'])).toEqual([
       'claw-mcp',
+      'claw-mcp-hosted',
     ])
     expect(suiteNames([], ['agent/contracts/claw-mcp/tools.json'])).toEqual([
       'claw-mcp',
+      'claw-mcp-hosted',
       'sdk-desktop-fixtures',
     ])
   })
@@ -314,6 +335,7 @@ describe('computeAffectedSuites', () => {
       'claw-server',
       'claw-server-quality',
       'claw-mcp',
+      'claw-mcp-hosted',
       'sdk-desktop-fixtures',
     ])
   })

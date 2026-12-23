@@ -10,6 +10,7 @@ import { Person } from '../person'
 import type { CaseContext, ContractCase } from './cases'
 import { waitForTakeover } from './cases-overlay'
 import { skillServer } from './cases-skills'
+import { installCatalogFlow, seedCatalogSkill } from './catalog-skills'
 import { selectTab } from './native-tabs'
 import { checkHostChild, runValue } from './sdk-helpers'
 
@@ -128,48 +129,12 @@ function approve(reply: unknown) {
   return { token: consent.token, allow: true, answer: 'Without you' }
 }
 
-async function saveCatalogFlow(mcp: McpSession, origin: string) {
-  expectOk(await mcp.callTool('save_skill', prose))
-  const verified = await mcp.callTool('save_skill', {
-    ...spec,
-    flow: [
-      {
-        step: 1,
-        fn: `async ({ browser, state, inputs }) => {
-          state.page = await browser.open('${origin}/book?title=' + encodeURIComponent(inputs.query))
-        }`,
-      },
-      {
-        step: 2,
-        fn: `async ({ state, handBack }) => {
-          const ready = await state.page.waitForSelector('button')
-          if (!ready.matched) handBack('not_found')
-          const snapshot = await state.page.snapshot()
-          state.ref = snapshot.text.match(/button "Save" \\[ref=(e\\d+)\\]/)[1]
-        }`,
-      },
-      {
-        step: 3,
-        commit: true,
-        fn: 'async ({ state }) => { await state.page.click(state.ref) }',
-      },
-      {
-        step: 4,
-        fn: `async ({ state, inputs, handBack }) => {
-          const done = await state.page.waitForSelector('output')
-          if (!done.matched) handBack('wait_timeout')
-          return { saved: inputs.query }
-        }`,
-      },
-    ],
+async function seedCatalogBook(ctx: CaseContext, root: string, origin: string) {
+  const seed = skillServer(ctx, root, false)
+  await seed('playwright', async (_mcp, server) => {
+    await seedCatalogSkill(server, 'save-book')
   })
-  expectOk(verified)
-  expectOk(
-    await mcp.callTool('save_skill', {
-      name,
-      consent: approve(verified.structuredContent),
-    }),
-  )
+  return installCatalogFlow(root, origin)
 }
 
 async function save(mcp: McpSession, args: object) {
@@ -317,6 +282,7 @@ async function verifyRead(mcp: McpSession, origin: string) {
   ).toMatchObject({ status: 'done', output: { title: 'Task: Rebecca' } })
 }
 
+// legacy-desktop-surface: rollback between the prose rewrite and flow replacement.
 export const savedProseRollback: ContractCase = {
   name: 'skills: rollback between saving Playwright steps and replacing an old flow',
   async run(ctx) {
@@ -327,9 +293,7 @@ export const savedProseRollback: ContractCase = {
     const skill = () => readFile(join(dir, 'SKILL.md'), 'utf8')
     const path = join(dir, 'flow.md')
     const mark = `return await neo.markSkillRun({ name: '${name}' })`
-    await visit('catalog', (mcp) => saveCatalogFlow(mcp, books.origin))
-    const old = (await readFile(path, 'utf8')).replace(/^dialect: .*\n/m, '')
-    await writeFile(path, old)
+    const old = await seedCatalogBook(ctx, root, books.origin)
     await visit('playwright', async (mcp) => {
       expect(await runValue({ mcp }, mark)).toContain('neo.saveSkill')
       expectGuidance(
@@ -349,6 +313,7 @@ export const savedProseRollback: ContractCase = {
     expect(saved).not.toMatch(
       /\b(run_skill|mark_skill_run|save_skill)\b|Make it fast again/,
     )
+    // legacy-desktop-surface: the old server can still read the pending flow.
     await visit('catalog', async (_mcp, server) => {
       const response = await apiGet(server, `/api/v1/skills/neo-${name}/flow`)
       expect(response.ok).toBe(true)
@@ -480,10 +445,7 @@ export async function runSkill(ctx: CaseContext, example: string) {
   const flow = () => readFile(join(dir, 'flow.md'), 'utf8')
   const args = { name, inputs: { query: 'Dune' } }
   const done = { status: 'done', output: { saved: 'Dune' } }
-  await visit('catalog', (mcp) => saveCatalogFlow(mcp, books.origin))
-  // Earlier releases wrote the same flow without a dialect field.
-  const old = (await flow()).replace(/^dialect: .*\n/m, '')
-  await writeFile(join(dir, 'flow.md'), old)
+  const old = await seedCatalogBook(ctx, root, books.origin)
   const annotated =
     (await skill())
       .replace(/^<!--.*-->\n/gm, '')
@@ -491,14 +453,6 @@ export async function runSkill(ctx: CaseContext, example: string) {
       .replace(/^(- refused, .*?)$/m, `$1\n${personal}`) + custom
   expectPersonalEdits(annotated)
   await writeFile(join(dir, 'SKILL.md'), annotated)
-  await visit('catalog', async (mcp) => {
-    const result = await mcp.callTool('run_skill', args)
-    expectOk(result)
-    expect(result.structuredContent).toMatchObject(done)
-    expect(books.saved).toEqual(['Dune'])
-  })
-  books.saved.length = 0
-  books.opened.length = 0
   await visit('playwright', async (mcp) => {
     // /system/ready covers the SDK and browser. The plan gate refreshes
     // flow instructions in the background on each surface switch.
@@ -538,6 +492,7 @@ export async function runSkill(ctx: CaseContext, example: string) {
   books.saved.length = 0
   books.opened.length = 0
 
+  // legacy-desktop-surface: rollback refuses a rewritten flow without changing it.
   await visit('catalog', async (mcp) => {
     const result = await mcp.callTool('run_skill', args)
     expectOk(result)

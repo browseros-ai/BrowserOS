@@ -4,29 +4,25 @@
  * hygiene, session-id handling, DELETE teardown + audit tie-in.
  */
 
+import { expect } from 'bun:test'
 import type { ContractCase } from './cases'
 import { apiGet, expectError, waitUntil } from './helpers'
 
 // The harness sidecar carries no instance.browseros_version, so claw-server treats the
 // browser as an unknown native and does not offer tools gated on a BrowserOS release
 // (browser_profiles and browser_target need profile targeting, BrowserOS 0.51.1.3+).
-const EXPECTED_TOOLS = [
+const BROWSER_TOOLS = [
   'act',
-  'await_human_help',
   'diff',
   'download',
   'evaluate_in_page',
   'grep',
   'history',
-  'mark_skill_run',
-  'name_session',
   'navigate',
   'pdf',
   'read',
   'read_output',
-  'request_human_help',
   'run',
-  'save_skill',
   'screenshot',
   'snapshot',
   'tab_groups',
@@ -36,18 +32,38 @@ const EXPECTED_TOOLS = [
   'windows',
 ]
 
-export const transportCases: ContractCase[] = [
-  {
-    name: 'transport: tools/list exposes the catalog for an unknown native, including run',
+export function catalogToolsCase(surface: 'catalog' | 'hosted'): ContractCase {
+  const expected = [...BROWSER_TOOLS]
+  // legacy-desktop-surface: only the desktop fallback lists local skills, naming and help.
+  if (surface === 'catalog') {
+    expected.push(
+      'await_human_help',
+      'mark_skill_run',
+      'name_session',
+      'request_human_help',
+      'save_skill',
+    )
+  } else {
+    expected.push('setViewport')
+  }
+  expected.sort()
+  return {
+    name: `transport: tools/list exposes the ${surface === 'hosted' ? 'hosted ' : ''}catalog for an unknown native, including run`,
     smoke: true,
     async run(ctx) {
       const tools = await ctx.mcp.listTools()
       const names = tools.map((tool) => tool.name).sort()
-      if (!Bun.deepEquals(names, EXPECTED_TOOLS)) {
-        throw new Error(`unexpected tool catalog: ${names.join(', ')}`)
+      expect(names).toEqual(expected)
+      if (surface === 'hosted') {
+        for (const tool of tools) {
+          expect(tool.inputSchema?.properties).toHaveProperty('taskName')
+        }
       }
     },
-  },
+  }
+}
+
+export const transportCases: ContractCase[] = [
   {
     name: 'transport: a cached call to a hidden native-gated tool is refused',
     smoke: true,

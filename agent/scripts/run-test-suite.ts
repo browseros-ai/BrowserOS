@@ -57,9 +57,11 @@ const testSuites = {
       argv: [
         bun,
         'test',
+        'contracts/claw-mcp/tests/catalog-skills.test.ts',
         'contracts/claw-mcp/tests/fixture-server.test.ts',
         'contracts/claw-mcp/tests/journal-source.test.ts',
         'contracts/claw-mcp/tests/mcp-client.test.ts',
+        'contracts/claw-mcp/tests/surface.test.ts',
         'contracts/claw-mcp/tests/ultrafast-shop.test.ts',
       ],
     },

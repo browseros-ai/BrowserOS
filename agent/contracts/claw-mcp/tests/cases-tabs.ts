@@ -205,6 +205,7 @@ export const tabsCases: ContractCase[] = [
   // tab_groups ------------------------------------------------------------
   {
     name: 'tab_groups: tabs new auto-creates the session group',
+    hostedBehavior: '[tabs]\ngrouping = "auto"\n',
     async run(ctx) {
       await ctx.openPage(ctx.fixture('/links.html'))
       // Group effects run async after the response; read back until visible.

@@ -19,13 +19,15 @@ import {
   CASE_TIMEOUT_MS,
   type CaseContext,
   type ContractCase,
-  contractCases,
+  catalogCases,
 } from './cases'
 import { parsePageId, waitUntil } from './helpers'
 import { McpSession, textOf } from './mcp-client'
 import { playwrightRunner } from './playwright/runner'
 import { type ContractServer, startRustServer } from './rust-server'
+import { serverSurface } from './surface'
 
+const surface = serverSurface(process.env)
 const gate = isSuiteEnabled() ? describe : describe.skip
 type SharedCaseContext = Omit<CaseContext, 'scopedMcp'>
 
@@ -47,6 +49,7 @@ interface ContractRunner<Context extends SharedCaseContext> {
 interface ServerRun {
   browserArgs: string[]
   headless: boolean
+  behavior?: string
   server: ContractServer
   browser: BrowserHandle
   mcp: McpSession
@@ -73,14 +76,15 @@ async function ensureRun(
   runner: Pick<ContractRunner<SharedCaseContext>, 'connectAttached'>,
   browserArgs: string[] = [],
   headless = process.env.BROWSEROS_TEST_HEADLESS !== 'false',
+  behavior?: string,
 ): Promise<ServerRun> {
-  // Density and headed-capture cases need real launch settings, not page emulation.
-  // Replace only the suite-owned runtime when a case's launch contract changes;
-  // ordinary cases keep their existing arguments and shared-session ordering.
+  // Browser arguments and the server's behaviour file are read at startup.
+  // Reuse a session only while both sides have the requested settings.
   if (
     run &&
     (JSON.stringify(run.browserArgs) !== JSON.stringify(browserArgs) ||
-      run.headless !== headless)
+      run.headless !== headless ||
+      run.behavior !== behavior)
   ) {
     await teardownRun()
   }
@@ -105,11 +109,12 @@ async function ensureRun(
         process.env.CLAW_MCP_CAPTURE_DIR,
       )
     }
-    server = await startRustServer(browser.cdpPort)
+    server = await startRustServer(browser.cdpPort, { behavior })
     const mcp = await runner.connectAttached(server, 'claw-contract')
     run = {
       browserArgs,
       headless,
+      behavior,
       server,
       browser,
       mcp,
@@ -153,6 +158,7 @@ async function startScoped(
 ): Promise<{ server: ContractServer; mcp: McpSession } | undefined> {
   const server = await startRustServer(run.browser.cdpPort, {
     env: { CLAW_NATIVE_BROWSEROS_VERSION: PROFILE_TARGETING_VERSION },
+    behavior: run.behavior,
   })
   try {
     const mcp = await connectAttached(server, 'claw-contract-scoped')
@@ -222,9 +228,7 @@ async function teardownRun(): Promise<void> {
   await rm(current.scratchDir, { recursive: true, force: true })
 }
 
-const catalogRunner: ContractRunner<CaseContext> = {
-  name: 'catalog',
-  cases: contractCases,
+const catalogRunner: Omit<ContractRunner<CaseContext>, 'name' | 'cases'> = {
   connectAttached,
   async openPage(run, url, session = run.mcp) {
     const result = await session.callTool('tabs', { action: 'new', url })
@@ -273,6 +277,7 @@ function registerCases<Context extends SharedCaseContext>(
             runner,
             contractCase.browserArgs,
             contractCase.headless,
+            surface === 'hosted' ? contractCase.hostedBehavior : undefined,
           )
           try {
             await contractCase.run(
@@ -288,10 +293,14 @@ function registerCases<Context extends SharedCaseContext>(
   })
 }
 
-if (process.env.CLAW_PLAYWRIGHT_RUN !== '0') {
+if (surface === 'playwright') {
   registerCases(playwrightRunner)
 } else {
-  registerCases(catalogRunner)
+  registerCases({
+    ...catalogRunner,
+    name: surface,
+    cases: catalogCases(surface),
+  })
 }
 
 afterAll(async () => {

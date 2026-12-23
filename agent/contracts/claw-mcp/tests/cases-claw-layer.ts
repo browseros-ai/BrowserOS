@@ -31,8 +31,8 @@ async function auditSession(
   return { status: response.status, dispatches, raw }
 }
 
-export const clawLayerCases: ContractCase[] = [
-  // name_session -----------------------------------------------------------
+export const nameSessionCases: ContractCase[] = [
+  // legacy-desktop-surface: hosted accepts taskName instead of renaming via name_session.
   {
     name: 'name_session: rename reports the new and old titles',
     smoke: true,
@@ -52,6 +52,7 @@ export const clawLayerCases: ContractCase[] = [
       }
     },
   },
+  // legacy-desktop-surface: hosted reminders suggest taskName.
   {
     name: 'name_session: nudges appear early, stop after rename, cap at 5',
     async run(ctx) {
@@ -84,6 +85,7 @@ export const clawLayerCases: ContractCase[] = [
       }
     },
   },
+  // legacy-desktop-surface: this title change is driven by name_session.
   {
     name: 'name_session: tab group title syncs to the new label',
     async run(ctx) {
@@ -108,7 +110,9 @@ export const clawLayerCases: ContractCase[] = [
       }, 'the tab group title to sync to the session label')
     },
   },
+]
 
+export const clawLayerCases: ContractCase[] = [
   // [1] two-session ownership labeling -------------------------------------
   {
     name: 'ownership: cross-session access preserves labels without blocking',

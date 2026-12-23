@@ -146,6 +146,7 @@ async function withShop(
 }
 
 export const ultrafastCases: ContractCase[] = [
+  // legacy-desktop-surface: hosted omits run_skill and save_skill.
   {
     name: 'ultrafast: on, run_skill is listed and save_skill takes a flow',
     async run(ctx) {
@@ -164,6 +165,7 @@ export const ultrafastCases: ContractCase[] = [
       })
     },
   },
+  // legacy-desktop-surface: hosted cannot compile a saved catalog flow.
   {
     name: 'ultrafast: saving a session compiles a verified flow without writing',
     async run(ctx) {
@@ -209,6 +211,7 @@ export const ultrafastCases: ContractCase[] = [
       })
     },
   },
+  // legacy-desktop-surface: hosted cannot replay a saved catalog flow.
   {
     name: 'ultrafast: run_skill finishes, or hands back with an owned page and the write guard',
     async run(ctx) {
@@ -261,6 +264,7 @@ export const ultrafastCases: ContractCase[] = [
       })
     },
   },
+  // legacy-desktop-surface: hosted has no save_skill patch operation.
   {
     name: 'ultrafast: a one-step patch repairs a site change',
     async run(ctx) {

@@ -63,6 +63,7 @@ export const contractCases: ContractCase[] = [
   ...journalCases,
   ...skillCases,
   ...resaveCases,
+  // legacy-desktop-surface: exercises the switch back to the catalog mid-upgrade.
   savedProseRollback,
   ...neoRunCases,
   ...embeddedCases,

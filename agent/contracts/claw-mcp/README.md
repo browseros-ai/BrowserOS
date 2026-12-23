@@ -16,18 +16,30 @@ bun run test:claw-mcp-contract
 bun run test:claw-mcp-smoke
 ```
 
-Set the one-release kill switch to exercise the old catalog. An explicit
-`--surface` takes precedence over the environment.
+Choose one surface per invocation. Pull-request CI runs the first two as
+separate jobs whenever the MCP contracts are selected.
+
+| Surface | Server and cases |
+| --- | --- |
+| `playwright` (default) | Desktop `run` and `neo.*`, including upgrades from saved catalog skills |
+| `hosted` | `BROWSERCLAW_HOSTED_MODE=1` with the hosted browser catalog, including `setViewport`. Hosted agents use `taskName` and manage skills and human help themselves. |
+| `catalog` | Desktop fallback with `CLAW_PLAYWRIGHT_RUN=0`, including `name_session` and catalog-dialect ultrafast skills |
+
+An explicit `--surface` takes precedence over `CLAW_PLAYWRIGHT_RUN=0`, which
+otherwise selects the desktop fallback. The hosted pass uses the server's
+hosted defaults. Only the automatic grouping and working overlay cases opt in
+to those features through a temporary `neo.toml`.
 
 ```bash
 CLAW_PLAYWRIGHT_RUN=0 bun run test:claw-mcp-contract
 bun run test:claw-mcp-contract --surface=playwright
+bun run test:claw-mcp-contract --surface=hosted
 bun run test:claw-mcp-smoke --surface=catalog
 ```
 
 Without `BROWSEROS_BINARY`, the suite skips. Cases run sequentially. Cases
-with different browser arguments or a different headless setting restart
-their private browser and server.
+with different browser arguments, headless settings or hosted behaviour
+files restart their private browser and server.
 
 | Variable | Effect |
 | --- | --- |
@@ -43,10 +55,11 @@ their private browser and server.
 On Linux, the repeated screenshot case runs headed. The CI browser wrapper
 starts Xvfb for it.
 
-Run the fixture server, journal privacy and MCP client tests without a browser.
+Run the surface selection, skill seeding, synthetic shop, fixture server,
+journal privacy and MCP client tests without a browser.
 
 ```bash
-bun test contracts/claw-mcp/tests/fixture-server.test.ts contracts/claw-mcp/tests/journal-source.test.ts contracts/claw-mcp/tests/mcp-client.test.ts
+bun test contracts/claw-mcp/tests/{catalog-skills,fixture-server,journal-source,mcp-client,surface,ultrafast-shop}.test.ts
 ```
 
 ## Add a case
@@ -72,6 +85,27 @@ The Playwright pass runs the example verbatim and checks that the method appears
 in the tool description, instructions or guide. Cached callers see the same
 example. Keep `apps/claw-server/tests/fixtures/desktop-actions.json` frozen
 when the old tools go away.
+
+## Seed a catalog-era skill
+
+The Playwright upgrade cases use the documents in [fixtures/catalog-skills](fixtures/catalog-skills)
+and the helpers in [catalog-skills.ts](tests/playwright/catalog-skills.ts).
+A standalone `SKILL.md` is invisible to the server without its database row.
+
+1. Start the current desktop server with a fresh temporary `BROWSERCLAW_DIR`.
+   Use `seedCatalogSkill` to POST the name and description to `/api/v1/skills`.
+   This creates the `skills` row and `skills/neo-<slug>/SKILL.md`. PUT the
+   fixture as the raw `body` at `/api/v1/skills/neo-<slug>` to preserve the old
+   instructions without a Playwright marker.
+2. For the book flow, stop the server before calling `installCatalogFlow`.
+   It substitutes the loopback library origin in `flow.md`, writes the file
+   beside `SKILL.md` and inserts the matching verified `skill_flows` row in
+   `browserclaw.sqlite`. The old file omits `dialect`. The row carries no
+   write approval.
+3. Restart on the same directory with the case's ultrafast setting. Startup
+   reads the flow row to refresh the instructions. The upgrade case checks
+   that the old file survives until a Playwright replacement verifies.
+   Only rollback checks switch back to the desktop catalog.
 
 ## Capture raw CDP fixtures
 

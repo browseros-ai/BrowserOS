@@ -137,14 +137,20 @@ async function startServer(
   cdpPort: number,
   tmpPrefix: string,
   env: NodeJS.ProcessEnv = {},
+  behavior?: string,
 ): Promise<ContractServer> {
   const root = await mkdtemp(join(tmpdir(), tmpPrefix))
   const serverPort = await findFreePort()
   const sidecar = await writeSidecar(root, serverPort, cdpPort)
+  const serverEnv = { ...(await sandboxEnv(root)), ...env }
+  if (behavior) {
+    serverEnv.BROWSERCLAW_CONFIG_FILE = join(root, 'neo.toml')
+    await writeFile(serverEnv.BROWSERCLAW_CONFIG_FILE, behavior)
+  }
   const child = Bun.spawn({
     cmd: [...cmd, '--config', sidecar],
     cwd: MONOREPO_ROOT,
-    env: { ...(await sandboxEnv(root)), ...env },
+    env: serverEnv,
     stdout: 'pipe',
     stderr: 'pipe',
   }) as Bun.Subprocess<'ignore', 'pipe', 'pipe'>
@@ -216,7 +222,7 @@ export async function startPursueServer(cdpPort: number, workerPort: number) {
 
 export async function startRustServer(
   cdpPort: number,
-  options: { env?: NodeJS.ProcessEnv } = {},
+  options: { env?: NodeJS.ProcessEnv; behavior?: string } = {},
 ): Promise<ContractServer> {
   if (!(await Bun.file(RUST_BINARY).exists())) {
     buildRustServer()
@@ -226,5 +232,6 @@ export async function startRustServer(
     cdpPort,
     'claw-mcp-rust-',
     options.env,
+    options.behavior,
   )
 }

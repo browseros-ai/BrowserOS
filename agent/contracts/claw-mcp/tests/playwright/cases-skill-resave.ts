@@ -5,6 +5,7 @@ import { apiGet, expectOk } from '../helpers'
 import { McpSession } from '../mcp-client'
 import type { CaseContext, ContractCase } from './cases'
 import { skillServer } from './cases-skills'
+import { seedCatalogSkill } from './catalog-skills'
 import { runValue } from './sdk-helpers'
 
 const names = ['plain', 'personal', 'cockpit', 'keep', 'crlf', 'tool']
@@ -20,19 +21,10 @@ async function resaveSkills(ctx: CaseContext, ultrafast: boolean) {
   const save = (mcp: McpSession, input: object) =>
     runValue({ mcp }, `return await neo.saveSkill(${JSON.stringify(input)})`)
 
-  const catalog = skillServer(ctx, root, false)
-  await catalog('catalog', async (mcp, server) => {
+  const seed = skillServer(ctx, root, false)
+  await seed('playwright', async (_mcp, server) => {
     for (const name of names) {
-      expectOk(
-        await mcp.callTool('save_skill', {
-          name,
-          description,
-          steps: [
-            'Open with browser.open.',
-            'Read with browser.read.\n   Keep this line.  ',
-          ],
-        }),
-      )
+      await seedCatalogSkill(server, 'plain', name)
     }
     const body = `${await read('cockpit')}\n## Personal instructions\nUse Celsius.\n`
     const edited = await fetch(`${server.baseUrl}/api/v1/skills/neo-cockpit`, {
@@ -43,7 +35,8 @@ async function resaveSkills(ctx: CaseContext, ultrafast: boolean) {
     expect(edited.ok).toBe(true)
   })
   for (const name of ['personal', 'keep', 'crlf', 'tool']) {
-    const body = `${await read(name)}\n## Notes\nKeep ${name}.\n`
+    // Keep the continuation's trailing spaces through description-only saves.
+    const body = `${(await read(name)).trimEnd()}  \n\n## Notes\nKeep ${name}.\n`
     await writeFile(
       path(name),
       name === 'crlf' ? body.replaceAll('\n', '\r\n') : body,
@@ -114,6 +107,7 @@ async function resaveSkills(ctx: CaseContext, ultrafast: boolean) {
     await save(mcp, { name: 'new', description })
     expect(await mark(mcp, 'new')).toBe('recording this run of /neo-new')
   })
+  // legacy-desktop-surface: the old tool still records a run before the rewrite.
   await visit('catalog', async (mcp) => {
     const body = await read('personal')
     expect(body).toContain('mark_skill_run')
@@ -169,6 +163,7 @@ async function resaveSkills(ctx: CaseContext, ultrafast: boolean) {
   const saved = await snapshot()
   await visit('playwright', checkSaved)
   expect(await snapshot()).toEqual(saved)
+  // legacy-desktop-surface: rolling back after the rewrite keeps the saved steps.
   await visit('catalog', async (mcp) => {
     const rollback = await snapshot()
     for (const name of names) {

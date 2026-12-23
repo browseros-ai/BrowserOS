@@ -28,7 +28,7 @@ import urllib.request
 PROTOCOL = "2025-06-18"
 HUMAN_HELP_TOOLS = {"request_human_help", "await_human_help"}
 # Server tools a hosted claw-server does not offer.
-HOSTED_HIDDEN_TOOLS = HUMAN_HELP_TOOLS | {"name_session", "save_skill", "mark_skill_run"}
+HOSTED_HIDDEN_TOOLS = HUMAN_HELP_TOOLS | {"name_session", "save_skill", "mark_skill_run", "run_skill", "pursue"}
 
 
 class McpClient:
