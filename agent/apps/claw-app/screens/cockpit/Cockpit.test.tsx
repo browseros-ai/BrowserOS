@@ -9,7 +9,10 @@ import * as _cockpitStatsHooks from '@/modules/api/cockpit.hooks'
 import * as _connectionsHooks from '@/modules/api/connections.hooks'
 import * as _planHooks from '@/modules/api/plan.hooks'
 import * as _cockpitData from './cockpit.data'
-import type { LiveSessionCardRecord } from './cockpit.helpers'
+import {
+  type LiveSessionCardRecord,
+  sessionsToLiveCards,
+} from './cockpit.helpers'
 
 const cockpitDataResultKey = '__browserclawCockpitDataResult'
 const connectionsHookResultKey = '__browserclawConnectionsHookResult'
@@ -302,6 +305,30 @@ describe('Cockpit', () => {
     expect(html).toContain('Your AI agents are working on one task.')
     expect(html).toContain('data-stop-session="session-connected"')
     expect(html).not.toContain('Your turn')
+  })
+
+  it('counts the first call and shows a Working card before any page or recorded step', () => {
+    const liveSessions = sessionsToLiveCards([
+      {
+        ...sampleTask,
+        name: 'Find a flight',
+        status: 'live',
+        endedAt: undefined,
+        site: undefined,
+        dispatchCount: 0,
+        toolSequence: [],
+        live: { state: 'active', browserTabs: [] },
+      },
+    ])
+    const html = renderApp({
+      connections: 'empty',
+      sessions: 'empty',
+      liveSessions,
+    })
+    expect(html).toContain('Your AI agents are working on one task.')
+    expect(html).toContain('Working')
+    expect(html).toContain('Getting started')
+    expect(html).toContain('No page yet')
   })
 
   it('shows savings right under the greeting once neo has finished a task', () => {

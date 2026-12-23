@@ -11,10 +11,8 @@ use std::{
 };
 use tokio::sync::Mutex;
 
-/// A tab stays "active" this long after its last tool call. The cockpit reads a live session
-/// with no active tab as idle, so this must cover an agent's ordinary pause to think between
-/// calls; a shorter window flips a busy agent's card between Working and Idle.
-const ACTIVE_WINDOW: Duration = Duration::from_secs(60);
+/// Tabs and sessions stay active through an ordinary pause between calls.
+pub(super) const ACTIVE_WINDOW: Duration = Duration::from_secs(60);
 const RECENT_TOOLS_CAP: usize = 8;
 const USE_SYSTEM_TIME: i64 = i64::MIN;
 

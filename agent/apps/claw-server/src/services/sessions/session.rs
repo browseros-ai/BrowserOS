@@ -50,7 +50,16 @@ pub struct Session {
 struct DispatchState {
     accepting: bool,
     active: BTreeMap<DispatchId, CancellationToken>,
+    last_finished_at: Option<Instant>,
     pending_operator_audits: BTreeSet<DispatchId>,
+}
+
+impl DispatchState {
+    fn finish(&mut self, dispatch_id: &DispatchId) {
+        if self.active.remove(dispatch_id).is_some() {
+            self.last_finished_at = Some(Instant::now());
+        }
+    }
 }
 
 impl Session {
@@ -109,6 +118,7 @@ impl Session {
             dispatches: Mutex::new(DispatchState {
                 accepting: true,
                 active: BTreeMap::new(),
+                last_finished_at: None,
                 pending_operator_audits: BTreeSet::new(),
             }),
             dispatches_drained: Notify::new(),
@@ -298,7 +308,7 @@ impl Session {
             if !state.accepting {
                 return false;
             }
-            state.active.remove(dispatch_id);
+            state.finish(dispatch_id);
             state.active.is_empty()
         };
         if drained {
@@ -310,7 +320,7 @@ impl Session {
     pub async fn finish_interrupted_dispatch(&self, dispatch_id: &DispatchId) {
         let drained = {
             let mut state = self.dispatches.lock().await;
-            state.active.remove(dispatch_id);
+            state.finish(dispatch_id);
             if self.operator_stop_requested() {
                 state.pending_operator_audits.insert(dispatch_id.clone());
             }
@@ -348,6 +358,16 @@ impl Session {
 
     pub async fn active_dispatch_count(&self) -> usize {
         self.dispatches.lock().await.active.len()
+    }
+
+    /// Read both signals under the same lock so a poll cannot miss the transition
+    /// from running to finished while the audit writer is still catching up.
+    pub(crate) async fn has_dispatch_activity(&self, window: Duration) -> bool {
+        let state = self.dispatches.lock().await;
+        !state.active.is_empty()
+            || state
+                .last_finished_at
+                .is_some_and(|at| at.elapsed() < window)
     }
 
     pub async fn stop_dispatches(&self) -> usize {
@@ -404,7 +424,7 @@ mod tests {
         identity::{ClientIdentity, ConversationIdentity},
         ids::{DispatchId, SessionId},
     };
-    use tokio::time::Instant;
+    use tokio::time::{Duration, Instant, advance};
     use tokio_util::sync::CancellationToken;
 
     fn test_session(id: &str) -> std::sync::Arc<Session> {
@@ -486,6 +506,32 @@ mod tests {
         assert_eq!(session.stop_dispatches().await, 0);
         let late = CancellationToken::new();
         assert!(!session.try_register_dispatch(DispatchId::new(), late).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dispatch_activity_lasts_until_one_window_after_the_last_call() {
+        let session = test_session("overlapping-calls");
+        let window = Duration::from_secs(60);
+        let first = DispatchId::new();
+        let last = DispatchId::new();
+        assert!(!session.has_dispatch_activity(window).await);
+        for id in [&first, &last] {
+            assert!(
+                session
+                    .try_register_dispatch(id.clone(), CancellationToken::new())
+                    .await
+            );
+        }
+        assert!(session.finish_dispatch(&first).await);
+        advance(window).await;
+        assert!(session.has_dispatch_activity(window).await);
+
+        assert!(session.interrupt_dispatch(&last).await);
+        assert!(session.finish_dispatch(&last).await);
+        advance(window - Duration::from_millis(1)).await;
+        assert!(session.has_dispatch_activity(window).await);
+        advance(Duration::from_millis(1)).await;
+        assert!(!session.has_dispatch_activity(window).await);
     }
 
     #[tokio::test]

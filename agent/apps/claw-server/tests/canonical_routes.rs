@@ -1708,14 +1708,12 @@ async fn canonical_sessions_cancel_and_recordings() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn canonical_cancel_stops_an_idle_zero_dispatch_session() -> anyhow::Result<()> {
-    let app = test_app().await?;
-    let session = app
+async fn mint_session(app: &TestApp, id: &str, persist: bool) -> anyhow::Result<Arc<Session>> {
+    Ok(app
         .state
         .sessions
         .mint_with_id(
-            SessionId::new("session-idle"),
+            SessionId::new(id),
             ClientIdentity::Ephemeral {
                 slug: "codex".to_string(),
                 label: "Codex".to_string(),
@@ -1726,9 +1724,15 @@ async fn canonical_cancel_stops_an_idle_zero_dispatch_session() -> anyhow::Resul
                 title: None,
             },
             None,
-            true,
+            persist,
         )
-        .await?;
+        .await?)
+}
+
+#[tokio::test]
+async fn canonical_cancel_stops_an_idle_zero_dispatch_session() -> anyhow::Result<()> {
+    let app = test_app().await?;
+    let session = mint_session(&app, "session-idle", true).await?;
 
     let (status, _, bytes) = request(
         &app.router,
@@ -2010,6 +2014,135 @@ async fn live_projection_hides_handshakes_and_keeps_dispatch_backed_zero_tab_ses
             .as_array()
             .is_some_and(|items| items.iter().all(|item| item["live"]["state"] == "idle"))
     );
+    Ok(())
+}
+
+async fn begin_dispatch(session: &Session) -> DispatchId {
+    let id = DispatchId::new();
+    assert!(
+        session
+            .try_register_dispatch(id.clone(), CancellationToken::new())
+            .await
+    );
+    id
+}
+
+async fn advance_session_clock(seconds: u64) {
+    // Resume before polling so Tokio cannot auto-advance while SQLite is working.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(seconds)).await;
+    tokio::time::resume();
+}
+
+async fn assert_live_routes(
+    app: &TestApp,
+    expected: Option<(&str, i64, &str)>,
+) -> anyhow::Result<()> {
+    for (method, path) in [
+        ("POST", "/api/v1/cockpit/live"),
+        ("GET", "/api/v1/sessions?status=live"),
+    ] {
+        let (status, _, bytes) = request_with_headers(
+            &app.router,
+            method,
+            path,
+            None,
+            &[("origin", BROWSERCLAW_EXTENSION_ORIGIN)],
+            "",
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{method} {path}");
+        let body = json_body(&bytes)?;
+        let Some((id, count, state)) = expected else {
+            assert_eq!(body["items"], json!([]), "{path}");
+            continue;
+        };
+        assert_eq!(body["items"].as_array().map(Vec::len), Some(1), "{path}");
+        let item = session_item(&body, id)?;
+        assert_eq!(item["dispatchCount"], count, "{path}");
+        assert_eq!(
+            item["live"],
+            json!({"state": state, "browserTabs": []}),
+            "{path}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_projection_covers_first_call_through_audit_and_excludes_probes() -> anyhow::Result<()>
+{
+    let app = test_app().await?;
+    let session = mint_session(&app, "first-call", true).await?;
+    let probe = mint_session(&app, "probe", false).await?;
+    let probe_call = begin_dispatch(&probe).await;
+    assert_live_routes(&app, None).await?;
+
+    let call = begin_dispatch(&session).await;
+    let working = Some(("first-call", 0, "active"));
+    assert_live_routes(&app, working).await?;
+    assert!(session.finish_dispatch(&call).await);
+    // Simulate a poll between dispatch completion and the deferred audit write.
+    assert_live_routes(&app, working).await?;
+    seed_dispatch(&app, "first-call").await?;
+    assert_live_routes(&app, Some(("first-call", 1, "active"))).await?;
+    assert!(probe.finish_dispatch(&probe_call).await);
+
+    advance_session_clock(60).await;
+    assert_live_routes(&app, Some(("first-call", 1, "idle"))).await?;
+    assert!(
+        app.state
+            .sessions
+            .remove(session.id(), "closed", None)
+            .await?
+    );
+    assert_live_routes(&app, None).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_projection_expires_an_unrecorded_first_call() -> anyhow::Result<()> {
+    let app = test_app().await?;
+    let session = mint_session(&app, "cancelled", true).await?;
+    let call = begin_dispatch(&session).await;
+    assert!(session.interrupt_dispatch(&call).await);
+    assert!(session.finish_dispatch(&call).await);
+    advance_session_clock(45).await;
+    assert_live_routes(&app, Some(("cancelled", 0, "active"))).await?;
+    advance_session_clock(15).await;
+    assert_live_routes(&app, None).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_projection_keeps_a_long_call_active_with_stale_or_unreadable_tabs()
+-> anyhow::Result<()> {
+    let app = test_app().await?;
+    let fixture = seed_live_fixture(&app).await?;
+    let call = begin_dispatch(&fixture.primary).await;
+    app.state.tab_activity.set_now_for_testing(61_100);
+    advance_session_clock(61).await;
+    for expected_tabs in [2, 0] {
+        if expected_tabs == 0 {
+            app.connection.fail_next_get_tabs();
+        }
+        let (_, _, bytes) = request(
+            &app.router,
+            "GET",
+            "/api/v1/sessions?status=live",
+            None,
+            Body::empty(),
+        )
+        .await?;
+        let body = json_body(&bytes)?;
+        let live = &session_item(&body, fixture.primary.id().as_str())?["live"];
+        assert_eq!(live["state"], "active");
+        assert_eq!(
+            live["browserTabs"].as_array().map(Vec::len),
+            Some(expected_tabs)
+        );
+    }
+    assert!(fixture.primary.finish_dispatch(&call).await);
     Ok(())
 }
 
