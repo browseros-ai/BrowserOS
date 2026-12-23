@@ -1,4 +1,4 @@
-/** Follow one saved skill across the desktop switch, including the agent's
+/** Follow one saved skill across restarts, including the agent's
  * explicit rewrite. Only the loopback library can tell us what was saved. */
 import { expect } from 'bun:test'
 import assert from 'node:assert/strict'
@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { apiGet, expectError, expectOk, waitUntil } from '../helpers'
 import { McpSession } from '../mcp-client'
 import { Person } from '../person'
-import type { CaseContext, ContractCase } from './cases'
+import type { CaseContext } from './cases'
 import { waitForTakeover } from './cases-overlay'
 import { skillServer } from './cases-skills'
 import { installCatalogFlow, seedCatalogSkill } from './catalog-skills'
@@ -138,7 +138,7 @@ export function approve(reply: unknown) {
 
 async function seedCatalogBook(ctx: CaseContext, root: string, origin: string) {
   const seed = skillServer(ctx, root, false)
-  await seed('playwright', async (_mcp, server) => {
+  await seed(async (_mcp, server) => {
     await seedCatalogSkill(server, 'save-book')
   })
   return installCatalogFlow(root, origin)
@@ -304,57 +304,6 @@ async function verifyRead(mcp: McpSession, origin: string) {
   ).toMatchObject({ status: 'done', output: { title: 'Task: Rebecca' } })
 }
 
-// legacy-desktop-surface: rollback between the prose rewrite and flow replacement.
-export const savedProseRollback: ContractCase = {
-  name: 'skills: rollback between saving Playwright steps and replacing an old flow',
-  async run(ctx) {
-    await using books = library()
-    const root = await mkdtemp(join(ctx.scratchDir, 'pending-flow-'))
-    const visit = skillServer(ctx, root, true)
-    const dir = join(root, 'skills', `neo-${name}`)
-    const skill = () => readFile(join(dir, 'SKILL.md'), 'utf8')
-    const path = join(dir, 'flow.md')
-    const mark = `return await neo.markSkillRun({ name: '${name}' })`
-    const old = await seedCatalogBook(ctx, root, books.origin)
-    await visit('playwright', async (mcp) => {
-      expect(await runValue({ mcp }, mark)).toContain('neo.saveSkill')
-      expectGuidance(
-        await save(mcp, {
-          ...prose,
-          steps: [
-            'Search with page.goto(url).',
-            "Save with page.getByRole('button').click().",
-          ],
-        }),
-      )
-    })
-    const saved = await skill()
-    expect(saved).toContain('browseros-run: playwright')
-    expect(saved).toContain('neo.markSkillRun')
-    expect(saved).toContain('neo.saveSkill')
-    expect(saved).not.toMatch(
-      /\b(run_skill|mark_skill_run|save_skill)\b|Make it fast again/,
-    )
-    // legacy-desktop-surface: the old server can still read the pending flow.
-    await visit('catalog', async (_mcp, server) => {
-      const response = await apiGet(server, `/api/v1/skills/neo-${name}/flow`)
-      expect(response.ok).toBe(true)
-    })
-    const rollback = await skill()
-    expect(rollback).toContain('browseros-run: playwright')
-    expect(rollback).toContain('mark_skill_run')
-    expect(rollback).toContain('save_skill')
-    expect(rollback).not.toMatch(/neo\.(markSkillRun|saveSkill|runSkill)/)
-    await visit('playwright', async (mcp) => {
-      expect(await skill()).toBe(saved)
-      expect(await runValue({ mcp }, mark)).toBe(
-        `recording this run of /neo-${name}`,
-      )
-    })
-    expect(await readFile(path, 'utf8')).toBe(old)
-  },
-}
-
 async function tabIds(mcp: McpSession): Promise<number[]> {
   const ids = await runValue(
     { mcp },
@@ -465,7 +414,6 @@ export async function runSkill(ctx: CaseContext, example: string) {
   const dir = join(root, 'skills', `neo-${name}`)
   const skill = () => readFile(join(dir, 'SKILL.md'), 'utf8')
   const flow = () => readFile(join(dir, 'flow.md'), 'utf8')
-  const args = { name, inputs: { query: 'Dune' } }
   const done = { status: 'done', output: { saved: 'Dune' } }
   const old = await seedCatalogBook(ctx, root, books.origin)
   const annotated =
@@ -475,9 +423,9 @@ export async function runSkill(ctx: CaseContext, example: string) {
       .replace(/^(- refused, .*?)$/m, `$1\n${personal}`) + custom
   expectPersonalEdits(annotated)
   await writeFile(join(dir, 'SKILL.md'), annotated)
-  await visit('playwright', async (mcp) => {
+  await visit(async (mcp) => {
     // /system/ready covers the SDK and browser. The plan gate refreshes
-    // flow instructions in the background on each surface switch.
+    // flow instructions in the background on each restart.
     await waitUntil(
       async () => (await skill()).includes('## Make it fast again'),
       'the Playwright rewrite instructions',
@@ -518,33 +466,13 @@ export async function runSkill(ctx: CaseContext, example: string) {
   books.saved.length = 0
   books.opened.length = 0
 
-  // legacy-desktop-surface: rollback refuses a rewritten flow without changing it.
-  await visit('catalog', async (mcp) => {
-    const result = await mcp.callTool('run_skill', args)
-    expectOk(result)
-    expect(result.structuredContent).toMatchObject({
-      status: 'refused',
-      reason: 'dialect_mismatch',
-    })
-    expect(result.structuredContent?.next).not.toContain('save_skill')
-    await waitUntil(
-      async () => !(await skill()).includes('## Run it fast'),
-      'the catalog to remove Playwright flow instructions',
-    )
-    const rollback = await skill()
-    expect(rollback).toContain('browseros-run: playwright')
-    expectPersonalEdits(rollback)
-    expect(rollback).not.toMatch(/Run it fast|Make it fast again|neo\.runSkill/)
-    expect(await flow()).toBe(current)
-    expect(books.opened).toEqual([])
-    expect(books.saved).toEqual([])
-  })
-  await visit('playwright', async (mcp, server) => {
+  await visit(async (mcp, server) => {
     await waitUntil(
       async () => (await skill()).includes('## Run it fast'),
-      'the restored Playwright flow instructions',
+      'the Playwright flow instructions after restart',
     )
     expect(await skill()).toBe(guide)
+    expect(await flow()).toBe(current)
     // Suspend only the inner flow's result page. Release it after Stop so a
     // detached flow continuing in the background would save Solaris.
     const caller = await McpSession.connect(server.baseUrl, 'cancel-flow')

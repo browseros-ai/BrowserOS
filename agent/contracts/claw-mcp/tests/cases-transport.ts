@@ -11,7 +11,7 @@ import { apiGet, expectError, waitUntil } from './helpers'
 // The harness sidecar carries no instance.browseros_version, so claw-server treats the
 // browser as an unknown native and does not offer tools gated on a BrowserOS release
 // (browser_profiles and browser_target need profile targeting, BrowserOS 0.51.1.3+).
-const BROWSER_TOOLS = [
+const HOSTED_TOOLS = [
   'act',
   'diff',
   'download',
@@ -24,6 +24,7 @@ const BROWSER_TOOLS = [
   'read_output',
   'run',
   'screenshot',
+  'setViewport',
   'snapshot',
   'tab_groups',
   'tabs',
@@ -32,38 +33,18 @@ const BROWSER_TOOLS = [
   'windows',
 ]
 
-export function catalogToolsCase(surface: 'catalog' | 'hosted'): ContractCase {
-  const expected = [...BROWSER_TOOLS]
-  // legacy-desktop-surface: only the desktop fallback lists local skills, naming and help.
-  if (surface === 'catalog') {
-    expected.push(
-      'await_human_help',
-      'mark_skill_run',
-      'name_session',
-      'request_human_help',
-      'save_skill',
-    )
-  } else {
-    expected.push('setViewport')
-  }
-  expected.sort()
-  return {
-    name: `transport: tools/list exposes the ${surface === 'hosted' ? 'hosted ' : ''}catalog for an unknown native, including run`,
+export const transportCases: ContractCase[] = [
+  {
+    name: 'transport: tools/list exposes the hosted catalog for an unknown native, including run',
     smoke: true,
     async run(ctx) {
       const tools = await ctx.mcp.listTools()
-      const names = tools.map((tool) => tool.name).sort()
-      expect(names).toEqual(expected)
-      if (surface === 'hosted') {
-        for (const tool of tools) {
-          expect(tool.inputSchema?.properties).toHaveProperty('taskName')
-        }
+      expect(tools.map((tool) => tool.name).sort()).toEqual(HOSTED_TOOLS)
+      for (const tool of tools) {
+        expect(tool.inputSchema?.properties).toHaveProperty('taskName')
       }
     },
-  }
-}
-
-export const transportCases: ContractCase[] = [
+  },
   {
     name: 'transport: a cached call to a hidden native-gated tool is refused',
     smoke: true,

@@ -24,7 +24,7 @@ export const writeFlowCase = (id: string): ContractCase => ({
         ctx,
         root,
         true,
-      )('playwright', async (mcp) => {
+      )(async (mcp) => {
         const save = (args: object) =>
           runValue(
             { mcp },

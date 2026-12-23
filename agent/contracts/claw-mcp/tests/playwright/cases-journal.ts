@@ -69,7 +69,7 @@ async function privacy(ctx: CaseContext, enabled: boolean) {
     assert(journals === Number(enabled), 'Unexpected number of journals')
   }
 
-  await visit('playwright', async (mcp, server) => {
+  await visit(async (mcp, server) => {
     assert(mcp.sessionId)
     owner = mcp.sessionId
     type DispatchOptions = { timeout?: number; source?: 'stored' | 'absent' }
@@ -203,7 +203,7 @@ async function privacy(ctx: CaseContext, enabled: boolean) {
     await inspect(true)
   })
   await inspect()
-  await visit('playwright', () => inspect())
+  await visit(() => inspect())
   await inspect()
 }
 

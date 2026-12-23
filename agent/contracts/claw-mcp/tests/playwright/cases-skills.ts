@@ -2,7 +2,7 @@ import { expect } from 'bun:test'
 import assert from 'node:assert/strict'
 import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { apiGet, expectOk, waitUntil } from '../helpers'
+import { apiGet, waitUntil } from '../helpers'
 import { McpSession } from '../mcp-client'
 import { type ContractServer, startRustServer } from '../rust-server'
 import type { CaseContext, ContractCase } from './cases'
@@ -115,34 +115,22 @@ export function skillServer(
   ultrafast: boolean,
 ) {
   return async (
-    surface: 'playwright' | 'catalog',
     use: (mcp: McpSession, server: ContractServer) => Promise<void>,
   ) => {
     const server = await startRustServer(ctx.browser.cdpPort, {
       env: {
         BROWSERCLAW_DIR: root,
-        // legacy-desktop-surface: only explicit rollback checks switch back.
-        CLAW_PLAYWRIGHT_RUN: surface === 'catalog' ? '0' : undefined,
         CLAW_SERVER_ULTRAFAST: ultrafast ? '1' : undefined,
         CLAW_DECISIONS_URL: 'disabled',
       },
     })
     try {
-      if (surface === 'playwright') {
-        await waitUntil(
-          async () => (await apiGet(server, '/system/ready')).ok,
-          'skill SDK',
-        )
-      }
-      const mcp = await McpSession.connect(server.baseUrl, 'skill-switch')
+      await waitUntil(
+        async () => (await apiGet(server, '/system/ready')).ok,
+        'skill SDK',
+      )
+      const mcp = await McpSession.connect(server.baseUrl, 'skill-upgrade')
       try {
-        if (surface === 'catalog' && ultrafast) {
-          await waitUntil(
-            async () =>
-              !(await mcp.callTool('tabs', { action: 'list' })).isError,
-            'catalog to attach',
-          )
-        }
         await use(mcp, server)
       } finally {
         await mcp.close()
@@ -153,14 +141,14 @@ export function skillServer(
   }
 }
 
-async function switchSurface(ctx: CaseContext, personal: boolean) {
-  const root = await mkdtemp(join(ctx.scratchDir, 'skill-switch-'))
+async function upgradeSkill(ctx: CaseContext, personal: boolean) {
+  const root = await mkdtemp(join(ctx.scratchDir, 'skill-upgrade-'))
   const path = join(root, 'skills/neo-forecast/SKILL.md')
   const read = () => readFile(path, 'utf8')
   const visit = skillServer(ctx, root, false)
   const name = 'forecast'
   const mark = "return await neo.markSkillRun({ name: 'forecast' })"
-  await visit('playwright', async (_mcp, server) => {
+  await visit(async (_mcp, server) => {
     await seedCatalogSkill(server, 'forecast')
   })
   const custom =
@@ -173,7 +161,7 @@ async function switchSurface(ctx: CaseContext, personal: boolean) {
     await writeFile(path, original + custom)
   }
   const old = await read()
-  await visit('playwright', async (mcp) => {
+  await visit(async (mcp) => {
     expect(await read()).toBe(old)
     expect(await runValue({ mcp }, mark)).toContain('neo.saveSkill')
     expect(await read()).toBe(old)
@@ -200,18 +188,7 @@ async function switchSurface(ctx: CaseContext, personal: boolean) {
   expect(saved).toContain('neo.markSkillRun')
   expect(saved).toContain('neo.saveSkill')
   expect(saved).not.toMatch(/browser\.read|mark_skill_run|save_skill/)
-  // legacy-desktop-surface: rollback restores the catalog recording instruction.
-  await visit('catalog', async (mcp) => {
-    const catalog = await read()
-    expect(catalog).toContain('mark_skill_run')
-    expect(catalog).toContain('save_skill')
-    expect(catalog).not.toMatch(/neo\.markSkillRun|neo\.saveSkill/)
-    expect(catalog).toContain('Use page.title().\n   Keep this continuation.')
-    if (personal) expect(catalog).toContain(custom)
-    expectOk(await mcp.callTool('mark_skill_run', { name }))
-    expect(await read()).toBe(catalog)
-  })
-  await visit('playwright', async (mcp) => {
+  await visit(async (mcp) => {
     expect(await read()).toBe(saved)
     expect(await runValue({ mcp }, mark)).toBe(
       'recording this run of /neo-forecast',
@@ -233,12 +210,12 @@ async function switchSurface(ctx: CaseContext, personal: boolean) {
 
 export const skillCases: ContractCase[] = [
   {
-    name: 'skills: a plain skill follows the active tools through rollback and re-enable',
-    run: (ctx) => switchSurface(ctx, false),
+    name: 'skills: a rewritten skill keeps its Playwright steps across restarts',
+    run: (ctx) => upgradeSkill(ctx, false),
   },
   {
     name: 'skills: re-saving a personal skill preserves its frontmatter, summary, inputs and instructions',
-    run: (ctx) => switchSurface(ctx, true),
+    run: (ctx) => upgradeSkill(ctx, true),
   },
   {
     name: 'skills: scripts catch tool validation errors and failed calls stay redacted',

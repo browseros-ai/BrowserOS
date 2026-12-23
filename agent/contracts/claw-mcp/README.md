@@ -2,8 +2,7 @@
 
 The suite drives the production Rust server over MCP with a private BrowserOS
 profile and deterministic fixtures. By default it exercises Playwright and
-the named `neo.*` methods through the single `run` tool. The runner leaves
-`CLAW_PLAYWRIGHT_RUN` unset for both the build and the default test process.
+the named `neo.*` methods through the single `run` tool.
 
 ## Run the tests
 
@@ -17,26 +16,21 @@ bun run test:claw-mcp-smoke
 ```
 
 Choose one surface per invocation. Pull-request CI runs each surface as a
-separate job whenever the MCP contracts are selected. The two desktop jobs
-pair the same shop cases under names beginning with `parity:`. Each leg
-checks its own synthetic cart, order list and write requests.
+separate job whenever the MCP contracts are selected. The desktop job
+checks delayed and rejected writes against the synthetic shop's cart, order
+list and write requests. These case names start with `parity:`.
 
 | Surface | Server and cases |
 | --- | --- |
 | `playwright` (default) | Desktop `run` and `neo.*`, including upgrades from saved catalog skills |
 | `hosted` | `BROWSERCLAW_HOSTED_MODE=1` with the hosted browser catalog, including `setViewport`. Hosted agents use `taskName` and manage skills and human help themselves. |
-| `catalog` | Desktop fallback with `CLAW_PLAYWRIGHT_RUN=0`, including `name_session` and catalog-dialect ultrafast skills |
 
-An explicit `--surface` takes precedence over `CLAW_PLAYWRIGHT_RUN=0`, which
-otherwise selects the desktop fallback. The hosted pass uses the server's
-hosted defaults. Only the automatic grouping and working overlay cases opt in
-to those features through a temporary `neo.toml`.
+Hosted tests use the server defaults. Only the automatic grouping and working
+overlay cases enable those features through a temporary `neo.toml`.
 
 ```bash
-CLAW_PLAYWRIGHT_RUN=0 bun run test:claw-mcp-contract
 bun run test:claw-mcp-contract --surface=playwright
 bun run test:claw-mcp-contract --surface=hosted
-bun run test:claw-mcp-smoke --surface=catalog
 ```
 
 Without `BROWSEROS_BINARY`, the suite skips. Cases run sequentially. Cases
@@ -69,24 +63,23 @@ Run the surface selection, skill seeding, synthetic shop, fixture server,
 journal privacy and MCP client tests without a browser.
 
 ```bash
-bun test contracts/claw-mcp/tests/{catalog-skills,fixture-server,journal-source,mcp-client,surface,ultrafast-shop,write-parity}.test.ts
+bun test contracts/claw-mcp/tests/{catalog-skills,fixture-server,journal-source,mcp-client,playwright-shop-flows,pursue-shop,surface,ultrafast-shop,write-parity}.test.ts
 ```
 
 ## Check write safety without a browser
 
-From `agent`, run the saved-flow comparison and the Pursue comparison
-separately. Each prints the synthetic records at reply and after pending
-writes settle. The Pursue comparison also reads the immutable
-`fixtures/pursue-before.json` capture.
+From `agent`, run the saved-flow and Pursue checks separately. Each prints
+the synthetic records at reply and after pending writes settle. The Pursue
+check also reads the immutable `fixtures/pursue-before.json` capture.
 
 ```bash
-cargo test -p claw-server --lib saved_flow_parity -- --nocapture --test-threads=1
-cargo test -p browseros-decide -p claw-server --lib --test write_safety -- --nocapture --test-threads=1 every_loop_guard shared_table_first_calls every_server_guard_and_shared_rerun catalog_pursue_without_proof
+cargo test -p claw-server --lib playwright_saved_flow_parity -- --nocapture --test-threads=1
+cargo test -p browseros-decide -p claw-server --lib --test write_safety -- --nocapture --test-threads=1 every_loop_guard shared_table_first_calls every_server_guard_and_shared_rerun
 ```
 
 ## Add a case
 
-Add catalog cases to the relevant file under `tests/` and register them in
+Add hosted catalog cases to the relevant file under `tests/` and register them in
 `tests/cases.ts`. The catalog case order matters. Keep the browser-kill case
 last. The runner closes pages opened with `ctx.openPage` between cases.
 
@@ -105,8 +98,7 @@ Update the action in `resources/skills/browserclaw/run-coverage.json` when its
 `tests/playwright/cases-coverage.ts` to set up the fixture and check the result.
 The Playwright pass runs the example verbatim and checks that the method appears
 in the tool description, instructions or guide. Cached callers see the same
-example. Keep `apps/claw-server/tests/fixtures/desktop-actions.json` frozen
-when the old tools go away.
+example. Keep `apps/claw-server/tests/fixtures/desktop-actions.json` frozen.
 
 ## Seed a catalog-era skill
 
@@ -127,11 +119,10 @@ A standalone `SKILL.md` is invisible to the server without its database row.
 3. Restart on the same directory with the case's ultrafast setting. Startup
    reads the flow row to refresh the instructions. The upgrade case checks
    that the old file survives until a Playwright replacement verifies.
-   Only rollback checks switch back to the desktop catalog.
 
 ## Capture raw CDP fixtures
 
 ```bash
 CLAW_MCP_CAPTURE_DIR="$PWD/crates/browseros-core/tests/data/captured" \
-  bun run test:claw-mcp-smoke --surface=catalog
+  bun run test:claw-mcp-smoke --surface=hosted
 ```

@@ -19,7 +19,7 @@ import {
   CASE_TIMEOUT_MS,
   type CaseContext,
   type ContractCase,
-  catalogCases,
+  hostedCases,
 } from './cases'
 import { parsePageId, waitUntil } from './helpers'
 import { McpSession, textOf } from './mcp-client'
@@ -228,7 +228,9 @@ async function teardownRun(): Promise<void> {
   await rm(current.scratchDir, { recursive: true, force: true })
 }
 
-const catalogRunner: Omit<ContractRunner<CaseContext>, 'name' | 'cases'> = {
+const hostedRunner: ContractRunner<CaseContext> = {
+  name: 'hosted',
+  cases: hostedCases,
   connectAttached,
   async openPage(run, url, session = run.mcp) {
     const result = await session.callTool('tabs', { action: 'new', url })
@@ -293,15 +295,8 @@ function registerCases<Context extends SharedCaseContext>(
   })
 }
 
-if (surface === 'playwright') {
-  registerCases(playwrightRunner)
-} else {
-  registerCases({
-    ...catalogRunner,
-    name: surface,
-    cases: catalogCases(surface),
-  })
-}
+if (surface === 'playwright') registerCases(playwrightRunner)
+else registerCases(hostedRunner)
 
 afterAll(async () => {
   await fixtures?.stop()

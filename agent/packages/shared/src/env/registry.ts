@@ -179,18 +179,6 @@ export const ENV_REGISTRY: readonly EnvKeySpec[] = [
     modes: { development: { value: '~/.browserclaw-dev', commented: true } },
   },
   {
-    key: 'CLAW_PLAYWRIGHT_RUN',
-    section: 'claw',
-    description:
-      'Desktop MCP offers only Playwright run by default. Set 0 at runtime to restore the legacy tools for this release.',
-    secret: false,
-    schema: z.string().regex(/^(?:[01]|\p{White_Space}*)$/u),
-    modes: {
-      development: { value: '1', commented: true },
-      production: { value: '1', commented: true },
-    },
-  },
-  {
     key: 'CLAW_POSTHOG_KEY',
     section: 'claw',
     description:

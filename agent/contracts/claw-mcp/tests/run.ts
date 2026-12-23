@@ -7,7 +7,7 @@ import { type Surface, selectSurface, surfaceEnv } from './surface'
 const args = process.argv.slice(2)
 let surface: Surface
 try {
-  surface = selectSurface(args, process.env)
+  surface = selectSurface(args)
 } catch (error) {
   console.error(
     'claw-mcp contract suite:',
@@ -23,8 +23,7 @@ if (!process.env.BROWSEROS_BINARY) {
   process.exit(0)
 }
 
-// legacy-desktop-surface: both desktop registries exercise Pursue.
-buildRustServer(surface !== 'hosted')
+buildRustServer(surface === 'playwright')
 
 const env = surfaceEnv(surface, process.env)
 if (args.includes('--smoke')) env.CLAW_MCP_SMOKE = '1'

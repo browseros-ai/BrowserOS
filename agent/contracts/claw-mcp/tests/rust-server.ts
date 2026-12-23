@@ -188,8 +188,6 @@ const PURSUE_BINARY = join(DEBUG_DIR, 'examples/contract_pursue')
  * Cargo build.
  */
 export function buildRustServer(withPursue = false): void {
-  const buildEnv = { ...process.env }
-  delete buildEnv.CLAW_PLAYWRIGHT_RUN
   const build = Bun.spawnSync({
     cmd: [
       'cargo',
@@ -202,7 +200,6 @@ export function buildRustServer(withPursue = false): void {
       ...(withPursue ? ['--example', 'contract_pursue'] : []),
     ],
     cwd: MONOREPO_ROOT,
-    env: buildEnv,
     stdout: 'inherit',
     stderr: 'inherit',
   })
@@ -220,20 +217,10 @@ export function decisionsPort(env: NodeJS.ProcessEnv): number | undefined {
   return Number(port)
 }
 
-export async function startPursueServer(
-  cdpPort: number,
-  workerPort: number,
-  surface: 'playwright' | 'catalog' = 'playwright',
-) {
+export async function startPursueServer(cdpPort: number, workerPort: number) {
   if (!(await Bun.file(PURSUE_BINARY).exists())) buildRustServer(true)
   return startServer(
-    [
-      PURSUE_BINARY,
-      '--worker-port',
-      String(workerPort),
-      // legacy-desktop-surface: the harness sets CLAW_PLAYWRIGHT_RUN=0 only on this leg.
-      ...(surface === 'catalog' ? ['--catalog'] : []),
-    ],
+    [PURSUE_BINARY, '--worker-port', String(workerPort)],
     cdpPort,
     'claw-mcp-pursue-',
   )

@@ -9,7 +9,7 @@
     "Cargo.lock",
     "turbo.json"
   ],
-  "globalEnv": ["CI", "CLAW_PLAYWRIGHT_RUN"],
+  "globalEnv": ["CI"],
   "globalPassThroughEnv": ["BROWSEROS_*", "NODE_ENV"],
   "tasks": {
     "build": {

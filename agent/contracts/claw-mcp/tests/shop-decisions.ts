@@ -1,4 +1,4 @@
-/** Use the same sequence of decisions for both desktop entry points. */
+/** Script the decisions for a single Pursue shop case. */
 import assert from 'node:assert/strict'
 import { decisionsPort } from './rust-server'
 

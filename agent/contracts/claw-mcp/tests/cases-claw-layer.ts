@@ -1,5 +1,5 @@
 /**
- * name_session (3) + the claw-layer cross-cutting invariants: two-session
+ * Claw-layer cross-cutting invariants: two-session
  * ownership labeling [1], browser-down guidance [2], trust-boundary
  * nonce fencing [3], auto-context embedding [4], REST audit tie-in [5],
  * cancellation [6], and card screenshots [8]. ([7] transport lives in
@@ -30,87 +30,6 @@ async function auditSession(
   const dispatches = (raw.dispatches ?? []) as Array<Record<string, unknown>>
   return { status: response.status, dispatches, raw }
 }
-
-export const nameSessionCases: ContractCase[] = [
-  // legacy-desktop-surface: hosted accepts taskName instead of renaming via name_session.
-  {
-    name: 'name_session: rename reports the new and old titles',
-    smoke: true,
-    async run(ctx) {
-      const session = await ctx.openSession('rename-client')
-      await waitUntil(
-        async () =>
-          !(await session.callTool('tabs', { action: 'list' })).isError,
-        'the extra session to attach',
-        { timeoutMs: 30_000 },
-      )
-      const text = textOf(
-        await session.callTool('name_session', { name: 'form testing' }),
-      )
-      if (!/renamed to \S+ \(was .+\)/.test(text)) {
-        throw new Error(`name_session response shape unexpected: ${text}`)
-      }
-    },
-  },
-  // legacy-desktop-surface: hosted reminders suggest taskName.
-  {
-    name: 'name_session: nudges appear early, stop after rename, cap at 5',
-    async run(ctx) {
-      const session = await ctx.openSession('nudge-client')
-      await waitUntil(
-        async () =>
-          !(await session.callTool('tabs', { action: 'list' })).isError,
-        'the nudge session to attach',
-        { timeoutMs: 30_000 },
-      )
-      let nudgesBeforeRename = 0
-      for (let i = 0; i < 3; i += 1) {
-        if (
-          textOf(await session.callTool('tabs', { action: 'list' })).includes(
-            'name_session',
-          )
-        ) {
-          nudgesBeforeRename += 1
-        }
-      }
-      await session.callTool('name_session', { name: 'renamed now' })
-      const afterRename = textOf(
-        await session.callTool('tabs', { action: 'list' }),
-      ).includes('name_session')
-      if (nudgesBeforeRename === 0) {
-        throw new Error('no rename nudge appeared before naming the session')
-      }
-      if (afterRename) {
-        throw new Error('rename nudge kept appearing after name_session')
-      }
-    },
-  },
-  // legacy-desktop-surface: this title change is driven by name_session.
-  {
-    name: 'name_session: tab group title syncs to the new label',
-    async run(ctx) {
-      const session = await ctx.openSession('group-sync-client')
-      await waitUntil(
-        async () =>
-          !(await session.callTool('tabs', { action: 'list' })).isError,
-        'the group-sync session to attach',
-        { timeoutMs: 30_000 },
-      )
-      await session.callTool('tabs', {
-        action: 'new',
-        url: ctx.fixture('/form.html'),
-      })
-      await session.callTool('name_session', { name: 'group label' })
-      let groups = ''
-      await waitUntil(async () => {
-        groups = textOf(
-          await session.callTool('tab_groups', { action: 'list' }),
-        )
-        return /group-label|group label/.test(groups)
-      }, 'the tab group title to sync to the session label')
-    },
-  },
-]
 
 export const clawLayerCases: ContractCase[] = [
   // [1] two-session ownership labeling -------------------------------------

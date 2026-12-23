@@ -54,7 +54,7 @@ export interface ContractCase {
 
 import { actCases } from './cases-act'
 import { captureIoCases } from './cases-capture-io'
-import { clawLayerCases, nameSessionCases } from './cases-claw-layer'
+import { clawLayerCases } from './cases-claw-layer'
 import { clickRecoveryCases } from './cases-click-recovery'
 import { fillCases } from './cases-fill'
 import { fillReadbackCases } from './cases-fill-readback'
@@ -72,43 +72,32 @@ import { sdkNavigationCases } from './cases-sdk-navigation'
 import { sdkReadEvalCases } from './cases-sdk-read-eval'
 import { snapshotConcurrencyCases } from './cases-snapshot-concurrency'
 import { tabsCases } from './cases-tabs'
-import { catalogToolsCase, transportCases } from './cases-transport'
-import { ultrafastCases } from './cases-ultrafast'
-// legacy-desktop-surface: the catalog half of the paired shop cases.
-import { catalogParityCases } from './cases-write-parity'
+import { transportCases } from './cases-transport'
 
-// Order is load-bearing: clawLayerCases ends with the browser-kill case,
-// which must be the final case per server run — it poisons the browser.
-export function catalogCases(surface: 'hosted' | 'catalog'): ContractCase[] {
-  return [
-    catalogToolsCase(surface),
-    ...transportCases,
-    ...tabsCases,
-    ...navigateSnapshotCases,
-    ...labelCases,
-    ...snapshotConcurrencyCases,
-    ...frameRefCases,
-    ...actCases,
-    ...clickRecoveryCases,
-    ...fillCases,
-    ...fillReadbackCases,
-    ...readEvalCases,
-    ...isolationCases,
-    ...overlayCases.map((entry) => ({
-      ...entry,
-      hostedBehavior: '[pages]\nworking_overlay = true\n',
-    })),
-    ...captureIoCases,
-    ...outputCases,
-    ...runBudgetCases,
-    ...sdkInputCases,
-    ...sdkNavigationCases,
-    ...sdkReadEvalCases,
-    ...screenshotScaleCases,
-    // legacy-desktop-surface: hosted refuses skill and session naming tools.
-    ...(surface === 'catalog'
-      ? [...ultrafastCases, ...nameSessionCases, ...catalogParityCases]
-      : []),
-    ...clawLayerCases,
-  ]
-}
+// Keep clawLayerCases last because its final case shuts down the browser.
+export const hostedCases: ContractCase[] = [
+  ...transportCases,
+  ...tabsCases,
+  ...navigateSnapshotCases,
+  ...labelCases,
+  ...snapshotConcurrencyCases,
+  ...frameRefCases,
+  ...actCases,
+  ...clickRecoveryCases,
+  ...fillCases,
+  ...fillReadbackCases,
+  ...readEvalCases,
+  ...isolationCases,
+  ...overlayCases.map((entry) => ({
+    ...entry,
+    hostedBehavior: '[pages]\nworking_overlay = true\n',
+  })),
+  ...captureIoCases,
+  ...outputCases,
+  ...runBudgetCases,
+  ...sdkInputCases,
+  ...sdkNavigationCases,
+  ...sdkReadEvalCases,
+  ...screenshotScaleCases,
+  ...clawLayerCases,
+]

@@ -168,14 +168,6 @@ export const SUITES: Record<string, SuiteConfig> = {
     needs_browser: true,
     needs_rust: true,
   },
-  // legacy-desktop-surface: compare desktop shop writes before removing the fallback.
-  'claw-mcp-catalog': {
-    suite: 'claw-mcp-catalog',
-    command: 'bun run test:claw-mcp-contract --surface=catalog',
-    junit_path: 'test-results/claw-mcp-catalog.xml',
-    needs_browser: true,
-    needs_rust: true,
-  },
   'sdk-desktop-fixtures': {
     suite: 'sdk-desktop-fixtures',
     command:
@@ -381,11 +373,7 @@ export function computeAffectedSuites(
     keys.add('claw-server')
 
   // The same contracts and Rust crates feed both deployments.
-  if (keys.has('claw-mcp')) {
-    keys.add('claw-mcp-hosted')
-    // legacy-desktop-surface: run the paired shop cases on both desktops.
-    keys.add('claw-mcp-catalog')
-  }
+  if (keys.has('claw-mcp')) keys.add('claw-mcp-hosted')
 
   return Object.keys(SUITES)
     .filter((key) => keys.has(key))

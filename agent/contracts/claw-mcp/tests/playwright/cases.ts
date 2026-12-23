@@ -55,7 +55,6 @@ import { pursueWriteCases } from './cases-pursue-writes'
 import { resaveCases } from './cases-skill-resave'
 import { skillCases } from './cases-skills'
 import { transportCases } from './cases-transport'
-import { savedProseRollback } from './cases-ultrafast'
 
 export const contractCases: ContractCase[] = [
   ...backgroundCases,
@@ -65,8 +64,6 @@ export const contractCases: ContractCase[] = [
   ...journalCases,
   ...skillCases,
   ...resaveCases,
-  // legacy-desktop-surface: exercises the switch back to the catalog mid-upgrade.
-  savedProseRollback,
   ...neoRunCases,
   ...embeddedCases,
   ...overlayCases,

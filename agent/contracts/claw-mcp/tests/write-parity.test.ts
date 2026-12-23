@@ -1,10 +1,10 @@
 /** Verify the CI registry and endpoint selection without starting the live suite. */
 import { expect, test } from 'bun:test'
-import { catalogCases } from './cases'
+import { hostedCases } from './cases'
 import { contractCases } from './playwright/cases'
 import { decisionsPort } from './rust-server'
 
-const pairs = [
+const shopCases = [
   'parity: pursue delay-250',
   'parity: saved flow delay-250',
   'parity: pursue nowrite-rejected',
@@ -18,13 +18,8 @@ function parityNames(cases: { name: string }[]) {
 }
 
 test('the desktop shop cases run once and stay out of hosted mode', () => {
-  expect(parityNames(contractCases)).toEqual(pairs)
-  expect(parityNames(catalogCases('hosted'))).toEqual([])
-})
-
-// legacy-desktop-surface: the temporary matrix entry must run the matching cases.
-test('the catalog job has the other half of every pair', () => {
-  expect(parityNames(catalogCases('catalog'))).toEqual(pairs)
+  expect(parityNames(contractCases)).toEqual(shopCases)
+  expect(parityNames(hostedCases)).toEqual([])
 })
 
 test('Pursue defaults to the stub and accepts only a loopback port number', () => {

@@ -139,7 +139,6 @@ describe('computeAffectedSuites', () => {
       'claw-server-quality',
       'claw-mcp',
       'claw-mcp-hosted',
-      'claw-mcp-catalog',
     ])
   })
 
@@ -151,7 +150,6 @@ describe('computeAffectedSuites', () => {
       'claw-server-quality',
       'claw-mcp',
       'claw-mcp-hosted',
-      'claw-mcp-catalog',
     ])
   })
 
@@ -175,7 +173,6 @@ describe('computeAffectedSuites', () => {
       'claw-server-quality',
       'claw-mcp',
       'claw-mcp-hosted',
-      'claw-mcp-catalog',
       'sdk-desktop-fixtures',
     ])
   })
@@ -232,7 +229,6 @@ describe('computeAffectedSuites', () => {
       'claw-sdk-quality',
       'claw-mcp',
       'claw-mcp-hosted',
-      'claw-mcp-catalog',
       'sdk-desktop-fixtures',
     ])
   })
@@ -276,14 +272,7 @@ describe('computeAffectedSuites', () => {
   })
 
   it('runs all MCP surfaces when the claw-api or claw-mcp contract changes', () => {
-    // legacy-desktop-surface: this job needs the desktop catalog and a real browser.
-    expect(SUITES['claw-mcp-catalog']).toEqual({
-      suite: 'claw-mcp-catalog',
-      command: 'bun run test:claw-mcp-contract --surface=catalog',
-      junit_path: 'test-results/claw-mcp-catalog.xml',
-      needs_browser: true,
-      needs_rust: true,
-    })
+    expect(SUITES['claw-mcp'].command).toBe('bun run test:claw-mcp-contract')
     expect(SUITES['claw-mcp-hosted']).toEqual({
       suite: 'claw-mcp-hosted',
       command: 'bun run test:claw-mcp-contract --surface=hosted',
@@ -294,12 +283,10 @@ describe('computeAffectedSuites', () => {
     expect(suiteNames([], ['agent/contracts/claw-api/openapi.yaml'])).toEqual([
       'claw-mcp',
       'claw-mcp-hosted',
-      'claw-mcp-catalog',
     ])
     expect(suiteNames([], ['agent/contracts/claw-mcp/tools.json'])).toEqual([
       'claw-mcp',
       'claw-mcp-hosted',
-      'claw-mcp-catalog',
       'sdk-desktop-fixtures',
     ])
   })
@@ -350,7 +337,6 @@ describe('computeAffectedSuites', () => {
       'claw-server-quality',
       'claw-mcp',
       'claw-mcp-hosted',
-      'claw-mcp-catalog',
       'sdk-desktop-fixtures',
     ])
   })

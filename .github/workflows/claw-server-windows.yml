@@ -63,6 +63,6 @@ jobs:
           if ($LASTEXITCODE) { throw 'Cannot unpack the browser archive' }
           7z x -y chrome.7z
 
-      - name: Check the default binary, kill switch, navigation, host calls and private files
+      - name: Check run-only tools, navigation, host calls and private files
         working-directory: agent
         run: node ci/claw-server-smoke.mjs target/x86_64-pc-windows-msvc/release/browseros-claw-server-rs.exe "$env:RUNNER_TEMP\Chrome-bin\chrome.exe"
