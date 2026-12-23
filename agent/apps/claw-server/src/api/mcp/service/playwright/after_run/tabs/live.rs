@@ -691,3 +691,5 @@ async fn unconfirmed_replay_close_keeps_the_exclusion() -> anyhow::Result<()> {
     assert!(f.writes().is_empty());
     Ok(())
 }
+
+mod automatic_grouping;

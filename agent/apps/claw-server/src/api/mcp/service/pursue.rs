@@ -18,6 +18,7 @@ use browseros_decide::{
     pursue::{Status, advance_writing},
     report::{StoryKind, Told, tell},
     run::{Budget, Offered, Run},
+    vocabulary::Operation,
 };
 use browseros_mcp::{TargetStore, ToolResult};
 use rmcp::model::{CallToolResult, Tool, ToolAnnotations};
@@ -300,10 +301,9 @@ impl super::PageActions {
             ownership_key,
             agent_label: started.agent_label.clone(),
         };
-        let Some(driver) = PageDriver::new(
+        let driver = PageDriver::new(
             browser_session,
             host_page.0,
-            self.catalog.clone(),
             started.session.id().clone(),
             identity,
             view,
@@ -312,16 +312,14 @@ impl super::PageActions {
             self.state.clone(),
             self.output_files.clone(),
             cancel,
-        ) else {
-            return not_started(page, "this browser does not offer the act tool");
-        };
+        );
 
         let offered = Offered {
             destinations: destinations_from(raw_args),
             values: values_from(raw_args),
             tabs: Vec::new(),
-            // A move this browser cannot make is never offered as a choice.
-            unavailable: driver.unavailable(),
+            // Pursue is bound to the admitted page for the entire run.
+            unavailable: vec![Operation::Tabs],
         };
         let budget = Budget {
             max_steps: u32::try_from(
