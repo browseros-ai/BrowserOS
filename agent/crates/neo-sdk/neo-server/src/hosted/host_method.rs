@@ -46,6 +46,10 @@ pub trait HostHandler: Send + Sync + 'static {
         None
     }
 
+    /// Observe a method name before admission. Even a dynamically selected
+    /// method that fails page resolution can have private input in the script.
+    fn method_submitted(&self, _method: &str) {}
+
     /// Opt into measuring selected script reads for this invocation.
     fn measures_read(&self, _method: &str) -> bool {
         false
@@ -91,9 +95,10 @@ pub(crate) struct HostBinding {
 }
 
 impl HostBinding {
-    pub(crate) fn read_meter(run: &RunCtx, method: &str) -> Option<Arc<dyn HostHandler>> {
+    pub(crate) fn begin_call(run: &RunCtx, method: &str) -> Option<Arc<dyn HostHandler>> {
         let binding = run.slot::<OnceLock<Self>>();
         let host = binding.get()?;
+        host.handler.method_submitted(method);
         host.handler
             .measures_read(method)
             .then(|| Arc::clone(&host.handler))
@@ -218,7 +223,14 @@ impl Method for Callback {
             )));
         }
         let valid = match self.method.args {
+            HostArgs::Unavailable => {
+                return Err(LeafError::definite(OperationError::host(
+                    ErrorCode::METHOD_UNAVAILABLE,
+                    "This method is unavailable in this browser. It requires native browser support.",
+                )));
+            }
             HostArgs::Value | HostArgs::Pair => arg.pages.is_empty(),
+            HostArgs::OptionalPageField(_) => arg.pages.len() <= 1,
             HostArgs::Page | HostArgs::PageField(_) => arg.pages.len() == 1,
             HostArgs::Pages | HostArgs::PagesField(_) | HostArgs::ValuePages => {
                 !arg.pages.is_empty()
@@ -357,6 +369,31 @@ impl fmt::Debug for HostReservation<'_> {
 }
 
 impl HostReservation<'_> {
+    /// Resolve a single Page to its admitted core handle. Unlike ordinary
+    /// desktop tab operations, private data needs exact task ownership, even
+    /// when a sibling task in this family can see the tab.
+    pub fn owned_page(&self) -> Result<Option<browseros_core::PageId>, HostError> {
+        let operation = &self.operation;
+        let [tab] = operation.tabs.as_slice() else {
+            if operation.tabs.is_empty() {
+                return Ok(None);
+            }
+            return Err(HostError::invalid("Expected a single Page.".into()));
+        };
+        if operation.task.is_none() || operation.op.tabs().owner(*tab) != operation.task {
+            return Err(HostError(LeafError::definite(OperationError::script(
+                ErrorCode::PAGE_NOT_IN_TASK,
+                "this tab is not owned by the current task",
+            ))));
+        }
+        operation
+            .op
+            .core_page()
+            .cloned()
+            .map(Some)
+            .map_err(HostError)
+    }
+
     /// Serialize a destructive window or group operation with page closes.
     /// Acquire after any grouping lock, before the final inventory check.
     pub async fn protect_close(&mut self) -> Result<(), HostError> {

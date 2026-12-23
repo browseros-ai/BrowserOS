@@ -268,58 +268,75 @@ fn handler<'a>(
 ) -> BoxFuture<'a, ToolExecResult<Option<ToolResult>>> {
     Box::pin(async move {
         let args = parse(raw)?;
-        let action = args.action.name();
-        let result = tokio::select! {
+        let mut browser = ctx.browser.native_actions();
+        tokio::select! {
             biased;
-            () = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
-            result = async { match args.action {
-            Action::List => {
-                let queried = args.query.is_some();
-                let inventory = ctx.browser.list_credentials(args.page.map(PageId), CredentialListOptions {
-                    query: args.query, limit: args.limit, cursor: args.cursor }).await;
-                inventory.map(|inventory| {
-                    let guidance = list_guidance(args.page.is_some(), queried, inventory.total);
-                    let text = if inventory.credentials.is_empty() { "No saved accounts found.".to_owned() }
-                        else { std::iter::once(format!("{} saved account(s){}", inventory.total,
-                            inventory.origin.as_ref().map(|s| format!(" for {s}")).unwrap_or_default()))
-                            .chain(inventory.credentials.iter().map(|c| format!("{} — {} at {} [{}]", c.credential_id, escaped(&c.username), escaped(&c.site), c.stores.join(", ")))).collect::<Vec<_>>().join("\n") };
-                    let text = match guidance { Some(guidance) => format!("{text}\n\n{guidance}"), None => text };
-                    let mut data = serde_json::to_value(inventory).unwrap_or(json!({}));
-                    data["action"] = json!(action);
-                    if let Some(page) = args.page { data["page"] = json!(page); }
-                    ToolResult::text(text, Some(data))
-                })
-            }
-            Action::Add => ctx.browser.add_credential(PageId(args.page.unwrap_or_default()), args.username.unwrap_or_default(), args.password.unwrap_or_default()).await.map(|outcome| {
-                let text = format!("{} {} for {} at {}.", if outcome.status == "saved" { "Saved" } else { "Already saved" }, outcome.credential.credential_id, escaped(&outcome.credential.username), escaped(&outcome.credential.site));
-                let data = json!({"action":action,"status":outcome.status,"browserProfileId":outcome.browser_profile_id,"page":args.page,"credential":outcome.credential});
-                ToolResult::text(text, Some(data))
-            }),
-            Action::Fill => {
-                let saved = args.credential_id.clone();
-                let source = match args.credential_id {
-                    Some(credential_id) => CredentialSource::Saved { credential_id },
-                    None => CredentialSource::Provided { username: args.username.unwrap_or_default(), password: args.password.unwrap_or_default() },
-                };
-                ctx.browser.fill_credential(PageId(args.page.unwrap_or_default()), source).await.map(|outcome| {
-                    let text = format!("Filled {} on page {}. Form not submitted.", outcome.filled_fields.join(" and "), args.page.unwrap_or_default());
-                    let mut data = json!({"action":action,"status":"filled","browserProfileId":outcome.browser_profile_id,"page":args.page,"origin":outcome.origin,"source":if saved.is_some(){"saved"}else{"provided"},"filledFields":outcome.filled_fields});
-                    if let Some(id) = saved { data["credentialId"] = json!(id); }
-                    ToolResult::text(text, Some(data))
-                })
-            }
-            } } => result,
-        };
-        Ok(Some(match result {
-            Ok(result) => result,
-            Err(failure) => {
-                let mut result = ToolResult::error(failure.message);
-                result.structured_content =
-                    Some(json!({"action":action,"status":"error","error":failure}));
-                result
-            }
-        }))
+            () = ctx.cancel.cancelled() => Err(ToolError::Cancelled),
+            result = execute_parsed(args, &mut browser) => Ok(Some(result)),
+        }
     })
+}
+
+/// Share validation and metadata-only results with the embedded script host.
+/// The caller supplies its admitted view and owns cancellation.
+pub async fn execute(
+    raw: Value,
+    browser: &mut browseros_core::target::NativeActions<'_>,
+) -> ToolExecResult<ToolResult> {
+    Ok(execute_parsed(parse(raw)?, browser).await)
+}
+
+async fn execute_parsed(
+    args: Args,
+    browser: &mut browseros_core::target::NativeActions<'_>,
+) -> ToolResult {
+    let action = args.action.name();
+    let result = match args.action {
+        Action::List => {
+            let queried = args.query.is_some();
+            let inventory = browser.list_credentials(args.page.map(PageId), CredentialListOptions {
+                query: args.query, limit: args.limit, cursor: args.cursor }).await;
+            inventory.map(|inventory| {
+                let guidance = list_guidance(args.page.is_some(), queried, inventory.total);
+                let text = if inventory.credentials.is_empty() { "No saved accounts found.".to_owned() }
+                    else { std::iter::once(format!("{} saved account(s){}", inventory.total,
+                        inventory.origin.as_ref().map(|s| format!(" for {s}")).unwrap_or_default()))
+                        .chain(inventory.credentials.iter().map(|c| format!("{} — {} at {} [{}]", c.credential_id, escaped(&c.username), escaped(&c.site), c.stores.join(", ")))).collect::<Vec<_>>().join("\n") };
+                let text = match guidance { Some(guidance) => format!("{text}\n\n{guidance}"), None => text };
+                let mut data = serde_json::to_value(inventory).unwrap_or(json!({}));
+                data["action"] = json!(action);
+                if let Some(page) = args.page { data["page"] = json!(page); }
+                ToolResult::text(text, Some(data))
+            })
+        }
+        Action::Add => browser.add_credential(PageId(args.page.unwrap_or_default()), args.username.unwrap_or_default(), args.password.unwrap_or_default()).await.map(|outcome| {
+            let text = format!("{} {} for {} at {}.", if outcome.status == "saved" { "Saved" } else { "Already saved" }, outcome.credential.credential_id, escaped(&outcome.credential.username), escaped(&outcome.credential.site));
+            let data = json!({"action":action,"status":outcome.status,"browserProfileId":outcome.browser_profile_id,"page":args.page,"credential":outcome.credential});
+            ToolResult::text(text, Some(data))
+        }),
+        Action::Fill => {
+            let saved = args.credential_id.clone();
+            let source = match args.credential_id {
+                Some(credential_id) => CredentialSource::Saved { credential_id },
+                None => CredentialSource::Provided { username: args.username.unwrap_or_default(), password: args.password.unwrap_or_default() },
+            };
+            browser.fill_credential(PageId(args.page.unwrap_or_default()), source).await.map(|outcome| {
+                let text = format!("Filled {} on page {}. Form not submitted.", outcome.filled_fields.join(" and "), args.page.unwrap_or_default());
+                let mut data = json!({"action":action,"status":"filled","browserProfileId":outcome.browser_profile_id,"page":args.page,"origin":outcome.origin,"source":if saved.is_some(){"saved"}else{"provided"},"filledFields":outcome.filled_fields});
+                if let Some(id) = saved { data["credentialId"] = json!(id); }
+                ToolResult::text(text, Some(data))
+            })
+        }
+    };
+    match result {
+        Ok(result) => result,
+        Err(failure) => {
+            let mut result = ToolResult::error(failure.message);
+            result.structured_content =
+                Some(json!({"action":action,"status":"error","error":failure}));
+            result
+        }
+    }
 }
 
 #[cfg(test)]

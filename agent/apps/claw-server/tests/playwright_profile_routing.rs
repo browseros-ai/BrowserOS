@@ -8,6 +8,8 @@ mod annotated_screenshot;
 mod desktop;
 #[path = "playwright/page_reads.rs"]
 mod page_reads;
+#[path = "playwright/saved.rs"]
+mod saved;
 
 use desktop::*;
 use serde_json::{Value, json};

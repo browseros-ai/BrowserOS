@@ -14,6 +14,7 @@ use super::EngineLaunch;
 pub(super) async fn start(
     launch: EngineLaunch,
     overlay: std::sync::Arc<dyn neo_server::hosted::WorkingOverlay>,
+    native_holds: std::sync::Arc<browseros_core::capture_holds::CaptureHolds>,
 ) -> anyhow::Result<EmbeddedEngine> {
     let original: Value = serde_json::from_slice(&tokio::fs::read(&launch.config_path).await?)?;
     let root = launch.config_path.parent().unwrap_or_else(|| Path::new(""));
@@ -39,10 +40,14 @@ pub(super) async fn start(
     .collect();
     let options = EmbeddedOptions {
         metadata_only: true,
+        native_holds,
         state_dir: std::path::absolute(launch.state_dir)?,
         resources_dir: std::path::absolute(launch.resources_dir)?,
         execution_dir,
-        browseros_version: launch.browseros_version,
+        browseros_version: launch
+            .capabilities
+            .browseros_version()
+            .map(|v| v.to_string()),
         working_overlay: Some(overlay),
         script_cdp: false,
         host_methods: super::methods::METHODS
@@ -50,7 +55,14 @@ pub(super) async fn start(
             .map(|method| neo_server::hosted::HostMethod {
                 name: method.name,
                 writes: method.writes,
-                args: method.handler.args(),
+                args: match method.gate {
+                    Some(super::methods::Gate::Native(feature))
+                        if !launch.capabilities.supports(feature) =>
+                    {
+                        neo_server::hosted::HostArgs::Unavailable
+                    }
+                    _ => method.handler.args(),
+                },
             })
             .chain([neo_server::hosted::HostMethod {
                 name: super::methods::BEGIN_READ_ONLY,

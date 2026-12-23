@@ -294,54 +294,71 @@ fn handler<'a>(
 ) -> BoxFuture<'a, ToolExecResult<Option<ToolResult>>> {
     Box::pin(async move {
         let request = parse(raw)?;
-        let action = request.action();
-        let result = tokio::select! {
+        let mut browser = ctx.browser.native_actions();
+        tokio::select! {
             biased;
-            () = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
-            result = async { match request {
-            Request::List { page } => ctx.browser.list_payment_cards(page.map(PageId)).await.map(|inventory| {
-                let text = if inventory.cards.is_empty() {
-                    "No saved cards found.".to_owned()
-                } else {
-                    std::iter::once(format!("{} saved card(s)", inventory.cards.len()))
-                        .chain(inventory.cards.iter().map(summary))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                };
-                let mut data = serde_json::to_value(inventory).unwrap_or(json!({}));
-                data["action"] = json!(action);
-                if let Some(page) = page { data["page"] = json!(page); }
-                ToolResult::text(text, Some(data))
-            }),
-            Request::Add { page, card } => ctx.browser.add_payment_card(page.map(PageId), card).await.map(|outcome| {
-                let text = format!("{} {}.", if outcome.status == "saved" { "Saved" } else { "Already saved" }, summary(&outcome.card));
-                let mut data = json!({"action":action,"status":outcome.status,"browserProfileId":outcome.browser_profile_id,"card":outcome.card});
-                if let Some(page) = page { data["page"] = json!(page); }
-                ToolResult::text(text, Some(data))
-            }),
-            Request::Fill { page, card_id, source } => ctx.browser.fill_payment_card(PageId(page), source).await.map(|outcome| {
-                let from = card_id.as_deref().map_or_else(
-                    || format!("a supplied {} •••• {}", outcome.network, outcome.last_four),
-                    |id| format!("{id} ({} •••• {})", outcome.network, outcome.last_four),
-                );
-                let mut text = format!("Filled {} on page {page} from {from}. Form not submitted.", outcome.filled_fields.join(", "));
-                if !outcome.missing_fields.is_empty() {
-                    text.push_str(&format!(" Still empty: {}.", outcome.missing_fields.join(", ")));
-                }
-                let mut data = json!({"action":action,"status":outcome.status,"browserProfileId":outcome.browser_profile_id,"page":page,"origin":outcome.origin,"source":outcome.source,"network":outcome.network,"lastFour":outcome.last_four,"filledFields":outcome.filled_fields,"missingFields":outcome.missing_fields});
-                if let Some(id) = card_id { data["cardId"] = json!(id); }
-                ToolResult::text(text, Some(data))
-            }),
-            } } => result,
-        };
-        Ok(Some(match result {
-            Ok(result) => result,
-            Err(failure) => {
-                let mut result = ToolResult::error(failure.message);
-                result.structured_content =
-                    Some(json!({"action":action,"status":"error","error":failure}));
-                result
-            }
-        }))
+            () = ctx.cancel.cancelled() => Err(ToolError::Cancelled),
+            result = execute_parsed(request, &mut browser) => Ok(Some(result)),
+        }
     })
+}
+
+/// Share validation and metadata-only results with the embedded script host.
+/// The caller supplies its admitted view and owns cancellation.
+pub async fn execute(
+    raw: Value,
+    browser: &mut browseros_core::target::NativeActions<'_>,
+) -> ToolExecResult<ToolResult> {
+    Ok(execute_parsed(parse(raw)?, browser).await)
+}
+
+async fn execute_parsed(
+    request: Request,
+    browser: &mut browseros_core::target::NativeActions<'_>,
+) -> ToolResult {
+    let action = request.action();
+    let result = match request {
+        Request::List { page } => browser.list_payment_cards(page.map(PageId)).await.map(|inventory| {
+            let text = if inventory.cards.is_empty() {
+                "No saved cards found.".to_owned()
+            } else {
+                std::iter::once(format!("{} saved card(s)", inventory.cards.len()))
+                    .chain(inventory.cards.iter().map(summary))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let mut data = serde_json::to_value(inventory).unwrap_or(json!({}));
+            data["action"] = json!(action);
+            if let Some(page) = page { data["page"] = json!(page); }
+            ToolResult::text(text, Some(data))
+        }),
+        Request::Add { page, card } => browser.add_payment_card(page.map(PageId), card).await.map(|outcome| {
+            let text = format!("{} {}.", if outcome.status == "saved" { "Saved" } else { "Already saved" }, summary(&outcome.card));
+            let mut data = json!({"action":action,"status":outcome.status,"browserProfileId":outcome.browser_profile_id,"card":outcome.card});
+            if let Some(page) = page { data["page"] = json!(page); }
+            ToolResult::text(text, Some(data))
+        }),
+        Request::Fill { page, card_id, source } => browser.fill_payment_card(PageId(page), source).await.map(|outcome| {
+            let from = card_id.as_deref().map_or_else(
+                || format!("a supplied {} •••• {}", outcome.network, outcome.last_four),
+                |id| format!("{id} ({} •••• {})", outcome.network, outcome.last_four),
+            );
+            let mut text = format!("Filled {} on page {page} from {from}. Form not submitted.", outcome.filled_fields.join(", "));
+            if !outcome.missing_fields.is_empty() {
+                text.push_str(&format!(" Still empty: {}.", outcome.missing_fields.join(", ")));
+            }
+            let mut data = json!({"action":action,"status":outcome.status,"browserProfileId":outcome.browser_profile_id,"page":page,"origin":outcome.origin,"source":outcome.source,"network":outcome.network,"lastFour":outcome.last_four,"filledFields":outcome.filled_fields,"missingFields":outcome.missing_fields});
+            if let Some(id) = card_id { data["cardId"] = json!(id); }
+            ToolResult::text(text, Some(data))
+        }),
+    };
+    match result {
+        Ok(result) => result,
+        Err(failure) => {
+            let mut result = ToolResult::error(failure.message);
+            result.structured_content =
+                Some(json!({"action":action,"status":"error","error":failure}));
+            result
+        }
+    }
 }

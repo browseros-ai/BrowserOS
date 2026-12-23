@@ -23,12 +23,16 @@ use crate::hosted::HostBinding;
     )
 )]
 pub enum HostArgs {
+    /// A hidden member that refuses cached calls without receiving their arguments.
+    Unavailable,
     /// One JSON value, or null if omitted.
     Value,
     /// Two positional JSON values, delivered as a two-element array.
     Pair,
     /// One Page in this options property. Remaining properties form the JSON input.
     PageField(&'static str),
+    /// As `PageField`, but an omitted property selects the run's profile.
+    OptionalPageField(&'static str),
     /// One positional Page, with null JSON input.
     Page,
     /// A nonempty Page list in this options property. Remaining properties form the JSON input.

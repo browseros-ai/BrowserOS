@@ -860,7 +860,12 @@
     }
 
     const host = {}
+    const unavailable = []
     for (const [name, { kind, field }] of init?.hostMethods ?? []) {
+      if (kind === 'unavailable') {
+        unavailable.push(name)
+        continue
+      }
       host[name.slice('neo.'.length)] = async (first = null, second = null) => {
         switch (kind) {
           case 'value':
@@ -873,6 +878,16 @@
             return hostCall(name, null, first)
           case 'valuePages':
             return hostCall(name, first, second)
+          case 'optionalPageField': {
+            if (first === null || typeof first !== 'object' || isArray(first)) {
+              throw refuse(name, 'invalid_input', 'Expected an options object')
+            }
+            if (!(field in first)) {
+              return invoke(name, { pages: [], input: first })
+            }
+            const { [field]: value, ...input } = first
+            return hostCall(name, input, [value])
+          }
           case 'pageField':
           case 'pagesField': {
             const { [field]: value, ...input } = first ?? {}
@@ -881,7 +896,7 @@
         }
       }
     }
-    return Object.freeze({
+    const neo = {
       ...host,
       createTask: async (name) =>
         Task._from(
@@ -906,6 +921,14 @@
       jevCheck,
       jevChoose,
       stop,
-    })
+    }
+    // Keep cached scripts actionable without advertising missing native
+    // features or serializing any private inputs for an unavailable call.
+    for (const name of unavailable) {
+      Object.defineProperty(neo, name.slice('neo.'.length), {
+        value: async () => invoke(name, { pages: [], input: null }),
+      })
+    }
+    return Object.freeze(neo)
   })
 })()

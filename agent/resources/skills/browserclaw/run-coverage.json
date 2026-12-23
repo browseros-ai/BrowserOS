@@ -582,35 +582,47 @@
   "credentials": [
     {
       "action": "list",
-      "status": "off-for-now",
-      "reason": "Saved passwords are not available through run yet."
+      "status": "host-method",
+      "method": "neo.listCredentials",
+      "example": "return await neo.listCredentials({ page })",
+      "snippet": "credentials-list"
     },
     {
       "action": "add",
-      "status": "off-for-now",
-      "reason": "Saved passwords are not available through run yet."
+      "status": "host-method",
+      "method": "neo.addCredential",
+      "example": "return await neo.addCredential({ page, username, password })",
+      "snippet": "credentials-add"
     },
     {
       "action": "fill",
-      "status": "off-for-now",
-      "reason": "Saved passwords are not available through run yet."
+      "status": "host-method",
+      "method": "neo.fillCredential",
+      "example": "return await neo.fillCredential({ page, credentialId })",
+      "snippet": "credentials-fill"
     }
   ],
   "payment_cards": [
     {
       "action": "list",
-      "status": "off-for-now",
-      "reason": "Payment cards are not available through run yet."
+      "status": "host-method",
+      "method": "neo.listPaymentCards",
+      "example": "return await neo.listPaymentCards({ page })",
+      "snippet": "payment_cards-list"
     },
     {
       "action": "add",
-      "status": "off-for-now",
-      "reason": "Payment cards are not available through run yet."
+      "status": "host-method",
+      "method": "neo.addPaymentCard",
+      "example": "return await neo.addPaymentCard({ page, card })",
+      "snippet": "payment_cards-add"
     },
     {
       "action": "fill",
-      "status": "off-for-now",
-      "reason": "Payment cards are not available through run yet."
+      "status": "host-method",
+      "method": "neo.fillPaymentCard",
+      "example": "return await neo.fillPaymentCard({ page, cardId })",
+      "snippet": "payment_cards-fill"
     }
   ]
 }

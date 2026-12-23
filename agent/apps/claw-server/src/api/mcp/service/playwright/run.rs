@@ -141,7 +141,7 @@ async fn execute(
         target: neo_server::hosted::RunTarget::Scoped(binding.clone()),
     };
     let mut window_note = None;
-    let outcome = tokio::select! {
+    let mut outcome = tokio::select! {
         biased;
         () = cancel.cancelled() => None,
         outcome = async {
@@ -155,6 +155,13 @@ async fn execute(
         Some(Err(_)) => None,
     };
     let cancelled = status == Some(RunStatus::Cancelled);
+    // A queued operation can outlive both the script and the document hold.
+    // Close this run's replay readers before any step can claim a late picture.
+    if host.sensitive()
+        && let Some(Ok(run)) = &mut outcome
+    {
+        run.pictures = None;
+    }
     let run = outcome.as_ref().and_then(|result| result.as_ref().ok());
     // A later close can replace a creation in the final task list. Keep the
     // first live declaration for History even when that happens.
@@ -192,15 +199,23 @@ async fn execute(
         notes.extend(naming_notes);
     }
     host.collect(&mut operations);
+    // The bridge observes computed names before validation. A dropped SDK
+    // waiter can race that notification, so never retain a cancelled script.
+    let sensitive = host.sensitive()
+        || cancelled
+        || input["code"]
+            .as_str()
+            .is_some_and(browseros_mcp::tools::sensitive::source_may_hold_secrets);
     // Withhold private page facts for hosted runs, replay flows (either via the flow
     // entrypoint or a composed flow script), missing source, and scripts matching the
     // static secret detector so only eligible desktop authoring runs persist sidecar rows.
     let page_facts = if state.config.mode.is_hosted()
         || is_flow
-        || input["code"].as_str().is_none_or(|code| {
-            crate::services::flow::compose::is_flow_script(code)
-                || browseros_mcp::tools::sensitive::source_may_hold_secrets(code)
-        }) {
+        || sensitive
+        || input["code"]
+            .as_str()
+            .is_none_or(crate::services::flow::compose::is_flow_script)
+    {
         after_run::steps::PageFactRetention::Withhold
     } else {
         after_run::steps::PageFactRetention::Retain
@@ -230,7 +245,7 @@ async fn execute(
     let duration_ms = i64::try_from(began.elapsed().as_millis()).unwrap_or(i64::MAX);
     if journal_enabled
         && state.ultrafast_enabled()
-        && !cancelled
+        && !sensitive
         && !cancel.is_cancelled()
         && sdk_run_id.is_some()
         && let Some(code) = input["code"].as_str()
@@ -269,7 +284,7 @@ async fn execute(
             "isError": result.is_error.unwrap_or(false),
             "cancelled": cancelled,
             (SDK_RUN_ID_KEY): sdk_run_id,
-            "taskName": task_name,
+            "taskName": if sensitive { None } else { task_name },
             "contentSummary": format!("{} block(s)", result.content.len()),
         })
         .to_string(),
@@ -283,9 +298,10 @@ async fn execute(
     });
     // A raw summary can also appear as a literal in the local source copy.
     // Check entered callbacks for indirect calls and source for scripts that failed early.
-    if !operations
-        .iter()
-        .any(|op| op.name.audit_name() == super::super::NAME_SESSION_TOOL_NAME)
+    if !sensitive
+        && !operations
+            .iter()
+            .any(|op| op.name.audit_name() == super::super::NAME_SESSION_TOOL_NAME)
         && !input["code"]
             .as_str()
             .is_some_and(|code| code.contains("describeTask"))
@@ -303,7 +319,8 @@ async fn execute(
     ExecutedRun {
         result,
         status,
-        input,
+        // The failure reporter must not receive private source either.
+        input: if sensitive { Value::Null } else { input },
         duration_ms,
     }
 }

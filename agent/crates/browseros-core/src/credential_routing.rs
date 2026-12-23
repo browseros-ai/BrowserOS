@@ -14,9 +14,9 @@ const PASSWORDS: NativeDomain = NativeDomain {
     error_prefix: "credentials",
 };
 
-impl BrowserView {
+impl NativeActions<'_> {
     pub async fn list_credentials(
-        &self,
+        &mut self,
         page: Option<PageId>,
         options: CredentialListOptions,
     ) -> Result<CredentialInventory, CredentialFailure> {
@@ -35,7 +35,7 @@ impl BrowserView {
             .map_err(|code| CredentialFailure::new(&code))
     }
     pub async fn add_credential(
-        &self,
+        &mut self,
         page: PageId,
         username: String,
         password: String,
@@ -51,7 +51,7 @@ impl BrowserView {
         .map_err(|code| CredentialFailure::new(&code))
     }
     pub async fn fill_credential(
-        &self,
+        &mut self,
         page: PageId,
         source: CredentialSource,
     ) -> Result<CredentialFillOutcome, CredentialFailure> {
@@ -64,5 +64,34 @@ impl BrowserView {
         self.native_request(&PASSWORDS, Some(page), "fillCredential", params, false)
             .await
             .map_err(|code| CredentialFailure::new(&code))
+    }
+}
+
+impl BrowserView {
+    pub async fn list_credentials(
+        &self,
+        page: Option<PageId>,
+        options: CredentialListOptions,
+    ) -> Result<CredentialInventory, CredentialFailure> {
+        self.native_actions().list_credentials(page, options).await
+    }
+
+    pub async fn add_credential(
+        &self,
+        page: PageId,
+        username: String,
+        password: String,
+    ) -> Result<CredentialAddOutcome, CredentialFailure> {
+        self.native_actions()
+            .add_credential(page, username, password)
+            .await
+    }
+
+    pub async fn fill_credential(
+        &self,
+        page: PageId,
+        source: CredentialSource,
+    ) -> Result<CredentialFillOutcome, CredentialFailure> {
+        self.native_actions().fill_credential(page, source).await
     }
 }

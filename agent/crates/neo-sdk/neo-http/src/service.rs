@@ -176,6 +176,7 @@ impl Service {
             browser: Arc::clone(&browser),
             viewports: Arc::clone(&viewports),
             private: Arc::clone(&private),
+            native_holds: Arc::default(),
         }
         .spawn(screenshots);
         let tab_inventory = ProtocolSession::root(browser.connection());

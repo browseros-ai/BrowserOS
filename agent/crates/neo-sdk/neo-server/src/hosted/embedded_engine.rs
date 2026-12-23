@@ -79,6 +79,7 @@ impl EmbeddedEngine {
             let host = Host::Embedded {
                 policy,
                 metadata_only: options.metadata_only,
+                native_holds: Arc::clone(&options.native_holds),
                 methods: registered,
                 overlay: options.working_overlay.take(),
             };
