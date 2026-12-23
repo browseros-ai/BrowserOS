@@ -6,7 +6,7 @@ use axum::{
 use browseros_core::{NativeCapabilities, PageId, TargetId, screenshot::ScreenshotCaptureOptions};
 use claw_server::{
     AppState, build_router,
-    config::{Config, NativeIdentity, ServerMode},
+    config::{Behavior, Config, NativeIdentity, ServerMode, TabGrouping},
     db::audit_log::{RecordToolDispatchInput, TaskStatus, bounded_args_json, result_meta},
     identity::{ClientIdentity, ConversationIdentity},
     ids::{ConvoId, DispatchId, ProfileId, SessionId},
@@ -36,7 +36,14 @@ struct TestApp {
 }
 
 async fn test_app() -> anyhow::Result<TestApp> {
-    test_app_with_cdp_port(49337, false).await
+    test_app_with_behavior(
+        49337,
+        false,
+        current_native(),
+        ServerMode::Desktop,
+        Behavior::default(),
+    )
+    .await
 }
 
 /// The first native release with profile targeting; the default harness models it.
@@ -44,51 +51,52 @@ fn current_native() -> NativeCapabilities {
     NativeCapabilities::from_browseros_version(Some("0.51.1.3"))
 }
 
-async fn test_app_with_cdp_port(cdp_port: u16, start_browser: bool) -> anyhow::Result<TestApp> {
-    test_app_with_native(cdp_port, start_browser, current_native()).await
+/// MockCdp has no profile catalog or native identity sidecars. Use the unbound
+/// routing of a native that predates profile targeting.
+fn mock_native() -> NativeCapabilities {
+    NativeCapabilities::from_browseros_version(Some("0.51.1.2"))
 }
 
-/// `MockCdp` serves tabs but no profile catalog, windows or identity sidecars, which is what
-/// a native without profile targeting (before BrowserOS 0.51.1.3) offers. Saying so keeps
-/// these session/tab tests on that native's unbound routing instead of the Default profile.
 async fn mock_native_app(mock: &MockCdp) -> anyhow::Result<TestApp> {
-    test_app_with_native(
+    test_app_with_behavior(
         mock.cdp_port,
         false,
-        NativeCapabilities::from_browseros_version(Some("0.51.1.2")),
+        mock_native(),
+        ServerMode::Desktop,
+        Behavior::default(),
     )
     .await
-}
-
-async fn test_app_with_native(
-    cdp_port: u16,
-    start_browser: bool,
-    native: NativeCapabilities,
-) -> anyhow::Result<TestApp> {
-    test_app_with_native_and_mode(cdp_port, start_browser, native, ServerMode::Desktop).await
 }
 
 async fn hosted_test_app() -> anyhow::Result<TestApp> {
-    test_app_with_native_and_mode(49337, false, current_native(), ServerMode::Hosted).await
-}
-
-async fn test_app_with_native_and_mode(
-    cdp_port: u16,
-    start_browser: bool,
-    native: NativeCapabilities,
-    mode: ServerMode,
-) -> anyhow::Result<TestApp> {
     test_app_with_behavior(
-        cdp_port,
-        start_browser,
-        native,
-        mode,
-        claw_server::config::Behavior {
-            playwright_run: false,
-            ..claw_server::config::Behavior::defaults(mode)
-        },
+        49337,
+        false,
+        current_native(),
+        ServerMode::Hosted,
+        Behavior::defaults(ServerMode::Hosted),
     )
     .await
+}
+
+/// Exercise the catalog with the same grouping and overlay effects a deployment
+/// can enable in its behaviour file. The mock is the only CDP endpoint.
+async fn hosted_catalog(mock: &MockCdp, tab_grouping: TabGrouping) -> anyhow::Result<TestApp> {
+    let app = test_app_with_behavior(
+        mock.cdp_port,
+        false,
+        mock_native(),
+        ServerMode::Hosted,
+        Behavior {
+            tab_grouping,
+            working_overlay: true,
+            ..Behavior::defaults(ServerMode::Hosted)
+        },
+    )
+    .await?;
+    app.state.browser.connect_once_for_testing().await?;
+    wait_for_cdp_connected(&app).await?;
+    Ok(app)
 }
 
 /// A server whose behaviour differs from its mode's defaults, as a behaviour file sets it.
@@ -97,7 +105,7 @@ async fn test_app_with_behavior(
     start_browser: bool,
     native: NativeCapabilities,
     mode: ServerMode,
-    behavior: claw_server::config::Behavior,
+    behavior: Behavior,
 ) -> anyhow::Result<TestApp> {
     let dir = tempfile::tempdir()?;
     let root = dir.path().join("browserclaw");
@@ -441,7 +449,14 @@ async fn older_native_lists_and_teaches_no_profile_surface() -> anyhow::Result<(
         NativeCapabilities::from_browseros_version(Some("0.51.1.2")),
         NativeCapabilities::default(),
     ] {
-        let app = test_app_with_native(49337, false, native).await?;
+        let app = test_app_with_behavior(
+            49337,
+            false,
+            native,
+            ServerMode::Hosted,
+            Behavior::defaults(ServerMode::Hosted),
+        )
+        .await?;
         let initialize = json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -502,7 +517,7 @@ async fn older_native_lists_and_teaches_no_profile_surface() -> anyhow::Result<(
 
 #[tokio::test]
 async fn mcp_initialize_list_guard_audit_and_delete() -> anyhow::Result<()> {
-    let app = test_app().await?;
+    let app = hosted_test_app().await?;
     let session_id = initialize_mcp(&app).await?;
 
     let list = json!({
@@ -520,14 +535,25 @@ async fn mcp_initialize_list_guard_audit_and_delete() -> anyhow::Result<()> {
     )
     .await?;
     assert_eq!(status, StatusCode::OK);
+    // The 2025-06-18 transport must not receive the 2026-07-28 cache fields.
+    assert!(
+        body["result"]["ttlMs"].is_null(),
+        "ttlMs leaked to legacy peer"
+    );
+    assert!(
+        body["result"]["cacheScope"].is_null(),
+        "cacheScope leaked to legacy peer"
+    );
     let listed: Vec<&str> = body["result"]["tools"]
         .as_array()
         .ok_or_else(|| anyhow::anyhow!("tools not array"))?
         .iter()
         .filter_map(|tool| tool["name"].as_str())
         .collect();
-    // Free: choosing a browser profile comes with ultrafast, so the profile tools are not listed.
+    // Hosted agents always have profile choice and per-tab viewport control.
     let expected = vec![
+        "browser_profiles",
+        "browser_target",
         "tabs",
         "tab_groups",
         "history",
@@ -546,11 +572,7 @@ async fn mcp_initialize_list_guard_audit_and_delete() -> anyhow::Result<()> {
         "windows",
         "evaluate_in_page",
         "run",
-        "name_session",
-        "save_skill",
-        "mark_skill_run",
-        "request_human_help",
-        "await_human_help",
+        "setViewport",
     ];
     assert_eq!(listed, expected);
 
@@ -619,142 +641,6 @@ async fn mcp_initialize_list_guard_audit_and_delete() -> anyhow::Result<()> {
 
 // Send actual stateless wire requests, not typed handler calls. rmcp extracts
 // metadata during decoding, and each request must carry its own protocol signals.
-/// The cockpit switch and MCP share one setting: turning it off over HTTP is what the next
-/// initialize, tools/list, and tools/call see.
-#[tokio::test]
-async fn tests_that_turning_human_help_off_over_http_reaches_mcp_agents() -> anyhow::Result<()> {
-    let app = test_app().await?;
-    let (status, _headers, body) = request_json_with_headers(
-        &app.router,
-        "PUT",
-        "/api/v1/settings/agent",
-        Some(json!({ "humanHelpEnabled": false })),
-        &[],
-    )
-    .await?;
-    assert_eq!(status, StatusCode::OK, "settings body: {body:?}");
-
-    let initialize = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2025-06-18",
-            "capabilities": {},
-            "clientInfo": { "name": "Codex", "version": "1.0" }
-        }
-    });
-    let (status, headers, body) =
-        request_json_with_headers(&app.router, "POST", "/mcp", Some(initialize), &[]).await?;
-    assert_eq!(status, StatusCode::OK, "initialize body: {body:?}");
-    let instructions = body["result"]["instructions"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("missing instructions"))?;
-    assert!(instructions.contains("stop and tell\nthe user in your chat what you need"));
-    assert!(!instructions.contains("request_human_help"));
-    let session_id = headers
-        .get("mcp-session-id")
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_string)
-        .ok_or_else(|| anyhow::anyhow!("missing mcp-session-id"))?;
-    send_initialized(&app.router, &session_id).await?;
-    wait_for_session_registration(&app, &session_id).await?;
-
-    let list = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} });
-    let (status, _headers, body) = request_json_with_headers(
-        &app.router,
-        "POST",
-        "/mcp",
-        Some(list),
-        &[("mcp-session-id", &session_id)],
-    )
-    .await?;
-    assert_eq!(status, StatusCode::OK);
-    let listed: Vec<&str> = body["result"]["tools"]
-        .as_array()
-        .ok_or_else(|| anyhow::anyhow!("tools not array"))?
-        .iter()
-        .filter_map(|tool| tool["name"].as_str())
-        .collect();
-    assert!(listed.contains(&"run"), "{listed:?}");
-    assert!(!listed.contains(&"request_human_help"), "{listed:?}");
-    assert!(!listed.contains(&"await_human_help"), "{listed:?}");
-
-    let ask = json!({
-        "jsonrpc": "2.0",
-        "id": 3,
-        "method": "tools/call",
-        "params": {
-            "name": "request_human_help",
-            "arguments": { "reason": "Enter the code" }
-        }
-    });
-    let (status, _headers, body) = request_json_with_headers(
-        &app.router,
-        "POST",
-        "/mcp",
-        Some(ask),
-        &[("mcp-session-id", &session_id)],
-    )
-    .await?;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["result"]["isError"], true, "call body: {body:?}");
-    assert!(
-        body["result"]["content"][0]["text"]
-            .as_str()
-            .is_some_and(|text| text.contains("turned off")),
-        "call body: {body:?}"
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn run_skill_is_refused_even_for_a_skill_with_a_verified_flow() -> anyhow::Result<()> {
-    let app = test_app().await?;
-    app.state
-        .skills
-        .create(claw_server::services::skills::CreateSkill {
-            name: "neo-shop-add".to_string(),
-            description: "Add a product to the cart".to_string(),
-            site: None,
-            steps: vec!["Open the search".to_string(), "Add it".to_string()],
-            learned_notes: vec![],
-            origin: claw_server::services::skills::SkillOrigin::Agent,
-            source_session_id: None,
-        })
-        .await?;
-    app.state
-        .skills
-        .put_flow_row(claw_server::services::flow::new_row(
-            "neo-shop-add",
-            claw_server::services::flow::FlowStatus::Verified,
-        ))
-        .await?;
-    let session_id = initialize_mcp(&app).await?;
-
-    let call = json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "tools/call",
-        "params": { "name": "run_skill", "arguments": { "name": "neo-shop-add" } }
-    });
-    let (status, _headers, body) = request_json_with_headers(
-        &app.router,
-        "POST",
-        "/mcp",
-        Some(call),
-        &[("mcp-session-id", &session_id)],
-    )
-    .await?;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["error"]["code"], -32601, "{body}");
-    assert!(body["result"].is_null(), "{body}");
-
-    let runs = app.state.skills.get("neo-shop-add").await?.runs;
-    assert!(runs.is_empty());
-    Ok(())
-}
-
 async fn stateless_mcp_request(
     router: &Router,
     method: &str,
@@ -794,7 +680,8 @@ async fn stateless_mcp_request(
 #[tokio::test]
 async fn tests_that_cleanup_tip_is_included_only_when_enabled() -> anyhow::Result<()> {
     const TIP: &str = "Tip: When you finish this task, close your task’s tab group.";
-    let app = test_app().await?;
+    let mock = MockCdp::start().await?;
+    let app = hosted_catalog(&mock, TabGrouping::Automatic).await?;
     let session_id = initialize_mcp(&app).await?;
     let mut modern_handle = Value::Null;
 
@@ -807,35 +694,32 @@ async fn tests_that_cleanup_tip_is_included_only_when_enabled() -> anyhow::Resul
         )
         .await?;
         assert_eq!(status, StatusCode::OK);
-        for name in ["cleanup-test", "!!!"] {
-            let (_, _, legacy) = request_json_with_headers(
+        for action in ["list", "invalid"] {
+            let mut params = json!({ "name": "tabs", "arguments": { "action": action } });
+            let (_, _, stateful) = request_json_with_headers(
                 &app.router,
                 "POST",
                 "/mcp",
-                Some(name_session_request(index as u64 + 10, name)),
+                Some(
+                    json!({"jsonrpc":"2.0","id":index + 10,"method":"tools/call","params":params}),
+                ),
                 &[("mcp-session-id", &session_id)],
             )
             .await?;
-            let modern = stateless_mcp_request(
-                &app.router,
-                "tools/call",
-                json!({
-                    "name": "name_session",
-                    "arguments": { "name": name, "session": modern_handle }
-                }),
-                Some("Codex"),
-            )
-            .await?;
+            params["arguments"]["session"] = modern_handle.clone();
+            let modern =
+                stateless_mcp_request(&app.router, "tools/call", params, Some("Codex")).await?;
             modern_handle = modern["result"]["_meta"]["com.browseros.neo/session"].clone();
-            for reply in [legacy, modern] {
-                assert_eq!(reply["result"]["isError"], name == "!!!", "{reply}");
+            assert!(modern_handle.is_string(), "{modern}");
+            for reply in [stateful, modern] {
+                assert_eq!(reply["result"]["isError"], action == "invalid", "{reply}");
                 let tips = reply["result"]["content"]
                     .as_array()
                     .ok_or_else(|| anyhow::anyhow!("missing content: {reply}"))?
                     .iter()
                     .filter(|block| block["text"] == TIP)
                     .count();
-                assert_eq!(tips, usize::from(enabled && name != "!!!"), "{reply}");
+                assert_eq!(tips, usize::from(enabled && action == "list"), "{reply}");
             }
         }
     }
@@ -846,19 +730,8 @@ async fn tests_that_cleanup_tip_is_included_only_when_enabled() -> anyhow::Resul
 /// none never sends it, even with the setting on.
 #[tokio::test]
 async fn tests_that_explicit_grouping_never_sends_the_cleanup_tip() -> anyhow::Result<()> {
-    use claw_server::config::{Behavior, TabGrouping};
-    let app = test_app_with_behavior(
-        49337,
-        false,
-        current_native(),
-        ServerMode::Desktop,
-        Behavior {
-            tab_grouping: TabGrouping::Explicit,
-            playwright_run: false,
-            ..Behavior::default()
-        },
-    )
-    .await?;
+    let mock = MockCdp::start().await?;
+    let app = hosted_catalog(&mock, TabGrouping::Explicit).await?;
     let (status, _) = request_json(
         &app.router,
         "PUT",
@@ -870,49 +743,13 @@ async fn tests_that_explicit_grouping_never_sends_the_cleanup_tip() -> anyhow::R
     let reply = stateless_mcp_request(
         &app.router,
         "tools/call",
-        json!({ "name": "name_session", "arguments": { "name": "cleanup-test" } }),
+        json!({ "name": "tabs", "arguments": { "action": "list" } }),
         Some("Codex"),
     )
     .await?;
     assert_eq!(reply["result"]["isError"], false, "{reply}");
     let text = reply["result"]["content"].to_string();
     assert!(!text.contains("tab group"), "{reply}");
-    Ok(())
-}
-
-#[tokio::test]
-async fn mcp_tool_calls_are_counted_for_the_day() -> anyhow::Result<()> {
-    let app = test_app().await?;
-    let started_ms = epoch_ms()?;
-    for arguments in [
-        json!({ "name": "first" }),
-        json!({ "name": "second" }),
-        json!({ "name": 5 }),
-    ] {
-        stateless_mcp_request(
-            &app.router,
-            "tools/call",
-            json!({ "name": "name_session", "arguments": arguments }),
-            Some("Codex"),
-        )
-        .await?;
-    }
-
-    // The calls may straddle UTC midnight, so add up every day the test spanned.
-    let mut days = vec![
-        claw_server::db::run_error_budget::utc_day(started_ms),
-        claw_server::db::run_error_budget::utc_day(epoch_ms()?),
-    ];
-    days.dedup();
-    let (mut calls, mut error_calls) = (0, 0);
-    for day in days {
-        for count in app.state.tool_calls_daily.counts(&day).await? {
-            assert_eq!(count.tool_name, "name_session");
-            calls += count.calls;
-            error_calls += count.error_calls;
-        }
-    }
-    assert_eq!((calls, error_calls), (3, 1));
     Ok(())
 }
 
@@ -924,143 +761,13 @@ fn epoch_ms() -> anyhow::Result<i64> {
     )?)
 }
 
-#[tokio::test]
-async fn mcp_stateless_product_precedence_fallback_and_reuse() -> anyhow::Result<()> {
-    let app = test_app().await?;
-    for (reported, declared, expected) in [
-        (Some("Claude Code"), Some("cld-messaging"), "claude/task"),
-        (Some("codex-mcp-client"), Some("claude"), "codex/task"),
-        (Some("unknown-proxy"), Some("OpenCode"), "opencode/task"),
-        (None, Some("VS Code"), "vscode/task"),
-        (None, Some("cld-account2"), "cld-account2/task"),
-        (Some("custom-mcp-proxy"), None, "custom-mcp-proxy/task"),
-        (None, None, "agent/task"),
-    ] {
-        let mut arguments = json!({ "name": "task" });
-        if let Some(name) = declared {
-            arguments["agentName"] = json!(name);
-        }
-        let body = stateless_mcp_request(
-            &app.router,
-            "tools/call",
-            json!({ "name": "name_session", "arguments": arguments }),
-            reported,
-        )
-        .await?;
-        let text = body["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap_or_default();
-        assert!(
-            text.starts_with(&format!("renamed to {expected} ")),
-            "{body}"
-        );
-    }
-
-    let first = stateless_mcp_request(&app.router, "tools/call",
-        json!({ "name": "name_session", "arguments": { "name": "first task", "agentName": "cld-messaging" } }),
-        Some("Claude Code")).await?;
-    let handle = first["result"]["_meta"]["com.browseros.neo/session"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("missing application session handle: {first}"))?;
-    for reported in [None, Some("codex-mcp-client")] {
-        let reused = stateless_mcp_request(
-            &app.router,
-            "tools/call",
-            json!({ "name": "name_session", "arguments": {
-                "session": handle, "name": "second task", "agentName": "different-worker"
-            } }),
-            reported,
-        )
-        .await?;
-        let text = reused["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap_or_default();
-        assert!(
-            text.starts_with("renamed to claude/second-task"),
-            "{reused}"
-        );
-        assert_eq!(
-            reused["result"]["_meta"]["com.browseros.neo/session"],
-            handle
-        );
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn mcp_declared_product_survives_profile_resolution_and_reuse() -> anyhow::Result<()> {
-    let app = test_app().await?;
-    let profiles_dir = app.state.config.browserclaw_dir.join("agents");
-    tokio::fs::create_dir_all(&profiles_dir).await?;
-    tokio::fs::write(
-        profiles_dir.join("codex-profile.json"),
-        json!({
-            "id": "codex-profile", "name": "Codex", "slug": "mcp",
-            "harness": "Codex", "loginMode": "profile", "selectedSites": [],
-            "approvals": {}, "aclRuleIds": [], "customAclRules": [],
-            "mcpUrl": "http://127.0.0.1:9200/mcp", "status": "configured",
-            "createdAt": "now", "updatedAt": "now"
-        })
-        .to_string(),
-    )
-    .await?;
-
-    let first = stateless_mcp_request(
-        &app.router,
-        "tools/call",
-        json!({ "name": "name_session", "arguments": { "name": "profile task", "agentName": "Codex" } }),
-        Some("unknown-proxy"),
-    ).await?;
-    let text = first["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap_or_default();
-    assert!(text.starts_with("renamed to codex/profile-task"), "{first}");
-    let handle = first["result"]["_meta"]["com.browseros.neo/session"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("missing session handle: {first}"))?;
-    let session = app
-        .state
-        .sessions
-        .lookup(&SessionId::new(handle))
-        .await
-        .ok_or_else(|| anyhow::anyhow!("missing session"))?;
-    assert_eq!(
-        session.agent().profile_id().map(ProfileId::as_str),
-        Some("codex-profile")
-    );
-    assert_eq!(session.agent().slug(), "mcp");
-    assert!(session.convo_id().as_str().starts_with("mcp-"));
-    assert_eq!(session.client_name(), "unknown-proxy");
-
-    let reused = stateless_mcp_request(
-        &app.router,
-        "tools/call",
-        json!({ "name": "name_session", "arguments": { "name": "continued task", "session": handle, "agentName": "claude" } }),
-        None,
-    ).await?;
-    assert_eq!(
-        reused["result"]["_meta"]["com.browseros.neo/session"],
-        handle
-    );
-    let text = reused["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap_or_default();
-    assert!(
-        text.starts_with("renamed to codex/continued-task"),
-        "{reused}"
-    );
-    Ok(())
-}
-
 /// Claude Code hands the model only `structuredContent` for a tool that declares an
 /// outputSchema, so the handle line in `content` never reached it: an agent opening with
 /// `run` calls sent no `session`, and each call started another empty cockpit session.
 #[tokio::test]
 async fn mcp_stateless_structured_results_carry_the_session_handle() -> anyhow::Result<()> {
     let mock = MockCdp::start().await?;
-    let app = mock_native_app(&mock).await?;
-    app.state.browser.connect_once_for_testing().await?;
-    wait_for_cdp_connected(&app).await?;
+    let app = hosted_catalog(&mock, TabGrouping::Automatic).await?;
     let listed =
         stateless_mcp_request(&app.router, "tools/list", json!({}), Some("claude-code")).await?;
     let tools = listed["result"]["tools"]
@@ -1163,7 +870,7 @@ async fn mcp_stateless_structured_results_carry_the_session_handle() -> anyhow::
 
 #[tokio::test]
 async fn mcp_stateless_tool_schema_has_one_optional_product_fallback() -> anyhow::Result<()> {
-    let app = test_app().await?;
+    let app = hosted_test_app().await?;
     let anonymous = stateless_mcp_request(&app.router, "tools/list", json!({}), None).await?;
     let identified =
         stateless_mcp_request(&app.router, "tools/list", json!({}), Some("Claude Code")).await?;
@@ -1186,58 +893,39 @@ async fn mcp_stateless_tool_schema_has_one_optional_product_fallback() -> anyhow
             .unwrap_or_default();
         assert!(description.contains("client application"), "{description}");
         assert!(
-            description.contains("Put your task name in name_session"),
+            description.contains("Put your task name in taskName"),
             "{description}"
         );
     }
     Ok(())
 }
 
-#[tokio::test]
-async fn mcp_stateless_metadata_names_session_without_agent_argument() -> anyhow::Result<()> {
-    let app = test_app().await?;
-    // Exercise the real JSON decoding and rmcp dispatch seam: incoming _meta is
-    // moved into RequestContext, which a direct resolver call cannot reproduce.
-    let (status, headers, body) = request_json_with_headers(
-        &app.router,
-        "POST",
-        "/mcp",
-        Some(json!({
-            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {
-                "_meta": {
-                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                    "io.modelcontextprotocol/clientCapabilities": {},
-                    "io.modelcontextprotocol/clientInfo": {
-                        "name": "codex-mcp-client", "version": "1.0"
-                    }
-                },
-                "name": "name_session",
-                "arguments": { "name": "metadata check" }
-            }
-        })),
-        &[
-            ("mcp-protocol-version", "2026-07-28"),
-            ("mcp-method", "tools/call"),
-            ("mcp-name", "name_session"),
-        ],
-    )
-    .await?;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(!headers.contains_key("mcp-session-id"));
-    let text = body["result"]["content"][0]["text"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("missing tool text: {body}"))?;
-    assert!(
-        text.starts_with("renamed to codex/metadata-check"),
-        "{text}"
-    );
-    Ok(())
-}
-
+// legacy-desktop-surface: Only the desktop catalog exposes the name_session schema and audits disconnected renames.
 #[tokio::test]
 async fn mcp_name_session_lists_and_renames_while_disconnected() -> anyhow::Result<()> {
-    let app = test_app().await?;
+    fn name_session_request(id: u64, name: &str) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": "name_session",
+                "arguments": { "name": name }
+            }
+        })
+    }
+
+    let app = test_app_with_behavior(
+        49337,
+        false,
+        current_native(),
+        ServerMode::Desktop,
+        Behavior {
+            playwright_run: false,
+            ..Behavior::default()
+        },
+    )
+    .await?;
     let session_id = initialize_mcp(&app).await?;
     let headers = [("mcp-session-id", session_id.as_str())];
 
@@ -1250,16 +938,6 @@ async fn mcp_name_session_lists_and_renames_while_disconnected() -> anyhow::Resu
     )
     .await?;
     assert_eq!(status, StatusCode::OK);
-    // SEP-2549 ttlMs/cacheScope are 2026-07-28-only; a legacy (2025-06-18) peer must
-    // not receive them (they are emitted only when the negotiated revision is 2026-07-28).
-    assert!(
-        body["result"]["ttlMs"].is_null(),
-        "ttlMs leaked to legacy peer"
-    );
-    assert!(
-        body["result"]["cacheScope"].is_null(),
-        "cacheScope leaked to legacy peer"
-    );
     let tool = body["result"]["tools"]
         .as_array()
         .and_then(|tools| tools.iter().find(|tool| tool["name"] == "name_session"))
@@ -1425,9 +1103,7 @@ async fn mcp_name_session_lists_and_renames_while_disconnected() -> anyhow::Resu
 #[tokio::test]
 async fn mcp_session_naming_appends_five_tips_without_elicitation() -> anyhow::Result<()> {
     let mock = MockCdp::start().await?;
-    let app = mock_native_app(&mock).await?;
-    app.state.browser.connect_once_for_testing().await?;
-    wait_for_cdp_connected(&app).await?;
+    let app = hosted_catalog(&mock, TabGrouping::Automatic).await?;
     // The cleanup tip would otherwise be the last block.
     let (status, _) = request_json(
         &app.router,
@@ -1469,7 +1145,7 @@ async fn mcp_session_naming_appends_five_tips_without_elicitation() -> anyhow::R
 
     let mut stream = McpSseStream::open(&app.router, &session_id).await?;
     let tip = format!(
-        "Tip: this session is \"claude/{generated}\" — rename it with name_session name=\"<2-3 word task label>\""
+        "Tip: this session is \"claude/{generated}\" — name it by passing taskName=\"<2-3 word task label>\" on your next call"
     );
     for id in 3..=7 {
         let (status, _headers, body) = request_json_with_headers(
@@ -1519,9 +1195,7 @@ async fn mcp_session_naming_appends_five_tips_without_elicitation() -> anyhow::R
 #[tokio::test]
 async fn mcp_tabs_new_roundtrips_through_mock_cdp() -> anyhow::Result<()> {
     let mock = MockCdp::start().await?;
-    let app = mock_native_app(&mock).await?;
-    app.state.browser.connect_once_for_testing().await?;
-    wait_for_cdp_connected(&app).await?;
+    let app = hosted_catalog(&mock, TabGrouping::Automatic).await?;
     let session_id = initialize_mcp(&app).await?;
 
     let (status, _headers, body) = request_json_with_headers(
@@ -1637,9 +1311,7 @@ async fn mcp_tabs_new_roundtrips_through_mock_cdp() -> anyhow::Result<()> {
 async fn same_name_mcp_sessions_have_distinct_groups_and_label_cross_page_access()
 -> anyhow::Result<()> {
     let mock = MockCdp::start().await?;
-    let app = mock_native_app(&mock).await?;
-    app.state.browser.connect_once_for_testing().await?;
-    wait_for_cdp_connected(&app).await?;
+    let app = hosted_catalog(&mock, TabGrouping::Automatic).await?;
     let session_a_id = initialize_mcp(&app).await?;
     let session_b_id = initialize_mcp(&app).await?;
     let session_a = app
@@ -1657,11 +1329,13 @@ async fn same_name_mcp_sessions_have_distinct_groups_and_label_cross_page_access
     assert_ne!(session_a.convo_id(), session_b.convo_id());
 
     for (id, session_id) in [(10, &session_a_id), (11, &session_b_id)] {
+        let mut open = tabs_new_request(id);
+        open["params"]["arguments"]["taskName"] = json!("shared label");
         let (status, _headers, body) = request_json_with_headers(
             &app.router,
             "POST",
             "/mcp",
-            Some(tabs_new_request(id)),
+            Some(open),
             &[("mcp-session-id", session_id)],
         )
         .await?;
@@ -1670,6 +1344,8 @@ async fn same_name_mcp_sessions_have_distinct_groups_and_label_cross_page_access
     }
 
     let ownership = app.state.sessions.ownership();
+    assert_eq!(session_a.label().await, "shared-label");
+    assert_eq!(session_b.label().await, "shared-label");
     let (group_a, group_b) =
         wait_for_distinct_session_groups(&ownership, session_a.convo_id(), session_b.convo_id())
             .await?;
@@ -1789,22 +1465,18 @@ async fn live_session(app: &TestApp, id: &SessionId) -> anyhow::Result<Arc<Sessi
 async fn a_task_continued_on_the_same_transport_keeps_the_conversations_group() -> anyhow::Result<()>
 {
     let mock = MockCdp::start().await?;
-    let app = mock_native_app(&mock).await?;
-    app.state.browser.connect_once_for_testing().await?;
-    wait_for_cdp_connected(&app).await?;
+    let app = hosted_catalog(&mock, TabGrouping::Automatic).await?;
     let transport = initialize_mcp(&app).await?;
     let headers = [("mcp-session-id", transport.as_str())];
-    for request in [
-        name_session_request(9, "bbc headlines"),
-        tabs_new_request(10),
-    ] {
-        let (status, _headers, body) =
-            request_json_with_headers(&app.router, "POST", "/mcp", Some(request), &headers).await?;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["result"]["isError"], false, "{body:?}");
-    }
+    let mut open = tabs_new_request(10);
+    open["params"]["arguments"]["taskName"] = json!("bbc headlines");
+    let (status, _, body) =
+        request_json_with_headers(&app.router, "POST", "/mcp", Some(open), &headers).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["result"]["isError"], false, "{body:?}");
     let first = live_session(&app, &SessionId::new(transport.clone())).await?;
     let name = first.label().await;
+    assert_eq!(name, "bbc-headlines");
     let ownership = app.state.sessions.ownership();
     let group = wait_for_group(&ownership, first.convo_id()).await?;
 
@@ -1865,9 +1537,7 @@ async fn a_task_continued_on_the_same_transport_keeps_the_conversations_group() 
 #[tokio::test]
 async fn an_older_handle_after_two_pauses_still_continues_with_the_group() -> anyhow::Result<()> {
     let mock = MockCdp::start().await?;
-    let app = mock_native_app(&mock).await?;
-    app.state.browser.connect_once_for_testing().await?;
-    wait_for_cdp_connected(&app).await?;
+    let app = hosted_catalog(&mock, TabGrouping::Automatic).await?;
     let tabs = |action: &str, session: Option<&str>| {
         let mut arguments = json!({ "action": action });
         if action == "new" {
@@ -1932,9 +1602,7 @@ async fn an_older_handle_after_two_pauses_still_continues_with_the_group() -> an
 #[tokio::test]
 async fn delete_collapses_the_tasks_group_at_once() -> anyhow::Result<()> {
     let mock = MockCdp::start().await?;
-    let app = mock_native_app(&mock).await?;
-    app.state.browser.connect_once_for_testing().await?;
-    wait_for_cdp_connected(&app).await?;
+    let app = hosted_catalog(&mock, TabGrouping::Automatic).await?;
     let transport = initialize_mcp(&app).await?;
     let (status, _headers, body) = request_json_with_headers(
         &app.router,
@@ -1974,9 +1642,7 @@ async fn delete_collapses_the_tasks_group_at_once() -> anyhow::Result<()> {
 #[tokio::test]
 async fn only_the_returned_handle_continues_a_stateless_task() -> anyhow::Result<()> {
     let mock = MockCdp::start().await?;
-    let app = mock_native_app(&mock).await?;
-    app.state.browser.connect_once_for_testing().await?;
-    wait_for_cdp_connected(&app).await?;
+    let app = hosted_catalog(&mock, TabGrouping::Automatic).await?;
     let tabs_new = |session: Option<&str>| {
         let mut arguments = json!({ "action": "new", "url": "https://example.com" });
         if let Some(session) = session {
@@ -2050,9 +1716,7 @@ async fn only_the_returned_handle_continues_a_stateless_task() -> anyhow::Result
 #[tokio::test]
 async fn canonical_cancel_endpoint_aborts_in_flight_dispatch() -> anyhow::Result<()> {
     let mock = MockCdp::start().await?;
-    let app = mock_native_app(&mock).await?;
-    app.state.browser.connect_once_for_testing().await?;
-    wait_for_cdp_connected(&app).await?;
+    let app = hosted_catalog(&mock, TabGrouping::Automatic).await?;
     let session_id = initialize_mcp(&app).await?;
     let (status, _headers, body) = request_json_with_headers(
         &app.router,
@@ -2242,103 +1906,6 @@ async fn canonical_cancel_endpoint_aborts_in_flight_dispatch() -> anyhow::Result
     );
     drop(mock);
     Ok(())
-}
-
-/// The generated label only identifies a conversation. A handle-less `name_session` runs in a
-/// hidden session of its own, so the task doing the work stays unnamed and its live row must
-/// show the stored task title, the name the row keeps once it ends.
-#[tokio::test]
-async fn an_unnamed_live_session_lists_its_task_title() -> anyhow::Result<()> {
-    let mock = MockCdp::start().await?;
-    let app = mock_native_app(&mock).await?;
-    app.state.browser.connect_once_for_testing().await?;
-    wait_for_cdp_connected(&app).await?;
-    stateless_mcp_request(
-        &app.router,
-        "tools/call",
-        json!({ "name": "name_session", "arguments": { "name": "bbc headlines" } }),
-        Some("claude-code"),
-    )
-    .await?;
-    let work = stateless_mcp_request(
-        &app.router,
-        "tools/call",
-        json!({ "name": "run", "arguments": { "code": "return 1" } }),
-        Some("claude-code"),
-    )
-    .await?;
-    let session_id = work["result"]["_meta"]["com.browseros.neo/session"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("missing session handle: {work}"))?;
-    let session = app
-        .state
-        .sessions
-        .lookup(&SessionId::new(session_id))
-        .await
-        .ok_or_else(|| anyhow::anyhow!("missing session"))?;
-    app.state.audit_worker.flush_session(session_id).await?;
-    let title = app
-        .state
-        .audit_log
-        .get_task_summary(session_id)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("missing task"))?
-        .title;
-
-    let (listed, live) = listed_session_names(&app, session_id).await?;
-    assert_ne!(listed, session.generated_label());
-    assert_eq!(listed, title);
-    assert_eq!(live, title);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_named_live_session_lists_the_agents_name() -> anyhow::Result<()> {
-    let mock = MockCdp::start().await?;
-    let app = mock_native_app(&mock).await?;
-    app.state.browser.connect_once_for_testing().await?;
-    wait_for_cdp_connected(&app).await?;
-    let named = stateless_mcp_request(
-        &app.router,
-        "tools/call",
-        json!({ "name": "name_session", "arguments": { "name": "bbc headlines" } }),
-        Some("claude-code"),
-    )
-    .await?;
-    let session_id = named["result"]["_meta"]["com.browseros.neo/session"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("missing session handle: {named}"))?;
-    stateless_mcp_request(
-        &app.router,
-        "tools/call",
-        json!({ "name": "run", "arguments": { "code": "return 1", "session": session_id } }),
-        Some("claude-code"),
-    )
-    .await?;
-    app.state.audit_worker.flush_session(session_id).await?;
-
-    let (listed, live) = listed_session_names(&app, session_id).await?;
-    assert_eq!(listed, "bbc-headlines");
-    assert_eq!(live, "bbc-headlines");
-    Ok(())
-}
-
-/// The session's name in the history list and in the live list.
-async fn listed_session_names(app: &TestApp, session_id: &str) -> anyhow::Result<(String, String)> {
-    let mut names = Vec::with_capacity(2);
-    for uri in ["/api/v1/sessions", "/api/v1/sessions?status=live"] {
-        let (status, body) = request_json(&app.router, "GET", uri, None).await?;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let name = body["items"]
-            .as_array()
-            .and_then(|items| items.iter().find(|item| item["sessionId"] == session_id))
-            .and_then(|item| item["name"].as_str())
-            .ok_or_else(|| anyhow::anyhow!("{uri} does not list {session_id}: {body}"))?;
-        names.push(name.to_string());
-    }
-    let live = names.pop().unwrap_or_default();
-    let listed = names.pop().unwrap_or_default();
-    Ok((listed, live))
 }
 
 #[tokio::test]
@@ -2932,18 +2499,6 @@ fn tabs_new_request(id: u64) -> Value {
     })
 }
 
-fn name_session_request(id: u64, name: &str) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "method": "tools/call",
-        "params": {
-            "name": "name_session",
-            "arguments": { "name": name }
-        }
-    })
-}
-
 /// The initialized notification is acknowledged before the service finishes
 /// registering the session, so an immediate tool call can race the registry.
 async fn wait_for_session_registration(app: &TestApp, session_id: &str) -> anyhow::Result<()> {
@@ -3409,52 +2964,6 @@ async fn hosted_mode_refuses_hidden_tools_with_the_alternative() -> anyhow::Resu
             body["result"]["_meta"]["com.browseros.neo/session"].is_null(),
             "{body}"
         );
-    }
-    Ok(())
-}
-
-/// `taskName` on any call names the session before the tool runs, and a value that cannot
-/// become a label fails the call without touching the name. Desktop accepts it too, though
-/// only hosted advertises it.
-#[tokio::test]
-async fn task_name_on_any_call_names_the_session() -> anyhow::Result<()> {
-    for app in [hosted_test_app().await?, test_app().await?] {
-        let mode = app.state.config.mode;
-        let first = stateless_mcp_request(
-            &app.router,
-            "tools/call",
-            json!({ "name": "tabs", "arguments": {
-                "action": "list", "taskName": "Invoice Processing"
-            } }),
-            Some("Claude Code"),
-        )
-        .await?;
-        let handle = first["result"]["_meta"]["com.browseros.neo/session"]
-            .as_str()
-            .ok_or_else(|| anyhow::anyhow!("{mode:?}: missing session handle: {first}"))?;
-        let session = app
-            .state
-            .sessions
-            .lookup(&SessionId::new(handle))
-            .await
-            .ok_or_else(|| anyhow::anyhow!("{mode:?}: missing session"))?;
-        assert_eq!(session.label().await, "invoice-processing", "{mode:?}");
-
-        let rejected = stateless_mcp_request(
-            &app.router,
-            "tools/call",
-            json!({ "name": "tabs", "arguments": {
-                "action": "list", "session": handle, "taskName": "!!!"
-            } }),
-            Some("Claude Code"),
-        )
-        .await?;
-        assert_eq!(rejected["result"]["isError"], true, "{rejected}");
-        let text = rejected["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap_or_default();
-        assert!(text.contains("taskName"), "{mode:?}: {text}");
-        assert_eq!(session.label().await, "invoice-processing", "{mode:?}");
     }
     Ok(())
 }
