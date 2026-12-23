@@ -572,14 +572,13 @@ async fn earlier_queued_name_cannot_replace_a_later_declaration() -> anyhow::Res
 
 #[tokio::test]
 async fn overlapping_census_respects_the_name_before_the_open() -> anyhow::Result<()> {
-    use sea_orm::TransactionTrait;
     let f = Fixture::new(TabGrouping::Automatic).await?;
     f.peer.clone().with_default_profile();
     f.browser.pages.list().await?;
     let opener = f.host(None);
     let other = f.host(None);
     // Hold the single database connection between the label and summary writes.
-    let txn = f.service.state.session_tabs.connection().begin().await?;
+    let pause = f.service.state.audit_log.hold_writes().await?;
     opener.task_created(Some("Price Check"));
     opener.tab_opened(TabId(104));
     timeout(WAIT, async {
@@ -589,7 +588,7 @@ async fn overlapping_census_respects_the_name_before_the_open() -> anyhow::Resul
     })
     .await?;
     timeout(WAIT, other.events.reconcile(vec![(TabId(104), 300)])).await?;
-    txn.rollback().await?;
+    drop(pause);
     finish(&opener, &[104]).await?;
     timeout(WAIT, other.events.drained()).await?;
     let writes = f.writes();
