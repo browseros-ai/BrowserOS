@@ -221,13 +221,10 @@ pub(crate) async fn run_tab_group_work(call: ToolCall, created: Option<CreatedPa
     if !groups_automatically(&call) {
         return;
     }
-    let (Some(identity), Some(browser), Some(tab_groups)) = (
-        call.identity.as_ref(),
-        call.view.as_ref(),
-        call.tool_named("tab_groups"),
-    ) else {
+    let (Some(identity), Some(browser)) = (call.identity.as_ref(), call.view.as_ref()) else {
         return;
     };
+    let tab_groups = cached_tab_groups_tool();
     let session_cancel = identity.session.child_token();
     if session_cancel.is_cancelled() {
         return;
@@ -1269,13 +1266,11 @@ async fn dispatch_tab_groups(
     }
 }
 
-fn cached_tab_groups_tool() -> &'static ToolDef {
-    static TAB_GROUPS_TOOL: LazyLock<ToolDef> = LazyLock::new(|| {
-        browseros_mcp::catalog()
-            .into_iter()
-            .find(|tool| tool.name == "tab_groups")
-            .unwrap_or_else(|| panic!("tab_groups tool missing from catalog"))
-    });
+/// Automatic placement and lifecycle work use the same native handler even
+/// when the connection exposes no grouping tool to agents.
+pub(in crate::api::mcp) fn cached_tab_groups_tool() -> &'static ToolDef {
+    static TAB_GROUPS_TOOL: LazyLock<ToolDef> =
+        LazyLock::new(browseros_mcp::tools::tab_groups::definition);
     &TAB_GROUPS_TOOL
 }
 

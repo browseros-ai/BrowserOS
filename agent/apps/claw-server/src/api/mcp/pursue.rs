@@ -1,17 +1,11 @@
 //! The browser, as the decision loop needs it.
 //!
-//! Every move goes down the same dispatch path a connected agent uses, so it
-//! gets the same guards, effects and audit record as anything else. Nothing
-//! here reaches the browser by a private route.
-//!
-//! The tool indexes are optional on purpose. A peer that does not ship `grep`
-//! should get a working loop with `grep` left out of the vocabulary, not no loop
-//! at all, and an earlier version that returned `None` from the constructor when
-//! any tool was missing would have refused to start against a slightly older
-//! extension.
+//! Pursue uses core's snapshot refs, so its moves must use the matching core
+//! handlers. Bind those handlers independently of what the agent can discover,
+//! but dispatch each move normally for guards, the working overlay and audit.
 
 use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use browseros_core::{
@@ -21,7 +15,9 @@ use browseros_core::{
 use browseros_decide::drive::{ActError, Driver, Journey, Move, Performed};
 use browseros_decide::view::PageView;
 use browseros_decide::vocabulary::{How, Operation};
-use browseros_mcp::{OutputFileAccess, TargetStore, ToolDef, token_estimate::estimate_text_tokens};
+use browseros_mcp::{
+    OutputFileAccess, TargetStore, ToolDef, token_estimate::estimate_text_tokens, tools,
+};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -76,47 +72,14 @@ async fn settle(view: &BrowserView, page: u32, mark: DocumentMark, budget: Durat
     }
 }
 
-/// Where each tool sits in the connected peer's catalogue.
-///
-/// Absent means the peer does not offer it, which is a vocabulary question
-/// rather than an error.
-#[derive(Debug, Clone, Copy, Default)]
-struct Reach {
-    act: Option<usize>,
-    navigate: Option<usize>,
-    tabs: Option<usize>,
-}
-
-impl Reach {
-    fn of(catalog: &[ToolDef]) -> Self {
-        let at = |name: &str| catalog.iter().position(|tool| tool.name == name);
-        Self {
-            act: at("act"),
-            navigate: at("navigate"),
-            tabs: at("tabs"),
-        }
-    }
-
-    /// Moves this peer cannot make, so the loop never offers them.
-    fn missing(self) -> Vec<Operation> {
-        let mut missing = Vec::new();
-        if self.navigate.is_none() {
-            missing.push(Operation::Navigate);
-            missing.push(Operation::Back);
-            missing.push(Operation::Reload);
-        }
-        if self.tabs.is_none() {
-            missing.push(Operation::Tabs);
-        }
-        missing
-    }
-}
+// Keep the original tool definitions, including the names and page metadata
+// that dispatch and the cockpit use to attribute each move.
+static ACT: LazyLock<ToolDef> = LazyLock::new(tools::act::definition);
+static NAVIGATE: LazyLock<ToolDef> = LazyLock::new(tools::navigate::definition);
 
 pub struct PageDriver {
     session: Arc<BrowserSession>,
     page: u32,
-    reach: Reach,
-    catalog: Arc<Vec<ToolDef>>,
     session_id: SessionId,
     identity: ToolIdentity,
     /// Which profile, window and tab group this session is bound to, captured once for the run.
@@ -146,7 +109,6 @@ impl PageDriver {
     pub fn new(
         session: Arc<BrowserSession>,
         page: u32,
-        catalog: Arc<Vec<ToolDef>>,
         session_id: SessionId,
         identity: ToolIdentity,
         view: BrowserView,
@@ -155,15 +117,10 @@ impl PageDriver {
         state: AppState,
         output_files: OutputFileAccess,
         cancel: CancellationToken,
-    ) -> Option<Self> {
-        let reach = Reach::of(&catalog);
-        // Acting is the one tool without which there is no loop at all.
-        reach.act?;
-        Some(Self {
+    ) -> Self {
+        Self {
             session,
             page,
-            reach,
-            catalog,
             session_id,
             identity,
             view,
@@ -175,7 +132,7 @@ impl PageDriver {
             mark: Mutex::new(None),
             pages_read: AtomicU32::new(0),
             page_tokens: AtomicI64::new(0),
-        })
+        }
     }
 
     /// What this run has read of the page so far.
@@ -188,11 +145,6 @@ impl PageDriver {
 
     pub fn page(&self) -> u32 {
         self.page
-    }
-
-    /// Moves this browser cannot make, for the question builder to leave out.
-    pub fn unavailable(&self) -> Vec<Operation> {
-        self.reach.missing()
     }
 
     /// One tool call, with tokens whose lifetimes are its own.
@@ -209,10 +161,11 @@ impl PageDriver {
     /// token. A child dies when its parent does, which is what cancellation
     /// needs, and cancelling a child leaves the parent alone, which is what the
     /// loop needs.
-    fn call_to(&self, index: usize, args: Value) -> ToolCall {
+    fn call_to(&self, tool: &ToolDef, args: Value) -> ToolCall {
+        // Dispatch takes an indexed set. Give it only the selected handler.
         ToolCall::new(
-            Arc::clone(&self.catalog),
-            index,
+            Arc::new(vec![tool.clone()]),
+            0,
             args,
             self.session_id.clone(),
             Some(self.identity.clone()),
@@ -232,15 +185,7 @@ impl PageDriver {
         )
     }
 
-    async fn run(
-        &self,
-        index: Option<usize>,
-        what: Operation,
-        args: Value,
-    ) -> Result<(), ActError> {
-        let Some(index) = index else {
-            return Err(ActError::NotOffered(what));
-        };
+    async fn run(&self, tool: &ToolDef, args: Value) -> Result<(), ActError> {
         // The SDK admits Pursue once. A person can take over while the
         // decisions worker is answering, or between focusing and clicking.
         if self.state.config.serves_playwright_run() {
@@ -263,7 +208,7 @@ impl PageDriver {
         if self.stopped() {
             return Err(ActError::NotSent("the run was stopped"));
         }
-        let call = self.call_to(index, args);
+        let call = self.call_to(tool, args);
         // The SDK can drop its handler mid-action. Let the cancelled dispatch finish
         // its observers and release the session registration even after that drop.
         let (stage, result) = if self.state.config.serves_playwright_run() {
@@ -326,36 +271,14 @@ impl PageDriver {
         let Some(args) = self.args_for(decision) else {
             return Err(ActError::NotSent("the action was missing an argument"));
         };
-        // A key press carries no target: `ActKind::Press` reads `key` and
-        // ignores `ref`, sending the key to whatever has focus. So the chosen
-        // control is focused first, and a failure to focus stops the step rather
-        // than pressing a key at something else. A submit is the same mechanism
-        // with the field supplied by the run rather than by the model, and
-        // focusing it is what makes Enter land in the box that was just filled
-        // rather than wherever the page left the focus.
-        // Focus the chosen control before acting on it.
-        //
-        // For a press or a submit this is what makes the key land in the box
-        // that was just filled rather than wherever the page left the focus:
-        // `ActKind::Press` reads `key` and ignores `ref`, and a failure to
-        // focus stops the step rather than pressing a key at something else.
-        //
-        // For everything else it is a guard. Focusing a control scrolls it into
-        // view, and a click dispatched at a point outside the viewport does
-        // nothing while reporting success: measured on a live page, a button at
-        // top -50 against a 941px viewport returned Done and the url never
-        // changed. The loop reads that as the control being dead and strikes it
-        // off, and on a results page the control it strikes off is an Add to
-        // cart button.
-        //
-        // A control that cannot be focused is not treated as a failed step
-        // here, because plenty act perfectly well without taking focus. Only a
-        // press and a submit, which genuinely depend on it, still stop.
+        // Press and submit send a key to whatever has focus, so failure to
+        // focus the chosen control must stop those steps. For other actions
+        // focus scrolls the control into view, but controls that cannot take
+        // focus may still work. Recheck takeover and cancellation on both calls.
         if let Some(reference) = decision.target.as_deref() {
             let focusing = self
                 .run(
-                    self.reach.act,
-                    Operation::Act,
+                    &ACT,
                     json!({ "page": self.page, "kind": "focus", "ref": reference }),
                 )
                 .await;
@@ -366,40 +289,24 @@ impl PageDriver {
                 })?;
             }
         }
-        self.run(self.reach.act, Operation::Act, args).await?;
+        self.run(&ACT, args).await?;
         // No sleep here. The observe that follows waits for the page to stop
         // changing, and sleeping first only delays the start of that wait.
         Ok(())
     }
 
     async fn travel(&self, journey: &Journey) -> Result<(), ActError> {
-        let (operation, args) = journey_call(self.page, journey);
-        let tool = match operation {
-            Operation::Tabs => self.reach.tabs,
-            _ => self.reach.navigate,
-        };
-        self.run(tool, operation, args).await?;
-        // As in `act`: the observe that follows settles, so there is nothing
-        // for a sleep to add.
-        Ok(())
+        self.run(&NAVIGATE, journey_args(self.page, journey)?).await
     }
 }
 
-/// The browser call a move between pages makes. A destination always loads in the working page,
-/// since every later look and step reads that page; opening it in another tab would leave the run
-/// behind on the old one.
-fn journey_call(page: u32, journey: &Journey) -> (Operation, Value) {
+/// Every observation reads the same captured page. Never move to a different tab.
+fn journey_args(page: u32, journey: &Journey) -> Result<Value, ActError> {
     match journey {
-        Journey::To(destination) => (
-            Operation::Navigate,
-            json!({ "page": page, "url": destination.url }),
-        ),
-        Journey::Back => (Operation::Back, json!({ "page": page, "action": "back" })),
-        Journey::Again => (
-            Operation::Reload,
-            json!({ "page": page, "action": "reload" }),
-        ),
-        Journey::Tab(tab) => (Operation::Tabs, json!({ "action": "select", "page": tab })),
+        Journey::To(destination) => Ok(json!({ "page": page, "url": destination.url })),
+        Journey::Back => Ok(json!({ "page": page, "action": "back" })),
+        Journey::Again => Ok(json!({ "page": page, "action": "reload" })),
+        Journey::Tab(_) => Err(ActError::NotOffered(Operation::Tabs)),
     }
 }
 
@@ -526,6 +433,7 @@ fn covered_or_gone(reason: &str) -> bool {
 mod tests {
     use super::*;
 
+    // legacy-desktop-surface: catalog Pursue gets takeover notices from the dispatch guard.
     #[tokio::test]
     async fn a_takeover_before_dispatch_does_not_count_as_an_attempt() -> anyhow::Result<()> {
         use crate::api::mcp::test_support::tool_call_with_behavior;
@@ -575,39 +483,6 @@ mod tests {
         }
     }
 
-    /// Reach as a peer that ships these tools and no others.
-    fn reaching(act: bool, navigate: bool, tabs: bool) -> Reach {
-        let at = |present: bool| if present { Some(0) } else { None };
-        Reach {
-            act: at(act),
-            navigate: at(navigate),
-            tabs: at(tabs),
-        }
-    }
-
-    /// Navigating, going back and reloading all reach the browser through the
-    /// same tool, so they are offered or withheld together.
-    #[test]
-    fn the_three_moves_that_share_a_tool_are_withheld_together() {
-        let missing = reaching(true, false, true).missing();
-        for operation in [Operation::Navigate, Operation::Back, Operation::Reload] {
-            assert!(missing.contains(&operation), "{}", operation.as_str());
-        }
-    }
-
-    /// A peer missing a tool gets a working loop with that move left out, not
-    /// no loop at all. An earlier version refused to start at all.
-    #[test]
-    fn a_peer_without_tabs_still_drives() {
-        let missing = reaching(true, true, false).missing();
-        assert!(missing.contains(&Operation::Tabs));
-        assert!(
-            !missing.contains(&Operation::Navigate),
-            "what it does have is still offered"
-        );
-        assert!(!missing.contains(&Operation::Act));
-    }
-
     /// A destination marked for a new tab used to open one while the run kept reading the old
     /// page. Every destination now loads in the page pursue is working on.
     #[test]
@@ -617,22 +492,12 @@ mod tests {
             url: "https://shop.test/cart".to_string(),
             new_tab: true,
         };
-        let (operation, args) = journey_call(7, &Journey::To(destination));
-        assert_eq!(operation, Operation::Navigate);
-        assert_eq!(args, json!({ "page": 7, "url": "https://shop.test/cart" }));
-        assert_eq!(journey_call(7, &Journey::Tab(3)).0, Operation::Tabs);
+        assert_eq!(
+            journey_args(7, &Journey::To(destination)),
+            Ok(json!({ "page": 7, "url": "https://shop.test/cart" }))
+        );
     }
 
-    /// A peer that ships everything withholds nothing.
-    #[test]
-    fn a_complete_peer_gets_the_whole_vocabulary() {
-        let missing = reaching(true, true, true).missing();
-        assert!(missing.is_empty(), "{missing:?}");
-    }
-
-    /// Gone and covered are one case. A retry clears neither, and treating "is
-    /// covered by" as retryable is what let a run spend four attempts on one
-    /// control while an overlay sat on top of it.
     /// The bug that ended every run after one decision.
     ///
     /// Dispatch cancels the call token when a call finishes. If that token is
@@ -674,3 +539,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod page_moves_tests;

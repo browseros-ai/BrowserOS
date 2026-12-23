@@ -280,13 +280,10 @@ async fn admit(
     if place.is_empty() || !state.config.behavior.tab_grouping.is_automatic() {
         return None;
     }
-    let index = actions
-        .catalog
-        .iter()
-        .position(|tool| tool.name == "tab_groups")?;
+    // The effect needs the captured call context, independent of agent discovery.
     let call = ToolCall::new(
-        actions.catalog.clone(),
-        index,
+        Arc::new(vec![tab_groups::cached_tab_groups_tool().clone()]),
+        0,
         json!({}),
         session.id().clone(),
         Some(identity),
