@@ -72,6 +72,60 @@ async fn markdown_uses_the_core_converter_and_pages_escaped_unicode_across_runs(
 }
 
 #[tokio::test]
+async fn console_returns_short_lines_and_pages_an_oversized_warning() -> anyhow::Result<()> {
+    let warning = format!("{}{}", "🦀".repeat(69_000), "\u{1}".repeat(43_000));
+    let mut world = world();
+    world.console_history = vec![
+        json!({"method":"Runtime.consoleAPICalled","params":{
+            "type":"warning","timestamp":1,"args":[{"type":"string","value":warning}]
+        }}),
+        json!({"method":"Runtime.consoleAPICalled","params":{
+            "type":"error","timestamp":2,"args":[{"type":"string","value":"still visible"}]
+        }}),
+    ];
+    let harness = DesktopHarness::start(world, false).await?;
+    let session = harness.connect("long-console").await?;
+    let lines = value(
+        &harness,
+        &session,
+        "return await neo.consoleHistory({page})",
+    )
+    .await?;
+    assert_eq!(lines[1], "error: still visible");
+    assert!(lines.to_string().len() < 256 * 1024);
+    let sequence: u64 = lines[0]
+        .as_str()
+        .and_then(|line| line.rsplit_once("… [truncated, sequence="))
+        .and_then(|(_, tail)| tail.strip_suffix(']'))
+        .ok_or_else(|| anyhow::anyhow!("missing console sequence"))?
+        .parse()?;
+    let mut joined = String::new();
+    let mut offset = 0;
+    loop {
+        let part = value(&harness, &session, &format!(
+            "return await neo.consoleHistory({{page, sequence:{sequence}, offset:{offset}, limit:999999}})"
+        )).await?;
+        assert!(part.to_string().len() < 256 * 1024);
+        let text = part["text"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("missing message"))?;
+        joined.push_str(text);
+        if part["truncated"] == false {
+            assert!(part.get("nextOffset").is_none());
+            break;
+        }
+        assert!(!text.is_empty());
+        offset += text.chars().count();
+        assert_eq!(part["nextOffset"], offset);
+        assert!(joined.len() < warning.len() + 9);
+    }
+    assert_eq!(joined.len(), warning.len() + 9);
+    assert_eq!(joined, format!("warning: {warning}"));
+    harness.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn console_replays_earlier_messages_and_respects_a_live_listener() -> anyhow::Result<()> {
     let harness = DesktopHarness::start(world(), false).await?;
     let session = harness.connect("console").await?;

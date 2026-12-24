@@ -11,7 +11,7 @@ use neo_server::hosted::{HostError, HostOperation};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{BrowserAction, Method, answer_error, decode, decode_no_args};
+use super::{BrowserAction, Method, answer_error, decode};
 
 // A control character can take six bytes in JSON. Even that worst case leaves
 // room for the surrounding object under run's 256 KiB result limit.
@@ -29,14 +29,60 @@ struct Markdown {
     limit: Option<NonZeroUsize>,
 }
 
-fn chunk(text: &str, offset: usize, limit: Option<NonZeroUsize>) -> Value {
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Console {
+    sequence: Option<u64>,
+    offset: Option<usize>,
+    limit: Option<NonZeroUsize>,
+}
+
+enum Read {
+    Markdown(Markdown),
+    Console(Console),
+}
+
+fn console_history(entries: &[ConsoleEntry], options: Console) -> Result<Value, HostError> {
+    if let Some(sequence) = options.sequence {
+        let entry = entries
+            .iter()
+            .find(|entry| entry.sequence == sequence)
+            .ok_or("That message is no longer in this page's recent console history.")?;
+        return Ok(chunk(
+            "text",
+            &entry.line(),
+            options.offset.unwrap_or_default(),
+            options.limit,
+        ));
+    }
+    // Keep the string[] interface, including short messages after a long
+    // warning. The sequence survives eviction of older messages in the ring.
+    let mut lines: Vec<_> = entries.iter().map(ConsoleEntry::line).collect();
+    if lines
+        .iter()
+        .flat_map(|line| line.chars())
+        .nth(MAX_CODE_POINTS)
+        .is_some()
+    {
+        let budget = MAX_CODE_POINTS / lines.len();
+        for (entry, line) in entries.iter().zip(&mut lines) {
+            if let Some((end, _)) = line.char_indices().nth(budget) {
+                line.truncate(end);
+                line.push_str(&format!("… [truncated, sequence={}]", entry.sequence));
+            }
+        }
+    }
+    Ok(json!(lines))
+}
+
+fn chunk(field: &str, text: &str, offset: usize, limit: Option<NonZeroUsize>) -> Value {
     let limit = limit
         .map_or(MAX_CODE_POINTS, NonZeroUsize::get)
         .min(MAX_CODE_POINTS);
     let mut remaining = text.chars().skip(offset);
-    let markdown: String = remaining.by_ref().take(limit).collect();
+    let content: String = remaining.by_ref().take(limit).collect();
     let truncated = remaining.next().is_some();
-    let mut result = json!({ "markdown": markdown, "truncated": truncated });
+    let mut result = json!({ (field): content, "truncated": truncated });
     if truncated {
         result["nextOffset"] = json!(offset + limit);
     }
@@ -54,10 +100,19 @@ pub(super) async fn invoke(
         return Err(HostError::invalid("Expected one Page".into()));
     };
     let options = match action {
-        BrowserAction::ReadMarkdown => Some(decode::<Markdown>(input).map_err(HostError::invalid)?),
+        BrowserAction::ReadMarkdown => {
+            Read::Markdown(decode::<Markdown>(input).map_err(HostError::invalid)?)
+        }
         BrowserAction::ConsoleHistory => {
-            decode_no_args(input).map_err(HostError::invalid)?;
-            None
+            let options = decode::<Option<Console>>(input)
+                .map_err(HostError::invalid)?
+                .unwrap_or_default();
+            if options.sequence.is_none() && (options.offset.is_some() || options.limit.is_some()) {
+                return Err(HostError::invalid(
+                    "Specify a console sequence to page a message.".into(),
+                ));
+            }
+            Read::Console(options)
         }
         _ => return Err("Expected a page read".into()),
     };
@@ -73,32 +128,35 @@ pub(super) async fn invoke(
         .remove(tab)
         .ok_or("Page is no longer available")?;
     let signals = view.signals();
-    if options.is_some() && signals.pending_dialog(&id).is_some() {
+    if matches!(options, Read::Markdown(_)) && signals.pending_dialog(&id).is_some() {
         return Err("Resolve the open dialog before reading the page.".into());
     }
     let page = view.page_session(id.clone()).await.map_err(failed)?;
     // For reads this only rechecks ownership and takeover. A hand-off during
     // attachment or during the read must not return the page's contents.
     reservation.mark_sent()?;
-    let result = if let Some(options) = options {
-        let expression = build_content_markdown_expression(&ContentMarkdownOptions {
-            selector: options.selector,
-            viewport_only: options.viewport_only,
-            include_links: options.include_links,
-            include_images: options.include_images,
-        });
-        let text: String = PageJs::isolated(&page.session)
-            .eval(&expression)
-            .await
-            .map_err(failed)?;
-        chunk(&text, options.offset, options.limit)
-    } else {
-        signals
-            .harvest_console(&id, &page.session)
-            .await
-            .map_err(failed)?;
-        let entries = signals.console_entries(&id);
-        json!(entries.iter().map(ConsoleEntry::line).collect::<Vec<_>>())
+    let result = match options {
+        Read::Markdown(options) => {
+            let expression = build_content_markdown_expression(&ContentMarkdownOptions {
+                selector: options.selector,
+                viewport_only: options.viewport_only,
+                include_links: options.include_links,
+                include_images: options.include_images,
+            });
+            let text: String = PageJs::isolated(&page.session)
+                .eval(&expression)
+                .await
+                .map_err(failed)?;
+            chunk("markdown", &text, options.offset, options.limit)
+        }
+        Read::Console(options) => {
+            signals
+                .harvest_console(&id, &page.session)
+                .await
+                .map_err(failed)?;
+            let entries = signals.console_entries(&id);
+            console_history(&entries, options)?
+        }
     };
     reservation.mark_sent()?;
     Ok(result)
