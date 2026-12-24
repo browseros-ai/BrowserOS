@@ -56,7 +56,10 @@ impl OpenWrites {
             .connection()
             .execute(Statement::from_string(
                 DbBackend::Sqlite,
-                format!("UPDATE open_skill_writes SET owner_deadline_ms={}", now_epoch_ms() - 1),
+                format!(
+                    "UPDATE open_skill_writes SET owner_deadline_ms={}",
+                    now_epoch_ms() - 1
+                ),
             ))
             .await?
             .rows_affected())

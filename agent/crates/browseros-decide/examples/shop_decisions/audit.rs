@@ -46,6 +46,11 @@ impl Journal for Audit {
             .set(write.proof.expect.is_some() && !write.proof.identified_by.is_empty());
         Ok(())
     }
+
+    async fn not_sent(&self) -> Result<(), Handback> {
+        self.reserved.set(false);
+        Ok(())
+    }
 }
 
 impl Audit {

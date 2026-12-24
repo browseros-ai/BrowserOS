@@ -483,6 +483,7 @@ pub fn read(response: &Response) -> Result<Decision, ReadError> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Handback {
     WriteUnresolved,
+    ResultObserved,
     UnconfirmedWrite,
     Unconfirmed,
     ProofUnavailable,
@@ -517,6 +518,7 @@ impl Handback {
             Self::Unconfirmed => "unconfirmed",
             Self::UnconfirmedWrite => "unconfirmed_write",
             Self::WriteUnresolved => "write_unresolved",
+            Self::ResultObserved => "result_observed",
             Self::Unverifiable => "unverifiable",
         }
     }

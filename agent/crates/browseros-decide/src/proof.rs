@@ -41,14 +41,20 @@ pub struct OpenWrite {
     pub control: Activation,
 }
 
-/// A server must durably reserve the origin before dispatch. Tests and
-/// browser-free experiments without a server can run with a volatile journal.
+/// A server must durably reserve the origin before dispatch and release only a
+/// write it knows was not sent. Tests and browser-free experiments without a
+/// server can run with a volatile journal.
 pub trait Journal {
     fn begin(&self, write: &OpenWrite) -> impl Future<Output = Result<(), Handback>>;
+    fn not_sent(&self) -> impl Future<Output = Result<(), Handback>>;
 }
 
 impl Journal for () {
     async fn begin(&self, _: &OpenWrite) -> Result<(), Handback> {
+        Ok(())
+    }
+
+    async fn not_sent(&self) -> Result<(), Handback> {
         Ok(())
     }
 }
@@ -162,8 +168,9 @@ fn repeat() -> Status {
     )
 }
 
-/// The baseline is immutable. A second, different activation may be needed
-/// to reach the same goal, so remember every one until this run ends.
+/// The baseline is refreshed at first reservation and then stays fixed once a
+/// proof act may have been delivered. A different activation may still be
+/// needed to reach the same goal, so remember each possible delivery.
 pub(crate) struct Guard {
     proof: Proof,
     baseline: Vec<String>,
@@ -211,6 +218,10 @@ impl Guard {
 
     pub fn expects(&self) -> bool {
         self.proof.expect.is_some()
+    }
+
+    pub fn may_have_delivered(&self) -> bool {
+        !self.sent.is_empty()
     }
 
     pub async fn check(
@@ -339,9 +350,24 @@ impl Guard {
     pub async fn reserve(
         &mut self,
         journal: &impl Journal,
+        driver: &impl Driver,
         control: Activation,
-    ) -> Result<(), Status> {
+    ) -> Result<(Option<String>, bool), Status> {
+        let mut created = false;
         if self.sent.is_empty() {
+            let records = self.proof.matches(driver).await.map_err(|_| {
+                Status::NeedsInput(
+                    Handback::ProofUnavailable,
+                    "could not read the requested record page before the write".into(),
+                )
+            })?;
+            if let Some(line) = records
+                .iter()
+                .find(|line| !self.baseline.contains(&compact(line)))
+            {
+                return Ok((Some(line.clone()), false));
+            }
+            self.baseline = records.iter().map(|line| compact(line)).collect();
             let write = OpenWrite {
                 proof: self.proof.clone(),
                 baseline: self.baseline.clone(),
@@ -353,9 +379,34 @@ impl Guard {
                     "could not reserve this write. Check for an earlier result".into(),
                 )
             })?;
+            created = true;
         }
-        self.sent.push(control);
+        Ok((None, created))
+    }
+
+    pub async fn not_sent(&self, journal: &impl Journal, created: bool) -> Result<(), Status> {
+        if created && self.sent.is_empty() {
+            journal.not_sent().await.map_err(|why| {
+                Status::NeedsInput(
+                    why,
+                    "the browser refused the write, but its reservation could not be cleared"
+                        .into(),
+                )
+            })?;
+        }
         Ok(())
+    }
+
+    pub fn dispatched(&mut self, control: Activation) {
+        self.sent.push(control);
+    }
+
+    pub async fn observed(&self, driver: &impl Driver) -> Option<String> {
+        self.proof
+            .fresh(driver, &self.baseline)
+            .await
+            .ok()
+            .flatten()
     }
 
     pub async fn poll(&self, driver: &impl Driver, until: Instant) -> Option<String> {

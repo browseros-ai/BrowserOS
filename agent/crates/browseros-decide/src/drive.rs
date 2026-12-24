@@ -168,8 +168,9 @@ pub trait Driver {
     }
 
     /// Drivers that focus before acting must revalidate the checked control
-    /// after focus handlers run. This happens before reserving a write, and
-    /// perform must not focus again between this check and sending the key.
+    /// after focus handlers run. This happens after the durable reservation
+    /// and before dispatch. Perform must not focus again between this check
+    /// and sending the key.
     fn prepare(
         &self,
         _decision: &Decision,

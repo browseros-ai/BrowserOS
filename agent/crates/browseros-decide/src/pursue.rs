@@ -193,6 +193,8 @@ pub struct Step {
 pub struct Outcome {
     /// Only an independent, fresh record can populate this field.
     pub confirmed_by: Option<String>,
+    /// A matching record observed before this run could have delivered a write.
+    pub observed_by: Option<String>,
     pub status: Status,
     /// How many controls the last decision could choose from, and how many were
     /// held back by the cap. Reported on every ending, because how much of the
@@ -568,11 +570,15 @@ pub async fn advance_verified<O: Oracle, D: Driver, W: Writer>(
 
         if decision.operation == Operation::Done {
             if guard.expects() {
-                if let Some(line) = guard
-                    .poll(driver, tokio::time::Instant::now() + guard.budget)
-                    .await
-                {
-                    return confirmed(&run, Some(view), &space, trail, goal_met, line);
+                if guard.may_have_delivered() {
+                    if let Some(line) = guard
+                        .poll(driver, tokio::time::Instant::now() + guard.budget)
+                        .await
+                    {
+                        return confirmed(&run, Some(view), &space, trail, goal_met, line);
+                    }
+                } else if let Some(line) = guard.observed(driver).await {
+                    return result_observed(&run, Some(view), &space, trail, goal_met, line);
                 }
                 let status = if driver.stopped() {
                     Status::Cancelled
@@ -828,11 +834,30 @@ pub async fn advance_verified<O: Oracle, D: Driver, W: Writer>(
             ));
         }
 
+        let proof_act = checked.activation.is_some();
+        let control = checked.activation.clone();
+        let mut reservation_created = false;
+        if let Some(control) = control.as_ref() {
+            match guard.reserve(journal, driver, control.clone()).await {
+                Ok((Some(line), _)) => {
+                    run.decided[chosen].not_done("a matching record was already observed");
+                    return result_observed(&run, Some(view), &space, trail, goal_met, line);
+                }
+                Ok((None, created)) => reservation_created = created,
+                Err(status) => {
+                    run.decided[chosen].not_done("the write could not be reserved");
+                    return end(&run, status, Some(view), &space, trail, goal_met);
+                }
+            }
+        }
         if let Move::Act(act) = &next
             && !driver.prepare(act, checked.facts.as_ref()).await
         {
             let why = "could not verify the target after focus";
             run.decided[chosen].not_done(why);
+            if let Err(status) = guard.not_sent(journal, reservation_created).await {
+                return end(&run, status, Some(view), &space, trail, goal_met);
+            }
             let status = if driver.stopped() {
                 Status::Cancelled
             } else {
@@ -840,15 +865,11 @@ pub async fn advance_verified<O: Oracle, D: Driver, W: Writer>(
             };
             return end(&run, status, Some(view), &space, trail, goal_met);
         }
-        let proof_act = checked.activation.is_some();
-        if let Some(control) = checked.activation
-            && let Err(status) = guard.reserve(journal, control).await
-        {
-            run.decided[chosen].not_done("the write could not be reserved");
-            return end(&run, status, Some(view), &space, trail, goal_met);
-        }
         if driver.stopped() {
             run.decided[chosen].not_done("the run was stopped");
+            if let Err(status) = guard.not_sent(journal, reservation_created).await {
+                return end(&run, status, Some(view), &space, trail, goal_met);
+            }
             return end(&run, Status::Cancelled, Some(view), &space, trail, goal_met);
         }
         run.spent += 1;
@@ -862,6 +883,9 @@ pub async fn advance_verified<O: Oracle, D: Driver, W: Writer>(
 
         match performed {
             Ok(_) if driver.stopped() => {
+                if let Some(control) = control.clone() {
+                    guard.dispatched(control);
+                }
                 return end(&run, Status::Cancelled, Some(view), &space, trail, goal_met);
             }
             Ok(_) => {}
@@ -876,18 +900,37 @@ pub async fn advance_verified<O: Oracle, D: Driver, W: Writer>(
                 if let Some(why) = unsent {
                     run.decided[chosen].not_done(why);
                     run.remember(format!("tried to act and the browser refused: {error}"));
+                    if let Err(status) = guard.not_sent(journal, reservation_created).await {
+                        return end(&run, status, Some(view), &space, trail, goal_met);
+                    }
                 } else {
+                    if let Some(control) = control {
+                        guard.dispatched(control);
+                    }
                     run.remember("Last action unconfirmed. Check the page before trying it again.");
                 }
                 if driver.stopped() {
                     return end(&run, Status::Cancelled, Some(view), &space, trail, goal_met);
                 }
-                if proof_act
-                    && let Some(line) = guard
-                        .poll(driver, tokio::time::Instant::now() + guard.budget)
-                        .await
-                {
-                    return confirmed(&run, Some(view), &space, trail, goal_met, line);
+                if proof_act {
+                    if unsent.is_some() {
+                        if let Some(line) = guard.observed(driver).await {
+                            return result_observed(
+                                &run,
+                                Some(view),
+                                &space,
+                                trail,
+                                goal_met,
+                                line,
+                            );
+                        }
+                    } else if guard.may_have_delivered()
+                        && let Some(line) = guard
+                            .poll(driver, tokio::time::Instant::now() + guard.budget)
+                            .await
+                    {
+                        return confirmed(&run, Some(view), &space, trail, goal_met, line);
+                    }
                 }
                 run.retire_last();
                 if run.spent >= run.budget.max_steps {
@@ -904,6 +947,10 @@ pub async fn advance_verified<O: Oracle, D: Driver, W: Writer>(
                 continue;
             }
         };
+
+        if let Some(control) = control {
+            guard.dispatched(control);
+        }
 
         if matches!(next, Move::Travel(_)) {
             run.travelled = true;
@@ -1474,6 +1521,30 @@ fn confirmed(
     outcome
 }
 
+fn result_observed(
+    run: &Run,
+    view: Option<PageView>,
+    space: &ActionSpace,
+    trail: Vec<Step>,
+    goal_met: Option<f64>,
+    line: String,
+) -> Outcome {
+    let mut outcome = end(
+        run,
+        Status::NeedsInput(
+            Handback::ResultObserved,
+            "a matching record appeared before this run sent a write. Check it before trying again"
+                .into(),
+        ),
+        view,
+        space,
+        trail,
+        goal_met,
+    );
+    outcome.observed_by = Some(line);
+    outcome
+}
+
 fn end(
     run: &Run,
     status: Status,
@@ -1484,6 +1555,7 @@ fn end(
 ) -> Outcome {
     Outcome {
         confirmed_by: None,
+        observed_by: None,
         status,
         offered: space.offered.len(),
         omitted: space.omitted,

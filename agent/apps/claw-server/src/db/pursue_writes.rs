@@ -8,7 +8,10 @@ use browseros_decide::{
 use sea_orm::{ConnectionTrait, DatabaseBackend::Sqlite, Statement};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use uuid::Uuid;
 
@@ -106,10 +109,14 @@ impl Reservation {
                             ],
                         ))
                         .await?;
-                    self.claimable.store(claimed.rows_affected() == 1, Ordering::SeqCst);
+                    self.claimable
+                        .store(claimed.rows_affected() == 1, Ordering::SeqCst);
                 }
             }
-            Ok(Some((row.try_get("", "run_id")?, serde_json::from_str(&value)?)))
+            Ok(Some((
+                row.try_get("", "run_id")?,
+                serde_json::from_str(&value)?,
+            )))
         } else {
             self.claimable.store(true, Ordering::SeqCst);
             Ok(None)
@@ -187,6 +194,18 @@ impl Journal for Reservation {
             .await
             .map_err(|_| Handback::ProofUnavailable)?;
         if inserted.rows_affected() == 1 {
+            Ok(())
+        } else {
+            Err(Handback::WriteUnresolved)
+        }
+    }
+
+    async fn not_sent(&self) -> Result<(), Handback> {
+        if self
+            .clear(&self.run)
+            .await
+            .map_err(|_| Handback::WriteUnresolved)?
+        {
             Ok(())
         } else {
             Err(Handback::WriteUnresolved)

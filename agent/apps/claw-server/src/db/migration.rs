@@ -3414,14 +3414,24 @@ mod m0037_write_owner_deadlines {
         async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
             for (table, column, definition) in [
                 ("open_skill_writes", "owner_id", "TEXT NOT NULL DEFAULT ''"),
-                ("open_skill_writes", "owner_deadline_ms", "INTEGER NOT NULL DEFAULT 0"),
+                (
+                    "open_skill_writes",
+                    "owner_deadline_ms",
+                    "INTEGER NOT NULL DEFAULT 0",
+                ),
                 ("pursue_open_writes", "owner_id", "TEXT NOT NULL DEFAULT ''"),
-                ("pursue_open_writes", "owner_deadline", "INTEGER NOT NULL DEFAULT 0"),
+                (
+                    "pursue_open_writes",
+                    "owner_deadline",
+                    "INTEGER NOT NULL DEFAULT 0",
+                ),
             ] {
                 if !manager.has_column(table, column).await? {
                     manager
                         .get_connection()
-                        .execute_unprepared(&format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"))
+                        .execute_unprepared(&format!(
+                            "ALTER TABLE {table} ADD COLUMN {column} {definition}"
+                        ))
                         .await?;
                 }
             }

@@ -208,6 +208,7 @@ impl super::PageActions {
             outcome.writes,
             driver.reads(),
             outcome.confirmed_by.as_deref(),
+            outcome.observed_by.as_deref(),
         )
     }
 }
@@ -277,6 +278,7 @@ fn finished(
     writes: u32,
     reads: PageReads,
     confirmed_by: Option<&str>,
+    observed_by: Option<&str>,
 ) -> ToolResult {
     let text = match ending {
         Ending::Completed => format!("{}\nRead page {page} to confirm.", told.said),
@@ -307,6 +309,9 @@ fn finished(
     });
     if let Some(line) = confirmed_by {
         body["confirmedBy"] = json!(line);
+    }
+    if let Some(line) = observed_by {
+        body["observedBy"] = json!(line);
     }
     if ending == Ending::HandedBack {
         body["continueWith"] = json!("run");

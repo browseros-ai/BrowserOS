@@ -43,7 +43,10 @@ async fn both_guards_survive_upgrade_and_migration_repair_and_expire_independent
     let dir = tempfile::tempdir()?;
     let path = dir.path().join(DATABASE_FILENAME);
     let (connection, migration) = connect_and_migrate::<Migrator>(&path).await?;
-    let db = Database { connection, migration };
+    let db = Database {
+        connection,
+        migration,
+    };
     let inputs = serde_json::from_value(json!({"product":"Mint"}))?;
     let saved = OpenWrites::new(db.clone());
     saved
@@ -131,7 +134,10 @@ async fn another_store_cannot_reconcile_pursue_before_owner_deadline() -> anyhow
     let dir = tempfile::tempdir()?;
     let path = dir.path().join(DATABASE_FILENAME);
     let (connection, migration) = connect_and_migrate::<Migrator>(&path).await?;
-    let db = Database { connection, migration };
+    let db = Database {
+        connection,
+        migration,
+    };
     let first = Arc::new(Store::new(db.clone()));
     let second = Arc::new(Store::new(Database::open(&path).await?));
     let first_site = first.site("Default".into(), "https://shop.test".into());

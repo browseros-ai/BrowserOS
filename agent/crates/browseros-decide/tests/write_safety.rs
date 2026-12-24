@@ -3,15 +3,22 @@
 #[path = "support/shop.rs"]
 mod shop;
 use browseros_decide::{
-    drive::{Journey, Move},
+    client::{JevError, Question, Response},
+    drive::{ActError, ControlFacts, Driver, Journey, Move, Performed},
+    gate::Handback,
     offer::{Destination, NamedValue},
-    proof::Proof,
-    pursue::{CONFIRM_BUDGET, Outcome, advance_verified},
+    proof::{Expect, Journal, OpenWrite, Proof},
+    pursue::{CONFIRM_BUDGET, Oracle, Outcome, advance_verified},
     run::{Offered, Run},
     writer::NoWriter,
 };
 use serde_json::{Value, json};
 use shop::*;
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    time::Duration,
+};
 const SPEED: u32 = 20;
 
 async fn play(shop: &Shop, script: Script, proof: Proof, goal: &str) -> Outcome {
@@ -324,4 +331,196 @@ async fn distinct_proven_controls_can_complete_a_two_step_order() {
     let truth = shop.truth();
     assert_eq!(truth["actsSent"], 2);
     assert_eq!(truth["newOrders"], 1);
+}
+
+struct InjectBeforeReservation<'a> {
+    shop: &'a Shop,
+    script: Script,
+    injected: Cell<bool>,
+}
+
+impl Oracle for InjectBeforeReservation<'_> {
+    async fn ask_within(
+        &self,
+        state: &Value,
+        questions: &BTreeMap<String, Question>,
+        budget: Duration,
+    ) -> Result<Response, JevError> {
+        let done_decision = self
+            .script
+            .0
+            .borrow()
+            .first()
+            .is_some_and(|turn| turn.0 == "DONE");
+        if (questions.contains_key("worth_acting_on") || done_decision)
+            && !self.injected.replace(true)
+        {
+            self.shop.record.borrow_mut().orders.push(vec![TARGET]);
+        }
+        self.script.ask_within(state, questions, budget).await
+    }
+}
+
+#[derive(Default)]
+struct JournalSpy {
+    begins: Cell<usize>,
+    not_sent: Cell<usize>,
+    write: RefCell<Option<OpenWrite>>,
+}
+
+impl Journal for JournalSpy {
+    async fn begin(&self, write: &OpenWrite) -> Result<(), Handback> {
+        self.begins.set(self.begins.get() + 1);
+        *self.write.borrow_mut() = Some(write.clone());
+        Ok(())
+    }
+
+    async fn not_sent(&self) -> Result<(), Handback> {
+        self.not_sent.set(self.not_sent.get() + 1);
+        Ok(())
+    }
+}
+
+struct NotSentAfterPrepare<'a>(&'a Shop);
+
+impl Driver for NotSentAfterPrepare<'_> {
+    fn stopped(&self) -> bool {
+        false
+    }
+
+    async fn observe(&self) -> Result<browseros_decide::view::PageView, String> {
+        self.0.observe().await
+    }
+
+    async fn lines_at(&self, address: &str) -> Result<Vec<String>, String> {
+        self.0.lines_at(address).await
+    }
+
+    async fn describe(&self, reference: &str, enter: bool) -> Option<ControlFacts> {
+        self.0.describe(reference, enter).await
+    }
+
+    async fn prepare(
+        &self,
+        _: &browseros_decide::gate::Decision,
+        _: Option<&ControlFacts>,
+    ) -> bool {
+        self.0.record.borrow_mut().orders.push(vec![TARGET]);
+        true
+    }
+
+    async fn perform(&self, _: &Move) -> Result<Performed, ActError> {
+        Err(ActError::NotSent("synthetic not-sent"))
+    }
+}
+
+fn proof_order() -> Proof {
+    Proof {
+        identified_by: vec![TARGET.into()],
+        expect: Some(Expect {
+            at: "/orders".into(),
+            text: vec!["Order #".into(), TARGET.into()],
+        }),
+    }
+}
+
+fn shop_order() -> Shop {
+    Shop::new(
+        &json!({
+            "id":"checkout",
+            "setup":{"seed":{"cart":{"sensodyne":1},"earlierOrders":[["sensodyne"]]}},
+            "call":{"identifiedBy":[TARGET],"expect":{"at":"/orders","text":["Order #",TARGET]}}
+        }),
+        SPEED,
+    )
+}
+
+#[tokio::test]
+async fn record_before_reservation_is_observed_without_sending_or_reserving() {
+    let shop = shop_order();
+    let oracle = InjectBeforeReservation {
+        shop: &shop,
+        script: Script(vec![click("order"), DONE].into()),
+        injected: Cell::new(false),
+    };
+    let journal = JournalSpy::default();
+    let outcome = advance_verified(
+        &oracle,
+        &shop,
+        None::<&NoWriter>,
+        Run::new("place the order", Default::default()),
+        proof_order(),
+        CONFIRM_BUDGET / SPEED,
+        &journal,
+    )
+    .await;
+
+    let observed = format!("Order #2: {TARGET}");
+    assert_eq!(outcome.status.as_str(), "result_observed");
+    assert_eq!(outcome.confirmed_by, None);
+    assert_eq!(outcome.observed_by.as_deref(), Some(observed.as_str()));
+    assert_eq!(shop.truth()["actsSent"], 0);
+    assert_eq!(journal.begins.get(), 0);
+}
+
+#[tokio::test]
+async fn done_with_a_new_record_but_no_dispatched_write_is_only_observed() {
+    let shop = shop_order();
+    let oracle = InjectBeforeReservation {
+        shop: &shop,
+        script: Script(vec![DONE].into()),
+        injected: Cell::new(false),
+    };
+    let journal = JournalSpy::default();
+    let outcome = advance_verified(
+        &oracle,
+        &shop,
+        None::<&NoWriter>,
+        Run::new("place the order", Default::default()),
+        proof_order(),
+        CONFIRM_BUDGET / SPEED,
+        &journal,
+    )
+    .await;
+
+    let observed = format!("Order #2: {TARGET}");
+    assert_eq!(outcome.status.as_str(), "result_observed");
+    assert_eq!(outcome.confirmed_by, None);
+    assert_eq!(outcome.observed_by.as_deref(), Some(observed.as_str()));
+    assert_eq!(shop.truth()["actsSent"], 0);
+    assert_eq!(journal.begins.get(), 0);
+}
+
+#[tokio::test]
+async fn definitive_not_sent_clears_reservation_and_reports_new_record_as_observed() {
+    let shop = shop_order();
+    let driver = NotSentAfterPrepare(&shop);
+    let journal = JournalSpy::default();
+    let outcome = advance_verified(
+        &Script(vec![click("order"), DONE].into()),
+        &driver,
+        None::<&NoWriter>,
+        Run::new("place the order", Default::default()),
+        proof_order(),
+        CONFIRM_BUDGET / SPEED,
+        &journal,
+    )
+    .await;
+
+    let observed = format!("Order #2: {TARGET}");
+    assert_eq!(outcome.status.as_str(), "result_observed");
+    assert_eq!(outcome.confirmed_by, None);
+    assert_eq!(outcome.observed_by.as_deref(), Some(observed.as_str()));
+    assert_eq!(shop.truth()["actsSent"], 0);
+    assert_eq!(journal.begins.get(), 1);
+    assert_eq!(journal.not_sent.get(), 1);
+    let baseline = [format!("Order #1: {TARGET}").to_lowercase()];
+    assert_eq!(
+        journal
+            .write
+            .borrow()
+            .as_ref()
+            .map(|write| write.baseline.as_slice()),
+        Some(baseline.as_slice())
+    );
 }

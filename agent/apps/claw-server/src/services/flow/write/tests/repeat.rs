@@ -179,7 +179,9 @@ async fn pre_send_retry_keeps_inherited_guard_for_third_ordinary_attempt() -> an
             .unwrap_or_default()
             .replace(
                 "<title>",
-                table["items"]["other"]["title"].as_str().unwrap_or_default(),
+                table["items"]["other"]["title"]
+                    .as_str()
+                    .unwrap_or_default(),
             )
             .replace("<quantity>", "1"),
     );

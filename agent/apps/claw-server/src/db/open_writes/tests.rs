@@ -87,7 +87,10 @@ async fn upgrade_persists_only_fingerprints_and_expires_after_one_day() -> anyho
         ))
         .await?;
         assert_eq!(
-            store.try_begin("neo-cart", "Default", &inputs, false).await?.is_some(),
+            store
+                .try_begin("neo-cart", "Default", &inputs, false)
+                .await?
+                .is_some(),
             expired
         );
     }
@@ -125,7 +128,10 @@ async fn reservations_are_isolated_by_profile_directory() -> anyhow::Result<()> 
         .await?
         .ok_or_else(|| anyhow::anyhow!("profile A reservation was consumed by B"))?;
     assert!(retry_a.is_recheck());
-    assert_eq!(retry_a.new_records(&["Book in A".to_string()]), ["Book in A"]);
+    assert_eq!(
+        retry_a.new_records(&["Book in A".to_string()]),
+        ["Book in A"]
+    );
     Ok(())
 }
 
@@ -176,12 +182,23 @@ async fn another_store_cannot_recheck_a_reservation_before_owner_deadline() -> a
     let inputs: Map<String, Value> = serde_json::from_value(json!({"item":"book"}))?;
 
     first
-        .try_begin_with_window("neo-cart", "Default", &inputs, false, std::time::Duration::from_secs(30))
+        .try_begin_with_window(
+            "neo-cart",
+            "Default",
+            &inputs,
+            false,
+            std::time::Duration::from_secs(30),
+        )
         .await?
         .ok_or_else(|| anyhow::anyhow!("first store could not reserve"))?
         .open(&["Book x1".into()])
         .await?;
-    assert!(second.try_begin("neo-cart", "Default", &inputs, true).await?.is_none());
+    assert!(
+        second
+            .try_begin("neo-cart", "Default", &inputs, true)
+            .await?
+            .is_none()
+    );
 
     second
         .db
