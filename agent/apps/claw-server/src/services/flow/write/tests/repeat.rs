@@ -21,6 +21,7 @@ async fn run(
     let guard = Guard {
         store,
         name: &doc.meta.name,
+        profile: "Default",
         after_check,
     };
     // Keep SQLite on real time. The first click cannot land inside this
@@ -81,6 +82,7 @@ async fn duplicate_cases_each_add_exactly_one_item() -> anyhow::Result<()> {
             "dup-rerun-at-once" => shop.advance(),
             "dup-rerun-after-late-write" => {
                 shop.advance();
+                store.age_owner_deadlines().await?;
                 let Live::AlreadyDone(records) = run(&store, &shop, &inputs, true).await? else {
                     anyhow::bail!("missing late record")
                 };
@@ -90,6 +92,7 @@ async fn duplicate_cases_each_add_exactly_one_item() -> anyhow::Result<()> {
             }
             _ => {
                 shop.behaviour = "ok".into();
+                store.age_owner_deadlines().await?;
                 let Live::Ran(Outcome::Done { confirmed_by, .. }) =
                     run(&store, &shop, &inputs, true).await?
                 else {
@@ -101,7 +104,10 @@ async fn duplicate_cases_each_add_exactly_one_item() -> anyhow::Result<()> {
         }
         if id != "dup-rerun-at-once" {
             assert!(
-                store.try_begin("neo-shop", &inputs, false).await?.is_some(),
+                store
+                    .try_begin("neo-shop", "Default", &inputs, false)
+                    .await?
+                    .is_some(),
                 "resolved attempt stayed open"
             );
         }
@@ -188,6 +194,7 @@ async fn only_definite_pre_commit_handbacks_release_the_write() -> anyhow::Resul
         let guard = Guard {
             store: &store,
             name: "neo-test",
+            profile: "Default",
             after_check: false,
         };
         let exec = Script(outcome::parse(
@@ -196,7 +203,10 @@ async fn only_definite_pre_commit_handbacks_release_the_write() -> anyhow::Resul
         let result = live(&exec, &doc, &inputs, guard, Duration::ZERO, INTERVAL).await?;
         assert!(matches!(result, Live::Ran(Outcome::NeedsAgent(_))));
         assert_eq!(
-            store.try_begin("neo-test", &inputs, false).await?.is_some(),
+            store
+                .try_begin("neo-test", "Default", &inputs, false)
+                .await?
+                .is_some(),
             released,
             "{kind} at {step:?}"
         );
@@ -212,12 +222,16 @@ async fn check_lost_reply(doc: &FlowDoc, stays_open: bool) -> anyhow::Result<()>
     let guard = Guard {
         store: &store,
         name: "neo-test",
+        profile: "Default",
         after_check: false,
     };
     let result = live(&exec, doc, &inputs, guard, CONFIRM_BUDGET, INTERVAL).await?;
     assert!(matches!(result, Live::Ran(Outcome::RunFailed(_))));
     assert_eq!(
-        store.try_begin("neo-test", &inputs, false).await?.is_none(),
+        store
+            .try_begin("neo-test", "Default", &inputs, false)
+            .await?
+            .is_none(),
         stays_open
     );
     Ok(())

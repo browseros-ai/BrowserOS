@@ -294,9 +294,21 @@ impl PageActions {
         if let Err(error) = before_write() {
             return ToolResult::error(error.to_string());
         }
+        let binding = match self.resolve_target(started.session.id()).await {
+            Ok(binding) => binding,
+            Err(error) => return ToolResult::error(error.to_string()),
+        };
+        let Some(browser) = self.state.browser.session().await else {
+            return ToolResult::error("Cannot safely track this write without a browser session.");
+        };
+        let view = super::capture_view(&self.state, browser, binding, false).await;
+        let Some(profile) = super::pursue::writes::profile_directory(&view, None).await else {
+            return ToolResult::error("Cannot resolve the browser profile for this write.");
+        };
         let guard = write::Guard {
             store: &self.state.open_skill_writes,
             name: &name,
+            profile: &profile,
             after_check: raw_args.get("afterCheck").and_then(Value::as_bool) == Some(true),
         };
         let result = write::live(

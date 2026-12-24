@@ -153,6 +153,7 @@ async fn replay(table: &Value, case: &Value, positional: bool) -> anyhow::Result
             Guard {
                 store: &store,
                 name: &doc.meta.name,
+                profile: "Default",
                 after_check,
             },
             write::CONFIRM_BUDGET / SPEED,

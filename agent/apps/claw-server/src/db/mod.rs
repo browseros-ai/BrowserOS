@@ -461,7 +461,11 @@ mod tests {
             ))
             .await?;
         assert_eq!(migrations.len(), Migrator::migrations().len());
-        for name in ["m0035_open_skill_writes", "m0036_pursue_open_writes"] {
+        for name in [
+            "m0035_open_skill_writes",
+            "m0036_pursue_open_writes",
+            "m0037_write_owner_deadlines",
+        ] {
             assert!(
                 migrations.iter().any(|row| {
                     row.try_get::<String>("", "version")
@@ -694,6 +698,7 @@ mod tests {
         assert!(unknown.contains(&"m0022_add_mode_to_skill_runs".to_string()));
         assert!(unknown.contains(&"m0035_open_skill_writes".to_string()));
         assert!(unknown.contains(&"m0036_pursue_open_writes".to_string()));
+        assert!(unknown.contains(&"m0037_write_owner_deadlines".to_string()));
         conn.close().await?;
 
         // The database is left intact: no backup was made and it still carries every migration.

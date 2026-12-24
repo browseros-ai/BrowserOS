@@ -42,6 +42,7 @@ impl MigratorTrait for Migrator {
             Box::new(m0033_local_dispatch_page_facts::Migration),
             Box::new(m0035_open_skill_writes::Migration),
             Box::new(m0036_pursue_open_writes::Migration),
+            Box::new(m0037_write_owner_deadlines::Migration),
         ]
     }
 }
@@ -3392,6 +3393,69 @@ mod m0036_pursue_open_writes {
                 .get_connection()
                 .execute_unprepared("DROP TABLE IF EXISTS pursue_open_writes")
                 .await?;
+            Ok(())
+        }
+    }
+}
+
+mod m0037_write_owner_deadlines {
+    use super::*;
+
+    pub struct Migration;
+
+    impl MigrationName for Migration {
+        fn name(&self) -> &str {
+            "m0037_write_owner_deadlines"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl MigrationTrait for Migration {
+        async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+            for (table, column, definition) in [
+                ("open_skill_writes", "owner_id", "TEXT NOT NULL DEFAULT ''"),
+                ("open_skill_writes", "owner_deadline_ms", "INTEGER NOT NULL DEFAULT 0"),
+                ("pursue_open_writes", "owner_id", "TEXT NOT NULL DEFAULT ''"),
+                ("pursue_open_writes", "owner_deadline", "INTEGER NOT NULL DEFAULT 0"),
+            ] {
+                if !manager.has_column(table, column).await? {
+                    manager
+                        .get_connection()
+                        .execute_unprepared(&format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"))
+                        .await?;
+                }
+            }
+            // Unknown pre-migration owner windows remain blocked until the
+            // existing one-day expiry removes their rows.
+            manager
+                .get_connection()
+                .execute_unprepared(
+                    "UPDATE open_skill_writes SET owner_deadline_ms=opened_at_ms+86400000 WHERE owner_deadline_ms=0",
+                )
+                .await?;
+            manager
+                .get_connection()
+                .execute_unprepared(
+                    "UPDATE pursue_open_writes SET owner_deadline=created_at+86400 WHERE owner_deadline=0",
+                )
+                .await?;
+            Ok(())
+        }
+
+        async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+            for (table, column) in [
+                ("open_skill_writes", "owner_id"),
+                ("open_skill_writes", "owner_deadline_ms"),
+                ("pursue_open_writes", "owner_id"),
+                ("pursue_open_writes", "owner_deadline"),
+            ] {
+                if manager.has_column(table, column).await? {
+                    manager
+                        .get_connection()
+                        .execute_unprepared(&format!("ALTER TABLE {table} DROP COLUMN {column}"))
+                        .await?;
+                }
+            }
             Ok(())
         }
     }

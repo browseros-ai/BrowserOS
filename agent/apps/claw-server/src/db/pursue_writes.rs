@@ -8,7 +8,7 @@ use browseros_decide::{
 use sea_orm::{ConnectionTrait, DatabaseBackend::Sqlite, Statement};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
 };
 use uuid::Uuid;
 
@@ -16,6 +16,7 @@ type Site = (String, String);
 
 pub(crate) struct Store {
     db: Database,
+    owner_id: String,
     // Do not let a concurrent afterCheck release a write still in flight.
     active: Mutex<HashMap<Site, String>>,
 }
@@ -24,6 +25,7 @@ pub(crate) struct Reservation {
     store: Arc<Store>,
     site: Site,
     run: String,
+    claimable: AtomicBool,
 }
 
 impl Drop for Reservation {
@@ -40,6 +42,7 @@ impl Store {
     pub fn new(db: Database) -> Self {
         Self {
             db,
+            owner_id: Uuid::new_v4().to_string(),
             active: Mutex::default(),
         }
     }
@@ -49,6 +52,7 @@ impl Store {
             store: self.clone(),
             site: (profile, origin),
             run: Uuid::new_v4().to_string(),
+            claimable: AtomicBool::new(true),
         }
     }
 }
@@ -57,6 +61,9 @@ impl Reservation {
     // A read needs exclusive access only when it finds a pending record.
     // Hold the claim through reconciliation and any subsequent write.
     pub fn claim(&self) -> bool {
+        if !self.claimable.load(Ordering::SeqCst) {
+            return false;
+        }
         let Ok(mut active) = self.store.active.lock() else {
             return false;
         };
@@ -75,15 +82,38 @@ impl Reservation {
         let row = db
             .query_one(Statement::from_sql_and_values(
                 Sqlite,
-                "SELECT run_id,proof_json FROM pursue_open_writes WHERE profile=? AND origin=?",
+                "SELECT run_id,proof_json,owner_id,owner_deadline FROM pursue_open_writes WHERE profile=? AND origin=?",
                 [self.site.0.clone().into(), self.site.1.clone().into()],
             ))
             .await?;
-        row.map(|row| {
+        if let Some(row) = row {
             let value: String = row.try_get("", "proof_json")?;
-            Ok((row.try_get("", "run_id")?, serde_json::from_str(&value)?))
-        })
-        .transpose()
+            let owner: String = row.try_get("", "owner_id")?;
+            let deadline: i64 = row.try_get("", "owner_deadline")?;
+            if owner != self.store.owner_id {
+                if deadline > crate::clock::now_epoch_ms() / 1000 {
+                    self.claimable.store(false, Ordering::SeqCst);
+                } else {
+                    let claimed = db
+                        .execute(Statement::from_sql_and_values(
+                            Sqlite,
+                            "UPDATE pursue_open_writes SET owner_id=?, owner_deadline=unixepoch()+125
+                             WHERE profile=? AND origin=? AND owner_deadline<=unixepoch()",
+                            [
+                                self.store.owner_id.clone().into(),
+                                self.site.0.clone().into(),
+                                self.site.1.clone().into(),
+                            ],
+                        ))
+                        .await?;
+                    self.claimable.store(claimed.rows_affected() == 1, Ordering::SeqCst);
+                }
+            }
+            Ok(Some((row.try_get("", "run_id")?, serde_json::from_str(&value)?)))
+        } else {
+            self.claimable.store(true, Ordering::SeqCst);
+            Ok(None)
+        }
     }
 
     #[cfg(test)]
@@ -103,11 +133,12 @@ impl Reservation {
             .connection()
             .execute(Statement::from_sql_and_values(
                 Sqlite,
-                "DELETE FROM pursue_open_writes WHERE profile=? AND origin=? AND run_id=?",
+                "DELETE FROM pursue_open_writes WHERE profile=? AND origin=? AND run_id=? AND owner_id=?",
                 [
                     self.site.0.clone().into(),
                     self.site.1.clone().into(),
                     run.into(),
+                    self.store.owner_id.clone().into(),
                 ],
             ))
             .await?
@@ -143,13 +174,14 @@ impl Journal for Reservation {
             .connection()
             .execute(Statement::from_sql_and_values(
                 Sqlite,
-                "INSERT INTO pursue_open_writes (profile, origin, run_id, created_at, proof_json)
-                 VALUES (?, ?, ?, unixepoch(), ?) ON CONFLICT(profile, origin) DO NOTHING",
+                "INSERT INTO pursue_open_writes (profile, origin, run_id, created_at, proof_json, owner_id, owner_deadline)
+                 VALUES (?, ?, ?, unixepoch(), ?, ?, unixepoch()+125) ON CONFLICT(profile, origin) DO NOTHING",
                 [
                     self.site.0.clone().into(),
                     self.site.1.clone().into(),
                     self.run.clone().into(),
                     value.into(),
+                    self.store.owner_id.clone().into(),
                 ],
             ))
             .await

@@ -1,6 +1,6 @@
 //! Desktop neo.pursue runs one errand on one page through private page actions.
 
-mod writes;
+pub(super) mod writes;
 
 use super::{StartedSession, hosted, page_naming};
 use crate::{

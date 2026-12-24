@@ -2,7 +2,7 @@
 //! task handoff state. Checking a late record never consumes another decision.
 use super::{ToolResult, Value, already_handed_back, json};
 use crate::db::pursue_writes::{Reservation, Store};
-use browseros_core::{BrowserView, PageId};
+use browseros_core::{BrowserView, DEFAULT_PROFILE_DIRECTORY, PageId, pages::PageInfo};
 use browseros_decide::{
     drive::Driver,
     proof::{Expect, Proof},
@@ -78,23 +78,29 @@ pub(super) fn parse(args: &Value) -> Result<Options, &'static str> {
 }
 
 /// Profile handles and contexts can change after a browser restart. Use the
-/// directory from the captured profile, or the single legacy default.
+/// captured profile directory, then a page's profile, then the legacy default.
+pub(crate) async fn profile_directory(
+    view: &BrowserView,
+    page: Option<&PageInfo>,
+) -> Option<String> {
+    match view.scope().ok()? {
+        Some(scope) => Some(scope.profile.directory.clone()),
+        None => match page.and_then(|info| info.browser_profile_id.as_ref()) {
+            Some(id) => view
+                .list_profiles()
+                .await
+                .ok()?
+                .into_iter()
+                .find(|profile| &profile.browser_profile_id == id)
+                .map(|profile| profile.directory),
+            None => Some(DEFAULT_PROFILE_DIRECTORY.into()),
+        },
+    }
+}
+
 pub(super) async fn site(view: &BrowserView, page: PageId) -> Option<(String, String)> {
     let info = view.page(page).await.ok()?;
-    let profile = match view.scope().ok()? {
-        Some(scope) => scope.profile.directory.clone(),
-        None => match info.browser_profile_id {
-            Some(id) => {
-                view.list_profiles()
-                    .await
-                    .ok()?
-                    .into_iter()
-                    .find(|p| p.browser_profile_id == id)?
-                    .directory
-            }
-            None => browseros_core::DEFAULT_PROFILE_DIRECTORY.into(),
-        },
-    };
+    let profile = profile_directory(view, Some(&info)).await?;
     Some((profile, info.url))
 }
 

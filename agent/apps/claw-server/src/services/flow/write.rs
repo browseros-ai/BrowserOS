@@ -49,6 +49,7 @@ pub async fn records(
 pub(crate) struct Guard<'a> {
     pub store: &'a OpenWrites,
     pub name: &'a str,
+    pub profile: &'a str,
     pub after_check: bool,
 }
 
@@ -80,7 +81,13 @@ pub(crate) async fn live(
     }
     let Some(attempt) = guard
         .store
-        .try_begin(guard.name, inputs, guard.after_check)
+        .try_begin_with_window(
+            guard.name,
+            guard.profile,
+            inputs,
+            guard.after_check,
+            exec.run_policy().handback_timeout(),
+        )
         .await?
     else {
         return Ok(Live::Refused);
