@@ -216,6 +216,9 @@ export async function startPursueServer(cdpPort: number, workerPort: number) {
     [PURSUE_BINARY, '--worker-port', String(workerPort)],
     cdpPort,
     'claw-mcp-pursue-',
+    // The test sidecar omits the browser version. Pursue needs profile targeting
+    // to verify the page's profile before it can act, even on a single profile.
+    { CLAW_NATIVE_BROWSEROS_VERSION: '0.51.1.3' },
   )
 }
 
