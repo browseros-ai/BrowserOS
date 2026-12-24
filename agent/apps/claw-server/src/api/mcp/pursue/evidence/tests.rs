@@ -130,6 +130,29 @@ async fn closes_after_reading_in_background() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn evidence_allows_reordered_keys_but_preserves_value_order_per_key() -> anyhow::Result<()> {
+    let asked = "https://shop.test/orders?account=A&sort=desc&account=B";
+    let reply = |query: &str| {
+        json!({"result":{"value":{
+            "url": format!("https://shop.test/orders?{query}"),
+            "login": false,
+            "lines": ["Order #1"]
+        }}})
+    };
+    assert_eq!(
+        exercise_at(reply("sort=desc&account=A&account=B"), Mode::Read, asked).await?,
+        Ok(vec!["Order #1".to_owned()])
+    );
+    assert!(
+        exercise_at(reply("sort=desc&account=B&account=A"), Mode::Read, asked)
+            .await?
+            .is_err()
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn closes_on_error_or_invalid_landing() -> anyhow::Result<()> {
     for reply in [

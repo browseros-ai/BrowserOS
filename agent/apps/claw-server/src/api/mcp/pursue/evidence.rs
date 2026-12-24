@@ -76,8 +76,10 @@ fn same_address(asked: &Url, landed: &Url) -> bool {
     }
     let mut asked_query = asked.query_pairs().into_owned().collect::<Vec<_>>();
     let mut landed_query = landed.query_pairs().into_owned().collect::<Vec<_>>();
-    asked_query.sort();
-    landed_query.sort();
+    // A route may use the first occurrence of a repeated key. Stable sorting
+    // by key allows reordering distinct parameters without changing that choice.
+    asked_query.sort_by(|a, b| a.0.cmp(&b.0));
+    landed_query.sort_by(|a, b| a.0.cmp(&b.0));
     asked.origin() == landed.origin()
         && path(asked.path()) == path(landed.path())
         && asked_query == landed_query
