@@ -303,7 +303,7 @@ async fn attempt(
         (capture_options(), None)
     };
     let shot = browser
-        .screenshot_for_target(page, &target, options)
+        .screenshot_for_target(page.clone(), &target, options)
         .await
         .map_err(failed)?
         .ok_or(Missed::Closed)?;
@@ -312,7 +312,7 @@ async fn attempt(
     {
         return Err(Missed::Private);
     }
-    if !permit.valid() {
+    if !permit.valid(&browser, page).await {
         return Err(Missed::Private);
     }
     let jpeg = STANDARD

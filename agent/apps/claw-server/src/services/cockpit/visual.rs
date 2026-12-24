@@ -298,6 +298,7 @@ impl SessionVisualService {
         }
 
         let page_id = PageId(candidate.page_id);
+        let check_page_id = page_id.clone();
         let target_id = TargetId::from(candidate.target_id);
         let options = ScreenshotCaptureOptions::replay();
         let capture_browser = browser.clone();
@@ -315,7 +316,7 @@ impl SessionVisualService {
                 None => None,
             };
             capture_browser
-                .screenshot_for_target(page_id, &target_id, options)
+                .screenshot_for_target(page_id.clone(), &target_id, options)
                 .await
         });
         // The HTTP handler can disappear when a card hides or changes tabs.
@@ -344,7 +345,9 @@ impl SessionVisualService {
             .map_err(|error| AppError::Internal(format!("invalid screenshot data: {error}")))?;
         // A fill that started while the screenshot was taken holds the page
         // before it dispatches, so the image may show its card.
-        if !permit.valid() || bytes.is_empty() || self.card_documents.holds(candidate.page_id).await
+        if !permit.valid(&browser, check_page_id).await
+            || bytes.is_empty()
+            || self.card_documents.holds(candidate.page_id).await
         {
             return Ok(None);
         }
