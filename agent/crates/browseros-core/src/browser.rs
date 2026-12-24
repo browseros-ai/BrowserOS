@@ -2,13 +2,10 @@ use crate::{
     BrowserView, CoreError, NativeCapabilities, PageId, PageJs, ProtocolSession, TabId,
     TargetBinding,
     connection::CdpConnection,
-    overlay,
     pages::PageInfo,
-    pointer,
     screenshot::ScreenshotFormat,
     session::{BrowserSession, BrowserSessionHooks},
 };
-use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Arc};
 
@@ -144,18 +141,8 @@ impl Browser {
         if let Some(quality) = quality {
             params.insert("quality".to_string(), Value::from(quality));
         }
-        let hidden = pointer::hide_for_capture(&session).await;
-        let overlay_hidden = overlay::hide_for_capture(&session).await;
-        let screenshot = session
-            .send::<_, CaptureScreenshotResult>("Page.captureScreenshot", Value::Object(params))
-            .await;
-        if hidden {
-            pointer::restore_after_capture(&session).await;
-        }
-        if overlay_hidden {
-            overlay::restore_after_capture(&session).await;
-        }
-        let screenshot = screenshot?;
+        let data =
+            crate::screenshot::capture_without_overlays(&session, Value::Object(params)).await?;
         let dpr_result = PageJs::isolated(&session)
             .eval::<Option<f64>>("window.devicePixelRatio")
             .await;
@@ -166,7 +153,7 @@ impl Browser {
             result => result.ok().flatten().unwrap_or(1.0),
         };
         Ok(BrowserScreenshot {
-            data: screenshot.data,
+            data,
             mime_type: format!("image/{}", format.as_str()),
             device_pixel_ratio: dpr,
         })
@@ -197,9 +184,4 @@ pub struct BrowserScreenshot {
     pub data: String,
     pub mime_type: String,
     pub device_pixel_ratio: f64,
-}
-
-#[derive(Debug, Deserialize)]
-struct CaptureScreenshotResult {
-    data: String,
 }

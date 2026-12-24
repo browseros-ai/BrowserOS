@@ -14,7 +14,7 @@ use crate::{
 };
 use browseros_core::{
     ConsoleEntry, ConsoleMark, DocumentMark, FrameId, PageId, Ref, observer::SnapshotResult,
-    overlay, pointer, settle::SettleOutcome,
+    screenshot::capture_without_overlays, settle::SettleOutcome,
 };
 use rmcp::model::ContentBlock;
 use serde_json::{Value, json};
@@ -416,29 +416,14 @@ impl ToolResponse {
                     .browser
                     .page_session(browseros_core::PageId(page))
                     .await?;
-                #[derive(serde::Deserialize)]
-                struct CaptureScreenshotResult {
-                    data: String,
-                }
-                let hidden = pointer::hide_for_capture(&page_session.session).await;
-                let overlay_hidden = overlay::hide_for_capture(&page_session.session).await;
-                let result = page_session
-                    .session
-                    .send::<_, CaptureScreenshotResult>(
-                        "Page.captureScreenshot",
-                        json!({ "format": "png", "captureBeyondViewport": false }),
-                    )
-                    .await;
-                if hidden {
-                    pointer::restore_after_capture(&page_session.session).await;
-                }
-                if overlay_hidden {
-                    overlay::restore_after_capture(&page_session.session).await;
-                }
-                let result = result?;
+                let data = capture_without_overlays(
+                    &page_session.session,
+                    json!({ "format": "png", "captureBeyondViewport": false }),
+                )
+                .await?;
                 if let Err(error) = ctx
                     .output_files
-                    .image(&result.data, "image/png", &json!({ "page": page }))
+                    .image(&data, "image/png", &json!({ "page": page }))
                     .await
                 {
                     self.text(format!(
@@ -447,7 +432,7 @@ impl ToolResponse {
                     self.data(json!({ "outputWriteFailed": true }));
                 }
                 self.text(format!("[Page {page} screenshot]"));
-                self.image(result.data, "image/png");
+                self.image(data, "image/png");
                 Ok(())
             }
         }
@@ -894,7 +879,13 @@ mod pointer_capture_tests {
         for path in PATHS {
             let connection = CaptureConnection::new(true, false);
             capture(path, connection.clone()).await?;
-            assert_eq!(connection.capture_calls(), ["hide", "capture"], "{path:?}");
+            // A transport error can lose the reply after the renderer
+            // hid the pointer. The restore checks this capture's token.
+            assert_eq!(
+                connection.capture_calls(),
+                ["hide", "capture", "show"],
+                "{path:?}"
+            );
         }
         Ok(())
     }

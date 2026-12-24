@@ -6,8 +6,7 @@ use visibility::Layer;
 
 use crate::target::page_access::PageAccess;
 use crate::{
-    CoreError, FrameId, PageJs, ProtocolSession, observer::Observer, overlay, pointer,
-    snapshot::RefEntry,
+    CoreError, FrameId, PageJs, ProtocolSession, observer::Observer, overlay, snapshot::RefEntry,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -259,31 +258,43 @@ async fn capture_plain_screenshot(
     })
 }
 
-/// One `Page.captureScreenshot` with the SDK's caller-normalized parameters
-/// ([`ScreenshotCapture`]). They go to CDP as given: the screencast fallback in
-/// [`capture_image`] serves only the option-built captures above, whose geometry core owns.
-async fn capture_without_pointer(
-    page_session: &ProtocolSession,
+/// A single CDP capture with the agent layers hidden. Used for direct
+/// browser screenshots and the tool response's post-action image.
+pub async fn capture_without_overlays(
+    session: &ProtocolSession,
     params: Value,
 ) -> Result<String, CoreError> {
-    let capture = page_session.send::<_, CaptureScreenshotResult>("Page.captureScreenshot", params);
-    without_pointer(page_session, capture)
-        .await
-        .map(|shot| shot.data)
+    let queue = acquire_screenshot_lock(session).await;
+    let mut guard = AnnotationGuard::new(session, queue);
+    guard.hide(overlay::enabled()).await;
+    capture_with_guard(session, params, guard).await
 }
 
-/// Runs `capture` with the agent pointer hidden and restores it even when CDP fails. The
-/// future is lazy, so nothing reaches CDP before the pointer is hidden.
-async fn without_pointer<T>(
-    page_session: &ProtocolSession,
-    capture: impl Future<Output = Result<T, CoreError>>,
-) -> Result<T, CoreError> {
-    let hidden = pointer::hide_for_capture(page_session).await;
-    let captured = capture.await;
-    if hidden {
-        pointer::restore_after_capture(page_session).await;
-    }
-    captured
+/// The SDK already owns the queue and manages its own overlay. Use the
+/// same tokenized cleanup for the pointer on each tile.
+async fn capture_without_pointer(
+    session: &ProtocolSession,
+    params: Value,
+) -> Result<String, CoreError> {
+    let mut guard = AnnotationGuard {
+        session: session.clone(),
+        queue: None,
+        changes: AnnotationChanges::default(),
+    };
+    guard.hide(false).await;
+    capture_with_guard(session, params, guard).await
+}
+
+async fn capture_with_guard(
+    session: &ProtocolSession,
+    params: Value,
+    guard: AnnotationGuard,
+) -> Result<String, CoreError> {
+    let result = session
+        .send::<_, CaptureScreenshotResult>("Page.captureScreenshot", params)
+        .await;
+    guard.finish().await;
+    result.map(|shot| shot.data)
 }
 
 /// Cancellation drops the capture future, including any in-progress cleanup. Keep the
@@ -345,7 +356,7 @@ impl AnnotationGuard {
         if changes.token.is_none() && changes.hidden.is_empty() {
             return None;
         }
-        let queue = self.queue.take()?;
+        let queue = self.queue.take();
         let runtime = tokio::runtime::Handle::try_current().ok()?;
         let session = self.session.clone();
         Some(runtime.spawn(async move {
