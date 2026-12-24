@@ -99,9 +99,8 @@ export function imageTag(parts: {
 }
 
 /**
- * Where `build.sh` lives and the tree whose changes it calls dirty: `agent`,
- * which holds every input of the Neo SDK image (its supervisor too, since it stopped sharing the
- * default image's folder).
+ * `build.sh` checks `agent` for uncommitted changes because it holds every SDK image input,
+ * including the supervisor.
  */
 export interface Checkout {
   /** `agent`. */
