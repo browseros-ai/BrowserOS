@@ -119,14 +119,18 @@ function handle(node: HTMLElement) {
       }
       if (selector === 'xpath=..')
         return node.parentElement && handle(node.parentElement)
-      if (selector.startsWith('xpath=self::*[not((')) {
-        const layout = 'div,section,p,span'
-        return node.matches(layout) &&
-          Array.from(node.parentElement?.children ?? []).some(
-            (other) => other !== node && other.matches(layout),
-          )
-          ? null
-          : this
+      if (selector.startsWith('xpath=self::*[self::td')) {
+        return node.matches('td,th') ||
+          node.parentElement?.children.length === 1
+          ? this
+          : null
+      }
+      if (selector.startsWith('xpath=self::*[count(')) {
+        const peer = node.previousElementSibling ?? node.nextElementSibling
+        return node.parentElement?.children.length === 2 &&
+          peer?.matches('ul,ol,[role=list]')
+          ? this
+          : null
       }
       if (selector.startsWith('xpath=self::')) {
         return node.matches(
@@ -216,6 +220,11 @@ const layouts = [
     '<form id="f"><ul><li>Book</li></ul><button id="target">Order</button></form>',
     true,
   ],
+  [
+    'checkout with a wrapped button',
+    '<form id="f"><ul><li>Book</li></ul><footer><button id="target">Order</button></footer></form>',
+    true,
+  ],
 ] as const
 for (const [name, html, allowed] of layouts) {
   test(`flow and Pursue associate the same item with the button in ${name}`, async () => {
@@ -249,6 +258,30 @@ for (const [name, first, identity] of [
     expect(item.text).toContain('Extra')
     expect(item.text).not.toContain('Book')
     expect(item.text).not.toContain('Store')
+  })
+}
+
+for (const [name, rows] of [
+  [
+    'custom elements',
+    '<shop-row>Book (sold out)</shop-row><shop-row>Extra<button id="target">Add</button></shop-row>',
+  ],
+  [
+    'different wrappers',
+    '<article>Book (sold out)</article><aside>Extra<button id="target">Add</button></aside>',
+  ],
+  [
+    'a list and another product',
+    '<ul><li>Book (sold out)</li></ul><aside>Extra<button id="target">Add</button></aside>',
+  ],
+]) {
+  test(`a sold-out item cannot supply identity across ${name}`, async () => {
+    const html = `<form id="f">${rows}</form>`
+    const { clicks } = await selectItem(html)
+    expect(clicks).toBe(0)
+    const { item } = inspect(html, '#target')
+    expect(item.text).toContain('Extra')
+    expect(item.text).not.toContain('Book')
   })
 }
 

@@ -73,21 +73,27 @@ function _describeControl(role, name, enter, requireFocus) {
       // The siblings on the path to the containing item are disjoint.
       // Check each branch once, including controls with identical labels.
       const candidates = []
-      const layout = 'div,section,p,span'
       let row = null
       for (let node = this; node && node !== box; node = node.parentElement) {
-        for (const branch of node.parentElement?.children ?? []) {
-          if (branch === node) continue
-          // A sold-out sibling can lose its button. Bind identity to the
-          // nearest repeated row before filtering siblings by control role.
-          if (
-            !row &&
-            node !== this &&
-            node.matches(layout) &&
-            branch.matches(layout)
-          ) {
-            row = node
-          }
+        const peers = Array.from(node.parentElement?.children ?? []).filter(
+          (el) => el !== node,
+        )
+        // A sold-out row need not have a control or use a particular tag.
+        // Only cells and a bare checkout action beside its list share text.
+        if (
+          !row &&
+          node !== this &&
+          peers.length &&
+          !node.matches('td,th,[role=cell],[role=gridcell]') &&
+          !(
+            peers.length === 1 &&
+            peers[0].matches('ul,ol,[role=list]') &&
+            compact(node.innerText || '') === compact(this.innerText || '')
+          )
+        ) {
+          row = node
+        }
+        for (const branch of peers) {
           if (
             roleOf(branch) !== role &&
             !Array.from(branch.querySelectorAll('*')).some(

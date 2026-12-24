@@ -93,6 +93,22 @@ async function _runPlaywrightFlow(
     )
   }
 
+  // A sibling may be a sold-out item without any controls. Use the
+  // selected branch's own text unless it is a cell or a checkout action
+  // whose only sibling is the item list.
+  async function matchesBranch(node, element, identity) {
+    const peers = 'preceding-sibling::* | following-sibling::*'
+    const canWiden = `xpath=self::*[self::td or self::th or @role="cell" or @role="gridcell" or not(${peers})]`
+    if (await node.$(canWiden)) return true
+    const local = normalize(await node.innerText())
+    if (identity.every((part) => local.includes(part))) return true
+    const besideList = `xpath=self::*[count(${peers})=1 and (${peers})[self::ul or self::ol or @role="list"]]`
+    return (
+      local === normalize(await element.innerText()) &&
+      !!(await node.$(besideList))
+    )
+  }
+
   // Each sibling on the path to the item is a disjoint subtree. Compare
   // those branches by role, even when every button has the same label.
   async function ambiguousItem(element, identity) {
@@ -125,18 +141,11 @@ async function _runPlaywrightFlow(
         : '@role or self::button or self::input or self::a or self::select or self::textarea'
     const branch = `*[descendant-or-self::*[${control}]]`
     const siblings = `xpath=preceding-sibling::${branch} | following-sibling::${branch}`
-    // A repeated layout branch must supply its own identity, even when
-    // its sibling is sold out. Adjacent table cells still belong to the row.
-    const layout = 'self::div or self::section or self::p or self::span'
-    const peer = `preceding-sibling::*[${layout}] or following-sibling::*[${layout}]`
-    const canWiden = `xpath=self::*[not((${layout}) and (${peer}))]`
     let node = element
     while (node) {
       if (await node.$(`xpath=self::*[${container}]`)) return false
-      if (node !== element && !(await node.$(canWiden))) {
-        const local = normalize(await node.innerText())
-        if (!identity.every((part) => local.includes(part))) return true
-      }
+      if (node !== element && !(await matchesBranch(node, element, identity)))
+        return true
       for (const other of await node.$$(siblings)) {
         const text = normalize(await other.innerText())
         if (identity.some((part) => text.includes(part))) return true
