@@ -7,7 +7,7 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { findFreePort } from './browser'
+import { type BrowserProtocol, browserProtocol, findFreePort } from './browser'
 
 const MONOREPO_ROOT = resolve(import.meta.dir, '../../..')
 const HEALTH_ATTEMPTS = 150
@@ -210,15 +210,23 @@ export function decisionsPort(env: NodeJS.ProcessEnv): number | undefined {
   return Number(port)
 }
 
+// The sidecar has no version. Pursue must resolve profile IDs on newer browsers,
+// while older ones need the single-profile path to open a page at all.
+export function pursueNativeVersion(protocol: BrowserProtocol) {
+  const browser = protocol.domains.find(({ domain }) => domain === 'Browser')
+  return browser?.commands?.some(({ name }) => name === 'getProfiles')
+    ? '0.51.1.3'
+    : undefined
+}
+
 export async function startPursueServer(cdpPort: number, workerPort: number) {
   if (!(await Bun.file(PURSUE_BINARY).exists())) buildRustServer()
+  const protocol = await browserProtocol(cdpPort)
   return startServer(
     [PURSUE_BINARY, '--worker-port', String(workerPort)],
     cdpPort,
     'claw-mcp-pursue-',
-    // The test sidecar omits the browser version. Pursue needs profile targeting
-    // to verify the page's profile before it can act, even on a single profile.
-    { CLAW_NATIVE_BROWSEROS_VERSION: '0.51.1.3' },
+    { CLAW_NATIVE_BROWSEROS_VERSION: pursueNativeVersion(protocol) },
   )
 }
 

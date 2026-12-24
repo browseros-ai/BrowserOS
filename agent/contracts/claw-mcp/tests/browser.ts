@@ -7,6 +7,7 @@
  * machines and CI runners without a browser build.
  */
 
+import assert from 'node:assert/strict'
 import { rmSync } from 'node:fs'
 import { mkdir, mkdtemp, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
@@ -22,6 +23,20 @@ export interface BrowserHandle {
   userDataDir: string
   isRunning(): Promise<boolean>
   kill(): Promise<void>
+}
+
+export interface BrowserProtocol {
+  domains: { domain: string; commands?: { name: string }[] }[]
+}
+
+export async function browserProtocol(
+  cdpPort: number,
+): Promise<BrowserProtocol> {
+  const response = await fetch(`http://127.0.0.1:${cdpPort}/json/protocol`, {
+    signal: AbortSignal.timeout(5_000),
+  })
+  assert(response.ok, `private browser protocol failed (${response.status})`)
+  return response.json()
 }
 
 export function isSuiteEnabled(): boolean {

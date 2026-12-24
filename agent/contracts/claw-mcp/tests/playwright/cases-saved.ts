@@ -1,7 +1,7 @@
 /** Only the contract suite's disposable profile and local forms. Never inspect
  * a filled field. Native acknowledgements are the completion signal. */
 import { expect } from 'bun:test'
-import assert from 'node:assert/strict'
+import { type BrowserProtocol, browserProtocol } from '../browser'
 import { waitUntil } from '../helpers'
 import { McpSession } from '../mcp-client'
 import { startRustServer } from '../rust-server'
@@ -11,11 +11,10 @@ import { checkTrace, runValue } from './sdk-helpers'
 type Family = 'credentials' | 'payment_cards'
 type Action = 'list' | 'add' | 'fill'
 
-interface Protocol {
-  domains: { domain: string; commands?: { name: string }[] }[]
-}
-
-export function supportsSavedActions(protocol: Protocol, family: Family) {
+export function supportsSavedActions(
+  protocol: BrowserProtocol,
+  family: Family,
+) {
   const login = family === 'credentials'
   const domain = login ? 'Passwords' : 'Payments'
   const commands = protocol.domains.find((d) => d.domain === domain)?.commands
@@ -34,11 +33,7 @@ export function supportsSavedActions(protocol: Protocol, family: Family) {
 // The shared sidecar has no stamped version. Confirm the actual native
 // feature before starting an isolated server with its minimum version.
 async function available(ctx: CaseContext, family: Family) {
-  const response = await fetch(
-    `http://127.0.0.1:${ctx.browser.cdpPort}/json/protocol`,
-  )
-  assert(response.ok)
-  const protocol: Protocol = await response.json()
+  const protocol = await browserProtocol(ctx.browser.cdpPort)
   if (supportsSavedActions(protocol, family)) return true
   console.warn(`SKIPPED saved ${family} contract, native support missing`)
   return false

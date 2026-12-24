@@ -1,5 +1,14 @@
 import { expect, test } from 'bun:test'
 import { join } from 'node:path'
+import { pursueNativeVersion } from './rust-server'
+
+test('Pursue enables profile targeting only on browsers with Browser.getProfiles', () => {
+  const commands = [{ name: 'getTabs' }]
+  const protocol = { domains: [{ domain: 'Browser', commands }] }
+  expect(pursueNativeVersion(protocol)).toBeUndefined()
+  commands.push({ name: 'getProfiles' })
+  expect(pursueNativeVersion(protocol)).toBe('0.51.1.3')
+})
 
 function run(...args: string[]) {
   return Bun.spawnSync({
