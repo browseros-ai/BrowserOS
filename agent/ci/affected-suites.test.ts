@@ -298,10 +298,10 @@ describe('computeAffectedSuites', () => {
     })
   })
 
-  it('tests that a change to the shipped behaviour file selects the claw-server suite', () => {
-    expect(suiteNames([], ['browser/docker/neo/neo.toml'])).toEqual([
-      'claw-server',
-    ])
+  it('selects claw-server when only the behaviour sample changes', () => {
+    expect(
+      suiteNames([], ['agent/apps/claw-server/examples/neo.toml']),
+    ).toEqual(['claw-server'])
   })
 
   it('unions and de-duplicates across packages and paths, in declared order', () => {

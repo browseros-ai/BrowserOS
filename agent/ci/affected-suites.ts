@@ -360,9 +360,8 @@ export function computeAffectedSuites(
     )
   )
     keys.add('sdk-desktop-fixtures')
-  // claw-server's tests check that every key the shipped behaviour file
-  // documents applies on this server.
-  if (changedFiles.includes('browser/docker/neo/neo.toml'))
+  // Check every documented setting even if Turbo reports no package changes.
+  if (changedFiles.includes(`${AGENT}apps/claw-server/examples/neo.toml`))
     keys.add('claw-server')
 
   return Object.keys(SUITES)

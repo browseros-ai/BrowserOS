@@ -1,15 +1,10 @@
-# BrowserOS neo server behaviour, read at startup through BROWSERCLAW_CONFIG_FILE.
+# To configure claw-server, copy this sample, uncomment the settings you want
+# to change and set BROWSERCLAW_CONFIG_FILE to the copy's path before startup.
 #
 # Every key is optional. A commented-out key keeps the default for the server's
-# mode (BROWSERCLAW_HOSTED_MODE); the values shown are the hosted defaults.
+# mode (BROWSERCLAW_HOSTED_MODE). The values shown are the hosted defaults.
 # A key or value the server does not know keeps its default and is reported
-# as a warning in `docker logs`; a file that is not valid TOML stops it. A
-# claw-server at 0.0.84 or earlier stops on any key it does not know instead,
-# so keep a key commented unless the image's claw-server has it.
-#
-# To change them, replace this file: mount your own over it with
-#   docker run -v ./neo.toml:/etc/neo/neo.toml:ro ...
-# or COPY one to /etc/neo/neo.toml in an image built FROM neo.
+# as a warning in the server log. Invalid TOML stops the server.
 
 [tabs]
 # Who decides which tab group an agent's page joins.

@@ -19,8 +19,6 @@ on:
       - .github/workflows/publish-server-ota.yml
       - .github/workflows/release-*.yml
       - agent/**
-      # claw-server's tests check every key the shipped behaviour file documents.
-      - browser/docker/neo/neo.toml
   workflow_dispatch:
 
 permissions:

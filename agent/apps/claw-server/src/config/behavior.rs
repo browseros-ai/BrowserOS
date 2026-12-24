@@ -1,11 +1,9 @@
 //! The behaviour file (`neo.toml`, named by [`super::BEHAVIOR_FILE_ENV`]): what a deployment can
 //! tune about this server, and how a file written for any server version applies to this one.
 //!
-//! A Docker image pairs its shipped `neo.toml` with whichever claw-server its browser package
-//! bundles, so the file and the server are often different versions. A file that parses as TOML
-//! therefore never stops the server: a section, key or value this build does not know keeps its
-//! default and is reported, naming the nearest known key when it looks like a typo. Only a file
-//! that is not TOML at all is fatal, since none of it can be applied.
+//! A deployment's `neo.toml` and claw-server can come from different versions. The server keeps
+//! the default for an unknown section, key or value and reports it, suggesting the nearest known
+//! key for likely typos. Only invalid TOML stops startup, since none of the file can be applied.
 
 use super::ServerMode;
 use serde::Deserialize;
@@ -412,16 +410,13 @@ mod tests {
         assert!(read("[tabs\ngrouping = auto\n", hosted()).is_err());
     }
 
-    /// Runtime no longer stops on a typo, so the file this repository ships is checked here:
-    /// every key it documents, uncommented, must apply cleanly on this server, and every knob
-    /// must be documented in it.
+    /// The server tolerates unknown settings, so check the sample in both directions.
     #[test]
-    fn tests_that_the_shipped_docker_file_documents_every_knob_and_each_applies()
+    fn tests_that_the_sample_documents_every_knob_and_each_applies()
     -> Result<(), Box<dyn std::error::Error>> {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../browser/docker/neo/neo.toml");
-        let shipped = std::fs::read_to_string(&path)?;
-        let uncommented = shipped
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/neo.toml");
+        let sample = std::fs::read_to_string(&path)?;
+        let uncommented = sample
             .lines()
             .map(|line| match line.strip_prefix("# ") {
                 Some(rest) if is_table_header(rest) || is_assignment(rest) => rest,
