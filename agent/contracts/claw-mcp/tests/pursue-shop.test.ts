@@ -3,6 +3,10 @@ import { expect, test } from 'bun:test'
 import assert from 'node:assert/strict'
 import { runInNewContext } from 'node:vm'
 import { parseHTML } from 'linkedom'
+import {
+  type LocatorOptions,
+  withLocatorOptions,
+} from '../../../crates/neo-sdk/neo-playwright-js/src/prelude/selectors'
 import { startUltrafastShop } from '../fixtures/ultrafast-shop'
 import { items } from '../fixtures/write-safety-cases.json'
 
@@ -13,12 +17,12 @@ const describeControl = await Bun.file(
   ),
 ).text()
 
-function inspect(html: string) {
+function inspect(html: string, selector = 'button') {
   const { document, HTMLButtonElement, HTMLInputElement } = parseHTML(html)
   for (const el of document.querySelectorAll('*')) {
     Object.defineProperty(el, 'getClientRects', { value: () => [{}] })
   }
-  const button = document.querySelector('button')
+  const button = document.querySelector<HTMLElement>(selector)
   assert(button)
   return runInNewContext(
     `(${describeControl}).call(button, "button", button.innerText, false)`,
@@ -91,4 +95,139 @@ test('checkout exposes every item separately from the total and submit button', 
   } finally {
     await shop.stop()
   }
+})
+
+const prelude = await Bun.file(
+  new URL(
+    '../../../apps/claw-server/src/services/flow/playwright-prelude.js',
+    import.meta.url,
+  ),
+).text()
+
+// Linkedom supplies the same DOM to both adapters. Implement only the
+// handle reads the flow uses for buttons inside this set of item layouts.
+function handle(node: HTMLElement) {
+  return {
+    innerText: () => node.innerText,
+    getAttribute: (name: string) => node.getAttribute(name),
+    click: () => node.click(),
+    $(selector: string): unknown {
+      const containers = 'form,article,tr,li'
+      if (selector.startsWith('xpath=ancestor-or-self::')) {
+        const item = node.closest<HTMLElement>(containers)
+        return item && handle(item)
+      }
+      if (selector === 'xpath=..')
+        return node.parentElement && handle(node.parentElement)
+      if (selector.startsWith('xpath=self::')) {
+        return node.matches(
+          selector.includes('self::button') ? 'button' : containers,
+        )
+          ? this
+          : null
+      }
+      throw new Error(selector)
+    },
+    $$(selector: string): unknown[] {
+      assert(
+        selector.includes('preceding-sibling::') &&
+          selector.includes('following-sibling::'),
+      )
+      assert(selector.includes('self::button'))
+      return Array.from(node.parentElement?.children ?? [])
+        .filter(
+          (el) =>
+            el !== node && (el.matches('button') || el.querySelector('button')),
+        )
+        .map((el) => handle(el as HTMLElement))
+    },
+  }
+}
+
+async function selectItem(html: string, foreign = false) {
+  const { document } = parseHTML(html)
+  const button = document.querySelector<HTMLElement>('#target')
+  assert(button)
+  let clicks = 0
+  button.addEventListener('click', () => clicks++)
+  const frame = {}
+  function locator(selector: string, options?: LocatorOptions) {
+    const local = foreign && selector === 'sold' ? {} : frame
+    const built = withLocatorOptions('locator', local, selector, options)
+    return {
+      _frame: local,
+      _selector: built,
+      filter: (opts: LocatorOptions) => locator(built, opts),
+      elementHandles: () => [handle(button)],
+    }
+  }
+  const run = runInNewContext(`(${prelude})`, { setTimeout, clearTimeout })
+  const outcome = await run(
+    { page: { locator }, neo: {}, setTimeout, clearTimeout },
+    {
+      mode: 'live',
+      deadlineMs: 2000,
+      steps: [
+        {
+          n: 1,
+          commit: true,
+          src: `({page,commit}) => commit(
+        page.locator('#target', {has:page.locator('label')}).filter({hasNot:page.locator('sold')}),
+        {identifiedBy:['Book']})`,
+        },
+      ],
+    },
+  )
+  return { outcome, clicks }
+}
+
+const layouts = [
+  [
+    'two matching buttons',
+    '<form id="f"><div>Book<button>Add</button></div><div>Extra<button id="target">Add</button></div></form>',
+    false,
+  ],
+  [
+    'adjacent cells',
+    '<table><tr><td>Book</td><td><button id="target">Add</button></td></tr></table>',
+    true,
+  ],
+  [
+    'single item',
+    '<article>Book<button id="target">Add</button></article>',
+    true,
+  ],
+  [
+    'sibling cancel',
+    '<form id="f">Book<button id="target">Save</button><button>Cancel</button></form>',
+    true,
+  ],
+  [
+    'checkout',
+    '<form id="f"><ul><li>Book</li></ul><button id="target">Order</button></form>',
+    true,
+  ],
+] as const
+for (const [name, html, allowed] of layouts) {
+  test(`flow and Pursue associate the same item with the button in ${name}`, async () => {
+    const { item } = inspect(html, '#target')
+    expect(item.text).toContain('Book')
+    expect(
+      item.candidates.some(
+        (c: { text: string; role: string }) =>
+          c.role === 'button' && c.text.includes('Book'),
+      ),
+    ).toBe(!allowed)
+    const { outcome, clicks } = await selectItem(html)
+    expect(allowed ? outcome.status : outcome.kind).toBe(
+      allowed ? 'submitted' : 'target_ambiguous',
+    )
+    expect(clicks).toBe(Number(allowed))
+  })
+}
+
+test('nested hasNot still enforces the SDK frame boundary before clicking', async () => {
+  const { outcome, clicks } = await selectItem(layouts[2][1], true)
+  expect(outcome.data.message).toContain('same frame')
+  expect(clicks).toBe(0)
 })
