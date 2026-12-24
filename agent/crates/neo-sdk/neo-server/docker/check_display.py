@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Check inside a running Neo container that its display matches the server it runs.
 
-claw-sdk images disable X clipboard export to VNC clients and
-run no unauthenticated noVNC viewer on 6080 (sdk-traces R1). claw-server images
-keep both, as before. The release workflow streams this script to the container
-with the server it expects, as it does check_zoom.py:
+The SDK image disables both X clipboard export to VNC clients and the noVNC
+viewer on 6080. The retired claw-server image keeps both. `dev.sh smoke`
+streams this script to the SDK container with `claw-sdk` as the expected server.
 
   docker exec -i <container> python3 - <claw-server|claw-sdk> < check_display.py
 

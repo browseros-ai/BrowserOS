@@ -130,8 +130,8 @@ Pass `--server claw-server --mcp-url <url>` to test an existing server.
 Desktop exposes only `run`. The runner uses the same scripts and
 `neo.solveCaptcha(page)` checks as the standalone SDK.
 
-The hosted image used by `release-docker.yml` still lists `tabs`. For that
-catalog the runner keeps the existing driver and records the server's
+Published versions of the retired `ghcr.io/browseros-ai/neo` image list `tabs` in hosted mode.
+For that catalog the runner uses the claw-server driver and records the server's
 `status` alongside the local verdict. Hosted replies omit `attempted`.
 The runner only launches the standalone SDK.
 

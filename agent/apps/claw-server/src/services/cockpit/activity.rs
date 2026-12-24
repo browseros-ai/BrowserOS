@@ -123,13 +123,6 @@ pub struct RecordToolInput {
 }
 
 impl TabActivityService {
-    /// Hold the real ownership-recording await so cross-component tests can
-    /// reconcile a replacement before the creation callback resumes.
-    #[cfg(test)]
-    pub(crate) async fn pause_recording_for_testing(&self) -> impl Send {
-        self.records.clone().lock_owned().await
-    }
-
     pub async fn record_tool(&self, input: RecordToolInput) {
         let now = self.now_ms();
         let target_key = input.target_id.as_str().to_string();
@@ -155,18 +148,6 @@ impl TabActivityService {
             return;
         }
         records.insert(target_key.clone(), RawRecord::new(target_key, input, now));
-    }
-
-    pub async fn remove_incarnation(&self, page_id: u32, target_id: &str) -> bool {
-        let mut records = self.records.lock().await;
-        if records
-            .get(target_id)
-            .is_some_and(|record| record.page_id == page_id)
-        {
-            records.remove(target_id);
-            return true;
-        }
-        false
     }
 
     /// Reconciles stored trails against live page and target identity before exposing them.

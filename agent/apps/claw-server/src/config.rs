@@ -28,11 +28,10 @@ const BROWSERCLAW_DIR_NAME: &str = ".browserclaw";
 /// Developer assertion of the native BrowserOS version for builds whose launch config does
 /// not carry a usable one (dev/dogfood sidecars, stale local stamps). Logged at startup.
 pub const NATIVE_VERSION_ENV: &str = "CLAW_NATIVE_BROWSEROS_VERSION";
-/// Selects the [`ServerMode`]: `1` enables hosted; `0`, unset or empty means desktop.
-pub const HOSTED_MODE_ENV: &str = "BROWSERCLAW_HOSTED_MODE";
-/// Names the optional TOML file that tunes this server's [`Behavior`]. Unset or blank keeps the
-/// mode's defaults. Once set, the file must exist: a mistyped mount path would otherwise fall
-/// back to the defaults without a word.
+/// Reject legacy launches before starting desktop services.
+const HOSTED_MODE_ENV: &str = "BROWSERCLAW_HOSTED_MODE";
+/// Optional TOML overrides for [`Behavior`]. An unset or blank path keeps the defaults.
+/// A specified file must exist so a typo cannot silently discard the user's settings.
 pub const BEHAVIOR_FILE_ENV: &str = "BROWSERCLAW_CONFIG_FILE";
 const DEV_BROWSERCLAW_DIR_NAME: &str = ".browserclaw-dev";
 
@@ -101,47 +100,11 @@ pub struct Config {
     /// Read once per process. Every discovery and execution path gates native features on
     /// this one value, which `BrowserService` copies into each browser session.
     pub native: NativeIdentity,
-    /// Read once per process from [`HOSTED_MODE_ENV`]; the MCP surface follows it.
-    pub mode: ServerMode,
-    /// The mode's defaults and deployment TOML settings.
+    /// Effective settings after applying the optional behaviour file.
     pub behavior: Behavior,
     /// What the behaviour file said that this build could not apply. Config is read before
     /// logging starts, so startup logs these once it can.
     pub behavior_ignored: Vec<Ignored>,
-}
-
-/// How this server is deployed, fixed for the process by [`HOSTED_MODE_ENV`].
-///
-/// Desktop is the BrowserOS app on a person's own machine, with their agent harnesses
-/// installed beside it. Hosted is BrowserOS neo run as infrastructure (the Docker image) and
-/// driven remotely by an agent that brings its own harness. A hosted server cannot link
-/// skills into that agent or reach its user, so the MCP layer hides the tools that assume it
-/// can (see `api::mcp::hosted`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum ServerMode {
-    #[default]
-    Desktop,
-    Hosted,
-}
-
-impl ServerMode {
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Desktop => "desktop",
-            Self::Hosted => "hosted",
-        }
-    }
-
-    #[must_use]
-    pub fn is_desktop(self) -> bool {
-        self == Self::Desktop
-    }
-
-    #[must_use]
-    pub fn is_hosted(self) -> bool {
-        self == Self::Hosted
-    }
 }
 
 /// The connected browser's native identity as this process learned it.
@@ -240,10 +203,11 @@ impl Config {
     }
 
     pub fn load_with_env(path: impl AsRef<Path>, env: &ConfigEnv) -> anyhow::Result<Self> {
-        Self::load_with_env_and_default_dev_mode(path, env, dev_mode_fallback())
+        validate_startup_env(env)?;
+        Self::load_with_defaults(path, env, dev_mode_fallback())
     }
 
-    fn load_with_env_and_default_dev_mode(
+    fn load_with_defaults(
         path: impl AsRef<Path>,
         env: &ConfigEnv,
         default_dev_mode: bool,
@@ -274,11 +238,10 @@ impl Config {
         let dev_mode = sidecar.flags.dev_mode.unwrap_or(default_dev_mode);
         let browserclaw_dir = resolve_browserclaw_dir(env, dev_mode, &cwd);
         let native = resolve_native_identity(env, sidecar.instance.as_ref());
-        let mode = resolve_mode(env)?;
         let behavior::Applied {
             behavior,
             ignored: behavior_ignored,
-        } = resolve_behavior(env, mode)?;
+        } = resolve_behavior(env)?;
 
         let session_idle = Duration::from_millis(read_positive_ms(
             env,
@@ -308,7 +271,6 @@ impl Config {
                 .unwrap_or(DEFAULT_REPLAY_RETENTION_DAYS),
             dev_mode,
             native,
-            mode,
             behavior,
             behavior_ignored,
         })
@@ -362,21 +324,24 @@ fn resolve_native_identity(
     }
 }
 
-/// Match Chromium's exact `1` opt-in. Invalid values fail startup so a typo cannot silently
-/// put the MCP surface and browser reporting into different deployment modes.
-fn resolve_mode(env: &ConfigEnv) -> anyhow::Result<ServerMode> {
+/// Falling back to desktop would enable analytics and prompts in a deployment that
+/// explicitly opted out of them. The browser and SDK still interpret this flag themselves.
+fn validate_startup_env(env: &ConfigEnv) -> anyhow::Result<()> {
     match env.get(HOSTED_MODE_ENV).unwrap_or_default() {
-        "" | "0" => Ok(ServerMode::Desktop),
-        "1" => Ok(ServerMode::Hosted),
+        "" | "0" => Ok(()),
+        "1" => anyhow::bail!(
+            "{HOSTED_MODE_ENV}=1: hosted mode was removed from claw-server. \
+             The maintained hosted image is ghcr.io/browseros-ai/neo-sdk."
+        ),
         raw => anyhow::bail!("{HOSTED_MODE_ENV} must be \"0\" or \"1\", got {raw:?}"),
     }
 }
 
-/// The mode's defaults with the behaviour file applied. A file that cannot be read or is not
+/// The defaults with the behaviour file applied. A file that cannot be read or is not
 /// TOML fails startup, naming the file; toml's error carries the offending line. Anything else
 /// this build cannot apply comes back as ignored rather than failing (see [`behavior`]).
-fn resolve_behavior(env: &ConfigEnv, mode: ServerMode) -> anyhow::Result<behavior::Applied> {
-    let mut defaults = Behavior::defaults(mode);
+fn resolve_behavior(env: &ConfigEnv) -> anyhow::Result<behavior::Applied> {
+    let mut defaults = Behavior::default();
     // Preserve the legacy millisecond override as a fallback. The file is applied last so
     // a deployment's tab policy has one effective value for both browser cleanup paths.
     defaults.tab_close_after = Duration::from_millis(read_positive_ms(
@@ -449,7 +414,7 @@ fn clean_string(value: &str) -> Option<String> {
 mod tests {
     use super::{
         BEHAVIOR_FILE_ENV, Behavior, Cli, CliAction, Config, ConfigEnv, HOSTED_MODE_ENV,
-        NATIVE_VERSION_ENV, ServerMode, TabGrouping,
+        NATIVE_VERSION_ENV, TabGrouping,
     };
     use browseros_core::{BrowserOsVersion, NativeFeature};
     use clap::{Parser, error::ErrorKind};
@@ -540,11 +505,11 @@ mod tests {
         fs::write(&config_path, r#"{"ports":{},"directories":{}}"#)?;
         let env = ConfigEnv::with_vars(BTreeMap::new(), dir.path().join("home"));
 
-        let debug_cfg = Config::load_with_env_and_default_dev_mode(&config_path, &env, true)?;
+        let debug_cfg = Config::load_with_defaults(&config_path, &env, true)?;
         assert!(debug_cfg.dev_mode);
         assert!(debug_cfg.browserclaw_dir.ends_with(".browserclaw-dev"));
 
-        let release_cfg = Config::load_with_env_and_default_dev_mode(&config_path, &env, false)?;
+        let release_cfg = Config::load_with_defaults(&config_path, &env, false)?;
         assert!(!release_cfg.dev_mode);
         assert!(release_cfg.browserclaw_dir.ends_with(".browserclaw"));
         Ok(())
@@ -558,14 +523,14 @@ mod tests {
         let mut vars = BTreeMap::new();
         vars.insert("NODE_ENV".to_string(), "development".to_string());
         let env = ConfigEnv::with_vars(vars, dir.path().join("home"));
-        let release_cfg = Config::load_with_env_and_default_dev_mode(&config_path, &env, false)?;
+        let release_cfg = Config::load_with_defaults(&config_path, &env, false)?;
         assert!(!release_cfg.dev_mode);
         assert!(release_cfg.browserclaw_dir.ends_with(".browserclaw"));
 
         let mut vars = BTreeMap::new();
         vars.insert("NODE_ENV".to_string(), "production".to_string());
         let env = ConfigEnv::with_vars(vars, dir.path().join("home"));
-        let debug_cfg = Config::load_with_env_and_default_dev_mode(&config_path, &env, true)?;
+        let debug_cfg = Config::load_with_defaults(&config_path, &env, true)?;
         assert!(debug_cfg.dev_mode);
         assert!(debug_cfg.browserclaw_dir.ends_with(".browserclaw-dev"));
         Ok(())
@@ -578,13 +543,13 @@ mod tests {
 
         let prod_config_path = dir.path().join("prod-sidecar.json");
         fs::write(&prod_config_path, r#"{"flags":{"devMode":false}}"#)?;
-        let prod_cfg = Config::load_with_env_and_default_dev_mode(&prod_config_path, &env, true)?;
+        let prod_cfg = Config::load_with_defaults(&prod_config_path, &env, true)?;
         assert!(!prod_cfg.dev_mode);
         assert!(prod_cfg.browserclaw_dir.ends_with(".browserclaw"));
 
         let dev_config_path = dir.path().join("dev-sidecar.json");
         fs::write(&dev_config_path, r#"{"flags":{"devMode":true}}"#)?;
-        let dev_cfg = Config::load_with_env_and_default_dev_mode(&dev_config_path, &env, false)?;
+        let dev_cfg = Config::load_with_defaults(&dev_config_path, &env, false)?;
         assert!(dev_cfg.dev_mode);
         assert!(dev_cfg.browserclaw_dir.ends_with(".browserclaw-dev"));
         Ok(())
@@ -818,89 +783,83 @@ mod tests {
     }
 
     #[test]
-    fn mode_defaults_to_desktop_and_reads_hosted_from_the_environment() -> anyhow::Result<()> {
-        assert_eq!(load_native("{}", &[])?.mode, ServerMode::Desktop);
+    fn unset_empty_and_zero_hosted_mode_start_on_desktop() -> anyhow::Result<()> {
+        assert_eq!(load_native("{}", &[])?.behavior, Behavior::default());
         for disabled in ["", "0"] {
             assert_eq!(
-                load_native("{}", &[(HOSTED_MODE_ENV, disabled)])?.mode,
-                ServerMode::Desktop,
+                load_native("{}", &[(HOSTED_MODE_ENV, disabled)])?.behavior,
+                Behavior::default(),
                 "{disabled:?}"
             );
         }
-        assert_eq!(
-            load_native("{}", &[(HOSTED_MODE_ENV, "1")])?.mode,
-            ServerMode::Hosted
-        );
         Ok(())
     }
 
+    #[test]
+    fn hosted_mode_fails_startup_and_names_the_maintained_image() {
+        let error = load_native("{}", &[(HOSTED_MODE_ENV, "1")])
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
+        assert!(error.contains("BROWSERCLAW_HOSTED_MODE=1"), "{error}");
+        assert!(
+            error.contains("hosted mode was removed from claw-server"),
+            "{error}"
+        );
+        assert!(error.contains("ghcr.io/browseros-ai/neo-sdk"), "{error}");
+    }
+
     /// Writes `contents` as the behaviour file and loads a config that points at it.
-    fn load_with_behavior_file(mode: &str, contents: &str) -> anyhow::Result<Config> {
+    fn load_with_behavior_file(contents: &str) -> anyhow::Result<Config> {
         let dir = tempdir()?;
         let file = dir.path().join("neo.toml");
         fs::write(&file, contents)?;
         let file = file.to_string_lossy().to_string();
-        load_native(
-            "{}",
-            &[(HOSTED_MODE_ENV, mode), (BEHAVIOR_FILE_ENV, file.as_str())],
-        )
+        load_native("{}", &[(BEHAVIOR_FILE_ENV, file.as_str())])
     }
 
     #[test]
-    fn tab_close_grace_defaults_to_30_minutes_in_both_modes() -> anyhow::Result<()> {
-        for (mode, expected_seconds) in [("1", 1_800), ("0", 1_800)] {
-            let config = load_native("{}", &[(HOSTED_MODE_ENV, mode)])?;
-            assert_eq!(
-                config.session_retention,
-                Duration::from_secs(expected_seconds)
-            );
-            assert_eq!(config.session_idle, Duration::from_secs(1_800));
-        }
+    fn tab_close_grace_defaults_to_30_minutes() -> anyhow::Result<()> {
+        let config = load_native("{}", &[])?;
+        assert_eq!(config.session_retention, Duration::from_secs(1_800));
+        assert_eq!(config.session_idle, Duration::from_secs(1_800));
         Ok(())
     }
 
     #[test]
     fn the_behavior_file_sets_tab_close_grace_independently_of_grouping_and_idle_expiry()
     -> anyhow::Result<()> {
-        for mode in ["0", "1"] {
-            for grouping in ["auto", "explicit"] {
-                for (minutes, expected_seconds) in [(1, 60), (30, 1_800), (90, 5_400)] {
-                    let config = load_with_behavior_file(
-                        mode,
-                        &format!(
-                            "[tabs]\ngrouping = {grouping:?}\nclose_after_minutes = {minutes}\n"
-                        ),
-                    )?;
-                    assert_eq!(
-                        config.session_retention,
-                        Duration::from_secs(expected_seconds),
-                        "mode={mode}, grouping={grouping}, minutes={minutes}"
-                    );
-                    assert_eq!(config.session_idle, Duration::from_secs(1_800));
-                    assert!(config.behavior_ignored.is_empty());
-                }
+        for grouping in ["auto", "explicit"] {
+            for (minutes, expected_seconds) in [(1, 60), (30, 1_800), (90, 5_400)] {
+                let config = load_with_behavior_file(&format!(
+                    "[tabs]\ngrouping = {grouping:?}\nclose_after_minutes = {minutes}\n"
+                ))?;
+                assert_eq!(
+                    config.session_retention,
+                    Duration::from_secs(expected_seconds),
+                    "grouping={grouping}, minutes={minutes}"
+                );
+                assert_eq!(config.session_idle, Duration::from_secs(1_800));
+                assert!(config.behavior_ignored.is_empty());
             }
         }
         Ok(())
     }
 
     #[test]
-    fn invalid_tab_close_grace_is_reported_and_keeps_the_mode_default() -> anyhow::Result<()> {
-        for mode in ["0", "1"] {
-            let defaults = load_native("{}", &[(HOSTED_MODE_ENV, mode)])?;
-            for value in ["0", "-1", "1.5", "\"30\"", "true", "{}", "4_294_967_296"] {
-                let config = load_with_behavior_file(
-                    mode,
-                    &format!("[tabs]\ngrouping = \"auto\"\nclose_after_minutes = {value}\n"),
-                )?;
-                assert_eq!(
-                    config.session_retention, defaults.session_retention,
-                    "{value}"
-                );
-                assert_eq!(config.behavior.tab_grouping, TabGrouping::Automatic);
-                assert_eq!(config.behavior_ignored.len(), 1, "{value}");
-                assert_eq!(config.behavior_ignored[0].key, "tabs.close_after_minutes");
-            }
+    fn invalid_tab_close_grace_is_reported_and_keeps_the_default() -> anyhow::Result<()> {
+        let defaults = load_native("{}", &[])?;
+        for value in ["0", "-1", "1.5", "\"30\"", "true", "{}", "4_294_967_296"] {
+            let config = load_with_behavior_file(&format!(
+                "[tabs]\ngrouping = \"auto\"\nclose_after_minutes = {value}\n"
+            ))?;
+            assert_eq!(
+                config.session_retention, defaults.session_retention,
+                "{value}"
+            );
+            assert_eq!(config.behavior.tab_grouping, TabGrouping::Automatic);
+            assert_eq!(config.behavior_ignored.len(), 1, "{value}");
+            assert_eq!(config.behavior_ignored[0].key, "tabs.close_after_minutes");
         }
         Ok(())
     }
@@ -919,7 +878,6 @@ mod tests {
             let config = load_native(
                 "{}",
                 &[
-                    (HOSTED_MODE_ENV, "1"),
                     (BEHAVIOR_FILE_ENV, file_path.as_str()),
                     ("CLAW_SESSION_RETENTION_MS", "1500"),
                 ],
@@ -934,24 +892,17 @@ mod tests {
     }
 
     #[test]
-    fn tab_grouping_defaults_to_automatic_on_desktop_and_explicit_when_hosted() -> anyhow::Result<()>
-    {
+    fn tab_grouping_defaults_to_automatic_with_an_unset_or_blank_file_path() -> anyhow::Result<()> {
         assert_eq!(
             load_native("{}", &[])?.behavior.tab_grouping,
             TabGrouping::Automatic
         );
-        assert_eq!(
-            load_native("{}", &[(HOSTED_MODE_ENV, "1")])?
-                .behavior
-                .tab_grouping,
-            TabGrouping::Explicit
-        );
         // A blank pointer is no pointer, the same as an unset one.
         assert_eq!(
-            load_native("{}", &[(HOSTED_MODE_ENV, "1"), (BEHAVIOR_FILE_ENV, "  ")])?
+            load_native("{}", &[(BEHAVIOR_FILE_ENV, "  ")])?
                 .behavior
                 .tab_grouping,
-            TabGrouping::Explicit
+            TabGrouping::Automatic
         );
         Ok(())
     }
@@ -960,32 +911,20 @@ mod tests {
     fn working_overlay_is_on_for_the_desktop_and_the_behavior_file_decides_otherwise()
     -> anyhow::Result<()> {
         assert!(load_native("{}", &[])?.behavior.working_overlay);
-        assert!(
-            !load_native("{}", &[(HOSTED_MODE_ENV, "1")])?
-                .behavior
-                .working_overlay
-        );
         let on = "[pages]\nworking_overlay = true\n";
-        assert!(load_with_behavior_file("1", on)?.behavior.working_overlay);
+        assert!(load_with_behavior_file(on)?.behavior.working_overlay);
         let off = "[pages]\nworking_overlay = false\n";
-        assert!(!load_with_behavior_file("0", off)?.behavior.working_overlay);
+        assert!(!load_with_behavior_file(off)?.behavior.working_overlay);
         Ok(())
     }
 
     #[test]
-    fn isolated_world_defaults_on_in_both_modes_and_the_behavior_file_can_turn_it_off()
-    -> anyhow::Result<()> {
+    fn isolated_world_defaults_on_and_the_behavior_file_can_turn_it_off() -> anyhow::Result<()> {
         assert!(load_native("{}", &[])?.behavior.isolated_world);
-        assert!(
-            load_native("{}", &[(HOSTED_MODE_ENV, "1")])?
-                .behavior
-                .isolated_world
-        );
         let off = "[scripts]\nisolated_world = false\n";
-        assert!(!load_with_behavior_file("1", off)?.behavior.isolated_world);
-        assert!(!load_with_behavior_file("0", off)?.behavior.isolated_world);
+        assert!(!load_with_behavior_file(off)?.behavior.isolated_world);
         assert!(
-            load_with_behavior_file("1", "[scripts]\n")?
+            load_with_behavior_file("[scripts]\n")?
                 .behavior
                 .isolated_world
         );
@@ -993,28 +932,25 @@ mod tests {
     }
 
     #[test]
-    fn the_behavior_file_overrides_the_mode_default_and_omitted_keys_keep_it() -> anyhow::Result<()>
-    {
+    fn the_behavior_file_overrides_the_default_and_omitted_keys_keep_it() -> anyhow::Result<()> {
         let auto = "[tabs]\ngrouping = \"auto\"\n";
         let explicit = "[tabs]\ngrouping = \"explicit\"\n";
         assert_eq!(
-            load_with_behavior_file("1", auto)?.behavior.tab_grouping,
+            load_with_behavior_file(auto)?.behavior.tab_grouping,
             TabGrouping::Automatic
         );
         assert_eq!(
-            load_with_behavior_file("0", explicit)?
-                .behavior
-                .tab_grouping,
+            load_with_behavior_file(explicit)?.behavior.tab_grouping,
             TabGrouping::Explicit
         );
         for unset in [
             "",
-            "# every key commented out\n# [tabs]\n# grouping = \"auto\"\n",
+            "# every key commented out\n# [tabs]\n# grouping = \"explicit\"\n",
             "[tabs]\n",
         ] {
             assert_eq!(
-                load_with_behavior_file("1", unset)?.behavior.tab_grouping,
-                TabGrouping::Explicit,
+                load_with_behavior_file(unset)?.behavior.tab_grouping,
+                TabGrouping::Automatic,
                 "{unset:?}"
             );
         }
@@ -1046,8 +982,8 @@ mod tests {
             ("[tab]\ngrouping = \"auto\"\n", "tab"),
             ("grouping = \"auto\"\n", "grouping"),
         ] {
-            let config = load_with_behavior_file("1", contents)?;
-            assert_eq!(config.behavior, Behavior::defaults(ServerMode::Hosted));
+            let config = load_with_behavior_file(contents)?;
+            assert_eq!(config.behavior, Behavior::default());
             assert_eq!(
                 config
                     .behavior_ignored
@@ -1063,7 +999,7 @@ mod tests {
 
     #[test]
     fn a_behavior_file_that_is_not_toml_fails_startup_naming_the_file() {
-        let error = load_with_behavior_file("1", "[tabs\ngrouping = auto\n")
+        let error = load_with_behavior_file("[tabs\ngrouping = auto\n")
             .err()
             .map(|error| format!("{error:#}"))
             .unwrap_or_default();
@@ -1078,8 +1014,10 @@ mod tests {
                 .err()
                 .map(|error| error.to_string())
                 .unwrap_or_default();
-            assert!(error.contains(HOSTED_MODE_ENV), "{invalid:?}: {error}");
-            assert!(error.contains(&format!("{invalid:?}")), "{error}");
+            assert_eq!(
+                error,
+                format!(r#"{HOSTED_MODE_ENV} must be "0" or "1", got {invalid:?}"#)
+            );
         }
     }
 }

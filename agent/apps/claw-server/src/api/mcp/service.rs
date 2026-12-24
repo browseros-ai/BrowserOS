@@ -1,37 +1,32 @@
 use crate::{
     AppState, VERSION,
     api::mcp::{
-        dispatch::{ToolCall, ToolIdentity, dispatch_tool_call, linked_cancel_token},
-        effects::tab_groups::apply_agent_tab_group_title_in_scope,
-        hosted,
-        naming::session_group_title,
+        naming::{SESSION_NAME_INPUT_MAX_LEN, normalize_small_name},
         page_naming::{self, NamedPage},
-        prompt::mcp_instructions,
         session_handle, tab_grouping,
     },
-    config::{ServerMode, TabGrouping},
+    config::TabGrouping,
     error::AppResult,
     identity::{ClientIdentity, ClientInfo, ProfileView},
     ids::SessionId,
     services::{
-        agent_settings::HumanHelp,
         help::{HelpEntry, HelpOpenParams},
-        neo::methods::Gate,
-        sessions::{ClawTargetStore, RetirementCause, Session},
+        neo::methods::{Gate, NAME_SESSION_TOOL_NAME},
+        sessions::{RetirementCause, Session},
         skills::{
             CreateSkill, SkillDetailView, SkillOrigin, SuppliedSections, has_playwright_marker,
         },
     },
 };
 use browseros_core::target::BrowserView;
-use browseros_mcp::{OutputFileAccess, TargetStore, ToolDef};
+use browseros_mcp::OutputFileAccess;
 use claw_api::models::HelpRequestKind;
 use rmcp::{
     ErrorData as McpError, RoleServer,
     handler::server::ServerHandler,
     model::{
-        CacheScope, CallToolRequestMethod, CallToolRequestParams, CallToolResponse, CallToolResult,
-        Implementation, InitializeRequestParams, InitializeResult, JsonObject, ListToolsResult,
+        CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, Implementation,
+        InitializeRequestParams, InitializeResult, JsonObject, ListToolsResult,
         PaginatedRequestParams, ProtocolVersion, ServerCapabilities, SubscriptionFilter, Tool,
     },
     service::{NotificationContext, Peer, RequestContext, SubscriptionContext},
@@ -45,7 +40,6 @@ use std::{
     },
 };
 use tokio::sync::Mutex;
-use tokio_util::sync::CancellationToken;
 use tracing::warn;
 use ulid::Ulid;
 
@@ -53,54 +47,20 @@ const SERVER_NAME: &str = "browseros-neo";
 const SERVER_TITLE: &str = "BrowserOS neo";
 const SUMMARY_MAX_LEN: usize = 200;
 const AGENT_NAME_ARG: &str = "agentName";
-const HOSTED_AGENT_NAME_TASK_SENTENCE: &str = "Put your task name in taskName, not here.";
 mod playwright;
 mod pursue;
 mod task_description;
 mod ultrafast;
 
-pub(super) use crate::services::neo::methods::{
-    AWAIT_HELP_TOOL_NAME, MARK_SKILL_RUN_TOOL_NAME, NAME_SESSION_TOOL_NAME, PURSUE_TOOL_NAME,
-    REQUEST_HELP_TOOL_NAME, RUN_SKILL_TOOL_NAME, SAVE_SKILL_TOOL_NAME,
-};
 const HUMAN_HELP_OFF_MESSAGE: &str = "Human help is turned off in BrowserOS neo settings. Do not wait for a human here: stop and tell the user in your chat what you need.";
 /// How long each wait call blocks before returning a `waiting` status. Short enough to stay under
 /// any reasonable client tool-call timeout so an agent that cannot hold a long call just re-calls.
 const HELP_WAIT_CHUNK: std::time::Duration = std::time::Duration::from_secs(75);
 
-/// Whether a handle-less modern call opens a task or runs ephemerally.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HandlelessStart {
-    /// A genuine opener may mint a persisted task session.
-    OpenTask,
-    /// A pure-utility probe runs without ever surfacing as a task.
-    Ephemeral,
-}
-
-/// Read-only hosted probes should not create standalone tasks in the cockpit.
-/// The first action on a reused handle promotes its ephemeral session.
-/// `tabs` is split by its action: `list` and `active` only read, so they stay ephemeral,
-/// but `new` and `close` mutate browser state and must leave a task record rather than run
-/// unrecorded. The action is read from the call arguments, defaulting to the tool's own
-/// `list` default when absent.
-fn handleless_start_for(tool: &str, raw_args: &Value) -> HandlelessStart {
-    match tool {
-        "tabs" => match raw_args.get("action").and_then(Value::as_str) {
-            Some("new") | Some("close") => HandlelessStart::OpenTask,
-            _ => HandlelessStart::Ephemeral,
-        },
-        "browser_target" => HandlelessStart::Ephemeral,
-        _ => HandlelessStart::OpenTask,
-    }
-}
-
 /// Owns one MCP transport lifetime. Drop best-effort schedules removal of a started
 /// server session, which records its end and begins retained-group handling.
 pub struct ClawMcpService {
     state: AppState,
-    catalog: Arc<Vec<ToolDef>>,
-    /// The connection uses the same tool family for discovery, admission and dispatch.
-    playwright: Option<playwright::Playwright>,
     output_files: OutputFileAccess,
     lifecycle: Arc<Mutex<ServiceLifecycle>>,
     fallback_session_id: SessionId,
@@ -218,7 +178,7 @@ enum ExecutionTarget {
 }
 
 /// An SDK run can retain its host resources without retaining the MCP connection,
-/// its session resolver or the hosted tool catalog.
+/// or its session resolver.
 #[derive(Clone)]
 struct PageActions {
     sdk_task: Option<crate::services::neo::TaskKey>,
@@ -340,12 +300,6 @@ impl ClawMcpService {
     #[must_use]
     pub fn new(state: AppState) -> Self {
         Self {
-            catalog: if state.config.mode.is_hosted() {
-                Arc::new(hosted::catalog())
-            } else {
-                Arc::default()
-            },
-            playwright: playwright::Playwright::for_state(&state),
             state,
             output_files: browseros_mcp::output_file::create_browser_output_file_access(),
             lifecycle: Arc::new(Mutex::new(ServiceLifecycle::default())),
@@ -354,33 +308,8 @@ impl ClawMcpService {
         }
     }
 
-    /// The connected browser as agents see it: what it implements, less what the plan
-    /// withholds. Discovery, tool descriptions and the instructions all read this, so a Free
-    /// computer neither lists nor teaches profile choice.
-    fn native(&self) -> browseros_core::NativeCapabilities {
-        self.state
-            .config
-            .native
-            .capabilities
-            .withholding(self.state.withheld_features())
-    }
-
-    fn mode(&self) -> ServerMode {
-        self.state.config.mode
-    }
-
     fn tab_grouping(&self) -> TabGrouping {
         self.state.config.behavior.tab_grouping
-    }
-
-    /// Human help as this server offers it: the setting on desktop, always off when hosted,
-    /// where the remote agent's own harness decides when to involve a person.
-    fn human_help(&self) -> HumanHelp {
-        if self.mode().is_hosted() {
-            HumanHelp::Off
-        } else {
-            self.state.agent_settings.human_help()
-        }
     }
 
     fn page_actions(&self) -> PageActions {
@@ -390,10 +319,6 @@ impl ClawMcpService {
             state: self.state.clone(),
             output_files: self.output_files.clone(),
         }
-    }
-
-    fn find_tool_index(&self, name: &str) -> Option<usize> {
-        self.catalog.iter().position(|tool| tool.name == name)
     }
 
     /// Whether the tool's definition promises structured results through an outputSchema.
@@ -406,62 +331,7 @@ impl ClawMcpService {
     /// 2026-07-28 or later. Older peers negotiated `initialize`, still carry their
     /// identity in the handshake, and must keep receiving the schema unchanged.
     fn listed_tools(&self, declare_agent_name: bool) -> Vec<Tool> {
-        if let Some(playwright) = &self.playwright {
-            return playwright.listed_tools(self, declare_agent_name);
-        }
-        let tab_grouping = self.tab_grouping();
-        let decorate = |tool: Tool| {
-            let mut tool = hosted::with_viewport_sdk_note(hosted::with_task_name_arg(
-                session_handle::offer(tool),
-            ));
-            if declare_agent_name {
-                tool = with_agent_name_arg(tool, HOSTED_AGENT_NAME_TASK_SENTENCE);
-            }
-            // Last, so it also sees the descriptions the decorators above add.
-            tab_grouping::tool(tool, tab_grouping)
-        };
-        // Tools whose native feature the connected browser lacks are not offered. The list is
-        // fixed for the process (the identity is), and execute_tool refuses cached callers.
-        let native = self.native();
-        let mut tools = self
-            .catalog
-            .iter()
-            .filter(|tool| tool.available(native))
-            .map(|tool| {
-                browseros_mcp::tools::run::with_policy(
-                    tool.to_mcp_tool(native),
-                    self.state.config.behavior.run_policy,
-                )
-            })
-            .map(&decorate)
-            .collect::<Vec<_>>();
-        if self.state.captcha.is_some() {
-            tools.push(decorate(super::captcha::solve_captcha_tool()));
-        }
-        tools
-    }
-
-    /// Renames the session from a call's `taskName` before its tool runs, so a first
-    /// `tabs new` already opens the group under the new title. Repeating the current label
-    /// costs nothing, so agents may send it on every call.
-    async fn apply_task_name(&self, started: &StartedSession, label: String) {
-        if started.session.label().await == label {
-            return;
-        }
-        let title = session_group_title(started.session.as_ref(), &label);
-        started.session.rename(label).await;
-        let browser = self.state.browser.session().await;
-        let binding = self.state.targets.get(started.session.id()).await;
-        apply_agent_tab_group_title_in_scope(
-            browser.as_ref(),
-            &self.state.sessions.ownership(),
-            started.session.convo_id(),
-            title,
-            binding.as_ref(),
-            self.state.withheld_features(),
-            started.session.child_token(),
-        )
-        .await;
+        playwright::listed_tools(self, declare_agent_name)
     }
 
     async fn set_client_info(&self, request: &InitializeRequestParams) {
@@ -473,7 +343,6 @@ impl ClawMcpService {
         &self,
         session_id: SessionId,
         client: SessionClient,
-        persist: bool,
     ) -> Result<StartedSession, McpError> {
         let session = if let Some(session) = self.state.sessions.lookup(&session_id).await {
             session
@@ -491,7 +360,7 @@ impl ClawMcpService {
                     agent,
                     client.reported.clone(),
                     client.declared_product,
-                    persist,
+                    true,
                 )
                 .await
                 .map_err(|error| {
@@ -582,7 +451,7 @@ impl ClawMcpService {
         }
 
         let started = self
-            .start_session_in_store(session_id, SessionClient::resolve(Some(client), None), true)
+            .start_session_in_store(session_id, SessionClient::resolve(Some(client), None))
             .await?;
         lifecycle.started = true;
         Ok(started)
@@ -605,67 +474,11 @@ impl ClawMcpService {
     /// The redirect exists because the fix cannot rely on the agent adopting the handle it
     /// is handed back: the server already returns a fresh handle on every call, and agents
     /// have been observed resending the dead one anyway.
-    #[cfg(test)]
     async fn resolve_modern_session(
         &self,
         provided: Option<SessionId>,
         declared: Option<ClientInfo>,
         client: Option<ClientInfo>,
-    ) -> Result<(StartedSession, SessionId), McpError> {
-        self.resolve_modern_session_with_intent(
-            provided,
-            declared,
-            client,
-            HandlelessStart::OpenTask,
-        )
-        .await
-    }
-
-    /// Promotes a reused ephemeral session once real work begins. A probe's session echoes a
-    /// handle so a following `browser_target` selection or navigation can continue in it; when
-    /// that following call is a task opener, the session becomes a real task and its start is
-    /// recorded, so the now-unskipped dispatch surfaces it. A reused probe stays ephemeral.
-    async fn promote_reused_session(
-        &self,
-        session: &Arc<Session>,
-        start: HandlelessStart,
-    ) -> Result<(), McpError> {
-        if start != HandlelessStart::OpenTask || !session.promote() {
-            return Ok(());
-        }
-        self.state
-            .audit_log
-            .record_session_start(
-                session.id().as_str(),
-                session.convo_id().as_str(),
-                session.agent().slug(),
-                session.agent().label(),
-                session.client_name(),
-                session.client_version(),
-            )
-            .await
-            .map_err(|error| {
-                McpError::internal_error(
-                    format!("promoting an ephemeral session failed: {error}"),
-                    None,
-                )
-            })?;
-        // The ephemeral mint skipped the start analytics, so the promotion emits it now. Its
-        // teardown emits the matching end analytics once the session is no longer ephemeral,
-        // keeping the start/end analytics paired.
-        self.state.analytics.capture(
-            crate::analytics::events::AGENT_SESSION_STARTED,
-            json!({ "client_name": session.client_name() }),
-        );
-        Ok(())
-    }
-
-    async fn resolve_modern_session_with_intent(
-        &self,
-        provided: Option<SessionId>,
-        declared: Option<ClientInfo>,
-        client: Option<ClientInfo>,
-        start: HandlelessStart,
     ) -> Result<(StartedSession, SessionId), McpError> {
         let client = SessionClient::resolve(client, declared);
         if let Some(handle) = &provided {
@@ -677,7 +490,6 @@ impl ClawMcpService {
             if let Some(current) = self.state.targets.current_session(handle).await
                 && let Some(session) = self.state.sessions.lookup(&current).await
             {
-                self.promote_reused_session(&session, start).await?;
                 let agent_label = session.agent().label().to_string();
                 return Ok((
                     StartedSession {
@@ -695,7 +507,6 @@ impl ClawMcpService {
             // inline clientInfo is optional and may be absent or differ, so relabeling
             // from it would flip the same session's audit attribution between the real
             // client and "agent" across dispatches; take the label from the session.
-            self.promote_reused_session(&session, start).await?;
             let agent_label = session.agent().label().to_string();
             return Ok((
                 StartedSession {
@@ -706,14 +517,7 @@ impl ClawMcpService {
             ));
         }
         let Some(handle) = provided else {
-            // No handle at all is a request to start something new, and the only honest
-            // reading of it. Nothing here guesses which session a caller "meant". A
-            // pure-utility probe does not start a task, so it runs in an ephemeral session
-            // that never lands a task row; a genuine opener mints a real task session.
-            return match start {
-                HandlelessStart::Ephemeral => self.mint_ephemeral_session(client).await,
-                HandlelessStart::OpenTask => self.mint_session(client).await,
-            };
+            return self.mint_session(client).await;
         };
         if matches!(
             self.state.sessions.retirement_of(&handle).await,
@@ -832,17 +636,7 @@ impl ClawMcpService {
         &self,
         client: SessionClient,
     ) -> Result<(StartedSession, SessionId), McpError> {
-        self.mint_session_from(client, true, session_handle::candidate)
-            .await
-    }
-
-    /// Mints a session that is never recorded as a task. A handle-less pure-utility probe
-    /// runs here so it stops minting a standalone task row on every stray call.
-    async fn mint_ephemeral_session(
-        &self,
-        client: SessionClient,
-    ) -> Result<(StartedSession, SessionId), McpError> {
-        self.mint_session_from(client, false, session_handle::candidate)
+        self.mint_session_from(client, session_handle::candidate)
             .await
     }
 
@@ -852,7 +646,6 @@ impl ClawMcpService {
     async fn mint_session_from(
         &self,
         client: SessionClient,
-        persist: bool,
         mut next: impl FnMut() -> SessionId,
     ) -> Result<(StartedSession, SessionId), McpError> {
         for _ in 0..session_handle::MAX_MINT_ATTEMPTS {
@@ -876,9 +669,7 @@ impl ClawMcpService {
             {
                 continue;
             }
-            let started = self
-                .start_session_in_store(handle.clone(), client, persist)
-                .await?;
+            let started = self.start_session_in_store(handle.clone(), client).await?;
             return Ok((started, handle));
         }
         Err(McpError::internal_error(
@@ -986,9 +777,6 @@ impl ClawMcpService {
     /// Tells a connection that negotiated `initialize` when its tool list changes, which happens
     /// when ultrafast skills turn on or off. Ends with the connection.
     fn watch_tool_list(&self, peer: Peer<RoleServer>) {
-        if self.mode().is_hosted() {
-            return;
-        }
         let mut changes = self.state.ultrafast.subscribe();
         tokio::spawn(async move {
             let mut liveness = tokio::time::interval(TOOL_LIST_WATCH_LIVENESS);
@@ -1024,11 +812,7 @@ impl ServerHandler for ClawMcpService {
         implementation.title = Some(SERVER_TITLE.to_string());
         InitializeResult::new(capabilities)
             .with_server_info(implementation)
-            .with_instructions(if let Some(playwright) = &self.playwright {
-                playwright.instructions(self)
-            } else {
-                mcp_instructions(self.human_help(), self.native(), self.tab_grouping())
-            })
+            .with_instructions(playwright::instructions(self))
     }
 
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
@@ -1043,9 +827,7 @@ impl ServerHandler for ClawMcpService {
         context.peer.set_peer_info(request.clone());
         self.set_client_info(&request).await;
         self.watch_tool_list(context.peer.clone());
-        if let Some(playwright) = &self.playwright {
-            playwright.watch_run(&self.state, context.peer.clone());
-        }
+        playwright::watch_run(&self.state, context.peer.clone());
         let info = self.get_info();
         let Some(session_id) = session_id_from_extensions(&context.extensions) else {
             return Ok(info);
@@ -1074,9 +856,8 @@ impl ServerHandler for ClawMcpService {
             .protocol_version()
             .is_some_and(|version| version >= ProtocolVersion::V_2026_07_28);
         async move {
-            if let Some(playwright) = &self.playwright {
-                playwright.ready(&self.state).await;
-            }
+            // Wait briefly for the SDK definition without blocking initialize on startup.
+            let _ = self.state.neo.tool().await;
             let mut result = ListToolsResult::with_all_items(self.listed_tools(is_modern_revision));
             if is_modern_revision {
                 result = result.with_ttl_ms(0).with_cache_scope(CacheScope::Public);
@@ -1105,8 +886,7 @@ impl ServerHandler for ClawMcpService {
             return Ok(());
         }
         let mut changes = self.state.ultrafast.subscribe();
-        let mut run_definition =
-            playwright::RunDefinition::watch(self.playwright.as_ref(), &self.state);
+        let mut run_definition = playwright::RunDefinition::watch(&self.state);
         loop {
             tokio::select! {
                 () = context.cancelled() => return Ok(()),
@@ -1133,17 +913,7 @@ impl ServerHandler for ClawMcpService {
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        if let Some(playwright) = &self.playwright {
-            return playwright.get_tool(self, name);
-        }
-        if name == "solve_captcha" && self.state.captcha.is_some() {
-            return Some(session_handle::offer(super::captcha::solve_captcha_tool()));
-        }
-        // Catalog-wide even for hidden tools: rmcp caches these input schemas by name, and a
-        // cached caller should reach execute_tool's explanation, not method-not-found.
-        let native = self.native();
-        self.find_tool_index(name)
-            .map(|index| session_handle::offer(self.catalog[index].to_mcp_tool(native)))
+        playwright::get_tool(self, name)
     }
 
     async fn call_tool(
@@ -1151,32 +921,10 @@ impl ServerHandler for ClawMcpService {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        enum Route {
-            Run,
-            HostedCaptcha,
-            HostedTool(usize),
+        // Refuse stale tool names before they can start a session.
+        if let Some(reply) = playwright::refusal(&request) {
+            return Ok(reply.into());
         }
-        // Resolve the route before starting a session, including for cached tool names.
-        let route = if let Some(playwright) = &self.playwright {
-            if let Some(reply) = playwright.refusal(&request) {
-                return Ok(reply.into());
-            }
-            Route::Run
-        } else {
-            if let Some(message) = hosted::refusal(self.mode(), &request.name) {
-                return Ok(
-                    CallToolResult::error(vec![rmcp::model::ContentBlock::text(message)]).into(),
-                );
-            }
-            if request.name == "solve_captcha" && self.state.captcha.is_some() {
-                Route::HostedCaptcha
-            } else {
-                Route::HostedTool(
-                    self.find_tool_index(&request.name)
-                        .ok_or_else(McpError::method_not_found::<CallToolRequestMethod>)?,
-                )
-            }
-        };
         let mut raw_args = request
             .arguments
             .map(Value::Object)
@@ -1192,16 +940,12 @@ impl ServerHandler for ClawMcpService {
             .map(str::to_string);
         if let Value::Object(map) = &mut raw_args {
             map.remove(AGENT_NAME_ARG);
-        }
-        // Accepted in every mode though only hosted advertises it; see `hosted`.
-        let task_name = match hosted::take_task_name(&mut raw_args) {
-            Ok(task_name) => task_name,
-            Err(message) => {
+            if let Err(message) = strip_legacy_task_name(map) {
                 return Ok(
                     CallToolResult::error(vec![rmcp::model::ContentBlock::text(message)]).into(),
                 );
             }
-        };
+        }
         let presented_handle = provided_handle.clone();
         let wire_structured = structured_opt_in_from_extensions(&context.extensions)
             || self.declares_output_schema(&request.name);
@@ -1220,156 +964,43 @@ impl ServerHandler for ClawMcpService {
                 .as_deref()
                 .map(client_info_from_declared_name);
             let (started, handle) = self
-                .resolve_modern_session_with_intent(
-                    provided_handle,
-                    declared,
-                    modern_client,
-                    handleless_start_for(&request.name, &raw_args),
-                )
+                .resolve_modern_session(provided_handle, declared, modern_client)
                 .await?;
             (started, Some(handle))
         } else {
             (self.learn_session_from_request(&context).await?, None)
         };
-        if let Some(group) = raw_args
-            .get("groupId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|group| !group.is_empty())
-            && request.name == "tabs"
-            && raw_args.get("action").and_then(Value::as_str) == Some("new")
-        {
-            // Legacy reconnects already carry groupId. Recover its task intent before
-            // capture and mutation; a late grouping effect is too late to route safely.
-            // Match the effect's trimming so it cannot adopt a known group only after
-            // an uncorrelated, globally routed tab has already been created.
-            self.state
-                .targets
-                .correlate_group(started.session.id(), group)
-                .await
-                .map_err(|error| McpError::invalid_request(error.to_string(), None))?;
-        }
-        if self.mode().is_hosted()
-            && let Some(label) = task_name
-        {
-            self.apply_task_name(&started, label).await;
-        }
         started.session.touch(tokio::time::Instant::now()).await;
         started.session.mark_used();
         let concurrent_used_sessions = self.state.sessions.used_count().await.max(1);
         let tool_started_at = tokio::time::Instant::now();
         let tool_name = request.name.to_string();
 
-        let result = match route {
-            Route::Run => Ok(playwright::run::call(
-                self,
-                &started,
-                raw_args.as_object().cloned().unwrap_or_default(),
-                context.ct.clone(),
-            )
-            .await),
-            Route::HostedCaptcha => Ok(super::captcha::call_solve_captcha(
-                &self.state,
-                &started.session,
-                &started.agent_label,
-                &raw_args,
-                context.ct.clone(),
-                self.human_help() == HumanHelp::On,
-            )
-            .await),
-            Route::HostedTool(tool_index) => {
-                let browser_session = self.state.browser.session().await;
-                // Execution requirements come from the registered handler. Reading saved
-                // output must not load a profile or depend on the current browser binding.
-                let view = if self.catalog[tool_index].requires_browser() {
-                    let binding = self
-                        .state
-                        .targets
-                        .binding_for_execution(started.session.id())
-                        .await
-                        .map_err(|error| McpError::invalid_request(error.to_string(), None))?;
-                    let manages_target = self.catalog[tool_index].metadata.manages_target;
-                    match &browser_session {
-                        Some(browser) => Some(
-                            capture_view(&self.state, browser.clone(), binding, manages_target)
-                                .await,
-                        ),
-                        None => None,
-                    }
-                    .map(|view| hosted::with_viewports(view, self.state.viewports.as_ref()))
-                } else {
-                    None
-                };
-                let target_store: Arc<dyn TargetStore> = Arc::new(ClawTargetStore {
-                    bindings: self.state.targets.clone(),
-                    session: started.session.id().clone(),
-                });
-                let ownership_key = started.session.convo_id().clone();
-                let ownership = self.state.sessions.ownership();
-                let default_tab_group_id = match view.as_ref().map(BrowserView::scope) {
-                    Some(Ok(Some(scope))) => ownership
-                        .group_for_capture(
-                            &ownership_key,
-                            &scope.binding.intent.browser_profile_id,
-                            scope.placement_window,
-                            scope.binding.revision,
-                        )
-                        .await
-                        .and_then(|group| group.group_ref),
-                    Some(Err(_)) => None,
-                    _ => ownership.tab_group_ref(&ownership_key).await,
-                };
-                let dispatch_cancel = CancellationToken::new();
-                let cancel = linked_cancel_token(
-                    started.session.child_token(),
-                    context.ct.clone(),
-                    dispatch_cancel.clone(),
-                );
-                let identity = ToolIdentity {
-                    session: started.session.clone(),
-                    agent: started.session.agent().clone(),
-                    ownership_key,
-                    agent_label: started.agent_label,
-                };
-                let call = ToolCall::new(
-                    self.catalog.clone(),
-                    tool_index,
-                    raw_args,
-                    started.session.id().clone(),
-                    Some(identity),
-                    browser_session,
-                    view,
-                    target_store,
-                    cancel,
-                    context.ct.clone(),
-                    dispatch_cancel,
-                    default_tab_group_id,
-                    self.state.clone(),
-                    self.output_files.clone(),
-                );
-                dispatch_tool_call(call).await
-            }
-        };
+        let result = playwright::run::call(
+            self,
+            &started,
+            raw_args.as_object().cloned().unwrap_or_default(),
+            context.ct.clone(),
+        )
+        .await;
 
         let finished = finish_tool_call(
             started.session.as_ref(),
             &tool_name,
             tool_started_at,
             concurrent_used_sessions,
-            result,
+            Ok(result),
         )
         .await;
-        if !self.mode().is_hosted() {
-            crate::services::tool_usage::record_tool_call(
-                &self.state.tool_calls_daily,
-                &self.state.analytics,
-                &tool_name,
-                started.session.client_name(),
-                !matches!(&finished, Ok(result) if !result.is_error.unwrap_or(false)),
-                crate::clock::now_epoch_ms(),
-            )
-            .await;
-        }
+        crate::services::tool_usage::record_tool_call(
+            &self.state.tool_calls_daily,
+            &self.state.analytics,
+            &tool_name,
+            started.session.client_name(),
+            !matches!(&finished, Ok(result) if !result.is_error.unwrap_or(false)),
+            crate::clock::now_epoch_ms(),
+        )
+        .await;
         // Clients such as Claude Code show the model structuredContent instead of content when
         // both are present. Without an outputSchema that envelope is only metadata, so the page
         // text would never reach the model. Machine clients opt back in with `?structured=1`.
@@ -1392,6 +1023,27 @@ impl ServerHandler for ClawMcpService {
         }
         Ok(result.into())
     }
+}
+
+// Desktop has always validated and ignored taskName. Older clients still send it,
+// and the SDK rejects unknown arguments.
+fn strip_legacy_task_name(args: &mut JsonObject) -> Result<(), &'static str> {
+    let Some(value) = args.remove("taskName") else {
+        return Ok(());
+    };
+    let Value::String(raw) = value else {
+        return Err("taskName must be a string");
+    };
+    if raw.trim().is_empty() {
+        return Ok(());
+    }
+    if raw.chars().count() > SESSION_NAME_INPUT_MAX_LEN {
+        return Err("taskName must be at most 64 characters");
+    }
+    if normalize_small_name(&raw).is_empty() {
+        return Err("taskName must contain letters or digits, e.g. \"invoice processing\"");
+    }
+    Ok(())
 }
 
 async fn finish_tool_call(
@@ -1475,14 +1127,14 @@ async fn save_skill(
         .upsert_sections(input, supplied, before_write)
         .await
         .map_err(|error| error.to_string())?;
-    Ok(pending_rewrite_reply(state, &detail)
+    Ok(pending_rewrite_reply(&detail)
         .unwrap_or_else(|| format!("saved skill /{}", detail.view.model.name)))
 }
 
 // "saved skill" signals a completed rewrite. A partial update still needs the steps
 // before the agent can use an Ultrafast brief.
-fn pending_rewrite_reply(state: &AppState, detail: &SkillDetailView) -> Option<String> {
-    if !state.config.mode.is_desktop() || has_playwright_marker(&detail.body) {
+fn pending_rewrite_reply(detail: &SkillDetailView) -> Option<String> {
+    if has_playwright_marker(&detail.body) {
         return None;
     }
     Some(format!(
@@ -1635,10 +1287,8 @@ fn started_session_from(session: Arc<Session>, client: &ClientInfo) -> StartedSe
 /// Offers a product-name fallback to modern clients in one consistent schema.
 /// Metadata is optional per request, so tools/list never caches a caller identity
 /// or changes the schema based on whether that request happened to identify it.
-fn with_agent_name_arg(mut tool: Tool, task_sentence: &str) -> Tool {
-    let description = format!(
-        "Optional fallback identifying your client application: claude, codex, cursor, opencode, antigravity, vscode, or zed. For another application, use its short product name. {task_sentence} BrowserOS prefers recognized MCP client metadata for the visible prefix; this fallback is used when that metadata does not identify a known product."
-    );
+fn with_agent_name_arg(mut tool: Tool) -> Tool {
+    let description = "Optional fallback identifying your client application: claude, codex, cursor, opencode, antigravity, vscode, or zed. For another application, use its short product name. Name your task with neo.createTask(name) in run. BrowserOS prefers recognized MCP client metadata for the visible prefix; this fallback is used when that metadata does not identify a known product.";
     let mut schema = tool.input_schema.as_ref().clone();
     if let Some(Value::Object(properties)) = schema.get_mut("properties") {
         properties.insert(
@@ -1721,152 +1371,18 @@ fn protocol_version_from_str(value: &str) -> Option<ProtocolVersion> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::mcp::{
-        observers::audit::{LocalToolDispatch, record_local_tool_dispatch},
-        test_support::hosted_tool_call,
-    };
+    use crate::api::mcp::{naming::session_group_title, test_support::pipeline_call};
     use crate::identity::ConversationIdentity;
     use crate::ids::DispatchId;
-    use browseros_mcp::ToolResult;
     use rmcp::handler::server::ServerHandler;
     use serde_json::json;
-
-    fn captcha_test_service(enabled: bool, mut call: ToolCall) -> anyhow::Result<ClawMcpService> {
-        use crate::services::captcha::{CaptchaService, config};
-        let config = if enabled {
-            let key = tempfile::NamedTempFile::new()?;
-            std::fs::write(key.path(), "dummy-test-key")?;
-            config::CaptchaConfig::from_lookup(|name| {
-                (name == config::CAPSOLVER_KEY_FILE_ENV)
-                    .then(|| key.path().to_string_lossy().into_owned())
-            })
-        } else {
-            config::CaptchaConfig::default()
-        };
-        call.state.captcha = CaptchaService::from_config(config, call.state.config.mode);
-        Ok(ClawMcpService::new(call.state))
-    }
-
-    #[tokio::test]
-    async fn tests_that_hosted_solve_captcha_is_listed_and_decorated() -> anyhow::Result<()> {
-        let service = captcha_test_service(true, hosted_tool_call("tabs", json!({})).await?)?;
-        let tool = service
-            .listed_tools(true)
-            .into_iter()
-            .find(|tool| tool.name == "solve_captcha")
-            .ok_or_else(|| anyhow::anyhow!("solve_captcha missing"))?;
-        let properties = &tool.input_schema["properties"];
-        assert!(properties.get("session").is_some());
-        assert!(properties.get("agentName").is_some());
-        assert!(properties.get("taskName").is_some());
-        assert!(tool.output_schema.is_some());
-        assert!(service.get_tool("solve_captcha").is_some());
-        Ok(())
-    }
-
-    async fn viewport_test_service(call: ToolCall) -> ClawMcpService {
-        use crate::api::mcp::test_support::{ProfileConnection, current_session};
-        call.state
-            .browser
-            .set_session_for_testing(current_session(
-                ProfileConnection::new().with_default_profile(),
-            ))
-            .await;
-        ClawMcpService::new(call.state)
-    }
-
-    async fn call_tool_value(
-        service: ClawMcpService,
-        name: &'static str,
-        args: Value,
-    ) -> anyhow::Result<Result<Value, rmcp::ErrorData>> {
-        let (_client, transport) = tokio::io::duplex(4096);
-        let running = rmcp::service::serve_directly(service, transport, None);
-        let context =
-            RequestContext::new(rmcp::model::RequestId::Number(1), running.peer().clone());
-        let response = running
-            .service()
-            .call_tool(
-                CallToolRequestParams::new(name).with_arguments(serde_json::from_value(args)?),
-                context,
-            )
-            .await;
-        running.cancel().await?;
-        Ok(match response {
-            Ok(CallToolResponse::Complete(result)) => Ok(serde_json::to_value(result)?),
-            Ok(_) => anyhow::bail!("unexpected task response"),
-            Err(error) => Err(error),
-        })
-    }
-
-    fn profile_tools_listed(service: &ClawMcpService) -> Vec<String> {
-        service
-            .listed_tools(true)
-            .iter()
-            .map(|tool| tool.name.to_string())
-            .filter(|name| name == "browser_profiles" || name == "browser_target")
-            .collect()
-    }
-
-    /// Hosted servers keep profile choice whatever the plan.
-    #[tokio::test]
-    async fn hosted_keeps_profile_choice_without_ultrafast() -> anyhow::Result<()> {
-        let service = viewport_test_service(hosted_tool_call("tabs", json!({})).await?).await;
-        assert!(!service.state.ultrafast.is_on());
-        assert_eq!(
-            profile_tools_listed(&service),
-            ["browser_profiles", "browser_target"]
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn tests_that_solve_captcha_rejects_bad_pages_and_reports_no_browser()
-    -> anyhow::Result<()> {
-        let service = captcha_test_service(true, hosted_tool_call("tabs", json!({})).await?)?;
-        let (_client, transport) = tokio::io::duplex(4096);
-        let running = rmcp::service::serve_directly(service, transport, None);
-        for args in [
-            json!({}),
-            json!({"page": 0}),
-            json!({"page": -1}),
-            json!({"page": 1.5}),
-            json!({"page": "1"}),
-            json!({"page": 4294967296u64}),
-            json!({"page": 1}),
-        ] {
-            let context =
-                RequestContext::new(rmcp::model::RequestId::Number(1), running.peer().clone());
-            let response = running
-                .service()
-                .call_tool(
-                    CallToolRequestParams::new("solve_captcha")
-                        .with_arguments(serde_json::from_value(args.clone())?),
-                    context,
-                )
-                .await
-                .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-            let CallToolResponse::Complete(response) = response else {
-                anyhow::bail!("unexpected task response")
-            };
-            let value = serde_json::to_value(response)?;
-            assert_eq!(value["isError"], true, "{value}");
-            let text = value["content"][0]["text"].as_str().unwrap_or_default();
-            if args == json!({"page": 1}) {
-                assert!(text.starts_with("no link to the browser"), "{text}");
-            } else {
-                assert!(text.starts_with("solve_captcha: "), "{text}");
-            }
-        }
-        running.cancel().await?;
-        Ok(())
-    }
+    use tokio_util::sync::CancellationToken;
 
     #[tokio::test]
     async fn targeted_successors_and_old_aliases_keep_latest_intent_after_restart()
     -> anyhow::Result<()> {
         use crate::api::mcp::test_support::ProfileConnection;
-        let call = hosted_tool_call("tabs", json!({})).await?;
+        let call = pipeline_call("run", json!({})).await?;
         let service = ClawMcpService::new(call.state.clone());
         let (_, old) = service
             .resolve_modern_session(None, None, None)
@@ -1919,7 +1435,7 @@ mod tests {
     #[tokio::test]
     async fn targeted_stop_refuses_every_alias_after_restart() -> anyhow::Result<()> {
         use crate::api::mcp::test_support::ProfileConnection;
-        let call = hosted_tool_call("tabs", json!({})).await?;
+        let call = pipeline_call("run", json!({})).await?;
         let service = ClawMcpService::new(call.state.clone());
         let (_, old) = service
             .resolve_modern_session(None, None, None)
@@ -1963,7 +1479,7 @@ mod tests {
     async fn legacy_idle_successor_inherits_target_but_stop_starts_a_separate_task()
     -> anyhow::Result<()> {
         use crate::api::mcp::test_support::ProfileConnection;
-        let call = hosted_tool_call("tabs", json!({})).await?;
+        let call = pipeline_call("run", json!({})).await?;
         let service = ClawMcpService::new(call.state.clone());
         let transport = SessionId::new("synthetic-legacy-transport");
         let first = service
@@ -2033,7 +1549,7 @@ mod tests {
         // rmcp turns a None subscription filter into JSON-RPC -32601 for subscriptions/listen,
         // which its streamable-http transport maps to a 404 that kills the connection. Accepting
         // the capability-supported subset opens the stream instead.
-        let call = hosted_tool_call("tabs", json!({})).await?;
+        let call = pipeline_call("run", json!({})).await?;
         let service = ClawMcpService::new(call.state);
         let requested = SubscriptionFilter::builder().tools_list_changed().build();
         let accepted = service.accepted_subscription_filter(&requested);
@@ -2047,7 +1563,7 @@ mod tests {
 
     #[tokio::test]
     async fn every_listed_tool_offers_the_session_handle() -> anyhow::Result<()> {
-        let call = hosted_tool_call("tabs", json!({})).await?;
+        let call = pipeline_call("run", json!({})).await?;
         let service = ClawMcpService::new(call.state);
 
         for tool in service.listed_tools(false) {
@@ -2069,44 +1585,13 @@ mod tests {
             }
         }
 
-        // The structured `session` field belongs to the server. A tool whose own output
-        // already had one would have it overwritten by the handle.
-        assert!(declares_session(
-            &json!({ "oneOf": [{ "properties": { "session": {} } }] })
-        ));
-        let native = service.native();
-        let own = service
-            .catalog
-            .iter()
-            .map(|tool| tool.to_mcp_tool(native))
-            .chain([super::super::captcha::solve_captcha_tool()]);
-        for tool in own {
-            if let Some(output) = &tool.output_schema {
-                assert!(
-                    !declares_session(&Value::Object(output.as_ref().clone())),
-                    "tool {} already returns a `session` field",
-                    tool.name
-                );
-            }
-        }
         Ok(())
-    }
-
-    /// Whether an object schema's own fields include `session`, at the root or in any of the
-    /// union branches the target schemas declare their fields in.
-    fn declares_session(schema: &Value) -> bool {
-        schema["properties"].get("session").is_some()
-            || ["oneOf", "anyOf", "allOf"].iter().any(|key| {
-                schema[*key]
-                    .as_array()
-                    .is_some_and(|branches| branches.iter().any(declares_session))
-            })
     }
 
     #[tokio::test]
     async fn modern_session_reuses_returned_handles_and_never_honors_client_ids()
     -> anyhow::Result<()> {
-        let call = hosted_tool_call("tabs", json!({})).await?;
+        let call = pipeline_call("run", json!({})).await?;
         let service = ClawMcpService::new(call.state);
 
         let (first, minted) = service
@@ -2147,15 +1632,11 @@ mod tests {
     #[tokio::test]
     async fn minting_retries_live_retired_reserved_and_persisted_handle_collisions()
     -> anyhow::Result<()> {
-        let call = hosted_tool_call("tabs", json!({})).await?;
+        let call = pipeline_call("run", json!({})).await?;
         let service = ClawMcpService::new(call.state.clone());
         for value in ["00000001", "00000002"] {
             service
-                .start_session_in_store(
-                    SessionId::new(value),
-                    SessionClient::resolve(None, None),
-                    true,
-                )
+                .start_session_in_store(SessionId::new(value), SessionClient::resolve(None, None))
                 .await
                 .map_err(|error| anyhow::anyhow!("{error:?}"))?;
         }
@@ -2178,7 +1659,7 @@ mod tests {
 
         let mut candidate = 0_u32;
         let (started, handle) = service
-            .mint_session_from(SessionClient::resolve(None, None), true, || {
+            .mint_session_from(SessionClient::resolve(None, None), || {
                 candidate += 1;
                 SessionId::new(format!("{candidate:08x}"))
             })
@@ -2194,13 +1675,11 @@ mod tests {
     #[tokio::test]
     async fn minting_repeated_collisions_fails_without_reusing_a_live_session() -> anyhow::Result<()>
     {
-        let call = hosted_tool_call("tabs", json!({})).await?;
+        let call = pipeline_call("run", json!({})).await?;
         let service = ClawMcpService::new(call.state.clone());
         let before = call.state.sessions.count().await;
         let result = service
-            .mint_session_from(SessionClient::resolve(None, None), true, || {
-                SessionId::new("s1")
-            })
+            .mint_session_from(SessionClient::resolve(None, None), || SessionId::new("s1"))
             .await;
         assert!(result.is_err());
         assert_eq!(call.state.sessions.count().await, before);
@@ -2209,11 +1688,11 @@ mod tests {
 
     #[tokio::test]
     async fn modern_calls_still_accept_existing_full_uuid_handles() -> anyhow::Result<()> {
-        let call = hosted_tool_call("tabs", json!({})).await?;
+        let call = pipeline_call("run", json!({})).await?;
         let service = ClawMcpService::new(call.state.clone());
         let legacy = SessionId::new("11111111-2222-4333-8444-555555555555");
         let original = service
-            .start_session_in_store(legacy.clone(), SessionClient::resolve(None, None), true)
+            .start_session_in_store(legacy.clone(), SessionClient::resolve(None, None))
             .await
             .map_err(|error| anyhow::anyhow!("{error:?}"))?;
         let (reused, handle) = service
@@ -2230,7 +1709,7 @@ mod tests {
     /// such call minted a session of its own, so one question became a burst.
     #[tokio::test]
     async fn a_stopped_handle_refuses_instead_of_minting() -> anyhow::Result<()> {
-        let call = hosted_tool_call("tabs", json!({})).await?;
+        let call = pipeline_call("run", json!({})).await?;
         let service = ClawMcpService::new(call.state.clone());
 
         let (_, handle) = service
@@ -2261,7 +1740,7 @@ mod tests {
     /// produce the burst by persistence alone.
     #[tokio::test]
     async fn a_stopped_handle_refuses_every_time_it_is_presented() -> anyhow::Result<()> {
-        let call = hosted_tool_call("tabs", json!({})).await?;
+        let call = pipeline_call("run", json!({})).await?;
         let service = ClawMcpService::new(call.state.clone());
 
         let (_, handle) = service
@@ -2290,7 +1769,7 @@ mod tests {
     #[tokio::test]
     async fn a_closed_handle_yields_one_successor_however_often_it_is_resent() -> anyhow::Result<()>
     {
-        let call = hosted_tool_call("tabs", json!({})).await?;
+        let call = pipeline_call("run", json!({})).await?;
         let service = ClawMcpService::new(call.state.clone());
 
         let (_, handle) = service
@@ -2325,7 +1804,7 @@ mod tests {
     /// moves from sequential to concurrent.
     #[tokio::test]
     async fn concurrent_calls_on_one_closed_handle_converge() -> anyhow::Result<()> {
-        let call = hosted_tool_call("tabs", json!({})).await?;
+        let call = pipeline_call("run", json!({})).await?;
         let service = std::sync::Arc::new(ClawMcpService::new(call.state.clone()));
 
         let (_, handle) = service
@@ -2397,7 +1876,7 @@ mod tests {
     #[tokio::test]
     async fn a_handle_this_server_never_minted_still_resolves_to_one_session() -> anyhow::Result<()>
     {
-        let call = hosted_tool_call("tabs", json!({})).await?;
+        let call = pipeline_call("run", json!({})).await?;
         let service = ClawMcpService::new(call.state.clone());
         let before = call.state.sessions.count().await;
 
@@ -2430,7 +1909,7 @@ mod tests {
     /// guesses which session a caller meant, which is what keeps this deterministic.
     #[tokio::test]
     async fn no_handle_at_all_starts_something_new_every_time() -> anyhow::Result<()> {
-        let call = hosted_tool_call("tabs", json!({})).await?;
+        let call = pipeline_call("run", json!({})).await?;
         let service = ClawMcpService::new(call.state.clone());
 
         let mut minted = std::collections::BTreeSet::new();
@@ -2466,7 +1945,7 @@ mod tests {
     /// reconnects.
     #[tokio::test]
     async fn a_legacy_connection_recovers_after_its_session_is_stopped() -> anyhow::Result<()> {
-        let call = hosted_tool_call("tabs", json!({})).await?;
+        let call = pipeline_call("run", json!({})).await?;
         let service = ClawMcpService::new(call.state.clone());
         let transport = SessionId::new("mcp-transport-abc");
 
@@ -2509,7 +1988,7 @@ mod tests {
 
     #[tokio::test]
     async fn modern_session_adopts_the_inline_client_name() -> anyhow::Result<()> {
-        let call = hosted_tool_call("tabs", json!({})).await?;
+        let call = pipeline_call("run", json!({})).await?;
         let service = ClawMcpService::new(call.state);
 
         // A stateless client that sends inline clientInfo is named after it, so its
@@ -2636,7 +2115,7 @@ mod tests {
 
     #[tokio::test]
     async fn agent_name_is_optional_and_only_offered_to_modern_clients() -> anyhow::Result<()> {
-        let call = hosted_tool_call("tabs", json!({})).await?;
+        let call = pipeline_call("run", json!({})).await?;
         let service = ClawMcpService::new(call.state);
 
         // Legacy peers negotiated `initialize` and still carry identity in the
@@ -2671,7 +2150,7 @@ mod tests {
 
     #[tokio::test]
     async fn declared_identity_and_reported_product_remain_distinct() -> anyhow::Result<()> {
-        let call = hosted_tool_call("tabs", json!({})).await?;
+        let call = pipeline_call("run", json!({})).await?;
         let service = ClawMcpService::new(call.state);
 
         let (declared, _) = service
@@ -2716,125 +2195,13 @@ mod tests {
         Ok(())
     }
 
-    /// Hosted lists the browser catalog and nothing that
-    /// assumes a local harness or a watching person, even with human help on in settings.
-    #[tokio::test]
-    async fn hosted_surface_is_the_catalog_with_task_name_on_every_tool() -> anyhow::Result<()> {
-        let call = hosted_tool_call("tabs", json!({})).await?;
-        assert_eq!(call.state.agent_settings.human_help(), HumanHelp::On);
-        let service = ClawMcpService::new(call.state);
-        let tools = service.listed_tools(true);
-        let names = tools
-            .iter()
-            .map(|tool| tool.name.to_string())
-            .collect::<Vec<_>>();
-        let expected = service
-            .catalog
-            .iter()
-            .filter(|tool| tool.available(service.native()))
-            .map(|tool| tool.name.to_string())
-            .collect::<Vec<_>>();
-        assert_eq!(names, expected);
-        for tool in &tools {
-            let schema = Value::Object(tool.input_schema.as_ref().clone());
-            assert_eq!(
-                schema["properties"][hosted::TASK_NAME_ARG]["type"],
-                "string",
-                "{}",
-                tool.name
-            );
-            let agent_name = schema["properties"][AGENT_NAME_ARG]["description"]
-                .as_str()
-                .unwrap_or_default();
-            assert!(
-                agent_name.contains(HOSTED_AGENT_NAME_TASK_SENTENCE),
-                "{agent_name}"
-            );
-        }
-        assert_eq!(
-            service.get_info().instructions.as_deref(),
-            Some(
-                mcp_instructions(HumanHelp::Off, service.native(), service.tab_grouping()).as_str()
-            )
-        );
-        Ok(())
-    }
-
-    /// What an agent reads must not promise a group the server will not make. Explicit grouping
-    /// removes every such promise in either mode, automatic keeps them, and hosted keeps
-    /// declaring taskName either way because clients validate their calls against it.
-    #[tokio::test]
-    async fn tests_that_only_automatic_grouping_text_promises_groups() -> anyhow::Result<()> {
-        use crate::config::Behavior;
-        assert_grouping_text(ServerMode::Hosted, Behavior::defaults(ServerMode::Hosted)).await
-    }
-
-    async fn assert_grouping_text(
-        mode: crate::config::ServerMode,
-        behavior: crate::config::Behavior,
-    ) -> anyhow::Result<()> {
-        use crate::config::{Behavior, TabGrouping};
-        const PROMISES: [&str; 9] = [
-            "own group",
-            "grouped as",
-            "tabs group as",
-            "read as yours again",
-            "take it back",
-            "<yourName>/<task>",
-            "keep going to that group",
-            "group id instead",
-            "close your task's tab group",
-        ];
-        for tab_grouping in [TabGrouping::Automatic, TabGrouping::Explicit] {
-            let call = crate::api::mcp::test_support::tool_call_with_behavior(
-                "tabs",
-                json!({}),
-                mode,
-                Behavior {
-                    tab_grouping,
-                    ..behavior
-                },
-            )
-            .await?;
-            let service = ClawMcpService::new(call.state);
-            let tools = service.listed_tools(true);
-            let surface = format!(
-                "{}\n{}",
-                serde_json::to_string(&tools)?,
-                service.get_info().instructions.unwrap_or_default()
-            );
-            let promised = PROMISES
-                .iter()
-                .filter(|promise| surface.contains(*promise))
-                .collect::<Vec<_>>();
-            let case = format!("{mode:?} {tab_grouping:?}");
-            if tab_grouping.is_automatic() {
-                assert!(!promised.is_empty(), "{case}");
-            } else {
-                assert!(promised.is_empty(), "{case}: {promised:?}");
-            }
-            if mode.is_hosted() {
-                for tool in &tools {
-                    assert_eq!(
-                        tool.input_schema["properties"][hosted::TASK_NAME_ARG]["type"],
-                        "string",
-                        "{case} {}",
-                        tool.name
-                    );
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Every explicit rewrite still matches the automatic text it was written for. One that
     /// matches nothing has drifted from its owner's wording, which leaves the promise it was
     /// meant to remove in explicit text.
     #[tokio::test]
     async fn tests_that_every_explicit_rewrite_matches_automatic_text() -> anyhow::Result<()> {
         use crate::api::mcp::effects::page_ownership_notice::RECLAIM_ADVICE;
-        let call =
-            crate::api::mcp::test_support::grouped_hosted_tool_call("tabs", json!({})).await?;
+        let call = crate::api::mcp::test_support::desktop_playwright_call("run", json!({})).await?;
         let service = ClawMcpService::new(call.state);
         let mut texts = vec![service.get_info().instructions.unwrap_or_default()];
         for tool in service.listed_tools(true) {
@@ -2848,16 +2215,6 @@ mod tests {
                 );
             }
         }
-        let desktop =
-            crate::api::mcp::test_support::desktop_playwright_call("run", json!({})).await?;
-        let desktop = ClawMcpService::new(desktop.state);
-        texts.push(
-            desktop.listed_tools(false)[0]
-                .description
-                .clone()
-                .unwrap_or_default()
-                .into_owned(),
-        );
         for (promise, _) in tab_grouping::EXPLICIT_REWRITES {
             // The ownership note is a result.
             if promise == RECLAIM_ADVICE {
@@ -2932,8 +2289,7 @@ mod tests {
     #[tokio::test]
     async fn a_connected_agent_hears_when_ultrafast_skills_turn_on() -> anyhow::Result<()> {
         use tokio::io::AsyncBufReadExt;
-        let call =
-            crate::api::mcp::test_support::desktop_playwright_call("tabs", json!({})).await?;
+        let call = crate::api::mcp::test_support::desktop_playwright_call("run", json!({})).await?;
         let state = call.state.clone();
         let (client, transport) = tokio::io::duplex(64 * 1024);
         let running =
@@ -2974,8 +2330,7 @@ mod tests {
     #[tokio::test]
     async fn a_skill_from_a_task_is_nudged_until_its_flow_verifies() -> anyhow::Result<()> {
         use crate::services::skills::{CreateSkill, FromTask, SkillOrigin};
-        let call =
-            crate::api::mcp::test_support::desktop_playwright_call("tabs", json!({})).await?;
+        let call = crate::api::mcp::test_support::desktop_playwright_call("run", json!({})).await?;
         let state = call.state.clone();
         state.ultrafast.set(true);
         let service = ClawMcpService::new(state.clone());
@@ -3063,283 +2418,7 @@ mod tests {
         Ok(())
     }
 
-    fn claude_client() -> ClientInfo {
-        ClientInfo {
-            name: "claude".to_string(),
-            version: "1".to_string(),
-            title: None,
-        }
-    }
-
-    async fn record_probe(
-        state: &AppState,
-        session: &Arc<Session>,
-        tool_name: &str,
-    ) -> anyhow::Result<()> {
-        record_local_tool_dispatch(
-            state,
-            LocalToolDispatch {
-                session,
-                agent_label: "Claude",
-                tool_name,
-                raw_args: &json!({}),
-                result: &ToolResult::text("ok", None),
-                duration_ms: 1,
-                dispatch_id: DispatchId::new(),
-            },
-        )
-        .await?;
-        state
-            .audit_worker
-            .flush_session(session.id().as_str())
-            .await?;
-        Ok(())
-    }
-
-    #[test]
-    fn pure_utility_probes_do_not_open_a_task() {
-        let no_args = json!({});
-        assert_eq!(
-            handleless_start_for("browser_target", &no_args),
-            HandlelessStart::Ephemeral
-        );
-        // A read-only tabs probe (list is also the default when action is absent) stays ephemeral.
-        for read_only in [
-            json!({}),
-            json!({ "action": "list" }),
-            json!({ "action": "active" }),
-        ] {
-            assert_eq!(
-                handleless_start_for("tabs", &read_only),
-                HandlelessStart::Ephemeral
-            );
-        }
-        // A mutating tabs action changes browser state and must open a task.
-        for mutating in [json!({ "action": "new" }), json!({ "action": "close" })] {
-            assert_eq!(
-                handleless_start_for("tabs", &mutating),
-                HandlelessStart::OpenTask
-            );
-        }
-        for opener in ["run", "navigate", "act"] {
-            assert_eq!(
-                handleless_start_for(opener, &no_args),
-                HandlelessStart::OpenTask
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn a_handle_less_probe_mints_an_ephemeral_session_without_a_task() -> anyhow::Result<()> {
-        let call = hosted_tool_call("tabs", json!({})).await?;
-        let service = ClawMcpService::new(call.state.clone());
-        let state = call.state.clone();
-
-        let (opener, _) = service
-            .resolve_modern_session_with_intent(
-                None,
-                None,
-                Some(claude_client()),
-                HandlelessStart::OpenTask,
-            )
-            .await
-            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-        assert!(!opener.session.is_ephemeral());
-        // Use catalog names for these synthetic audit rows. Hosted does not list the
-        // desktop-only skill and naming tools.
-        record_probe(&state, &opener.session, "navigate").await?;
-
-        let (probe, _) = service
-            .resolve_modern_session_with_intent(
-                None,
-                None,
-                Some(claude_client()),
-                HandlelessStart::Ephemeral,
-            )
-            .await
-            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-        assert!(probe.session.is_ephemeral());
-        record_probe(&state, &probe.session, "tabs").await?;
-
-        let tasks = state
-            .audit_log
-            .list_tasks(crate::db::audit_log::ListTasksQuery::default())
-            .await?;
-        let listed: Vec<&str> = tasks
-            .tasks
-            .iter()
-            .map(|task| task.session_id.as_str())
-            .collect();
-        assert!(
-            listed.contains(&opener.session.id().as_str()),
-            "a genuine opener still lands a task row"
-        );
-        assert!(
-            !listed.contains(&probe.session.id().as_str()),
-            "a handle-less probe must not surface as a task"
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_reused_probe_session_promotes_to_a_task_when_real_work_begins() -> anyhow::Result<()>
-    {
-        let call = hosted_tool_call("tabs", json!({})).await?;
-        let service = ClawMcpService::new(call.state.clone());
-        let state = call.state.clone();
-
-        let (probe, handle) = service
-            .resolve_modern_session_with_intent(
-                None,
-                None,
-                Some(claude_client()),
-                HandlelessStart::Ephemeral,
-            )
-            .await
-            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-        assert!(probe.session.is_ephemeral());
-        record_probe(&state, &probe.session, "tabs").await?;
-
-        let (reused, _) = service
-            .resolve_modern_session_with_intent(
-                Some(handle.clone()),
-                None,
-                Some(claude_client()),
-                HandlelessStart::OpenTask,
-            )
-            .await
-            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-        assert_eq!(reused.session.id(), probe.session.id());
-        assert!(
-            !reused.session.is_ephemeral(),
-            "real work on a reused probe handle promotes its session"
-        );
-        record_probe(&state, &reused.session, "navigate").await?;
-
-        let tasks = state
-            .audit_log
-            .list_tasks(crate::db::audit_log::ListTasksQuery::default())
-            .await?;
-        assert!(
-            tasks
-                .tasks
-                .iter()
-                .any(|task| task.session_id == handle.as_str()),
-            "a promoted session surfaces as a task once its real work is recorded"
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_mutating_tabs_call_opens_a_task_while_a_read_only_probe_does_not()
-    -> anyhow::Result<()> {
-        let call = hosted_tool_call("tabs", json!({})).await?;
-        let service = ClawMcpService::new(call.state.clone());
-        let state = call.state.clone();
-
-        // A read-only tabs probe runs ephemerally and lands no task row.
-        let (probe, _) = service
-            .resolve_modern_session_with_intent(
-                None,
-                None,
-                Some(claude_client()),
-                handleless_start_for("tabs", &json!({ "action": "list" })),
-            )
-            .await
-            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-        assert!(probe.session.is_ephemeral());
-        record_probe(&state, &probe.session, "tabs").await?;
-
-        // A mutating tabs action opens a real task that is recorded.
-        let (mutating, _) = service
-            .resolve_modern_session_with_intent(
-                None,
-                None,
-                Some(claude_client()),
-                handleless_start_for("tabs", &json!({ "action": "new" })),
-            )
-            .await
-            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-        assert!(!mutating.session.is_ephemeral());
-        record_probe(&state, &mutating.session, "tabs").await?;
-
-        let tasks = state
-            .audit_log
-            .list_tasks(crate::db::audit_log::ListTasksQuery::default())
-            .await?;
-        let listed: Vec<&str> = tasks
-            .tasks
-            .iter()
-            .map(|task| task.session_id.as_str())
-            .collect();
-        assert!(
-            listed.contains(&mutating.session.id().as_str()),
-            "a mutating tabs call must leave a task record"
-        );
-        assert!(
-            !listed.contains(&probe.session.id().as_str()),
-            "a read-only tabs probe must not surface as a task"
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn catalog_start_and_shutdown_leave_engine_disabled_and_send_no_notice()
-    -> anyhow::Result<()> {
-        use crate::services::neo::{EngineLaunch, EngineState};
-        use tokio::io::AsyncBufReadExt;
-
-        let call = hosted_tool_call("tabs", json!({})).await?;
-        let state = call.state;
-        let (client, transport) = tokio::io::duplex(64 * 1024);
-        let running =
-            rmcp::service::serve_directly(ClawMcpService::new(state.clone()), transport, None);
-        let context =
-            RequestContext::new(rmcp::model::RequestId::Number(1), running.peer().clone());
-        running
-            .service()
-            .initialize(
-                InitializeRequestParams::new(
-                    rmcp::model::ClientCapabilities::default(),
-                    Implementation::new("claude-code", "1.0.0"),
-                ),
-                context,
-            )
-            .await?;
-
-        let engine_states = state.neo.watch();
-        let launch = EngineLaunch::from_config(&state.config, std::path::Path::new("unused.json"));
-        assert!(launch.is_none());
-        state.start_neo(launch).await;
-        assert!(matches!(state.neo.state(), EngineState::Disabled(_)));
-        state.neo.shutdown().await;
-        assert!(matches!(state.neo.state(), EngineState::Disabled(_)));
-        assert!(!engine_states.has_changed()?);
-
-        let mut lines = tokio::io::BufReader::new(client).lines();
-        let reply =
-            tokio::time::timeout(std::time::Duration::from_millis(100), lines.next_line()).await;
-        assert!(reply.is_err(), "unexpected MCP output: {reply:?}");
-        running.cancel().await?;
-        Ok(())
-    }
-
-    fn catalog_surface(service: &ClawMcpService) -> anyhow::Result<String> {
-        let mut text = String::new();
-        for tool in service.listed_tools(false) {
-            text.push_str(&format!(
-                "## {}\n{}\n{}\n\n",
-                tool.name,
-                tool.description.as_deref().unwrap_or_default(),
-                serde_json::to_string(&tool.input_schema)?
-            ));
-        }
-        let instructions = service.get_info().instructions.unwrap_or_default();
-        Ok(format!("{text}=== instructions\n{instructions}\n"))
-    }
-
     mod desktop_only;
-    mod hosted_catalog;
     mod playwright;
     mod startup_guide;
 }

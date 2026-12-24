@@ -1,9 +1,9 @@
 name: "Neo SDK image"
 
-# The Neo SDK image (agent/crates/neo-sdk/neo-server/docker): claw-sdk on the
-# neo browser, with its own supervisor. It is NOT production's image: that is the default Neo image,
-# browser/docker/neo with claw-server, released by release-docker.yml as
-# ghcr.io/browseros-ai/neo. This workflow is the only place CI builds the SDK image.
+# ghcr.io/browseros-ai/neo is retired. Published versions stay available.
+# ghcr.io/browseros-ai/neo-sdk is the only Neo image we build and maintain.
+# This workflow builds the SDK image from agent/crates/neo-sdk/neo-server/docker
+# with the Neo browser, claw-sdk and its own supervisor.
 #
 #   preflight  decides whether this run publishes (below), before anything is built
 #   scripts    the image's scripts without Docker: the supervisor's and smoke_sdk's tests, ruff
@@ -14,13 +14,12 @@ name: "Neo SDK image"
 #
 # Build and test only, never publish, and keyless: a pull request or a push that changes the
 # image's inputs (the Rust workspace build.sh sends, this file). A push to main never publishes.
-# Publishes, to ghcr.io/browseros-ai/neo-sdk only, never to a name or tag production uses, only
-# from a manual run on a protected branch (main):
+# Only a manual run on a protected branch (main) can publish, and only to ghcr.io/browseros-ai/neo-sdk.
 #   gh workflow run neo-sdk-image.yml --ref main -f publish=true -f confirm=neo-sdk
 # tags :<version> (build.sh's: <browser>-<9-char commit>), plus :<version>-amd64/-arm64.
 #
-# A published image carries both CAPTCHA provider keys, as production's image does: the image job
-# of a publishing run, and only of such a run, enters the environment neo-captcha, which holds
+# A published image carries both CAPTCHA provider keys. Only the image job
+# of a publishing run enters the environment neo-captcha, which holds
 # CAPSOLVER_API_KEY and TWOCAPTCHA_API_KEY and admits protected branches only. So preflight
 # refuses publish=true on any other ref, a publishing run fails before the build when either
 # key is empty and before the push when the image does not carry both, and there is no tag path
@@ -142,7 +141,7 @@ jobs:
       - name: Script tests
         run: python3 -m unittest discover -s . -p "*_test.py" -v
       - name: Ruff
-        # tools/build's pinned ruff, the one bos-build-tests runs on the default image's folder.
+        # Use the same Ruff version as bos-build-tests.
         run: uv run --directory "$GITHUB_WORKSPACE/tools/build" ruff check "$PWD"
 
   slimviewer-check:

@@ -1,5 +1,4 @@
-//! Builds the installed guides for the Playwright tool list. The guide and its
-//! exact-text rewrites live together so they can evolve independently of the catalog guide.
+//! Builds the installed guides for the Playwright tool list.
 //!
 //! The server installs one of two guides. The plain one offers Pursue and Ultrafast as an
 //! optional section that tells the agent to check what `run` lists. While Ultrafast is on,
@@ -62,7 +61,7 @@ const SKILL_OPTIONAL_HEADING: &str = "## Optional Pursue and Ultrafast";
 /// skill listing still hears it.
 const SKILL_PURSUE_DESCRIPTION: &str = " Start any task that clicks through a site (search, booking, checkout, forms) with `neo.pursue`, even when the goal is only to read the result.";
 
-pub(super) fn skills(tab_grouping: TabGrouping) -> AppResult<ManagedSkills> {
+pub(crate) fn managed_skills(tab_grouping: TabGrouping) -> AppResult<ManagedSkills> {
     let plain = load_skill(tab_grouping)?;
     let ultrafast = with_ultrafast(&plain)?;
     Ok(ManagedSkills { plain, ultrafast })
@@ -233,7 +232,7 @@ mod tests {
     fn with_ultrafast_the_guide_starts_tasks_with_pursue() -> Result<(), Box<dyn std::error::Error>>
     {
         for grouping in [TabGrouping::Automatic, TabGrouping::Explicit] {
-            let ManagedSkills { plain, ultrafast } = skills(grouping)?;
+            let ManagedSkills { plain, ultrafast } = managed_skills(grouping)?;
             assert!(!plain.content().contains(SKILL_PURSUE_SECTION));
             assert!(plain.content().contains(SKILL_RUN_FIRST.0));
             assert!(plain.content().contains(SKILL_OPTIONAL_HEADING));

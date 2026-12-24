@@ -30,7 +30,6 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) fn access(state: &AppState) -> WatchAccess<'_> {
     WatchAccess {
         bindings: &state.targets,
-        sdk: state.config.mode.is_desktop(),
         profile_choice: !state
             .withheld_features()
             .contains(NativeFeature::ProfileTargeting),
@@ -52,7 +51,7 @@ pub(super) async fn focus(
         )
     };
     // Generated models ignore unknown fields. Keep the whitelist at this boundary.
-    if state.config.mode.is_hosted() || body.as_object().is_none_or(|object| object.len() != 2) {
+    if body.as_object().is_none_or(|object| object.len() != 2) {
         return Err(unavailable());
     }
     let request: WatchSessionTabRequest =

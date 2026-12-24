@@ -31,7 +31,6 @@ async fn desktop(
 async fn leftover_variable_never_changes_desktop_discovery() -> anyhow::Result<()> {
     for value in ["0", "1", "nonsense", ""] {
         let (_root, service) = desktop(value, "").await?;
-        assert!(service.catalog.is_empty());
         for modern in [false, true] {
             assert_eq!(tool_names(&service, modern), ["run"]);
         }

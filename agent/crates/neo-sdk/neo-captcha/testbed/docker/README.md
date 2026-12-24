@@ -21,7 +21,8 @@ Needs Docker with Linux support for the engine's architecture, jq, and Bun. No C
    image instead.
 2. **Identity, before starting it.** `neo-server-info kind` must say `claw-sdk` and
    `/usr/share/neo-sdk/provenance.json` must name `browseros-claw-sdk`; a built image must also carry
-   this checkout's revision. A claw-server image (the production Neo image) is refused.
+   this checkout's revision. The testbed rejects claw-server images, including the retired
+   `ghcr.io/browseros-ai/neo`.
 3. **Container.** Its own Docker network, `NEO_MCP_REMOTE=true` with 9010 published on
    `127.0.0.1` only, a fresh `/data`, and `host.docker.internal` and `captcha-frame.test` mapped to
    the host, where the fixtures listen on two sites. The harness owns these addresses and refuses

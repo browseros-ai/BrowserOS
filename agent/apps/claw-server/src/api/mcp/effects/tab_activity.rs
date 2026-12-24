@@ -5,7 +5,7 @@ use futures_util::future::BoxFuture;
 /// Records successful page-targeted dispatches in the activity registry.
 pub fn apply(context: ToolEffectContext<'_>) -> BoxFuture<'_, anyhow::Result<Option<ToolResult>>> {
     Box::pin(async move {
-        if context.result.is_error || context.call.flags.close_page {
+        if context.result.is_error {
             return Ok(None);
         }
         let (Some(identity), Some(page_id)) = (
@@ -70,8 +70,7 @@ mod tests {
     #[tokio::test]
     async fn error_result_does_not_record_activity() -> anyhow::Result<()> {
         let call =
-            crate::api::mcp::test_support::hosted_tool_call("navigate", json!({ "page": 1 }))
-                .await?;
+            crate::api::mcp::test_support::pipeline_call("navigate", json!({ "page": 1 })).await?;
         let result = ToolResult::error("failed");
         apply(ToolEffectContext {
             call: &call,
@@ -93,8 +92,7 @@ mod tests {
     #[tokio::test]
     async fn successful_dispatch_records_the_starting_target_incarnation() -> anyhow::Result<()> {
         let mut call =
-            crate::api::mcp::test_support::hosted_tool_call("navigate", json!({ "page": 1 }))
-                .await?;
+            crate::api::mcp::test_support::pipeline_call("navigate", json!({ "page": 1 })).await?;
         call.page_snapshot = Some(page_info("target-old"));
         let result = ToolResult::text("navigated", None);
 
@@ -106,40 +104,14 @@ mod tests {
         })
         .await?;
 
-        assert!(
-            call.state
-                .tab_activity
-                .remove_incarnation(1, "target-old")
-                .await
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn close_dispatch_does_not_restore_removed_activity() -> anyhow::Result<()> {
-        let mut call = crate::api::mcp::test_support::hosted_tool_call(
-            "tabs",
-            json!({ "action": "close", "page": 1 }),
-        )
-        .await?;
-        call.page_snapshot = Some(page_info("target-old"));
-        let result = ToolResult::text("closed", None);
-
-        apply(ToolEffectContext {
-            call: &call,
-            result: &result,
-            cancelled: false,
-            duration_ms: 1,
-        })
-        .await?;
-
-        assert!(
-            !call
-                .state
-                .tab_activity
-                .remove_incarnation(1, "target-old")
-                .await
-        );
+        let rows = call
+            .state
+            .tab_activity
+            .reconcile_pages(&[page_info("target-old")])
+            .await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].target_id, "target-old");
+        assert_eq!(rows[0].page_id, 1);
         Ok(())
     }
 }

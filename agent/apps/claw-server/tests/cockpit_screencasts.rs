@@ -4,7 +4,7 @@
 
 use claw_server::{
     AppState, build_router,
-    config::{Config, ServerMode},
+    config::Config,
     services::capture::{
         CaptureHub, CaptureTab, SessionView,
         testing::{ScriptedCdp, ScriptedTransport, StaticSessionTabs},
@@ -46,8 +46,7 @@ async fn server() -> anyhow::Result<TestServer> {
         replay_retention_days: 7,
         dev_mode: false,
         native: Default::default(),
-        mode: ServerMode::Desktop,
-        behavior: claw_server::config::Behavior::defaults(ServerMode::Desktop),
+        behavior: claw_server::config::Behavior::default(),
         behavior_ignored: Vec::new(),
     });
     let mut state = AppState::new_with_home(config, dir.path().join("home")).await?;

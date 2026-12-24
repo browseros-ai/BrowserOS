@@ -3,9 +3,10 @@
 A Linux image of the BrowserOS neo browser and this commit's SDK server, `browseros-claw-sdk`. Agents get
 one MCP tool, `run` (Playwright JavaScript against the browser), and the host gets the `/v1` host API on a
 Unix socket. A host can build on it with `FROM neo-sdk:<tag>` or run it on its own.
-Production uses the default Neo image
-(`browser/docker/neo`, claw-server), which this one shares no file with. CI builds and tests
-it in `.github/workflows/neo-sdk-image.yml`, which publishes it only when asked (Publish below).
+
+`ghcr.io/browseros-ai/neo` is retired. Published versions stay available.
+`ghcr.io/browseros-ai/neo-sdk` is the only Neo image we build and maintain.
+CI builds and tests it in `.github/workflows/neo-sdk-image.yml` and [publishes it on request](#publish).
 
 ```
 build.sh ──▶ neo-slimviewer/Dockerfile ──▶ binary, web assets, notices (target CPU)
@@ -16,8 +17,8 @@ accept.sh <image> ──▶ disposable containers ──▶ PASS / FAIL / SKIP p
 ```
 
 The browser supervisor (`supervisor/`: `neo-entrypoint`, the healthcheck, `neo-quit`, `neo-server-info`,
-openbox's settings) is this image's own. It started as the default image's and still runs either server,
-choosing from the server binary's version marker; a change to it changes this image only.
+openbox's settings) belongs to this image. It recognizes both claw-sdk and claw-server by the
+server binary's version marker. The SDK image installs claw-sdk.
 `supervisor/entrypoint_test.py` tests it (`python3 supervisor/entrypoint_test.py`).
 
 ## Build it
@@ -69,9 +70,10 @@ with the supervisor's and the scripts' own tests; the accept logs and `provenanc
 
 ## Publish
 
-Only `neo-sdk-image.yml` publishes this image, and only to `ghcr.io/browseros-ai/neo-sdk`, never to
-production's `ghcr.io/browseros-ai/neo`. A pull request or a push (to `main` too) builds and tests only,
-keyless. It publishes the two images `accept.sh` passed, unchanged, when asked from `main`:
+Only `neo-sdk-image.yml` publishes this image, and only to `ghcr.io/browseros-ai/neo-sdk`.
+Pull requests and pushes, including pushes to `main`, build and test keyless images without publishing.
+When you run the workflow manually from `main` with publishing enabled, it pushes the two images
+that passed `accept.sh` without rebuilding them.
 
 ```sh
 gh workflow run neo-sdk-image.yml --ref main -f publish=true -f confirm=neo-sdk   # :<version>
@@ -105,7 +107,13 @@ viewer and a trace UI over the host API, and `dev.sh run` to send scripts. `smok
 | `NEO_MCP_REMOTE` | `false` | `false`: the browser's MCP ports refuse every peer but loopback. `true` is needed to publish 9010, and admits every peer that can route to the container. |
 | `NEO_SLIMVIEWER` | `true` | Starts the phone viewer when installed. Set to `0` to disable it. |
 | `BROWSEROS_CAPSOLVER_API_KEY_FILE`, `BROWSEROS_2CAPTCHA_API_KEY_FILE` | `/home/neo/.config/browseros/captcha/capsolver-api-key`, `…/2captcha-api-key` | CAPTCHA provider keys, read if the files exist. The published image carries both; a local or pull request build none ([CAPTCHA keys](#captcha-keys)). |
-| `NEO_SCREEN`, `NEO_SANDBOX`, `NEO_SOFTWARE_GRAPHICS`, `NEO_DISABLE_BROWSEROS_EXTENSIONS`, `NEO_ARGS`, `NEO_DOWNLOAD_DIR`, `TZ` | as the Neo image | The same meaning as in [the Neo image's README](../../../../../browser/docker/neo/README.md). The browser always runs with `--disable-back-forward-cache`, as Playwright launches Chromium; `NEO_ARGS` adds to it. |
+| `NEO_SCREEN` | `1600x1000` | Initial Xvnc screen size in pixels (`WIDTHxHEIGHT`). |
+| `NEO_SANDBOX` | `false` | The browser starts with `--no-sandbox`. Setting this to `true` omits that flag and requires the [host to allow user namespaces](#the-host-must). |
+| `NEO_SOFTWARE_GRAPHICS` | `true` | Adds `--ignore-gpu-blocklist` for WebGL on llvmpipe and `--disable-gpu-compositing` for software compositing. Set to `false` to leave both flags out. |
+| `NEO_DISABLE_BROWSEROS_EXTENSIONS` | `true` | Disables bundled BrowserOS extensions only. User extensions and MCP still work. Set to `false` to load the bundled extensions. |
+| `NEO_ARGS` | empty | Extra space-separated browser flags, appended after the image's flags. The SDK always passes `--disable-back-forward-cache`. |
+| `NEO_DOWNLOAD_DIR` | `$NEO_DATA_DIR/downloads` (`/data/downloads`) | Absolute path inside the container, other than `/`. Neo creates the folder, saves downloads there without prompting and uses it as the default for `files.readDirs`. |
+| `TZ` | unset | The browser inherits this time zone from the container environment. If unset, it uses the container's system time zone. |
 | `NEO_CLEAR_SESSIONS` | `false` | `true`: before every start of the browser, the entrypoint removes the profile's saved sessions, `/data/profile/Default/Sessions`, where values typed into pages rest ([Saved sessions](#saved-sessions)). |
 | `BROWSERCLAW_HOSTED_MODE` | `1` | Must stay `1`. It also starts the browser with `--disable-browseros-metrics` ([Product analytics](#product-analytics)). |
 
@@ -137,8 +145,8 @@ reporter, Xvnc and the window manager. They read files there without being asked
 browser's certificate store `~/.pki/nssdb`, fontconfig's files, and the crash reporter's
 settings. A folder the host lists in `files.readDirs` inside the home stays usable, unless its
 first name below the home starts with a dot. A save into it may make it and the missing folders
-above it inside the home, and no other folder there. `/home/neo/Downloads` links to
-`/data/downloads`, and a path through it is judged by that real path. If an image runs Neo with
+above it inside the home, and no other folder there. `/home/neo/Downloads` links to the configured
+downloads folder, and a path through it is judged by that real path. If an image runs Neo with
 `HOME=/` (a user with no passwd entry), every write outside the downloads folder and the listed
 folders is refused.
 
@@ -198,9 +206,8 @@ and `RUNTIME-DEPS` are in `/usr/share/slimviewer`. Notices are in `/usr/share/do
 - allow at least 20 s to stop: SIGTERM quits the browser through CDP so cookies are saved;
 - provide the token file and the group if it wants the host API.
 
-`NEO_SANDBOX=false` (the default) runs Chromium with `--no-sandbox`, because Docker's default seccomp and
-AppArmor profiles deny the user namespaces its sandbox needs. A host that sets `NEO_SANDBOX=true` must allow
-them, as the Neo image's README describes.
+For `NEO_SANDBOX=true`, the host must allow Chromium to create user namespaces. Check the
+container's seccomp profile and, on hosts that use AppArmor, its AppArmor profile.
 
 ### Storage
 
@@ -209,7 +216,7 @@ them, as the Neo image's README describes.
 | `/data` | neo, 0700 | the folders below | yes |
 | `/data/profile` | neo | the browser profile: cookies and logins (`--password-store=basic`) | yes |
 | `/data/browserclaw` | neo | claw-sdk's `claw-sdk/trace.db` (runs, operations, screenshots, request-id history), `claw-sdk/outputs/` (the copy of each run's downloads and its reply's blobs, which the host reads; downloads removed with the run after `trace.retentionSeconds`, 7 days by default; blobs written under `trace.values: "off"` removed after ten minutes), `claw-sdk/settings.json` (a host's startup settings or changes through `/v1/settings`, loaded at every server start) and `logs/`. An image with an older store schema moves a newer store aside (`trace.db.broken-<ms>`) and starts empty | yes |
-| `/data/downloads` | neo | downloads, where the browser saves them and `download.path()` points; Neo never deletes them | yes |
+| `/data/downloads` by default | neo | `NEO_DOWNLOAD_DIR` selects where the browser saves downloads. `download.path()` points there. Neo never deletes these files. | yes |
 | `/run/neo` | neo, group `NEO_HOST_GID`, 2750 | `host.sock` | no; set up at every start |
 
 A `requestId` sent with a run is answered from `trace.db` for 10 minutes after the run ends, across
@@ -290,7 +297,7 @@ Safe Browsing, network time) are a separate matter: this switch does not touch t
 
 ## CAPTCHA keys
 
-The published image carries a CapSolver and a 2Captcha key, as production's Neo image does, at the
+The published image carries a CapSolver key and a 2Captcha key at the
 default paths above (mode 0400, Neo's uid; under other `PUID`/`PGID` the entrypoint re-owns them with
 Neo's home). **They are extractable by anyone who pulls the image.** With them, `neo.solveCaptcha`
 detects the page's CAPTCHA, tries its free paths first, and then has a paid provider solve it
@@ -444,7 +451,7 @@ const [download] = await Promise.all([
 return { path: await download.path(), filename: download.suggestedFilename() };
 ```
 
-The returned path names the file on Neo's disk, under `/data/downloads` in this image. The browser chooses its actual filename, including a suffix such as ` (1)` on a collision. Read the returned path instead of reconstructing it from the suggested filename. A later run can upload that path with `locator.setInputFiles(path)`. `download.saveAs(path)` copies the file. `download.failure()` returns `null` or a failure reason such as `canceled`.
+The returned path names the file on Neo's disk, under `/data/downloads` by default. The browser chooses its actual filename, including a suffix such as ` (1)` on a collision. Read the returned path instead of reconstructing it from the suggested filename. A later run can upload that path with `locator.setInputFiles(path)`. `download.saveAs(path)` copies the file. `download.failure()` returns `null` or a failure reason such as `canceled`.
 
 `GET /v1/runs/{runId}` lists the downloads handed to the script. `GET /v1/runs/{runId}/downloads/{index}` serves Neo's completed copy with the host token. A file still being written when the run ends has no stored bytes. The host copy follows trace retention, while the browser's original file remains in the downloads folder.
 

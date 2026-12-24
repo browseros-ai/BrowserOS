@@ -54,12 +54,9 @@ impl Decisions {
         }
     }
 
-    /// The worker this build uses: none in hosted mode, which has no plan to prove.
+    /// Select the build's worker, allowing a local override in debug builds.
     #[must_use]
-    pub fn for_build(hosted: bool) -> Self {
-        if hosted {
-            return Self::new(None);
-        }
+    pub fn for_build() -> Self {
         let overridden = cfg!(debug_assertions)
             .then(|| std::env::var(URL_OVERRIDE_ENV).ok())
             .flatten()

@@ -113,14 +113,11 @@ jobs:
       - name: Check Claw API generated code
         run: bun run codegen:claw-api:check
 
-      - name: Check hosted API generated code
-        run: bun run codegen:hosted-api:check
-
       - name: Check claw-sdk API generated code
         run: bun run codegen:neo-sdk-api:check
 
-  hosted-api-breaking:
-    name: runner / Hosted API breaking changes
+  neo-sdk-api-breaking:
+    name: runner / Neo SDK API breaking changes
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
@@ -135,11 +132,6 @@ jobs:
           persist-credentials: false
           # The check compares against the merge-base, which needs history.
           fetch-depth: 0
-
-      - name: Check hosted API spec against the base branch
-        env:
-          BASE_REF: ${{ github.base_ref }}
-        run: bash contracts/hosted-api/check-breaking.sh "origin/$BASE_REF"
 
       - name: Check claw-sdk API spec against the base branch
         env:

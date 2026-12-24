@@ -1,11 +1,8 @@
-//! Presents session identities as bounded product/task titles and recognizes old
-//! titles for reconnect hints. These names never grant ownership or replace the
+//! Presents session identities as bounded product/task titles. These names never grant ownership or replace the
 //! session's original agent and conversation identities.
 
 use crate::{
-    identity::{
-        CLIENT_ALIASES, client_product_prefix, slugify_client_name, unversioned_client_slug,
-    },
+    identity::{client_product_prefix, unversioned_client_slug},
     services::sessions::Session,
 };
 
@@ -37,7 +34,7 @@ pub fn client_prefix_from_slug(slug: &str) -> &str {
     client_product_prefix(slug).unwrap_or_else(|| legacy_client_prefix(slug))
 }
 
-/// Retains the previous title spelling for unknown clients and reconnect discovery.
+/// Retains the previous title spelling for unknown clients.
 /// Keep this separate from product recognition: old open groups outlive server updates.
 fn legacy_client_prefix(slug: &str) -> &str {
     let trimmed = slug.trim_matches('-');
@@ -55,28 +52,6 @@ fn session_client_prefix(session: &Session) -> &str {
     client_product_prefix(session.client_name())
         .or(session.declared_client_product())
         .unwrap_or_else(|| client_prefix_from_slug(session.agent().slug()))
-}
-
-/// Recognizes possible earlier tasks by canonical or historical title prefix.
-/// This is a discovery hint only: a shared product name never establishes ownership.
-#[must_use]
-pub fn is_session_group_candidate(session: &Session, title: &str) -> bool {
-    let Some((prefix, _)) = title.split_once('/') else {
-        return false;
-    };
-    let expected = session_client_prefix(session);
-    prefix == expected
-        || client_product_prefix(prefix) == Some(expected)
-        || prefix == legacy_client_prefix(session.agent().slug())
-        || slugify_client_name(session.client_name())
-            .is_some_and(|slug| prefix == legacy_client_prefix(&slug))
-        // The old cap truncated some aliases before their product suffix. Derive
-        // all historical spellings together so adding an alias cannot leave its
-        // existing groups out of reconnect suggestions.
-        || CLIENT_ALIASES.iter().any(|(alias, canonical)| {
-            client_product_prefix(canonical) == Some(expected)
-                && prefix == legacy_client_prefix(alias)
-        })
 }
 
 /// Byte length of `slug` kept under both caps, never splitting a segment except when
@@ -188,7 +163,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn product_titles_and_legacy_candidates_preserve_conversation_identity() {
+    async fn product_titles_preserve_conversation_identity() {
         let session = Session::new(
             SessionId::new("s1"),
             ClientIdentity::Ephemeral {
@@ -202,22 +177,6 @@ mod tests {
         assert_eq!(desired_group_title(&session).await, "claude/tidy-seal");
         assert_eq!(session.agent().slug(), "cld-messaging");
         assert_eq!(session.convo_id().as_str(), "cld-messaging-tidy-seal");
-        for title in [
-            "claude/task",
-            "claude-code/task",
-            "cld-messaging/task",
-            "browserclaw-claude/task",
-        ] {
-            assert!(is_session_group_candidate(&session, title), "{title}");
-        }
-        for title in [
-            "codex/task",
-            "claude-extra/task",
-            "claude",
-            "cld-other/task",
-        ] {
-            assert!(!is_session_group_candidate(&session, title), "{title}");
-        }
     }
 
     #[test]

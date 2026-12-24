@@ -4915,123 +4915,49 @@ class RepairUpdateFeedWorkflowTest(unittest.TestCase):
         self.assertNotIn("--allow-downgrade", publish)
 
 
+class NeoImagePublicationTest(unittest.TestCase):
+    @staticmethod
+    def unexpected_package_writers(filename: str, text: str) -> set[str]:
+        # An expression or release helper can construct the image name at runtime.
+        workflow = yaml.safe_load(text)
+        allowed = {"image", "publish"} if filename == "neo-sdk-image.yml" else set()
+        writers = set()
+        for name, scope in [("<workflow>", workflow), *workflow["jobs"].items()]:
+            permissions = scope.get("permissions", {})
+            if permissions == "write-all" or (
+                isinstance(permissions, dict) and permissions.get("packages") == "write"
+            ):
+                writers.add(name)
+        return writers - allowed
 
-class DockerImageWorkflowTest(unittest.TestCase):
-    def setUp(self):
-        self.workflow = yaml.safe_load(
-            (WORKFLOW_DIR / "release-docker.yml").read_text(encoding="utf-8")
-        )
-        self.jobs = self.workflow["jobs"]
+    def test_no_workflow_targets_the_retired_neo_image(self):
+        for path in WORKFLOW_DIR.glob("*.y*ml"):
+            with self.subTest(workflow=path.name):
+                text = path.read_text(encoding="utf-8")
+                code = "\n".join(
+                    line for line in text.splitlines() if not line.lstrip().startswith("#")
+                )
+                images = set(re.findall(r"ghcr\.io/[a-z0-9/_.-]+", code))
+                self.assertNotIn("ghcr.io/browseros-ai/neo", images)
+                writers = self.unexpected_package_writers(path.name, text)
+                self.assertFalse(writers, f"Unexpected package write permissions: {writers}")
 
-    def test_only_jobs_that_push_images_can_write_packages(self):
-        # verify pushes the image it tested by digest; publish names it.
-        self.assertEqual(self.workflow["permissions"], {})
-        for name, job in self.jobs.items():
-            self.assertEqual(
-                job["permissions"].get("packages"),
-                "write" if name in ("verify", "publish") else None,
-            )
-
-    def test_server_builds_on_warpbuild_with_a_cargo_cache_and_a_queue_watchdog(self):
-        server = self.jobs["server"]
-        self.assertEqual(server["runs-on"], "warp-custom-browseros-ubuntu-2204-x64-32x")
-        self.assertIn("timeout-minutes", server)
-        cache = next(step for step in server["steps"]
-                     if step.get("uses", "").startswith("Swatinem/rust-cache@"))
-        self.assertEqual(cache["with"]["cache-provider"], "warpbuild")
-        # With no shared build-dir, CARGO_TARGET_DIR holds everything worth caching.
-        self.assertEqual(
-            cache["with"]["workspaces"],
-            "agent -> ../target/neo-docker",
-        )
-        self.assertEqual(cache["with"]["prefix-key"], "browseros-target-v1")
-        self.assertNotIn("cache-directories", cache["with"])
-        self.assertEqual(cache["with"]["shared-key"], "neo-docker-${{ matrix.rust_target }}")
-        # Without the environment hash the key ignores Cargo.lock and never refreshes.
-        self.assertNotIn("add-rust-environment-hash-key", cache["with"])
-        watchdog = self.jobs["queue-watchdog"]["steps"][0]["env"]
-        self.assertEqual(watchdog["RUNNER_LABEL"], server["runs-on"])
-        self.assertEqual(watchdog["CONCURRENCY_GROUP"], self.workflow["concurrency"]["group"])
-
-    def test_verify_checks_the_image_runs_this_commits_server_before_smoke(self):
-        steps = self.jobs["verify"]["steps"]
-        names = [step.get("name") for step in steps]
-        check = names.index("Check the image runs this commit's server")
-        self.assertLess(names.index("Build native image"), check)
-        self.assertLess(check, next(i for i, step in enumerate(steps) if step.get("id") == "smoke"))
-        run = steps[check]["run"]
-        self.assertIn('sha256sum "$RUNNER_TEMP/neo-servers/$ARCH/browseros-claw-server-rs"', run)
-        self.assertIn("find /usr/lib /opt -type f -name browseros-claw-server", run)
-
-    def test_publish_tags_the_images_verify_tested_without_building(self):
-        steps = self.jobs["verify"]["steps"]
-        names = [step.get("name") for step in steps]
-        smoke = next(i for i, step in enumerate(steps) if step.get("id") == "smoke")
-        push = names.index("Push the tested image by digest")
-        self.assertLess(smoke, push)
-        self.assertEqual(steps[push]["if"], "inputs.push")
-        self.assertIn("--push-by-digest", steps[push]["run"])
-        self.assertLess(push, names.index("Check the pushed image is the one tested"))
-
-        publish = self.jobs["publish"]
-        self.assertEqual(publish["needs"], "verify")
-        self.assertNotIn("environment", publish)
-        uses = [step.get("uses", "") for step in publish["steps"]]
-        self.assertFalse(any(use.startswith("docker/setup-qemu-action") for use in uses))
-        tag = next(step for step in publish["steps"]
-                   if step.get("name") == "Tag the tested amd64 and arm64 images")
-        self.assertIn('--from-digests "$RUNNER_TEMP/neo-digests"', tag["run"])
-        self.assertNotIn("--server-dir", tag["run"])
-
-    def test_native_smoke_checks_on_both_architectures_gate_publication(self):
-        verify = self.jobs["verify"]
-        self.assertEqual(verify["runs-on"], "${{ matrix.runner }}")
-        self.assertEqual(verify["strategy"]["matrix"]["include"], [
-            {"arch": "amd64", "runner": "ubuntu-latest"},
-            {"arch": "arm64", "runner": "ubuntu-24.04-arm"},
-        ])
-        self.assertIn("verify", self.jobs["publish"]["needs"])
-        steps = {step.get("name"): step for step in verify["steps"]}
-        self.assertNotIn("--push", steps["Build native image"]["run"])
-        smoke = next(step for step in verify["steps"] if step.get("id") == "smoke")
-        self.assertIn("for hosted in 1 0", smoke["run"])
-        self.assertIn("for extensions_disabled in false true", smoke["run"])
-        self.assertIn("< browser/docker/neo/check_extensions.py", smoke["run"])
-        self.assertIn('captcha_smoke.py "http://127.0.0.1:$port" "$hosted" "$KEYED"', smoke["run"])
-        self.assertEqual(self.jobs["publish"]["if"], "inputs.push")
-
-    def test_keyed_jobs_scope_secrets_to_preparation_and_always_clean_files(self):
-        # Only verify builds an image, so only verify holds provider keys.
-        job = self.jobs["verify"]
-        self.assertEqual(job["environment"], "neo-captcha")
-        self.assertNotIn("CAPSOLVER_API_KEY", job.get("env", {}))
-        self.assertNotIn("TWOCAPTCHA_API_KEY", job.get("env", {}))
-        cleanup = job["steps"][-1]
-        self.assertEqual(cleanup["if"], "always()")
-        self.assertIn('rm -f "$RUNNER_TEMP/neo-capsolver-key" "$RUNNER_TEMP/neo-2captcha-key"', cleanup["run"])
-        for name, other in self.jobs.items():
-            if name != "verify":
-                self.assertNotIn("CAPSOLVER_API_KEY", str(other))
-                self.assertNotIn("TWOCAPTCHA_API_KEY", str(other))
-
-    def test_server_override_preserves_production_telemetry_configuration(self):
-        build = next(step for step in self.jobs["server"]["steps"]
-                     if step.get("name") == "Build this commit's server")
-        self.assertEqual(build["env"]["CLAW_POSTHOG_KEY"], "${{ secrets.CLAW_POSTHOG_KEY }}")
-        self.assertEqual(build["env"]["CLAW_SENTRY_DSN"], "${{ secrets.CLAW_SENTRY_DSN }}")
-        self.assertIn('if [ -z "$CLAW_POSTHOG_KEY" ]', build["run"])
-
-    def test_inputs_reach_shell_only_through_environment(self):
-        for job in self.jobs.values():
-            for step in job["steps"]:
-                self.assertNotIn("${{ inputs.", step.get("run", ""))
-
+    def test_computed_image_cannot_hide_another_publisher(self):
+        workflow = """
+            env:
+              IMAGE: ghcr.io/${{ github.repository_owner }}/neo
+            jobs:
+              publish:
+                permissions: {packages: write}
+                steps:
+                  - run: docker push "$IMAGE"
+        """
+        self.assertEqual(self.unexpected_package_writers("another.yml", workflow), {"publish"})
 
 
 class NeoSdkImageWorkflowTest(unittest.TestCase):
-    """The Neo SDK image's workflow: build and accept on every input change, publish only when
-    asked on a protected branch, with the CAPTCHA keys, and only to the SDK's own image, never
-    production's (ghcr.io/browseros-ai/neo)."""
+    """Build and test on every input change. Publish only to ghcr.io/browseros-ai/neo-sdk
+    with the CAPTCHA keys on a manual request from a protected branch."""
 
     def setUp(self):
         self.path = WORKFLOW_DIR / "neo-sdk-image.yml"
@@ -5169,7 +5095,7 @@ class NeoSdkImageWorkflowTest(unittest.TestCase):
 
     def test_pushes_only_the_sdk_image_never_productions(self):
         self.assertEqual(self.workflow["env"]["IMAGE"], "ghcr.io/browseros-ai/neo-sdk")
-        # The comments name production's image to say this is not it; the steps may not.
+        # Only comments may name the retired ghcr.io/browseros-ai/neo image.
         code = "\n".join(line for line in self.text.splitlines() if not line.lstrip().startswith("#"))
         names = set(re.findall(r"ghcr\.io/[a-z0-9/_-]+", code))
         self.assertEqual(names, {"ghcr.io/browseros-ai/neo-sdk"})

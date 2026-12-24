@@ -212,11 +212,9 @@ async fn execute(
     // The bridge observes computed names before validation. A dropped SDK
     // waiter can race that notification, so never retain a cancelled script.
     let sensitive = host.sensitive() || cancelled || source_sensitive;
-    // Withhold private page facts for hosted runs, replay flows (either via the flow
-    // entrypoint or a composed flow script), missing source, and scripts matching the
-    // static secret detector so only eligible desktop authoring runs persist sidecar rows.
-    let page_facts = if state.config.mode.is_hosted()
-        || is_flow
+    // Retain page facts only for authoring runs with known, non-sensitive source.
+    // Replay can enter through a flow or a composed script.
+    let page_facts = if is_flow
         || sensitive
         || input["code"]
             .as_str()
@@ -312,7 +310,7 @@ async fn execute(
             .as_str()
             .is_some_and(|code| code.contains("describeTask"))
     {
-        event.run_source = local_run_source(state.config.mode, &input);
+        event.run_source = local_run_source(&input);
     }
     match state.audit_worker.submit(event).await {
         Ok(()) => {

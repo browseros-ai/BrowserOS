@@ -42,7 +42,7 @@ pub async fn sweep_orphaned_tabs(
     browser: &BrowserService,
     now: i64,
     cleanup_grace: Duration,
-    desktop_port: Option<u16>,
+    cdp_port: u16,
 ) -> AppResult<usize> {
     let cutoff = now.saturating_sub(i64::try_from(cleanup_grace.as_millis()).unwrap_or(i64::MAX));
     let orphaned = session_tabs.list_orphaned_owned_tabs(cutoff).await?;
@@ -87,60 +87,50 @@ pub async fn sweep_orphaned_tabs(
         if Some(tab_id) == foreground {
             continue;
         }
-        let lease = if let Some(port) = desktop_port {
-            let Ok(lease) = CloseLease::reserve(session.clone(), port, vec![page.tab_id]) else {
-                break;
-            };
-            let Ok(attached) = session.pages.get_session(page.page_id.clone()).await else {
-                continue;
-            };
-            if attached.target_id != page.target_id {
-                continue;
-            }
-            lease.watch_unload(&attached.session_id);
-            let Ok(list) = root
-                .send::<_, GetTabsResult>("Browser.getTabs", json!({}))
-                .await
-            else {
-                break;
-            };
-            if !still_inactive(page, &list) {
-                continue;
-            }
-            Some(lease)
-        } else {
-            None
+        let Ok(lease) = CloseLease::reserve(session.clone(), cdp_port, vec![page.tab_id]) else {
+            break;
         };
+        let Ok(attached) = session.pages.get_session(page.page_id.clone()).await else {
+            continue;
+        };
+        if attached.target_id != page.target_id {
+            continue;
+        }
+        lease.watch_unload(&attached.session_id);
+        let Ok(list) = root
+            .send::<_, GetTabsResult>("Browser.getTabs", json!({}))
+            .await
+        else {
+            break;
+        };
+        if !still_inactive(page, &list) {
+            continue;
+        }
         if session_tabs.open_owner_exists(tab_id).await? {
             continue;
         }
-        let result = if let Some(lease) = lease {
-            if !session.is_connected()
-                || root.connection_epoch() != session.connection().connection_epoch()
-            {
-                break;
-            }
-            lease.sent();
-            let result = root
-                .send_value(
-                    "Browser.closeTab",
-                    json!({"targetId":page.target_id.as_str()}),
-                )
-                .await;
-            if matches!(result, Err(CoreError::Cdp(CdpError::Protocol { .. })))
-                || root
-                    .send::<_, GetTabsResult>("Browser.getTabs", json!({"includeHidden":true}))
-                    .await
-                    .is_ok_and(|live| !live.tabs.iter().any(|t| t.tab_id == tab_id))
-            {
-                lease.settled();
-            }
-            result.map(|_| ())
-        } else {
-            session.pages.close(page.page_id.clone()).await
-        };
+        if !session.is_connected()
+            || root.connection_epoch() != session.connection().connection_epoch()
+        {
+            break;
+        }
+        lease.sent();
+        let result = root
+            .send_value(
+                "Browser.closeTab",
+                json!({"targetId":page.target_id.as_str()}),
+            )
+            .await;
+        if matches!(result, Err(CoreError::Cdp(CdpError::Protocol { .. })))
+            || root
+                .send::<_, GetTabsResult>("Browser.getTabs", json!({"includeHidden":true}))
+                .await
+                .is_ok_and(|live| !live.tabs.iter().any(|t| t.tab_id == tab_id))
+        {
+            lease.settled();
+        }
         match result {
-            Ok(()) => closed += 1,
+            Ok(_) => closed += 1,
             Err(error) => warn!(tab_id, error = %error, "agent tab cleanup close failed"),
         }
     }
@@ -271,11 +261,11 @@ mod tests {
             "agent".into(),
             1,
         );
-        ledger.enqueue_release_tab_for_session(101, "owner".into());
+        ledger.enqueue_release_claims_for_session("owner".into());
         ledger.drain_writes().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
-        let sweep = || sweep_orphaned_tabs(&ledger, &browser, i64::MAX, Duration::ZERO, Some(port));
+        let sweep = || sweep_orphaned_tabs(&ledger, &browser, i64::MAX, Duration::ZERO, port);
         let reserve = || CloseLease::reserve(session.clone(), port, vec![TabId(102)]);
         let veto = |id: &str| {
             peer.emit(

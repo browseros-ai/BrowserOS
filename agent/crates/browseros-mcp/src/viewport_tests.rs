@@ -1,23 +1,19 @@
 //! `setViewport` and viewport restoration through the tool framework and the run SDK, against
 //! a one-tab fake browser. Viewport mechanics are covered in `browseros_core::viewport`.
 use crate::{
-    framework::{
-        BrowserToolDefaults, BrowserToolOptions, ToolCtx, ToolError, ToolResult, execute_tool,
-    },
+    framework::{BrowserToolDefaults, BrowserToolOptions, ToolCtx, ToolResult, execute_tool},
     output_file::create_browser_output_file_access,
     tools,
 };
 use browseros_cdp::{CdpError, CdpEvent, TargetedEvents};
 use browseros_core::{
-    BrowserSession, BrowserSessionHooks, BrowserView, CdpConnection, PageId, SessionId,
-    viewport::Viewports,
+    BrowserSession, BrowserSessionHooks, BrowserView, CdpConnection, SessionId, viewport::Viewports,
 };
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 use std::{
     error::Error,
     sync::{Arc, Mutex, MutexGuard},
-    time::Duration,
 };
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -234,10 +230,6 @@ async fn call(ctx: &ToolCtx, def: crate::framework::ToolDef, args: Value) -> Too
         .unwrap_or_else(|err| ToolResult::error(err.to_string()))
 }
 
-async fn set_viewport(ctx: &ToolCtx, args: Value) -> ToolResult {
-    call(ctx, tools::viewport::definition(), args).await
-}
-
 async fn run(ctx: &ToolCtx, code: &str) -> ToolResult {
     call(
         ctx,
@@ -271,72 +263,6 @@ fn run_value(result: &ToolResult) -> Result<Value, Box<dyn Error>> {
         .ok_or("run returned no value")?)
 }
 
-#[tokio::test]
-async fn tests_that_set_viewport_applies_mobile_and_reports_it() -> TestResult {
-    let native = Native::new();
-    let ctx = ctx(&native, true);
-    let result = set_viewport(&ctx, json!({"page": 1, "mode": "mobile", "zoom": 150})).await;
-
-    assert!(!result.is_error, "{}", text(&result));
-    let report = result.structured_content.clone().ok_or("no report")?;
-    assert_eq!(report["mode"], "mobile");
-    assert_eq!(report["zoom"], 150.0);
-    assert_eq!(report["viewport"]["width"], 400.0);
-    let shown = text(&result);
-    assert!(
-        shown.contains("mobile") && shown.contains("150%"),
-        "{shown}"
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn tests_that_set_viewport_rejects_invalid_arguments() -> TestResult {
-    let native = Native::new();
-    let ctx = ctx(&native, true);
-    for args in [
-        json!({"page": 1, "mode": "mobile", "zoom": 500}),
-        json!({"page": 1, "mode": "desktop", "zoom": 100}),
-        json!({"page": 1, "mode": "tablet"}),
-        json!({"mode": "mobile"}),
-        json!({"page": 1, "mode": "mobile", "width": 390}),
-        json!({"page": 1, "mode": "mobile", "width": 50, "height": 844}),
-        json!({"page": 1, "mode": "default", "width": 390, "height": 844}),
-    ] {
-        let result = set_viewport(&ctx, args.clone()).await;
-        assert!(result.is_error, "{args}");
-        assert!(
-            text(&result).starts_with("Invalid arguments for setViewport"),
-            "{args}: {}",
-            text(&result)
-        );
-    }
-    assert!(
-        !native
-            .calls()
-            .iter()
-            .any(|call| call.starts_with("Emulation."))
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn tests_that_set_viewport_is_refused_without_hosted_viewports() -> TestResult {
-    let native = Native::new();
-    let ctx = ctx(&native, false);
-    let result = set_viewport(&ctx, json!({"page": 1, "mode": "mobile"})).await;
-
-    assert!(result.is_error);
-    assert!(text(&result).contains("hosted"), "{}", text(&result));
-    assert!(
-        !native
-            .calls()
-            .iter()
-            .any(|call| call.starts_with("Emulation."))
-    );
-    Ok(())
-}
-
 /// A caller's raw call that replaces the tab's mode; the tab's next operation puts it back.
 const RAW_CLEAR: &str =
     "await browser.page(1).cdp('Emulation.clearDeviceMetricsOverride', '{}'); return 1";
@@ -345,7 +271,13 @@ const RAW_CLEAR: &str =
 async fn tests_that_page_tools_put_back_a_lost_mode_and_leave_the_window() -> TestResult {
     let native = Native::new();
     let ctx = ctx(&native, true);
-    set_viewport(&ctx, json!({"page": 1, "mode": "mobile"})).await;
+    run_value(
+        &run(
+            &ctx,
+            "return await browser.page(1).setViewport({ mode: 'mobile' })",
+        )
+        .await,
+    )?;
     run_value(&run(&ctx, RAW_CLEAR).await)?;
     native.resize(900, 700);
     native.clear();
@@ -384,26 +316,6 @@ async fn tests_that_page_tools_put_back_a_lost_mode_and_leave_the_window() -> Te
         "{:?}",
         native.calls()
     );
-    Ok(())
-}
-
-#[tokio::test]
-async fn tests_that_tab_management_leaves_the_window_alone() -> TestResult {
-    let native = Native::new();
-    let ctx = ctx(&native, true);
-    set_viewport(&ctx, json!({"page": 1, "mode": "mobile"})).await;
-    native.resize(900, 700);
-    native.clear();
-
-    let result = call(
-        &ctx,
-        tools::tabs::definition(),
-        json!({"action": "close", "page": 1}),
-    )
-    .await;
-    assert!(!result.is_error, "{}", text(&result));
-    assert!(native.window_calls().is_empty(), "{:?}", native.calls());
-    assert_eq!(native.window(), (900, 700));
     Ok(())
 }
 
@@ -473,7 +385,13 @@ async fn tests_that_run_set_viewport_returns_the_report() -> TestResult {
 async fn tests_that_run_page_primitives_put_back_a_lost_mode_first() -> TestResult {
     let native = Native::new();
     let ctx = ctx(&native, true);
-    set_viewport(&ctx, json!({"page": 1, "mode": "mobile"})).await;
+    run_value(
+        &run(
+            &ctx,
+            "return await browser.page(1).setViewport({ mode: 'mobile' })",
+        )
+        .await,
+    )?;
     run_value(&run(&ctx, RAW_CLEAR).await)?;
     native.resize(900, 700);
     native.clear();
@@ -495,7 +413,13 @@ async fn tests_that_run_page_primitives_put_back_a_lost_mode_first() -> TestResu
 async fn tests_that_run_tool_primitives_on_fixed_tabs_do_not_wait_on_themselves() -> TestResult {
     let native = Native::new();
     let ctx = ctx(&native, true);
-    set_viewport(&ctx, json!({"page": 1, "mode": "desktop"})).await;
+    run_value(
+        &run(
+            &ctx,
+            "return await browser.page(1).setViewport({ mode: 'desktop' })",
+        )
+        .await,
+    )?;
     native.resize(900, 700);
 
     let value = run_value(
@@ -514,17 +438,6 @@ async fn tests_that_run_tool_primitives_on_fixed_tabs_do_not_wait_on_themselves(
 async fn tests_that_set_viewport_takes_an_optional_device_size() -> TestResult {
     let native = Native::new();
     let ctx = ctx(&native, true);
-    let result = set_viewport(
-        &ctx,
-        json!({"page": 1, "mode": "mobile", "width": 390, "height": 844}),
-    )
-    .await;
-    assert!(!result.is_error, "{}", text(&result));
-    let report = result.structured_content.clone().ok_or("no report")?;
-    assert_eq!(report["size"], json!({"width": 390, "height": 844}));
-    assert_eq!(report["viewport"]["width"], 390.0);
-    assert!(text(&result).contains("390x844"), "{}", text(&result));
-
     let scripted = run_value(
         &run(
             &ctx,
@@ -534,40 +447,5 @@ async fn tests_that_set_viewport_takes_an_optional_device_size() -> TestResult {
     )?;
     assert_eq!(scripted["size"], json!({"width": 1440, "height": 900}));
     assert_eq!(scripted["viewport"]["deviceScaleFactor"], 1.0);
-    Ok(())
-}
-
-#[tokio::test]
-async fn tests_that_a_cancelled_set_viewport_waiting_for_its_tab_changes_nothing() -> TestResult {
-    let native = Native::new();
-    let ctx = ctx(&native, true);
-    set_viewport(&ctx, json!({"page": 1, "mode": "mobile"})).await;
-    // Another operation on the tab holds it.
-    let held = ctx.browser.prepare_viewport(PageId(1)).await?;
-    native.clear();
-
-    let def = tools::viewport::definition();
-    let mut change = Box::pin(execute_tool(
-        &def,
-        json!({"page": 1, "mode": "desktop"}),
-        &ctx,
-    ));
-    assert!(
-        tokio::time::timeout(Duration::from_millis(300), change.as_mut())
-            .await
-            .is_err()
-    );
-    ctx.cancel.cancel();
-    let outcome = tokio::time::timeout(Duration::from_secs(2), change).await?;
-    assert!(matches!(outcome, Err(ToolError::Cancelled)), "{outcome:?}");
-    drop(held);
-    assert!(
-        !native
-            .calls()
-            .iter()
-            .any(|call| call.starts_with("Emulation.")),
-        "{:?}",
-        native.calls()
-    );
     Ok(())
 }

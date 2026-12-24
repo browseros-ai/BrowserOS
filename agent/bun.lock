@@ -313,10 +313,6 @@
       "name": "@browseros/harness-integrations-rust",
       "version": "0.0.0",
     },
-    "crates/hosted-api": {
-      "name": "@browseros/hosted-api-rust",
-      "version": "0.0.0",
-    },
     "crates/neo-sdk/neo-http": {
       "name": "@browseros/neo-http-rust",
       "version": "0.0.0",
@@ -750,8 +746,6 @@
     "@browseros/diagnostics": ["@browseros/diagnostics@workspace:packages/diagnostics"],
 
     "@browseros/harness-integrations-rust": ["@browseros/harness-integrations-rust@workspace:crates/harness-integrations"],
-
-    "@browseros/hosted-api-rust": ["@browseros/hosted-api-rust@workspace:crates/hosted-api"],
 
     "@browseros/neo-evals": ["@browseros/neo-evals@workspace:tools/neo-evals"],
 

@@ -234,7 +234,12 @@ async fn tests_that_a_tab_recovers_after_its_page_session_dies_unannounced() -> 
         Ok(()) => checks_survive_a_drop_mid_script(&ctx, &session, &drop_before_script, page).await,
         failed => failed,
     };
-    let _ = call(&ctx, "tabs", json!({"action": "close", "page": page})).await;
+    let _ = call(
+        &ctx,
+        "run",
+        json!({"code": format!("await browser.page({page}).close()")}),
+    )
+    .await;
     result
 }
 
@@ -311,7 +316,7 @@ async fn exercise(
     // resolves the ref first, so it must recover too, or the value is logged in the clear.
     anyhow::ensure!(
         // `ok` returns the content as JSON, so the quotes arrive escaped.
-        snapshot.contains(r#"textbox \"Password\" [ref=e2]"#),
+        snapshot.contains(r#"textbox "Password" [ref=e2]"#),
         "no password ref: {snapshot}"
     );
     let dropped = drop_page_session_unannounced(session, client, hidden, page).await?;
@@ -431,17 +436,26 @@ async fn checks_survive_a_drop_mid_script(
 
 /// A snapshot that read every frame it found.
 async fn complete_snapshot(ctx: &ToolCtx, label: &str, page: u32) -> anyhow::Result<String> {
-    let result = call(ctx, "snapshot", json!({"page": page})).await?;
-    let body = ok(label, &result)?;
+    let result = call(
+        ctx,
+        "run",
+        json!({"code": format!("return await browser.page({page}).snapshot()")}),
+    )
+    .await?;
+    ok(label, &result)?;
     let structured = result
         .structured_content
         .as_ref()
+        .and_then(|value| value.get("value"))
         .ok_or_else(|| anyhow::anyhow!("{label} has no structured result"))?;
     anyhow::ensure!(
         structured["partial"] == json!(false) && structured.get("frameErrors").is_none(),
         "{label} reported unread frames: {structured}"
     );
-    Ok(body)
+    structured["text"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow::anyhow!("{label} has no snapshot text"))
 }
 
 /// The page's attached session, as Neo will address the next command to it.

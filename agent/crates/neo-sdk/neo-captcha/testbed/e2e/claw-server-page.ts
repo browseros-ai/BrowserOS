@@ -33,8 +33,8 @@ function payload(text: string): unknown {
 
 /**
  * A page over claw-server's tools (`tabs`, `evaluate_in_page`, `solve_captcha`), for the
- * production Neo image, which still runs claw-server. Only for an endpoint given with
- * `--server claw-server`; everything the testbed launches is the Neo SDK.
+ * retired Neo image in hosted mode. Only for an endpoint given with
+ * `--server claw-server`. The testbed itself launches only the Neo SDK.
  */
 export function clawServerPage(
   mcp: McpSession,

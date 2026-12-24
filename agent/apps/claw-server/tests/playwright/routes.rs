@@ -5,8 +5,6 @@ use super::*;
 use claw_server::{api::mcp::ClawMcpService, config::Behavior};
 use rmcp::handler::server::ServerHandler;
 
-#[path = "catalog_tabs.rs"]
-mod catalog_tabs;
 #[path = "discovery.rs"]
 mod discovery;
 
@@ -15,14 +13,7 @@ async fn playwright_app() -> anyhow::Result<TestApp> {
 }
 
 async fn playwright_app_with_native(native: NativeCapabilities) -> anyhow::Result<TestApp> {
-    test_app_with_behavior(
-        49337,
-        false,
-        native,
-        ServerMode::Desktop,
-        Behavior::default(),
-    )
-    .await
+    test_app_with_behavior(49337, false, native, Behavior::default()).await
 }
 
 async fn initialize_playwright_mcp(app: &TestApp) -> anyhow::Result<String> {
@@ -354,7 +345,6 @@ async fn explicit_grouping_omits_the_cleanup_tip_when_run_is_unavailable() -> an
         49337,
         false,
         current_native(),
-        ServerMode::Desktop,
         Behavior {
             tab_grouping: TabGrouping::Explicit,
             ..Behavior::default()
@@ -607,11 +597,6 @@ async fn run_source_is_private_to_the_desktop_step_log() -> anyhow::Result<()> {
             request_json_with_headers(&app.router, "GET", &url, None, &headers).await?;
         assert_eq!(status, StatusCode::FORBIDDEN);
     }
-    let hosted = hosted_test_app().await?;
-    assert_eq!(
-        request_status(&hosted.router, "GET", &url).await?,
-        StatusCode::FORBIDDEN
-    );
     Ok(())
 }
 
@@ -839,55 +824,5 @@ async fn desktop_cached_tools_are_refused_before_a_stateless_session_starts() ->
             .tasks
             .is_empty()
     );
-    Ok(())
-}
-
-/// Playwright agents name their tasks through the SDK. The shared MCP handler still
-/// validates taskName, and hosted catalog calls continue to use it to name a session.
-#[tokio::test]
-async fn task_name_names_only_hosted_sessions() -> anyhow::Result<()> {
-    for app in [hosted_test_app().await?, playwright_app().await?] {
-        let mode = app.state.config.mode;
-        let (tool, mut arguments) = if mode.is_hosted() {
-            ("tabs", json!({"action": "list"}))
-        } else {
-            ("run", json!({"code": "return 1"}))
-        };
-        arguments["taskName"] = json!("Invoice Processing");
-        let first = stateless_mcp_request(
-            &app.router,
-            "tools/call",
-            json!({ "name": tool, "arguments": arguments }),
-            Some("Claude Code"),
-        )
-        .await?;
-        let handle = first["result"]["_meta"]["com.browseros.neo/session"]
-            .as_str()
-            .ok_or_else(|| anyhow::anyhow!("{mode:?}: missing session handle: {first}"))?;
-        let session = app
-            .state
-            .sessions
-            .lookup(&SessionId::new(handle))
-            .await
-            .ok_or_else(|| anyhow::anyhow!("{mode:?}: missing session"))?;
-        let label = session.label().await;
-        assert_eq!(label == "invoice-processing", mode.is_hosted(), "{mode:?}");
-
-        arguments["session"] = json!(handle);
-        arguments["taskName"] = json!("!!!");
-        let rejected = stateless_mcp_request(
-            &app.router,
-            "tools/call",
-            json!({ "name": tool, "arguments": arguments }),
-            Some("Claude Code"),
-        )
-        .await?;
-        assert_eq!(rejected["result"]["isError"], true, "{rejected}");
-        let text = rejected["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap_or_default();
-        assert!(text.contains("taskName"), "{mode:?}: {text}");
-        assert_eq!(session.label().await, label, "{mode:?}");
-    }
     Ok(())
 }

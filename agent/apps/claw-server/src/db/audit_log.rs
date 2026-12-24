@@ -21,8 +21,8 @@ use browseros_mcp::token_estimate::estimate_tool_output_tokens;
 use rmcp::model::ContentBlock;
 use sea_orm::{
     ActiveValue::{NotSet, Set},
-    ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, FromQueryResult, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, Statement, TransactionTrait,
+    ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, FromQueryResult, QueryFilter, QueryOrder,
+    QuerySelect, Statement, TransactionTrait,
     sea_query::{Condition, Expr, ExprTrait, Func, OnConflict, Query, SelectStatement},
 };
 use serde::{Deserialize, Serialize};
@@ -233,26 +233,7 @@ pub struct TaskDetail {
     pub summary: TaskSummary,
     pub dispatches: Vec<ToolDispatchRow>,
     pub screenshot_dispatch_ids: Vec<i64>,
-    pub start_event: Option<SessionStartEvent>,
     pub end_event: Option<SessionEndEvent>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionStartEvent {
-    pub created_at: i64,
-    pub client_name: String,
-    pub client_version: String,
-}
-
-impl From<agent_session_starts::Model> for SessionStartEvent {
-    fn from(model: agent_session_starts::Model) -> Self {
-        Self {
-            created_at: model.created_at,
-            client_name: model.client_name,
-            client_version: model.client_version,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -288,33 +269,16 @@ pub struct ListTasksResult {
     pub next_cursor: Option<i64>,
 }
 
-/// How many times a session id was opened and closed. A session can still gain rows while any
-/// start lacks its end: teardown writes the end only after the session's in-flight calls have
-/// drained and been recorded, and a reused id (legacy transport) opens a second life after the
-/// first one ended.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct SessionLifecycle {
-    pub starts: u64,
-    pub ends: u64,
-    /// When the latest end was recorded.
-    pub last_end_at: Option<i64>,
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct ListTasksQuery {
     pub agent_id: Option<String>,
     pub slug: Option<String>,
-    /// Exact `clientInfo.name` a session's start recorded. Unlike `slug`, which follows a
-    /// declared `agentName` when there is one, this is what the client reported itself as.
-    pub client_name: Option<String>,
     pub status: Option<TaskStatus>,
     /// Only tasks that failed or were stopped, the ones worth a second look.
     pub needs_attention: bool,
     pub site: Option<String>,
     pub search: Option<String>,
     pub since: Option<i64>,
-    /// Inclusive upper bound on `started_at`, the mirror of `since`.
-    pub until: Option<i64>,
     pub cursor: Option<i64>,
     pub limit: Option<i64>,
 }
@@ -553,8 +517,7 @@ impl AuditLog {
         mark_screenshot(self.db.connection(), dispatch_id).await
     }
 
-    /// Reads the child primitives recorded inside a script dispatch, in run
-    /// order, so the self-healing distiller can replay the sequence.
+    /// Child operations in execution order for one recorded run.
     pub async fn dispatches_with_parent(
         &self,
         parent_dispatch_id: &str,
@@ -806,11 +769,6 @@ impl AuditLog {
             .add(tasks::Column::DispatchCount.gt(0))
             .add_option(query.agent_id.map(|value| tasks::Column::AgentId.eq(value)))
             .add_option(query.slug.map(|value| tasks::Column::Slug.eq(value)))
-            .add_option(query.client_name.map(|value| {
-                tasks::Column::SessionId.in_subquery(sessions_started_by(
-                    agent_session_starts::Column::ClientName.eq(value),
-                ))
-            }))
             .add_option(
                 query
                     .status
@@ -822,7 +780,6 @@ impl AuditLog {
             }))
             .add_option(query.site.map(|value| tasks::Column::Site.eq(value)))
             .add_option(query.since.map(|value| tasks::Column::StartedAt.gte(value)))
-            .add_option(query.until.map(|value| tasks::Column::StartedAt.lte(value)))
             .add_option(search_condition)
             .add_option(query.cursor.map(|value| tasks::Column::CursorId.lt(value)));
         let mut tasks = Tasks::find()
@@ -868,48 +825,6 @@ impl AuditLog {
             .await?)
     }
 
-    pub async fn session_lifecycle(&self, session_id: &str) -> AppResult<SessionLifecycle> {
-        let conn = self.db.connection();
-        let starts = AgentSessionStarts::find()
-            .filter(agent_session_starts::Column::SessionId.eq(session_id))
-            .count(conn)
-            .await?;
-        let ends = AgentSessionEnds::find()
-            .filter(agent_session_ends::Column::SessionId.eq(session_id))
-            .count(conn)
-            .await?;
-        let last_end_at = AgentSessionEnds::find()
-            .filter(agent_session_ends::Column::SessionId.eq(session_id))
-            .order_by_desc(agent_session_ends::Column::CreatedAt)
-            .one(conn)
-            .await?
-            .map(|end| end.created_at);
-        Ok(SessionLifecycle {
-            starts,
-            ends,
-            last_end_at,
-        })
-    }
-
-    /// The `clientInfo.name` each session's first start recorded, keyed by session id.
-    /// Dispatch rows carry a display label instead, which prefers `clientInfo.title`; sessions
-    /// with no start row are missing from the map.
-    pub async fn client_names(&self, session_ids: &[String]) -> AppResult<HashMap<String, String>> {
-        let mut names = HashMap::with_capacity(session_ids.len());
-        if session_ids.is_empty() {
-            return Ok(names);
-        }
-        let starts = AgentSessionStarts::find()
-            .filter(agent_session_starts::Column::SessionId.is_in(session_ids.iter().cloned()))
-            .order_by_asc(agent_session_starts::Column::Id)
-            .all(self.db.connection())
-            .await?;
-        for start in starts {
-            names.entry(start.session_id).or_insert(start.client_name);
-        }
-        Ok(names)
-    }
-
     /// Returns the audit summary for one session without loading its dispatch history.
     pub async fn get_task_summary(&self, session_id: &str) -> AppResult<Option<TaskSummary>> {
         Ok(Tasks::find_by_id(session_id.to_owned())
@@ -918,7 +833,7 @@ impl AuditLog {
             .map(TaskSummary::from))
     }
 
-    /// Returns a task summary with its ordered events and dispatches.
+    /// Returns a task summary with its ordered dispatches and any recorded end.
     pub async fn get_task(&self, session_id: &str) -> AppResult<Option<TaskDetail>> {
         let Some(summary) = Tasks::find_by_id(session_id.to_owned())
             .filter(tasks::Column::DispatchCount.gt(0))
@@ -934,9 +849,6 @@ impl AuditLog {
             .filter(|row| row.has_screenshot)
             .map(|row| row.id)
             .collect();
-        let start_event = query_start(self.db.connection(), session_id)
-            .await?
-            .map(SessionStartEvent::from);
         let end_event = query_end(self.db.connection(), session_id)
             .await?
             .map(SessionEndEvent::from);
@@ -944,7 +856,6 @@ impl AuditLog {
             summary,
             dispatches,
             screenshot_dispatch_ids,
-            start_event,
             end_event,
         }))
     }

@@ -112,11 +112,8 @@ jobs:
         working-directory: ${{ github.workspace }}
         run: python3 -m unittest discover -s tools/release_secrets -t . -p "*_test.py" -v
 
-      - name: Run Docker smoke tests
-        run: uv run python -m unittest discover -s ../../browser/docker/neo -p "*_test.py" -v
-
       - name: Ruff
-        run: uv run ruff check bos_build ../../browser/docker/neo
+        run: uv run ruff check bos_build
 
       - name: CLI smoke
         run: |

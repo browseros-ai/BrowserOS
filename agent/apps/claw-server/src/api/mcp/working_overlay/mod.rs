@@ -1,22 +1,9 @@
 //! Holds a page under the working overlay while a page-changing call acts on it.
-//!
-//! Reading tools never start a hold, so snapshot, read and grep never touch the page's DOM.
-
 use crate::{
     api::mcp::dispatch::{ToolCall, extract_page_id},
     services::page_hold::labels,
 };
 use browseros_core::{PageId, Ref};
-
-/// Granular tools that change a page. `run` holds per primitive through its script hook.
-const HOLDING_TOOLS: [&str; 5] = ["act", "navigate", "upload", "download", "evaluate_in_page"];
-
-fn held_page(call: &ToolCall) -> Option<PageId> {
-    if !HOLDING_TOOLS.contains(&call.tool().name) {
-        return None;
-    }
-    extract_page_id(call).map(PageId)
-}
 
 /// Draws the overlay before the call runs. An error is the refusal to return instead of running
 /// it: the person took the page over.
@@ -25,15 +12,16 @@ pub(super) async fn begin(call: &ToolCall) -> Result<(), String> {
     if !page_hold.enabled() {
         return Ok(());
     }
-    let (Some(page), Some(identity), Some(browser)) =
-        (held_page(call), &call.identity, &call.browser_session)
-    else {
+    let (Some(page), Some(identity), Some(browser)) = (
+        extract_page_id(call).map(PageId),
+        &call.identity,
+        &call.browser_session,
+    ) else {
         return Ok(());
     };
-    let embedded = call.state.config.mode.is_desktop();
     let hint = match (call.tool().name, call.raw_args["ref"].as_str(), &call.view) {
         ("act", Some(ref_id), Some(view)) => match view.input(page.clone()).await {
-            Ok(input) => input.target_hint(&Ref(ref_id.to_string()), !embedded).await,
+            Ok(input) => input.target_hint(&Ref(ref_id.to_string()), false).await,
             Err(_) => None,
         },
         _ => None,
@@ -52,22 +40,19 @@ pub(super) async fn begin(call: &ToolCall) -> Result<(), String> {
             label,
             hint.and_then(|hint| hint.rect),
         )
-        .await?;
+        .await;
     // Drawing the shield can deliver a takeover that arrived during setup.
-    if embedded {
-        let info = call
-            .page_snapshot
-            .as_ref()
-            .ok_or("The page is no longer open")?;
-        if call.state.neo.owner_has_control(info.tab_id) {
-            return Err(crate::services::page_hold::person_control_message());
-        }
+    let info = call
+        .page_snapshot
+        .as_ref()
+        .ok_or("The page is no longer open")?;
+    if call.state.neo.owner_has_control(info.tab_id) {
+        return Err(crate::services::page_hold::person_control_message());
     }
     Ok(())
 }
 
-/// Lets go of every page the call held once it is done, whatever its outcome. For `run` this also
-/// covers a script stopped between a primitive's start and end.
+/// Release the overlay after a Pursue move, including cancellation.
 pub(super) async fn end(call: &ToolCall) {
     if let Some(browser) = &call.browser_session {
         call.state

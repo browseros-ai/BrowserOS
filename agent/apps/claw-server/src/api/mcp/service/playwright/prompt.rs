@@ -13,7 +13,6 @@
 //! description does not list calls it and gets a refusal.
 
 use super::super::ClawMcpService;
-use super::Playwright;
 use crate::api::mcp::tab_grouping;
 use crate::config::TabGrouping;
 use crate::services::agent_settings::HumanHelp;
@@ -73,18 +72,16 @@ fn instructions(offered: Offered, tab_grouping: TabGrouping) -> String {
     tab_grouping::text(&paragraphs.join("\n\n"), tab_grouping).into_owned()
 }
 
-impl Playwright {
-    pub(in crate::api::mcp::service) fn instructions(&self, host: &ClawMcpService) -> String {
-        let gates = super::super::HostGates::read(&host.state);
-        instructions(
-            Offered {
-                human_help: host.human_help(),
-                ultrafast: gates.ultrafast,
-                pursue: gates.pursue,
-            },
-            host.tab_grouping(),
-        )
-    }
+pub(in crate::api::mcp::service) fn for_host(host: &ClawMcpService) -> String {
+    let gates = super::super::HostGates::read(&host.state);
+    instructions(
+        Offered {
+            human_help: host.state.agent_settings.human_help(),
+            ultrafast: gates.ultrafast,
+            pursue: gates.pursue,
+        },
+        host.tab_grouping(),
+    )
 }
 
 #[cfg(test)]
@@ -187,23 +184,17 @@ mod tests {
     #[tokio::test]
     async fn installed_guide_variants_match_the_playwright_tool_list() -> anyhow::Result<()> {
         use crate::api::mcp::test_support::tool_call_with_behavior;
-        use crate::config::{Behavior, ServerMode};
+        use crate::config::Behavior;
         use crate::services::harness_skills::{ManagedSkills, managed_skills};
 
         for grouping in [TabGrouping::Automatic, TabGrouping::Explicit] {
             let behavior = Behavior {
                 tab_grouping: grouping,
-                ..Behavior::defaults(ServerMode::Desktop)
+                ..Behavior::default()
             };
-            let call = tool_call_with_behavior(
-                "tabs",
-                serde_json::json!({}),
-                ServerMode::Desktop,
-                behavior,
-            )
-            .await?;
+            let call = tool_call_with_behavior("run", serde_json::json!({}), behavior).await?;
             let config = &call.state.config;
-            let ManagedSkills { plain, ultrafast } = managed_skills(&config.resources_dir, config)?;
+            let ManagedSkills { plain, ultrafast } = managed_skills(config.behavior.tab_grouping)?;
             for spec in [plain, ultrafast] {
                 assert!(spec.content().contains(PICTURE_GUIDANCE));
                 assert_no_protocol_names(spec.content());

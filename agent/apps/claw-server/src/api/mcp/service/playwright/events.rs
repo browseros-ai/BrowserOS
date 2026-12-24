@@ -282,8 +282,7 @@ async fn admit(
     }
     // The effect needs the captured call context, independent of agent discovery.
     let call = ToolCall::new(
-        Arc::new(vec![tab_groups::cached_tab_groups_tool().clone()]),
-        0,
+        tab_groups::cached_tab_groups_tool().clone(),
         json!({}),
         session.id().clone(),
         Some(identity),

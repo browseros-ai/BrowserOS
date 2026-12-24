@@ -70,7 +70,7 @@ async function handleRequest(request: Request): Promise<Response> {
   return new Response('not found', { status: 404 })
 }
 
-export async function startFixtureServer(): Promise<FixtureServer> {
+async function startFixtureServer(): Promise<FixtureServer> {
   let lastError: unknown
   for (let attempt = 0; attempt < 20; attempt += 1) {
     const port = randomFixturePort()

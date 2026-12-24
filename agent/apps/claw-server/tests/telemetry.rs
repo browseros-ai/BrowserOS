@@ -8,7 +8,7 @@ use claw_server::{
     AppState,
     analytics::{AnalyticsService, events::SERVER_STARTED},
     build_router,
-    config::{Config, ServerMode},
+    config::Config,
 };
 use serde_json::{Value, json};
 use std::{
@@ -61,7 +61,6 @@ fn telemetry_routes_round_trip_persist_and_honor_the_env_gate() -> anyhow::Resul
         "desktop delivers to the local collector"
     );
     run_child(root.path(), "gate-off", "false", &host)?;
-    run_child(root.path(), "hosted", "1", &host)?;
     assert_eq!(requests.load(Ordering::SeqCst), desktop_requests);
     collector.abort();
     Ok(())
@@ -95,14 +94,13 @@ async fn run_child_case(case: &str) -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("missing telemetry test root"))?;
     match case {
         "roundtrip" => roundtrip_case(&root).await,
-        "gate-off" => gate_off_case(&root, ServerMode::Desktop).await,
-        "hosted" => gate_off_case(&root, ServerMode::Hosted).await,
+        "gate-off" => gate_off_case(&root).await,
         _ => anyhow::bail!("unknown telemetry test case {case}"),
     }
 }
 
 async fn roundtrip_case(root: &Path) -> anyhow::Result<()> {
-    let (router, _) = test_router(root, ServerMode::Desktop).await?;
+    let (router, _) = test_router(root).await?;
     let (status, initial) =
         request_json(&router, "GET", "/api/v1/settings/telemetry", None).await?;
     assert_eq!(status, StatusCode::OK);
@@ -144,7 +142,7 @@ async fn roundtrip_case(root: &Path) -> anyhow::Result<()> {
     assert_eq!(persisted["distinctId"], distinct_id);
     assert!(!root.join("installation.json").exists());
 
-    let (restarted, analytics) = test_router(root, ServerMode::Desktop).await?;
+    let (restarted, analytics) = test_router(root).await?;
     let (status, after_restart) =
         request_json(&restarted, "GET", "/api/v1/settings/telemetry", None).await?;
     assert_eq!(status, StatusCode::OK);
@@ -164,8 +162,8 @@ async fn roundtrip_case(root: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn gate_off_case(root: &Path, mode: ServerMode) -> anyhow::Result<()> {
-    let (router, analytics) = test_router(root, mode).await?;
+async fn gate_off_case(root: &Path) -> anyhow::Result<()> {
+    let (router, analytics) = test_router(root).await?;
     analytics.capture(SERVER_STARTED, json!({}));
     let (status, state) = request_json(&router, "GET", "/api/v1/settings/telemetry", None).await?;
     assert_eq!(status, StatusCode::OK);
@@ -197,10 +195,7 @@ async fn gate_off_case(root: &Path, mode: ServerMode) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn test_router(
-    root: &Path,
-    mode: ServerMode,
-) -> anyhow::Result<(Router, Arc<AnalyticsService>)> {
+async fn test_router(root: &Path) -> anyhow::Result<(Router, Arc<AnalyticsService>)> {
     let config = Arc::new(Config {
         server_port: 9200,
         cdp_port: 49337,
@@ -215,7 +210,6 @@ async fn test_router(
         replay_retention_days: 7,
         dev_mode: false,
         native: Default::default(),
-        mode,
         behavior: Default::default(),
         behavior_ignored: Vec::new(),
     });

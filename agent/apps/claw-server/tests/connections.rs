@@ -939,7 +939,6 @@ async fn test_router(browserclaw_dir: &Path, home: &Path) -> anyhow::Result<Rout
         replay_retention_days: 7,
         dev_mode: false,
         native: Default::default(),
-        mode: Default::default(),
         behavior: Default::default(),
         behavior_ignored: Vec::new(),
     });

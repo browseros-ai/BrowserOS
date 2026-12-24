@@ -1,8 +1,9 @@
 # Claw MCP contract suite
 
 The suite drives the production Rust server over MCP with a private BrowserOS
-profile and deterministic fixtures. By default it exercises Playwright and
-the named `neo.*` methods through the single `run` tool.
+profile and deterministic fixtures. It tests the desktop server's single
+`run` tool, including Playwright, the named `neo.*` methods and upgrades
+from saved catalog skills.
 
 ## Run the tests
 
@@ -15,33 +16,18 @@ bun run test:claw-mcp-contract
 bun run test:claw-mcp-smoke
 ```
 
-Choose one surface per invocation. Pull-request CI runs each surface as a
-separate job whenever the MCP contracts are selected. The desktop job
-checks delayed and rejected writes against the synthetic shop's cart, order
-list and write requests. These case names start with `parity:`.
+Pull-request CI runs the desktop suite whenever the MCP contracts are selected.
+Cases named `parity:` check delayed and rejected writes against the synthetic
+shop's cart, order list and write requests.
 
-| Surface | Server and cases |
-| --- | --- |
-| `playwright` (default) | Desktop `run` and `neo.*`, including upgrades from saved catalog skills |
-| `hosted` | `BROWSERCLAW_HOSTED_MODE=1` with the hosted browser catalog, including `setViewport`. Hosted agents use `taskName` and manage skills and human help themselves. |
-
-Hosted tests use the server defaults. Only the automatic grouping and working
-overlay cases enable those features through a temporary `neo.toml`.
-
-```bash
-bun run test:claw-mcp-contract --surface=playwright
-bun run test:claw-mcp-contract --surface=hosted
-```
-
-Without `BROWSEROS_BINARY`, the suite skips. Cases run sequentially. Cases
-with different browser arguments, headless settings or hosted behaviour
-files restart their private browser and server.
+Without `BROWSEROS_BINARY`, the suite skips. Cases run sequentially. Changing
+browser arguments or headless settings restarts the private browser and server.
 
 | Variable | Effect |
 | --- | --- |
 | `BROWSEROS_BINARY` | BrowserOS executable to test |
 | `CLAW_MCP_SMOKE=1` | Run only cases marked as smoke. The smoke command sets this through `--smoke`. |
-| `CLAW_MCP_ONLY=<text>` | Run cases whose names contain the text in the selected pass. |
+| `CLAW_MCP_ONLY=<text>` | Run cases whose names contain the text. |
 | `BROWSEROS_JUNIT_PATH` | Write the JUnit report to this path. |
 | `BROWSEROS_TEST_HEADLESS=false` | Run headed. |
 | `BROWSEROS_TEST_EXTRA_ARGS` | Add browser process arguments. |
@@ -59,11 +45,11 @@ worker because they pause and resume requests.
 On Linux, the repeated screenshot case runs headed. The CI browser wrapper
 starts Xvfb for it.
 
-Run the surface selection, skill seeding, synthetic shop, fixture server,
+Run the launcher, skill seeding, synthetic shop, fixture server,
 journal privacy and MCP client tests without a browser.
 
 ```bash
-bun test contracts/claw-mcp/tests/{catalog-skills,fixture-server,journal-source,mcp-client,playwright-shop-flows,pursue-shop,surface,ultrafast-shop,write-parity}.test.ts
+bun test contracts/claw-mcp/tests/{catalog-skills,fixture-server,journal-source,mcp-client,playwright-shop-flows,pursue-shop,run,ultrafast-shop,write-parity}.test.ts
 ```
 
 ## Check write safety without a browser
@@ -79,10 +65,6 @@ cargo test -p browseros-decide -p claw-server --lib --test write_safety -- --noc
 
 ## Add a case
 
-Add hosted catalog cases to the relevant file under `tests/` and register them in
-`tests/cases.ts`. The catalog case order matters. Keep the browser-kill case
-last. The runner closes pages opened with `ctx.openPage` between cases.
-
 Add Playwright cases under `tests/playwright/` and register them in
 `tests/playwright/cases.ts`. Call `run` with Playwright code and assert the
 observable result. The SDK starts fresh JavaScript for each call. To share
@@ -96,7 +78,7 @@ Update the action in `resources/skills/browserclaw/run-coverage.json` when its
 `neo.*` method ships. Set the status to `host-method`, add a one-line
 `example` and give it a `snippet` id. Use that id in
 `tests/playwright/cases-coverage.ts` to set up the fixture and check the result.
-The Playwright pass runs the example verbatim and checks that the method appears
+The suite runs the example verbatim and checks that the method appears
 in the tool description, instructions or guide. Cached callers see the same
 example. Keep `apps/claw-server/tests/fixtures/desktop-actions.json` frozen.
 
@@ -124,5 +106,5 @@ A standalone `SKILL.md` is invisible to the server without its database row.
 
 ```bash
 CLAW_MCP_CAPTURE_DIR="$PWD/crates/browseros-core/tests/data/captured" \
-  bun run test:claw-mcp-smoke --surface=hosted
+  bun run test:claw-mcp-smoke
 ```

@@ -126,8 +126,7 @@ pub(crate) const RUN_REFUSAL_VALUES: [&str; 8] = [
 ];
 
 /// Why ultrafast turned on or off on this computer.
-pub(crate) const ULTRAFAST_CHANGE_REASON_VALUES: [&str; 4] =
-    ["plan_added", "plan_ended", "unpaid", "hosted"];
+pub(crate) const ULTRAFAST_CHANGE_REASON_VALUES: [&str; 3] = ["plan_added", "plan_ended", "unpaid"];
 
 /// Where a skill's fast flow stopped running.
 pub(crate) const PAUSED_FLOW_STATUS_VALUES: [&str; 2] = ["broken", "off"];
@@ -353,8 +352,8 @@ fn normalize_token(value: &Value, accepted: &[&str]) -> Option<Value> {
         .then(|| Value::String(raw.to_string()))
 }
 
-/// Tools the server registers next to the shared browser catalog. Usage reports keep their names;
-/// anything else is dropped or reported as `other`.
+/// Usage reports recognize these operation names alongside legacy catalog names.
+/// The MCP service advertises only `run`.
 const SERVER_TOOL_NAMES: [&str; 7] = [
     "save_skill",
     "mark_skill_run",
@@ -375,7 +374,8 @@ fn known_tool_names() -> &'static HashSet<&'static str> {
         browseros_mcp::catalog()
             .into_iter()
             .map(|tool| tool.name)
-            .chain(std::iter::once("name_session"))
+            // Historical dispatch names still occur in stored usage.
+            .chain(["name_session", "tabs", "snapshot", "diff", "read_output"])
             .collect()
     })
 }
@@ -1246,6 +1246,9 @@ mod tests {
             "tab_groups",
             "windows",
             "tabs",
+            "snapshot",
+            "diff",
+            "read_output",
             "browser_profiles",
             "history",
         ]) {

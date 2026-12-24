@@ -307,7 +307,6 @@ async fn running_coordinator_reads_sessions_and_recovers_on_notification_and_tim
         replay_retention_days: 7,
         dev_mode: false,
         native: Default::default(),
-        mode: Default::default(),
         behavior: Default::default(),
         behavior_ignored: Vec::new(),
     });

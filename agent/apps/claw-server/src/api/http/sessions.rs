@@ -131,13 +131,7 @@ pub(super) async fn cockpit_live(
     Extension(request_id): Extension<RequestId>,
     State(state): State<AppState>,
 ) -> Result<Json<SessionList>, CanonicalError> {
-    live_list(
-        &state,
-        &request_id,
-        SessionQuery::default(),
-        !state.config.mode.is_hosted(),
-    )
-    .await
+    live_list(&state, &request_id, SessionQuery::default(), true).await
 }
 
 async fn live_list(
@@ -228,7 +222,7 @@ pub(super) async fn run_source(
     Path((session_id, dispatch_id)): Path<(String, i64)>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, CanonicalError> {
-    if state.config.mode.is_hosted() || !super::trusted_extension_origin(&headers) {
+    if !super::trusted_extension_origin(&headers) {
         return Err(error(
             &request_id,
             StatusCode::FORBIDDEN,

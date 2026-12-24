@@ -6,7 +6,7 @@ use browseros_core::{
     WindowId,
 };
 use futures_util::future::BoxFuture;
-use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool, ToolAnnotations};
+use rmcp::model::{CallToolResult, ContentBlock, JsonObject, ToolAnnotations};
 use schemars::{JsonSchema, generate::SchemaSettings, transform::RestrictFormats};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -21,39 +21,6 @@ pub type BrowserToolHandler = for<'a> fn(
     &'a ToolCtx,
     &'a mut ToolResponse,
 ) -> BoxFuture<'a, ToolExecResult<Option<ToolResult>>>;
-pub type OutputToolHandler =
-    for<'a> fn(Value, &'a OutputFileAccess) -> BoxFuture<'a, ToolExecResult<ToolResult>>;
-
-/// The handler declares its real dependencies. Output readers cannot accidentally
-/// load a profile, require a browser connection, or start another output collection.
-#[derive(Clone, Copy)]
-pub enum ToolHandler {
-    Browser(BrowserToolHandler),
-    Output(OutputToolHandler),
-}
-
-/// Available execution dependencies at the host seam. Browser calls and nested SDK
-/// calls keep their captured ToolCtx; output-only execution carries no browser view.
-pub enum ToolExecution<'a> {
-    Browser(&'a ToolCtx),
-    Outputs(&'a OutputFileAccess),
-}
-
-impl<'a> From<&'a ToolCtx> for ToolExecution<'a> {
-    fn from(ctx: &'a ToolCtx) -> Self {
-        Self::Browser(ctx)
-    }
-}
-
-impl ToolExecution<'_> {
-    fn output_files(&self) -> &OutputFileAccess {
-        match self {
-            Self::Browser(ctx) => &ctx.output_files,
-            Self::Outputs(outputs) => outputs,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct BrowserToolDefaults {
     pub default_window_id: Option<WindowId>,
@@ -184,13 +151,6 @@ impl ToolCtx {
             within_script: false,
             run_policy: crate::RunPolicy::default(),
         }
-    }
-
-    /// Apply the host's already-resolved budget; the MCP crate never reads deployment files.
-    #[must_use]
-    pub fn with_run_policy(mut self, policy: crate::RunPolicy) -> Self {
-        self.run_policy = policy;
-        self
     }
 
     pub fn throw_if_cancelled(&self) -> ToolExecResult<()> {
@@ -343,58 +303,15 @@ pub struct ToolDef {
     pub output_schema: Option<Arc<JsonObject>>,
     pub annotations: Option<ToolAnnotations>,
     pub metadata: ToolMetadata,
-    /// Documentation that only applies when the native browser has a feature. It is appended
-    /// to `description` for capable browsers and omitted otherwise, so an older browser's
-    /// tool list never teaches a surface it cannot use.
-    pub feature_note: Option<FeatureNote>,
-    pub handler: ToolHandler,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct FeatureNote {
-    pub feature: NativeFeature,
-    pub text: &'static str,
+    pub handler: BrowserToolHandler,
 }
 
 impl ToolDef {
-    #[must_use]
-    pub fn requires_browser(&self) -> bool {
-        matches!(self.handler, ToolHandler::Browser(_))
-    }
-    /// Whether discovery should offer this tool for the connected native. Hidden tools stay
-    /// in the catalog (stable `get_tool` schemas for cached clients); `execute_tool` refuses
-    /// them, so a list is a hint and the refusal is the authority.
     #[must_use]
     pub fn available(&self, native: NativeCapabilities) -> bool {
         self.metadata
             .requires
             .is_none_or(|feature| native.supports(feature))
-    }
-
-    #[must_use]
-    pub fn description_for(&self, native: NativeCapabilities) -> String {
-        match self.feature_note {
-            Some(note) if native.supports(note.feature) => {
-                format!("{}\n\n{}", self.description, note.text)
-            }
-            _ => self.description.to_string(),
-        }
-    }
-
-    #[must_use]
-    pub fn to_mcp_tool(&self, native: NativeCapabilities) -> Tool {
-        let mut tool = Tool::new(
-            self.name,
-            self.description_for(native),
-            self.input_schema.clone(),
-        );
-        if let Some(output_schema) = &self.output_schema {
-            tool = tool.with_raw_output_schema(output_schema.clone());
-        }
-        if let Some(annotations) = &self.annotations {
-            tool = tool.with_annotations(annotations.clone());
-        }
-        tool
     }
 }
 
@@ -402,12 +319,11 @@ impl ToolDef {
 pub struct ToolMetadata {
     /// Treats top-level `raw_args.page` as the authoritative dispatch page. The framework
     /// uses it for page signals; the claw-server host uses it for pre-dispatch snapshots,
-    /// ownership guards, audit records, and tab-activity effects.
+    /// ownership notices, audit records, and tab-activity effects.
     pub accepts_page_arg: bool,
     /// Management can recover a stale binding and therefore bypasses view admission.
     pub manages_target: bool,
-    /// Native feature the whole tool needs. Unsupported natives do not list the tool, and
-    /// `execute_tool` refuses it before admission or its handler can send anything.
+    /// Native feature checked before admission or handler execution.
     pub requires: Option<NativeFeature>,
 }
 
@@ -491,8 +407,6 @@ pub type ToolExecResult<T> = Result<T, ToolError>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ToolError {
-    #[error("tool requires a connected browser")]
-    BrowserRequired,
     #[error("cancelled")]
     Cancelled,
     #[error("invalid arguments")]
@@ -528,24 +442,16 @@ impl From<std::io::Error> for ToolError {
     }
 }
 
-pub async fn execute_tool<'a>(
+pub async fn execute_tool(
     def: &ToolDef,
     raw_args: Value,
-    execution: impl Into<ToolExecution<'a>> + Send,
+    ctx: &ToolCtx,
 ) -> ToolExecResult<ToolResult> {
-    let execution = execution.into();
-    let handler = match def.handler {
-        ToolHandler::Output(handler) => return handler(raw_args, execution.output_files()).await,
-        ToolHandler::Browser(handler) => handler,
-    };
-    let ToolExecution::Browser(ctx) = execution else {
-        return Err(ToolError::BrowserRequired);
-    };
     let mut call_ctx = ctx.clone();
     if !ctx.within_script {
         call_ctx.output_files = ctx.output_files.begin_call();
     }
-    let mut result = execute_tool_inner(def, handler, raw_args, &call_ctx).await?;
+    let mut result = execute_tool_inner(def, raw_args, &call_ctx).await?;
     if crate::tools::sensitive::is_sensitive_tool(def.name) {
         result.audit_hints = Some(AuditHints {
             redact_all_values: true,
@@ -607,7 +513,6 @@ pub async fn execute_tool<'a>(
 
 async fn execute_tool_inner(
     def: &ToolDef,
-    handler: BrowserToolHandler,
     raw_args: Value,
     ctx: &ToolCtx,
 ) -> ToolExecResult<ToolResult> {
@@ -647,10 +552,9 @@ async fn execute_tool_inner(
         None
     };
     ctx.throw_if_cancelled()?;
-    // A tab in a fixed viewport gets back a mode it lost before the tool reads or acts, and is
-    // held until the readback is done. setViewport applies its own; tab management needs none.
+    // A fixed viewport is restored before the action and held through readback.
     let viewport = match &primary_page {
-        Some(page) if restores_viewport(def.name) => {
+        Some(page) => {
             tokio::select! {
                 biased;
                 () = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
@@ -663,7 +567,7 @@ async fn execute_tool_inner(
         _ => None,
     };
     let mut response = ToolResponse::new();
-    match handler(raw_args, ctx, &mut response).await {
+    match (def.handler)(raw_args, ctx, &mut response).await {
         Ok(Some(result)) => response.append_result(result),
         Ok(None) => {}
         Err(ToolError::InvalidArguments(issues)) => {
@@ -713,10 +617,6 @@ async fn execute_tool_inner(
     drop(viewport);
     drop(tool_guard);
     Ok(result)
-}
-
-fn restores_viewport(tool: &str) -> bool {
-    !matches!(tool, "tabs" | tools::viewport::NAME)
 }
 
 #[must_use]

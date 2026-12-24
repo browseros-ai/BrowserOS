@@ -1,7 +1,4 @@
-use crate::framework::{
-    BrowserToolHandler, FeatureNote, OutputToolHandler, ToolDef, ToolHandler, ToolMetadata,
-    input_schema, output_schema,
-};
+use crate::framework::{BrowserToolHandler, ToolDef, ToolMetadata, input_schema, output_schema};
 use browseros_core::NativeFeature;
 use rmcp::model::ToolAnnotations;
 
@@ -10,7 +7,6 @@ pub mod browser_profiles;
 pub mod browser_target;
 mod click_feedback;
 pub mod credentials;
-pub mod diff;
 pub mod download;
 pub mod evaluate_in_page;
 pub mod grep;
@@ -24,12 +20,10 @@ pub mod read_output;
 pub mod run;
 pub mod screenshot;
 pub mod sensitive;
-pub mod snapshot;
 pub mod tab_groups;
-pub mod tabs;
 mod target_output_schema;
 pub mod upload;
-pub mod viewport;
+mod viewport;
 pub mod wait;
 pub mod windows;
 
@@ -38,19 +32,15 @@ pub fn catalog() -> Vec<ToolDef> {
     vec![
         browser_profiles::definition(),
         browser_target::definition(),
-        tabs::definition(),
         tab_groups::definition(),
         history::definition(),
         credentials::definition(),
         payment_cards::definition(),
         navigate::definition(),
-        snapshot::definition(),
-        diff::definition(),
         act::definition(),
         download::definition(),
         upload::definition(),
         read::definition(),
-        read_output::definition(),
         grep::definition(),
         screenshot::definition(),
         pdf::definition(),
@@ -78,29 +68,6 @@ fn def<T>(
 where
     T: schemars::JsonSchema + std::any::Any,
 {
-    definition_with_handler::<T>(
-        name,
-        description,
-        annotations,
-        ToolHandler::Browser(handler),
-    )
-}
-
-fn output_def<T: schemars::JsonSchema + std::any::Any>(
-    name: &'static str,
-    description: &'static str,
-    annotations: Option<ToolAnnotations>,
-    handler: OutputToolHandler,
-) -> ToolDef {
-    definition_with_handler::<T>(name, description, annotations, ToolHandler::Output(handler))
-}
-
-fn definition_with_handler<T: schemars::JsonSchema + std::any::Any>(
-    name: &'static str,
-    description: &'static str,
-    annotations: Option<ToolAnnotations>,
-    handler: ToolHandler,
-) -> ToolDef {
     ToolDef {
         name,
         description,
@@ -108,7 +75,6 @@ fn definition_with_handler<T: schemars::JsonSchema + std::any::Any>(
         output_schema: None,
         annotations,
         metadata: metadata_for_tool(name),
-        feature_note: None,
         handler,
     }
 }
@@ -129,18 +95,8 @@ where
     }
 }
 
-/// Profile-targeting documentation shown only to browsers that implement it.
-fn profile_note(text: &'static str) -> Option<FeatureNote> {
-    Some(FeatureNote {
-        feature: NativeFeature::ProfileTargeting,
-        text,
-    })
-}
-
 fn metadata_for_tool(name: &str) -> ToolMetadata {
     ToolMetadata {
-        // Both profile tools are hidden together on older natives: a saved selection cannot
-        // block ordinary work there (capture runs it unbound), so get/clear are not needed.
         requires: match name {
             "browser_target" | "browser_profiles" => Some(NativeFeature::ProfileTargeting),
             "credentials" => Some(NativeFeature::Credentials),
@@ -152,10 +108,7 @@ fn metadata_for_tool(name: &str) -> ToolMetadata {
             name,
             "credentials"
                 | "payment_cards"
-                | "tabs"
                 | "navigate"
-                | "snapshot"
-                | "diff"
                 | "act"
                 | "download"
                 | "upload"
@@ -165,7 +118,6 @@ fn metadata_for_tool(name: &str) -> ToolMetadata {
                 | "pdf"
                 | "wait"
                 | "evaluate_in_page"
-                | "setViewport"
         ),
     }
 }

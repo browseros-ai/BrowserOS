@@ -95,7 +95,7 @@ mod tests {
     use super::*;
     use crate::{
         api::mcp::test_support,
-        config::{Behavior, ServerMode, TabGrouping},
+        config::{Behavior, TabGrouping},
         services::neo::{Effects, TaskTouch},
     };
     use rmcp::model::CallToolResult;
@@ -107,7 +107,6 @@ mod tests {
         let call = test_support::tool_call_with_behavior(
             "run",
             json!({}),
-            ServerMode::Desktop,
             Behavior {
                 tab_grouping: grouping,
                 ..Behavior::default()

@@ -4,42 +4,10 @@
 //! lets the reporter decide, so there is one place to read to know what can leave.
 
 use crate::{
-    AppState,
-    api::mcp::dispatch::{ToolObserverContext, bounded_error_text, dispatch_error_text},
-    clock::now_epoch_ms,
-    services::neo::RunStatus,
+    AppState, api::mcp::dispatch::bounded_error_text, clock::now_epoch_ms, services::neo::RunStatus,
 };
-use futures_util::future::BoxFuture;
 use rmcp::model::CallToolResult;
 use serde_json::Value;
-
-/// The only tool this reports on. `evaluate_in_page` shares the sandbox and the scrubber but runs
-/// at a far lower error rate, and would draw down the same daily budget.
-const REPORTED_TOOL: &str = "run";
-
-pub fn apply(context: ToolObserverContext<'_>) -> BoxFuture<'_, anyhow::Result<()>> {
-    Box::pin(async move {
-        if context.call.tool().name != REPORTED_TOOL {
-            return Ok(());
-        }
-        if !context.result.is_error || context.cancelled {
-            return Ok(());
-        }
-
-        let state = &context.call.state;
-        // Cheap refusal before touching consent state or the database.
-        if !state.error_reporter.is_configured() {
-            return Ok(());
-        }
-
-        let Some(error) = dispatch_error_text(context.result) else {
-            return Ok(());
-        };
-
-        report(state, &context.call.raw_args, &error, context.duration_ms).await;
-        Ok(())
-    })
-}
 
 /// The SDK marks both refusals and uncaught exceptions as errors. Even a
 /// script-owned error can be a refusal, such as an unavailable method.

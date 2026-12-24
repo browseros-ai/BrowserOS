@@ -146,7 +146,12 @@ async fn payment_cards_mcp_live_acceptance() -> anyhow::Result<()> {
     );
     examples.push(filled);
     // The page now shows the number in a plain text field; a snapshot must not.
-    let snapshot = call(&ctx, "snapshot", json!({"page":page.0})).await?;
+    let snapshot = call(
+        &ctx,
+        "run",
+        json!({"code":format!("return (await browser.page({}).snapshot()).text",page.0)}),
+    )
+    .await?;
     assert!(serde_json::to_string(&snapshot.content)?.contains("•••• 1111"));
 
     let mastercard =

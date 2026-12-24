@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 #
 # The Neo SDK image (claw-sdk: one MCP tool, `run`, plus a host API) in Docker, from this checkout,
-# with the dev kit (devkit/; devkit/HOWTO.md walks through it). The default Neo image (claw-server,
-# production) has its own dev script in browser/docker/neo.
+# with the dev kit (see devkit/HOWTO.md). The older claw-server image, ghcr.io/browseros-ai/neo,
+# is retired.
 #
 #   ./dev.sh up              Build this checkout's SDK image (build.sh), start it, start the dev
 #                            kit's gateway, print URLs. Run it again after every change.

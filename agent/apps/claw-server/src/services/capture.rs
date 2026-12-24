@@ -1,25 +1,18 @@
-//! claw-server's door to the shared capture hub in `neo-screencast`.
-//!
-//! The hub, its streams and its CDP transport moved to the crate so claw-sdk can serve the same
-//! live views. What stays here is the one port only claw-server can answer: which tabs one of
-//! *its* sessions may show ([`LiveSessionTabs`], over the MCP session map, the audit and the
-//! cockpit's tab ranking). The re-exports keep the paths claw-server's routes and integration
-//! tests were written against (`services::capture::{CaptureHub, testing::…}`), so none of them
-//! changed when the hub moved out.
+//! [`LiveSessionTabs`] tells the shared `neo-screencast` hub which tabs a cockpit
+//! viewer may watch for each MCP session.
 
 use crate::{
     db::AuditLog,
-    error::{AppError, AppResult},
+    error::AppResult,
     ids::SessionId,
     services::{cockpit::SessionVisualService, sessions::Sessions},
 };
 use futures_util::future::BoxFuture;
-use neo_screencast::CaptureResult;
+use neo_screencast::{CaptureFailure, CaptureResult, SessionTabs};
 use std::sync::Arc;
 
 pub use neo_screencast::{
-    CaptureError, CaptureFailure, CaptureHub, CaptureTab, CaptureTransport, CdpPortTransport,
-    Frame, Frames, Quality, SessionTabs, SessionView, VideoChunks, Watch, Watcher, testing,
+    CaptureHub, CaptureTab, CdpPortTransport, Frame, Quality, SessionView, Watch, Watcher, testing,
 };
 
 /// Production `SessionTabs`: liveness from the in-memory session map, existence from the audit,
@@ -79,13 +72,5 @@ impl SessionTabs for LiveSessionTabs {
                 .await
                 .map_err(|error| CaptureFailure::new(error.to_string()))
         })
-    }
-}
-
-/// A hub failure reaches claw-server's handlers as the internal error it was before the move,
-/// with the same message, so `/v1` still answers a generic 500 and logs the cause.
-impl From<CaptureFailure> for AppError {
-    fn from(failure: CaptureFailure) -> Self {
-        Self::Internal(failure.message().to_string())
     }
 }

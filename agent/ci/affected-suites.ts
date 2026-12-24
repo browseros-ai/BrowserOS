@@ -161,13 +161,6 @@ export const SUITES: Record<string, SuiteConfig> = {
     needs_browser: true,
     needs_rust: true,
   },
-  'claw-mcp-hosted': {
-    suite: 'claw-mcp-hosted',
-    command: 'bun run test:claw-mcp-contract --surface=hosted',
-    junit_path: 'test-results/claw-mcp-hosted.xml',
-    needs_browser: true,
-    needs_rust: true,
-  },
   'sdk-desktop-fixtures': {
     suite: 'sdk-desktop-fixtures',
     command:
@@ -367,13 +360,9 @@ export function computeAffectedSuites(
     )
   )
     keys.add('sdk-desktop-fixtures')
-  // claw-server's tests check that every key the shipped behaviour file
-  // documents applies on this server.
-  if (changedFiles.includes('browser/docker/neo/neo.toml'))
+  // Check every documented setting even if Turbo reports no package changes.
+  if (changedFiles.includes(`${AGENT}apps/claw-server/examples/neo.toml`))
     keys.add('claw-server')
-
-  // The same contracts and Rust crates feed both deployments.
-  if (keys.has('claw-mcp')) keys.add('claw-mcp-hosted')
 
   return Object.keys(SUITES)
     .filter((key) => keys.has(key))

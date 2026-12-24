@@ -12,8 +12,7 @@
 //! session ends: Working/Between -> Finished (the page fades it)
 //! ```
 //!
-//! Taking over removes the overlay. In Playwright mode the help request holds the tab
-//! until hand-back. The catalog interrupts active calls and refuses the next write once.
+//! Taking over removes the overlay. A help request holds the tab until hand-back.
 //!
 //! The overlay itself keeps no server state alive: a beat every [`BEAT_EVERY`] keeps it drawn,
 //! re-draws it after the page navigates, and drains the events it queued in case a binding call
@@ -55,8 +54,6 @@ pub const HOLD_GRACE: Duration = Duration::from_secs(20);
 /// a navigated page goes without its overlay.
 pub const BEAT_EVERY: Duration = Duration::from_secs(2);
 const TICK: Duration = Duration::from_secs(1);
-/// A take over notice the agent never ran into is dropped after this.
-const NOTICE_MAX: Duration = Duration::from_secs(20 * 60);
 /// A call whose end never arrived (its future was dropped) stops holding the page after this.
 const WORKING_MAX: Duration = Duration::from_secs(2 * 60);
 /// The page reports a reach-in at most every 10s, through the binding and again in its queue.
@@ -118,22 +115,19 @@ pub fn person_control_message() -> String {
     CoreError::PersonControl.to_string()
 }
 
-/// What an action the person interrupted returns.
+/// The old interruption text remains a regression case for Pursue after dispatch.
+#[cfg(test)]
 pub const INTERRUPTED_MESSAGE: &str = "Interrupted: the person took over this page and is using it. Stop and check with the user before you act on it again.";
 
 pub struct PageHoldService {
     /// The server's rollout switch (`[pages] working_overlay`).
     switch: bool,
-    takeover: Option<TakeoverHook>,
+    takeover: TakeoverHook,
     agent_settings: Arc<AgentSettingsStore>,
     sessions: Arc<Sessions>,
     browser: Arc<BrowserService>,
     analytics: Arc<dyn AnalyticsSink>,
     holds: Mutex<HashMap<PageId, Hold>>,
-    interrupted: Mutex<HashSet<DispatchId>>,
-    /// Sessions that were working on a page the person took over and have not been told yet:
-    /// their next page-changing call there is refused once.
-    notices: Mutex<HashMap<(PageId, SessionId), Instant>>,
     /// CDP sessions the binding was added to, and their page, for routing binding calls.
     bindings: Mutex<HashMap<CdpSessionId, PageId>>,
     listening: Mutex<Weak<BrowserSession>>,
@@ -144,7 +138,7 @@ impl PageHoldService {
     #[must_use]
     pub fn new(
         switch: bool,
-        takeover: Option<TakeoverHook>,
+        takeover: TakeoverHook,
         agent_settings: Arc<AgentSettingsStore>,
         sessions: Arc<Sessions>,
         browser: Arc<BrowserService>,
@@ -158,8 +152,6 @@ impl PageHoldService {
             browser,
             analytics,
             holds: Mutex::new(HashMap::new()),
-            interrupted: Mutex::new(HashSet::new()),
-            notices: Mutex::new(HashMap::new()),
             bindings: Mutex::new(HashMap::new()),
             listening: Mutex::new(Weak::new()),
             started: Mutex::new(HashSet::new()),
@@ -193,25 +185,7 @@ impl PageHoldService {
         });
     }
 
-    /// The refusal for `session`'s first page-changing call on a page the person took over from
-    /// it. Later calls go ahead: by then the agent has stopped and the user has had their say.
-    pub async fn take_notice(&self, page: &PageId, session: &SessionId) -> Option<String> {
-        self.notices
-            .lock()
-            .await
-            .remove(&(page.clone(), session.clone()))
-            .filter(|at| at.elapsed() < NOTICE_MAX)
-            .map(|_| person_control_message())
-    }
-
-    /// True once for a call that was cancelled because the person took over its page.
-    pub async fn take_interrupted(&self, dispatch: &DispatchId) -> bool {
-        self.interrupted.lock().await.remove(dispatch)
-    }
-
-    /// Draws the overlay for an action neo is about to take on `page`. Refuses the first action
-    /// after the person took the page over, including a take over the page made locally a moment
-    /// ago.
+    /// Draw the shield and drain any takeover before the caller checks control.
     pub async fn begin_action(
         self: &Arc<Self>,
         browser: &Arc<BrowserSession>,
@@ -220,15 +194,12 @@ impl PageHoldService {
         dispatch: &DispatchId,
         label: String,
         rect: Option<Rect>,
-    ) -> Result<(), String> {
+    ) {
         if !self.enabled() {
-            return Ok(());
-        }
-        if let Some(refusal) = self.take_notice(&page, owner).await {
-            return Err(refusal);
+            return;
         }
         let Ok(page_session) = browser.pages.get_session(page.clone()).await else {
-            return Ok(());
+            return;
         };
         self.ensure_binding(
             browser,
@@ -242,9 +213,6 @@ impl PageHoldService {
             let hold = holds
                 .entry(page.clone())
                 .or_insert_with(|| Hold::new(owner));
-            if self.takeover.is_none() {
-                hold.owner = owner.clone();
-            }
             hold.phase = HoldPhase::Working;
             hold.label.clone_from(&label);
             hold.since = Instant::now();
@@ -266,18 +234,11 @@ impl PageHoldService {
         // A queued takeover belongs to the session that drew the previous
         // shield, even when a different session's write drains the event.
         self.handle_reply(&page, reply).await;
-        if self.takeover.is_some()
-            && let Some(hold) = self.holds.lock().await.get_mut(&page)
+        if let Some(hold) = self.holds.lock().await.get_mut(&page)
             && hold.in_flight.contains_key(dispatch)
         {
             hold.owner = owner.clone();
         }
-        // The page answered with a take over the server had not heard yet, which interrupted
-        // this very call.
-        if self.interrupted.lock().await.remove(dispatch) {
-            return Err(person_control_message());
-        }
-        Ok(())
     }
 
     /// Moves a page to "between actions" once no call is acting on it.
@@ -369,10 +330,6 @@ impl PageHoldService {
             });
             finished
         };
-        self.notices
-            .lock()
-            .await
-            .retain(|(_, session), _| session != owner);
         self.started
             .lock()
             .await
@@ -403,7 +360,6 @@ impl PageHoldService {
                 .drain()
                 .map(|(page, _)| page)
                 .collect();
-            self.notices.lock().await.clear();
             for page in drained {
                 if let Some(session) = self.page_session(&page).await {
                     overlay::dispose(&session).await;
@@ -411,10 +367,6 @@ impl PageHoldService {
             }
             return;
         }
-        self.notices
-            .lock()
-            .await
-            .retain(|_, at| at.elapsed() < NOTICE_MAX);
         let now = Instant::now();
         let mut expired = Vec::new();
         let mut due = Vec::new();
@@ -509,21 +461,16 @@ impl PageHoldService {
         }
     }
 
-    /// The page has already removed its overlay. Ends the hold, interrupts the calls acting on the
-    /// page, and leaves a notice for the sessions that had none in flight.
+    /// Hand control to the SDK after the page removes its overlay.
     async fn take_over(&self, page: &PageId, via: Via) {
         let Some(hold) = self.holds.lock().await.remove(page) else {
             return;
         };
-        if let Some(takeover) = &self.takeover {
-            if let Some(owner) = self.sessions.lookup(&hold.owner).await
-                && let Some(browser) = self.browser.session().await
-                && let Some(info) = browser.pages.get_info(page.clone()).await
-            {
-                takeover(owner, info).await;
-            }
-        } else {
-            self.interrupt_catalog(page, &hold).await;
+        if let Some(owner) = self.sessions.lookup(&hold.owner).await
+            && let Some(browser) = self.browser.session().await
+            && let Some(info) = browser.pages.get_info(page.clone()).await
+        {
+            (self.takeover)(owner, info).await;
         }
         let via = match via {
             Via::Button => "button",
@@ -531,31 +478,6 @@ impl PageHoldService {
         };
         self.capture(events::PAGE_TAKEN_OVER, &hold.owner, json!({ "via": via }))
             .await;
-    }
-
-    async fn interrupt_catalog(&self, page: &PageId, hold: &Hold) {
-        // An interrupted call tells its own session.
-        if !hold
-            .in_flight
-            .values()
-            .any(|session| session == &hold.owner)
-        {
-            self.notices
-                .lock()
-                .await
-                .insert((page.clone(), hold.owner.clone()), Instant::now());
-        }
-        if !hold.in_flight.is_empty() {
-            self.interrupted
-                .lock()
-                .await
-                .extend(hold.in_flight.keys().cloned());
-            for (dispatch, session) in &hold.in_flight {
-                if let Some(session) = self.sessions.lookup(session).await {
-                    session.interrupt_dispatch(dispatch).await;
-                }
-            }
-        }
     }
 
     async fn report_started(&self, owner: &SessionId, page: &PageId) {

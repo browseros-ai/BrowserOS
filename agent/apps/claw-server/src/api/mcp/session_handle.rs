@@ -37,16 +37,7 @@ const FIELD: &str = "session";
 /// `_meta` key the handle is returned under, namespaced by owner per the MCP `_meta`
 /// convention. For clients that read it programmatically; models never see `_meta`.
 const META_KEY: &str = "com.browseros.neo/session";
-// Scoped to the path that actually emits it. The handle rides only on connections
-// without a transport session id; the other path withholds it and ignores one that
-// is presented, so promising it to every client pointed those agents at a control
-// they do not have and away from the tab group id, which is the signal that works
-// for them. Naming the alternative here matters because this text is read at the
-// moment an agent is deciding how to keep continuity.
-pub const SESSION_ARG_DESCRIPTION: &str = "Opaque logical task handle, including its browser_target binding. You receive one only if your client connects without its own transport session id: the server returns it in every tool result's `_meta` under `com.browseros.neo/session`, in result text, and as `session` in structured results. Pass it as `session` on later calls; natural successors retain the task's latest target even across server restart. If you never see one, your continuity across a remade connection is your tab group id instead: pass a known groupId on tabs action=\"new\" to recover its task binding before creation. Existing tabs keep their actual ownership. Omit session on the first call or to start a separate task after Stop; a stopped handle stays stopped. Stale browser targets require explicit browser_target reselection or clear.";
-/// The sentence of [`SESSION_ARG_DESCRIPTION`] that promises the server's own tab group.
-/// `tab_grouping` rewrites it under explicit grouping.
-pub(super) const SESSION_GROUP_CONTINUITY: &str = "If you never see one, your continuity across a remade connection is your tab group id instead: pass a known groupId on tabs action=\"new\" to recover its task binding before creation. Existing tabs keep their actual ownership. ";
+const SESSION_ARG_DESCRIPTION: &str = "Opaque logical task handle. When a client has no transport session, the server returns it in every result. Pass it as session on later calls to keep the same SDK task. Find its pages with context.pages() and page.taskId. Omit it on the first call or to start a separate task after Stop; a stopped handle stays stopped.";
 const OUTPUT_DESCRIPTION: &str =
     "This browser session's handle. Pass it as the `session` argument on every following call.";
 
@@ -62,18 +53,6 @@ pub(super) fn offer(mut tool: Tool) -> Tool {
     tool.output_schema = tool
         .output_schema
         .map(|output| Arc::new(with_property(output.as_ref().clone(), OUTPUT_DESCRIPTION)));
-    tool
-}
-
-/// Uses the same wire handle with the active tool family's continuity instructions.
-pub(super) fn offer_described(tool: Tool, description: &str) -> Tool {
-    let mut tool = offer(tool);
-    if let Some(session) = Arc::make_mut(&mut tool.input_schema)
-        .get_mut("properties")
-        .and_then(|properties| properties.get_mut(FIELD))
-    {
-        session["description"] = json!(description);
-    }
     tool
 }
 
@@ -256,22 +235,8 @@ mod tests {
         assert_eq!(schema["properties"]["code"]["type"], "string");
         assert!(schema.get("required").is_none());
         assert!(offered.output_schema.is_none());
-        // The promise has to stay conditional and has to keep naming the fallback:
-        // an unconditional version of this text is what sent a legacy client after
-        // a handle it never receives.
-        assert!(
-            SESSION_ARG_DESCRIPTION.contains("only if your client connects without"),
-            "the handle must not be promised unconditionally"
-        );
-        assert!(
-            SESSION_ARG_DESCRIPTION.contains("your tab group id instead"),
-            "a client that gets no handle must be told what to use"
-        );
-        assert!(
-            !SESSION_ARG_DESCRIPTION.contains("and its tab ownership"),
-            "tab ownership continuity comes from the group id, not this handle"
-        );
-        assert!(SESSION_ARG_DESCRIPTION.contains(SESSION_GROUP_CONTINUITY));
+        assert!(SESSION_ARG_DESCRIPTION.contains("When a client has no transport session"));
+        assert!(SESSION_ARG_DESCRIPTION.contains("context.pages() and page.taskId"));
     }
 
     #[test]

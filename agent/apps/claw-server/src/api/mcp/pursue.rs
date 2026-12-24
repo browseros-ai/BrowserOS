@@ -153,7 +153,7 @@ impl PageDriver {
     /// One tool call, with tokens whose lifetimes are its own.
     ///
     /// The three token slots are not interchangeable, and passing one token into
-    /// all three is a run-ending bug rather than a tidy shortcut. `dispatch_tool_call`
+    /// all three is a run-ending bug rather than a tidy shortcut. `dispatch_with_stage`
     /// ends every call by cancelling both the dispatch token and the call token,
     /// so a loop that hands over its own long-lived token gets that token
     /// cancelled by its first action and reports itself finished before its
@@ -165,10 +165,8 @@ impl PageDriver {
     /// needs, and cancelling a child leaves the parent alone, which is what the
     /// loop needs.
     fn call_to(&self, tool: &ToolDef, args: Value) -> ToolCall {
-        // Dispatch takes an indexed set. Give it only the selected handler.
         ToolCall::new(
-            Arc::new(vec![tool.clone()]),
-            0,
+            tool.clone(),
             args,
             self.session_id.clone(),
             Some(self.identity.clone()),

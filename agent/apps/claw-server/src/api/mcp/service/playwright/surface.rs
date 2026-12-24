@@ -2,7 +2,7 @@
 
 use super::coverage;
 
-fn removed_tools() -> impl Iterator<Item = &'static str> {
+pub(in crate::api::mcp::service) fn removed_tools() -> impl Iterator<Item = &'static str> {
     coverage::tools()
         .filter(|name| *name != "run")
         .chain(["setViewport"])

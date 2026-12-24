@@ -24,11 +24,10 @@ const FILE: &str = "target-bindings.json";
 struct Records {
     tasks: BTreeMap<SessionId, Record>,
     aliases: BTreeMap<SessionId, SessionId>,
-    /// A group is an existing task-correlation handle on legacy transports.
+    /// The canonical task that owns each tab group, shared by its session aliases.
     groups: BTreeMap<String, SessionId>,
     /// Reserved before a session is published, including tasks that never select a target.
-    /// Keep these separate from `tasks`: a reservation must not establish target intent or
-    /// prevent a legacy reconnect from adopting its existing tab group's task.
+    /// A reservation alone must not establish target intent.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     reserved_handles: BTreeSet<SessionId>,
 }
@@ -312,44 +311,6 @@ impl TargetBindings {
             .get(group)
             .is_some_and(|owner| owner == records.canonical(session))
     }
-
-    /// Resolve the legacy group correlation before capture or tab creation. A caller
-    /// that already chose a different task must explicitly reselect rather than borrow
-    /// an old group's targeting as an accidental side effect of browser mutation.
-    pub(crate) async fn correlate_group(&self, session: &SessionId, group: &str) -> AppResult<()> {
-        let mut records = self.records.lock().await;
-        let Some(canonical) = records.groups.get(group).cloned() else {
-            return Ok(());
-        };
-        let source = records.tasks.get(&canonical).ok_or_else(|| {
-            AppError::Internal("target_reselect_required: group task identity is missing".into())
-        })?;
-        if records.record(session).is_some() {
-            if records.canonical(session) == &canonical {
-                source.require_live()?;
-                return Ok(());
-            }
-            if let Some(current) = records.record(session)
-                && current.revision > 0
-            {
-                // Explicit set/clear selected this task's routing already. It may
-                // borrow a group without adopting that group's task or its ownership.
-                current.require_live()?;
-                return Ok(());
-            }
-            return Err(AppError::Internal("target_reselect_required: group belongs to another task; select its profile explicitly".into()));
-        }
-        source.require_live()?;
-        let mut next = records.clone();
-        next.aliases.insert(session.clone(), canonical.clone());
-        if let Some(record) = next.tasks.get_mut(&canonical) {
-            record.current_session = session.clone();
-            record.updated_at_ms = crate::clock::now_epoch_ms();
-        }
-        self.store.write_json(FILE, &next).await?;
-        *records = next;
-        Ok(())
-    }
 }
 
 /// MCP management adapter pinned to the admitted logical task, not its transport.
@@ -433,19 +394,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reserving_a_handle_does_not_block_legacy_group_recovery() -> anyhow::Result<()> {
+    async fn reserving_a_handle_does_not_establish_target_intent() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let targets = TargetBindings::load(JsonStore::new(dir.path().to_path_buf())).await?;
         let original = SessionId::new("old-transport");
-        let selected = targets.set(&original, intent("eng")).await?;
+        targets.set(&original, intent("eng")).await?;
         targets.remember_group(&original, "G1").await?;
         let reconnect = SessionId::new("00000001");
         assert!(targets.reserve_handle(&reconnect).await?);
         assert!(targets.current_session(&reconnect).await.is_none());
 
-        targets.correlate_group(&reconnect, "G1").await?;
-        assert_eq!(targets.get(&reconnect).await, Some(selected));
-        assert_eq!(targets.canonical_task(&reconnect).await, original);
+        assert_eq!(targets.get(&reconnect).await, None);
+        assert!(!targets.owns_group(&reconnect, "G1").await);
+        assert!(targets.owns_group(&original, "G1").await);
         Ok(())
     }
 
@@ -470,42 +431,6 @@ mod tests {
             name: id.into(),
             window: None,
         }
-    }
-
-    #[tokio::test]
-    async fn retained_group_correlation_recovers_intent_before_mutation_or_requires_selection()
-    -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let store = JsonStore::new(dir.path().to_path_buf());
-        let bindings = TargetBindings::load(store.clone()).await?;
-        let old = SessionId::new("old");
-        let first = bindings.set(&old, intent("eng")).await?;
-        bindings.remember_group(&old, "G1").await?;
-        bindings.sweep(i64::MAX).await?;
-        drop(bindings);
-        let restarted = TargetBindings::load(store).await?;
-        let reconnect = SessionId::new("reconnect");
-        restarted.correlate_group(&reconnect, "G1").await?;
-        assert_eq!(restarted.get(&reconnect).await, Some(first));
-        let unrelated = SessionId::new("unrelated");
-        assert_eq!(restarted.binding_for_execution(&unrelated).await?, None);
-        // A previously adopted different unbound task is ambiguous, not a licence
-        // to silently lose the targeted group's intent. Explicit selection recovers.
-        let ambiguous = SessionId::new("ambiguous");
-        restarted.inherit(&unrelated, &ambiguous).await?;
-        let error = restarted
-            .correlate_group(&ambiguous, "G1")
-            .await
-            .err()
-            .ok_or_else(|| anyhow::anyhow!("ambiguous task adopted a group"))?;
-        assert!(error.to_string().contains("target_reselect_required"));
-        restarted.set(&ambiguous, intent("eng")).await?;
-        restarted.correlate_group(&ambiguous, "G1").await?;
-        assert!(
-            !restarted.owns_group(&ambiguous, "G1").await,
-            "explicit selection permits borrowing without ownership transfer"
-        );
-        Ok(())
     }
 
     #[tokio::test]
@@ -576,25 +501,17 @@ mod tests {
         assert_eq!(retained.get(&old).await, Some(latest.clone()));
         assert_eq!(retained.get(&new).await, Some(latest.clone()));
         assert_eq!(retained.current_session(&old).await, Some(new.clone()));
-        let reconnect = SessionId::new("reconnect");
-        retained.correlate_group(&reconnect, "G1").await?;
-        assert_eq!(retained.get(&reconnect).await, Some(latest));
+        assert!(retained.owns_group(&old, "G1").await);
+        assert!(retained.owns_group(&new, "G1").await);
         retained.forget(&new).await?;
         assert_eq!(retained.sweep(i64::MAX).await?, 0);
         drop(retained);
         let restarted = TargetBindings::load(store).await?;
         assert!(restarted.is_stopped(&old).await);
         assert!(restarted.is_stopped(&new).await);
-        assert!(restarted.is_stopped(&reconnect).await);
         assert!(
             restarted
                 .inherit(&old, &SessionId::new("third"))
-                .await
-                .is_err()
-        );
-        assert!(
-            restarted
-                .correlate_group(&SessionId::new("fourth"), "G1")
                 .await
                 .is_err()
         );

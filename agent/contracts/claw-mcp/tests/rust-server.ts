@@ -7,7 +7,7 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { findFreePort } from './browser'
+import { type BrowserProtocol, browserProtocol, findFreePort } from './browser'
 
 const MONOREPO_ROOT = resolve(import.meta.dir, '../../..')
 const HEALTH_ATTEMPTS = 150
@@ -18,8 +18,6 @@ const LOG_TAIL_LINES = 40
 export interface ContractServer {
   logTail(): string
   baseUrl: string
-  /** Where this server writes spill files: `<dir>/tool-output/`. */
-  toolOutputDir: string
   /** Sandboxed home — downloads and other per-user paths live under it. */
   homeDir: string
   stop(): Promise<void>
@@ -137,16 +135,11 @@ async function startServer(
   cdpPort: number,
   tmpPrefix: string,
   env: NodeJS.ProcessEnv = {},
-  behavior?: string,
 ): Promise<ContractServer> {
   const root = await mkdtemp(join(tmpdir(), tmpPrefix))
   const serverPort = await findFreePort()
   const sidecar = await writeSidecar(root, serverPort, cdpPort)
   const serverEnv = { ...(await sandboxEnv(root)), ...env }
-  if (behavior) {
-    serverEnv.BROWSERCLAW_CONFIG_FILE = join(root, 'neo.toml')
-    await writeFile(serverEnv.BROWSERCLAW_CONFIG_FILE, behavior)
-  }
   const child = Bun.spawn({
     cmd: [...cmd, '--config', sidecar],
     cwd: MONOREPO_ROOT,
@@ -165,7 +158,6 @@ async function startServer(
   return {
     baseUrl,
     logTail: spawned.logTail,
-    toolOutputDir: join(root, 'browseros', 'tool-output'),
     homeDir: join(root, 'home'),
     stop: () => stopServer(spawned, root),
   }
@@ -187,7 +179,7 @@ const PURSUE_BINARY = join(DEBUG_DIR, 'examples/contract_pursue')
  * `run.ts` pre-builds the debug binary so test timeouts never absorb a cold
  * Cargo build.
  */
-export function buildRustServer(withPursue = false): void {
+export function buildRustServer(): void {
   const build = Bun.spawnSync({
     cmd: [
       'cargo',
@@ -197,7 +189,8 @@ export function buildRustServer(withPursue = false): void {
       'claw-server',
       '--bin',
       'browseros-claw-server-rs',
-      ...(withPursue ? ['--example', 'contract_pursue'] : []),
+      '--example',
+      'contract_pursue',
     ],
     cwd: MONOREPO_ROOT,
     stdout: 'inherit',
@@ -217,18 +210,29 @@ export function decisionsPort(env: NodeJS.ProcessEnv): number | undefined {
   return Number(port)
 }
 
+// The sidecar has no version. Pursue must resolve profile IDs on newer browsers,
+// while older ones need the single-profile path to open a page at all.
+export function pursueNativeVersion(protocol: BrowserProtocol) {
+  const browser = protocol.domains.find(({ domain }) => domain === 'Browser')
+  return browser?.commands?.some(({ name }) => name === 'getProfiles')
+    ? '0.51.1.3'
+    : undefined
+}
+
 export async function startPursueServer(cdpPort: number, workerPort: number) {
-  if (!(await Bun.file(PURSUE_BINARY).exists())) buildRustServer(true)
+  if (!(await Bun.file(PURSUE_BINARY).exists())) buildRustServer()
+  const protocol = await browserProtocol(cdpPort)
   return startServer(
     [PURSUE_BINARY, '--worker-port', String(workerPort)],
     cdpPort,
     'claw-mcp-pursue-',
+    { CLAW_NATIVE_BROWSEROS_VERSION: pursueNativeVersion(protocol) },
   )
 }
 
 export async function startRustServer(
   cdpPort: number,
-  options: { env?: NodeJS.ProcessEnv; behavior?: string } = {},
+  options: { env?: NodeJS.ProcessEnv } = {},
 ): Promise<ContractServer> {
   if (!(await Bun.file(RUST_BINARY).exists())) {
     buildRustServer()
@@ -238,6 +242,5 @@ export async function startRustServer(
     cdpPort,
     'claw-mcp-rust-',
     options.env,
-    options.behavior,
   )
 }
