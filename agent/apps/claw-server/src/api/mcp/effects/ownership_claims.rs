@@ -248,7 +248,7 @@ mod tests {
             BrowserSession::new(PageListConnection::new(), BrowserSessionHooks::default());
         assert_eq!(browser.pages.list().await?.len(), 1);
         let mut new_call =
-            crate::api::mcp::test_support::hosted_tool_call("tabs", json!({ "action": "new" }))
+            crate::api::mcp::test_support::pipeline_call("tabs", json!({ "action": "new" }))
                 .await?;
         new_call.browser_session = Some(browser.clone());
         new_call.started_at_ms = 123;
@@ -267,7 +267,7 @@ mod tests {
         assert_eq!(claim.session_id, "s1");
         assert_eq!(claim.claimed_at, 123);
 
-        let mut close_call = crate::api::mcp::test_support::hosted_tool_call(
+        let mut close_call = crate::api::mcp::test_support::pipeline_call(
             "tabs",
             json!({ "action": "close", "page": 1 }),
         )
@@ -312,7 +312,7 @@ mod tests {
 
     #[tokio::test]
     async fn close_page_removes_owned_page() -> anyhow::Result<()> {
-        let call = crate::api::mcp::test_support::hosted_tool_call(
+        let call = crate::api::mcp::test_support::pipeline_call(
             "tabs",
             json!({ "action": "close", "page": 9 }),
         )
@@ -341,7 +341,7 @@ mod tests {
         let browser =
             BrowserSession::new(PageListConnection::new(), BrowserSessionHooks::default());
         assert_eq!(browser.pages.list().await?.len(), 1);
-        let mut call = crate::api::mcp::test_support::hosted_tool_call(
+        let mut call = crate::api::mcp::test_support::pipeline_call(
             "tabs",
             json!({ "action": "close", "page": 1 }),
         )

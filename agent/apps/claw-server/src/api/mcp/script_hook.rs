@@ -461,7 +461,7 @@ mod page_work_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::mcp::test_support::{grouped_hosted_tool_call, hosted_tool_call};
+    use crate::api::mcp::test_support::{grouped_pipeline_call, hosted_tool_call, pipeline_call};
     use crate::db::audit_log::ListDispatchesQuery;
     use crate::ids::ConvoId;
     use browseros_cdp::{CdpError, CdpEvent, SessionId as CdpSessionId, TargetedEvents};
@@ -526,7 +526,7 @@ mod tests {
         let native = ProfileConnection::new();
         let browser = BrowserSession::new(native.clone(), BrowserSessionHooks::default());
         browser.pages.list().await?;
-        let mut call = grouped_hosted_tool_call("run", json!({"code":"return 1"})).await?;
+        let mut call = grouped_pipeline_call("run", json!({"code":"return 1"})).await?;
         call.browser_session = Some(browser.clone());
         call.view = Some(if bound {
             BrowserView::capture(
@@ -724,7 +724,7 @@ mod tests {
     async fn on_page_created_opens_the_session_tab_window_for_replay() -> anyhow::Result<()> {
         let browser = BrowserSession::new(OnePageConnection::new(), BrowserSessionHooks::default());
         assert_eq!(browser.pages.list().await?.len(), 1);
-        let mut call = hosted_tool_call("run", json!({ "code": "return 1" })).await?;
+        let mut call = pipeline_call("run", json!({ "code": "return 1" })).await?;
         call.browser_session = Some(browser);
         call.started_at_ms = 123;
         let hook = ScriptInnerCallHook::new(call.clone());
@@ -754,7 +754,7 @@ mod tests {
     /// refusal made the user's own tabs unusable from a script, and orphaned a
     /// script's own pages whenever a session handle went missing.
     async fn authorize_never_refuses_on_ownership() -> anyhow::Result<()> {
-        let call = hosted_tool_call("run", json!({ "code": "return 1" })).await?;
+        let call = pipeline_call("run", json!({ "code": "return 1" })).await?;
         let hook = hook_for(&call);
 
         // Another conversation's page: allowed.
@@ -790,7 +790,7 @@ mod tests {
     /// no signal at all that it worked in somebody else's tab.
     #[tokio::test]
     async fn authorize_records_pages_that_belong_to_someone_else() -> anyhow::Result<()> {
-        let call = hosted_tool_call("run", json!({ "code": "return 1" })).await?;
+        let call = pipeline_call("run", json!({ "code": "return 1" })).await?;
         let mine = call
             .identity
             .as_ref()
@@ -830,7 +830,7 @@ mod tests {
 
     #[tokio::test]
     async fn annotate_pages_tags_pageid_keyed_pages_into_ownership_buckets() -> anyhow::Result<()> {
-        let call = hosted_tool_call("run", json!({ "code": "return 1" })).await?;
+        let call = pipeline_call("run", json!({ "code": "return 1" })).await?;
         let mine = call
             .identity
             .as_ref()
@@ -876,7 +876,7 @@ mod tests {
 
     #[tokio::test]
     async fn on_page_created_claims_the_page_for_the_agent() -> anyhow::Result<()> {
-        let call = hosted_tool_call("run", json!({ "code": "return 1" })).await?;
+        let call = pipeline_call("run", json!({ "code": "return 1" })).await?;
         let mine = call
             .identity
             .as_ref()
@@ -900,7 +900,7 @@ mod tests {
     async fn record_reports_tab_activity_so_the_session_shows_progress() -> anyhow::Result<()> {
         let browser = BrowserSession::new(OnePageConnection::new(), BrowserSessionHooks::default());
         assert_eq!(browser.pages.list().await?.len(), 1);
-        let mut call = hosted_tool_call("run", json!({ "code": "return 1" })).await?;
+        let mut call = pipeline_call("run", json!({ "code": "return 1" })).await?;
         call.browser_session = Some(browser);
         let hook = ScriptInnerCallHook::new(call.clone());
 
@@ -945,10 +945,10 @@ mod tests {
             dispatch::{ToolObserver, ToolObserverContext},
             observers::audit,
         };
-        let call = hosted_tool_call("run", json!({ "code": "return 1" })).await?;
+        let call = pipeline_call("run", json!({ "code": "return 1" })).await?;
         let hook = hook_for(&call);
-        // Hosted has profile choice on every plan. Supply the refusal at the hook boundary
-        // to check that it propagates to both rows independently of the plan gate.
+        // Supply the refusal at the hook boundary to check that it propagates to both rows
+        // independently of the plan gate.
         hook.record(InnerCallRecord {
             method: "tool:browser_profiles",
             page: None,
@@ -995,7 +995,7 @@ mod tests {
 
     #[tokio::test]
     async fn record_writes_child_row_linked_to_parent() -> anyhow::Result<()> {
-        let call = hosted_tool_call("run", json!({ "code": "return 1" })).await?;
+        let call = pipeline_call("run", json!({ "code": "return 1" })).await?;
         let hook = hook_for(&call);
 
         hook.record(InnerCallRecord {
@@ -1042,7 +1042,7 @@ mod tests {
 
     #[tokio::test]
     async fn save_helper_writes_provenance_and_lists_and_reads_back() -> anyhow::Result<()> {
-        let call = hosted_tool_call("run", json!({ "code": "return 1" })).await?;
+        let call = pipeline_call("run", json!({ "code": "return 1" })).await?;
         let hook = hook_for(&call);
         hook.save_helper("linkedin.com", "greet", "async (browser, page) => 1")
             .await

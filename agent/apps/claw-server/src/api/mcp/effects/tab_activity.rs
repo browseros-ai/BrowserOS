@@ -70,8 +70,7 @@ mod tests {
     #[tokio::test]
     async fn error_result_does_not_record_activity() -> anyhow::Result<()> {
         let call =
-            crate::api::mcp::test_support::hosted_tool_call("navigate", json!({ "page": 1 }))
-                .await?;
+            crate::api::mcp::test_support::pipeline_call("navigate", json!({ "page": 1 })).await?;
         let result = ToolResult::error("failed");
         apply(ToolEffectContext {
             call: &call,
@@ -93,8 +92,7 @@ mod tests {
     #[tokio::test]
     async fn successful_dispatch_records_the_starting_target_incarnation() -> anyhow::Result<()> {
         let mut call =
-            crate::api::mcp::test_support::hosted_tool_call("navigate", json!({ "page": 1 }))
-                .await?;
+            crate::api::mcp::test_support::pipeline_call("navigate", json!({ "page": 1 })).await?;
         call.page_snapshot = Some(page_info("target-old"));
         let result = ToolResult::text("navigated", None);
 
@@ -117,7 +115,7 @@ mod tests {
 
     #[tokio::test]
     async fn close_dispatch_does_not_restore_removed_activity() -> anyhow::Result<()> {
-        let mut call = crate::api::mcp::test_support::hosted_tool_call(
+        let mut call = crate::api::mcp::test_support::pipeline_call(
             "tabs",
             json!({ "action": "close", "page": 1 }),
         )
