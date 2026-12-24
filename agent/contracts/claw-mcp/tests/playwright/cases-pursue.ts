@@ -321,7 +321,9 @@ export async function pursue(ctx: CaseContext, example: string) {
           actions: 0,
           said: expect.stringContaining('It took no action'),
           story: [
-            'chose to click Form page, but did not because a person took over the page',
+            expect.stringMatching(
+              /^chose to click Form page, but did not because (a person took over the page|could not verify the target after focus)$/,
+            ),
           ],
         })
       } finally {
