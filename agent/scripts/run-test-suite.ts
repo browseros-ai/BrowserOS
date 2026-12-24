@@ -66,7 +66,7 @@ const testSuites = {
         'contracts/claw-mcp/tests/playwright/saved.test.ts',
         'contracts/claw-mcp/tests/playwright/skill-takeover.test.ts',
         'contracts/claw-mcp/tests/pursue-shop.test.ts',
-        'contracts/claw-mcp/tests/surface.test.ts',
+        'contracts/claw-mcp/tests/run.test.ts',
         'contracts/claw-mcp/tests/ultrafast-shop.test.ts',
         'contracts/claw-mcp/tests/write-parity.test.ts',
       ],

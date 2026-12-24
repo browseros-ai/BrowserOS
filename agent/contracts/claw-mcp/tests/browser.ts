@@ -28,7 +28,7 @@ export function isSuiteEnabled(): boolean {
   return Boolean(process.env.BROWSEROS_BINARY)
 }
 
-export function browserBinary(): string {
+function browserBinary(): string {
   const binary = process.env.BROWSEROS_BINARY
   if (!binary) {
     throw new Error(
@@ -54,7 +54,7 @@ export async function findFreePort(): Promise<number> {
   })
 }
 
-export async function isBrowserRunning(cdpPort: number): Promise<boolean> {
+async function isBrowserRunning(cdpPort: number): Promise<boolean> {
   try {
     const response = await fetch(`http://127.0.0.1:${cdpPort}/json/version`, {
       signal: AbortSignal.timeout(1_000),
@@ -76,7 +76,7 @@ function launchArgs(
     '--no-default-browser-check',
     '--use-mock-keychain',
     '--show-component-extension-options',
-    // The contract must work without bundled extensions, as hosted Neo does.
+    // Keep bundled extensions out of the contract profile.
     '--disable-browseros-extensions',
     '--browseros-dock-icon=dev',
     '--enable-logging=stderr',
@@ -98,9 +98,9 @@ function launchArgs(
 }
 
 /**
- * Both the catalog download tool and Playwright use the browser's configured
- * destination. Chromium does not derive it from HOME on every platform, so set
- * the preference to keep even the initial download inside the private profile.
+ * Playwright uses the browser's configured download destination. Chromium
+ * does not derive it from HOME on every platform, so set the preference to keep
+ * even the initial download inside the private profile.
  */
 async function seedDownloadDirectory(userDataDir: string): Promise<void> {
   const downloadDir = join(userDataDir, 'Downloads')
