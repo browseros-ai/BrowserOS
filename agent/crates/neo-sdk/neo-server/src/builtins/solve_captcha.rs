@@ -227,6 +227,11 @@ fn attempted(outcome: &SolveOutcome) -> bool {
         | SolveReason::TokenAccepted
         | SolveReason::AwaitingSubmit
         | SolveReason::AcceptanceUnconfirmed
+        | SolveReason::WidgetGoneBeforeRequest
+        | SolveReason::WidgetGoneBeforeApply
+        | SolveReason::NoResponseField
+        | SolveReason::TokenLeftForm
+        | SolveReason::CallbackNotRun
         | SolveReason::TilesExhausted
         | SolveReason::ChallengeNotPassed
         | SolveReason::DeadlineExceeded => true,
@@ -326,6 +331,10 @@ const fn family_name(kind: Option<CaptchaKind>) -> &'static str {
 }
 
 /// Factual summary of what Neo did for `reason`, naming the family from `kind`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one arm per solve reason: the sentence the model reads"
+)]
 fn what_neo_did(
     reason: SolveReason,
     kind: Option<CaptchaKind>,
@@ -349,6 +358,11 @@ fn what_neo_did(
         SolveReason::ChallengeNotPassed
         | SolveReason::TilesExhausted
         | SolveReason::AcceptanceUnconfirmed
+        | SolveReason::WidgetGoneBeforeRequest
+        | SolveReason::WidgetGoneBeforeApply
+        | SolveReason::NoResponseField
+        | SolveReason::TokenLeftForm
+        | SolveReason::CallbackNotRun
         | SolveReason::DeadlineExceeded
             if work == SolverWork::StoppedEarly =>
         {
@@ -392,7 +406,12 @@ fn what_neo_did(
         SolveReason::ScanIncomplete => {
             "Neo could not fully scan the page and attempted nothing".to_owned()
         }
-        SolveReason::AcceptanceUnconfirmed => {
+        SolveReason::AcceptanceUnconfirmed
+        | SolveReason::WidgetGoneBeforeRequest
+        | SolveReason::WidgetGoneBeforeApply
+        | SolveReason::NoResponseField
+        | SolveReason::TokenLeftForm
+        | SolveReason::CallbackNotRun => {
             format!("Neo attempted {article} {label} solve and could not confirm the result")
         }
         SolveReason::ProviderError => {
@@ -449,7 +468,7 @@ mod tests {
         message_for, solve_value,
     };
 
-    const REASONS: [SolveReason; 22] = [
+    const REASONS: [SolveReason; 27] = [
         SolveReason::AutoPassed,
         SolveReason::CheckboxPassed,
         SolveReason::TilesAccepted,
@@ -461,6 +480,11 @@ mod tests {
         SolveReason::UnsupportedType,
         SolveReason::ScanIncomplete,
         SolveReason::AcceptanceUnconfirmed,
+        SolveReason::WidgetGoneBeforeRequest,
+        SolveReason::WidgetGoneBeforeApply,
+        SolveReason::NoResponseField,
+        SolveReason::TokenLeftForm,
+        SolveReason::CallbackNotRun,
         SolveReason::ProviderError,
         SolveReason::BrowserError,
         SolveReason::DeadlineExceeded,
@@ -676,6 +700,11 @@ mod tests {
             SolveReason::TokenAccepted,
             SolveReason::AwaitingSubmit,
             SolveReason::AcceptanceUnconfirmed,
+            SolveReason::WidgetGoneBeforeRequest,
+            SolveReason::WidgetGoneBeforeApply,
+            SolveReason::NoResponseField,
+            SolveReason::TokenLeftForm,
+            SolveReason::CallbackNotRun,
             SolveReason::TilesExhausted,
             SolveReason::ChallengeNotPassed,
             SolveReason::DeadlineExceeded,

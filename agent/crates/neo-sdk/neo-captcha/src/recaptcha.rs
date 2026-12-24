@@ -749,7 +749,7 @@ impl<P: CaptchaPage, B: CaptchaBackend> Flow<'_, '_, P, B> {
         };
         if !fresh.main.present {
             return Err(fail(
-                SolveReason::AcceptanceUnconfirmed,
+                SolveReason::WidgetGoneBeforeRequest,
                 "Widget disappeared before token request",
             ));
         }
@@ -775,7 +775,7 @@ impl<P: CaptchaPage, B: CaptchaBackend> Flow<'_, '_, P, B> {
         }
         if !before.main.present {
             return Err(fail(
-                SolveReason::AcceptanceUnconfirmed,
+                SolveReason::WidgetGoneBeforeApply,
                 "Widget disappeared before token application",
             ));
         }
@@ -796,7 +796,7 @@ impl<P: CaptchaPage, B: CaptchaBackend> Flow<'_, '_, P, B> {
         )?;
         if !applied.written {
             return Err(fail(
-                SolveReason::AcceptanceUnconfirmed,
+                SolveReason::NoResponseField,
                 "No response field for this widget",
             ));
         }
@@ -834,7 +834,7 @@ impl<P: CaptchaPage, B: CaptchaBackend> Flow<'_, '_, P, B> {
                 self.current().await?;
                 if !retained {
                     return Err(fail(
-                        SolveReason::AcceptanceUnconfirmed,
+                        SolveReason::TokenLeftForm,
                         "The applied token is no longer in the form; take a fresh snapshot and retry.",
                     ));
                 }
@@ -845,8 +845,14 @@ impl<P: CaptchaPage, B: CaptchaBackend> Flow<'_, '_, P, B> {
                 ));
             }
         }
+        // The page declared a callback and applying the token did not run it.
+        let reason = if applied.callback || self.challenge.callback.is_none() {
+            SolveReason::AcceptanceUnconfirmed
+        } else {
+            SolveReason::CallbackNotRun
+        };
         Err(fail(
-            SolveReason::AcceptanceUnconfirmed,
+            reason,
             "Token is in the form; page acceptance was not confirmed",
         ))
     }
@@ -1584,9 +1590,29 @@ mod tests {
         .await;
         assert_eq!(
             (result.status, result.reason),
-            (SolveStatus::Failed, SolveReason::AcceptanceUnconfirmed)
+            (SolveStatus::Failed, SolveReason::TokenLeftForm)
         );
         assert!(!result.message.contains("Submit"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tests_that_a_widget_gone_before_the_token_request_says_so() {
+        let page = FakePage::new(false);
+        page.edit(|state| state.missing_present_reads = 1);
+        let backend = FakeBackend::new(vec![SolveAnswer::Token("test-token".into())]);
+        let (result, _) = run_with_method(
+            &page,
+            &backend,
+            &challenge(),
+            &CancellationToken::new(),
+            Instant::now() + Duration::from_secs(120),
+            Some(super::super::config::ForcedMethod::Token),
+        )
+        .await;
+        assert_eq!(
+            (result.status, result.reason, result.paid_tasks),
+            (SolveStatus::Failed, SolveReason::WidgetGoneBeforeRequest, 0)
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1604,7 +1630,7 @@ mod tests {
         .await;
         assert_eq!(
             (result.status, result.reason),
-            (SolveStatus::Failed, SolveReason::AcceptanceUnconfirmed)
+            (SolveStatus::Failed, SolveReason::NoResponseField)
         );
     }
 
@@ -1672,7 +1698,7 @@ mod tests {
                 (
                     SolveStatus::Failed,
                     SolveMethod::Token,
-                    SolveReason::AcceptanceUnconfirmed
+                    SolveReason::CallbackNotRun
                 )
             );
             assert!(page.read(|state| state.clicks.is_empty() && state.applied));
@@ -1827,7 +1853,7 @@ mod tests {
             .await;
             assert_eq!(
                 (result.status, result.reason),
-                (SolveStatus::Failed, SolveReason::AcceptanceUnconfirmed)
+                (SolveStatus::Failed, SolveReason::CallbackNotRun)
             );
             assert!(result.message.contains("form"));
         }
