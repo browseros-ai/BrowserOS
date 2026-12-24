@@ -230,7 +230,7 @@ Current main's Dockerfile owns `supervisor/` and never uses the legacy block in
 `build.sh`. It is retained for selected older worktrees whose Dockerfile still
 contains `--from=neo-docker`, including the observed `feat/main-sync` at `a22477b21e`
 and `feat/neo-sdk-image` at `9ce6bc728`. Their installed remote driver reads only
-the five declared supervisor inputs; it does not edit the production directory.
+the five declared supervisor inputs from the retired Neo image's directory without editing them.
 Remove the conditional block and `remote.py:LEGACY_SUPERVISOR` together when all
 supported image-source worktrees have rebased to a Dockerfile owning `supervisor/`
 and the lead retires support for pre-split frozen snapshots. The selected Dockerfile,

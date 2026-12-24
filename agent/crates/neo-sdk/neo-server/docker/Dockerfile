@@ -3,9 +3,8 @@
 # The BrowserOS Neo SDK image: the released neo browser plus this commit's SDK server
 # (browseros-claw-sdk, one MCP tool: `run`), for hosts that build on it or run it alone.
 # README.md beside this file is the host contract. build.sh supplies agent
-# (filtered by Dockerfile.dockerignore) and the slimviewer build output. The image owns its
-# browser supervisor (supervisor/ beside this file); the default Neo image,
-# browser/docker/neo with claw-server, is production's and shares nothing with it.
+# (filtered by Dockerfile.dockerignore) and the slimviewer build output. The SDK image has
+# its own supervisor, independent of the retired ghcr.io/browseros-ai/neo image.
 #
 #   stage server          (build machine's arch)  workspace minus supervisor/ and viewer ─▶ server
 #   context slimviewer    (target arch)          binary, web assets and notices from neo-slimviewer
@@ -18,9 +17,8 @@ ARG UBUNTU_IMAGE=ubuntu:24.04@sha256:fe81560990fae86dc4743202b2cb4d3df98d0bcf949
 # Keep RUST_IMAGE in sync with ../../neo-slimviewer/Dockerfile.
 ARG RUST_IMAGE=rust:1.98.0-bookworm@sha256:82150a52ec202c1b14d7817e14516c392bb7f5cfebd88f1ed531cb37ebd39922
 
-# The server, cross-compiled on the build machine's own architecture exactly as
-# release-docker.yml's server job does (Rust 1.98.0, ziglang 0.15.2, cargo-zigbuild 0.23.0,
-# glibc 2.17 floor), so an amd64 image builds on an Apple silicon Mac without emulating rustc.
+# Cross-compile the server on the build machine (Rust 1.98.0, ziglang 0.15.2, cargo-zigbuild
+# 0.23.0, glibc 2.17 floor) so an Apple silicon Mac can build for amd64 without emulating rustc.
 FROM --platform=$BUILDPLATFORM ${RUST_IMAGE} AS server
 ARG TARGETARCH
 RUN apt-get update && apt-get install -y --no-install-recommends python3-venv && rm -rf /var/lib/apt/lists/* \
@@ -95,8 +93,7 @@ RUN set -eu; bundled=$(neo-server-info path); install -m 0755 /tmp/browseros-cla
 
 RUN userdel -r ubuntu && useradd -m -u 1000 -s /bin/bash neo
 
-# The supervisor, the SDK image's own (supervisor/; it started as a copy of the default image's
-# and is changed here only): the display, the browser, the host socket, the healthcheck, the quit.
+# The SDK supervisor manages the display, browser, host socket, health checks and shutdown.
 COPY crates/neo-sdk/neo-server/docker/supervisor/openbox-rc.xml /etc/neo/openbox-rc.xml
 COPY --chmod=0755 crates/neo-sdk/neo-server/docker/supervisor/entrypoint.sh /usr/local/bin/neo-entrypoint
 COPY --chmod=0755 crates/neo-sdk/neo-server/docker/supervisor/healthcheck.sh /usr/local/bin/neo-healthcheck

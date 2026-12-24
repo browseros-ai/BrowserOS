@@ -5029,9 +5029,8 @@ class DockerImageWorkflowTest(unittest.TestCase):
 
 
 class NeoSdkImageWorkflowTest(unittest.TestCase):
-    """The Neo SDK image's workflow: build and accept on every input change, publish only when
-    asked on a protected branch, with the CAPTCHA keys, and only to the SDK's own image, never
-    production's (ghcr.io/browseros-ai/neo)."""
+    """Build and test on every input change. Publish only to ghcr.io/browseros-ai/neo-sdk
+    with the CAPTCHA keys on a manual request from a protected branch."""
 
     def setUp(self):
         self.path = WORKFLOW_DIR / "neo-sdk-image.yml"
@@ -5169,7 +5168,7 @@ class NeoSdkImageWorkflowTest(unittest.TestCase):
 
     def test_pushes_only_the_sdk_image_never_productions(self):
         self.assertEqual(self.workflow["env"]["IMAGE"], "ghcr.io/browseros-ai/neo-sdk")
-        # The comments name production's image to say this is not it; the steps may not.
+        # Only comments may name the retired ghcr.io/browseros-ai/neo image.
         code = "\n".join(line for line in self.text.splitlines() if not line.lstrip().startswith("#"))
         names = set(re.findall(r"ghcr\.io/[a-z0-9/_-]+", code))
         self.assertEqual(names, {"ghcr.io/browseros-ai/neo-sdk"})

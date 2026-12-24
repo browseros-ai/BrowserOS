@@ -584,7 +584,7 @@ def execute(profile: dict, action: str, arguments: list[str]) -> int:
     include = list(INCLUDE)
     dockerfile = repository / "agent/crates/neo-sdk/neo-server/docker/Dockerfile"
     if action in {"image", "viewer-image"} and "--from=neo-docker" in dockerfile.read_text():
-        # Older SDK images share five supervisor sources with production. Select
+        # Older SDK images share five supervisor files with the retired Neo image. Select
         # only these actual inputs, without editing them or sending that whole tree.
         include.extend(LEGACY_SUPERVISOR)
     config.write_text(json.dumps(source_policy(client.key, include)))
