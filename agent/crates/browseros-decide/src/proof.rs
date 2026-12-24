@@ -340,14 +340,25 @@ impl Guard {
                 )));
             }
         }
-        // A shared heading can supply the rest of a multi-part identity.
-        // Reject a competing control that could supply even one of its terms.
-        if item.candidates.iter().any(|candidate| {
+        // A control inside the item could have supplied even one term.
+        // Outside the row, only a second complete match is ambiguous.
+        let competes = |candidate: &crate::drive::IdentityCandidate, outside_row: bool| {
+            if candidate.role != activation.role {
+                return false;
+            }
             let other = compact(&candidate.text);
-            candidate.role == activation.role && ids.iter().any(|id| other.contains(&compact(id)))
-        }) {
+            let matches = |id: &String| other.contains(&compact(id));
+            if outside_row {
+                ids.iter().all(matches)
+            } else {
+                ids.iter().any(matches)
+            }
+        };
+        if item.candidates.iter().any(|c| competes(c, false))
+            || facts.peer_rows.iter().any(|c| competes(c, true))
+        {
             return Err(unverified(
-                "another control of the same role is closer to identifiedBy".into(),
+                "another control of the same role makes identifiedBy ambiguous".into(),
             ));
         }
         let named = |line: &String| {

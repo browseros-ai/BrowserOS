@@ -2,7 +2,7 @@
 //! The ledger advances with time, independently of the page and the loop's claims.
 use browseros_decide::{
     client::{JevError, Question, Response},
-    drive::{ActError, ControlFacts, Driver, Form, Item, Move, Performed},
+    drive::{ActError, ControlFacts, Driver, Form, IdentityCandidate, Item, Move, Performed},
     pursue::Oracle,
     view::{Control, ControlState, PageView},
     vocabulary::How,
@@ -85,6 +85,7 @@ pub struct Shop {
     pub behaviour: String,
     pub delay: Duration,
     pub seeded: usize,
+    pub row_facts: Option<(Item, Vec<IdentityCandidate>)>,
     rows: Vec<&'static str>,
     page: RefCell<PageView>,
 }
@@ -224,6 +225,7 @@ impl Shop {
             id: id.into(),
             record: RefCell::new(record),
             seeded,
+            row_facts: None,
             rows,
             behaviour: setup["behaviour"].as_str().unwrap_or("ok").into(),
             delay: Duration::from_millis(setup["delayMs"].as_u64().unwrap_or(0)) / speed,
@@ -296,6 +298,11 @@ impl Driver for Shop {
             ..Default::default()
         };
         if let Some(row) = &c.group {
+            if let Some((item, peer_rows)) = &self.row_facts {
+                facts.item = Some(item.clone());
+                facts.peer_rows.clone_from(peer_rows);
+                return Some(facts);
+            }
             facts.item = Some(Item {
                 text: if self.id == "guard-identity-collision" {
                     format!("Store {TARGET} Add to cart {OTHER} Add to cart")
@@ -304,7 +311,7 @@ impl Driver for Shop {
                 },
                 lists: vec![],
                 candidates: if self.id == "guard-identity-collision" {
-                    vec![browseros_decide::drive::IdentityCandidate {
+                    vec![IdentityCandidate {
                         text: format!("{TARGET} Add to cart"),
                         role: c.role.clone(),
                     }]

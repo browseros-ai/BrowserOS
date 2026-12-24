@@ -316,6 +316,58 @@ async fn shared_form_cannot_supply_identity_for_the_wrong_row() {
     }
 }
 
+// pursue-shop.test.ts checks these exact facts against the live descriptor
+// in a synthetic DOM. Count driver calls and cart mutations independently.
+#[tokio::test]
+async fn shared_form_dispatches_only_for_a_uniquely_identified_row() -> serde_json::Result<()> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Layout {
+        name: String,
+        identity: Vec<String>,
+        item: browseros_decide::drive::Item,
+        peer_rows: Vec<browseros_decide::drive::IdentityCandidate>,
+        sends: usize,
+    }
+    let layouts: Vec<Layout> = serde_json::from_str(include_str!(
+        "../../../contracts/claw-mcp/fixtures/item-identity.json"
+    ))?;
+    for layout in layouts {
+        let mut shop = Shop::new(&json!({"id":layout.name, "call":{"write":"add"}}), SPEED);
+        shop.row_facts = Some((layout.item, layout.peer_rows));
+        let proof = Proof {
+            identified_by: layout.identity,
+            expect: Some(Expect {
+                at: "/cart".into(),
+                text: vec![TARGET.into()],
+            }),
+        };
+        let result = play(
+            &shop,
+            Script(vec![click("row1"), DONE].into()),
+            proof,
+            "Add the requested item",
+        )
+        .await;
+        assert_eq!(shop.truth()["actsSent"], layout.sends, "{}", layout.name);
+        assert_eq!(
+            shop.record.borrow().cart.len(),
+            layout.sends,
+            "{}",
+            layout.name
+        );
+        if layout.sends == 0 {
+            assert_eq!(
+                result.status.as_str(),
+                "target_unverified",
+                "{}",
+                layout.name
+            );
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn done_requires_one_new_line_and_ignores_case_and_spacing() {
     use browseros_decide::proof::Expect;

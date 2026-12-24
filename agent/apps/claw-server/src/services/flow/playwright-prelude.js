@@ -96,17 +96,18 @@ async function _runPlaywrightFlow(
   // A sibling may be a sold-out item without any controls. Use the
   // selected branch's own text unless it is a cell or a checkout action
   // whose only sibling is the item list.
-  async function matchesBranch(node, element, identity) {
+  async function branchText(node, element) {
     const peers = 'preceding-sibling::* | following-sibling::*'
     const canWiden = `xpath=self::*[self::td or self::th or @role="cell" or @role="gridcell" or not(${peers})]`
-    if (await node.$(canWiden)) return true
+    if (await node.$(canWiden)) return null
     const local = normalize(await node.innerText())
-    if (identity.every((part) => local.includes(part))) return true
     const besideList = `xpath=self::*[count(${peers})=1 and (${peers})[self::ul or self::ol or @role="list"]]`
-    return (
+    if (
       local === normalize(await element.innerText()) &&
-      !!(await node.$(besideList))
+      (await node.$(besideList))
     )
+      return null
+    return local
   }
 
   // Each sibling on the path to the item is a disjoint subtree. Compare
@@ -142,13 +143,21 @@ async function _runPlaywrightFlow(
     const branch = `*[descendant-or-self::*[${control}]]`
     const siblings = `xpath=preceding-sibling::${branch} | following-sibling::${branch}`
     let node = element
+    let rowProven = false
     while (node) {
       if (await node.$(`xpath=self::*[${container}]`)) return false
-      if (node !== element && !(await matchesBranch(node, element, identity)))
-        return true
+      if (node !== element && !rowProven) {
+        const row = await branchText(node, element)
+        if (row !== null) {
+          if (!identity.every((part) => row.includes(part))) return true
+          rowProven = true
+        }
+      }
       for (const other of await node.$$(siblings)) {
         const text = normalize(await other.innerText())
-        if (identity.some((part) => text.includes(part))) return true
+        const includes = (part) => text.includes(part)
+        if (rowProven ? identity.every(includes) : identity.some(includes))
+          return true
       }
       node = await node.$('xpath=..')
     }

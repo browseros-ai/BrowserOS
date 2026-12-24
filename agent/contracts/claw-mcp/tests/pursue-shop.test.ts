@@ -7,6 +7,7 @@ import {
   type LocatorOptions,
   withLocatorOptions,
 } from '../../../crates/neo-sdk/neo-playwright-js/src/prelude/selectors'
+import layoutsWithPeers from '../fixtures/item-identity.json'
 import { startUltrafastShop } from '../fixtures/ultrafast-shop'
 import { items } from '../fixtures/write-safety-cases.json'
 
@@ -228,10 +229,10 @@ const layouts = [
 ] as const
 for (const [name, html, allowed] of layouts) {
   test(`flow and Pursue associate the same item with the button in ${name}`, async () => {
-    const { item } = inspect(html, '#target')
+    const { item, peerRows } = inspect(html, '#target')
     expect(item.text).toContain(allowed ? 'Book' : 'Extra')
     expect(
-      item.candidates.some(
+      peerRows.some(
         (c: { text: string; role: string }) =>
           c.role === 'button' && c.text.includes('Book'),
       ),
@@ -282,6 +283,21 @@ for (const [name, rows] of [
     const { item } = inspect(html, '#target')
     expect(item.text).toContain('Extra')
     expect(item.text).not.toContain('Book')
+  })
+}
+
+// The decision loop consumes these same descriptor facts in write_safety.rs.
+for (const fixture of layoutsWithPeers) {
+  test(`shared form identity with ${fixture.name}`, async () => {
+    const { html, identity, sends } = fixture
+    const { clicks, outcome } = await selectItem(html, false, identity)
+    expect(clicks).toBe(sends)
+    expect(sends ? outcome.status : outcome.kind).toBe(
+      sends ? 'submitted' : 'target_ambiguous',
+    )
+    const facts = inspect(html, '#target')
+    expect(facts.item).toEqual(fixture.item)
+    expect(facts.peerRows).toEqual(fixture.peerRows)
   })
 }
 

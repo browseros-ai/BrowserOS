@@ -50,6 +50,7 @@ function _describeControl(role, name, enter, requireFocus) {
       ? form
       : this.parentElement?.closest(containers)
   let item = null
+  const peerRows = []
   while (box) {
     const text = compact(box.innerText || '')
     const own = enter && submit ? label(submit) : this.innerText || name
@@ -102,7 +103,10 @@ function _describeControl(role, name, enter, requireFocus) {
           )
             continue
           const text = compact(branch.innerText || '')
-          if (text) candidates.push({ text, role })
+          if (text) {
+            const controls = row ? peerRows : candidates
+            controls.push({ text, role })
+          }
         }
       }
       item = {
@@ -140,5 +144,6 @@ function _describeControl(role, name, enter, requireFocus) {
         }
       : null,
     item,
+    peerRows,
   }
 }

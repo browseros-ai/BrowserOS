@@ -118,6 +118,10 @@ pub struct ControlFacts {
     pub expanded: Option<bool>,
     pub summary: bool,
     pub item: Option<Item>,
+    /// Controls outside the selected row cannot contribute to its text.
+    /// Keep them separate from competing controls within the item.
+    #[serde(default)]
+    pub peer_rows: Vec<IdentityCandidate>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
