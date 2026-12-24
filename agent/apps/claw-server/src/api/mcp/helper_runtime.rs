@@ -215,9 +215,9 @@ mod tests {
 
     #[tokio::test]
     async fn helper_discovery_projects_owned_tabs_through_captured_profile() -> anyhow::Result<()> {
-        use crate::api::mcp::test_support::{ProfileConnection, tool_call};
+        use crate::api::mcp::test_support::{ProfileConnection, hosted_tool_call};
         use browseros_core::PageId;
-        let call = tool_call("run", json!({"code":"return 1"})).await?;
+        let call = hosted_tool_call("run", json!({"code":"return 1"})).await?;
         let transport = ProfileConnection::new();
         {
             let mut tabs = transport.tabs.lock().unwrap_or_else(|p| p.into_inner());

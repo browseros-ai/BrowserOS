@@ -257,7 +257,7 @@ impl Bridge {
         }
         let site = CallSite::parse(site);
         #[cfg(feature = "hosted-run")]
-        let meter = HostBinding::read_meter(&self.run, &name);
+        let meter = HostBinding::begin_call(&self.run, &name);
         let publication;
         let (call, abort_key) = match abortable(input) {
             Ok((key, input)) => {
@@ -357,6 +357,13 @@ impl Bridge {
     #[must_use]
     pub(crate) fn jev_enabled(&self) -> bool {
         self.dispatcher.registry().is_listed("neo.jevFind")
+    }
+
+    /// Recovery advice must match the methods offered to this particular script.
+    #[cfg(feature = "hosted-run")]
+    pub(super) fn offers_host_method(&self, name: &str) -> bool {
+        HostBinding::methods(&self.run)
+            .is_some_and(|methods| methods.iter().any(|(method, _)| *method == name))
     }
 
     /// The bootstrap's abort of the op it keyed `key`: `{"key", "reason"}`. An op that already

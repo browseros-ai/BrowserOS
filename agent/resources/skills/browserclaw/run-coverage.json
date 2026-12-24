@@ -215,13 +215,17 @@
     },
     {
       "action": "markdown",
-      "status": "dropped",
-      "reason": "Playwright returns text or snapshots in run. It does not convert pages to Markdown."
+      "status": "host-method",
+      "method": "neo.readMarkdown",
+      "snippet": "read-markdown",
+      "example": "return await neo.readMarkdown({ page })"
     },
     {
       "action": "console",
-      "status": "dropped",
-      "reason": "The browser keeps no console history for run. Listen for new messages with page.on('console', listener)."
+      "status": "host-method",
+      "method": "neo.consoleHistory",
+      "snippet": "read-console",
+      "example": "return await neo.consoleHistory({ page })"
     }
   ],
   "grep": [
@@ -268,8 +272,10 @@
     },
     {
       "action": "annotate",
-      "status": "dropped",
-      "reason": "Screenshots in run have no numbered annotations. Use page.ariaSnapshot() for refs."
+      "status": "host-method",
+      "method": "neo.annotatedScreenshot",
+      "snippet": "screenshot-annotate",
+      "example": "return await neo.annotatedScreenshot({ page })"
     }
   ],
   "pdf": [
@@ -321,8 +327,11 @@
     },
     {
       "action": "focus",
-      "status": "dropped",
-      "reason": "The user chooses the active tab. Work on the Page in the background."
+      "status": "policy",
+      "reason": "The legacy tabs tool has no focus action. Agents leave the user's active tab unchanged. Work on the Page in the background. If a person needs to see it, ask for help.",
+      "method": "neo.requestHelp",
+      "snippet": "tabs-focus",
+      "example": "return await neo.requestHelp({ page, reason: 'Please review this page' })"
     }
   ],
   "run": [
@@ -344,13 +353,17 @@
     },
     {
       "action": "category",
-      "status": "dropped",
-      "reason": "Tasks in run store a name without a category."
+      "status": "host-method",
+      "method": "neo.describeTask",
+      "snippet": "name_session-category",
+      "example": "return await neo.describeTask({ category: 'research' })"
     },
     {
       "action": "summary",
-      "status": "dropped",
-      "reason": "Tasks in run store a name without a summary."
+      "status": "host-method",
+      "method": "neo.describeTask",
+      "snippet": "name_session-summary",
+      "example": "return await neo.describeTask({ summary: 'Compare telescope specifications' })"
     }
   ],
   "solve_captcha": [
@@ -555,52 +568,70 @@
   "read_output": [
     {
       "action": "text",
-      "status": "dropped",
-      "reason": "A run does not page through stored output. Slice results in the script or save large files by path."
+      "status": "host-method",
+      "method": "neo.readOutput",
+      "snippet": "read-output-text",
+      "example": "return await neo.readOutput({ outputId, part, encoding: 'text' })"
     },
     {
       "action": "image",
-      "status": "dropped",
-      "reason": "A run does not page through stored output. Slice results in the script or save large files by path."
+      "status": "host-method",
+      "method": "neo.readOutput",
+      "snippet": "read-output-image",
+      "example": "return await neo.readOutput({ outputId, part, encoding: 'image' })"
     },
     {
       "action": "base64",
-      "status": "dropped",
-      "reason": "A run does not page through stored output. Slice results in the script or save large files by path."
+      "status": "host-method",
+      "method": "neo.readOutput",
+      "snippet": "read-output-base64",
+      "example": "return await neo.readOutput({ outputId, part, encoding: 'base64' })"
     }
   ],
   "credentials": [
     {
       "action": "list",
-      "status": "off-for-now",
-      "reason": "Saved passwords are not available through run yet."
+      "status": "host-method",
+      "method": "neo.listCredentials",
+      "example": "return await neo.listCredentials({ page })",
+      "snippet": "credentials-list"
     },
     {
       "action": "add",
-      "status": "off-for-now",
-      "reason": "Saved passwords are not available through run yet."
+      "status": "host-method",
+      "method": "neo.addCredential",
+      "example": "return await neo.addCredential({ page, username, password })",
+      "snippet": "credentials-add"
     },
     {
       "action": "fill",
-      "status": "off-for-now",
-      "reason": "Saved passwords are not available through run yet."
+      "status": "host-method",
+      "method": "neo.fillCredential",
+      "example": "return await neo.fillCredential({ page, credentialId })",
+      "snippet": "credentials-fill"
     }
   ],
   "payment_cards": [
     {
       "action": "list",
-      "status": "off-for-now",
-      "reason": "Payment cards are not available through run yet."
+      "status": "host-method",
+      "method": "neo.listPaymentCards",
+      "example": "return await neo.listPaymentCards({ page })",
+      "snippet": "payment_cards-list"
     },
     {
       "action": "add",
-      "status": "off-for-now",
-      "reason": "Payment cards are not available through run yet."
+      "status": "host-method",
+      "method": "neo.addPaymentCard",
+      "example": "return await neo.addPaymentCard({ page, card })",
+      "snippet": "payment_cards-add"
     },
     {
       "action": "fill",
-      "status": "off-for-now",
-      "reason": "Payment cards are not available through run yet."
+      "status": "host-method",
+      "method": "neo.fillPaymentCard",
+      "example": "return await neo.fillPaymentCard({ page, cardId })",
+      "snippet": "payment_cards-fill"
     }
   ]
 }

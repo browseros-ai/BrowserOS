@@ -48,10 +48,7 @@ async fn test_app_with(ultrafast: bool) -> anyhow::Result<TestApp> {
         dev_mode: false,
         native: Default::default(),
         mode: Default::default(),
-        behavior: claw_server::config::Behavior {
-            playwright_run: false,
-            ..Default::default()
-        },
+        behavior: Default::default(),
         behavior_ignored: Vec::new(),
     });
     let state = AppState::new_with_home(config, dir.path().join("home")).await?;
@@ -226,7 +223,7 @@ fn two_step_flow() -> flow::store::FlowDoc {
     use flow::store::{Effects, FlowDoc, FlowMeta, FlowStep};
     FlowDoc {
         meta: FlowMeta {
-            dialect: Default::default(),
+            dialect: flow::store::Dialect::Playwright,
             name: "neo-shop-add".to_string(),
             flow_version: 1,
             effects: Effects::Read,
@@ -240,8 +237,12 @@ fn two_step_flow() -> flow::store::FlowDoc {
         steps: (1..=2)
             .map(|n| FlowStep {
                 n,
+                confirm: false,
                 commit: false,
-                src: "async () => {}".to_string(),
+                src: match n {
+                    1 => "async ({ page, inputs }) => page.goto('https://shop.test/?q=' + inputs.query)",
+                    _ => "async ({ page }) => page.title()",
+                }.into(),
             })
             .collect(),
     }
@@ -278,7 +279,10 @@ async fn editing_steps_keeps_run_it_fast_only_while_they_line_up() -> anyhow::Re
     assert_eq!(detail["skill"]["ultrafast"]["status"], "off");
     let body = detail["body"].as_str().unwrap_or_default();
     assert!(!body.contains("Run it fast"), "{body}");
-    assert!(body.contains("1. Call the mark_skill_run tool"), "{body}");
+    assert!(
+        body.contains("neo.markSkillRun") && body.contains("1. Open"),
+        "{body}"
+    );
     Ok(())
 }
 
@@ -510,8 +514,25 @@ async fn post(router: &Router, uri: &str) -> anyhow::Result<StatusCode> {
 }
 
 async fn verified_write_flow(state: &AppState) -> anyhow::Result<()> {
-    create_skill(state, "neo-shop-add").await?;
-    flow::store::write(&state.skills.skill_dir("neo-shop-add"), &two_step_flow())?;
+    state
+        .skills
+        .create(CreateSkill {
+            name: "neo-shop-add".into(),
+            description: "Add to cart".into(),
+            site: Some("shop.test".into()),
+            steps: vec![
+                "Open the search".into(),
+                "Add the first match".into(),
+                "Check the cart".into(),
+            ],
+            learned_notes: vec![],
+            origin: SkillOrigin::Agent,
+            source_session_id: None,
+        })
+        .await?;
+    let doc =
+        flow::store::parse(include_str!("fixtures/cart-flow.md")).map_err(anyhow::Error::msg)?;
+    flow::store::write(&state.skills.skill_dir("neo-shop-add"), &doc)?;
     let mut row = flow::new_row("neo-shop-add", FlowStatus::Verified);
     row.effects = Some("write".to_string());
     state.skills.put_flow_row(row).await?;
@@ -564,7 +585,7 @@ async fn skill_files_follow_the_switch_and_keep_hand_written_sections() -> anyho
     let app = test_app().await?;
     let state = &app.state;
     verified_write_flow(state).await?;
-    let raw = "---\nname: neo-shop-add\ndescription: \"Add to cart\"\ntools: browseros-neo\n---\n\n## Steps\n1. Open the search\n2. Add the first match\n\n## Before you start\n- Sign in to the India store.\n";
+    let raw = "---\nname: neo-shop-add\ndescription: \"Add to cart\"\ntools: browseros-neo\n---\n\n## Steps\n1. Open the search\n2. Add the first match\n3. Check the cart\n\n## Before you start\n- Sign in to the India store.\n";
     let (_, detail) = put(
         &app.router,
         "/api/v1/skills/neo-shop-add",
@@ -580,7 +601,7 @@ async fn skill_files_follow_the_switch_and_keep_hand_written_sections() -> anyho
     state.skills.sync_skill_md(false).await?;
     let plain = state.skills.get("neo-shop-add").await?;
     assert!(!plain.body.contains("Run it fast"), "{}", plain.body);
-    assert!(!plain.body.contains("run_skill"), "{}", plain.body);
+    assert!(!plain.body.contains("neo.runSkill"), "{}", plain.body);
     assert!(
         plain
             .body

@@ -137,14 +137,20 @@ async function startServer(
   cdpPort: number,
   tmpPrefix: string,
   env: NodeJS.ProcessEnv = {},
+  behavior?: string,
 ): Promise<ContractServer> {
   const root = await mkdtemp(join(tmpdir(), tmpPrefix))
   const serverPort = await findFreePort()
   const sidecar = await writeSidecar(root, serverPort, cdpPort)
+  const serverEnv = { ...(await sandboxEnv(root)), ...env }
+  if (behavior) {
+    serverEnv.BROWSERCLAW_CONFIG_FILE = join(root, 'neo.toml')
+    await writeFile(serverEnv.BROWSERCLAW_CONFIG_FILE, behavior)
+  }
   const child = Bun.spawn({
     cmd: [...cmd, '--config', sidecar],
     cwd: MONOREPO_ROOT,
-    env: { ...(await sandboxEnv(root)), ...env },
+    env: serverEnv,
     stdout: 'pipe',
     stderr: 'pipe',
   }) as Bun.Subprocess<'ignore', 'pipe', 'pipe'>
@@ -182,8 +188,6 @@ const PURSUE_BINARY = join(DEBUG_DIR, 'examples/contract_pursue')
  * Cargo build.
  */
 export function buildRustServer(withPursue = false): void {
-  const buildEnv = { ...process.env }
-  delete buildEnv.CLAW_PLAYWRIGHT_RUN
   const build = Bun.spawnSync({
     cmd: [
       'cargo',
@@ -196,13 +200,21 @@ export function buildRustServer(withPursue = false): void {
       ...(withPursue ? ['--example', 'contract_pursue'] : []),
     ],
     cwd: MONOREPO_ROOT,
-    env: buildEnv,
     stdout: 'inherit',
     stderr: 'inherit',
   })
   if (build.exitCode !== 0) {
     throw new Error(`cargo build -p claw-server failed (${build.exitCode})`)
   }
+}
+
+/** The contract executable fixes the host to 127.0.0.1. Never accept a URL. */
+export function decisionsPort(env: NodeJS.ProcessEnv): number | undefined {
+  const port = env.CLAW_MCP_DECISIONS_PORT
+  if (port === undefined) return undefined
+  if (!/^[1-9]\d{0,4}$/.test(port) || Number(port) > 65535)
+    throw new Error('CLAW_MCP_DECISIONS_PORT must be a port from 1 to 65535')
+  return Number(port)
 }
 
 export async function startPursueServer(cdpPort: number, workerPort: number) {
@@ -216,7 +228,7 @@ export async function startPursueServer(cdpPort: number, workerPort: number) {
 
 export async function startRustServer(
   cdpPort: number,
-  options: { env?: NodeJS.ProcessEnv } = {},
+  options: { env?: NodeJS.ProcessEnv; behavior?: string } = {},
 ): Promise<ContractServer> {
   if (!(await Bun.file(RUST_BINARY).exists())) {
     buildRustServer()
@@ -226,5 +238,6 @@ export async function startRustServer(
     cdpPort,
     'claw-mcp-rust-',
     options.env,
+    options.behavior,
   )
 }

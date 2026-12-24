@@ -29,32 +29,6 @@ const saved = join(home, 'Downloads', 'saved.txt')
 const config = join(root, 'sidecar.json')
 const title = `Embedded Neo on ${process.platform}`
 
-const legacyTools = [
-  'act',
-  'await_human_help',
-  'diff',
-  'download',
-  'evaluate_in_page',
-  'grep',
-  'history',
-  'mark_skill_run',
-  'name_session',
-  'navigate',
-  'pdf',
-  'read',
-  'read_output',
-  'request_human_help',
-  'run',
-  'save_skill',
-  'screenshot',
-  'snapshot',
-  'tab_groups',
-  'tabs',
-  'upload',
-  'wait',
-  'windows',
-]
-
 const env = {
   ...Object.fromEntries(
     Object.entries(process.env).filter(([name]) =>
@@ -144,10 +118,10 @@ function waitForExit(child, exit, timeout) {
   return exit.finally(() => clearTimeout(timer))
 }
 
-async function checkTools(flag, url) {
+async function checkTools(url) {
   const child = spawn(server, ['--stdio', '--config', config], {
     cwd: root,
-    env: flag === undefined ? env : { ...env, CLAW_PLAYWRIGHT_RUN: flag },
+    env,
     stdio: ['pipe', 'pipe', 'inherit'],
     timeout: 90_000,
     killSignal: 'SIGKILL',
@@ -204,15 +178,7 @@ async function checkTools(flag, url) {
     )
     const { tools } = await request('tools/list', {})
     const names = tools.map((tool) => tool.name)
-    console.log(`CLAW_PLAYWRIGHT_RUN=${flag} tools/list`, names)
-    if (flag === '0') {
-      assert.deepEqual(names.sort(), legacyTools)
-      const page = await call('tabs', { action: 'new', url })
-      assert.match(page, /\[Page \d+ snapshot\]/)
-      assert(page.includes('Download smoke sample'), page)
-      console.log('Legacy tabs opened the local page and returned its snapshot')
-      return
-    }
+    console.log('tools/list', names)
     assert.deepEqual(names, ['run'])
     assert.match(tools[0].description, /Playwright/)
     assert.match(tools[0].description, /neo\.awaitHelp\(/)
@@ -313,12 +279,11 @@ try {
         }),
       )
     }
-    await checkTools('0', url)
     await assert.rejects(
       access(join(env.BROWSERCLAW_DIR, 'claw-sdk', 'trace.db')),
       { code: 'ENOENT' },
     )
-    await checkTools(undefined, url)
+    await checkTools(url)
   } finally {
     if (endpoint && child.exitCode === null) {
       const socket = new WebSocket(endpoint)

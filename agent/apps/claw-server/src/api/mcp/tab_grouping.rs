@@ -1,7 +1,7 @@
 //! What explicit tab grouping changes about the text an agent reads.
 //!
 //! Text written for automatic grouping promises the server's own tab groups in several
-//! places: the instructions, the `tabs`, `tab_groups` and `name_session` descriptions, the
+//! places: the instructions, the `tabs` and `tab_groups` descriptions, the
 //! `session`, `taskName` and `groupId` argument descriptions, and the note about a page an
 //! earlier session of the same client opened. Under [`TabGrouping::Explicit`] each promise is
 //! rewritten here, matched by the exact span its owner defines next to the text it belongs
@@ -12,7 +12,7 @@
 //! `service`, rather than leaving a promise the server no longer keeps.
 
 use crate::{
-    api::mcp::{effects::page_ownership_notice, hosted, prompt, service, session_handle},
+    api::mcp::{effects::page_ownership_notice, hosted, prompt, session_handle},
     config::TabGrouping,
 };
 use browseros_mcp::tools::{tab_groups, tabs};
@@ -36,7 +36,11 @@ pub(super) const EXPLICIT_REWRITES: [(&str, &str); 10] = [
     ),
     (tab_groups::RESUME_GUIDANCE, ""),
     (session_handle::SESSION_GROUP_CONTINUITY, ""),
-    (service::NAME_SESSION_GROUPING, "The label"),
+    // neo.describeTask documents the desktop label alongside its privacy rules.
+    (
+        "Tabs are grouped as <client>/<name>; the label",
+        "The label",
+    ),
     (hosted::TASK_NAME_GROUPING, "."),
     (
         page_ownership_notice::RECLAIM_ADVICE,

@@ -32,9 +32,11 @@ describe('BrowserClaw Rust build descriptor', () => {
         defaultR2UploadPrefix: 'claw-server-rust/prod-resources',
       },
     })
-    expect(clawServerBuildProduct.env.inlineEnvKeys).toContain(
-      'CLAW_PLAYWRIGHT_RUN',
-    )
+    expect(clawServerBuildProduct.env.inlineEnvKeys).toEqual([
+      'CLAW_POSTHOG_KEY',
+      'CLAW_POSTHOG_HOST',
+      'CLAW_SENTRY_DSN',
+    ])
   })
 
   it('reads the canonical Cargo version and supplies a CI-only telemetry key', () => {

@@ -55,15 +55,19 @@ fn numbered_item(line: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    const TODAY: &str = "---\nname: neo-shop\ndescription: \"x\"\ntools: browseros-neo\n---\n\n## Steps\n1. Call the mark_skill_run tool with name: neo-shop so this run is recorded.\n2. Open the search.\n3. Click Add to cart.\n\n## Learned from past runs\n- The grid fills late.\n";
+    const OLD_SKILL: &str = "---\nname: neo-shop\ndescription: \"x\"\ntools: browseros-neo\n---\n\n## Steps\n1. Call the mark_skill_run tool with name: neo-shop so this run is recorded.\n2. Open the search.\n3. Click Add to cart.\n\n## Learned from past runs\n- The grid fills late.\n";
 
     #[test]
     fn steps_skip_the_run_recording_line() {
-        assert_eq!(
-            prose_steps(TODAY),
-            vec!["Open the search.", "Click Add to cart."]
-        );
-        assert_eq!(learned_notes(TODAY), vec!["The grid fills late."]);
+        // Old skills keep the same task step numbers when rewritten for run.
+        let current = "---\nname: neo-shop\nbrowseros-run: playwright\n---\n\n## Steps\nTo record this run, send `return await neo.markSkillRun({ name: 'neo-shop' })` to `run`.\n\n1. Open the search.\n2. Click Add to cart.\n\n## Learned from past runs\n- The grid fills late.\n";
+        for body in [OLD_SKILL, current] {
+            assert_eq!(
+                prose_steps(body),
+                ["Open the search.", "Click Add to cart."]
+            );
+            assert_eq!(learned_notes(body), ["The grid fills late."]);
+        }
     }
 
     #[test]

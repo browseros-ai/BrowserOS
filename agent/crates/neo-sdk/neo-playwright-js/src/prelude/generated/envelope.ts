@@ -166,7 +166,7 @@ export type FrameVersion = { tab: TabId, version: number, };
 /**
  * How an embedded script passes JSON and genuine Playwright Pages to a host callback.
  */
-export type HostArgs = { "kind": "value" } | { "kind": "pair" } | { "kind": "pageField", "field": string } | { "kind": "page" } | { "kind": "pagesField", "field": string } | { "kind": "pages" } | { "kind": "valuePages" };
+export type HostArgs = { "kind": "unavailable" } | { "kind": "value" } | { "kind": "pair" } | { "kind": "pageField", "field": string } | { "kind": "optionalPageField", "field": string } | { "kind": "page" } | { "kind": "pagesField", "field": string } | { "kind": "pages" } | { "kind": "valuePages" };
 
 /**
  * Freshness of a batch of page facts. Neither counter is a page identity.

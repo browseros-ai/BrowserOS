@@ -6,6 +6,11 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+# Run the offline audit tests in CI. Only the example's main contacts a proxy.
+[[example]]
+name = "shop_decisions"
+test = true
+
 [dependencies]
 browseros-core.workspace = true
 reqwest.workspace = true

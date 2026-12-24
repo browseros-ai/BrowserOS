@@ -62,7 +62,11 @@ class CaptchaSmokeTests(unittest.TestCase):
         for sse in [False, True]:
             for hosted in [False, True]:
                 for keyed in [False, True]:
-                    tools = ["tabs", "solve_captcha"] if hosted and keyed else ["tabs"]
+                    tools = ["run"]
+                    if hosted:
+                        tools.append("tabs")
+                        if keyed:
+                            tools.append("solve_captcha")
                     with self.subTest(sse=sse, hosted=hosted, keyed=keyed):
                         with server(tools=tools, sse=sse) as (url, requests):
                             with contextlib.redirect_stdout(io.StringIO()) as output:
@@ -76,10 +80,18 @@ class CaptchaSmokeTests(unittest.TestCase):
                 captcha_smoke.verify(url, True)
 
     def tests_that_wrong_tool_availability_fails_verification(self):
-        for hosted, tools in [(True, ["tabs"]), (False, ["tabs", "solve_captcha"]), (False, [])]:
-            with self.subTest(hosted=hosted, tools=tools), server(tools=tools) as (url, _):
-                with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(RuntimeError):
-                    captcha_smoke.verify(url, hosted)
+        for hosted, keyed, tools in [
+            (True, True, ["tabs", "run"]),
+            (True, False, ["tabs", "run", "solve_captcha"]),
+            (True, True, ["run", "solve_captcha"]),
+            (False, False, ["tabs"]),
+            (False, True, ["tabs", "run"]),
+            (False, True, ["run", "solve_captcha"]),
+            (False, False, []),
+        ]:
+            with self.subTest(hosted=hosted, keyed=keyed, tools=tools), server(tools=tools) as (url, _):
+                with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(captcha_smoke.VerificationError):
+                    captcha_smoke.verify(url, hosted, keyed)
 
     def tests_that_remote_error_bodies_never_reach_public_logs(self):
         with server(remote_error=True) as (url, _):

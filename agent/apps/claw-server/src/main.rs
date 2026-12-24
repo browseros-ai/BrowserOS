@@ -152,14 +152,11 @@ fn log_native_identity(config: &claw_server::config::Config) {
     info!(
         mode = config.mode.as_str(),
         env = claw_server::config::HOSTED_MODE_ENV,
-        playwright_run = config.serves_playwright_run(),
         "server mode"
     );
-    if let Some(reason) = config.playwright_run_unavailable_reason() {
-        warn!(
-            env = claw_server::config::PLAYWRIGHT_RUN_ENV,
-            reason, "Playwright run requested but unavailable"
-        );
+    // Old launchers may still set the retired switch. It never selects a tool family.
+    if config.mode.is_desktop() && std::env::var("CLAW_PLAYWRIGHT_RUN").as_deref() == Ok("0") {
+        warn!("The old desktop tools were retired. BrowserOS neo now serves only run.");
     }
     // The effective values, so a deployment can confirm its behaviour file took hold.
     info!(
@@ -582,9 +579,14 @@ mod tests {
         let states = state.neo.watch();
         state
             .neo
-            .start(Some(launch), state.page_hold.clone(), async |_| {
-                panic!("attached an SDK after shutdown");
-            })
+            .start(
+                Some(launch),
+                state.page_hold.clone(),
+                Arc::default(),
+                async |_| {
+                    panic!("attached an SDK after shutdown");
+                },
+            )
             .await;
         assert!(!states.has_changed()?);
         Ok(())
@@ -600,6 +602,7 @@ mod tests {
             .start(
                 Some(desktop_launch(&state)?),
                 state.page_hold.clone(),
+                Arc::default(),
                 async |_| {
                     assert!(matches!(engine.state(), EngineState::Starting));
                     engine.shutdown().await;

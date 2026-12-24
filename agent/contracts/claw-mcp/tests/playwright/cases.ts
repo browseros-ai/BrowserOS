@@ -38,6 +38,7 @@ export interface ContractCase {
   run(ctx: CaseContext): Promise<void>
 }
 
+import { runParityCases } from '../cases-write-parity'
 import { backgroundCases } from './cases-background'
 import { browserCases } from './cases-browser'
 import { browserTakeover } from './cases-browser-takeover'
@@ -50,10 +51,10 @@ import { neoRunCases } from './cases-neo-run'
 import { overlayCases } from './cases-overlay'
 import { playwrightRunCases } from './cases-playwright-run'
 import { pursueInputCases } from './cases-pursue'
+import { pursueWriteCases } from './cases-pursue-writes'
 import { resaveCases } from './cases-skill-resave'
 import { skillCases } from './cases-skills'
 import { transportCases } from './cases-transport'
-import { savedProseRollback } from './cases-ultrafast'
 
 export const contractCases: ContractCase[] = [
   ...backgroundCases,
@@ -63,7 +64,6 @@ export const contractCases: ContractCase[] = [
   ...journalCases,
   ...skillCases,
   ...resaveCases,
-  savedProseRollback,
   ...neoRunCases,
   ...embeddedCases,
   ...overlayCases,
@@ -71,5 +71,7 @@ export const contractCases: ContractCase[] = [
   ...playwrightRunCases,
   ...desktopCases,
   ...pursueInputCases,
+  ...pursueWriteCases,
+  ...runParityCases,
   ...coverageCases,
 ]

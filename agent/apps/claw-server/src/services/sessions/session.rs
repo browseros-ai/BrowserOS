@@ -41,6 +41,9 @@ pub struct Session {
     dispatches_drained: Notify,
     operator_stop_requested: AtomicBool,
     task_declared: AtomicBool,
+    // Serialize the SDK label fallback and explicit summary through their audit commits.
+    // This is independent of the once-per-session category event and native group writes.
+    pub(crate) task_summary_declared: Mutex<bool>,
     sdk_name_version: AtomicU64,
     sdk_name_write: Mutex<()>,
     pursue_handed_back: AtomicBool,
@@ -188,6 +191,7 @@ impl Session {
             dispatches_drained: Notify::new(),
             operator_stop_requested: AtomicBool::new(false),
             task_declared: AtomicBool::new(false),
+            task_summary_declared: Mutex::new(false),
             sdk_name_version: AtomicU64::new(0),
             sdk_name_write: Mutex::new(()),
             pursue_handed_back: AtomicBool::new(false),
@@ -344,7 +348,7 @@ impl Session {
     }
 
     /// True only on the first call, so a session declares its task category to
-    /// analytics at most once even if `name_session` is called again to rename.
+    /// analytics at most once even if the agent updates the description.
     #[must_use]
     pub fn try_mark_task_declared(&self) -> bool {
         self.task_declared

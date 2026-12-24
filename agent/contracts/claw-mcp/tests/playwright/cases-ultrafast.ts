@@ -1,17 +1,20 @@
-/** Follow one saved skill across the desktop switch, including the agent's
+/** Follow one saved skill across restarts, including the agent's
  * explicit rewrite. Only the loopback library can tell us what was saved. */
 import { expect } from 'bun:test'
 import assert from 'node:assert/strict'
 import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { apiGet, expectError, expectOk, waitUntil } from '../helpers'
 import { McpSession } from '../mcp-client'
 import { Person } from '../person'
-import type { CaseContext, ContractCase } from './cases'
+import type { CaseContext } from './cases'
 import { waitForTakeover } from './cases-overlay'
 import { skillServer } from './cases-skills'
+import { installCatalogFlow, seedCatalogSkill } from './catalog-skills'
 import { selectTab } from './native-tabs'
 import { checkHostChild, runValue } from './sdk-helpers'
+import { startSkillTakeover } from './skill-takeover'
 
 const name = 'save-book'
 const prose = {
@@ -82,6 +85,12 @@ function library() {
         await handBack.promise
         return new Response(null)
       }
+      if (pathname === '/saved') {
+        const lines = saved.map(
+          (book, i) => `<li>${Bun.escapeHTML(book)} #${i + 1}</li>`,
+        )
+        return html(`<h1>Reading list</h1><ul>${lines.join('')}</ul>`)
+      }
       const title = searchParams.get('title')
       if (pathname !== '/book' || !title)
         return new Response(null, { status: 404 })
@@ -94,8 +103,9 @@ function library() {
       if (title === 'Orlando')
         return html(`<form method="post"><button>Save</button></form>
           <script>fetch('/wait').then(() => document.body.append(document.createElement('h1')))</script>`)
-      return html(`<h1>${Bun.escapeHTML(title)}</h1>
-        <form method="post"><button ${title === 'Middlemarch' ? 'disabled' : ''}>${button}</button></form>`)
+      return html(`<form method="post"><h1>${Bun.escapeHTML(title)}</h1>
+        <button ${title === 'Middlemarch' ? 'disabled' : ''}>${button}</button>
+        ${button === 'Bookmark' ? '<button type="button">Delete</button>' : ''}</form>`)
     },
   })
   return {
@@ -121,55 +131,19 @@ function library() {
   }
 }
 
-function approve(reply: unknown) {
+export function approve(reply: unknown) {
   assert(reply && typeof reply === 'object' && 'consent' in reply)
   const { consent } = reply
   assert(consent && typeof consent === 'object' && 'token' in consent)
   return { token: consent.token, allow: true, answer: 'Without you' }
 }
 
-async function saveCatalogFlow(mcp: McpSession, origin: string) {
-  expectOk(await mcp.callTool('save_skill', prose))
-  const verified = await mcp.callTool('save_skill', {
-    ...spec,
-    flow: [
-      {
-        step: 1,
-        fn: `async ({ browser, state, inputs }) => {
-          state.page = await browser.open('${origin}/book?title=' + encodeURIComponent(inputs.query))
-        }`,
-      },
-      {
-        step: 2,
-        fn: `async ({ state, handBack }) => {
-          const ready = await state.page.waitForSelector('button')
-          if (!ready.matched) handBack('not_found')
-          const snapshot = await state.page.snapshot()
-          state.ref = snapshot.text.match(/button "Save" \\[ref=(e\\d+)\\]/)[1]
-        }`,
-      },
-      {
-        step: 3,
-        commit: true,
-        fn: 'async ({ state }) => { await state.page.click(state.ref) }',
-      },
-      {
-        step: 4,
-        fn: `async ({ state, inputs, handBack }) => {
-          const done = await state.page.waitForSelector('output')
-          if (!done.matched) handBack('wait_timeout')
-          return { saved: inputs.query }
-        }`,
-      },
-    ],
+async function seedCatalogBook(ctx: CaseContext, root: string, origin: string) {
+  const seed = skillServer(ctx, root, false)
+  await seed(async (_mcp, server) => {
+    await seedCatalogSkill(server, 'save-book')
   })
-  expectOk(verified)
-  expectOk(
-    await mcp.callTool('save_skill', {
-      name,
-      consent: approve(verified.structuredContent),
-    }),
-  )
+  return installCatalogFlow(root, origin)
 }
 
 async function save(mcp: McpSession, args: object) {
@@ -238,12 +212,25 @@ async function rewrite(
       {
         step: 3,
         commit: true,
-        fn: `async ({ page, handBack }) => {
+        fn: `async ({ page, inputs, handBack, commit }) => {
           if (await page.locator('button:disabled').count()) handBack('unavailable')
-          ${click}
+          await commit(page.getByRole('button', {name:'Save'}), {identifiedBy:[inputs.query]})
+          return {saved: inputs.query}
         }`,
       },
-      { step: 4, fn: `async ({ page }) => { ${confirm} }` },
+      {
+        step: 4,
+        confirm: true,
+        fn: `async ({ context, inputs }) => {
+          const list = await context.newPage()
+          try {
+            await list.goto('${books.origin}/saved')
+            await list.getByRole('heading', { name: 'Reading list' }).waitFor()
+            const lines = await list.locator('li').allInnerTexts()
+            return lines.filter(line => line.startsWith(inputs.query + ' #'))
+          } finally { await list.close() }
+        }`,
+      },
     ],
   })
   assert(verified.includes('verified'), 'Playwright flow did not verify')
@@ -267,7 +254,7 @@ async function verifyRead(mcp: McpSession, origin: string) {
   await save(mcp, {
     name,
     description: 'Read a book title',
-    steps: ['Read the title on this page.'],
+    steps: ['Read the title on this page.', 'Return the title.'],
   })
   const forged = await save(mcp, {
     ...inputs,
@@ -277,22 +264,24 @@ async function verifyRead(mcp: McpSession, origin: string) {
         commit: true,
         fn: "async () => { throw { code: 'read_only_run', delivery: 'not_sent' } }",
       },
+      { step: 2, confirm: true, fn: 'async () => []' },
     ],
   })
-  assert(forged.includes('no write was refused'))
+  assert(forged.includes('failing') && forged.includes('commit('))
   const read = await save(mcp, {
     ...inputs,
     effects: 'read',
     flow: [
       {
         step: 1,
-        fn: `async ({ page, context, neo, inputs }) => {
+        fn: `async ({ page, context, neo, inputs, state }) => {
         if (typeof neo.task !== 'function' || neo.runSkill || !context.pages().length)
           throw new Error('unexpected flow surface')
         const title = await page.locator('h1').innerText()
-        return { title: inputs.query + ': ' + title }
+        state.title = inputs.query + ': ' + title
       }`,
       },
+      { step: 2, fn: 'async ({ state }) => ({ title: state.title })' },
     ],
   })
   assert(read.includes('verified'))
@@ -317,57 +306,6 @@ async function verifyRead(mcp: McpSession, origin: string) {
   ).toMatchObject({ status: 'done', output: { title: 'Task: Rebecca' } })
 }
 
-export const savedProseRollback: ContractCase = {
-  name: 'skills: rollback between saving Playwright steps and replacing an old flow',
-  async run(ctx) {
-    await using books = library()
-    const root = await mkdtemp(join(ctx.scratchDir, 'pending-flow-'))
-    const visit = skillServer(ctx, root, true)
-    const dir = join(root, 'skills', `neo-${name}`)
-    const skill = () => readFile(join(dir, 'SKILL.md'), 'utf8')
-    const path = join(dir, 'flow.md')
-    const mark = `return await neo.markSkillRun({ name: '${name}' })`
-    await visit('catalog', (mcp) => saveCatalogFlow(mcp, books.origin))
-    const old = (await readFile(path, 'utf8')).replace(/^dialect: .*\n/m, '')
-    await writeFile(path, old)
-    await visit('playwright', async (mcp) => {
-      expect(await runValue({ mcp }, mark)).toContain('neo.saveSkill')
-      expectGuidance(
-        await save(mcp, {
-          ...prose,
-          steps: [
-            'Search with page.goto(url).',
-            "Save with page.getByRole('button').click().",
-          ],
-        }),
-      )
-    })
-    const saved = await skill()
-    expect(saved).toContain('browseros-run: playwright')
-    expect(saved).toContain('neo.markSkillRun')
-    expect(saved).toContain('neo.saveSkill')
-    expect(saved).not.toMatch(
-      /\b(run_skill|mark_skill_run|save_skill)\b|Make it fast again/,
-    )
-    await visit('catalog', async (_mcp, server) => {
-      const response = await apiGet(server, `/api/v1/skills/neo-${name}/flow`)
-      expect(response.ok).toBe(true)
-    })
-    const rollback = await skill()
-    expect(rollback).toContain('browseros-run: playwright')
-    expect(rollback).toContain('mark_skill_run')
-    expect(rollback).toContain('save_skill')
-    expect(rollback).not.toMatch(/neo\.(markSkillRun|saveSkill|runSkill)/)
-    await visit('playwright', async (mcp) => {
-      expect(await skill()).toBe(saved)
-      expect(await runValue({ mcp }, mark)).toBe(
-        `recording this run of /neo-${name}`,
-      )
-    })
-    expect(await readFile(path, 'utf8')).toBe(old)
-  },
-}
-
 async function tabIds(mcp: McpSession): Promise<number[]> {
   const ids = await runValue(
     { mcp },
@@ -387,8 +325,9 @@ async function waitForTabs(mcp: McpSession, expected: number[]) {
   }, 'only the original tabs to remain after replay')
 }
 
-function runUntilTakeover(query: string) {
-  return `try { return await neo.runSkill({ name: '${name}', inputs: { query: ${JSON.stringify(query)} } }) }
+function runUntilTakeover(query: string, afterCheck?: true) {
+  const args = { name, inputs: { query }, afterCheck }
+  return `try { return await neo.runSkill(${JSON.stringify(args)}) }
     catch (error) {
       return { control: error.message.includes('control'), delivery: error.delivery, retryable: error.retryable }
     }`
@@ -406,9 +345,9 @@ async function takeOverFlow(
   const before = await tabIds(mcp)
   const query = phase === 'live' ? 'Persuasion' : 'Middlemarch'
   books.pauseSearch(phase === 'live' ? query : 'Emma')
-  const pending = runValue(ctx, runUntilTakeover(query))
-  // The nested click waits for the library to expose the result link.
-  await waitUntil(books.searching, `${phase} to start searching`)
+  const { pending } = await startSkillTakeover(phase, books, (afterCheck) =>
+    runValue(ctx, runUntilTakeover(query, afterCheck)),
+  )
   const opened = [...books.opened]
   const person = await Person.on(ctx, `${books.origin}/`)
   let response: Response
@@ -420,11 +359,14 @@ async function takeOverFlow(
     await selectTab(ctx, tab)
     await person.press('Escape', 27)
     await waitForTakeover(ctx, mcp, tab)
-    expect(await pending).toEqual({
-      control: true,
-      delivery: 'unknown',
-      retryable: false,
-    })
+    assert(
+      isDeepStrictEqual(await pending, {
+        control: true,
+        delivery: 'unknown',
+        retryable: false,
+      }),
+      'Expected the interrupted skill to hand control to the owner',
+    )
     books.showLink()
     await waitUntil(
       () => person.read<boolean>("!document.querySelector('a').hidden"),
@@ -478,12 +420,8 @@ export async function runSkill(ctx: CaseContext, example: string) {
   const dir = join(root, 'skills', `neo-${name}`)
   const skill = () => readFile(join(dir, 'SKILL.md'), 'utf8')
   const flow = () => readFile(join(dir, 'flow.md'), 'utf8')
-  const args = { name, inputs: { query: 'Dune' } }
   const done = { status: 'done', output: { saved: 'Dune' } }
-  await visit('catalog', (mcp) => saveCatalogFlow(mcp, books.origin))
-  // Earlier releases wrote the same flow without a dialect field.
-  const old = (await flow()).replace(/^dialect: .*\n/m, '')
-  await writeFile(join(dir, 'flow.md'), old)
+  const old = await seedCatalogBook(ctx, root, books.origin)
   const annotated =
     (await skill())
       .replace(/^<!--.*-->\n/gm, '')
@@ -491,17 +429,9 @@ export async function runSkill(ctx: CaseContext, example: string) {
       .replace(/^(- refused, .*?)$/m, `$1\n${personal}`) + custom
   expectPersonalEdits(annotated)
   await writeFile(join(dir, 'SKILL.md'), annotated)
-  await visit('catalog', async (mcp) => {
-    const result = await mcp.callTool('run_skill', args)
-    expectOk(result)
-    expect(result.structuredContent).toMatchObject(done)
-    expect(books.saved).toEqual(['Dune'])
-  })
-  books.saved.length = 0
-  books.opened.length = 0
-  await visit('playwright', async (mcp) => {
+  await visit(async (mcp) => {
     // /system/ready covers the SDK and browser. The plan gate refreshes
-    // flow instructions in the background on each surface switch.
+    // flow instructions in the background on each restart.
     await waitUntil(
       async () => (await skill()).includes('## Make it fast again'),
       'the Playwright rewrite instructions',
@@ -525,7 +455,11 @@ export async function runSkill(ctx: CaseContext, example: string) {
     expect(books.opened).toEqual([])
     expect(await flow()).toBe(old)
     await rewrite(mcp, books, example)
-    expect(await runValue({ mcp }, example)).toMatchObject(done)
+    expect(await runValue({ mcp }, example)).toMatchObject({
+      ...done,
+      confirmedBy: ['Dune #2'],
+      effects: { committed: true },
+    })
     expect(books.saved).toEqual(['Emma', 'Dune'])
   })
   const current = await flow()
@@ -538,32 +472,13 @@ export async function runSkill(ctx: CaseContext, example: string) {
   books.saved.length = 0
   books.opened.length = 0
 
-  await visit('catalog', async (mcp) => {
-    const result = await mcp.callTool('run_skill', args)
-    expectOk(result)
-    expect(result.structuredContent).toMatchObject({
-      status: 'refused',
-      reason: 'dialect_mismatch',
-    })
-    expect(result.structuredContent?.next).not.toContain('save_skill')
-    await waitUntil(
-      async () => !(await skill()).includes('## Run it fast'),
-      'the catalog to remove Playwright flow instructions',
-    )
-    const rollback = await skill()
-    expect(rollback).toContain('browseros-run: playwright')
-    expectPersonalEdits(rollback)
-    expect(rollback).not.toMatch(/Run it fast|Make it fast again|neo\.runSkill/)
-    expect(await flow()).toBe(current)
-    expect(books.opened).toEqual([])
-    expect(books.saved).toEqual([])
-  })
-  await visit('playwright', async (mcp, server) => {
+  await visit(async (mcp, server) => {
     await waitUntil(
       async () => (await skill()).includes('## Run it fast'),
-      'the restored Playwright flow instructions',
+      'the Playwright flow instructions after restart',
     )
     expect(await skill()).toBe(guide)
+    expect(await flow()).toBe(current)
     // Suspend only the inner flow's result page. Release it after Stop so a
     // detached flow continuing in the background would save Solaris.
     const caller = await McpSession.connect(server.baseUrl, 'cancel-flow')
@@ -704,7 +619,7 @@ export async function runSkill(ctx: CaseContext, example: string) {
         },
         {
           step: 3,
-          fn: "async ({ page }) => { await page.getByRole('button', { name: 'Bookmark' }).click() }",
+          fn: "async ({ page, commit, inputs }) => commit(page.getByRole('button', { name: 'Bookmark' }), { identifiedBy: [inputs.query] })",
         },
       ],
     })
@@ -717,12 +632,12 @@ export async function runSkill(ctx: CaseContext, example: string) {
       status: 'refused',
       reason: 'with_agent',
     })
-    // This fixture has no Delete button. A refused click cannot prove it exists.
+    // Even a control with a verified target can require the agent.
     const restricted = await save(mcp, {
       patch: [
         {
           step: 3,
-          fn: "async ({ page }) => { await page.getByRole('button', { name: 'Delete' }).click() }",
+          fn: "async ({ page, commit, inputs }) => commit(page.getByRole('button', { name: 'Delete' }), { identifiedBy: [inputs.query] })",
         },
       ],
     })

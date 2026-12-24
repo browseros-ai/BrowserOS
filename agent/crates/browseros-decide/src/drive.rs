@@ -3,12 +3,8 @@
 //! One entry point for running a move rather than a method per tool, so adding
 //! a way of acting is one match arm here and one option in the vocabulary.
 //!
-//! What this no longer carries is worth saying, because it was half the file.
-//! The loop used to be able to read, grep, count, check a state and take a
-//! picture, and hand what came back to the caller. Every one of those is a tool
-//! the caller already has and can aim better: it knows the goal, it can pick a
-//! selector, and it is not working to a byte budget. So the types here describe
-//! acting on a page and nothing else, and no move produces a value.
+//! Reads for write verification are separate from the model snapshot, which
+//! can omit text, containing items and whole sections of a page.
 
 use crate::gate::Decision;
 use crate::offer::Destination;
@@ -105,11 +101,57 @@ impl std::fmt::Display for ActError {
     }
 }
 
+/// DOM facts for the exact snapshot reference about to receive input.
+/// A missing description or item provides no evidence of safety.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ControlFacts {
+    /// A ref can resolve to a replacement with the same role and name.
+    /// The browser adapter supplies identity independently of page script.
+    #[serde(skip)]
+    pub backend_node_id: i64,
+    pub url: String,
+    pub role: String,
+    pub name: String,
+    pub href: Option<String>,
+    pub form: Option<Form>,
+    pub expanded: Option<bool>,
+    pub summary: bool,
+    pub item: Option<Item>,
+    /// Controls outside the selected row cannot contribute to its text.
+    /// Keep them separate from competing controls within the item.
+    #[serde(default)]
+    pub peer_rows: Vec<IdentityCandidate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Form {
+    pub id: String,
+    #[serde(default)]
+    pub action: String,
+    /// Effective method including a submitter's formmethod override.
+    pub method: String,
+    pub submit_name: Option<String>,
+    pub is_submit: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct Item {
+    pub text: String,
+    pub lists: Vec<Vec<String>>,
+    #[serde(default)]
+    pub candidates: Vec<IdentityCandidate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IdentityCandidate {
+    pub text: String,
+    pub role: String,
+}
+
 /// The browser, as one decision needs it.
-///
-/// One entry point for running a move rather than a method per tool, so adding
-/// a tool is one match arm here and one option in the vocabulary, rather than a
-/// new trait method and a new call site in the loop.
 pub trait Driver {
     /// Whether the run has been cancelled.
     fn stopped(&self) -> bool;
@@ -124,6 +166,33 @@ pub trait Driver {
     /// How long to wait, and what counts as stopped, belongs to the
     /// implementation. The promise is only that it waited.
     fn observe(&self) -> impl Future<Output = Result<PageView, String>>;
+
+    /// Read visible lines in a separate background tab. The adapter must
+    /// reject redirects to other origins, authentication pages and load failures.
+    fn lines_at(&self, _address: &str) -> impl Future<Output = Result<Vec<String>, String>> {
+        async { Err("evidence cannot be read".into()) }
+    }
+
+    /// Enter in a field starts the containing-item search at its form.
+    fn describe(
+        &self,
+        _reference: &str,
+        _enter: bool,
+    ) -> impl Future<Output = Option<ControlFacts>> {
+        async { None }
+    }
+
+    /// Drivers that focus before acting must revalidate the checked control
+    /// after focus handlers run. This happens after the durable reservation
+    /// and before dispatch. Perform must not focus again between this check
+    /// and sending the key.
+    fn prepare(
+        &self,
+        _decision: &Decision,
+        _checked: Option<&ControlFacts>,
+    ) -> impl Future<Output = bool> {
+        async { true }
+    }
 
     /// Runs one move.
     ///

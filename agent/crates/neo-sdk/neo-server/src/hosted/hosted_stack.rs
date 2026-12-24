@@ -7,6 +7,7 @@ use std::time::Duration;
 use std::{fs, io};
 
 use browseros_core::NativeCapabilities;
+use browseros_core::capture_holds::CaptureHolds;
 #[cfg(windows)]
 use clack_private_fs::PrivateDirectory;
 use neo_captcha::CaptchaSolver;
@@ -40,6 +41,7 @@ pub(super) enum Host {
     Embedded {
         policy: Vec<u8>,
         metadata_only: bool,
+        native_holds: Arc<CaptureHolds>,
         methods: Arc<[HostMethod]>,
         overlay: Option<Arc<dyn WorkingOverlay>>,
     },
@@ -168,7 +170,8 @@ impl HostedStack {
             file_access,
             embedded.then_some(PicturePrivacy::Replay),
         );
-        if let Some(jobs) = jobs {
+        if let (Some(jobs), Host::Embedded { native_holds, .. }) = (jobs, &host) {
+            let native_holds = Arc::clone(native_holds);
             let link = Arc::clone(&browser);
             let facade = Arc::clone(&playwright);
             tokio::spawn(async move {
@@ -178,6 +181,7 @@ impl HostedStack {
                     session,
                     link.viewports(),
                     jobs,
+                    native_holds,
                     Arc::new(move |tab| {
                         entry.took_private_text(tab) || entry.withholds_replay(tab)
                     }),

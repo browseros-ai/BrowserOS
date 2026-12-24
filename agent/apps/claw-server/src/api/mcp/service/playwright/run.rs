@@ -117,8 +117,13 @@ async fn execute(
             };
         }
     };
+    // Bind both reads and reply publication to the same logical MCP task as
+    // catalog dispatch, even when a reconnect replaces the live session id.
+    let task = state.targets.canonical_task(started.session.id()).await;
+    let mut run_actions = actions.with_frozen_target(binding.clone());
+    run_actions.output_files = actions.output_files.for_session(task.as_str());
     let host = std::sync::Arc::new(super::host::RunHost::new(
-        actions.with_frozen_target(binding.clone()),
+        run_actions,
         started,
         cancel.clone(),
         flow,
@@ -140,13 +145,18 @@ async fn execute(
         withheld: state.withheld_features(),
         target: neo_server::hosted::RunTarget::Scoped(binding.clone()),
     };
+    let source_sensitive = input["code"]
+        .as_str()
+        .is_some_and(browseros_mcp::tools::sensitive::source_may_hold_secrets);
     let mut window_note = None;
-    let outcome = tokio::select! {
+    let mut outcome = tokio::select! {
         biased;
         () = cancel.cancelled() => None,
         outcome = async {
             window_note = before_run::ensure_window(state).await;
-            state.neo.run(call).await
+            state.neo.run_with_store(call, (!is_flow).then_some(&host.outputs), || {
+                source_sensitive || host.sensitive() || cancel.is_cancelled()
+            }).await
         } => Some(outcome),
     };
     let status = match &outcome {
@@ -155,6 +165,13 @@ async fn execute(
         Some(Err(_)) => None,
     };
     let cancelled = status == Some(RunStatus::Cancelled);
+    // A queued operation can outlive both the script and the document hold.
+    // Close this run's replay readers before any step can claim a late picture.
+    if host.sensitive()
+        && let Some(Ok(run)) = &mut outcome
+    {
+        run.pictures = None;
+    }
     let run = outcome.as_ref().and_then(|result| result.as_ref().ok());
     // A later close can replace a creation in the final task list. Keep the
     // first live declaration for History even when that happens.
@@ -192,15 +209,19 @@ async fn execute(
         notes.extend(naming_notes);
     }
     host.collect(&mut operations);
+    // The bridge observes computed names before validation. A dropped SDK
+    // waiter can race that notification, so never retain a cancelled script.
+    let sensitive = host.sensitive() || cancelled || source_sensitive;
     // Withhold private page facts for hosted runs, replay flows (either via the flow
     // entrypoint or a composed flow script), missing source, and scripts matching the
     // static secret detector so only eligible desktop authoring runs persist sidecar rows.
     let page_facts = if state.config.mode.is_hosted()
         || is_flow
-        || input["code"].as_str().is_none_or(|code| {
-            crate::services::flow::compose::is_flow_script(code)
-                || browseros_mcp::tools::sensitive::source_may_hold_secrets(code)
-        }) {
+        || sensitive
+        || input["code"]
+            .as_str()
+            .is_none_or(crate::services::flow::compose::is_flow_script)
+    {
         after_run::steps::PageFactRetention::Withhold
     } else {
         after_run::steps::PageFactRetention::Retain
@@ -230,7 +251,7 @@ async fn execute(
     let duration_ms = i64::try_from(began.elapsed().as_millis()).unwrap_or(i64::MAX);
     if journal_enabled
         && state.ultrafast_enabled()
-        && !cancelled
+        && !sensitive
         && !cancel.is_cancelled()
         && sdk_run_id.is_some()
         && let Some(code) = input["code"].as_str()
@@ -269,7 +290,7 @@ async fn execute(
             "isError": result.is_error.unwrap_or(false),
             "cancelled": cancelled,
             (SDK_RUN_ID_KEY): sdk_run_id,
-            "taskName": task_name,
+            "taskName": if sensitive { None } else { task_name },
             "contentSummary": format!("{} block(s)", result.content.len()),
         })
         .to_string(),
@@ -281,7 +302,18 @@ async fn execute(
         tool_output_token_estimate: estimate_tool_output_tokens(&result.content),
         token_estimator_version: TOKEN_ESTIMATOR_VERSION,
     });
-    event.run_source = local_run_source(state.config.mode, &input);
+    // A raw summary can also appear as a literal in the local source copy.
+    // Check entered callbacks for indirect calls and source for scripts that failed early.
+    if !sensitive
+        && !operations
+            .iter()
+            .any(|op| op.name.audit_name() == super::super::NAME_SESSION_TOOL_NAME)
+        && !input["code"]
+            .as_str()
+            .is_some_and(|code| code.contains("describeTask"))
+    {
+        event.run_source = local_run_source(state.config.mode, &input);
+    }
     match state.audit_worker.submit(event).await {
         Ok(()) => {
             pending_steps
@@ -293,7 +325,8 @@ async fn execute(
     ExecutedRun {
         result,
         status,
-        input,
+        // The failure reporter must not receive private source either.
+        input: if sensitive { Value::Null } else { input },
         duration_ms,
     }
 }
@@ -337,6 +370,13 @@ pub(in crate::api::mcp::service) async fn flow(
     )
     .await
     .result;
+    if mode == Mode::Confirm
+        && let Some(method) = barrier.refused()
+    {
+        return Outcome::RunFailed(format!(
+            "confirm is read-only. {method} was refused before sending."
+        ));
+    }
     if reply.is_error == Some(true) {
         return Outcome::RunFailed(
             "the Playwright run stopped before reporting its outcome".into(),
@@ -346,9 +386,11 @@ pub(in crate::api::mcp::service) async fn flow(
     let outcome = outcome::parse(&value["value"]);
     if matches!(mode, Mode::Verify | Mode::Triage)
         && matches!(outcome, Outcome::VerifiedToCommit { .. })
-        && barrier.refused().is_none()
+        && barrier.refused() != Some("locator.click")
     {
-        return Outcome::RunFailed("no write was refused at the commit step".into());
+        return Outcome::RunFailed(
+            "no write was refused through commit() at the commit step".into(),
+        );
     }
     outcome
 }

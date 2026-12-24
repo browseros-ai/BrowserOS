@@ -1,9 +1,12 @@
+#[cfg(test)]
+mod annotation_tests;
 mod background;
+mod visibility;
+use visibility::Layer;
 
 use crate::target::page_access::PageAccess;
 use crate::{
-    CoreError, FrameId, PageJs, ProtocolSession, observer::Observer, overlay, pointer,
-    snapshot::RefEntry,
+    CoreError, FrameId, PageJs, ProtocolSession, observer::Observer, overlay, snapshot::RefEntry,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -102,6 +105,8 @@ pub struct ScreenshotAnnotation {
     pub number: i64,
     pub role: String,
     pub name: Option<String>,
+    /// Visible box in viewport CSS pixels, before image scaling or document offsets.
+    pub viewport_box: Rect,
     pub box_: ScreenshotAnnotationBox,
 }
 
@@ -121,12 +126,13 @@ struct RawAnnotation {
     rect: Rect,
 }
 
+/// A bounding box relative to the top-level viewport in CSS pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
-struct Rect {
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -226,27 +232,24 @@ pub async fn capture_screenshot_with_annotations(
     observer: Arc<Observer>,
     options: ScreenshotCaptureOptions,
 ) -> Result<ScreenshotCaptureResult, CoreError> {
-    let annotate = options.annotate.unwrap_or(false);
-    with_screenshot_lock(&page_session, || async {
-        if annotate {
-            capture_annotated_screenshot(page_session.clone(), observer, options).await
-        } else {
-            capture_plain_screenshot(&page_session, &options).await
-        }
-    })
-    .await
+    let queue = acquire_screenshot_lock(&page_session).await;
+    if options.annotate.unwrap_or(false) {
+        capture_annotated_screenshot(page_session, observer, options, queue).await
+    } else {
+        capture_plain_screenshot(&page_session, &options, queue).await
+    }
 }
 
 async fn capture_plain_screenshot(
     page_session: &ProtocolSession,
     options: &ScreenshotCaptureOptions,
+    queue: OwnedMutexGuard<()>,
 ) -> Result<ScreenshotCaptureResult, CoreError> {
     let format = options.format.unwrap_or(ScreenshotFormat::Png);
-    let overlay_hidden = overlay::hide_for_capture(page_session).await;
-    let captured = without_pointer(page_session, capture_image(page_session, options)).await;
-    if overlay_hidden {
-        overlay::restore_after_capture(page_session).await;
-    }
+    let mut guard = AnnotationGuard::new(page_session, queue);
+    guard.hide(overlay::enabled()).await;
+    let captured = capture_image(page_session, options).await;
+    guard.finish().await;
     let captured = captured?;
     Ok(ScreenshotCaptureResult {
         data: captured.data,
@@ -255,42 +258,137 @@ async fn capture_plain_screenshot(
     })
 }
 
-/// One `Page.captureScreenshot` with the SDK's caller-normalized parameters
-/// ([`ScreenshotCapture`]). They go to CDP as given: the screencast fallback in
-/// [`capture_image`] serves only the option-built captures above, whose geometry core owns.
-async fn capture_without_pointer(
-    page_session: &ProtocolSession,
+/// A single CDP capture with the agent layers hidden. Used for direct
+/// browser screenshots and the tool response's post-action image.
+pub async fn capture_without_overlays(
+    session: &ProtocolSession,
     params: Value,
 ) -> Result<String, CoreError> {
-    let capture = page_session.send::<_, CaptureScreenshotResult>("Page.captureScreenshot", params);
-    without_pointer(page_session, capture)
-        .await
-        .map(|shot| shot.data)
+    let queue = acquire_screenshot_lock(session).await;
+    let mut guard = AnnotationGuard::new(session, queue);
+    guard.hide(overlay::enabled()).await;
+    capture_with_guard(session, params, guard).await
 }
 
-/// Runs `capture` with the agent pointer hidden and restores it even when CDP fails. The
-/// future is lazy, so nothing reaches CDP before the pointer is hidden.
-async fn without_pointer<T>(
-    page_session: &ProtocolSession,
-    capture: impl Future<Output = Result<T, CoreError>>,
-) -> Result<T, CoreError> {
-    let hidden = pointer::hide_for_capture(page_session).await;
-    let captured = capture.await;
-    if hidden {
-        pointer::restore_after_capture(page_session).await;
+/// The SDK already owns the queue and manages its own overlay. Use the
+/// same tokenized cleanup for the pointer on each tile.
+async fn capture_without_pointer(
+    session: &ProtocolSession,
+    params: Value,
+) -> Result<String, CoreError> {
+    let mut guard = AnnotationGuard {
+        session: session.clone(),
+        queue: None,
+        changes: AnnotationChanges::default(),
+    };
+    guard.hide(false).await;
+    capture_with_guard(session, params, guard).await
+}
+
+async fn capture_with_guard(
+    session: &ProtocolSession,
+    params: Value,
+    guard: AnnotationGuard,
+) -> Result<String, CoreError> {
+    let result = session
+        .send::<_, CaptureScreenshotResult>("Page.captureScreenshot", params)
+        .await;
+    guard.finish().await;
+    result.map(|shot| shot.data)
+}
+
+/// Cancellation drops the capture future, including any in-progress cleanup. Keep the
+/// queue until the labels are removed so a waiting replay cannot photograph them.
+struct AnnotationGuard {
+    session: ProtocolSession,
+    queue: Option<OwnedMutexGuard<()>>,
+    changes: AnnotationChanges,
+}
+
+#[derive(Default)]
+struct AnnotationChanges {
+    token: Option<String>,
+    hidden: Vec<Layer>,
+}
+
+impl AnnotationChanges {
+    async fn restore(self, session: &ProtocolSession) {
+        if let Some(token) = self.token {
+            let _ = remove_annotation_overlay(session, &token).await;
+        }
+        for layer in self.hidden.into_iter().rev() {
+            layer.restore(session).await;
+        }
     }
-    captured
+}
+
+impl AnnotationGuard {
+    fn new(session: &ProtocolSession, queue: OwnedMutexGuard<()>) -> Self {
+        Self {
+            session: session.clone(),
+            queue: Some(queue),
+            changes: AnnotationChanges::default(),
+        }
+    }
+
+    async fn hide(&mut self, overlay_enabled: bool) {
+        if overlay_enabled {
+            self.hide_layer(Layer::Overlay(create_overlay_token()))
+                .await;
+        }
+        self.hide_layer(Layer::Pointer(create_overlay_token()))
+            .await;
+    }
+
+    async fn hide_layer(&mut self, layer: Layer) {
+        // Arm before dispatch. A lost acknowledgement can still mean the
+        // renderer hid the layer. Only a definitive refusal disarms it.
+        self.changes.hidden.push(layer);
+        if let Some(layer) = self.changes.hidden.last()
+            && layer.hide(&self.session).await == Some(false)
+        {
+            self.changes.hidden.pop();
+        }
+    }
+
+    fn cleanup(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        let changes = std::mem::take(&mut self.changes);
+        if changes.token.is_none() && changes.hidden.is_empty() {
+            return None;
+        }
+        let queue = self.queue.take();
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        let session = self.session.clone();
+        Some(runtime.spawn(async move {
+            let _queue = queue;
+            let _ = timeout(Duration::from_secs(5), changes.restore(&session)).await;
+        }))
+    }
+
+    async fn finish(mut self) {
+        // If cancelled during restoration, the original task still owns
+        // the queue and cleanup. Drop cannot start a second restoration.
+        if let Some(cleanup) = self.cleanup() {
+            let _ = cleanup.await;
+        }
+    }
+}
+
+impl Drop for AnnotationGuard {
+    fn drop(&mut self) {
+        drop(self.cleanup());
+    }
 }
 
 async fn capture_annotated_screenshot(
     page_session: ProtocolSession,
     observer: Arc<Observer>,
     options: ScreenshotCaptureOptions,
+    queue: OwnedMutexGuard<()>,
 ) -> Result<ScreenshotCaptureResult, CoreError> {
     let format = options.format.unwrap_or(ScreenshotFormat::Png);
     let full_page = options.full_page.unwrap_or(false);
-    let token = create_overlay_token();
-    let mut overlay_injected = false;
+    let mut guard = AnnotationGuard::new(&page_session, queue);
 
     let result = async {
         let capture_area = if full_page {
@@ -327,16 +425,13 @@ async fn capture_annotated_screenshot(
                 }
         };
         if !annotations.is_empty() {
-            inject_annotation_overlay(&page_session, &token, full_page, &annotations, scroll)
+            // The renderer can apply the injection even if we never receive its reply.
+            let token = guard.changes.token.insert(create_overlay_token());
+            inject_annotation_overlay(&page_session, token, full_page, &annotations, scroll)
                 .await?;
-            overlay_injected = true;
         }
-        let overlay_hidden = overlay::hide_for_capture(&page_session).await;
-        let captured = without_pointer(&page_session, capture_image(&page_session, &options)).await;
-        if overlay_hidden {
-            overlay::restore_after_capture(&page_session).await;
-        }
-        let captured = captured?;
+        guard.hide(overlay::enabled()).await;
+        let captured = capture_image(&page_session, &options).await?;
         Ok(ScreenshotCaptureResult {
             data: captured.data,
             mime_type: format!("image/{}", format.as_str()),
@@ -345,9 +440,7 @@ async fn capture_annotated_screenshot(
     }
     .await;
 
-    if overlay_injected {
-        let _ = remove_annotation_overlay(&page_session, &token).await;
-    }
+    guard.finish().await;
     result
 }
 
@@ -682,6 +775,7 @@ fn project_annotations(
             number: annotation.number,
             role: annotation.role.clone(),
             name: annotation.name.clone(),
+            viewport_box: annotation.rect,
             box_: ScreenshotAnnotationBox {
                 x: ((annotation.rect.x + scroll.map(|scroll| scroll.x).unwrap_or(0.0)) * scale)
                     .round() as i64,
@@ -856,7 +950,12 @@ mod tests {
     use serde_json::json;
 
     async fn capture(session: &ProtocolSession) -> Result<ScreenshotCaptureResult, CoreError> {
-        capture_plain_screenshot(session, &ScreenshotCaptureOptions::default()).await
+        capture_plain_screenshot(
+            session,
+            &ScreenshotCaptureOptions::default(),
+            super::acquire_screenshot_lock(session).await,
+        )
+        .await
     }
 
     fn is_pointer_call(call: &TestCall, js: &str) -> bool {
@@ -896,8 +995,10 @@ mod tests {
     #[tokio::test]
     async fn tests_that_plain_capture_survives_a_failed_pointer_hide()
     -> Result<(), Box<dyn std::error::Error>> {
-        let connection =
-            TestConnection::new([("Page.captureScreenshot", json!({ "data": "cG5n" }))]);
+        let connection = TestConnection::new([
+            ("Runtime.evaluate", json!({"result":{"value":false}})),
+            ("Page.captureScreenshot", json!({ "data": "cG5n" })),
+        ]);
         let session = ProtocolSession::root(connection.clone());
         let capture = capture(&session).await?;
         assert_eq!(capture.data, "cG5n");

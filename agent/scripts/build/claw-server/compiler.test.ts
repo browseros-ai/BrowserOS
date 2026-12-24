@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'bun:test'
+import assert from 'node:assert/strict'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -133,9 +134,10 @@ describe('BrowserClaw Rust compiler', () => {
     })
 
     const error = await preflightRustBuild(resolveTargets('all'), probe).catch(
-      (caught) => caught as Error,
+      (caught: unknown) => caught,
     )
 
+    assert(error instanceof Error)
     expect(error.message).toContain('brew install zig')
     expect(error.message).toContain('brew install llvm')
     expect(error.message).toContain('brew install nasm')
@@ -169,7 +171,7 @@ describe('BrowserClaw Rust compiler', () => {
     const encodedKey = Buffer.from(posthogKey).toString('hex')
     await writeFile(
       binaryPath,
-      `binary:browseros-claw-posthog-key=${encodedKey};browseros-claw-server-version=1.2.3;browseros-claw-playwright-run=1;`,
+      `binary:browseros-claw-posthog-key=${encodedKey};browseros-claw-server-version=1.2.3;browseros-claw-playwright-run=1;browseros-claw-surface=run-only;`,
     )
 
     await expect(
@@ -181,7 +183,8 @@ describe('BrowserClaw Rust compiler', () => {
       binaryPath,
       '1.2.3',
       posthogKey,
-    ).catch((caught) => caught as Error)
+    ).catch((caught: unknown) => caught)
+    assert(error instanceof Error)
     expect(error.message).toContain('CLAW_POSTHOG_KEY')
     expect(error.message).not.toContain(posthogKey)
 
@@ -203,36 +206,38 @@ describe('BrowserClaw Rust compiler', () => {
     ).rejects.toThrow('version 1.2.3')
   })
 
-  it('requires the Playwright marker to match the requested build mode', async () => {
+  it('requires the run marker and rejects conflicting markers', async () => {
     tempDir = await mkdtemp(join(tmpdir(), 'claw-rust-compiler-'))
     const binaryPath = join(tempDir, 'server')
     const posthogKey = 'phc_test'
     const encodedKey = Buffer.from(posthogKey).toString('hex')
     const binary = `browseros-claw-posthog-key=${encodedKey};browseros-claw-server-version=1.2.3;`
-    const validate = (playwrightRun?: string) =>
-      validateCompiledBinary(binaryPath, '1.2.3', posthogKey, playwrightRun)
+    const validate = () =>
+      validateCompiledBinary(binaryPath, '1.2.3', posthogKey)
 
     await writeFile(binaryPath, binary)
-    await expect(validate()).rejects.toThrow('CLAW_PLAYWRIGHT_RUN=1')
+    await expect(validate()).rejects.toThrow('must be run-only')
 
+    // A historical default-on binary still offered a switch back to the old tools.
     await writeFile(binaryPath, `${binary}browseros-claw-playwright-run=1;`)
-    await expect(validate()).resolves.toBeUndefined()
-    await expect(validate('')).resolves.toBeUndefined()
-    await expect(validate(' \t')).resolves.toBeUndefined()
-    await expect(validate('1')).resolves.toBeUndefined()
-    await expect(validate('0')).rejects.toThrow('CLAW_PLAYWRIGHT_RUN=0')
-    await expect(validate('2')).rejects.toThrow('CLAW_PLAYWRIGHT_RUN must be')
-
-    await writeFile(binaryPath, `${binary}browseros-claw-playwright-run=0;`)
-    await expect(validate('0')).resolves.toBeUndefined()
-    await expect(validate()).rejects.toThrow('CLAW_PLAYWRIGHT_RUN=1')
+    await expect(validate()).rejects.toThrow('must be run-only')
+    await writeFile(binaryPath, `${binary}browseros-claw-surface=run-only;`)
+    await expect(validate()).rejects.toThrow('must be run-only')
 
     await writeFile(
       binaryPath,
-      `${binary}browseros-claw-playwright-run=0;browseros-claw-playwright-run=1;`,
+      `${binary}browseros-claw-playwright-run=1;browseros-claw-surface=run-only;`,
     )
-    await expect(validate()).rejects.toThrow('CLAW_PLAYWRIGHT_RUN=1')
-    await expect(validate('0')).rejects.toThrow('CLAW_PLAYWRIGHT_RUN=0')
+    await expect(validate()).resolves.toBeUndefined()
+
+    await writeFile(binaryPath, `${binary}browseros-claw-playwright-run=0;`)
+    await expect(validate()).rejects.toThrow('must be run-only')
+
+    await writeFile(
+      binaryPath,
+      `${binary}browseros-claw-playwright-run=0;browseros-claw-playwright-run=1;browseros-claw-surface=run-only;`,
+    )
+    await expect(validate()).rejects.toThrow('must be run-only')
   })
 })
 

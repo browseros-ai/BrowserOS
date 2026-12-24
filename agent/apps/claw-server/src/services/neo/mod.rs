@@ -28,6 +28,7 @@ use crate::{config::Config, ids::ConvoId};
 
 pub(crate) use operation::OperationName;
 pub use operation::{OperationOutcome, RunOperation};
+pub(crate) use reply::stored::RunOutputs;
 pub use session_tasks::TaskKey;
 
 #[cfg(test)]
@@ -66,23 +67,19 @@ pub struct EngineLaunch {
     resources_dir: PathBuf,
     config_path: PathBuf,
     cdp_port: u16,
-    browseros_version: Option<String>,
+    capabilities: browseros_core::NativeCapabilities,
 }
 
 impl EngineLaunch {
     /// A launch exists only on a host that will advertise the SDK's tool.
     #[must_use]
     pub fn from_config(config: &Config, config_path: &Path) -> Option<Self> {
-        config.serves_playwright_run().then(|| Self {
+        config.mode.is_desktop().then(|| Self {
             state_dir: config.browserclaw_dir.clone(),
             resources_dir: config.resources_dir.clone(),
             config_path: config_path.to_path_buf(),
             cdp_port: config.cdp_port,
-            browseros_version: config
-                .native
-                .capabilities
-                .browseros_version()
-                .map(|version| version.to_string()),
+            capabilities: config.native.capabilities,
         })
     }
 }
@@ -222,6 +219,7 @@ impl NeoEngine {
         &self,
         launch: Option<EngineLaunch>,
         overlay: Arc<dyn neo_server::hosted::WorkingOverlay>,
+        native_holds: Arc<browseros_core::capture_holds::CaptureHolds>,
         attach: impl AsyncFnOnce(&Arc<EmbeddedEngine>),
     ) {
         if let Some(launch) = launch {
@@ -236,7 +234,9 @@ impl NeoEngine {
             }) {
                 return;
             }
-            let result = embedded::start(launch, overlay).await.map(Arc::new);
+            let result = embedded::start(launch, overlay, native_holds)
+                .await
+                .map(Arc::new);
             if let Ok(sdk) = &result {
                 attach(sdk).await;
             }
@@ -340,6 +340,17 @@ impl NeoEngine {
     }
 
     pub async fn run(&self, call: RunCall) -> Result<RunOutcome, EngineUnavailable> {
+        self.run_with_store(call, None, || false).await
+    }
+
+    /// Only an admitted desktop call has a task store. Internal tab management
+    /// scripts never publish agent outputs.
+    pub(crate) async fn run_with_store(
+        &self,
+        call: RunCall,
+        store: Option<&RunOutputs>,
+        sensitive: impl FnOnce() -> bool,
+    ) -> Result<RunOutcome, EngineUnavailable> {
         #[cfg(test)]
         if let Some(runs) = &self.test_runs {
             let (reply, receive) = tokio::sync::oneshot::channel();
@@ -362,7 +373,17 @@ impl NeoEngine {
                 )
                 .await
                 .map_err(|error| EngineUnavailable::new(error.to_string()))?;
-            let mut outcome = outcome::outcome(reply::present(result.result, &result.blobs))?;
+            let reply = match store {
+                // Computed native method names can mark the run sensitive while it
+                // executes. Consult the host after the script settles and before any I/O.
+                Some(store) => {
+                    store
+                        .present(result.result, &result.blobs, sensitive())
+                        .await
+                }
+                None => reply::present(result.result, &result.blobs),
+            };
+            let mut outcome = outcome::outcome(reply)?;
             outcome.pictures = Some(result.pictures);
             outcome.page_states = result.page_states;
             return Ok(outcome);

@@ -322,11 +322,6 @@ const EFFECTS: &[NamedToolEffect] = &[
 // auto-distill. Re-add a NamedToolObserver for `distill::distill` to re-enable.
 const OBSERVERS: &[NamedToolObserver] = &[
     NamedToolObserver {
-        // Reads the script before anything is redacted; writes only a local file.
-        name: "journal",
-        run: observers::journal::apply,
-    },
-    NamedToolObserver {
         name: "audit",
         run: observers::audit::apply,
     },
@@ -835,48 +830,51 @@ mod tests {
         Ok((call, group))
     }
 
-    /// The behaviour, not the mode, decides grouping: explicit leaves `tabs new` and a script's
-    /// `browser.open` ungrouped with no session group recorded, in either mode, and automatic
-    /// still groups them, in either mode.
+    /// Explicit placement leaves both `tabs new` and a script's `browser.open` ungrouped.
     #[tokio::test]
     async fn tests_that_only_automatic_grouping_groups_pages_the_agent_did_not_place()
     -> anyhow::Result<()> {
-        use crate::config::{Behavior, ServerMode, TabGrouping};
+        use crate::config::{Behavior, ServerMode};
+        assert_grouping_policy(ServerMode::Hosted, Behavior::defaults(ServerMode::Hosted)).await
+    }
+
+    async fn assert_grouping_policy(
+        mode: crate::config::ServerMode,
+        behavior: crate::config::Behavior,
+    ) -> anyhow::Result<()> {
+        use crate::config::{Behavior, TabGrouping};
         let url = "https://synthetic.test/placement";
-        for mode in [ServerMode::Desktop, ServerMode::Hosted] {
-            for tab_grouping in [TabGrouping::Automatic, TabGrouping::Explicit] {
-                for script in [false, true] {
-                    let (tool, args) = if script {
-                        (
-                            "run",
-                            json!({"code": format!("return await browser.open('{url}');")}),
-                        )
-                    } else {
-                        ("tabs", json!({"action": "new", "url": url}))
-                    };
-                    let (call, group) = open_with_behavior(
-                        tool,
-                        args,
-                        url,
-                        mode,
-                        Behavior {
-                            tab_grouping,
-                            playwright_run: false,
-                            ..Behavior::default()
-                        },
+        for tab_grouping in [TabGrouping::Automatic, TabGrouping::Explicit] {
+            for script in [false, true] {
+                let (tool, args) = if script {
+                    (
+                        "run",
+                        json!({"code": format!("return await browser.open('{url}');")}),
                     )
-                    .await?;
-                    let key = call
-                        .identity
-                        .as_ref()
-                        .ok_or_else(|| anyhow::anyhow!("identity missing"))?
-                        .ownership_key
-                        .clone();
-                    let recorded = call.state.sessions.ownership().tab_group_ref(&key).await;
-                    let case = format!("{mode:?} {tab_grouping:?} script={script}");
-                    assert_eq!(group.is_some(), tab_grouping.is_automatic(), "{case}");
-                    assert_eq!(recorded.is_some(), tab_grouping.is_automatic(), "{case}");
-                }
+                } else {
+                    ("tabs", json!({"action": "new", "url": url}))
+                };
+                let (call, group) = open_with_behavior(
+                    tool,
+                    args,
+                    url,
+                    mode,
+                    Behavior {
+                        tab_grouping,
+                        ..behavior
+                    },
+                )
+                .await?;
+                let key = call
+                    .identity
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("identity missing"))?
+                    .ownership_key
+                    .clone();
+                let recorded = call.state.sessions.ownership().tab_group_ref(&key).await;
+                let case = format!("{mode:?} {tab_grouping:?} script={script}");
+                assert_eq!(group.is_some(), tab_grouping.is_automatic(), "{case}");
+                assert_eq!(recorded.is_some(), tab_grouping.is_automatic(), "{case}");
             }
         }
         Ok(())
@@ -887,15 +885,7 @@ mod tests {
     #[tokio::test]
     async fn tests_that_explicit_grouping_places_named_groups_without_adopting_them()
     -> anyhow::Result<()> {
-        use crate::{
-            api::mcp::test_support::{ProfileConnection, current_session, tool_call_with_behavior},
-            config::{Behavior, ServerMode, TabGrouping},
-        };
-        let explicit = Behavior {
-            tab_grouping: TabGrouping::Explicit,
-            playwright_run: false,
-            ..Behavior::default()
-        };
+        use crate::api::mcp::test_support::{ProfileConnection, current_session, hosted_tool_call};
         let native = ProfileConnection::new().with_default_profile();
         let browser = current_session(native.clone());
         browser.pages.list().await?;
@@ -919,8 +909,7 @@ mod tests {
             if let Some(named) = named {
                 args["groupId"] = json!(named);
             }
-            let mut call =
-                tool_call_with_behavior("tabs", args, ServerMode::Hosted, explicit).await?;
+            let mut call = hosted_tool_call("tabs", args).await?;
             call.browser_session = Some(browser.clone());
             call.view = Some(BrowserView::capture(browser.clone(), None, None).await);
             let result = dispatch_tool_call(call.clone()).await?;
@@ -971,7 +960,7 @@ mod tests {
         grouping_first: bool,
     ) -> anyhow::Result<()> {
         use crate::{
-            api::mcp::test_support::{ProfileConnection, tool_call},
+            api::mcp::test_support::{ProfileConnection, grouped_hosted_tool_call},
             services::sessions::{ScopedGroupKey, TabGroup},
         };
         use browseros_core::{WindowId, pages::NewPageOptions, target::BrowserView};
@@ -979,7 +968,7 @@ mod tests {
         let native = ProfileConnection::new();
         let browser = crate::api::mcp::test_support::current_session(native.clone());
         browser.pages.list().await?;
-        let mut call = tool_call("tabs", json!({"action":"new"})).await?;
+        let mut call = grouped_hosted_tool_call("tabs", json!({"action":"new"})).await?;
         call.browser_session = Some(browser.clone());
         call.view = Some(BrowserView::unbound(browser, None));
         let page = call
@@ -1115,7 +1104,7 @@ mod tests {
     #[tokio::test]
     async fn deferred_grouping_observes_new_native_group_during_lookup() -> anyhow::Result<()> {
         use crate::{
-            api::mcp::test_support::{ProfileConnection, tool_call},
+            api::mcp::test_support::{ProfileConnection, grouped_hosted_tool_call},
             services::sessions::{ScopedGroupKey, TabGroup},
         };
         use browseros_core::{WindowId, pages::NewPageOptions, target::BrowserView};
@@ -1123,7 +1112,7 @@ mod tests {
         let native = ProfileConnection::new();
         let browser = crate::api::mcp::test_support::current_session(native.clone());
         browser.pages.list().await?;
-        let mut call = tool_call("tabs", json!({"action":"new"})).await?;
+        let mut call = grouped_hosted_tool_call("tabs", json!({"action":"new"})).await?;
         call.browser_session = Some(browser.clone());
         call.view = Some(BrowserView::unbound(browser, None));
         let view = call
@@ -1220,19 +1209,19 @@ mod tests {
         ToolCall,
         Arc<crate::api::mcp::test_support::ProfileConnection>,
     )> {
-        use crate::api::mcp::test_support::{ProfileConnection, tool_call};
+        use crate::api::mcp::test_support::{ProfileConnection, hosted_tool_call};
         use browseros_core::target::BrowserView;
         let native = ProfileConnection::new();
         let browser = crate::api::mcp::test_support::current_session(native.clone());
         browser.pages.list().await?;
         let mut call = if script {
-            tool_call(
+            hosted_tool_call(
                 "run",
                 json!({"code":"return await browser.tabGroups({action:'create',pages:[1]});"}),
             )
             .await?
         } else {
-            tool_call("tab_groups", json!({"action":"create", "pages":[1]})).await?
+            hosted_tool_call("tab_groups", json!({"action":"create", "pages":[1]})).await?
         };
         call.browser_session = Some(browser.clone());
         call.view = Some(BrowserView::unbound(browser, None));
@@ -1413,13 +1402,13 @@ mod tests {
     async fn assert_run_deferred_grouping_preserves_explicit_group(
         action: &str,
     ) -> anyhow::Result<()> {
-        use crate::api::mcp::test_support::{ProfileConnection, tool_call};
+        use crate::api::mcp::test_support::{ProfileConnection, grouped_hosted_tool_call};
         use browseros_core::{pages::NewPageOptions, target::BrowserView};
         use std::{sync::atomic::Ordering, task::Poll};
         let native = ProfileConnection::new();
         let browser = crate::api::mcp::test_support::current_session(native.clone());
         browser.pages.list().await?;
-        let mut call = tool_call("tabs", json!({"action":"new"})).await?;
+        let mut call = grouped_hosted_tool_call("tabs", json!({"action":"new"})).await?;
         call.browser_session = Some(browser.clone());
         call.view = Some(BrowserView::unbound(browser, None));
         let page = call
@@ -1522,99 +1511,13 @@ mod tests {
         Ok(())
     }
 
-    /// Choosing a browser profile comes with ultrafast. When the plan no longer has it, a task
-    /// bound to another profile stops on its next call instead of running in Default, its
-    /// profile tools are refused, and the binding stays for when ultrafast comes back.
-    #[tokio::test]
-    async fn a_task_bound_to_a_profile_stops_when_the_plan_drops_profile_choice()
-    -> anyhow::Result<()> {
-        use crate::api::mcp::{
-            service::capture_view,
-            test_support::{ProfileConnection, tool_call},
-        };
-        let transport = ProfileConnection::new();
-        let browser = crate::api::mcp::test_support::current_session(transport.clone());
-        browser.pages.list().await?;
-        let mut call = tool_call("tabs", json!({"action":"list"})).await?;
-        call.state.ultrafast.set(true);
-        let binding = call
-            .state
-            .targets
-            .set(
-                &call.session_id,
-                ProfileConnection::binding("eng", 1, 1).intent,
-            )
-            .await?;
-        call.browser_session = Some(browser.clone());
-        call.view =
-            Some(capture_view(&call.state, browser.clone(), Some(binding.clone()), false).await);
-        let DispatchExecution::Completed(outcome) = execute_with_cancellation(&call).await else {
-            anyhow::bail!("unexpected cancellation")
-        };
-        assert!(
-            !outcome.result.is_error,
-            "{:?}",
-            dispatch_error_text(&outcome.result)
-        );
-
-        // The plan ends: the next call stops, says why, and sends no profile CDP.
-        call.state.ultrafast.set(false);
-        let profiles_sent = || {
-            transport
-                .calls
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .iter()
-                .filter(|(method, _)| method == "Browser.getProfiles")
-                .count()
-        };
-        let before = profiles_sent();
-        call.view =
-            Some(capture_view(&call.state, browser.clone(), Some(binding.clone()), false).await);
-        let DispatchExecution::Completed(outcome) = execute_with_cancellation(&call).await else {
-            anyhow::bail!("unexpected cancellation")
-        };
-        assert!(outcome.result.is_error);
-        let text = dispatch_error_text(&outcome.result).unwrap_or_default();
-        assert!(
-            text.contains("plan_feature_unavailable: choosing a browser profile is part of ultrafast, which is off on this computer. This task was set to the eng profile, so it stopped instead of switching accounts"),
-            "{text}"
-        );
-        assert_eq!(profiles_sent(), before);
-
-        // Management is refused too, so the agent cannot pick another profile on Free.
-        call.tool_index = call
-            .catalog
-            .iter()
-            .position(|tool| tool.name == "browser_profiles")
-            .ok_or_else(|| anyhow::anyhow!("browser_profiles missing"))?;
-        call.raw_args = json!({"action":"list"});
-        call.view =
-            Some(capture_view(&call.state, browser.clone(), Some(binding.clone()), true).await);
-        let DispatchExecution::Completed(outcome) = execute_with_cancellation(&call).await else {
-            anyhow::bail!("unexpected cancellation")
-        };
-        assert!(outcome.result.is_error);
-        assert!(
-            dispatch_error_text(&outcome.result)
-                .is_some_and(|text| text.contains("plan_feature_unavailable")),
-            "{:?}",
-            dispatch_error_text(&outcome.result)
-        );
-        assert_eq!(
-            call.state.targets.get(&call.session_id).await,
-            Some(binding)
-        );
-        Ok(())
-    }
-
     #[tokio::test]
     async fn stale_binding_blocks_execution_while_management_recovers() -> anyhow::Result<()> {
-        use crate::api::mcp::test_support::{ProfileConnection, tool_call};
+        use crate::api::mcp::test_support::{ProfileConnection, hosted_tool_call};
         let transport = ProfileConnection::new();
         let browser = crate::api::mcp::test_support::current_session(transport.clone());
         browser.pages.list().await?;
-        let mut call = tool_call("tabs", json!({"action":"list"})).await?;
+        let mut call = hosted_tool_call("tabs", json!({"action":"list"})).await?;
         let binding = call
             .state
             .targets
@@ -1692,7 +1595,7 @@ mod tests {
     #[tokio::test]
     async fn older_native_runs_saved_binding_unbound_and_refuses_hidden_tools() -> anyhow::Result<()>
     {
-        use crate::api::mcp::test_support::{ProfileConnection, tool_call};
+        use crate::api::mcp::test_support::{ProfileConnection, hosted_tool_call};
         let transport = ProfileConnection::new();
         let older = BrowserSession::new_with_native(
             transport.clone(),
@@ -1700,7 +1603,7 @@ mod tests {
             browseros_core::NativeCapabilities::from_browseros_version(Some("0.51.1.2")),
         );
         older.pages.list().await?;
-        let mut call = tool_call("tabs", json!({"action":"list"})).await?;
+        let mut call = hosted_tool_call("tabs", json!({"action":"list"})).await?;
         let binding = call
             .state
             .targets
@@ -1745,7 +1648,7 @@ mod tests {
         }
         assert_eq!(state.targets.get(&session_id).await, Some(binding));
 
-        let mut cached = tool_call("browser_profiles", json!({})).await?;
+        let mut cached = hosted_tool_call("browser_profiles", json!({})).await?;
         cached.browser_session = Some(older.clone());
         cached.view = Some(BrowserView::capture(older, None, None).await);
         let refused = dispatch_tool_call(cached).await?;
@@ -1770,11 +1673,11 @@ mod tests {
     #[tokio::test]
     async fn unselected_run_uses_the_default_profile_and_keeps_it_after_rebind()
     -> anyhow::Result<()> {
-        use crate::api::mcp::test_support::{ProfileConnection, tool_call};
+        use crate::api::mcp::test_support::{ProfileConnection, grouped_hosted_tool_call};
         let transport = ProfileConnection::new().with_default_profile();
         let browser = crate::api::mcp::test_support::current_session(transport.clone());
         browser.pages.list().await?;
-        let mut call = tool_call(
+        let mut call = grouped_hosted_tool_call(
             "run",
             json!({"code":"return await browser.pages.newPage('https://synthetic.test/default');"}),
         )
@@ -1849,11 +1752,11 @@ mod tests {
 
     #[tokio::test]
     async fn run_creation_and_hook_keep_admitted_view_after_rebind() -> anyhow::Result<()> {
-        use crate::api::mcp::test_support::{ProfileConnection, tool_call};
+        use crate::api::mcp::test_support::{ProfileConnection, grouped_hosted_tool_call};
         let transport = ProfileConnection::new();
         let browser = crate::api::mcp::test_support::current_session(transport.clone());
         browser.pages.list().await?;
-        let mut call = tool_call(
+        let mut call = grouped_hosted_tool_call(
             "run",
             json!({"code":"return await browser.pages.newPage('https://synthetic.test/new');"}),
         )
@@ -2092,7 +1995,7 @@ mod tests {
 
     #[tokio::test]
     async fn closing_an_owned_tab_does_not_report_it_as_foreign() -> anyhow::Result<()> {
-        use crate::api::mcp::test_support::{ProfileConnection, current_session, tool_call};
+        use crate::api::mcp::test_support::{ProfileConnection, current_session, hosted_tool_call};
         let browser = current_session(ProfileConnection::new().with_default_profile());
         let page = browser
             .pages
@@ -2102,7 +2005,7 @@ mod tests {
             .find(|p| p.tab_id.0 == 104)
             .ok_or_else(|| anyhow::anyhow!("missing default profile tab"))?
             .page_id;
-        let mut call = tool_call(
+        let mut call = hosted_tool_call(
             "tabs",
             serde_json::json!({"action": "close", "page": page.0}),
         )
@@ -2138,9 +2041,11 @@ mod tests {
 
     #[tokio::test]
     async fn tabs_flags_default_to_list() -> anyhow::Result<()> {
-        let call =
-            crate::api::mcp::test_support::tool_call("tabs", Value::Object(serde_json::Map::new()))
-                .await?;
+        let call = crate::api::mcp::test_support::hosted_tool_call(
+            "tabs",
+            Value::Object(serde_json::Map::new()),
+        )
+        .await?;
         assert_eq!(
             call.flags,
             ToolFlags {
@@ -2154,7 +2059,8 @@ mod tests {
     #[tokio::test]
     async fn effect_failure_keeps_latest_good_result() -> anyhow::Result<()> {
         let call =
-            crate::api::mcp::test_support::tool_call("tabs", json!({ "action": "list" })).await?;
+            crate::api::mcp::test_support::hosted_tool_call("tabs", json!({ "action": "list" }))
+                .await?;
         let initial = ToolResult::text("initial", None);
         let result = run_effects(
             ToolEffectContext {
@@ -2186,7 +2092,8 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
         let call =
-            crate::api::mcp::test_support::tool_call("tabs", json!({ "action": "list" })).await?;
+            crate::api::mcp::test_support::hosted_tool_call("tabs", json!({ "action": "list" }))
+                .await?;
         let initial = ToolResult::text("initial", None);
         let result = run_effects(
             ToolEffectContext {
@@ -2232,7 +2139,8 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         let call =
-            crate::api::mcp::test_support::tool_call("tabs", json!({ "action": "list" })).await?;
+            crate::api::mcp::test_support::hosted_tool_call("tabs", json!({ "action": "list" }))
+                .await?;
         let initial = ToolResult::text("initial", None);
         let result = run_effects(
             ToolEffectContext {
@@ -2280,77 +2188,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn terminal_audit_counts_the_final_wire_content_once() -> anyhow::Result<()> {
-        let call =
-            crate::api::mcp::test_support::tool_call("tabs", json!({ "action": "list" })).await?;
-        let initial = ToolResult::text("initial", Some(json!({ "internal": true })));
-        let final_result = run_effects(
-            ToolEffectContext {
-                call: &call,
-                result: &initial,
-                cancelled: false,
-                duration_ms: 1,
-            },
-            &[
-                NamedToolEffect {
-                    name: "replace",
-                    run: replacement_effect,
-                },
-                NamedToolEffect {
-                    name: "session-naming",
-                    run: effects::session_naming::apply,
-                },
-            ],
-        )
-        .await;
-        run_observers(
-            ToolObserverContext {
-                call: &call,
-                result: &final_result,
-                cancelled: false,
-                duration_ms: 1,
-            },
-            &[NamedToolObserver {
-                name: "audit",
-                run: observers::audit::apply,
-            }],
-        )
-        .await;
-        call.state
-            .audit_worker
-            .flush_session(call.session_id.as_str())
-            .await?;
-        let wire = wire_result(final_result.clone(), true);
-        assert_eq!(wire.content.len(), 2);
-        assert_eq!(wire.structured_content, final_result.structured_content);
-
-        let row = call
-            .state
-            .audit_log
-            .list_dispatches(ListDispatchesQuery::default())
-            .await?
-            .rows
-            .into_iter()
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("dispatch missing"))?;
-        assert_eq!(row.token_estimator_version, TOKEN_ESTIMATOR_VERSION);
-        assert_eq!(
-            row.tool_input_token_estimate,
-            estimate_tool_input_tokens(call.tool().name, &call.raw_args)
-        );
-        assert_eq!(
-            row.tool_output_token_estimate,
-            estimate_tool_output_tokens(&wire.content)
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn guard_rejection_skips_effects() -> anyhow::Result<()> {
         EFFECT_CALLS.store(0, Ordering::SeqCst);
         GUARD_OBSERVER_CALLS.store(0, Ordering::SeqCst);
         let call =
-            crate::api::mcp::test_support::tool_call("tabs", json!({ "action": "list" })).await?;
+            crate::api::mcp::test_support::hosted_tool_call("tabs", json!({ "action": "list" }))
+                .await?;
         let (stage, result) = dispatch_tool_call_with(
             call,
             &[rejecting_guard],
@@ -2376,7 +2219,8 @@ mod tests {
     #[tokio::test]
     async fn finish_dispatch_waits_for_observer_submission() -> anyhow::Result<()> {
         let call =
-            crate::api::mcp::test_support::tool_call("tabs", json!({ "action": "list" })).await?;
+            crate::api::mcp::test_support::hosted_tool_call("tabs", json!({ "action": "list" }))
+                .await?;
         let session = call
             .identity
             .as_ref()
@@ -2406,7 +2250,8 @@ mod tests {
     #[tokio::test]
     async fn stopped_session_rejects_browser_dispatch_before_effects() -> anyhow::Result<()> {
         let call =
-            crate::api::mcp::test_support::tool_call("tabs", json!({ "action": "list" })).await?;
+            crate::api::mcp::test_support::hosted_tool_call("tabs", json!({ "action": "list" }))
+                .await?;
         let session = call
             .identity
             .as_ref()
@@ -2448,7 +2293,8 @@ mod tests {
     #[tokio::test]
     async fn stop_winning_after_audit_rewrites_the_dispatch_as_cancelled() -> anyhow::Result<()> {
         let call =
-            crate::api::mcp::test_support::tool_call("tabs", json!({ "action": "list" })).await?;
+            crate::api::mcp::test_support::hosted_tool_call("tabs", json!({ "action": "list" }))
+                .await?;
         let session = call
             .identity
             .as_ref()
@@ -2518,7 +2364,8 @@ mod tests {
     #[tokio::test]
     async fn passthrough_guard_returns_no_rejection() -> anyhow::Result<()> {
         let call =
-            crate::api::mcp::test_support::tool_call("tabs", json!({ "action": "list" })).await?;
+            crate::api::mcp::test_support::hosted_tool_call("tabs", json!({ "action": "list" }))
+                .await?;
         assert!(run_guards(&call, &[passthrough_guard]).await.is_none());
         Ok(())
     }
@@ -2556,13 +2403,14 @@ mod tests {
                 .iter()
                 .map(|observer| observer.name)
                 .collect::<Vec<_>>(),
-            ["journal", "audit", "run_failure"]
+            ["audit", "run_failure"]
         );
     }
 
     #[tokio::test]
     async fn saved_outputs_are_readable_on_the_mcp_wire_without_a_browser() -> anyhow::Result<()> {
-        let mut call = crate::api::mcp::test_support::tool_call("read_output", json!({})).await?;
+        let mut call =
+            crate::api::mcp::test_support::hosted_tool_call("read_output", json!({})).await?;
         let directory = tempfile::tempdir()?;
         call.output_files = browseros_mcp::output_store::OutputStore::new(
             directory.path().to_path_buf(),
@@ -2631,7 +2479,8 @@ mod tests {
     #[tokio::test]
     async fn operator_cancellation_returns_and_audits_operator_result() -> anyhow::Result<()> {
         let call =
-            crate::api::mcp::test_support::tool_call("tabs", json!({ "action": "list" })).await?;
+            crate::api::mcp::test_support::hosted_tool_call("tabs", json!({ "action": "list" }))
+                .await?;
         let session = call
             .identity
             .as_ref()
@@ -2705,7 +2554,8 @@ mod tests {
     async fn client_cancellation_skips_effects_and_operator_result() -> anyhow::Result<()> {
         CLIENT_OBSERVER_CALLS.store(0, Ordering::SeqCst);
         let call =
-            crate::api::mcp::test_support::tool_call("tabs", json!({ "action": "list" })).await?;
+            crate::api::mcp::test_support::hosted_tool_call("tabs", json!({ "action": "list" }))
+                .await?;
         let session = call
             .identity
             .as_ref()

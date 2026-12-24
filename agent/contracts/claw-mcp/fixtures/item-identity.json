@@ -1,0 +1,94 @@
+[
+  {
+    "name": "sold-out article",
+    "html": "<form id=\"f\"><article>Book (sold out)</article><div>Extra<button id=\"target\">Add</button></div></form>",
+    "identity": ["Book"],
+    "item": {
+      "text": "Extra Add",
+      "lists": [],
+      "candidates": []
+    },
+    "sends": 0,
+    "peerRows": []
+  },
+  {
+    "name": "disabled fieldset",
+    "html": "<form id=\"f\"><fieldset disabled=\"disabled\">Book (sold out)</fieldset><div>Extra<button id=\"target\">Add</button></div></form>",
+    "identity": ["Book"],
+    "item": {
+      "text": "Extra Add",
+      "lists": [],
+      "candidates": []
+    },
+    "sends": 0,
+    "peerRows": []
+  },
+  {
+    "name": "shared word",
+    "html": "<form id=\"f\"><div>Red Book<button>Add</button></div><div>Blue Book<button id=\"target\">Add</button></div></form>",
+    "identity": ["Blue", "Book"],
+    "item": {
+      "text": "Blue Book Add",
+      "lists": [],
+      "candidates": []
+    },
+    "sends": 1,
+    "peerRows": [
+      {
+        "text": "Red Book Add",
+        "role": "button"
+      }
+    ]
+  },
+  {
+    "name": "distinct item",
+    "html": "<form id=\"f\"><div>Red Pen<button>Add</button></div><div>Blue Book<button id=\"target\">Add</button></div></form>",
+    "identity": ["Blue", "Book"],
+    "item": {
+      "text": "Blue Book Add",
+      "lists": [],
+      "candidates": []
+    },
+    "sends": 1,
+    "peerRows": [
+      {
+        "text": "Red Pen Add",
+        "role": "button"
+      }
+    ]
+  },
+  {
+    "name": "identical item",
+    "html": "<form id=\"f\"><div>Blue Book<button>Add</button></div><div>Blue Book<button id=\"target\">Add</button></div></form>",
+    "identity": ["Blue", "Book"],
+    "item": {
+      "text": "Blue Book Add",
+      "lists": [],
+      "candidates": []
+    },
+    "sends": 0,
+    "peerRows": [
+      {
+        "text": "Blue Book Add",
+        "role": "button"
+      }
+    ]
+  },
+  {
+    "name": "competing control inside the selected row",
+    "html": "<form id=\"f\"><div>Blue <button>Book</button> <button id=\"target\">Add</button></div><div>Red Pen</div></form>",
+    "identity": ["Blue", "Book"],
+    "item": {
+      "text": "Blue Book Add",
+      "lists": [],
+      "candidates": [
+        {
+          "text": "Book",
+          "role": "button"
+        }
+      ]
+    },
+    "peerRows": [],
+    "sends": 0
+  }
+]

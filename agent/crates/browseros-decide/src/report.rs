@@ -216,6 +216,9 @@ fn try_next(outcome: &Outcome) -> Option<String> {
             }
             "Pass the text to type as a value, and I will put it in the field."
         }
+        Status::NeedsInput(Handback::ResultObserved, _) => {
+            "Check the matching record that appeared before a write was sent."
+        }
         Status::Stalled(Stuck::NotConfident) => match weakest {
             Some("which move to make") => {
                 "Say what to do rather than what to find out. A goal with one verb decides faster."
@@ -463,6 +466,9 @@ fn said(
     };
     let next = try_next.map_or(String::new(), |line| format!(" {line}"));
     let sentence = match &outcome.status {
+        Status::Satisfied if outcome.confirmed_by.is_some() => {
+            format!("{did}. A new record confirmed the result.")
+        }
         Status::Satisfied => {
             format!("{did}, and then said every requirement of the goal was visible on the page.")
         }
@@ -570,6 +576,8 @@ mod tests {
     fn outcome(status: Status, trail: Vec<Step>) -> Outcome {
         Outcome {
             status,
+            confirmed_by: None,
+            observed_by: None,
             offered: 12,
             omitted: 180,
             retired: 0,
@@ -1084,6 +1092,8 @@ mod naming_the_missing_field {
                 Handback::NoFieldNamed,
                 "this step needs text typed into a field".to_string(),
             ),
+            confirmed_by: None,
+            observed_by: None,
             offered: 12,
             omitted: 0,
             retired: 0,

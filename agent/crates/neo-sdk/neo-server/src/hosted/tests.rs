@@ -1214,6 +1214,7 @@ async fn hosted_composition_enables_jev_and_rotates_key_on_401() -> Result<(), B
 
 #[derive(Default)]
 struct HostFixture {
+    read_only: bool,
     barrier: Option<Arc<WriteBarrier>>,
     note: String,
     created: Mutex<Vec<Option<String>>>,
@@ -1225,6 +1226,10 @@ struct HostFixture {
 }
 
 impl HostHandler for HostFixture {
+    fn read_only(&self) -> bool {
+        self.read_only
+    }
+
     fn write_barrier(&self) -> Option<Arc<WriteBarrier>> {
         self.barrier.as_ref().map(Arc::clone)
     }
@@ -2384,3 +2389,5 @@ async fn embedded_metadata_only_retains_page_states_and_withholds_sensitive_ops(
     );
     Ok(())
 }
+
+mod read_only;

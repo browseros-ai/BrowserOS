@@ -7,11 +7,18 @@ import { waitUntil } from '../helpers'
 import { McpSession } from '../mcp-client'
 import { startRustServer } from '../rust-server'
 import type { CaseContext, ContractCase } from './cases'
+import { annotatedScreenshot } from './cases-annotated-screenshot'
 import { browserScenarios } from './cases-browser'
+import { describeCategory, describeSummary } from './cases-describe-task'
 import { awaitHelp, requestHelp } from './cases-help'
+import { consoleHistory, readMarkdown } from './cases-page-reads'
 import { pursue } from './cases-pursue'
+import { outputScenarios } from './cases-read-output'
+import { savedScenarios } from './cases-saved'
 import { markSkillRun, saveSkill } from './cases-skills'
+import { tabsFocus } from './cases-tabs-focus'
 import { runSkill } from './cases-ultrafast'
+import { writeFlowCases } from './cases-write-flows'
 import { runValue } from './sdk-helpers'
 
 /** Setup binds variables for the ledger example. The observation can read
@@ -269,6 +276,7 @@ function protocolName(text: string) {
 }
 
 export const coverageCases: ContractCase[] = [
+  ...writeFlowCases,
   {
     name: 'coverage: desktop discovery never teaches protocol commands',
     async run({ mcp }) {
@@ -302,6 +310,14 @@ export const coverageCases: ContractCase[] = [
 
 const hostScenarios = new Map([
   ...browserScenarios,
+  ['tabs-focus', tabsFocus],
+  ['name_session-category', describeCategory],
+  ['name_session-summary', describeSummary],
+  ['screenshot-annotate', annotatedScreenshot],
+  ['read-markdown', readMarkdown],
+  ['read-console', consoleHistory],
+  ...savedScenarios,
+  ...outputScenarios,
   ['request_human_help', requestHelp],
   ['await_human_help', awaitHelp],
   ['pursue', pursue],
@@ -312,13 +328,15 @@ const hostScenarios = new Map([
 
 for (const [tool, rows] of Object.entries(ledger)) {
   for (const row of rows) {
-    if (['dropped', 'off-for-now'].includes(row.status)) {
-      if ('snippet' in row) {
-        throw new Error(`Unreachable snippet for ${tool}.${row.action}`)
-      }
-      continue
-    }
-    if (!('snippet' in row) || !row.snippet || !row.method || !row.example) {
+    if (
+      !['playwright', 'built-in', 'host-method', 'policy'].includes(
+        row.status,
+      ) ||
+      (row.status === 'policy' && !('reason' in row && row.reason?.trim())) ||
+      !row.snippet ||
+      !row.method ||
+      !row.example
+    ) {
       throw new Error(`Incomplete run coverage for ${tool}.${row.action}`)
     }
     const { snippet, method, example } = row
@@ -331,7 +349,11 @@ for (const [tool, rows] of Object.entries(ledger)) {
       continue
     }
     const scenario = scenarios[snippet]
-    if (!scenario) throw new Error(`Missing run scenario for ${snippet}`)
+    if (!Object.hasOwn(scenarios, snippet) || !scenario) {
+      throw new Error(
+        `Missing run scenario for ${tool}.${row.action} (${snippet})`,
+      )
+    }
     coverageCases.push({
       name: `coverage: ${tool} ${row.action} via ${method}`,
       async run(ctx) {

@@ -314,6 +314,53 @@ impl Driver for Fake {
         Ok(self.page.borrow().clone())
     }
 
+    async fn describe(
+        &self,
+        reference: &str,
+        _: bool,
+    ) -> Option<browseros_decide::drive::ControlFacts> {
+        use browseros_decide::drive::{ControlFacts, Form, Item};
+        let page = self.page.borrow();
+        let c = page.control(reference)?;
+        Some(ControlFacts {
+            role: c.role.clone(),
+            name: c.name.clone(),
+            url: page.url.clone(),
+            href: (c.role == "link").then(|| "https://example.test/next".into()),
+            form: (c.role == "searchbox").then(|| Form {
+                id: "query".into(),
+                action: "https://shop.example/search".into(),
+                method: "get".into(),
+                is_submit: false,
+                submit_name: Some("Go".into()),
+            }),
+            // The cycling tests open and close a disclosure.
+            expanded: (self.toggles.contains(&reference.to_owned()) || self.cycle.is_some())
+                .then_some(false),
+            item: Some(Item {
+                text: "Sample product".into(),
+                lists: vec![],
+                candidates: vec![],
+            }),
+            ..Default::default()
+        })
+    }
+
+    async fn lines_at(&self, _: &str) -> Result<Vec<String>, String> {
+        // Only the sort and filters fixtures produce a fresh readback.
+        let page = self.page.borrow();
+        let changed = page.fingerprint > 1
+            && page
+                .controls
+                .iter()
+                .any(|c| matches!(c.name.as_str(), "Sort by price" | "Filters" | "Sort by"));
+        Ok(if changed {
+            vec!["Sample product updated".into()]
+        } else {
+            vec![]
+        })
+    }
+
     async fn perform(&self, act: &Move) -> Result<Performed, ActError> {
         if self.stopped() {
             return Err(ActError::Unreachable("cancelled".into()));
@@ -374,6 +421,34 @@ impl Driver for Fake {
             Move::Settle => Ok(Performed::Unmoved),
         }
     }
+}
+
+async fn with_proof(
+    oracle: &impl Oracle,
+    driver: &Fake,
+    run: Run,
+) -> browseros_decide::pursue::Outcome {
+    use browseros_decide::{
+        proof::{Expect, Proof},
+        pursue::advance_verified,
+        writer::NoWriter,
+    };
+    advance_verified(
+        oracle,
+        driver,
+        None::<&NoWriter>,
+        run,
+        Proof {
+            identified_by: vec!["Sample product".into()],
+            expect: Some(Expect {
+                at: "/records".into(),
+                text: vec!["Sample product updated".into()],
+            }),
+        },
+        Duration::from_millis(25),
+        &(),
+    )
+    .await
 }
 
 fn run_for(goal: &str) -> Run {
@@ -489,7 +564,7 @@ async fn a_stop_keeps_earlier_steps_and_only_marks_the_pending_step_unsent() {
         oracle: Scripted::new(vec![click("e1"), click("e2"), click("e3")]),
         driver: &driver,
     };
-    let told = tell(&advance(&oracle, &driver, run_for("save changes")).await);
+    let told = tell(&with_proof(&oracle, &driver, run_for("save changes")).await);
     assert_eq!(driver.targets_acted_on(), ["e1", "e2"]);
     assert_eq!(told.actions, 2);
     assert_eq!(
@@ -520,7 +595,7 @@ async fn a_stop_in_flight_or_an_error_after_dispatch_leaves_the_click_unconfirme
         let oracle = Scripted::new(vec![click("e1")]);
         let mut run = run_for("save changes");
         run.budget.max_steps = 1;
-        let told = tell(&advance(&oracle, &driver, run).await);
+        let told = tell(&with_proof(&oracle, &driver, run).await);
         if driver.stop_during_action {
             assert_eq!(told.status, "cancelled");
             assert_eq!(driver.targets_acted_on(), ["e1"]);
@@ -555,7 +630,7 @@ async fn details_does_not_get_credit_for_an_earlier_cart_change() {
         let mut run = run_for("view cart details");
         run.budget.max_steps = 2;
 
-        let outcome = advance(&oracle, &driver, run).await;
+        let outcome = with_proof(&oracle, &driver, run).await;
         let told = tell(&outcome);
         assert_eq!(told.story, [first, "clicked Details"]);
         assert_eq!(told.actions, 1);
@@ -586,12 +661,13 @@ async fn a_changed_cart_does_not_trigger_a_second_add_after_a_lost_reply() {
     let mut run = run_for("add to cart");
     run.budget.max_steps = 2;
 
-    let told = tell(&advance(&oracle, &driver, run).await);
+    let told = tell(&with_proof(&oracle, &driver, run).await);
     assert_eq!(driver.targets_acted_on(), ["e1"]);
     assert_eq!(told.actions, 0);
     assert_eq!(told.changed, 0);
     assert!(told.story[0].starts_with("tried to click Add"));
-    assert!(told.story[1].contains("set aside"));
+    assert_eq!(told.status, "unconfirmed_write");
+    assert!(told.story[1].contains("earlier write"));
 }
 
 #[tokio::test]
@@ -610,7 +686,7 @@ async fn a_held_page_and_a_repeated_target_each_explain_why_nothing_was_sent() {
     let oracle = Scripted::new(vec![click("e1"), click("e2"), click("e2")]);
     let mut run = run_for("save changes");
     run.budget.max_steps = 3;
-    let told = tell(&advance(&oracle, &driver, run).await);
+    let told = tell(&with_proof(&oracle, &driver, run).await);
     assert_eq!(driver.targets_acted_on(), ["e2"]);
     assert_eq!(told.actions, 1);
     assert_eq!(
@@ -618,7 +694,7 @@ async fn a_held_page_and_a_repeated_target_each_explain_why_nothing_was_sent() {
         [
             "chose to click Start, but did not because a person took over the page",
             "clicked Save",
-            "chose to click Save, but did not because the control was chosen twice and set aside",
+            "chose to click Save, but did not because the earlier write is unconfirmed. Check its result before trying again",
         ]
     );
 }
@@ -1290,15 +1366,15 @@ async fn a_control_past_the_first_question_is_still_reachable() {
         ],
         vec![("operation", spread("DONE", 0.95, 0.01))],
     ]);
-    let outcome = advance(&model, &browser, run_for("sort these by price")).await;
+    let outcome = with_proof(&model, &browser, run_for("sort these by price")).await;
     assert_eq!(
         browser.targets_acted_on(),
         vec!["target".to_string()],
         "the better answer from the second batch is the one acted on"
     );
     assert_eq!(
-        outcome.batches, 3,
-        "two questions to search the page, then one that needed no target"
+        outcome.batches, 2,
+        "two questions to search the page, then the independent record ends the run"
     );
     assert!(
         outcome.batches > outcome.decisions - outcome.batches,
@@ -1428,7 +1504,7 @@ async fn a_control_that_works_late_is_not_retired_as_dead() {
         ],
         vec![("operation", spread("DONE", 0.95, 0.01))],
     ]);
-    let outcome = advance(&model, &browser, run_for("open the filters")).await;
+    let outcome = with_proof(&model, &browser, run_for("open the filters")).await;
     assert_eq!(
         outcome.retired, 0,
         "it worked, so nothing should have been set aside"
@@ -1559,7 +1635,7 @@ async fn a_selects_own_value_is_passed_through_untouched() {
         ],
         vec![("operation", spread("DONE", 0.95, 0.01))],
     ]);
-    let outcome = advance(&model, &browser, run_for("sort by price")).await;
+    let outcome = with_proof(&model, &browser, run_for("sort by price")).await;
     assert_eq!(outcome.status, Status::Satisfied);
     let chosen: Vec<String> = browser
         .ran()

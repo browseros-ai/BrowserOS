@@ -53,7 +53,7 @@ fn handler<'a>(raw: Value, store: &'a OutputStore) -> BoxFuture<'a, ToolExecResu
 
 /// Saved outputs remain readable while the browser is disconnected. Hosts authorize
 /// the logical session before passing its narrowed store to the registered handler.
-async fn read(raw: Value, store: &OutputStore) -> ToolExecResult<ToolResult> {
+pub async fn read(raw: Value, store: &OutputStore) -> ToolExecResult<ToolResult> {
     let args: ReadOutputArgs = parse_args(raw)?;
     let output = store.describe(&args.output_id).await?;
     let Some(name) = args.part else {

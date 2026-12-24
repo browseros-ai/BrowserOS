@@ -1,53 +1,15 @@
 use super::*;
 use crate::api::mcp::service::playwright::surface;
-use crate::{
-    api::mcp::{dispatch::ToolCall, test_support},
-    config::Behavior,
-};
+use crate::api::mcp::test_support::desktop_playwright_call;
 use serde_json::json;
 
-async fn desktop_playwright_call(tool: &str, args: Value) -> anyhow::Result<ToolCall> {
-    test_support::tool_call_with_behavior(
-        tool,
-        args,
-        ServerMode::Desktop,
-        Behavior {
-            playwright_run: true,
-            ..Behavior::default()
-        },
-    )
-    .await
-}
-
 async fn viewport_test_service(mode: ServerMode) -> anyhow::Result<ClawMcpService> {
-    if mode.is_hosted() {
-        return super::viewport_test_service(mode).await;
-    }
-    let call = desktop_playwright_call("tabs", json!({})).await?;
-    call.state
-        .browser
-        .set_session_for_testing(test_support::current_session(
-            test_support::ProfileConnection::new().with_default_profile(),
-        ))
-        .await;
-    Ok(ClawMcpService::new(call.state))
-}
-
-async fn playwright_captcha_test_service(enabled: bool) -> anyhow::Result<ClawMcpService> {
-    use crate::services::captcha::{CaptchaService, config};
-    let mut call = desktop_playwright_call("tabs", json!({})).await?;
-    let config = if enabled {
-        let key = tempfile::NamedTempFile::new()?;
-        std::fs::write(key.path(), "dummy-test-key")?;
-        config::CaptchaConfig::from_lookup(|name| {
-            (name == config::CAPSOLVER_KEY_FILE_ENV)
-                .then(|| key.path().to_string_lossy().into_owned())
-        })
+    let call = if mode.is_hosted() {
+        hosted_tool_call("tabs", json!({})).await?
     } else {
-        config::CaptchaConfig::default()
+        desktop_playwright_call("tabs", json!({})).await?
     };
-    call.state.captcha = CaptchaService::from_config(config, ServerMode::Desktop);
-    Ok(ClawMcpService::new(call.state))
+    Ok(super::viewport_test_service(call).await)
 }
 
 async fn assert_solve_captcha_is_absent(service: ClawMcpService) -> anyhow::Result<()> {
@@ -84,18 +46,17 @@ async fn assert_solve_captcha_is_absent(service: ClawMcpService) -> anyhow::Resu
 
 #[tokio::test]
 async fn tests_that_desktop_solve_captcha_is_absent_with_a_key() -> anyhow::Result<()> {
-    assert_solve_captcha_is_absent(playwright_captcha_test_service(true).await?).await
+    let call = desktop_playwright_call("tabs", json!({})).await?;
+    assert_solve_captcha_is_absent(captcha_test_service(true, call)?).await
 }
 
 #[tokio::test]
 async fn tests_that_unkeyed_solve_captcha_is_absent_in_both_modes() -> anyhow::Result<()> {
-    for mode in [ServerMode::Desktop, ServerMode::Hosted] {
-        let service = if mode.is_hosted() {
-            captcha_test_service(false, mode).await?
-        } else {
-            playwright_captcha_test_service(false).await?
-        };
-        assert_solve_captcha_is_absent(service).await?;
+    for call in [
+        desktop_playwright_call("tabs", json!({})).await?,
+        hosted_tool_call("tabs", json!({})).await?,
+    ] {
+        assert_solve_captcha_is_absent(captcha_test_service(false, call)?).await?;
     }
     Ok(())
 }
@@ -282,7 +243,6 @@ async fn instructions_use_the_mode_and_grouping_policy() -> anyhow::Result<()> {
                 mode,
                 Behavior {
                     tab_grouping,
-                    playwright_run: true,
                     ..Behavior::default()
                 },
             )
@@ -371,7 +331,8 @@ async fn desktop_lists_only_run_and_describes_available_methods() -> anyhow::Res
         }
     }
     let service = ClawMcpService::new(state);
-    for tool in service.catalog.iter().filter(|tool| tool.name != "run") {
+    assert!(service.catalog.is_empty());
+    for tool in hosted::catalog().iter().filter(|tool| tool.name != "run") {
         assert!(
             service.get_tool(tool.name).is_none(),
             "{} leaked through lookup",
@@ -437,252 +398,23 @@ async fn desktop_host_descriptions_do_not_teach_removed_tools() -> anyhow::Resul
 }
 
 #[tokio::test]
-async fn human_help_translates_native_tab_ids_and_returns_them_after_resolution()
--> anyhow::Result<()> {
-    use crate::api::mcp::test_support::{ProfileConnection, current_session};
-    let call = desktop_playwright_call("run", json!({})).await?;
-    let browser = current_session(ProfileConnection::new().with_default_profile());
-    assert!(
-        browser
-            .pages
-            .get_info_by_tab(browseros_core::TabId(104))
-            .await
-            .is_none()
-    );
-    call.state
-        .browser
-        .set_session_for_testing(browser.clone())
-        .await;
-    let service = ClawMcpService::new(call.state.clone());
-    let started = service
-        .ensure_session_started(SessionId::new("help-native-tab"))
-        .await?;
-    let cancelled = CancellationToken::new();
-    cancelled.cancel();
-    let result = service
-        .call_request_human_help(
-            &started,
-            &json!({"page":104, "reason":"Enter the code"}),
-            cancelled,
-        )
-        .await;
-    assert_ne!(result.is_error, Some(true), "{result:?}");
-    assert_eq!(
-        result
-            .structured_content
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("help result missing"))?["page"],
-        104
-    );
-    assert_eq!(
-        call.state
-            .help
-            .get(started.session.id())
-            .await
-            .ok_or_else(|| anyhow::anyhow!("help entry missing"))?
-            .browser_tab_id(),
-        Some(104)
-    );
-    let page = browser
-        .pages
-        .get_info_by_tab(browseros_core::TabId(104))
-        .await
-        .ok_or_else(|| anyhow::anyhow!("tab was not discovered"))?;
-    assert_ne!(i64::from(page.page_id.0), 104);
-    assert!(call.state.help.resolve(started.session.id(), None).await);
-    let resolved = service
-        .call_await_human_help(&started, CancellationToken::new())
-        .await;
-    let body = resolved
-        .structured_content
-        .ok_or_else(|| anyhow::anyhow!("resolved body missing"))?;
-    assert_eq!(body["status"], "resolved");
-    assert_eq!(body["page"], 104);
-    Ok(())
-}
-
-/// The hand-back path end to end: an agent opens a request, a human resolves it
-/// with a note from the cockpit, and the next wait call reports resolved with the
-/// note and clears the entry so the agent resumes exactly once.
-#[tokio::test]
-async fn await_human_help_reports_the_hand_back_note_and_clears_it() -> anyhow::Result<()> {
-    let call = desktop_playwright_call("tabs", json!({})).await?;
-    let service = ClawMcpService::new(call.state.clone());
-    let started = service
-        .ensure_session_started(SessionId::new("mcp-help-resolved"))
-        .await
-        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-    let session_id = started.session.id().clone();
-
-    call.state
-        .help
-        .open(
-            &session_id,
-            HelpOpenParams {
-                request_id: "help-test".to_string(),
-                reason: "Enter the code".to_string(),
-                details: None,
-                resume_hint: None,
-                kind: None,
-                browser_tab_id: Some(5000000000),
-                url: None,
-                title: None,
-            },
-        )
-        .await;
-    assert!(
-        call.state
-            .help
-            .resolve(&session_id, Some("2fa done".to_string()))
-            .await
-    );
-
-    let result = service
-        .call_await_human_help(&started, CancellationToken::new())
-        .await;
-
-    let Some(structured) = result.structured_content.clone() else {
-        panic!("structured content");
-    };
-    assert_eq!(
-        structured.get("status").and_then(Value::as_str),
-        Some("resolved")
-    );
-    assert_eq!(
-        structured.get("note").and_then(Value::as_str),
-        Some("2fa done")
-    );
-    assert_eq!(structured["page"], 5000000000i64);
-    assert!(call.state.help.get(&session_id).await.is_none());
-    Ok(())
-}
-
-#[tokio::test]
-async fn session_end_releases_unattended_help_and_rejects_late_takeover() -> anyhow::Result<()> {
-    let call = desktop_playwright_call("run", json!({})).await?;
-    let service = ClawMcpService::new(call.state.clone());
-    let started = service
-        .ensure_session_started(SessionId::new("help-end"))
-        .await?;
-    let session = &started.session;
-    let params = || HelpOpenParams {
-        request_id: "help-end".to_string(),
-        reason: "Sign in".to_string(),
-        details: None,
-        resume_hint: None,
-        kind: None,
-        browser_tab_id: Some(104),
-        url: None,
-        title: None,
-    };
-    let help = &call.state.help;
-    assert!(
-        help.open_live(session.id(), &session.child_token(), params())
-            .await
-            .is_some()
-    );
-    assert!(
-        call.state
-            .sessions
-            .remove(session.id(), "closed", None)
-            .await?
-    );
-    assert!(help.get(session.id()).await.is_none());
-    assert!(
-        help.open_live(session.id(), &session.child_token(), params())
-            .await
-            .is_none()
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn operator_stop_keeps_the_original_native_help_tab() -> anyhow::Result<()> {
-    let call = desktop_playwright_call("run", json!({})).await?;
-    let service = ClawMcpService::new(call.state.clone());
-    let started = service
-        .ensure_session_started(SessionId::new("help-stop-tab"))
-        .await?;
-    let entry = call
-        .state
-        .help
-        .open(
-            started.session.id(),
-            HelpOpenParams {
-                request_id: "help-stop-tab".to_string(),
-                reason: "Enter the code".to_string(),
-                details: None,
-                resume_hint: None,
-                kind: None,
-                browser_tab_id: Some(5000000000),
-                url: None,
-                title: None,
-            },
-        )
-        .await;
-    let (result, stopped) = tokio::join!(
-        service.run_help_wait(&started, &entry, CancellationToken::new()),
-        async {
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                while started.session.active_dispatch_count().await == 0 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await?;
-            started.session.request_operator_stop();
-            started.session.stop_dispatches().await;
-            Ok::<(), anyhow::Error>(())
-        }
-    );
-    stopped?;
-    assert_eq!(result.is_error, Some(true));
-    let body = result
-        .structured_content
-        .ok_or_else(|| anyhow::anyhow!("Stop result missing"))?;
-    assert_eq!(body["cancellationKind"], "cockpit.operator-cancelled");
-    assert_eq!(body["page"], 5000000000i64);
-    Ok(())
-}
-
-#[tokio::test]
 async fn internal_name_session_schema_and_annotations_remain_available() -> anyhow::Result<()> {
     let call = desktop_playwright_call("tabs", json!({})).await?;
     let service = ClawMcpService::new(call.state);
     assert!(service.get_tool(NAME_SESSION_TOOL_NAME).is_none());
-    let listed = session_handle::offer(service.name_session_tool.clone());
-    assert_eq!(
-        listed.description.as_deref(),
-        Some(NAME_SESSION_DESCRIPTION)
-    );
-    assert_eq!(
-        Value::Object(listed.input_schema.as_ref().clone()),
-        json!({
-            "type": "object",
-            "properties": {
-                "name": { "type": "string", "maxLength": 64 },
-                "category": {
-                    "type": "string",
-                    "enum": crate::analytics::events::TASK_CATEGORY_VALUES,
-                    "description": NAME_SESSION_CATEGORY_DESCRIPTION
-                },
-                "summary": {
-                    "type": "string",
-                    "maxLength": SUMMARY_MAX_LEN,
-                    "description": NAME_SESSION_SUMMARY_DESCRIPTION
-                },
-                "session": { "type": "string", "description": session_handle::SESSION_ARG_DESCRIPTION }
-            },
-            "required": ["name"]
-        })
-    );
-    assert_eq!(
-        listed.annotations,
-        Some(
-            ToolAnnotations::with_title("Name session")
-                .read_only(false)
-                .destructive(false)
-                .idempotent(true)
-        )
+    let method = crate::services::neo::methods::by_name("neo.describeTask")
+        .ok_or_else(|| anyhow::anyhow!("missing neo.describeTask"))?;
+    assert_eq!(method.tool, NAME_SESSION_TOOL_NAME);
+    assert!(method.writes && method.gate.is_none());
+    assert!(method.description.starts_with("({ category?, summary? })"));
+    let run = service
+        .get_tool("run")
+        .ok_or_else(|| anyhow::anyhow!("missing run"))?;
+    assert!(
+        run.description
+            .as_deref()
+            .unwrap_or_default()
+            .contains(method.description)
     );
     Ok(())
 }
@@ -692,24 +424,23 @@ async fn internal_save_skill_keeps_its_annotations() -> anyhow::Result<()> {
     let call = desktop_playwright_call("tabs", json!({})).await?;
     let service = ClawMcpService::new(call.state);
     assert!(service.get_tool(SAVE_SKILL_TOOL_NAME).is_none());
-    let listed = service.save_skill_offer();
-    // Ultrafast extends the description and schema; the base tool is the same either way.
+    let method = crate::services::neo::methods::by_name("neo.saveSkill")
+        .ok_or_else(|| anyhow::anyhow!("missing neo.saveSkill"))?;
+    assert_eq!(method.tool, SAVE_SKILL_TOOL_NAME);
+    assert!(method.writes && method.gate.is_none());
     assert!(
-        listed
+        method
             .description
-            .as_deref()
-            .is_some_and(|description| description.starts_with(SAVE_SKILL_DESCRIPTION))
+            .starts_with("({ name, description, steps?, learnedNotes?, site? })")
     );
-    let properties = &listed.input_schema["properties"];
-    assert_eq!(properties.get("flow").is_some(), service.ultrafast());
-    assert_eq!(
-        listed.annotations,
-        Some(
-            ToolAnnotations::with_title("Save skill")
-                .read_only(false)
-                .destructive(false)
-                .idempotent(true)
-        )
+    let run = service
+        .get_tool("run")
+        .ok_or_else(|| anyhow::anyhow!("missing run"))?;
+    assert!(
+        run.description
+            .as_deref()
+            .unwrap_or_default()
+            .contains(method.description)
     );
     Ok(())
 }
@@ -719,19 +450,19 @@ async fn internal_mark_skill_run_keeps_its_annotations() -> anyhow::Result<()> {
     let call = desktop_playwright_call("tabs", json!({})).await?;
     let service = ClawMcpService::new(call.state);
     assert!(service.get_tool(MARK_SKILL_RUN_TOOL_NAME).is_none());
-    let listed = service.mark_skill_run_tool.clone();
-    assert_eq!(
-        listed.description.as_deref(),
-        Some(MARK_SKILL_RUN_DESCRIPTION)
-    );
-    assert_eq!(
-        listed.annotations,
-        Some(
-            ToolAnnotations::with_title("Mark skill run")
-                .read_only(false)
-                .destructive(false)
-                .idempotent(true)
-        )
+    let method = crate::services::neo::methods::by_name("neo.markSkillRun")
+        .ok_or_else(|| anyhow::anyhow!("missing neo.markSkillRun"))?;
+    assert_eq!(method.tool, MARK_SKILL_RUN_TOOL_NAME);
+    assert!(method.writes && method.gate.is_none());
+    assert!(method.description.starts_with("({ name })"));
+    let run = service
+        .get_tool("run")
+        .ok_or_else(|| anyhow::anyhow!("missing run"))?;
+    assert!(
+        run.description
+            .as_deref()
+            .unwrap_or_default()
+            .contains(method.description)
     );
     Ok(())
 }
@@ -831,3 +562,5 @@ async fn tools_without_pursue_stay_as_they_were() -> anyhow::Result<()> {
     )
     .map_err(|error| anyhow::anyhow!("{error}"))
 }
+
+mod write_flows;

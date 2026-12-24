@@ -29,7 +29,9 @@ const _: ToolEffect = apply;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::mcp::{guards::captcha_busy::tests::enable_captcha, test_support::tool_call};
+    use crate::api::mcp::{
+        guards::captcha_busy::tests::enable_captcha, test_support::hosted_tool_call,
+    };
     use serde_json::json;
 
     async fn apply_to(
@@ -48,7 +50,7 @@ mod tests {
     #[tokio::test]
     async fn tests_that_only_reserved_snapshots_get_an_appended_status() -> anyhow::Result<()> {
         for tool in ["snapshot", "read", "screenshot", "evaluate_in_page"] {
-            let mut call = tool_call(tool, json!({"page":42})).await?;
+            let mut call = hosted_tool_call(tool, json!({"page":42})).await?;
             enable_captcha(&mut call)?;
             let service = call
                 .state

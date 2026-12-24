@@ -15,13 +15,20 @@ use crate::dispatch::{Listing, Registry};
 /// Keep the limit next to `return`. The runtime checks the result after the script runs,
 /// so a rejected value can still leave the tab changed.
 #[must_use]
-fn usage() -> String {
+fn usage(registry: &Registry) -> String {
     let limit_kib = Defaults::MAX_RESULT_BYTES / 1024;
+    // Embedded methods are hidden in the SDK list. The desktop adds their
+    // signatures at the end, past where some clients cut off the description.
+    let saved = if registry.names().any(|name| name == "neo.readOutput") {
+        "For large text in a non-sensitive run, `return Buffer.from(text)`, then use the returned outputId and part with `neo.readOutput` in the next run.\n"
+    } else {
+        ""
+    };
     format!(
         r"Runs JavaScript in the user's browser and returns what the script returns.
 `code` is the body of an async function: `await` every SDK call and `return` a JSON value (max {limit_kib} KiB).
 For large lists, return only needed fields in small batches with a cursor.
-On `result_too_large`, check the existing tab before repeating actions.
+{saved}On `result_too_large`, check the existing tab before repeating actions.
 Each run starts with fresh JavaScript; tabs stay open between runs."
     )
 }
@@ -167,7 +174,7 @@ fn loop_with_jev() -> String {
 pub(crate) fn run_description(registry: &Registry) -> String {
     let listed = registry.listed();
     let has_jev = listed.iter().any(|spec| spec.name == JEV_METHOD);
-    let mut lines = vec![usage()];
+    let mut lines = vec![usage(registry)];
     if has_jev {
         lines.push(JEV_AHEAD.to_owned());
     }

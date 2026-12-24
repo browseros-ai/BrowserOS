@@ -26,13 +26,17 @@ impl WriteBarrier {
         self.refused.get().copied()
     }
 
+    pub(super) fn record_refusal(&self, spec: &MethodSpec) {
+        let _ = self.refused.set(spec.name);
+    }
+
     pub(super) fn check(&self, spec: &MethodSpec) -> Result<(), OperationError> {
         // Intercepting the file chooser is labeled a read, but leases the native
         // picker and prevents the owner from using it (as in read_only_admission).
         if self.closed.load(Ordering::Acquire)
             && (spec.effect == Effect::Write || spec.name == "events.interceptFileChooser")
         {
-            let _ = self.refused.set(spec.name);
+            self.record_refusal(spec);
             return Err(OperationError::script(
                 ErrorCode::READ_ONLY_RUN,
                 format_args!("this run is now read-only; `{}` was not sent", spec.name),

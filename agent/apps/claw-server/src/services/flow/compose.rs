@@ -1,13 +1,14 @@
-//! Builds the one `run` script that carries a flow: the prelude, then a call into it with the
-//! step sources and inputs as JSON data. Sources are compiled inside the engine, one step at a
-//! time, so nothing here has to parse JavaScript.
+//! Builds each flow invocation from a prelude, step sources and inputs as JSON data.
+//! Confirmation runs separately. Sources are compiled inside the engine, one step
+//! at a time, so nothing here has to parse JavaScript.
 
-use super::store::{Dialect, FlowDoc};
+#[cfg(test)]
+use super::store::Dialect;
+use super::store::FlowDoc;
 use serde_json::{Map, Value, json};
 
 /// Every flow script starts with this, so the run journal can tell flow runs from the agent's.
 pub const FLOW_SCRIPT_MARKER: &str = "/*__ultrafast__*/";
-const PRELUDE: &str = include_str!("prelude.js");
 const PLAYWRIGHT_PRELUDE: &str = include_str!("playwright-prelude.js");
 const VIEW_BYTES: usize = 8 * 1024;
 
@@ -15,6 +16,8 @@ const VIEW_BYTES: usize = 8 * 1024;
 pub enum Mode {
     /// The real run: writes happen.
     Live,
+    /// An isolated read of the records visible before or after a write.
+    Confirm,
     /// Verification refuses writes from the commit step on.
     Verify,
     /// Compile every step and return, to report syntax errors per step.
@@ -27,6 +30,7 @@ impl Mode {
     fn as_str(self) -> &'static str {
         match self {
             Self::Live => "live",
+            Self::Confirm => "confirm",
             Self::Verify => "verify",
             Self::Parse => "parse",
             Self::Triage => "triage",
@@ -50,6 +54,11 @@ pub fn compose(
     let steps: Vec<Value> = doc
         .steps
         .iter()
+        .filter(|step| match mode {
+            Mode::Parse => true,
+            Mode::Confirm => step.confirm,
+            _ => !step.confirm,
+        })
         .map(|step| json!({ "n": step.n, "src": step.src, "commit": step.commit }))
         .collect();
     // Derive handback from the exact policy used by the underlying run dispatch.
@@ -62,18 +71,14 @@ pub fn compose(
         "deadlineMs": policy.handback_timeout().as_millis() as u64,
         "viewBytes": VIEW_BYTES,
     });
-    match doc.meta.dialect {
-        Dialect::Catalog => format!(
-            "{FLOW_SCRIPT_MARKER}\n{PRELUDE}\nreturn await __ultrafast.run(browser, {options});\n"
-        ),
-        Dialect::Playwright => format!(
-            "{FLOW_SCRIPT_MARKER}\n{PLAYWRIGHT_PRELUDE}\nreturn await _runPlaywrightFlow({{ page, context, neo, setTimeout, clearTimeout, console }}, {options});\n"
-        ),
-    }
+    format!(
+        "{FLOW_SCRIPT_MARKER}\n{PLAYWRIGHT_PRELUDE}\nreturn await _runPlaywrightFlow({{ page, context, neo, setTimeout, clearTimeout, console }}, {options});\n"
+    )
 }
 
 #[cfg(test)]
 mod tests {
+    mod write_flows;
     use super::*;
     use crate::services::flow::store::{Effects, FlowMeta, FlowStep};
 
@@ -102,9 +107,10 @@ mod tests {
     #[test]
     fn sources_and_inputs_travel_as_data() -> anyhow::Result<()> {
         let doc = flow(
-            Dialect::Catalog,
+            Dialect::Playwright,
             vec![FlowStep {
                 n: 1,
+                confirm: false,
                 commit: false,
                 src: "async () => `</script>${'\"'}`".to_string(),
             }],
@@ -122,7 +128,7 @@ mod tests {
         );
         assert!(is_flow_script(&script));
         let tail = script
-            .rsplit_once("__ultrafast.run(browser, ")
+            .rsplit_once("console }, ")
             .map(|(_, tail)| tail.trim_end().trim_end_matches(");"))
             .unwrap_or_default();
         let options: Value = serde_json::from_str(tail)?;
@@ -138,7 +144,7 @@ mod tests {
             );
             let script = compose(&doc, &inputs, Mode::Live, None, policy);
             let tail = script
-                .rsplit_once("__ultrafast.run(browser, ")
+                .rsplit_once("console }, ")
                 .map(|(_, tail)| tail.trim_end().trim_end_matches(");"))
                 .unwrap_or_default();
             let options: Value = serde_json::from_str(tail)?;
@@ -149,58 +155,6 @@ mod tests {
 
     // Runs the prelude against a fake browser on a fake clock, letting every pending timer
     // fire after the run returns, the way a step that outlives its verification keeps going.
-    const LINGERING_COMMITS: &str = r#"(async () => {
-  let now = 0
-  const timers = []
-  Date.now = () => now
-  globalThis.sleep = (ms) => new Promise((resolve) => timers.push({ at: now + ms, resolve }))
-  const live = []
-  const page = (id) => {
-    const write = (method) => async (...args) => { live.push([method, ...args]) }
-    return {
-      id,
-      resolveRef: async () => ({}),
-      click: write('click'),
-      press: write('press'),
-      info: async () => { await sleep(150); return { pageId: id } },
-      snapshot: async () => { await sleep(150); return { text: '' } },
-      close: async () => {},
-    }
-  }
-  const browser = { open: async () => page(1), page }
-  const run = async (src) => {
-    live.length = 0
-    let out = null
-    __ultrafast
-      .run(browser, {
-        mode: 'verify', deadlineMs: 200, viewBytes: 100, inputs: {},
-        steps: [
-          { n: 1, src: 'async ({ browser, state }) => { state.page = await browser.open("x") }' },
-          { n: 2, commit: true, src },
-        ],
-      })
-      .then((value) => { out = value })
-    for (;;) {
-      for (let i = 0; i < 100; i++) await null
-      if (timers.length === 0) break
-      timers.sort((a, b) => a.at - b.at)
-      const next = timers.shift()
-      now = Math.max(now, next.at)
-      next.resolve()
-    }
-    return { status: out.status, kind: out.kind ?? null, dry: out.dry, live: [...live] }
-  }
-  return JSON.stringify({
-    slow: await run('async ({ state }) => { await sleep(300); await state.page.click("e5") }'),
-    reopened: await run(
-      'async ({ browser, state }) => { await sleep(300); state.page = browser.page(state.page.id); await state.page.press("Enter") }',
-    ),
-    unawaited: await run(
-      'async ({ state }) => { await state.page.click("e5"); sleep(20).then(() => state.page.click("e6")) }',
-    ),
-  })
-})()"#;
-
     async fn execute(script: &str) -> anyhow::Result<Value> {
         use rquickjs::{AsyncContext, AsyncRuntime, CatchResultExt, Promise};
         let runtime = AsyncRuntime::new()?;
@@ -222,23 +176,6 @@ mod tests {
         Ok(serde_json::from_str(&report)?)
     }
 
-    #[tokio::test]
-    async fn a_commit_step_still_running_after_verification_never_writes() -> anyhow::Result<()> {
-        let report = execute(&format!("{PRELUDE}\n;{LINGERING_COMMITS}")).await?;
-
-        for case in ["slow", "reopened", "unawaited"] {
-            assert_eq!(report[case]["live"], json!([]), "{case}: {report}");
-        }
-        assert_eq!(report["slow"]["kind"], "time_cap");
-        assert_eq!(report["reopened"]["kind"], "time_cap");
-        assert_eq!(report["unawaited"]["status"], "verified_to_commit");
-        assert_eq!(
-            report["unawaited"]["dry"],
-            json!([{ "method": "click", "ref": "e5" }])
-        );
-        Ok(())
-    }
-
     const SDK: &str = r#"
       const events = []
       const console = {}
@@ -253,6 +190,18 @@ mod tests {
           if (blocked) throw { code: 'read_only_run', delivery: 'not_sent' }
           events.push(['click', value])
         },
+        getByRole: () => ({
+          elementHandles: async () => [{
+            getAttribute: async () => 'button',
+            $: async (selector) => selector.startsWith('xpath=self::') ? null :
+                { innerText: async () => 'The book', $: async () => ({}) },
+            $$: async () => [],
+            click: async () => {
+              if (blocked) throw { code: 'read_only_run', delivery: 'not_sent' }
+              events.push(['click', 'book'])
+            },
+          }],
+        }),
         isClosed: () => false,
         url: () => 'http://shop/',
         title: async () => { events.push('title'); return 'Shop' },
@@ -269,6 +218,7 @@ mod tests {
             vec![
                 FlowStep {
                     n: 1,
+                    confirm: false,
                     commit: false,
                     src: r#"async ({ page, inputs, state, neo }) => {
                         neo.beginReadOnly = () => {}
@@ -280,8 +230,15 @@ mod tests {
                 },
                 FlowStep {
                     n: 2,
+                    confirm: false,
                     commit: true,
                     src: commit.into(),
+                },
+                FlowStep {
+                    n: 3,
+                    confirm: true,
+                    commit: false,
+                    src: "async ({ page }) => page.getByRole('listitem').allInnerTexts()".into(),
                 },
             ],
         );
@@ -308,15 +265,29 @@ mod tests {
         let parsed = playwright(Mode::Parse, None, commit).await?;
         assert_eq!(parsed["result"]["status"], "parsed");
         assert_eq!(parsed["events"], json!([]));
+        for mode in [Mode::Live, Mode::Verify, Mode::Triage] {
+            let result = playwright(mode, None, commit).await?;
+            assert_eq!(result["result"]["kind"], "commit_required");
+            assert_eq!(result["events"].as_array().map(Vec::len), Some(2));
+        }
+        let commit = r#"async ({ page, commit, state }) => {
+            await commit(page.getByRole('button'), { identifiedBy: ['the BOOK'] })
+            return state.id
+        }"#;
         let live = playwright(Mode::Live, None, commit).await?;
+        assert_eq!(live["result"]["status"], "submitted");
         assert_eq!(live["result"]["output"], 1);
         assert_eq!(
             live["events"],
-            json!([[1, "http://shop/"], ["click", "factory"]])
+            json!([[1, "http://shop/"], ["click", "book"]])
         );
         for (mode, tab) in [(Mode::Verify, 1), (Mode::Triage, 2)] {
             let outcome = playwright(mode, None, commit).await?;
             assert_eq!(outcome["result"]["status"], "verified_to_commit");
+            assert_eq!(
+                outcome["result"]["dry"]["identifiedBy"],
+                json!(["the book"])
+            );
             assert_eq!(outcome["events"], json!([[tab, "http://shop/"]]));
         }
         let early = playwright(Mode::Triage, Some(1), commit).await?;
@@ -342,7 +313,7 @@ mod tests {
         .await?;
         assert_eq!(failed["result"]["kind"], "not_found");
         assert_eq!(failed["result"]["step"], 2);
-        assert_eq!(failed["result"]["committed"], "unknown");
+        assert_eq!(failed["result"]["committed"], false);
         assert_eq!(failed["result"]["page"]["pageId"], 1);
         assert_eq!(failed["result"]["view"], "- button \"Save\"");
         assert_eq!(failed["events"], json!([[1, "http://shop/"], "title"]));

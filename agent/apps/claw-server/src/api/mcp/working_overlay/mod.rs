@@ -30,7 +30,7 @@ pub(super) async fn begin(call: &ToolCall) -> Result<(), String> {
     else {
         return Ok(());
     };
-    let embedded = call.state.config.serves_playwright_run();
+    let embedded = call.state.config.mode.is_desktop();
     let hint = match (call.tool().name, call.raw_args["ref"].as_str(), &call.view) {
         ("act", Some(ref_id), Some(view)) => match view.input(page.clone()).await {
             Ok(input) => input.target_hint(&Ref(ref_id.to_string()), !embedded).await,

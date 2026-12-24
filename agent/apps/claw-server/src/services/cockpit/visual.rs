@@ -10,8 +10,8 @@ use crate::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use browseros_core::{
-    BrowserSession, PageId, TargetId, pages::PageInfo, screenshot::ScreenshotCaptureOptions,
-    snapshot::DocumentId,
+    BrowserSession, PageId, TargetId, capture_holds::CaptureHolds, pages::PageInfo,
+    screenshot::ScreenshotCaptureOptions, snapshot::DocumentId,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -150,6 +150,9 @@ pub struct SessionVisualService {
     /// Every capture path (audit rows, script steps, live previews) passes the
     /// candidate page through this before shooting it.
     card_documents: CardDocuments,
+    /// Desktop script calls reach native on the SDK's own connection, so
+    /// both cameras share these holds by TabId, independent of local PageIds.
+    pub(crate) native_holds: Arc<CaptureHolds>,
 }
 
 impl SessionVisualService {
@@ -160,6 +163,7 @@ impl SessionVisualService {
         browser: Arc<BrowserService>,
         tab_activity: Arc<TabActivityService>,
         viewports: Option<Arc<browseros_core::viewport::Viewports>>,
+        native_holds: Arc<CaptureHolds>,
     ) -> Arc<Self> {
         Arc::new(Self {
             sessions,
@@ -169,6 +173,7 @@ impl SessionVisualService {
             viewports,
             in_flight: Arc::new(InFlightCaptures::default()),
             card_documents: CardDocuments::default(),
+            native_holds,
         })
     }
 
@@ -276,11 +281,24 @@ impl SessionVisualService {
                 return Ok(None);
             }
         }
+        let Ok(Some(permit)) = timeout(
+            CAPTURE_TIMEOUT,
+            self.native_holds.permit(
+                &browser,
+                browseros_core::TabId(candidate.tab_id),
+                PageId(candidate.page_id),
+            ),
+        )
+        .await
+        else {
+            return Ok(None);
+        };
         if !self.in_flight.begin(candidate.page_id).await {
             return Ok(None);
         }
 
         let page_id = PageId(candidate.page_id);
+        let check_page_id = page_id.clone();
         let target_id = TargetId::from(candidate.target_id);
         let options = ScreenshotCaptureOptions::replay();
         let capture_browser = browser.clone();
@@ -298,7 +316,7 @@ impl SessionVisualService {
                 None => None,
             };
             capture_browser
-                .screenshot_for_target(page_id, &target_id, options)
+                .screenshot_for_target(page_id.clone(), &target_id, options)
                 .await
         });
         // The HTTP handler can disappear when a card hides or changes tabs.
@@ -327,7 +345,10 @@ impl SessionVisualService {
             .map_err(|error| AppError::Internal(format!("invalid screenshot data: {error}")))?;
         // A fill that started while the screenshot was taken holds the page
         // before it dispatches, so the image may show its card.
-        if bytes.is_empty() || self.card_documents.holds(candidate.page_id).await {
+        if !permit.valid(&browser, check_page_id).await
+            || bytes.is_empty()
+            || self.card_documents.holds(candidate.page_id).await
+        {
             return Ok(None);
         }
 

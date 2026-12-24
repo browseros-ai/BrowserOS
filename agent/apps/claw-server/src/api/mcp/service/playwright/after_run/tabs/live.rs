@@ -43,7 +43,6 @@ impl Fixture {
             json!({}),
             ServerMode::Desktop,
             Behavior {
-                playwright_run: true,
                 tab_grouping,
                 ..Behavior::default()
             },
@@ -642,6 +641,41 @@ async fn closed_replay_tabs_release_their_exclusions() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn cancelled_confirmation_closes_only_its_created_tabs() -> anyhow::Result<()> {
+    let mut f = Fixture::new(TabGrouping::Automatic).await?;
+    let cancel = CancellationToken::new();
+    let confirm = RunHost::new(
+        f.service.page_actions(),
+        &f.started,
+        cancel.clone(),
+        Some(FlowRun::new(Mode::Confirm, Default::default())),
+        100,
+    );
+    confirm.tab_opened(TabId(103));
+    assert_eq!(f.started.session.replay_tabs(), [103].into_iter().collect());
+    cancel.cancel();
+    drop(confirm);
+
+    let (call, reply) = f.request().await?;
+    let code = call
+        .args
+        .get("code")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(code.contains("p.tabId === 103"), "{code}");
+    assert!(!code.contains("p.tabId === 102"), "{code}");
+    assert!(reply.send(outcome(RunStatus::Ok, json!(true))).is_ok());
+    timeout(WAIT, async {
+        while !f.started.session.replay_tabs().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    assert!(f.writes().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_census_in_flight_at_close_cannot_adopt_the_scratch_tab() -> anyhow::Result<()> {
     let mut f = Fixture::new(TabGrouping::Automatic).await?;
     let replay = f.host(Some(FlowRun::new(Mode::Triage, Default::default())));
@@ -691,3 +725,5 @@ async fn unconfirmed_replay_close_keeps_the_exclusion() -> anyhow::Result<()> {
     assert!(f.writes().is_empty());
     Ok(())
 }
+
+mod automatic_grouping;

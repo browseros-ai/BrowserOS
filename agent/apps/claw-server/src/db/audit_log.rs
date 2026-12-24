@@ -1298,7 +1298,7 @@ async fn recompute_task<C: ConnectionTrait>(conn: &C, session_id: &str) -> AppRe
         tool_output_token_estimate: Set(tool_output_token_estimate),
         tokens_measured: Set(tokens_measured),
         updated_at: Set(now_epoch_ms()),
-        // Owned by name_session via set_task_summary, not by the recompute projection:
+        // set_task_summary owns this field and its search index.
         // NULL on first insert, and deliberately absent from update_columns below so a
         // later recompute never clobbers a declared summary.
         task_summary: Set(None),

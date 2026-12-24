@@ -309,6 +309,13 @@ impl RunCtx {
             .map_or(Ok(()), |barrier| barrier.check(spec))
     }
 
+    /// Embedded reads have the stricter navigation rule and can report a refused
+    /// operation to the host even if a script catches its error.
+    #[cfg(feature = "hosted-run")]
+    pub(super) fn read_barrier(&self) -> Option<&WriteBarrier> {
+        self.barrier.get().map(Arc::as_ref)
+    }
+
     /// Neo's id for this run.
     #[must_use]
     pub(crate) fn id(&self) -> RunId {

@@ -450,10 +450,25 @@ impl ProtocolSession {
         }
     }
 
-    pub async fn send_value(&self, method: &str, mut params: Value) -> Result<Value, CoreError> {
+    pub fn send_value(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> impl Future<Output = Result<Value, CoreError>> {
+        self.send_value_checked(method, params, || true)
+    }
+
+    /// The host's authority can change while the page admission check awaits.
+    /// Recheck it synchronously just before publishing a native command.
+    pub(crate) async fn send_value_checked(
+        &self,
+        method: &str,
+        mut params: Value,
+        before_send: impl FnOnce() -> bool,
+    ) -> Result<Value, CoreError> {
         self.prepare_params(method, &mut params);
         let session = self.session_id.as_ref();
-        self.dispatch(method, &params, |epoch| match epoch {
+        self.dispatch(method, &params, before_send, |epoch| match epoch {
             Some(expected) => {
                 self.connection
                     .send_at_epoch(expected, method, params.clone(), session)
@@ -476,13 +491,18 @@ impl ProtocolSession {
         self.prepare_params(method, &mut params);
         let session = self.session_id.as_ref();
         let reply = self
-            .dispatch(method, &params, |epoch| match epoch {
-                Some(expected) => {
-                    self.connection
-                        .send_raw_at_epoch(expected, method, params.clone(), session)
-                }
-                None => self.connection.send_raw(method, params.clone(), session),
-            })
+            .dispatch(
+                method,
+                &params,
+                || true,
+                |epoch| match epoch {
+                    Some(expected) => {
+                        self.connection
+                            .send_raw_at_epoch(expected, method, params.clone(), session)
+                    }
+                    None => self.connection.send_raw(method, params.clone(), session),
+                },
+            )
             .await?;
         reply.decode().map_err(|error| match error {
             CdpError::Json(message) => CoreError::Message(message),
@@ -497,10 +517,14 @@ impl ProtocolSession {
         &'a self,
         method: &str,
         params: &Value,
+        before_send: impl FnOnce() -> bool,
         call: impl FnOnce(Option<u64>) -> BoxFuture<'a, Result<T, CdpError>>,
     ) -> Result<T, CoreError> {
         if let Some(admission) = &self.admission {
             admission.check(method, params).await?;
+        }
+        if !before_send() {
+            return Err(CoreError::Message("Native operation refused".into()));
         }
         let response = if let Some(guard) = &self.epoch_guard {
             guard.check(self.connection.as_ref())?;

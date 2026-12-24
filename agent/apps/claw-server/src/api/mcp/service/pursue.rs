@@ -1,138 +1,31 @@
-//! `pursue` on the MCP surface: one errand on one page, decided step by step on the server by jev
-//! through the decisions worker. Every move goes down the same dispatch path an agent's own call
-//! takes, and the run is recorded as one local dispatch beside the actions it made.
+//! Desktop neo.pursue runs one errand on one page through private page actions.
 
-use super::{ClawMcpService, PageNaming, StartedSession, finish_local_dispatch, hosted};
+pub(super) mod writes;
+
+use super::{StartedSession, hosted, page_naming};
 use crate::{
     api::mcp::{
         dispatch::{ToolIdentity, linked_cancel_token},
-        observers::audit::{LocalToolDispatch, record_local_tool_dispatch},
         pursue::{PageDriver, PageReads},
     },
     error::AppResult,
-    ids::DispatchId,
     services::sessions::ClawTargetStore,
 };
 use browseros_decide::{
     offer::{Destination, NamedValue},
-    pursue::{Status, advance_writing},
+    pursue::{CONFIRM_BUDGET, Status},
     report::{StoryKind, Told, tell},
     run::{Budget, Offered, Run},
+    vocabulary::Operation,
 };
 use browseros_mcp::{TargetStore, ToolResult};
-use rmcp::model::{CallToolResult, Tool, ToolAnnotations};
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Instant as StdInstant};
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
-use tracing::warn;
-
-use super::PURSUE_TOOL_NAME;
 
 const DEFAULT_MAX_STEPS: u64 = 12;
 const MAX_STEPS: u64 = 40;
 const MAX_SECONDS: u64 = 120;
-
-const PURSUE_DESCRIPTION: &str = "\
-Start here for any task that does something on a site: filling a form, searching and narrowing \
-results, adding to a cart, working through a checkout or sign-up step. Open or find the page, then \
-give neo that page and the whole outcome, not a single step: \"add Sensodyne Fresh Mint 150g to \
-the cart\", not \"click the search box\". neo chooses each step and reports what happened. Use it even when \
-you only want to read what is at the end of a flow: give the destination (\"open the seat map for \
-tonight's 7 pm show\", not \"are any corner seats free?\"), then read the page with run. Use run \
-instead only for a page you already have or for extraction across known urls. Put text you \
-already know in `values`, named by what it is; neo writes anything else it needs, but never \
-passwords, card numbers, IDs or one-time codes. It will not invent a url: list the pages it may \
-go to in `destinations`.
-
-It returns `outcome`:
- - `completed`: the page should now hold what the goal asked for. Read the page to confirm.
- - `handed_back`: carry on with run from the page it names. Skip only confirmed steps in `story`. \
-Check which steps marked as not done are still needed. Read the page before retrying an unconfirmed action.
- - `cancelled`: stop.";
-
-pub(super) fn pursue_tool() -> Tool {
-    let Value::Object(input_schema) = json!({
-        "type": "object",
-        "properties": {
-            "page": {
-                "type": "integer",
-                "description": "The page to work on, from tabs or navigate."
-            },
-            "goal": {
-                "type": "string",
-                "description": "The whole outcome you want, not a single step."
-            },
-            "values": {
-                "type": "object",
-                "description": "Text you already know that may need typing, named by what it is, for instance {\"pincode\": \"600042\"}. Never a password, key, token or card number.",
-                "additionalProperties": { "type": "string" }
-            },
-            "destinations": {
-                "type": "array",
-                "description": "Pages this errand may move to. neo picks one by label and never invents a url.",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "label": { "type": "string" },
-                        "url": { "type": "string" }
-                    },
-                    "required": ["label", "url"]
-                }
-            },
-            "maxSteps": {
-                "type": "integer",
-                "description": "Stop after this many actions. Defaults to 12."
-            }
-        },
-        "required": ["page", "goal"]
-    }) else {
-        unreachable!("the pursue input schema is an object")
-    };
-    let Value::Object(output_schema) = json!({
-        "type": "object",
-        "properties": {
-            "outcome": { "type": "string", "enum": ["completed", "handed_back", "cancelled"] },
-            "said": { "type": "string", "description": "One sentence, true of what happened." },
-            "continueWith": { "type": "string", "description": "Present on a hand back: the tool to finish the task with." },
-            "page": { "type": "integer" },
-            "url": { "type": "string" },
-            "story": { "type": "array", "items": { "type": "string" }, "description": "Decisions in order. An action was done, was not done, or was tried without confirmation. Read the page before retrying an unconfirmed action." },
-            "remaining": { "type": ["string", "null"], "description": "What is still to do, when neo can tell." },
-            "status": { "type": "string", "description": "The detailed reason the run ended." },
-            "actions": { "type": "integer" },
-            "decisions": { "type": "integer" },
-            "jevTokens": { "type": "integer" },
-            "writerCalls": { "type": "integer" },
-            "pagesRead": { "type": "integer", "description": "Page states neo read itself, none of which went to you." },
-            "pageTokens": { "type": "integer", "description": "Estimated tokens of the page text neo read itself." }
-        },
-        "required": ["outcome", "said", "page", "status"]
-    }) else {
-        unreachable!("the pursue output schema is an object")
-    };
-    Tool::new(PURSUE_TOOL_NAME, PURSUE_DESCRIPTION, Arc::new(input_schema))
-        .with_raw_output_schema(Arc::new(output_schema))
-        .with_annotations(
-            ToolAnnotations::new()
-                .read_only(false)
-                .destructive(false)
-                .idempotent(false),
-        )
-}
-
-/// Put in front of run's description while pursue is listed, so the order holds even for an
-/// agent that connected before ultrafast came on and still has the old instructions.
-const RUN_AFTER_PURSUE: &str = "With pursue listed, pick by the path, not the goal: if getting to the data means clicking through a site (search, filters, pickers, booking, checkout), call pursue first, then use run to read the result or finish what pursue hands back. Go straight to run only when you already have a url that shows the data, or for work across many known pages.\n\n";
-
-/// run's listing while pursue is offered: the same tool, with pursue named first.
-pub(super) fn with_pursue_first(mut tool: Tool) -> Tool {
-    if tool.name != "run" {
-        return tool;
-    }
-    let description = tool.description.as_deref().unwrap_or_default();
-    tool.description = Some(format!("{RUN_AFTER_PURSUE}{description}").into());
-    tool
-}
 
 /// How a run ends, as the caller acts on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,57 +53,6 @@ impl Ending {
     }
 }
 
-impl ClawMcpService {
-    /// Whether pursue is listed: ultrafast is on, so it comes and goes with the same switch that
-    /// tells agents their tool list changed, and there is a decisions worker to reach. A call
-    /// checks the plan again before anything is asked.
-    pub(super) fn pursue_offered(&self) -> bool {
-        super::HostGates::read(&self.state).pursue
-    }
-
-    pub(super) async fn call_pursue(
-        &self,
-        started: &StartedSession,
-        raw_args: &Value,
-        client_cancel: CancellationToken,
-    ) -> CallToolResult {
-        let dispatch_id = DispatchId::new();
-        if !started
-            .session
-            .try_register_dispatch(dispatch_id.clone(), CancellationToken::new())
-            .await
-        {
-            return CallToolResult::error(vec![rmcp::model::ContentBlock::text(
-                "BrowserOS neo session is no longer live",
-            )]);
-        }
-        let started_at = StdInstant::now();
-        let result = self
-            .page_actions()
-            .pursue(started, raw_args, client_cancel, || Ok(()))
-            .await;
-        if let Err(error) = record_local_tool_dispatch(
-            &self.state,
-            LocalToolDispatch {
-                session: &started.session,
-                agent_label: &started.agent_label,
-                tool_name: PURSUE_TOOL_NAME,
-                raw_args,
-                result: &result,
-                duration_ms: i64::try_from(started_at.elapsed().as_millis()).unwrap_or(i64::MAX),
-                dispatch_id: dispatch_id.clone(),
-            },
-        )
-        .await
-        {
-            warn!(error = %error, "local tool audit submission failed");
-        }
-        finish_local_dispatch(started.session.as_ref(), &dispatch_id, result)
-            .await
-            .into_call_tool_result()
-    }
-}
-
 impl super::PageActions {
     pub(super) async fn pursue(
         &self,
@@ -219,13 +61,13 @@ impl super::PageActions {
         client_cancel: CancellationToken,
         before_write: impl FnOnce() -> AppResult<()>,
     ) -> ToolResult {
-        let naming = self.naming;
-        let Some(page) = naming.pursue_page(raw_args) else {
+        let Some(page) = page_naming::native_tab(raw_args) else {
             return ToolResult::error("pursue needs the page to work on");
         };
-        if started.session.pursue_handed_back() {
-            return already_handed_back(page, naming);
-        }
+        let options = match writes::parse(raw_args) {
+            Ok(options) => options,
+            Err(why) => return ToolResult::error(why),
+        };
         let Some(goal) = raw_args
             .get("goal")
             .and_then(Value::as_str)
@@ -241,6 +83,9 @@ impl super::PageActions {
                 .has_feature(crate::services::billing::ULTRAFAST_FEATURE)
                 .await
         {
+            if started.session.pursue_handed_back() {
+                return already_handed_back(page);
+            }
             return not_started(page, "fast browsing is not on this plan");
         }
         let Some(oracle) = self
@@ -256,7 +101,7 @@ impl super::PageActions {
             return not_started(page, "no browser is connected");
         };
         // Resolve the SDK tab after the plan and browser checks so their handbacks take priority.
-        let Some(host_page) = naming.host_page(&self.state, page).await else {
+        let Some(host_page) = page_naming::host_page(&self.state, page).await else {
             return not_started(
                 page,
                 "that tab is no longer open; find it with context.pages() in run",
@@ -300,10 +145,12 @@ impl super::PageActions {
             ownership_key,
             agent_label: started.agent_label.clone(),
         };
-        let Some(driver) = PageDriver::new(
+        let Some((profile, url)) = writes::site(&view, host_page.clone()).await else {
+            return not_started(page, "the browser profile or page could not be verified");
+        };
+        let driver = PageDriver::new(
             browser_session,
             host_page.0,
-            self.catalog.clone(),
             started.session.id().clone(),
             identity,
             view,
@@ -312,16 +159,14 @@ impl super::PageActions {
             self.state.clone(),
             self.output_files.clone(),
             cancel,
-        ) else {
-            return not_started(page, "this browser does not offer the act tool");
-        };
+        );
 
         let offered = Offered {
             destinations: destinations_from(raw_args),
             values: values_from(raw_args),
             tabs: Vec::new(),
-            // A move this browser cannot make is never offered as a choice.
-            unavailable: driver.unavailable(),
+            // Pursue is bound to the admitted page for the entire run.
+            unavailable: vec![Operation::Tabs],
         };
         let budget = Budget {
             max_steps: u32::try_from(
@@ -338,13 +183,33 @@ impl super::PageActions {
         if let Err(error) = before_write() {
             return ToolResult::error(error.to_string());
         }
-        let outcome = advance_writing(&oracle, &driver, writer.as_ref(), run).await;
+        let call = writes::Call {
+            store: &self.state.pursue_writes,
+            page,
+            profile,
+            url,
+            used: started.session.pursue_handed_back(),
+            options,
+            budget: CONFIRM_BUDGET,
+        };
+        let outcome = match call.run(&driver, &oracle, writer.as_ref(), run).await {
+            Ok(outcome) => outcome,
+            Err(reply) => return reply,
+        };
         let told = tell(&outcome);
         let ending = Ending::of(&outcome.status);
         if uses_up_pursue(ending, outcome.decisions) {
             started.session.mark_pursue_handed_back();
         }
-        finished(page, ending, &told, outcome.writes, driver.reads())
+        finished(
+            page,
+            ending,
+            &told,
+            outcome.writes,
+            driver.reads(),
+            outcome.confirmed_by.as_deref(),
+            outcome.observed_by.as_deref(),
+        )
     }
 }
 
@@ -355,10 +220,9 @@ pub(super) fn uses_up_pursue(ending: Ending, decisions: u32) -> bool {
 }
 
 /// A call after this task's pursue handed back: run carries the task from here.
-pub(super) fn already_handed_back(page: i64, naming: PageNaming) -> ToolResult {
-    let new_task = naming.new_task_hint();
+pub(super) fn already_handed_back(page: i64) -> ToolResult {
     let said = format!(
-        "neo already handed this task back, so it will not take it again. Carry on with run on page {page}. pursue is offered again once you start a new task with {new_task}."
+        "neo already handed this task back, so it will not take it again. Carry on with run on page {page}. pursue is offered again once you start a new task with neo.createTask(name)."
     );
     ToolResult::text(
         said.clone(),
@@ -369,6 +233,7 @@ pub(super) fn already_handed_back(page: i64, naming: PageNaming) -> ToolResult {
             "page": page,
             "story": [],
             "remaining": null,
+            "confirmed":false,
             "status": "already_handed_back",
             "actions": 0,
             "decisions": 0,
@@ -396,6 +261,7 @@ pub(super) fn not_started(page: i64, why: &str) -> ToolResult {
             "page": page,
             "story": [],
             "remaining": null,
+            "confirmed":false,
             "status": "not_started",
             "actions": 0,
             "decisions": 0,
@@ -405,7 +271,15 @@ pub(super) fn not_started(page: i64, why: &str) -> ToolResult {
     )
 }
 
-fn finished(page: i64, ending: Ending, told: &Told, writes: u32, reads: PageReads) -> ToolResult {
+fn finished(
+    page: i64,
+    ending: Ending,
+    told: &Told,
+    writes: u32,
+    reads: PageReads,
+    confirmed_by: Option<&str>,
+    observed_by: Option<&str>,
+) -> ToolResult {
     let text = match ending {
         Ending::Completed => format!("{}\nRead page {page} to confirm.", told.said),
         Ending::Cancelled => told.said.clone(),
@@ -425,6 +299,7 @@ fn finished(page: i64, ending: Ending, told: &Told, writes: u32, reads: PageRead
         "story": told.story,
         "remaining": told.try_next,
         "status": told.status,
+        "confirmed":confirmed_by.is_some(),
         "actions": told.actions,
         "decisions": told.decisions,
         "jevTokens": told.input_tokens,
@@ -432,6 +307,12 @@ fn finished(page: i64, ending: Ending, told: &Told, writes: u32, reads: PageRead
         "pagesRead": reads.pages,
         "pageTokens": reads.tokens,
     });
+    if let Some(line) = confirmed_by {
+        body["confirmedBy"] = json!(line);
+    }
+    if let Some(line) = observed_by {
+        body["observedBy"] = json!(line);
+    }
     if ending == Ending::HandedBack {
         body["continueWith"] = json!("run");
     }
@@ -633,25 +514,31 @@ mod tests {
 
     #[test]
     fn run_names_pursue_first_and_other_tools_are_untouched() {
-        let schema = Arc::new(serde_json::Map::new());
-        let run = with_pursue_first(Tool::new("run", "Run a script.", schema.clone()));
-        let description = run.description.as_deref().unwrap_or_default();
-        assert!(
-            description.starts_with("With pursue listed, pick by the path, not the goal"),
-            "{description}"
-        );
-        assert!(description.ends_with("Run a script."), "{description}");
-        let act = with_pursue_first(Tool::new("act", "Act on a ref.", schema));
-        assert_eq!(act.description.as_deref(), Some("Act on a ref."));
+        let methods = crate::services::neo::methods::METHODS;
+        let gated: Vec<_> = methods
+            .iter()
+            .filter(|method| {
+                matches!(
+                    method.gate,
+                    Some(crate::services::neo::methods::Gate::Pursue)
+                )
+            })
+            .map(|method| method.name)
+            .collect();
+        assert_eq!(gated, ["neo.pursue"]);
     }
 
     #[test]
-    fn pursue_describes_itself_as_the_first_step() {
-        let tool = pursue_tool();
-        let description = tool.description.as_deref().unwrap_or_default();
-        assert!(description.starts_with("Start here for any task that does something on a site"));
-        assert!(description.contains("Use it even when you only want to read what is at the end"));
-        assert!(!description.contains("For reading or collecting data, use run instead."));
+    fn pursue_describes_itself_as_the_first_step() -> anyhow::Result<()> {
+        let method = crate::services::neo::methods::by_name("neo.pursue")
+            .ok_or_else(|| anyhow::anyhow!("missing neo.pursue"))?;
+        assert!(method.description.contains("Give Pursue the whole goal"));
+        assert!(
+            method
+                .description
+                .contains("Finish safe steps with Playwright")
+        );
+        Ok(())
     }
 
     #[test]

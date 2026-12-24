@@ -120,7 +120,6 @@ jobs:
       version: ${{ needs.transaction.outputs.claw_server_version }}
       ref: ${{ needs.transaction.outputs.source_sha }}
       publish_ota: false
-      playwright_run: true
     secrets: inherit
 
   prepare-browserclaw:

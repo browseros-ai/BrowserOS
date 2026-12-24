@@ -21,12 +21,6 @@ on:
         required: false
         type: boolean
         default: true
-      playwright_run:
-        description: >-
-          Expose only run on desktop. Disable only for a private catalog draft with publish_ota=false.
-          A draft uses up the server version.
-        type: boolean
-        default: true
   workflow_call:
     inputs:
       mode:
@@ -59,12 +53,6 @@ on:
         required: false
         type: boolean
         default: false
-      playwright_run:
-        description: >-
-          Expose only run on desktop. Disable only for a private catalog draft with publish_ota=false.
-          A draft uses up the server version.
-        type: boolean
-        default: true
     outputs:
       version:
         description: "Prepared BrowserClaw server version"
@@ -142,17 +130,11 @@ jobs:
         id: validate
         env:
           MODE: ${{ inputs.mode || 'build' }}
-          PLAYWRIGHT_RUN: ${{ inputs.playwright_run }}
-          PUBLISH_OTA: ${{ inputs.publish_ota }}
           REF: ${{ inputs.ref || '' }}
           STATE_OWNER: ${{ inputs.state_owner || 'component' }}
           VERSION: ${{ inputs.version || '' }}
         run: |
           set -euo pipefail
-          if [ "$PLAYWRIGHT_RUN" = false ] && [ "$PUBLISH_OTA" = true ]; then
-            echo "::error::publish_ota requires playwright_run"
-            exit 1
-          fi
           if [ "$MODE" != "build" ] && [ "$MODE" != "finalize" ]; then
             echo "::error::mode must be build or finalize"
             exit 1
@@ -203,16 +185,10 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           MODE: ${{ steps.validate.outputs.mode }}
-          PLAYWRIGHT_RUN: ${{ inputs.playwright_run }}
           RELEASE_TAG: ${{ steps.release.outputs.tag }}
           RESERVATION: ${{ steps.release.outputs.reservation }}
         run: |
           set -euo pipefail
-          # Even if a tagged version has no ZIPs yet, it cannot hold a test build.
-          if [ "$MODE" = build ] && [ "$PLAYWRIGHT_RUN" = false ] && [ "$RESERVATION" = tag ]; then
-            echo "::error::A catalog build requires an untagged draft version"
-            exit 1
-          fi
           if [ "$EVENT_NAME" = "push" ] && [ "$RESERVATION" = "tag" ] && \
             [ "$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft' 2>/dev/null || true)" = "false" ]; then
             MODE="finalize"
@@ -485,7 +461,6 @@ jobs:
         shell: bash
         working-directory: ${{ env.AGENT_DIR }}
         env:
-          CLAW_PLAYWRIGHT_RUN: ${{ (github.event_name == 'push' || inputs.playwright_run) && '1' || '0' }}
           CLAW_POSTHOG_KEY: ${{ secrets.CLAW_POSTHOG_KEY }}
           # Optional. Without it the server writes its redacted run-failure reports to a
           # local log file instead of sending them, so a build without it still ships.
@@ -524,14 +499,9 @@ jobs:
           binary = binary_path.read_bytes()
           if project_key not in binary:
               raise SystemExit("Compiled BrowserClaw server does not contain CLAW_POSTHOG_KEY")
-          playwright_run = os.environ["CLAW_PLAYWRIGHT_RUN"]
-          enabled = b"browseros-claw-playwright-run=1;" in binary
-          disabled = b"browseros-claw-playwright-run=0;" in binary
-          # Older source refs have no marker and cannot serve Playwright.
-          if enabled != (playwright_run == "1") or (enabled and disabled):
-              raise SystemExit(
-                  f"Compiled BrowserClaw server does not match CLAW_PLAYWRIGHT_RUN={playwright_run}"
-              )
+          # Check the actual bytes even when building an older source ref.
+          if b"browseros-claw-surface=run-only;" not in binary or b"browseros-claw-playwright-run=1;" not in binary or b"browseros-claw-playwright-run=0;" in binary:
+              raise SystemExit("Compiled BrowserClaw server must be run-only")
           PY
 
       - name: Verify stamped binary version
@@ -700,7 +670,6 @@ jobs:
 
       - name: Upload immutable BrowserClaw server resources
         env:
-          CLAW_PLAYWRIGHT_RUN: ${{ (github.event_name == 'push' || inputs.playwright_run) && '1' || '0' }}
           R2_ENDPOINT: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
         run: |
           set -euo pipefail
@@ -725,18 +694,13 @@ jobs:
           version = os.environ["VERSION"]
           release_sha = os.environ["RELEASE_SHA"]
           targets = ("darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "windows-x64")
-          playwright_run = os.environ["CLAW_PLAYWRIGHT_RUN"]
 
           def verify_playwright_run(data: bytes, target: str) -> None:
               extension = ".exe" if target == "windows-x64" else ""
               with zipfile.ZipFile(io.BytesIO(data)) as archive:
                   binary = archive.read(f"resources/bin/browseros-claw-server{extension}")
-              enabled = b"browseros-claw-playwright-run=1;" in binary
-              disabled = b"browseros-claw-playwright-run=0;" in binary
-              if enabled != (playwright_run == "1") or (enabled and disabled):
-                  raise SystemExit(
-                      f"{target}: BrowserClaw server ZIP does not match CLAW_PLAYWRIGHT_RUN={playwright_run}"
-                  )
+              if b"browseros-claw-surface=run-only;" not in binary or b"browseros-claw-playwright-run=1;" not in binary or b"browseros-claw-playwright-run=0;" in binary:
+                  raise SystemExit(f"{target}: BrowserClaw server ZIP must be run-only")
 
           def existing_object(key: str):
               try:
@@ -829,7 +793,6 @@ jobs:
           DEFER_FINALIZE: ${{ inputs.defer_finalize }}
           GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PLAYWRIGHT_RUN: ${{ inputs.playwright_run }}
           RESERVATION: ${{ needs.prepare.outputs.reservation }}
         run: |
           set -euo pipefail
@@ -852,7 +815,7 @@ jobs:
           # The metadata read is a plain assignment so any gh failure aborts
           # under set -e instead of skipping the guard before --clobber.
           # Without deferral, finalize verifies and publishes as before.
-          if [ "$DEFER_FINALIZE" = "true" ] || [ "$PLAYWRIGHT_RUN" = "false" ]; then
+          if [ "$DEFER_FINALIZE" = "true" ]; then
             release="$(gh release view "$RELEASE_TAG" --json isDraft,targetCommitish,assets)"
             is_draft="$(jq -r '.isDraft' <<< "$release")"
             case "$is_draft" in
@@ -863,10 +826,6 @@ jobs:
                 ;;
             esac
             if [ "$is_draft" = "false" ]; then
-              if [ "$PLAYWRIGHT_RUN" = false ]; then
-                echo "::error::Cannot attach catalog builds to a public release"
-                exit 1
-              fi
               published_dir="$(mktemp -d)"
               for asset in "${assets[@]}"; do
                 name="$(basename "$asset")"
@@ -896,7 +855,7 @@ jobs:
     needs:
       - prepare
       - publish-versioned
-    if: ${{ always() && needs.prepare.result == 'success' && (needs.prepare.outputs.mode == 'finalize' || (needs.prepare.outputs.mode == 'build' && inputs.defer_finalize != true && (github.event_name == 'push' || inputs.playwright_run) && needs.publish-versioned.result == 'success')) }}
+    if: ${{ always() && needs.prepare.result == 'success' && (needs.prepare.outputs.mode == 'finalize' || (needs.prepare.outputs.mode == 'build' && inputs.defer_finalize != true && needs.publish-versioned.result == 'success')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -983,7 +942,7 @@ jobs:
           extension = ".exe" if target == "windows-x64" else ""
           with zipfile.ZipFile(path) as archive:
               binary = archive.read(f"resources/bin/browseros-claw-server{extension}")
-          if b"browseros-claw-playwright-run=1;" not in binary or b"browseros-claw-playwright-run=0;" in binary:
+          if b"browseros-claw-surface=run-only;" not in binary or b"browseros-claw-playwright-run=1;" not in binary or b"browseros-claw-playwright-run=0;" in binary:
               raise SystemExit(f"{target}: only a run-only BrowserClaw server can be finalized")
           PY
           done

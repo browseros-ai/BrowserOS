@@ -1,10 +1,11 @@
 import { expect } from 'bun:test'
 import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { apiGet, expectOk } from '../helpers'
+import { apiGet } from '../helpers'
 import { McpSession } from '../mcp-client'
 import type { CaseContext, ContractCase } from './cases'
 import { skillServer } from './cases-skills'
+import { seedCatalogSkill } from './catalog-skills'
 import { runValue } from './sdk-helpers'
 
 const names = ['plain', 'personal', 'cockpit', 'keep', 'crlf', 'tool']
@@ -20,19 +21,10 @@ async function resaveSkills(ctx: CaseContext, ultrafast: boolean) {
   const save = (mcp: McpSession, input: object) =>
     runValue({ mcp }, `return await neo.saveSkill(${JSON.stringify(input)})`)
 
-  const catalog = skillServer(ctx, root, false)
-  await catalog('catalog', async (mcp, server) => {
+  const seed = skillServer(ctx, root, false)
+  await seed(async (_mcp, server) => {
     for (const name of names) {
-      expectOk(
-        await mcp.callTool('save_skill', {
-          name,
-          description,
-          steps: [
-            'Open with browser.open.',
-            'Read with browser.read.\n   Keep this line.  ',
-          ],
-        }),
-      )
+      await seedCatalogSkill(server, 'plain', name)
     }
     const body = `${await read('cockpit')}\n## Personal instructions\nUse Celsius.\n`
     const edited = await fetch(`${server.baseUrl}/api/v1/skills/neo-cockpit`, {
@@ -43,7 +35,8 @@ async function resaveSkills(ctx: CaseContext, ultrafast: boolean) {
     expect(edited.ok).toBe(true)
   })
   for (const name of ['personal', 'keep', 'crlf', 'tool']) {
-    const body = `${await read(name)}\n## Notes\nKeep ${name}.\n`
+    // Keep the continuation's trailing spaces through description-only saves.
+    const body = `${(await read(name)).trimEnd()}  \n\n## Notes\nKeep ${name}.\n`
     await writeFile(
       path(name),
       name === 'crlf' ? body.replaceAll('\n', '\r\n') : body,
@@ -57,7 +50,7 @@ async function resaveSkills(ctx: CaseContext, ultrafast: boolean) {
       expect(await mark(mcp, name)).toBe(`recording this run of /neo-${name}`)
     }
   }
-  await visit('playwright', async (mcp, server) => {
+  await visit(async (mcp, server) => {
     expect(await snapshot()).toEqual(old)
     if (ultrafast) {
       expect(
@@ -114,14 +107,7 @@ async function resaveSkills(ctx: CaseContext, ultrafast: boolean) {
     await save(mcp, { name: 'new', description })
     expect(await mark(mcp, 'new')).toBe('recording this run of /neo-new')
   })
-  await visit('catalog', async (mcp) => {
-    const body = await read('personal')
-    expect(body).toContain('mark_skill_run')
-    expect(body).not.toContain('neo.markSkillRun')
-    expectOk(await mcp.callTool('mark_skill_run', { name: 'personal' }))
-    expect(await read('personal')).toBe(body)
-  })
-  await visit('playwright', async (mcp, server) => {
+  await visit(async (mcp, server) => {
     expect(await mark(mcp, 'personal')).toMatch(/intent of the old steps/i)
     if (ultrafast) {
       // A verified flow does not replace the prose steps.
@@ -167,22 +153,13 @@ async function resaveSkills(ctx: CaseContext, ultrafast: boolean) {
     }
   })
   const saved = await snapshot()
-  await visit('playwright', checkSaved)
-  expect(await snapshot()).toEqual(saved)
-  await visit('catalog', async (mcp) => {
-    const rollback = await snapshot()
-    for (const name of names) {
-      expect(
-        expectOk(await mcp.callTool('mark_skill_run', { name })),
-      ).toContain(`recording this run of /neo-${name}`)
-    }
-    expect(await snapshot()).toEqual(rollback)
-  })
-  await visit('playwright', checkSaved)
-  expect(await snapshot()).toEqual(saved)
+  for (let restart = 0; restart < 2; restart++) {
+    await visit(checkSaved)
+    expect(await snapshot()).toEqual(saved)
+  }
   if (!ultrafast) {
     const enableFlows = skillServer(ctx, root, true)
-    await enableFlows('playwright', async (mcp) => {
+    await enableFlows(async (mcp) => {
       expect(await mark(mcp, 'plain')).toContain(
         'call neo.saveSkill with name neo-plain and a flow',
       )
@@ -191,6 +168,6 @@ async function resaveSkills(ctx: CaseContext, ultrafast: boolean) {
 }
 
 export const resaveCases: ContractCase[] = [false, true].map((ultrafast) => ({
-  name: `skills: old steps need one same-name save through rollback (ultrafast=${ultrafast})`,
+  name: `skills: old steps need one same-name save across restarts (ultrafast=${ultrafast})`,
   run: (ctx) => resaveSkills(ctx, ultrafast),
 }))

@@ -52,29 +52,6 @@ pub enum Dialect {
     Playwright,
 }
 
-impl Dialect {
-    pub(crate) fn save(self) -> &'static str {
-        match self {
-            Self::Catalog => "save_skill",
-            Self::Playwright => "neo.saveSkill",
-        }
-    }
-
-    pub(crate) fn mark(self) -> &'static str {
-        match self {
-            Self::Catalog => "mark_skill_run",
-            Self::Playwright => "neo.markSkillRun",
-        }
-    }
-
-    pub(crate) fn run(self) -> &'static str {
-        match self {
-            Self::Catalog => "run_skill",
-            Self::Playwright => "neo.runSkill",
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FlowMeta {
@@ -103,6 +80,7 @@ pub struct FlowMeta {
 pub struct FlowStep {
     pub n: u32,
     pub commit: bool,
+    pub confirm: bool,
     pub src: String,
 }
 
@@ -113,6 +91,26 @@ pub struct FlowDoc {
 }
 
 impl FlowDoc {
+    #[must_use]
+    pub fn playwright_write(&self) -> bool {
+        self.meta.dialect == Dialect::Playwright && self.meta.effects == Effects::Write
+    }
+
+    /// Old Playwright files have no confirm marker. Keep them for a full rewrite,
+    /// just as we keep a file saved for the other engine.
+    #[must_use]
+    pub fn needs_rewrite(&self) -> bool {
+        self.meta.dialect != Dialect::Playwright
+            || (self.playwright_write() && !self.has_write_steps())
+    }
+
+    #[must_use]
+    pub fn has_write_steps(&self) -> bool {
+        matches!(self.steps.as_slice(), [prep @ .., write, confirm]
+            if prep.iter().all(|step| !step.commit && !step.confirm)
+                && write.commit && !write.confirm && confirm.confirm && !confirm.commit)
+    }
+
     #[must_use]
     pub fn commit_step(&self) -> Option<u32> {
         self.steps
@@ -208,7 +206,13 @@ pub fn render(doc: &FlowDoc) -> String {
     }
     out.push_str("---\n");
     for step in &doc.steps {
-        let marker = if step.commit { " (commit)" } else { "" };
+        let marker = if step.commit {
+            " (commit)"
+        } else if step.confirm {
+            " (confirm)"
+        } else {
+            ""
+        };
         let fence = fence_for(&step.src);
         out.push_str(&format!(
             "\n### step {}{marker}\n\n{fence}js\n{}\n{fence}\n",
@@ -234,7 +238,7 @@ pub fn parse(content: &str) -> Result<FlowDoc, String> {
     let mut heading = String::new();
     let mut code = String::new();
     let (mut in_meta, mut in_heading, mut in_js) = (false, false, false);
-    let mut current: Option<(u32, bool)> = None;
+    let mut current: Option<(u32, bool, bool)> = None;
     let mut steps = Vec::new();
     for event in parser {
         match event {
@@ -256,9 +260,10 @@ pub fn parse(content: &str) -> Result<FlowDoc, String> {
             }
             Event::End(TagEnd::CodeBlock) if in_js => {
                 in_js = false;
-                if let Some((n, commit)) = current.take() {
+                if let Some((n, commit, confirm)) = current.take() {
                     steps.push(FlowStep {
                         n,
+                        confirm,
                         commit,
                         src: code.trim().to_string(),
                     });
@@ -282,13 +287,13 @@ pub fn parse(content: &str) -> Result<FlowDoc, String> {
     Ok(FlowDoc { meta, steps })
 }
 
-fn parse_step_heading(text: &str) -> Option<(u32, bool)> {
+fn parse_step_heading(text: &str) -> Option<(u32, bool, bool)> {
     let rest = text.trim().strip_prefix("step ")?;
     let (number, tail) = rest
         .split_once(char::is_whitespace)
         .map_or((rest, ""), |(number, tail)| (number, tail));
     let n = number.parse().ok()?;
-    Some((n, tail.trim() == "(commit)"))
+    Some((n, tail.trim() == "(commit)", tail.trim() == "(confirm)"))
 }
 
 pub fn read(skill_dir: &Path) -> io::Result<Option<FlowDoc>> {
@@ -331,7 +336,7 @@ mod tests {
         };
         FlowDoc {
             meta: FlowMeta {
-                dialect: Default::default(),
+                dialect: Dialect::Playwright,
                 name: "neo-shop-add".to_string(),
                 flow_version: 3,
                 effects: Effects::Write,
@@ -349,14 +354,22 @@ mod tests {
             steps: vec![
                 FlowStep {
                     n: 1,
+                    confirm: false,
                     commit: false,
-                    src: "async ({ browser, inputs, state }) => {\n  state.page = await browser.open(`http://x/s?k=${inputs.query}`)\n}".to_string(),
+                    src: "async ({ page, inputs }) => {\n  await page.goto(`http://x/s?k=${inputs.query}`)\n}".to_string(),
                 },
                 FlowStep {
                     n: 2,
+                    confirm: false,
                     commit: true,
-                    src: "async ({ state }) => {\n```\n  await state.page.click(state.ref)\n}"
+                    src: "async ({ page, inputs, commit }) => {\n/*\n```\n*/\n  await commit(page.getByRole('button'), { identifiedBy: [inputs.query] })\n}"
                         .to_string(),
+                },
+                FlowStep {
+                    n: 3,
+                    confirm: true,
+                    commit: false,
+                    src: "async ({ page }) => page.getByRole('listitem').allInnerTexts()".into(),
                 },
             ],
         }
@@ -373,8 +386,7 @@ mod tests {
 
     #[test]
     fn only_unmarked_flows_default_to_the_catalog() -> anyhow::Result<()> {
-        let mut doc = sample();
-        doc.meta.dialect = Dialect::Playwright;
+        let doc = sample();
         let file = render(&doc);
         assert_eq!(parse(&file).map_err(anyhow::Error::msg)?, doc);
         let legacy = file.replace("dialect: \"playwright\"\n", "");
@@ -447,12 +459,13 @@ mod tests {
         let mut doc = sample();
         doc.patch_step(
             2,
-            "async ({ state }) => { await state.page.click(state.other) }",
+            "async ({ page, inputs, commit }) => commit(page.locator('#other'), { identifiedBy: [inputs.query] })",
         )
         .map_err(anyhow::Error::msg)?;
-        assert!(doc.steps[1].src.contains("state.other"));
+        assert!(doc.steps[1].src.contains("#other"));
         assert!(doc.steps[1].commit);
         assert_eq!(doc.steps[0], sample().steps[0]);
+        assert_eq!(doc.steps[2], sample().steps[2]);
         assert!(doc.patch_step(9, "x").is_err());
         assert!(doc.patch_step(1, "  ").is_err());
         Ok(())

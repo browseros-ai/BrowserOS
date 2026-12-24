@@ -69,12 +69,19 @@ impl Handover {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Outcome {
+    /// A click returned. Only the server's baseline comparison can report success.
+    Submitted {
+        output: Value,
+        done: Value,
+    },
     Done {
+        confirmed_by: Vec<String>,
         output: Value,
         done: Value,
         duration_ms: Option<i64>,
     },
-    /// Verification reached the write without sending it. The SDK refuses before target resolution.
+    /// Verification reached the write without sending it. Playwright pins and checks
+    /// the target before the SDK refuses the click.
     VerifiedToCommit {
         dry: Value,
         duration_ms: Option<i64>,
@@ -93,7 +100,12 @@ pub fn parse(value: &Value) -> Outcome {
     let status = value.get("status").and_then(Value::as_str).unwrap_or("");
     let duration_ms = value.get("durationMs").and_then(Value::as_i64);
     match status {
+        "submitted" => Outcome::Submitted {
+            output: value.get("output").cloned().unwrap_or(Value::Null),
+            done: value.get("done").cloned().unwrap_or_else(|| json!([])),
+        },
         "done" => Outcome::Done {
+            confirmed_by: Vec::new(),
             output: value.get("output").cloned().unwrap_or(Value::Null),
             done: value.get("done").cloned().unwrap_or_else(|| json!([])),
             duration_ms,
@@ -134,6 +146,19 @@ pub fn next_instruction(handover: &Handover, commit_step: Option<u32>) -> String
     if handover.kind == "owner_has_control" {
         return "Wait for the owner to give control back. Check the page before continuing."
             .to_string();
+    }
+    if handover.kind == "unconfirmed" {
+        return "The write may still take effect. Check the site's records before continuing. Do not repeat the write while its result is unknown.".into();
+    }
+    if handover.kind == "confirmation_unavailable" {
+        return "No write was attempted. Check that you can read the site's records before continuing.".into();
+    }
+    if matches!(
+        handover.kind.as_str(),
+        "target_mismatch" | "target_ambiguous"
+    ) && handover.committed == Committed::No
+    {
+        return "Nothing was sent. Find exactly one control in the intended item and check its identity before continuing.".into();
     }
     let at = handover
         .step
@@ -255,7 +280,7 @@ mod tests {
         assert_eq!(parse(&json!({ "status": "parsed" })), Outcome::Parsed);
         assert!(matches!(parse(&json!({})), Outcome::RunFailed(_)));
         assert!(matches!(
-            parse(&json!({ "status": "verified_to_commit", "dry": [] })),
+            parse(&json!({ "status": "verified_to_commit", "dry": {"identifiedBy": ["Mint"]} })),
             Outcome::VerifiedToCommit { .. }
         ));
     }
@@ -281,6 +306,7 @@ mod tests {
             "Open the search.".to_string(),
             "Find the card.".to_string(),
             "Add it.".to_string(),
+            "Check the cart.".to_string(),
         ];
         let packet = packet(
             &handover(json!(false), 2),
@@ -295,7 +321,8 @@ mod tests {
             packet["failed"]["message"],
             "not_found: {\"query\":\"unicorn\"}"
         );
-        assert_eq!(packet["remaining"].as_array().map(Vec::len), Some(2));
+        assert_eq!(packet["remaining"].as_array().map(Vec::len), Some(3));
+        assert_eq!(packet["remaining"][2]["text"], "Check the cart.");
         assert_eq!(packet["page"]["owned"], true);
         assert_eq!(packet["page"]["id"], 7);
         assert_eq!(packet["effects"]["committed"], false);

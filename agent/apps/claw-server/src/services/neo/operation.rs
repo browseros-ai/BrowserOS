@@ -316,7 +316,7 @@ impl OperationName {
     fn host(method: &Method) -> Self {
         Self::Host {
             tool: method.tool.to_owned(),
-            browser_method: matches!(method.handler, Handler::Browser(_))
+            browser_method: matches!(method.handler, Handler::Browser(_) | Handler::Saved(_))
                 .then(|| method.name.to_owned()),
         }
     }

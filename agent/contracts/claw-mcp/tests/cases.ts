@@ -45,6 +45,8 @@ export interface ContractCase {
   browserArgs?: string[]
   /** Override the suite's launch mode; visual batches can match hosted Neo's headed X server. */
   headless?: boolean
+  /** Behaviour file for cases exercising an opt-in hosted setting. */
+  hostedBehavior?: string
   /** ~12 cases carry true: the <60s tier run by test:claw-mcp-smoke. */
   smoke?: boolean
   run(ctx: CaseContext): Promise<void>
@@ -71,11 +73,9 @@ import { sdkReadEvalCases } from './cases-sdk-read-eval'
 import { snapshotConcurrencyCases } from './cases-snapshot-concurrency'
 import { tabsCases } from './cases-tabs'
 import { transportCases } from './cases-transport'
-import { ultrafastCases } from './cases-ultrafast'
 
-// Order is load-bearing: clawLayerCases ends with the browser-kill case,
-// which must be the final case per server run — it poisons the browser.
-export const contractCases: ContractCase[] = [
+// Keep clawLayerCases last because its final case shuts down the browser.
+export const hostedCases: ContractCase[] = [
   ...transportCases,
   ...tabsCases,
   ...navigateSnapshotCases,
@@ -88,7 +88,10 @@ export const contractCases: ContractCase[] = [
   ...fillReadbackCases,
   ...readEvalCases,
   ...isolationCases,
-  ...overlayCases,
+  ...overlayCases.map((entry) => ({
+    ...entry,
+    hostedBehavior: '[pages]\nworking_overlay = true\n',
+  })),
   ...captureIoCases,
   ...outputCases,
   ...runBudgetCases,
@@ -96,6 +99,5 @@ export const contractCases: ContractCase[] = [
   ...sdkNavigationCases,
   ...sdkReadEvalCases,
   ...screenshotScaleCases,
-  ...ultrafastCases,
   ...clawLayerCases,
 ]

@@ -56,6 +56,8 @@ pub struct AppState {
     pub ultrafast: Arc<crate::services::flow::switch::UltrafastSwitch>,
     /// Single-use answers to the "with your agent or without" question, minted per write flow.
     pub consent_tokens: Arc<crate::services::flow::consent::ConsentTokens>,
+    pub(crate) open_skill_writes: Arc<crate::db::open_writes::OpenWrites>,
+    pub(crate) pursue_writes: Arc<crate::db::pursue_writes::Store>,
     pub analytics: Arc<AnalyticsService>,
     pub error_reporter: Arc<crate::services::error_reporting::ErrorReporter>,
     pub feedback_cohort: Arc<crate::services::feedback_cohort::FeedbackCohort>,
@@ -153,9 +155,14 @@ fn register_takeovers(
 impl AppState {
     pub async fn start_neo(&self, launch: Option<EngineLaunch>) {
         self.neo
-            .start(launch, self.page_hold.clone(), async |sdk| {
-                self.help.attach_engine(sdk).await;
-            })
+            .start(
+                launch,
+                self.page_hold.clone(),
+                self.visuals.native_holds.clone(),
+                async |sdk| {
+                    self.help.attach_engine(sdk).await;
+                },
+            )
             .await;
     }
 
@@ -222,7 +229,7 @@ impl AppState {
         let analytics = Arc::new(
             AnalyticsService::new(&config.browserclaw_dir, config.mode)
                 .await?
-                .with_playwright_run(config.serves_playwright_run()),
+                .with_playwright_run(config.mode.is_desktop()),
         );
         let analytics_sink: Arc<dyn AnalyticsSink> = analytics.clone();
         // Shares the analytics install id, so a failure report and a product event are
@@ -239,6 +246,8 @@ impl AppState {
         let tool_calls_daily = Arc::new(
             crate::db::tool_calls_daily::ToolCallsDailyRepository::new(database.clone()),
         );
+        let open_skill_writes = Arc::new(crate::db::open_writes::OpenWrites::new(database.clone()));
+        let pursue_writes = Arc::new(crate::db::pursue_writes::Store::new(database.clone()));
         let ultrafast_ledger = Arc::new(crate::db::ultrafast_ledger::UltrafastLedger::new(
             database.clone(),
         ));
@@ -270,7 +279,6 @@ impl AppState {
                 harness.clone(),
                 config.browserclaw_dir.join("skills"),
             )
-            .with_playwright_run(config.serves_playwright_run())
             .with_analytics(analytics_sink.clone()),
         );
         if !config.mode.is_hosted()
@@ -323,6 +331,9 @@ impl AppState {
             browser.clone(),
             tab_activity.clone(),
             viewports.clone(),
+            Arc::new(
+                browseros_core::capture_holds::CaptureHolds::open(&config.browserclaw_dir).await,
+            ),
         );
         let shutdown = ShutdownHandle::new();
         let capture = CaptureHub::new(
@@ -360,7 +371,8 @@ impl AppState {
         let captcha = crate::services::captcha::CaptchaService::from_env(config.mode);
         let help = Arc::new(crate::services::help::HelpRegistry::new(HELP_MAX_WAIT));
         let takeovers = config
-            .serves_playwright_run()
+            .mode
+            .is_desktop()
             .then(|| register_takeovers(&sessions, help.clone()));
         let page_hold = PageHoldService::new(
             config.behavior.working_overlay,
@@ -414,6 +426,8 @@ impl AppState {
             skill_drafts,
             ultrafast: Arc::default(),
             consent_tokens: Arc::default(),
+            open_skill_writes,
+            pursue_writes,
             analytics,
             error_reporter,
             feedback_cohort,

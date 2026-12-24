@@ -11,6 +11,7 @@ pub mod store;
 pub mod switch;
 pub mod triage;
 pub mod verify;
+pub mod write;
 
 /// Write flows run with the agent until the user says otherwise for that click (see `consent`).
 pub const WRITES_ALLOWED_BY_DEFAULT: bool = false;
@@ -30,6 +31,12 @@ pub trait FlowExec: Send + Sync {
         browseros_mcp::RunPolicy::default()
     }
 
+    /// Stop polling when the parent dispatch ends or the owner takes over.
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+
+    /// Mode::Confirm runs only the final record reader, under SDK read access.
     fn exec<'a>(
         &'a self,
         doc: &'a FlowDoc,
@@ -130,6 +137,12 @@ pub fn new_row(skill_name: &str, status: FlowStatus) -> skill_flows::Model {
         repaired_at: None,
         updated_at: now_epoch_ms(),
     }
+}
+
+#[cfg(test)]
+pub(crate) fn cart_flow(button: &str) -> anyhow::Result<FlowDoc> {
+    let fixture = include_str!("../../../tests/fixtures/cart-flow.md");
+    store::parse(&fixture.replace("Add to cart", button)).map_err(anyhow::Error::msg)
 }
 
 #[cfg(test)]

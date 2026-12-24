@@ -482,6 +482,13 @@ pub fn read(response: &Response) -> Result<Decision, ReadError> {
 /// caller got twice in one errand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Handback {
+    WriteUnresolved,
+    ResultObserved,
+    UnconfirmedWrite,
+    Unconfirmed,
+    ProofUnavailable,
+    TargetUnverified,
+    ProofRequired,
     /// None of the options offered for this step can advance the goal.
     NothingOffered,
     /// A consequential action was short of the bar its consequence sets, and
@@ -505,6 +512,13 @@ impl Handback {
             Self::TooRiskyToGuess => "too_risky_to_guess",
             Self::NoFieldNamed => "no_field_named",
             Self::AskedTooOften => "asked_too_often",
+            Self::ProofRequired => "proof_required",
+            Self::TargetUnverified => "target_unverified",
+            Self::ProofUnavailable => "proof_unavailable",
+            Self::Unconfirmed => "unconfirmed",
+            Self::UnconfirmedWrite => "unconfirmed_write",
+            Self::WriteUnresolved => "write_unresolved",
+            Self::ResultObserved => "result_observed",
             Self::Unverifiable => "unverifiable",
         }
     }

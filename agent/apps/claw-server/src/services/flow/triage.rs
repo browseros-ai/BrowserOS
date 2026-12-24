@@ -43,7 +43,11 @@ fn hit_a_wall(handover: &Handover) -> bool {
 }
 
 pub async fn cause(exec: &dyn FlowExec, doc: &FlowDoc, handover: &Handover) -> Cause {
-    if matches!(handover.kind.as_str(), "time_cap" | "owner_has_control") || hit_a_wall(handover) {
+    if matches!(
+        handover.kind.as_str(),
+        "time_cap" | "owner_has_control" | "unconfirmed" | "confirmation_unavailable"
+    ) || hit_a_wall(handover)
+    {
         return Cause::Transient;
     }
     let failed = handover.step.unwrap_or(1);
@@ -76,17 +80,14 @@ pub async fn cause(exec: &dyn FlowExec, doc: &FlowDoc, handover: &Handover) -> C
         }
         Outcome::NeedsAgent(_) => Cause::SiteChanged,
         // The browser could not even run the replay; that says nothing about the site.
-        Outcome::RunFailed(_) | Outcome::Parsed => Cause::Transient,
+        Outcome::RunFailed(_) | Outcome::Parsed | Outcome::Submitted { .. } => Cause::Transient,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::flow::{
-        outcome::Committed,
-        store::{Effects, Example, FlowMeta, FlowStep},
-    };
+    use crate::services::flow::{cart_flow, outcome::Committed, store::FlowStep};
     use futures_util::future::BoxFuture;
     use serde_json::{Map, Value, json};
     use std::sync::Mutex;
@@ -96,11 +97,13 @@ mod tests {
     impl FlowExec for Replay {
         fn exec<'a>(
             &'a self,
-            _doc: &'a FlowDoc,
-            _inputs: &'a Map<String, Value>,
+            doc: &'a FlowDoc,
+            inputs: &'a Map<String, Value>,
             mode: Mode,
             stop_after: Option<u32>,
         ) -> BoxFuture<'a, Outcome> {
+            assert!(doc.playwright_write() && doc.has_write_steps());
+            assert_eq!(inputs["query"], "Mint");
             if let Ok(mut seen) = self.1.lock() {
                 *seen = Some((mode, stop_after));
             }
@@ -127,51 +130,35 @@ mod tests {
         }
     }
 
-    fn doc() -> FlowDoc {
-        FlowDoc {
-            meta: FlowMeta {
-                dialect: Default::default(),
-                name: "neo-x".into(),
-                flow_version: 1,
-                effects: Effects::Write,
-                hosts: vec![],
-                inputs: Default::default(),
-                output: Default::default(),
-                examples: vec![Example {
-                    input: Map::new(),
-                    source: "original".into(),
-                    expect: "done".into(),
-                }],
-                source_session: None,
-                prose_hash: None,
-            },
-            steps: (1..=4)
-                .map(|n| FlowStep {
-                    n,
-                    commit: n == 3,
-                    src: String::new(),
-                })
-                .collect(),
-        }
-    }
-
     async fn cause_with(
         replay: Option<Outcome>,
         failed: Handover,
-    ) -> (Cause, Option<(Mode, Option<u32>)>) {
+    ) -> anyhow::Result<(Cause, Option<(Mode, Option<u32>)>)> {
+        let mut doc = cart_flow("Add to cart")?;
+        doc.steps.insert(
+            1,
+            FlowStep {
+                n: 2,
+                confirm: false,
+                commit: false,
+                src: "async ({ page }) => page.getByRole('article').first().waitFor()".into(),
+            },
+        );
+        doc.steps[2].n = 3;
+        doc.steps[3].n = 4;
         let exec = Replay(Mutex::new(replay), Mutex::new(None));
-        let cause = cause(&exec, &doc(), &failed).await;
+        let cause = cause(&exec, &doc, &failed).await;
         let seen = exec.1.lock().ok().and_then(|seen| *seen);
-        (cause, seen)
+        Ok((cause, seen))
     }
 
     #[tokio::test]
-    async fn the_original_input_tells_a_site_change_from_a_bad_input() {
+    async fn the_original_input_tells_a_site_change_from_a_bad_input() -> anyhow::Result<()> {
         let (cause, seen) = cause_with(
             Some(Outcome::Reached),
             handover("not_found", 2, "", "http://shop/s"),
         )
-        .await;
+        .await?;
         assert_eq!(cause, Cause::InputOnly);
         assert_eq!(seen, Some((Mode::Triage, Some(2))));
         let failed_again = Outcome::NeedsAgent(handover("not_found", 2, "", "http://shop/s"));
@@ -179,35 +166,38 @@ mod tests {
             Some(failed_again),
             handover("not_found", 2, "", "http://shop/s"),
         )
-        .await;
+        .await?;
         assert_eq!(cause, Cause::SiteChanged);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn walls_and_timeouts_are_nobodys_fault() {
-        let (cause, seen) = cause_with(None, handover("time_cap", 2, "", "")).await;
+    async fn walls_and_timeouts_are_nobodys_fault() -> anyhow::Result<()> {
+        let (cause, seen) = cause_with(None, handover("time_cap", 2, "", "")).await?;
         assert_eq!((cause, seen), (Cause::Transient, None));
         let (cause, _) = cause_with(
             None,
             handover("wait_timeout", 2, "- heading \"Verify you are human\"", ""),
         )
-        .await;
+        .await?;
         assert_eq!(cause, Cause::Transient);
         let (cause, _) = cause_with(
             None,
             handover("not_found", 1, "", "https://shop/ap/signin?x"),
         )
-        .await;
+        .await?;
         assert_eq!(cause, Cause::Transient);
         let mut loading = handover("wait_timeout", 2, "", "http://shop/s");
         loading.page = json!({ "url": "http://shop/s", "isLoading": true });
-        let (cause, _) = cause_with(None, loading).await;
+        let (cause, _) = cause_with(None, loading).await?;
         assert_eq!(cause, Cause::Transient);
+        Ok(())
     }
 
     #[tokio::test]
-    async fn a_failure_after_the_write_is_not_replayed() {
-        let (cause, seen) = cause_with(None, handover("wait_timeout", 4, "", "")).await;
+    async fn a_failure_after_the_write_is_not_replayed() -> anyhow::Result<()> {
+        let (cause, seen) = cause_with(None, handover("wait_timeout", 4, "", "")).await?;
         assert_eq!((cause, seen), (Cause::SiteChanged, None));
+        Ok(())
     }
 }

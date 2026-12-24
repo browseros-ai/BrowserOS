@@ -3,12 +3,8 @@ use crate::config::{Behavior, ServerMode};
 
 #[tokio::test]
 async fn appends_exactly_five_trailing_tips_and_preserves_image_content() -> anyhow::Result<()> {
-    let call = crate::api::mcp::test_support::tool_call_in_mode(
-        "tabs",
-        json!({ "action": "list" }),
-        ServerMode::Hosted,
-    )
-    .await?;
+    let call = crate::api::mcp::test_support::hosted_tool_call("tabs", json!({ "action": "list" }))
+        .await?;
     let image = ContentBlock::image("aW1hZ2U=".to_string(), "image/png".to_string());
     let original = ToolResult {
         content: vec![ContentBlock::text("ok"), image.clone()],
@@ -38,12 +34,8 @@ async fn appends_exactly_five_trailing_tips_and_preserves_image_content() -> any
 
 #[tokio::test]
 async fn errors_do_not_consume_a_nudge_and_rename_stops_tips() -> anyhow::Result<()> {
-    let call = crate::api::mcp::test_support::tool_call_in_mode(
-        "tabs",
-        json!({ "action": "new" }),
-        ServerMode::Hosted,
-    )
-    .await?;
+    let call =
+        crate::api::mcp::test_support::hosted_tool_call("tabs", json!({ "action": "new" })).await?;
     let error = ToolResult::error("failed");
     assert_result_eq(&apply_result(&call, &error).await?, &error);
 
@@ -61,18 +53,12 @@ async fn errors_do_not_consume_a_nudge_and_rename_stops_tips() -> anyhow::Result
 
 #[tokio::test]
 async fn separate_sessions_have_independent_nudge_budgets() -> anyhow::Result<()> {
-    let first = crate::api::mcp::test_support::tool_call_in_mode(
-        "tabs",
-        json!({ "action": "list" }),
-        ServerMode::Hosted,
-    )
-    .await?;
-    let second = crate::api::mcp::test_support::tool_call_in_mode(
-        "tabs",
-        json!({ "action": "list" }),
-        ServerMode::Hosted,
-    )
-    .await?;
+    let first =
+        crate::api::mcp::test_support::hosted_tool_call("tabs", json!({ "action": "list" }))
+            .await?;
+    let second =
+        crate::api::mcp::test_support::hosted_tool_call("tabs", json!({ "action": "list" }))
+            .await?;
     let success = ToolResult::text("ok", None);
 
     for _ in 0..5 {
@@ -89,10 +75,7 @@ async fn desktop_internal_dispatches_preserve_the_run_reminder_budget() -> anyho
         "tabs",
         json!({ "action": "list" }),
         ServerMode::Desktop,
-        Behavior {
-            playwright_run: true,
-            ..Behavior::default()
-        },
+        Behavior::default(),
     )
     .await?;
     let success = ToolResult::text("ok", None);

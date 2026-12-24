@@ -69,9 +69,14 @@ async function privateTrace(ctx: EmbeddedContext) {
   })
   assert(failed.isError && JSON.stringify(failed).includes(runtime))
   const large = await session.callTool('run', {
-    code: `${input} return Buffer.from(secret.repeat(5000))`,
+    code: `${input} const password = secret; return Buffer.from(password.repeat(5000))`,
   })
-  assert(JSON.stringify(large.structuredContent).includes('"$neo":"blob"'))
+  expectOk(large)
+  assert(!large.structuredContent?.output)
+  assert(
+    String(large.structuredContent?.outputError).includes('Sensitive runs'),
+  )
+  assert(!JSON.stringify(large).includes(runtime))
   const download = await session.callTool('run', {
     code: `${input}
       const waiting = page.waitForEvent('download', { timeout: 10000 })

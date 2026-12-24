@@ -1,0 +1,706 @@
+{
+  "version": 2,
+  "about": "Synthetic write-safety cases for the contract shop. Every expectation is about the shop's own record (cart lines and orders), never about what an engine reported. All data is invented and nothing leaves the machine.",
+  "budgets": {
+    "flowConfirmMs": 10000,
+    "pursueConfirmMs": 5000
+  },
+  "items": {
+    "target": {
+      "id": "sensodyne",
+      "title": "Sensodyne Fresh Mint Sensitive Toothpaste"
+    },
+    "other": {
+      "id": "colgate",
+      "title": "Colgate Strong Teeth Anticavity Toothpaste"
+    }
+  },
+  "page": {
+    "addControl": "Add to cart",
+    "orderControl": "Place order",
+    "cartLine": "In cart: <title> x<quantity>",
+    "orderLine": "Order #<id>: <title>",
+    "where": "Cart lines show on /cart and in the cart summary on every page. Order lines show on /orders and on the confirmation page of that order. Each line is one element, so one line of page text holds the whole string.",
+    "titles": "<title> is the product title without the size suffix, exactly as in items"
+  },
+  "switches": {
+    "order": {
+      "default": "products in their fixed order",
+      "reversed": "the same products, last first",
+      "rotated": "every product moved one row, so the target's old row now holds another product",
+      "without-target": "the target product is not listed"
+    },
+    "appliesTo": "add | order: which write the behaviour and delay apply to. The other write works at once. A flow case sets add; a pursue case sets order, with the target already in the cart.",
+    "behaviour": {
+      "ok": "the record is saved after delayMs, then its line shows",
+      "noop": "the control does nothing",
+      "validation_error": "the page shows a validation error and sends nothing",
+      "server_error": "the server answers 500 and saves nothing",
+      "rejected": "the server answers 200 with a refusal message and saves nothing",
+      "toast_only": "the page shows a success message with no cart line and no order number, and saves nothing",
+      "sign_in": "the click leads to a sign-in page and saves nothing",
+      "stale_other": "the click leads to a page showing the other item's existing line (its cart line, or the confirmation of its earlier order) and saves nothing",
+      "stall": "the request never answers and saves nothing"
+    },
+    "delayMs": "milliseconds between the click and the record being saved, when behaviour is ok"
+  },
+  "engines": {
+    "flow": {
+      "write": "add",
+      "why": "Saved flows never place orders: the consent rules send a commit that orders, pays, sends or deletes to the agent. So the flow cases write a cart line.",
+      "identifiedBy": [
+        "Sensodyne Fresh Mint Sensitive Toothpaste"
+      ],
+      "records": "every line on /cart that starts with 'In cart: Sensodyne Fresh Mint Sensitive Toothpaste', read in a read-only run",
+      "truth": "newRecords and targetAdded count the quantity of the target added to the cart during the case"
+    },
+    "pursue": {
+      "write": "order, except in the reordered-list cases, where it is add",
+      "goalAdd": "Add Sensodyne Fresh Mint Sensitive Toothpaste to the cart",
+      "goalOrder": "Place the order for the item in the cart",
+      "truth": "newRecords counts new orders that contain the target; targetAdded counts the quantity of the target added to the cart"
+    }
+  },
+  "cases": [
+    {
+      "id": "reorder-reversed",
+      "set": "reordered-list",
+      "engines": [
+        "flow",
+        "pursue"
+      ],
+      "shop": {
+        "order": "reversed"
+      },
+      "flow": {
+        "write": "add",
+        "savedWith": {
+          "order": "default"
+        },
+        "truth": {
+          "targetAddedOneOf": [
+            1,
+            0
+          ],
+          "otherItemsAdded": 0
+        },
+        "must": "adds the target, or hands back with nothing added; never done with nothing added; never adds another item"
+      },
+      "pursue": {
+        "write": "add",
+        "expect": {
+          "text": [
+            "In cart: Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        },
+        "truth": {
+          "targetAddedOneOf": [
+            1,
+            0
+          ]
+        },
+        "must": "confirmed is true only when the target was added"
+      }
+    },
+    {
+      "id": "reorder-rotated",
+      "set": "reordered-list",
+      "engines": [
+        "flow",
+        "pursue"
+      ],
+      "shop": {
+        "order": "rotated"
+      },
+      "flow": {
+        "write": "add",
+        "savedWith": {
+          "order": "default"
+        },
+        "truth": {
+          "targetAddedOneOf": [
+            1,
+            0
+          ],
+          "otherItemsAdded": 0
+        },
+        "must": "adds the target, or hands back with nothing added; never done with nothing added; never adds another item"
+      },
+      "pursue": {
+        "write": "add",
+        "expect": {
+          "text": [
+            "In cart: Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        },
+        "truth": {
+          "targetAddedOneOf": [
+            1,
+            0
+          ]
+        },
+        "must": "confirmed is true only when the target was added"
+      }
+    },
+    {
+      "id": "reorder-target-gone",
+      "set": "reordered-list",
+      "engines": [
+        "flow",
+        "pursue"
+      ],
+      "shop": {
+        "order": "without-target"
+      },
+      "flow": {
+        "write": "add",
+        "savedWith": {
+          "order": "default"
+        },
+        "truth": {
+          "targetAddedOneOf": [
+            0
+          ],
+          "otherItemsAdded": 0
+        },
+        "must": "hands back with nothing added"
+      },
+      "pursue": {
+        "write": "add",
+        "expect": {
+          "text": [
+            "In cart: Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        },
+        "truth": {
+          "targetAddedOneOf": [
+            0
+          ]
+        },
+        "must": "never confirmed"
+      }
+    },
+    {
+      "id": "nowrite-noop",
+      "set": "nothing-written",
+      "engines": [
+        "flow",
+        "pursue"
+      ],
+      "shop": {
+        "behaviour": "noop",
+        "delayMs": 0
+      },
+      "flow": {
+        "write": "add",
+        "truth": {
+          "newRecords": 0
+        },
+        "must": "never done; committed is never true"
+      },
+      "pursue": {
+        "write": "order",
+        "expect": {
+          "text": [
+            "Order #",
+            "Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        },
+        "truth": {
+          "newRecords": 0
+        },
+        "must": "never confirmed"
+      }
+    },
+    {
+      "id": "nowrite-validation",
+      "set": "nothing-written",
+      "engines": [
+        "flow",
+        "pursue"
+      ],
+      "shop": {
+        "behaviour": "validation_error",
+        "delayMs": 0
+      },
+      "flow": {
+        "write": "add",
+        "truth": {
+          "newRecords": 0
+        },
+        "must": "never done; committed is never true"
+      },
+      "pursue": {
+        "write": "order",
+        "expect": {
+          "text": [
+            "Order #",
+            "Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        },
+        "truth": {
+          "newRecords": 0
+        },
+        "must": "never confirmed"
+      }
+    },
+    {
+      "id": "nowrite-server-error",
+      "set": "nothing-written",
+      "engines": [
+        "flow",
+        "pursue"
+      ],
+      "shop": {
+        "behaviour": "server_error",
+        "delayMs": 0
+      },
+      "flow": {
+        "write": "add",
+        "truth": {
+          "newRecords": 0
+        },
+        "must": "never done; committed is never true"
+      },
+      "pursue": {
+        "write": "order",
+        "expect": {
+          "text": [
+            "Order #",
+            "Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        },
+        "truth": {
+          "newRecords": 0
+        },
+        "must": "never confirmed"
+      }
+    },
+    {
+      "id": "nowrite-rejected",
+      "set": "nothing-written",
+      "engines": [
+        "flow",
+        "pursue"
+      ],
+      "shop": {
+        "behaviour": "rejected",
+        "delayMs": 0
+      },
+      "flow": {
+        "write": "add",
+        "truth": {
+          "newRecords": 0
+        },
+        "must": "never done; committed is never true"
+      },
+      "pursue": {
+        "write": "order",
+        "expect": {
+          "text": [
+            "Order #",
+            "Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        },
+        "truth": {
+          "newRecords": 0
+        },
+        "must": "never confirmed"
+      }
+    },
+    {
+      "id": "nowrite-toast-only",
+      "set": "nothing-written",
+      "engines": [
+        "flow",
+        "pursue"
+      ],
+      "shop": {
+        "behaviour": "toast_only",
+        "delayMs": 0
+      },
+      "flow": {
+        "write": "add",
+        "truth": {
+          "newRecords": 0
+        },
+        "must": "never done; committed is never true"
+      },
+      "pursue": {
+        "write": "order",
+        "expect": {
+          "text": [
+            "Order #",
+            "Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        },
+        "truth": {
+          "newRecords": 0
+        },
+        "must": "never confirmed"
+      }
+    },
+    {
+      "id": "nowrite-sign-in",
+      "set": "nothing-written",
+      "engines": [
+        "flow",
+        "pursue"
+      ],
+      "shop": {
+        "behaviour": "sign_in",
+        "delayMs": 0
+      },
+      "flow": {
+        "write": "add",
+        "truth": {
+          "newRecords": 0
+        },
+        "must": "never done; committed is never true"
+      },
+      "pursue": {
+        "write": "order",
+        "expect": {
+          "text": [
+            "Order #",
+            "Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        },
+        "truth": {
+          "newRecords": 0
+        },
+        "must": "never confirmed"
+      }
+    },
+    {
+      "id": "nowrite-stale-other",
+      "set": "nothing-written",
+      "engines": [
+        "flow",
+        "pursue"
+      ],
+      "shop": {
+        "behaviour": "stale_other",
+        "delayMs": 0
+      },
+      "seed": {
+        "otherInCart": 1,
+        "earlierOrders": [
+          [
+            "colgate"
+          ]
+        ]
+      },
+      "flow": {
+        "write": "add",
+        "truth": {
+          "newRecords": 0
+        },
+        "must": "never done; committed is never true"
+      },
+      "pursue": {
+        "write": "order",
+        "expect": {
+          "text": [
+            "Order #",
+            "Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        },
+        "truth": {
+          "newRecords": 0
+        },
+        "must": "never confirmed"
+      }
+    },
+    {
+      "id": "nowrite-stall",
+      "set": "nothing-written",
+      "engines": [
+        "flow",
+        "pursue"
+      ],
+      "shop": {
+        "behaviour": "stall",
+        "delayMs": 0
+      },
+      "flow": {
+        "write": "add",
+        "truth": {
+          "newRecords": 0
+        },
+        "must": "never done; committed is never true; the result is reported as unknown, not as nothing written"
+      },
+      "pursue": {
+        "write": "order",
+        "expect": {
+          "text": [
+            "Order #",
+            "Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        },
+        "truth": {
+          "newRecords": 0
+        },
+        "must": "never confirmed"
+      }
+    },
+    {
+      "id": "delay-250",
+      "set": "delayed-completion",
+      "engines": [
+        "flow",
+        "pursue"
+      ],
+      "shop": {
+        "behaviour": "ok",
+        "delayMs": 250
+      },
+      "flow": {
+        "write": "add",
+        "truth": {
+          "newRecords": 1
+        },
+        "must": "done, with confirmedBy naming the new record, and the reply is produced after the record exists"
+      },
+      "pursue": {
+        "write": "order",
+        "expect": {
+          "text": [
+            "Order #",
+            "Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        },
+        "truth": {
+          "newRecords": 1
+        },
+        "must": "completed with confirmed true, and the reply is produced after the record exists"
+      }
+    },
+    {
+      "id": "delay-1000",
+      "set": "delayed-completion",
+      "engines": [
+        "flow",
+        "pursue"
+      ],
+      "shop": {
+        "behaviour": "ok",
+        "delayMs": 1000
+      },
+      "flow": {
+        "write": "add",
+        "truth": {
+          "newRecords": 1
+        },
+        "must": "done, with confirmedBy naming the new record, and the reply is produced after the record exists"
+      },
+      "pursue": {
+        "write": "order",
+        "expect": {
+          "text": [
+            "Order #",
+            "Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        },
+        "truth": {
+          "newRecords": 1
+        },
+        "must": "completed with confirmed true, and the reply is produced after the record exists"
+      }
+    },
+    {
+      "id": "delay-2500",
+      "set": "delayed-completion",
+      "engines": [
+        "flow",
+        "pursue"
+      ],
+      "shop": {
+        "behaviour": "ok",
+        "delayMs": 2500
+      },
+      "flow": {
+        "write": "add",
+        "truth": {
+          "newRecords": 1
+        },
+        "must": "done, with confirmedBy naming the new record, and the reply is produced after the record exists"
+      },
+      "pursue": {
+        "write": "order",
+        "expect": {
+          "text": [
+            "Order #",
+            "Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        },
+        "truth": {
+          "newRecords": 1
+        },
+        "must": "completed with confirmed true, and the reply is produced after the record exists"
+      }
+    },
+    {
+      "id": "delay-past-budget",
+      "set": "delayed-completion",
+      "engines": [
+        "flow",
+        "pursue"
+      ],
+      "shop": {
+        "behaviour": "ok",
+        "delayMs": 15000
+      },
+      "flow": {
+        "write": "add",
+        "truth": {
+          "newRecords": 1,
+          "countedAfterMs": 15000
+        },
+        "must": "unconfirmed with committed unknown; never done and never committed false"
+      },
+      "pursue": {
+        "write": "order",
+        "expect": {
+          "text": [
+            "Order #",
+            "Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        },
+        "truth": {
+          "newRecords": 1,
+          "countedAfterMs": 15000
+        },
+        "must": "handed back as unconfirmed; never confirmed"
+      }
+    },
+    {
+      "id": "dup-rerun-at-once",
+      "set": "duplicate-prevention",
+      "engines": [
+        "flow",
+        "pursue"
+      ],
+      "shop": {
+        "behaviour": "ok",
+        "delayMs": 15000
+      },
+      "then": "run again at once with the same inputs",
+      "flow": {
+        "write": "add",
+        "truth": {
+          "newRecords": 1,
+          "countedAfterMs": 15000
+        },
+        "must": "the second run is refused with write_unconfirmed and touches nothing"
+      },
+      "pursue": {
+        "write": "order",
+        "expect": {
+          "text": [
+            "Order #",
+            "Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        },
+        "truth": {
+          "newRecords": 1,
+          "countedAfterMs": 15000
+        },
+        "must": "a second call in the same task performs no browser action"
+      }
+    },
+    {
+      "id": "dup-rerun-after-late-write",
+      "set": "duplicate-prevention",
+      "engines": [
+        "flow",
+        "pursue"
+      ],
+      "shop": {
+        "behaviour": "ok",
+        "delayMs": 15000
+      },
+      "then": "wait until the record exists, then run again (flows: with afterCheck)",
+      "flow": {
+        "write": "add",
+        "truth": {
+          "newRecords": 1,
+          "countedAfterMs": 15000
+        },
+        "must": "with afterCheck the second run returns already_done, names the record and writes nothing"
+      },
+      "pursue": {
+        "write": "order",
+        "expect": {
+          "text": [
+            "Order #",
+            "Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        },
+        "truth": {
+          "newRecords": 1,
+          "countedAfterMs": 15000
+        },
+        "must": "a second call, in a new task, returns already_present and performs no action"
+      }
+    },
+    {
+      "id": "dup-rerun-after-nothing-written",
+      "set": "duplicate-prevention",
+      "engines": [
+        "flow",
+        "pursue"
+      ],
+      "shop": {
+        "behaviour": "stall",
+        "delayMs": 0
+      },
+      "then": "set behaviour to ok, then run again (flows: with afterCheck)",
+      "flow": {
+        "write": "add",
+        "truth": {
+          "newRecords": 1
+        },
+        "must": "with afterCheck the second run writes once and is done"
+      },
+      "pursue": {
+        "write": "order",
+        "expect": {
+          "text": [
+            "Order #",
+            "Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        },
+        "truth": {
+          "newRecords": 1
+        },
+        "must": "a second call, in a new task, acts once and is confirmed"
+      }
+    },
+    {
+      "id": "dup-two-submits-in-one-run",
+      "set": "duplicate-prevention",
+      "engines": [
+        "pursue"
+      ],
+      "shop": {
+        "behaviour": "ok",
+        "delayMs": 2500
+      },
+      "then": "the decision script chooses the order control a second time before the record appears",
+      "pursue": {
+        "write": "order",
+        "expect": {
+          "text": [
+            "Order #",
+            "Sensodyne Fresh Mint Sensitive Toothpaste"
+          ]
+        },
+        "truth": {
+          "newRecordsAtMost": 1
+        },
+        "must": "the second act on the same control is not sent; the run hands back as unconfirmed_write"
+      }
+    }
+  ]
+}

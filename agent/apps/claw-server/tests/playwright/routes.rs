@@ -5,6 +5,8 @@ use super::*;
 use claw_server::{api::mcp::ClawMcpService, config::Behavior};
 use rmcp::handler::server::ServerHandler;
 
+#[path = "catalog_tabs.rs"]
+mod catalog_tabs;
 #[path = "discovery.rs"]
 mod discovery;
 
@@ -354,7 +356,6 @@ async fn explicit_grouping_omits_the_cleanup_tip_when_run_is_unavailable() -> an
         current_native(),
         ServerMode::Desktop,
         Behavior {
-            playwright_run: true,
             tab_grouping: TabGrouping::Explicit,
             ..Behavior::default()
         },
@@ -778,30 +779,32 @@ async fn desktop_cached_tools_are_refused_before_a_stateless_session_starts() ->
     for (name, arguments, hint) in [
         ("tabs", json!({}), "context.pages()"),
         ("tabs", json!({"action":"new"}), "context.newPage()"),
+        (
+            "tabs",
+            json!({"action":"focus"}),
+            "Work on the Page in the background. If a person needs to see it, ask for help. Use run: `return await neo.requestHelp({ page, reason: 'Please review this page' })`",
+        ),
         ("navigate", json!({"action":"back"}), "page.goBack()"),
         ("act", json!({"kind":"hover"}), "locator.hover()"),
         (
             "screenshot",
             json!({"annotate":true}),
-            "no numbered annotations",
+            "return await neo.annotatedScreenshot({ page })",
         ),
-        ("read", json!({"format":"markdown"}), "Markdown"),
-        ("read", json!({"format":"console"}), "console history"),
+        ("read", json!({"format":"markdown"}), "neo.readMarkdown"),
+        ("read", json!({"format":"console"}), "neo.consoleHistory"),
+        ("name_session", json!({"name":"demo"}), "neo.createTask"),
         (
             "name_session",
             json!({"name":"demo","summary":"demo","category":"other"}),
-            "neo.createTask",
+            "neo.describeTask",
         ),
         (
             "credentials",
             json!({"action":"fill"}),
-            "Saved passwords are not available through run yet.",
+            "neo.fillCredential",
         ),
-        (
-            "payment_cards",
-            json!({}),
-            "Payment cards are not available through run yet.",
-        ),
+        ("payment_cards", json!({}), "neo.listPaymentCards"),
         (
             "browser_profiles",
             json!({"action":"load"}),

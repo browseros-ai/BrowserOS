@@ -120,7 +120,9 @@ async fn census(state: &AppState, started: &StartedSession) -> Result<Vec<i64>, 
 mod tests {
     use super::super::super::events::group_new_claim;
     use super::*;
-    use crate::api::mcp::test_support::{ProfileConnection, current_session, tool_call};
+    use crate::api::mcp::test_support::{
+        ProfileConnection, current_session, desktop_playwright_call,
+    };
     use crate::ids::ConvoId;
     use browseros_core::target::BrowserView;
 
@@ -225,7 +227,7 @@ mod tests {
         let transport = ProfileConnection::new();
         let browser = current_session(transport.clone());
         let page = browser.pages.list().await?.remove(0);
-        let mut call = tool_call("tab_groups", json!({})).await?;
+        let mut call = desktop_playwright_call("tab_groups", json!({})).await?;
         call.browser_session = Some(browser.clone());
         call.view = Some(BrowserView::unbound(browser.clone(), None));
         let convo = call

@@ -30,7 +30,7 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) fn access(state: &AppState) -> WatchAccess<'_> {
     WatchAccess {
         bindings: &state.targets,
-        sdk: state.config.serves_playwright_run(),
+        sdk: state.config.mode.is_desktop(),
         profile_choice: !state
             .withheld_features()
             .contains(NativeFeature::ProfileTargeting),

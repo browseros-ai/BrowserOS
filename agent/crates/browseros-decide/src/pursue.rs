@@ -6,6 +6,7 @@
 //! component about how it words a result.
 
 use std::collections::BTreeMap;
+use std::ops::ControlFlow::{self, Break, Continue};
 use std::time::{Duration, Instant};
 
 use crate::client::{Jev, JevError, Question};
@@ -13,6 +14,7 @@ use crate::drive::{ActError, Driver, Journey, Move};
 use crate::gate::{self, Decision, Handback, Verdict};
 use crate::kind::Kind;
 use crate::offer::Destination;
+use crate::proof::{Guard, Journal, Proof};
 use crate::questions::{self, Surface};
 use crate::run::Known;
 use crate::run::{Budget, DECLINE_LIMIT, NAVIGATION_LIMIT, Run, STALL_LIMIT, WAIT_LIMIT};
@@ -189,6 +191,10 @@ pub struct Step {
 /// What a run did, stated so a caller can check it rather than trust it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Outcome {
+    /// Only an independent, fresh record can populate this field.
+    pub confirmed_by: Option<String>,
+    /// A matching record observed before this run could have delivered a write.
+    pub observed_by: Option<String>,
     pub status: Status,
     /// How many controls the last decision could choose from, and how many were
     /// held back by the cap. Reported on every ending, because how much of the
@@ -250,8 +256,36 @@ pub async fn advance_writing<O: Oracle, D: Driver, W: Writer>(
     oracle: &O,
     driver: &D,
     writer: Option<&W>,
-    mut run: Run,
+    run: Run,
 ) -> Outcome {
+    advance_verified(
+        oracle,
+        driver,
+        writer,
+        run,
+        Proof::default(),
+        CONFIRM_BUDGET,
+        &(),
+    )
+    .await
+}
+
+pub const CONFIRM_BUDGET: Duration = Duration::from_secs(5);
+
+/// The journal is a dispatch barrier. The caller owns recovery and removes
+/// the reservation only when the returned outcome names fresh evidence.
+pub async fn advance_verified<O: Oracle, D: Driver, W: Writer>(
+    oracle: &O,
+    driver: &D,
+    writer: Option<&W>,
+    mut run: Run,
+    proof: Proof,
+    confirm_budget: Duration,
+    journal: &impl Journal,
+) -> Outcome {
+    let mut setup = Some(proof);
+    let mut guard = None;
+    let mut pending = None;
     let started = Instant::now();
     let mut trail: Vec<Step> = Vec::new();
     let mut last: Option<PageView> = None;
@@ -263,6 +297,11 @@ pub async fn advance_writing<O: Oracle, D: Driver, W: Writer>(
             return end(&run, Status::Cancelled, last, &space, trail, goal_met);
         }
         if run.out_of_steps() || started.elapsed().as_secs() >= run.budget.max_seconds {
+            if let (Some(guard), Some(until)) = (&guard, pending)
+                && let Some(line) = Guard::poll(guard, driver, until).await
+            {
+                return confirmed(&run, last, &space, trail, goal_met, line);
+            }
             return end(&run, Status::BudgetSpent, last, &space, trail, goal_met);
         }
 
@@ -289,6 +328,17 @@ pub async fn advance_writing<O: Oracle, D: Driver, W: Writer>(
         if run.url_before.is_none() {
             run.url_before = Some(view.url.clone());
         }
+        if let Some(proof) = setup.take() {
+            guard = Some(
+                match Guard::start(proof, &view.url, driver, confirm_budget).await {
+                    Ok(guard) => guard,
+                    Err(status) => return end(&run, status, Some(view), &space, trail, goal_met),
+                },
+            );
+        }
+        let guard = guard
+            .as_mut()
+            .expect("initialized on the first observation");
         run.now_looking_at(view.fingerprint);
         run.standing_on(view.arrangement);
         // Every page the run observes is somewhere it has stood, including the
@@ -320,9 +370,19 @@ pub async fn advance_writing<O: Oracle, D: Driver, W: Writer>(
         );
 
         let left = Duration::from_secs(run.budget.max_seconds).saturating_sub(started.elapsed());
-        let searched = match search(oracle, &run, &view, &ordered, surface, left).await {
-            Ok(searched) => searched,
-            Err(why) => {
+        let searched = match search_or_confirm(
+            search(oracle, &run, &view, &ordered, surface, left),
+            pending.take(),
+            guard,
+            driver,
+            &view,
+            &run,
+        )
+        .await
+        {
+            Break(line) => return confirmed(&run, Some(view), &space, trail, goal_met, line),
+            Continue(Ok(searched)) => searched,
+            Continue(Err(why)) => {
                 return end(
                     &run,
                     Status::NeedsInput(Handback::Unverifiable, why),
@@ -509,6 +569,28 @@ pub async fn advance_writing<O: Oracle, D: Driver, W: Writer>(
         ));
 
         if decision.operation == Operation::Done {
+            if guard.expects() {
+                if guard.may_have_delivered() {
+                    if let Some(line) = guard
+                        .poll(driver, tokio::time::Instant::now() + guard.budget)
+                        .await
+                    {
+                        return confirmed(&run, Some(view), &space, trail, goal_met, line);
+                    }
+                } else if let Some(line) = guard.observed(driver).await {
+                    return result_observed(&run, Some(view), &space, trail, goal_met, line);
+                }
+                let status = if driver.stopped() {
+                    Status::Cancelled
+                } else {
+                    Status::NeedsInput(
+                        Handback::Unconfirmed,
+                        "no new matching record appeared. Check for the result before trying again"
+                            .into(),
+                    )
+                };
+                return end(&run, status, Some(view), &space, trail, goal_met);
+            }
             // A change the run never made is not a change the page holds. Once
             // the page text that travels is chosen for the goal, the goal's own
             // words are on the page, and a goal about adding a toothpaste to a
@@ -695,6 +777,16 @@ pub async fn advance_writing<O: Oracle, D: Driver, W: Writer>(
             }
         }
 
+        let checked = match guard.check(driver, &view, &next).await {
+            Ok(checked) => checked,
+            Err(status) => {
+                if let Status::NeedsInput(_, why) = &status {
+                    run.decided[chosen].verdict = "not_done";
+                    run.decided[chosen].why = Some(why.clone());
+                }
+                return end(&run, status, Some(view), &space, trail, goal_met);
+            }
+        };
         // Acting twice in a row on the same control is not progress, whatever
         // the page says about it. A live errand typed the caller's value into
         // the same search box six times over, and on every look the box already
@@ -713,6 +805,7 @@ pub async fn advance_writing<O: Oracle, D: Driver, W: Writer>(
         // with the move before it.
         let aimed_here_before = run.aimed_here_recently(decision.target.as_deref());
         if decision.aims_at_a_control()
+            && !(decision.how == Some(How::Press) && decision.key.as_deref() == Some("Enter"))
             && run.aiming_again_at(
                 decision.target.as_deref(),
                 target_name.as_deref(),
@@ -741,6 +834,44 @@ pub async fn advance_writing<O: Oracle, D: Driver, W: Writer>(
             ));
         }
 
+        let proof_act = checked.activation.is_some();
+        let control = checked.activation.clone();
+        let mut reservation_created = false;
+        if let Some(control) = control.as_ref() {
+            match guard.reserve(journal, driver, control.clone()).await {
+                Ok((Some(line), _)) => {
+                    run.decided[chosen].not_done("a matching record was already observed");
+                    return result_observed(&run, Some(view), &space, trail, goal_met, line);
+                }
+                Ok((None, created)) => reservation_created = created,
+                Err(status) => {
+                    run.decided[chosen].not_done("the write could not be reserved");
+                    return end(&run, status, Some(view), &space, trail, goal_met);
+                }
+            }
+        }
+        if let Move::Act(act) = &next
+            && !driver.prepare(act, checked.facts.as_ref()).await
+        {
+            let why = "could not verify the target after focus";
+            run.decided[chosen].not_done(why);
+            if let Err(status) = guard.not_sent(journal, reservation_created).await {
+                return end(&run, status, Some(view), &space, trail, goal_met);
+            }
+            let status = if driver.stopped() {
+                Status::Cancelled
+            } else {
+                Status::NeedsInput(Handback::TargetUnverified, why.into())
+            };
+            return end(&run, status, Some(view), &space, trail, goal_met);
+        }
+        if driver.stopped() {
+            run.decided[chosen].not_done("the run was stopped");
+            if let Err(status) = guard.not_sent(journal, reservation_created).await {
+                return end(&run, status, Some(view), &space, trail, goal_met);
+            }
+            return end(&run, Status::Cancelled, Some(view), &space, trail, goal_met);
+        }
         run.spent += 1;
         run.last_acted = decision.target.clone();
         let before = view.fingerprint;
@@ -748,8 +879,13 @@ pub async fn advance_writing<O: Oracle, D: Driver, W: Writer>(
         // What the tool said about itself is not read. Whether the page moved
         // is decided by looking again, which is authoritative and needs no
         // agreement with another component about how it words a result.
-        match driver.perform(&next).await {
+        let performed = driver.perform(&next).await;
+
+        match performed {
             Ok(_) if driver.stopped() => {
+                if let Some(control) = control.clone() {
+                    guard.dispatched(control);
+                }
                 return end(&run, Status::Cancelled, Some(view), &space, trail, goal_met);
             }
             Ok(_) => {}
@@ -764,11 +900,37 @@ pub async fn advance_writing<O: Oracle, D: Driver, W: Writer>(
                 if let Some(why) = unsent {
                     run.decided[chosen].not_done(why);
                     run.remember(format!("tried to act and the browser refused: {error}"));
+                    if let Err(status) = guard.not_sent(journal, reservation_created).await {
+                        return end(&run, status, Some(view), &space, trail, goal_met);
+                    }
                 } else {
+                    if let Some(control) = control {
+                        guard.dispatched(control);
+                    }
                     run.remember("Last action unconfirmed. Check the page before trying it again.");
                 }
                 if driver.stopped() {
                     return end(&run, Status::Cancelled, Some(view), &space, trail, goal_met);
+                }
+                if proof_act {
+                    if unsent.is_some() {
+                        if let Some(line) = guard.observed(driver).await {
+                            return result_observed(
+                                &run,
+                                Some(view),
+                                &space,
+                                trail,
+                                goal_met,
+                                line,
+                            );
+                        }
+                    } else if guard.may_have_delivered()
+                        && let Some(line) = guard
+                            .poll(driver, tokio::time::Instant::now() + guard.budget)
+                            .await
+                    {
+                        return confirmed(&run, Some(view), &space, trail, goal_met, line);
+                    }
                 }
                 run.retire_last();
                 if run.spent >= run.budget.max_steps {
@@ -785,6 +947,10 @@ pub async fn advance_writing<O: Oracle, D: Driver, W: Writer>(
                 continue;
             }
         };
+
+        if let Some(control) = control {
+            guard.dispatched(control);
+        }
 
         if matches!(next, Move::Travel(_)) {
             run.travelled = true;
@@ -817,6 +983,10 @@ pub async fn advance_writing<O: Oracle, D: Driver, W: Writer>(
             ),
         );
 
+        if proof_act {
+            pending = Some(tokio::time::Instant::now() + guard.budget);
+        }
+        let mut stalled = None;
         if changed {
             run.unchanged = 0;
             // A control was set aside because the move was not worth making on
@@ -848,14 +1018,7 @@ pub async fn advance_writing<O: Oracle, D: Driver, W: Writer>(
             } else {
                 run.circling += 1;
                 if run.circling >= crate::run::CIRCLING_LIMIT {
-                    return end(
-                        &run,
-                        Status::Stalled(Stuck::GoingInCircles),
-                        after.or(Some(view)),
-                        &space,
-                        trail,
-                        goal_met,
-                    );
+                    stalled = Some(Stuck::GoingInCircles);
                 }
             }
         } else {
@@ -867,17 +1030,20 @@ pub async fn advance_writing<O: Oracle, D: Driver, W: Writer>(
             if run.retire_last() {
                 run.unchanged = 0;
             } else if run.unchanged >= STALL_LIMIT {
-                return end(
-                    &run,
-                    Status::Stalled(Stuck::NothingChanged),
-                    after.or(Some(view)),
-                    &space,
-                    trail,
-                    goal_met,
-                );
+                stalled = Some(Stuck::NothingChanged);
             }
         }
         last = after.or(Some(view));
+        if let Some(reason) = stalled {
+            // A loop limit stops new decisions, but the last input can still
+            // settle within its original evidence window.
+            if let Some(until) = pending
+                && let Some(line) = guard.poll(driver, until).await
+            {
+                return confirmed(&run, last, &space, trail, goal_met, line);
+            }
+            return end(&run, Status::Stalled(reason), last, &space, trail, goal_met);
+        }
     }
 }
 
@@ -926,6 +1092,50 @@ async fn look_for_a_change<D: Driver>(driver: &D, before: u64, view: PageView) -
         }
     }
     latest
+}
+
+/// A model may propose a repeat while the record is still pending. Stop
+/// that attempt immediately. Other proposals wait behind the evidence read
+/// and are discarded if it confirms, so they cannot race the write.
+async fn search_or_confirm(
+    question: impl Future<Output = Result<Searched, String>>,
+    until: Option<tokio::time::Instant>,
+    guard: &Guard,
+    driver: &impl Driver,
+    view: &PageView,
+    run: &Run,
+) -> ControlFlow<String, Result<Searched, String>> {
+    let Some(until) = until else {
+        return Continue(question.await);
+    };
+    let evidence = guard.poll(driver, until);
+    tokio::pin!(question, evidence);
+    let answer = tokio::select! {
+        biased;
+        line = &mut evidence => return match line {
+            Some(line) => Break(line),
+            None => Continue(question.await),
+        },
+        answer = &mut question => answer,
+    };
+    // DONE starts its own full polling window now. Its first read is
+    // after the decision and also covers the outstanding activation.
+    if matches!(&answer, Ok(proposal) if proposal.decision.operation == Operation::Done) {
+        return Continue(answer);
+    }
+    if let Ok(ref proposal) = answer
+        && let Some(next) = resolve(&proposal.decision, run, &None)
+        && matches!(
+            guard.check(driver, view, &next).await,
+            Err(Status::NeedsInput(Handback::UnconfirmedWrite, _))
+        )
+    {
+        return Continue(answer);
+    }
+    match evidence.await {
+        Some(line) => Break(line),
+        None => Continue(answer),
+    }
 }
 
 /// One decision, the batch of the page it was decided against, and what
@@ -1096,10 +1306,8 @@ fn resolve(decision: &Decision, run: &Run, supplied: &Option<String>) -> Option<
                 // so was never judged, and acting on an ungated judgement is
                 // what the gate exists to prevent.
                 //
-                // No field recorded leaves the reference unset, which the driver
-                // sends as a bare key press at whatever holds the focus. That is
-                // the behaviour of the implementation this was measured against,
-                // so it is a weaker fallback rather than a new risk.
+                // With no recorded field the guard cannot verify a target
+                // and must refuse the bare key press.
                 let mut submitting = decision.clone();
                 submitting.target = run.last_acted.clone();
                 submitting.key = Some("Enter".to_string());
@@ -1297,6 +1505,43 @@ fn decided_of(
     }
 }
 
+fn confirmed(
+    run: &Run,
+    view: Option<PageView>,
+    space: &ActionSpace,
+    trail: Vec<Step>,
+    goal_met: Option<f64>,
+    line: String,
+) -> Outcome {
+    let mut outcome = end(run, Status::Satisfied, view, space, trail, goal_met);
+    outcome.confirmed_by = Some(line);
+    outcome
+}
+
+fn result_observed(
+    run: &Run,
+    view: Option<PageView>,
+    space: &ActionSpace,
+    trail: Vec<Step>,
+    goal_met: Option<f64>,
+    line: String,
+) -> Outcome {
+    let mut outcome = end(
+        run,
+        Status::NeedsInput(
+            Handback::ResultObserved,
+            "a matching record appeared before this run sent a write. Check it before trying again"
+                .into(),
+        ),
+        view,
+        space,
+        trail,
+        goal_met,
+    );
+    outcome.observed_by = Some(line);
+    outcome
+}
+
 fn end(
     run: &Run,
     status: Status,
@@ -1306,6 +1551,8 @@ fn end(
     goal_met: Option<f64>,
 ) -> Outcome {
     Outcome {
+        confirmed_by: None,
+        observed_by: None,
         status,
         offered: space.offered.len(),
         omitted: space.omitted,

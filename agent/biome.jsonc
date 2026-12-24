@@ -80,6 +80,14 @@
   },
   "overrides": [
     {
+      // Keep the shared case table byte-for-byte compatible across test suites.
+      "includes": [
+        "contracts/claw-mcp/fixtures/write-safety-cases.json",
+        "contracts/claw-mcp/fixtures/pursue-guard-cases.json"
+      ],
+      "json": { "formatter": { "expand": "always" } }
+    },
+    {
       "includes": ["**/scripts/dev/inspect-ui.ts"],
       "linter": {
         "rules": {

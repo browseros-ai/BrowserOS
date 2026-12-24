@@ -2209,6 +2209,7 @@ mod tests;
 
 #[path = "native_operation.rs"]
 mod native_operation;
+pub use native_operation::NativeActions;
 
 #[path = "credential_routing.rs"]
 mod credentials;

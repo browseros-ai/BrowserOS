@@ -1,9 +1,14 @@
 //! A callback belongs to one admitted run. Only the SDK can supply its resolved tab.
 //! The script cannot select a session, register a dispatch or supply audit metadata.
 
+mod annotated_screenshot;
+
 use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex, OnceLock},
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -15,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::super::{
     HELP_WAIT_CHUNK, HUMAN_HELP_OFF_MESSAGE, HostGates, PageActions, StartedSession,
-    mark_skill_run, pursue, save_skill, skill_run_reply,
+    mark_skill_run, pursue, save_skill, skill_run_reply, task_description,
 };
 use super::events::RunEvents;
 use crate::{
@@ -24,15 +29,17 @@ use crate::{
         flow::compose::Mode,
         help::HelpWaitOutcome,
         neo::{
-            RunCall, RunOperation, RunStatus, TaskKey,
+            RunCall, RunOperation, RunOutputs, RunStatus, TaskKey,
             methods::{self, Gate, Handler, Method},
         },
     },
 };
 
 pub(super) struct FlowRun {
+    confirm: bool,
     barrier: Arc<WriteBarrier>,
     replay: Option<OnceLock<TabId>>,
+    confirm_tabs: Option<Mutex<BTreeSet<TabId>>>,
     // Only a live replay saves the agent a page read. Join concurrent results
     // to redacted SDK rows by operation ID, independent of completion order.
     reads: Option<Mutex<BTreeMap<String, usize>>>,
@@ -42,7 +49,9 @@ impl FlowRun {
     pub(super) fn new(mode: Mode, barrier: Arc<WriteBarrier>) -> Self {
         Self {
             barrier,
+            confirm: mode == Mode::Confirm,
             replay: (mode == Mode::Triage).then(OnceLock::new),
+            confirm_tabs: (mode == Mode::Confirm).then(Mutex::default),
             reads: (mode == Mode::Live).then(Mutex::default),
         }
     }
@@ -53,8 +62,10 @@ pub(super) struct RunHost {
     started: StartedSession,
     family: TaskKey,
     pub(super) events: RunEvents,
+    pub(super) outputs: RunOutputs,
     cancel: CancellationToken,
     steps: Mutex<BTreeMap<String, RunOperation>>,
+    sensitive: AtomicBool,
     flow: Option<FlowRun>,
 }
 
@@ -68,13 +79,19 @@ impl RunHost {
     ) -> Self {
         Self {
             events: RunEvents::new(actions.clone(), started.clone(), started_at),
+            outputs: RunOutputs::new(actions.output_files.begin_call()),
             actions,
             started: started.clone(),
             family: TaskKey::for_session(started.session.convo_id()),
             cancel,
             steps: Mutex::default(),
+            sensitive: AtomicBool::new(false),
             flow,
         }
+    }
+
+    pub(super) fn sensitive(&self) -> bool {
+        self.sensitive.load(Ordering::Acquire)
     }
 
     async fn handoff(
@@ -96,6 +113,7 @@ impl RunHost {
             && !HostGates::read(state).enabled(gate)
         {
             return Err(match gate {
+                Gate::Native(_) => format!("{} is unavailable in this browser", method.name),
                 Gate::Ultrafast => {
                     "Ultrafast skills are off. Use neo.markSkillRun and follow the steps."
                         .to_owned()
@@ -119,7 +137,19 @@ impl RunHost {
                 .insert("page".into(), json!(id));
         }
         let entry = match method.handler {
-            Handler::Browser(_) => return Err("Expected a handoff method".into()),
+            Handler::Saved(_) | Handler::Browser(_) | Handler::AnnotatedScreenshot => {
+                return Err("Expected a handoff method".into());
+            }
+            Handler::DescribeTask => {
+                let description = task_description::Description::parse(&input)?;
+                before_write().map_err(|error| error.to_string())?;
+                description.record(state, session).await.map_err(|error| {
+                    tracing::warn!(%error, "failed to store task summary");
+                    "Could not store the task summary".to_owned()
+                })?;
+                return Ok(Value::Bool(true));
+            }
+            Handler::ReadOutput => return self.outputs.read(input).await,
             Handler::RunSkill => {
                 let result = for_task()
                     .run_skill(
@@ -193,11 +223,11 @@ impl RunHost {
                         .map_or_else(|| "Pursue failed".into(), |text| text.text.clone())
                 });
             }
-            Handler::RequestHelp => self
-                .actions
-                .open_help(&self.started, &input, before_write)
-                .await
-                .map_err(|error| error.replace("request_human_help", method.name))?,
+            Handler::RequestHelp => {
+                self.actions
+                    .open_help(&self.started, &input, before_write)
+                    .await?
+            }
             Handler::AwaitHelp => {
                 if !input.is_null() && !input.is_string() {
                     return Err("neo.awaitHelp expects an optional requestId string".into());
@@ -276,9 +306,25 @@ fn skill_text(result: &browseros_mcp::ToolResult) -> String {
 
 impl Drop for RunHost {
     fn drop(&mut self) {
-        let Some(tab) = self.flow.take().and_then(|flow| flow.replay?.into_inner()) else {
+        let Some(flow) = self.flow.take() else {
             return;
         };
+        let mut tabs = flow
+            .replay
+            .and_then(OnceLock::into_inner)
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        if let Some(confirmed) = flow.confirm_tabs {
+            tabs.extend(
+                confirmed
+                    .into_inner()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+        }
+        if tabs.is_empty() {
+            return;
+        }
+        let tabs = tabs.into_iter().collect::<Vec<_>>();
         let state = &self.actions.state;
         let neo = state.neo.clone();
         let session = self.started.session.clone();
@@ -292,54 +338,65 @@ impl Drop for RunHost {
         // a tab. Use a fresh SDK call after this run releases its operations.
         // The dispatcher checks ownership again if a new hold races the close.
         tokio::spawn(async move {
-            while neo.owner_has_control(tab) {
-                // An expiring SDK lease can end without a help notification.
-                if let Ok(Err(_)) =
-                    tokio::time::timeout(Duration::from_secs(1), changes.changed()).await
-                {
-                    return;
+            for tab in tabs {
+                while neo.owner_has_control(tab) {
+                    // An expiring SDK lease can end without a help notification.
+                    if let Ok(Err(_)) =
+                        tokio::time::timeout(Duration::from_secs(1), changes.changed()).await
+                    {
+                        return;
+                    }
                 }
-            }
-            let code = format!(
-                "const p = context.pages().find(p => p.tabId === {});
-                 if (!p) return true;
-                 if (p.taskId !== {}) return false;
-                 await p.close();
-                 return true",
-                tab.0,
-                json!(task),
-            );
-            let result = neo
-                .run(RunCall {
-                    host: None,
-                    args: [
-                        ("code".into(), Value::String(code)),
-                        ("timeout".into(), json!(4000)),
-                    ]
-                    .into_iter()
-                    .collect(),
-                    task: Some(task),
-                    host_data: Value::Null,
-                    withheld: browseros_core::WithheldFeatures::none(),
-                    target: neo_server::hosted::RunTarget::Unbound,
-                })
-                .await;
-            if result.is_ok_and(|outcome| {
-                outcome.status == RunStatus::Ok
-                    && outcome
-                        .reply
-                        .structured_content
-                        .is_some_and(|reply| reply["value"] == true)
-            }) {
-                session.replay_tab_closed(tab).await;
-            } else {
-                tracing::warn!("Could not close the temporary flow replay tab");
+                let code = format!(
+                    "const p = context.pages().find(p => p.tabId === {});
+                     if (!p) return true;
+                     if (p.taskId !== {}) return false;
+                     await p.close();
+                     return true",
+                    tab.0,
+                    json!(task),
+                );
+                let result = neo
+                    .run(RunCall {
+                        host: None,
+                        args: [
+                            ("code".into(), Value::String(code)),
+                            ("timeout".into(), json!(4000)),
+                        ]
+                        .into_iter()
+                        .collect(),
+                        task: Some(task.clone()),
+                        host_data: Value::Null,
+                        withheld: browseros_core::WithheldFeatures::none(),
+                        target: neo_server::hosted::RunTarget::Unbound,
+                    })
+                    .await;
+                if result.is_ok_and(|outcome| {
+                    outcome.status == RunStatus::Ok
+                        && outcome
+                            .reply
+                            .structured_content
+                            .is_some_and(|reply| reply["value"] == true)
+                }) {
+                    session.replay_tab_closed(tab).await;
+                } else {
+                    tracing::warn!("Could not close a temporary flow tab");
+                }
             }
         });
     }
 }
 
 impl HostHandler for RunHost {
+    fn method_submitted(&self, name: &str) {
+        if matches!(
+            methods::by_name(name).map(|m| m.handler),
+            Some(Handler::Saved(_))
+        ) {
+            self.sensitive.store(true, Ordering::Release);
+        }
+    }
+
     fn measures_read(&self, method: &str) -> bool {
         self.reads().is_some() && RunOperation::is_page_read(method)
     }
@@ -365,7 +422,25 @@ impl HostHandler for RunHost {
                 .remember_script_tab(tab, crate::services::sessions::ScriptTab::Replay);
             return;
         }
+        if let Some(confirm_tabs) = self
+            .flow
+            .as_ref()
+            .and_then(|flow| flow.confirm_tabs.as_ref())
+        {
+            confirm_tabs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(tab);
+            self.started
+                .session
+                .remember_script_tab(tab, crate::services::sessions::ScriptTab::Replay);
+            return;
+        }
         self.events.opened(&self.started.session, tab);
+    }
+
+    fn read_only(&self) -> bool {
+        self.flow.as_ref().is_some_and(|flow| flow.confirm)
     }
 
     fn write_barrier(&self) -> Option<Arc<WriteBarrier>> {
@@ -409,6 +484,22 @@ impl HostHandler for RunHost {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(id.clone(), step);
             let result = match method.handler {
+                Handler::AnnotatedScreenshot => tokio::select! {
+                    biased;
+                    () = self.cancel.cancelled() => Err(HostError::from("Run cancelled")),
+                    reply = annotated_screenshot::capture(name, input, &tabs, operation) => reply,
+                },
+                Handler::Saved(action) => {
+                    super::saved::invoke(
+                        &self.actions.state,
+                        method,
+                        action,
+                        input,
+                        &tabs,
+                        operation,
+                    )
+                    .await
+                }
                 Handler::Browser(action) => {
                     super::browser::invoke(
                         &self.actions.state,
@@ -455,12 +546,20 @@ impl HostHandler for RunHost {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get_mut(&id)
             {
-                step.finish_host(result.as_ref().ok());
+                // Native refusals retain the catalog's structured error in JS.
+                step.finish_host(result.as_ref().ok().filter(|data| {
+                    !matches!(method.handler, Handler::Saved(_)) || data["status"] != "error"
+                }));
             }
             result
         })
     }
 }
+
+#[cfg(test)]
+mod describe_task;
+#[cfg(test)]
+mod help;
 
 #[cfg(test)]
 mod tests {
@@ -481,7 +580,7 @@ mod tests {
     #[tokio::test]
     async fn browser_calls_keep_the_plan_gate_and_reject_extra_native_arguments()
     -> anyhow::Result<()> {
-        let call = test_support::tool_call("run", json!({})).await?;
+        let call = test_support::desktop_playwright_call("run", json!({})).await?;
         let peer = ProfileConnection::new();
         let view = || {
             BrowserView::unbound(current_session(peer.clone()), None)
@@ -553,10 +652,7 @@ mod tests {
             "run",
             json!({}),
             ServerMode::Desktop,
-            Behavior {
-                playwright_run: true,
-                ..Behavior::default()
-            },
+            Behavior::default(),
         )
         .await?;
         call.state

@@ -221,13 +221,10 @@ pub(crate) async fn run_tab_group_work(call: ToolCall, created: Option<CreatedPa
     if !groups_automatically(&call) {
         return;
     }
-    let (Some(identity), Some(browser), Some(tab_groups)) = (
-        call.identity.as_ref(),
-        call.view.as_ref(),
-        call.tool_named("tab_groups"),
-    ) else {
+    let (Some(identity), Some(browser)) = (call.identity.as_ref(), call.view.as_ref()) else {
         return;
     };
+    let tab_groups = cached_tab_groups_tool();
     let session_cancel = identity.session.child_token();
     if session_cancel.is_cancelled() {
         return;
@@ -1269,13 +1266,11 @@ async fn dispatch_tab_groups(
     }
 }
 
-fn cached_tab_groups_tool() -> &'static ToolDef {
-    static TAB_GROUPS_TOOL: LazyLock<ToolDef> = LazyLock::new(|| {
-        browseros_mcp::catalog()
-            .into_iter()
-            .find(|tool| tool.name == "tab_groups")
-            .unwrap_or_else(|| panic!("tab_groups tool missing from catalog"))
-    });
+/// Automatic placement and lifecycle work use the same native handler even
+/// when the connection exposes no grouping tool to agents.
+pub(in crate::api::mcp) fn cached_tab_groups_tool() -> &'static ToolDef {
+    static TAB_GROUPS_TOOL: LazyLock<ToolDef> =
+        LazyLock::new(browseros_mcp::tools::tab_groups::definition);
     &TAB_GROUPS_TOOL
 }
 
@@ -1305,6 +1300,7 @@ const _: ToolEffect = apply;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::mcp::test_support::grouped_hosted_tool_call;
     use crate::{
         db::{AuditLog, DATABASE_FILENAME, Database, SessionTabLedger},
         identity::{ClientIdentity, ConversationIdentity},
@@ -1326,11 +1322,11 @@ mod tests {
     #[tokio::test]
     async fn dragged_group_is_detached_from_placement_but_retained_for_cleanup()
     -> anyhow::Result<()> {
-        use crate::api::mcp::test_support::{ProfileConnection, tool_call};
+        use crate::api::mcp::test_support::ProfileConnection;
         let transport = ProfileConnection::new();
         let browser = crate::api::mcp::test_support::current_session(transport.clone());
         browser.pages.list().await?;
-        let mut call = tool_call("tabs", json!({"action":"new"})).await?;
+        let mut call = grouped_hosted_tool_call("tabs", json!({"action":"new"})).await?;
         call.browser_session = Some(browser.clone());
         call.view = Some(
             BrowserView::capture(
@@ -1397,11 +1393,11 @@ mod tests {
     #[tokio::test]
     async fn explicit_borrowed_group_in_same_capture_preserves_owned_group_cleanup()
     -> anyhow::Result<()> {
-        use crate::api::mcp::test_support::{ProfileConnection, tool_call};
+        use crate::api::mcp::test_support::ProfileConnection;
         let transport = ProfileConnection::new();
         let browser = crate::api::mcp::test_support::current_session(transport.clone());
         browser.pages.list().await?;
-        let mut call = tool_call("tabs", json!({"action":"new"})).await?;
+        let mut call = grouped_hosted_tool_call("tabs", json!({"action":"new"})).await?;
         call.browser_session = Some(browser.clone());
         call.view = Some(
             BrowserView::capture(
@@ -1504,11 +1500,11 @@ mod tests {
 
     #[tokio::test]
     async fn delayed_unbound_grouping_keeps_creation_epoch_before_callback() -> anyhow::Result<()> {
-        use crate::api::mcp::test_support::{ProfileConnection, tool_call};
+        use crate::api::mcp::test_support::ProfileConnection;
         let transport = ProfileConnection::new();
         let browser = crate::api::mcp::test_support::current_session(transport.clone());
         browser.pages.list().await?;
-        let mut call = tool_call("tabs", json!({"action":"new"})).await?;
+        let mut call = grouped_hosted_tool_call("tabs", json!({"action":"new"})).await?;
         call.browser_session = Some(browser.clone());
         call.view = Some(BrowserView::unbound(browser, None));
         let created = created_page(&call, 1).await;
@@ -1540,7 +1536,7 @@ mod tests {
     }
 
     async fn assert_change_during_group_lookup(bound: bool, reconnect: bool) -> anyhow::Result<()> {
-        use crate::api::mcp::test_support::{ProfileConnection, tool_call};
+        use crate::api::mcp::test_support::ProfileConnection;
         use browseros_core::pages::NewPageOptions;
         use std::sync::atomic::Ordering;
 
@@ -1569,7 +1565,7 @@ mod tests {
                 },
             )
             .await?;
-        let mut call = tool_call("tabs", json!({"action":"new"})).await?;
+        let mut call = grouped_hosted_tool_call("tabs", json!({"action":"new"})).await?;
         call.browser_session = Some(browser.clone());
         call.view = Some(if bound {
             BrowserView::capture(browser, Some(ProfileConnection::binding("eng", 1, 1)), None).await
@@ -1667,14 +1663,11 @@ mod tests {
     }
 
     async fn assert_creation_survives_response_handoff(bound: bool) -> anyhow::Result<()> {
-        use crate::api::mcp::{
-            dispatch::dispatch_tool_call,
-            test_support::{ProfileConnection, tool_call},
-        };
+        use crate::api::mcp::{dispatch::dispatch_tool_call, test_support::ProfileConnection};
         let native = ProfileConnection::new();
         let browser = crate::api::mcp::test_support::current_session(native.clone());
         browser.pages.list().await?;
-        let mut call = tool_call(
+        let mut call = grouped_hosted_tool_call(
             "tabs",
             json!({"action":"new", "url":"https://synthetic.test/response-handoff"}),
         )
@@ -1762,11 +1755,11 @@ mod tests {
     #[tokio::test]
     async fn delayed_grouping_refuses_replacement_of_created_page_incarnation() -> anyhow::Result<()>
     {
-        use crate::api::mcp::test_support::{ProfileConnection, tool_call};
+        use crate::api::mcp::test_support::ProfileConnection;
         let transport = ProfileConnection::new();
         let browser = crate::api::mcp::test_support::current_session(transport.clone());
         browser.pages.list().await?;
-        let mut call = tool_call("tabs", json!({"action":"new"})).await?;
+        let mut call = grouped_hosted_tool_call("tabs", json!({"action":"new"})).await?;
         call.browser_session = Some(browser.clone());
         call.view = Some(
             BrowserView::capture(browser, Some(ProfileConnection::binding("eng", 1, 1)), None)
@@ -1796,11 +1789,11 @@ mod tests {
     #[tokio::test]
     async fn delayed_unbound_grouping_recovers_its_original_window_after_binding()
     -> anyhow::Result<()> {
-        use crate::api::mcp::test_support::{ProfileConnection, tool_call};
+        use crate::api::mcp::test_support::ProfileConnection;
         let transport = ProfileConnection::new();
         let browser = crate::api::mcp::test_support::current_session(transport.clone());
         browser.pages.list().await?;
-        let mut old = tool_call("tabs", json!({"action":"new"})).await?;
+        let mut old = grouped_hosted_tool_call("tabs", json!({"action":"new"})).await?;
         old.browser_session = Some(browser.clone());
         old.view = Some(BrowserView::unbound(browser.clone(), None));
         let first_page = created_page(&old, 1).await;
@@ -1871,12 +1864,12 @@ mod tests {
     #[tokio::test]
     async fn scope_rebind_reuses_groups_and_late_creation_keeps_original_scope()
     -> anyhow::Result<()> {
-        use crate::api::mcp::test_support::{ProfileConnection, tool_call};
+        use crate::api::mcp::test_support::ProfileConnection;
         use browseros_core::pages::NewPageOptions;
         let transport = ProfileConnection::new();
         let browser = crate::api::mcp::test_support::current_session(transport.clone());
         browser.pages.list().await?;
-        let mut base = tool_call("tabs", json!({"action":"new"})).await?;
+        let mut base = grouped_hosted_tool_call("tabs", json!({"action":"new"})).await?;
         base.browser_session = Some(browser.clone());
         let key = base
             .identity
@@ -2020,11 +2013,11 @@ mod tests {
     #[tokio::test]
     async fn delayed_bound_grouping_preserves_each_actual_window_and_revision() -> anyhow::Result<()>
     {
-        use crate::api::mcp::test_support::{ProfileConnection, tool_call};
+        use crate::api::mcp::test_support::ProfileConnection;
         let transport = ProfileConnection::new();
         let browser = crate::api::mcp::test_support::current_session(transport.clone());
         browser.pages.list().await?;
-        let mut old = tool_call("tabs", json!({"action":"new"})).await?;
+        let mut old = grouped_hosted_tool_call("tabs", json!({"action":"new"})).await?;
         old.browser_session = Some(browser.clone());
         let eng = old
             .state
@@ -2580,8 +2573,7 @@ mod tests {
     ) -> anyhow::Result<(ToolCall, Arc<BrowserSession>)> {
         let browser = legacy_session(recorder);
         assert_eq!(browser.pages.list().await?.len(), 2);
-        let mut call =
-            crate::api::mcp::test_support::tool_call("tabs", json!({ "action": "new" })).await?;
+        let mut call = grouped_hosted_tool_call("tabs", json!({ "action": "new" })).await?;
         call.view = Some(BrowserView::unbound(browser.clone(), None));
         call.browser_session = Some(browser.clone());
         Ok((call, browser))
@@ -2822,8 +2814,7 @@ mod tests {
         recorder.block_group_creation();
         let browser = crate::api::mcp::test_support::current_session(recorder.clone());
         assert_eq!(browser.pages.list().await?.len(), 2);
-        let mut call =
-            crate::api::mcp::test_support::tool_call("tabs", json!({ "action": "new" })).await?;
+        let mut call = grouped_hosted_tool_call("tabs", json!({ "action": "new" })).await?;
         call.view = Some(BrowserView::unbound(browser.clone(), None));
         call.browser_session = Some(browser);
         let result = ToolResult::text("opened", Some(json!({ "page": 1 })));
@@ -2857,7 +2848,7 @@ mod tests {
         let recorder = Arc::new(GroupDispatchRecorder::new());
         recorder.seed_group("group-earlier", [101]);
         let browser = crate::api::mcp::test_support::current_session(recorder.clone());
-        let mut call = crate::api::mcp::test_support::tool_call(
+        let mut call = grouped_hosted_tool_call(
             "tabs",
             json!({ "action": "new", "groupId": "group-earlier" }),
         )
@@ -2913,7 +2904,7 @@ mod tests {
         let recorder = Arc::new(GroupDispatchRecorder::new());
         recorder.seed_group("group-live", [101]);
         let browser = crate::api::mcp::test_support::current_session(recorder.clone());
-        let mut call = crate::api::mcp::test_support::tool_call(
+        let mut call = grouped_hosted_tool_call(
             "tabs",
             json!({ "action": "new", "groupId": "group-closed" }),
         )
@@ -2970,7 +2961,7 @@ mod tests {
         let recorder = Arc::new(GroupDispatchRecorder::new());
         recorder.seed_group("group-earlier", [101]);
         let browser = crate::api::mcp::test_support::current_session(recorder.clone());
-        let mut call = crate::api::mcp::test_support::tool_call(
+        let mut call = grouped_hosted_tool_call(
             "tabs",
             json!({ "action": "new", "groupId": "group-earlier" }),
         )
@@ -3048,8 +3039,7 @@ mod tests {
         recorder.seed_group_titled("group-truncated", "codex-posthog/dashboard", [104]);
         recorder.seed_group_titled("group-theirs", "cowork/research", [102]);
         let browser = crate::api::mcp::test_support::current_session(recorder.clone());
-        let mut call =
-            crate::api::mcp::test_support::tool_call("tabs", json!({ "action": "new" })).await?;
+        let mut call = grouped_hosted_tool_call("tabs", json!({ "action": "new" })).await?;
         call.view = Some(BrowserView::unbound(browser.clone(), None));
         call.browser_session = Some(browser);
         // The first tabs new of a fresh connection: no group for this session yet.
@@ -3087,7 +3077,7 @@ mod tests {
         let recorder = Arc::new(GroupDispatchRecorder::new());
         recorder.seed_group_titled("group-earlier", "codex/invoice-run", [101]);
         let browser = crate::api::mcp::test_support::current_session(recorder.clone());
-        let mut call = crate::api::mcp::test_support::tool_call(
+        let mut call = grouped_hosted_tool_call(
             "tabs",
             json!({ "action": "new", "groupId": "group-earlier" }),
         )
@@ -3110,8 +3100,7 @@ mod tests {
         let recorder = Arc::new(GroupDispatchRecorder::new());
         recorder.seed_group_titled("group-earlier", "codex/invoice-run", [101]);
         let browser = crate::api::mcp::test_support::current_session(recorder.clone());
-        let mut call =
-            crate::api::mcp::test_support::tool_call("tabs", json!({ "action": "new" })).await?;
+        let mut call = grouped_hosted_tool_call("tabs", json!({ "action": "new" })).await?;
         call.view = Some(BrowserView::unbound(browser.clone(), None));
         call.browser_session = Some(browser);
         call.default_tab_group_id = Some("group-mine".to_string());
@@ -3130,8 +3119,7 @@ mod tests {
         let recorder = Arc::new(GroupDispatchRecorder::new());
         recorder.seed_group_titled("group-theirs", "cowork/research", [101]);
         let browser = crate::api::mcp::test_support::current_session(recorder.clone());
-        let mut call =
-            crate::api::mcp::test_support::tool_call("tabs", json!({ "action": "new" })).await?;
+        let mut call = grouped_hosted_tool_call("tabs", json!({ "action": "new" })).await?;
         call.view = Some(BrowserView::unbound(browser.clone(), None));
         call.browser_session = Some(browser);
         call.default_tab_group_id = None;
@@ -3153,7 +3141,7 @@ mod tests {
         recorder.seed_group("group-earlier", [101]);
         recorder.fail_list(true);
         let browser = crate::api::mcp::test_support::current_session(recorder.clone());
-        let mut call = crate::api::mcp::test_support::tool_call(
+        let mut call = grouped_hosted_tool_call(
             "tabs",
             json!({ "action": "new", "groupId": "group-earlier" }),
         )
@@ -3203,7 +3191,7 @@ mod tests {
         let recorder = Arc::new(GroupDispatchRecorder::new());
         recorder.seed_group("group-shared", [101]);
         let browser = crate::api::mcp::test_support::current_session(recorder.clone());
-        let mut call = crate::api::mcp::test_support::tool_call(
+        let mut call = grouped_hosted_tool_call(
             "tabs",
             json!({ "action": "new", "groupId": "group-shared" }),
         )
@@ -3252,7 +3240,7 @@ mod tests {
         let recorder = Arc::new(GroupDispatchRecorder::new());
         recorder.seed_group("group-orphan", [101]);
         let browser = crate::api::mcp::test_support::current_session(recorder.clone());
-        let mut call = crate::api::mcp::test_support::tool_call(
+        let mut call = grouped_hosted_tool_call(
             "tabs",
             json!({ "action": "new", "groupId": "group-orphan" }),
         )
@@ -3288,8 +3276,7 @@ mod tests {
         let recorder = Arc::new(GroupDispatchRecorder::new());
         recorder.seed_group("group-1", [101]);
         let browser = crate::api::mcp::test_support::current_session(recorder.clone());
-        let mut call =
-            crate::api::mcp::test_support::tool_call("tabs", json!({ "action": "new" })).await?;
+        let mut call = grouped_hosted_tool_call("tabs", json!({ "action": "new" })).await?;
         call.view = Some(BrowserView::unbound(browser.clone(), None));
         call.browser_session = Some(browser);
         let key = call
@@ -3324,8 +3311,7 @@ mod tests {
         let recorder = Arc::new(GroupDispatchRecorder::new());
         let browser = crate::api::mcp::test_support::current_session(recorder.clone());
         assert_eq!(browser.pages.list().await?.len(), 2);
-        let mut first_call =
-            crate::api::mcp::test_support::tool_call("tabs", json!({ "action": "new" })).await?;
+        let mut first_call = grouped_hosted_tool_call("tabs", json!({ "action": "new" })).await?;
         first_call.view = Some(BrowserView::unbound(browser.clone(), None));
         first_call.browser_session = Some(browser);
         let second_call = first_call.clone();
@@ -3738,14 +3724,14 @@ mod tests {
 
     #[tokio::test]
     async fn scoped_title_update_retitles_only_the_admitted_profile_group() -> anyhow::Result<()> {
-        use crate::api::mcp::test_support::{ProfileConnection, current_session, tool_call};
+        use crate::api::mcp::test_support::{ProfileConnection, current_session};
         let transport = ProfileConnection::new();
         let browser = current_session(transport.clone());
         browser.pages.list().await?;
         let eng = ProfileConnection::binding("eng", 1, 1);
         let ops = ProfileConnection::binding("ops", 2, 2);
 
-        let mut call = tool_call("tabs", json!({ "action": "new" })).await?;
+        let mut call = grouped_hosted_tool_call("tabs", json!({ "action": "new" })).await?;
         call.browser_session = Some(browser.clone());
         call.view = Some(BrowserView::capture(browser.clone(), Some(eng.clone()), None).await);
         let identity = call
@@ -3829,14 +3815,14 @@ mod tests {
     #[tokio::test]
     async fn disconnected_scoped_title_update_retries_only_matching_profile_group()
     -> anyhow::Result<()> {
-        use crate::api::mcp::test_support::{ProfileConnection, current_session, tool_call};
+        use crate::api::mcp::test_support::{ProfileConnection, current_session};
         let transport = ProfileConnection::new();
         let browser = current_session(transport.clone());
         browser.pages.list().await?;
         let eng = ProfileConnection::binding("eng", 1, 1);
         let ops = ProfileConnection::binding("ops", 2, 2);
 
-        let mut call = tool_call("tabs", json!({ "action": "new" })).await?;
+        let mut call = grouped_hosted_tool_call("tabs", json!({ "action": "new" })).await?;
         call.browser_session = Some(browser.clone());
         call.view = Some(BrowserView::capture(browser.clone(), Some(eng.clone()), None).await);
         let identity = call
@@ -3967,7 +3953,7 @@ mod tests {
     #[tokio::test]
     async fn unloaded_default_title_update_skips_profile_load_and_foreign_groups()
     -> anyhow::Result<()> {
-        use crate::api::mcp::test_support::{ProfileConnection, current_session, tool_call};
+        use crate::api::mcp::test_support::{ProfileConnection, current_session};
         let transport = ProfileConnection::new();
         transport
             .profiles
@@ -3983,7 +3969,7 @@ mod tests {
         browser.pages.list().await?;
         let ops = ProfileConnection::binding("ops", 2, 2);
 
-        let mut call = tool_call("tabs", json!({ "action": "new" })).await?;
+        let mut call = grouped_hosted_tool_call("tabs", json!({ "action": "new" })).await?;
         call.browser_session = Some(browser.clone());
         call.view = Some(BrowserView::capture(browser.clone(), Some(ops.clone()), None).await);
         let identity = call
@@ -4056,8 +4042,7 @@ mod tests {
         recorder.block_group_creation();
         let browser = crate::api::mcp::test_support::current_session(recorder);
         assert_eq!(browser.pages.list().await?.len(), 2);
-        let call =
-            crate::api::mcp::test_support::tool_call("tabs", json!({ "action": "new" })).await?;
+        let call = grouped_hosted_tool_call("tabs", json!({ "action": "new" })).await?;
         // SQLite setup needs real time; only the dispatch timeout uses the paused clock.
         tokio::time::pause();
         let dispatch = tokio::spawn(async move {

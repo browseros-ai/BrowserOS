@@ -52,17 +52,6 @@ const ULTRAFAST_DESKTOP: Setup = Setup {
     worker: true,
 };
 
-async fn test_app(setup: Setup) -> anyhow::Result<TestApp> {
-    test_app_with_behavior(
-        setup,
-        Behavior {
-            playwright_run: false,
-            ..Behavior::defaults(setup.mode)
-        },
-    )
-    .await
-}
-
 async fn test_app_with_behavior(setup: Setup, behavior: Behavior) -> anyhow::Result<TestApp> {
     let dir = tempfile::tempdir()?;
     let config = Arc::new(Config {
@@ -234,94 +223,21 @@ async fn call_pursue(app: &TestApp, session: &str) -> anyhow::Result<Value> {
 }
 
 #[tokio::test]
-async fn an_ultrafast_desktop_computer_is_offered_pursue() -> anyhow::Result<()> {
-    let app = test_app(ULTRAFAST_DESKTOP).await?;
-    let session = connect(&app).await?;
-    assert!(
-        listed(&app, &session)
-            .await?
-            .contains(&"pursue".to_string())
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn pursue_is_not_offered_without_the_plan_a_worker_or_on_a_hosted_server()
--> anyhow::Result<()> {
-    for setup in [
-        Setup {
-            ultrafast: false,
-            ..ULTRAFAST_DESKTOP
-        },
-        Setup {
-            worker: false,
-            ..ULTRAFAST_DESKTOP
-        },
+async fn a_hosted_server_refuses_pursue_by_name() -> anyhow::Result<()> {
+    let app = test_app_with_behavior(
         Setup {
             mode: ServerMode::Hosted,
             ..ULTRAFAST_DESKTOP
         },
-    ] {
-        let app = test_app(setup).await?;
-        let session = connect(&app).await?;
-        assert!(
-            !listed(&app, &session)
-                .await?
-                .contains(&"pursue".to_string())
-        );
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_lapsed_plan_hands_back_to_run_without_asking_the_worker() -> anyhow::Result<()> {
-    let app = test_app(Setup {
-        ultrafast: false,
-        ..ULTRAFAST_DESKTOP
-    })
+        Behavior::defaults(ServerMode::Hosted),
+    )
     .await?;
     let session = connect(&app).await?;
-
-    let body = call_pursue(&app, &session).await?;
-
-    assert_eq!(body["result"]["isError"], false, "{body:?}");
-    let reply = &body["result"]["structuredContent"];
-    assert_eq!(reply["outcome"], "handed_back");
-    assert_eq!(reply["continueWith"], "run");
     assert!(
-        reply["said"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("not on this plan")
+        !listed(&app, &session)
+            .await?
+            .contains(&"pursue".to_string())
     );
-    assert!(app.worker.requests().is_empty());
-    Ok(())
-}
-
-#[tokio::test]
-async fn with_no_browser_connected_pursue_hands_back_before_asking_anything() -> anyhow::Result<()>
-{
-    let app = test_app(ULTRAFAST_DESKTOP).await?;
-    let session = connect(&app).await?;
-
-    let body = call_pursue(&app, &session).await?;
-
-    assert_eq!(body["result"]["isError"], false, "{body:?}");
-    let reply = &body["result"]["structuredContent"];
-    assert_eq!(reply["outcome"], "handed_back");
-    assert_eq!(reply["decisions"], 0);
-    assert!(app.worker.requests().is_empty());
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_hosted_server_refuses_pursue_by_name() -> anyhow::Result<()> {
-    let app = test_app(Setup {
-        mode: ServerMode::Hosted,
-        ..ULTRAFAST_DESKTOP
-    })
-    .await?;
-    let session = connect(&app).await?;
 
     let body = call_pursue(&app, &session).await?;
 
@@ -332,106 +248,6 @@ async fn a_hosted_server_refuses_pursue_by_name() -> anyhow::Result<()> {
             .unwrap_or_default()
             .contains("Use run")
     );
-    Ok(())
-}
-
-#[tokio::test]
-async fn once_pursue_has_handed_a_task_back_it_does_not_take_it_again() -> anyhow::Result<()> {
-    let app = test_app(ULTRAFAST_DESKTOP).await?;
-    let session = connect(&app).await?;
-    let other = connect(&app).await?;
-    app.state
-        .sessions
-        .lookup(&SessionId::new(session.clone()))
-        .await
-        .ok_or_else(|| anyhow::anyhow!("no session"))?
-        .mark_pursue_handed_back();
-
-    let body = call_pursue(&app, &session).await?;
-    let reply = &body["result"]["structuredContent"];
-    assert_eq!(body["result"]["isError"], false, "{body:?}");
-    assert_eq!(reply["outcome"], "handed_back");
-    assert_eq!(reply["status"], "already_handed_back");
-    assert_eq!(reply["continueWith"], "run");
-
-    let elsewhere = call_pursue(&app, &other).await?;
-    assert_ne!(
-        elsewhere["result"]["structuredContent"]["status"], "already_handed_back",
-        "another task still gets its own pursue"
-    );
-    assert!(app.worker.requests().is_empty());
-    Ok(())
-}
-
-#[tokio::test]
-async fn naming_a_new_task_offers_pursue_again() -> anyhow::Result<()> {
-    let app = test_app(ULTRAFAST_DESKTOP).await?;
-    let session = connect(&app).await?;
-    let (status, _, body) = post(
-        &app.router,
-        json!({
-            "jsonrpc": "2.0",
-            "id": 4,
-            "method": "tools/call",
-            "params": { "name": "name_session", "arguments": { "name": "cart errand" } }
-        }),
-        Some(&session),
-    )
-    .await?;
-    assert_eq!(status, StatusCode::OK, "{body:?}");
-    app.state
-        .sessions
-        .lookup(&SessionId::new(session.clone()))
-        .await
-        .ok_or_else(|| anyhow::anyhow!("no session"))?
-        .mark_pursue_handed_back();
-    let locked = call_pursue(&app, &session).await?;
-    assert_eq!(
-        locked["result"]["structuredContent"]["status"],
-        "already_handed_back"
-    );
-
-    let (status, _, body) = post(
-        &app.router,
-        json!({
-            "jsonrpc": "2.0",
-            "id": 5,
-            "method": "tools/call",
-            "params": { "name": "name_session", "arguments": { "name": "flight search" } }
-        }),
-        Some(&session),
-    )
-    .await?;
-    assert_eq!(status, StatusCode::OK, "{body:?}");
-    let fresh = call_pursue(&app, &session).await?;
-    assert_ne!(
-        fresh["result"]["structuredContent"]["status"], "already_handed_back",
-        "{fresh:?}"
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn agents_are_taught_pursue_only_when_it_is_offered() -> anyhow::Result<()> {
-    let offered = test_app(ULTRAFAST_DESKTOP).await?;
-    let (_, instructions) = connect_reading_instructions(&offered).await?;
-    assert!(
-        instructions.contains("Pick the tool by the path, not the goal."),
-        "{instructions}"
-    );
-    assert!(
-        !instructions.contains("Reach for run first"),
-        "{instructions}"
-    );
-
-    let lapsed = test_app(Setup {
-        ultrafast: false,
-        ..ULTRAFAST_DESKTOP
-    })
-    .await?;
-    let (_, instructions) = connect_reading_instructions(&lapsed).await?;
-    assert!(!instructions.contains("pursue"));
-    assert!(instructions.contains("Reach for run first"));
     Ok(())
 }
 

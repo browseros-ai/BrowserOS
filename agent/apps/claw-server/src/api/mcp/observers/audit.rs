@@ -214,7 +214,7 @@ async fn build_event(
     })
 }
 
-/// Both desktop dispatchers keep only the submitted script. Generated flows
+/// Desktop audit keeps only the submitted script. Generated flows
 /// embed skill inputs, and even a script that never ran may contain credentials.
 pub(in crate::api::mcp) fn local_run_source(mode: ServerMode, args: &Value) -> Option<String> {
     // Bound the worker queue like the run journal. Never offer partial code to copy.
@@ -377,7 +377,8 @@ mod tests {
     #[tokio::test]
     async fn records_ordinary_errors_and_cancellations() -> anyhow::Result<()> {
         let call =
-            crate::api::mcp::test_support::tool_call("tabs", json!({ "action": "list" })).await?;
+            crate::api::mcp::test_support::hosted_tool_call("tabs", json!({ "action": "list" }))
+                .await?;
         let failed = ToolResult::error("failed");
         apply(ToolObserverContext {
             call: &call,
@@ -439,72 +440,11 @@ mod tests {
         Ok(())
     }
 
-    /// Calls the plan turned away carry a mark the task page reads: a bound task that stopped,
-    /// and a profile tool refused on Free. Other failures carry none.
-    #[tokio::test]
-    async fn plan_refusals_are_marked_for_the_task_page() -> anyhow::Result<()> {
-        use crate::api::mcp::{
-            service::capture_view,
-            test_support::{ProfileConnection, current_session},
-        };
-        let browser = current_session(ProfileConnection::new());
-        browser.pages.list().await?;
-        let mut stopped =
-            crate::api::mcp::test_support::tool_call("tabs", json!({ "action": "list" })).await?;
-        stopped.view = Some(
-            capture_view(
-                &stopped.state,
-                browser.clone(),
-                Some(ProfileConnection::binding("eng", 1, 1)),
-                false,
-            )
-            .await,
-        );
-        let mut refused = crate::api::mcp::test_support::tool_call(
-            "browser_profiles",
-            json!({ "action": "list" }),
-        )
-        .await?;
-        refused.view = Some(capture_view(&refused.state, browser.clone(), None, true).await);
-        let failed = ToolResult::error("failed");
-        let mut metas = Vec::new();
-        for call in [&stopped, &refused] {
-            apply(ToolObserverContext {
-                call,
-                result: &failed,
-                cancelled: false,
-                duration_ms: 1,
-            })
-            .await?;
-            call.state
-                .audit_worker
-                .flush_session(call.session_id.as_str())
-                .await?;
-            let rows = call
-                .state
-                .audit_log
-                .list_dispatches(ListDispatchesQuery::default())
-                .await?
-                .rows;
-            metas.push(rows[0].result_meta.clone().unwrap_or_default());
-        }
-        assert!(
-            metas[0].contains("\"planWithheld\":\"profileStop\""),
-            "{}",
-            metas[0]
-        );
-        assert!(
-            metas[1].contains("\"planWithheld\":\"profileLocked\""),
-            "{}",
-            metas[1]
-        );
-        Ok(())
-    }
-
     #[tokio::test]
     async fn local_tool_uses_the_shared_mixed_content_estimator() -> anyhow::Result<()> {
         let call =
-            crate::api::mcp::test_support::tool_call("tabs", json!({ "action": "list" })).await?;
+            crate::api::mcp::test_support::hosted_tool_call("tabs", json!({ "action": "list" }))
+                .await?;
         let session = &call
             .identity
             .as_ref()
@@ -560,7 +500,8 @@ mod tests {
     #[tokio::test]
     async fn local_tool_rows_are_stamped_with_their_start() -> anyhow::Result<()> {
         let call =
-            crate::api::mcp::test_support::tool_call("tabs", json!({ "action": "list" })).await?;
+            crate::api::mcp::test_support::hosted_tool_call("tabs", json!({ "action": "list" }))
+                .await?;
         let session = &call
             .identity
             .as_ref()
@@ -609,9 +550,11 @@ mod tests {
 
     #[tokio::test]
     async fn event_bounds_variable_size_fields_before_submission() -> anyhow::Result<()> {
-        let mut call =
-            crate::api::mcp::test_support::tool_call("tabs", json!({ "value": "x".repeat(9000) }))
-                .await?;
+        let mut call = crate::api::mcp::test_support::hosted_tool_call(
+            "tabs",
+            json!({ "value": "x".repeat(9000) }),
+        )
+        .await?;
         call.page_snapshot = Some(browseros_core::pages::PageInfo {
             page_id: PageId(7),
             tab_id: browseros_core::TabId(8),
@@ -666,7 +609,7 @@ mod tests {
 
     #[tokio::test]
     async fn sensitive_dispatch_redacts_args_and_skips_screenshot() -> anyhow::Result<()> {
-        let call = crate::api::mcp::test_support::tool_call(
+        let call = crate::api::mcp::test_support::hosted_tool_call(
             "act",
             json!({ "page": 1, "kind": "fill", "ref": "e1", "value": "hunter2" }),
         )
@@ -696,7 +639,7 @@ mod tests {
     #[tokio::test]
     async fn credential_early_failure_redacts_password_without_runtime_hints() -> anyhow::Result<()>
     {
-        let call = crate::api::mcp::test_support::tool_call(
+        let call = crate::api::mcp::test_support::hosted_tool_call(
             "credentials",
             json!({
                 "action":"fill", "page":1, "username":"synthetic-user",
@@ -722,7 +665,7 @@ mod tests {
 
     #[tokio::test]
     async fn card_early_failure_redacts_card_without_runtime_hints() -> anyhow::Result<()> {
-        let call = crate::api::mcp::test_support::tool_call(
+        let call = crate::api::mcp::test_support::hosted_tool_call(
             "payment_cards",
             json!({
                 "action":"fill", "page":1,
@@ -760,14 +703,11 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn catalog_run_source_stays_separate_from_scrubbed_arguments() -> anyhow::Result<()> {
-        let source = "return await browser.tabs();";
-        let call = crate::api::mcp::test_support::tool_call(
-            "run",
-            json!({"code": source, "password": "synthetic-pass", "text": "synthetic-text"}),
-        )
-        .await?;
+    async fn assert_catalog_source_storage(
+        call: ToolCall,
+        source: &str,
+        keep_local: bool,
+    ) -> anyhow::Result<()> {
         let session = call.session_id.as_str();
         for sensitive in [false, true] {
             call.sensitive_input
@@ -794,7 +734,7 @@ mod tests {
                     .local_run_source(session, rows.rows[0].id)
                     .await?
                     .as_deref(),
-                (!sensitive).then_some(source)
+                (keep_local && !sensitive).then_some(source)
             );
         }
         Ok(())
@@ -803,7 +743,7 @@ mod tests {
     #[tokio::test]
     async fn cancelled_credential_script_redacts_parent_source_and_suppresses_preview()
     -> anyhow::Result<()> {
-        let call = crate::api::mcp::test_support::tool_call(
+        let call = crate::api::mcp::test_support::hosted_tool_call(
             "run",
             json!({
                 "code":"await browser.credentials({action:'add',password:'synthetic-run-secret'});"
@@ -824,7 +764,7 @@ mod tests {
 
     #[tokio::test]
     async fn credential_script_is_sensitive_even_before_the_bridge_runs() -> anyhow::Result<()> {
-        let call = crate::api::mcp::test_support::tool_call("run", json!({
+        let call = crate::api::mcp::test_support::hosted_tool_call("run", json!({
             "code":"await sleep(99999); await browser.credentials({action:'add',password:'synthetic-unreached-secret'});"
         })).await?;
         let result = ToolResult::error("cancelled before execution");
@@ -838,7 +778,7 @@ mod tests {
 
     #[tokio::test]
     async fn ordinary_dispatch_keeps_its_value_and_screenshot() -> anyhow::Result<()> {
-        let call = crate::api::mcp::test_support::tool_call(
+        let call = crate::api::mcp::test_support::hosted_tool_call(
             "act",
             json!({ "page": 1, "kind": "fill", "ref": "e1", "value": "london" }),
         )
@@ -859,4 +799,6 @@ mod tests {
         assert!(event.preview.is_some());
         Ok(())
     }
+
+    mod hosted;
 }
