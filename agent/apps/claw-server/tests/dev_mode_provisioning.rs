@@ -167,10 +167,14 @@ impl Server {
     fn launch(home: &Home, dev_mode: bool) -> anyhow::Result<Self> {
         let port = free_port()?;
         let sidecar = write_sidecar(home.root.path(), port, free_port()?, dev_mode)?;
-        let mut child = Command::new(env!("CARGO_BIN_EXE_browseros-claw-server-rs"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_browseros-claw-server-rs"));
+        command.env_clear();
+        // Winsock needs SystemRoot to load its providers even on loopback.
+        #[cfg(windows)]
+        command.env("SystemRoot", std::env::var("SystemRoot")?);
+        let mut child = command
             .arg("--config")
             .arg(&sidecar)
-            .env_clear()
             .env("HOME", home.path())
             .env("USERPROFILE", home.path())
             .env("PATH", "")
