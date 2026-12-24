@@ -378,6 +378,9 @@ impl CdpConnection for HarnessConnection {
                 });
             match method {
                 "Browser.getTabs" => Ok(json!({ "tabs": self.tabs() })),
+                // Acknowledging the request leaves the tab in the inventory until
+                // the browser resolves the page's beforeunload handler.
+                "Browser.closeTab" => Ok(json!({})),
                 "Browser.getTabInfo" => Ok(json!({
                     "tab": select_fixture_tab(&self.tabs(), &params)?
                 })),
@@ -1566,6 +1569,95 @@ async fn screenshot_rejects_invalid_supplied_dimensions_before_page_protocol() {
             "{size}"
         );
     }
+}
+
+async fn tabs_close(ctx: &ToolCtx, page: u32) -> crate::framework::ToolResult {
+    execute_tool(
+        &tool_by_name("tabs"),
+        json!({ "action": "close", "page": page }),
+        ctx,
+    )
+    .await
+    .unwrap_or_else(|err| panic!("close should return a tool result: {err}"))
+}
+
+#[tokio::test(start_paused = true)]
+async fn tabs_close_requires_removal_from_the_browser_inventory() {
+    let (ctx, connection, page) = harness_ctx().await;
+    let result = tabs_close(&ctx, page).await;
+    assert!(result.is_error);
+    assert!(result_text(&result).contains("Could not confirm closure"));
+    assert_eq!(
+        connection
+            .calls()
+            .iter()
+            .filter(|call| call.method == "Browser.closeTab")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn tabs_close_cancels_beforeunload_and_keeps_the_page_addressable() {
+    let (ctx, connection, page) = harness_ctx().await;
+    emit_later(
+        &connection,
+        vec![(
+            30,
+            "Page.javascriptDialogOpening",
+            json!({
+                "type": "beforeunload", "message": ""
+            }),
+        )],
+    );
+
+    let result = tabs_close(&ctx, page).await;
+    assert!(result.is_error, "{}", result_text(&result));
+    assert!(result_text(&result).contains("beforeunload"));
+    assert!(
+        connection
+            .calls()
+            .iter()
+            .any(|call| call.method == "Page.handleJavaScriptDialog"
+                && call.params["accept"] == false
+                && call.session.as_ref() == Some(&SessionId::from("session-1")))
+    );
+    assert!(
+        ctx.browser
+            .signals()
+            .pending_dialog(&PageId(page))
+            .is_none()
+    );
+    assert!(ctx.browser.page(PageId(page)).await.is_ok());
+}
+
+#[tokio::test]
+async fn tabs_close_leaves_an_existing_prompt_alone() {
+    let (ctx, connection, page) = harness_ctx().await;
+    connection.emit(
+        "Page.javascriptDialogOpening",
+        json!({"type":"prompt","message":"Name?"}),
+        Some("session-1"),
+    );
+    eventually(|| {
+        ctx.browser
+            .signals()
+            .pending_dialog(&PageId(page))
+            .is_some()
+    })
+    .await;
+    let result = tabs_close(&ctx, page).await;
+    assert!(result.is_error);
+    assert!(!connection.calls().iter().any(|call| matches!(
+        call.method.as_str(),
+        "Browser.closeTab" | "Page.handleJavaScriptDialog"
+    )));
+    assert!(
+        ctx.browser
+            .signals()
+            .pending_dialog(&PageId(page))
+            .is_some()
+    );
 }
 
 #[tokio::test]

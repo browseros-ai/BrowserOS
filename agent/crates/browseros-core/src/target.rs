@@ -1889,6 +1889,17 @@ impl BrowserView {
         *opened = Some(window);
         Ok(window)
     }
+    /// Confirm removal after an authorized close. The last tab can take its pinned
+    /// window with it, so reconcile at the captured epoch without re-admitting the window.
+    pub async fn page_removed_after_close(&self, page: &PageId) -> Result<bool, CoreError> {
+        let inventory = self
+            .session
+            .pages
+            .list_with_epoch(self.epoch_guard()?)
+            .await?;
+        Ok(!inventory.iter().any(|entry| &entry.page_id == page))
+    }
+
     pub async fn close_page(&self, page: PageId) -> Result<(), CoreError> {
         if self.epoch_guard()?.is_none() {
             return self.session.pages.close(page).await;
