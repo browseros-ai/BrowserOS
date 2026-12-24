@@ -4916,15 +4916,43 @@ class RepairUpdateFeedWorkflowTest(unittest.TestCase):
 
 
 class NeoImagePublicationTest(unittest.TestCase):
+    @staticmethod
+    def unexpected_package_writers(filename: str, text: str) -> set[str]:
+        # An expression or release helper can construct the image name at runtime.
+        workflow = yaml.safe_load(text)
+        allowed = {"image", "publish"} if filename == "neo-sdk-image.yml" else set()
+        writers = set()
+        for name, scope in [("<workflow>", workflow), *workflow["jobs"].items()]:
+            permissions = scope.get("permissions", {})
+            if permissions == "write-all" or (
+                isinstance(permissions, dict) and permissions.get("packages") == "write"
+            ):
+                writers.add(name)
+        return writers - allowed
+
     def test_no_workflow_targets_the_retired_neo_image(self):
-        # A push can get its target from env, action inputs or a release helper.
-        # Check whole image names across the workflow, excluding comments.
         for path in WORKFLOW_DIR.glob("*.y*ml"):
             with self.subTest(workflow=path.name):
-                lines = path.read_text(encoding="utf-8").splitlines()
-                code = "\n".join(line for line in lines if not line.lstrip().startswith("#"))
+                text = path.read_text(encoding="utf-8")
+                code = "\n".join(
+                    line for line in text.splitlines() if not line.lstrip().startswith("#")
+                )
                 images = set(re.findall(r"ghcr\.io/[a-z0-9/_.-]+", code))
                 self.assertNotIn("ghcr.io/browseros-ai/neo", images)
+                writers = self.unexpected_package_writers(path.name, text)
+                self.assertFalse(writers, f"Unexpected package write permissions: {writers}")
+
+    def test_computed_image_cannot_hide_another_publisher(self):
+        workflow = """
+            env:
+              IMAGE: ghcr.io/${{ github.repository_owner }}/neo
+            jobs:
+              publish:
+                permissions: {packages: write}
+                steps:
+                  - run: docker push "$IMAGE"
+        """
+        self.assertEqual(self.unexpected_package_writers("another.yml", workflow), {"publish"})
 
 
 class NeoSdkImageWorkflowTest(unittest.TestCase):
