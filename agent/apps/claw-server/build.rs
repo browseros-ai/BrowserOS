@@ -5,20 +5,8 @@ fn main() {
     // Validate the same embedded data the server loads, even in builds that skip tests.
     ledger::embedded();
 
-    println!("cargo:rerun-if-env-changed=CLAW_PLAYWRIGHT_RUN");
-    let value = match std::env::var("CLAW_PLAYWRIGHT_RUN") {
-        Ok(value) => value,
-        Err(std::env::VarError::NotPresent) => String::new(),
-        Err(error) => panic!("CLAW_PLAYWRIGHT_RUN must be \"0\" or \"1\": {error}"),
-    };
-    let marker = match value.as_str() {
-        "1" => "1",
-        "0" => "0",
-        raw if raw.trim().is_empty() => "1",
-        raw => panic!("CLAW_PLAYWRIGHT_RUN must be \"0\" or \"1\", got {raw:?}"),
-    };
-    // Release tooling reads the baked selection from the binary before publishing it.
-    println!("cargo:rustc-env=CLAW_PLAYWRIGHT_RUN_MARKER=browseros-claw-playwright-run={marker};");
+    // The release checks inspect this marker in the final binary.
+    println!("cargo:rustc-env=CLAW_PLAYWRIGHT_RUN_MARKER=browseros-claw-playwright-run=1;");
 
     println!("cargo:rerun-if-env-changed=CLAW_POSTHOG_KEY");
     let Some(key) = std::env::var_os("CLAW_POSTHOG_KEY").and_then(|value| value.into_string().ok())

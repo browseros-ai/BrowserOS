@@ -18,6 +18,9 @@ use claw_server::services::harness::Harness;
 use serde_json::{Value, json};
 use tempfile::{TempDir, tempdir};
 
+#[path = "support/desktop_startup.rs"]
+mod desktop_startup;
+
 const INSTALLED_MCP_URL: &str = "http://127.0.0.1:9000/mcp";
 /// `main.rs` logs one of these where the boot task decides about harness provisioning.
 const PROVISIONING_SKIPPED: &str = "harness provisioning is off";
@@ -165,12 +168,21 @@ impl Server {
     /// The environment is cleared so no developer variable (CLAUDE_CONFIG_DIR, XDG_*) can
     /// point harness discovery back at the real machine.
     fn launch(home: &Home, dev_mode: bool) -> anyhow::Result<Self> {
+        Self::launch_with_env(home, dev_mode, &[])
+    }
+
+    fn launch_with_env(
+        home: &Home,
+        dev_mode: bool,
+        env: &[(&str, &std::ffi::OsStr)],
+    ) -> anyhow::Result<Self> {
         let port = free_port()?;
         let sidecar = write_sidecar(home.root.path(), port, free_port()?, dev_mode)?;
         let mut child = Command::new(env!("CARGO_BIN_EXE_browseros-claw-server-rs"))
             .arg("--config")
             .arg(&sidecar)
             .env_clear()
+            .envs(env.iter().copied())
             .env("HOME", home.path())
             .env("USERPROFILE", home.path())
             .env("PATH", "")
@@ -194,12 +206,12 @@ impl Server {
         Ok(Self { child, port, lines })
     }
 
-    fn wait_for_any(&self, needles: &[&str]) -> anyhow::Result<()> {
+    fn wait_for_any(&self, needles: &[&str]) -> anyhow::Result<Vec<String>> {
         let deadline = Instant::now() + BOOT_TIMEOUT;
         let mut seen = Vec::new();
         while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
             match self.lines.recv_timeout(remaining) {
-                Ok(line) if needles.iter().any(|needle| line.contains(needle)) => return Ok(()),
+                Ok(line) if needles.iter().any(|needle| line.contains(needle)) => return Ok(seen),
                 Ok(line) => seen.push(line),
                 Err(_) => break,
             }

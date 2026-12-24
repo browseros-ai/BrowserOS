@@ -11,7 +11,7 @@ use rmcp::model::ContentBlock;
 /// The SDK run owns its reminder. Its internal pursue dispatches must leave that budget alone.
 pub fn apply(context: ToolEffectContext<'_>) -> BoxFuture<'_, anyhow::Result<Option<ToolResult>>> {
     Box::pin(async move {
-        if context.call.state.config.serves_playwright_run() {
+        if context.call.state.config.mode.is_desktop() {
             return Ok(None);
         }
         if context.result.is_error {
@@ -25,10 +25,7 @@ pub fn apply(context: ToolEffectContext<'_>) -> BoxFuture<'_, anyhow::Result<Opt
         };
         let title = session_group_title(&identity.session, &label);
         let mut result = context.result.clone();
-        result.content.push(ContentBlock::text(rename_tip(
-            context.call.state.config.mode,
-            &title,
-        )));
+        result.content.push(ContentBlock::text(rename_tip(&title)));
         Ok(Some(result))
     })
 }
@@ -60,59 +57,6 @@ mod tests {
         assert_eq!(actual.structured_content, expected.structured_content);
     }
 
-    // legacy-desktop-surface: playwright::appends_exactly_five_trailing_tips_and_preserves_image_content covers hosted taskName tips.
-    #[tokio::test]
-    async fn appends_exactly_five_trailing_tips_and_preserves_image_content() -> anyhow::Result<()>
-    {
-        let call =
-            crate::api::mcp::test_support::tool_call("tabs", json!({ "action": "list" })).await?;
-        let image = ContentBlock::image("aW1hZ2U=".to_string(), "image/png".to_string());
-        let original = ToolResult {
-            content: vec![ContentBlock::text("ok"), image.clone()],
-            is_error: false,
-            structured_content: Some(json!({ "pages": [] })),
-            audit_hints: None,
-        };
-
-        for _ in 0..5 {
-            let result = apply_result(&call, &original).await?;
-            assert_eq!(result.content[..2], original.content);
-            assert_eq!(
-                result
-                    .content
-                    .last()
-                    .and_then(ContentBlock::as_text)
-                    .map(|text| text.text.as_str()),
-                Some(
-                    "Tip: this session is \"codex/agile-alpaca\" — rename it with name_session name=\"<2-3 word task label>\""
-                )
-            );
-            assert_eq!(result.structured_content, original.structured_content);
-        }
-        assert_result_eq(&apply_result(&call, &original).await?, &original);
-        Ok(())
-    }
-
-    // legacy-desktop-surface: playwright::errors_do_not_consume_a_nudge_and_rename_stops_tips covers hosted taskName tips.
-    #[tokio::test]
-    async fn errors_do_not_consume_a_nudge_and_rename_stops_tips() -> anyhow::Result<()> {
-        let call =
-            crate::api::mcp::test_support::tool_call("tabs", json!({ "action": "new" })).await?;
-        let error = ToolResult::error("failed");
-        assert_result_eq(&apply_result(&call, &error).await?, &error);
-
-        let success = ToolResult::text("opened", Some(json!({ "page": 1 })));
-        assert_eq!(apply_result(&call, &success).await?.content.len(), 2);
-        let session = &call
-            .identity
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("identity missing"))?
-            .session;
-        session.rename("invoice-processing".to_string()).await;
-        assert_result_eq(&apply_result(&call, &success).await?, &success);
-        Ok(())
-    }
-
     #[tokio::test]
     async fn hosted_tips_point_at_the_task_name_argument() -> anyhow::Result<()> {
         let call =
@@ -127,23 +71,6 @@ mod tests {
             .unwrap_or_default();
         assert!(tip.contains("taskName="), "{tip}");
         assert!(!tip.contains("name_session"), "{tip}");
-        Ok(())
-    }
-
-    // legacy-desktop-surface: playwright::separate_sessions_have_independent_nudge_budgets covers hosted taskName tips.
-    #[tokio::test]
-    async fn separate_sessions_have_independent_nudge_budgets() -> anyhow::Result<()> {
-        let first =
-            crate::api::mcp::test_support::tool_call("tabs", json!({ "action": "list" })).await?;
-        let second =
-            crate::api::mcp::test_support::tool_call("tabs", json!({ "action": "list" })).await?;
-        let success = ToolResult::text("ok", None);
-
-        for _ in 0..5 {
-            assert_eq!(apply_result(&first, &success).await?.content.len(), 2);
-        }
-        assert_result_eq(&apply_result(&first, &success).await?, &success);
-        assert_eq!(apply_result(&second, &success).await?.content.len(), 2);
         Ok(())
     }
 

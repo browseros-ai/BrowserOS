@@ -16,8 +16,8 @@ mod saved;
 pub(super) mod surface;
 
 use super::{
-    AGENT_NAME_ARG, AGENT_NAME_ARG_DESCRIPTION, AGENT_NAME_TASK_SENTENCE, ClawMcpService,
-    HostGates, TOOL_LIST_WATCH_LIVENESS, session_handle, tab_grouping,
+    ClawMcpService, HostGates, TOOL_LIST_WATCH_LIVENESS, session_handle, tab_grouping,
+    with_agent_name_arg,
 };
 use crate::services::{agent_settings::HumanHelp, neo::methods::METHODS};
 use crate::{
@@ -28,8 +28,7 @@ use rmcp::{
     model::{CallToolRequestParams, CallToolResult, ContentBlock, Tool},
     service::{Peer, RoleServer},
 };
-use serde_json::json;
-use std::{future::pending, sync::Arc};
+use std::future::pending;
 use tokio::sync::watch;
 
 const SESSION_DESCRIPTION: &str = "Opaque logical task handle. When a client has no transport session, the server returns it in every result. Pass it as session on later calls to keep the same SDK task. Find its pages with context.pages() and page.taskId. Omit it on the first call or to start a separate task after Stop; a stopped handle stays stopped.";
@@ -40,7 +39,7 @@ pub(super) struct Playwright;
 
 impl Playwright {
     pub(super) fn for_state(state: &AppState) -> Option<Self> {
-        state.config.serves_playwright_run().then_some(Self)
+        state.config.mode.is_desktop().then_some(Self)
     }
 
     /// Discovery can wait briefly for the definition while initialize stays independent of startup.
@@ -55,12 +54,7 @@ impl Playwright {
     ) -> Vec<Tool> {
         let mut tool = self.run_tool(host);
         if declare_agent_name {
-            let description = AGENT_NAME_ARG_DESCRIPTION.replace(
-                AGENT_NAME_TASK_SENTENCE,
-                AGENT_NAME_TASK_SENTENCE_PLAYWRIGHT,
-            );
-            Arc::make_mut(&mut tool.input_schema)["properties"][AGENT_NAME_ARG] =
-                json!({ "type": "string", "description": description });
+            tool = with_agent_name_arg(tool, AGENT_NAME_TASK_SENTENCE_PLAYWRIGHT);
         }
         vec![tab_grouping::tool(tool, host.tab_grouping())]
     }

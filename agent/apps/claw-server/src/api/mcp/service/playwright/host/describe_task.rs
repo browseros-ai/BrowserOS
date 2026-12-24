@@ -15,7 +15,6 @@ async fn fixture() -> anyhow::Result<(ClawMcpService, RunHost)> {
         json!({}),
         ServerMode::Desktop,
         Behavior {
-            playwright_run: true,
             tab_grouping: TabGrouping::Explicit,
             ..Behavior::default()
         },

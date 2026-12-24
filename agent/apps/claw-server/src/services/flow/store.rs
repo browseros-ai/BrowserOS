@@ -52,29 +52,6 @@ pub enum Dialect {
     Playwright,
 }
 
-impl Dialect {
-    pub(crate) fn save(self) -> &'static str {
-        match self {
-            Self::Catalog => "save_skill",
-            Self::Playwright => "neo.saveSkill",
-        }
-    }
-
-    pub(crate) fn mark(self) -> &'static str {
-        match self {
-            Self::Catalog => "mark_skill_run",
-            Self::Playwright => "neo.markSkillRun",
-        }
-    }
-
-    pub(crate) fn run(self) -> &'static str {
-        match self {
-            Self::Catalog => "run_skill",
-            Self::Playwright => "neo.runSkill",
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FlowMeta {
@@ -122,8 +99,9 @@ impl FlowDoc {
     /// Old Playwright files have no confirm marker. Keep them for a full rewrite,
     /// just as we keep a file saved for the other engine.
     #[must_use]
-    pub fn needs_rewrite(&self, dialect: Dialect) -> bool {
-        self.meta.dialect != dialect || (self.playwright_write() && !self.has_write_steps())
+    pub fn needs_rewrite(&self) -> bool {
+        self.meta.dialect != Dialect::Playwright
+            || (self.playwright_write() && !self.has_write_steps())
     }
 
     #[must_use]

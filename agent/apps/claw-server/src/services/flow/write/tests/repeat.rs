@@ -233,13 +233,3 @@ async fn lost_replies_leave_only_playwright_writes_open() -> anyhow::Result<()> 
     doc.steps[0].src = "async ({ page }) => page.title()".into();
     check_lost_reply(&doc, false).await
 }
-
-// legacy-desktop-surface: The catalog executor does not reserve writes for confirmation.
-#[tokio::test]
-async fn a_lost_catalog_reply_leaves_no_open_write() -> anyhow::Result<()> {
-    let mut doc = flow()?;
-    doc.meta.dialect = store::Dialect::Catalog;
-    doc.steps.truncate(1);
-    doc.steps[0].src = "async ({ state }) => state.page.click(state.ref)".into();
-    check_lost_reply(&doc, false).await
-}

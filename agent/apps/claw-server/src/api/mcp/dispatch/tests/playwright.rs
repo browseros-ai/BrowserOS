@@ -8,10 +8,7 @@ async fn terminal_audit_counts_the_final_wire_content_once() -> anyhow::Result<(
             "tabs",
             json!({ "action": "list" }),
             mode,
-            Behavior {
-                playwright_run: true,
-                ..Behavior::defaults(mode)
-            },
+            Behavior::defaults(mode),
         )
         .await?;
         let initial = ToolResult::text("initial", Some(json!({ "internal": true })));

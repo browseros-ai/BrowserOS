@@ -356,7 +356,6 @@ async fn explicit_grouping_omits_the_cleanup_tip_when_run_is_unavailable() -> an
         current_native(),
         ServerMode::Desktop,
         Behavior {
-            playwright_run: true,
             tab_grouping: TabGrouping::Explicit,
             ..Behavior::default()
         },

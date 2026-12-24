@@ -31,10 +31,9 @@ pub async fn tool_call(tool_name: &str, raw_args: Value) -> anyhow::Result<ToolC
     tool_call_in_mode(tool_name, raw_args, ServerMode::Desktop).await
 }
 
-/// Catalog tests use the hosted server, which keeps the catalog independently of desktop rollout.
+/// Catalog tests use the hosted server.
 pub async fn hosted_tool_call(tool_name: &str, raw_args: Value) -> anyhow::Result<ToolCall> {
-    let mode = ServerMode::Hosted;
-    tool_call_with_behavior(tool_name, raw_args, mode, Behavior::defaults(mode)).await
+    tool_call_in_mode(tool_name, raw_args, ServerMode::Hosted).await
 }
 
 /// Hosted defaults to explicit placement. A host can opt in to automatic session groups.
@@ -56,8 +55,7 @@ pub async fn grouped_hosted_tool_call(
 
 /// Provides desktop SDK state for host tests. The ToolCall itself is still a catalog call.
 pub async fn desktop_playwright_call(tool_name: &str, raw_args: Value) -> anyhow::Result<ToolCall> {
-    let mode = ServerMode::Desktop;
-    tool_call_with_behavior(tool_name, raw_args, mode, Behavior::defaults(mode)).await
+    tool_call(tool_name, raw_args).await
 }
 
 pub async fn tool_call_in_mode(
@@ -65,16 +63,7 @@ pub async fn tool_call_in_mode(
     raw_args: Value,
     mode: ServerMode,
 ) -> anyhow::Result<ToolCall> {
-    tool_call_with_behavior(
-        tool_name,
-        raw_args,
-        mode,
-        Behavior {
-            playwright_run: false,
-            ..Behavior::defaults(mode)
-        },
-    )
-    .await
+    tool_call_with_behavior(tool_name, raw_args, mode, Behavior::defaults(mode)).await
 }
 
 /// A tool call whose server runs `mode` with `behavior` instead of that mode's defaults, as a
@@ -122,7 +111,11 @@ pub async fn tool_call_with_behavior(
         tokio::time::Instant::now(),
     );
     state.sessions.insert_for_testing(session.clone()).await;
-    let catalog = Arc::new(super::hosted::catalog(mode));
+    let catalog = Arc::new(if mode.is_hosted() {
+        super::hosted::catalog()
+    } else {
+        browseros_mcp::catalog()
+    });
     let tool_index = catalog
         .iter()
         .position(|tool| tool.name == tool_name)

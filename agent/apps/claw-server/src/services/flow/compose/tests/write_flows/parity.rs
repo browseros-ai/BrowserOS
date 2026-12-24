@@ -13,9 +13,6 @@ use anyhow::Context;
 use std::{sync::Mutex, time::Duration};
 use tokio::time::Instant;
 
-// legacy-desktop-surface: the catalog prelude and count-based recordings.
-mod catalog;
-
 fn products(table: &Value, case: &Value) -> anyhow::Result<Value> {
     let target = &table["items"]["target"]["title"];
     let mut rows = vec![

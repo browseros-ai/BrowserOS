@@ -221,11 +221,11 @@ impl RunHost {
                         .map_or_else(|| "Pursue failed".into(), |text| text.text.clone())
                 });
             }
-            Handler::RequestHelp => self
-                .actions
-                .open_help(&self.started, &input, before_write)
-                .await
-                .map_err(|error| error.replace("request_human_help", method.name))?,
+            Handler::RequestHelp => {
+                self.actions
+                    .open_help(&self.started, &input, before_write)
+                    .await?
+            }
             Handler::AwaitHelp => {
                 if !input.is_null() && !input.is_string() {
                     return Err("neo.awaitHelp expects an optional requestId string".into());
@@ -524,6 +524,8 @@ impl HostHandler for RunHost {
 
 #[cfg(test)]
 mod describe_task;
+#[cfg(test)]
+mod help;
 
 #[cfg(test)]
 mod tests {
@@ -616,10 +618,7 @@ mod tests {
             "run",
             json!({}),
             ServerMode::Desktop,
-            Behavior {
-                playwright_run: true,
-                ..Behavior::default()
-            },
+            Behavior::default(),
         )
         .await?;
         call.state

@@ -2,12 +2,13 @@
 //! Confirmation runs separately. Sources are compiled inside the engine, one step
 //! at a time, so nothing here has to parse JavaScript.
 
-use super::store::{Dialect, FlowDoc};
+#[cfg(test)]
+use super::store::Dialect;
+use super::store::FlowDoc;
 use serde_json::{Map, Value, json};
 
 /// Every flow script starts with this, so the run journal can tell flow runs from the agent's.
 pub const FLOW_SCRIPT_MARKER: &str = "/*__ultrafast__*/";
-const PRELUDE: &str = include_str!("prelude.js");
 const PLAYWRIGHT_PRELUDE: &str = include_str!("playwright-prelude.js");
 const VIEW_BYTES: usize = 8 * 1024;
 
@@ -56,7 +57,7 @@ pub fn compose(
         .filter(|step| match mode {
             Mode::Parse => true,
             Mode::Confirm => step.confirm,
-            _ => !step.confirm || doc.meta.dialect == Dialect::Catalog,
+            _ => !step.confirm,
         })
         .map(|step| json!({ "n": step.n, "src": step.src, "commit": step.commit }))
         .collect();
@@ -70,14 +71,9 @@ pub fn compose(
         "deadlineMs": policy.handback_timeout().as_millis() as u64,
         "viewBytes": VIEW_BYTES,
     });
-    match doc.meta.dialect {
-        Dialect::Catalog => format!(
-            "{FLOW_SCRIPT_MARKER}\n{PRELUDE}\nreturn await __ultrafast.run(browser, {options});\n"
-        ),
-        Dialect::Playwright => format!(
-            "{FLOW_SCRIPT_MARKER}\n{PLAYWRIGHT_PRELUDE}\nreturn await _runPlaywrightFlow({{ page, context, neo, setTimeout, clearTimeout, console }}, {options});\n"
-        ),
-    }
+    format!(
+        "{FLOW_SCRIPT_MARKER}\n{PLAYWRIGHT_PRELUDE}\nreturn await _runPlaywrightFlow({{ page, context, neo, setTimeout, clearTimeout, console }}, {options});\n"
+    )
 }
 
 #[cfg(test)]
@@ -159,59 +155,6 @@ mod tests {
 
     // Runs the prelude against a fake browser on a fake clock, letting every pending timer
     // fire after the run returns, the way a step that outlives its verification keeps going.
-    // legacy-desktop-surface: Scripted catalog browser for the old commit proxy.
-    const LINGERING_COMMITS: &str = r#"(async () => {
-  let now = 0
-  const timers = []
-  Date.now = () => now
-  globalThis.sleep = (ms) => new Promise((resolve) => timers.push({ at: now + ms, resolve }))
-  const live = []
-  const page = (id) => {
-    const write = (method) => async (...args) => { live.push([method, ...args]) }
-    return {
-      id,
-      resolveRef: async () => ({}),
-      click: write('click'),
-      press: write('press'),
-      info: async () => { await sleep(150); return { pageId: id } },
-      snapshot: async () => { await sleep(150); return { text: '' } },
-      close: async () => {},
-    }
-  }
-  const browser = { open: async () => page(1), page }
-  const run = async (src) => {
-    live.length = 0
-    let out = null
-    __ultrafast
-      .run(browser, {
-        mode: 'verify', deadlineMs: 200, viewBytes: 100, inputs: {},
-        steps: [
-          { n: 1, src: 'async ({ browser, state }) => { state.page = await browser.open("x") }' },
-          { n: 2, commit: true, src },
-        ],
-      })
-      .then((value) => { out = value })
-    for (;;) {
-      for (let i = 0; i < 100; i++) await null
-      if (timers.length === 0) break
-      timers.sort((a, b) => a.at - b.at)
-      const next = timers.shift()
-      now = Math.max(now, next.at)
-      next.resolve()
-    }
-    return { status: out.status, kind: out.kind ?? null, dry: out.dry, live: [...live] }
-  }
-  return JSON.stringify({
-    slow: await run('async ({ state }) => { await sleep(300); await state.page.click("e5") }'),
-    reopened: await run(
-      'async ({ browser, state }) => { await sleep(300); state.page = browser.page(state.page.id); await state.page.press("Enter") }',
-    ),
-    unawaited: await run(
-      'async ({ state }) => { await state.page.click("e5"); sleep(20).then(() => state.page.click("e6")) }',
-    ),
-  })
-})()"#;
-
     async fn execute(script: &str) -> anyhow::Result<Value> {
         use rquickjs::{AsyncContext, AsyncRuntime, CatchResultExt, Promise};
         let runtime = AsyncRuntime::new()?;
@@ -231,24 +174,6 @@ mod tests {
             .await
             .map_err(anyhow::Error::msg)?;
         Ok(serde_json::from_str(&report)?)
-    }
-
-    // legacy-desktop-surface: The catalog prelude intercepts writes on reopened pages and late timers.
-    #[tokio::test]
-    async fn a_commit_step_still_running_after_verification_never_writes() -> anyhow::Result<()> {
-        let report = execute(&format!("{PRELUDE}\n;{LINGERING_COMMITS}")).await?;
-
-        for case in ["slow", "reopened", "unawaited"] {
-            assert_eq!(report[case]["live"], json!([]), "{case}: {report}");
-        }
-        assert_eq!(report["slow"]["kind"], "time_cap");
-        assert_eq!(report["reopened"]["kind"], "time_cap");
-        assert_eq!(report["unawaited"]["status"], "verified_to_commit");
-        assert_eq!(
-            report["unawaited"]["dry"],
-            json!([{ "method": "click", "ref": "e5" }])
-        );
-        Ok(())
     }
 
     const SDK: &str = r#"

@@ -21,30 +21,13 @@ const MIN_EXAMPLES: usize = 3;
 const MAX_PAUSE_MS: u64 = 1_000;
 /// The whole verification has to fit inside one agent tool call.
 const TOTAL_BUDGET: Duration = Duration::from_secs(60);
-const WRITE_METHODS: &str =
-    "click|fill|selectOption|check|uncheck|press|type|insertText|upload|drag|clickAt|typeAt|dragAt";
-
-static LITERAL_REF: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r#"['"`]e\d+['"`]"#).ok());
 static PLAYWRIGHT_REF: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r#"['"`](?:aria-ref=)?(?:f\d+)?[en]\d+['"`]"#).ok());
-static PAUSE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"(?:\bsleep|\.waitForTime)\(\s*(\d+)|setTimeout\([^,()]*,\s*(\d+)").ok()
-});
 static PLAYWRIGHT_PAUSE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"\.waitForTimeout\(\s*(\d+)|setTimeout\([^,]*,\s*(\d+)").ok());
-static BARE_WAIT: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?m)^\s*await\s+[\w.$\[\]]+\.waitFor(?:Selector|Text)\(").ok());
 static GENERATED_CLASS: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(r"\.(?:css|sc|jsx|emotion)-[a-z0-9]{5,}|\.[a-z]{1,3}-([a-z0-9]{4,})\b").ok()
 });
-static WRITE_CALL: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(&format!(r"([\w.$\]\[]+)\s*\.\s*(?:{WRITE_METHODS})\s*\(")).ok());
-/// Calls that act on the page with no way to stop short of the write, so verification cannot
-/// test a commit step that makes them.
-static UNTESTABLE_CALL: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"\.\s*(evaluateInPage|cdp|cdpJsonForPage)\s*\(").ok());
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Gate {
     Static,
@@ -115,6 +98,12 @@ pub struct Pass {
 /// G1: rules a flow must follow before it is worth running.
 pub fn static_check(doc: &FlowDoc, labels: &[String]) -> Result<(), Failure> {
     let fail = |step: Option<u32>, message: String| Err(Failure::new(Gate::Static, step, message));
+    if doc.meta.dialect != Dialect::Playwright {
+        return fail(
+            None,
+            "Rewrite this flow with Playwright before verification.".into(),
+        );
+    }
     if doc.steps.is_empty() {
         return fail(None, "the flow has no steps".to_string());
     }
@@ -192,20 +181,8 @@ pub fn static_check(doc: &FlowDoc, labels: &[String]) -> Result<(), Failure> {
             );
         }
     }
-    if doc.meta.dialect == Dialect::Catalog
-        && !doc
-            .steps
-            .iter()
-            .any(|step| step.src.contains("state.page =") || step.src.contains("state.page="))
-    {
-        return fail(
-            None,
-            "keep the working page in state.page (state.page = await browser.open(...))"
-                .to_string(),
-        );
-    }
     for step in &doc.steps {
-        check_step(step.n, &step.src, step.commit, doc.meta.dialect)?;
+        check_step(step.n, &step.src)?;
     }
     Ok(())
 }
@@ -224,22 +201,18 @@ fn differs_everywhere(example: &Map<String, Value>, original: &Map<String, Value
     })
 }
 
-fn check_step(n: u32, src: &str, commit: bool, dialect: Dialect) -> Result<(), Failure> {
+fn check_step(n: u32, src: &str) -> Result<(), Failure> {
     let fail = |message: String| Err(Failure::new(Gate::Static, Some(n), message));
     if src.len() > MAX_STEP_BYTES {
         return fail(format!("the step is over {MAX_STEP_BYTES} bytes"));
     }
-    let (literal_ref, pause) = match dialect {
-        Dialect::Catalog => (&LITERAL_REF, &PAUSE),
-        Dialect::Playwright => (&PLAYWRIGHT_REF, &PLAYWRIGHT_PAUSE),
-    };
-    if let Some(found) = literal_ref.as_ref().and_then(|re| re.find(src)) {
+    if let Some(found) = PLAYWRIGHT_REF.as_ref().and_then(|re| re.find(src)) {
         return fail(format!(
             "{} is a literal ref; refs change between page loads, so find the element from a snapshot inside the flow",
             found.as_str()
         ));
     }
-    for captures in pause
+    for captures in PLAYWRIGHT_PAUSE
         .as_ref()
         .into_iter()
         .flat_map(|re| re.captures_iter(src))
@@ -250,19 +223,10 @@ fn check_step(n: u32, src: &str, commit: bool, dialect: Dialect) -> Result<(), F
             .and_then(|m| m.as_str().parse::<u64>().ok())
             .unwrap_or(0);
         if ms > MAX_PAUSE_MS {
-            let hint = match dialect {
-                Dialect::Catalog => {
-                    "wait on the thing itself with waitForSelector or waitForText instead"
-                }
-                Dialect::Playwright => "wait for a locator with locator.waitFor() instead",
-            };
-            return fail(format!("a fixed pause of {ms} ms; {hint}"));
+            return fail(format!(
+                "a fixed pause of {ms} ms; wait for a locator with locator.waitFor() instead"
+            ));
         }
-    }
-    if dialect == Dialect::Catalog && BARE_WAIT.as_ref().is_some_and(|re| re.is_match(src)) {
-        return fail(
-            "a waitForSelector or waitForText result is ignored; it does not throw on timeout, so check matched and handBack when it is false".to_string(),
-        );
     }
     for captures in GENERATED_CLASS
         .as_ref()
@@ -282,30 +246,6 @@ fn check_step(n: u32, src: &str, commit: bool, dialect: Dialect) -> Result<(), F
                 "{} looks like a generated CSS class, which changes between deploys; find the element by role and name from a snapshot",
                 captures.get(0).map_or("", |m| m.as_str())
             ));
-        }
-    }
-    if commit && dialect == Dialect::Catalog {
-        if let Some(found) = UNTESTABLE_CALL
-            .as_ref()
-            .and_then(|re| re.captures(src))
-            .and_then(|captures| captures.get(1))
-        {
-            return fail(format!(
-                "the commit step calls {}, which would act even while the flow is verified; act only through state.page's click, fill, press and similar methods",
-                found.as_str()
-            ));
-        }
-        for captures in WRITE_CALL
-            .as_ref()
-            .into_iter()
-            .flat_map(|re| re.captures_iter(src))
-        {
-            let receiver = captures.get(1).map_or("", |m| m.as_str());
-            if receiver != "state.page" {
-                return fail(format!(
-                    "the commit step acts through {receiver}; it must act only through state.page so verification can stop before the write"
-                ));
-            }
         }
     }
     Ok(())
@@ -478,8 +418,6 @@ pub async fn verify(
 
 #[cfg(test)]
 mod tests {
-    // legacy-desktop-surface: Checks specific to the catalog verifier.
-    mod catalog;
     use super::*;
     use crate::services::flow::{
         cart_flow,

@@ -52,18 +52,6 @@ const ULTRAFAST_DESKTOP: Setup = Setup {
     worker: true,
 };
 
-async fn legacy_desktop_app(setup: Setup) -> anyhow::Result<TestApp> {
-    assert_eq!(setup.mode, ServerMode::Desktop);
-    test_app_with_behavior(
-        setup,
-        Behavior {
-            playwright_run: false,
-            ..Behavior::defaults(setup.mode)
-        },
-    )
-    .await
-}
-
 async fn test_app_with_behavior(setup: Setup, behavior: Behavior) -> anyhow::Result<TestApp> {
     let dir = tempfile::tempdir()?;
     let config = Arc::new(Config {
@@ -234,60 +222,6 @@ async fn call_pursue(app: &TestApp, session: &str) -> anyhow::Result<Value> {
     Ok(body)
 }
 
-// legacy-desktop-surface: Only the desktop catalog lists pursue as a standalone tool.
-#[tokio::test]
-async fn an_ultrafast_desktop_computer_is_offered_pursue() -> anyhow::Result<()> {
-    let app = legacy_desktop_app(ULTRAFAST_DESKTOP).await?;
-    let session = connect(&app).await?;
-    assert!(
-        listed(&app, &session)
-            .await?
-            .contains(&"pursue".to_string())
-    );
-    Ok(())
-}
-
-// legacy-desktop-surface: Only the desktop catalog varies the standalone pursue listing with plan and worker.
-#[tokio::test]
-async fn pursue_is_not_offered_without_the_plan_or_a_worker() -> anyhow::Result<()> {
-    for setup in [
-        Setup {
-            ultrafast: false,
-            ..ULTRAFAST_DESKTOP
-        },
-        Setup {
-            worker: false,
-            ..ULTRAFAST_DESKTOP
-        },
-    ] {
-        let app = legacy_desktop_app(setup).await?;
-        let session = connect(&app).await?;
-        assert!(
-            !listed(&app, &session)
-                .await?
-                .contains(&"pursue".to_string())
-        );
-    }
-    Ok(())
-}
-
-// legacy-desktop-surface: The SDK needs a connected browser to supply a Page to neo.pursue. Hosted refuses pursue.
-#[tokio::test]
-async fn with_no_browser_connected_pursue_hands_back_before_asking_anything() -> anyhow::Result<()>
-{
-    let app = legacy_desktop_app(ULTRAFAST_DESKTOP).await?;
-    let session = connect(&app).await?;
-
-    let body = call_pursue(&app, &session).await?;
-
-    assert_eq!(body["result"]["isError"], false, "{body:?}");
-    let reply = &body["result"]["structuredContent"];
-    assert_eq!(reply["outcome"], "handed_back");
-    assert_eq!(reply["decisions"], 0);
-    assert!(app.worker.requests().is_empty());
-    Ok(())
-}
-
 #[tokio::test]
 async fn a_hosted_server_refuses_pursue_by_name() -> anyhow::Result<()> {
     let app = test_app_with_behavior(
@@ -314,31 +248,6 @@ async fn a_hosted_server_refuses_pursue_by_name() -> anyhow::Result<()> {
             .unwrap_or_default()
             .contains("Use run")
     );
-    Ok(())
-}
-
-// legacy-desktop-surface: These instructions choose between two standalone desktop tools.
-#[tokio::test]
-async fn agents_are_taught_pursue_only_when_it_is_offered() -> anyhow::Result<()> {
-    let offered = legacy_desktop_app(ULTRAFAST_DESKTOP).await?;
-    let (_, instructions) = connect_reading_instructions(&offered).await?;
-    assert!(
-        instructions.contains("Pick the tool by the path, not the goal."),
-        "{instructions}"
-    );
-    assert!(
-        !instructions.contains("Reach for run first"),
-        "{instructions}"
-    );
-
-    let lapsed = legacy_desktop_app(Setup {
-        ultrafast: false,
-        ..ULTRAFAST_DESKTOP
-    })
-    .await?;
-    let (_, instructions) = connect_reading_instructions(&lapsed).await?;
-    assert!(!instructions.contains("pursue"));
-    assert!(instructions.contains("Reach for run first"));
     Ok(())
 }
 

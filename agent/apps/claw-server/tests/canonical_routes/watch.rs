@@ -543,7 +543,7 @@ async fn watch_never_retries_an_unconfirmed_focus() -> anyhow::Result<()> {
 async fn watch_uses_the_actual_sdk_claim_without_a_saved_classic_binding() -> anyhow::Result<()> {
     let app = setup("b").await?;
     let id = SessionId::new("session-live");
-    assert!(app.state.config.serves_playwright_run());
+    assert!(app.state.config.mode.is_desktop());
     app.state.targets.clear(&id).await?;
     let summary = live(&app).await?;
     assert_eq!(

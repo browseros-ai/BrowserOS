@@ -214,7 +214,7 @@ async fn build_event(
     })
 }
 
-/// Both desktop dispatchers keep only the submitted script. Generated flows
+/// Desktop audit keeps only the submitted script. Generated flows
 /// embed skill inputs, and even a script that never ran may contain credentials.
 pub(in crate::api::mcp) fn local_run_source(mode: ServerMode, args: &Value) -> Option<String> {
     // Bound the worker queue like the run journal. Never offer partial code to copy.
@@ -437,69 +437,6 @@ mod tests {
                 .as_deref()
                 .is_some_and(|meta| meta.contains("\"isError\":true"))
         }));
-        Ok(())
-    }
-
-    /// Calls the plan turned away carry a mark the task page reads: a bound task that stopped,
-    /// and a profile tool refused on Free. Other failures carry none.
-    // legacy-desktop-surface: Hosted always allows profile choice on catalog calls.
-    #[tokio::test]
-    async fn plan_refusals_are_marked_for_the_task_page() -> anyhow::Result<()> {
-        use crate::api::mcp::{
-            service::capture_view,
-            test_support::{ProfileConnection, current_session},
-        };
-        let browser = current_session(ProfileConnection::new());
-        browser.pages.list().await?;
-        let mut stopped =
-            crate::api::mcp::test_support::tool_call("tabs", json!({ "action": "list" })).await?;
-        stopped.view = Some(
-            capture_view(
-                &stopped.state,
-                browser.clone(),
-                Some(ProfileConnection::binding("eng", 1, 1)),
-                false,
-            )
-            .await,
-        );
-        let mut refused = crate::api::mcp::test_support::tool_call(
-            "browser_profiles",
-            json!({ "action": "list" }),
-        )
-        .await?;
-        refused.view = Some(capture_view(&refused.state, browser.clone(), None, true).await);
-        let failed = ToolResult::error("failed");
-        let mut metas = Vec::new();
-        for call in [&stopped, &refused] {
-            apply(ToolObserverContext {
-                call,
-                result: &failed,
-                cancelled: false,
-                duration_ms: 1,
-            })
-            .await?;
-            call.state
-                .audit_worker
-                .flush_session(call.session_id.as_str())
-                .await?;
-            let rows = call
-                .state
-                .audit_log
-                .list_dispatches(ListDispatchesQuery::default())
-                .await?
-                .rows;
-            metas.push(rows[0].result_meta.clone().unwrap_or_default());
-        }
-        assert!(
-            metas[0].contains("\"planWithheld\":\"profileStop\""),
-            "{}",
-            metas[0]
-        );
-        assert!(
-            metas[1].contains("\"planWithheld\":\"profileLocked\""),
-            "{}",
-            metas[1]
-        );
         Ok(())
     }
 
@@ -764,18 +701,6 @@ mod tests {
         ] {
             assert_eq!(local_run_source(ServerMode::Desktop, &invalid), None);
         }
-    }
-
-    // legacy-desktop-surface: Only desktop keeps a local copy of catalog run source.
-    #[tokio::test]
-    async fn catalog_run_source_stays_separate_from_scrubbed_arguments() -> anyhow::Result<()> {
-        let source = "return await browser.tabs();";
-        let call = crate::api::mcp::test_support::tool_call(
-            "run",
-            json!({"code": source, "password": "synthetic-pass", "text": "synthetic-text"}),
-        )
-        .await?;
-        assert_catalog_source_storage(call, source, true).await
     }
 
     async fn assert_catalog_source_storage(

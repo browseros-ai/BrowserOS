@@ -12,10 +12,7 @@ async fn only_run_offers_pursue_and_a_cached_call_never_reaches_the_worker() -> 
                     worker,
                     ..ULTRAFAST_DESKTOP
                 },
-                Behavior {
-                    playwright_run: true,
-                    ..Behavior::defaults(ServerMode::Desktop)
-                },
+                Behavior::defaults(ServerMode::Desktop),
             )
             .await?;
             let (session, instructions) = connect_reading_instructions(&app).await?;

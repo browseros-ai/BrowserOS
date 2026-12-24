@@ -1,4 +1,4 @@
-//! Task descriptions share the same privacy boundary on both desktop tool surfaces.
+//! Validates descriptions supplied through neo.describeTask.
 //! Only a scrubbed summary can reach the search index or the category event.
 
 use super::scrub_summary;
@@ -12,11 +12,11 @@ use serde_json::{Value, json};
 
 pub(super) struct Description<'a> {
     category: Option<&'a str>,
-    pub(super) summary: Option<String>,
+    summary: Option<String>,
 }
 
 impl<'a> Description<'a> {
-    /// The catalog already advertises a schema. The SDK passes one arbitrary JS value,
+    /// The SDK passes one arbitrary JS value,
     /// so reject bad fields before the write barrier or the one-shot analytics gate.
     pub(super) fn parse(input: &'a Value) -> Result<Self, String> {
         let Some(fields) = input.as_object() else {
@@ -48,7 +48,7 @@ impl<'a> Description<'a> {
         Ok(description)
     }
 
-    pub(super) fn from_args(args: &'a Value) -> Self {
+    fn from_args(args: &'a Value) -> Self {
         let field = |key: &str| {
             args.get(key)
                 .and_then(Value::as_str)
@@ -112,11 +112,7 @@ pub(super) async fn store_fallback(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        api::mcp::{service::ClawMcpService, test_support},
-        ids::SessionId,
-        services::neo::methods,
-    };
+    use crate::{api::mcp::test_support, services::neo::methods};
 
     struct Recorder(std::sync::Mutex<Vec<Value>>);
 
@@ -180,34 +176,16 @@ mod tests {
         Ok(())
     }
 
-    // legacy-desktop-surface: the catalog rename dispatch persists its own sanitized arguments.
-    #[tokio::test]
-    async fn catalog_rename_keeps_its_label_and_scrubbed_audit_args() -> anyhow::Result<()> {
-        let call = test_support::tool_call("run", json!({})).await?;
-        let service = ClawMcpService::new(call.state);
-        assert!(service.playwright.is_none());
-        let started = service
-            .ensure_session_started(SessionId::new("catalog"))
-            .await?;
-        let args = json!({"name":"Study charts","summary":"Compare sample@example.test https://example.test /sample/file charts"});
-        let reply = service.call_name_session(&started, &args).await;
-        assert_ne!(reply.is_error, Some(true));
-        assert_eq!(started.session.label().await, "study-charts");
-        let id = started.session.id().as_str();
-        service.state.audit_worker.flush_session(id).await?;
-        let task = service
-            .state
-            .audit_log
-            .get_task(id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("missing task"))?;
-        assert_eq!(task.summary.task_summary.as_deref(), Some("Compare charts"));
-        let args: Value =
-            serde_json::from_str(task.dispatches[0].args_json.as_deref().unwrap_or_default())?;
-        assert_eq!(
-            args,
-            json!({"name":"Study charts", "summary":"Compare charts"})
-        );
+    #[test]
+    fn with_scrubbed_summary_replaces_summary_and_keeps_other_args() -> anyhow::Result<()> {
+        let raw = "Emailed john@acme.com the invoices";
+        let clean = scrub_summary(raw);
+        let args = json!({"category":"research", "summary": raw});
+        let description = Description::parse(&args).map_err(anyhow::Error::msg)?;
+        assert_eq!(description.summary.as_deref(), Some(clean.as_str()));
+        assert!(!clean.contains('@'));
+        assert!(!clean.to_ascii_lowercase().contains("acme.com"));
+        assert_eq!(description.category, Some("research"));
         Ok(())
     }
 }

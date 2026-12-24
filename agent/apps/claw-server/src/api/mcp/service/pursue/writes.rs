@@ -1,6 +1,6 @@
 //! The per-call write barrier. Reconcile the previous run before looking at
 //! task handoff state. Checking a late record never consumes another decision.
-use super::{PageNaming, ToolResult, Value, already_handed_back, json};
+use super::{ToolResult, Value, already_handed_back, json};
 use crate::db::pursue_writes::{Reservation, Store};
 use browseros_core::{BrowserView, PageId};
 use browseros_decide::{
@@ -38,14 +38,7 @@ fn strings(value: &Value) -> Result<Vec<String>, &'static str> {
         .collect()
 }
 
-pub(super) fn parse(args: &Value, naming: PageNaming) -> Result<Options, &'static str> {
-    if matches!(naming, PageNaming::HostPage)
-        && ["identifiedBy", "expect", "afterCheck"]
-            .iter()
-            .any(|key| args.get(key).is_some())
-    {
-        return Err("proof arguments are available only on neo.pursue");
-    }
+pub(super) fn parse(args: &Value) -> Result<Options, &'static str> {
     let identified_by = args
         .get("identifiedBy")
         .map(strings)
@@ -108,7 +101,6 @@ pub(super) async fn site(view: &BrowserView, page: PageId) -> Option<(String, St
 pub(super) struct Call<'a> {
     pub store: &'a Arc<Store>,
     pub page: i64,
-    pub naming: PageNaming,
     pub profile: String,
     pub url: String,
     pub used: bool,
@@ -139,7 +131,7 @@ impl Call<'_> {
         }
         self.reconcile(&reservation, driver).await?;
         if self.used {
-            return Err(already_handed_back(self.page, self.naming));
+            return Err(already_handed_back(self.page));
         }
         let outcome = advance_verified(
             oracle,
