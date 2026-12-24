@@ -2,7 +2,8 @@
 //! across the host and SDK's independent CDP sessions. Only the native TabId
 //! identifies the same tab on both connections.
 
-use crate::{BrowserSession, PageId, TabId, snapshot::DocumentId};
+use crate::{BrowserSession, CoreError, PageId, TabId, snapshot::DocumentId};
+use browseros_cdp::CdpError;
 use std::{
     collections::{HashMap, HashSet},
     fs::File,
@@ -29,6 +30,8 @@ struct ProtectedDocuments {
     whole_tab: bool,
 }
 
+// Older files stored a single loader per tab, then an array of loaders.
+// Preserve both on upgrade so a restored document stays protected.
 #[derive(serde::Deserialize)]
 #[serde(untagged)]
 enum StoredDocuments {
@@ -38,7 +41,7 @@ enum StoredDocuments {
 }
 
 impl StoredDocuments {
-    fn into_set(self) -> ProtectedDocuments {
+    fn into_protection(self) -> ProtectedDocuments {
         match self {
             Self::One(document) => ProtectedDocuments {
                 documents: HashSet::from([document]),
@@ -125,6 +128,8 @@ fn add_document(held: &mut Documents, tab: TabId, document: DocumentId) {
         return;
     }
     if protected.documents.len() >= MAX_PROTECTED_DOCUMENTS_PER_TAB {
+        // Evicting any loader could expose it after back/forward restoration.
+        // Bound the history by withholding the whole tab until it closes.
         protected.documents.clear();
         protected.whole_tab = true;
     } else {
@@ -137,7 +142,7 @@ fn decode(bytes: &[u8]) -> Option<Documents> {
         .ok()
         .map(|held| {
             held.into_iter()
-                .map(|(tab, documents)| (tab, documents.into_set()))
+                .map(|(tab, documents)| (tab, documents.into_protection()))
                 .collect::<Documents>()
         })
         .filter(|held| {
@@ -277,10 +282,26 @@ impl CaptureHolds {
         }
     }
 
-    async fn prune_closed(&self, documents: &Documents, open_tabs: &HashSet<TabId>) {
-        let next = prune_closed_tabs(documents, open_tabs);
-        if next == *documents {
+    async fn prune_closed(
+        &self,
+        browser: &BrowserSession,
+        documents: &Documents,
+        open_tabs: &HashSet<TabId>,
+    ) {
+        if documents.keys().all(|tab| open_tabs.contains(tab)) {
             return;
+        }
+        // Even a well-formed inventory can omit a live tab. Confirm every
+        // omission independently before changing either camera's disk state.
+        for tab in documents.keys().filter(|tab| !open_tabs.contains(tab)) {
+            let result = browser
+                .cdp("Browser.getTabInfo", serde_json::json!({"tabId":tab}), None)
+                .await;
+            if !matches!(result, Err(CoreError::Cdp(CdpError::Protocol { message, .. }))
+                if message == "No tab with given id")
+            {
+                return;
+            }
         }
         let authority = self.authority.clone().lock_owned().await;
         if authority.is_none() {
@@ -288,6 +309,7 @@ impl CaptureHolds {
         }
         let held = self.held.clone().lock_owned().await;
         if *held == *documents {
+            let next = prune_closed_tabs(documents, open_tabs);
             let _ = self.commit(authority, held, next).await;
         }
     }
@@ -301,7 +323,7 @@ impl CaptureHolds {
         tab: TabId,
         page: PageId,
     ) -> Option<CapturePermit<'_>> {
-        let mut documents = self.read_documents().await?;
+        let documents = self.read_documents().await?;
         if documents.is_empty() {
             return Some(CapturePermit {
                 holds: self,
@@ -312,9 +334,14 @@ impl CaptureHolds {
         }
         // The page catalog filters extension and developer URLs. A tab
         // visiting one of those can still navigate back to a held document.
-        // Only a complete native tab listing can establish tab closure.
+        // Include hidden windows too. A listing missing even the camera's
+        // own tab cannot be used for capture or cleanup.
         let listing = browser
-            .cdp("Browser.getTabs", serde_json::json!({}), None)
+            .cdp(
+                "Browser.getTabs",
+                serde_json::json!({"includeHidden": true}),
+                None,
+            )
             .await
             .ok()?;
         let open_tabs: HashSet<TabId> = listing
@@ -323,11 +350,10 @@ impl CaptureHolds {
             .iter()
             .map(|tab| serde_json::from_value(tab.get("tabId")?.clone()).ok())
             .collect::<Option<_>>()?;
-        let pruned = prune_closed_tabs(&documents, &open_tabs);
-        if pruned != documents {
-            self.prune_closed(&documents, &open_tabs).await;
-            documents = pruned;
+        if !open_tabs.contains(&tab) {
+            return None;
         }
+        self.prune_closed(browser, &documents, &open_tabs).await;
         if !documents.contains_key(&tab) {
             return Some(CapturePermit {
                 holds: self,
@@ -359,7 +385,11 @@ impl CaptureHolds {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BrowserSessionHooks, testing::TestConnection};
+    use crate::{
+        BrowserSessionHooks,
+        testing::{TestConnection, cdp_error},
+    };
+    use serde_json::json;
 
     #[tokio::test]
     async fn invalid_record_withholds_capture_and_cannot_be_overwritten() -> io::Result<()> {
@@ -463,15 +493,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn incomplete_inventories_never_erase_a_hold() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let holds = CaptureHolds::open(dir.path()).await;
+        holds.hold(TabId(2), "main:held".into()).await?;
+        let camera = CaptureHolds::open(dir.path()).await;
+        for (inventory, lookup) in [
+            (cdp_error("listing failed"), None),
+            (json!({"tabs":[]}), None),
+            (json!({"tabs":[{"tabId":4}]}), None),
+            (json!({"tabs":[{"tabId":3},{}]}), None),
+            (
+                json!({"tabs":[{"tabId":3}]}),
+                Some(json!({"tab":{"tabId":2}})),
+            ),
+            (
+                json!({"tabs":[{"tabId":3}]}),
+                Some(cdp_error("lookup failed")),
+            ),
+            (json!({"tabs":[{"tabId":3}]}), Some(json!({}))),
+        ] {
+            let peer = TestConnection::new([("Browser.getTabs", inventory)]);
+            if let Some(reply) = &lookup {
+                peer.always("Browser.getTabInfo", reply.clone())?;
+            }
+            let browser = BrowserSession::new(peer.clone(), BrowserSessionHooks::default());
+            let permit = holds.permit(&browser, TabId(3), PageId(7)).await;
+            if let Some(permit) = permit {
+                assert!(permit.valid(&browser, PageId(7)).await);
+            }
+            let calls = peer.calls()?;
+            assert_eq!(calls[0].params["includeHidden"], true);
+            assert_eq!(calls.len(), if lookup.is_some() { 2 } else { 1 });
+            if lookup.is_some() {
+                assert_eq!(calls[1].params, json!({"tabId":2}));
+            }
+            let persisted = camera.read_documents().await.ok_or("missing holds")?;
+            assert!(protects(&persisted, TabId(2), "main:held"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_tab_excluded_from_the_page_catalog_can_still_restore_a_held_document()
     -> Result<(), Box<dyn std::error::Error>> {
-        let peer = TestConnection::new([(
-            "Browser.getTabs",
-            serde_json::json!({"tabs":[
-                {"tabId":2,"url":"chrome-extension://test/page"},
-                {"tabId":3,"url":"https://shop.test/"}
-            ]}),
-        )]);
+        let peer = TestConnection::new([
+            (
+                "Browser.getTabs",
+                json!({"tabs":[
+                    {"tabId":2,"url":"chrome-extension://test/page"},
+                    {"tabId":3,"url":"https://shop.test/"}
+                ]}),
+            ),
+            ("Browser.getTabInfo", cdp_error("No tab with given id")),
+        ]);
         let browser = BrowserSession::new(peer, BrowserSessionHooks::default());
         let dir = tempfile::tempdir()?;
         let holds = CaptureHolds::open(dir.path()).await;

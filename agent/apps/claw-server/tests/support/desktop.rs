@@ -510,7 +510,10 @@ impl World {
                 let tabs: Vec<Value> = self
                     .tabs
                     .iter()
-                    .filter(|tab| window_filter.is_none_or(|id| tab.window_id == id))
+                    .filter(|tab| match window_filter {
+                        Some(id) => tab.window_id == id,
+                        None => params["includeHidden"] == true || !tab.is_hidden,
+                    })
                     .map(|tab| self.tab_json(tab))
                     .collect();
                 Ok((json!({ "tabs": tabs }), Vec::new()))
@@ -957,6 +960,27 @@ impl SyntheticCdp {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let _ = world.handle("Browser.closeWindow", &json!({ "windowId": window_id }));
+    }
+
+    pub(super) fn set_window_visible(&self, window_id: i64, visible: bool) {
+        let mut world = self
+            .world
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(window) = world
+            .windows
+            .iter_mut()
+            .find(|window| window.id == window_id)
+        {
+            window.is_visible = visible;
+        }
+        for tab in world
+            .tabs
+            .iter_mut()
+            .filter(|tab| tab.window_id == window_id)
+        {
+            tab.is_hidden = !visible;
+        }
     }
 
     pub(super) fn set_focus(&self, window_id: i64) {

@@ -13,16 +13,26 @@ const SAVED_LOGIN: &str = "return await neo.fillCredential({page, credentialId:'
 const SAVED_CARD: &str = "return await neo.fillPaymentCard({page, cardId:'card-id'})";
 
 fn world() -> World {
+    windows(&[10])
+}
+
+fn windows(ids: &[i64]) -> World {
     let mut world = World::new(
         vec![profile("default", "Default", "Default", true)],
-        vec![normal_window(10, "default", Some("Default"), true)],
-        vec![tab(
-            101,
-            10,
-            Some("default"),
-            Some("Default"),
-            "https://example.test",
-        )],
+        ids.iter()
+            .map(|&id| normal_window(id, "default", Some("Default"), id == 10))
+            .collect(),
+        ids.iter()
+            .map(|&id| {
+                tab(
+                    id * 10 + 1,
+                    id,
+                    Some("default"),
+                    Some("Default"),
+                    "https://example.test",
+                )
+            })
+            .collect(),
     );
     world.saved = Some(SavedFixture {
         loader: Some("initial"),
@@ -276,6 +286,69 @@ async fn native_hold_survives_server_restart_for_both_cameras() -> anyhow::Resul
             assert!(!row.has_screenshot, "private picture on {}", row.tool_name);
         }
     }
+    h.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unrelated_capture_while_hidden_keeps_both_cameras_off_the_restored_tab()
+-> anyhow::Result<()> {
+    let h = DesktopHarness::start(windows(&[10, 11]), true).await?;
+    let private = h.connect("private-window").await?;
+    let clean = h.connect("clean-window").await?;
+    value(
+        &h,
+        &private,
+        "return await neo.selectProfile({windowId:10, strict:true})",
+    )
+    .await?;
+    let protected = open(&h, &private).await?;
+    value(
+        &h,
+        &clean,
+        "return await neo.selectProfile({windowId:11, strict:true})",
+    )
+    .await?;
+    let other = open(&h, &clean).await?;
+    assert_eq!(h.cdp.tab(protected).map(|t| t.window_id), Some(10));
+    assert_eq!(h.cdp.tab(other).map(|t| t.window_id), Some(11));
+    assert_eq!(value(&h, &private, SAVED_LOGIN).await?["status"], "filled");
+
+    h.cdp.set_window_visible(10, false);
+    h.cdp.clear_calls();
+    pictured(&h, &clean, other).await?;
+    h.cdp.set_window_visible(10, true);
+    let inventories = h.cdp.calls("Browser.getTabs");
+    h.cdp.clear_calls();
+    assert!(
+        h.state
+            .visuals
+            .capture(&private, Some(protected))
+            .await?
+            .is_none()
+    );
+    // Hiding a window can change the SDK's default page. Exercise the
+    // original tab explicitly so a fresh page cannot mask a missing hold.
+    let scroll = format!(
+        "const p = context.pages().find(p => p.tabId === {protected}); await p.mouse.wheel(0, 10); return p.tabId"
+    );
+    assert_eq!(value(&h, &private, &scroll).await?, protected);
+    assert!(h.cdp.calls("Page.captureScreenshot").is_empty());
+    assert!(
+        inventories
+            .iter()
+            .any(|call| call.params["includeHidden"] == true)
+    );
+
+    // Wait for a subsequent replay picture before ruling out a late attachment.
+    pictured(&h, &clean, other).await?;
+    let scrolls: Vec<_> = rows(&h, &private)
+        .await?
+        .into_iter()
+        .filter(|row| row.tab_id == Some(protected) && row.tool_name == "input.scroll")
+        .collect();
+    assert_eq!(scrolls.len(), 1);
+    assert!(!scrolls[0].has_screenshot);
     h.shutdown().await;
     Ok(())
 }
