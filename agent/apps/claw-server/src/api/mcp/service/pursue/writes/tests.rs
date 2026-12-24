@@ -157,7 +157,10 @@ async fn exercise(case: &Value) -> anyhow::Result<()> {
             }
             script = order();
         }
-        "guard-recheck-unreadable" => browser.unreadable = true,
+        "guard-recheck-unreadable" => {
+            browser.unreadable = true;
+            second["afterCheck"] = json!(true);
+        }
         "guard-other-site" => {
             browser.url = "https://other.test/".into();
             script = Script(vec![("ACT", "SCROLL", "", ""), DONE].into());

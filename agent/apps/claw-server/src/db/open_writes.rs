@@ -20,9 +20,8 @@ pub(crate) struct OpenWrites {
 pub(crate) struct Attempt<'a> {
     store: &'a OpenWrites,
     key: String,
-    baseline: Option<HashSet<String>>,
+    baseline: Option<Baseline>,
     owner_deadline_ms: i64,
-    created: bool,
 }
 
 impl Drop for Attempt<'_> {
@@ -38,6 +37,24 @@ impl Drop for Attempt<'_> {
 // Equality is all the guard needs. Keep raw inputs and page text out of this table.
 fn digest(bytes: impl AsRef<[u8]>) -> String {
     format!("{:x}", Sha256::digest(bytes))
+}
+
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+#[serde(transparent)]
+pub(crate) struct Baseline(HashSet<String>);
+
+impl Baseline {
+    pub(crate) fn from_records(records: &[String]) -> Self {
+        Self(records.iter().map(digest).collect())
+    }
+
+    pub(crate) fn new_records(&self, records: &[String]) -> Vec<String> {
+        records
+            .iter()
+            .filter(|line| !self.0.contains(&digest(line)))
+            .cloned()
+            .collect()
+    }
 }
 
 impl OpenWrites {
@@ -106,7 +123,6 @@ impl OpenWrites {
             baseline: None,
             owner_deadline_ms: now_epoch_ms()
                 .saturating_add(i64::try_from(owner_window.as_millis()).unwrap_or(i64::MAX)),
-            created: false,
         };
         let db = self.db.connection();
         db.execute(Statement::from_sql_and_values(
@@ -143,37 +159,31 @@ impl OpenWrites {
             }
             let owner: String = row.try_get("", "owner_id")?;
             let deadline: i64 = row.try_get("", "owner_deadline_ms")?;
-            if owner != self.owner_id {
-                if deadline > now_epoch_ms() {
-                    return Ok(None);
-                }
-                let claimed = db
-                    .execute(Statement::from_sql_and_values(
-                        DbBackend::Sqlite,
-                        "UPDATE open_skill_writes SET owner_id=?, owner_deadline_ms=?, opened_at_ms=?
-                         WHERE write_key=? AND owner_deadline_ms<=?",
-                        [
-                            self.owner_id.clone().into(),
-                            attempt.owner_deadline_ms.into(),
-                            now_epoch_ms().into(),
-                            attempt.key.clone().into(),
-                            now_epoch_ms().into(),
-                        ],
-                    ))
-                    .await?;
-                if claimed.rows_affected() != 1 {
-                    return Ok(None);
-                }
+            let baseline: String = row.try_get("", "baseline_json")?;
+            // Claim the exact row read above, including renewals by the same
+            // store. Another process may have taken over after the SELECT.
+            let claimed = db.execute(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "UPDATE open_skill_writes SET owner_id=?, owner_deadline_ms=?, opened_at_ms=?
+                 WHERE write_key=? AND owner_id=? AND owner_deadline_ms=? AND baseline_json=?
+                 AND (owner_id=? OR owner_deadline_ms<=?)",
+                [
+                    self.owner_id.clone().into(), attempt.owner_deadline_ms.into(),
+                    now_epoch_ms().into(), attempt.key.clone().into(), owner.into(),
+                    deadline.into(), baseline.clone().into(), self.owner_id.clone().into(),
+                    now_epoch_ms().into(),
+                ],
+            )).await?;
+            if claimed.rows_affected() != 1 {
+                return Ok(None);
             }
-            attempt.baseline = Some(serde_json::from_str(
-                &row.try_get::<String>("", "baseline_json")?,
-            )?);
+            attempt.baseline = serde_json::from_str(&baseline)?;
         } else {
             let inserted = db
                 .execute(Statement::from_sql_and_values(
                     DbBackend::Sqlite,
                     "INSERT INTO open_skill_writes (write_key, baseline_json, opened_at_ms, owner_id, owner_deadline_ms)
-                     VALUES (?, '[]', ?, ?, ?) ON CONFLICT(write_key) DO NOTHING",
+                     VALUES (?, 'null', ?, ?, ?) ON CONFLICT(write_key) DO NOTHING",
                     [
                         attempt.key.clone().into(),
                         now_epoch_ms().into(),
@@ -185,7 +195,6 @@ impl OpenWrites {
             if inserted.rows_affected() != 1 {
                 return Ok(None);
             }
-            attempt.created = true;
         }
         Ok(Some(attempt))
     }
@@ -197,60 +206,41 @@ impl Attempt<'_> {
     }
 
     pub(crate) fn new_records(&self, records: &[String]) -> Vec<String> {
-        let Some(baseline) = &self.baseline else {
-            return Vec::new();
-        };
-        records
-            .iter()
-            .filter(|line| !baseline.contains(&digest(line)))
-            .cloned()
-            .collect()
+        self.baseline
+            .as_ref()
+            .map_or_else(Vec::new, |b| b.new_records(records))
     }
 
-    /// Replace the earlier baseline in one statement, with no unguarded
-    /// interval between a negative recheck and its authorized retry.
-    pub(crate) async fn open(&self, records: &[String]) -> AppResult<()> {
-        let baseline: HashSet<_> = records.iter().map(digest).collect();
-        let updated = if self.created {
-            self.store
-                .db
-                .connection()
-                .execute(Statement::from_sql_and_values(
-                    DbBackend::Sqlite,
-                    "UPDATE open_skill_writes SET baseline_json=?, opened_at_ms=?, owner_deadline_ms=?
-                     WHERE write_key=? AND owner_id=?",
-                    [
-                        serde_json::to_string(&baseline)?.into(),
-                        now_epoch_ms().into(),
-                        self.owner_deadline_ms.into(),
-                        self.key.clone().into(),
-                        self.store.owner_id.clone().into(),
-                    ],
-                ))
-                .await?
-        } else {
-            // A recheck inherits the earlier baseline. Replacing it here would
-            // let a later pre-send handback erase evidence from the first run.
-            self.store
-                .db
-                .connection()
-                .execute(Statement::from_sql_and_values(
-                    DbBackend::Sqlite,
-                    "UPDATE open_skill_writes SET owner_deadline_ms=? WHERE write_key=? AND owner_id=?",
-                    [
-                        self.owner_deadline_ms.into(),
-                        self.key.clone().into(),
-                        self.store.owner_id.clone().into(),
-                    ],
-                ))
-                .await?
-        };
+    /// A null placeholder can only exist before dispatch. Once armed, use
+    /// the original ledger for both the recheck and all subsequent polls.
+    pub(crate) async fn open(&self, records: &[String]) -> AppResult<Baseline> {
+        let baseline = self
+            .baseline
+            .clone()
+            .unwrap_or_else(|| Baseline::from_records(records));
+        let updated = self
+            .store
+            .db
+            .connection()
+            .execute(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "UPDATE open_skill_writes SET baseline_json=?, opened_at_ms=?
+             WHERE write_key=? AND owner_id=? AND owner_deadline_ms>?",
+                [
+                    serde_json::to_string(&baseline)?.into(),
+                    now_epoch_ms().into(),
+                    self.key.clone().into(),
+                    self.store.owner_id.clone().into(),
+                    now_epoch_ms().into(),
+                ],
+            ))
+            .await?;
         if updated.rows_affected() != 1 {
             return Err(crate::error::AppError::Internal(
                 "write reservation ownership was lost before dispatch".into(),
             ));
         }
-        Ok(())
+        Ok(baseline)
     }
 
     pub(crate) async fn resolve(&self) -> AppResult<()> {

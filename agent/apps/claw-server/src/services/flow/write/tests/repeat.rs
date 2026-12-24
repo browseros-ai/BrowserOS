@@ -200,6 +200,57 @@ async fn pre_send_retry_keeps_inherited_guard_for_third_ordinary_attempt() -> an
 }
 
 #[tokio::test]
+async fn first_failed_read_does_not_block_a_clean_attempt_or_confirm_stale_records()
+-> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = OpenWrites::new(Database::open(dir.path().join(DATABASE_FILENAME)).await?);
+    let inputs = Map::new();
+    let table: Value = serde_json::from_str(TABLE)?;
+    let shop = Shop::new(&table, &json!({"shop":{"behaviour":"unreadable"}}), 1);
+    assert!(
+        matches!(run(&store, &shop, &inputs, false).await?, Live::Ran(Outcome::NeedsAgent(why)) if why.committed == Committed::No)
+    );
+    assert_eq!(shop.state().attempts, 0);
+    let mut shop = Shop::new(&table, &json!({"shop":{"behaviour":"noop"}}), 1);
+    assert!(matches!(
+        run(&store, &shop, &inputs, false).await?,
+        Live::Ran(Outcome::NeedsAgent(_))
+    ));
+    assert_eq!(shop.state().attempts, 1);
+
+    // A temporary empty listing on retry must not turn the original item
+    // into confirmation when the shop returns it during polling.
+    shop.initial = 0;
+    shop.behaviour = "ok".into();
+    let doc = flow()?;
+    let guard = Guard {
+        store: &store,
+        name: &doc.meta.name,
+        profile: "Default",
+        after_check: true,
+    };
+    let retry = live(
+        &shop,
+        &doc,
+        &inputs,
+        guard,
+        Duration::from_millis(50),
+        INTERVAL,
+    )
+    .await?;
+    assert!(
+        matches!(retry, Live::Ran(Outcome::NeedsAgent(why)) if why.committed == Committed::Unknown)
+    );
+    assert_eq!(shop.quantity(), 1);
+    assert_eq!(shop.state().attempts, 2);
+    assert!(matches!(
+        run(&store, &shop, &inputs, false).await?,
+        Live::Refused
+    ));
+    Ok(())
+}
+
+#[tokio::test]
 async fn unreadable_recheck_leaves_the_original_write_open() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let store = OpenWrites::new(Database::open(dir.path().join(DATABASE_FILENAME)).await?);

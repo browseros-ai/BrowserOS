@@ -183,7 +183,7 @@ impl Call<'_> {
         .await
         .ok()
         .and_then(Result::ok)
-        .flatten();
+        .ok_or_else(|| self.unresolved())?;
         if driver.stopped() || (line.is_none() && !self.options.after_check) {
             return Err(self.unresolved());
         }

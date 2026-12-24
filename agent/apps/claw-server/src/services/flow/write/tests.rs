@@ -18,7 +18,10 @@ async fn run_once(shop: &Shop, doc: &FlowDoc, budget: Duration, interval: Durati
     let inputs = Map::new();
     let run = WriteRun::new(shop, doc, &inputs);
     match run.baseline().await {
-        Some(baseline) => run.submit(&baseline, budget, interval).await,
+        Some(baseline) => {
+            run.submit(&Baseline::from_records(&baseline), budget, interval)
+                .await
+        }
         None => run.unavailable(false),
     }
 }

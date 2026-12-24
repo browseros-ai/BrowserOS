@@ -7,7 +7,10 @@ use super::{
     outcome::{Committed, Handover, Outcome},
     store::FlowDoc,
 };
-use crate::{db::open_writes::OpenWrites, error::AppResult};
+use crate::{
+    db::open_writes::{Baseline, OpenWrites},
+    error::AppResult,
+};
 use serde_json::{Map, Value, json};
 use std::time::Duration;
 use tokio::time::{Instant, sleep, timeout_at};
@@ -94,15 +97,18 @@ pub(crate) async fn live(
     };
     let run = WriteRun::new(exec, doc, inputs);
     let Some(baseline) = run.baseline().await else {
+        if !attempt.is_recheck() {
+            attempt.resolve().await?;
+        }
         return Ok(Live::Ran(run.unavailable(attempt.is_recheck())));
     };
-    // The same read settles a late result or becomes the retry's fresh baseline.
+    // A recheck can settle a late result without sending anything.
     let previous = attempt.new_records(&baseline);
     if !previous.is_empty() {
         attempt.resolve().await?;
         return Ok(Live::AlreadyDone(previous));
     }
-    attempt.open(&baseline).await?;
+    let baseline = attempt.open(&baseline).await?;
     let outcome = run.submit(&baseline, budget, interval).await;
     if matches!(&outcome, Outcome::Done { .. })
         || (!attempt.is_recheck()
@@ -176,7 +182,7 @@ impl<'a> WriteRun<'a> {
         }
     }
 
-    async fn submit(&self, baseline: &[String], budget: Duration, interval: Duration) -> Outcome {
+    async fn submit(&self, baseline: &Baseline, budget: Duration, interval: Duration) -> Outcome {
         let Self {
             exec,
             doc,
@@ -213,10 +219,7 @@ impl<'a> WriteRun<'a> {
         while Instant::now() < until && !exec.is_cancelled() {
             match timeout_at(until, records(exec, doc, inputs)).await {
                 Ok(Ok(now)) if Instant::now() < until => {
-                    let confirmed_by: Vec<_> = now
-                        .into_iter()
-                        .filter(|line| !baseline.contains(line))
-                        .collect();
+                    let confirmed_by = baseline.new_records(&now);
                     if !confirmed_by.is_empty() {
                         return Outcome::Done {
                             output,
