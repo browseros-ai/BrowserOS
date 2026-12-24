@@ -364,7 +364,7 @@ impl CaptchaSolver {
                 if !detection.complete {
                     return terminal(
                         SolveStatus::Failed,
-                        SolveReason::ScanIncomplete,
+                        detection.gap.unwrap_or(SolveReason::ScanIncomplete),
                         "The CAPTCHA scan was incomplete. Take a fresh snapshot and retry.",
                     );
                 }
@@ -388,7 +388,7 @@ impl CaptchaSolver {
                 }
                 return terminal(
                     SolveStatus::Failed,
-                    SolveReason::ScanIncomplete,
+                    SolveReason::ScanStateUnknown,
                     "The CAPTCHA state could not be determined. Take a fresh snapshot and retry.",
                 );
             }
@@ -834,6 +834,7 @@ mod orchestration_tests {
             complete,
             document: document("current"),
             cloudflare_wall: false,
+            gap: None,
             challenges: challenges
                 .iter()
                 .map(|&(kind, state)| Challenge {
@@ -1451,6 +1452,21 @@ mod orchestration_tests {
                 )
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tests_that_a_complete_scan_of_an_unreadable_widget_says_its_state_is_unknown()
+    -> anyhow::Result<()> {
+        let driver = FakeDriver::new(scan(
+            &[(CaptchaKind::RecaptchaV2, ChallengeState::Unknown)],
+            true,
+        ));
+        let outcome = run(&driver, false).await?;
+        assert_eq!(
+            (outcome.status, outcome.reason, outcome.paid_tasks),
+            (SolveStatus::Failed, SolveReason::ScanStateUnknown, 0)
+        );
         Ok(())
     }
 

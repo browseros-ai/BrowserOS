@@ -16,6 +16,7 @@ use super::{
     page::CaptchaPage,
     types::{
         CaptchaKind, Challenge, ChallengeState, Detection, FrameRef, PageError, Rect, ScanOutcome,
+        SolveReason,
     },
 };
 
@@ -451,13 +452,15 @@ pub async fn detect(page: &impl CaptchaPage, budget: Duration) -> Result<Detecti
     let mut document = bounded(deadline, page.document()).await?;
     let mut retried = false;
     loop {
-        let (mut widgets, complete) = scan(page, deadline).await?;
+        let mut gap = None;
+        let (mut widgets, complete) = scan(page, deadline, &mut gap).await?;
         let mut result = Detection {
             outcome: ScanOutcome::Unknown,
             challenges: vec![],
             complete,
             document: document.clone(),
             cloudflare_wall: false,
+            gap,
         };
         match bounded(deadline, page.document()).await {
             Ok(after) if after != document => {
@@ -468,13 +471,22 @@ pub async fn detect(page: &impl CaptchaPage, budget: Duration) -> Result<Detecti
                 }
                 result.document = document;
                 result.complete = false;
+                result.gap = Some(SolveReason::ScanPageChanged);
                 return Ok(result);
             }
             other => {
+                let read = result.complete;
                 partial(other, &mut result.complete)?;
+                if read && !result.complete {
+                    result.gap.get_or_insert(SolveReason::ScanTopPage);
+                }
             }
         }
-        result.complete &= Instant::now() < deadline;
+        // The budget running out is the whole scan's cause, over any one step.
+        if Instant::now() >= deadline {
+            result.complete = false;
+            result.gap = Some(SolveReason::ScanOutOfTime);
+        }
         result.cloudflare_wall = widgets.iter().any(Widget::is_cloudflare_wall);
         result.challenges = widgets.drain(..).map(|w| w.challenge).collect();
         result.outcome = if !result.challenges.is_empty() {
@@ -502,9 +514,18 @@ pub(super) async fn cloudflare_wall(page: &impl CaptchaPage) -> Result<Option<bo
     decode(page.scan_dom(None, &probe).await?)
 }
 
+/// Names `step` as the scan's gap when it is the first step that left the scan incomplete.
+fn note_gap(gap: &mut Option<SolveReason>, complete: bool, step: SolveReason) {
+    if !complete && gap.is_none() {
+        *gap = Some(step);
+    }
+}
+
+/// Sets `gap` to the first step that left the scan incomplete.
 async fn scan(
     page: &impl CaptchaPage,
     deadline: Instant,
+    gap: &mut Option<SolveReason>,
 ) -> Result<(Vec<Widget>, bool), PageError> {
     let mut complete = true;
     let mut widgets = Vec::new();
@@ -533,6 +554,7 @@ async fn scan(
         addresses.extend(probe.addresses.into_iter().map(|url| (url, None)));
         top_url = probe.url;
     }
+    note_gap(gap, complete, SolveReason::ScanTopPage);
     let frames_budget = deadline.saturating_duration_since(Instant::now()) / 2;
     let frames = match partial(
         bounded(deadline, page.scan_frames(Some(frames_budget))).await,
@@ -549,6 +571,7 @@ async fn scan(
         &mut complete,
     )?
     .unwrap_or_default();
+    note_gap(gap, complete, SolveReason::ScanFrameList);
     let is_top = |frame: &FrameRef, probe: Option<&Probe>| {
         probe.is_some_and(|p| p.top)
             || (frames.first() == Some(frame)
@@ -634,6 +657,7 @@ async fn scan(
         child_probes[index] = probe;
     }
     complete &= child_complete;
+    note_gap(gap, complete, SolveReason::ScanFrame);
     for (frame, mut probe) in frames.iter().zip(child_probes) {
         if let Some(probe) = probe.as_mut().filter(|p| !p.top) {
             append_probe(
@@ -911,6 +935,7 @@ async fn scan(
     {
         widgets.retain(|w| !w.marker);
     }
+    note_gap(gap, complete, SolveReason::ScanWidgetMatch);
     // Ordering hint only, never a verdict or state: an unanswered Active widget must come before
     // an Active widget that already holds a response so a second, unanswered widget does not hide
     // behind an answered one. Non-Active entries stay in place, and a lone widget holding a
@@ -1539,6 +1564,7 @@ mod tests {
                 Ok(result) => {
                     assert!(!matches!(error, PageError::Closed | PageError::Cancelled));
                     assert!(!result.complete);
+                    assert_eq!(result.gap, Some(SolveReason::ScanFrame));
                     assert_eq!(result.challenges[0].state, ChallengeState::Active);
                 }
                 Err(found) => {
@@ -1547,6 +1573,17 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tests_that_a_failed_top_page_scan_names_that_step() -> Result<(), PageError> {
+        let mut page = FakePage::new(json!([]));
+        page.vendor = Err(PageError::Browser("miss".into()));
+        page.frames_complete = false;
+        let result = scan(&page).await?;
+        assert!(!result.complete);
+        assert_eq!(result.gap, Some(SolveReason::ScanTopPage));
         Ok(())
     }
 
@@ -4049,11 +4086,13 @@ roots.push(el('div', {{id: 'box'}}, [
         );
 
         // 2. Partial frame scan + no CAPTCHA -> complete == false, ScanOutcome::Unknown, and
-        //    CaptchaSolver returns ScanIncomplete (never NoCaptcha).
+        //    CaptchaSolver returns ScanFrameList, which scripts read as scan_incomplete (never
+        //    NoCaptcha).
         let mut empty_page = FakePage::new(json!([]));
         empty_page.frames_complete = false;
         let detection = scan(&empty_page).await?;
         assert!(!detection.complete);
+        assert_eq!(detection.gap, Some(SolveReason::ScanFrameList));
         assert_eq!(detection.outcome, ScanOutcome::Unknown);
         assert!(detection.challenges.is_empty());
 
@@ -4074,7 +4113,7 @@ roots.push(el('div', {{id: 'box'}}, [
         assert_eq!(empty_driver.solve_calls.load(Ordering::Relaxed), 0);
         assert_eq!(
             (empty_outcome.status, empty_outcome.reason),
-            (SolveStatus::Failed, SolveReason::ScanIncomplete)
+            (SolveStatus::Failed, SolveReason::ScanFrameList)
         );
 
         // 3. Fatal errors from `scan_frames` still abort detection immediately.
